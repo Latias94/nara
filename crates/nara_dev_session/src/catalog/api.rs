@@ -165,6 +165,8 @@ const PROFILES: &[(&str, &[&str])] = &[
             "shader-wesl",
             "debug-hud",
             "ui-source",
+            "texture-gen",
+            "geometry-gen",
         ],
     ),
     (
@@ -176,6 +178,8 @@ const PROFILES: &[(&str, &[&str])] = &[
             "shader-wesl",
             "debug-hud",
             "ui-source",
+            "texture-gen",
+            "geometry-gen",
         ],
     ),
 ];

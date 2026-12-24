@@ -30,6 +30,9 @@ fn wav_preserves_the_payload_and_decoded_frames() {
 fn content_equality_compares_decoded_stereo_pcm_and_sample_rate() {
     let mono = wav(1, 1, 48_000, 16, &[0, 8, 0, 16]);
     let clip = AudioClip::from_bytes(&mono).unwrap();
+    let direct = AudioClip::from_mono_f32(48_000, &[0.0625, 0.125]).unwrap();
+    assert!(clip.same_content(&direct));
+    assert_eq!(clip.1, direct.1);
     assert!(clip.same_content(&clip.clone()));
     assert!(clip.same_content(&AudioClip::from_cooked(&cook_audio(&mono).unwrap()).unwrap()));
 
@@ -40,6 +43,43 @@ fn content_equality_compares_decoded_stereo_pcm_and_sample_rate() {
     ] {
         let other = AudioClip::from_bytes(wav(1, 2, rate, 16, &samples)).unwrap();
         assert_eq!(clip.same_content(&other), equal);
+    }
+}
+
+#[test]
+fn seeded_noise_matches_canonical_pcm_hashes_across_counter_wrap() {
+    use crate::synth::{NoiseGen, NoiseKind};
+
+    for (kind, expected) in [
+        (NoiseKind::White, 0xfe8e_1354_f530_d14c),
+        (NoiseKind::Pink, 0x1c7e_2183_b267_b3bc),
+    ] {
+        let mut samples = vec![0.0; 65_536];
+        NoiseGen::new(42, kind).render_mono(&mut samples);
+        let clip = AudioClip::from_mono_f32(48_000, &samples).unwrap();
+        assert_eq!(clip.1, expected);
+
+        let mut repeated = NoiseGen::new(42, kind);
+        for chunk in samples.chunks_mut(113) {
+            repeated.render_mono(chunk);
+        }
+        let other = AudioClip::from_mono_f32(48_000, &samples).unwrap();
+        assert!(clip.same_content(&other));
+        assert_eq!(clip.1, other.1);
+
+        NoiseGen::new(43, kind).render_mono(&mut samples);
+        let different = AudioClip::from_mono_f32(48_000, &samples).unwrap();
+        assert!(!clip.same_content(&different));
+        assert_ne!(clip.1, different.1);
+        let mut energy = [0.0_f64; 2];
+        let mut cross = 0.0;
+        for (a, b) in clip.0.frames.iter().zip(different.0.frames.iter()) {
+            let (a, b) = (f64::from(a.left), f64::from(b.left));
+            energy[0] += a * a;
+            energy[1] += b * b;
+            cross += a * b;
+        }
+        assert!(cross.abs() < 0.2 * (energy[0] * energy[1]).sqrt());
     }
 }
 
@@ -320,4 +360,13 @@ fn wav(format: u16, channels: u16, rate: u32, bits: u16, samples: &[u8]) -> Vec<
         wav.push(0);
     }
     wav
+}
+
+#[test]
+fn adjacent_frame_timestamps_remain_distinct_after_256_seconds() {
+    let start = 256 * 48_000;
+    for i in start..start + 10 {
+        let dt = frame_seconds(i + 1, 48_000) - frame_seconds(i, 48_000);
+        assert!((dt - 1.0 / 48_000.0).abs() < 1e-12);
+    }
 }

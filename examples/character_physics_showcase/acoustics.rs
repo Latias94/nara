@@ -1,4 +1,4 @@
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::{f32::consts::FRAC_PI_2, f64::consts::TAU};
 
 use nara::{asset::allocate_anonymous_handle, prelude::*};
 
@@ -400,27 +400,15 @@ pub(crate) fn spawn(world: &mut World, kit: &Kit) -> DemoResult<Acoustics> {
 fn synthesize_tone() -> DemoResult<AudioClip> {
     // The loop is integral in both frequencies and in the amplitude modulation period.
     const RATE: u32 = 48_000;
-    const SAMPLES: u32 = RATE / 2;
-    let mut wave = Vec::with_capacity(44 + SAMPLES as usize * 2);
-    wave.extend(b"RIFF");
-    wave.extend((36 + SAMPLES * 2).to_le_bytes());
-    wave.extend(b"WAVEfmt ");
-    wave.extend(16_u32.to_le_bytes());
-    wave.extend(1_u16.to_le_bytes());
-    wave.extend(1_u16.to_le_bytes());
-    wave.extend(RATE.to_le_bytes());
-    wave.extend((RATE * 2).to_le_bytes());
-    wave.extend(2_u16.to_le_bytes());
-    wave.extend(16_u16.to_le_bytes());
-    wave.extend(b"data");
-    wave.extend((SAMPLES * 2).to_le_bytes());
-    for sample in 0..SAMPLES {
-        let t = sample as f32 / RATE as f32;
-        let envelope = 0.70 - 0.30 * (TAU * t * 2.0).cos();
-        let tone = 0.08 * (TAU * t * 440.0).sin() + 0.20 * (TAU * t * 3200.0).sin();
-        wave.extend(((tone * envelope * f32::from(i16::MAX)) as i16).to_le_bytes());
-    }
-    Ok(AudioClip::from_bytes(wave)?)
+    Ok(AudioClip::from_fn(
+        RATE,
+        std::time::Duration::from_millis(500),
+        |t| {
+            let envelope = 0.70 - 0.30 * (TAU * t * 2.0).cos();
+            let tone = 0.08 * (TAU * t * 440.0).sin() + 0.20 * (TAU * t * 3200.0).sin();
+            [(tone * envelope) as f32; 2]
+        },
+    )?)
 }
 
 #[cfg(test)]

@@ -1,0 +1,23 @@
+[package]
+name = "nara_geometry_gen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic pure-CPU procedural 3D/2D mesh builders, spline sweeps, profiles, UV projection, and surface scattering for Nara."
+
+[dependencies]
+glam.workspace = true
+nara_asset_formats.workspace = true
+nara_core.workspace = true
+nara_render_data = { workspace = true, optional = true, default-features = false }
+nara_scene_data = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+
+[features]
+default = ["mesh2d"]
+mesh2d = ["dep:nara_render_data"]

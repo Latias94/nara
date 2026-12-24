@@ -126,6 +126,39 @@ fn fixed_replay_preserves_live_handle_and_unchanged_checkpoint_ticks() {
 }
 
 #[test]
+fn signed_silence_has_one_pcm_hash_and_fixed_replay_digest() {
+    let mut app = nara_app::App::new();
+    app.add_plugin(crate::AudioPlugin::mock()).unwrap();
+    let handle = allocate_anonymous_handle().unwrap();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(AudioPlayer::new(handle).with_virtualization(VoiceVirtualization::Virtualize))
+        .id();
+    let mut digest = |clip: &AudioClip| {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<AudioClip>>()
+            .insert(handle, clip.clone());
+        let mut bytes = nara_app::FixedBytes::new(&|_| Some(1));
+        app.encode_fixed_checkpoints(&[entity], &mut bytes);
+        bytes.try_finish().unwrap()
+    };
+    let pcm = |x| AudioClip::from_mono_f32(48_000, &[x]).unwrap();
+    let silence = pcm(0.0);
+    let expected = digest(&silence);
+    assert_ne!(expected, digest(&pcm(0.25)));
+    let mut faded = [-0.75];
+    crate::synth::declick_mono(&mut faded, 48_000, 0.001);
+    for sample in [-0.0, -0.5 * 0.0, faded[0]] {
+        let clip = pcm(sample);
+        assert!(clip.same_content(&silence));
+        assert_eq!(clip.1, silence.1);
+        assert_eq!(digest(&clip), expected);
+    }
+}
+
+#[test]
 fn only_gameplay_doppler_history_changes_the_fixed_digest() {
     let mut app = nara_app::App::new();
     app.add_plugin(crate::AudioPlugin::mock()).unwrap();

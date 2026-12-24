@@ -1,0 +1,335 @@
+//! Bounded row-major scalar fields. Operators leave their inputs intact.
+use crate::{MAX_TEXTURE_GEN_DIM, TextureGenError as Error, TileDomain, WrapMode, pack::image};
+use nara_asset_formats::image::{ImageAsset, ImageColorSpace};
+use nara_core::Color;
+
+#[derive(Debug)]
+pub struct Field2d {
+    domain: TileDomain,
+    values: Vec<f32>,
+}
+
+impl Field2d {
+    pub fn new(width: u32, height: u32, fill: f32) -> Result<Self, Error> {
+        let domain = TileDomain::new(width, height, WrapMode::Clamp)?;
+        Ok(Self {
+            domain,
+            values: domain.filled(fill)?,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.domain.width()
+    }
+
+    pub fn height(&self) -> u32 {
+        self.domain.height()
+    }
+
+    pub fn domain(&self, wrap: WrapMode) -> TileDomain {
+        let mut d = self.domain;
+        d.wrap = wrap;
+        d
+    }
+
+    pub fn values(&self) -> &[f32] {
+        &self.values
+    }
+
+    pub(crate) fn validate_finite(&self) -> Result<(), Error> {
+        if self.values.iter().any(|x| !x.is_finite()) {
+            return Err(Error::InvalidParameter("non-finite field value"));
+        }
+        Ok(())
+    }
+
+    pub fn values_mut(&mut self) -> &mut [f32] {
+        &mut self.values
+    }
+
+    pub fn get(&self, x: i32, y: i32, wrap: WrapMode) -> f32 {
+        self.values[self.domain(wrap).wrap_index(x, y)]
+    }
+
+    pub fn from_fn(
+        width: u32,
+        height: u32,
+        f: impl Fn(f32, f32) -> f32 + Sync,
+    ) -> Result<Self, Error> {
+        Self::from_fn_threads(width, height, 1, f)
+    }
+
+    /// Pure callbacks produce the same bits for all stripe counts. Zero selects one
+    /// worker. Wasm always uses the serial path. Native fan-out is capped at 64.
+    pub fn from_fn_threads(
+        width: u32,
+        height: u32,
+        threads: usize,
+        f: impl Fn(f32, f32) -> f32 + Sync,
+    ) -> Result<Self, Error> {
+        let mut field = Self::new(width, height, 0.)?;
+        let domain = field.domain;
+        let evaluate = |start: usize, stripe: &mut [f32]| {
+            for (row, values) in stripe.chunks_exact_mut(width as usize).enumerate() {
+                for (x, out) in values.iter_mut().enumerate() {
+                    let (u, v) = domain.pixel_center(x as u32, (start + row) as u32);
+                    *out = f(u, v);
+                }
+            }
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if threads > 1 && height > 1 {
+            let rows = (height as usize).div_ceil(threads.min(64));
+            std::thread::scope(|scope| -> Result<(), Error> {
+                for (i, stripe) in field.values.chunks_mut(rows * width as usize).enumerate() {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || evaluate(i * rows, stripe))?;
+                }
+                Ok(())
+            })?;
+            return Ok(field);
+        }
+
+        #[cfg(target_family = "wasm")]
+        let _ = threads;
+        evaluate(0, &mut field.values);
+        Ok(field)
+    }
+
+    pub fn sample_bilinear(&self, u: f32, v: f32, wrap: WrapMode) -> f32 {
+        let axis = |t: f32, n: u32| {
+            let t = match wrap {
+                WrapMode::Repeat => t.rem_euclid(1.),
+                WrapMode::Clamp => t.clamp(0., 1.),
+            };
+            f64::from(t) * f64::from(n) - 0.5
+        };
+        self.sample_pixel(axis(u, self.width()), axis(v, self.height()), wrap)
+    }
+
+    fn sample_pixel(&self, x: f64, y: f64, wrap: WrapMode) -> f32 {
+        let (a, b) = (x - x.floor(), y - y.floor());
+        let (x, y) = (x.floor() as i32, y.floor() as i32);
+        let row = |j| {
+            f64::from(self.get(x, j, wrap)) * (1. - a) + f64::from(self.get(x + 1, j, wrap)) * a
+        };
+        (row(y) * (1. - b) + row(y + 1) * b) as f32
+    }
+
+    fn generate(&self, mut f: impl FnMut(usize) -> f32) -> Result<Self, Error> {
+        let mut output = Self::new(self.width(), self.height(), 0.)?;
+        for (i, v) in output.values.iter_mut().enumerate() {
+            *v = f(i);
+        }
+        Ok(output)
+    }
+
+    pub fn map(&self, mut f: impl FnMut(f32) -> f32) -> Result<Self, Error> {
+        self.generate(|i| f(self.values[i]))
+    }
+
+    pub fn combine(&self, other: &Self, mut f: impl FnMut(f32, f32) -> f32) -> Result<Self, Error> {
+        self.domain.check_size(other.domain)?;
+        self.generate(|i| f(self.values[i], other.values[i]))
+    }
+
+    /// Linear extrapolation outside the input range.
+    pub fn remap(&self, lo: f32, hi: f32, start: f32, end: f32) -> Result<Self, Error> {
+        if lo == hi || ![lo, hi, start, end].into_iter().all(f32::is_finite) {
+            return Err(Error::InvalidParameter("remap range"));
+        }
+        let [lo, hi, start, end] = [lo, hi, start, end].map(f64::from);
+        self.map(|x| {
+            let t = (f64::from(x) - lo) / (hi - lo);
+            (start + t * (end - start)).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+        })
+    }
+
+    pub fn clamp(&self, lo: f32, hi: f32) -> Result<Self, Error> {
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return Err(Error::InvalidParameter("clamp range"));
+        }
+        self.map(|x| x.clamp(lo, hi))
+    }
+
+    pub fn smoothstep(&self, lo: f32, hi: f32) -> Result<Self, Error> {
+        if lo == hi || !lo.is_finite() || !hi.is_finite() {
+            return Err(Error::InvalidParameter("smoothstep range"));
+        }
+        self.map(|x| {
+            let t = ((x - lo) / (hi - lo)).clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        })
+    }
+
+    pub fn invert(&self) -> Result<Self, Error> {
+        self.map(|x| 1. - x)
+    }
+
+    /// Stretches the extrema to [0, 1]. Constant fields become zero.
+    pub fn normalize(&self) -> Result<Self, Error> {
+        let lo = self.values.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = self
+            .values
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        if lo == hi {
+            return Self::new(self.width(), self.height(), 0.);
+        }
+        self.remap(lo, hi, 0., 1.)
+    }
+
+    /// Displacements are measured in normalized tile coordinates.
+    pub fn domain_warp(
+        &self,
+        dx: &Self,
+        dy: &Self,
+        strength: f32,
+        wrap: WrapMode,
+    ) -> Result<Self, Error> {
+        self.domain.check_size(dx.domain)?;
+        self.domain.check_size(dy.domain)?;
+        if !strength.is_finite() {
+            return Err(Error::InvalidParameter("warp strength"));
+        }
+        dx.validate_finite()?;
+        dy.validate_finite()?;
+        // Work in pixel coordinates so even non-power-of-two tile centers are exact.
+        let shift = |pixel: u32, n: u32, offset: f32| {
+            let delta = f64::from(strength) * f64::from(offset);
+            let delta = match wrap {
+                WrapMode::Repeat => delta.rem_euclid(1.),
+                WrapMode::Clamp => delta.clamp(-1., 1.),
+            };
+            f64::from(pixel) + delta * f64::from(n)
+        };
+        self.generate(|i| {
+            self.sample_pixel(
+                shift(i as u32 % self.width(), self.width(), dx.values[i]),
+                shift(i as u32 / self.width(), self.height(), dy.values[i]),
+                wrap,
+            )
+        })
+    }
+
+    /// Two sliding passes. Whole repeated tiles and clamped tails cost O(1)
+    /// per line after summing at most one tile, even for very large radii.
+    pub fn box_blur(&self, radius: u32, wrap: WrapMode) -> Result<Self, Error> {
+        if radius > MAX_TEXTURE_GEN_DIM {
+            return Err(Error::InvalidParameter("blur radius"));
+        }
+        if radius == 0 {
+            return self.map(|v| v);
+        }
+        let r = radius as i32;
+        let size = 2 * r + 1;
+        let pass = |field: &Self, n: i32, stride: usize, lines: usize, step: usize| {
+            let mut output = Self::new(field.width(), field.height(), 0.)?;
+            for line in 0..lines {
+                let index = |i: i32| line * step + i as usize * stride;
+                let sample = |i: i32| {
+                    let i = match wrap {
+                        WrapMode::Clamp => i.clamp(0, n - 1),
+                        WrapMode::Repeat => i.rem_euclid(n),
+                    };
+                    f64::from(field.values[index(i)])
+                };
+                let mut sum = match wrap {
+                    WrapMode::Clamp => {
+                        f64::from(r) * sample(0)
+                            + (0..=r.min(n - 1)).map(sample).sum::<f64>()
+                            + f64::from((r + 1 - n).max(0)) * sample(n - 1)
+                    }
+                    WrapMode::Repeat => {
+                        let full = if size >= n {
+                            (0..n).map(sample).sum::<f64>()
+                        } else {
+                            0.
+                        };
+                        full * f64::from(size / n) + (-r..-r + size % n).map(sample).sum::<f64>()
+                    }
+                };
+                for i in 0..n {
+                    output.values[index(i)] = (sum / f64::from(size)) as f32;
+                    sum += sample(i + r + 1) - sample(i - r);
+                }
+            }
+            Ok::<_, Error>(output)
+        };
+        let (w, h) = (self.width() as usize, self.height() as usize);
+        let horizontal = pass(self, w as i32, 1, h, w)?;
+        pass(&horizontal, h as i32, w, w, 1)
+    }
+
+    /// Limit the kernel to radius 256 and both passes to 512 Mi taps combined.
+    pub fn gaussian_blur_separable(
+        &self,
+        radius: u32,
+        sigma: f32,
+        wrap: WrapMode,
+    ) -> Result<Self, Error> {
+        if !sigma.is_finite() || sigma <= 0. {
+            return Err(Error::InvalidParameter("gaussian sigma"));
+        }
+        if radius > 256
+            || 2 * self.values.len() as u64 * (2 * u64::from(radius) + 1) > 512 * 1024 * 1024
+        {
+            return Err(Error::InvalidParameter("gaussian blur budget"));
+        }
+        let weight = |x: i32| (-0.5 * (f64::from(x) / f64::from(sigma)).powi(2)).exp();
+        let radius = radius as i32;
+        let mut kernel = Vec::new();
+        kernel.try_reserve_exact((2 * radius + 1) as usize)?;
+        kernel.extend((-radius..=radius).map(weight));
+        let sum = kernel.iter().sum::<f64>();
+        let pass = |field: &Self, dx: i32, dy: i32| {
+            field.generate(|i| {
+                let (x, y) = (
+                    i as i32 % self.width() as i32,
+                    i as i32 / self.width() as i32,
+                );
+                (kernel
+                    .iter()
+                    .zip(-radius..=radius)
+                    .map(|(w, k)| w * f64::from(field.get(x + dx * k, y + dy * k, wrap)))
+                    .sum::<f64>()
+                    / sum) as f32
+            })
+        };
+        pass(&pass(self, 1, 0)?, 0, 1)
+    }
+
+    /// Returns horizontal and vertical derivatives per pixel, positive right and down.
+    pub fn sobel_gradient(&self, wrap: WrapMode) -> Result<(Self, Self), Error> {
+        let component = |dx: i32, dy: i32| {
+            self.generate(|i| {
+                let (x, y) = (
+                    i as i32 % self.width() as i32,
+                    i as i32 / self.width() as i32,
+                );
+                let diff = |k: i32| {
+                    self.get(x + dx + k * dy, y + dy + k * dx, wrap)
+                        - self.get(x - dx + k * dy, y - dy + k * dx, wrap)
+                };
+                (diff(-1) + 2. * diff(0) + diff(1)) / 8.
+            })
+        };
+        Ok((component(1, 0)?, component(0, 1)?))
+    }
+
+    /// Values are linear intensities, encoded on export for sRGB targets.
+    pub fn to_grayscale_image(&self, color_space: ImageColorSpace) -> Result<ImageAsset, Error> {
+        image(self.domain, color_space, |i| {
+            let x = self.values[i];
+            Color::rgb(x, x, x)
+        })
+    }
+
+    /// White RGB with the scalar in linear alpha.
+    pub fn to_height_alpha_image(&self) -> Result<ImageAsset, Error> {
+        image(self.domain, ImageColorSpace::Linear, |i| {
+            Color::rgba(1., 1., 1., self.values[i])
+        })
+    }
+}

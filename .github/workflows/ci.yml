@@ -366,7 +366,7 @@ jobs:
           cargo nextest run --locked --workspace --exclude nara_render_3d --exclude nara_render_3d_extract --exclude nara_render_3d_passes --exclude nara_editor_gizmo --exclude nara_shot --lib --bins --tests
           --features nara/headless,nara/desktop-winit,nara/gamepad,nara/parallel-executor,nara/physics-2d,nara/physics-3d,nara/profiling,nara/render-wgpu,nara/scene-cook,nara/shader-wesl
           --features nara_asset/hot-reload,nara_audio/scene-runtime,nara_audio/occlusion-3d,nara_input/serde,nara_nav_bake/2d,nara_nav_bake/physics-3d,nara_physics2d/debug-draw,nara_physics3d/debug-draw,nara_project/baozi-importer
-          --features nara/runtime-2d,nara/save,nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/serde,nara_ui/fret-authoring
+          --features nara_texture_gen/render-data,nara/runtime-2d,nara/save,nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/serde,nara_ui/fret-authoring
           -E 'not (binary_id(=nara::integration) & test(/^ordered_hierarchy::/))' --no-tests fail --no-fail-fast
       - name: Test deterministic networking and physics rollback
         if: matrix.suite == 'core'

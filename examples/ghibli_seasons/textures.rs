@@ -1,21 +1,11 @@
 //! Tileable pigment, relief and channel packing. All painter coordinates repeat at one tile.
 use crate::{DemoResult, world_layout::smoothstep};
+use nara::texture_gen::{
+    Canvas2d, Field2d, PackedOrm, WrapMode, height_to_normal,
+    noise::{hash_unit, periodic_value, periodic_worley},
+};
 use nara::{asset::AssetSlot, prelude::*};
 use std::f32::consts::TAU;
-
-fn hash(x: u32, y: u32, seed: u32) -> f32 {
-    let a = x.wrapping_mul(0x8da6b343) ^ y.wrapping_mul(0xd8163841) ^ seed.wrapping_mul(0xcb1ab31f);
-    let b = (a ^ (a >> 16)).wrapping_mul(0x7feb352d);
-    ((b ^ (b >> 15)) & 65535) as f32 / 65535.0
-}
-fn wash(u: f32, v: f32, w: u32, h: u32, seed: u32) -> f32 {
-    let x = u * w as f32;
-    let y = v * h as f32;
-    let a = smoothstep(0.0, 1.0, x.fract());
-    let b = smoothstep(0.0, 1.0, y.fract());
-    let row = |j| hash(x as u32 % w, j, seed) * (1.0 - a) + hash((x as u32 + 1) % w, j, seed) * a;
-    row(y as u32 % h) * (1.0 - b) + row((y as u32 + 1) % h) * b
-}
 
 // Base pigments in sRGB bytes. The last eight entries are the terrain palette in splat order.
 const PIGMENTS: [[u8; 3]; 14] = [
@@ -41,9 +31,9 @@ const ROUGH: [f32; 14] = [
 fn dab(i: usize, x: u32, y: u32, n: u32) -> (Vec3, f32, f32, f32) {
     let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
     let seed = 411 + i as u32;
-    let broad = wash(u, v, 5, 5, seed);
-    let stroke = wash(u, v, 11, 61, seed + 1);
-    let grain = hash(x, y, seed) - 0.5;
+    let broad = periodic_value(u, v, 5, 5, seed);
+    let stroke = periodic_value(u, v, 11, 61, seed + 1);
+    let grain = hash_unit(x, y, seed) - 0.5;
     let mut tone = 0.83 + 0.22 * broad + 0.12 * stroke + 0.065 * grain;
     let mut relief = 0.22 + 0.23 * broad + 0.13 * stroke + grain * 0.045;
     let mut ao = 0.97;
@@ -53,7 +43,7 @@ fn dab(i: usize, x: u32, y: u32, n: u32) -> (Vec3, f32, f32, f32) {
     match i {
         0 => {
             let band = (v * 5.0).fract();
-            let wave = wash(u, v, 3, 12, seed + 8);
+            let wave = periodic_value(u, v, 3, 12, seed + 8);
             let ring = (TAU * (v * 32.0 + broad * 1.4 + 0.25 * stroke + 0.74 * wave)).sin();
             let peg = ((edge(u + 0.44) * 1.5).powi(2) + ((band - 0.5) * 0.2).powi(2)).sqrt();
             let seam = smoothstep(0.454, 0.499, (band - 0.5).abs())
@@ -75,7 +65,7 @@ fn dab(i: usize, x: u32, y: u32, n: u32) -> (Vec3, f32, f32, f32) {
             );
         }
         2 | 5 | 13 => {
-            let fiber = wash(u, v, 89, 15, seed + 3);
+            let fiber = periodic_value(u, v, 89, 15, seed + 3);
             tone = 0.68 + tone * 0.31 + 0.046 * (fiber - 0.5);
             relief = 0.29 + relief * 0.26 + 0.04 * fiber;
             if i == 5 {
@@ -89,7 +79,7 @@ fn dab(i: usize, x: u32, y: u32, n: u32) -> (Vec3, f32, f32, f32) {
                 let joint = smoothstep(0.423, 0.49, edge(block).max(edge(v * 6.0 + 0.13 * broad)));
                 ao -= 0.38 * joint;
                 relief += 0.16 - 0.37 * joint;
-                tone += 0.13 * hash(block as u32 % 3, layer as u32, seed) - 0.22 * joint;
+                tone += 0.13 * hash_unit(block as u32 % 3, layer as u32, seed) - 0.22 * joint;
             }
             if i == 4 {
                 color = color.lerp(
@@ -102,24 +92,10 @@ fn dab(i: usize, x: u32, y: u32, n: u32) -> (Vec3, f32, f32, f32) {
             }
         }
         8 | 9 => {
-            let cells = if i == 8 { 10.0 } else { 21.0 };
-            let a = u * cells;
-            let b = v * cells;
-            let mut dist = 1.0f32;
-            let mut tint = 0.0;
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let cx = (a as i32 + dx).rem_euclid(cells as i32) as u32;
-                    let cy = (b as i32 + dy).rem_euclid(cells as i32) as u32;
-                    let px = a.fract() - dx as f32 - 0.2 - 0.6 * hash(cx, cy, seed);
-                    let py = b.fract() - dy as f32 - 0.2 - 0.6 * hash(cx, cy, seed + 2);
-                    let r = px * px + py * py;
-                    if r < dist {
-                        dist = r;
-                        tint = hash(cx, cy, seed + 5);
-                    }
-                }
-            }
+            let cells = if i == 8 { 10 } else { 21 };
+            let site = periodic_worley(u, v, cells, cells, seed);
+            let dist = site.f1 * site.f1;
+            let tint = site.cell_value();
             let amount = if i == 8 { 1.0 } else { 0.32 };
             let round = 1.0 - smoothstep(0.03, 0.28, dist);
             tone += amount * (0.27 * round + 0.35 * tint - 0.38);
@@ -127,7 +103,7 @@ fn dab(i: usize, x: u32, y: u32, n: u32) -> (Vec3, f32, f32, f32) {
             ao -= amount * 0.4 * (1.0 - round);
         }
         _ => {
-            let blades = wash(u, v, 46, 13, seed + 7);
+            let blades = periodic_value(u, v, 46, 13, seed + 7);
             let fleck = smoothstep(0.64, 0.86, blades + grain * 0.22);
             tone += 0.19 * fleck - 0.07;
             relief += 0.15 * fleck;
@@ -141,47 +117,40 @@ fn dab(i: usize, x: u32, y: u32, n: u32) -> (Vec3, f32, f32, f32) {
 
 pub(super) fn synthesize(i: usize) -> DemoResult<[AssetSlot<ImageAsset>; 3]> {
     let n = if i < 6 { 256 } else { 128 };
-    let texels: Vec<_> = (0..n * n).map(|k| dab(i, k % n, k / n, n)).collect();
-    let [mut base, mut normals, mut data] =
-        std::array::from_fn(|_| Vec::with_capacity(texels.len() * 4));
-    let height = |x, y| texels[((y % n) * n + x % n) as usize].1;
-    let byte = |v: f32| (v * 255.0).round() as u8;
-    for (k, &(rgb, h, r, ao)) in texels.iter().enumerate() {
-        let (x, y) = (k as u32 % n, k as u32 / n);
-        let normal = Vec3::new(
-            height(x + n - 1, y) - height(x + 1, y),
-            height(x, y + n - 1) - height(x, y + 1),
-            0.78,
-        )
-        .normalize();
-        base.extend(rgb.extend(255.0).to_array().map(|v| v.round() as u8));
-        normals.extend(
-            (normal * 0.5 + Vec3::splat(0.5))
-                .extend(1.0)
-                .to_array()
-                .map(byte),
-        );
-        let blue = if i >= 6 {
-            byte(h)
-        } else if i == 4 {
-            224
+    let mut base = Canvas2d::new(n, n)?;
+    let mut height = Field2d::new(n, n, 0.)?;
+    let mut roughness = Field2d::new(n, n, 0.)?;
+    let mut ao = Field2d::new(n, n, 0.)?;
+    base.fill_fn(|x, y| {
+        let k = (y * n + x) as usize;
+        let (rgb, h, r, occlusion) = dab(i, x, y, n);
+        height.values_mut()[k] = h;
+        roughness.values_mut()[k] = r;
+        ao.values_mut()[k] = occlusion;
+        // Quantize the byte-space pigments before the canvas decodes sRGB.
+        let [r, g, b] = rgb.to_array().map(|channel| channel.round() as u8);
+        Color::from_srgb_u8(r, g, b, 255)
+    });
+    // Match the painter's original two-texel slope with a 0.78 Z component.
+    let normal = height_to_normal(&height, 2. / (0.78 * n as f32), WrapMode::Repeat)?;
+    // Terrain uses the same RG channels as ORM, with height in blue.
+    let metal = (i == 4)
+        .then(|| Field2d::new(n, n, 224. / 255.))
+        .transpose()?;
+    let data = PackedOrm {
+        ao: Some(&ao),
+        roughness: &roughness,
+        metallic: if i >= 6 {
+            Some(&height)
         } else {
-            0
-        };
-        data.extend([byte(ao), byte(r), blue, 255]);
+            metal.as_ref()
+        },
     }
-    let inline = |space, pixels| -> DemoResult<AssetSlot<ImageAsset>> {
-        Ok(AssetSlot::inline(ImageAsset::new(
-            ImageExtent::new(n, n),
-            ImageFormat::Rgba8,
-            space,
-            pixels,
-        )?))
-    };
+    .pack()?;
     Ok([
-        inline(ImageColorSpace::Srgb, base)?,
-        inline(ImageColorSpace::Linear, normals)?,
-        inline(ImageColorSpace::Linear, data)?,
+        AssetSlot::inline(base.into_image_asset(ImageColorSpace::Srgb)?),
+        AssetSlot::inline(normal),
+        AssetSlot::inline(data),
     ])
 }
 

@@ -17,36 +17,28 @@ fn fraction(i: usize) -> f32 {
 }
 
 fn backdrop(world: &mut World) -> DemoResult {
-    let mut pixels = Vec::with_capacity(1024 * 256 * 4);
-    for y in 0..256 {
+    let mut sky = nara::texture_gen::Canvas2d::new(1024, 256)?;
+    sky.fill_fn(|x, y| {
         let h = 1. - y as f32 / 255.;
-        for x in 0..1024 {
-            let u = x as f32 * 0.018;
-            let ridge = 0.21
-                + 0.075 * (u * 1.8).cos()
-                + 0.032 * (u * 5.2).sin()
-                + 0.011 * (u * 13.).cos()
-                + 0.02 * fraction(x);
+        let u = x as f32 * 0.018;
+        let ridge = 0.21
+            + 0.075 * (u * 1.8).cos()
+            + 0.032 * (u * 5.2).sin()
+            + 0.011 * (u * 13.).cos()
+            + 0.02 * fraction(x as usize);
+        if h < ridge {
+            Color::from_srgb_u8(18, 22, 51, 255)
+        } else {
             let haze = (-5. * h).exp();
-            let color = if h < ridge {
-                [18, 22, 51, 255]
-            } else {
-                [
-                    (22. + 142. * haze) as u8,
-                    (23. + 56. * haze) as u8,
-                    (65. + 126. * haze) as u8,
-                    255,
-                ]
-            };
-            pixels.extend(color);
+            Color::from_srgb_u8(
+                (22. + 142. * haze) as u8,
+                (23. + 56. * haze) as u8,
+                (65. + 126. * haze) as u8,
+                255,
+            )
         }
-    }
-    let sky = ImageAsset::new(
-        ImageExtent::new(1024, 256),
-        ImageFormat::Rgba8,
-        ImageColorSpace::Srgb,
-        pixels,
-    )?;
+    });
+    let sky = sky.into_image_asset(ImageColorSpace::Srgb)?;
     world.spawn((
         Mesh3d::from_mesh(geometry::quad(Vec2::new(160., 40.))?),
         StandardMaterial::unlit(Color::WHITE)
