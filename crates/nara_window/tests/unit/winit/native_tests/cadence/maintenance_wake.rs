@@ -128,8 +128,12 @@ fn native_maintenance_hint_wakes_original_wait_without_app_time_or_capture_chang
         let acknowledged = state.acknowledgements();
         let maintained = driver.maintained.get();
         let other_thread = wake.clone();
+        // Wait for a continuous native poll, so an already queued hint cannot
+        // satisfy the wake-up assertion before the event loop blocks.
+        let (polling, polls) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+            polls.recv_timeout(PHASE_BUDGET).unwrap();
+            while polls.recv_timeout(Duration::from_millis(50)).is_ok() {}
             let sent_at = Instant::now();
             (sent_at, other_thread.notify())
         });
@@ -137,6 +141,7 @@ fn native_maintenance_hint_wakes_original_wait_without_app_time_or_capture_chang
         let mut waited_across_send = Vec::new();
         let mut progress = WinitRunProgress::Running;
         while state.acknowledgements() == acknowledged && Instant::now() < deadline {
+            let _ = polling.send(());
             let entered = Instant::now();
             progress = session.poll(Duration::from_secs(1));
             let returned = Instant::now();
@@ -147,6 +152,7 @@ fn native_maintenance_hint_wakes_original_wait_without_app_time_or_capture_chang
                 break;
             }
         }
+        drop(polling);
         let observed_at = Instant::now();
         let (sent_at, accepted) = worker.join().unwrap();
         assert!(accepted);

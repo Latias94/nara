@@ -1,11 +1,5 @@
-#![cfg(all(
-    feature = "rollback",
-    any(feature = "physics-2d", feature = "physics-3d")
-))]
-
 use std::time::Duration;
 
-#[path = "physics_rollback/fields.rs"]
 mod fields;
 
 use nara_core::EntityUuid;
@@ -19,10 +13,8 @@ use nara_net::{
 use nara_scene_data::EntityIdentity;
 
 #[cfg(feature = "physics-3d")]
-#[path = "physics_rollback/three_d.rs"]
 mod three_d;
 #[cfg(feature = "physics-2d")]
-#[path = "physics_rollback/two_d.rs"]
 mod two_d;
 
 #[cfg(all(

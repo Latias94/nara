@@ -1,4 +1,3 @@
-#![cfg(not(target_family = "wasm"))]
 use nara_core::{BreadcrumbRing, PanicHookOptions, install_panic_hook};
 use std::{
     panic,
@@ -8,9 +7,18 @@ use std::{
     },
 };
 
-// Own the process hook in a dedicated test binary.
+// A separate process keeps unrelated test panics out of the global hook.
 #[test]
 fn chains_prior_hook_and_publishes_bounded_report_despite_callback_failure() {
+    const CHILD: &str = "NARA_TEST_PANIC_HOOK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", "panic_hook::chains_prior_hook_and_publishes_bounded_report_despite_callback_failure"])
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let ring = Arc::new(BreadcrumbRing::new(512));
     for _ in 0..512 {

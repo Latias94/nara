@@ -1,5 +1,3 @@
-#![cfg(feature = "2d")]
-
 use glam::Vec2;
 use nara_nav::prelude::{
     GlobalGridCell, GridCell, GridNav2d, GridPathOptions, NavChunkCoord2d, PartitionedGridNav2d,

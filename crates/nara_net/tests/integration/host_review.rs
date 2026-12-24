@@ -1,8 +1,4 @@
 //! Physics checkpoints share the world with host-owned cameras and opt-in pooled entities.
-#![cfg(all(
-    feature = "rollback",
-    any(feature = "physics-2d", feature = "physics-3d")
-))]
 
 use std::{fmt::Debug, time::Duration};
 

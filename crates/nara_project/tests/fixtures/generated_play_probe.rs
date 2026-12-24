@@ -75,6 +75,7 @@ pub fn run(mut app: App, entry_id: AssetId, snapshot: bool) -> Result<(), Box<dy
         write_atomic(&project.join("assets").join(name), &fs::read(path)?)?;
     }
 
+    let mut delay = Duration::from_millis(1);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         app.update_with_delta(Duration::ZERO)?;
@@ -91,7 +92,8 @@ pub fn run(mut app: App, entry_id: AssetId, snapshot: bool) -> Result<(), Box<dy
             "generated Play did not publish the expected revisions for {pending:?}: {:?}",
             app.world().resource::<AssetStates>()
         );
-        thread::sleep(Duration::from_millis(5));
+        thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = Duration::from_millis(2);
     }
     let current_scene = installed_scene(&app);
     if snapshot {

@@ -1,5 +1,3 @@
-#![cfg(feature = "authoring")]
-
 use nara_asset_core::AssetProductRef;
 use nara_asset_formats::model::{ModelPrimitiveLod, ModelPrimitiveManifest};
 use nara_core::Vec3;

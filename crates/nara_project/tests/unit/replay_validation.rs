@@ -221,7 +221,11 @@ fn native_probe_helper() {
         .unwrap();
     lock.lock().unwrap();
     eprintln!("native probe ready");
-    std::thread::sleep(Duration::from_secs(30));
+    // Keep the child alive across spurious wakes, with a finite orphan watchdog.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        std::thread::park_timeout(remaining);
+    }
 }
 
 #[test]

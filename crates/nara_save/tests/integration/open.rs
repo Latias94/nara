@@ -1,4 +1,3 @@
-#![cfg(any(unix, windows))]
 use nara_reflect::Schema;
 use nara_save::{SaveError, SaveLifecycleEvent, SaveLimits, SaveManager, SavePersistence};
 use std::fs;

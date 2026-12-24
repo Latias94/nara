@@ -1,8 +1,3 @@
-#![cfg(all(
-    feature = "ui-inspect",
-    any(feature = "fret-source", feature = "fret-authoring")
-))]
-
 use nara_ui::{
     Ui, UiDocument,
     core::{KeyCode, KeyStroke},

@@ -2,6 +2,8 @@
 mod animation_blending;
 #[cfg(feature = "runtime")]
 mod animation_graph;
+#[cfg(all(feature = "runtime", feature = "cook"))]
+mod animation_graph_preview;
 #[cfg(all(feature = "authoring", feature = "cooked"))]
 mod animation_graph_source;
 #[cfg(feature = "runtime")]
@@ -14,6 +16,7 @@ mod animation_transactions;
 mod authored_pose;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
 mod chain_pose;
+mod material_animation;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
 mod pose_ik;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
@@ -28,5 +31,6 @@ mod skin3d;
 mod soak;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 mod timeline;
+mod timeline_preview;
 #[cfg(feature = "runtime")]
 mod world_origin;

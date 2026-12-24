@@ -352,6 +352,7 @@ fn watched_image_companion_only_advances_its_own_product_revision() {
     world.resource_mut::<AssetEvents>().drain();
 
     fs::write(assets.join("albedo.rgba"), edited_pixels).unwrap();
+    let mut delay = Duration::from_millis(1);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         app.update_with_delta(Duration::ZERO).unwrap();
@@ -366,7 +367,8 @@ fn watched_image_companion_only_advances_its_own_product_revision() {
             break;
         }
         assert!(Instant::now() < deadline, "watched image did not reload");
-        thread::sleep(Duration::from_millis(10));
+        thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = Duration::from_millis(2);
     }
 
     let world = app.world_mut().unwrap();

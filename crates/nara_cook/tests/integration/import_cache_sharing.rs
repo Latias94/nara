@@ -243,13 +243,15 @@ fn preview_sweeps_after_later_publications_in_the_same_burst() {
     let expired = expired_bundle(root);
     black_box(read_products(&preview));
 
+    let mut delay = Duration::from_millis(1);
     let deadline = Instant::now() + Duration::from_secs(10);
     while expired.is_file() {
         assert!(
             Instant::now() < deadline,
             "preview never swept after the import burst"
         );
-        thread::sleep(Duration::from_millis(25));
+        thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = Duration::from_millis(2);
     }
 }
 

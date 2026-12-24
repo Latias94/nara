@@ -7,6 +7,8 @@ mod fixed_actions;
 mod fixed_input;
 mod rebind_overrides;
 #[cfg(feature = "replay")]
+mod replay_app;
+#[cfg(feature = "replay")]
 mod replay_continuation;
 mod settings;
 #[cfg(feature = "replay")]

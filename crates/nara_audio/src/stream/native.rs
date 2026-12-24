@@ -500,7 +500,7 @@ mod tests {
             let allocations = CALLBACK_ALLOCATIONS.replace(None);
             assert_eq!(allocations, Some(0));
             if handle.position() == position && !sound.finished() {
-                thread::sleep(Duration::from_millis(1));
+                thread::yield_now();
             }
         }
         assert_eq!(handle.state(), PlaybackState::Failed);

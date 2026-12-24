@@ -180,7 +180,7 @@ mod tests {
             assert!(Instant::now() < deadline, "producer did not close its pipe");
             pipe.drain(None, &mut |line| lines.push(line.text)).unwrap();
             assert!(pipe.pending.len() <= MAX_PENDING_BYTES);
-            thread::sleep(Duration::from_millis(1));
+            thread::yield_now();
         }
         producer.join().unwrap();
 

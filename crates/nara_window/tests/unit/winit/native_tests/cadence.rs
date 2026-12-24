@@ -179,7 +179,6 @@ fn settle_native_window(session: &mut WinitSession) -> (WinitWindowId, Weak<Wini
                 return (window.id(), Arc::downgrade(window));
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -362,7 +361,6 @@ fn original_native_session_switches_poll_wait_and_retires_without_losing_demand(
         assert_eq!(session.control_flow(), WinitControlFlow::Poll);
         let mut continuous = quiet;
         for _ in 0..4 {
-            std::thread::sleep(POLL_WAIT);
             continuous = wait_for_full_frame(&mut session, continuous);
             assert_eq!(session.runtime().state(), RuntimeState::Paused);
             assert_eq!(continuous.counts.fixed, quiet.counts.fixed);

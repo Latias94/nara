@@ -1,5 +1,3 @@
-#![cfg(all(feature = "rollback", feature = "nav-3d"))]
-
 use std::{sync::Arc, time::Duration};
 
 use nara_app::{App, CoreStage, FixedSimSet};
