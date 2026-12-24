@@ -82,7 +82,7 @@ impl FixedCheckpoint for AudioPlayer {
         );
         out.option(
             world.resource::<Assets<AudioClip>>().get(self.clip),
-            |out, clip| out.u64(clip.1),
+            |out, clip| out.u64(clip.content_hash_u64()),
         );
         out.text(self.bus.as_str());
         out.floats([self.volume, self.pitch]);
@@ -114,7 +114,7 @@ impl FixedCheckpoint for AudioPlayer {
                 out.text(t.bus.as_str());
                 out.duration(t.duration);
                 out.duration(t.position);
-                out.u64(t.clip.1);
+                out.u64(t.clip.content_hash_u64());
                 out.u64(t.fraction as u64);
                 out.flag(t.virtualizes);
                 out.option(t.stop_remaining, FixedBytes::duration);

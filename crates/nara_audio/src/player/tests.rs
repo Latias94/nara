@@ -147,13 +147,21 @@ fn signed_silence_has_one_pcm_hash_and_fixed_replay_digest() {
     let pcm = |x| AudioClip::from_mono_f32(48_000, &[x]).unwrap();
     let silence = pcm(0.0);
     let expected = digest(&silence);
+    assert_eq!(
+        blake3::Hash::from(silence.content_hash()).to_hex().as_str(),
+        "65f88973b4c5f929f0b9ab671c2b12abd4976dcb247468004074cd9952c5bd82"
+    );
+    assert_eq!(
+        blake3::hash(&expected).to_hex().as_str(),
+        "55da77b924dd9f87529844210e0181dfbae42601fcc1cc86fc189d84b238c721"
+    );
     assert_ne!(expected, digest(&pcm(0.25)));
     let mut faded = [-0.75];
     crate::synth::declick_mono(&mut faded, 48_000, 0.001);
     for sample in [-0.0, -0.5 * 0.0, faded[0]] {
         let clip = pcm(sample);
         assert!(clip.same_content(&silence));
-        assert_eq!(clip.1, silence.1);
+        assert_eq!(clip.content_hash(), silence.content_hash());
         assert_eq!(digest(&clip), expected);
     }
 }

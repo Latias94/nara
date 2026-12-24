@@ -32,7 +32,7 @@ fn content_equality_compares_decoded_stereo_pcm_and_sample_rate() {
     let clip = AudioClip::from_bytes(&mono).unwrap();
     let direct = AudioClip::from_mono_f32(48_000, &[0.0625, 0.125]).unwrap();
     assert!(clip.same_content(&direct));
-    assert_eq!(clip.1, direct.1);
+    assert_eq!(clip.content_hash(), direct.content_hash());
     assert!(clip.same_content(&clip.clone()));
     assert!(clip.same_content(&AudioClip::from_cooked(&cook_audio(&mono).unwrap()).unwrap()));
 
@@ -51,13 +51,22 @@ fn seeded_noise_matches_canonical_pcm_hashes_across_counter_wrap() {
     use crate::synth::{NoiseGen, NoiseKind};
 
     for (kind, expected) in [
-        (NoiseKind::White, 0xfe8e_1354_f530_d14c),
-        (NoiseKind::Pink, 0x1c7e_2183_b267_b3bc),
+        (
+            NoiseKind::White,
+            "be5361718d3e6a620da92f0b48d719ef128255cc749d3f38d8bb53713b8a78bd",
+        ),
+        (
+            NoiseKind::Pink,
+            "f70e1cede67a255b1232a39f1db70aaf574fd53c17f1e8e7b1c4a628b7edf710",
+        ),
     ] {
         let mut samples = vec![0.0; 65_536];
         NoiseGen::new(42, kind).render_mono(&mut samples);
         let clip = AudioClip::from_mono_f32(48_000, &samples).unwrap();
-        assert_eq!(clip.1, expected);
+        assert_eq!(
+            blake3::Hash::from(clip.content_hash()).to_hex().as_str(),
+            expected
+        );
 
         let mut repeated = NoiseGen::new(42, kind);
         for chunk in samples.chunks_mut(113) {
@@ -65,12 +74,12 @@ fn seeded_noise_matches_canonical_pcm_hashes_across_counter_wrap() {
         }
         let other = AudioClip::from_mono_f32(48_000, &samples).unwrap();
         assert!(clip.same_content(&other));
-        assert_eq!(clip.1, other.1);
+        assert_eq!(clip.content_hash(), other.content_hash());
 
         NoiseGen::new(43, kind).render_mono(&mut samples);
         let different = AudioClip::from_mono_f32(48_000, &samples).unwrap();
         assert!(!clip.same_content(&different));
-        assert_ne!(clip.1, different.1);
+        assert_ne!(clip.content_hash(), different.content_hash());
         let mut energy = [0.0_f64; 2];
         let mut cross = 0.0;
         for (a, b) in clip.0.frames.iter().zip(different.0.frames.iter()) {
@@ -368,5 +377,25 @@ fn adjacent_frame_timestamps_remain_distinct_after_256_seconds() {
     for i in start..start + 10 {
         let dt = frame_seconds(i + 1, 48_000) - frame_seconds(i, 48_000);
         assert!((dt - 1.0 / 48_000.0).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn stereo_hash_matches_canonical_bytes_across_buffer_boundaries() {
+    for count in [1, 127, 128, 129, 257] {
+        let mut expected = blake3::Hasher::new();
+        expected.update(&44100_u32.to_le_bytes());
+        let frames: Vec<_> = (0..count)
+            .map(|i| {
+                let right = i as f32 * 0.125;
+                expected.update(&[0; 4]);
+                expected.update(&right.to_le_bytes());
+                [-0.0, right]
+            })
+            .collect();
+        let clip = AudioClip::from_stereo_f32(44100, &frames).unwrap();
+        let hash = *expected.finalize().as_bytes();
+        assert_eq!(clip.content_hash(), hash);
+        assert_eq!(clip.content_hash_u64().to_le_bytes(), hash[..8]);
     }
 }
