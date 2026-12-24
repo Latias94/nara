@@ -127,7 +127,9 @@ fn convert_fret_diagnostics(
             };
             let normalized_path = diag
                 .path
-                .strip_prefix("src/")
+                .strip_prefix("project/src/")
+                .or_else(|| diag.path.strip_prefix("project/"))
+                .or_else(|| diag.path.strip_prefix("src/"))
                 .unwrap_or(diag.path.as_str())
                 .to_owned();
             let (line, column, end_line, end_column) = match (
@@ -158,31 +160,34 @@ fn convert_fret_diagnostics(
 
 /// Runs a single-pass check of standalone `.fret` source bytes and returns ALL errors and warnings.
 pub fn check_fret_source(entry_path: &str, source: &str) -> Vec<FretDiagnosticEntry> {
-    struct SingleFilePackage<'a> {
-        entry_path: String,
+    let (diagnostics, _) = check_fret_project_source(entry_path, source.as_bytes(), |_| Ok(None));
+    diagnostics
+}
+
+/// Runs a single-pass read-only check of a `.fret` document inside a project directory,
+/// resolving sibling `.fret` imports and `.atlas.json` sprite extents identically to Cook's
+/// `ProjectPackage` while returning ALL diagnostics with exact per-file paths and spans.
+pub fn check_fret_project_source<F>(
+    entry_path: &str,
+    bytes: &[u8],
+    read_project_file: F,
+) -> (Vec<FretDiagnosticEntry>, Option<io::Error>)
+where
+    F: Fn(&str) -> io::Result<Option<Vec<u8>>>,
+{
+    struct CheckProjectPackage<F> {
         manifest: String,
-        source: &'a str,
+        files: RefCell<BTreeMap<AssetSourcePath, Arc<[u8]>>>,
+        read_error: RefCell<Option<io::Error>>,
+        read_project_file: F,
     }
-    impl PackageFs for SingleFilePackage<'_> {
-        fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
-            if path == MANIFEST_PATH {
-                return Some(self.manifest.as_bytes().to_vec());
-            }
-            if path == format!("{PROJECT_ROOT}/src/{}", self.entry_path) {
-                return Some(self.source.as_bytes().to_vec());
-            }
-            let index = crate::kit::FILES
-                .binary_search_by_key(&path, |(name, _)| *name)
-                .ok()?;
-            Some(crate::kit::FILES[index].1.to_vec())
-        }
+    impl<F: Fn(&str) -> io::Result<Option<Vec<u8>>>> PackageFs for CheckProjectPackage<F> {
         fn list_dir(&self, dir: &str) -> Option<Vec<String>> {
             let prefix = format!("{dir}/");
-            let entry_full = format!("{PROJECT_ROOT}/src/{}", self.entry_path);
             let mut entries: Vec<_> = crate::kit::FILES
                 .iter()
                 .map(|(path, _)| *path)
-                .chain([MANIFEST_PATH, entry_full.as_str()])
+                .chain([MANIFEST_PATH])
                 .filter_map(|path| path.strip_prefix(&prefix)?.split('/').next())
                 .map(str::to_owned)
                 .collect();
@@ -190,16 +195,121 @@ pub fn check_fret_source(entry_path: &str, source: &str) -> Vec<FretDiagnosticEn
             entries.dedup();
             (!entries.is_empty()).then_some(entries)
         }
+        fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
+            if path == MANIFEST_PATH {
+                return Some(self.manifest.as_bytes().to_vec());
+            }
+            let project_path = if is_document(path) {
+                path.strip_prefix("project/src/")
+            } else {
+                path.strip_prefix("project/")
+            };
+            let key = AssetSourcePath::new(project_path.unwrap_or(path)).ok()?;
+            let mut files = self.files.borrow_mut();
+            if let Some(existing) = files.get(&key) {
+                return Some(existing.to_vec());
+            }
+            if files.len() >= MAX_FRET_DOCUMENT_FILES {
+                return None;
+            }
+            let loaded = if let Some(rel) = project_path {
+                if rel.starts_with("@fret_ui/") || rel.ends_with("fret.lock") {
+                    return None;
+                }
+                match (self.read_project_file)(rel) {
+                    Ok(Some(mut raw)) => {
+                        if is_document(rel) && raw.contains(&b'\r') {
+                            raw = String::from_utf8_lossy(&raw)
+                                .replace("\r\n", "\n")
+                                .into_bytes();
+                        }
+                        raw
+                    }
+                    Ok(None) => return None,
+                    Err(error) => {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            self.read_error.borrow_mut().replace(error);
+                        }
+                        return None;
+                    }
+                }
+            } else {
+                let index = crate::kit::FILES
+                    .binary_search_by_key(&path, |(name, _)| *name)
+                    .ok()?;
+                crate::kit::FILES[index].1.to_vec()
+            };
+            if loaded.len() + files.values().map(|file| file.len()).sum::<usize>()
+                > MAX_FRET_PRODUCT_BYTES
+            {
+                return None;
+            }
+            files.insert(key, Arc::from(loaded.as_slice()));
+            Some(loaded)
+        }
+        fn asset_image_extent(&self, path: &str) -> Option<(u32, u32)> {
+            let uri = path.strip_prefix("project/")?;
+            let mut candidates = atlas_uris(uri).peekable();
+            while let Some((descriptor, sprite)) = candidates.next() {
+                let json = match (self.read_project_file)(descriptor) {
+                    Ok(Some(json)) => json,
+                    Ok(None) if candidates.peek().is_some() => continue,
+                    Ok(None) => return None,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            && candidates.peek().is_some() =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            self.read_error.borrow_mut().replace(error);
+                        }
+                        return None;
+                    }
+                };
+                if let Ok(extent) = atlas_sprite_extent(descriptor, sprite, &json) {
+                    return Some(extent);
+                }
+            }
+            None
+        }
     }
-    let normalized = source.replace("\r\n", "\n");
-    let pkg = SingleFilePackage {
-        entry_path: entry_path.to_owned(),
-        manifest: project_manifest(entry_path),
-        source: &normalized,
+
+    let normalized_entry = AssetSourcePath::new(entry_path)
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|_| entry_path.replace('\\', "/"));
+    let normalized_bytes: Vec<u8> = if bytes.contains(&b'\r') {
+        String::from_utf8_lossy(bytes)
+            .replace("\r\n", "\n")
+            .into_bytes()
+    } else {
+        bytes.to_vec()
+    };
+    let mut initial = BTreeMap::new();
+    if let Ok(key) = AssetSourcePath::new(&normalized_entry) {
+        initial.insert(key, Arc::from(normalized_bytes.as_slice()));
+    }
+    let pkg = CheckProjectPackage {
+        manifest: project_manifest(&normalized_entry),
+        files: RefCell::new(initial),
+        read_error: RefCell::new(None),
+        read_project_file,
     };
     let compiled =
         compile_package_with_contracts(&pkg, PROJECT_ROOT, None, &CompileOptions::default());
-    convert_fret_diagnostics(&compiled, |_| Some(normalized.clone()))
+    let files = pkg.files.borrow();
+    let diagnostics = convert_fret_diagnostics(&compiled, |path| {
+        let candidate = path
+            .strip_prefix("project/src/")
+            .or_else(|| path.strip_prefix("src/"))
+            .unwrap_or(path);
+        let key = AssetSourcePath::new(candidate).ok()?;
+        let raw = files.get(&key)?;
+        std::str::from_utf8(raw).ok().map(str::to_owned)
+    });
+    drop(files);
+    (diagnostics, pkg.read_error.into_inner())
 }
 
 fn is_document(path: &str) -> bool {

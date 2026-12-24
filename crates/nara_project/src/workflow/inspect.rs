@@ -281,6 +281,24 @@ impl InspectionContext {
         )
     }
 
+    #[cfg(feature = "replay")]
+    pub(super) fn check_with_sources(
+        &self,
+        project: &Path,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Diagnostic>, super::ProjectCheckError> {
+        CargoPackage::read(project)?;
+        let mut diagnostics = self.check(project, stop)?;
+        diagnostics.extend(nara_cook::check::check_project_sources_interruptible(
+            &self.session,
+            &self.index,
+            true,
+            true,
+            stop,
+        )?);
+        Ok(diagnostics)
+    }
+
     pub(super) fn inventory(
         &self,
         project: &Path,
@@ -435,6 +453,16 @@ pub(super) fn inspect_asset_interruptible(
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<AssetInspection, InspectError> {
     let index = Inspection::open(project_dir)?;
+    inspect_asset_with_index(&index, target, stop)
+}
+
+/// Inspects an asset using an already-opened [`Inspection`] (including metadata-only indices)
+/// without rescanning or invoking untrusted external importer registration.
+pub fn inspect_asset_with_index(
+    index: &Inspection,
+    target: &str,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<AssetInspection, InspectError> {
     if stop() {
         return Err(Cancelled.into());
     }
@@ -459,7 +487,7 @@ pub(super) fn inspect_asset_interruptible(
     };
     if report.importer == MODEL_IMPORTER {
         #[cfg(feature = "baozi-importer")]
-        if let Err(error) = model::inspect(&index, asset, &mut report, stop) {
+        if let Err(error) = model::inspect(index, asset, &mut report, stop) {
             return Err(error.with_context(report.diagnostics));
         }
         #[cfg(not(feature = "baozi-importer"))]
@@ -476,7 +504,7 @@ pub(super) fn inspect_asset_interruptible(
         }
     }
     if report.importer == nara_asset::HEIGHTFIELD_IMPORTER
-        && let Err(error) = heightfield::inspect(&index, asset, &mut report)
+        && let Err(error) = heightfield::inspect(index, asset, &mut report)
     {
         return Err(error.with_context(report.diagnostics));
     }

@@ -28,7 +28,7 @@ use crate::{
         diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, diagnostics_ok},
         inspect::{
             InspectError, InspectionContext, SpatialQuerySpec, digest_interruptible,
-            inspect_asset_interruptible, inspect_scene_with_context, inspect_schema_example,
+            inspect_asset_with_index, inspect_scene_with_context, inspect_schema_example,
             inspect_schema_list, query_interruptible,
         },
         probe::{self, ProbeRequest, ProbeStatus},
@@ -348,7 +348,9 @@ fn inspect_asset(project: &Path, target: &str, control: &ToolControl<'_>) -> Too
     };
     let asset = match index.resolve(target) {
         Ok(asset) => asset,
-        Err(_) if matches!(classify_authoring_filename(target), Some(SuffixClassification::Importer { importer, .. }) if media_importer(importer)) =>
+        Err(_)
+            if probe::is_probable_media_path(target)
+                || matches!(classify_authoring_filename(target), Some(SuffixClassification::Importer { importer, .. }) if media_importer(importer)) =>
         {
             return probe_media(project, target, control);
         }
@@ -363,7 +365,7 @@ fn inspect_asset(project: &Path, target: &str, control: &ToolControl<'_>) -> Too
         result
     } else if asset.meta().importer() == nara_asset::HEIGHTFIELD_IMPORTER {
         inspected(
-            inspect_asset_interruptible(project, target, &mut || control.stop()),
+            inspect_asset_with_index(&index, target, &mut || control.stop()),
             |report| &report.diagnostics,
         )
     } else {
@@ -397,17 +399,10 @@ fn probe_media(project: &Path, path: &str, control: &ToolControl<'_>) -> ToolOut
     let Ok(root) = project.canonicalize() else {
         return ToolOutput::invalid("Project root is unavailable");
     };
-    let target = root.join(path);
-    let target = if !target.exists() && !Path::new(path).is_absolute() {
-        crate::workflow::read_manifest_config(project)
-            .ok()
-            .map_or_else(
-                || target.clone(),
-                |manifest| root.join(manifest.paths.assets).join(path),
-            )
-    } else {
-        target
-    };
+    let assets_dir = crate::workflow::read_manifest_config(project)
+        .ok()
+        .map(|manifest| manifest.paths.assets);
+    let target = probe::resolve_probe_target(&root, path, assets_dir.as_deref());
     let request = ProbeRequest {
         protocol_version: probe::PROBE_PROTOCOL_VERSION,
         path: target
@@ -435,9 +430,20 @@ fn probe_media(project: &Path, path: &str, control: &ToolControl<'_>) -> ToolOut
 
 fn plan(project: &Path, target: Option<&str>, control: &ToolControl<'_>) -> ToolOutput {
     if let Some(target) = target
-        && matches!(classify_authoring_filename(target), Some(SuffixClassification::Importer { importer, .. }) if media_importer(importer))
+        && (probe::is_probable_media_path(target)
+            || matches!(classify_authoring_filename(target), Some(SuffixClassification::Importer { importer, .. }) if media_importer(importer)))
     {
-        return probe_media(project, target, control);
+        let mut output = probe_media(project, target, control);
+        let detected = output.value["detected_kind"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_owned();
+        output.value["plan"] = json!({
+            "status": "preview",
+            "applied": false,
+            "detected_kind": detected,
+        });
+        return output;
     }
     let report = InspectionContext::open_metadata_only(project).and_then(|context| {
         Ok(context
@@ -595,13 +601,28 @@ fn verify_dispatch(
                     CheckOptions { fix_sidecars: true },
                     &mut || control.stop(),
                 ) {
-                    Ok(diagnostics) => ToolOutput::from_diagnostics(&diagnostics),
+                    Ok(mut diagnostics) => {
+                        if let Ok(session) = AuthoringSession::open_metadata_only(project)
+                            && let Ok(index) = session.inspect()
+                            && let Ok(source_diags) =
+                                nara_cook::check::check_project_sources_interruptible(
+                                    &session,
+                                    &index,
+                                    true,
+                                    true,
+                                    &mut || control.stop(),
+                                )
+                        {
+                            diagnostics.extend(source_diags);
+                        }
+                        ToolOutput::from_diagnostics(&diagnostics)
+                    }
                     Err(error) => ToolOutput::failed(Diagnostic::from(&error)),
                 }
             } else {
                 match InspectionContext::open_metadata_only(project).and_then(|context| {
                     context
-                        .check(project, &mut || control.stop())
+                        .check_with_sources(project, &mut || control.stop())
                         .map_err(|error| Diagnostic::from(&error).into())
                 }) {
                     Ok(diagnostics) => ToolOutput::from_diagnostics(&diagnostics),

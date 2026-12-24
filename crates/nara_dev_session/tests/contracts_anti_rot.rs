@@ -622,6 +622,8 @@ fn fret_contract_and_cookbook_snippets_validate() {
         "nara_cook/src/diagnostics/delivery.rs",
         "nara_cook/src/source.rs",
         "nara_cli/src/bin/nara/cli.rs",
+        "nara_cli/src/bin/nara/session.rs",
+        "nara_cli/src/bin/nara/check.rs",
         "nara_dev_session/src/probe.rs",
         "nara_project/src/workflow/mcp/tools.rs",
         "nara_project/src/workflow/verify.rs",

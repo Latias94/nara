@@ -8,11 +8,20 @@ pub(super) fn probe_asset(project: &Path, path: &str, ram: Option<u64>, plan: bo
     if let Some(bytes) = ram {
         limits.max_worker_ram_bytes = bytes;
     }
+    let abs_project = std::path::absolute(project)?;
+    let assets_dir = nara_cook::project::read_manifest_config(project)
+        .ok()
+        .map(|manifest| manifest.paths.assets);
+    let resolved_target = probe::resolve_probe_target(&abs_project, path, assets_dir.as_deref());
+    let target_str = resolved_target
+        .to_str()
+        .ok_or("asset path must be UTF-8 for the probe protocol")?
+        .to_owned();
     let request = ProbeRequest {
         protocol_version: PROBE_PROTOCOL_VERSION,
-        path: path.into(),
+        path: target_str,
         project_root: Some(
-            std::path::absolute(project)?
+            abs_project
                 .to_str()
                 .ok_or("project path must be UTF-8 for the probe protocol")?
                 .into(),
@@ -56,39 +65,6 @@ pub(super) fn probe_asset(project: &Path, path: &str, ram: Option<u64>, plan: bo
     Ok(report)
 }
 
-// CLI-owned explanations supplement the engine catalog when a code is local to the frontend.
-const LOCAL: &[(&str, &str, &str)] = &[
-    (
-        "nara.cli.invalid_arguments",
-        "Invalid command or argument",
-        "Check the subcommand and its options with nara --help.",
-    ),
-    (
-        "nara.cli.trust_required",
-        "Project execution requires trust",
-        "Review the project before supplying --trusted.",
-    ),
-    (
-        "nara.assets.missing_sidecar",
-        "Missing asset metadata",
-        "Preview missing sidecars with nara check --fix --dry-run, then use nara check --fix.",
-    ),
-    (
-        "nara.probe.resource_limit",
-        "Asset inspection exceeded a resource limit",
-        "Inspect limit_breach and reduce the asset size or complexity before probing again.",
-    ),
-    (
-        "nara.capture.no_server",
-        "Live capture unavailable",
-        "Attach a live capture server or request an offline preview with nara capture --offline.",
-    ),
-    (
-        "nara.session.disconnected",
-        "No live supervisor",
-        "Start the game with nara session start --trusted in a separate terminal.",
-    ),
-];
 pub(super) fn explain(code: &str) -> Outcome {
     if let Some(entry) = catalog::explain_code(code) {
         let text = format!(
@@ -97,14 +73,9 @@ pub(super) fn explain(code: &str) -> Outcome {
         );
         return Ok(Report::new(json!(entry)).text(text));
     }
-    if let Some((_, title, fix)) = LOCAL.iter().find(|e| e.0 == code) {
-        return Ok(Report::new(json!({"code":code,"title":title,"fix":fix}))
-            .text(format!("{code}: {title}\n{fix}")));
-    }
     let mut candidates: Vec<_> = catalog::all_explain_codes()
         .into_iter()
         .map(|e| e.code)
-        .chain(LOCAL.iter().map(|e| e.0.into()))
         .collect();
     candidates.sort();
     candidates.dedup();

@@ -229,24 +229,28 @@ fn execute(command: Command, g: &Global) -> Outcome {
         } => tools::probe_asset(&project, &path, ram, plan),
         Command::Scaffold(role) => tools::scaffold(&role),
         Command::Codegen { project, check } => Ok(Report::new(
-            json!({"project":project,"check":check,"status":"pending","ready":false,"note":"Project code generation requires the Wave 102A helper."}),
-        )),
+            json!({"project":project,"check":check,"status":"unavailable","ready":false}),
+        )
+        .with(vec![Diagnostic::error(
+            "nara.codegen.unavailable",
+            "codegen",
+            "Project code generation helper is unavailable in this build.",
+        )])
+        .failed(FailureKind::Tool)),
         Command::Transaction {
             action,
             paths,
             dry_run,
         } => {
             let mut report = Report::new(
-                json!({"action":action,"paths":paths,"dry_run":dry_run,"applied":false,"status":"pending"}),
+                json!({"action":action,"paths":paths,"dry_run":dry_run,"applied":false,"status":"unavailable"}),
             );
-            if !dry_run {
-                report.diagnostics.push(Diagnostic::error(
-                    "nara.asset.transaction_unavailable",
-                    "asset",
-                    "Authoring transactions are unavailable. No files changed.",
-                ));
-                report.failure = Some(FailureKind::Tool);
-            }
+            report.diagnostics.push(Diagnostic::error(
+                "nara.asset.transaction_unavailable",
+                "asset",
+                "Authoring transactions are unavailable. No files changed.",
+            ));
+            report.failure = Some(FailureKind::Tool);
             Ok(report)
         }
         Command::ReplayCompare {
@@ -580,7 +584,7 @@ fn delivery_report(
     let mut r = match result {
         Ok(r) => r,
         Err(error) => {
-            ds.push(Diagnostic::from(&error));
+            ds.extend(nara_cook::diagnostics::extract_delivery_diagnostics(&error));
             let mut result = Report::new(json!({})).with(ds);
             if let DeliveryError::StaleBakedScene {
                 delivery_scenes, ..

@@ -503,6 +503,22 @@ impl CargoPackage {
         self.features.contains_key(name)
     }
 
+    /// Computes Cargo features required to build `binary` with supervised dev-agent support
+    /// (`editor-play` when declared by the project alongside the binary's `required-features`).
+    pub fn supervised_features<'a>(&'a self, binary: &str) -> Vec<&'a str> {
+        let mut features: Vec<&str> = self
+            .required_features(binary)
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if self.has_feature("editor-play") {
+            features.push("editor-play");
+        }
+        features.sort_unstable();
+        features.dedup();
+        features
+    }
+
     #[cfg(feature = "delivery")]
     pub(crate) fn has_binary(&self, directory: &Path, binary: &str) -> bool {
         self.targets.iter().any(|target| target.name == binary)

@@ -807,3 +807,162 @@ fn finish_polls_for_late_cancellation_and_timeout() {
         assert_eq!(output.value["diagnostics"][0]["code"], code);
     }
 }
+
+#[test]
+fn slow_synchronous_tool_does_not_block_fast_control_calls() {
+    use nara_dev_protocol::editor_ipc::transport::ControlTransport;
+    use nara_dev_protocol::editor_ipc::{EditorIpcEndpointRecord, EditorIpcTransport};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let host = ControlTransport::bind(root, root, 9).unwrap();
+    let endpoint = EditorIpcEndpointRecord {
+        transport: EditorIpcTransport::LoopbackTcp {
+            port: listener.local_addr().unwrap().port(),
+        },
+        ..host.record().clone()
+    };
+    std::fs::write(
+        host.discovery_path(),
+        serde_json::to_vec(&json!({
+            "endpoint": endpoint,
+            "client_half_token_hex": "0123456789abcdef0123456789abcdef",
+            "server_half_token_hex": "fedcba9876543210fedcba9876543210",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Hold the mock editor TCP connection open until the test confirms control calls beat it.
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let _ = accepted_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        drop(stream);
+    });
+
+    struct ChannelInput(mpsc::Receiver<Vec<u8>>, Vec<u8>, usize);
+    impl io::Read for ChannelInput {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.2 >= self.1.len() {
+                match self.0.recv() {
+                    Ok(chunk) => {
+                        self.1 = chunk;
+                        self.2 = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = (self.1.len() - self.2).min(buf.len());
+            buf[..n].copy_from_slice(&self.1[self.2..self.2 + n]);
+            self.2 += n;
+            Ok(n)
+        }
+    }
+    struct ChannelOutput(mpsc::Sender<Value>, Vec<u8>);
+    impl Write for ChannelOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.1.extend_from_slice(bytes);
+            while let Some(pos) = self.1.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.1.drain(..=pos).collect();
+                if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                    let _ = self.0.send(value);
+                }
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (in_tx, in_rx) = mpsc::channel();
+    let (out_tx, out_rx) = mpsc::channel();
+    let project = root.to_path_buf();
+    let server = thread::spawn(move || {
+        serve_io(
+            &project,
+            &McpOptions {
+                trusted: true,
+                editor_ipc: true,
+            },
+            Some(&project),
+            BufReader::new(ChannelInput(in_rx, Vec::new(), 0)),
+            ChannelOutput(out_tx, Vec::new()),
+        )
+    });
+
+    let send = |v: Value| {
+        in_tx.send(format!("{v}\n").into_bytes()).unwrap();
+    };
+    send(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+    );
+    assert_eq!(
+        out_rx.recv_timeout(Duration::from_secs(3)).unwrap()["id"],
+        1
+    );
+    send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+
+    // Dispatch a synchronous blocking Editor IPC call (no async:true).
+    send(
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nara_observe","arguments":{"view":"status"}}}),
+    );
+    accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    // Fast control calls must return immediately while call #2 is still blocked on IPC.
+    let started = Instant::now();
+    send(json!({"jsonrpc":"2.0","id":3,"method":"ping","params":{}}));
+    send(
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nara_session","arguments":{"op":"status"}}}),
+    );
+    send(
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nara_events","arguments":{}}}),
+    );
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let msg = out_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        ids.push(msg["id"].as_u64().unwrap());
+    }
+    assert_eq!(ids, vec![3, 4, 5]);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "fast control calls stalled behind slow sync tool: {:?}",
+        started.elapsed()
+    );
+
+    let _ = release_tx.send(());
+    let blocked_reply = out_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(blocked_reply["id"], 2);
+    drop(in_tx);
+    server.join().unwrap().unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
+fn supervised_features_enables_editor_play_for_starters() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("starter-2d");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    crate::workflow::create_project_with_template(
+        &project_dir,
+        "starter-2d",
+        checkout,
+        crate::workflow::StarterTemplate::TwoD,
+    )
+    .unwrap();
+    let package = crate::workflow::CargoPackage::read(&project_dir).unwrap();
+    let features = package.supervised_features(package.default_binary());
+    assert!(
+        features.contains(&"editor-play"),
+        "expected editor-play in supervised features: {features:?}"
+    );
+}

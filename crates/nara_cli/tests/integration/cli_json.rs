@@ -1846,3 +1846,142 @@ fn shader_scaffolds_pass_the_authoring_importers() {
         4
     );
 }
+
+#[cfg(feature = "delivery")]
+#[test]
+fn multi_file_fret_check_accepts_imports_and_pinpoints_child_module_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    project(root, "");
+    fs::write(
+        root.join("assets/panel.fret"),
+        "@fret(1)\nexport component Panel() {\n    frame(w: 10px, h: 10px)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets/panel.fret.meta"),
+        r#"AssetMeta(id: "0193a100-1111-7000-8000-000000000701", importer: "nara.fret", settings: ())"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets/hud.fret"),
+        "@fret(1)\nimport \"./panel.fret\" as child\nexport component Hud() {\n    child::Panel()\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets/hud.fret.meta"),
+        r#"AssetMeta(id: "0193a100-1111-7000-8000-000000000702", importer: "nara.fret", settings: ())"#,
+    )
+    .unwrap();
+
+    let ok_out = cli(root)
+        .args(["check", "--ui", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "valid multi-file Fret project must pass check --ui: {}",
+        String::from_utf8_lossy(&ok_out.stdout)
+    );
+
+    // Introduce an error in the imported child module and verify primary_span.path points to it.
+    fs::write(
+        root.join("assets/panel.fret"),
+        "@fret(1)\nexport component Panel() {\n    unknown_widget()\n}\n",
+    )
+    .unwrap();
+    let err_out = cli(root)
+        .args(["check", "--ui", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(err_out.status.code(), Some(1));
+    let report = payload(&err_out, false);
+    let diags = report["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| {
+            d["code"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("nara.ui.fret."))
+                && d["primary_span"]["path"] == "assets/panel.fret"
+        }),
+        "expected exact child assets/panel.fret span in diagnostics: {report}"
+    );
+}
+
+#[test]
+fn readonly_assets_scenes_and_unavailable_commands_enforce_honest_contracts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    project(
+        root,
+        "[plugins.external_importers]\ntools = [{ tool_id = 'ext.foo', executable = 'missing-bin', extensions = ['foo'], version = '1' }]\n",
+    );
+    fs::write(
+        root.join("assets/level.scene.ron"),
+        r#"Scene(version: 1, id: "0193a100-1111-7000-8000-000000000801", entities: [])"#,
+    )
+    .unwrap();
+
+    // Read-only `nara check --assets` must open metadata-only (exit 1 for missing sidecar, NOT exit 3 untrusted tool).
+    let assets_out = cli(root)
+        .args(["check", "--assets", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        assets_out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&assets_out.stdout)
+    );
+    let assets_report = payload(&assets_out, false);
+    assert!(
+        assets_report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "nara.assets.missing_sidecar"),
+        "{assets_report}"
+    );
+
+    // `nara check --scenes` must retain missing-sidecar errors for .scene.ron files instead of exiting 0.
+    let scenes_out = cli(root)
+        .args(["check", "--scenes", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        scenes_out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&scenes_out.stdout)
+    );
+    let scenes_report = payload(&scenes_out, false);
+    assert!(
+        scenes_report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "nara.assets.missing_sidecar"),
+        "{scenes_report}"
+    );
+
+    // Unimplemented codegen and transaction previews must fail with exit code 3 (not exit 0).
+    let codegen = cli(root)
+        .args(["build", "codegen", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(codegen.status.code(), Some(3));
+    assert_eq!(
+        payload(&codegen, false)["diagnostics"][0]["code"],
+        "nara.codegen.unavailable"
+    );
+
+    let mv_dry = cli(root)
+        .args(["asset", "mv", "a.png", "b.png", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(mv_dry.status.code(), Some(3));
+    assert_eq!(
+        payload(&mv_dry, false)["diagnostics"][0]["code"],
+        "nara.asset.transaction_unavailable"
+    );
+}

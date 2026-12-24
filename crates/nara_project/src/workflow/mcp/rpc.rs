@@ -133,8 +133,8 @@ pub(super) fn send_tool(
     if reply.total_bytes < cap {
         return reply.send(output);
     }
-    let revision = "1";
-    let report_id = ops.store_report(&result.value, revision);
+    let revision = ops.next_revision();
+    let report_id = ops.store_report(&result.value, &revision);
     let mut summary = json!({
         "ok": result.ok, "truncated": true, "total_bytes": payload.len(),
         "report_id": report_id, "revision": revision, "next_cursor": 0,

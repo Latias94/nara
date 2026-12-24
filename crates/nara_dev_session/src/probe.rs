@@ -33,6 +33,59 @@ const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Hidden internal subcommand accepted by the `nara` CLI binary to act as the isolated probe worker.
 pub const PROBE_WORKER_SUBCOMMAND: &str = "__probe-worker";
 
+/// Resolves a user-supplied asset probe target consistently across CLI and MCP:
+/// checks `<project>/<path>` first, then falls back to `<project>/<assets_dir>/<path>`
+/// for relative paths when not already found at the project root.
+pub fn resolve_probe_target(project: &Path, path: &str, assets_dir: Option<&str>) -> PathBuf {
+    let candidate = Path::new(path);
+    if candidate.is_absolute() {
+        return candidate.to_path_buf();
+    }
+    let direct = project.join(candidate);
+    if direct.exists() {
+        return direct;
+    }
+    if let Some(assets_dir) = assets_dir {
+        let under_assets = project.join(assets_dir).join(candidate);
+        if under_assets.exists() {
+            return under_assets;
+        }
+    }
+    direct
+}
+
+/// Returns `true` when the filename matches any media/animation format handled by the
+/// isolated probe worker (including formats like `.jpg`/`.jpeg`/`.webp` that do not have
+/// built-in Cook importers yet).
+pub fn is_probable_media_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    for suffix in [
+        ".flipbook.ron",
+        ".aseprite.json",
+        ".animgraph.ron",
+        ".anim.ron",
+        ".timeline.ron",
+        ".glb",
+        ".gltf",
+        ".obj",
+        ".ply",
+        ".stl",
+        ".png",
+        ".ktx2",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".wav",
+        ".ogg",
+        ".opus",
+    ] {
+        if lower.ends_with(suffix) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resolves the probe worker executable (`explicit` -> `NARA_PROBE_BIN` -> sibling `nara`).
 pub fn resolve_probe_worker_executable(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = explicit

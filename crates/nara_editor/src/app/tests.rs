@@ -704,7 +704,7 @@ fn ipc_proposals_require_local_review_and_release_queue_slots() {
             let revision = snapshot.entity_rev(target).unwrap();
             format!(
                 concat!(
-                    r#"{{"name":"nara_editor_submit_proposal","arguments":{{"proposal":{{"#,
+                    r#"{{"name":"nara_edit","arguments":{{"op":"submit_proposal","proposal":{{"#,
                     r#""proposal_id":"proposal-{index:02}","document_id":"{tab}","base_scene_rev":"{scene_rev}","#,
                     r#""expected_entity_revs":{{"{target}":"{revision}"}},"ops":[{{"op":"set_transform","#,
                     r#""entity":"{target}","translation":[2.0,3.0,4.0],"rotation":[0.0,0.0,{z},{w}],"scale":[1.0,2.0,3.0]}}],"#,
@@ -729,7 +729,11 @@ fn ipc_proposals_require_local_review_and_release_queue_slots() {
         let before = ws.session().stamp();
         let replies = submit(ws, 0..65);
         let errors: Vec<_> = replies.lines().filter(|line| line.contains(r#""isError":true"#)).collect();
-        assert_eq!(replies.matches(r#""state":"pending""#).count(), 64, "{errors:?}");
+        assert_eq!(
+            replies.matches(r#"\"state\":\"pending\""#).count(),
+            64,
+            "{errors:?}"
+        );
         assert!(replies.contains("proposal queue is full"), "{errors:?}");
         assert_eq!(ws.session().stamp(), before);
         assert_eq!(rotation(ws.session().preview_scene(), entity), 0.0);
@@ -759,7 +763,11 @@ fn ipc_proposals_require_local_review_and_release_queue_slots() {
         assert!(ws.undo());
         assert_eq!(rotation(ws.session().preview_scene(), entity), 0.0);
         let replies = submit(ws, 64..66);
-        assert_eq!(replies.matches(r#""state":"pending""#).count(), 2, "{replies}");
+        assert_eq!(
+            replies.matches(r#"\"state\":\"pending\""#).count(),
+            2,
+            "{replies}"
+        );
         assert_eq!(ws.documents.queued_proposal_count(), 64);
     }).unwrap();
 }

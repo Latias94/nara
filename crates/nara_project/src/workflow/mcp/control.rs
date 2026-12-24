@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -23,7 +22,7 @@ use super::{
 use crate::{
     play::{BuildRequest, ProjectTrust, build_interruptible},
     workflow::{
-        CargoPackage, DevLaunchConfig, DevLaunchMode, DevSession, DevSessionSpec,
+        CargoPackage, DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec,
         MAX_STEP_FIXED_TICKS,
         events::{DEFAULT_EVENT_SPOOL_CAPACITY, read_spool_file},
         ops::BackgroundOpStatus,
@@ -38,7 +37,7 @@ pub(super) struct Managed {
     editor_poll: Option<mpsc::Receiver<Value>>,
 }
 
-struct Game {
+pub(super) struct Game {
     host: DevSession,
     mode: DevLaunchMode,
     executable: PathBuf,
@@ -105,10 +104,7 @@ impl<'a> Session<'a> {
         let writable_path = project.is_dir()
             && !nara_core::fs::is_link_at(&parent).unwrap_or(false)
             && !nara_core::fs::is_link_at(&path).unwrap_or(false);
-        let durable = if options.trusted
-            && writable_path
-            && ((readable && finish_crash_line(&path).is_ok()) || !path.exists())
-        {
+        let durable = if options.trusted && writable_path && (readable || !path.exists()) {
             EventSpool::with_file(&path, capacity).ok()
         } else {
             None
@@ -130,11 +126,6 @@ impl<'a> Session<'a> {
             recovered.drain(..discard);
             spool
         });
-        if spool.file_path().is_some()
-            && let Some(first) = spool.query(0, 1, None, None).events.first()
-        {
-            spool.record_external_drops(first.seq.saturating_sub(1 + spool.dropped_count()));
-        }
         Self {
             project,
             options,
@@ -269,6 +260,9 @@ impl<'a> Session<'a> {
                     game.host.resume()
                 };
                 if let Err(error) = result {
+                    if is_terminal_session_error(&error) {
+                        self.managed.active = None;
+                    }
                     return session_error(error);
                 }
                 game.paused = pause;
@@ -297,6 +291,24 @@ impl<'a> Session<'a> {
                 Err(mpsc::TryRecvError::Disconnected) => self.managed.pending = None,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
+        }
+        // Reconcile dead game processes non-blockingly so status reports inactive and start recovers.
+        let exited = match self.managed.active.as_mut() {
+            Some(game) => match game.host.poll_exit() {
+                Ok(Some(status)) => Some(format!("managed game exited ({status})")),
+                Ok(None) => None,
+                Err(error) => Some(format!("managed game poll failed: {error}")),
+            },
+            None => None,
+        };
+        if let Some(reason) = exited {
+            self.managed.active = None;
+            super::record(
+                &self.spool,
+                EventChannel::Lifecycle,
+                EventLevel::Warning,
+                &reason,
+            );
         }
     }
 
@@ -380,6 +392,19 @@ impl<'a> Session<'a> {
         output
     }
 
+    pub(super) fn take_active_game(&mut self) -> Option<Game> {
+        self.accept_game();
+        self.managed.active.take()
+    }
+
+    pub(super) fn restore_active_game(&mut self, game: Option<Game>) {
+        if let Some(game) = game
+            && self.managed.active.is_none()
+        {
+            self.managed.active = Some(game);
+        }
+    }
+
     pub(super) fn managed_command(&mut self, tool: Tool, args: &Value) -> ToolOutput {
         self.accept_game();
         let Some(game) = &mut self.managed.active else {
@@ -396,34 +421,11 @@ impl<'a> Session<'a> {
                 "The supervised host has no provider for this operation.",
             );
         }
-        let (result, ticks) = match args["op"].as_str() {
-            Some("step_fixed" | "step_until") => {
-                let Some(ticks) = args["ticks"]
-                    .as_u64()
-                    .and_then(|ticks| u32::try_from(ticks).ok())
-                    .filter(|ticks| (1..=MAX_STEP_FIXED_TICKS).contains(ticks))
-                else {
-                    return ToolOutput::invalid(format!(
-                        "ticks must be in 1..={MAX_STEP_FIXED_TICKS}"
-                    ));
-                };
-                (game.host.step_fixed(ticks), Some(ticks))
-            }
-            Some("host_frame") => (game.host.step_host_frame(), None),
-            Some("input" | "action") => {
-                return ToolOutput::unsupported(
-                    "The supervised host has no input or action request.",
-                );
-            }
-            _ => return ToolOutput::invalid("Unknown run operation"),
-        };
-        match result {
-            Ok(()) => ToolOutput::report(
-                &json!({"op": args["op"], "ticks": ticks, "readiness": game.host.last_readiness()}),
-                &[],
-            ),
-            Err(error) => session_error(error),
+        let (output, dead) = execute_game_run(game, args);
+        if dead {
+            self.managed.active = None;
         }
+        output
     }
 
     pub(super) fn event_page(&self, args: Value) -> ToolOutput {
@@ -495,10 +497,19 @@ impl Drop for Worker {
 
 fn operation_status(status: BackgroundOpStatus) -> Value {
     let mut value = json!(status);
-    if status.report_id.is_some() {
-        value["revision"] = json!(format!("{}-rev1", status.op_id));
+    if let Some(revision) = &status.report_revision {
+        value["revision"] = json!(revision);
     }
     value
+}
+
+fn is_terminal_session_error(error: &DevSessionError) -> bool {
+    !matches!(
+        error,
+        DevSessionError::Rejected(_)
+            | DevSessionError::InvalidSpec(_)
+            | DevSessionError::LeaseRequired
+    )
 }
 
 fn launch(
@@ -516,11 +527,7 @@ fn launch(
                 Err(error) => return ToolOutput::failed(Diagnostic::from(&error)),
             };
             let binary = package.default_binary();
-            let features = package
-                .required_features(binary)
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>();
+            let features = package.supervised_features(binary);
             let state = project.join(".nara");
             if let Err(error) = nara_core::fs::SafeDir::open_root(&project)
                 .and_then(|root| root.ensure_dir(".nara"))
@@ -588,21 +595,47 @@ fn session_error(error: impl std::fmt::Display) -> ToolOutput {
     ToolOutput::error("nara.mcp.session", error.to_string())
 }
 
-fn inactive() -> ToolOutput {
-    ToolOutput::error("session_inactive", "No supervised session is active.")
-}
-
-fn finish_crash_line(path: &Path) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().read(true).append(true).open(path)?;
-    if file.metadata()?.len() > 0 {
-        file.seek(SeekFrom::End(-1))?;
-        let mut last = [0];
-        file.read_exact(&mut last)?;
-        if last[0] != b'\n' {
-            file.write_all(b"\n")?;
+pub(super) fn execute_game_run(game: &mut Game, args: &Value) -> (ToolOutput, bool) {
+    let (result, ticks) = match args["op"].as_str() {
+        Some("step_fixed" | "step_until") => {
+            let Some(ticks) = args["ticks"]
+                .as_u64()
+                .and_then(|ticks| u32::try_from(ticks).ok())
+                .filter(|ticks| (1..=MAX_STEP_FIXED_TICKS).contains(ticks))
+            else {
+                return (
+                    ToolOutput::invalid(format!("ticks must be in 1..={MAX_STEP_FIXED_TICKS}")),
+                    false,
+                );
+            };
+            (game.host.step_fixed(ticks), Some(ticks))
+        }
+        Some("host_frame") => (game.host.step_host_frame(), None),
+        Some("input" | "action") => {
+            return (
+                ToolOutput::unsupported("The supervised host has no input or action request."),
+                false,
+            );
+        }
+        _ => return (ToolOutput::invalid("Unknown run operation"), false),
+    };
+    match result {
+        Ok(()) => (
+            ToolOutput::report(
+                &json!({"op": args["op"], "ticks": ticks, "readiness": game.host.last_readiness()}),
+                &[],
+            ),
+            false,
+        ),
+        Err(error) => {
+            let dead = is_terminal_session_error(&error);
+            (session_error(error), dead)
         }
     }
-    Ok(())
+}
+
+pub(super) fn inactive() -> ToolOutput {
+    ToolOutput::error("session_inactive", "No supervised session is active.")
 }
 
 pub(super) fn fit_events(id: &Value, result: &mut ToolOutput, cap: usize) {

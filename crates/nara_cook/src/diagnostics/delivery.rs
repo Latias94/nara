@@ -16,13 +16,12 @@ pub fn extract_delivery_diagnostics(error: &DeliveryError) -> Vec<Diagnostic> {
         DeliveryError::Import(source) => extract_import_diagnostics(source),
         DeliveryError::AssetImport { id, path, source } => {
             let expanded = extract_import_diagnostics(source);
-            let is_fret_batch = expanded
-                .first()
-                .is_some_and(|diag| diag.code.starts_with("nara.ui.fret."));
             expanded
                 .into_iter()
                 .map(|mut diagnostic| {
-                    if !is_fret_batch || diagnostic.path.is_none() {
+                    let keep_child_path =
+                        diagnostic.code.starts_with("nara.ui.fret.") && diagnostic.path.is_some();
+                    if !keep_child_path {
                         diagnostic = diagnostic.at_path(path);
                     }
                     diagnostic.asset_id = Some(*id);

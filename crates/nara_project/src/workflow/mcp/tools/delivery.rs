@@ -13,7 +13,7 @@ use super::{Tool, ToolControl, ToolOutput, build_event, log_output};
 use crate::{
     play::{BuildEvent, ProjectTrust},
     workflow::{
-        diagnostics::{Diagnostic, collect_build_diagnostics},
+        diagnostics::collect_build_diagnostics,
         shot::{ArchiveSelection, ShotOptions, capture_project},
     },
 };
@@ -47,7 +47,7 @@ pub(super) fn cook(project: &Path, control: &ToolControl<'_>) -> ToolOutput {
     let report = match result {
         Ok(report) => report,
         Err(error) => {
-            diagnostics.push(Diagnostic::from(&error));
+            diagnostics.extend(nara_cook::diagnostics::extract_delivery_diagnostics(&error));
             diagnostics.sort_unstable();
             diagnostics.dedup();
             if let DeliveryError::StaleBakedScene {

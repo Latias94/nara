@@ -39,10 +39,10 @@ Start with nara check --json. Resolve the first causal error, then rerun the rel
 
 Discover the running server's arguments with tools/list. Prefer focused reads. Check session readiness and acquire the mutation lease before changing live state.
 
-- nara_find retrieves contracts. nara_inspect reads project facts.
-- nara_session manages sessions. nara_observe reads state. nara_run drives execution.
-- nara_patch applies live changes. nara_sync checks reload progress. nara_capture requests images. nara_events reads events.
-- nara_read reads sources. nara_edit edits sources. nara_asset manages assets.
+- nara_find retrieves contracts (use topic=actions for proposal and capture schemas). nara_inspect reads project facts.
+- nara_session manages sessions. nara_observe reads live state or Play fences. nara_run drives execution.
+- nara_patch applies live edits. nara_sync checks reload progress. nara_capture requests images. nara_events reads events.
+- nara_read reads paginated report slices or proposal status. nara_edit stages or submits Editor proposals. nara_asset manages assets.
 - nara_verify runs checks. nara_checkpoint manages checkpoints.
 
 ## File contracts

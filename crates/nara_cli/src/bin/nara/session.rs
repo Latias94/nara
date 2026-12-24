@@ -35,7 +35,18 @@ pub(super) fn run(
                 .filter(|name| package.has_feature(name)),
         );
     }
+    let needs_dev_agent = options.supervised
+        || matches!(
+            options.mode,
+            Some(DevLaunchMode::Headless | DevLaunchMode::Offscreen)
+        );
     if matches!(options.assets, AssetMode::Cooked) {
+        if options.supervised {
+            return Err(
+                "Supervised mode cannot be combined with --cooked (shipping cooked builds omit dev-agent)"
+                    .into(),
+            );
+        }
         if features
             .iter()
             .any(|f| matches!(*f, "source" | "hot-reload"))
@@ -47,8 +58,8 @@ pub(super) fn run(
                 .into_iter()
                 .filter(|name| package.has_feature(name)),
         );
-    } else if options.supervised && package.has_feature("editor-play") {
-        features.push("editor-play");
+    } else if needs_dev_agent {
+        features.extend(package.supervised_features(binary));
     }
     features.sort_unstable();
     features.dedup();
@@ -166,7 +177,7 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
     if action == "events" {
         let path = project.join(SPOOL);
         let spool = if path.is_file() {
-            EventSpool::with_file(path, events::DEFAULT_EVENT_SPOOL_CAPACITY)?
+            EventSpool::read_only_file(path, events::DEFAULT_EVENT_SPOOL_CAPACITY)?
         } else {
             EventSpool::in_memory(1)
         };

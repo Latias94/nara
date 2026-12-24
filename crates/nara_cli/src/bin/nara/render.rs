@@ -206,7 +206,7 @@ fn diagnostic(
     for s in d.suggested_command.iter().chain(&d.doc_ref) {
         writeln!(w, "  = help: {s}")?;
     }
-    if d.severity != DiagnosticSeverity::Info {
+    if d.severity != DiagnosticSeverity::Info && catalog::explain_code(&d.code).is_some() {
         writeln!(w, "  = help: Run 'nara explain {}'", d.code)?;
     }
     Ok(())

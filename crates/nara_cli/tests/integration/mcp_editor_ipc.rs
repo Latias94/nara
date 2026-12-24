@@ -87,11 +87,18 @@ impl StdioSession {
             "tools/call",
             json!({ "name": tool, "arguments": arguments }),
         );
-        let result = reply
-            .pointer("/result/structuredContent")
+        assert!(
+            reply.pointer("/result/structuredContent").is_none(),
+            "single-copy MCP payload must omit structuredContent: {reply}"
+        );
+        let text = reply
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
             .unwrap_or_else(|| panic!("{reply}"));
+        let result: Value =
+            serde_json::from_str(text).unwrap_or_else(|error| panic!("{error}: {text}"));
         assert_eq!(reply["result"]["isError"], result["ok"] == false);
-        result.clone()
+        result
     }
 
     fn finish(mut self) {
@@ -310,19 +317,25 @@ fn loopback_submit_status_and_fenced_snapshot_use_shared_wire_types() {
     });
     let mut mcp = StdioSession::start(root);
     let list = mcp.request("tools/list", json!({}));
+    assert!(serde_json::to_string(&list).unwrap().len() < 8192);
     let tools = list["result"]["tools"].as_array().unwrap();
-    let submit = tools
+    assert_eq!(tools.len(), 14);
+    let edit = tools
         .iter()
-        .find(|tool| tool["name"] == "nara_editor_submit_proposal")
+        .find(|tool| tool["name"] == "nara_edit")
         .unwrap();
-    let ops = submit
-        .pointer("/inputSchema/properties/proposal/properties/ops/items/oneOf")
-        .and_then(Value::as_array)
-        .unwrap();
-    let transform = ops
-        .iter()
-        .find(|op| op["properties"]["op"]["const"] == "set_transform")
-        .unwrap();
+    assert_eq!(
+        edit["inputSchema"]["properties"]["proposal"]["type"],
+        "object"
+    );
+    let action_contract = mcp.call(
+        "nara_find",
+        json!({ "topic": "actions", "query": "EditorProposal" }),
+    );
+    let ops = action_contract["items"][0]["ops"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{action_contract}"));
+    let transform = ops.iter().find(|op| op["op"] == "set_transform").unwrap();
     assert_eq!(
         transform["required"],
         json!(["op", "entity", "translation", "rotation", "scale"])
@@ -341,27 +354,28 @@ fn loopback_submit_status_and_fenced_snapshot_use_shared_wire_types() {
     let mut invalid = request.clone();
     invalid["ops"][0]["rotation"] = json!([0.0, 0.0, 2.0, 0.0]);
     let rejected = mcp.call(
-        "nara_editor_submit_proposal",
-        json!({ "proposal": invalid }),
+        "nara_edit",
+        json!({ "op": "submit_proposal", "proposal": invalid }),
     );
     assert_eq!(rejected["ipc_code"], "invalid_request");
     let submitted = mcp.call(
-        "nara_editor_submit_proposal",
-        json!({ "proposal": request }),
+        "nara_edit",
+        json!({ "op": "submit_proposal", "proposal": request }),
     );
     assert_eq!(submitted["state"], "pending");
     assert_eq!(submitted["editor_boot_epoch"], BOOT_EPOCH);
     let status = mcp.call(
-        "nara_editor_proposal_status",
+        "nara_read",
         json!({ "proposal_id": "fixture", "expected_editor_boot_epoch": BOOT_EPOCH }),
     );
     assert_eq!(status["proposal_id"], "fixture");
-    let play = mcp.call("nara_editor_live_snapshot", json!({ "mode": "status" }));
+    let play = mcp.call("nara_observe", json!({ "view": "status" }));
     assert_eq!(play["active"], true);
     assert_eq!(play["fence"], json!(FENCE));
     let snapshot = mcp.call(
-        "nara_editor_live_snapshot",
+        "nara_observe",
         json!({
+            "view": "snapshot",
             "expected_play_epoch": play["fence"]["session_epoch"],
             "expected_control_gen": play["fence"]["control_gen"],
             "expected_fixed_tick": play["fence"]["fixed_tick"],
@@ -370,7 +384,8 @@ fn loopback_submit_status_and_fenced_snapshot_use_shared_wire_types() {
         }),
     );
     assert_eq!(snapshot["fence"], json!(FENCE));
-    assert_eq!(snapshot["payload_json"], r#"{"entities":[]}"#);
+    assert_eq!(snapshot["view"], "snapshot");
+    assert_eq!(snapshot["projection"], json!({ "entities": [] }));
     mcp.finish();
     peer.join().unwrap();
 }
@@ -414,31 +429,31 @@ fn rejects_wrong_proof_without_sending_proposal_and_resolves_unknown_outcome() {
     });
     let mut mcp = StdioSession::start(root);
     let bad_auth = mcp.call(
-        "nara_editor_submit_proposal",
-        json!({ "proposal": proposal("reject") }),
+        "nara_edit",
+        json!({ "op": "submit_proposal", "proposal": proposal("reject") }),
     );
     assert_eq!(bad_auth["ipc_code"], "auth_failed");
     let unknown = mcp.call(
-        "nara_editor_submit_proposal",
-        json!({ "proposal": proposal("uncertain") }),
+        "nara_edit",
+        json!({ "op": "submit_proposal", "proposal": proposal("uncertain") }),
     );
     assert_eq!(unknown["ipc_code"], "unknown_outcome");
     assert_eq!(unknown["receipt"]["proposal_id"], "uncertain");
     assert_eq!(unknown["editor_boot_epoch"], BOOT_EPOCH);
     assert_eq!(unknown["editor_owner_nonce"], NONCE);
     let stale_owner = mcp.call(
-        "nara_editor_proposal_status",
+        "nara_read",
         json!({
             "proposal_id": "uncertain", "expected_editor_boot_epoch": BOOT_EPOCH,
             "expected_editor_owner_nonce": "0".repeat(32),
         }),
     );
     assert_eq!(stale_owner["ipc_code"], "fence_mismatch");
-    let stale_host = mcp.call("nara_editor_proposal_status", json!({
+    let stale_host = mcp.call("nara_read", json!({
         "proposal_id": unknown["receipt"]["proposal_id"], "expected_editor_boot_epoch": BOOT_EPOCH - 1,
     }));
     assert_eq!(stale_host["ipc_code"], "fence_mismatch");
-    let status = mcp.call("nara_editor_proposal_status", json!({
+    let status = mcp.call("nara_read", json!({
         "proposal_id": unknown["receipt"]["proposal_id"], "expected_editor_boot_epoch": unknown["editor_boot_epoch"],
         "expected_editor_owner_nonce": unknown["editor_owner_nonce"],
     }));
@@ -494,12 +509,12 @@ fn live_snapshot_rejects_stale_sample_and_passes_through_unknown_outcome() {
     });
     let mut mcp = StdioSession::start(root);
     let stale = mcp.call(
-        "nara_editor_live_snapshot",
-        json!({ "expected_fixed_tick": FENCE.fixed_tick - 1 }),
+        "nara_observe",
+        json!({ "view": "snapshot", "expected_fixed_tick": FENCE.fixed_tick - 1 }),
     );
     assert_eq!(stale["ipc_code"], "fence_mismatch");
     assert_eq!(stale["receipt"]["fence"], json!(FENCE));
-    let unknown = mcp.call("nara_editor_live_snapshot", json!({}));
+    let unknown = mcp.call("nara_observe", json!({ "view": "snapshot" }));
     assert_eq!(unknown["ipc_code"], "unknown_outcome");
     assert_eq!(
         unknown["diagnostics"][0]["message"],
@@ -530,10 +545,10 @@ fn ipc_rejects_oversized_frames_and_bounds_a_stalled_handshake() {
     });
     let mut mcp = StdioSession::start(project.path());
     let start = Instant::now();
-    let stalled = mcp.call("nara_editor_live_snapshot", json!({ "mode": "status" }));
+    let stalled = mcp.call("nara_observe", json!({ "view": "status" }));
     assert!(start.elapsed() < TIMEOUT);
     assert_eq!(stalled["ipc_code"], "auth_failed");
-    let oversized = mcp.call("nara_editor_live_snapshot", json!({ "mode": "status" }));
+    let oversized = mcp.call("nara_observe", json!({ "view": "status" }));
     assert_eq!(oversized["ipc_code"], "payload_too_large");
     mcp.finish();
     peer.join().unwrap();
@@ -568,7 +583,7 @@ fn unix_socket_proves_peer_and_rejects_non_private_discovery() {
     listener.set_nonblocking(true).unwrap();
     let mut mcp = StdioSession::start(root);
     fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
-    let rejected = mcp.call("nara_editor_live_snapshot", json!({ "mode": "status" }));
+    let rejected = mcp.call("nara_observe", json!({ "view": "status" }));
     assert_eq!(rejected["ipc_code"], "auth_failed");
     assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
     fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
@@ -599,7 +614,7 @@ fn unix_socket_proves_peer_and_rejects_non_private_discovery() {
             },
         );
     });
-    let report = mcp.call("nara_editor_live_snapshot", json!({ "mode": "status" }));
+    let report = mcp.call("nara_observe", json!({ "view": "status" }));
     assert_eq!(report["ok"], true);
     assert_eq!(report["active"], false);
     mcp.finish();

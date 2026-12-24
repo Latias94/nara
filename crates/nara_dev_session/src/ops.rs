@@ -1,7 +1,8 @@
 //! Non-blocking background operation manager and revision-pinned bounded report pagination.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -11,11 +12,14 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const MAX_RETAINED_OPS: usize = 64;
 const MAX_RETAINED_REPORTS: usize = 64;
 const MAX_SINGLE_REPORT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REPORT_PAGE_BYTES: usize = 12 * 1024;
+
+static INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +40,10 @@ pub struct BackgroundOpStatus {
     pub finished_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_unavailable_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
 }
@@ -74,6 +82,7 @@ struct ManagerState {
 /// bounded revision-pinned report slices for `nara_read` so session controls never stall.
 #[derive(Clone)]
 pub struct BackgroundOpManager {
+    session_tag: Arc<str>,
     seq: Arc<AtomicU64>,
     state: Arc<Mutex<ManagerState>>,
 }
@@ -86,7 +95,18 @@ impl Default for BackgroundOpManager {
 
 impl BackgroundOpManager {
     pub fn new() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let inst = INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tag = format!(
+            "{:x}-{:x}-{}",
+            std::process::id(),
+            nanos & 0xffff_ffff,
+            inst
+        );
         Self {
+            session_tag: Arc::from(tag),
             seq: Arc::new(AtomicU64::new(1)),
             state: Arc::new(Mutex::new(ManagerState {
                 ops: BTreeMap::new(),
@@ -97,13 +117,19 @@ impl BackgroundOpManager {
         }
     }
 
+    /// Returns a session-unique report revision token so restarted servers never collide.
+    pub fn next_revision(&self) -> String {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        format!("rev-{}-{n:06}", self.session_tag)
+    }
+
     /// Spawns a cancellable background task and returns its handle immediately without blocking.
     pub fn spawn<F>(&self, kind: impl Into<String>, work: F) -> BackgroundOpStatus
     where
         F: FnOnce(Arc<AtomicBool>) -> Result<Value, Value> + Send + 'static,
     {
         let id_num = self.seq.fetch_add(1, Ordering::Relaxed);
-        let op_id = format!("op-{id_num:06}");
+        let op_id = format!("op-{}-{id_num:06}", self.session_tag);
         let kind = kind.into();
         let started_ms = now_epoch_ms();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -114,6 +140,8 @@ impl BackgroundOpManager {
             started_ms,
             finished_ms: None,
             report_id: None,
+            report_revision: None,
+            report_unavailable_reason: None,
             summary: None,
         };
         {
@@ -131,31 +159,70 @@ impl BackgroundOpManager {
         }
         let manager = self.clone();
         let worker_op_id = op_id.clone();
-        let _ = thread::Builder::new()
+        let spawn_result = thread::Builder::new()
             .name(format!("nara-bg-{id_num}"))
             .spawn(move || {
-                let outcome = work(Arc::clone(&cancel));
-                let was_cancelled = cancel.load(Ordering::Acquire);
-                let (final_state, payload) = match outcome {
-                    Ok(val) if !was_cancelled => (BackgroundOpState::Completed, val),
-                    Ok(val) => (BackgroundOpState::Cancelled, val),
-                    Err(val) if was_cancelled => (BackgroundOpState::Cancelled, val),
-                    Err(val) => (BackgroundOpState::Failed, val),
+                let outcome = match catch_unwind(AssertUnwindSafe(|| work(Arc::clone(&cancel)))) {
+                    Ok(result) => result,
+                    Err(_) => Err(json!({
+                        "ok": false,
+                        "summary": "background operation panicked",
+                    })),
                 };
-                let report_id = manager.store_report(&payload, format!("{worker_op_id}-rev1"));
+                let (succeeded, payload) = match outcome {
+                    Ok(val) => (true, val),
+                    Err(val) => (false, val),
+                };
+                let revision = manager.next_revision();
+                let report_id = manager.store_report(&payload, &revision);
+                let report_unavailable_reason = report_id
+                    .is_none()
+                    .then(|| "report exceeded 8 MiB storage limit".to_owned());
                 let summary = payload
                     .get("summary")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+
+                // Perform terminal state check and transition atomically under one lock so
+                // a late worker completion can never overwrite a Cancelled terminal state.
                 let mut state = manager.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = state.ops.get_mut(&worker_op_id) {
-                    entry.status.state = final_state;
-                    entry.status.finished_ms = Some(now_epoch_ms());
-                    entry.status.report_id = report_id;
-                    entry.status.summary = summary;
-                    entry.result = Some(payload);
+                    let already_cancelled = entry.status.state == BackgroundOpState::Cancelled
+                        || entry.cancel.load(Ordering::Acquire);
+                    if entry.status.state == BackgroundOpState::Running {
+                        entry.status.state = if already_cancelled {
+                            BackgroundOpState::Cancelled
+                        } else if succeeded {
+                            BackgroundOpState::Completed
+                        } else {
+                            BackgroundOpState::Failed
+                        };
+                        entry.status.finished_ms = Some(now_epoch_ms());
+                    }
+                    entry.status.report_id = report_id.clone();
+                    entry.status.report_revision = report_id.as_ref().map(|_| revision);
+                    entry.status.report_unavailable_reason = report_unavailable_reason;
+                    if entry.status.summary.is_none() {
+                        entry.status.summary = summary;
+                    }
+                    if report_id.is_none() {
+                        entry.result = None;
+                    }
+                    evict_old_ops(&mut state);
                 }
             });
+
+        if let Err(error) = spawn_result {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.ops.get_mut(&op_id) {
+                entry.status.state = BackgroundOpState::Failed;
+                entry.status.finished_ms = Some(now_epoch_ms());
+                entry.status.summary = Some(format!("failed to spawn background worker: {error}"));
+                entry.status.report_unavailable_reason =
+                    Some("worker thread creation failed".to_owned());
+                return entry.status.clone();
+            }
+        }
         status
     }
 
@@ -191,7 +258,13 @@ impl BackgroundOpManager {
 
     pub fn result(&self, op_id: &str) -> Option<Value> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.ops.get(op_id).and_then(|entry| entry.result.clone())
+        let entry = state.ops.get(op_id)?;
+        if let Some(result) = &entry.result {
+            return Some(result.clone());
+        }
+        let report_id = entry.status.report_id.as_deref()?;
+        let stored = state.reports.get(report_id)?;
+        serde_json::from_slice(&stored.payload).ok()
     }
 
     pub fn list_ops(&self) -> Vec<BackgroundOpStatus> {
@@ -206,7 +279,7 @@ impl BackgroundOpManager {
             return None;
         }
         let id_num = self.seq.fetch_add(1, Ordering::Relaxed);
-        let report_id = format!("rpt-{id_num:06}");
+        let report_id = format!("rpt-{}-{id_num:06}", self.session_tag);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.reports.insert(
             report_id.clone(),
@@ -217,11 +290,7 @@ impl BackgroundOpManager {
             },
         );
         state.report_order.push_back(report_id.clone());
-        while state.report_order.len() > MAX_RETAINED_REPORTS {
-            if let Some(oldest) = state.report_order.pop_front() {
-                state.reports.remove(&oldest);
-            }
-        }
+        evict_old_reports(&mut state);
         Some(report_id)
     }
 
@@ -233,11 +302,14 @@ impl BackgroundOpManager {
         cursor: usize,
         max_bytes: usize,
     ) -> Result<ReportPage, String> {
+        if max_bytes == 0 {
+            return Err("max_bytes must be at least 1".to_owned());
+        }
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let report = state
             .reports
             .get(report_id)
-            .ok_or_else(|| format!("unknown report_id '{report_id}'"))?;
+            .ok_or_else(|| format!("unknown or evicted report_id '{report_id}'"))?;
         if let Some(expected) = expected_revision
             && report.revision != expected
         {
@@ -246,10 +318,26 @@ impl BackgroundOpManager {
                 report.revision
             ));
         }
-        let cap = max_bytes.clamp(256, 12 * 1024);
+        let cap = max_bytes.min(MAX_REPORT_PAGE_BYTES);
         let text = std::str::from_utf8(&report.payload).unwrap_or("");
-        let start = clamp_char_boundary(text, cursor.min(text.len()));
+        if cursor > text.len() {
+            return Err(format!(
+                "cursor {cursor} exceeds report length {} bytes",
+                text.len()
+            ));
+        }
+        if !text.is_char_boundary(cursor) {
+            return Err(format!(
+                "cursor {cursor} is not on a valid UTF-8 character boundary"
+            ));
+        }
+        let start = cursor;
         let end = clamp_char_boundary(text, start.saturating_add(cap).min(text.len()));
+        if start < text.len() && end == start {
+            return Err(format!(
+                "max_bytes ({cap}) is smaller than the next UTF-8 character at cursor {start}"
+            ));
+        }
         let has_more = end < text.len();
         Ok(ReportPage {
             report_id: report_id.to_owned(),
@@ -272,18 +360,43 @@ fn clamp_char_boundary(text: &str, mut index: usize) -> usize {
 
 fn evict_old_ops(state: &mut ManagerState) {
     while state.op_order.len() > MAX_RETAINED_OPS {
-        let Some(front) = state.op_order.front() else {
+        let Some(pos) = state.op_order.iter().position(|id| {
+            state
+                .ops
+                .get(id)
+                .is_none_or(|entry| entry.status.state != BackgroundOpState::Running)
+        }) else {
             break;
         };
-        if state
-            .ops
-            .get(front)
-            .is_some_and(|e| e.status.state == BackgroundOpState::Running)
-        {
-            break;
-        }
-        if let Some(oldest) = state.op_order.pop_front() {
+        if let Some(oldest) = state.op_order.remove(pos) {
             state.ops.remove(&oldest);
+        }
+    }
+}
+
+fn evict_old_reports(state: &mut ManagerState) {
+    while state.report_order.len() > MAX_RETAINED_REPORTS {
+        let pinned: BTreeSet<&str> = state
+            .ops
+            .values()
+            .filter_map(|entry| entry.status.report_id.as_deref())
+            .collect();
+        // Never evict the freshly inserted report at the back of the queue.
+        let candidates = state.report_order.len().saturating_sub(1);
+        let victim_pos = state
+            .report_order
+            .iter()
+            .take(candidates)
+            .position(|id| !pinned.contains(id.as_str()))
+            .unwrap_or(0);
+        if let Some(oldest) = state.report_order.remove(victim_pos) {
+            state.reports.remove(&oldest);
+            for entry in state.ops.values_mut() {
+                if entry.status.report_id.as_deref() == Some(oldest.as_str()) {
+                    entry.status.report_unavailable_reason =
+                        Some("report evicted by retention limit".to_owned());
+                }
+            }
         }
     }
 }

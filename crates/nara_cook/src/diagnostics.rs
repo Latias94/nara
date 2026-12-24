@@ -733,37 +733,36 @@ pub fn extract_import_diagnostics(error: &ImportError) -> Vec<Diagnostic> {
         && let Some(fret) = source.downcast_ref::<nara_ui::authoring::FretCompileDiagnosticsError>()
         && !fret.diagnostics.is_empty()
     {
-        return fret
-            .diagnostics
-            .iter()
-            .map(|entry| {
-                let severity = match entry.severity {
-                    nara_ui::authoring::FretDiagnosticSeverity::Error => DiagnosticSeverity::Error,
-                    nara_ui::authoring::FretDiagnosticSeverity::Warning => {
-                        DiagnosticSeverity::Warning
-                    }
-                };
-                let mut diag = Diagnostic::new(
-                    format!("nara.ui.fret.{}", entry.code),
-                    severity,
-                    "ui",
-                    entry.message.clone(),
-                )
-                .with_primary_span(DiagnosticSpan {
-                    path: entry.path.clone(),
-                    line: entry.line,
-                    column: entry.column,
-                    end_line: entry.end_line,
-                    end_column: entry.end_column,
-                    label: None,
-                })
-                .with_doc_ref("nara find fret");
-                if let Some(suggestion) = &entry.suggestion {
-                    diag = diag.with_fix(Applicability::MaybeIncorrect, suggestion.clone());
-                }
-                diag
+        let mut out = Vec::with_capacity(fret.diagnostics.len() + 1);
+        if import_tool_error(error) {
+            out.push(Diagnostic::from(error));
+        }
+        out.extend(fret.diagnostics.iter().map(|entry| {
+            let severity = match entry.severity {
+                nara_ui::authoring::FretDiagnosticSeverity::Error => DiagnosticSeverity::Error,
+                nara_ui::authoring::FretDiagnosticSeverity::Warning => DiagnosticSeverity::Warning,
+            };
+            let mut diag = Diagnostic::new(
+                format!("nara.ui.fret.{}", entry.code),
+                severity,
+                "ui",
+                entry.message.clone(),
+            )
+            .with_primary_span(DiagnosticSpan {
+                path: entry.path.clone(),
+                line: entry.line,
+                column: entry.column,
+                end_line: entry.end_line,
+                end_column: entry.end_column,
+                label: None,
             })
-            .collect();
+            .with_doc_ref("nara find fret");
+            if let Some(suggestion) = &entry.suggestion {
+                diag = diag.with_fix(Applicability::MaybeIncorrect, suggestion.clone());
+            }
+            diag
+        }));
+        return out;
     }
     vec![Diagnostic::from(error)]
 }

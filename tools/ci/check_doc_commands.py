@@ -98,6 +98,10 @@ def check_documents(root: Path) -> tuple[int, list[str]]:
     files = [root / "README.md", root / "AGENTS.md", *sorted((root / "docs/guides").glob("*.md"))]
     files.extend(path for name in ("reference-game", "reference-game-3d")
                  if (path := root / name / "README.md").exists())
+    files.extend(path for rel in (
+        "crates/nara_project/src/workflow/template/README.md",
+        "crates/nara_project/src/workflow/template_3d/README.md",
+    ) if (path := root / rel).exists())
     count, errors = 0, []
     for path in files:
         text = path.read_text(encoding="utf-8")

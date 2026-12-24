@@ -192,6 +192,11 @@ impl DevSession {
         self.readiness
     }
 
+    /// Non-blocking check for whether the supervised game process has exited.
+    pub fn poll_exit(&mut self) -> Result<Option<ExitStatus>, DevSessionError> {
+        Ok(self.poll_process()?)
+    }
+
     pub fn readiness(&mut self) -> Result<SessionReadiness, DevSessionError> {
         match self.request(DevControlCommand::QueryReadiness, None, CONTROL_TIMEOUT)? {
             DevControlEvent::Readiness(readiness) => Ok(readiness),

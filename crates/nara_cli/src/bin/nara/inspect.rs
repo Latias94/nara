@@ -112,7 +112,11 @@ fn asset(project: &Path, name: &str) -> Outcome {
     let a = index.resolve(name)?;
     let probe = tools::probe_asset(project, a.path(), None, false)?;
     let mut r = if a.meta().importer() == "nara.heightfield" && probe.failure.is_none() {
-        Report::from_output(&inspect_asset(project, name)?)?
+        Report::from_output(&nara_project::workflow::inspect::inspect_asset_with_index(
+            &index,
+            name,
+            &mut || false,
+        )?)?
     } else {
         Report::new(
             json!({"path":a.path(),"asset_id":a.id(),"sidecar_path":a.record().path().meta_path(),"importer":a.meta().importer(),"source_kind":a.record().source_kind().to_string(),"byte_size":index.scan_report().byte_size(a.record().path())}),
