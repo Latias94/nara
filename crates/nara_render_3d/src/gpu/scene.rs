@@ -457,7 +457,14 @@ impl Scene {
         } else {
             submission_views
         };
-        if self.instances.sync(world, views) {
+        if self
+            .instances
+            .sync_with_inheritance(world, views, |camera| {
+                world
+                    .get::<crate::PbrViewInheritance>(camera)
+                    .map(|source| (source.consumer, source.camera))
+            })
+        {
             self.outlined = None;
         }
         if outlines {

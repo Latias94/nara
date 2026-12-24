@@ -8,6 +8,22 @@ fn webgpu_core_post_process_layouts() {
     for (name, source) in crate::builtin::all_builtins() {
         assert_webgpu_core(name, source, false);
     }
+    let camera = assert_webgpu_core("camera", crate::builtin::CAMERA_POST(), false);
+    for (name, counts) in [
+        ("fs_dof_prefilter", [2, 0, 0, 0, 1]),
+        ("fs_dof_gather", [3, 1, 0, 0, 1]),
+        ("fs_depth_of_field", [4, 1, 0, 0, 1]),
+    ] {
+        assert_eq!(
+            camera
+                .iter()
+                .find(|(entry, _)| entry.ends_with(name))
+                .unwrap()
+                .1,
+            counts,
+            "{name}"
+        );
+    }
     let display = assert_webgpu_core(
         "stock color grading and other display effects",
         nara_post_process::shader::builtin::POST_EFFECTS,

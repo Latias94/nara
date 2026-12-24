@@ -1924,3 +1924,102 @@ fn consecutive_submissions_use_the_immediately_previous_morph_pose() {
     assert!(expected.x < -0.05);
     assert_velocity(actual, expected, third_view.view.viewport);
 }
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn occlusion_dither_intersects_lod_per_view_without_changing_velocity() {
+    use nara_render_3d::{LodGroup3d, LodLevel3d, LodSettings3d, ViewOcclusionFades3d};
+    let mut fixture = Fixture::new();
+    fixture.observations.borrow_mut().capture_color = true;
+    let a = fixture.camera(MsaaSamples::Off, ORTHO, Transform::IDENTITY);
+    let b = fixture.camera(MsaaSamples::Off, ORTHO, Transform::from_xyz(0.0, 0.0, -2.0));
+    let world = fixture.world();
+    let left = ViewportRect::new(0, 0, 64, 96).unwrap();
+    for camera in [a, b] {
+        world
+            .entity_mut(camera)
+            .insert(nara_render_core::gpu::post_process::HdrSettings::linear());
+        world.get_mut::<Camera>(camera).unwrap().clear_color =
+            (camera == a).then_some(nara_core::Color::BLACK);
+    }
+    world.get_mut::<Camera>(a).unwrap().viewport = Some(left);
+    let mut camera = world.get_mut::<Camera>(b).unwrap();
+    camera.viewport = ViewportRect::new(64, 0, 64, 96);
+    camera.order = 1;
+    let wall = world
+        .spawn((
+            Transform::from_xyz(0.0, 0.0, -5.0),
+            StandardMaterial::unlit(nara_core::Color::WHITE),
+            LodGroup3d {
+                levels: vec![LodLevel3d {
+                    mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::splat(2.4)).unwrap()),
+                    max_distance: Some(5.0),
+                    material: None,
+                }],
+                hysteresis: 0.0,
+            },
+            LodSettings3d {
+                transition_width: 2.0,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let mut harness = fixture.start();
+    harness.frame();
+    let view = harness.observe(a).view;
+    let lod = harness.readback();
+    harness.change(|world| {
+        world
+            .get_resource_or_init::<ViewOcclusionFades3d>()
+            .set_view_fade(view.id, wall, 0.25);
+        world.get_mut::<Transform>(wall).unwrap().translation.x = 0.125;
+    });
+    harness.frame();
+    let both = harness.readback();
+    let color: Vec<u8> = both
+        .color
+        .as_ref()
+        .unwrap()
+        .iter()
+        .flat_map(|rgba| rgba.map(|c| (255.0 * c).round() as u8))
+        .collect();
+    if let Some(dir) = std::env::var_os("NARA_VISUAL_OUT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        write_rgba8_png(
+            std::path::PathBuf::from(dir).join("occlusion_dither_compare.png"),
+            EXTENT.width,
+            EXTENT.height,
+            &color,
+        )
+        .unwrap();
+    }
+    harness.change(|world| world.get_mut::<Transform>(wall).unwrap().translation.z = -3.5);
+    harness.frame();
+    let fade = harness.readback();
+    let mapping = view.mapping_3d().unwrap();
+    let expected = projected(mapping, Vec3::X * 0.125) - projected(mapping, Vec3::ZERO);
+    let mut counts = [0; 3];
+    for y in 28..68 {
+        for x in 12..52 {
+            let (velocity, depth) = both.at(x, y);
+            let covered = depth > 0.0;
+            assert_eq!(covered, color[((y * EXTENT.width + x) * 4) as usize] > 100);
+            assert!(both.at(x + 64, y).1 > 0.0);
+            let masks = [lod.at(x, y).1 > 0.0, fade.at(x, y).1 > 0.0, covered];
+            for i in 0..3 {
+                counts[i] += usize::from(masks[i]);
+            }
+            if covered {
+                assert!(masks[0] && masks[1]);
+                assert_velocity(velocity, expected, left);
+            } else {
+                assert_eq!(velocity, Vec2::ZERO);
+            }
+        }
+    }
+    let [lod, fade, both] = counts;
+    assert!(
+        (700..900).contains(&lod) && (320..480).contains(&fade) && (140..260).contains(&both),
+        "coverage {counts:?}"
+    );
+}

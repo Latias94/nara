@@ -324,10 +324,7 @@ impl PassPipeline {
                 Self::SurfaceReplay(key, samples, output, false)
             }
             DrawPass::Outline(samples) => Self::Outline(key, samples, occluded),
-            DrawPass::Shadow => Self::Shadow(MeshPipeline {
-                dithered: false,
-                ..key
-            }),
+            DrawPass::Shadow => Self::Shadow(key),
         }
     }
 

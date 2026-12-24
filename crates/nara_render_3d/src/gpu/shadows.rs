@@ -425,7 +425,8 @@ impl Cache {
         // Near cascades are redrawn unconditionally. Only test animated geometry
         // against a layer that could actually be retained.
         for (i, camera) in cameras.iter().enumerate().skip(2) {
-            if features[i].contains(&crate::ShadowStability::Dynamic)
+            if scene.instances.has_shadow_fades(record.view.id)
+                || features[i].contains(&crate::ShadowStability::Dynamic)
                 || scene.instances.host_spans().any(|(draw, slots)| {
                     if !visibility.includes(draw) || !casts_shadow(scene, draw) {
                         return false;

@@ -2039,3 +2039,113 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
 mod stylized;
 #[path = "temporal/taa_history.rs"]
 mod taa_history;
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn depth_of_field_tilt_shift_band_and_cutout_are_sharp() {
+    let mut builder = fixture();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    let camera = world
+        .spawn((camera(primary, ORTHOGRAPHIC), HdrSettings::linear()))
+        .id();
+    // A flat chart isolates screen-space defocus. The cutout at its center
+    // reveals a second, genuinely distant layer through alternating holes.
+    for i in 0..16 {
+        world.spawn(cuboid(
+            Vec3::new(1.0 / 6.0, 4.0, 0.1),
+            Vec3::new((i as f32 - 7.5) / 3.0, 0.0, -4.05),
+            StandardMaterial::unlit(Color::WHITE),
+        ));
+    }
+    world.spawn(cuboid(
+        Vec3::new(6.0, 4.0, 0.1),
+        Vec3::new(0.0, 0.0, -9.0),
+        StandardMaterial::unlit(Color::rgb(0.0, 0.0, 1.0)),
+    ));
+    let product = AssetProductRef::from_bytes([0x76; 32]).unwrap();
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(product)
+        .unwrap();
+    let pixels = (0..64)
+        .flat_map(|i| [0, 255, 0, if (i + i / 8) % 2 == 0 { 255 } else { 0 }])
+        .collect();
+    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+        handle,
+        ImageAsset::new(
+            ImageExtent::new(8, 8),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            pixels,
+        )
+        .unwrap(),
+    );
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::splat(0.8)).unwrap()),
+        Transform::from_xyz(0.0, 0.0, -3.99),
+        StandardMaterial::unlit(Color::WHITE)
+            .alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
+            .with_base_color_texture(TextureBinding3d {
+                texture: product.into(),
+                sampler: SamplerDescriptor::NEAREST_CLAMP,
+                uv_set: TextureUvSet::Uv0,
+                uv_transform: UvTransform2d::IDENTITY,
+            })
+            .unwrap(),
+    ));
+    let mut runner = builder.start().unwrap();
+    let original = frame(&mut runner);
+    let sharp = Pixels::read(&runner, &original, primary);
+    change(&mut runner, |world| {
+        world.entity_mut(camera).insert(DepthOfFieldSettings {
+            focus_distance: 4.0,
+            focus_band_height: 0.25,
+            tilt_angle_radians: 0.12,
+            near_blur_scale: 0.2,
+            far_blur_scale: 1.0,
+            max_blur_px: 18.0,
+            focal_length_mm: 100.0,
+            aperture_f_stop: 1.0,
+            ..Default::default()
+        });
+    });
+    let output = frame(&mut runner);
+    let blurred = Pixels::read(&runner, &output, primary);
+    if let Some(dir) = std::env::var_os("NARA_VISUAL_OUT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        write_rgba8_png(
+            std::path::PathBuf::from(dir).join("tilt_shift_dof.png"),
+            EXTENT.width,
+            EXTENT.height,
+            &blurred.rgba,
+        )
+        .unwrap();
+    }
+    let contrast = |y| {
+        let row = (15..177).map(|x| blurred.at(x, y)[0]);
+        row.clone().max().unwrap() - row.min().unwrap()
+    };
+    let [top, middle, bottom] = [6, 72, 137].map(contrast);
+    assert!(
+        top + 20 < bottom && bottom < middle && middle > 245,
+        "contrast {top}/{middle}/{bottom}"
+    );
+    let mut cutout = 0;
+    for y in 58..86 {
+        for x in 82..110 {
+            let pixel = sharp.at(x, y);
+            if pixel[1] > 245 && pixel[0] == 0 {
+                assert_eq!(blurred.at(x, y), pixel);
+                cutout += 1;
+            } else {
+                assert_eq!(blurred.at(x, y)[1], pixel[1]);
+            }
+        }
+    }
+    assert!(cutout > 250);
+    for _ in 0..4 {
+        frame(&mut runner);
+    }
+    assert_steady(&frame(&mut runner));
+}

@@ -518,6 +518,58 @@ fn transmissive_casters_preserve_alpha_holes_and_textured_blockers() {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn occlusion_dither_shadows_are_opt_in_for_cascades_and_local_tiles() {
+    use nara_render_data::{OcclusionFadeViewPolicy, ViewOcclusionFades3d};
+    let mut fixture = Fixture::new();
+    let view = fixture.view.id;
+    let material = Material3dDescriptor {
+        double_sided: true,
+        ..Default::default()
+    };
+    for light in LIGHTS {
+        let entity = light.spawn(&mut fixture.world);
+        fixture
+            .world
+            .insert_resource(ViewOcclusionFades3d::default());
+        let solid = fixture.render(material.clone(), true, 0.0);
+        let lit = fixture.render(material.clone(), false, 0.0);
+        fixture
+            .world
+            .resource_mut::<ViewOcclusionFades3d>()
+            .set_view_fade(view, fixture.caster, 0.5);
+        let excluded = fixture.render(material.clone(), true, 0.0);
+        fixture
+            .world
+            .resource_mut::<ViewOcclusionFades3d>()
+            .set_view_policy(
+                view,
+                OcclusionFadeViewPolicy {
+                    affect_shadows: true,
+                    ..Default::default()
+                },
+            );
+        let faded = fixture.render(material.clone(), true, 0.0);
+        let mean = |pixels: &[[u8; 4]]| {
+            let mut sum = 0;
+            for x in 0..12 {
+                for y in 0..12 {
+                    let uv = Vec2::splat(0.35) + Vec2::new(x as f32, y as f32) * 0.025;
+                    sum += u32::from(fixture.sample(pixels, light.wall_at(uv)));
+                }
+            }
+            sum / 144
+        };
+        let [dark, full, default, partial] = [&solid, &lit, &excluded, &faded].map(|p| mean(p));
+        assert!(
+            dark.abs_diff(default) <= 2 && partial > dark + 8 && partial + 5 < full,
+            "{light:?} {dark}/{default}/{partial}/{full}"
+        );
+        fixture.world.despawn(entity);
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn shadow_parallax_tracks_the_light_ray_when_the_camera_turns() {
     let mut fixture = Fixture::new();
     let coverage = fixture.texture(1, 2, 1, &[[255, 255, 255, 0], [0, 255, 255, 255]]);
