@@ -148,7 +148,7 @@ impl Game {
         pixels
     }
 }
-fn quad(left: f32, right: f32, h: f32, skin: Option<Vec<VertexSkin>>) -> Mesh3d {
+pub(super) fn quad(left: f32, right: f32, h: f32, skin: Option<Vec<VertexSkin>>) -> Mesh3d {
     let positions = vec![
         Vec3::new(left, -h, 0.),
         Vec3::new(right, -h, 0.),

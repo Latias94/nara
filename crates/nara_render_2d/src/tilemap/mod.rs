@@ -516,6 +516,17 @@ impl Tilemap {
         self
     }
 
+    /// Resolve the selected handle or the tileset embedded by scene hydration.
+    pub fn resolved_tileset<'a>(
+        &'a self,
+        assets: Option<&'a nara_asset::Assets<TileSet>>,
+    ) -> Option<&'a TileSet> {
+        match self.tileset {
+            Some(handle) => assets?.get(handle),
+            None => self.authored_tileset(),
+        }
+    }
+
     pub(crate) fn authored_tileset(&self) -> Option<&TileSet> {
         #[cfg(feature = "tilemap-source-hydration")]
         return self.authored_tileset.as_ref();
@@ -756,4 +767,13 @@ impl Default for Tilemap {
     fn default() -> Self {
         Self::new(DEFAULT_TILE_SIZE)
     }
+}
+
+#[cfg(all(test, feature = "tilemap-source-hydration"))]
+#[test]
+fn resolved_tileset_uses_hydrated_visual_without_asset_storage() {
+    let mut map = Tilemap::new(Vec2::ONE);
+    let visual = TileSet::new(Vec2::splat(8.)).with_tint(Color::GREEN);
+    map.set_authored_tileset(visual.clone());
+    assert_eq!(map.resolved_tileset(None), Some(&visual));
 }

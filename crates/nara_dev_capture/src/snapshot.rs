@@ -93,6 +93,85 @@ impl Surface {
     }
 }
 
+/// Indexed local geometry is shared across every instance and every view.
+#[derive(Clone)]
+pub(crate) struct Geometry {
+    vertices: Arc<[Vertex]>,
+    indices: Arc<[[u32; 3]]>,
+    bounds: [Vec3; 2],
+    model: Mat4,
+    color: Vec4,
+    reflected: bool,
+}
+impl Geometry {
+    fn new(vertices: Vec<Vertex>, indices: Vec<[u32; 3]>) -> Option<Self> {
+        if indices.is_empty()
+            || vertices.iter().any(|v| {
+                !v.point.is_finite()
+                    || !v.normal.is_finite()
+                    || !v.uv.is_finite()
+                    || !v.tint.is_finite()
+            })
+        {
+            return None;
+        }
+        let mut bounds = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
+        for &i in indices.iter().flatten() {
+            let p = vertices.get(i as usize)?.point;
+            bounds[0] = bounds[0].min(p);
+            bounds[1] = bounds[1].max(p);
+        }
+        if !indices.iter().any(|triangle| {
+            let [a, b, c] = triangle.map(|i| vertices[i as usize].point.as_dvec3());
+            (b - a).cross(c - a).length_squared() > 0.
+        }) {
+            return None;
+        }
+        Some(Self {
+            vertices: vertices.into(),
+            indices: indices.into(),
+            bounds,
+            model: Mat4::IDENTITY,
+            color: Vec4::ONE,
+            reflected: false,
+        })
+    }
+    pub fn vertex_count(&self) -> usize {
+        self.indices.len() * 3
+    }
+    pub fn triangles(&self) -> impl Iterator<Item = [Vertex; 3]> + '_ {
+        let normal_matrix = self.model.inverse().transpose();
+        self.indices.iter().map(move |&triangle| {
+            let mut indices = triangle;
+            if self.reflected {
+                indices.swap(1, 2);
+            }
+            let mut tri = indices.map(|i| {
+                let v = self.vertices[i as usize];
+                Vertex {
+                    point: self.model.transform_point3(v.point),
+                    normal: normal_matrix
+                        .transform_vector3(v.normal)
+                        .normalize_or_zero(),
+                    tint: v.tint * self.color,
+                    ..v
+                }
+            });
+            if tri.iter().any(|v| v.normal == Vec3::ZERO) {
+                let face = (tri[1].point - tri[0].point)
+                    .cross(tri[2].point - tri[0].point)
+                    .normalize_or_zero();
+                for v in &mut tri {
+                    if v.normal == Vec3::ZERO {
+                        v.normal = face;
+                    }
+                }
+            }
+            tri
+        })
+    }
+}
+
 pub(crate) struct Draw {
     pub entity: Entity,
     pub name: Option<String>,
@@ -102,7 +181,7 @@ pub(crate) struct Draw {
     pub layers: u64,
     pub visible: bool,
     pub bounds: [Vec3; 2],
-    pub vertices: Vec<Vertex>,
+    pub geometry: Geometry,
     pub surface: Surface,
     #[cfg(feature = "2d")]
     order: Option<nara_render_2d::sprite::PainterOrder>,
@@ -126,15 +205,28 @@ struct Source<'a> {
     epoch: u64,
 }
 impl Source<'_> {
-    fn draw(&self, kind: SomDrawKind, vertices: Vec<Vertex>, surface: Surface) -> Draw {
+    fn draw(&self, kind: SomDrawKind, geometry: Geometry, surface: Surface) -> Draw {
         let world = self.world;
         let entity = self.entity;
         // Imported model primitives can inherit the owning scene entity's identity.
         let manager = world.get_resource::<SceneManager>();
+        #[cfg(feature = "3d")]
+        let primitive = matches!(
+            kind,
+            SomDrawKind::Mesh3dOpaque | SomDrawKind::Mesh3dCutout | SomDrawKind::Mesh3dSkinned
+        ) && world
+            .get::<nara_render_data::model_scene::ModelPrimitiveKey>(entity)
+            .is_some();
+        #[cfg(not(feature = "3d"))]
+        let primitive = false;
         let owner = std::iter::successors(Some(entity), |&e| {
             world.get::<ChildOf>(e).map(ChildOf::parent)
         })
-        .take(world.entities().len() as usize)
+        .take(if primitive {
+            world.entities().len() as usize
+        } else {
+            1
+        })
         .find_map(|e| {
             if let Some(live) = manager.and_then(|m| m.address_of(world, e)) {
                 return Some((live.instance.raw(), live.entity));
@@ -151,32 +243,20 @@ impl Source<'_> {
             instance_index: 0,
             instance_revision: 0,
         });
-        let mut bounds = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
-        for v in &vertices {
-            bounds[0] = bounds[0].min(v.point);
-            bounds[1] = bounds[1].max(v.point);
-        }
-        let visible = match world.get::<Visibility>(entity).copied().unwrap_or_default() {
-            Visibility::Hidden => false,
-            Visibility::Visible => true,
-            Visibility::Inherited => world
-                .get::<InheritedVisibility>(entity)
-                .is_none_or(|v| v.get()),
-        };
         Draw {
             entity,
             key,
             id: 0,
             name: world.get::<Name>(entity).map(|n| n.0.clone()),
             kind,
-            visible,
+            visible: self.visible(),
             layers: world
                 .get::<RenderLayers>(entity)
                 .copied()
                 .unwrap_or_default()
                 .bits(),
-            bounds,
-            vertices,
+            bounds: geometry.bounds,
+            geometry,
             surface,
             #[cfg(feature = "2d")]
             order: None,
@@ -192,30 +272,94 @@ fn rgba(c: Color) -> Vec4 {
 pub struct FrozenCaptureSnapshot {
     pub(crate) draws: Vec<Draw>,
     ids: BTreeMap<SomEntityKey, u32>,
+    skipped: Vec<Skipped>,
+}
+struct Skipped {
+    flat: bool,
+    layers: u64,
+    instances: u32,
+}
+impl Source<'_> {
+    fn visible(&self) -> bool {
+        match self
+            .world
+            .get::<Visibility>(self.entity)
+            .copied()
+            .unwrap_or_default()
+        {
+            Visibility::Hidden => false,
+            Visibility::Visible => true,
+            Visibility::Inherited => self
+                .world
+                .get::<InheritedVisibility>(self.entity)
+                .is_none_or(|v| v.get()),
+        }
+    }
+    fn valid(model: Mat4) -> bool {
+        let det = model.determinant();
+        model.is_finite() && det.is_finite() && det.abs() > 1e-12
+    }
+    fn skip(
+        &self,
+        snapshot: &mut FrozenCaptureSnapshot,
+        flat: bool,
+        instances: usize,
+        fallback: RenderLayers,
+    ) {
+        if self.visible() {
+            snapshot.skipped.push(Skipped {
+                flat,
+                layers: self
+                    .world
+                    .get::<RenderLayers>(self.entity)
+                    .copied()
+                    .unwrap_or(fallback)
+                    .bits(),
+                instances: u32::try_from(instances).unwrap_or(u32::MAX),
+            });
+        }
+    }
 }
 impl FrozenCaptureSnapshot {
+    pub(crate) fn coverage(&self, flat: bool, mask: u64) -> crate::SomCoverageStats {
+        let mut stats = crate::SomCoverageStats::default();
+        for skip in &self.skipped {
+            if skip.flat == flat && skip.layers & mask != 0 {
+                // Each flat cell is an individual draw. MultiMesh instances share one draw.
+                stats.skipped_draws =
+                    stats
+                        .skipped_draws
+                        .saturating_add(if flat { skip.instances } else { 1 });
+                stats.skipped_instances = stats.skipped_instances.saturating_add(skip.instances);
+            }
+        }
+        stats
+    }
     pub fn extract(world: &World, session_epoch: u64) -> Self {
-        let mut draws: Vec<Draw> = Vec::new();
+        let mut snapshot = Self::default();
+        let poses = world.get_resource::<nara_render_data::CameraPresentationPoses>();
         let mut images = Images::default();
         for entity in world.iter_entities() {
-            let Some(transform) = entity.get::<GlobalTransform>() else {
-                continue;
-            };
+            let model = poses
+                .and_then(|p| p.get(entity.id()))
+                .map(Mat4::from)
+                .or_else(|| entity.get::<GlobalTransform>().map(|t| t.matrix()))
+                .unwrap_or(Mat4::ZERO);
             let source = Source {
                 world,
                 entity: entity.id(),
-                model: transform.matrix(),
+                model,
                 epoch: session_epoch,
             };
             #[cfg(feature = "2d")]
-            source.flat(&mut draws, &mut images);
+            source.flat(&mut snapshot, &mut images);
             #[cfg(feature = "3d")]
-            source.meshes(&mut draws, &mut images);
+            source.meshes(&mut snapshot, &mut images);
         }
-        draws.retain(|d| !d.vertices.is_empty() && d.vertices.iter().all(|v| v.point.is_finite()));
+        let draws = &mut snapshot.draws;
         let keys: BTreeSet<_> = draws.iter().filter_map(|d| d.key.clone()).collect();
         let ids: BTreeMap<_, _> = keys.into_iter().zip(1..=u32::MAX).collect();
-        for draw in &mut draws {
+        for draw in draws.iter_mut() {
             draw.id = draw
                 .key
                 .as_ref()
@@ -245,12 +389,10 @@ impl FrozenCaptureSnapshot {
                     .compare(right)
                     .then_with(|| paths[&a.entity].cmp(&paths[&b.entity]));
             }
-            a.flat()
-                .cmp(&b.flat())
-                .then_with(|| a.key.cmp(&b.key))
-                .then(a.entity.cmp(&b.entity))
+            a.flat().cmp(&b.flat()).then(a.entity.cmp(&b.entity))
         });
-        Self { draws, ids }
+        snapshot.ids = ids;
+        snapshot
     }
     pub fn ids(&self) -> &BTreeMap<SomEntityKey, u32> {
         &self.ids

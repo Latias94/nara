@@ -10,12 +10,12 @@ pub fn classify_black_screen(
     color_rgba: &[u8],
     clear_color_srgb: [u8; 4],
     submitted_draws: u32,
-    camera_inside_any_aabb: bool,
+    camera_enclosed: bool,
 ) -> Black {
-    let pixels = color_rgba.as_chunks::<4>().0.iter();
-    if pixels.clone().all(|p| p[3] == 0) {
-        return Black::AllZeroAlpha;
+    if color_rgba.is_empty() || !color_rgba.len().is_multiple_of(4) {
+        return Black::InvalidBuffer;
     }
+    let pixels = color_rgba.as_chunks::<4>().0.iter();
     let clear = pixels.clone().all(|p| *p == clear_color_srgb);
     if !clear
         && pixels
@@ -26,7 +26,9 @@ pub fn classify_black_screen(
     }
     if submitted_draws == 0 {
         Black::NoDrawsSubmitted
-    } else if camera_inside_any_aabb {
+    } else if pixels.clone().all(|p| p[3] == 0) {
+        Black::AllZeroAlpha
+    } else if camera_enclosed {
         Black::CameraInsideGeometry
     } else if clear {
         Black::ClearColorOnly
@@ -40,7 +42,8 @@ pub(crate) struct Lens {
     pub clip: Mat4,
     pub flat: bool,
     size: Vec2,
-    mask: u64,
+    pub mask: u64,
+    perspective: bool,
     eye: Vec3,
     forward: Vec3,
 }
@@ -105,7 +108,8 @@ impl Lens {
             clip,
             flat,
             size,
-            mask: camera.layer_mask.map_or(u64::MAX, u64::from),
+            mask: camera.layer_mask.unwrap_or(u64::MAX),
+            perspective: matches!(camera.projection, Projection::Perspective3d { .. }),
             eye,
             forward,
         })
@@ -122,7 +126,7 @@ impl Lens {
                 if i & 4 == 0 { lo.z } else { hi.z },
             )
         });
-        if !self.flat
+        if self.perspective
             && corners
                 .iter()
                 .all(|&p| (p - self.eye).dot(self.forward) <= 0.)
@@ -166,6 +170,9 @@ impl Lens {
         max = max.min(self.size);
         Ok([min.x, min.y, max.x - min.x, max.y - min.y])
     }
+    pub fn depth(&self, d: &Draw) -> f32 {
+        ((d.bounds[0] + d.bounds[1]) * 0.5 - self.eye).dot(self.forward)
+    }
     pub fn submitted(&self, d: &Draw) -> bool {
         d.visible && d.layers & self.mask != 0 && self.project(d).is_ok()
     }
@@ -176,7 +183,7 @@ impl Lens {
         if d.layers & self.mask == 0 {
             return Reason::LayerMismatch;
         }
-        let [x, y, w, h] = match rect {
+        let [_, _, w, h] = match rect {
             Ok(r) => r,
             Err(r) => return r,
         };
@@ -186,16 +193,21 @@ impl Lens {
         if !d.mapped() {
             return Reason::NotSubmitted;
         }
-        let tint = d.vertices.iter().map(|v| v.tint.w).fold(0., f32::max);
+        let tint = d
+            .geometry
+            .triangles()
+            .flatten()
+            .map(|v| v.tint.w)
+            .fold(0., f32::max);
         let threshold = d.surface.threshold();
         if tint <= 0. && d.surface.alpha.is_blended() {
             return Reason::MaterialCulledOrTransparent;
         }
-        if d.surface.max_alpha * tint < threshold {
+        if d.max_alpha() * tint < threshold {
             return Reason::AlphaCutoutDiscarded;
         }
         if d.surface.cull
-            && d.vertices.as_chunks::<3>().0.iter().all(|t| {
+            && d.geometry.triangles().all(|t| {
                 let p = |i: usize| self.clip.project_point3(t[i].point).truncate();
                 (p(1) - p(0)).perp_dot(p(2) - p(0)) <= 0.
             })
@@ -205,21 +217,101 @@ impl Lens {
         let Some(ids) = ids else {
             return Reason::Visible;
         };
-        let width = self.size.x as usize;
-        for row in y as usize..(y + h).ceil() as usize {
-            let span = row * width + x as usize..row * width + (x + w).ceil() as usize;
-            if ids
-                .get(span)
-                .is_some_and(|s| s.iter().any(|&id| id != 0 && id != d.id))
-            {
-                return Reason::OccludedByDepth;
-            }
-        }
-        if threshold >= 0. && d.surface.image.is_some() {
-            Reason::AlphaCutoutDiscarded
+        // A foreign pixel in a bounding box is insufficient evidence. Require
+        // a covered sample inside a front-facing triangle. For textured masks
+        // the ID buffer alone cannot prove the target survived its alpha test.
+        if (threshold < 0. || d.surface.image.is_none()) && self.overlaps(d, ids) {
+            Reason::OccludedByDepth
         } else {
             Reason::NotSubmitted
         }
+    }
+    fn overlaps(&self, d: &Draw, ids: &[u32]) -> bool {
+        d.geometry.triangles().any(|tri| {
+            let clip = tri.map(|v| self.clip * v.point.extend(1.));
+            if clip.iter().any(|p| p.w <= 0.) {
+                return false;
+            }
+            let ndc = clip.map(|p| p.truncate() / p.w);
+            let [a, b, c] =
+                ndc.map(|p| (p.truncate() * Vec2::new(0.5, -0.5) + Vec2::splat(0.5)) * self.size);
+            let area = (b - a).perp_dot(c - a);
+            if area == 0. || (d.surface.cull && area > 0.) {
+                return false;
+            }
+            let lo = a.min(b).min(c).max(Vec2::ZERO);
+            let hi = a.max(b).max(c).min(self.size).ceil();
+            for y in lo.y as usize..hi.y as usize {
+                for x in lo.x as usize..hi.x as usize {
+                    let id = ids[y * self.size.x as usize + x];
+                    if id == 0 || id == d.id {
+                        continue;
+                    }
+                    let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let u = (b - p).perp_dot(c - p) / area;
+                    let v = (c - p).perp_dot(a - p) / area;
+                    let w = 1. - u - v;
+                    if u.min(v).min(w) > 0.
+                        && (0.0..=1.0).contains(&(u * ndc[0].z + v * ndc[1].z + w * ndc[2].z))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+    }
+}
+
+impl Draw {
+    fn max_alpha(&self) -> f32 {
+        let Some(image) = self.surface.image.as_ref().filter(|_| {
+            matches!(
+                self.kind,
+                crate::SomDrawKind::Sprite2d | crate::SomDrawKind::Tilemap2d
+            )
+        }) else {
+            return self.surface.max_alpha;
+        };
+        let mut lo = Vec2::ONE;
+        let mut hi = Vec2::ZERO;
+        for v in self.geometry.triangles().flatten() {
+            lo = lo.min(v.uv);
+            hi = hi.max(v.uv);
+        }
+        if lo.min_element() < 0. || hi.max_element() > 1. || (lo == Vec2::ZERO && hi == Vec2::ONE) {
+            return self.surface.max_alpha;
+        }
+        let extent = image.extent();
+        let size = Vec2::new(extent.width as f32, extent.height as f32);
+        let start = (lo * size).floor();
+        let end = (hi * size).ceil();
+        let mut alpha = 0;
+        for y in start.y as usize..end.y as usize {
+            let offset = y * extent.width as usize;
+            let span =
+                &image.pixels()[4 * (offset + start.x as usize)..4 * (offset + end.x as usize)];
+            for pixel in span.as_chunks::<4>().0 {
+                alpha = alpha.max(pixel[3]);
+            }
+        }
+        f32::from(alpha) / 255.
+    }
+
+    fn encloses(&self, eye: Vec3) -> bool {
+        if !eye.cmpgt(self.bounds[0]).all() || !eye.cmplt(self.bounds[1]).all() {
+            return false;
+        }
+        // Oriented solid angle is +/- 4 pi inside a closed, consistently wound shell.
+        let angle: f64 = self
+            .geometry
+            .triangles()
+            .map(|tri| {
+                let [a, b, c] = tri.map(|v| (v.point - eye).as_dvec3().normalize_or_zero());
+                2. * a.dot(b.cross(c)).atan2(1. + a.dot(b) + b.dot(c) + c.dot(a))
+            })
+            .sum();
+        (angle.abs() - 4. * std::f64::consts::PI).abs() < 1e-5
     }
 }
 
@@ -233,7 +325,11 @@ pub fn diagnose_why_invisible(
     target_uuids: &[String],
 ) -> Vec<WhyInvisibleReport> {
     let lens = Lens::new(camera);
-    let area = u64::from(camera.width) * u64::from(camera.height);
+    let area = (camera.width as usize)
+        .checked_mul(camera.height as usize)
+        .filter(|&n| n != 0);
+    let invalid_ids = som_ids.is_some_and(|ids| Some(ids.len()) != area);
+    let som_ids = som_ids.filter(|_| !invalid_ids);
     let mut counts = BTreeMap::<u32, u64>::new();
     for &id in som_ids.unwrap_or_default() {
         if id != 0 {
@@ -241,14 +337,16 @@ pub fn diagnose_why_invisible(
         }
     }
     let black_screen = color_rgba.map(|color| {
+        if area.and_then(|n| n.checked_mul(4)) != Some(color.len()) {
+            return Black::InvalidBuffer;
+        }
         let mut submitted = 0;
         let mut inside = false;
         if let Some(l) = lens {
             for d in &snapshot.draws {
                 if l.submitted(d) {
                     submitted += 1;
-                    inside |=
-                        !l.flat && l.eye.cmpge(d.bounds[0]).all() && l.eye.cmple(d.bounds[1]).all();
+                    inside = inside || (!l.flat && d.encloses(l.eye));
                 }
             }
         }
@@ -292,6 +390,8 @@ pub fn diagnose_why_invisible(
             }
             let reasons = if lens.is_none() {
                 vec![Reason::NoActiveCamera]
+            } else if invalid_ids {
+                vec![Reason::InvalidBuffer]
             } else if visible_pixels > 0 || reasons.contains(&Reason::Visible) {
                 vec![Reason::Visible]
             } else if reasons.is_empty() {
@@ -307,7 +407,7 @@ pub fn diagnose_why_invisible(
                 world_bounds_max: bounds.map(|b| b[1].to_array()),
                 screen_rect,
                 visible_pixels,
-                visible_pct: 100. * visible_pixels as f32 / area.max(1) as f32,
+                visible_pct: 100. * visible_pixels as f32 / area.unwrap_or(1) as f32,
                 reasons,
                 black_screen,
             }

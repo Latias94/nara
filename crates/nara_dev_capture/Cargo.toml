@@ -17,7 +17,7 @@ nara_core.workspace = true
 nara_dev_protocol.workspace = true
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
-nara_render_2d = { workspace = true, optional = true, features = ["wgpu", "sprite-render"] }
+nara_render_2d = { workspace = true, optional = true, features = ["wgpu", "sprite-render", "tilemap-source-hydration"] }
 nara_render_3d = { workspace = true, optional = true, features = ["wgpu"] }
 nara_render_core = { workspace = true, optional = true, features = ["wgpu", "image-runtime"] }
 nara_render_data = { workspace = true, optional = true, features = ["runtime"] }
@@ -35,6 +35,9 @@ nara_app.workspace = true
 nara_post_process.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+
+[build-dependencies]
+nara_shader_build = { workspace = true, features = ["wesl"] }
 
 [features]
 default = ["2d", "3d", "ui"]

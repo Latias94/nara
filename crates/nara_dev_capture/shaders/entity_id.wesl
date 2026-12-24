@@ -1,5 +1,5 @@
-// One visibility decision for all diagnostic attachments. Zero is reserved for
-// the background and for visible geometry without a live address.
+// A nonzero token identifies the winning draw until CPU readback resolves it
+// to a stable entity ID. Mask and blend cutoffs apply to every attachment.
 struct Varyings {
     @builtin(position) position: vec4f,
     @location(0) uv: vec2f,
@@ -31,8 +31,8 @@ fn fs(v: Varyings, @builtin(front_facing) front: bool) -> Outputs {
     if (alpha < v.cutoff || (!front && (v.flags & 1u) != 0u)) { discard; }
     let opacity = select(1.0, alpha, (v.flags & 2u) != 0u);
     let straight = select(texel.rgb, texel.rgb / max(texel.a, 0.00001), (v.flags & 4u) != 0u);
+    // Both source-over and additive pipelines consume alpha-weighted RGB.
     let color = vec4f(straight * v.tint.rgb * opacity, opacity);
     let normal = normalize(v.normal) * 0.5 + 0.5;
     return Outputs(color, vec4f(normal, 1.0), v.id);
 }
-
