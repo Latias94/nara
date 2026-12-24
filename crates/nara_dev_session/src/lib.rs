@@ -7,7 +7,7 @@ pub mod catalog;
 pub mod events;
 pub mod ops;
 pub mod probe;
-mod rpc;
+pub mod rpc;
 pub mod spatial;
 
 use std::{
@@ -59,6 +59,8 @@ pub enum DevSessionError {
     StartupTimedOut(SessionReadiness),
     #[error("development control timed out")]
     ControlTimedOut,
+    #[error("development request cancelled, session retired")]
+    Cancelled,
     #[error("development control rejected: {0}")]
     Rejected(String),
     #[error("acquire a mutation lease before requesting this control")]
@@ -110,6 +112,7 @@ pub struct DevSession {
     lease_id: Option<u64>,
     connected: bool,
     inbox: rpc::Inbox,
+    last_runtime_dropped: u64,
 }
 
 impl DevSession {
@@ -159,6 +162,7 @@ impl DevSession {
             lease_id: None,
             connected: false,
             inbox: rpc::Inbox::default(),
+            last_runtime_dropped: 0,
         };
         session.wait_ready(started, spec.startup_timeout)?;
         Ok(session)
@@ -427,7 +431,10 @@ impl DevSession {
                 break;
             };
             if frame.topic != TOPIC_CONTROL {
-                if self.inbox.accept(frame, rpc_sequence) {
+                if self
+                    .inbox
+                    .accept(frame, rpc_sequence, &mut self.last_runtime_dropped)
+                {
                     break;
                 }
                 continue;

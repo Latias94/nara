@@ -1,13 +1,21 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use nara_core::{Affine2, Affine3A, EntityUuid, Quat, Vec2, Vec3};
+use nara_dev_protocol::spatial_eval::{
+    RouteBodyContact, RouteHit, RoutePhysicsProbe, SIGHTLINE_TARGET_EPSILON,
+};
 use nara_physics::RigidBodyMode;
 use nara_physics2d::stateless::{StaticQueryFilter, StaticRayHit, StaticShapeContacts};
+use nara_physics3d::{
+    Collider3d, PhysicsPose3d,
+    stateless::{StaticCollisionScene, rapier::prelude::Collider, shape_collider},
+};
 use nara_reflect::{ComponentTypeId, Schema};
 use nara_scene::{
     authoring::{SceneEntity, SpatialUnresolvedPrefab},
     spatial::{GlobalTransform, Transform},
 };
+use std::cell::RefCell;
 
 use super::{
     Diagnostic, DiagnosticSeverity, InspectError, SpatialScene,
@@ -556,10 +564,6 @@ pub(super) fn diagnose(
 ) -> Result<SpatialQueryResult, InspectError> {
     use super::SpatialQuerySpec;
     use nara_dev_session::spatial::{Projection, route_clearance};
-    use nara_physics3d::{
-        Collider3d, PhysicsPose3d,
-        stateless::{StaticCollisionScene, shape_collider},
-    };
     use nara_scene::components::{CameraKind, CameraSource};
     let frames = world_frames(scene);
     let mut geometry = gather_3d(scene, &frames, meshes, diagnostics);
@@ -596,56 +600,32 @@ pub(super) fn diagnose(
             .transpose()
     };
     if let SpatialQuerySpec::RouteClearance(q) = spec {
-        let half_height = q.agent_height * 0.5;
-        let body = Collider3d::CylinderY {
-            half_height,
-            radius: q.foot_radius,
+        // Entity exclusions were applied before assigning stable collider indices.
+        let probe = OfflineProbe {
+            world: &world,
+            parts: &parts,
+            stop: RefCell::new(stop),
+            error: RefCell::new(None),
         };
-        return route_clearance(
-            q,
-            |pos, d| {
-                if stop() {
-                    return Err(error("Route query interrupted"));
-                }
-                ray(Vec3::from_array(pos), Vec3::Y * d.signum(), d.abs(), None)
-            },
-            |pos| {
-                let pose = PhysicsPose3d::new(
-                    Vec3::from_array(pos) + Vec3::Y * half_height,
-                    Quat::IDENTITY,
-                );
-                let c = shape_collider(&body, pose).map_err(|e| query_failure(scene, e))?;
-                let hits = world
-                    .shape_contacts(c.shape(), *c.position(), 0., query_filter(&[]))
-                    .map_err(|e| query_failure(scene, e))?;
-                if !hits.unsupported_ids.is_empty() {
-                    return Err(error("Unsupported body contact"));
-                }
-                hits.contacts
-                    .into_iter()
-                    .map(|hit| {
-                        Ok((
-                            owner(scene, &parts, hit.id)?.to_string(),
-                            hit.penetration_depth,
-                        ))
-                    })
-                    .collect()
-            },
-            error,
-        )
-        .map(SpatialQueryResult::RouteClearance);
+        let report = route_clearance(q, &probe).map_err(|e| error(&e))?;
+        return match probe.error.into_inner() {
+            Some(e) => Err(error(&e)),
+            None => Ok(SpatialQueryResult::RouteClearance(report)),
+        };
     }
     let SpatialQuerySpec::CameraSightline(q) = spec else {
         unreachable!()
     };
     let (row, camera) = rows
         .iter()
-        .find_map(|row| {
+        .filter_map(|row| {
             let c = row.typed::<CameraSource>().ok()??;
-            (c.pipeline == CameraKind::Pbr3d
+            (c.enabled
+                && c.pipeline == CameraKind::Pbr3d
                 && q.camera_name.as_ref().is_none_or(|name| *name == row.name))
             .then_some((row, c))
         })
+        .min_by_key(|(_, c)| c.order)
         .ok_or_else(|| error("3D camera unavailable"))?;
     let frame = |id| {
         frames
@@ -668,7 +648,7 @@ pub(super) fn diagnose(
         fov_y: camera.fov_y,
         ortho_height: camera.orthographic_height.map(|h| h / camera.zoom),
         near: camera.near,
-        far: camera.far,
+        far: camera.far.or(camera.orthographic_height.map(|_| 1000.)),
     };
     projection
         .sightline(
@@ -678,11 +658,107 @@ pub(super) fn diagnose(
             |origin, point, key| {
                 let origin = eye + pose.rotation * Vec3::from_array(origin);
                 let dir = Vec3::from_array(point) - origin;
-                if dir.length() <= 0.0001 {
+                if dir.length() <= SIGHTLINE_TARGET_EPSILON {
                     return Ok(None);
                 }
-                ray(origin, dir, dir.length() - 0.0001, Some(resolve(key)?))
+                ray(
+                    origin,
+                    dir,
+                    dir.length() - SIGHTLINE_TARGET_EPSILON,
+                    Some(resolve(key)?),
+                )
             },
         )
         .map(SpatialQueryResult::CameraSightline)
 }
+
+// The protocol probe is infallible. Preserve the first geometry error and skip later work.
+struct OfflineProbe<'a> {
+    world: &'a StaticCollisionScene,
+    parts: &'a StaticParts<'a, Collider>,
+    stop: RefCell<&'a mut dyn FnMut() -> bool>,
+    error: RefCell<Option<String>>,
+}
+impl OfflineProbe<'_> {
+    fn checked<T>(&self, result: Result<T, impl ToString>) -> Option<T> {
+        result
+            .map_err(|e| self.error.replace(Some(e.to_string())))
+            .ok()
+    }
+    fn ray(&self, origin: Vec3, dir: Vec3, d: f32, skip: &[u128]) -> Option<RouteHit<usize>> {
+        if self.error.borrow().is_some() {
+            return None;
+        }
+        if self.stop.borrow_mut()() {
+            self.error.replace(Some("Route query interrupted".into()));
+            return None;
+        }
+        let hit = self.checked(self.world.cast_ray(origin, dir, d, query_filter(skip)))??;
+        Some(RouteHit {
+            hit_id: hit.id as usize,
+            entity_label: self.parts.owner(hit.id).map(|id| id.to_string()),
+            distance: hit.distance,
+        })
+    }
+}
+impl RoutePhysicsProbe for OfflineProbe<'_> {
+    type HitId = usize;
+    fn raycast_down(&self, o: Vec3, d: f32, _: &[String]) -> Option<RouteHit<usize>> {
+        self.ray(o, -Vec3::Y, d, &[])
+    }
+    fn raycast_up(
+        &self,
+        o: Vec3,
+        d: f32,
+        _: &[String],
+        exclude: Option<&usize>,
+    ) -> Option<RouteHit<usize>> {
+        self.ray(o, Vec3::Y, d, exclude.map(|&id| id as u128).as_slice())
+    }
+    fn body_contacts(
+        &self,
+        [x, z]: [f32; 2],
+        bottom: f32,
+        top: f32,
+        radius: f32,
+        _: &[String],
+        exclude: &[usize],
+    ) -> Vec<RouteBodyContact<usize>> {
+        if self.error.borrow().is_some() {
+            return vec![];
+        }
+        let body = Collider3d::CylinderY {
+            half_height: (top - bottom) * 0.5,
+            radius,
+        };
+        let pose = PhysicsPose3d::new(Vec3::new(x, (top + bottom) * 0.5, z), Quat::IDENTITY);
+        let Some(c) = self.checked(shape_collider(&body, pose)) else {
+            return vec![];
+        };
+        let skip = exclude.iter().map(|&id| id as u128).collect::<Vec<_>>();
+        let Some(hits) = self.checked(self.world.shape_contacts(
+            c.shape(),
+            *c.position(),
+            0.,
+            query_filter(&skip),
+        )) else {
+            return vec![];
+        };
+        if !hits.unsupported_ids.is_empty() {
+            self.error.replace(Some("Unsupported body contact".into()));
+            return vec![];
+        }
+        hits.contacts
+            .into_iter()
+            .map(|hit| RouteBodyContact {
+                hit_id: hit.id as usize,
+                entity_label: self.parts.owner(hit.id).map(|id| id.to_string()),
+                penetration: hit.penetration_depth,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/route_probe.rs"]
+mod route_probe;

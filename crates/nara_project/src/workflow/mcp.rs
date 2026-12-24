@@ -117,98 +117,46 @@ pub fn serve_io(
             let mut deferred = VecDeque::<IncomingCall>::new();
             let mut input_open = true;
             while !shutdown.0.load(Ordering::Relaxed) {
-                if let Some(job) = active.as_mut() {
-                    if let Ok(finished) = job.done.try_recv() {
-                        let job = active.take().unwrap();
-                        if let Some(handle) = job.handle {
-                            let _ = handle.join();
+                let incoming = if let Some(job) = &active {
+                    let wait = Duration::from_millis(10);
+                    let poll = if input_open { Duration::ZERO } else { wait };
+                    match job.done.recv_timeout(poll) {
+                        Ok(finished) => {
+                            let job = active.take().unwrap();
+                            let _ = job.handle.join();
+                            let mut bytes = Vec::new();
+                            session.complete_in_flight(job.meta, finished, &mut bytes)?;
+                            if reply.send(Reply::Encoded(bytes)).is_err() {
+                                break;
+                            }
+                            continue;
                         }
-                        let mut bytes = Vec::new();
-                        session.complete_in_flight(job.meta, finished, &mut bytes)?;
-                        if !bytes.is_empty() && reply.send(Reply::Encoded(bytes)).is_err() {
-                            break;
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(io::Error::other("MCP worker exited without replying"));
                         }
-                        continue;
+                        Err(mpsc::RecvTimeoutError::Timeout) if !input_open => continue,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
-                    if input_open {
-                        match receive.recv_timeout(Duration::from_millis(10)) {
-                            Ok(incoming) => {
-                                if is_fast_control_call(&incoming.0) {
-                                    let cancels_sync = incoming.0.as_ref().is_ok_and(|call| {
-                                        call.method == "tools/call"
-                                            && call.params.as_ref().is_some_and(|p| {
-                                                p["name"] == "nara_session"
-                                                    && matches!(
-                                                        p["arguments"]["op"].as_str(),
-                                                        Some("stop")
-                                                    )
-                                                    || (p["name"] == "nara_session"
-                                                        && p["arguments"]["op"] == "cancel"
-                                                        && p["arguments"]["op_id"].is_null())
-                                            })
-                                    });
-                                    if cancels_sync {
-                                        job.cancelled.store(true, Ordering::Release);
-                                    }
-                                    let mut bytes = Vec::new();
-                                    match incoming.0 {
-                                        Ok(call) => session.handle(
-                                            call,
-                                            &incoming.1,
-                                            &shutdown.0,
-                                            &mut bytes,
-                                        )?,
-                                        Err(error) => {
-                                            rpc::send_error(&mut bytes, &Value::Null, error)?
-                                        }
-                                    }
-                                    if !bytes.is_empty()
-                                        && reply.send(Reply::Encoded(bytes)).is_err()
-                                    {
-                                        break;
-                                    }
-                                } else {
-                                    deferred.push_back(incoming);
-                                }
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(mpsc::RecvTimeoutError::Disconnected) => input_open = false,
+                    match receive.recv_timeout(wait) {
+                        Ok(incoming) if is_fast_control_call(&incoming.0) => incoming,
+                        Ok(other) => {
+                            deferred.push_back(other);
+                            continue;
                         }
-                    } else {
-                        match job.done.recv_timeout(Duration::from_millis(10)) {
-                            Ok(finished) => {
-                                let job = active.take().unwrap();
-                                if let Some(handle) = job.handle {
-                                    let _ = handle.join();
-                                }
-                                let mut bytes = Vec::new();
-                                session.complete_in_flight(job.meta, finished, &mut bytes)?;
-                                if !bytes.is_empty() && reply.send(Reply::Encoded(bytes)).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                let job = active.take().unwrap();
-                                if let Some(handle) = job.handle {
-                                    let _ = handle.join();
-                                }
-                            }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            input_open = false;
+                            continue;
                         }
                     }
-                    continue;
-                }
-
-                let incoming = if let Some(queued) = deferred.pop_front() {
+                } else if let Some(queued) = deferred.pop_front() {
                     queued
-                } else if input_open {
+                } else {
                     match receive.recv_timeout(Duration::from_millis(100)) {
                         Ok(request) => request,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                } else {
-                    break;
                 };
                 if shutdown.0.load(Ordering::Relaxed) {
                     break;
@@ -216,6 +164,9 @@ pub fn serve_io(
                 let (call, cancelled) = incoming;
                 let mut bytes = Vec::new();
                 match call {
+                    Ok(call) if active.is_some() => {
+                        session.handle(call, &cancelled, &shutdown.0, &mut bytes)?;
+                    }
                     Ok(call) => {
                         active =
                             session.handle_or_spawn(call, &cancelled, &shutdown.0, &mut bytes)?;
@@ -228,9 +179,7 @@ pub fn serve_io(
             }
             if let Some(job) = active.take() {
                 job.cancelled.store(true, Ordering::Release);
-                if let Some(handle) = job.handle {
-                    let _ = handle.join();
-                }
+                let _ = job.handle.join();
             }
             Ok(())
         })?;
@@ -288,14 +237,14 @@ struct InFlightMeta {
 
 enum InFlightResult {
     Tool(ToolOutput),
-    Run(ToolOutput, Option<Box<control::Game>>),
+    Game(ToolOutput, u64, Option<Box<control::Game>>),
 }
 
 struct InFlightCall {
     meta: InFlightMeta,
     cancelled: Arc<AtomicBool>,
     done: mpsc::Receiver<InFlightResult>,
-    handle: Option<thread::JoinHandle<()>>,
+    handle: thread::JoinHandle<()>,
 }
 
 fn is_fast_control_call(call: &Result<Call, RpcError>) -> bool {
@@ -499,8 +448,8 @@ struct Session<'a> {
     cooldowns: BTreeMap<&'static str, ToolCooldown>,
     ops: BackgroundOpManager,
     spool: EventSpool,
-    recovered: Vec<super::events::EventRecord>,
     workers: Arc<AtomicUsize>,
+    worker_cancel: Option<Arc<AtomicBool>>,
     managed: control::Managed,
     edits: editor::Transactions,
 }
@@ -554,7 +503,7 @@ impl Session<'_> {
             let valid_detail = detail.is_null() || detail == "summary" || detail == "focused";
             let is_async = parsed.arguments.get("async") == Some(&json!(true));
             let slow_sync = valid_detail
-                && !is_async
+                && (!is_async || matches!(parsed.tool, Tool::Run | Tool::Sync))
                 && parsed.arguments.is_object()
                 && parsed
                     .tool
@@ -564,71 +513,58 @@ impl Session<'_> {
             if slow_sync {
                 let id = call.id.clone().unwrap();
                 let cap = rpc::response_cap(detail == "focused");
-                if parsed.tool == Tool::Run {
-                    let Some(mut game) = self.take_active_game() else {
+                let tool = parsed.tool;
+                let _ = tools::take(&mut parsed.arguments, "async");
+                let cancel_flag = Arc::clone(cancelled);
+                let shutdown_flag = Arc::clone(shutdown);
+                let (tx, rx) = mpsc::sync_channel(1);
+                let mut meta = InFlightMeta {
+                    id,
+                    tool,
+                    cap,
+                    fingerprint: None,
+                    channel: None,
+                };
+                let handle = if matches!(tool, Tool::Run | Tool::Sync) {
+                    let Some((game, generation, stop)) = self.take_active_game(cancelled) else {
                         let result = control::inactive();
                         self.record_outcome(parsed.tool, &parsed.arguments, &result);
-                        rpc::send_tool(output, &id, parsed.tool, &result, &self.ops, cap)?;
+                        rpc::send_tool(output, &meta.id, tool, &result, &self.ops, cap)?;
                         return Ok(None);
                     };
-                    let args = parsed.arguments;
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    let handle = thread::Builder::new()
-                        .name("nara-mcp-run".into())
+                    thread::Builder::new()
+                        .name(tool.name().into())
                         .spawn(move || {
-                            let (out, dead) = control::execute_game_run(&mut game, &args);
-                            let _ =
-                                tx.send(InFlightResult::Run(out, (!dead).then(|| Box::new(game))));
-                        })
-                        .ok();
-                    if handle.is_some() {
-                        return Ok(Some(InFlightCall {
-                            meta: InFlightMeta {
-                                id,
-                                tool: parsed.tool,
-                                cap,
-                                fingerprint: None,
-                                channel: None,
-                            },
-                            cancelled: Arc::clone(cancelled),
-                            done: rx,
-                            handle,
-                        }));
-                    }
+                            let (out, dead) =
+                                control::execute_game_rpc(&game, tool, &parsed.arguments, || {
+                                    stop.load(Ordering::Acquire)
+                                        || cancel_flag.load(Ordering::Acquire)
+                                        || shutdown_flag.load(Ordering::Acquire)
+                                });
+                            let _ = tx.send(InFlightResult::Game(
+                                out,
+                                generation,
+                                (!dead).then(|| Box::new(game)),
+                            ));
+                        })?
                 } else {
-                    let _ = tools::take(&mut parsed.arguments, "async");
-                    let name = parsed.tool.name();
-                    let mut hasher = DefaultHasher::new();
-                    parsed.arguments.hash(&mut hasher);
-                    let fingerprint = hasher.finish();
-                    let previous = self.cooldowns.get(name);
-                    if let Some(previous) = previous.filter(|p| p.arguments == fingerprint)
-                        && let Some(delay) =
-                            previous.retry_at.checked_duration_since(Instant::now())
-                    {
-                        let millis = (delay.as_millis() + 1) as u64;
-                        let mut result = ToolOutput::failed(super::diagnostics::Diagnostic::error(
-                            "nara.mcp.infrastructure_cooldown",
-                            "mcp",
-                            format!(
-                                "{name} can retry in {millis} ms after repeated infrastructure failures."
-                            ),
-                        ));
-                        result.value["retry_after_ms"] = json!(millis);
-                        rpc::send_tool(output, &id, parsed.tool, &result, &self.ops, cap)?;
-                        return Ok(None);
-                    }
+                    let fingerprint = match self.check_cooldown(tool, &parsed.arguments) {
+                        Ok(key) => key,
+                        Err(result) => {
+                            rpc::send_tool(output, &meta.id, tool, &result, &self.ops, cap)?;
+                            return Ok(None);
+                        }
+                    };
                     let channel = event_channel(parsed.tool, &parsed.arguments);
                     let project = self.project.to_path_buf();
                     let options = *self.options;
                     let editor_dir = self.editor_ipc_dir.map(Path::to_path_buf);
                     let spool = self.spool.clone();
-                    let cancel_flag = Arc::clone(cancelled);
-                    let shutdown_flag = Arc::clone(shutdown);
-                    let tool = parsed.tool;
+                    self.worker_cancel = Some(cancelled.clone());
+                    meta.channel = channel;
+                    meta.fingerprint = Some(fingerprint);
                     let args = parsed.arguments;
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    let handle = thread::Builder::new()
+                    thread::Builder::new()
                         .name("nara-mcp-tool".into())
                         .spawn(move || {
                             let mut tc = ToolControl::new(&cancel_flag, TOOL_TIMEOUT);
@@ -637,23 +573,14 @@ impl Session<'_> {
                             let out =
                                 tool.execute(&project, &options, editor_dir.as_deref(), args, &tc);
                             let _ = tx.send(InFlightResult::Tool(out));
-                        })
-                        .ok();
-                    if handle.is_some() {
-                        return Ok(Some(InFlightCall {
-                            meta: InFlightMeta {
-                                id,
-                                tool,
-                                cap,
-                                fingerprint: Some(fingerprint),
-                                channel,
-                            },
-                            cancelled: Arc::clone(cancelled),
-                            done: rx,
-                            handle,
-                        }));
-                    }
-                }
+                        })?
+                };
+                return Ok(Some(InFlightCall {
+                    meta,
+                    cancelled: cancelled.clone(),
+                    done: rx,
+                    handle,
+                }));
             }
         }
         self.handle(call, cancelled, shutdown, output)?;
@@ -666,41 +593,15 @@ impl Session<'_> {
         finished: InFlightResult,
         output: &mut impl Write,
     ) -> io::Result<()> {
+        self.worker_cancel = None;
         let result = match finished {
-            InFlightResult::Tool(result) => {
-                if let Some(channel) = meta
-                    .channel
-                    .or_else(|| (!result.ok).then_some(EventChannel::Lifecycle))
-                {
-                    record_outcome(&self.spool, channel, meta.tool.name(), &result);
-                }
-                if let Some(fingerprint) = meta.fingerprint {
-                    let name = meta.tool.name();
-                    let previous = self.cooldowns.get(name);
-                    if result.infrastructure_failure() {
-                        self.cooldowns.insert(
-                            name,
-                            ToolCooldown::record(fingerprint, previous, Instant::now()),
-                        );
-                    } else if previous.is_some_and(|p| p.arguments == fingerprint) {
-                        self.cooldowns.remove(name);
-                    }
-                }
-                result
-            }
-            InFlightResult::Run(result, game) => {
-                self.restore_active_game(game.map(|game| *game));
-                if !result.ok {
-                    record_outcome(
-                        &self.spool,
-                        EventChannel::Lifecycle,
-                        meta.tool.name(),
-                        &result,
-                    );
-                }
+            InFlightResult::Tool(result) => result,
+            InFlightResult::Game(result, generation, game) => {
+                self.restore_active_game(generation, game);
                 result
             }
         };
+        self.finish_call(meta.tool, meta.channel, meta.fingerprint, &result);
         rpc::send_tool(output, &meta.id, meta.tool, &result, &self.ops, meta.cap)
     }
 
@@ -808,6 +709,27 @@ impl Session<'_> {
         }
     }
 
+    fn check_cooldown(&self, tool: Tool, arguments: &Value) -> Result<u64, ToolOutput> {
+        let name = tool.name();
+        let mut hasher = DefaultHasher::new();
+        arguments.hash(&mut hasher);
+        let fingerprint = hasher.finish();
+        let previous = self.cooldowns.get(name);
+        if let Some(previous) = previous.filter(|previous| previous.arguments == fingerprint)
+            && let Some(delay) = previous.retry_at.checked_duration_since(Instant::now())
+        {
+            let millis = (delay.as_millis() + 1) as u64;
+            let mut result = ToolOutput::failed(super::diagnostics::Diagnostic::error(
+                "nara.mcp.infrastructure_cooldown",
+                "mcp",
+                format!("{name} can retry in {millis} ms after repeated infrastructure failures."),
+            ));
+            result.value["retry_after_ms"] = json!(millis);
+            return Err(result);
+        }
+        Ok(fingerprint)
+    }
+
     fn call_tool(
         &mut self,
         tool: Tool,
@@ -895,23 +817,10 @@ impl Session<'_> {
                 )
             });
         }
-        let name = tool.name();
-        let mut hasher = DefaultHasher::new();
-        arguments.hash(&mut hasher);
-        let fingerprint = hasher.finish();
-        let previous = self.cooldowns.get(name);
-        if let Some(previous) = previous.filter(|previous| previous.arguments == fingerprint)
-            && let Some(delay) = previous.retry_at.checked_duration_since(Instant::now())
-        {
-            let millis = (delay.as_millis() + 1) as u64;
-            let mut result = ToolOutput::failed(super::diagnostics::Diagnostic::error(
-                "nara.mcp.infrastructure_cooldown",
-                "mcp",
-                format!("{name} can retry in {millis} ms after repeated infrastructure failures."),
-            ));
-            result.value["retry_after_ms"] = json!(millis);
-            return result;
-        }
+        let fingerprint = match self.check_cooldown(tool, &arguments) {
+            Ok(key) => key,
+            Err(result) => return result,
+        };
         let channel = event_channel(tool, &arguments);
         let tool_control = ToolControl {
             events: Some(&self.spool),
@@ -929,9 +838,24 @@ impl Session<'_> {
             arguments,
             &tool_control,
         );
+        self.finish_call(tool, channel, Some(fingerprint), &result);
+        result
+    }
+    fn finish_call(
+        &mut self,
+        tool: Tool,
+        channel: Option<EventChannel>,
+        fingerprint: Option<u64>,
+        result: &ToolOutput,
+    ) {
         if let Some(channel) = channel.or_else(|| (!result.ok).then_some(EventChannel::Lifecycle)) {
-            record_outcome(&self.spool, channel, tool.name(), &result);
+            record_outcome(&self.spool, channel, tool.name(), result);
         }
+        let Some(fingerprint) = fingerprint else {
+            return;
+        };
+        let name = tool.name();
+        let previous = self.cooldowns.get(name);
         if result.infrastructure_failure() {
             self.cooldowns.insert(
                 name,
@@ -940,7 +864,6 @@ impl Session<'_> {
         } else if previous.is_some_and(|previous| previous.arguments == fingerprint) {
             self.cooldowns.remove(name);
         }
-        result
     }
 }
 
@@ -1002,10 +925,7 @@ fn should_run_non_blocking(tool: Tool, args: &Value, options: &McpOptions) -> bo
         Tool::Capture => matches!(args["mode"].as_str(), Some("offline" | "ui_preview")),
         Tool::Verify => !matches!(args["suite"].as_str(), Some("check")),
         Tool::Checkpoint => args["op"] == "replay",
-        Tool::Run => matches!(
-            args["op"].as_str(),
-            Some("step_fixed" | "step_until" | "host_frame")
-        ),
+        Tool::Run | Tool::Sync => true,
         Tool::Observe => options.editor_ipc,
         Tool::Edit => args["op"] == "submit_proposal" || args.get("proposal_id").is_some(),
         Tool::Patch => args.get("proposal").is_some(),

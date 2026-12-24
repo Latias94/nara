@@ -1,6 +1,9 @@
 use super::*;
 use nara_dev_protocol::{
-    dev_channel::{DevChannelClient, DevControlEvent, SessionReadiness, TOPIC_CONTROL},
+    dev_channel::{
+        DevChannelClient, DevControlCommand, DevControlEvent, DevControlRequest, SessionReadiness,
+        TOPIC_CONTROL,
+    },
     session_rpc::*,
 };
 
@@ -28,16 +31,23 @@ fn managed_peer() {
             continue;
         };
         if frame.topic == TOPIC_CONTROL {
-            let stop = frame.sequence != 1;
-            let event = if stop {
-                DevControlEvent::Stopped
-            } else {
-                DevControlEvent::LeaseGranted { lease_id: 8 }
+            let request = DevControlRequest::from_frame(&frame).unwrap();
+            let event = match request.command {
+                DevControlCommand::AcquireLease { .. } => {
+                    DevControlEvent::LeaseGranted { lease_id: 8 }
+                }
+                DevControlCommand::Stop => {
+                    assert_eq!(request.lease_id, Some(8));
+                    DevControlEvent::Stopped
+                }
+                other => panic!("unexpected control {other:?}"),
             };
+            let stop = event == DevControlEvent::Stopped;
             peer.sender()
                 .send_frame(event.into_frame(frame.sequence))
                 .unwrap();
             if stop {
+                fs::write("stopped", "").unwrap();
                 peer.flush(Duration::from_secs(1)).unwrap();
                 return;
             }
@@ -58,6 +68,10 @@ fn managed_peer() {
             }
             SessionRpcRequest::Run(q) => {
                 assert_eq!(q.lease_id, 8);
+                if matches!(q.op, RunOp::StepFixed { .. }) {
+                    fs::write("waiting", "").unwrap();
+                    continue;
+                }
                 SessionRpcResponse::Run(RunResponse {
                     stamp,
                     ticks_executed: 3,
@@ -68,12 +82,19 @@ fn managed_peer() {
                 })
             }
             SessionRpcRequest::Sync(q) => {
-                assert_eq!(q.paths, ["a"]);
+                if q.paths == ["wait"] {
+                    fs::write("waiting", "").unwrap();
+                    continue;
+                }
                 SessionRpcResponse::Sync(ReloadSyncReceipt {
                     request_id: 11,
                     target_stage: q.target_stage,
                     reached_stage: Some(q.target_stage),
-                    status: ReloadSyncStatus::Ok,
+                    status: if q.paths.is_empty() {
+                        ReloadSyncStatus::TimedOut
+                    } else {
+                        ReloadSyncStatus::Ok
+                    },
                     reason: None,
                     input_generation: 8,
                     products: vec![],
@@ -85,7 +106,11 @@ fn managed_peer() {
             SessionRpcRequest::Checkpoint(q) => {
                 SessionRpcResponse::Checkpoint(CheckpointResponse {
                     stamp,
-                    status: CheckpointOutcomeStatus::Captured,
+                    status: if matches!(q.op, CheckpointOp::Rollback { .. }) {
+                        CheckpointOutcomeStatus::Rejected
+                    } else {
+                        CheckpointOutcomeStatus::Captured
+                    },
                     checkpoint_id: q.lease_id,
                     admission: Default::default(),
                     reason: None,
@@ -96,7 +121,11 @@ fn managed_peer() {
                 assert!(matches!(q.op, PatchOp::LookupOp { .. }));
                 SessionRpcResponse::Patch(PatchResponse {
                     stamp,
-                    status: PatchOutcomeStatus::Recorded,
+                    status: if matches!(q.op,PatchOp::LookupOp{key} if key.op_id==4) {
+                        PatchOutcomeStatus::Rejected
+                    } else {
+                        PatchOutcomeStatus::Recorded
+                    },
                     committed_prefix: 1,
                     failed_index: None,
                     error: None,
@@ -117,32 +146,7 @@ fn managed_tools_prefer_game_unless_editor_is_explicit() {
         trusted: true,
         editor_ipc: true,
     };
-    let mut session = Session::new(root.path(), &options, None);
-    let mode = DevLaunchMode::Headless;
-    let executable = std::env::current_exe().unwrap();
-    let mut host = DevSession::spawn(DevSessionSpec {
-        executable: executable.clone(),
-        args: vec![
-            "--exact".into(),
-            "workflow::mcp::control::managed_rpc::managed_peer".into(),
-        ],
-        working_dir: root.path().to_owned(),
-        launch: DevLaunchConfig::new(mode),
-        startup_timeout: Duration::from_secs(10),
-        extra_env: vec![("NARA_MANAGED_PEER".into(), "1".into())],
-    })
-    .unwrap();
-    host.acquire_mutation_lease("mcp").unwrap();
-    let host = Arc::new(std::sync::Mutex::new(host));
-    session.spool.bind_session(&host);
-    session.managed.active = Some(Game {
-        host,
-        spool: session.spool.clone(),
-        mode,
-        executable,
-        artifacts: Arc::new(tempfile::tempdir().unwrap()),
-        paused: false,
-    });
+    let mut session = managed(root.path(), &options);
     let cancelled = AtomicBool::new(false);
     let control = ToolControl::new(&cancelled, TOOL_TIMEOUT);
     for (tool, args, key, value) in [
@@ -205,4 +209,186 @@ fn managed_tools_prefer_game_unless_editor_is_explicit() {
             .to_string()
             .contains("Unknown observation view")
     );
+}
+
+fn managed<'a>(root: &'a Path, options: &'a McpOptions) -> Session<'a> {
+    let mut session = Session::new(root, options, None);
+    let mode = DevLaunchMode::Headless;
+    let executable = std::env::current_exe().unwrap();
+    let mut host = DevSession::spawn(DevSessionSpec {
+        executable: executable.clone(),
+        args: vec![
+            "--exact".into(),
+            "workflow::mcp::control::managed_rpc::managed_peer".into(),
+        ],
+        working_dir: root.to_owned(),
+        launch: DevLaunchConfig::new(mode),
+        startup_timeout: Duration::from_secs(10),
+        extra_env: vec![("NARA_MANAGED_PEER".into(), "1".into())],
+    })
+    .unwrap();
+    host.acquire_mutation_lease("mcp").unwrap();
+    let host = Arc::new(std::sync::Mutex::new(host));
+    session.spool.bind_session(&host);
+    session.managed.active = Some(Game {
+        host,
+        spool: session.spool.clone(),
+        mode,
+        executable,
+        artifacts: Arc::new(tempfile::tempdir().unwrap()),
+        paused: false,
+    });
+    session.lifecycle = Lifecycle::Ready;
+    session
+}
+
+#[test]
+fn rejected_tools_keep_receipts_and_diagnostics() {
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = managed(root.path(), &options);
+    let flag = AtomicBool::new(false);
+    let control = ToolControl::new(&flag, TOOL_TIMEOUT);
+    for (tool, args, code, field, expected) in [
+        (
+            Tool::Patch,
+            json!({"op":"lookup_op","key":{"session_epoch":1,"caller_id":2,"op_id":4}}),
+            "nara.patch.rejected",
+            "committed_prefix",
+            1,
+        ),
+        (
+            Tool::Checkpoint,
+            json!({"op":"rollback","checkpoint_id":8}),
+            "nara.checkpoint.rejected",
+            "checkpoint_id",
+            8,
+        ),
+        (
+            Tool::Sync,
+            json!({"stage":"presented"}),
+            "nara.sync.timed_out",
+            "request_id",
+            11,
+        ),
+    ] {
+        let output = session.call_tool(tool, args, &control);
+        assert!(
+            !output.ok && output.value["ok"] == false,
+            "{}",
+            output.value
+        );
+        assert_eq!(output.value[field], expected);
+        assert_eq!(output.value["diagnostics"][0]["code"], code);
+    }
+}
+
+#[test]
+fn pending_run_and_sync_serve_fast_controls_and_never_restore_stopped_games() {
+    use super::super::{is_fast_control_call, rpc::Call};
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    for (name, args, op, race) in [
+        (
+            "nara_run",
+            json!({"op":"step_fixed","ticks":500}),
+            "stop",
+            false,
+        ),
+        (
+            "nara_sync",
+            json!({"stage":"presented","paths":["wait"],"timeout_ms":60000}),
+            "cancel",
+            false,
+        ),
+        (
+            "nara_sync",
+            json!({"stage":"presented","paths":["a"]}),
+            "stop",
+            true,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = managed(root.path(), &options);
+        let call = |name: &str, args: Value| {
+            Call::parse(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).ok().unwrap()
+        };
+        let cancel = Arc::default();
+        let shutdown = Arc::default();
+        let job = session
+            .handle_or_spawn(call(name, args), &cancel, &shutdown, &mut vec![])
+            .unwrap()
+            .expect("worker");
+        let wait_for = |file: &str| {
+            let start = Instant::now();
+            while !root.path().join(file).exists() {
+                assert!(start.elapsed() < Duration::from_secs(4), "{file}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        if !race {
+            wait_for("waiting");
+        }
+        let fast = |session: &mut Session<'_>, name: &str, args| {
+            let incoming = Ok(call(name, args));
+            assert!(is_fast_control_call(&incoming));
+            let mut bytes = vec![];
+            session
+                .handle(
+                    incoming.ok().unwrap(),
+                    &AtomicBool::new(false),
+                    &shutdown,
+                    &mut bytes,
+                )
+                .unwrap();
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+        let start = Instant::now();
+        let ping = Call::parse(json!({"jsonrpc":"2.0","method":"ping","id":2}));
+        assert!(is_fast_control_call(&ping));
+        let mut bytes = vec![];
+        session
+            .handle(
+                ping.ok().unwrap(),
+                &AtomicBool::new(false),
+                &shutdown,
+                &mut bytes,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"],
+            json!({})
+        );
+        assert_eq!(
+            fast(&mut session, "nara_session", json!({"op":"status"}))["state"],
+            "busy"
+        );
+        assert!(fast(&mut session, "nara_events", json!({}))["events"].is_array());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        if race {
+            while !job.handle.is_finished() {
+                assert!(start.elapsed() < Duration::from_secs(4));
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(
+            fast(&mut session, "nara_session", json!({"op":op}))["state"],
+            "stopping"
+        );
+        assert!(cancel.load(Ordering::Acquire));
+        let finished = job.done.recv_timeout(Duration::from_secs(4)).unwrap();
+        job.handle.join().unwrap();
+        session
+            .complete_in_flight(job.meta, finished, &mut vec![])
+            .unwrap();
+        wait_for("stopped");
+        assert!(session.managed.active.is_none());
+    }
 }
