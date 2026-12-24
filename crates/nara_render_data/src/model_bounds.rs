@@ -86,7 +86,7 @@ impl ModelBounds3d {
     /// Computes combined rest-pose model-root bounds from a [`ModelAsset`] and a
     /// resolver supplying each referenced primitive's [`MeshAsset`] bounds.
     #[must_use]
-    pub fn from_model_with_mesh_bounds<'a>(
+    pub fn from_model_with_mesh_bounds(
         model: &ModelAsset,
         mut mesh_bounds: impl FnMut(nara_asset::AssetProductRef) -> Option<Aabb3d>,
     ) -> Option<Self> {
