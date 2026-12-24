@@ -1,6 +1,7 @@
 //! Editor Control tools attach to the workspace's authenticated endpoint for each call.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -19,6 +20,116 @@ use crate::workflow::diagnostics::Diagnostic;
 
 use nara_dev_protocol::editor_ipc::EDITOR_IPC_DIR_ENV as DISCOVERY_ENV;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+pub(super) struct Transactions {
+    next: u64,
+    proposals: BTreeMap<u64, Option<SubmitArgs>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransactionArgs {
+    op: TransactionOp,
+    transaction_id: Option<u64>,
+    proposal: Option<SubmitProposalWire>,
+    expected_editor_boot_epoch: Option<u64>,
+    expected_editor_owner_nonce: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TransactionOp {
+    Begin,
+    Stage,
+    Validate,
+    Diff,
+    Status,
+    Commit,
+    Abort,
+}
+
+impl Transactions {
+    pub(super) fn execute(
+        &mut self,
+        project: &Path,
+        editor_dir: Option<&Path>,
+        args: Value,
+    ) -> ToolOutput {
+        super::tools::with_args(args, |args: TransactionArgs| {
+            if matches!(args.op, TransactionOp::Begin) {
+                if self.proposals.len() >= 16 {
+                    return ToolOutput::invalid("Too many open transactions");
+                }
+                self.next += 1;
+                self.proposals.insert(self.next, None);
+                return transaction(self.next, "open");
+            }
+            let Some(id) = args.transaction_id else {
+                return ToolOutput::invalid("Specify a transaction_id");
+            };
+            let Some(staged) = self.proposals.get_mut(&id) else {
+                return ToolOutput::invalid("Unknown transaction_id");
+            };
+            match args.op {
+                TransactionOp::Stage => {
+                    let Some(proposal) = args.proposal else {
+                        return ToolOutput::invalid("Specify a proposal to stage");
+                    };
+                    if let Err(code) = proposal.validate_bounds() {
+                        return Failure::new(code, "Invalid staged proposal bounds").into_output();
+                    }
+                    if args.expected_editor_boot_epoch.is_none()
+                        || args.expected_editor_owner_nonce.is_none()
+                    {
+                        return ToolOutput::invalid(
+                            "Staging a proposal requires the Editor boot epoch and owner nonce",
+                        );
+                    }
+                    *staged = Some(SubmitArgs {
+                        proposal,
+                        expected_editor_boot_epoch: args.expected_editor_boot_epoch,
+                        expected_editor_owner_nonce: args.expected_editor_owner_nonce,
+                    });
+                    transaction(id, "staged")
+                }
+                TransactionOp::Status => {
+                    transaction(id, if staged.is_some() { "staged" } else { "open" })
+                }
+                TransactionOp::Abort => {
+                    self.proposals.remove(&id);
+                    transaction(id, "aborted")
+                }
+                TransactionOp::Begin => unreachable!("Handled above"),
+                op => {
+                    let Some(staged) = staged else {
+                        return ToolOutput::invalid("This transaction has no staged proposal");
+                    };
+                    match op {
+                        TransactionOp::Validate => transaction(id, "validated_bounds"),
+                        TransactionOp::Diff => ToolOutput::report(
+                            &json!({"transaction_id":id,"proposal":staged.proposal}),
+                            &[],
+                        ),
+                        TransactionOp::Commit => {
+                            let mut receipt = submit(project, editor_dir, staged.clone());
+                            if receipt.ok {
+                                self.proposals.remove(&id);
+                            }
+                            receipt.value["transaction_id"] = json!(id);
+                            receipt
+                        }
+                        _ => unreachable!("Handled above"),
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn transaction(id: u64, state: &str) -> ToolOutput {
+    ToolOutput::report(&json!({"transaction_id": id, "state": state}), &[])
+}
 
 pub(super) fn submit(
     project: &Path,
@@ -92,7 +203,12 @@ pub(super) fn status(
     )
 }
 
-pub(super) fn live(project: &Path, editor_ipc_dir: Option<&Path>, args: LiveArgs) -> ToolOutput {
+pub(super) fn live(
+    project: &Path,
+    editor_ipc_dir: Option<&Path>,
+    args: LiveArgs,
+    view: Option<&str>,
+) -> ToolOutput {
     let max_bytes = args.max_bytes.unwrap_or(8 * 1024);
     if !(1..=MAX_LIVE_SNAPSHOT_BYTES).contains(&max_bytes) {
         return Failure::new(
@@ -101,7 +217,7 @@ pub(super) fn live(project: &Path, editor_ipc_dir: Option<&Path>, args: LiveArgs
         )
         .into_output();
     }
-    with_client(
+    let mut output = with_client(
         project,
         editor_ipc_dir,
         args.expected_editor_boot_epoch,
@@ -162,10 +278,36 @@ pub(super) fn live(project: &Path, editor_ipc_dir: Option<&Path>, args: LiveArgs
                 _ => Err(Failure::new(Code::InvalidFrame, "Expected a live snapshot")),
             }
         },
-    )
+    );
+    if let Some(payload) = output.value.get_mut("payload_json") {
+        let snapshot = payload
+            .as_str()
+            .and_then(|payload| serde_json::from_str::<Value>(payload).ok());
+        if let Some(snapshot) = snapshot {
+            let projection = match view {
+                Some(view) if view != "snapshot" => {
+                    let Some(projection) = snapshot.get(view).cloned() else {
+                        let mut error = ToolOutput::unsupported(
+                            "The Editor snapshot has no projection for this view.",
+                        );
+                        for field in ["fence", "editor_boot_epoch", "editor_owner_nonce"] {
+                            error.value[field] = output.value[field].clone();
+                        }
+                        return error;
+                    };
+                    projection
+                }
+                _ => snapshot,
+            };
+            super::tools::take(&mut output.value, "payload_json");
+            output.value["view"] = json!(view.unwrap_or("snapshot"));
+            output.value["projection"] = projection;
+        }
+    }
+    output
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SubmitArgs {
     proposal: SubmitProposalWire,
@@ -354,7 +496,7 @@ impl Failure {
     fn with_receipt(mut self, proposal_id: &str) -> Self {
         self.context = Some(json!({
             "proposal_id": proposal_id,
-            "hint": "Look up this proposal_id using nara_editor_proposal_status and the returned editor_boot_epoch and editor_owner_nonce before deciding whether to resubmit.",
+            "hint": "Look up this proposal_id using nara_read and the returned Editor fence before resubmitting.",
         }));
         self
     }
