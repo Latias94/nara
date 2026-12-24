@@ -1,0 +1,260 @@
+use super::*;
+
+#[cfg(feature = "mesh2d")]
+#[test]
+fn concave_fills_preserve_area_uv_and_color() {
+    let points: Vec<_> = (0..10)
+        .map(|i| Vec2::from_angle(PI * i as f32 / 5.) * if i % 2 == 0 { 2. } else { 0.7 })
+        .collect();
+    let star = Profile2d::from_points(points, true).unwrap();
+    for (mut p, expected) in [(elbow(), 5.), (star, 7. * (PI / 5.).sin())] {
+        for _ in 0..2 {
+            let color = [0.2, 0.4, 0.7, 1.];
+            let mesh = p.to_mesh2d_filled(color).unwrap();
+            assert_eq!(mesh, p.to_mesh2d_filled(color).unwrap());
+            assert_eq!(mesh.indices().len(), 3 * (p.points().len() - 2));
+            let (lo, hi) = p.bounds();
+            for v in mesh.vertices() {
+                assert_eq!(v.color, color);
+                assert_eq!(v.uv, (v.position - lo) / (hi - lo));
+            }
+            let area = mesh
+                .indices()
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|tri| {
+                    let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices()[tri[i] as usize].position);
+                    let a = (b - a).perp_dot(c - a) / 2.;
+                    assert!(a > 0.);
+                    a
+                })
+                .sum::<f32>();
+            assert!((area - p.signed_area().abs()).abs() < 1e-5 && (area - expected).abs() < 1e-5);
+            p.ensure_ccw();
+            assert!(p.is_ccw());
+        }
+    }
+}
+#[cfg(feature = "mesh2d")]
+#[test]
+fn strokes_open_and_closed() {
+    let p = Profile2d::from_points([Vec2::ZERO, Vec2::X, Vec2::ONE], false).unwrap();
+    assert!(p.to_mesh2d_filled([1.; 4]).is_err());
+    for (p, edges) in [(p, 2), (elbow(), 6)] {
+        let mesh = p.to_mesh2d_stroke(0.1, [1.; 4]).unwrap();
+        assert_eq!(mesh.indices().len(), edges * 6);
+        assert_eq!(mesh.vertices().last().unwrap().uv.x, 1.);
+        for (i, v) in mesh.vertices().iter().enumerate() {
+            assert!(v.position.distance(p.points()[(i / 2) % p.points().len()]) <= 0.2);
+        }
+    }
+}
+#[test]
+fn contour_constructors_and_validation() {
+    for p in [
+        Profile2d::rounded_rect(Vec2::new(3., 2.), 1., 6).unwrap(),
+        Profile2d::arch(2., 1., 1., 8).unwrap(),
+        Profile2d::regular_polygon(1., 5).unwrap(),
+    ] {
+        assert!(p.is_ccw());
+        solid(&extrude_profile(&p, 1., true, true).unwrap());
+    }
+    assert!(Profile2d::from_points([Vec2::ZERO, Vec2::ONE, Vec2::Y, Vec2::X], true).is_err());
+    assert!(Profile2d::from_points([Vec2::X, Vec2::X], false).is_err());
+    assert!(Profile2d::arch(1., 1., 1., u32::MAX).is_err());
+}
+#[test]
+fn colored_builder_grid_and_recompute() {
+    let mut m = MeshBuilder3d::new();
+    assert_eq!(m.bounds(), None);
+    m.push_grid(2, 1, |x, y| {
+        let uv = Vec2::new(x as f32, y as f32);
+        Vertex3d {
+            position: uv.extend(0.),
+            normal: Vec3::Z,
+            uv,
+            color: (x == 0).then_some(Vec4::X),
+        }
+    })
+    .unwrap();
+    assert_eq!(m.bounds(), Some((Vec3::ZERO, Vec3::new(2., 1., 0.))));
+    assert_eq!(m.vertices().len(), 6);
+    m.recompute_smooth_normals().unwrap();
+    m.recompute_tangents().unwrap();
+    m.flip_winding();
+    m.recompute_flat_normals().unwrap();
+    assert_eq!(m.vertices().len(), 12);
+    let asset = m.build().unwrap();
+    let a = asset.attributes();
+    assert!(
+        a.normals
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|&v| v == Vec3::NEG_Z)
+    );
+    assert!(
+        a.tangents
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|&v| v == Vec3::X.extend(-1.))
+    );
+    let c = a.colors.as_ref().unwrap();
+    assert!(c.contains(&Vec4::X) && c.contains(&Vec4::ONE));
+}
+#[test]
+fn mirrored_nonuniform_transform_preserves_outside() {
+    let m = beam_between(Vec3::ZERO, Vec3::new(1., 2., 3.), 2., 1., Vec3::Y).unwrap();
+    let mut combined = MeshBuilder3d::new();
+    let scale = Vec3::new(-3., 2., 0.5);
+    combined.append_mesh(&m, Mat4::from_scale(scale)).unwrap();
+    assert!((solid(&combined).1 - 3. * solid(&m).1).abs() < 1e-4);
+    for (src, dst) in m.vertices().iter().zip(combined.vertices()) {
+        assert!((src.normal / scale).normalize().distance(dst.normal) < 1e-5);
+    }
+    combined
+        .append_mesh(&m, Mat4::from_translation(Vec3::splat(20.)))
+        .unwrap();
+    solid(&combined);
+}
+#[test]
+fn projections_and_deformation_are_transactional() {
+    let mut m = beam_between(Vec3::ZERO, Vec3::Z, 2., 2., Vec3::Y).unwrap();
+    uv_project(
+        &mut m,
+        UvProjection::Planar {
+            origin: Vec3::X,
+            axis_u: Vec3::X,
+            axis_v: Vec3::Y,
+            scale: 2.,
+        },
+    )
+    .unwrap();
+    for v in m.vertices() {
+        assert_eq!(v.uv, (v.position - Vec3::X).truncate() * 2.);
+    }
+    uv_project(&mut m, UvProjection::BoxTriplanar { scale: 0.5 }).unwrap();
+    for tri in m.indices().as_chunks::<3>().0 {
+        let [a, b, c] = corners(&m, tri);
+        assert!((b.uv - a.uv).perp_dot(c.uv - a.uv).abs() >= 0.5);
+    }
+    let original = m.clone().build().unwrap();
+    assert!(
+        deform_positions(
+            &mut m,
+            |p, _, _| if p.z > 0. { Vec3::NAN } else { p * 2. },
+            true
+        )
+        .is_err()
+    );
+    assert!(m.transform(Mat4::ZERO).is_err());
+    assert_eq!(m.clone().build().unwrap(), original);
+    deform_positions(&mut m, |p, _, _| p + Vec3::Z * p.x, true).unwrap();
+    solid(&m);
+}
+#[test]
+fn cylinder_projection_unwraps_seam() {
+    let mut m = cylinder_between(Vec3::ZERO, Vec3::Y, 1., 1., 16, false).unwrap();
+    uv_project(
+        &mut m,
+        UvProjection::Cylindrical {
+            center: Vec3::ZERO,
+            axis: Vec3::Y,
+            radius_scale: 1.,
+            height_scale: 2.,
+        },
+    )
+    .unwrap();
+    for tri in m.indices().as_chunks::<3>().0 {
+        let [a, b, c] = corners(&m, tri);
+        assert_eq!(a.uv.y, 2. * a.position.y);
+        assert!((a.uv.x - b.uv.x).abs() < 0.07 && (a.uv.x - c.uv.x).abs() < 0.07);
+    }
+    m.recompute_smooth_normals().unwrap();
+    m.build().unwrap();
+}
+#[test]
+fn scatter_lies_in_source_triangles_and_repeats_bitwise() {
+    let mesh = beam_between(Vec3::ZERO, Vec3::Y, 6., 6., Vec3::Y).unwrap();
+    let run = |seed| {
+        scatter_on_surface(
+            &mesh,
+            100,
+            0.25,
+            seed,
+            ScatterFilter {
+                min_normal_y: 0.95,
+                max_normal_y: 1.,
+            },
+        )
+        .unwrap()
+    };
+    let samples = run(12);
+    assert_eq!(samples.len(), 100);
+    assert_ne!(samples, run(13));
+    let bits = |s: SurfaceSample| {
+        s.position
+            .to_array()
+            .into_iter()
+            .chain(s.normal.to_array())
+            .chain(s.tangent.to_array())
+            .chain(s.uv.to_array())
+            .map(f32::to_bits)
+            .collect::<Vec<_>>()
+    };
+    for (i, (&s, other)) in samples.iter().zip(run(12)).enumerate() {
+        assert_eq!(bits(s), bits(other));
+        assert_eq!(s.triangle_index, other.triangle_index);
+        assert!(
+            s.normal.y >= 0.95 && s.tangent.is_normalized() && s.normal.dot(s.tangent).abs() < 1e-5
+        );
+        assert!(
+            samples[..i]
+                .iter()
+                .all(|prev| prev.position.distance(s.position) >= 0.25)
+        );
+        let [a, b, c] = corners(&mesh, &mesh.indices()[3 * s.triangle_index..]).map(|v| v.position);
+        let n = (b - a).cross(c - a).normalize();
+        assert!((s.position - a).dot(n).abs() < 1e-4);
+        for (x, y) in [(a, b), (b, c), (c, a)] {
+            assert!((y - x).cross(s.position - x).dot(n) >= -1e-5);
+        }
+    }
+}
+#[test]
+fn scatter_weights_by_area_and_bounds_rejection() {
+    let mut m = MeshBuilder3d::new();
+    for size in [1., 3.] {
+        let base = m.vertices().len() as u32;
+        for uv in [Vec2::ZERO, Vec2::X, Vec2::Y] {
+            m.push_vertex(uv.extend(0.) * size, Vec3::Z, uv, None)
+                .unwrap();
+        }
+        m.push_triangle(base, base + 1, base + 2).unwrap();
+    }
+    let samples = scatter_on_surface(&m, 10000, 0., 42, ScatterFilter::default()).unwrap();
+    assert!((850..1150).contains(&samples.iter().filter(|s| s.triangle_index == 0).count()));
+    assert_eq!(
+        scatter_on_surface(&m, 10, 100., 42, ScatterFilter::default())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+#[test]
+fn invalid_inputs_are_errors_before_allocation_or_mutation() {
+    let mut m = MeshBuilder3d::new();
+    assert!(matches!(
+        m.push_grid(u32::MAX, 2, |_, _| (Vec3::ZERO, Vec3::Y, Vec2::ZERO)),
+        Err(GeometryGenError::InvalidParameter(_))
+    ));
+    assert!(m.push_vertex(Vec3::NAN, Vec3::Z, Vec2::ZERO, None).is_err());
+    assert!(m.push_triangle(0, 1, 2).is_err());
+    assert!(m.build().is_err());
+    assert!(beam_between(Vec3::ZERO, Vec3::ZERO, 1., 1., Vec3::Y).is_err());
+    assert!(cylinder_between(Vec3::ZERO, Vec3::X, 1., 1., u32::MAX, true).is_err());
+    assert!(parametric_grid(3, 3, true, true, |_, _| Vec3::ZERO).is_err());
+    assert!(sweep_profile(&elbow(), &bend(), u32::MAX, true).is_err());
+}

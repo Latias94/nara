@@ -1,0 +1,158 @@
+//! Transactional mesh edits. Failed projections or deformations preserve the input.
+use crate::{
+    Invalid, MeshBuilder3d, Result,
+    builder::{budget, face, unit},
+    positive,
+};
+use nara_core::{Vec2, Vec3};
+use std::f32::consts::TAU;
+
+#[derive(Debug, Clone, Copy)]
+pub enum UvProjection {
+    /// UV units per world unit along the two normalized directions.
+    Planar {
+        origin: Vec3,
+        axis_u: Vec3,
+        axis_v: Vec3,
+        scale: f32,
+    },
+    /// Split corners per triangle to keep charts independent at hard edges.
+    BoxTriplanar { scale: f32 },
+    /// U repeats per turn, V repeats per world unit. Seam triangles can exceed U=1.
+    Cylindrical {
+        center: Vec3,
+        axis: Vec3,
+        radius_scale: f32,
+        height_scale: f32,
+    },
+}
+
+pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
+    if mesh.indices.is_empty() {
+        return Err(Invalid("no triangles to project"));
+    }
+    match mode {
+        UvProjection::Planar {
+            origin,
+            axis_u,
+            axis_v,
+            scale,
+        } => {
+            positive(scale)?;
+            let (u, v) = (unit(axis_u)?, unit(axis_v)?);
+            unit(u.cross(v))?;
+            let mut vertices = mesh.vertices.clone();
+            for vert in &mut vertices {
+                let p = vert.position - origin;
+                vert.uv = Vec2::new(p.dot(u), p.dot(v)) * scale;
+            }
+            mesh.replace_vertices(vertices)
+        }
+        UvProjection::BoxTriplanar { scale } => {
+            positive(scale)?;
+            budget(mesh.indices.len(), mesh.indices.len())?;
+            let mut output = MeshBuilder3d::new();
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let corners = mesh.triangle(tri);
+                let n = face(corners)?.abs();
+                let base = output.vertices.len() as u32;
+                for v in corners {
+                    let p = v.position;
+                    let uv = if n.x >= n.y && n.x >= n.z {
+                        Vec2::new(p.z, p.y)
+                    } else if n.y >= n.z {
+                        Vec2::new(p.x, p.z)
+                    } else {
+                        Vec2::new(p.x, p.y)
+                    };
+                    output.push_vertex(p, v.normal, uv * scale, v.color)?;
+                }
+                output.push_triangle(base, base + 1, base + 2)?;
+            }
+            *mesh = output;
+            Ok(())
+        }
+        UvProjection::Cylindrical {
+            center,
+            axis,
+            radius_scale,
+            height_scale,
+        } => {
+            positive(radius_scale)?;
+            positive(height_scale)?;
+            let axis = unit(axis)?;
+            let x = axis.any_orthonormal_vector();
+            let y = axis.cross(x);
+            let mut output = mesh.clone();
+            output.tangents = None;
+            for v in &mut output.vertices {
+                let d = v.position - center;
+                v.uv = Vec2::new(
+                    (d.dot(y).atan2(d.dot(x)) / TAU + 0.5) * radius_scale,
+                    d.dot(axis) * height_scale,
+                );
+                if !v.uv.is_finite() {
+                    return Err(Invalid("non-finite cylindrical UV"));
+                }
+            }
+            // Index each chart independently to avoid unused vertices. Only
+            // vertices used on both sides of the seam need a second copy.
+            let mut charts = vec![[None; 2]; mesh.vertices.len()];
+            let projected = std::mem::take(&mut output.vertices);
+            for tri in output.indices.as_chunks_mut::<3>().0 {
+                let [a, b, c] = tri.map(|i| projected[i as usize].uv.x);
+                let seam = a.max(b).max(c) - a.min(b).min(c) > radius_scale * 0.5;
+                for index in tri {
+                    let i = *index as usize;
+                    let mut v = projected[i];
+                    let shifted = seam && v.uv.x < radius_scale * 0.5;
+                    let slot = &mut charts[i][usize::from(shifted)];
+                    if let Some(copy) = *slot {
+                        *index = copy;
+                        continue;
+                    }
+                    if shifted {
+                        v.uv.x += radius_scale;
+                    }
+                    budget(output.vertices.len() + 1, mesh.indices.len())?;
+                    if !v.uv.is_finite() {
+                        return Err(Invalid("UV seam overflow"));
+                    }
+                    *index = output.vertices.len() as u32;
+                    *slot = Some(*index);
+                    output.vertices.push(v);
+                }
+            }
+            *mesh = output;
+            Ok(())
+        }
+    }
+}
+
+pub fn deform_positions(
+    mesh: &mut MeshBuilder3d,
+    deform: impl Fn(Vec3, Vec3, Vec2) -> Vec3,
+    recompute_normals: bool,
+) -> Result<()> {
+    if mesh.indices.is_empty() {
+        return Err(Invalid("no triangles to deform"));
+    }
+    let vertices = mesh
+        .vertices
+        .iter()
+        .map(|&v| crate::Vertex3d {
+            position: deform(v.position, v.normal, v.uv),
+            ..v
+        })
+        .collect();
+    let mut output = MeshBuilder3d {
+        indices: mesh.indices.clone(),
+        ..Default::default()
+    };
+    output.replace_vertices(vertices)?;
+    if recompute_normals {
+        output.recompute_smooth_normals()?;
+    }
+    *mesh = output;
+    Ok(())
+}
