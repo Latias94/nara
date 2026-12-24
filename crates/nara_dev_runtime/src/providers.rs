@@ -52,9 +52,24 @@ pub struct DevOutputStatus {
     pub device_lost: bool,
 }
 
+/// An extracted camera and its backend-owned view identity. The runtime has no
+/// dependency on the frame crate, so only the sprite snapshot interprets the ID.
+pub struct DevCameraView<'a> {
+    pub id: &'a dyn std::any::Any,
+    pub viewport: nara_core::ViewportRect,
+}
+
 /// Returns a unique frame index for the currently valid primary presentation.
 pub trait DevRuntimeOutputDriver: Send + Sync + 'static {
     fn presented_frame(&self, world: &World) -> Option<u64>;
+
+    fn camera_view<'a>(
+        &self,
+        _world: &'a World,
+        _camera: nara_ecs::Entity,
+    ) -> Option<DevCameraView<'a>> {
+        None
+    }
 
     fn output_status(&self, world: &World) -> DevOutputStatus {
         DevOutputStatus {
@@ -82,6 +97,8 @@ pub type ObserveViewHandler = Arc<
         + Send
         + Sync,
 >;
+pub(crate) type ScopedObservation =
+    fn(&mut World, &ObserveRequest, SessionSampleStamp) -> Result<ObserveResponse, String>;
 pub type PatchHandler =
     Arc<dyn Fn(&mut World, &PatchRequest, SessionSampleStamp) -> PatchResponse + Send + Sync>;
 pub type SyncBeginHandler = Arc<
@@ -106,6 +123,7 @@ pub struct DevRuntimeProviders {
     pub(crate) observations: Vec<Box<dyn DevRuntimeObservationProvider>>,
     pub(crate) maintenance: Vec<Arc<dyn DevRuntimeControlProvider>>,
     pub(crate) output: Option<Arc<dyn DevRuntimeOutputDriver>>,
+    pub(crate) scoped_views: BTreeMap<ObserveView, ScopedObservation>,
     pub(crate) observe_views: BTreeMap<ObserveView, ObserveViewHandler>,
     pub(crate) patch_handler: Option<PatchHandler>,
     pub(crate) sync_begin: Option<SyncBeginHandler>,
@@ -133,6 +151,7 @@ impl DevRuntimeProviders {
     }
 
     pub fn register_observe_view(&mut self, view: ObserveView, handler: ObserveViewHandler) {
+        self.scoped_views.remove(&view);
         self.observe_views.insert(view, handler);
     }
 

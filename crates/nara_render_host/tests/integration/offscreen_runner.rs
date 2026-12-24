@@ -1123,14 +1123,25 @@ fn paused_maintenance_coalesces_one_frame_without_gameplay() {
     let providers = runner.runtime().world().resource::<DevRuntimeProviders>();
     providers.request_paused_present();
     providers.request_paused_present();
-    while status(&runner) == first {
+    assert_eq!(first.renderer_generation, Some(1));
+    assert_eq!(first.submitted_frame, first.presented_frame);
+    runner.poll().unwrap();
+    let inflight = status(&runner);
+    assert_eq!(inflight.presented_frame, first.presented_frame);
+    assert_eq!(
+        inflight.submitted_frame,
+        first.presented_frame.map(|f| f + 1)
+    );
+    assert_eq!(inflight.renderer_generation, first.renderer_generation);
+    while status(&runner).presented_frame == first.presented_frame {
         runner.poll().unwrap();
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
     let second = status(&runner);
     assert_eq!(second.presented_frame, first.presented_frame.map(|v| v + 1));
-    assert!(second.renderer_generation > first.renderer_generation);
+    assert_eq!(second.renderer_generation, first.renderer_generation);
+    assert_eq!(second.submitted_frame, second.presented_frame);
     for _ in 0..5 {
         runner.poll().unwrap();
     }

@@ -8,10 +8,12 @@ use nara_window::winit::{WinitRunProgress, WinitSession};
 
 use super::*;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Default, Clone)]
 struct DesktopOutput {
+    max_submitted_frame: Arc<AtomicU64>,
+    renderer_generation: Arc<AtomicU64>,
     lost: Arc<AtomicBool>,
 }
 
@@ -20,6 +22,37 @@ struct DesktopOutput {
 struct SupervisedPresentation {
     driver: DesktopPresentationDriver,
     output: DesktopOutput,
+    device_epoch: Option<u64>,
+    primary_surface: Option<(WindowId, u64)>,
+}
+impl SupervisedPresentation {
+    fn observe_renderer(
+        &mut self,
+        epoch: u64,
+        surface: Option<(WindowId, u64)>,
+        submitted: Option<u64>,
+    ) {
+        // A temporarily detached surface retains its last binding until reattachment.
+        let replaced = self.device_epoch != Some(epoch)
+            || self
+                .primary_surface
+                .zip(surface)
+                .is_some_and(|(old, new)| old != new);
+        if replaced {
+            self.output
+                .renderer_generation
+                .fetch_add(1, Ordering::Release);
+        }
+        self.device_epoch = Some(epoch);
+        if surface.is_some() {
+            self.primary_surface = surface;
+        }
+        if let Some(index) = submitted {
+            self.output
+                .max_submitted_frame
+                .fetch_max(index, Ordering::Release);
+        }
+    }
 }
 impl WinitPresentationDriver for SupervisedPresentation {
     fn set_maintenance_wake(&mut self, wake: WinitMaintenanceWake) {
@@ -41,6 +74,28 @@ impl WinitPresentationDriver for SupervisedPresentation {
             self.output
                 .lost
                 .store(lost || renderer.context().is_lost(), Ordering::Release);
+            let surface = runtime
+                .world()
+                .get_resource::<nara_window::PrimaryWindowId>()
+                .and_then(|primary| {
+                    let surface = self.driver.surfaces.get(&primary.0)?.surface.as_ref()?;
+                    Some((primary.0, surface.generation()))
+                });
+            // A busy surface can retry the same extraction after a live apply.
+            // Fence the extracted frame even before target publication succeeds.
+            let world = runtime.world();
+            let extracted = world
+                .get_resource::<ExtractedViews>()
+                .filter(|views| !views.as_slice().is_empty())
+                .and_then(|_| world.get_resource::<FrameExecutionStart>())
+                .map(|start| start.frame());
+            let submitted = self
+                .driver
+                .publication
+                .generation
+                .map(|(_, index, _)| index)
+                .max(extracted);
+            self.observe_renderer(renderer.context().epoch().get(), surface, submitted);
         } else if lost || result.is_err() {
             self.output.lost.store(true, Ordering::Release);
         }
@@ -57,6 +112,21 @@ impl WinitPresentationDriver for SupervisedPresentation {
     }
 }
 impl nara_dev_runtime::DevRuntimeOutputDriver for DesktopOutput {
+    fn camera_view<'a>(
+        &self,
+        world: &'a World,
+        camera: nara_ecs::Entity,
+    ) -> Option<nara_dev_runtime::providers::DevCameraView<'a>> {
+        let view = world
+            .get_resource::<ExtractedViews>()?
+            .as_slice()
+            .iter()
+            .find(|view| view.camera_entity == camera)?;
+        Some(nara_dev_runtime::providers::DevCameraView {
+            id: &view.id,
+            viewport: view.viewport,
+        })
+    }
     fn presented_frame(&self, world: &World) -> Option<u64> {
         let primary = world.get_resource::<nara_window::PrimaryWindowId>()?.0;
         world
@@ -73,15 +143,14 @@ impl nara_dev_runtime::DevRuntimeOutputDriver for DesktopOutput {
             .to_ascii_lowercase();
         nara_dev_runtime::DevOutputStatus {
             presented_frame: frame,
-            submitted_frame: frame,
-            renderer_generation: world
-                .get_resource::<nara_window::PrimaryWindowId>()
-                .and_then(|primary| {
-                    world
-                        .get_resource::<DesktopPresentation>()?
-                        .presented_in(primary.0)
-                })
-                .map(|f| f.presentation.presentation_sequence),
+            submitted_frame: match self.max_submitted_frame.load(Ordering::Acquire) {
+                0 => frame,
+                submitted => Some(submitted),
+            },
+            renderer_generation: match self.renderer_generation.load(Ordering::Acquire) {
+                0 => None,
+                generation => Some(generation),
+            },
             device_lost: self.lost.load(Ordering::Acquire)
                 || error.contains("device") && error.contains("lost"),
             renderer_fallback: error.contains("fallback")
@@ -172,3 +241,7 @@ impl DevRuntimeDriver for Driver<'_> {
         self.0.restore_fixed_timeline(snapshot)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/dev_session.rs"]
+mod tests;

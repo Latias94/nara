@@ -67,6 +67,7 @@ fn observe(
         q,
         s,
         total,
+        players.len(),
         json!({"players":players,"playing":playing,"listeners":listeners,"buses":buses,"output":mixer.map(|m|format!("{:?}",m.output())),
         "physical_voices":voices.map(|v|v.physical_voices),"virtual_voices":voices.map(|v|v.virtual_voices)}),
     ))

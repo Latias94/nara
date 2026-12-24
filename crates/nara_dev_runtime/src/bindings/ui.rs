@@ -22,7 +22,7 @@ pub(super) fn install(p: &mut DevRuntimeProviders) {
                         .collect::<Vec<_>>())
                     .unwrap_or_default()
             );
-            let mut r = response(q, s, report.surfaces.len(), data);
+            let mut r = response(q, s, report.surfaces.len(), report.surfaces.len(), data);
             r.truncated |= report.truncated;
             Ok(r)
         }),
@@ -76,14 +76,26 @@ pub(super) fn dispatch(w: &mut World, kind: &SyntheticInputKind) -> Result<bool,
     let (id, point, scale, revision) = target.ok_or("unknown UI node")?;
     let receipt =
         dispatch_synthetic_click(&mut ui, id, point, scale, revision).ok_or("click failed")?;
-    if receipt.stale_rejected {
-        return Err("stale layout".into());
-    }
+    let consumed = accepted_click(receipt)?;
     if let Some(text) = text {
         let mut doc = ui.document_mut(id).ok_or("document unavailable")?;
         return Ok(doc
             .dispatch(InputEvent::TextCommit(text.as_str().into()))
             .consumed);
     }
+    Ok(consumed)
+}
+
+fn accepted_click(receipt: nara_dev_protocol::ui_inspect::UiInputReceipt) -> Result<bool, String> {
+    if let Some(error) = receipt.error {
+        return Err(error);
+    }
+    if receipt.stale_rejected {
+        return Err("stale layout".into());
+    }
     Ok(receipt.consumed)
 }
+
+#[cfg(test)]
+#[path = "../../tests/session_rpc/ui_receipt.rs"]
+mod tests;

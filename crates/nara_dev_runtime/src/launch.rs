@@ -91,7 +91,8 @@ impl DevLaunchPlugin {
 impl Plugin for DevLaunchPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(PluginId::new("nara.dev-launch"), PluginCategory::Platform);
+            PluginDeclaration::new(PluginId::new("nara.dev-launch"), PluginCategory::Platform)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly);
         &DECLARATION
     }
 

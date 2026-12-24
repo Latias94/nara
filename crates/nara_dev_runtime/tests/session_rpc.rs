@@ -213,6 +213,16 @@ fn checkpoint_admission_restore_despawn_and_drop() {
         Status::Rejected
     );
     let mut app = App::new();
+    app.add_plugin(nara_dev_runtime::DevLaunchPlugin::new(
+        Ok(
+            nara_dev_runtime::DevLaunchSettings::new(DevLaunchMode::Headless)
+                .try_into()
+                .unwrap(),
+        ),
+        None,
+        |_| true,
+    ))
+    .unwrap();
     app.register_fixed_checkpoint::<Score>().unwrap();
     let e = app.world_mut().unwrap().spawn(Score(9)).id();
     let mut s = Session::start(app);
@@ -469,3 +479,6 @@ fn incompatible_plugin_denies_capture_even_with_checkpoints() {
         CheckpointOutcomeStatus::Rejected
     );
 }
+
+#[path = "session_rpc/host.rs"]
+mod host;

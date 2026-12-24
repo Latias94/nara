@@ -6,13 +6,14 @@ pub(super) fn response(
     q: &ObserveRequest,
     stamp: SessionSampleStamp,
     total_items: usize,
+    returned_count: usize,
     data: Value,
 ) -> ObserveResponse {
     ObserveResponse {
         stamp,
         view: q.view,
         total_items,
-        truncated: q.filter.limit.is_some_and(|n| n < total_items),
+        truncated: returned_count < total_items,
         data,
     }
 }

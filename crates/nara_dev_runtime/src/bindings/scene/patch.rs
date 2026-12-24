@@ -9,13 +9,13 @@ use nara_scene::{
 #[derive(Default, Resource)]
 struct Journal {
     entries: VecDeque<Entry>,
-    versions: BTreeMap<(Entity, String, String), u64>,
     epoch: u64,
 }
 struct Entry {
     key: OperationKey,
-    reverted: bool,
-    request: PatchOp,
+    public_digest: [u8; 32],
+    // A Batch may have a valid bridge prefix followed by a local resolution error.
+    prefix_failure: Option<(u32, String)>,
 }
 impl Journal {
     fn entry(&self, k: PatchOperationKey) -> Option<&Entry> {
@@ -26,11 +26,29 @@ impl Journal {
         })
     }
 }
-pub(super) fn version(w: &World, e: Entity, id: &str, path: &str) -> u64 {
-    w.get_resource::<Journal>()
-        .and_then(|j| j.versions.get(&(e, id.into(), path.into())))
-        .copied()
-        .unwrap_or(0)
+fn live_stamp(stamp: SessionSampleStamp) -> LiveSampleStamp {
+    LiveSampleStamp {
+        session_epoch: stamp.session_epoch,
+        control_gen: stamp.control_gen,
+        fixed_tick: stamp.fixed_tick,
+        sample_phase: phase(stamp.sample_phase.unwrap_or(SessionSamplePhase::PostFixed)),
+    }
+}
+pub(super) fn version(
+    w: &mut World,
+    stamp: SessionSampleStamp,
+    e: Entity,
+    component: &ComponentTypeId,
+    path: &str,
+) -> u64 {
+    let Some(address) = w
+        .get_resource::<SceneManager>()
+        .and_then(|m| m.address_of(w, e))
+    else {
+        return 0;
+    };
+    let Ok(path) = field(path) else { return 0 };
+    read(w, live_stamp(stamp), address, component, &path).map_or(0, |(_, v)| v)
 }
 fn phase(p: SessionSamplePhase) -> SamplePhase {
     match p {
@@ -53,7 +71,7 @@ fn key(k: PatchOperationKey, digest: [u8; 32]) -> OperationKey {
         session_epoch: k.session_epoch,
         caller_id: k.caller_id,
         op_id: k.op_id,
-        request_digest: k.request_digest.unwrap_or(digest),
+        request_digest: digest,
     }
 }
 fn read(
@@ -121,12 +139,7 @@ pub(super) fn apply(w: &mut World, q: &PatchRequest, stamp: SessionSampleStamp) 
 }
 fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), String> {
     let stamp = r.stamp;
-    let s = LiveSampleStamp {
-        session_epoch: stamp.session_epoch,
-        control_gen: stamp.control_gen,
-        fixed_tick: stamp.fixed_tick,
-        sample_phase: phase(stamp.sample_phase.unwrap_or(SessionSamplePhase::PostFixed)),
-    };
+    let s = live_stamp(stamp);
     let k = match *op {
         PatchOp::FieldWrite { key, .. }
         | PatchOp::FieldRevert { key, .. }
@@ -146,16 +159,35 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
             ..Default::default()
         });
     }
+    let public_digest = op.digest().map_err(|e| e.to_string())?;
+    let lookup = matches!(op, PatchOp::LookupOp { .. });
+    if !lookup && k.request_digest.is_some_and(|d| d != public_digest) {
+        r.status = Status::DigestMismatch;
+        return Err("digest mismatch".into());
+    }
     if let Some(entry) = w.resource::<Journal>().entry(k) {
-        if !matches!(op, PatchOp::LookupOp { .. }) && entry.request != *op {
+        if k.request_digest.is_some_and(|d| d != entry.public_digest)
+            || (!lookup && entry.public_digest != public_digest)
+        {
             r.status = Status::DigestMismatch;
             return Err("operation ID already used with another payload".into());
         }
-        let lookup = key(k, entry.key.request_digest);
-        return lookup_status(w, s, lookup, r);
+        let failure = entry.prefix_failure.clone();
+        lookup_status(w, s, entry.key, r)?;
+        if r.status == Status::Recorded
+            && let Some((index, error)) = failure
+        {
+            r.failed_index = Some(index);
+            r.error = Some(error);
+        }
+        return Ok(());
     }
+    let mut prefix_failure = None;
     let payload = match op {
-        PatchOp::LookupOp { .. } => return lookup_status(w, s, key(k, [0; 32]), r),
+        PatchOp::LookupOp { .. } => {
+            r.status = Status::NotFoundOrExpired;
+            return Ok(());
+        }
         PatchOp::FieldWrite {
             fence: f,
             expected_revision,
@@ -164,26 +196,18 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
             ..
         } => {
             let mut operations = vec![];
-            for edit in edits {
-                let target = resolve(w, edit)?;
-                let component = component_id(&edit.component)?;
-                let path = field(&edit.path)?;
-                let (before, _) = read(w, s, target, &component, &path)?;
-                let hint = Some(before.kind());
-                operations.push(FencedWrite {
-                    operation: RuntimeOp::WriteField {
-                        target,
-                        component,
-                        path,
-                        value: decode(&edit.value, hint)?,
-                    },
-                    expected_value: edit
-                        .expected_value
-                        .as_ref()
-                        .map(|v| decode(v, hint))
-                        .transpose()?,
-                    expected_field_version: edit.expected_field_version,
-                });
+            for (index, edit) in edits.iter().enumerate() {
+                match prepare(w, s, edit) {
+                    Ok(write) => operations.push(write),
+                    Err(error) if *atomicity == PatchAtomicity::Batch && index > 0 => {
+                        prefix_failure = Some((index as u32, error));
+                        break;
+                    }
+                    Err(error) => {
+                        r.failed_index = Some(index as u32);
+                        return Err(error);
+                    }
+                }
             }
             ReliableWritePayload {
                 fence: fence(*f),
@@ -200,35 +224,25 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
             fence: f,
             ..
         } => {
-            let stored_target = w.resource::<Journal>().entry(*t).map(|e| e.key);
-            if let Some(entry_key) = stored_target
-                && t.request_digest
-                    .is_some_and(|d| d != entry_key.request_digest)
-            {
+            if t.session_epoch != s.session_epoch {
+                r.status = Status::SessionMismatch;
+                return Err("target session mismatch".into());
+            }
+            let Some(entry) = w.resource::<Journal>().entry(*t) else {
+                r.status = Status::NotFoundOrExpired;
+                return Err("target operation not found or expired".into());
+            };
+            if t.request_digest.is_some_and(|d| d != entry.public_digest) {
                 r.status = Status::DigestMismatch;
                 return Err("target operation digest mismatch".into());
             }
-            let target = OperationKey {
-                session_epoch: t.session_epoch,
-                caller_id: t.caller_id,
-                op_id: t.op_id,
-                request_digest: t
-                    .request_digest
-                    .or_else(|| stored_target.map(|e| e.request_digest))
-                    .unwrap_or([0; 32]),
-            };
-            let revert_digest = op.digest().map_err(|e| e.to_string())?;
-            if k.request_digest.is_some_and(|d| d != revert_digest) {
-                r.status = Status::DigestMismatch;
-                return Err("digest mismatch".into());
-            }
-            let revert_key = key(k, revert_digest);
+            let target = entry.key;
+            let revert_key = key(k, public_digest);
             match revert_live_bridge_operation(w, s, stamp.paused, revert_key, target, fence(*f)) {
                 Ok(result) => {
                     r.status = Status::Reverted;
                     r.committed_prefix = result.reverted_fields;
                     for (addr, component, path, field_version) in result.field_versions {
-                        record_field_versions(w, s, addr, &component, &path, field_version);
                         r.field_versions.push(FieldVersionEntry {
                             entity: addr.entity.to_string(),
                             component: component.to_string(),
@@ -236,23 +250,14 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
                             field_version,
                         });
                     }
-                    let mut journal = w.resource_mut::<Journal>();
-                    for e in &mut journal.entries {
-                        if e.key.session_epoch == t.session_epoch
-                            && e.key.caller_id == t.caller_id
-                            && e.key.op_id == t.op_id
-                        {
-                            e.reverted = true;
-                        }
-                    }
-                    journal.entries.push_back(Entry {
-                        key: revert_key,
-                        reverted: true,
-                        request: op.clone(),
-                    });
-                    if journal.entries.len() > 256 {
-                        journal.entries.pop_front();
-                    }
+                    record(
+                        w,
+                        Entry {
+                            key: revert_key,
+                            public_digest,
+                            prefix_failure: None,
+                        },
+                    );
                     return Ok(());
                 }
                 Err(FieldRevertError::SessionMismatch) => {
@@ -264,15 +269,19 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
         }
     };
     let key = key(k, payload.digest().map_err(|e| e.to_string())?);
-    let request = LiveBridgeRequest::ReliableWrite(ReliableWriteBatch {
-        key,
-        payload: payload.clone(),
-    });
-    // The observed JSON endpoint distinguishes cached replies from fresh mutations.
-    let bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-    let (bytes, changed) =
-        execute_live_bridge_json_observed(w, s, &bytes).map_err(|e| e.to_string())?;
-    let reply: Reply = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    lookup_status(w, s, key, r)?;
+    if r.status != Status::NotFoundOrExpired {
+        return Ok(());
+    }
+    r.status = Status::Rejected;
+    let reply = execute_live_bridge(
+        w,
+        s,
+        LiveBridgeRequest::ReliableWrite(ReliableWriteBatch {
+            key,
+            payload: payload.clone(),
+        }),
+    );
     let receipt = match reply {
         Reply::Receipt(receipt) => receipt,
         Reply::Error(e) => {
@@ -285,27 +294,25 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
         }
         other => return Err(format!("{other:?}")),
     };
-    if !changed && receipt.committed_prefix > 0 {
-        return lookup_status(w, s, key, r);
-    }
     r.committed_prefix = receipt.committed_prefix;
     if let Some(failure) = receipt.failed_op {
         r.failed_index = Some(failure.index);
-        r.error = Some(failure.error.to_string())
-    } else if let PatchOp::FieldRevert {
-        target_operation: t,
-        ..
-    } = op
-    {
-        r.status = Status::Reverted;
-        for e in &mut w.resource_mut::<Journal>().entries {
-            if e.key.caller_id == t.caller_id && e.key.op_id == t.op_id {
-                e.reverted = true
-            }
-        }
+        r.error = Some(failure.error.to_string());
+        prefix_failure = None;
+    } else if let Some((index, error)) = &prefix_failure {
+        r.failed_index = Some(*index);
+        r.error = Some(error.clone());
     } else {
         r.status = Status::Applied
     }
+    record(
+        w,
+        Entry {
+            key,
+            public_digest,
+            prefix_failure,
+        },
+    );
     for write in payload
         .operations
         .into_iter()
@@ -321,7 +328,7 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
             continue;
         };
         let (_, field_version) = read(w, s, target, &component, &path)?;
-        record_field_versions(w, s, target, &component, &path, field_version);
+
         r.field_versions.push(FieldVersionEntry {
             entity: target.entity.to_string(),
             component: component.to_string(),
@@ -329,43 +336,39 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
             field_version,
         });
     }
+    Ok(())
+}
+fn record(w: &mut World, entry: Entry) {
     let mut journal = w.resource_mut::<Journal>();
-    journal.entries.push_back(Entry {
-        key,
-        reverted: false,
-        request: op.clone(),
-    });
+    journal.entries.push_back(entry);
     if journal.entries.len() > 256 {
         journal.entries.pop_front();
     }
-    Ok(())
 }
-
-fn record_field_versions(
+fn prepare(
     w: &mut World,
     s: LiveSampleStamp,
-    target: LiveEntityAddress,
-    component: &ComponentTypeId,
-    path: &ComponentFieldPath,
-    field_version: u64,
-) {
-    if let Some(e) = w.resource::<SceneManager>().resolve_live_entity(w, target) {
-        let mut prefix = path.segments().to_vec();
-        loop {
-            let parent = ComponentFieldPath::new(prefix.clone());
-            let version = if parent == *path {
-                field_version
-            } else {
-                read(w, s, target, component, &parent).map_or(field_version, |(_, v)| v)
-            };
-            w.resource_mut::<Journal>()
-                .versions
-                .insert((e, component.to_string(), parent.to_string()), version);
-            if prefix.pop().is_none() {
-                break;
-            }
-        }
-    }
+    edit: &PatchFieldEdit,
+) -> Result<FencedWrite, String> {
+    let target = resolve(w, edit)?;
+    let component = component_id(&edit.component)?;
+    let path = field(&edit.path)?;
+    let (before, _) = read(w, s, target, &component, &path)?;
+    let hint = Some(before.kind());
+    Ok(FencedWrite {
+        operation: RuntimeOp::WriteField {
+            target,
+            component,
+            path,
+            value: decode(&edit.value, hint)?,
+        },
+        expected_value: edit
+            .expected_value
+            .as_ref()
+            .map(|v| decode(v, hint))
+            .transpose()?,
+        expected_field_version: edit.expected_field_version,
+    })
 }
 fn lookup_status(
     w: &mut World,

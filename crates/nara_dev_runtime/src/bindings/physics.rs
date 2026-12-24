@@ -11,154 +11,185 @@ pub(super) fn install(p: &mut DevRuntimeProviders) {
                 .as_ref()
                 .ok_or("route_clearance required")?;
             let report = route(w, query)?;
-            Ok(response(q, s, report.sample_count, json!(report)))
+            Ok(response(
+                q,
+                s,
+                report.sample_count,
+                report.sample_count,
+                json!(report),
+            ))
         }),
     );
 }
 #[cfg(feature = "physics-3d")]
 fn route(w: &World, q: &RouteClearanceQuery) -> Result<RouteClearanceReport, String> {
-    use nara_core::{Quat, Vec3};
-    use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsWorld3d};
+    use nara_dev_protocol::spatial_eval::evaluate_route_clearance;
     q.validate()?;
     let physics = w
-        .get_resource::<PhysicsWorld3d>()
+        .get_resource::<nara_physics3d::PhysicsWorld3d>()
         .ok_or("missing 3D physics world")?;
     let excluded = q
         .exclude_entities
         .iter()
         .map(|id| find(w, id))
         .collect::<Result<Vec<_>, _>>()?;
-    let include = |e| !excluded.contains(&e);
-    let mut r = RouteClearanceReport {
-        pass: false,
-        sample_count: 0,
-        worst_step_delta: 0.,
-        min_headroom: None,
-        gaps: vec![],
-        step_violations: vec![],
-        headroom_intrusions: vec![],
-        body_collisions: vec![],
+    let probe = route_probe::Probe::new(w, physics, &excluded)?;
+    let report = evaluate_route_clearance(q, &probe)?;
+    match probe.error.into_inner() {
+        Some(error) => Err(error),
+        None => Ok(report),
+    }
+}
+
+#[cfg(feature = "physics-3d")]
+mod route_probe {
+    use super::*;
+    use nara_core::Vec3;
+    use nara_dev_protocol::spatial_eval::{RouteBodyContact, RouteHit, RoutePhysicsProbe};
+    use nara_ecs::Entity;
+    use nara_physics3d::{
+        PhysicsPose3d, PhysicsWorld3d,
+        stateless::{
+            StaticColliderId, StaticCollisionScene, StaticQueryFilter,
+            rapier::{math::Pose, prelude::Cylinder},
+            shape_collider,
+        },
     };
-    let mut previous = None::<f32>;
-    let mut remaining = 8192;
-    for (segment_index, segment) in q.waypoints.windows(2).enumerate() {
-        let a = Vec3::from_array(segment[0]);
-        let b = Vec3::from_array(segment[1]);
-        let length = a.distance(b);
-        let steps = (length / q.sample_step).ceil().max(1.) as usize;
-        if steps > remaining {
-            return Err("route exceeds 8192 sample intervals".into());
+    use std::{cell::OnceCell, collections::BTreeMap};
+
+    pub(super) struct Probe {
+        scene: StaticCollisionScene,
+        labels: BTreeMap<StaticColliderId, String>,
+        pub(super) error: OnceCell<String>,
+    }
+    impl Probe {
+        // Live ray hits expose only the owner. Give each committed part its own
+        // query handle so a floor never hides a sibling wall or ceiling.
+        pub(super) fn new(
+            w: &World,
+            physics: &PhysicsWorld3d,
+            excluded: &[Entity],
+        ) -> Result<Self, String> {
+            let mut labels = BTreeMap::new();
+            let mut colliders = Vec::new();
+            let mut add = |entity: Entity,
+                           part: usize,
+                           shape: &nara_physics3d::Collider3d,
+                           pose|
+             -> Result<(), String> {
+                let id = (u128::from(entity.to_bits()) << 64) | part as u128;
+                labels.insert(id, label(w, entity));
+                colliders.push((id, shape_collider(shape, pose).map_err(|e| e.to_string())?));
+                Ok(())
+            };
+            for c in physics
+                .colliders()
+                .filter(|c| !c.sensor && !excluded.contains(&c.entity))
+            {
+                add(c.entity, c.part_index, c.shape, c.pose)?;
+            }
+            for c in physics
+                .compound_colliders()
+                .filter(|c| !c.sensor && !excluded.contains(&c.entity))
+            {
+                for (index, (local, shape)) in c.parts.iter().enumerate() {
+                    let pose = PhysicsPose3d::new(
+                        c.pose.translation + c.pose.rotation * local.translation,
+                        c.pose.rotation * local.rotation.normalize(),
+                    );
+                    add(c.entity, index, shape, pose)?;
+                }
+            }
+            Ok(Self {
+                scene: StaticCollisionScene::with_ids(colliders).map_err(|e| e.to_string())?,
+                labels,
+                error: OnceCell::new(),
+            })
         }
-        remaining -= steps;
-        for i in usize::from(segment_index != 0)..=steps {
-            let point = if i == steps {
-                b
-            } else {
-                a.lerp(b, i as f32 * q.sample_step / length.max(f32::EPSILON))
+        fn cast(
+            &self,
+            origin: Vec3,
+            direction: Vec3,
+            max: f32,
+            exclude: &[StaticColliderId],
+        ) -> Option<RouteHit<StaticColliderId>> {
+            let filter = StaticQueryFilter {
+                exclude,
+                ..Default::default()
             };
-            let sample_index = r.sample_count;
-            r.sample_count += 1;
-            let issue = |measured, limit, blocker: Option<nara_ecs::Entity>, detail: &str| {
-                RouteClearanceIssue {
-                    segment_index,
-                    sample_index,
-                    position: point.to_array(),
-                    measured,
-                    limit,
-                    blocker_entity: blocker.map(|e| label(w, e)),
-                    detail: detail.into(),
-                }
+            let hit = self
+                .scene
+                .cast_ray(origin, direction, max, filter)
+                .inspect_err(|e| {
+                    let _ = self.error.set(e.to_string());
+                })
+                .ok()??;
+            Some(RouteHit {
+                hit_id: hit.id,
+                entity_label: self.labels.get(&hit.id).cloned(),
+                distance: hit.distance,
+            })
+        }
+    }
+    impl RoutePhysicsProbe for Probe {
+        type HitId = StaticColliderId;
+        fn raycast_down(
+            &self,
+            origin: Vec3,
+            max: f32,
+            _: &[String],
+        ) -> Option<RouteHit<Self::HitId>> {
+            self.cast(origin, -Vec3::Y, max, &[])
+        }
+        fn raycast_up(
+            &self,
+            origin: Vec3,
+            max: f32,
+            _: &[String],
+            exclude: Option<&Self::HitId>,
+        ) -> Option<RouteHit<Self::HitId>> {
+            self.cast(
+                origin,
+                Vec3::Y,
+                max,
+                exclude.map_or(&[], std::slice::from_ref),
+            )
+        }
+        fn body_contacts(
+            &self,
+            [x, z]: [f32; 2],
+            bottom: f32,
+            top: f32,
+            radius: f32,
+            _: &[String],
+            exclude: &[Self::HitId],
+        ) -> Vec<RouteBodyContact<Self::HitId>> {
+            let cylinder = Cylinder::new((top - bottom) * 0.5, radius);
+            let pose = Pose::translation(x, bottom + (top - bottom) * 0.5, z);
+            let filter = StaticQueryFilter {
+                exclude,
+                ..Default::default()
             };
-            let lift = q.step_height + 0.1;
-            let Some(hit) = physics
-                .cast_ray_with_predicate(
-                    point + Vec3::Y * lift,
-                    -Vec3::Y,
-                    lift + q.ground_probe_depth,
-                    Default::default(),
-                    include,
-                )
-                .map_err(|e| e.to_string())?
-            else {
-                r.gaps.push(issue(
-                    q.ground_probe_depth,
-                    q.ground_probe_depth,
-                    None,
-                    "no ground",
-                ));
-                previous = None;
-                continue;
-            };
-            let ground = hit.point;
-            if let Some(last) = previous {
-                let delta = ground.y - last;
-                r.worst_step_delta = r.worst_step_delta.max(delta.abs());
-                let limit = if delta >= 0. {
-                    q.step_height
-                } else {
-                    q.max_drop
-                };
-                if delta.abs() > limit + 1e-5 {
-                    r.step_violations.push(issue(
-                        delta,
-                        limit,
-                        Some(hit.entity),
-                        "step or drop exceeds limit",
-                    ))
+            match self.scene.shape_contacts(&cylinder, pose, 0., filter) {
+                Ok(result) if result.unsupported_ids.is_empty() => result
+                    .contacts
+                    .into_iter()
+                    .map(|hit| RouteBodyContact {
+                        hit_id: hit.id,
+                        entity_label: self.labels.get(&hit.id).cloned(),
+                        penetration: hit.penetration_depth,
+                    })
+                    .collect(),
+                result => {
+                    let _ = self.error.set(match result {
+                        Err(e) => e.to_string(),
+                        Ok(_) => "unsupported route body contact".into(),
+                    });
+                    Vec::new()
                 }
-            }
-            previous = Some(ground.y);
-            if q.agent_height > 0.1
-                && let Some(ceiling) = physics
-                    .cast_ray_with_predicate(
-                        ground + Vec3::Y * 0.1,
-                        Vec3::Y,
-                        q.agent_height - 0.1,
-                        Default::default(),
-                        include,
-                    )
-                    .map_err(|e| e.to_string())?
-            {
-                let height = ceiling.distance + 0.1;
-                r.min_headroom = Some(r.min_headroom.map_or(height, |h| h.min(height)));
-                if height < q.agent_height {
-                    r.headroom_intrusions.push(issue(
-                        height,
-                        q.agent_height,
-                        Some(ceiling.entity),
-                        "insufficient headroom",
-                    ))
-                }
-            }
-            let radius = q.foot_radius;
-            let low = q.step_height + radius;
-            let high = q.agent_height - radius;
-            let pose =
-                PhysicsPose3d::new(ground + Vec3::Y * low.min(high.max(radius)), Quat::IDENTITY);
-            if let Some(body) = physics
-                .cast_shape_with_predicate(
-                    &Collider3d::Sphere { radius },
-                    pose,
-                    Vec3::Y * (high - low).max(0.0001),
-                    Default::default(),
-                    include,
-                )
-                .map_err(|e| e.to_string())?
-            {
-                r.body_collisions.push(issue(
-                    (body.point.x - ground.x).hypot(body.point.z - ground.z),
-                    radius,
-                    Some(body.entity),
-                    "torso sweep blocked",
-                ));
             }
         }
     }
-    r.pass = r.gaps.is_empty()
-        && r.step_violations.is_empty()
-        && r.headroom_intrusions.is_empty()
-        && r.body_collisions.is_empty();
-    Ok(r)
 }
 
 fn physics(
@@ -213,5 +244,5 @@ fn physics(
             "config":{"fixed_dt":fixed_dt}
         });
     }
-    Ok(response(q, s, total, data))
+    Ok(response(q, s, total, total, data))
 }
