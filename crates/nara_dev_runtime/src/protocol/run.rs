@@ -13,6 +13,7 @@ pub(super) struct ActiveRun {
     condition: Option<StepUntilCondition>,
     inputs: Vec<TickInputEvent>,
     actions: Vec<TickActionCall>,
+    replay: Vec<replay::StepInput>,
     result: RunResponse,
 }
 impl ActiveRun {
@@ -67,7 +68,32 @@ impl ActiveRun {
         if control.is_some() && !stamp.paused {
             return Err("stepping requires a paused runtime");
         }
+        let mut actions = actions;
+        let mut replay = vec![];
+        if actions.iter().any(|a| a.action_id == replay::ACTION) {
+            if control != fixed
+                || condition.is_some()
+                || !inputs.is_empty()
+                || actions.len() != limit as usize
+            {
+                return Err("replay requires one exclusive action per fixed tick");
+            }
+            for (i, call) in actions.drain(..).enumerate() {
+                if call.tick_offset as usize != i {
+                    return Err("invalid replay offset");
+                }
+                let tick = stamp
+                    .fixed_tick
+                    .checked_add(i as u64 + 1)
+                    .ok_or("tick overflow")?;
+                replay.push(
+                    replay::StepInput::decode(call, tick)
+                        .map_err(|_| "invalid resolved replay input")?,
+                );
+            }
+        }
         Ok(Self {
+            replay,
             sequence,
             control,
             limit,
@@ -167,8 +193,13 @@ impl ActiveRun {
     }
 }
 impl DevRuntimeHost {
-    pub(super) fn interrupt_run(&mut self) {
+    pub(super) fn interrupt_run(&mut self, rt: &mut impl DevRuntimeDriver) {
         if let Some(r) = self.run.take() {
+            if !r.replay.is_empty() {
+                let _ = scoped(rt, |w| {
+                    w.remove_resource::<nara_input::FixedInputOverride>()
+                });
+            }
             self.respond(
                 r.sequence,
                 error("interrupted", "run interrupted by control"),
@@ -188,9 +219,29 @@ impl DevRuntimeHost {
                     return;
                 }
                 Some(RuntimeControlStatus::Applied) => {
+                    let index = run.result.ticks_executed as usize;
                     run.result.ticks_executed += 1;
+                    if let Some(step) = run.replay.get(index) {
+                        match scoped(rt, |w| step.complete(w, index)) {
+                            Ok(Ok((receipt, stop))) => {
+                                run.result.action_receipts.push(receipt);
+                                if stop {
+                                    run.limit = run.result.ticks_executed;
+                                }
+                            }
+                            Ok(Err(e)) => return self.respond(seq, error("replay_failed", e)),
+                            Err(e) => return self.respond(seq, *e),
+                        }
+                    }
                 }
-                other => return self.respond(seq, error("step_failed", format!("{other:?}"))),
+                other => {
+                    if !run.replay.is_empty() {
+                        let _ = scoped(rt, |w| {
+                            w.remove_resource::<nara_input::FixedInputOverride>()
+                        });
+                    }
+                    return self.respond(seq, error("step_failed", format!("{other:?}")));
+                }
             }
         }
         if let Some(c) = &run.condition {
@@ -207,18 +258,33 @@ impl DevRuntimeHost {
             run.result.stamp = stamp;
             return self.respond(seq, Response::Run(run.result));
         }
+        let replay = run.replay.get(run.result.ticks_executed as usize);
+        if let Some(step) = replay {
+            match scoped(rt, |w| step.install(w)) {
+                Ok(Ok(())) => (),
+                Ok(Err(e)) => return self.respond(seq, error("replay_failed", e)),
+                Err(e) => return self.respond(seq, *e),
+            }
+        }
         if let Some(control) = run.control {
             match rt.request_control(control) {
                 RuntimeControlRequestResult::Accepted(ticket) => run.ticket = Some(ticket),
                 RuntimeControlRequestResult::Rejected(e) => {
+                    if replay.is_some() {
+                        let _ = scoped(rt, |w| {
+                            w.remove_resource::<nara_input::FixedInputOverride>()
+                        });
+                    }
                     return self.respond(seq, error("step_rejected", format!("{e:?}")));
                 }
             }
         }
         self.control_gen += 1;
-        if let Err(e) = scoped(rt, |w| {
-            run.inject(w, stamp.fixed_tick, &mut self.replay_order)
-        }) {
+        if replay.is_none()
+            && let Err(e) = scoped(rt, |w| {
+                run.inject(w, stamp.fixed_tick, &mut self.replay_order)
+            })
+        {
             return self.respond(seq, *e);
         }
         if run.control.is_some() {

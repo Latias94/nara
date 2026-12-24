@@ -67,6 +67,22 @@ pub(super) struct SpriteOptions {
     pub max_size: Option<u32>,
     pub allow_rotation: bool,
 }
+#[derive(Debug, Default, serde::Serialize)]
+pub(super) struct TransactionOptions {
+    pub paths: Vec<PathBuf>,
+    pub dry_run: bool,
+    pub overwrite: bool,
+    pub settings: Option<String>,
+    pub target_height: Option<f32>,
+    pub editor_ipc: Option<PathBuf>,
+}
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct ReplayFlags {
+    pub mode: Option<nara_dev_protocol::rebuild::ReplayExecutionMode>,
+    pub drive: Option<nara_dev_protocol::rebuild::ReplayDriveMode>,
+    pub continue_ticks: Option<u32>,
+}
 #[derive(Debug)]
 pub(super) enum Command {
     Help,
@@ -75,6 +91,7 @@ pub(super) enum Command {
     Codegen {
         project: PathBuf,
         check: bool,
+        editor_ipc: Option<PathBuf>,
     },
     Session {
         project: PathBuf,
@@ -94,9 +111,9 @@ pub(super) enum Command {
     },
     Scaffold(String),
     Transaction {
+        project: PathBuf,
         action: String,
-        paths: Vec<PathBuf>,
-        dry_run: bool,
+        options: TransactionOptions,
     },
     SubcommandHelp(&'static str),
     Version,
@@ -137,6 +154,7 @@ pub(super) enum Command {
         project: PathBuf,
         log: PathBuf,
         options: ReplayRunOptions,
+        flags: ReplayFlags,
         trust: ProjectTrust,
     },
     Verify {
@@ -311,6 +329,16 @@ fn parse_command(
         }
         _ => {}
     }
+    if command == "replay"
+        && rest.iter().take_while(|a| *a != "--").any(|a| {
+            matches!(
+                inline_flag(a).or_else(|| a.to_str()),
+                Some("--mode" | "--drive" | "--continue-ticks")
+            )
+        })
+    {
+        return replay::parse_replay(a, super::help::subcommand("verify").unwrap_or_default());
+    }
     let help = super::help::subcommand(command).ok_or_else(|| unknown_command(command))?;
     if command == "verify" && a.peek() == Some("replay") {
         a.next();
@@ -332,6 +360,7 @@ fn parse_command(
             a.end()?;
             Ok(Command::Explain(code))
         }
+        "codegen" => tools::codegen(a),
         "session" => tools::session(a),
         "asset" => tools::asset(a),
         #[cfg(feature = "delivery")]
@@ -349,17 +378,7 @@ fn parse_command(
             }
             Some("codegen") => {
                 a.next();
-                let mut check = false;
-                while let Some(opt) = a.next_project_option()? {
-                    if opt != "--check" || check {
-                        return Err(unknown_option(&opt));
-                    }
-                    check = true;
-                }
-                Ok(Command::Codegen {
-                    project: a.project(),
-                    check,
-                })
+                tools::codegen(a)
             }
             #[cfg(feature = "delivery")]
             Some("bake-lighting") => {

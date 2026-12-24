@@ -2417,3 +2417,97 @@ fn sprite_non_utf8_paths_are_usage_errors_before_publication() {
     }
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn wave_102a_requests_parse_before_dispatch_and_preserve_the_envelope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    project(root, "");
+    let run = |args: &[&str], expected| {
+        let out = cli(root).args(args).arg("--json").output().unwrap();
+        let report = payload(&out, false);
+        assert_eq!(out.status.code(), Some(expected), "{args:?} {report}");
+        report
+    };
+    let r = run(
+        &[
+            "session",
+            "rebuild",
+            "--mode",
+            "reconstruction",
+            "--drive=host-frame",
+            "--replay",
+            "baseline.json",
+            "--target-tick",
+            "12",
+            "--binary",
+            "game",
+            "--release",
+        ],
+        3,
+    );
+    assert_eq!(r["diagnostics"][0]["code"], "nara.session.disconnected");
+    for op in ["mv", "cp", "apply"] {
+        let mut args = vec![
+            "asset",
+            op,
+            "a.png",
+            "b.png",
+            "--overwrite",
+            "--dry-run",
+            "--editor-ipc",
+            "ipc",
+        ];
+        if op == "apply" {
+            args.extend(["--settings", "()", "--target-height=1.5"])
+        }
+        let r = run(&args, 3);
+        assert_eq!(r["action"], op);
+        assert_eq!(r["overwrite"], true);
+        assert_eq!(r["editor_ipc"], "ipc");
+        if op == "apply" {
+            assert_eq!(r["settings"], "()");
+            assert_eq!(r["target_height"], 1.5);
+        }
+    }
+    for args in [
+        &["codegen", "--check", "--editor-ipc", "ipc"][..],
+        &["build", "codegen", "--editor-ipc", "ipc"],
+    ] {
+        let r = run(args, 3);
+        assert_eq!(r["check"], args.contains(&"--check"));
+        assert_eq!(r["editor_ipc"], "ipc");
+    }
+    for args in [
+        &[
+            "verify",
+            "replay",
+            "run",
+            "--log",
+            "x",
+            "--mode",
+            "regression",
+            "--drive",
+            "per-tick",
+            "--continue-ticks",
+            "1",
+        ][..],
+        &[
+            "replay",
+            "--log=x",
+            "--mode=reconstruction",
+            "--drive=batch",
+        ],
+    ] {
+        let r = run(args, 3);
+        assert_eq!(r["diagnostics"][0]["code"], "nara.replay.untrusted_project");
+    }
+    for args in [
+        &["asset", "apply", "a", "--target-height", "NaN"][..],
+        &["session", "rebuild", "--mode", "unsafe"],
+        &["verify", "replay", "run", "--log=x", "--drive", "unknown"],
+        &["replay", "run", "--log=x", "--continue-ticks=0"],
+    ] {
+        run(args, 2);
+    }
+}

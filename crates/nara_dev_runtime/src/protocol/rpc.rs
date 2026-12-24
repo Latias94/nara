@@ -335,6 +335,12 @@ impl DevRuntimeHost {
             }
             ObserveView::Snapshot => {
                 r.data = json!({"entity_count":w.entities().len()});
+                if let Some(observer) = p.and_then(|p| p.replay_observer) {
+                    match observer(w) {
+                        Ok((digest, _)) => r.data["state_digest"] = json!(digest),
+                        Err(e) => return error("observe_failed", e),
+                    }
+                }
                 for (view, key) in [
                     (ObserveView::Camera, "cameras"),
                     (ObserveView::Ui, "ui_surfaces"),

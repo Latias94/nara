@@ -200,6 +200,10 @@ pub struct ReplayRunOptions {
     pub wasm: Option<PathBuf>,
 }
 
+pub fn read_recording(path: &Path) -> io::Result<nara_dev_session::replay::Recording> {
+    nara_dev_session::replay::Recording::decode(&read_replay_json(path)?, decode_json)
+}
+
 struct Baseline {
     bytes: Vec<u8>,
     log: ReplayLog,
