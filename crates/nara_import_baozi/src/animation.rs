@@ -48,6 +48,7 @@ pub(super) fn encode(
     ctx: &ImportContext<'_>,
     nodes: &[ModelNode],
     instance_nodes: &[usize],
+    bounds: &crate::bounds::ModelBounds,
     products: &mut Vec<ImportedProduct>,
 ) -> Result<Vec<ModelImportAnimation>, ImportError> {
     let mut name_counts = HashMap::new();
@@ -87,10 +88,13 @@ pub(super) fn encode(
                 animation.encode_cooked().map_err(ImportError::adapter)?,
                 Vec::new(),
             ));
-            Ok(ModelImportAnimation {
-                name: clip.name.clone(),
-                clip: reference,
-            })
+            bounds.sample(
+                nodes,
+                &animation,
+                clip.name.clone(),
+                reference,
+                clip.duration as f32,
+            )
         })
         .collect()
 }

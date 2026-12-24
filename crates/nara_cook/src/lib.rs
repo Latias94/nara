@@ -26,6 +26,8 @@ pub mod source;
 #[cfg(feature = "delivery")]
 pub mod spatial_migration;
 pub mod sprite_atlas;
+#[cfg(feature = "delivery")]
+pub mod sprite_tools;
 mod tabular;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;

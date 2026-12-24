@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nara_asset::cook::hash;
 use nara_asset::{
     AssetProductRef, AssetReferenceDemand, PREFAB_IMPORTER, cook::ImportCacheOptions,
     cooked::NpakEntryKind,
@@ -130,14 +131,14 @@ impl Cooker {
     fn read_prefab(
         &self,
         id: AssetId,
-        inputs: &mut BTreeMap<AssetId, blake3::Hash>,
+        inputs: &mut BTreeMap<AssetId, hash::Hash>,
         cook_inputs: Option<&mut CookInputs>,
     ) -> Result<SceneDocument, DeliveryError> {
         let prefab = self.require_importer(id, PREFAB_IMPORTER)?;
         let source = self.read(prefab, MAX_SOURCE_DOCUMENT_BYTES, cook_inputs)?;
-        let mut fingerprint = blake3::Hasher::new();
-        fingerprint.update(blake3::hash(&source).as_bytes());
-        fingerprint.update(blake3::hash(prefab.meta.as_ron().as_bytes()).as_bytes());
+        let mut fingerprint = hash::Hasher::new();
+        fingerprint.update(hash::hash_bytes(&source).as_bytes());
+        fingerprint.update(hash::hash_bytes(prefab.meta.as_ron().as_bytes()).as_bytes());
         inputs.insert(id, fingerprint.finalize());
         self.parse_document(prefab, &source)
     }
@@ -145,9 +146,9 @@ impl Cooker {
     fn document_cache_version(
         &self,
         version: &str,
-        prefab_inputs: BTreeMap<AssetId, blake3::Hash>,
+        prefab_inputs: BTreeMap<AssetId, hash::Hash>,
     ) -> String {
-        let mut fingerprint = blake3::Hasher::new();
+        let mut fingerprint = hash::Hasher::new();
         fingerprint.update(document_links::LINK_VERSION.as_bytes());
         fingerprint.update(self.catalog_fingerprint.as_bytes());
         for (id, hash) in prefab_inputs {

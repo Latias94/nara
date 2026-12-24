@@ -18,6 +18,7 @@ use nara_asset_npak::cooked;
 pub mod cook;
 #[cfg(feature = "authoring")]
 mod database;
+pub mod hash;
 #[cfg(feature = "authoring")]
 pub mod heightfield;
 pub mod image;
@@ -31,6 +32,7 @@ pub mod source;
 pub mod watch;
 #[cfg(feature = "authoring")]
 pub use database::{AssetRecord, AssetReferenceResolver, ProjectAssetDatabase};
+pub use hash::{PARALLEL_HASH_THRESHOLD_BYTES, hash_bytes};
 #[cfg(feature = "authoring")]
 pub use importer::*;
 #[cfg(feature = "authoring")]

@@ -4,6 +4,7 @@ use std::{
     path::PathBuf,
 };
 
+use nara_asset::cook::hash;
 use nara_asset::{
     AssetPathScope, AssetScanError, AssetSourcePath, ImporterRegistry, ProjectAssetDatabase,
     cook::ImportCache,
@@ -58,7 +59,7 @@ pub(super) struct Cooker {
     delivery_scenes: Vec<DeliveryScene>,
     delivery_scene_indices: BTreeMap<AssetId, usize>,
     pinned_baked_scenes: BTreeSet<AssetId>,
-    document_hashes: BTreeMap<AssetId, Result<blake3::Hash, InspectError>>,
+    document_hashes: BTreeMap<AssetId, Result<hash::Hash, InspectError>>,
     inspection_unknowns: Option<RefCell<BTreeMap<AssetId, BTreeSet<ComponentTypeId>>>>,
 }
 
@@ -376,7 +377,7 @@ impl Cooker {
                 path: path.to_string(),
                 message: "missing baked scene freshness report".into(),
             })?;
-        let digest = blake3::hash(bytes).to_hex();
+        let digest = hash::hash_bytes(bytes).to_hex();
         if self.delivery_scenes[index].baked_digest.as_deref() != Some(digest.as_str()) {
             let mut scenes = self.delivery_scenes.clone();
             scenes[index].baked_digest = Some(digest.to_string());

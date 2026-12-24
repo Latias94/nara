@@ -30,6 +30,7 @@ use crate::optimize::{
 };
 
 mod attachment;
+mod hygiene;
 mod mesh;
 mod skin;
 #[cfg(test)]
@@ -118,6 +119,7 @@ pub(super) fn prepare(
 
 #[derive(Debug)]
 pub(super) struct EncodedGeometry {
+    pub(super) mesh_bounds: HashMap<AssetProductRef, nara_core::Aabb3d>,
     pub(super) lods: Vec<Vec<ModelPrimitiveLod>>,
     pub(super) nodes: Vec<ModelNode>,
     pub(super) instance_nodes: Vec<usize>,
@@ -233,6 +235,8 @@ pub(super) fn encode(
     }
 
     let mut meshes = HashMap::new();
+    let mut mesh_bounds = HashMap::new();
+    let mut audit = hygiene::Audit::default();
     let mut collision_payloads = HashMap::<MeshId, Option<Vec<u8>>>::new();
     let mut extra_placements = HashMap::new();
     let mut instance_nodes = Vec::with_capacity(scene.mesh_instances.len());
@@ -301,6 +305,16 @@ pub(super) fn encode(
                     };
                     if collect_collision && asset.topology() == MeshTopology::TriangleList {
                         collision_triangles.extend(mesh_triangles(&asset));
+                    }
+                    mesh_bounds.insert(reference, asset.bounds());
+                    if format == "gltf" && asset.topology() == MeshTopology::TriangleList {
+                        audit.record(
+                            mesh_index,
+                            index,
+                            &asset,
+                            primitive.material.map(|id| &scene[id]),
+                            warnings,
+                        );
                     }
                     let allow_triangle_reorder = material
                         .is_some_and(|reference| reference.source_id() == ctx.source_id())
@@ -398,6 +412,7 @@ pub(super) fn encode(
     }
     products.extend(staged);
     Ok(EncodedGeometry {
+        mesh_bounds,
         lods,
         nodes,
         instance_nodes,

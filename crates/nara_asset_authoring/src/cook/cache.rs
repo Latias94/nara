@@ -103,7 +103,7 @@ impl ImportCacheKey {
 
 fn hash_field(hash: &mut blake3::Hasher, bytes: &[u8]) {
     hash.update(&(bytes.len() as u64).to_le_bytes());
-    hash.update(bytes);
+    crate::hash::update(hash, bytes);
 }
 
 /// Limits for decoded import products, with a cancellation callback for cache I/O.

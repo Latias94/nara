@@ -1,5 +1,7 @@
 //! CPU import and local cooked artifact caching for authoring tools.
 
+pub use crate::hash;
+
 #[cfg(all(feature = "cook", any(unix, windows)))]
 mod cache;
 #[cfg(all(feature = "runtime", feature = "cook", any(unix, windows)))]

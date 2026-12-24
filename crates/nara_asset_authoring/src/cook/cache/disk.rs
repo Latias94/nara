@@ -236,7 +236,7 @@ struct Checksummed<T> {
 impl<T: Read> Read for Checksummed<T> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let count = self.inner.read(bytes)?;
-        self.hash.update(&bytes[..count]);
+        crate::hash::update(&mut self.hash, &bytes[..count]);
         Ok(count)
     }
 }
@@ -244,7 +244,7 @@ impl<T: Read> Read for Checksummed<T> {
 impl<T: Write> Write for Checksummed<T> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let count = self.inner.write(bytes)?;
-        self.hash.update(&bytes[..count]);
+        crate::hash::update(&mut self.hash, &bytes[..count]);
         Ok(count)
     }
 

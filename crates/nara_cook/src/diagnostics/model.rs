@@ -8,6 +8,17 @@ impl From<&ModelImportWarning> for Diagnostic {
 
         let code = warning.code();
         let code = match code.strip_prefix("nara.model.") {
+            _ if matches!(
+                warning,
+                Warning::RigIncompleteHumanoid { .. }
+                    | Warning::DuplicateGeometry { .. }
+                    | Warning::MissingBaseColorTexture { .. }
+                    | Warning::DegenerateUvTriangles { .. }
+                    | Warning::MissingTexcoordAttribute { .. }
+            ) =>
+            {
+                code.to_owned()
+            }
             Some(suffix) => format!("nara.import.{suffix}"),
             None => code.to_owned(),
         };
@@ -62,6 +73,48 @@ impl From<&ModelImportWarning> for Diagnostic {
                 kind,
             } => {
                 format!("mesh {mesh_ordinal}, primitive {primitive}: {kind:?}")
+            }
+            Warning::RigIncompleteHumanoid { missing_bones } => {
+                format!("Missing core humanoid bones: {}", missing_bones.join(", "))
+            }
+            Warning::MissingBaseColorTexture {
+                material_ordinal,
+                material_name,
+            } => {
+                diagnostic.slot = Some(format!("material:gltf:{material_ordinal}"));
+                format!(
+                    "material {material_ordinal} ({material_name:?}) has UVs but no base-color texture"
+                )
+            }
+            Warning::DegenerateUvTriangles {
+                mesh_ordinal,
+                primitive,
+                degenerate_count,
+                total_triangles,
+            } => {
+                format!(
+                    "mesh {mesh_ordinal}, primitive {primitive}: {degenerate_count} of {total_triangles} triangles have degenerate UVs"
+                )
+            }
+            Warning::MissingTexcoordAttribute {
+                mesh_ordinal,
+                primitive,
+                expected_set,
+            } => {
+                format!(
+                    "mesh {mesh_ordinal}, primitive {primitive} is missing TEXCOORD_{expected_set}"
+                )
+            }
+            Warning::DuplicateGeometry {
+                primary_mesh_ordinal,
+                primary_primitive,
+                duplicate_mesh_ordinal,
+                duplicate_primitive,
+                geometry_hash,
+            } => {
+                format!(
+                    "mesh {duplicate_mesh_ordinal}, primitive {duplicate_primitive} duplicates mesh {primary_mesh_ordinal}, primitive {primary_primitive} ({geometry_hash})"
+                )
             }
             Warning::Baozi(original) => {
                 if let Some(location) = &original.location {

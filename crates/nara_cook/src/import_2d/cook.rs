@@ -11,7 +11,7 @@ use nara_asset::{
     image::ImageExtent,
 };
 #[cfg(feature = "2d")]
-use nara_asset::{LDTK_EXTENSIONS, LDTK_IMPORTER, TILED_EXTENSIONS, TILED_IMPORTER};
+use nara_asset::{LDTK_EXTENSIONS, LDTK_IMPORTER, TILED_EXTENSIONS, TILED_IMPORTER, cook::hash};
 use nara_core::AssetId;
 #[cfg(feature = "2d")]
 use nara_reflect::ComponentSchema;
@@ -76,8 +76,8 @@ pub(crate) fn register(registry: &mut ImporterRegistry) -> Result<(), ImportErro
 }
 
 #[cfg(feature = "2d")]
-fn scene_column_fingerprint(columns: &[ComponentSchema]) -> blake3::Hash {
-    let mut hash = blake3::Hasher::new();
+fn scene_column_fingerprint(columns: &[ComponentSchema]) -> hash::Hash {
+    let mut hash = hash::Hasher::new();
     hash.update(b"nara.map-scene.columns.v1\0");
     for column in columns {
         hash.update(column.postcard_schema_hash().as_bytes());
@@ -87,7 +87,7 @@ fn scene_column_fingerprint(columns: &[ComponentSchema]) -> blake3::Hash {
 
 impl Format {
     #[cfg(feature = "2d")]
-    fn with_scene_columns(mut self, fingerprint: blake3::Hash) -> Self {
+    fn with_scene_columns(mut self, fingerprint: hash::Hash) -> Self {
         if self.id != ASEPRITE_IMPORTER {
             self.version = format!("{}.{fingerprint}", self.version).into();
         }

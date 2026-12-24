@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nara_asset::{AssetProductRef, ImportedBundle};
-use nara_core::EntityUuid;
+use nara_core::{Aabb3d, EntityUuid};
 
 /// The cooked output and non-fatal diagnostics from one model import.
 #[derive(Debug)]
@@ -15,6 +15,10 @@ pub struct ModelImportReport {
     pub material_slots: BTreeMap<String, AssetProductRef>,
     /// Canonical texture slot keys and the effective references used by retained materials.
     pub texture_slots: BTreeMap<String, AssetProductRef>,
+    /// Repaired triangle lists counted once per logical mesh, excluding generated LODs.
+    pub lod0_triangles: u64,
+    pub rig: Option<crate::ModelRigDiagnostics>,
+    pub rest_bounds: Option<Aabb3d>,
 }
 
 /// An authored animation name and the exact cooked clip it produced.
@@ -22,6 +26,19 @@ pub struct ModelImportReport {
 pub struct ModelImportAnimation {
     pub name: Option<String>,
     pub clip: AssetProductRef,
+    pub duration_secs: f32,
+    /// Union of rest and sampled TRS key poses, using conservative per-joint boxes.
+    pub sampled_bounds: Option<Aabb3d>,
+    /// Sampled box diagonal divided by the nonzero rest box diagonal.
+    pub bounds_drift_ratio: Option<f32>,
+    /// Last minus first local translation on the first keyed root joint or scene root.
+    pub root_motion_displacement: Option<[f32; 3]>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ModelImportError {
+    #[error("LOD0 triangle budget exceeded: actual {actual}, limit {limit}")]
+    Lod0TriangleBudgetExceeded { actual: u64, limit: u32 },
 }
 
 /// An import decision that can affect appearance or references after re-export.
@@ -30,9 +47,13 @@ pub struct ModelImportAnimation {
 #[non_exhaustive]
 pub enum ModelImportWarning {
     /// A configured material slot has no matching primitive in this import.
-    UnusedMaterialOverride { slot: String },
+    UnusedMaterialOverride {
+        slot: String,
+    },
     /// A configured texture slot has no matching binding in a retained material.
-    UnusedTextureOverride { slot: String },
+    UnusedTextureOverride {
+        slot: String,
+    },
     /// A non-unique material name uses an ordinal-scoped slot key.
     DuplicateMaterialName {
         name: String,
@@ -61,6 +82,31 @@ pub enum ModelImportWarning {
         primitive: usize,
         kind: GeometryRepairKind,
     },
+    RigIncompleteHumanoid {
+        missing_bones: Vec<String>,
+    },
+    MissingBaseColorTexture {
+        material_ordinal: usize,
+        material_name: String,
+    },
+    DegenerateUvTriangles {
+        mesh_ordinal: usize,
+        primitive: usize,
+        degenerate_count: usize,
+        total_triangles: usize,
+    },
+    MissingTexcoordAttribute {
+        mesh_ordinal: usize,
+        primitive: usize,
+        expected_set: u32,
+    },
+    DuplicateGeometry {
+        primary_mesh_ordinal: usize,
+        primary_primitive: usize,
+        duplicate_mesh_ordinal: usize,
+        duplicate_primitive: usize,
+        geometry_hash: String,
+    },
     /// A warning forwarded with Baozi's original code, message, and source location.
     Baozi(baozi::Diagnostic),
 }
@@ -86,6 +132,11 @@ impl ModelImportWarning {
                 GeometryRepairKind::GeneratedTangents => "nara.model.generated_tangents",
                 GeometryRepairKind::DerivativeTangentBasis => "nara.model.derivative_tangent_basis",
             },
+            Self::RigIncompleteHumanoid { .. } => "nara.model.rig_incomplete_humanoid",
+            Self::MissingBaseColorTexture { .. } => "nara.model.missing_base_color_texture",
+            Self::DegenerateUvTriangles { .. } => "nara.model.degenerate_uv_triangles",
+            Self::MissingTexcoordAttribute { .. } => "nara.model.missing_texcoord_attribute",
+            Self::DuplicateGeometry { .. } => "nara.model.duplicate_geometry",
             Self::Baozi(diagnostic) => diagnostic.code,
         }
     }

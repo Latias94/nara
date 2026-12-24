@@ -1,5 +1,6 @@
 //! Read-only project asset inventory, bounded source reads, and Schema lookup.
 
+use nara_asset::cook::hash;
 use std::{borrow::Cow, collections::BTreeMap, fmt::Display, io, path::Path};
 
 use nara_asset::{
@@ -104,7 +105,7 @@ pub struct Inspection {
     directory: DirAssetSource,
     scan: AssetScanReport,
     asset_root: AssetSourcePath,
-    document_hashes: BTreeMap<AssetId, Result<blake3::Hash, InspectError>>,
+    document_hashes: BTreeMap<AssetId, Result<hash::Hash, InspectError>>,
 }
 
 /// The effective delivery scene statuses and diagnostics from a read-only product walk.
@@ -163,7 +164,7 @@ impl Inspection {
     }
 
     #[cfg(feature = "delivery")]
-    pub(crate) fn document_hashes(&self) -> &BTreeMap<AssetId, Result<blake3::Hash, InspectError>> {
+    pub(crate) fn document_hashes(&self) -> &BTreeMap<AssetId, Result<hash::Hash, InspectError>> {
         &self.document_hashes
     }
 
@@ -213,7 +214,7 @@ impl Inspection {
             .map(|asset| {
                 let hash = self
                     .read_counted_document(asset)
-                    .map(|bytes| blake3::hash(&bytes));
+                    .map(|bytes| hash::hash_bytes(&bytes));
                 if stop() {
                     return Err(Cancelled);
                 }
@@ -237,7 +238,7 @@ impl Inspection {
         };
         let expected = expected.as_ref().map_err(Clone::clone)?;
         let bytes = self.read_counted_document(asset)?;
-        if blake3::hash(&bytes) != *expected {
+        if hash::hash_bytes(&bytes) != *expected {
             return Err(stale_document(asset));
         }
         Ok(bytes)
@@ -750,7 +751,7 @@ pub fn read_scene_document_with_digest(
     index: &Inspection,
     asset: IndexedAsset<'_>,
     catalog: &ComponentSchemaCatalog,
-) -> Result<(SceneDocument, blake3::Hash), InspectError> {
+) -> Result<(SceneDocument, hash::Hash), InspectError> {
     check_scene_importer(asset)?;
     read_document_with_digest(index, asset, catalog.components())
 }
@@ -784,10 +785,10 @@ fn read_document_with_digest(
     index: &Inspection,
     asset: IndexedAsset<'_>,
     schemas: &[ComponentSchema],
-) -> Result<(SceneDocument, blake3::Hash), InspectError> {
+) -> Result<(SceneDocument, hash::Hash), InspectError> {
     let bytes = index.document_bytes(asset)?;
     let document = parse_document(asset, schemas, &bytes)?;
-    Ok((document, blake3::hash(&bytes)))
+    Ok((document, hash::hash_bytes(&bytes)))
 }
 
 fn parse_document(
@@ -842,7 +843,7 @@ pub fn load_prefab_with_digest<'a>(
     index: &'a Inspection,
     id: AssetId,
     schema: &[ComponentSchema],
-) -> Result<(IndexedAsset<'a>, SceneDocument, blake3::Hash), InspectError> {
+) -> Result<(IndexedAsset<'a>, SceneDocument, hash::Hash), InspectError> {
     let asset = prefab_asset(index, id)?;
     let (document, digest) = read_document_with_digest(index, asset, schema)?;
     Ok((asset, document, digest))
@@ -927,7 +928,8 @@ pub(crate) fn check_model_settings(
         match BaoziImportSettings::read(&context) {
             Ok(settings)
                 if settings.material_overrides.is_empty()
-                    && settings.texture_overrides.is_empty() =>
+                    && settings.texture_overrides.is_empty()
+                    && settings.max_lod0_triangles.is_none() =>
             {
                 continue;
             }

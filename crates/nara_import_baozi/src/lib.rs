@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 mod animation;
 mod appearance;
+mod bounds;
 mod geometry;
 mod gltf_diagnostics;
 mod gltf_displacement;
@@ -20,6 +21,7 @@ mod io;
 pub mod optimize;
 mod preflight;
 mod report;
+mod rig;
 mod settings;
 
 /// Importer ID written in model source sidecars.
@@ -28,8 +30,15 @@ pub use preflight::{
     ModelImportPreflightReport, PreflightDisposition, PreflightFinding, preflight_gltf_bytes,
     preflight_model_source,
 };
-pub use report::{GeometryRepairKind, ModelImportAnimation, ModelImportReport, ModelImportWarning};
-pub use settings::{BaoziImportSettings, GeometryOptimizationSettings, ImportCompatibilityPolicy};
+pub use report::{
+    GeometryRepairKind, ModelImportAnimation, ModelImportError, ModelImportReport,
+    ModelImportWarning,
+};
+pub use rig::{ModelRigDiagnostics, RigNamingConvention};
+pub use settings::{
+    BaoziImportSettings, GeometryOptimizationSettings, ImportCompatibilityPolicy,
+    ModelImportSettings,
+};
 
 /// Registers STL, OBJ, PLY, glTF, and GLB source discovery and conversion.
 pub fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
@@ -92,6 +101,25 @@ pub fn import_with_report(
         gltf_diagnostics::record_ignored_tangents(bytes, &report.scene, &mut warnings);
     }
     let mut scene = geometry::prepare(report.scene, format, &mut warnings)?;
+    // Count each decoded mesh once, before generating any LODs or skin variants.
+    let lod0_triangles = scene
+        .meshes
+        .iter()
+        .flat_map(|mesh| &mesh.primitives)
+        .filter(|p| p.topology == baozi::scene::TopologyKind::Triangles)
+        .map(|p| p.face_count() as u64)
+        .sum::<u64>();
+    if let Some(limit) = settings.max_lod0_triangles
+        && lod0_triangles > u64::from(limit)
+    {
+        return Err(ImportError::adapter(
+            ModelImportError::Lod0TriangleBudgetExceeded {
+                actual: lod0_triangles,
+                limit,
+            },
+        ));
+    }
+    let rig = rig::inspect(&scene, &mut warnings);
     appearance::prepare_vertex_color_materials(&mut scene, format);
     let mut products = Vec::new();
     let appearance::EncodedAppearance {
@@ -103,6 +131,7 @@ pub fn import_with_report(
         lods,
         nodes,
         instance_nodes,
+        mesh_bounds,
     } = geometry::encode(
         &scene,
         format,
@@ -112,7 +141,10 @@ pub fn import_with_report(
         &mut products,
         &mut warnings,
     )?;
-    let animations = animation::encode(&scene, ctx, &nodes, &instance_nodes, &mut products)?;
+    let bounds = bounds::ModelBounds::new(&scene, &nodes, &mesh_bounds)?;
+    let rest_bounds = bounds.rest;
+    let animations =
+        animation::encode(&scene, ctx, &nodes, &instance_nodes, &bounds, &mut products)?;
     let clips = animations.iter().map(|animation| animation.clip).collect();
     let model = ModelAsset::with_animations(nodes, clips)
         .and_then(|model| model.with_primitive_lods(lods))
@@ -133,6 +165,9 @@ pub fn import_with_report(
         animations,
         material_slots,
         texture_slots,
+        rig,
+        lod0_triangles,
+        rest_bounds,
     })
 }
 

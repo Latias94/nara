@@ -2,6 +2,7 @@
 
 mod fingerprint;
 
+use nara_asset::cook::hash;
 use std::fmt;
 
 use nara_asset::{
@@ -273,7 +274,7 @@ impl<'a> SceneFiles<'a> {
             baked_digest: output
                 .as_ref()
                 .ok()
-                .map(|bytes| blake3::hash(bytes).to_hex().to_string()),
+                .map(|bytes| hash::hash_bytes(bytes).to_hex().to_string()),
             dependency_chain: Vec::new(),
             freshness: SceneFreshness::Unverified {
                 reason: "re-bake to record input and output digests".into(),
@@ -334,7 +335,7 @@ impl<'a> SceneFiles<'a> {
 
         let mut file = self.source.open_verified_asset(id)?;
         let limit = MAX_NPAK_ENTRY_BYTES as u64;
-        let mut hash = blake3::Hasher::new();
+        let mut hash = hash::Hasher::new();
         if file.metadata()?.len() > limit
             || io::copy(&mut file.by_ref().take(limit + 1), &mut hash)? > limit
         {

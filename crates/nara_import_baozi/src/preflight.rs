@@ -14,6 +14,8 @@ use nara_asset::{ImportContext, ImportError, image::ImageColorSpace};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreflightDisposition {
     Ready,
+    /// Report the source defect during import. Cook validates the resolved product links.
+    Warning,
     /// The author must convert the source before retrying.
     Convert,
     /// Requires a matching sidecar allow-list entry.
@@ -56,7 +58,7 @@ impl ModelImportPreflightReport {
     pub fn check(&self, policy: &ImportCompatibilityPolicy) -> Result<(), ImportError> {
         use PreflightDisposition::*;
         for f in &self.findings {
-            if f.disposition == Ready
+            if matches!(f.disposition, Ready | Warning)
                 || (f.disposition == DegradeExplicitly && policy.permits(&f.subject))
             {
                 continue;
@@ -312,7 +314,7 @@ pub(crate) fn inspect(
                 if primitive.texcoord(set).is_none() {
                     add(
                         &role,
-                        Blocked,
+                        Warning,
                         format!("lacks UV set {set} for its {role} texture"),
                     );
                 }
