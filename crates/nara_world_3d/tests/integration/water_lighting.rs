@@ -34,6 +34,8 @@ use nara_world_3d::{
     World3dPlugin, WorldInteractor3d, WorldInteractorState3d, install_world_3d_features,
 };
 
+mod pixel_env;
+
 struct Offscreen {
     gpu: GpuContext,
     renderer: Renderer,

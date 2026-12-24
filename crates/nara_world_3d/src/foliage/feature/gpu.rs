@@ -77,9 +77,82 @@ pub(super) struct FoliageUniform {
     blade: [f32; 4],
     wind: [f32; 4],
     globals: nara_render_data::GlobalShaderParams,
-    interactors: [u32; 4],
+    controls: BladeControls,
     phases: [f32; 4],
     colors: [[f32; 4]; 4],
+}
+
+// Fill the three previously unused lanes next to the interactor count.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BladeControls {
+    interactor_count: u32,
+    pixel_card_mode: u32,
+    lighting_bands: u32,
+    sway_quantize_steps: f32,
+}
+
+impl From<&crate::FoliageSettings3d> for BladeControls {
+    fn from(settings: &crate::FoliageSettings3d) -> Self {
+        Self {
+            interactor_count: 0,
+            pixel_card_mode: u32::from(settings.pixel_card_mode),
+            lighting_bands: settings.lighting_bands,
+            sway_quantize_steps: finite(settings.sway_quantize_steps, 0.0).max(0.0),
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<BladeControls>() == 16);
+    assert!(std::mem::offset_of!(FoliageUniform, controls).is_multiple_of(16));
+    assert!(size_of::<FoliageUniform>().is_multiple_of(16));
+};
+
+#[test]
+fn foliage_controls_match_draw_and_cull_uniforms() {
+    let offset = std::mem::offset_of!(FoliageUniform, controls) as u32;
+    for source in [FOLIAGE_3D(), FOLIAGE_CULL_3D()] {
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let uniform = module
+            .global_variables
+            .iter()
+            .map(|(_, global)| global)
+            .find(|global| {
+                global
+                    .binding
+                    .is_some_and(|b| b.group == 0 && b.binding == 0)
+            })
+            .unwrap();
+        let naga::TypeInner::Struct { members, span } = &module.types[uniform.ty].inner else {
+            panic!("expected foliage uniform");
+        };
+        assert_eq!(*span as usize, size_of::<FoliageUniform>());
+        let tail = &members[members.len() - 6..];
+        assert!(
+            tail.iter()
+                .map(|field| field.offset - offset)
+                .eq([0, 4, 8, 12, 16, 32])
+        );
+    }
+}
+
+#[test]
+fn pixel_card_preset_packs_motion_and_lighting_beside_interactor_count() {
+    let mut uniform = FoliageUniform::zeroed();
+    let mut settings = crate::FoliageSettings3d::pixel_card_preset();
+    uniform.controls = BladeControls::from(&settings);
+    uniform.set_interactor_count(7);
+    assert_eq!(
+        bytemuck::cast::<_, [u32; 4]>(uniform.controls),
+        [7, 1, 3, 6.0_f32.to_bits()]
+    );
+    settings.sway_quantize_steps = f32::INFINITY;
+    assert_eq!(BladeControls::from(&settings).sway_quantize_steps, 0.0);
+    assert_eq!(
+        bytemuck::cast::<_, [u32; 4]>(BladeControls::from(&crate::FoliageSettings3d::default())),
+        [0; 4]
+    );
 }
 
 impl FoliageUniform {
@@ -273,7 +346,7 @@ impl FoliageUniform {
                 frequency,
             ],
             globals,
-            interactors: [0; 4],
+            controls: BladeControls::from(&field.settings),
             phases: [rolling, gust, pixel_x, pixel_y],
             colors: [
                 field.settings.root_color,
@@ -286,7 +359,7 @@ impl FoliageUniform {
     }
 
     pub(super) fn set_interactor_count(&mut self, count: u32) {
-        self.interactors[0] = count;
+        self.controls.interactor_count = count;
     }
 
     pub(super) fn interactor_margin(&self) -> f32 {

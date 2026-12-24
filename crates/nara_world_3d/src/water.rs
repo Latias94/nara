@@ -63,6 +63,50 @@ const CLIPMAP_DIAMETER: f32 = 16.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct PixelWater {
+    density: f32,
+    specular_steps: u32,
+    grid_phase: [f32; 2],
+}
+
+impl PixelWater {
+    fn new(water: Water3d, origin: [f64; 3]) -> Self {
+        let density = finite(water.pixel_ripple_texels_per_meter, 0.0);
+        let density = if density > 0.0 {
+            density.clamp(1e-6, 1e6)
+        } else {
+            0.0
+        };
+        // Keep only the fractional texel at the raster origin, even after a world rebase.
+        let grid_phase =
+            [origin[0], origin[2]].map(|axis| (axis * f64::from(density)).rem_euclid(1.0) as f32);
+        Self {
+            density,
+            specular_steps: water.specular_steps,
+            grid_phase,
+        }
+    }
+}
+
+#[test]
+fn pixel_pond_packs_world_grid_phase_and_specular_steps() {
+    let pond = WaterPreset3d::PixelPond.water();
+    let pixel = PixelWater::new(pond, [1.03125, 0.0, -0.03125]);
+    assert_eq!(
+        bytemuck::cast::<_, [u32; 4]>(pixel),
+        [8.0_f32.to_bits(), 3, 0.25_f32.to_bits(), 0.75_f32.to_bits()]
+    );
+    for density in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let water = Water3d::default().with_pixel_ripple_texels_per_meter(density);
+        assert_eq!(
+            bytemuck::cast::<_, [u32; 4]>(PixelWater::new(water, [1.0; 3])),
+            [0; 4]
+        );
+    }
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct WaterUniform {
     relative_from_local: [[f32; 4]; 4],
     normal_from_local: [[f32; 4]; 3],
@@ -96,14 +140,17 @@ struct WaterUniform {
     hydrology: [f32; 4],
     origin_count: [f32; 4],
     custom_params: [f32; 4],
+    pixel: PixelWater,
     exclusions: [[[f32; 4]; 4]; MAX_WATER_EXCLUSIONS],
 }
 
 const _: () = {
     use std::mem::offset_of;
 
-    assert!(offset_of!(WaterUniform, exclusions) == 800);
-    assert!(size_of::<WaterUniform>() == 800 + 64 * MAX_WATER_EXCLUSIONS);
+    assert!(size_of::<PixelWater>() == 16);
+    assert!(offset_of!(WaterUniform, pixel) == 800);
+    assert!(offset_of!(WaterUniform, exclusions) == 816);
+    assert!(size_of::<WaterUniform>() == 816 + 64 * MAX_WATER_EXCLUSIONS);
     assert!(size_of::<WaterUniform>() <= 16 * 1024);
     assert!(offset_of!(WaterUniform, relative_from_local) == 0);
     assert!(offset_of!(WaterUniform, normal_from_local) == 64);
@@ -865,6 +912,7 @@ impl RenderFeature3d for WaterFeature3d {
                 custom_params: hook.map_or([0.0; 4], |(_, params)| {
                     params.custom_params.to_array().map(|v| finite(v, 0.0))
                 }),
+                pixel: PixelWater::new(water, absolute_origin),
                 exclusions: Default::default(),
             };
             uniform.pack_exclusions(&self.exclusions, origin, water.render_layers);

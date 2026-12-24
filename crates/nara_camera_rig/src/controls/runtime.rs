@@ -86,7 +86,11 @@ impl Plugin for CameraRigPlugin {
         crate::input::install(app)?;
         nara_render_data::install_camera_preparation(app)?;
         #[cfg(feature = "3d")]
-        nara_render_3d::install_pbr_view_extraction(app)?;
+        {
+            nara_render_3d::install_pbr_view_extraction(app)?;
+            app.init_resource::<crate::ViewOcclusionFades3d>()?
+                .init_resource::<crate::occlusion::ManagedCameras>()?;
+        }
         // A renderer normally places the shared view merge after the override producers.
         #[cfg(not(any(feature = "2d", feature = "3d")))]
         app.configure_sets(
@@ -190,6 +194,8 @@ impl Plugin for CameraRigPlugin {
                     resample_active_brains.run_if(has_brains),
                     publish_brain_poses,
                     refresh_presented_lenses,
+                    #[cfg(feature = "3d")]
+                    crate::occlusion::update_fades.run_if(exact_step),
                     mark_camera_frame_prepared.run_if(exact_step),
                 )
                     .chain()
@@ -226,6 +232,8 @@ impl Plugin for CameraRigPlugin {
                     #[cfg(feature = "3d")]
                     publish_pbr_lenses,
                     prepare_overrides,
+                    #[cfg(feature = "3d")]
+                    crate::occlusion::update_fades,
                     mark_camera_frame_prepared,
                 )
                     .chain()

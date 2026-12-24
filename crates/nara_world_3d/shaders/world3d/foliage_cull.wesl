@@ -371,6 +371,7 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
         groups[i].offset += base;
     }
     if lane == SCAN_LANES - 1u {
+        draw.vertex_count = select(7u, 20u, grass.pixel_card_mode != 0u);
         draw.instance_count = min(totals[lane], u32(grass.blade.w));
     }
 }
