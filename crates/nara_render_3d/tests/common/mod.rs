@@ -9,11 +9,21 @@ use nara_render_core::{
 
 use nara_render_3d::MsaaSamples;
 
+fn submission_timeout(gpu: &GpuContext) -> Duration {
+    if gpu.adapter().get_info().device_type == wgpu::DeviceType::Cpu {
+        // Software Vulkan (llvmpipe) lazily LLVM-JIT-compiles bound shader variants
+        // inside vkQueueSubmit, so multi-material MSAA/CoarseLighting frames exceed 10s.
+        Duration::from_secs(90)
+    } else {
+        Duration::from_secs(10)
+    }
+}
+
 pub(super) fn wait_for_submission(gpu: &GpuContext, submission: wgpu::SubmissionIndex) {
     gpu.device()
         .poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(10)),
+            timeout: Some(submission_timeout(gpu)),
         })
         .unwrap();
 }
@@ -87,7 +97,7 @@ impl ImageReadback {
         });
         wait_for_submission(gpu, submission);
         received
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(submission_timeout(gpu))
             .unwrap()
             .unwrap();
         let pixels = slice
