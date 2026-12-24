@@ -410,6 +410,7 @@ jobs:
           cargo nextest run --locked --profile ci-sw-gpu -p nara_shot --run-ignored only --no-tests=fail
           cargo nextest run --locked --profile ci-sw-gpu -p nara_dev_capture --all-features --test capture_gpu --run-ignored only --no-tests=fail
           cargo nextest run --locked --profile ci-sw-gpu -p nara_ui --no-default-features --features wgpu,ui-inspect,fret-source --test ui_inspect_gpu --run-ignored only --no-tests=fail
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_sprite_3d --features wgpu --test sprite3d_gpu --run-ignored only --no-tests=fail
       - name: Test audio device startup fallback
         if: matrix.suite == 'core'
         run: >-
@@ -421,10 +422,10 @@ jobs:
       - name: Test WGPU code without an adapter
         if: matrix.suite == 'render'
         run: >-
-          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_host -p nara_post_process -p nara_render_2d -p nara_render_3d -p nara_render_3d_extract -p nara_render_3d_passes -p nara_vfx_3d -p nara_camera_rig -p nara_picking -p nara_ui --lib --tests
-          --features nara_render_host/winit,nara_render_host/offscreen,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_ui/wgpu
-          --features nara/ui-source,nara/debug-hud,nara/nav-3d,nara/render-3d,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara/camera-rig-3d,nara/camera-rig-2d,nara/picking-3d,nara/picking-2d,nara_render_3d/shader-wesl
-          -E 'package(nara_render_host) | package(nara_post_process) | package(/^nara_render_3d(_extract|_passes)?$/) | package(nara_vfx_3d) | package(nara_camera_rig) | package(nara_picking) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail
+          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_host -p nara_post_process -p nara_render_2d -p nara_render_3d -p nara_render_3d_extract -p nara_render_3d_passes -p nara_vfx_3d -p nara_sprite_3d -p nara_camera_rig -p nara_picking -p nara_ui --lib --tests
+          --features nara_render_host/winit,nara_render_host/offscreen,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_sprite_3d/wgpu,nara_ui/wgpu
+          --features nara/ui-source,nara/debug-hud,nara/nav-3d,nara/render-3d,nara/sprite-3d,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara/camera-rig-3d,nara/camera-rig-2d,nara/picking-3d,nara/picking-2d,nara_render_3d/shader-wesl
+          -E 'package(nara_render_host) | package(nara_post_process) | package(/^nara_render_3d(_extract|_passes)?$/) | package(nara_vfx_3d) | package(nara_sprite_3d) | package(nara_camera_rig) | package(nara_picking) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail
       - name: Test offscreen WGPU passes on software Vulkan
         if: matrix.suite == 'render'
         env:
