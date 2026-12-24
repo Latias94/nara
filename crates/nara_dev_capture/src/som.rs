@@ -415,15 +415,19 @@ pub fn multi_mesh_instance_address(
     hit: &SomHitSummary,
 ) -> Option<nara_dev_protocol::session_rpc::MultiMeshInstanceAddress> {
     let key = &hit.key;
-    (hit.kind == SomDrawKind::MultiMesh3d && key.address.scene_instance_id != 0).then(|| {
-        nara_dev_protocol::session_rpc::MultiMeshInstanceAddress {
-            session_epoch: key.session_epoch,
-            scene_instance: key.address.scene_instance_id,
-            entity_uuid: key.address.entity_uuid.clone(),
-            instance_index: key.instance_index,
-            instance_revision: key.instance_revision,
-        }
-    })
+    (hit.kind == SomDrawKind::MultiMesh3d
+        && key.identity_verified
+        && key.diagnostic_entity.is_none()
+        && key.address.scene_instance_id != 0)
+        .then(
+            || nara_dev_protocol::session_rpc::MultiMeshInstanceAddress {
+                session_epoch: key.session_epoch,
+                scene_instance: key.address.scene_instance_id,
+                entity_uuid: key.address.entity_uuid.clone(),
+                instance_index: key.instance_index,
+                instance_revision: key.instance_revision,
+            },
+        )
 }
 
 pub(crate) fn summarize(
@@ -490,6 +494,22 @@ fn multimesh_hit_json_tracks_only_the_edited_scene_buffer() {
             ))
             .id()
     });
+    let clone = world
+        .spawn((
+            SceneMember(SceneInstanceId::from_raw(1)),
+            EntityIdentity(uuid.parse().unwrap()),
+            GlobalTransform::default(),
+            MultiMesh3d::from_mesh(
+                nara_render_3d::geometry::cuboid(Vec3::ONE).unwrap(),
+                records.clone(),
+            ),
+        ))
+        .id();
+    let unmanaged = FrozenCaptureSnapshot::extract(&world, 7);
+    assert_eq!(unmanaged.ids().len(), 12);
+    assert!(unmanaged.ids().keys().all(|key| !key.identity_verified));
+    // Supply the two verified addresses at the manager lookup boundary. The clone
+    // has the same SceneMember, EntityIdentity and instance buffer as A.
     for changed in [false, true] {
         if changed {
             world
@@ -499,10 +519,23 @@ fn multimesh_hit_json_tracks_only_the_edited_scene_buffer() {
                 .edit_batch(|batch| batch.update(3, |v| v.color = Vec4::X))
                 .unwrap();
         }
-        let snapshot = FrozenCaptureSnapshot::extract(&world, 7);
-        let hits = summarize(&snapshot, &mut [1, 2, 3, 4, 5, 6, 7, 8], 4);
-        assert_eq!(hits.len(), 8);
-        for (i, hit) in hits.iter().enumerate() {
+        let snapshot = FrozenCaptureSnapshot::extract_with(&world, 7, |e| {
+            [a, b].contains(&e).then(|| nara_scene::LiveEntityAddress {
+                instance: world.get::<SceneMember>(e).unwrap().0,
+                entity: uuid.parse().unwrap(),
+            })
+        });
+        let mut pixels: Vec<_> = (1..=12).collect();
+        let hits = summarize(&snapshot, &mut pixels, 4);
+        assert_eq!(hits.len(), 12);
+        assert_eq!(snapshot.ids().len(), 12);
+        for hit in hits.iter().filter(|h| !h.key.identity_verified) {
+            assert_eq!(hit.key.diagnostic_entity, Some(clone.to_bits()));
+            assert!(multi_mesh_instance_address(hit).is_none());
+        }
+        let managed: Vec<_> = hits.iter().filter(|h| h.key.identity_verified).collect();
+        assert_eq!(managed.len(), 8);
+        for (i, hit) in managed.into_iter().enumerate() {
             let row = serde_json::json!(hit);
             let key = &row["key"];
             assert_eq!(key["address"]["scene_instance_id"], 1 + i / 4);

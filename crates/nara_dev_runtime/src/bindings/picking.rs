@@ -69,7 +69,7 @@ fn sightline(w: &World, q: &SightlineQuery) -> Result<SightlineReport, String> {
                     camera,
                     ray,
                     distance.min(far.unwrap_or(f32::MAX)),
-                    entity,
+                    Some(entity),
                 )?
             } else {
                 None
@@ -142,7 +142,7 @@ fn raycast(
     camera: nara_ecs::Entity,
     ray: nara_core::Ray3d,
     max: f32,
-    exclude: nara_ecs::Entity,
+    occlusion_target: Option<nara_ecs::Entity>,
 ) -> Result<Option<RayHit>, String> {
     let eye = ray.origin();
     let direction = ray.direction();
@@ -158,7 +158,7 @@ fn raycast(
         {
             return false;
         }
-        e != exclude
+        e != occlusion_target.unwrap_or(camera)
             && w.entities().contains_spawned(e)
             && w.get::<nara_render_data::RenderLayers>(e)
                 .is_none_or(|l| layers.intersects(*l))
@@ -194,6 +194,11 @@ fn raycast(
                 }
             }
         }
+        let cast_multi = if occlusion_target.is_some() {
+            nara_picking::picking3d::cast_multi_mesh_occluder_3d
+        } else {
+            nara_picking::picking3d::cast_multi_mesh_3d
+        };
         for e in entities(w) {
             if let Some(multi) = w.get::<nara_render_data::MultiMesh3d>(e) {
                 available = true;
@@ -204,7 +209,7 @@ fn raycast(
                             .unwrap_or(multi.layers.into()),
                     )
                     && let Some(pose) = super::camera_why::pose(w, e)
-                    && let Some(hit) = nara_picking::picking3d::cast_multi_mesh_3d(
+                    && let Some(hit) = cast_multi(
                         w,
                         e,
                         nara_core::Affine3A::from_mat4(pose),
@@ -331,7 +336,7 @@ fn pick(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveR
                     .and_then(|mapping| mapping.ray_range(clip))
                     .ok_or("invalid camera ray")?;
                 let Some((e, distance, instance)) =
-                    raycast(w, camera, ray, far.unwrap_or(f32::MAX), camera)?
+                    raycast(w, camera, ray, far.unwrap_or(f32::MAX), None)?
                 else {
                     continue;
                 };

@@ -268,6 +268,13 @@ impl DevRuntimeHost {
                         if changed {
                             self.control_gen += 1;
                         }
+                        // Instance reverts replay their frozen versions without a second mutation.
+                        if matches!(q.op, PatchOp::FieldRevert { .. })
+                            && r.status == PatchOutcomeStatus::Recorded
+                            && !r.field_versions.is_empty()
+                        {
+                            r.status = PatchOutcomeStatus::Reverted;
+                        }
                         r.stamp = self.stamp(rt.world());
                         Response::Patch(r)
                     }

@@ -203,13 +203,13 @@ struct Source<'a> {
     entity: Entity,
     model: Mat4,
     epoch: u64,
+    address_of: &'a dyn Fn(Entity) -> Option<nara_scene::LiveEntityAddress>,
 }
 impl Source<'_> {
     fn draw(&self, kind: SomDrawKind, geometry: Geometry, surface: Surface) -> Draw {
         let world = self.world;
         let entity = self.entity;
         // Imported model primitives can inherit the owning scene entity's identity.
-        let manager = world.get_resource::<SceneManager>();
         #[cfg(feature = "3d")]
         let primitive = matches!(
             kind,
@@ -228,21 +228,29 @@ impl Source<'_> {
             1
         })
         .find_map(|e| {
-            if let Some(live) = manager.and_then(|m| m.address_of(world, e)) {
-                return Some((live.instance.raw(), live.entity));
+            if let Some(live) = (self.address_of)(e) {
+                return Some((live.instance.raw(), live.entity, None));
             }
             let uuid = world.get::<EntityIdentity>(e)?.0;
-            Some((world.get::<SceneMember>(e).map_or(0, |m| m.0.raw()), uuid))
+            Some((
+                world.get::<SceneMember>(e).map_or(0, |m| m.0.raw()),
+                uuid,
+                Some(e.to_bits()),
+            ))
         });
-        let key = owner.map(|(scene_instance_id, uuid)| SomEntityKey {
-            session_epoch: self.epoch,
-            address: LiveEntityAddress {
-                scene_instance_id,
-                entity_uuid: uuid.to_string(),
+        let key = owner.map(
+            |(scene_instance_id, uuid, diagnostic_entity)| SomEntityKey {
+                identity_verified: diagnostic_entity.is_none(),
+                diagnostic_entity,
+                session_epoch: self.epoch,
+                address: LiveEntityAddress {
+                    scene_instance_id,
+                    entity_uuid: uuid.to_string(),
+                },
+                instance_index: 0,
+                instance_revision: 0,
             },
-            instance_index: 0,
-            instance_revision: 0,
-        });
+        );
         Draw {
             entity,
             key,
@@ -336,6 +344,16 @@ impl FrozenCaptureSnapshot {
         stats
     }
     pub fn extract(world: &World, session_epoch: u64) -> Self {
+        let manager = world.get_resource::<SceneManager>();
+        Self::extract_with(world, session_epoch, |entity| {
+            manager?.address_of(world, entity)
+        })
+    }
+    pub(crate) fn extract_with(
+        world: &World,
+        session_epoch: u64,
+        address_of: impl Fn(Entity) -> Option<nara_scene::LiveEntityAddress>,
+    ) -> Self {
         let mut snapshot = Self::default();
         let poses = world.get_resource::<nara_render_data::CameraPresentationPoses>();
         let mut images = Images::default();
@@ -350,6 +368,7 @@ impl FrozenCaptureSnapshot {
                 entity: entity.id(),
                 model,
                 epoch: session_epoch,
+                address_of: &address_of,
             };
             #[cfg(feature = "2d")]
             source.flat(&mut snapshot, &mut images);

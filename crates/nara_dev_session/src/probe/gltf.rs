@@ -1,7 +1,7 @@
 use super::*;
 
 mod buffers;
-pub(super) use buffers::Buffers;
+pub(super) use buffers::{Buffers, glb_bin};
 
 pub(super) fn default_height(model: &ProbeModelFacts) -> Option<f32> {
     model
@@ -201,7 +201,7 @@ fn rest(
             return None;
         }
     }
-    if !nodes.iter().any(|n| n.get("mesh").is_some()) {
+    if nodes.is_empty() && list(doc, "scenes").is_empty() {
         hosts.extend((0..meshes.len()).map(|i| (i, IDENTITY)));
     }
     let mut bounds: Option<[[f32; 3]; 2]> = None;

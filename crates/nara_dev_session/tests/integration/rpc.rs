@@ -253,6 +253,18 @@ fn typed_rpc_and_interleaved_events_preserve_lease_sequence_and_drop_totals() {
 
 #[test]
 fn supervisor_arguments_validate_batches_and_preserve_operation_identity() {
+    let mut patch = json!({"op":"multi_mesh_write", "key":{"session_epoch":7,"caller_id":1,"op_id":2},
+        "target":{"scene_instance":3,"entity_uuid":"b77b1875-a263-4fd1-b493-c73b4c69104a",
+        "component":"nara.MultiMesh3d","instance_index":0,"expected_revision":4},"color":[1,0,0,1]});
+    DevSession::validate_command("patch", patch.clone()).unwrap();
+    patch["target"]["instance_revision"] = json!(5);
+    assert!(DevSession::validate_command("patch", patch.clone()).is_err());
+    patch["target"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_revision");
+    patch["target"]["component"] = json!("nara.Transform");
+    assert!(DevSession::validate_command("patch", patch).is_err());
     for args in [
         json!({"op":"input","input":{"kind":{"kind":"key_down","code":"KeyA"}}}),
         json!({"op":"action","action":{"action_id":"jump","args":{}}}),

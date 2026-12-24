@@ -9,6 +9,8 @@ use nara_scene::{
 #[derive(Default, Resource)]
 struct Journal {
     entries: VecDeque<Entry>,
+    // Match the live bridge caller budget. Eviction only drops receipts, never watermarks.
+    callers: std::collections::BTreeMap<u64, u64>,
     epoch: u64,
 }
 #[cfg(feature = "render-data")]
@@ -22,6 +24,13 @@ struct Entry {
     prefix_failure: Option<(u32, String)>,
 }
 impl Journal {
+    fn expired(&self, k: PatchOperationKey) -> bool {
+        k.op_id != 0
+            && self
+                .callers
+                .get(&k.caller_id)
+                .is_some_and(|&last| k.op_id <= last)
+    }
     fn entry(&self, k: PatchOperationKey) -> Option<&Entry> {
         self.entries.iter().find(|e| {
             e.key.session_epoch == k.session_epoch
@@ -190,6 +199,16 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
         }
         return Ok(());
     }
+    let journal = w.resource::<Journal>();
+    if !lookup {
+        if k.op_id == 0 || journal.expired(k) {
+            r.status = Status::NotFoundOrExpired;
+            return Err(LiveBridgeError::NotFoundOrExpired.to_string());
+        }
+        if journal.callers.len() >= 64 && !journal.callers.contains_key(&k.caller_id) {
+            return Err(LiveBridgeError::ReceiptBudgetExhausted.to_string());
+        }
+    }
     let mut prefix_failure = None;
     let payload = match op {
         PatchOp::LookupOp { .. } => {
@@ -269,7 +288,11 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
                 r.status = Status::SessionMismatch;
                 return Err("target session mismatch".into());
             }
-            let Some(entry) = w.resource::<Journal>().entry(*t) else {
+            let Some(entry) = journal.entry(*t) else {
+                if journal.expired(*t) {
+                    r.status = Status::Expired;
+                    return Err(FieldRevertError::Expired.to_string());
+                }
                 r.status = Status::NotFoundOrExpired;
                 return Err("target operation not found or expired".into());
             };
@@ -280,15 +303,26 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
             #[cfg(feature = "render-data")]
             if let Some(receipt) = &entry.multi {
                 f.matches(stamp)?;
+                if receipt.reverted {
+                    r.status = Status::AlreadyReverted;
+                    return Err(FieldRevertError::AlreadyReverted.to_string());
+                }
                 if !stamp.paused || stamp.fixed_tick != receipt.tick {
                     return Err("instance revert requires pause at the original tick".into());
                 }
                 let (target, owner, before) =
                     receipt.undo.clone().ok_or("cannot revert a revert")?;
-                return multi::apply(w, r, key(k, public_digest), &target, Some(owner), |v| {
-                    *v = before;
-                    Ok(())
-                });
+                return multi::apply(
+                    w,
+                    r,
+                    key(k, public_digest),
+                    &target,
+                    Some((owner, entry.key)),
+                    |v| {
+                        *v = before;
+                        Ok(())
+                    },
+                );
             }
             let target = entry.key;
             let revert_key = key(k, public_digest);
@@ -298,6 +332,7 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
                     r.committed_prefix = result.reverted_fields;
                     for (addr, component, path, field_version) in result.field_versions {
                         r.field_versions.push(FieldVersionEntry {
+                            scene_instance: Some(addr.instance.raw()),
                             entity: addr.entity.to_string(),
                             component: component.to_string(),
                             path: path.to_string(),
@@ -320,7 +355,15 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
                     r.status = Status::SessionMismatch;
                     return Err(FieldRevertError::SessionMismatch.to_string());
                 }
-                Err(e @ (FieldRevertError::Expired | FieldRevertError::OperationNotFound)) => {
+                Err(e @ FieldRevertError::AlreadyReverted) => {
+                    r.status = Status::AlreadyReverted;
+                    return Err(e.to_string());
+                }
+                Err(e @ FieldRevertError::Expired) => {
+                    r.status = Status::Expired;
+                    return Err(e.to_string());
+                }
+                Err(e @ FieldRevertError::OperationNotFound) => {
                     r.status = Status::NotFoundOrExpired;
                     return Err(e.to_string());
                 }
@@ -392,6 +435,7 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
         let (_, field_version) = read(w, s, target, &component, &path)?;
 
         r.field_versions.push(FieldVersionEntry {
+            scene_instance: Some(target.instance.raw()),
             entity: target.entity.to_string(),
             component: component.to_string(),
             path: path.to_string(),
@@ -402,6 +446,7 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
 }
 fn record(w: &mut World, entry: Entry) {
     let mut journal = w.resource_mut::<Journal>();
+    journal.callers.insert(entry.key.caller_id, entry.key.op_id);
     journal.entries.push_back(entry);
     if journal.entries.len() > 256 {
         journal.entries.pop_front();

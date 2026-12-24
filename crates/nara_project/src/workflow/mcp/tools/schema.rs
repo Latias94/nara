@@ -42,7 +42,7 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             false,
         ),
         Tool::Patch => (
-            "Write fields or propose. multi_mesh_write takes target and optional transform, color, custom.",
+            "Write fields or propose. Use nara.MultiMesh3d and expected_revision or pass the picked target.",
             "op",
             "field_write multi_mesh_write field_revert lookup_op",
             "proposal:o fence:o edits:a key:o target_operation:o expected_revision:i atomicity",
@@ -70,7 +70,7 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             true,
         ),
         Tool::Read => (
-            "Read report or status.",
+            "Read reports. All tools accept detail=summary|focused.",
             "",
             "",
             "report_id expected_revision cursor:i max_bytes:i proposal_id",
@@ -105,29 +105,38 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             false,
         ),
     };
-    let mut properties = fields
-        .split_whitespace()
-        .map(property)
-        .collect::<Map<_, _>>();
+    let parse = |spec: &str| spec.split_whitespace().map(property).collect::<Map<_, _>>();
+    let mut properties = parse(fields);
+    // Publish the shared detail enum once to fit the worst-case escaped request ID.
+    properties.insert("detail".into(), json!({}));
     if matches!(tool, Tool::Observe | Tool::Patch | Tool::Read | Tool::Edit) {
         properties.extend(EDITOR.split_whitespace().map(property));
     }
     if !selector.is_empty() {
         properties.insert(selector.into(), choices_schema(choices));
     }
-    match tool {
-        Tool::Session => {
-            properties.insert("mode".into(), choices_schema("headless offscreen windowed"))
-        }
-        Tool::Checkpoint => {
-            properties.insert("mode".into(), choices_schema("regression reconstruction"))
-        }
-        Tool::Events => {
-            properties.insert("level".into(), choices_schema("error warning info debug"))
-        }
+    let extra = match tool {
+        Tool::Session => Some(("mode", "headless offscreen windowed")),
+        Tool::Checkpoint => Some(("mode", "regression reconstruction")),
+        Tool::Events => Some(("level", "error warning info debug")),
+        Tool::Read => Some(("detail", "summary focused")),
         _ => None,
     };
-    properties.insert("detail".into(), choices_schema("summary focused"));
+    if let Some((name, choices)) = extra {
+        properties.insert(name.into(), choices_schema(choices));
+    }
+    if matches!(tool, Tool::Patch) {
+        let target = "session_epoch:i scene_instance:i entity_uuid component instance_index:i instance_revision:i expected_revision:i";
+        let address = json!({"type":"object","properties":parse(target)});
+        properties.insert("target".into(), address);
+        for (field, len) in [("transform", 16), ("color", 4), ("custom", 4)] {
+            properties.insert(
+                field.into(),
+                json!({"type":"array","items":{"type":"number"},
+                "minItems":len,"maxItems":len}),
+            );
+        }
+    }
     let mut input = json!({ "type": "object", "properties": properties });
     if !selector.is_empty() && !matches!(tool, Tool::Find | Tool::Observe | Tool::Verify) {
         input["required"] = json!([selector]);
@@ -135,7 +144,7 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
     json!({
         "name": tool.name(), "description": description, "inputSchema": input,
         "_meta": { "nara.dev/enabled": !matches!(tool, Tool::Capture | Tool::Checkpoint | Tool::Edit | Tool::Patch) || options.trusted },
-        "annotations": { "readOnlyHint": read_only },
+        "annotations": if read_only { json!({"readOnlyHint": true}) } else { json!({}) },
     })
 }
 

@@ -24,6 +24,12 @@ pub struct LiveEntityAddress {
 pub struct SomEntityKey {
     pub session_epoch: u64,
     pub address: LiveEntityAddress,
+    /// Only the scene manager can attest to a writable address.
+    #[serde(default)]
+    pub identity_verified: bool,
+    /// Disambiguate unmanaged entities that share diagnostic scene metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_entity: Option<u64>,
     pub instance_index: u32,
     pub instance_revision: u64,
 }
