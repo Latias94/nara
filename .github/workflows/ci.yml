@@ -406,7 +406,10 @@ jobs:
         env:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
-        run: cargo nextest run --locked --profile ci-sw-gpu -p nara_shot --run-ignored only --no-tests fail
+        run: |
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_shot --run-ignored only --no-tests=fail
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_dev_capture --all-features --test capture_gpu --run-ignored only --no-tests=fail
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_ui --no-default-features --features wgpu,ui-inspect,fret-source --test ui_inspect_gpu --run-ignored only --no-tests=fail
       - name: Test audio device startup fallback
         if: matrix.suite == 'core'
         run: >-

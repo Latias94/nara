@@ -979,10 +979,11 @@ impl ToolCall {
             .into_iter()
             .find(|tool| tool.name() == params.name)
             .ok_or_else(|| RpcError::new(-32602, "Unknown tool"))?;
-        Ok(Self {
-            tool,
-            arguments: params.arguments.unwrap_or_else(|| json!({})),
-        })
+        let arguments = params.arguments.unwrap_or_else(|| json!({}));
+        if !arguments["async"].is_null() && !arguments["async"].is_boolean() {
+            return Err(RpcError::new(-32602, "async must be a boolean"));
+        }
+        Ok(Self { tool, arguments })
     }
 }
 fn should_run_non_blocking(tool: Tool, args: &Value, options: &McpOptions) -> bool {

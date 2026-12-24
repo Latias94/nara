@@ -361,7 +361,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
             );
             console.finish(&interrupted, g);
             let mut result = Report::from_output(&report)?;
-            result.data["domain"] = "preview_helper".into();
+            result.data["domain"] = "ui_preview".into();
             if let Some(e) = report.ui_preview {
                 result = result.text(format!(
                     "Captured {} x {} ({} nodes) to {}.\n",

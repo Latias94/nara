@@ -11,7 +11,7 @@ use std::{
     fs::File,
     io::{self, Read as _, Seek as _},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nara_asset::cooked::NpakArchive;
@@ -186,8 +186,14 @@ pub fn capture_project(
                 vec![failure("output_failed", error.to_string()).at_path(out.to_string_lossy())]
             })?;
         let out = &outputs.views[0].out;
-        let helper = check_helper(options.helper.as_deref(), &mut stop, &mut helper_stderr)
-            .map_err(|error| vec![*error])?;
+        let deadline = Instant::now() + options.timeout;
+        let helper = check_helper(
+            options.helper.as_deref(),
+            deadline,
+            &mut stop,
+            &mut helper_stderr,
+        )
+        .map_err(|error| vec![*error])?;
         let (temporary_archive, archive_hash) =
             if let ArchiveSelection::Cook(trust) = &options.archive {
                 let (archive, freshness) =
@@ -226,13 +232,8 @@ pub fn capture_project(
         options
             .settings
             .append_arguments(&mut arguments, compare.as_deref());
-        let (report, status) = run_helper::<CaptureReport>(
-            &helper,
-            &arguments,
-            options.timeout,
-            &mut stop,
-            helper_stderr,
-        )?;
+        let (report, status) =
+            run_helper::<CaptureReport>(&helper, &arguments, deadline, &mut stop, helper_stderr)?;
         if report.schema_version != SCHEMA_VERSION
             || report.ok != status.success()
             || !evidence::valid(
@@ -308,11 +309,12 @@ pub fn capture_project(
 fn run_helper<T: serde::de::DeserializeOwned>(
     helper: &Path,
     args: &[OsString],
-    timeout: Duration,
+    deadline: Instant,
     stop: &mut impl FnMut() -> bool,
     stderr: impl FnMut(OutputLine),
 ) -> Result<(T, std::process::ExitStatus), Vec<Diagnostic>> {
     let cwd = helper.parent().unwrap_or(Path::new("."));
+    let timeout = remaining(deadline).map_err(|e| vec![*e])?;
     let result = capture_stdout_with_timeout(
         cwd,
         helper,
@@ -457,8 +459,16 @@ fn absolute(path: &Path, code: &str) -> Result<PathBuf, Vec<Diagnostic>> {
         .map_err(|error| vec![failure(code, error.to_string()).at_path(path.to_string_lossy())])
 }
 
+fn remaining(deadline: Instant) -> Result<Duration, Box<Diagnostic>> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| Box::new(timeout_diagnostic(Duration::ZERO)))
+}
+
 fn check_helper(
     explicit: Option<&Path>,
+    deadline: Instant,
     mut stop: impl FnMut() -> bool,
     stderr: impl FnMut(OutputLine),
 ) -> Result<PathBuf, Box<Diagnostic>> {
@@ -467,12 +477,13 @@ fn check_helper(
     }
     let helper = find_helper(explicit)?;
     let cwd = helper.parent().unwrap_or(Path::new("."));
+    let timeout = remaining(deadline)?.min(HANDSHAKE_TIMEOUT);
     let result = capture_stdout_with_timeout(
         cwd,
         &helper,
         &["--version".into()],
         4096,
-        HANDSHAKE_TIMEOUT,
+        timeout,
         &mut stop,
         stderr,
     );
@@ -481,7 +492,7 @@ fn check_helper(
     }
     let (status, output) = result.map_err(|error| {
         if error.kind() == io::ErrorKind::TimedOut {
-            timeout_diagnostic(HANDSHAKE_TIMEOUT)
+            timeout_diagnostic(timeout)
         } else if error.kind() == io::ErrorKind::FileTooLarge {
             failure(
                 "helper_version_mismatch",
@@ -518,8 +529,8 @@ fn timeout_diagnostic(duration: Duration) -> Diagnostic {
     failure(
         "helper_timeout",
         format!(
-            "nara-shot exceeded its {} second time limit",
-            duration.as_secs()
+            "nara-shot exceeded its remaining time budget ({:.3}s)",
+            duration.as_secs_f64()
         ),
     )
 }

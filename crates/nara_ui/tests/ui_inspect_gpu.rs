@@ -238,6 +238,22 @@ fn offscreen_hud_preview_and_input_at_two_scales() {
                 .prepare_for_inspection(600., 320., scale)
                 .unwrap();
             assert!(inspect_surface(ui, id, 0).unwrap().surfaces[0].stale_geometry);
+            let current = Some(ui.document(id).unwrap().layout_revision());
+            assert!(
+                ui_hit_test(ui, id, point, scale, current)
+                    .unwrap()
+                    .stale_frame
+            );
+            let stroke = nara_ui::core::KeyStroke::logical(
+                nara_ui::core::KeyCode::Enter,
+                Default::default(),
+            );
+            for r in [
+                dispatch_synthetic_click(ui, id, point, scale, current).unwrap(),
+                nara_ui::dispatch_synthetic_key(ui, id, stroke, scale, current).unwrap(),
+            ] {
+                assert!(r.stale_rejected && !r.consumed && r.emitted_actions.is_empty());
+            }
         });
         assert_eq!(pixels.len(), 640 * 360 * 4 * (scale * scale) as usize);
         assert!(

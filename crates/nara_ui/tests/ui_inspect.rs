@@ -228,3 +228,201 @@ fn observe_ui_summary_stays_compact_and_accurate() {
     let compact = format!("{summary:?}");
     assert!(compact.len() < 4096 && !compact.contains("Unbreakable"));
 }
+
+#[test]
+fn unprepared_and_wrong_dpi_reject_both_inputs_even_with_matching_revision() {
+    for (doc, scale) in [
+        (document(PANEL), 1.),
+        (prepared(PANEL, 2.), 1.),
+        (prepared(PANEL, 1.), 0.),
+        (prepared(PANEL, 1.), f32::NAN),
+    ] {
+        let mut ui = Ui::default();
+        let rev = Some(doc.layout_revision());
+        let id = ui.mount_overlay(doc);
+        let point = [32., 16.];
+        let hit = ui_hit_test(&ui, id, point, scale, rev).unwrap();
+        assert!(hit.stale_frame && hit.hit_nodes.is_empty());
+        assert_eq!(hit.scale_factor, ui.document(id).unwrap().scale_factor());
+        for r in [
+            dispatch_synthetic_click(&mut ui, id, point, scale, rev).unwrap(),
+            dispatch_synthetic_key(&mut ui, id, enter(), scale, rev).unwrap(),
+        ] {
+            assert!(r.stale_rejected && !r.consumed && r.emitted_actions.is_empty());
+        }
+        assert!(ui.document(id).unwrap().tree().focused().is_none());
+    }
+}
+
+#[test]
+fn hover_repaint_keeps_settled_geometry() {
+    use nara_ui::core::{InputEvent, PointerId};
+    let mut doc = prepared(PANEL, 1.);
+    let layout = doc.layout_revision();
+    let paint = doc.prepared_revision();
+    doc.dispatch(InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        point: [32., 16.],
+        delta: [1., 0.],
+    });
+    doc.prepare_for_inspection(320., 200., 1.).unwrap();
+    assert!(doc.prepared_revision() > paint);
+    assert_eq!(doc.layout_revision(), layout);
+    let mut ui = Ui::default();
+    let id = ui.mount_overlay(doc);
+    assert!(!inspect_surface(&ui, id, 20).unwrap().surfaces[0].stale_geometry);
+    assert!(
+        !ui_hit_test(&ui, id, [32., 16.], 1., Some(layout))
+            .unwrap()
+            .stale_frame
+    );
+}
+
+#[test]
+fn synthetic_receipts_exclude_prior_actions_and_leave_both_for_host() {
+    let mut ui = Ui::default();
+    let id = ui.mount_overlay(prepared(PANEL, 1.));
+    for _ in 0..2 {
+        let r = dispatch_synthetic_click(&mut ui, id, [32., 16.], 1., None).unwrap();
+        assert_eq!(r.emitted_actions, ["flight.launch"]);
+    }
+    assert_eq!(
+        ui.document_mut(id)
+            .unwrap()
+            .publish_actions()
+            .unwrap()
+            .actions
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn dense_stack_has_bounded_evidence_and_exact_counts() {
+    let mut source =
+        String::from("@fret(1)\nexport component Hud() { stack(w: 120px, h: 40px) {\n");
+    source.push_str(
+        r#"frame(w: 120px, h: 40px, bg: #223344)
+"#,
+    );
+    for i in 0..500 {
+        source.push_str(&format!(
+            r#"button(key: "b{i}", label: "Press", w: 100px, h: 40px)
+"#
+        ));
+    }
+    source.push_str("} }");
+    let mut ui = Ui::default();
+    let id = ui.mount_overlay(prepared(&source, 1.));
+    let report = inspect_surface(&ui, id, usize::MAX).unwrap();
+    assert_eq!(report.total_overlaps, 500 * 499 / 2);
+    assert_eq!(report.overlaps.len(), 128);
+    assert!(report.truncated);
+    assert_eq!(observe_ui_summary(&ui).overlap_count, report.total_overlaps);
+}
+
+#[test]
+fn scroll_view_omits_fully_hidden_rows_from_clipped_text() {
+    let mut ui = Ui::default();
+    let doc = prepared(
+        r#"@fret(1)
+export component Hud() {
+    scroll_view(w: 160px, h: 40px, axis: .y) {
+        col(w: 150px, h: 120px) {
+            text("Visible", w: 120px, h: 32px)
+            frame(w: 120px, h: 32px)
+            text("Below", key: "below", w: 120px, h: 32px)
+        }
+    }
+}"#,
+        1.,
+    );
+    let id = ui.mount_overlay(doc);
+    let report = inspect_surface(&ui, id, 100).unwrap();
+    let below = report
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("below"))
+        .unwrap();
+    assert!(!below.visible && !below.clipped_text, "{below:?}");
+    assert_eq!(report.total_clipped_text, 0, "{:?}", report.clipped_text);
+}
+
+#[test]
+fn host_edit_and_payload_survive_synthetic_input_in_order() {
+    use nara_ui::{
+        UiValue,
+        core::{ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, UiAction},
+    };
+    let mut doc = prepared(PANEL, 1.);
+    doc.set_input_handler(|tree, data, root, event| {
+        if let InputEvent::KeyDown { .. } = event {
+            tree.emit_path_edit(
+                root,
+                data.path("host.value"),
+                EditMode::Absolute(UiValue::I64(42)),
+                EditPhase::Commit,
+                ChangeSource::Programmatic,
+            );
+        } else {
+            return tree.dispatch(root, event, Default::default());
+        }
+        InputResponse::default()
+    });
+    doc.dispatch(InputEvent::KeyDown {
+        stroke: enter(),
+        repeat: false,
+    });
+    let host = doc.tree().pending_actions()[0].clone();
+    let mut ui = Ui::default();
+    let id = ui.mount_overlay(doc);
+    let click = dispatch_synthetic_click(&mut ui, id, [32., 16.], 1., None).unwrap();
+    assert_eq!(click.emitted_actions, ["flight.launch"]);
+    assert_eq!(ui.document(id).unwrap().tree().pending_actions()[0], host);
+    let key = dispatch_synthetic_key(&mut ui, id, enter(), 1., None).unwrap();
+    let [summary] = key.emitted_actions.as_slice() else {
+        panic!("{key:?}")
+    };
+    assert!(
+        summary.contains("host.value")
+            && summary.contains("42")
+            && summary.contains("Programmatic")
+    );
+    let actions = ui
+        .document_mut(id)
+        .unwrap()
+        .publish_actions()
+        .unwrap()
+        .actions;
+    assert_eq!(actions[0].action, host);
+    assert!(matches!(actions[1].action, UiAction::Trigger { .. }));
+    assert!(matches!(actions[2].action, UiAction::SetPath { .. }));
+}
+
+#[test]
+fn text_and_layout_evidence_are_capped_independently() {
+    let mut source =
+        String::from("@fret(1)\nexport component Hud() { stack(w: 120px, h: 40px) {\n");
+    for i in 0..140 {
+        source.push_str(&format!(
+            r#"text("Overflow",key: "t{i}",w: 12px,h: 5px)
+frame(key: "z{i}",w: 0px,h: 1px)
+"#
+        ));
+    }
+    source.push_str("} }");
+    let mut ui = Ui::default();
+    let id = ui.mount_overlay(prepared(&source, 1.));
+    let report = inspect_surface(&ui, id, usize::MAX).unwrap();
+    assert!(report.truncated);
+    assert_eq!(report.total_clipped_text, 140);
+    assert!(report.total_layout_blames >= 140);
+    assert_eq!(
+        (report.clipped_text.len(), report.layout_blames.len()),
+        (128, 128)
+    );
+    assert_eq!(
+        report.total_layout_blames,
+        observe_ui_summary(&ui).layout_blame_count
+    );
+}

@@ -217,14 +217,19 @@ pub(super) fn ui_preview(
     args.out = project.join(args.out);
     args.helper = args.helper.map(|path| project.join(path));
     let control = control.with_timeout(timeout);
-    let report = shot::capture_ui_preview(Some(project), &args, || control.stop(), log_output);
+    let report = shot::preview(Some(project), &args, true, || control.stop(), log_output);
     let mut output = ToolOutput::report(&report, &report.diagnostics);
+    if let Some(entries) = output.value["diagnostics"].as_array_mut() {
+        for entry in entries {
+            entry["suggestion"] = entry["suggested_replacement"].clone();
+        }
+    }
     if let Some(evidence) = report.ui_preview {
         let i = evidence.inspect;
         output.value["ui_preview"]["inspect"] = json!({
             "surfaces": i.surfaces, "total_nodes": i.total_nodes, "truncated": i.truncated,
-            "overlap_count": i.overlaps.len(), "clipped_text_count": i.clipped_text.len(),
-            "layout_blame_count": i.layout_blames.len(),
+            "overlap_count": i.total_overlaps, "clipped_text_count": i.total_clipped_text,
+            "layout_blame_count": i.total_layout_blames,
         });
     }
     control.finish(Tool::Capture, output)

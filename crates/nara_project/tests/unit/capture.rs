@@ -144,3 +144,18 @@ fn capture_keeps_a_one_shot_cancellation() {
     assert!(report.interrupted);
     assert_eq!(report.diagnostics[0].code, "nara.shot.interrupted");
 }
+
+#[test]
+fn handshake_and_capture_share_one_deadline() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let handshake = super::remaining(deadline)
+        .unwrap()
+        .min(super::HANDSHAKE_TIMEOUT);
+    assert!(handshake <= std::time::Duration::from_secs(1));
+    assert!(super::remaining(deadline).unwrap() <= handshake);
+    let expired = std::time::Instant::now();
+    assert_eq!(
+        super::remaining(expired).unwrap_err().code,
+        "nara.shot.helper_timeout"
+    );
+}

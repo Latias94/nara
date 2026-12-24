@@ -917,6 +917,8 @@ fn adapted_image_publication_uses_the_physical_target_and_exact_source_generatio
             .is_none()
     );
     overlay.on_image_submitted(&world, &recorded);
+    #[cfg(feature = "ui-inspect")]
+    assert!(ui.surfaces.borrow()[&id].inspected_frame.is_some());
     assert!(
         ui.world_presentation(id, target, last_view.id, recorded.presentation_stamp())
             .is_some()
@@ -939,6 +941,11 @@ fn adapted_image_publication_uses_the_physical_target_and_exact_source_generatio
             .is_none()
     );
 
+    #[cfg(feature = "ui-inspect")]
+    {
+        overlay.on_image_submitted(&world, &other);
+        assert!(ui.surfaces.borrow()[&id].inspected_frame.is_none());
+    }
     let mut doc = ui.document_mut(id).unwrap();
     doc.prepare_surface(
         ViewportMetrics::new([100.0, 100.0]),
@@ -1106,4 +1113,60 @@ fn hud_publication_tracks_successful_targets_across_failed_and_delayed_submissio
     assert!(read(&app, physical, adapted.presentation_stamp()).is_some());
     overlay.on_image_invalidated(app.world(), image.image(), None);
     assert!(read(&app, physical, adapted.presentation_stamp()).is_none());
+}
+
+#[cfg(feature = "ui-inspect")]
+#[test]
+fn inspection_retires_replaced_images_and_detached_overlays() {
+    use nara_render_core::RenderImageTargets;
+    let mut ui = Ui::default();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let packet = RenderImagePacket::new(image, Extent2d::new(100, 100).unwrap()).unwrap();
+    let mut targets = RenderImageTargets::default();
+    targets.insert(packet);
+    let id = ui.mount(document(), panel(Mat4::IDENTITY));
+    let mut overlay = FretOverlay::new(&ui, OverlayKind::World);
+    let stamp = RenderPresentationStamp {
+        source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 42,
+        submission_id: None,
+    };
+    ui.overlays_installed.set(true);
+    let publish = |ui: &Ui, targets: &RenderImageTargets| {
+        let mut surfaces = ui.surfaces.borrow_mut();
+        let s = surfaces.get_mut(&id).unwrap();
+        s.world.interactive = false;
+        s.inspected_frame = Some(crate::surface::InspectedFrame {
+            target: RenderTarget::Image(image),
+            stamp,
+            layout_revision: s.document.layout_revision(),
+            registration: targets.registration(packet),
+        });
+        assert_eq!(s.inspection_geometry().0, Some(42));
+    };
+    let retired = |ui: &Ui| {
+        assert_eq!(
+            ui.surfaces.borrow()[&id].inspection_geometry(),
+            (None, true)
+        )
+    };
+    publish(&ui, &targets);
+    targets.remove(image);
+    retired(&ui);
+    ui.retire_expired_world_images();
+    assert!(ui.surfaces.borrow()[&id].inspected_frame.is_none());
+    targets.insert(packet);
+    publish(&ui, &targets);
+    ui.retire_world_image(image);
+    retired(&ui);
+    publish(&ui, &targets);
+    ui.surfaces
+        .borrow_mut()
+        .get_mut(&id)
+        .unwrap()
+        .invalidate_world_input();
+    retired(&ui);
+    publish(&ui, &targets);
+    overlay.on_surface_detached(&mut World::new());
+    retired(&ui);
 }

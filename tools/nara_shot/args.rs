@@ -6,7 +6,7 @@ pub const HELP: &str = "\
 Capture a cooked Nara scene or Fret UI to PNG without opening a window.
 
 Usage: nara-shot --archive <path.npak> --out <image.png> [options]
-       nara-shot --ui-preview <file.fret> --out <image.png> [--project <dir>] [--json]
+       nara-shot --ui-preview <file.fret> --out <image.png> [--project <dir>] [--summary-only] [--json]
                  [--width <px>] [--height <px>] [--scale <factor>] [--max-nodes <n>] [--backend <name>]
                  Defaults to 640 x 360 at scale 1 with up to 512 nodes.
        nara-shot --budget --json [--strict] [--archive <path.npak>] [--scene <path|uuid>] [options]
@@ -77,6 +77,7 @@ pub struct UiPreviewArgs {
     pub project: Option<PathBuf>,
     pub out: PathBuf,
     pub options: nara_dev_capture::UiPreviewOptions,
+    pub summary_only: bool,
 }
 
 fn preview(arguments: Vec<OsString>) -> Result<Command, String> {
@@ -90,7 +91,7 @@ fn preview(arguments: Vec<OsString>) -> Result<Command, String> {
         if !seen.insert(arg.clone()) {
             return Err(format!("repeated option {flag}"));
         }
-        if flag == "--json" {
+        if matches!(flag, "--json" | "--summary-only") {
             continue;
         }
         if flag == "--backend" {
@@ -125,10 +126,20 @@ fn preview(arguments: Vec<OsString>) -> Result<Command, String> {
         options.height,
         options.scale_factor,
     )?;
+    let file: PathBuf = file.ok_or("expected --ui-preview <file.fret>")?;
+    let out: PathBuf = out.ok_or("UI preview requires --out <image.png>")?;
+    if file.extension().is_none_or(|e| e != "fret")
+        || out
+            .extension()
+            .is_none_or(|e| !e.eq_ignore_ascii_case("png"))
+    {
+        return Err("expected a .fret input and PNG output".into());
+    }
     Ok(Command::UiPreview(UiPreviewArgs {
-        file: file.ok_or("expected --ui-preview <file.fret>")?,
+        file,
+        summary_only: seen.contains(std::ffi::OsStr::new("--summary-only")),
         project,
-        out: out.ok_or("UI preview requires --out <image.png>")?,
+        out,
         options,
     }))
 }

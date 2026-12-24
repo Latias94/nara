@@ -12,6 +12,9 @@ fn main() -> ExitCode {
     let executable = env::current_exe().unwrap().canonicalize().unwrap();
     assert_eq!(executable.parent(), Some(cwd.as_path()));
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if cwd.join("slow-handshake").exists() {
+        thread::sleep(Duration::from_millis(650));
+    }
     if args == ["--version"] {
         println!("nara-shot {}", env!("SHOT_TEST_VERSION"));
         return ExitCode::SUCCESS;
@@ -19,6 +22,10 @@ fn main() -> ExitCode {
     let path = |flag| Path::new(&args[args.iter().position(|value| value == flag).unwrap() + 1]);
     if args.iter().any(|arg| arg == "--ui-preview") {
         let file = path("--ui-preview");
+        assert_eq!(
+            args.iter().any(|arg| arg == "--summary-only"),
+            path("--out").ends_with("mcp.png")
+        );
         let out = path("--out");
         assert!(file.is_absolute() && out.is_absolute());
         assert!(args.iter().any(|arg| arg == "--json"));
@@ -30,7 +37,7 @@ fn main() -> ExitCode {
         }
         std::fs::copy(cwd.parent().unwrap().join("power-cell.png"), out).unwrap();
         println!(
-            r#"{{"schema_version":1,"ok":true,"diagnostics":[],"ui_preview":{{"out":{out:?},"fret_file":{file:?},"width":8,"height":8,"physical_width":16,"physical_height":16,"scale_factor":2,"inspect":{{"surfaces":[],"nodes":[],"truncated":true,"total_nodes":42,"overlaps":[],"clipped_text":[],"layout_blames":[]}}}}}}"#
+            r#"{{"schema_version":1,"ok":true,"diagnostics":[{{"code":"fixed_height_text_leaf","stage":"fret","severity":"warning","message":"size the container","path":"hud.fret","line":2,"column":7,"suggestion":"use intrinsic height"}}],"ui_preview":{{"out":{out:?},"fret_file":{file:?},"width":8,"height":8,"logical_width":8,"logical_height":8,"physical_width":16,"physical_height":16,"scale_factor":2,"inspect":{{"surfaces":[{{"ui_id":1,"mode":"screen_overlay","logical_width":8,"logical_height":8,"scale_factor":2,"node_count":42,"layout_revision":1,"prepared_revision":1,"presented_frame":1,"stale_geometry":false}}],"nodes":[],"truncated":true,"total_nodes":42,"total_overlaps":173,"overlaps":[],"clipped_text":[],"layout_blames":[]}}}}}}"#
         );
         return ExitCode::SUCCESS;
     }
