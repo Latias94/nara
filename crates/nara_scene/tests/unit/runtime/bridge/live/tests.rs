@@ -548,6 +548,56 @@ fn atomic_preflight_requires_each_write_grant_and_live_component() {
 }
 
 #[test]
+fn detailed_json_distinguishes_equal_value_commit_from_replayed_receipt() {
+    let mut f = Fixture::new(Default::default());
+    let batch = f.atomic(1, vec![f.write(1.0, Some(1.0))]);
+    let request = encode_json(&LiveBridgeRequest::ReliableWrite(batch)).unwrap();
+    let fresh =
+        execute_live_bridge_json_detailed(f.app.world_mut().unwrap(), f.stamp, &request).unwrap();
+    assert!(!fresh.mutated && !fresh.replayed_receipt);
+    assert!(matches!(
+        decode_json::<LiveBridgeResponse>(&fresh.bytes).unwrap(),
+        LiveBridgeResponse::Receipt(ReliableWriteReceipt {
+            committed_prefix: 1,
+            ..
+        })
+    ));
+    assert_eq!(f.field("translation.x").1, 1);
+    let replay =
+        execute_live_bridge_json_detailed(f.app.world_mut().unwrap(), f.stamp, &request).unwrap();
+    assert!(!replay.mutated && replay.replayed_receipt);
+    assert_eq!(fresh.bytes, replay.bytes);
+    assert_eq!(f.field("translation.x").1, 1);
+}
+
+#[test]
+fn read_only_field_version_includes_parent_writes() {
+    let mut f = Fixture::new(Default::default());
+    let component = ComponentTypeId::new(Transform::COMPONENT_ID);
+    let child = "translation.x".parse().unwrap();
+    let parent = FencedWrite {
+        operation: RuntimeOp::WriteField {
+            target: f.target,
+            component: component.clone(),
+            path: "translation".parse().unwrap(),
+            value: f.field("translation").0,
+        },
+        expected_value: None,
+        expected_field_version: Some(0),
+    };
+    assert_eq!(
+        live_field_version(f.app.world(), f.target, &component, &child),
+        0
+    );
+    assert_eq!(f.receipt(f.atomic(1, vec![parent])).committed_prefix, 1);
+    assert_eq!(
+        live_field_version(f.app.world(), f.target, &component, &child),
+        1
+    );
+    assert_eq!(f.field("translation.x").1, 1);
+}
+
+#[test]
 fn packed_writes_invalidate_nested_guards_and_no_op_writes_advance_versions() {
     let mut fixture = Fixture::new(LiveReceiptLimits::default());
     let packed = FencedWrite {
@@ -1399,18 +1449,49 @@ fn journal_eviction_does_not_reset_caller_watermarks_or_allow_missing_components
         window_capacity: 1,
         ..Default::default()
     });
-    let first = f.atomic(1, vec![f.write(2.0, None)]);
-    let mut target = f.receipt(first.clone()).key;
-    for id in 2..=65 {
-        target = f.receipt(f.atomic(id, vec![f.write(3.0, None)])).key;
+    let first = f.atomic(1, vec![f.write_y(2.0)]);
+    let original = f.receipt(first.clone()).key;
+    for id in 2..=256 {
+        assert_eq!(
+            f.receipt(f.atomic(id, vec![f.write(id as f64, None)]))
+                .committed_prefix,
+            1
+        );
     }
+    let revert = OperationKey {
+        caller_id: 10,
+        ..original
+    };
+    // At capacity, the oldest inverse still works even after its receipt expired.
+    revert_live_bridge_operation(
+        f.app.world_mut().unwrap(),
+        f.stamp,
+        true,
+        revert,
+        original,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        f.field("translation.y").0,
+        ComponentValue::f64(20.0).unwrap()
+    );
+    let target = f.receipt(f.atomic(257, vec![f.write(257.0, None)])).key;
     let key = OperationKey {
-        op_id: 66,
+        op_id: 258,
         ..target
     };
     let world = f.app.world_mut().unwrap();
     assert_eq!(
         revert_live_bridge_operation(world, f.stamp, true, key, first.key, Default::default()),
+        Err(FieldRevertError::Expired)
+    );
+    let unknown = OperationKey {
+        op_id: 999,
+        ..target
+    };
+    assert_eq!(
+        revert_live_bridge_operation(world, f.stamp, true, key, unknown, Default::default()),
         Err(FieldRevertError::OperationNotFound)
     );
     let entity = resolve(world, f.target).unwrap();

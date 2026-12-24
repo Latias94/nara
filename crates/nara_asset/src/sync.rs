@@ -1,7 +1,12 @@
 //! Unified reload synchronization coordinator uniting file-watcher batches and explicit
 //! `nara_sync` requests with 5-layer provenance (`Request -> Product -> Consumer -> Renderer -> Output`).
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+use crate::{AssetHandleId, AssetProductRef, AssetSlotRevision, AssetStates, AssetVersion};
 
 use nara_core::AssetId;
 use nara_ecs::{Resource, World};
@@ -102,18 +107,66 @@ struct ActiveSyncRequest {
     applied: Option<ReloadPresentationState>,
     observed: bool,
     watched: bool,
-    targets: std::collections::BTreeMap<AssetId, SourceTargets>,
+    targets: BTreeMap<AssetId, SourceTargets>,
+    published: Vec<PublishedProduct>,
+}
+
+struct PublishedProduct {
+    reference: AssetProductRef,
+    handle: AssetHandleId,
+    slot: Option<AssetSlotRevision>,
+    version: AssetVersion,
+}
+
+impl PublishedProduct {
+    fn is_current(&self, world: &World) -> bool {
+        world
+            .get_resource::<crate::AssetServer>()
+            .and_then(|server| server.product_handle_id(self.reference))
+            == Some(self.handle)
+            && world.get_resource::<AssetStates>().is_some_and(|states| {
+                states.version(self.handle) == Some(self.version)
+                    && states.published_slot_revision(self.handle).copied() == self.slot
+            })
+            && crate::runtime_asset_slot_revision(world, self.handle) == self.slot
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct SourceTargets {
-    pub(crate) products: Vec<(crate::AssetProductRef, u64)>,
-    pub(crate) consumers: std::collections::BTreeSet<u64>,
-    needs_consumers: bool,
+    pub(crate) products: BTreeMap<AssetProductRef, AssetVersion>,
+    pub(crate) consumers: BTreeSet<(u64, AssetProductRef)>,
+}
+
+impl ReloadConsumerProof {
+    fn matches(&self, id: u64, reference: AssetProductRef) -> bool {
+        self.consumer_id == id
+            && self.product_ref.as_deref() == Some(reference.to_string().as_str())
+    }
 }
 
 impl ActiveSyncRequest {
-    fn progress(&mut self, presentation: ReloadPresentationState) -> bool {
+    fn finish_product(&mut self, reference: AssetProductRef, proof: ReloadProductProof) {
+        let Some(target) = self.targets.get_mut(&proof.source_id) else {
+            return;
+        };
+        target.products.remove(&reference);
+        // A retained or failed product requires no new consumer decision.
+        if proof.status != ReloadSyncStatus::Ok || proof.reason == Some(ReloadSyncReason::Unchanged)
+        {
+            target
+                .consumers
+                .retain(|&(_, product)| product != reference);
+            if proof.reason == Some(ReloadSyncReason::Unchanged) {
+                self.receipt
+                    .consumers
+                    .retain(|c| c.product_ref.as_ref() != Some(&proof.product_ref));
+            }
+        }
+        self.receipt.products.push(proof);
+    }
+
+    fn progress(&mut self, presentation: ReloadPresentationState, world: Option<&World>) -> bool {
         use ReloadSyncStage::*;
         let receipt = &mut self.receipt;
         if !self.observed {
@@ -128,13 +181,12 @@ impl ActiveSyncRequest {
         }
         if self.targets.values().any(|target| {
             !target.products.is_empty()
-                || target.needs_consumers
-                    && target.consumers.iter().any(|id| {
-                        !receipt
-                            .consumers
-                            .iter()
-                            .any(|proof| proof.consumer_id == *id)
-                    })
+                || target.consumers.iter().any(|&(id, product)| {
+                    !receipt
+                        .consumers
+                        .iter()
+                        .any(|proof| proof.matches(id, product))
+                })
         }) {
             return false;
         }
@@ -175,9 +227,24 @@ impl ActiveSyncRequest {
             return true;
         }
         let applied = self.applied.get_or_insert(presentation);
+        let applied_barrier = applied
+            .output_frame_index
+            .max(applied.submitted_frame_index)
+            .max(self.baseline_output_frame);
+        // Only watcher publications carry verified slots. A bare proof cannot certify a frame.
+        if self.watched
+            && (self.published.len() != receipt.products.len()
+                || self
+                    .published
+                    .iter()
+                    .any(|product| world.is_none_or(|world| !product.is_current(world))))
+        {
+            receipt.status = ReloadSyncStatus::Rejected;
+            receipt.reason = Some(ReloadSyncReason::Superseded);
+            return true;
+        }
         if self.started_at.elapsed() < self.timeout
-            && presentation.output_frame_index
-                > applied.output_frame_index.max(self.baseline_output_frame)
+            && presentation.output_frame_index > applied_barrier
             && presentation.renderer_generation.is_some()
             && presentation.renderer_generation >= applied.renderer_generation
         {
@@ -238,6 +305,7 @@ impl ReloadSyncCoordinator {
             observed: true,
             watched: false,
             targets: Default::default(),
+            published: Vec::new(),
         });
         request_id
     }
@@ -257,19 +325,16 @@ impl ReloadSyncCoordinator {
     pub fn record_product_proof(&mut self, proof: ReloadProductProof) {
         if let Some(active) = &mut self.active {
             if active.watched {
-                let Some(target) = active.targets.get_mut(&proof.source_id) else {
-                    return;
-                };
-                let Some(index) = target
-                    .products
-                    .iter()
-                    .position(|(reference, _)| reference.to_string() == proof.product_ref)
-                else {
-                    return;
-                };
-                target.products.swap_remove(index);
-                target.needs_consumers |= proof.status == ReloadSyncStatus::Ok
-                    && proof.reason != Some(ReloadSyncReason::Unchanged);
+                if let Some(reference) = active.targets.get(&proof.source_id).and_then(|target| {
+                    target
+                        .products
+                        .keys()
+                        .find(|reference| reference.to_string() == proof.product_ref)
+                        .copied()
+                }) {
+                    active.finish_product(reference, proof);
+                }
+                return;
             }
             let products = &mut active.receipt.products;
             products
@@ -281,17 +346,30 @@ impl ReloadSyncCoordinator {
     pub fn record_consumer_proof(&mut self, proof: ReloadConsumerProof) {
         if let Some(active) = &mut self.active {
             if !active.observed
+                || active.applied.is_some()
+                || proof
+                    .input_generation
+                    .is_some_and(|generation| generation != active.receipt.input_generation)
                 || (active.watched
-                    && !active
-                        .targets
-                        .values()
-                        .any(|t| t.consumers.contains(&proof.consumer_id)))
+                    && !active.targets.values().any(|t| {
+                        t.consumers
+                            .iter()
+                            .any(|&(id, product)| proof.matches(id, product))
+                    }))
             {
                 return;
             }
             let consumers = &mut active.receipt.consumers;
-            consumers.retain(|c| c.consumer_id != proof.consumer_id);
-            consumers.push(proof);
+            if let Some(existing) = consumers
+                .iter_mut()
+                .find(|c| c.consumer_id == proof.consumer_id && c.product_ref == proof.product_ref)
+            {
+                if existing.accepted {
+                    *existing = proof;
+                }
+            } else {
+                consumers.push(proof);
+            }
         }
     }
 
@@ -299,6 +377,15 @@ impl ReloadSyncCoordinator {
         &mut self,
         request_id: u64,
         presentation: ReloadPresentationState,
+    ) -> ReloadSyncPoll {
+        self.poll_with_world(request_id, presentation, None)
+    }
+
+    fn poll_with_world(
+        &mut self,
+        request_id: u64,
+        presentation: ReloadPresentationState,
+        world: Option<&World>,
     ) -> ReloadSyncPoll {
         use ReloadSyncReason::*;
         let Some(mut active) = self
@@ -342,7 +429,7 @@ impl ReloadSyncCoordinator {
         if let Some(reason) = failure {
             active.receipt.status = ReloadSyncStatus::Rejected;
             active.receipt.reason = Some(reason);
-        } else if !active.progress(presentation) {
+        } else if !active.progress(presentation, world) {
             if active.started_at.elapsed() < active.timeout {
                 let needs_present = active.applied.is_some();
                 self.active = Some(active);
@@ -354,7 +441,9 @@ impl ReloadSyncCoordinator {
         let mut receipt = active.receipt;
         receipt.renderer_generation = presentation.renderer_generation;
         receipt.output_frame_index = presentation.output_frame_index;
-        receipt.consumers.sort_by_key(|proof| proof.consumer_id);
+        receipt
+            .consumers
+            .sort_by(|a, b| (a.consumer_id, &a.product_ref).cmp(&(b.consumer_id, &b.product_ref)));
         receipt
             .products
             .sort_by(|a, b| a.product_ref.cmp(&b.product_ref));
@@ -399,12 +488,17 @@ pub fn poll_sync(
     {
         crate::watch::ProjectImportWatchPlugin::check_sync(world);
     }
-    world
-        .get_resource_or_insert_with(ReloadSyncCoordinator::default)
-        .poll(request_id, presentation)
+    world.init_resource::<ReloadSyncCoordinator>();
+    world.resource_scope(|world, mut sync: nara_ecs::Mut<ReloadSyncCoordinator>| {
+        sync.poll_with_world(request_id, presentation, Some(world))
+    })
 }
 
 pub fn is_sync_idle(world: &World) -> bool {
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    if !crate::watch::ProjectImportWatchPlugin::is_idle(world) {
+        return false;
+    }
     world
         .get_resource::<ReloadSyncCoordinator>()
         .is_none_or(ReloadSyncCoordinator::is_idle)
@@ -432,8 +526,8 @@ pub fn note_input_generation(world: &mut World, generation: u64) {
 impl ReloadSyncCoordinator {
     pub(crate) fn watch_targets(
         &mut self,
-        targets: std::collections::BTreeMap<AssetId, SourceTargets>,
-        overrides: Vec<crate::AssetProductRef>,
+        targets: BTreeMap<AssetId, SourceTargets>,
+        overrides: Vec<AssetProductRef>,
     ) {
         if let Some(active) = &mut self.active {
             active.targets = targets;
@@ -461,37 +555,68 @@ impl ReloadSyncCoordinator {
         }
     }
 
-    pub(crate) fn retire_consumers(&mut self, consumers: &[crate::ProjectReloadConsumer]) {
+    pub(crate) fn retire_consumers(&mut self, subscribed: impl Fn(u64, AssetProductRef) -> bool) {
         let Some(active) = &mut self.active else {
             return;
         };
         if !active.observed || active.applied.is_some() {
             return;
         }
-        let missing: std::collections::BTreeSet<_> = active
-            .targets
-            .values()
-            .flat_map(|t| t.consumers.iter().copied())
-            .filter(|id| {
-                !consumers.iter().any(|c| c.id == *id)
-                    && !active
-                        .receipt
+        let receipt = &mut active.receipt;
+        for target in active.targets.values() {
+            for &(consumer_id, product) in &target.consumers {
+                if target.products.contains_key(&product)
+                    || receipt
                         .consumers
                         .iter()
-                        .any(|p| p.consumer_id == *id)
-            })
+                        .any(|p| p.matches(consumer_id, product))
+                    || subscribed(consumer_id, product)
+                {
+                    continue;
+                }
+                receipt.consumers.push(ReloadConsumerProof {
+                    consumer_id,
+                    kind: "scene".into(),
+                    accepted: false,
+                    reason: Some(ReloadSyncReason::ConsumerRejected),
+                    detail: Some("Consumer retired or unsubscribed before publication".into()),
+                    product_ref: Some(product.to_string()),
+                    input_generation: Some(receipt.input_generation),
+                });
+            }
+        }
+    }
+
+    pub(crate) fn reconcile_targets(
+        &mut self,
+        generation: u64,
+        resident: impl Fn(AssetProductRef) -> bool,
+    ) {
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|a| a.receipt.input_generation == generation)
+        else {
+            return;
+        };
+        let missing: Vec<_> = active
+            .targets
+            .values()
+            .flat_map(|t| t.products.keys().copied())
+            .filter(|&reference| !resident(reference))
             .collect();
-        let generation = active.receipt.input_generation;
-        for consumer_id in missing {
-            self.record_consumer_proof(ReloadConsumerProof {
-                consumer_id,
-                kind: "scene".into(),
-                accepted: false,
-                reason: Some(ReloadSyncReason::ConsumerRejected),
-                detail: Some("Consumer retired before publication".into()),
-                product_ref: None,
-                input_generation: Some(generation),
-            });
+        for reference in missing {
+            active.finish_product(
+                reference,
+                ReloadProductProof {
+                    source_id: reference.source_id(),
+                    product_ref: reference.to_string(),
+                    published_version: None,
+                    status: ReloadSyncStatus::Rejected,
+                    reason: Some(ReloadSyncReason::ConsumerRejected),
+                    detail: Some("Product no longer resident at catalogue refresh".into()),
+                },
+            );
         }
     }
 
@@ -509,7 +634,7 @@ impl ReloadSyncCoordinator {
         id: AssetId,
         error: Option<String>,
     ) {
-        use crate::{AssetServer, AssetStates, LoadState};
+        use crate::{AssetServer, LoadState};
         let Some(active) = self
             .active
             .as_mut()
@@ -520,13 +645,12 @@ impl ReloadSyncCoordinator {
         let Some(target) = active.targets.get_mut(&id) else {
             return;
         };
-        let mut changed = false;
-        for (reference, previous) in target.products.drain(..) {
-            let state = world
-                .resource::<AssetServer>()
-                .product_handle_id(reference)
-                .and_then(|handle| world.resource::<AssetStates>().state(handle));
-            let version = state.and_then(|s| s.usable_version()).map(|v| v.raw());
+        let states = world.resource::<AssetStates>();
+        let products = std::mem::take(&mut target.products);
+        for (reference, previous) in products {
+            let handle = world.resource::<AssetServer>().product_handle_id(reference);
+            let state = handle.and_then(|handle| states.state(handle));
+            let version = state.and_then(|s| s.usable_version());
             let detail = error
                 .clone()
                 .or_else(|| match state.map(|s| s.load_state()) {
@@ -542,20 +666,27 @@ impl ReloadSyncCoordinator {
             } else if version == Some(previous) {
                 (ReloadSyncStatus::Ok, Some(ReloadSyncReason::Unchanged))
             } else {
-                changed = true;
                 (ReloadSyncStatus::Ok, None)
             };
-            active.receipt.products.push(ReloadProductProof {
-                source_id: id,
-                product_ref: reference.to_string(),
-                published_version: version.filter(|_| detail.is_none()),
-                status,
-                reason,
-                detail,
-            });
+            if let (Some(handle), Some(version), None) = (handle, version, &detail) {
+                active.published.push(PublishedProduct {
+                    reference,
+                    handle,
+                    slot: states.published_slot_revision(handle).copied(),
+                    version,
+                });
+            }
+            active.finish_product(
+                reference,
+                ReloadProductProof {
+                    source_id: id,
+                    product_ref: reference.to_string(),
+                    published_version: version.filter(|_| detail.is_none()).map(|v| v.raw()),
+                    status,
+                    reason,
+                    detail,
+                },
+            );
         }
-        // Keep the frozen IDs for failure events in the scene update. Only a
-        // published change requires a decision from every consumer.
-        target.needs_consumers |= changed;
     }
 }

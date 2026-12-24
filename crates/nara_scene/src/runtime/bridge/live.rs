@@ -438,7 +438,7 @@ pub struct LiveReceiptLimits {
 impl Default for LiveReceiptLimits {
     fn default() -> Self {
         Self {
-            window_capacity: 256,
+            window_capacity: JOURNAL_CAPACITY as u32,
             byte_budget: 64 * 1024,
         }
     }
@@ -462,9 +462,27 @@ pub(crate) fn retire_instance(world: &mut World, instance: SceneInstanceId) {
     }
 }
 
+/// Returns the session's version for this field, including enclosing and nested writes.
+/// Fields without a live version history start at zero.
+pub fn live_field_version(
+    world: &World,
+    target: LiveEntityAddress,
+    component: &ComponentTypeId,
+    path: &ComponentFieldPath,
+) -> u64 {
+    FieldVersionKey {
+        target,
+        component: component.clone(),
+        path: path.clone(),
+    }
+    .version(world)
+}
+
 impl FieldVersionKey {
     fn version(&self, world: &World) -> u64 {
-        let versions = &world.resource::<FieldVersions>().0;
+        let Some(FieldVersions(versions)) = world.get_resource::<FieldVersions>() else {
+            return 0;
+        };
         // A parent write replaces its children, and a nested edit changes the
         // enclosing value. Sibling fields keep independent versions.
         let segments = self.path.segments();
@@ -550,7 +568,7 @@ pub(super) fn record_transform_writes(
     }
 }
 
-const JOURNAL_CAPACITY: usize = 64;
+const JOURNAL_CAPACITY: usize = 256;
 
 #[derive(Debug)]
 struct RevertField {
@@ -818,10 +836,26 @@ fn execute_live_bridge_observed(
     stamp: LiveSampleStamp,
     request: LiveBridgeRequest,
 ) -> (LiveBridgeResponse, bool) {
+    let (response, effect) = execute_detailed(world, stamp, request);
+    (response, effect == WriteEffect::Mutated)
+}
+
+#[derive(PartialEq, Eq)]
+enum WriteEffect {
+    Unchanged,
+    Mutated,
+    Replayed,
+}
+
+fn execute_detailed(
+    world: &mut World,
+    stamp: LiveSampleStamp,
+    request: LiveBridgeRequest,
+) -> (LiveBridgeResponse, WriteEffect) {
     observe_live_startup(world);
     match dispatch(world, stamp, request) {
         Ok(result) => result,
-        Err(error) => (LiveBridgeResponse::Error(error), false),
+        Err(error) => (LiveBridgeResponse::Error(error), WriteEffect::Unchanged),
     }
 }
 
@@ -829,7 +863,7 @@ fn dispatch(
     world: &mut World,
     stamp: LiveSampleStamp,
     request: LiveBridgeRequest,
-) -> Result<(LiveBridgeResponse, bool), LiveBridgeError> {
+) -> Result<(LiveBridgeResponse, WriteEffect), LiveBridgeError> {
     let live = LiveSession::current(world).ok_or(LiveBridgeError::SessionClosed)?;
     if live.epoch != stamp.session_epoch {
         return Err(LiveBridgeError::SessionMismatch);
@@ -924,12 +958,12 @@ fn dispatch(
         }
         LiveBridgeRequest::ReliableWrite(batch) => {
             return world.resource_scope(|world, mut live: nara_ecs::Mut<LiveSession>| {
-                let (receipt, mutated) = write_batch(world, &mut live, limits, stamp, batch)?;
-                Ok((LiveBridgeResponse::Receipt(receipt), mutated))
+                let (receipt, effect) = write_batch(world, &mut live, limits, stamp, batch)?;
+                Ok((LiveBridgeResponse::Receipt(receipt), effect))
             });
         }
     };
-    Ok((response, false))
+    Ok((response, WriteEffect::Unchanged))
 }
 
 fn has_permissions(component: &RuntimeComponentCapability) -> bool {
@@ -1011,7 +1045,7 @@ fn write_batch(
     limits: RuntimeBridgeLimits,
     stamp: LiveSampleStamp,
     batch: ReliableWriteBatch,
-) -> Result<(ReliableWriteReceipt, bool), LiveBridgeError> {
+) -> Result<(ReliableWriteReceipt, WriteEffect), LiveBridgeError> {
     let ReliableWriteBatch { key, payload } = batch;
     if key.session_epoch != live.epoch {
         return Err(LiveBridgeError::SessionMismatch);
@@ -1020,7 +1054,7 @@ fn write_batch(
         return Err(LiveBridgeError::DigestMismatch);
     }
     match live.lookup(key) {
-        OperationStatus::Recorded { receipt } => return Ok((receipt, false)),
+        OperationStatus::Recorded { receipt } => return Ok((receipt, WriteEffect::Replayed)),
         OperationStatus::DigestMismatch => return Err(LiveBridgeError::DigestMismatch),
         _ => {}
     }
@@ -1106,7 +1140,14 @@ fn write_batch(
         });
     }
     live.record_receipt(caller, receipt);
-    Ok((receipt, mutated))
+    Ok((
+        receipt,
+        if mutated {
+            WriteEffect::Mutated
+        } else {
+            WriteEffect::Unchanged
+        },
+    ))
 }
 
 impl LiveSession {
@@ -1229,14 +1270,33 @@ pub fn execute_live_bridge_json_observed(
     stamp: LiveSampleStamp,
     bytes: &[u8],
 ) -> Result<(Vec<u8>, bool), RuntimeBridgeCodecError> {
-    let (response, mutated) = match check_request_size(bytes)
+    execute_live_bridge_json_detailed(world, stamp, bytes)
+        .map(|result| (result.bytes, result.mutated))
+}
+
+/// Local execution metadata. The encoded bridge response stays identical on replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveBridgeJsonOutcome {
+    pub bytes: Vec<u8>,
+    /// An equal-value commit may advance field versions without changing a value.
+    pub mutated: bool,
+    /// True only when a reliable write returned a previously recorded receipt.
+    pub replayed_receipt: bool,
+}
+
+pub fn execute_live_bridge_json_detailed(
+    world: &mut World,
+    stamp: LiveSampleStamp,
+    bytes: &[u8],
+) -> Result<LiveBridgeJsonOutcome, RuntimeBridgeCodecError> {
+    let (response, effect) = match check_request_size(bytes)
         .ok()
         .and_then(|()| decode_json_seed(bytes, LiveSession::decode_seed(world)).ok())
     {
-        Some(request) => execute_live_bridge_observed(world, stamp, request),
+        Some(request) => execute_detailed(world, stamp, request),
         None => (
             LiveBridgeResponse::Error(LiveBridgeError::InvalidRequest),
-            false,
+            WriteEffect::Unchanged,
         ),
     };
     let encode = |response: &LiveBridgeResponse| {
@@ -1250,7 +1310,11 @@ pub fn execute_live_bridge_json_observed(
                 LiveBridgeError::ResponseUnavailable,
             ))
         })
-        .map(|bytes| (bytes, mutated))
+        .map(|bytes| LiveBridgeJsonOutcome {
+            bytes,
+            mutated: effect == WriteEffect::Mutated,
+            replayed_receipt: effect == WriteEffect::Replayed,
+        })
 }
 
 #[cfg(feature = "postcard")]
@@ -1312,6 +1376,9 @@ pub enum FieldRevertError {
     FenceMismatch(FenceCheck),
     #[error("the target write operation was not found in the revert journal")]
     OperationNotFound,
+    /// The operation is recorded or past the caller watermark, but has no available inverse.
+    #[error("the operation has no available inverse or expired from the 256-entry revert journal")]
+    Expired,
     #[error("the target write operation was already reverted")]
     AlreadyReverted,
     #[error("a field value changed since the target write")]
@@ -1355,7 +1422,18 @@ pub fn revert_live_bridge_operation(
             .journal
             .iter()
             .position(|entry| entry.operation == target_operation)
-            .ok_or(OperationNotFound)?;
+            .ok_or_else(|| match live.lookup(target_operation) {
+                OperationStatus::Recorded { .. } => Expired,
+                OperationStatus::NotFoundOrExpired
+                    if target_operation.op_id != 0
+                        && live.callers.iter().any(|&(caller, last)| {
+                            caller == target_operation.caller_id && last >= target_operation.op_id
+                        }) =>
+                {
+                    Expired
+                }
+                _ => OperationNotFound,
+            })?;
         let record = &live.journal[index];
         if record.reverted {
             return Err(AlreadyReverted);

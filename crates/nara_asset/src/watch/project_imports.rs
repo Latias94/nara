@@ -138,6 +138,25 @@ impl Retry {
 }
 
 impl ProjectImportWatchPlugin {
+    /// Includes debounced notifications, queued scans, retries and unpublished worker results.
+    pub fn is_idle(world: &World) -> bool {
+        let Some(watch) = world.get_resource::<ProjectImportWatch>() else {
+            return true;
+        };
+        #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+        if watch.next_catalogue.is_some() || watch.reloads.is_some() {
+            return false;
+        }
+        watch.pending_generation.is_none()
+            && watch.pending.is_empty()
+            && watch.catalogue.is_none()
+            && watch.attach_retry.is_none()
+            && !watch
+                .watcher
+                .as_ref()
+                .is_some_and(|watcher| watcher.pending_matches(|_| true))
+    }
+
     pub(crate) fn check_sync(world: &mut World) {
         let watch = world.get_resource::<ProjectImportWatch>();
         let Some(watcher) = watch.and_then(|watch| watch.watcher.as_ref()) else {
@@ -157,7 +176,19 @@ impl ProjectImportWatchPlugin {
             world
                 .resource_mut::<ProjectImportWatch>()
                 .pending_generation = Some(generation);
+            return;
         }
+        world.resource_scope(|world, mut sync: nara_ecs::Mut<ReloadSyncCoordinator>| {
+            let validation = world.get_resource::<ProjectReloadValidation>();
+            let consumers = std::cell::LazyCell::new(|| reload_consumers(world));
+            sync.retire_consumers(|id, product| {
+                validation.is_some_and(|v| {
+                    consumers
+                        .iter()
+                        .any(|consumer| consumer.id == id && v.subscribes(world, consumer, product))
+                })
+            });
+        });
     }
 
     pub(crate) fn force_sync(world: &mut World, explicit_paths: Vec<String>) -> bool {
@@ -190,10 +221,16 @@ impl ProjectImportWatchPlugin {
             .map(|paths| source.project_inputs_at(paths));
         source.advance_project_inputs(changed.as_ref());
         let (mut targets, overrides) = ProjectReload::sync_targets(world, source, changed.as_ref());
-        for consumer in reload_consumers(world) {
-            for source in consumer.sources {
-                if let Some(target) = targets.get_mut(&source) {
-                    target.consumers.insert(consumer.id);
+        if let Some(validation) = world.get_resource::<ProjectReloadValidation>() {
+            for consumer in reload_consumers(world) {
+                for source in &consumer.sources {
+                    if let Some(target) = targets.get_mut(source) {
+                        for &product in target.products.keys() {
+                            if validation.subscribes(world, &consumer, product) {
+                                target.consumers.insert((consumer.id, product));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -330,12 +367,18 @@ impl ProjectImportWatch {
 
     fn queue_sources(
         &mut self,
-        world: &World,
+        world: &mut World,
         changed: Option<&BTreeSet<ProjectInput>>,
         now: Instant,
         generation: u64,
     ) {
         let sources = resident_project_import_sources(world, changed);
+        world.resource_scope(|world, mut sync: nara_ecs::Mut<ReloadSyncCoordinator>| {
+            sync.reconcile_targets(generation, |reference| {
+                sources.contains(&reference.source_id())
+                    && ProjectReload::is_watched(world, reference)
+            });
+        });
         if sources.is_empty() {
             return;
         }
@@ -550,18 +593,17 @@ fn refresh_imports(world: &mut World) {
         return;
     }
     let consumers = reload_consumers(world);
-    world
-        .resource_mut::<ReloadSyncCoordinator>()
-        .retire_consumers(&consumers);
     let due = {
         let mut watch = world.resource_mut::<ProjectImportWatch>();
         watch
             .pending
-            .extract_if(.., |_, queued| {
+            .extract_if(.., |id, queued| {
                 queued.retry.due <= now
-                    && !consumers
-                        .iter()
-                        .any(|consumer| consumer.defer && Some(consumer.id) == queued.outgoing)
+                    && !consumers.iter().any(|consumer| {
+                        consumer.defer
+                            && Some(consumer.id) == queued.outgoing
+                            && consumer.sources.contains(id)
+                    })
             })
             .collect::<Vec<_>>()
     };
@@ -617,9 +659,6 @@ fn publish_reloads(world: &mut World, generation: u64, batch: ReloadBatch) {
         return;
     }
     let consumers = reload_consumers(world);
-    world
-        .resource_mut::<ReloadSyncCoordinator>()
-        .retire_consumers(&consumers);
     for (id, queued, _) in &batch {
         if consumer_retired(queued, &consumers)
             && !world

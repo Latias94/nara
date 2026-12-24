@@ -9,7 +9,7 @@ use nara_asset::{
     AssetLoadError, AssetLoadSet, AssetProductRef, AssetReloaded, AssetServer, AssetStates, Assets,
     LoadState, ProjectReloadBatch, ProjectReloadCommit, ProjectReloadConsumer,
     ProjectReloadValidation,
-    sync::{ReloadConsumerProof, ReloadSyncReason, record_consumer_outcome},
+    sync::{ReloadConsumerProof, ReloadSyncCoordinator, ReloadSyncReason, record_consumer_outcome},
 };
 use nara_core::AssetId;
 use nara_ecs::{IntoScheduleConfigs, Message, Messages, On, Res, ResMut, Resource, World};
@@ -295,10 +295,10 @@ impl Plugin for SceneHotReloadPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.insert_resource(*self)?
-            .insert_resource(ProjectReloadValidation::new(
-                reload_consumers,
-                validate_reload,
-            ))?
+            .insert_resource(
+                ProjectReloadValidation::new(reload_consumers, validate_reload)
+                    .with_product_filter(reads_product),
+            )?
             .init_resource::<ReloadState>()?
             .init_resource::<SceneHotReloadCoordinator>()?
             .add_message::<SceneHotReloadEvent>()?
@@ -364,6 +364,22 @@ fn reload_consumers(world: &World) -> Vec<ProjectReloadConsumer> {
         .collect()
 }
 
+fn reads_product(world: &World, id: u64, product: AssetProductRef) -> bool {
+    let instance = SceneInstanceId::from_raw(id);
+    let manager = world.resource::<SceneManager>();
+    let Some(reload) = manager.reload_scene(instance) else {
+        return false;
+    };
+    manager
+        .asset_lease(instance)
+        .is_some_and(|lease| lease.products().contains(&product))
+        && (product != AssetProductRef::primary(reload.scene_id)
+            || world
+                .resource::<SceneHotReloadCoordinator>()
+                .policy(manager, instance)
+                .is_some())
+}
+
 fn validate_reload(
     world: &mut World,
     batch: &mut ProjectReloadBatch,
@@ -372,22 +388,30 @@ fn validate_reload(
     let coordinator = world.resource::<SceneHotReloadCoordinator>();
     let mut roots = BTreeMap::new();
     let mut dependencies = Vec::new();
+    let mut changed_dependencies = Vec::new();
     for (instance, scene) in manager.ready_instances() {
         let Some(reload) = manager.reload_scene(instance) else {
             continue;
         };
         let root = AssetProductRef::primary(scene);
         let watches_root = coordinator.policy(manager, instance).is_some();
+        // Capture dependency decisions before a root replacement retires its original lease.
+        let before = changed_dependencies.len();
+        if let Some(lease) = manager.asset_lease(instance) {
+            changed_dependencies.extend(
+                lease
+                    .products()
+                    .iter()
+                    .copied()
+                    .filter(|&product| product != root && batch.contains(product))
+                    .map(|product| (instance, product)),
+            );
+        }
         if watches_root && let Some(event) = batch.event(root) {
             roots.entry(scene).or_insert((instance, event));
             continue;
         }
-        if manager.asset_lease(instance).is_some_and(|lease| {
-            lease
-                .products()
-                .iter()
-                .any(|&reference| (reference != root || watches_root) && batch.contains(reference))
-        }) {
+        if changed_dependencies.len() != before || (watches_root && batch.contains(root)) {
             let mut reload = reload.clone();
             let mode = if coordinator.policies.contains_key(&instance) {
                 // The published root may have advanced past a retained instance's snapshot.
@@ -401,15 +425,13 @@ fn validate_reload(
             dependencies.push((instance, reload, mode));
         }
     }
-    let mut refreshed = Vec::new();
+    if roots.is_empty() && dependencies.is_empty() {
+        return Ok(None);
+    }
     for (instance, reload, mode) in dependencies {
         let scene = reload.scene_id;
         check_candidate(world, batch, instance, reload, mode)
             .map_err(|error| reload_rejection(world, batch, scene, instance, error))?;
-        refreshed.push(instance);
-    }
-    if roots.is_empty() && refreshed.is_empty() {
-        return Ok(None);
     }
     let mut impacts = Vec::new();
     for (scene, (instance, event)) in roots {
@@ -425,8 +447,8 @@ fn validate_reload(
                 .map_err(|error| reload_rejection(world, batch, scene, instance, error))?;
         }
         batch.commit(world)?;
-        for instance in refreshed {
-            report_outcome(world, instance, None, None);
+        for (instance, product) in changed_dependencies {
+            report_outcome(world, instance, product, None, None);
         }
         Ok(())
     })))
@@ -588,7 +610,13 @@ impl PreparedImpact {
                     instance,
                     pending_revision,
                 } => {
-                    report_outcome(world, *instance, Some(ReloadSyncReason::Deferred), None);
+                    report_outcome(
+                        world,
+                        *instance,
+                        self.event.reference,
+                        Some(ReloadSyncReason::Deferred),
+                        None,
+                    );
                     world
                         .resource_mut::<SceneHotReloadCoordinator>()
                         .deferred
@@ -598,7 +626,7 @@ impl PreparedImpact {
                     report_failure(world, scene, *instance, reason.clone());
                 }
                 HotReloadInstanceDecision::Apply { instance, .. } => {
-                    report_outcome(world, *instance, None, None);
+                    report_outcome(world, *instance, self.event.reference, None, None);
                     world
                         .resource_mut::<SceneHotReloadCoordinator>()
                         .deferred
@@ -774,9 +802,14 @@ fn apply_reload(world: &mut World) {
 fn report_outcome(
     world: &mut World,
     instance: SceneInstanceId,
+    product: AssetProductRef,
     reason: Option<ReloadSyncReason>,
     detail: Option<String>,
 ) {
+    let Some(sync) = world.get_resource::<ReloadSyncCoordinator>() else {
+        return;
+    };
+    let generation = sync.input_generation();
     record_consumer_outcome(
         world,
         ReloadConsumerProof {
@@ -785,8 +818,8 @@ fn report_outcome(
             accepted: reason.is_none(),
             reason,
             detail,
-            product_ref: None,
-            input_generation: None,
+            product_ref: Some(product.to_string()),
+            input_generation: Some(generation),
         },
     );
 }
@@ -797,7 +830,6 @@ fn report_applied(
     previous: SceneInstanceId,
     instance: SceneInstanceId,
 ) {
-    report_outcome(world, previous, None, None);
     world
         .resource_mut::<Messages<SceneHotReloadEvent>>()
         .write(SceneHotReloadEvent::Applied {
@@ -844,6 +876,7 @@ fn report_failure(world: &mut World, scene: AssetId, instance: SceneInstanceId, 
     report_outcome(
         world,
         instance,
+        AssetProductRef::primary(scene),
         Some(ReloadSyncReason::ConsumerRejected),
         Some(message.clone()),
     );

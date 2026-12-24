@@ -203,6 +203,69 @@ fn rollback_requires_checkpoints_and_known_compatible_plugins() {
 }
 
 #[test]
+fn checkpointable_plugin_needs_coverage_even_with_registered_components() {
+    use crate::{
+        Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
+    };
+    struct History;
+    const ID: PluginId = PluginId::new("test.history");
+    impl Plugin for History {
+        fn declaration() -> &'static PluginDeclaration {
+            static DECLARATION: PluginDeclaration =
+                PluginDeclaration::new(ID, PluginCategory::Runtime)
+                    .with_rollback_compatibility(RollbackCompatibility::Checkpointable);
+            &DECLARATION
+        }
+        fn build(&self, _: &mut App) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+    let mut app = App::new();
+    app.register_fixed_checkpoint::<Required>().unwrap();
+    assert!(app.rollback_admission().admitted);
+    app.add_plugin(History).unwrap();
+    let report = app.rollback_admission();
+    assert!(!report.admitted);
+    assert_eq!(report.uncovered_checkpointable_plugins, [ID]);
+}
+
+#[test]
+fn related_restore_despawning_a_captured_owner_taints_the_world() {
+    #[derive(Clone, Component)]
+    struct Destructive;
+    impl FixedCheckpoint for Destructive {
+        const KEY: &'static str = "test.destructive";
+        fn same_fixed_state(&self, _: &Self) -> bool {
+            true
+        }
+        fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+            out.flag(true);
+        }
+        fn capture_related_restore(_: &World, owners: &[Entity]) -> FixedComponentRestore {
+            let owner = owners[0];
+            Box::new(move |world, phase, _| {
+                if phase == FixedRestorePhase::Finalize {
+                    world.entity_mut(owner).despawn();
+                }
+                Ok(())
+            })
+        }
+    }
+    let mut app = App::new();
+    app.register_fixed_checkpoint::<Destructive>().unwrap();
+    let owner = app.world_mut().unwrap().spawn(Destructive).id();
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    assert_eq!(
+        app.restore_fixed_timeline(&snapshot),
+        Err(FixedCheckpointError::DespawnedEntity {
+            entity: owner,
+            component: std::any::type_name::<Destructive>()
+        })
+    );
+    assert!(app.is_checkpoint_tainted());
+}
+
+#[test]
 fn despawned_owner_rejects_before_rewinding_clock_or_clearing_messages() {
     use crate::FixedTime;
     use nara_ecs::{Message, Messages};
