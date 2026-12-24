@@ -23,6 +23,7 @@ pub enum Waveform {
 pub struct Oscillator {
     waveform: Waveform,
     sample_rate: f64,
+    // Scale cycles by the sample rate to keep integer Hz increments exact.
     phase: f64,
 }
 
@@ -41,14 +42,16 @@ impl Oscillator {
         if self.sample_rate == 0.0 || !freq_hz.is_finite() {
             return 0.0;
         }
-        let phase = self.phase;
-        self.phase = (phase + f64::from(freq_hz) / self.sample_rate).rem_euclid(1.0);
+        let phase = self.phase / self.sample_rate;
+        self.phase =
+            (self.phase + f64::from(freq_hz) % self.sample_rate).rem_euclid(self.sample_rate);
         match self.waveform {
             Waveform::Sine => (TAU * phase).sin() as f32,
             Waveform::Triangle => (1.0 - 4.0 * (phase - 0.5).abs()) as f32,
             Waveform::Saw => (2.0 * phase - 1.0) as f32,
             Waveform::Square | Waveform::Pulse(_) => {
                 let duty = match self.waveform {
+                    Waveform::Pulse(duty) if !duty.is_finite() => return 0.0,
                     Waveform::Pulse(duty) => duty.clamp(0.0, 1.0),
                     _ => 0.5,
                 };
@@ -143,24 +146,36 @@ impl Adsr {
         if !t.is_finite() || t < 0.0 || !gate_duration.is_finite() || gate_duration <= 0.0 {
             return 0.0;
         }
+        self.level(
+            t.into(),
+            gate_duration.into(),
+            self.release_secs.into(),
+            1.0,
+        )
+    }
+
+    // The renderer passes integer frame counts, while evaluate uses seconds.
+    fn level(&self, t: f64, gate_duration: f64, release: f64, units_per_sec: f64) -> f32 {
         let age = t.min(gate_duration);
-        let attack = self.attack_secs.max(0.0);
+        let attack = f64::from(self.attack_secs.max(0.0)) * units_per_sec;
+        let decay = f64::from(self.decay_secs) * units_per_sec;
         let sustain = if self.sustain.is_nan() {
             0.0
         } else {
-            self.sustain.clamp(0.0, 1.0)
+            f64::from(self.sustain.clamp(0.0, 1.0))
         };
         let level = if age < attack {
             age / attack
-        } else if age - attack < self.decay_secs {
-            1.0 - (1.0 - sustain) * ((age - attack) / self.decay_secs)
+        } else if age - attack < decay {
+            1.0 - (1.0 - sustain) * ((age - attack) / decay)
         } else {
             sustain
         };
-        if t < gate_duration {
-            level
-        } else if t - gate_duration < self.release_secs {
-            level * (1.0 - (t - gate_duration) / self.release_secs)
+        let tail = t - gate_duration;
+        if tail < 0.0 {
+            level as f32
+        } else if tail < release {
+            (level * (1.0 - tail / release)) as f32
         } else {
             0.0
         }
@@ -324,10 +339,10 @@ pub fn render_note_sequence(
         if gate == 0 {
             return Err(AudioClipError::Empty);
         }
-        Ok((start, start + gate + release_frames))
+        Ok((start, gate, start + gate + release_frames))
     };
     for note in notes {
-        let (_, end) = bounds(note)?;
+        let (_, _, end) = bounds(note)?;
         count = count.max(end);
     }
     if count > crate::clip::MAX_DECODED_FRAMES {
@@ -337,12 +352,16 @@ pub fn render_note_sequence(
     samples.try_reserve_exact(count)?;
     samples.resize(count, 0.0);
     for note in notes {
-        let (start, end) = bounds(note)?;
+        let (start, gate, end) = bounds(note)?;
         let mut osc = Oscillator::new(sample_rate, waveform);
-        let gate = note.gate.as_secs_f32();
         for (i, sample) in samples[start..end].iter_mut().enumerate() {
-            let t = i as f32 / sample_rate as f32;
-            *sample += osc.sample_at(note.frequency_hz) * note.gain * envelope.evaluate(t, gate);
+            let gain = envelope.level(
+                i as f64,
+                gate as f64,
+                release_frames as f64,
+                f64::from(sample_rate),
+            );
+            *sample += osc.sample_at(note.frequency_hz) * note.gain * gain;
         }
     }
     AudioClip::from_mono_f32(sample_rate, &samples)

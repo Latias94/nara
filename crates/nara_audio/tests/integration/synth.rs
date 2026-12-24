@@ -48,7 +48,10 @@ fn constructors_reject_non_finite_samples_in_either_channel() {
 
 #[test]
 fn generated_frames_use_elapsed_seconds_and_preserve_channel_order() {
-    let clip = AudioClip::from_fn(4, Duration::from_millis(500), |t| [t, 1.0 - t]).unwrap();
+    let clip = AudioClip::from_fn(4, Duration::from_millis(500), |t| {
+        [t as f32, (1.0 - t) as f32]
+    })
+    .unwrap();
     let stereo = AudioClip::from_stereo_f32(4, &[[0.0, 1.0], [0.25, 0.75]]).unwrap();
     assert!(clip.same_content(&stereo));
     assert_eq!(clip.sample_rate(), 4);
@@ -225,4 +228,65 @@ fn mock_mixer_advances_synthesized_pcm_and_finishes_after_the_last_frame() {
     mixer.advance_mock(Duration::from_millis(20));
     let peak = mixer.meter_snapshot()[&AudioBusId::SFX];
     assert_eq!((peak.peak_left, peak.peak_right), (0.0, 0.0));
+}
+
+#[test]
+fn integer_periods_wrap_exactly_at_half_and_full_cycles() {
+    for period in [10, 20, 48] {
+        let hz = RATE as f32 / period as f32;
+        let mut saw = Oscillator::new(RATE, Waveform::Saw);
+        let mut square = Oscillator::new(RATE, Waveform::Square);
+        for i in 0..period * 100 {
+            let k = i % period;
+            assert_eq!(
+                saw.sample_at(hz),
+                (2.0 * k as f64 / period as f64 - 1.0) as f32
+            );
+            assert_eq!(
+                square.sample_at(hz),
+                if k < period / 2 { 1.0 } else { -1.0 }
+            );
+        }
+    }
+}
+
+#[test]
+fn pulse_silences_invalid_duty_and_clamps_finite_duty() {
+    for (duty, expected) in [
+        (f32::NAN, 0.),
+        (f32::INFINITY, 0.),
+        (f32::NEG_INFINITY, 0.),
+        (-1., -1.),
+        (2., 1.),
+    ] {
+        let mut osc = Oscillator::new(RATE, Waveform::Pulse(duty));
+        assert!((0..20).all(|_| osc.sample_at(4800.) == expected));
+    }
+}
+
+#[test]
+fn half_frame_gate_and_release_use_the_rounded_frame_bounds() {
+    // At 8 Hz both the 1.5-frame gate and 1.5-frame tail round to two frames.
+    let note = NoteEvent {
+        start: Duration::from_millis(63),
+        gate: Duration::from_micros(187_500),
+        frequency_hz: 0.,
+        gain: 1.,
+    };
+    for (attack, expected) in [
+        (0.5, [0., 0., 0.25, 0.5, 0.25]),
+        (0., [0., 1., 0.75, 0.5, 0.25]),
+    ] {
+        let env = Adsr {
+            attack_secs: attack,
+            decay_secs: 0.5,
+            sustain: 0.,
+            release_secs: 0.1875,
+        };
+        let clip = render_note_sequence(8, &[note], Waveform::Square, env).unwrap();
+        assert_eq!(clip.frame_count(), expected.len());
+        for (i, level) in expected.into_iter().enumerate() {
+            assert_eq!(clip.sample_frame(i), Some([level; 2]));
+        }
+    }
 }

@@ -46,7 +46,9 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
                 let p = vert.position - origin;
                 vert.uv = Vec2::new(p.dot(u), p.dot(v)) * scale;
             }
-            mesh.replace_vertices(vertices)
+            mesh.replace_vertices(vertices)?;
+            mesh.seams.clear();
+            Ok(())
         }
         UvProjection::BoxTriplanar { scale } => {
             positive(scale)?;
@@ -85,8 +87,11 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
             let y = axis.cross(x);
             let mut output = mesh.clone();
             output.tangents = None;
+            output.seams.clear();
+            let mut poles = Vec::with_capacity(output.vertices.len());
             for v in &mut output.vertices {
                 let d = v.position - center;
+                poles.push(d.dot(x).hypot(d.dot(y)) <= 1e-6);
                 v.uv = Vec2::new(
                     (d.dot(y).atan2(d.dot(x)) / TAU + 0.5) * radius_scale,
                     d.dot(axis) * height_scale,
@@ -100,26 +105,40 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
             let mut charts = vec![[None; 2]; mesh.vertices.len()];
             let projected = std::mem::take(&mut output.vertices);
             for tri in output.indices.as_chunks_mut::<3>().0 {
-                let [a, b, c] = tri.map(|i| projected[i as usize].uv.x);
-                let seam = a.max(b).max(c) - a.min(b).min(c) > radius_scale * 0.5;
-                for index in tri {
+                let mut angles =
+                    tri.map(|i| (!poles[i as usize]).then_some(projected[i as usize].uv.x));
+                let mut radial = angles.iter().flatten().copied();
+                let Some((a, b)) = radial.next().zip(radial.next()) else {
+                    return Err(Invalid("cylindrical face needs two off-axis vertices"));
+                };
+                let (lo, hi) =
+                    radial.fold((a.min(b), a.max(b)), |(lo, hi), u| (lo.min(u), hi.max(u)));
+                let seam = hi - lo > radius_scale * 0.5;
+                for u in angles.iter_mut().flatten() {
+                    if seam && *u < radius_scale * 0.5 {
+                        *u += radius_scale;
+                    }
+                }
+                // The pole has no azimuth and needs a separate midpoint per sector.
+                let midpoint = angles.iter().flatten().map(|u| u * 0.5).sum();
+                for (index, angle) in tri.iter_mut().zip(angles) {
                     let i = *index as usize;
                     let mut v = projected[i];
-                    let shifted = seam && v.uv.x < radius_scale * 0.5;
+                    let shifted = angle.is_some_and(|u| u != v.uv.x);
                     let slot = &mut charts[i][usize::from(shifted)];
                     if let Some(copy) = *slot {
                         *index = copy;
                         continue;
                     }
-                    if shifted {
-                        v.uv.x += radius_scale;
-                    }
+                    v.uv.x = angle.unwrap_or(midpoint);
                     budget(output.vertices.len() + 1, mesh.indices.len())?;
                     if !v.uv.is_finite() {
                         return Err(Invalid("UV seam overflow"));
                     }
                     *index = output.vertices.len() as u32;
-                    *slot = Some(*index);
+                    if angle.is_some() {
+                        *slot = Some(*index);
+                    }
                     output.vertices.push(v);
                 }
             }

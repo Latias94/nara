@@ -57,7 +57,8 @@ fn frames(spline: &Spline3d, samples: u32) -> Result<Vec<Frame>> {
 }
 
 /// Samples count distinct stations. Closed splines also duplicate the seam at V=1.
-/// Twist is in radians as a function of normalized arc length.
+/// Twist is in radians as a function of normalized arc length. On closed
+/// splines the endpoint angles must match modulo a turn within 1e-4 radians.
 pub fn ribbon_along_spline(
     spline: &Spline3d,
     samples: u32,
@@ -65,7 +66,12 @@ pub fn ribbon_along_spline(
     twist_fn: Option<&dyn Fn(f32) -> f32>,
 ) -> Result<MeshBuilder3d> {
     positive(half_width)?;
-    ribbon(&frames(spline, samples)?, half_width, twist_fn)
+    ribbon(
+        &frames(spline, samples)?,
+        half_width,
+        twist_fn,
+        spline.is_closed(),
+    )
 }
 
 /// One station per polyline vertex, transporting the width by the minimal rotation
@@ -113,22 +119,70 @@ pub fn ribbon_along_points(
             v: length / total,
         });
     }
-    ribbon(&path, half_width, twist_fn)
+    ribbon(&path, half_width, twist_fn, false)
 }
-fn ribbon(path: &[Frame], width: f32, twist: Option<&dyn Fn(f32) -> f32>) -> Result<MeshBuilder3d> {
+fn ribbon(
+    path: &[Frame],
+    width: f32,
+    twist: Option<&dyn Fn(f32) -> f32>,
+    closed: bool,
+) -> Result<MeshBuilder3d> {
     let mut mesh = MeshBuilder3d::new();
-    for &f in path {
+    let count = path.len() - usize::from(closed);
+    let mut edges = Vec::with_capacity(count);
+    let mut initial = 0.;
+    for (i, &f) in path.iter().enumerate() {
         let angle = twist.map_or(0., |fun| fun(f.v));
         if !angle.is_finite() {
             return Err(Invalid("non-finite twist"));
         }
-        let side = f.direction(Vec2::from_angle(angle));
-        let n = side.cross(f.z);
-        let i = mesh.push_vertex(f.p - width * side, n, Vec2::new(0., f.v), None)?;
-        mesh.push_vertex(f.p + width * side, n, Vec2::new(1., f.v), None)?;
-        if i > 0 {
-            mesh.push_quad(i - 2, i - 1, i + 1, i)?;
+        if i == 0 {
+            initial = angle;
         }
+        if i == count {
+            let turn = std::f64::consts::TAU;
+            let delta = (f64::from(angle) - f64::from(initial)).rem_euclid(turn);
+            if delta.min(turn - delta) > 1e-4 {
+                return Err(Invalid("closed ribbon twist must match modulo TAU"));
+            }
+            break;
+        }
+        let offset = width * f.direction(Vec2::from_angle(angle));
+        edges.push([f.p - offset, f.p + offset]);
+    }
+    for i in 0..count {
+        let prev = if closed && i == 0 {
+            count - 1
+        } else {
+            i.saturating_sub(1)
+        };
+        let next = if closed {
+            (i + 1) % count
+        } else {
+            (i + 1).min(count - 1)
+        };
+        let across = edges[i][1] - edges[i][0];
+        for j in 0..2 {
+            let along = edges[next][j] - edges[prev][j];
+            mesh.push_vertex(
+                edges[i][j],
+                across.cross(along),
+                Vec2::new(j as f32, path[i].v),
+                None,
+            )?;
+        }
+    }
+    if closed {
+        let base = mesh.vertices.len() as u32;
+        for j in 0..2 {
+            let mut copy = mesh.vertices[j as usize];
+            copy.uv.y = 1.;
+            mesh.vertices.push(copy);
+            mesh.seams.push((j, base + j));
+        }
+    }
+    for i in (2..mesh.vertices.len() as u32).step_by(2) {
+        mesh.push_quad(i - 2, i - 1, i + 1, i)?;
     }
     Ok(mesh)
 }
@@ -166,7 +220,21 @@ pub fn sweep_profile(
 ) -> Result<MeshBuilder3d> {
     let cap = cap_ends && !spline.is_closed();
     grid_budget(profile.edges() as u32, samples.saturating_sub(1))?;
-    sections(profile, &frames(spline, samples)?, cap, cap, false)
+    let mut mesh = sections(profile, &frames(spline, samples)?, cap, cap, false)?;
+    let stride = profile.edges() as u32 + 1;
+    if profile.is_closed() {
+        let rows = samples + u32::from(spline.is_closed());
+        for row in 0..rows {
+            let base = row * stride;
+            mesh.seams.push((base, base + stride - 1));
+        }
+    }
+    if spline.is_closed() {
+        let cols = stride - u32::from(profile.is_closed());
+        mesh.seams
+            .extend((0..cols).map(|i| (i, samples * stride + i)));
+    }
+    Ok(mesh)
 }
 
 fn sections(
@@ -304,6 +372,13 @@ pub fn lathe_profile(profile: &Profile2d, segments: u32) -> Result<MeshBuilder3d
                     None,
                 )?;
             }
+        }
+        let seam = base + 2 * segments;
+        if a.x != 0. {
+            mesh.seams.push((base, seam));
+        }
+        if b.x != 0. {
+            mesh.seams.push((base + 1, seam + u32::from(a.x != 0.)));
         }
         for j in 0..segments {
             let k = base + 2 * j;

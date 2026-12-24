@@ -80,7 +80,12 @@ fn cylinder_frustum_and_pipe() {
 fn parametric_sphere_has_exact_poles_and_analytic_normals() {
     let sphere = parametric_grid(96, 48, true, false, |u, v| {
         let (s, c) = (TAU * u).sin_cos();
-        let (r, y) = (PI * v).sin_cos();
+        // Supply an exact pole at the far endpoint (sin(f32::PI) is nonzero).
+        let (r, y) = if v == 1. {
+            (0., -1.)
+        } else {
+            (PI * v).sin_cos()
+        };
         Vec3::new(c * r, y, s * r)
     })
     .unwrap();
@@ -99,6 +104,7 @@ fn torus_wraps_both_axes() {
     })
     .unwrap();
     assert!((solid(&torus).0 / (8. * PI * PI) - 1.).abs() < 0.002);
+    assert_seams(&torus, 97, 65, true, true);
     for v in torus.vertices() {
         let p = v.position;
         let radial = Vec3::new(p.x, 0., p.z).normalize();
@@ -207,9 +213,26 @@ fn closed_sweep_matches_frames_at_seam() {
         true,
     )
     .unwrap();
+    assert!(matches!(
+        ribbon_along_spline(&path, 64, 0.1, Some(&|v| v)),
+        Err(GeometryGenError::InvalidParameter(
+            "closed ribbon twist must match modulo TAU"
+        ))
+    ));
+    let ribbon = ribbon_along_spline(&path, 64, 0.1, Some(&|v| v * TAU)).unwrap();
+    for i in 0..2 {
+        let a = ribbon.vertices()[i];
+        let b = ribbon.vertices()[128 + i];
+        let bits = |p: Vec3| p.to_array().map(f32::to_bits);
+        assert_eq!(bits(a.position), bits(b.position));
+        assert_eq!(bits(a.normal), bits(b.normal));
+        assert_eq!(b.uv, a.uv + Vec2::Y);
+    }
+    assert_seams(&ribbon, 2, 65, false, true);
     let mesh = sweep_profile(&Profile2d::rect(Vec2::splat(0.1)).unwrap(), &path, 64, true).unwrap();
     solid(&mesh);
     assert_eq!(mesh.vertices().len(), 65 * 5);
+    assert_seams(&mesh, 5, 65, true, true);
     for i in 0..5 {
         assert_eq!(mesh.vertices()[i].normal, mesh.vertices()[320 + i].normal);
     }
@@ -220,4 +243,68 @@ fn polyline_uvs_use_distance_and_reject_reversals() {
     assert_eq!(mesh.vertices()[2].uv.y, 0.25);
     assert!(ribbon_along_points(&[Vec3::ZERO, Vec3::X, Vec3::ZERO], 0.1, None).is_err());
     assert!(ribbon_along_spline(&bend(), 10, 0.1, Some(&|_| f32::NAN)).is_err());
+}
+
+fn assert_seams(mesh: &MeshBuilder3d, w: usize, h: usize, wrap_u: bool, wrap_v: bool) {
+    let asset = mesh.clone().build().unwrap();
+    let ts = asset.attributes().tangents.as_ref().unwrap();
+    let check = |a: usize, b: usize| {
+        assert_eq!(mesh.vertices()[a].position, mesh.vertices()[b].position);
+        assert_eq!(mesh.vertices()[a].normal, mesh.vertices()[b].normal);
+        assert_eq!(ts[a], ts[b]);
+    };
+    if wrap_u {
+        for y in 0..h {
+            check(w * y, w * y + w - 1);
+        }
+    }
+    if wrap_v {
+        for x in 0..w {
+            check(x, w * (h - 1) + x);
+        }
+    }
+}
+
+#[test]
+fn coarse_frustum_and_lathe_have_continuous_tangent_frames() {
+    let frustum = cylinder_between(Vec3::ZERO, Vec3::Y, 2., 1., 4, false).unwrap();
+    assert_seams(&frustum, 5, 2, true, false);
+    let profile = Profile2d::from_points([Vec2::new(2., 0.), Vec2::ONE], false).unwrap();
+    assert_seams(&lathe_profile(&profile, 4).unwrap(), 2, 5, false, true);
+}
+
+#[test]
+fn tiny_open_frustum_keeps_its_boundary_ring() {
+    let mesh = parametric_grid(8, 1, true, false, |u, v| {
+        let r = if v == 0. { 1e-7 } else { 1. };
+        let (s, c) = (TAU * u).sin_cos();
+        Vec3::new(c * r, v, s * r)
+    })
+    .unwrap();
+    assert_eq!(mesh.indices().len(), 48);
+    assert_eq!(mesh.vertices().len(), 18);
+    assert!(
+        mesh.vertices()[0]
+            .position
+            .distance(mesh.vertices()[4].position)
+            > 1e-7
+    );
+}
+
+#[test]
+fn twisted_ribbon_normals_follow_each_edge() {
+    let mesh = ribbon_along_points(
+        &[Vec3::ZERO, Vec3::Z, Vec3::Z * 2.],
+        1.,
+        Some(&|v| v * PI * 0.5),
+    )
+    .unwrap();
+    let v = mesh.vertices();
+    for j in 0..2 {
+        let n = v[2 + j].normal;
+        assert!(n.dot(v[4 + j].position - v[j].position).abs() < 1e-5);
+        assert!(n.dot(v[3].position - v[2].position).abs() < 1e-5);
+        assert!(n.z.abs() > 0.5);
+    }
+    assert!(v[2].normal.z * v[3].normal.z < 0.);
 }

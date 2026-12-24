@@ -1,6 +1,6 @@
 //! Linear RGBA8 surface maps and the common byte export path.
 use crate::{Canvas2d, Field2d, TextureGenError as Error, TileDomain, WrapMode};
-use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+use nara_asset_formats::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
 use nara_core::Color;
 
 pub(crate) fn image(
@@ -52,6 +52,7 @@ pub fn height_to_normal(
     if !strength.is_finite() {
         return Err(Error::InvalidParameter("normal strength"));
     }
+    height.validate_finite()?;
     let domain = height.domain(wrap);
     let sample = |x, y| f64::from(height.values()[domain.wrap_index(x, y)]);
     let scale = 0.5 * f64::from(strength);
@@ -75,8 +76,12 @@ pub struct PackedOrm<'a> {
 impl PackedOrm<'_> {
     pub fn pack(&self) -> Result<ImageAsset, Error> {
         let domain = self.roughness.domain(WrapMode::Clamp);
-        for field in [self.ao, self.metallic].into_iter().flatten() {
+        for field in [Some(self.roughness), self.ao, self.metallic]
+            .into_iter()
+            .flatten()
+        {
             domain.check_size(field.domain(WrapMode::Clamp))?;
+            field.validate_finite()?;
         }
         image(domain, ImageColorSpace::Linear, |i| {
             Color::rgb(
@@ -126,6 +131,7 @@ pub fn alpha_to_bevel_normal(
     if !bevel_width_px.is_finite() || bevel_width_px <= 0. || !strength.is_finite() {
         return Err(Error::InvalidParameter("bevel width or strength"));
     }
+    alpha_mask.validate_finite()?;
     let distance = chamfer(alpha_mask)?;
     let w = distance.width() as i32;
     let h = distance.height() as i32;
@@ -162,6 +168,14 @@ pub fn pack_specular_roughness_2d(
     specular_rgb
         .domain
         .check_size(roughness.domain(WrapMode::Clamp))?;
+    roughness.validate_finite()?;
+    if specular_rgb
+        .pixels()
+        .iter()
+        .any(|c| ![c.r, c.g, c.b].into_iter().all(f32::is_finite))
+    {
+        return Err(Error::InvalidParameter("non-finite specular channel"));
+    }
     image(specular_rgb.domain, ImageColorSpace::Linear, |i| Color {
         a: roughness.values()[i],
         ..specular_rgb.pixels()[i]
@@ -177,7 +191,7 @@ pub fn pack_light_surface_2d(
     specular: Color,
     roughness: f32,
 ) -> nara_render_data::LightSurface2d {
-    use nara_asset::AssetSlot;
+    use nara_asset_formats::AssetSlot;
     nara_render_data::LightSurface2d {
         normal_map: normal_map.into().map(AssetSlot::inline),
         specular_roughness_map: specular_roughness_map.into().map(AssetSlot::inline),

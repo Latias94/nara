@@ -1,5 +1,9 @@
 //! Area-weighted sampling with bounded rejection and deterministic ordering.
-use crate::{Invalid, MAX_VERTICES, MeshBuilder3d, Result, builder::orthogonal};
+use crate::{
+    Invalid, MAX_VERTICES, MeshBuilder3d, Result,
+    builder::{face_cross, orthogonal},
+};
+use glam::DVec3;
 use nara_core::{Vec2, Vec3};
 use std::collections::BTreeMap;
 
@@ -37,24 +41,42 @@ impl Rng {
     }
 }
 
-#[derive(Default)]
-struct SpatialGrid(BTreeMap<[i64; 3], Vec<Vec3>>);
+struct SpatialGrid {
+    origin: DVec3,
+    spacing: f64,
+    cells: BTreeMap<[i64; 3], Vec<Vec3>>,
+}
 impl SpatialGrid {
-    fn accept(&mut self, p: Vec3, spacing: f64) -> bool {
+    fn new(mesh: &MeshBuilder3d, spacing: f64) -> Result<Self> {
+        let (lo, hi) = mesh.bounds().ok_or(Invalid("empty scatter mesh"))?;
+        let origin = lo.as_dvec3();
+        let extent = (hi.as_dvec3() - origin).max_element();
+        // Leave ample precision for floor and room for both adjacent cells.
+        if spacing > 0. && extent / spacing > 1e15 {
+            return Err(Invalid("scatter spacing too small for mesh extent"));
+        }
+        Ok(Self {
+            origin,
+            spacing,
+            cells: BTreeMap::new(),
+        })
+    }
+
+    fn accept(&mut self, p: Vec3) -> bool {
+        let spacing = self.spacing;
         if spacing == 0. {
             return true;
         }
         let point = p.as_dvec3();
-        let cell = (point / spacing).floor().to_array().map(|x| x as i64);
+        let cell = ((point - self.origin) / spacing)
+            .floor()
+            .to_array()
+            .map(|x| x as i64);
         for x in -1..=1 {
             for y in -1..=1 {
                 for z in -1..=1 {
-                    let neighbor = [
-                        cell[0].saturating_add(x),
-                        cell[1].saturating_add(y),
-                        cell[2].saturating_add(z),
-                    ];
-                    if self.0.get(&neighbor).is_some_and(|list| {
+                    let neighbor = [cell[0] + x, cell[1] + y, cell[2] + z];
+                    if self.cells.get(&neighbor).is_some_and(|list| {
                         list.iter()
                             .any(|q| point.distance_squared(q.as_dvec3()) < spacing * spacing)
                     }) {
@@ -63,7 +85,7 @@ impl SpatialGrid {
                 }
             }
         }
-        self.0.entry(cell).or_default().push(p);
+        self.cells.entry(cell).or_default().push(p);
         true
     }
 }
@@ -89,23 +111,21 @@ pub fn scatter_on_surface(
     {
         return Err(Invalid("invalid scatter request"));
     }
-    if count == 0 {
-        return Ok(Vec::new());
+    let mut grid = SpatialGrid::new(mesh, f64::from(min_spacing))?;
+    let mut total = 0.0;
+    let mut cdf = Vec::with_capacity(mesh.indices.len() / 3);
+    for (index, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+        let area = face_cross(mesh.triangle(tri)).length();
+        if area == 0.0 {
+            continue;
+        }
+        total += area;
+        cdf.push((total, index));
     }
-    let mut total = 0.;
-    let cdf: Vec<_> = mesh
-        .indices
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|tri| {
-            let [a, b, c] = mesh.triangle(tri).map(|v| v.position.as_dvec3());
-            total += (b - a).cross(c - a).length();
-            total
-        })
-        .collect();
+    if !total.is_finite() || total <= 0.0 {
+        return Err(Invalid("invalid total surface area"));
+    }
     let mut rng = Rng(seed);
-    let mut grid = SpatialGrid::default();
     let mut result = Vec::new();
     let mut misses = 0;
     for _ in 0..count * 64 {
@@ -114,7 +134,8 @@ pub fn scatter_on_surface(
         }
         misses += 1;
         let r = total * rng.next();
-        let index = cdf.partition_point(|&x| x <= r).min(cdf.len() - 1);
+        let slot = cdf.partition_point(|&(x, _)| x <= r).min(cdf.len() - 1);
+        let index = cdf[slot].1;
         let [a, b, c] = mesh.triangle(&mesh.indices[3 * index..]);
         // Reflect the upper half of the unit square into barycentric space.
         let (mut v, mut w) = (rng.next(), rng.next());
@@ -133,7 +154,7 @@ pub fn scatter_on_surface(
             continue;
         }
         let position = blend(a.position, b.position, c.position).as_vec3();
-        if !grid.accept(position, min_spacing as f64) {
+        if !grid.accept(position) {
             continue;
         }
         let uv = (a.uv.as_dvec2() * u + b.uv.as_dvec2() * v + c.uv.as_dvec2() * w).as_vec2();
@@ -157,4 +178,20 @@ pub fn scatter_on_surface(
         misses = 0;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn empty_area_is_rejected_and_skipped_faces_keep_source_indices() {
+    let mut mesh = MeshBuilder3d::new();
+    for point in [Vec3::ZERO, Vec3::X, Vec3::Y] {
+        mesh.push_vertex(point, Vec3::Z, Vec2::ZERO, None).unwrap();
+    }
+    mesh.indices.extend([0, 1, 1]);
+    let run = |m: &MeshBuilder3d| scatter_on_surface(m, 8, 0., 42, ScatterFilter::default());
+    assert!(run(&mesh).is_err());
+    mesh.push_triangle(0, 1, 2).unwrap();
+    assert!(run(&mesh).unwrap().iter().all(|s| s.triangle_index == 1));
+    mesh.vertices[2].position = Vec3::NAN;
+    assert!(run(&mesh).is_err());
 }

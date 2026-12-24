@@ -1,6 +1,6 @@
 //! Bounded row-major scalar fields. Operators leave their inputs intact.
 use crate::{MAX_TEXTURE_GEN_DIM, TextureGenError as Error, TileDomain, WrapMode, pack::image};
-use nara_asset::image::{ImageAsset, ImageColorSpace};
+use nara_asset_formats::image::{ImageAsset, ImageColorSpace};
 use nara_core::Color;
 
 #[derive(Debug)]
@@ -34,6 +34,13 @@ impl Field2d {
 
     pub fn values(&self) -> &[f32] {
         &self.values
+    }
+
+    pub(crate) fn validate_finite(&self) -> Result<(), Error> {
+        if self.values.iter().any(|x| !x.is_finite()) {
+            return Err(Error::InvalidParameter("non-finite field value"));
+        }
+        Ok(())
     }
 
     pub fn values_mut(&mut self) -> &mut [f32] {
@@ -95,13 +102,18 @@ impl Field2d {
                 WrapMode::Repeat => t.rem_euclid(1.),
                 WrapMode::Clamp => t.clamp(0., 1.),
             };
-            let x = t * n as f32 - 0.5;
-            (x.floor() as i32, x - x.floor())
+            f64::from(t) * f64::from(n) - 0.5
         };
-        let (x, a) = axis(u, self.width());
-        let (y, b) = axis(v, self.height());
-        let row = |j| self.get(x, j, wrap) * (1. - a) + self.get(x + 1, j, wrap) * a;
-        row(y) * (1. - b) + row(y + 1) * b
+        self.sample_pixel(axis(u, self.width()), axis(v, self.height()), wrap)
+    }
+
+    fn sample_pixel(&self, x: f64, y: f64, wrap: WrapMode) -> f32 {
+        let (a, b) = (x - x.floor(), y - y.floor());
+        let (x, y) = (x.floor() as i32, y.floor() as i32);
+        let row = |j| {
+            f64::from(self.get(x, j, wrap)) * (1. - a) + f64::from(self.get(x + 1, j, wrap)) * a
+        };
+        (row(y) * (1. - b) + row(y + 1) * b) as f32
     }
 
     fn generate(&self, mut f: impl FnMut(usize) -> f32) -> Result<Self, Error> {
@@ -126,7 +138,11 @@ impl Field2d {
         if lo == hi || ![lo, hi, start, end].into_iter().all(f32::is_finite) {
             return Err(Error::InvalidParameter("remap range"));
         }
-        self.map(|x| start + (x - lo) / (hi - lo) * (end - start))
+        let [lo, hi, start, end] = [lo, hi, start, end].map(f64::from);
+        self.map(|x| {
+            let t = (f64::from(x) - lo) / (hi - lo);
+            (start + t * (end - start)).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+        })
     }
 
     pub fn clamp(&self, lo: f32, hi: f32) -> Result<Self, Error> {
@@ -177,22 +193,76 @@ impl Field2d {
         if !strength.is_finite() {
             return Err(Error::InvalidParameter("warp strength"));
         }
+        dx.validate_finite()?;
+        dy.validate_finite()?;
+        // Work in pixel coordinates so even non-power-of-two tile centers are exact.
+        let shift = |pixel: u32, n: u32, offset: f32| {
+            let delta = f64::from(strength) * f64::from(offset);
+            let delta = match wrap {
+                WrapMode::Repeat => delta.rem_euclid(1.),
+                WrapMode::Clamp => delta.clamp(-1., 1.),
+            };
+            f64::from(pixel) + delta * f64::from(n)
+        };
         self.generate(|i| {
-            let (u, v) = self
-                .domain
-                .pixel_center(i as u32 % self.width(), i as u32 / self.width());
-            self.sample_bilinear(
-                u + strength * dx.values[i],
-                v + strength * dy.values[i],
+            self.sample_pixel(
+                shift(i as u32 % self.width(), self.width(), dx.values[i]),
+                shift(i as u32 / self.width(), self.height(), dy.values[i]),
                 wrap,
             )
         })
     }
 
+    /// Two sliding passes. Whole repeated tiles and clamped tails cost O(1)
+    /// per line after summing at most one tile, even for very large radii.
     pub fn box_blur(&self, radius: u32, wrap: WrapMode) -> Result<Self, Error> {
-        self.separable(radius, wrap, |_| 1.)
+        if radius > MAX_TEXTURE_GEN_DIM {
+            return Err(Error::InvalidParameter("blur radius"));
+        }
+        if radius == 0 {
+            return self.map(|v| v);
+        }
+        let r = radius as i32;
+        let size = 2 * r + 1;
+        let pass = |field: &Self, n: i32, stride: usize, lines: usize, step: usize| {
+            let mut output = Self::new(field.width(), field.height(), 0.)?;
+            for line in 0..lines {
+                let index = |i: i32| line * step + i as usize * stride;
+                let sample = |i: i32| {
+                    let i = match wrap {
+                        WrapMode::Clamp => i.clamp(0, n - 1),
+                        WrapMode::Repeat => i.rem_euclid(n),
+                    };
+                    f64::from(field.values[index(i)])
+                };
+                let mut sum = match wrap {
+                    WrapMode::Clamp => {
+                        f64::from(r) * sample(0)
+                            + (0..=r.min(n - 1)).map(sample).sum::<f64>()
+                            + f64::from((r + 1 - n).max(0)) * sample(n - 1)
+                    }
+                    WrapMode::Repeat => {
+                        let full = if size >= n {
+                            (0..n).map(sample).sum::<f64>()
+                        } else {
+                            0.
+                        };
+                        full * f64::from(size / n) + (-r..-r + size % n).map(sample).sum::<f64>()
+                    }
+                };
+                for i in 0..n {
+                    output.values[index(i)] = (sum / f64::from(size)) as f32;
+                    sum += sample(i + r + 1) - sample(i - r);
+                }
+            }
+            Ok::<_, Error>(output)
+        };
+        let (w, h) = (self.width() as usize, self.height() as usize);
+        let horizontal = pass(self, w as i32, 1, h, w)?;
+        pass(&horizontal, h as i32, w, w, 1)
     }
 
+    /// Limit the kernel to radius 256 and both passes to 512 Mi taps combined.
     pub fn gaussian_blur_separable(
         &self,
         radius: u32,
@@ -202,35 +272,29 @@ impl Field2d {
         if !sigma.is_finite() || sigma <= 0. {
             return Err(Error::InvalidParameter("gaussian sigma"));
         }
-        self.separable(radius, wrap, |x| (-0.5 * (x / sigma).powi(2)).exp())
-    }
-
-    fn separable(
-        &self,
-        radius: u32,
-        wrap: WrapMode,
-        weight: impl Fn(f32) -> f32,
-    ) -> Result<Self, Error> {
-        if radius > MAX_TEXTURE_GEN_DIM {
-            return Err(Error::InvalidParameter("blur radius"));
+        if radius > 256
+            || 2 * self.values.len() as u64 * (2 * u64::from(radius) + 1) > 512 * 1024 * 1024
+        {
+            return Err(Error::InvalidParameter("gaussian blur budget"));
         }
+        let weight = |x: i32| (-0.5 * (f64::from(x) / f64::from(sigma)).powi(2)).exp();
         let radius = radius as i32;
         let mut kernel = Vec::new();
         kernel.try_reserve_exact((2 * radius + 1) as usize)?;
-        kernel.extend((-radius..=radius).map(|x| weight(x as f32)));
-        let sum = kernel.iter().sum::<f32>();
+        kernel.extend((-radius..=radius).map(weight));
+        let sum = kernel.iter().sum::<f64>();
         let pass = |field: &Self, dx: i32, dy: i32| {
             field.generate(|i| {
                 let (x, y) = (
                     i as i32 % self.width() as i32,
                     i as i32 / self.width() as i32,
                 );
-                kernel
+                (kernel
                     .iter()
                     .zip(-radius..=radius)
-                    .map(|(w, k)| w * field.get(x + dx * k, y + dy * k, wrap))
-                    .sum::<f32>()
-                    / sum
+                    .map(|(w, k)| w * f64::from(field.get(x + dx * k, y + dy * k, wrap)))
+                    .sum::<f64>()
+                    / sum) as f32
             })
         };
         pass(&pass(self, 1, 0)?, 0, 1)

@@ -6,7 +6,7 @@ pub enum GeometryGenError {
     #[error("invalid geometry parameter: {0}")]
     InvalidParameter(&'static str),
     #[error("mesh construction failed: {0}")]
-    Mesh(#[from] nara_asset::model::MeshAssetError),
+    Mesh(#[from] nara_asset_formats::model::MeshAssetError),
     #[cfg(feature = "mesh2d")]
     #[error("2D mesh construction failed: {0}")]
     Mesh2d(#[from] nara_render_data::mesh2d::Mesh2dError),

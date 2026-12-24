@@ -1,6 +1,7 @@
 //! Indexed CCW triangles. Edges are smooth where vertices are shared.
 use crate::{Invalid, Result};
-use nara_asset::model::{MeshAsset, MeshAttributes};
+use glam::DVec3;
+use nara_asset_formats::model::{MeshAsset, MeshAttributes};
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 pub const MAX_VERTICES: usize = 1 << 20;
@@ -31,6 +32,8 @@ pub struct MeshBuilder3d {
     pub(crate) vertices: Vec<Vertex3d>,
     pub(crate) indices: Vec<u32>,
     pub(crate) tangents: Option<Vec<Vec4>>,
+    // (representative, duplicate), ordered so a corner merges along U before V.
+    pub(crate) seams: Vec<(u32, u32)>,
 }
 
 pub(crate) fn budget(vertices: usize, indices: usize) -> Result<()> {
@@ -57,9 +60,16 @@ pub(crate) fn unit(v: Vec3) -> Result<Vec3> {
         .ok_or(Invalid("degenerate or non-finite direction"))
 }
 
-pub(crate) fn face([a, b, c]: [Vertex3d; 3]) -> Result<Vec3> {
-    let cross = (b.position - a.position).cross(c.position - a.position);
-    unit(cross)?;
+pub(crate) fn face_cross(corners: [Vertex3d; 3]) -> DVec3 {
+    let [a, b, c] = corners.map(|v| v.position.as_dvec3());
+    (b - a).cross(c - a)
+}
+
+pub(crate) fn face(corners: [Vertex3d; 3]) -> Result<DVec3> {
+    let cross = face_cross(corners);
+    if !cross.is_finite() || cross == DVec3::ZERO {
+        return Err(Invalid("degenerate or non-finite face"));
+    }
     Ok(cross)
 }
 
@@ -169,6 +179,8 @@ impl MeshBuilder3d {
 
     fn extend(&mut self, other: Self) {
         let base = self.vertices.len() as u32;
+        self.seams
+            .extend(other.seams.into_iter().map(|(i, j)| (i + base, j + base)));
         self.vertices.extend(other.vertices);
         self.indices
             .extend(other.indices.into_iter().map(|i| i + base));
@@ -239,13 +251,14 @@ impl MeshBuilder3d {
         let mut vertices = Vec::with_capacity(self.indices.len());
         for tri in self.indices.as_chunks::<3>().0 {
             let corners = self.triangle(tri);
-            let normal = unit(face(corners)?)?;
+            let normal = face(corners)?.normalize().as_vec3();
             vertices.extend(corners.map(|v| Vertex3d { normal, ..v }));
         }
         if vertices.is_empty() {
             return Err(Invalid("no triangles"));
         }
         self.vertices = vertices;
+        self.seams.clear();
         self.indices = (0..self.vertices.len() as u32).collect();
         self.tangents = None;
         Ok(())
@@ -256,7 +269,7 @@ impl MeshBuilder3d {
         if self.indices.is_empty() {
             return Err(Invalid("no triangles"));
         }
-        let mut sums = vec![Vec3::ZERO; self.vertices.len()];
+        let mut sums = vec![DVec3::ZERO; self.vertices.len()];
         for tri in self.indices.as_chunks::<3>().0 {
             let cross = face(self.triangle(tri))?;
             for &i in tri {
@@ -264,47 +277,87 @@ impl MeshBuilder3d {
             }
         }
         for n in &mut sums {
-            *n = unit(*n)?;
+            *n = n.try_normalize().ok_or(Invalid("degenerate normal"))?;
         }
         for (v, n) in self.vertices.iter_mut().zip(sums) {
-            v.normal = n;
+            v.normal = n.as_vec3();
         }
         self.tangents = None;
         Ok(())
     }
 
-    /// Accumulate UV derivatives, orthogonalize against shading normals and recover handedness.
-    /// Collapsed UV charts use a deterministic perpendicular basis.
+    /// Split mirrored charts before averaging derivatives. Collapsed UV charts
+    /// use a deterministic perpendicular basis. Failure preserves the mesh.
     pub fn recompute_tangents(&mut self) -> Result<()> {
         if self.indices.is_empty() {
             return Err(Invalid("no triangles"));
         }
-        let mut sums = vec![(Vec3::ZERO, Vec3::ZERO); self.vertices.len()];
-        for tri in self.indices.as_chunks::<3>().0 {
+        let mut indices = self.indices.clone();
+        let mut charts = vec![[None; 2]; self.vertices.len()];
+        let mut splits = Vec::new();
+        let mut sums = vec![(DVec3::ZERO, DVec3::ZERO); self.vertices.len()];
+        for tri in indices.as_chunks_mut::<3>().0 {
             let [a, b, c] = self.triangle(tri);
-            let (e, f) = (b.position - a.position, c.position - a.position);
-            let (u, v) = (b.uv - a.uv, c.uv - a.uv);
+            let e = b.position.as_dvec3() - a.position.as_dvec3();
+            let f = c.position.as_dvec3() - a.position.as_dvec3();
+            let u = b.uv.as_dvec2() - a.uv.as_dvec2();
+            let v = c.uv.as_dvec2() - a.uv.as_dvec2();
             let det = u.perp_dot(v);
-            if det == 0. || !det.is_finite() {
+            if det == 0. {
                 continue;
             }
-            let t = (e * v.y - f * u.y) / det;
-            let b = (f * u.x - e * v.x) / det;
-            if t.is_finite() && b.is_finite() {
-                for &i in tri {
-                    let s = &mut sums[i as usize];
-                    s.0 += t;
-                    s.1 += b;
-                }
+            let side = usize::from(det < 0.);
+            let tangent = (e * v.y - f * u.y) / det;
+            let bitangent = (f * u.x - e * v.x) / det;
+            for index in tri {
+                let chart = &mut charts[*index as usize];
+                *index = if let Some(existing) = chart[side] {
+                    existing
+                } else {
+                    let next = if chart[1 - side].is_some() {
+                        budget(sums.len() + 1, self.indices.len())?;
+                        splits.push(self.vertices[*index as usize]);
+                        sums.push((DVec3::ZERO, DVec3::ZERO));
+                        (sums.len() - 1) as u32
+                    } else {
+                        *index
+                    };
+                    chart[side] = Some(next);
+                    next
+                };
+                let sum = &mut sums[*index as usize];
+                sum.0 += tangent;
+                sum.1 += bitangent;
             }
         }
+        // Reduce each periodic chart to its representative, then broadcast in
+        // reverse order so all four corners of a doubly wrapped grid agree.
+        let pairs = || {
+            self.seams.iter().flat_map(|&(i, j)| {
+                charts[i as usize]
+                    .into_iter()
+                    .zip(charts[j as usize])
+                    .filter_map(|(a, b)| a.zip(b))
+                    .map(|(a, b)| (a as usize, b as usize))
+            })
+        };
+        for (i, j) in pairs() {
+            let (t, b) = sums[j];
+            sums[i].0 += t;
+            sums[i].1 += b;
+        }
+        for (i, j) in pairs().rev() {
+            sums[j] = sums[i];
+        }
+        self.vertices.extend(splits);
+        self.indices = indices;
         self.tangents = Some(
             self.vertices
                 .iter()
                 .zip(sums)
                 .map(|(v, (t, b))| {
-                    let tangent = orthogonal(v.normal, t);
-                    tangent.extend(if v.normal.cross(tangent).dot(b) < 0. {
+                    let tangent = orthogonal(v.normal, t.normalize_or_zero().as_vec3());
+                    tangent.extend(if v.normal.cross(tangent).as_dvec3().dot(b) < 0. {
                         -1.
                     } else {
                         1.

@@ -29,6 +29,10 @@ pub(super) fn pcm_frame_count(rate: u32, duration: Duration) -> Result<usize, Au
     Ok(count as usize)
 }
 
+fn frame_seconds(index: usize, sample_rate: u32) -> f64 {
+    index as f64 / f64::from(sample_rate)
+}
+
 fn validate_pcm_rate(rate: u32) -> Result<(), AudioClipError> {
     if !(1..=MAX_PCM_SAMPLE_RATE).contains(&rate) {
         return Err(AudioClipError::InvalidSampleRate(rate));
@@ -61,6 +65,7 @@ impl AudioClip {
             .frames
             .iter()
             .flat_map(|f| [f.left, f.right])
+            .map(|sample| if sample == 0.0 { 0.0_f32 } else { sample })
             .flat_map(f32::to_le_bytes);
         for byte in data.sample_rate.to_le_bytes().into_iter().chain(samples) {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
@@ -84,12 +89,12 @@ impl AudioClip {
     pub fn from_fn(
         sample_rate: u32,
         duration: Duration,
-        mut f: impl FnMut(f32) -> [f32; 2],
+        mut f: impl FnMut(f64) -> [f32; 2],
     ) -> Result<Self, AudioClipError> {
         let count = pcm_frame_count(sample_rate, duration)?;
         Self::from_pcm(
             sample_rate,
-            (0..count).map(|i| f(i as f32 / sample_rate as f32)),
+            (0..count).map(|i| f(frame_seconds(i, sample_rate))),
         )
     }
 

@@ -1,7 +1,7 @@
 //! Straight-alpha linear sRGB compositing. Geometry and gradient coordinates
 //! are in pixels, with the top-left pixel centered at (0.5, 0.5).
 use crate::{Field2d, TextureGenError as Error, TileDomain, WrapMode, pack::image, sdf};
-use nara_asset::image::{ImageAsset, ImageColorSpace};
+use nara_asset_formats::image::{ImageAsset, ImageColorSpace};
 use nara_core::{Color, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,11 +134,15 @@ impl Canvas2d {
         opacity: f32,
     ) -> Result<(), Error> {
         self.domain.check_size(layer.domain)?;
+        if !opacity.is_finite() {
+            return Err(Error::InvalidParameter("layer opacity"));
+        }
+        let opacity = opacity.clamp(0., 1.);
         for (p, &src) in self.pixels.iter_mut().zip(&layer.pixels) {
             *p = mode.blend(
                 *p,
                 Color {
-                    a: src.a * opacity.clamp(0., 1.),
+                    a: src.a * opacity,
                     ..src
                 },
             );

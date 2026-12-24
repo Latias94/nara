@@ -8,7 +8,8 @@ repository.workspace = true
 description = "Deterministic pure-CPU procedural 3D/2D mesh builders, spline sweeps, profiles, UV projection, and surface scattering for Nara."
 
 [dependencies]
-nara_asset = { workspace = true, default-features = false }
+glam.workspace = true
+nara_asset_formats.workspace = true
 nara_core.workspace = true
 nara_render_data = { workspace = true, optional = true, default-features = false }
 nara_scene_data = { workspace = true, default-features = false }

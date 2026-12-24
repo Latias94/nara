@@ -1,4 +1,4 @@
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::{f32::consts::FRAC_PI_2, f64::consts::TAU};
 
 use nara::{asset::allocate_anonymous_handle, prelude::*};
 
@@ -406,7 +406,7 @@ fn synthesize_tone() -> DemoResult<AudioClip> {
         |t| {
             let envelope = 0.70 - 0.30 * (TAU * t * 2.0).cos();
             let tone = 0.08 * (TAU * t * 440.0).sin() + 0.20 * (TAU * t * 3200.0).sin();
-            [tone * envelope; 2]
+            [(tone * envelope) as f32; 2]
         },
     )?)
 }

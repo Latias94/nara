@@ -62,16 +62,15 @@ pub fn parametric_grid(
     let index = |x: u32, y: u32| (y * (w + 1) + x) as usize;
     let mut poles = [false; 2];
     if periodic && !looped {
-        // Ring spans exclude axial length, so a long thin tube keeps both ends.
-        // Allow a few ulps for trigonometric poles such as sin(pi).
-        let span = |y| {
-            let origin = points[index(0, y)];
-            (1..w)
-                .map(|x| points[index(x, y)].distance(origin))
-                .fold(0., f32::max)
-        };
-        let tolerance = (0..=h).map(span).fold(0., f32::max) * (4. * f32::EPSILON);
-        poles = [span(0) <= tolerance, span(h) <= tolerance];
+        // A distant, wide ring must not turn a small opening into a pole.
+        poles = [0, h].map(|y| {
+            (1..w).all(|x| {
+                points[index(x, y)]
+                    .as_dvec3()
+                    .distance(points[index(0, y)].as_dvec3())
+                    < 1e-12
+            })
+        });
         for (pole, y) in [(poles[0], 0), (poles[1], h)] {
             if pole {
                 let p = points[index(0, y)];
@@ -106,6 +105,9 @@ pub fn parametric_grid(
                 mesh.push_vertex(p, normal, uv((x as f32 + 0.5) / w as f32, v), None)?;
             }
         } else {
+            if periodic {
+                mesh.seams.push((base, base + w));
+            }
             let (bottom, top) = side(y, h, looped);
             for x in 0..=w {
                 let (left, right) = side(x, w, periodic);
@@ -127,6 +129,9 @@ pub fn parametric_grid(
             }
         }
         previous = base;
+    }
+    if looped {
+        mesh.seams.extend((0..w).map(|x| (x, previous + x)));
     }
     if swap {
         mesh.flip_winding();
@@ -220,6 +225,7 @@ pub fn cylinder_between(
                 mesh.push_quad(i - 1, i, base + i, base + i - 1)?;
             }
         }
+        mesh.seams.push((base, base + segments));
         if capped {
             let normal = if row == 0 { -z } else { z };
             let center = mesh.push_vertex(origin, normal, Vec2::splat(0.5), None)?;

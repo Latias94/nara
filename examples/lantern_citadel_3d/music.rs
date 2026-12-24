@@ -1,6 +1,6 @@
 //! Two sample-aligned eight-beat stems with a short fade on mute.
 use super::*;
-use std::f32::consts::TAU;
+use std::f64::consts::TAU;
 
 const RATE: u32 = 24_000;
 
@@ -17,7 +17,7 @@ fn phrase(bells: bool) -> Result<AudioClip, AudioClipError> {
             0.04 * ((phase * 110.).sin() + (phase * 165.).sin() + (phase * 246.875).sin())
                 * (0.8 - 0.2 * (phase / 8.).cos())
         };
-        [sample; 2]
+        [sample as f32; 2]
     })
 }
 

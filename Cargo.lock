@@ -3854,7 +3854,8 @@ name = "nara_geometry_gen"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "nara_asset",
+ "glam 0.34.3",
+ "nara_asset_formats",
  "nara_core",
  "nara_render_data",
  "nara_scene_data",
@@ -4567,7 +4568,7 @@ name = "nara_texture_gen"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "nara_asset",
+ "nara_asset_formats",
  "nara_core",
  "nara_render_data",
  "thiserror 2.0.21",

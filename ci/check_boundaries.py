@@ -2121,6 +2121,10 @@ def main(argv=None):
     check_dependencies("nara_sprite_anim", SPRITE_ANIM_BANS, "--all-features", "--target", "all")
     for proc_crate in ("nara_texture_gen", "nara_geometry_gen"):
         check_dependencies(
+            proc_crate, re.compile(r"^nara_asset$"), "--no-default-features", "--target", "all",
+            required=("nara_asset_formats",),
+        )
+        check_dependencies(
             proc_crate,
             re.compile(rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|{native_devices})$"),
             "--all-features",

@@ -25,5 +25,5 @@ pub enum TextureGenError {
     #[error("could not start a texture worker: {0}")]
     Worker(#[from] std::io::Error),
     #[error("image construction failed: {0}")]
-    Image(#[from] nara_asset::image::ImageAssetCreateError),
+    Image(#[from] nara_asset_formats::image::ImageAssetCreateError),
 }

@@ -361,3 +361,12 @@ fn wav(format: u16, channels: u16, rate: u32, bits: u16, samples: &[u8]) -> Vec<
     }
     wav
 }
+
+#[test]
+fn adjacent_frame_timestamps_remain_distinct_after_256_seconds() {
+    let start = 256 * 48_000;
+    for i in start..start + 10 {
+        let dt = frame_seconds(i + 1, 48_000) - frame_seconds(i, 48_000);
+        assert!((dt - 1.0 / 48_000.0).abs() < 1e-12);
+    }
+}

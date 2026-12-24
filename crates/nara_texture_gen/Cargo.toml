@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Deterministic pure-CPU procedural fields, tileable noise, SDFs, canvas painting, normal/ORM/LightSurface2d packing for Nara."
 
 [dependencies]
-nara_asset = { workspace = true, default-features = false }
+nara_asset_formats.workspace = true
 nara_core.workspace = true
 nara_render_data = { workspace = true, optional = true, default-features = false }
 thiserror.workspace = true

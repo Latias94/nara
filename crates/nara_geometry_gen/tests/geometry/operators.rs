@@ -258,3 +258,93 @@ fn invalid_inputs_are_errors_before_allocation_or_mutation() {
     assert!(parametric_grid(3, 3, true, true, |_, _| Vec3::ZERO).is_err());
     assert!(sweep_profile(&elbow(), &bend(), u32::MAX, true).is_err());
 }
+
+fn triangle(points: [Vec3; 3]) -> MeshBuilder3d {
+    let mut m = MeshBuilder3d::new();
+    for (p, uv) in points.into_iter().zip([Vec2::ZERO, Vec2::X, Vec2::Y]) {
+        m.push_vertex(p, Vec3::Z, uv, None).unwrap();
+    }
+    m
+}
+
+#[test]
+fn exact_collinearity_is_rejected_before_and_after_deformation() {
+    let points = [-1., 2_f32.powi(-24), 2_f32.powi(-23)].map(|x| Vec3::new(x, 3. * x, 0.));
+    assert!(triangle(points).push_triangle(0, 1, 2).is_err());
+    let mut m = triangle([Vec3::ZERO, Vec3::X, Vec3::Y]);
+    m.push_triangle(0, 1, 2).unwrap();
+    assert!(
+        deform_positions(
+            &mut m,
+            |_, _, uv| points[(uv.x + 2. * uv.y) as usize],
+            false
+        )
+        .is_err()
+    );
+    assert_eq!(m.vertices()[0].position, Vec3::ZERO);
+}
+
+#[test]
+fn scatter_bounds_local_cell_coordinates_before_hashing() {
+    let origin = Vec3::splat(1e9);
+    let mut m = triangle([origin, origin + Vec3::X * 4096., origin + Vec3::Y * 4096.]);
+    m.push_triangle(0, 1, 2).unwrap();
+    let run = |spacing| scatter_on_surface(&m, 128, spacing, 7, ScatterFilter::default());
+    assert_eq!(run(1e-11).unwrap().len(), 128);
+    assert!(matches!(
+        run(1e-14),
+        Err(GeometryGenError::InvalidParameter(_))
+    ));
+}
+
+#[test]
+fn mirrored_uvs_split_shared_corners_once() {
+    let mut m = triangle([Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y]);
+    m.push_vertex(Vec3::Y, Vec3::Z, Vec2::X, None).unwrap();
+    m.push_quad(0, 1, 2, 3).unwrap();
+    for _ in 0..2 {
+        m.recompute_tangents().unwrap();
+        assert_eq!(m.vertices().len(), 6);
+    }
+    let asset = m.clone().build().unwrap();
+    let ts = asset.attributes().tangents.as_ref().unwrap();
+    for (tri, sign) in m.indices().as_chunks::<3>().0.iter().zip([1., -1.]) {
+        assert!(tri.iter().all(|&i| ts[i as usize].w == sign));
+    }
+}
+
+#[test]
+fn cylindrical_poles_use_each_unwrapped_sector_midpoint() {
+    let mode = UvProjection::Cylindrical {
+        center: Vec3::ZERO,
+        axis: Vec3::Y,
+        radius_scale: 2.,
+        height_scale: 1.,
+    };
+    let profile = Profile2d::from_points([Vec2::X, Vec2::Y], false).unwrap();
+    let mut cone = lathe_profile(&profile, 8).unwrap();
+    uv_project(&mut cone, mode).unwrap();
+    for tri in cone.indices().as_chunks::<3>().0 {
+        let [a, b, p] = corners(&cone, tri);
+        assert_eq!(p.position, Vec3::Y);
+        assert!((a.uv.x - b.uv.x).abs() < 0.26);
+        assert_eq!(p.uv.x, 0.5 * (a.uv.x + b.uv.x));
+    }
+    // A shared source pole must split even when both sectors are on one chart.
+    let mut fan = triangle([Vec3::Z, Vec3::X, Vec3::Y]);
+    fan.push_vertex(Vec3::NEG_Z, Vec3::Z, Vec2::ZERO, None)
+        .unwrap();
+    fan.push_triangle(0, 1, 2).unwrap();
+    fan.push_triangle(1, 3, 2).unwrap();
+    uv_project(&mut fan, mode).unwrap();
+    assert_ne!(fan.indices()[2], fan.indices()[5]);
+    for tri in fan.indices().as_chunks::<3>().0 {
+        let [a, b, p] = corners(&fan, tri);
+        assert_eq!(p.uv.x, 0.5 * (a.uv.x + b.uv.x));
+    }
+    let mut m = triangle([Vec3::ZERO, Vec3::Y, Vec3::X]);
+    m.push_triangle(0, 1, 2).unwrap();
+    let before = m.vertices().to_vec();
+    assert!(uv_project(&mut m, mode).is_err());
+    assert_eq!(m.vertices(), before);
+}

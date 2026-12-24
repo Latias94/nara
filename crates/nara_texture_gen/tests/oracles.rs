@@ -1,6 +1,6 @@
 //! Independent analytical checks for the CPU texture pipeline.
 #![forbid(unsafe_code)]
-use nara_asset::image::{ImageAsset, ImageColorSpace, ImageFormat};
+use nara_asset_formats::image::{ImageAsset, ImageColorSpace, ImageFormat};
 use nara_core::{Color, Vec2};
 use nara_texture_gen::{noise::*, sdf::*, *};
 use std::f64::consts::TAU;
@@ -425,4 +425,119 @@ fn raster_shapes_clip_and_match_coverage_masks() {
     canvas.draw_line_aa(Vec2::new(0., 2.5), Vec2::new(5., 2.5), 2., Color::GREEN);
     assert_eq!(canvas.pixels()[12], Color::GREEN);
     assert_eq!(canvas.pixels()[7].g, 0.5);
+}
+
+#[test]
+fn extreme_finite_fields_survive_remapping_and_blurring() {
+    let mut field = Field2d::new(3, 1, 0.).unwrap();
+    field
+        .values_mut()
+        .copy_from_slice(&[f32::MIN, 0., f32::MAX]);
+    let normalized = field.normalize().unwrap();
+    assert_eq!(normalized.values(), [0., 0.5, 1.]);
+    assert_eq!(
+        normalized
+            .remap(0., 1., f32::MIN, f32::MAX)
+            .unwrap()
+            .values(),
+        field.values()
+    );
+    for wrap in [WrapMode::Clamp, WrapMode::Repeat] {
+        let full = Field2d::new(3, 2, f32::MAX).unwrap();
+        assert_eq!(
+            full.box_blur(MAX_TEXTURE_GEN_DIM, wrap).unwrap().values(),
+            full.values()
+        );
+        assert_eq!(
+            full.gaussian_blur_separable(8, 2., wrap).unwrap().values(),
+            full.values()
+        );
+        assert!(matches!(
+            full.gaussian_blur_separable(257, 2., wrap),
+            Err(TextureGenError::InvalidParameter(_))
+        ));
+    }
+}
+
+#[test]
+fn gaussian_budget_limits_total_work_even_with_a_valid_radius() {
+    let field = Field2d::new(1024, 1024, 0.).unwrap();
+    assert!(matches!(
+        field.gaussian_blur_separable(128, 1., WrapMode::Repeat),
+        Err(TextureGenError::InvalidParameter(_))
+    ));
+}
+
+#[test]
+fn sliding_box_matches_direct_samples_across_multiple_wraps() {
+    let field = Field2d::from_fn(5, 3, |u, v| 3. * u - v).unwrap();
+    for wrap in [WrapMode::Clamp, WrapMode::Repeat] {
+        for r in [0, 1, 2, 5, 13] {
+            let blur = field.box_blur(r as u32, wrap).unwrap();
+            for y in 0..3 {
+                for x in 0..5 {
+                    let mut sum = 0.;
+                    for j in -r..=r {
+                        for i in -r..=r {
+                            sum += f64::from(field.get(x + i, y + j, wrap));
+                        }
+                    }
+                    let expected = sum / f64::from((2 * r + 1) * (2 * r + 1));
+                    assert!((expected - f64::from(blur.get(x, y, wrap))).abs() < 1e-6);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_period_warps_preserve_texels_before_interpolation() {
+    let field = Field2d::from_fn(37, 7, |u, v| u - v).unwrap();
+    let ones = Field2d::new(37, 7, 1.).unwrap();
+    for strength in [16_777_216., -16_777_216., f32::MAX] {
+        let warped = field
+            .domain_warp(&ones, &ones, strength, WrapMode::Repeat)
+            .unwrap();
+        assert_eq!(warped.values(), field.values());
+    }
+}
+
+#[test]
+fn non_finite_inputs_fail_before_blending_warping_or_packing() {
+    let good = Field2d::new(2, 1, 1.).unwrap();
+    let mut dst = Canvas2d::new(2, 1).unwrap();
+    let mut src = Canvas2d::new(2, 1).unwrap();
+    src.fill_color(Color::WHITE);
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(dst.blend_layer(&src, BlendMode2d::Normal, value).is_err());
+        assert_eq!(dst.pixels(), [Color::TRANSPARENT; 2]);
+        let mut bad = Field2d::new(2, 1, 1.).unwrap();
+        bad.values_mut()[1] = value;
+        for wrap in [WrapMode::Clamp, WrapMode::Repeat] {
+            assert!(good.domain_warp(&good, &good, value, wrap).is_err());
+            assert!(good.domain_warp(&bad, &good, 0., wrap).is_err());
+            assert!(good.domain_warp(&good, &bad, 1., wrap).is_err());
+            assert!(height_to_normal(&bad, 1., wrap).is_err());
+        }
+        assert!(alpha_to_bevel_normal(&bad, 1., 1.).is_err());
+        for [ao, roughness, metal] in [
+            [&bad, &good, &good],
+            [&good, &bad, &good],
+            [&good, &good, &bad],
+        ] {
+            assert!(
+                PackedOrm {
+                    ao: Some(ao),
+                    roughness,
+                    metallic: Some(metal)
+                }
+                .pack()
+                .is_err()
+            );
+        }
+        assert!(pack_specular_roughness_2d(&src, &bad).is_err());
+        src.pixels_mut()[1].b = value;
+        assert!(pack_specular_roughness_2d(&src, &good).is_err());
+        src.fill_color(Color::WHITE);
+    }
 }
