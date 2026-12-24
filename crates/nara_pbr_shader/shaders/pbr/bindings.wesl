@@ -137,6 +137,7 @@ struct SurfaceData {
     detail: DetailParams,
 };
 
+const SHARP_BILINEAR: u32 = 128u;
 const AUTHORED_DETAIL: u32 = 64u;
 const MATERIAL_UNLIT: u32 = 1u;
 const BASE_COLOR_PREMULTIPLIED: u32 = 2u;

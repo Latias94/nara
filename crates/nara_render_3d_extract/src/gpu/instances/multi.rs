@@ -94,7 +94,7 @@ impl InstanceTable {
     }
 
     pub fn dense_bounds(&self, draw: &super::Draw) -> Option<&[InstanceBounds]> {
-        if draw.instance_ordinal() != Some(0) {
+        if draw.dithered || draw.instance_ordinal() != Some(0) {
             return None;
         }
         self.multi.hosts[&draw.entity].dense.as_deref()

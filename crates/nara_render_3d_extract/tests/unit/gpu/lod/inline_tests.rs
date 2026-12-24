@@ -574,3 +574,87 @@ fn automatic_bands_select_resident_products_for_independent_views_and_shadows() 
     step(&mut app);
     assert_eq!(step(&mut app), Render3dPrepStats::default());
 }
+
+#[test]
+fn occlusion_preserves_lod_and_resolves_each_view_and_secondary_policy() {
+    use crate::gpu::instances::InstanceTable;
+    use nara_render_data::{CameraOcclusionFade3d, OcclusionFadeViewPolicy, ViewOcclusionFades3d};
+    let mut world = World::new();
+    let handles = std::array::from_fn(|_| mesh(&mut world));
+    let wall = group(&mut world, handles);
+    world.entity_mut(wall).insert((
+        GlobalTransform::IDENTITY,
+        nara_scene::spatial::InheritedVisibility::VISIBLE,
+        LodSettings3d {
+            transition_width: 2.0,
+            ..Default::default()
+        },
+    ));
+    let camera = world.spawn(CameraOcclusionFade3d::default()).id();
+    let other = world.spawn_empty().id();
+    let mirror = world.spawn_empty().id();
+    let [a, b, c] = std::array::from_fn(|_| RenderViewId::try_acquire().unwrap());
+    let window = window(WindowId::PRIMARY);
+    let packet = packet(
+        &window,
+        [
+            view(a, camera, window.id, 5.0),
+            ExtractedView {
+                order: 1,
+                ..view(b, other, window.id, 3.0)
+            },
+            ExtractedView {
+                order: 2,
+                ..view(c, mirror, window.id, 3.0)
+            },
+        ],
+    );
+    let mut views = LodViews::default();
+    views.capture(&world, &[&packet], true);
+    let mut table = InstanceTable::default();
+    for (shadows, reflections) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut fades = ViewOcclusionFades3d::default();
+        fades.set_camera_fade(camera, wall, 0.8);
+        fades.set_view_fade(a, wall, 0.25);
+        fades.set_view_policy(
+            a,
+            OcclusionFadeViewPolicy {
+                affect_shadows: shadows,
+                affect_planar_reflections: reflections,
+            },
+        );
+        world.insert_resource(fades);
+        table.begin_extraction();
+        table.sync_with_inheritance(&world, &views, |e| (e == mirror).then_some((a, camera)));
+        let mut levels = 0;
+        let mut casters = 0;
+        for (draw, slots) in table.host_spans() {
+            assert_eq!(table.view_slots(b, slots, false), slots);
+            let visible = |id| table.shows(packet.target().logical_id(), id, draw);
+            if visible(a) {
+                let faded = table.view_slots(a, slots, false)[0];
+                assert!(table.draws[faded].dithered);
+                assert_ne!(table.data[faded].lod_fade(), 0.0);
+                assert_eq!(table.data[faded].morph, table.data[slots[0]].morph);
+                assert_eq!(table.data[faded].occlusion_loss(), 49151);
+                levels += 1;
+            }
+            if visible(c) {
+                assert_eq!(table.view_slots(c, slots, false) != slots, reflections);
+            }
+            if crate::gpu::instances::caster_geometry(draw) {
+                assert_eq!(table.view_slots(a, slots, true) != slots, shadows);
+                assert_eq!(
+                    table.view_slots(c, slots, true) != slots,
+                    shadows && reflections
+                );
+                casters += 1;
+            }
+        }
+        assert_eq!((levels, casters), (2, 1));
+    }
+    world.resource_mut::<ViewOcclusionFades3d>().clear();
+    table.begin_extraction();
+    table.sync(&world, &views);
+    assert_eq!(table.draws.len(), table.order.len());
+}

@@ -528,8 +528,18 @@ fn coverage_threshold(pixel: vec2f) -> f32 {
 
 // Both levels use the same pixel mask. Depth, color and outline keep identical coverage.
 fn clip_lod(input: Varyings) {
-    let t = bitcast<f32>(draws[input.draw_index].morph.w);
-    if (coverage_threshold(input.position.xy) < abs(t)) == (t > 0.0) {
+    let draw = draws[input.draw_index];
+    let t = bitcast<f32>(draw.morph.w);
+    if t != 0.0 && ((coverage_threshold(input.position.xy) < abs(t)) == (t > 0.0)) {
+        discard;
+    }
+    // A separate integer hash preserves the complementary LOD masks on surviving pixels.
+    let pixel = vec2u(input.position.xy);
+    var h = pixel.x * 0x9e3779b9u + pixel.y * 0x85ebca6bu;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    let loss = draw.flags >> 16u;
+    if ((h ^ (h >> 16u)) % 65535u) < loss {
         discard;
     }
 }
@@ -609,6 +619,7 @@ fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
             discard;
         }
     }
+    clip_lod(input);
 }
 
 @fragment

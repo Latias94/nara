@@ -103,6 +103,14 @@ impl LodViews {
         self.complete = false;
     }
 
+    pub(super) fn cameras(
+        &self,
+    ) -> impl Iterator<Item = (RenderTarget, RenderViewId, Entity)> + '_ {
+        self.active
+            .iter()
+            .map(|v| (v.target, v.id, v.camera.unwrap_or(Entity::PLACEHOLDER)))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.active.is_empty()
     }

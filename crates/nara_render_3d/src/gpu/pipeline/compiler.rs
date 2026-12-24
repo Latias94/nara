@@ -192,7 +192,11 @@ impl PipelineCompiler {
                 view_layout,
                 key.alpha == PsoAlphaMode::Mask,
                 "vs_shadow",
-                (key.alpha == PsoAlphaMode::Mask).then_some("fs_shadow_mask"),
+                match (key.alpha == PsoAlphaMode::Mask, key.dithered) {
+                    (true, _) => Some("fs_shadow_mask"),
+                    (false, true) => Some("fs_depth_lod"),
+                    (false, false) => None,
+                },
                 key.primitive(),
                 true,
                 wgpu::CompareFunction::GreaterEqual,

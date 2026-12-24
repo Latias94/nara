@@ -42,6 +42,7 @@ use super::{
 mod lightmap;
 mod materials;
 mod multi;
+mod occlusion;
 mod static_meshes;
 
 pub(super) use lightmap::DrawLightmap;
@@ -127,6 +128,11 @@ pub struct MultiMesh3dUpdateMetrics {
 }
 
 impl DrawData {
+    #[cfg(test)]
+    pub(super) fn occlusion_loss(self) -> u16 {
+        (self.flags >> 16) as u16
+    }
+
     fn translation_low(&self) -> Vec3 {
         Vec3::from_array(self.local_from_world_rows.map(|column| column[3]))
     }
@@ -164,6 +170,7 @@ impl DrawData {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct InstanceKey(Entity, Variant, Option<usize>);
 
+#[derive(Clone)]
 pub struct Draw {
     pub entity: Entity,
     pub teleport_generation: u64,
@@ -290,6 +297,7 @@ pub struct InstanceTable {
     lod_groups: CachedQuery<LodQuery>,
     slots: HashMap<InstanceKey, usize>,
     pub lods: LodFrame,
+    occlusion: occlusion::FadeSlots,
     pub draws: Vec<Draw>,
     pub data: Vec<DrawData>,
     pub appearances: Vec<DrawAppearance>,
@@ -389,6 +397,14 @@ impl InstanceTable {
                 }
             }
         }
+        for slot in self.order.len()..self.draws.len() {
+            let source = self.order[self.draws[slot].order];
+            let color = self.data[source].outline_color;
+            if self.data[slot].outline_color != color {
+                self.data[slot].outline_color = color;
+                self.dirty.insert(slot);
+            }
+        }
         found
     }
 
@@ -442,6 +458,15 @@ impl InstanceTable {
     }
 
     pub fn sync(&mut self, world: &World, views: &LodViews) -> bool {
+        self.sync_with_inheritance(world, views, |_| None)
+    }
+
+    pub fn sync_with_inheritance(
+        &mut self,
+        world: &World,
+        views: &LodViews,
+        parent: impl Fn(Entity) -> Option<(RenderViewId, Entity)>,
+    ) -> bool {
         nara_app::profile_scope!("nara.render3d.instances_extract");
         let now = world.read_change_tick();
         let stamp = (world.id(), now);
@@ -455,7 +480,10 @@ impl InstanceTable {
         // Extraction mutates the instance table while iterating the retained query.
         let mut meshes = std::mem::take(&mut self.meshes);
         let mut lod_groups = std::mem::take(&mut self.lod_groups);
-        let result = self.extract(world, since, &mut meshes, &mut lod_groups, views);
+        self.clear_fade_slots();
+        let result = self
+            .extract(world, since, &mut meshes, &mut lod_groups, views)
+            .and_then(|()| self.extract_fades(world, views, parent));
         if result.is_err() || self.draws.is_empty() {
             let lods = if result.is_ok() {
                 std::mem::take(&mut self.lods)

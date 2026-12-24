@@ -6,6 +6,7 @@ struct CameraPost {
     bounds: vec4f,
     parameters: vec4f,
     extra: vec4f,
+    tilt: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> camera: CameraPost;

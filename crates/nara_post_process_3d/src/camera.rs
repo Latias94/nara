@@ -415,12 +415,26 @@ camera_pass!(
         _: &RenderFramePacket,
         output: PooledTextureDescriptor,
         _: &GpuContext,
-        _: PostProcessInvocation<'_>,
+        invocation: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
         if !DOF_DIAGNOSTICS.inputs_available(output.format == HDR_SCENE_FORMAT, true) {
             return Ok(None);
         }
-        Ok(Some(Vec::new()))
+        Ok(invocation.view.map(|view| {
+            let extent = view.viewport.extent();
+            let half = Extent2d {
+                width: extent.width.div_ceil(2),
+                height: extent.height.div_ceil(2),
+            };
+            let layer = PooledTextureDescriptor::target(half, HDR_SCENE_FORMAT);
+            vec![
+                layer,
+                layer,
+                PooledTextureDescriptor::target(half, wgpu::TextureFormat::Rg16Float),
+                layer,
+                layer,
+            ]
+        }))
     }
 );
 
@@ -461,12 +475,33 @@ fn coc_radius_scale(
     focal_length * focal_length * pixels_per_meter / (2.0 * f_stop * (focus - focal_length))
 }
 
+fn tilt_parameters(
+    settings: DepthOfFieldSettings,
+    hook: Option<nara_render_data::TiltShiftHook>,
+) -> ([f32; 4], [f32; 2]) {
+    let finite = |x: f32, fallback| if x.is_finite() { x } else { fallback };
+    let mut center = finite(settings.focus_band_center_y, 0.5).clamp(0.0, 1.0);
+    let mut height = bounded(settings.focus_band_height, 0.0, 1.0);
+    let mut feather = 0.35;
+    if height == 0.0
+        && let Some(hook) = hook.filter(|h| h.is_valid())
+    {
+        center = hook.center_y;
+        height = (2.0 * hook.half_width).clamp(0.0, 1.0);
+        feather = hook.feather;
+    }
+    let angle = finite(settings.tilt_angle_radians, 0.0).clamp(-1.2, 1.2);
+    let scales =
+        [settings.near_blur_scale, settings.far_blur_scale].map(|x| finite(x, 1.0).clamp(0.0, 4.0));
+    ([angle.tan(), center, height * 0.5, feather], scales)
+}
+
 impl DepthOfFieldPass {
     fn record_view(
         &mut self,
         context: &mut RenderPassContext<'_>,
         graph: GraphPass<'_>,
-        _id: RenderViewId,
+        id: RenderViewId,
         settings: DepthOfFieldSettings,
         view: ViewFrameContext3d,
     ) -> Result<(), WgpuRenderError> {
@@ -489,13 +524,35 @@ impl DepthOfFieldPass {
         } else {
             [0.0; 2]
         };
-        let uniform = CameraUniform::new(view, [focus, scale, radius, 0.0], [dx, dy, 0.0, 0.0]);
+        let hook = context
+            .frame
+            .view_override::<nara_render_data::ResolvedAtmosphere>(id)
+            .and_then(|a| a.tilt_shift);
+        let (tilt, [near, far]) = tilt_parameters(settings, hook);
+        let mut uniform =
+            CameraUniform::new(view, [focus, scale, radius, 0.0], [dx, dy, near, far]);
+        uniform.tilt = tilt;
         let scene = color.target.view;
-        self.0.kernel.upload(context, &uniform)?.draw(
+        let depth = depth.target.view;
+        let layers = [graph.write(1)?.target.view, graph.write(2)?.target.view];
+        let radii = graph.write(3)?.target.view;
+        let gathered = [graph.write(4)?.target.view, graph.write(5)?.target.view];
+        let mut kernel = self.0.kernel.upload(context, &uniform)?;
+        kernel.draw_layers(
+            context,
+            [layers[0], layers[1], radii],
+            [scene, depth, scene, scene, scene],
+        );
+        kernel.draw_layers(
+            context,
+            gathered,
+            [scene, depth, layers[0], layers[1], radii],
+        );
+        kernel.draw(
             context,
             false,
             (graph.write(0)?.target.view, uniform.scissor()),
-            [scene, depth.target.view, scene, scene, scene],
+            [scene, depth, gathered[0], gathered[1], scene],
         );
         Ok(())
     }

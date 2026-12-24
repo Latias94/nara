@@ -569,11 +569,9 @@ impl ViewDraws {
     /// Views can reuse the atlas when both their casters and admitted lights match.
     pub(super) fn shared_atlas_owner(&self, scene: &Scene) -> Option<RenderViewId> {
         *self.shared_atlas.get_or_init(|| {
-            if self
-                .views
-                .values()
-                .any(|&slot| self.batches[slot].shadows.feature_local)
-            {
+            if self.views.iter().any(|(&id, &slot)| {
+                self.batches[slot].shadows.feature_local || scene.instances.has_shadow_fades(id)
+            }) {
                 return None;
             }
             let mut plans = scene.view_order.iter().filter_map(|&id| {

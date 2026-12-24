@@ -356,7 +356,12 @@ impl DeviceData {
             record.frame,
         );
 
-        for (draw, slots) in record.scene.instances.host_spans() {
+        for (_, base) in record.scene.instances.host_spans() {
+            let slots = record
+                .scene
+                .instances
+                .view_slots(record.view.id, base, true);
+            let draw = &record.scene.instances.draws[slots[0]];
             if !record.batches.visibility.includes(draw)
                 || !shadows::casts_shadow(record.scene, draw)
             {

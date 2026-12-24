@@ -60,3 +60,41 @@ fn dof_graph_candidate_reports_missing_linear_color_or_resolved_depth_once() {
         1
     );
 }
+
+#[test]
+fn tilt_shift_sanitizes_parameters_and_respects_authored_band() {
+    use nara_render_data::{DepthOfFieldSettings, TiltShiftHook};
+    let hook = TiltShiftHook {
+        center_y: 0.25,
+        half_width: 0.75,
+        feather: 0.125,
+    };
+    let invalid = DepthOfFieldSettings {
+        tilt_angle_radians: f32::NAN,
+        focus_band_center_y: f32::INFINITY,
+        focus_band_height: -1.0,
+        near_blur_scale: f32::NAN,
+        far_blur_scale: f32::INFINITY,
+        ..Default::default()
+    };
+    assert_eq!(
+        super::tilt_parameters(invalid, None),
+        super::tilt_parameters(Default::default(), None)
+    );
+    assert_eq!(
+        super::tilt_parameters(invalid, Some(hook)),
+        ([0.0, 0.25, 0.5, 0.125], [1.0, 1.0])
+    );
+    let authored = DepthOfFieldSettings {
+        tilt_angle_radians: -2.0,
+        focus_band_height: 0.4,
+        focus_band_center_y: 2.0,
+        near_blur_scale: -2.0,
+        far_blur_scale: 7.0,
+        ..Default::default()
+    };
+    assert_eq!(
+        super::tilt_parameters(authored, Some(hook)),
+        ([(-1.2f32).tan(), 1.0, 0.2, 0.35], [0.0, 4.0])
+    );
+}

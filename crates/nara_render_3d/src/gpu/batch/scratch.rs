@@ -137,7 +137,9 @@ impl BatchScratch {
                 || scene.has_outlines
                 || draw.no_decal_receiver
                 || draw.has_lightmap_request();
-            for &index in slots {
+            let visible_slots = scene.instances.view_slots(view.id, slots, false);
+            let shadow_slots = scene.instances.view_slots(view.id, slots, true);
+            for (&index, &shadow_index) in visible_slots.iter().zip(shadow_slots) {
                 let draw = &scene.instances.draws[index];
                 let variant = 1u8 << draw.winding_variant();
                 if shadow_sampled & variant == 0 {
@@ -149,7 +151,7 @@ impl BatchScratch {
                             shadow_samples
                                 .try_reserve(1)
                                 .map_err(|_| "3D shadow materials")?;
-                            shadow_samples.push(index);
+                            shadow_samples.push(shadow_index);
                         }
                     }
                 }

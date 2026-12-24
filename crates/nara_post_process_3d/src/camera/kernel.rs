@@ -9,7 +9,8 @@ use bytemuck::{Pod, Zeroable};
 
 use nara_render_core::gpu::{
     GpuEpoch, RasterPipeline, RenderPassContext, ViewFrameContext3d, WgpuRenderError,
-    begin_color_pass, bind_group, binding, sampler_layout_entry, texture_layout_entry,
+    begin_color_pass, begin_raster_pass, bind_group, binding, color_attachment,
+    sampler_layout_entry, texture_layout_entry,
 };
 
 use nara_render_core::gpu::post_process::{BindingCache, HDR_SCENE_FORMAT};
@@ -24,6 +25,7 @@ pub(super) struct CameraUniform {
     bounds: [f32; 4],
     parameters: [f32; 4],
     extra: [f32; 4],
+    pub(super) tilt: [f32; 4],
 }
 
 impl CameraUniform {
@@ -43,6 +45,7 @@ impl CameraUniform {
             bounds: view.scene_color_bounds.to_array(),
             parameters,
             extra,
+            tilt: [0.0; 4],
         }
     }
 
@@ -156,6 +159,7 @@ struct DeviceKernel {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     secondary: Option<wgpu::RenderPipeline>,
+    dof: Option<[wgpu::RenderPipeline; 2]>,
     bindings: BindingCache<[wgpu::TextureView; 5], wgpu::BindGroup>,
     ssr: Option<ssr::SsrKernel>,
 }
@@ -239,6 +243,22 @@ impl DeviceKernel {
             layout,
             pipeline: pipeline(entry, HDR_SCENE_FORMAT),
             secondary: secondary.map(|(entry, format)| pipeline(entry, format)),
+            dof: matches!(kind, Kernel::DepthOfField).then(|| {
+                let layer = Some(wgpu::ColorTargetState::from(HDR_SCENE_FORMAT));
+                let targets = [
+                    layer.clone(),
+                    layer,
+                    Some(wgpu::TextureFormat::Rg16Float.into()),
+                ];
+                [("fs_dof_prefilter", 3), ("fs_dof_gather", 2)].map(|(entry, count)| {
+                    RasterPipeline {
+                        vertex: (&shader, "vs_main"),
+                        layout: Some(&pipeline_layout),
+                        ..RasterPipeline::fullscreen(entry, &shader, entry, &targets[..count])
+                    }
+                    .create(device)
+                })
+            }),
             bindings: BindingCache::default(),
             ssr: matches!(kind, Kernel::Ssr).then(|| ssr::SsrKernel::new(device)),
         }
@@ -252,15 +272,13 @@ pub(super) struct CameraDraw<'a> {
 }
 
 impl CameraDraw<'_> {
-    pub(super) fn draw(
+    fn bindings(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        secondary: bool,
-        (target, [x, y, width, height]): (&wgpu::TextureView, [u32; 4]),
         textures: [&wgpu::TextureView; 5],
-    ) {
+    ) -> wgpu::BindGroup {
         let device = &mut self.device;
-        let group = device
+        device
             .bindings
             .get_or_create(&textures.map(Clone::clone), self.frame, || {
                 context.record_post_process_bind_group_creation();
@@ -285,7 +303,37 @@ impl CameraDraw<'_> {
                         binding(6, wgpu::BindingResource::TextureView(textures[4])),
                     ],
                 )
-            });
+            })
+            .clone()
+    }
+
+    pub(super) fn draw_layers<const N: usize>(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        targets: [&wgpu::TextureView; N],
+        textures: [&wgpu::TextureView; 5],
+    ) {
+        let group = self.bindings(context, textures);
+        let attachments = targets.map(|target| {
+            color_attachment(target, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), None)
+        });
+        let mut pass = begin_raster_pass(context.encoder, "nara_dof_layers", &attachments, None);
+        pass.set_pipeline(&self.device.dof.as_ref().expect("DoF layers")[3 - N]);
+        pass.set_bind_group(0, &group, &[self.dynamic_offset]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        context.record_draw_calls(1);
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        secondary: bool,
+        (target, [x, y, width, height]): (&wgpu::TextureView, [u32; 4]),
+        textures: [&wgpu::TextureView; 5],
+    ) {
+        let group = self.bindings(context, textures);
+        let device = &self.device;
         let pipeline = if secondary {
             device.secondary.as_ref().expect("secondary camera kernel")
         } else {
@@ -299,7 +347,7 @@ impl CameraDraw<'_> {
         );
         pass.set_scissor_rect(x, y, width, height);
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, group, &[self.dynamic_offset]);
+        pass.set_bind_group(0, &group, &[self.dynamic_offset]);
         pass.draw(0..3, 0..1);
         drop(pass);
         context.record_draw_calls(1);
