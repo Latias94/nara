@@ -3704,12 +3704,16 @@ dependencies = [
 name = "nara_dev_session"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "nara_app",
+ "nara_asset_authoring",
  "nara_asset_core",
  "nara_cook",
+ "nara_core",
  "nara_dev_protocol",
  "nara_dev_runtime",
  "nara_ecs",
+ "nara_input",
  "serde",
  "serde_json",
  "syn 2.0.119",

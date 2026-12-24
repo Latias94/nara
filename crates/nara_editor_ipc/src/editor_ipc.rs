@@ -1,9 +1,10 @@
 //! Editor Control wire requests and the native client. The server feature adds host dispatch.
 
 pub use nara_dev_protocol::editor_ipc::{
-    EDITOR_IPC_DIR_ENV, EditorControlEnvelope, EditorControlReply, EditorControlRequest,
-    EditorControlResponse, EditorIpcErrorCode, PlayEpochFence, PlaySamplePhaseWire, ProposalOpWire,
-    ProposalStateWire, SubmitProposalWire, default_host_runtime_dir,
+    AuthoringConflictKind, AuthoringConflictWire, EDITOR_IPC_DIR_ENV, EditorControlEnvelope,
+    EditorControlReply, EditorControlRequest, EditorControlResponse, EditorIpcErrorCode,
+    MAX_AUTHORING_LEASE_PATHS, MAX_AUTHORING_LEASE_TTL_MS, PlayEpochFence, PlaySamplePhaseWire,
+    ProposalOpWire, ProposalStateWire, SubmitProposalWire, default_host_runtime_dir,
     transport::{EditorControlClient, EditorIpcError},
 };
 

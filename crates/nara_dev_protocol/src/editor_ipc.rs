@@ -64,6 +64,36 @@ pub const MAX_PROPOSAL_OPS: usize = 4_096;
 pub const MAX_PROPOSAL_ENTITY_REVS: usize = 16_384;
 /// Maximum UTF-8 byte length of a proposal ID.
 pub const MAX_PROPOSAL_ID_BYTES: usize = 128;
+/// Maximum number of project-relative paths in a single authoring write-lease request.
+pub const MAX_AUTHORING_LEASE_PATHS: usize = 256;
+/// Maximum TTL (ms) granted to an external authoring write lease.
+pub const MAX_AUTHORING_LEASE_TTL_MS: u64 = 60_000;
+
+/// Reason an active editor session blocks an external authoring write lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthoringConflictKind {
+    /// An open editor tab has unsaved changes to this file or its paired asset.
+    DirtyTab,
+    /// An Inspector control currently holds an uncommitted draft edit for this document.
+    InspectorDraft,
+    /// An open document has active Undo/Redo history conflicting with an external rewrite.
+    UndoHistoryConflict,
+    /// A generated Rust source (`src/generated/*.rs`) conflicts with active editor state.
+    GeneratedSourceOpen,
+    /// Another external client currently holds an active authoring write lease on this path.
+    ActiveWriteLease,
+}
+
+/// Structured conflict returned when an editor refuses an external authoring write lease.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuthoringConflictWire {
+    pub path: String,
+    pub kind: AuthoringConflictKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<DocumentId>,
+    pub detail: String,
+}
 
 /// User-private transport endpoint advertised by an editor host.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -482,6 +512,16 @@ pub enum EditorControlRequest {
         expected_sample_phase: Option<PlaySamplePhaseWire>,
         max_bytes: u32,
     },
+    /// Requests an exclusive short-lived authoring write lease for project-relative paths.
+    AcquireAuthoringLease {
+        client_id: String,
+        paths: Vec<String>,
+        ttl_ms: u64,
+    },
+    /// Releases a previously granted authoring write lease early.
+    ReleaseAuthoringLease {
+        lease_id: String,
+    },
 }
 
 /// Top-level control response over Editor Control IPC.
@@ -505,6 +545,18 @@ pub enum EditorControlResponse {
     LiveSnapshot {
         fence: PlayEpochFence,
         payload_json: String,
+    },
+    AuthoringLeaseGranted {
+        lease_id: String,
+        expires_in_ms: u64,
+        paths: Vec<String>,
+    },
+    AuthoringLeaseDenied {
+        conflicts: Vec<AuthoringConflictWire>,
+    },
+    AuthoringLeaseReleased {
+        lease_id: String,
+        released: bool,
     },
     Error {
         code: EditorIpcErrorCode,

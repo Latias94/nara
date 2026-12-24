@@ -4,9 +4,12 @@
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 pub mod catalog;
+pub mod codegen;
 pub mod events;
 pub mod ops;
 pub mod probe;
+pub mod rebuild;
+pub mod replay;
 pub mod rpc;
 pub mod spatial;
 

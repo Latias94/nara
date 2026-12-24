@@ -8,9 +8,13 @@ repository.workspace = true
 description = "Native supervisor for authenticated Nara development sessions."
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+blake3.workspace = true
+nara_asset_authoring = { workspace = true, features = ["authoring"] }
 nara_asset_core.workspace = true
 nara_cook.workspace = true
-nara_dev_protocol.workspace = true
+nara_core = { workspace = true, features = ["native-fs", "journal-fs"] }
+nara_dev_protocol = { workspace = true, features = ["editor-ipc-transport"] }
+nara_input = { workspace = true, features = ["replay"] }
 serde.workspace = true
 serde_json.workspace = true
 syn.workspace = true

@@ -31,7 +31,7 @@ tempfile.workspace = true
 
 [features]
 default = []
-authoring = ["dep:ron", "dep:serde", "nara_core/native-fs", "nara_asset_formats/project-import"]
+authoring = ["dep:ron", "dep:serde", "nara_core/native-fs", "nara_core/journal-fs", "nara_asset_formats/project-import"]
 runtime = ["dep:nara_ecs", "nara_asset_core/runtime"]
 cooked-portable = ["nara_asset_npak/cooked-portable"]
 cook = ["cooked-portable", "nara_asset_npak/cook", "nara_asset_formats/cooked", "heightfield-import", "image-import", "mip-bake"]

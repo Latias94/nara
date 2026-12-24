@@ -247,6 +247,23 @@ fn dispatch(
                 reply.send(proposal_reply(status));
                 continue;
             }
+            EditorControlRequest::AcquireAuthoringLease { .. } => {
+                reply.send(
+                    EditorIpcError::new(
+                        EditorIpcErrorCode::Conflict,
+                        "authoring write-lease arbitration is not enabled on this server",
+                    )
+                    .into_response(),
+                );
+                continue;
+            }
+            EditorControlRequest::ReleaseAuthoringLease { lease_id } => {
+                reply.send(EditorControlResponse::AuthoringLeaseReleased {
+                    lease_id,
+                    released: false,
+                });
+                continue;
+            }
             EditorControlRequest::GetPlayStatus => PlayRead::Status,
             EditorControlRequest::ReadLiveSnapshot {
                 expected_play_epoch,
