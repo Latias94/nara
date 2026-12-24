@@ -132,6 +132,7 @@ fn volume_arithmetic_preserves_live_baselines_and_lens() {
             ..Default::default()
         }),
         tilt_shift: None,
+        tilt_shift_weight: 0.0,
     };
     let resolved = blend_atmosphere(&base, &[(0.5, &region)], true, &mut stats);
     assert_eq!(resolved.fog, base.fog);

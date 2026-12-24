@@ -22,6 +22,10 @@ fn quad(entity: Entity) -> Sprite3dPickQuad {
         flip_y: false,
         alpha_cutoff: 0.5,
         double_sided: true,
+        sharp_bilinear: true,
+        outline_alpha: 0.0,
+        outline_width_texels: 0.0,
+        sort_key: 0.0,
         image: Some(Arc::new(
             ImageAsset::new(
                 ImageExtent::new(2, 1),

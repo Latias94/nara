@@ -121,6 +121,7 @@ fn compose(world: &mut World) {
             },
             dof,
             tilt_shift: None,
+            tilt_shift_weight: 0.0,
         };
         inputs.clear();
         if weights.generation() == generation {

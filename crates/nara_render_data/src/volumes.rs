@@ -116,6 +116,8 @@ pub struct ResolvedAtmosphere {
     pub godrays: Option<VolumetricGodrays3d>,
     pub dof: Option<DepthOfFieldSettings>,
     pub tilt_shift: Option<TiltShiftHook>,
+    /// Accumulated volume contribution weight (`0.0..=1.0`) for [`Self::tilt_shift`].
+    pub tilt_shift_weight: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedFog {
@@ -360,9 +362,17 @@ pub fn blend_atmosphere(
         }
         mix!(v, dof, max_blur_px);
     }
-    if active().any(|v| v.tilt_shift.is_some_and(TiltShiftHook::is_valid)) {
-        let v = out.tilt_shift.get_or_insert_default();
+    if let Some(first_hook) = active().find_map(|v| v.tilt_shift.filter(|h| h.is_valid())) {
+        let v = out.tilt_shift.get_or_insert(first_hook);
         mix!(v, tilt_shift, center_y, half_width, feather);
+        out.tilt_shift_weight = blend_volume_scalar(
+            out.tilt_shift_weight.clamp(0.0, 1.0),
+            inputs
+                .iter()
+                .filter(|(_, s)| s.tilt_shift.is_some_and(TiltShiftHook::is_valid))
+                .map(|(w, _)| (*w, 1.0)),
+        )
+        .clamp(0.0, 1.0);
     }
     out
 }

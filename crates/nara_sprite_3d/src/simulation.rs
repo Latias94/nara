@@ -54,10 +54,26 @@ impl Card<'_> {
             || !pose.right.is_finite()
             || !pose.up.is_finite()
             || pose.right.cross(pose.up).length_squared() <= 1e-16
+            || !sprite.tint.a.is_finite()
             || sprite.tint.a <= 0.
         {
             return None;
         }
+        let cutoff = if sprite.alpha_cutoff.is_finite() {
+            sprite.alpha_cutoff.clamp(0., 1.)
+        } else {
+            0.5
+        };
+        let outline_alpha = if sprite.outline_color.a.is_finite() {
+            sprite.outline_color.a.clamp(0., 1.)
+        } else {
+            0.0
+        };
+        let outline_width = if sprite.outline_width_texels.is_finite() {
+            sprite.outline_width_texels.max(0.0)
+        } else {
+            0.0
+        };
         Some(Sprite3dPickQuad {
             entity,
             render_layers,
@@ -68,8 +84,12 @@ impl Card<'_> {
             uv_max: self.region.max(),
             flip_x: self.flip_x,
             flip_y: self.flip_y,
-            alpha_cutoff: sprite.alpha_cutoff.clamp(0., 1.) / sprite.tint.a,
+            alpha_cutoff: cutoff / sprite.tint.a,
             double_sided: sprite.double_sided,
+            sharp_bilinear: sprite.sharp_bilinear,
+            outline_alpha,
+            outline_width_texels: outline_width,
+            sort_key: 0.0,
             image,
         })
     }

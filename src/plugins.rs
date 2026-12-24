@@ -344,9 +344,10 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(any(
             feature = "runtime-2d",
             feature = "render-3d",
-            feature = "presentation-ui"
+            feature = "presentation-ui",
+            feature = "sprite-3d-sim"
         ))]
-        let plugins = plugins.add_default::<nara_render_core::image::ImagePlugin>();
+        let plugins = plugins.add_default::<nara_asset::image::ImagePlugin>();
         #[cfg(feature = "content")]
         let plugins = plugins
             .add_default::<nara_content::loc::LocalizationPlugin>()

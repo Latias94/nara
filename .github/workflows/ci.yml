@@ -311,7 +311,7 @@ jobs:
           - name: World geometry and vegetation (software Vulkan)
             os: ubuntu-latest
             suite: world-gpu
-            world-filter: 'test(/^(foliage_trees|interactors|render_gpu|terrain_textures|terrain::feature::gpu_tests|trees::wind_render_tests)::/)'
+            world-filter: 'test(/^(foliage_trees|gpu::lighting|interactors|render_gpu|terrain_textures|terrain::feature::gpu_tests|trees::wind_render_tests)::/)'
             cache-workspace: . -> target
           - name: World water and ocean (software Vulkan)
             os: ubuntu-latest
