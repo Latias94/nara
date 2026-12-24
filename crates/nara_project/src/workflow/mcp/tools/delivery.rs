@@ -14,7 +14,7 @@ use crate::{
     play::{BuildEvent, ProjectTrust},
     workflow::{
         diagnostics::collect_build_diagnostics,
-        shot::{ArchiveSelection, ShotOptions, capture_project},
+        shot::{self, ArchiveSelection, ShotOptions, capture_project},
     },
 };
 
@@ -203,4 +203,29 @@ pub(super) fn shot(project: &Path, args: ShotArgs, control: &ToolControl<'_>) ->
         }
         Err(error) => ToolOutput::invalid(error),
     }
+}
+
+pub(super) fn ui_preview(
+    project: &Path,
+    mut args: shot::UiPreviewShotOptions,
+    control: &ToolControl<'_>,
+) -> ToolOutput {
+    let timeout = match args.validate() {
+        Ok(timeout) => timeout,
+        Err(error) => return ToolOutput::invalid(error),
+    };
+    args.out = project.join(args.out);
+    args.helper = args.helper.map(|path| project.join(path));
+    let control = control.with_timeout(timeout);
+    let report = shot::capture_ui_preview(Some(project), &args, || control.stop(), log_output);
+    let mut output = ToolOutput::report(&report, &report.diagnostics);
+    if let Some(evidence) = report.ui_preview {
+        let i = evidence.inspect;
+        output.value["ui_preview"]["inspect"] = json!({
+            "surfaces": i.surfaces, "total_nodes": i.total_nodes, "truncated": i.truncated,
+            "overlap_count": i.overlaps.len(), "clipped_text_count": i.clipped_text.len(),
+            "layout_blame_count": i.layout_blames.len(),
+        });
+    }
+    control.finish(Tool::Capture, output)
 }

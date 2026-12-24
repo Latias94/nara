@@ -18,9 +18,7 @@ use nara_scene::{
     spatial::{GlobalTransform, RenderOrder2d, Visibility},
 };
 use std::{
-    io::Write,
     path::PathBuf,
-    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
 };
 const SIDE: u32 = 256;
@@ -90,23 +88,6 @@ fn hit(view: &CapturedView, i: u32) -> u32 {
         .unwrap()
         .som_id
 }
-// Use the workspace verification interpreter's standard library without adding
-// a hashing dependency to the capture crate. Compare the raw bytes as well.
-fn sha256(data: &[u8]) -> Vec<u8> {
-    let python = if cfg!(windows) { "python" } else { "python3" };
-    let digest = "import hashlib,sys;sys.stdout.buffer.write(hashlib.sha256(sys.stdin.buffer.read()).digest())";
-    let mut child = Command::new(python)
-        .args(["-c", digest])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(data).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(output.stdout.len(), 32);
-    output.stdout
-}
 #[test]
 #[ignore = "requires native Vulkan"]
 fn multi_camera_3d_cutout_skinned_multimesh_non_polluting_and_order_invariant() {
@@ -172,12 +153,12 @@ fn multi_camera_3d_cutout_skinned_multimesh_non_polluting_and_order_invariant() 
     for (i, original) in bundle.views.iter().enumerate() {
         let other = &rotated.views[(i + 1) % 3];
         assert_eq!(
-            sha256(&original.rgba[&CaptureAovKind::Color]),
-            sha256(&other.rgba[&CaptureAovKind::Color])
+            blake3::hash(&original.rgba[&CaptureAovKind::Color]),
+            blake3::hash(&other.rgba[&CaptureAovKind::Color])
         );
         assert_eq!(
-            sha256(bytemuck::cast_slice(&original.entity_ids)),
-            sha256(bytemuck::cast_slice(&other.entity_ids))
+            blake3::hash(bytemuck::cast_slice(&original.entity_ids)),
+            blake3::hash(bytemuck::cast_slice(&other.entity_ids))
         );
         assert!(
             original == other,
@@ -202,7 +183,7 @@ fn multi_camera_3d_cutout_skinned_multimesh_non_polluting_and_order_invariant() 
     let actual = game.frame(2);
     assert!(actual != first, "frame 2 must contain the moved cube");
     let expected = control.frame(2);
-    assert_eq!(sha256(&actual), sha256(&expected));
+    assert_eq!(blake3::hash(&actual), blake3::hash(&expected));
     assert!(actual == expected);
 }
 #[test]
@@ -329,4 +310,47 @@ fn capture_2d_sprites_cutout_and_why_invisible() {
     ]) {
         assert_eq!(r.reasons, [reason]);
     }
+}
+
+#[cfg(feature = "ui")]
+#[test]
+#[ignore = "requires native Vulkan"]
+fn preview_resolves_imports_and_inspects_the_presented_frame() {
+    use std::{fs, path::Path};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("ui")).unwrap();
+    fs::write(
+        root.join("ui/panel.fret"),
+        "@fret(1)\nexport component Panel() {\n    frame(w: 48px, h: 36px, bg: #51e2c5)\n}\n",
+    )
+    .unwrap();
+    let path = Path::new("ui/hud.fret");
+    fs::write(root.join(path), "@fret(1)\nimport \"./panel.fret\" as child\nexport component Hud() {\n    child::Panel()\n}\n").unwrap();
+    let options = UiPreviewOptions {
+        width: 80,
+        height: 60,
+        scale_factor: 1.5,
+        max_nodes: 0,
+        backend: Some(wgpu::Backends::VULKAN),
+    };
+    let output = render_fret_ui_preview(path, Some(root), &options).unwrap();
+    assert_eq!((output.physical_width, output.physical_height), (120, 90));
+    assert_eq!(output.png[16..20], 120u32.to_be_bytes());
+    assert_eq!(output.png[20..24], 90u32.to_be_bytes());
+    let surface = &output.inspect.surfaces[0];
+    assert!(surface.presented_frame.is_some() && !surface.stale_geometry);
+    assert_eq!(
+        (
+            surface.logical_width,
+            surface.logical_height,
+            surface.scale_factor
+        ),
+        (80., 60., 1.5)
+    );
+    assert!(
+        output.inspect.truncated
+            && output.inspect.nodes.is_empty()
+            && output.inspect.total_nodes > 0
+    );
 }

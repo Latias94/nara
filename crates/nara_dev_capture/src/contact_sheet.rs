@@ -92,7 +92,23 @@ pub fn compose_contact_sheet(
         }
         for (row, src) in tile.rgba.chunks_exact(tile.width as usize * 4).enumerate() {
             let start = at(x, y + row as u32);
-            rgba[start..start + src.len()].copy_from_slice(src);
+            let row = &mut rgba[start..start + src.len()];
+            for (dst, pixel) in row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                let alpha = u16::from(pixel[3]);
+                if alpha == 255 {
+                    *dst = *pixel;
+                } else {
+                    for (bg, &fg) in dst[..3].iter_mut().zip(pixel) {
+                        *bg = ((u16::from(fg) * alpha + u16::from(*bg) * (255 - alpha) + 127) / 255)
+                            as u8;
+                    }
+                }
+            }
         }
         manifest.tiles.push(ContactSheetTile {
             label,

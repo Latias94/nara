@@ -704,3 +704,80 @@ fn json_rpc_recovers_from_invalid_and_oversized_messages() {
     assert_eq!(replies[3]["id"], 1);
     assert_eq!(replies[4]["id"], 2);
 }
+
+#[cfg(feature = "delivery")]
+#[test]
+fn cli_and_mcp_dispatch_ui_preview_and_validate_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    fs::write(
+        root.join("hud.fret"),
+        "@fret(1)\nexport component Hud() { frame() }",
+    )
+    .unwrap();
+    let helper = super::cli_json::shot_probe(root);
+    let capture = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nara"))
+            .current_dir(root)
+            .args(["capture", "--ui-preview", "hud.fret", "--json"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let output = capture(&[
+        "--out", "cli.png", "--width", "8", "--height", "8", "--scale", "2", "--helper", &helper,
+    ]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["ui_preview"]["physical_width"], 16);
+    assert!(root.join("cli.png").is_file());
+    assert_eq!(capture(&[]).status.code(), Some(2));
+    assert_eq!(
+        capture(&["--offline", "--out", "invalid.png"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let args = json!({"mode":"ui_preview", "fret_file":"hud.fret", "out":"mcp.png", "width":8, "height":8, "scale":2, "helper":helper});
+    let mut calls = vec![
+        initialize(),
+        initialized(),
+        call(2, "nara_capture", args.clone()),
+    ];
+    for (id, field, value) in [
+        (3, "scale", json!(5)),
+        (4, "timeout_secs", json!(0)),
+        (5, "scene", json!("unexpected")),
+        (6, "helper", json!("missing")),
+    ] {
+        let mut invalid = args.clone();
+        invalid[field] = value;
+        calls.push(call(id, "nara_capture", invalid));
+    }
+    calls.push(call(
+        7,
+        "nara_capture",
+        json!({"mode":"ui_preview","out":"x.png"}),
+    ));
+    let replies = run(root, &["--trusted"], &calls);
+    let response = |id: u32| payload(replies.iter().find(|r| r["id"] == id).unwrap());
+    let preview = response(2);
+    assert_eq!(preview["ok"], true, "{preview}");
+    let e = &preview["ui_preview"];
+    assert!(Path::new(e["out"].as_str().unwrap()).ends_with("mcp.png"));
+    assert!(root.join("mcp.png").is_file());
+    assert_eq!(e["inspect"]["total_nodes"], 42);
+    assert!(e["inspect"].get("nodes").is_none());
+    for id in [3, 4, 5, 7] {
+        let error = response(id);
+        assert_eq!(
+            error["diagnostics"][0]["code"], "nara.mcp.invalid_arguments",
+            "{error}"
+        );
+    }
+    assert_eq!(
+        response(6)["diagnostics"][0]["code"],
+        "nara.shot.helper_missing"
+    );
+}

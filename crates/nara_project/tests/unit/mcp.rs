@@ -283,7 +283,12 @@ fn tool_list_is_exact_and_below_eight_kib() {
         "tools/list",
         json!({}),
     );
+    println!("tools/list with escaped ID: {long_id_bytes} bytes including LF");
     assert!(long_id_bytes < 8192, "{long_id_bytes}");
+    let capture =
+        &tools.iter().find(|t| t["name"] == "nara_capture").unwrap()["inputSchema"]["properties"];
+    assert_eq!(capture["fret_file"]["type"], "string");
+    assert_eq!(capture["scale"]["type"], "number");
     assert!(tools.iter().all(|tool| {
         ["description", "inputSchema", "_meta", "annotations"]
             .iter()

@@ -46,6 +46,27 @@ fn sheet_preserves_each_rect_and_draws_headers() {
     }
 }
 #[test]
+fn sheet_composites_straight_alpha_over_opaque_slate() {
+    let sheet = compose_contact_sheet(
+        &[ContactSheetTileInput {
+            camera_name: "cam",
+            aov: CaptureAovKind::Color,
+            width: 2,
+            height: 1,
+            rgba: &[255, 255, 255, 0, 212, 116, 22, 128],
+        }],
+        1,
+    )
+    .unwrap();
+    let tile = &sheet.manifest.tiles[0];
+    let offset = ((tile.y * sheet.manifest.width + tile.x) * 4) as usize;
+    assert_eq!(
+        &sheet.rgba[offset..offset + 8],
+        &[12, 16, 22, 255, 112, 66, 22, 255]
+    );
+}
+
+#[test]
 fn sheet_rejects_invalid_layout_and_payload() {
     assert!(compose_contact_sheet(&[], 1).is_err());
     let input = [ContactSheetTileInput {

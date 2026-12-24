@@ -175,6 +175,53 @@ pub fn check_fret_project_source<F>(
 where
     F: Fn(&str) -> io::Result<Option<Vec<u8>>>,
 {
+    let ((), diagnostics, read_error) =
+        compile_project(entry_path, Some(bytes), read_project_file, |_, _| ());
+    (diagnostics, read_error)
+}
+
+/// Loads the entry and its dependencies through the same project-relative resolver as checking.
+pub fn compile_fret_project_blueprint<F>(
+    entry_path: &str,
+    read_file: F,
+) -> Result<UiBlueprint, FretCompileDiagnosticsError>
+where
+    F: Fn(&str) -> io::Result<Option<Vec<u8>>>,
+{
+    let (blueprint, diagnostics, read_source) =
+        compile_project(entry_path, None, read_file, |pkg, compiled| {
+            let Some(bytes) = compiled.fretb.as_deref() else {
+                return Ok(None);
+            };
+            let bundle =
+                FretBundle::from_fretb(bytes, &Default::default()).map_err(io::Error::other)?;
+            package_blueprint(pkg, entry_path, compiled, &bundle)
+                .map(Some)
+                .map_err(io::Error::other)
+        });
+    if read_source.is_none()
+        && !diagnostics
+            .iter()
+            .any(|d| d.severity == FretDiagnosticSeverity::Error)
+        && let Ok(Some(blueprint)) = blueprint
+    {
+        return Ok(blueprint);
+    }
+    Err(FretCompileDiagnosticsError {
+        diagnostics,
+        read_source: read_source.or_else(|| blueprint.err()),
+    })
+}
+
+fn compile_project<F, T>(
+    entry_path: &str,
+    bytes: Option<&[u8]>,
+    read_project_file: F,
+    finish: impl FnOnce(&dyn PackageFs, &CompileOutput) -> T,
+) -> (T, Vec<FretDiagnosticEntry>, Option<io::Error>)
+where
+    F: Fn(&str) -> io::Result<Option<Vec<u8>>>,
+{
     struct CheckProjectPackage<F> {
         manifest: String,
         files: RefCell<BTreeMap<AssetSourcePath, Arc<[u8]>>>,
@@ -279,16 +326,19 @@ where
     let normalized_entry = AssetSourcePath::new(entry_path)
         .map(|p| p.as_str().to_owned())
         .unwrap_or_else(|_| entry_path.replace('\\', "/"));
-    let normalized_bytes: Vec<u8> = if bytes.contains(&b'\r') {
-        String::from_utf8_lossy(bytes)
-            .replace("\r\n", "\n")
-            .into_bytes()
-    } else {
-        bytes.to_vec()
-    };
     let mut initial = BTreeMap::new();
-    if let Ok(key) = AssetSourcePath::new(&normalized_entry) {
-        initial.insert(key, Arc::from(normalized_bytes.as_slice()));
+    if let Some(bytes) = bytes
+        && let Ok(key) = AssetSourcePath::new(&normalized_entry)
+    {
+        let bytes: Arc<[u8]> = if bytes.contains(&b'\r') {
+            String::from_utf8_lossy(bytes)
+                .replace("\r\n", "\n")
+                .into_bytes()
+                .into()
+        } else {
+            bytes.into()
+        };
+        initial.insert(key, bytes);
     }
     let pkg = CheckProjectPackage {
         manifest: project_manifest(&normalized_entry),
@@ -309,7 +359,11 @@ where
         std::str::from_utf8(raw).ok().map(str::to_owned)
     });
     drop(files);
-    (diagnostics, pkg.read_error.into_inner())
+    (
+        finish(&pkg, &compiled),
+        diagnostics,
+        pkg.read_error.into_inner(),
+    )
 }
 
 fn is_document(path: &str) -> bool {
@@ -458,6 +512,24 @@ impl AssetImporter for DocumentImporter {
     }
 }
 
+fn package_blueprint(
+    package: &dyn PackageFs,
+    entry: &str,
+    compiled: &CompileOutput,
+    bundle: &FretBundle,
+) -> Result<UiBlueprint, fret_data::BlueprintError> {
+    let files = compiled
+        .source_links
+        .keys()
+        .filter_map(|path| package.read_bytes(path).map(|bytes| (path.clone(), bytes)));
+    UiBlueprint::from_package_compilation(
+        files,
+        [format!("{PROJECT_ROOT}/src/{entry}").as_str()],
+        bundle,
+        compiled,
+    )
+}
+
 fn host_bindings(
     package: &ProjectPackage<'_>,
     entry: &str,
@@ -466,17 +538,8 @@ fn host_bindings(
 ) -> Result<FretHostBindings, ImportError> {
     let bundle =
         FretBundle::from_fretb(fretb, &Default::default()).map_err(ImportError::adapter)?;
-    let files = compiled
-        .source_links
-        .keys()
-        .filter_map(|path| package.read_bytes(path).map(|bytes| (path.clone(), bytes)));
-    let blueprint = UiBlueprint::from_package_compilation(
-        files,
-        [format!("{PROJECT_ROOT}/src/{entry}").as_str()],
-        &bundle,
-        compiled,
-    )
-    .map_err(ImportError::adapter)?;
+    let blueprint =
+        package_blueprint(package, entry, compiled, &bundle).map_err(ImportError::adapter)?;
     let module = blueprint
         .compile(fret_base::CONTROL_TAGS)
         .map_err(ImportError::adapter)?;

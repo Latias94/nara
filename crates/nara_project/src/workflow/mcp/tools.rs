@@ -174,21 +174,16 @@ impl Tool {
             Self::Asset => with_args(args, |args| asset(project, args, control)),
             Self::Verify => verify_dispatch(project, args, options.trusted, control),
             Self::Checkpoint => with_args(args, |args| checkpoint(project, args, control)),
-            Self::Capture => {
-                if take(&mut args, "mode") != "offline" {
-                    return ToolOutput::unsupported(
-                        "Only offline capture is available through this host.",
-                    );
+            #[cfg(feature = "delivery")]
+            Self::Capture => match take(&mut args, "mode").as_str() {
+                Some("offline") => with_args(args, |args| delivery::shot(project, args, control)),
+                Some("ui_preview") => {
+                    with_args(args, |args| delivery::ui_preview(project, args, control))
                 }
-                #[cfg(feature = "delivery")]
-                {
-                    with_args(args, |args| delivery::shot(project, args, control))
-                }
-                #[cfg(not(feature = "delivery"))]
-                {
-                    ToolOutput::unsupported("Offline capture requires the delivery feature.")
-                }
-            }
+                _ => ToolOutput::unsupported("Expected offline or ui_preview capture."),
+            },
+            #[cfg(not(feature = "delivery"))]
+            Self::Capture => ToolOutput::unsupported("Capture requires the delivery feature."),
             Self::Observe => {
                 let view = take(&mut args, "view");
                 let mode = match view.as_str() {

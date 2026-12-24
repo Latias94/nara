@@ -850,7 +850,7 @@ impl Session<'_> {
             Tool::Patch if arguments.get("proposal").is_none() => {
                 Some(self.managed_command(tool, &arguments))
             }
-            Tool::Capture if matches!(arguments["mode"].as_str(), Some("live" | "ui_preview")) => {
+            Tool::Capture if arguments["mode"] == "live" => {
                 Some(self.managed_command(tool, &arguments))
             }
             Tool::Checkpoint if arguments["op"] == "rollback" => {
@@ -998,7 +998,7 @@ fn should_run_non_blocking(tool: Tool, args: &Value, options: &McpOptions) -> bo
                     | "shader_check"
             )
         ),
-        Tool::Capture => args["mode"] == "offline",
+        Tool::Capture => matches!(args["mode"].as_str(), Some("offline" | "ui_preview")),
         Tool::Verify => !matches!(args["suite"].as_str(), Some("check")),
         Tool::Checkpoint => args["op"] == "replay",
         Tool::Run => matches!(

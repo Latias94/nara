@@ -204,3 +204,33 @@ export component Hud() {
         "{error}"
     );
 }
+
+#[test]
+fn preview_and_check_share_child_diagnostics_and_io_errors() {
+    let entry = b"@fret(1)\nimport \"./panel.fret\" as child\nexport component Hud() {\n    child::Panel()\n}\n";
+    let read = |path: &str| {
+        Ok(match path {
+            "ui/hud.fret" => Some(entry.to_vec()),
+            "ui/panel.fret" => {
+                Some(b"@fret(1)\r\nexport component Panel() {\r\n    frame(w: )\r\n}".to_vec())
+            }
+            _ => None,
+        })
+    };
+    let (diagnostics, _) = check_fret_project_source("ui/hud.fret", entry, read);
+    let error = compile_fret_project_blueprint("ui/hud.fret", read).unwrap_err();
+    assert_eq!(error.diagnostics, diagnostics);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.path == "ui/panel.fret" && d.line.is_some())
+    );
+    let error = compile_fret_project_blueprint("ui/hud.fret", |_| {
+        Err(io::ErrorKind::PermissionDenied.into())
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.read_source.unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}

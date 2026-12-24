@@ -2,9 +2,11 @@
 
 #[path = "evidence.rs"]
 mod evidence;
+#[path = "ui_preview.rs"]
+mod ui_preview;
+pub use ui_preview::*;
 
 use std::{
-    env,
     ffi::OsString,
     fs::File,
     io::{self, Read as _, Seek as _},
@@ -68,17 +70,23 @@ pub struct ShotReport {
     pub interrupted: bool,
 }
 
+fn helper_diagnostics(
+    entries: Vec<nara_dev_protocol::visual_verification::CaptureDiagnostic>,
+) -> impl Iterator<Item = Diagnostic> {
+    entries.into_iter().map(|entry| {
+        let severity = match entry.severity {
+            CaptureSeverity::Error => DiagnosticSeverity::Error,
+            CaptureSeverity::Warning => DiagnosticSeverity::Warning,
+        };
+        let mut diagnostic = Diagnostic::new(entry.code, severity, &entry.stage, entry.message);
+        diagnostic.asset_id = entry.asset_id.and_then(|id| id.parse().ok());
+        diagnostic
+    })
+}
+
 impl ShotReport {
     fn from_helper(report: CaptureReport, mut diagnostics: Vec<Diagnostic>) -> Self {
-        diagnostics.extend(report.diagnostics.into_iter().map(|entry| {
-            let severity = match entry.severity {
-                CaptureSeverity::Error => DiagnosticSeverity::Error,
-                CaptureSeverity::Warning => DiagnosticSeverity::Warning,
-            };
-            let mut diagnostic = Diagnostic::new(entry.code, severity, &entry.stage, entry.message);
-            diagnostic.asset_id = entry.asset_id.and_then(|id| id.parse().ok());
-            diagnostic
-        }));
+        diagnostics.extend(helper_diagnostics(report.diagnostics));
         Self {
             schema_version: SCHEMA_VERSION,
             ok: diagnostics_ok(&diagnostics),
@@ -178,14 +186,8 @@ pub fn capture_project(
                 vec![failure("output_failed", error.to_string()).at_path(out.to_string_lossy())]
             })?;
         let out = &outputs.views[0].out;
-        if stop() {
-            return Err(vec![cancelled()]);
-        }
-        let helper = find_helper(options.helper.as_deref()).map_err(|error| vec![*error])?;
-        let cwd = helper
-            .parent()
-            .map_or_else(env::temp_dir, Path::to_path_buf);
-        check_helper(&cwd, &helper, &mut stop, &mut helper_stderr).map_err(|error| vec![*error])?;
+        let helper = check_helper(options.helper.as_deref(), &mut stop, &mut helper_stderr)
+            .map_err(|error| vec![*error])?;
         let (temporary_archive, archive_hash) =
             if let ArchiveSelection::Cook(trust) = &options.archive {
                 let (archive, freshness) =
@@ -224,31 +226,13 @@ pub fn capture_project(
         options
             .settings
             .append_arguments(&mut arguments, compare.as_deref());
-        let result = capture_stdout_with_timeout(
-            &cwd,
+        let (report, status) = run_helper::<CaptureReport>(
             &helper,
             &arguments,
-            MAX_REPORT_BYTES,
             options.timeout,
             &mut stop,
             helper_stderr,
-        );
-        if stop() {
-            return Err(vec![cancelled()]);
-        }
-        let (status, report) = result.map_err(|error| {
-            vec![if error.kind() == io::ErrorKind::TimedOut {
-                timeout_diagnostic(options.timeout)
-            } else {
-                failure("helper_failed", error.to_string())
-            }]
-        })?;
-        let report: CaptureReport = serde_json::from_slice(&report).map_err(|error| {
-            vec![failure(
-                "invalid_helper_report",
-                format!("nara-shot exited with {status} and returned invalid JSON: {error}"),
-            )]
-        })?;
+        )?;
         if report.schema_version != SCHEMA_VERSION
             || report.ok != status.success()
             || !evidence::valid(
@@ -319,6 +303,42 @@ pub fn capture_project(
             }
         }
     }
+}
+
+fn run_helper<T: serde::de::DeserializeOwned>(
+    helper: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    stop: &mut impl FnMut() -> bool,
+    stderr: impl FnMut(OutputLine),
+) -> Result<(T, std::process::ExitStatus), Vec<Diagnostic>> {
+    let cwd = helper.parent().unwrap_or(Path::new("."));
+    let result = capture_stdout_with_timeout(
+        cwd,
+        helper,
+        args,
+        MAX_REPORT_BYTES,
+        timeout,
+        &mut *stop,
+        stderr,
+    );
+    if stop() {
+        return Err(vec![cancelled()]);
+    }
+    let (status, report) = result.map_err(|error| {
+        vec![if error.kind() == io::ErrorKind::TimedOut {
+            timeout_diagnostic(timeout)
+        } else {
+            failure("helper_failed", error.to_string())
+        }]
+    })?;
+    let report: T = serde_json::from_slice(&report).map_err(|error| {
+        vec![failure(
+            "invalid_helper_report",
+            format!("nara-shot exited with {status} and returned invalid JSON: {error}"),
+        )]
+    })?;
+    Ok((report, status))
 }
 
 fn invalid_archive(path: &Path, error: impl std::fmt::Display) -> Diagnostic {
@@ -438,14 +458,18 @@ fn absolute(path: &Path, code: &str) -> Result<PathBuf, Vec<Diagnostic>> {
 }
 
 fn check_helper(
-    cwd: &Path,
-    helper: &Path,
+    explicit: Option<&Path>,
     mut stop: impl FnMut() -> bool,
     stderr: impl FnMut(OutputLine),
-) -> Result<(), Box<Diagnostic>> {
+) -> Result<PathBuf, Box<Diagnostic>> {
+    if stop() {
+        return Err(cancelled().into());
+    }
+    let helper = find_helper(explicit)?;
+    let cwd = helper.parent().unwrap_or(Path::new("."));
     let result = capture_stdout_with_timeout(
         cwd,
-        helper,
+        &helper,
         &["--version".into()],
         4096,
         HANDSHAKE_TIMEOUT,
@@ -487,7 +511,7 @@ fn check_helper(
         )
         .into());
     }
-    Ok(())
+    Ok(helper)
 }
 
 fn timeout_diagnostic(duration: Duration) -> Diagnostic {

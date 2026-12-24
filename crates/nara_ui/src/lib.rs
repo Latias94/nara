@@ -12,6 +12,8 @@
 
 #[cfg(all(feature = "fret-authoring", any(unix, windows)))]
 pub mod authoring;
+#[cfg(all(feature = "fret-authoring", any(unix, windows)))]
+pub use authoring::compile_fret_project_blueprint;
 #[cfg(feature = "runtime")]
 pub mod binding;
 #[cfg(feature = "fret-assets")]

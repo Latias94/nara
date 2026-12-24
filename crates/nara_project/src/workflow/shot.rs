@@ -3,7 +3,10 @@
 #[cfg(feature = "delivery")]
 mod capture;
 #[cfg(feature = "delivery")]
-pub use capture::{ArchiveSelection, ShotOptions, ShotReport, capture_project};
+pub use capture::{
+    ArchiveSelection, ShotOptions, ShotReport, UiPreviewShotOptions, UiPreviewShotReport,
+    capture_project, capture_ui_preview,
+};
 
 use std::{
     env,

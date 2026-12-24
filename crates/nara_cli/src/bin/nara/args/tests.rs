@@ -409,3 +409,41 @@ fn export_and_inspect_parse_named_presets() {
         assert!(parse(args.into_iter().map(Into::into)).is_err());
     }
 }
+
+#[cfg(feature = "delivery")]
+#[test]
+fn ui_preview_has_independent_dimensions_and_exclusive_modes() {
+    let preview = |extra: &[&str]| {
+        parse(
+            ["capture", "--ui-preview", "ui/hud.fret"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(Into::into),
+        )
+    };
+    let Command::UiPreview { project, options } = preview(&[
+        "game", "--out", "hud.png", "--width", "8192", "--scale", "0.5",
+    ])
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(project.unwrap(), std::path::Path::new("game"));
+    assert_eq!(
+        (options.width, options.height, options.scale),
+        (Some(8192), None, Some(0.5))
+    );
+    assert!(preview(&[]).is_err());
+    for extra in [
+        &["--offline"][..],
+        &["--session", "1"],
+        &["--cook"],
+        &["--scale", "NaN"],
+        &["--width", "0"],
+        &["--height", "8193"],
+    ] {
+        assert!(
+            preview(&[&["--out", "hud.png"][..], extra].concat()).is_err(),
+            "{extra:?}"
+        );
+    }
+}

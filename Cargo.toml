@@ -112,6 +112,7 @@ nara_bake_lighting = { version = "0.1.0", path = "crates/nara_bake_lighting", de
 nara_content = { version = "0.1.0", path = "crates/nara_content" }
 nara_cook = { version = "0.1.0", path = "crates/nara_cook", default-features = false }
 nara_core = { version = "0.1.0", path = "crates/nara_core" }
+nara_dev_capture = { path = "crates/nara_dev_capture", default-features = false }
 nara_dev_protocol = { version = "0.1.0", path = "crates/nara_dev_protocol" }
 nara_dev_runtime = { version = "0.1.0", path = "crates/nara_dev_runtime" }
 nara_dev_session = { version = "0.1.0", path = "crates/nara_dev_session" }

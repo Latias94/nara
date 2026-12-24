@@ -859,27 +859,17 @@ fn shot_rejects_invalid_capture_options_and_protected_outputs_before_cooking() {
 }
 
 #[cfg(feature = "delivery")]
-#[test]
-fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
-    use std::{
-        env,
-        process::Stdio,
-        thread,
-        time::{Duration, Instant},
-    };
-
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path();
-    project(
-        root,
-        "[delivery]\nscenes = ['0193f300-657f-7000-8000-000000000101']\n",
-    );
-    fs::write(root.join("game.npak"), b"archive fixture").unwrap();
-    fs::write(root.join("ref.png"), b"reference fixture").unwrap();
+pub(super) fn shot_probe(root: &Path) -> String {
+    use std::env;
     fs::create_dir(root.join("tools")).unwrap();
     let helper_path = format!("tools/probe{}", env::consts::EXE_SUFFIX);
     let source = root.join("probe.rs");
     fs::write(&source, include_str!("../fixtures/shot_probe.rs")).unwrap();
+    fs::write(
+        root.join("power-cell.png"),
+        include_bytes!("../fixtures/power-cell.png"),
+    )
+    .unwrap();
     let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let rustc = Command::new(compiler)
         .env("SHOT_TEST_VERSION", env!("CARGO_PKG_VERSION"))
@@ -893,6 +883,27 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
         "{}",
         String::from_utf8_lossy(&rustc.stderr)
     );
+    helper_path
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
+    use std::{
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    project(
+        root,
+        "[delivery]\nscenes = ['0193f300-657f-7000-8000-000000000101']\n",
+    );
+    fs::write(root.join("game.npak"), b"archive fixture").unwrap();
+    fs::write(root.join("ref.png"), b"reference fixture").unwrap();
+    let helper_path = shot_probe(root);
     let shot = |out| {
         let mut command = cli(root);
         command.args([

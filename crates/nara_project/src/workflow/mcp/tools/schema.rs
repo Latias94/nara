@@ -7,7 +7,7 @@ const EDITOR: &str = "expected_editor_boot_epoch:i expected_editor_owner_nonce";
 pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
     let (description, selector, choices, fields, read_only) = match tool {
         Tool::Find => (
-            "Search contracts and diagnostics.",
+            "Find contracts.",
             "topic",
             "api prelude capabilities shader-abi fret cookbook actions explain",
             "query limit:i",
@@ -28,7 +28,7 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             false,
         ),
         Tool::Observe => (
-            "Read live view or Play fence.",
+            "Observe Play.",
             "view",
             "entities components camera ui audio animation physics materials pick perf why snapshot status",
             "expected_play_epoch:i expected_control_gen:i expected_fixed_tick:i expected_sample_phase max_bytes:i",
@@ -56,10 +56,10 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             false,
         ),
         Tool::Capture => (
-            "Capture visual evidence.",
+            "Capture PNGs.",
             "mode",
             "offline live ui_preview",
-            "out scene archive width:i height:i timeout_secs:i cameras:a aovs:a probes:a cook:b helper async:b",
+            "out scene archive fret_file scale:n width:i height:i timeout_secs:i cameras:a aovs:a probes:a cook:b helper async:b",
             false,
         ),
         Tool::Events => (
@@ -77,7 +77,7 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             true,
         ),
         Tool::Edit => (
-            "Stage/submit proposals (see nara_find).",
+            "Edit proposals.",
             "op",
             "submit_proposal status begin stage validate diff commit abort",
             "proposal:o proposal_id transaction_id:i",
@@ -147,6 +147,7 @@ fn property(field: &str) -> (String, Value) {
     let (name, kind) = field.split_once(':').unwrap_or((field, "s"));
     let kind = match kind {
         "i" => "integer",
+        "n" => "number",
         "b" => "boolean",
         "o" => "object",
         "a" => "array",

@@ -17,6 +17,23 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let path = |flag| Path::new(&args[args.iter().position(|value| value == flag).unwrap() + 1]);
+    if args.iter().any(|arg| arg == "--ui-preview") {
+        let file = path("--ui-preview");
+        let out = path("--out");
+        assert!(file.is_absolute() && out.is_absolute());
+        assert!(args.iter().any(|arg| arg == "--json"));
+        assert_eq!(path("--width"), Path::new("8"));
+        assert_eq!(path("--height"), Path::new("8"));
+        assert_eq!(path("--scale"), Path::new("2"));
+        if args.iter().any(|arg| arg == "--project") {
+            assert_eq!(path("--project").join("hud.fret"), file);
+        }
+        std::fs::copy(cwd.parent().unwrap().join("power-cell.png"), out).unwrap();
+        println!(
+            r#"{{"schema_version":1,"ok":true,"diagnostics":[],"ui_preview":{{"out":{out:?},"fret_file":{file:?},"width":8,"height":8,"physical_width":16,"physical_height":16,"scale_factor":2,"inspect":{{"surfaces":[],"nodes":[],"truncated":true,"total_nodes":42,"overlaps":[],"clipped_text":[],"layout_blames":[]}}}}}}"#
+        );
+        return ExitCode::SUCCESS;
+    }
     if path("--out").ends_with("cooked.png") {
         let archive = path("--archive");
         assert!(archive.is_absolute());

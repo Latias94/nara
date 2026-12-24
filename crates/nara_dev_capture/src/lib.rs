@@ -1,4 +1,4 @@
-//! Frozen scene capture for native development tools (ADR-011 §4).
+//! Frozen scene capture and standalone UI previews for native development tools (ADR-011 §4).
 #![forbid(unsafe_code)]
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
@@ -12,8 +12,12 @@ mod contact_sheet;
 mod snapshot;
 #[cfg(feature = "wgpu-capture")]
 mod som;
+#[cfg(feature = "ui")]
+mod ui_preview;
 #[cfg(feature = "wgpu-capture")]
 mod why;
+#[cfg(feature = "ui")]
+pub use ui_preview::*;
 #[cfg(feature = "wgpu-capture")]
 pub use {
     aovs::*,
@@ -30,7 +34,7 @@ pub enum CaptureError {
     Invalid(&'static str),
     #[error("capture setup failed: {0}")]
     Setup(String),
-    #[cfg(feature = "wgpu-capture")]
+    #[cfg(any(feature = "wgpu-capture", feature = "ui"))]
     #[error(transparent)]
     Renderer(#[from] nara_render_core::gpu::WgpuRenderError),
 }

@@ -2,6 +2,12 @@
 //! overlap/clipped-text detection, DPI-aware hit-testing, and input receipts (ADR-011 §4).
 
 use serde::{Deserialize, Serialize};
+#[cfg(any(unix, windows))]
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// High-level metadata for one mounted Fret UI surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,4 +141,127 @@ pub struct UiObserveSummary {
     pub layout_blame_count: usize,
     pub stale_surface_count: usize,
     pub surfaces: Vec<UiSurfaceSummary>,
+}
+
+/// Standalone Fret source preview and the inspection of its presented frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiPreviewEvidence {
+    pub out: String,
+    pub fret_file: String,
+    pub width: u32,
+    pub height: u32,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub scale_factor: f32,
+    pub inspect: UiInspectReport,
+}
+
+#[cfg(any(unix, windows))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiPreviewReport<D = crate::visual_verification::CaptureDiagnostic> {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub diagnostics: Vec<D>,
+    pub ui_preview: Option<UiPreviewEvidence>,
+}
+
+/// Returns the backing texture size, rounding fractional device pixels once.
+pub fn preview_extent(width: u32, height: u32, scale: f32) -> Result<(u32, u32), &'static str> {
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+        return Err("UI preview width and height must be in 1..=8192");
+    }
+    if !(0.25..=4.0).contains(&scale) {
+        return Err("UI preview scale must be in 0.25..=4.0");
+    }
+    let physical = |v: u32| ((v as f32 * scale).round() as u32).max(1);
+    Ok((physical(width), physical(height)))
+}
+
+/// Arguments shared by the native CLI and MCP capture tool.
+#[cfg(any(unix, windows))]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiPreviewRequest {
+    pub fret_file: PathBuf,
+    pub out: PathBuf,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub scale: Option<f32>,
+    pub helper: Option<PathBuf>,
+    pub timeout_secs: Option<u64>,
+}
+
+#[cfg(any(unix, windows))]
+impl UiPreviewRequest {
+    fn dimensions(&self) -> (u32, u32, f32) {
+        (
+            self.width.unwrap_or(640),
+            self.height.unwrap_or(360),
+            self.scale.unwrap_or(1.),
+        )
+    }
+
+    pub fn validate(&self) -> Result<Duration, &'static str> {
+        let secs = self.timeout_secs.unwrap_or(120);
+        if !(1..=3600).contains(&secs) {
+            return Err("timeout_secs must be in 1..=3600");
+        }
+        if self.fret_file.extension().is_none_or(|ext| ext != "fret")
+            || self
+                .out
+                .extension()
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("png"))
+        {
+            return Err("expected a .fret input and PNG output");
+        }
+        let (w, h, scale) = self.dimensions();
+        preview_extent(w, h, scale)?;
+        Ok(Duration::from_secs(secs))
+    }
+
+    /// The helper runs in its own directory. Supply resolved paths here.
+    pub fn arguments(&self, file: &Path, out: &Path, project: Option<&Path>) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec![
+            "--ui-preview".into(),
+            file.into(),
+            "--out".into(),
+            out.into(),
+            "--json".into(),
+        ];
+        if let Some(root) = project {
+            args.extend(["--project".into(), root.into()]);
+        }
+        let (w, h, scale) = self.dimensions();
+        for (flag, value) in [
+            ("--width", w.to_string()),
+            ("--height", h.to_string()),
+            ("--scale", scale.to_string()),
+        ] {
+            args.extend([flag.into(), value.into()]);
+        }
+        args
+    }
+
+    /// Check the helper's paths and DPI against the request and the published PNG header.
+    pub fn verify_output(&self, evidence: &UiPreviewEvidence, file: &Path, out: &Path) -> bool {
+        let (w, h, scale) = self.dimensions();
+        evidence.out == out.to_string_lossy()
+            && evidence.fret_file == file.to_string_lossy()
+            && (evidence.width, evidence.height, evidence.scale_factor) == (w, h, scale)
+            && preview_extent(w, h, scale)
+                == Ok((evidence.physical_width, evidence.physical_height))
+            && valid_png(out, evidence.physical_width, evidence.physical_height)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn valid_png(path: &Path, width: u32, height: u32) -> bool {
+    use std::io::Read as _;
+    let mut head = [0; 24];
+    crate::visual_verification::open_regular(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok()
+        && &head[..16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+        && head[16..20] == width.to_be_bytes()
+        && head[20..] == height.to_be_bytes()
 }
