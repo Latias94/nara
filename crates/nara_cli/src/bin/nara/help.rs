@@ -23,7 +23,14 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
   nara verify replay run [project] --trusted --log <expected.json> [--wasm <module.wasm> | --bin <name> --features <list> --release] [replay options] [-- <game args>]
     --tier bit-exact|tolerance  --tolerance name[unit]=eps  --default-tolerance eps  --event-tick-window ticks"),
 ("session", "nara session start [project] --trusted [run options]
-  nara session <status|pause|resume|step|observe|patch|sync|rebuild|cancel|stop> [project] [--ticks N]
+  nara session <status|pause|resume|stop> [project]
+  nara session step [project] [--ticks N]
+  nara session observe [project] --view <view> [--filter <json>]
+  nara session run [project] --op <step_fixed|step_until|host_frame|input|action> [--ticks N] [--payload <json>]
+    Pass operation fields as a JSON object. For step_until, --ticks sets max_ticks.
+  nara session patch [project] --op <field_write|field_revert|lookup_op> --payload <json>
+  nara session sync [project] --stage <observed|applied|presented> [--path <path>...] [--timeout-ms N]
+  nara session checkpoint [project] --op <capabilities|capture|rollback|drop> [--checkpoint-id N]
   nara session events [project] [--since N] [--limit N] [--channel <channel>]"),
 ("capture", "nara capture [project] (--offline | --session <id>) --out <image.png> [--scene <path|uuid>] [--archive <path.npak> | --cook [--trusted]] [--helper <path>] [--timeout-secs <seconds>]
     --width, --height, --steps, --frames, --fixed-dt-ms, --camera-3d, --camera-2d, --camera,
@@ -37,6 +44,7 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
   nara inspect scene [project] <scene>
   nara inspect asset [project] <asset>
   nara inspect space [project] (--digest | --query <json-or-path>) [--scene <scene>]
+    3D query kinds include route_clearance (waypoints) and camera_sightline (target_entity).
   nara inspect schema [project] [status | refresh --trusted | example <component_type>]
   nara inspect export-profile [project] [--preset <name>] [--target host|web]"),
 ("asset", "nara asset probe <path> [--max-ram-mb N]

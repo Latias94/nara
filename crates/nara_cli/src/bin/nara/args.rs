@@ -29,7 +29,7 @@ pub(super) struct SessionOptions {
     pub limit: Option<usize>,
     pub channel: Option<EventChannel>,
     pub ticks: Option<u32>,
-    pub payload: Option<String>,
+    pub arguments: serde_json::Value,
 }
 
 #[cfg(feature = "delivery")]

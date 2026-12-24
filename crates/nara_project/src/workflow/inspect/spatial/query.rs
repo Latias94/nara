@@ -6,6 +6,9 @@ use std::{
 };
 
 use nara_core::{AssetId, DocumentId, EntityUuid, Vec2, Vec3, fs::SafeDir};
+use nara_dev_protocol::session_rpc::{
+    RouteClearanceQuery, RouteClearanceReport, SightlineQuery, SightlineReport,
+};
 use nara_scene::authoring::SceneEntity;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +23,8 @@ const SPEC_LIMIT: usize = 64 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpatialQuerySpec {
+    RouteClearance(RouteClearanceQuery),
+    CameraSightline(SightlineQuery),
     #[serde(rename = "raycast_2d")]
     Raycast2d {
         origin: [f32; 2],
@@ -36,9 +41,13 @@ pub enum SpatialQuerySpec {
     },
     /// Tests the authored shape at the entity's world pose against other solid statics.
     #[serde(rename = "overlap_2d")]
-    Overlap2d { entity: EntityUuid },
+    Overlap2d {
+        entity: EntityUuid,
+    },
     #[serde(rename = "overlap_3d")]
-    Overlap3d { entity: EntityUuid },
+    Overlap3d {
+        entity: EntityUuid,
+    },
     /// Finds the closest or most deeply penetrating contact within the distance bound.
     #[serde(rename = "clearance_2d")]
     Clearance2d {
@@ -94,6 +103,8 @@ pub struct SpatialQueryInspection {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SpatialQueryResult {
+    RouteClearance(RouteClearanceReport),
+    CameraSightline(SightlineReport),
     Unknown {
         reason: SpatialUnknownReason,
     },
@@ -283,7 +294,13 @@ fn decode(bytes: &[u8], path: Option<&str>) -> Result<SpatialQuerySpec, InspectE
 
 impl SpatialQuerySpec {
     fn validate(&self, path: Option<&str>) -> Result<(), InspectError> {
+        let validation = match self {
+            Self::RouteClearance(q) => q.validate(),
+            Self::CameraSightline(q) => q.validate(),
+            _ => Ok(()),
+        };
         let valid = match self {
+            Self::RouteClearance(_) | Self::CameraSightline(_) => validation.is_ok(),
             Self::Raycast2d {
                 origin,
                 direction,
@@ -328,7 +345,7 @@ impl SpatialQuerySpec {
             let mut diagnostic = Diagnostic::error(
                 "nara.spatial.invalid_query",
                 "spatial",
-                "Use finite coordinates and nonnegative distances. Ray directions must be nonzero.",
+                validation.err().as_deref().unwrap_or("Use finite coordinates and nonnegative distances. Ray directions must be nonzero."),
             );
             diagnostic.path = path.map(str::to_owned);
             return Err(diagnostic.into());
@@ -358,9 +375,11 @@ impl SpatialQuerySpec {
                 Self::Raycast3d { .. } | Self::Overlap3d { .. } | Self::Clearance3d { .. } => {
                     collision::has_3d_geometry(row)
                 }
-                Self::NavPath { .. } | Self::NavReachability { .. } | Self::NavRaycast { .. } => {
-                    true
-                }
+                Self::CameraSightline(_)
+                | Self::RouteClearance(_)
+                | Self::NavPath { .. }
+                | Self::NavReachability { .. }
+                | Self::NavRaycast { .. } => true,
             }
     }
 }
@@ -394,6 +413,9 @@ pub(in crate::workflow) fn query_interruptible(
     let mut meshes = collision::MeshSources::new(scene.index);
     let mut external_asset_digests = BTreeMap::new();
     let result = match spec {
+        SpatialQuerySpec::RouteClearance(_) | SpatialQuerySpec::CameraSightline(_) => {
+            collision::diagnose(&scene, &mut meshes, &mut diagnostics, spec, stop)
+        }
         SpatialQuerySpec::Raycast2d {
             origin,
             direction,

@@ -42,11 +42,26 @@ struct SpoolState {
 #[derive(Clone)]
 pub struct EventSpool {
     inner: Arc<Mutex<SpoolState>>,
+    supervisor: Arc<Mutex<std::sync::Weak<Mutex<crate::DevSession>>>>,
 }
 
 impl EventSpool {
+    /// Share the live source with workers that only have this session's event stream.
+    /// The foreground owner remains responsible for process lifetime.
+    pub fn bind_session(&self, host: &Arc<Mutex<crate::DevSession>>) {
+        *self.supervisor.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(host);
+    }
+
+    pub fn session(&self) -> Option<Arc<Mutex<crate::DevSession>>> {
+        self.supervisor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+    }
+
     pub fn in_memory(capacity: usize) -> Self {
         Self {
+            supervisor: Default::default(),
             inner: Arc::new(Mutex::new(SpoolState {
                 capacity: capacity.max(1),
                 next_seq: 1,
@@ -79,6 +94,7 @@ impl EventSpool {
             reload_from_disk(&mut state, &path)?;
         }
         Ok(Self {
+            supervisor: Default::default(),
             inner: Arc::new(Mutex::new(state)),
         })
     }
@@ -111,6 +127,7 @@ impl EventSpool {
         }
         drop(lock);
         Ok(Self {
+            supervisor: Default::default(),
             inner: Arc::new(Mutex::new(state)),
         })
     }
@@ -133,7 +150,7 @@ impl EventSpool {
         let _file_lock = writable_path.as_deref().and_then(|path| {
             let file = open_lock_file(path).ok()?;
             file.lock().ok()?;
-            if path.is_file() {
+            if path.metadata().is_ok_and(|m| m.len() != state.file_bytes) {
                 let _ = finish_torn_tail(path);
                 let _ = reload_from_disk(&mut state, path);
             }
@@ -168,9 +185,9 @@ impl EventSpool {
         {
             let line_len = encoded.len() as u64 + 1;
             if state.file_bytes.saturating_add(line_len) > MAX_SPOOL_FILE_BYTES {
-                let trimmed = trim_ring_to_byte_budget(&mut state.ring, MAX_SPOOL_FILE_BYTES);
+                let trimmed = trim_ring_to_byte_budget(&mut state.ring, MAX_SPOOL_FILE_BYTES - 64);
                 state.dropped_count = state.dropped_count.saturating_add(trimmed);
-                if rewrite_ring_file_atomic(&path, &state.ring).is_ok() {
+                if rewrite_ring_file_atomic(&path, &state.ring, state.external_drops).is_ok() {
                     state.file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 }
             } else if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path)
@@ -190,6 +207,30 @@ impl EventSpool {
             return;
         }
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep the cumulative counter with the JSONL stream across independent CLI readers.
+        if !state.read_only
+            && let Some(path) = state.file_path.clone()
+            && let Ok(lock) = open_lock_file(&path)
+            && lock.lock().is_ok()
+        {
+            if path.metadata().is_ok_and(|m| m.len() != state.file_bytes) {
+                let _ = finish_torn_tail(&path);
+                let _ = reload_from_disk(&mut state, &path);
+            }
+            let total = state.external_drops.saturating_add(count);
+            let line = format!("{}\n", serde_json::json!({"external_drops": total}));
+            if state.file_bytes.saturating_add(line.len() as u64) > MAX_SPOOL_FILE_BYTES {
+                let removed = trim_ring_to_byte_budget(&mut state.ring, MAX_SPOOL_FILE_BYTES - 64);
+                state.dropped_count = state.dropped_count.saturating_add(removed);
+                if rewrite_ring_file_atomic(&path, &state.ring, total).is_ok() {
+                    state.file_bytes = path.metadata().map_or(0, |m| m.len());
+                }
+            } else if let Ok(mut file) = OpenOptions::new().append(true).create(true).open(&path)
+                && file.write_all(line.as_bytes()).is_ok()
+            {
+                state.file_bytes += line.len() as u64;
+            }
+        }
         state.external_drops = state.external_drops.saturating_add(count);
         state.dropped_count = state.dropped_count.saturating_add(count);
     }
@@ -257,6 +298,12 @@ impl EventSpool {
 
 /// Reads persisted spool entries from disk (ignoring any trailing partial crash line).
 pub fn read_spool_file(path: &Path) -> io::Result<Vec<EventRecord>> {
+    read_spool_with_drops(path).map(|(records, _)| records)
+}
+
+/// Recover records and the cumulative upstream loss counter without creating a writer.
+pub fn read_spool_with_drops(path: &Path) -> io::Result<(Vec<EventRecord>, u64)> {
+    let mut drops = 0;
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut records = Vec::new();
@@ -270,9 +317,13 @@ pub fn read_spool_file(path: &Path) -> io::Result<Vec<EventRecord>> {
         }
         if let Ok(record) = serde_json::from_str::<EventRecord>(trimmed) {
             records.push(record);
+        } else if let Ok(meta) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Some(n) = meta["external_drops"].as_u64()
+        {
+            drops = n;
         }
     }
-    Ok(records)
+    Ok((records, drops))
 }
 
 fn lock_file_path(path: &Path) -> PathBuf {
@@ -305,7 +356,8 @@ fn finish_torn_tail(path: &Path) -> io::Result<()> {
 }
 
 fn reload_from_disk(state: &mut SpoolState, path: &Path) -> io::Result<()> {
-    let mut loaded = read_spool_file(path)?;
+    let (mut loaded, drops) = read_spool_with_drops(path)?;
+    state.external_drops = state.external_drops.max(drops);
     let disk_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     loaded.sort_by_key(|entry| entry.seq);
     loaded.dedup_by_key(|entry| entry.seq);
@@ -408,7 +460,11 @@ fn trim_ring_to_byte_budget(ring: &mut VecDeque<EventRecord>, max_bytes: u64) ->
     dropped
 }
 
-fn rewrite_ring_file_atomic(path: &Path, ring: &VecDeque<EventRecord>) -> io::Result<()> {
+fn rewrite_ring_file_atomic(
+    path: &Path,
+    ring: &VecDeque<EventRecord>,
+    drops: u64,
+) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path
         .file_name()
@@ -421,6 +477,9 @@ fn rewrite_ring_file_atomic(path: &Path, ring: &VecDeque<EventRecord>) -> io::Re
     ));
     {
         let mut file = File::create(&tmp_path)?;
+        if drops > 0 {
+            writeln!(file, "{}", serde_json::json!({"external_drops":drops}))?;
+        }
         for entry in ring {
             if let Ok(line) = serde_json::to_vec(entry) {
                 file.write_all(&line)?;
