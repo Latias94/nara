@@ -17,6 +17,7 @@ use nara_dev_protocol::{
     session_rpc::*,
 };
 use nara_ecs::World;
+mod replay;
 mod rpc;
 mod run;
 use run::ActiveRun;
@@ -278,7 +279,7 @@ impl DevRuntimeHost {
         };
         if matches!(action, RuntimeControl::Pause | RuntimeControl::Stop) {
             let interrupted = self.run.is_some();
-            self.interrupt_run();
+            self.interrupt_run(runtime);
             if interrupted && action == RuntimeControl::Pause && self.stamp(runtime.world()).paused
             {
                 self.control_gen += 1;

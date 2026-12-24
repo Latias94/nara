@@ -129,6 +129,7 @@ pub struct DevRuntimeProviders {
     pub(crate) sync_begin: Option<SyncBeginHandler>,
     pub(crate) sync_poll: Option<SyncPollHandler>,
     pub(crate) sync_idle: Option<SyncIdleHandler>,
+    pub(crate) replay_observer: Option<ReplayObserver>,
     pub(crate) input_handler: Option<InputHandler>,
     pub(crate) action_handler: Option<ActionHandler>,
     pub(crate) condition_handler: Option<ConditionHandler>,
@@ -137,7 +138,16 @@ pub struct DevRuntimeProviders {
     pub(crate) present_requested: Arc<AtomicBool>,
 }
 
+/// Stable gameplay observation after a fixed step. Events carry kind, actor, target and payload.
+pub type ReplayEvent = (String, Option<u64>, Option<u64>, Vec<i64>);
+pub type ReplayObserver = fn(&World) -> Result<([u8; 32], Vec<ReplayEvent>), String>;
+
 impl DevRuntimeProviders {
+    /// Register the same gameplay observation used when recording the baseline.
+    pub fn set_replay_observer(&mut self, observer: ReplayObserver) {
+        self.replay_observer = Some(observer);
+    }
+
     pub fn observe(&mut self, provider: impl DevRuntimeObservationProvider) {
         self.observations.push(Box::new(provider));
     }

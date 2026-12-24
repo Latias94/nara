@@ -2,10 +2,14 @@ use super::*;
 use args::AssetMode;
 use nara_cook::process::SupervisedProcess;
 use nara_core::vfs::open_and_read_bounded;
+use nara_dev_protocol::rebuild::{RebuildHandoverStatus, ReplayDriveMode, ReplayExecutionMode};
+use nara_project::dev_session::rebuild::{CandidateRebuildCoordinator, CandidateRebuildRequest};
+use nara_project::workflow::replay::{ReplayRunOptions, read_recording};
 use nara_project::workflow::{
     DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec,
     events::{self, EventChannel, EventLevel, EventSpool, EventStamp},
 };
+use std::path::PathBuf;
 use std::time::Instant;
 
 pub(super) fn run(
@@ -111,7 +115,7 @@ pub(super) fn run(
             startup_timeout: Duration::from_secs(30),
             extra_env: vec![],
         };
-        let mut r = supervise(project, spec, stop)?;
+        let mut r = supervise(project, spec, options, stop)?;
         r.diagnostics.extend(ds);
         return Ok(r);
     }
@@ -215,7 +219,16 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         .ok_or("missing session epoch")?;
     if !matches!(
         action,
-        "pause" | "resume" | "step" | "stop" | "observe" | "run" | "patch" | "sync" | "checkpoint"
+        "rebuild"
+            | "pause"
+            | "resume"
+            | "step"
+            | "stop"
+            | "observe"
+            | "run"
+            | "patch"
+            | "sync"
+            | "checkpoint"
     ) {
         return Ok(Report::error(
             FailureKind::Tool,
@@ -235,19 +248,29 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
     let timeout = match action {
         "sync" => Duration::from_millis(options.arguments["timeout_ms"].as_u64().unwrap_or(5000))
             .saturating_add(Duration::from_secs(8)),
+        "rebuild" => Duration::from_secs(1800),
         "run" => Duration::from_secs(68),
         _ => Duration::from_secs(8),
     };
     nara_core::vfs::write_atomic(&path, &bytes)?;
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if let Ok(bytes) = open_and_read_bounded(&response, REPLY_LIMIT)
-            && let Ok(data) = serde_json::from_slice::<Value>(&bytes)
+        if let Ok(bytes) = open_and_read_bounded(
+            &response,
+            if action == "rebuild" {
+                64 * 1024 * 1024
+            } else {
+                REPLY_LIMIT
+            },
+        ) && let Ok(data) = serde_json::from_slice::<Value>(&bytes)
             && data["nonce"] == nonce
             && data["session_epoch"] == epoch
         {
             let mut report =
                 Report::new(data.get("result").cloned().unwrap_or_else(|| data.clone()));
+            if action == "rebuild" && data.get("result").is_some() {
+                return Report::from_output(&data["result"]);
+            }
             if let Some(message) = data["error"].as_str() {
                 let code = data["error_code"]
                     .as_str()
@@ -319,7 +342,8 @@ fn dispatch_request(
 fn handle_request(
     path: &Path,
     epoch: &str,
-    session: &mut DevSession,
+    owner: &mut CandidateRebuildCoordinator,
+    rebuild: impl FnOnce(&mut CandidateRebuildCoordinator, Value) -> Result<Value, String>,
     status: &mut &'static str,
     publish: impl Fn(&str, &DevSession) -> io::Result<Value>,
 ) -> io::Result<Option<Value>> {
@@ -337,7 +361,19 @@ fn handle_request(
     };
     let mut reply = if data["session_epoch"] != epoch {
         json!({"error":"stale session epoch"})
+    } else if data["action"] == "rebuild" {
+        match rebuild(owner, data["arguments"].clone()) {
+            Ok(result) => {
+                if result["status"] == json!(RebuildHandoverStatus::Switched) {
+                    *status = "paused";
+                    publish(status, owner.active())?;
+                }
+                json!({"result":result})
+            }
+            Err(e) => json!({"error":e,"error_code":"nara.rebuild.invalid_request"}),
+        }
     } else {
+        let session = owner.active();
         match dispatch_request(session, &data, status) {
             Ok(Some(payload)) => payload,
             Ok(None) => publish(status, session)?,
@@ -353,7 +389,12 @@ fn handle_request(
     Ok(Some(reply))
 }
 
-fn supervise(project: &Path, spec: DevSessionSpec, stop: impl Fn() -> bool) -> Outcome {
+fn supervise(
+    project: &Path,
+    spec: DevSessionSpec,
+    options: &RunOptions,
+    stop: impl Fn() -> bool,
+) -> Outcome {
     let dir = project.join(".nara");
     fs::create_dir_all(&dir)?;
     let guard = client_lock(&dir)?;
@@ -392,12 +433,12 @@ fn supervise(project: &Path, spec: DevSessionSpec, stop: impl Fn() -> bool) -> O
         );
         Ok(data)
     };
-    let mut session = DevSession::spawn(spec)?;
-    session.acquire_mutation_lease("nara-cli")?;
+    let mut coordinator = CandidateRebuildCoordinator::start(spec, spool.clone())?;
     let mut status = "running";
-    publish(status, &session)?;
+    publish(status, coordinator.active())?;
     let mut last_poll = Instant::now();
     while !stop() {
+        let session = coordinator.active();
         if let Err(error) = session.drain_events(&spool) {
             if let Some(exit) = session.poll_exit()?
                 && exit.success()
@@ -407,14 +448,21 @@ fn supervise(project: &Path, spec: DevSessionSpec, stop: impl Fn() -> bool) -> O
             return Err(error.into());
         }
         if request.is_file() {
-            let reply = handle_request(&request, &epoch, &mut session, &mut status, publish)?;
-            let _ = session.drain_events(&spool);
+            let reply = handle_request(
+                &request,
+                &epoch,
+                &mut coordinator,
+                |owner, args| rebuild_session(project, options, owner, args, &stop),
+                &mut status,
+                publish,
+            )?;
+            let _ = coordinator.active().drain_events(&spool);
             if status == "stopped" {
                 return Ok(Report::new(reply.unwrap_or_default()));
             }
         }
         if last_poll.elapsed() > Duration::from_secs(1) {
-            match session.readiness() {
+            match coordinator.active().readiness() {
                 Ok(_) => {}
                 Err(DevSessionError::ExitedEarly(exit)) if exit.success() => break,
                 Err(e) => return Err(e.into()),
@@ -423,8 +471,187 @@ fn supervise(project: &Path, spec: DevSessionSpec, stop: impl Fn() -> bool) -> O
         }
         thread::sleep(Duration::from_millis(30));
     }
+    coordinator.active().stop()?;
+    Ok(Report::new(publish("stopped", coordinator.active())?))
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RebuildArgs {
+    mode: ReplayExecutionMode,
+    drive: ReplayDriveMode,
+    replay: Option<PathBuf>,
+    target_tick: Option<u64>,
+    binary: Option<String>,
+    release: bool,
+}
+
+fn rebuild_session(
+    project: &Path,
+    initial: &RunOptions,
+    owner: &mut CandidateRebuildCoordinator,
+    args: Value,
+    stop: &impl Fn() -> bool,
+) -> Result<Value, String> {
+    let args: RebuildArgs = serde_json::from_value(args).map_err(|e| e.to_string())?;
+    let replay = args
+        .replay
+        .map(|p| read_recording(&project.join(p)))
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let target_tick = args.target_tick.unwrap_or_else(|| replay.last_tick());
+    let request = CandidateRebuildRequest {
+        replay,
+        target_tick,
+        mode: args.mode,
+        drive_mode: args.drive,
+    };
+    let result = owner.rebuild(request, |ds| {
+        build_game(
+            project,
+            initial,
+            args.binary.as_deref(),
+            args.release,
+            stop,
+            ds,
+        )
+    });
+    serde_json::to_value(result).map_err(|e| e.to_string())
+}
+fn build_game(
+    project: &Path,
+    initial: &RunOptions,
+    binary: Option<&str>,
+    release: bool,
+    stop: impl Fn() -> bool,
+    ds: &mut Vec<Diagnostic>,
+) -> Result<PathBuf, String> {
+    let package = CargoPackage::read(project).map_err(|e| e.to_string())?;
+    let binary = binary
+        .or(initial.binary.as_deref())
+        .unwrap_or_else(|| package.default_binary());
+    let mut features = package.supervised_features(binary);
+    features.extend(initial.features.iter().map(String::as_str));
+    if matches!(initial.assets, AssetMode::Source) {
+        features.extend(
+            ["desktop", "source", "hot-reload"]
+                .into_iter()
+                .filter(|name| package.has_feature(name)),
+        );
+    }
+    features.sort_unstable();
+    features.dedup();
+    let request = BuildRequest {
+        features: &features,
+        release: initial.release || release,
+        no_default_features: matches!(initial.assets, AssetMode::Source),
+        ..BuildRequest::new(project, package.name(), binary)
+    };
+    let mut output = vec![];
+    let result = build_interruptible(&request, ProjectTrust::Trusted, stop, |event| match event {
+        BuildEvent::Diagnostic { diagnostic, .. } => collect_build_diagnostics(&diagnostic, ds),
+        BuildEvent::Output(line) => output.push(line.text),
+    });
+    result.map_err(|e| {
+        let mut d = Diagnostic::from(&e);
+        d.notes.extend(output);
+        ds.push(d);
+        e.to_string()
+    })
+}
+
+pub(super) fn resumable(
+    project: &Path,
+    log: &Path,
+    options: ReplayRunOptions,
+    flags: args::ReplayFlags,
+    g: &Global,
+) -> Outcome {
+    if !g.trusted {
+        return Ok(Report::error(
+            FailureKind::Tool,
+            "nara.replay.untrusted_project",
+            "Replay execution requires --trusted",
+        ));
+    }
+    let recording = match read_recording(&project.join(log)) {
+        Ok(log) => log,
+        Err(e) => {
+            return Ok(Report::error(
+                FailureKind::Domain,
+                "nara.replay.invalid_log",
+                e.to_string(),
+            ));
+        }
+    };
+    let interrupted = watch_interrupt()?;
+    let mut ds = vec![];
+    let initial = RunOptions {
+        binary: options.binary,
+        release: options.release,
+        features: options.features,
+        ..Default::default()
+    };
+    let executable = match build_game(
+        project,
+        &initial,
+        None,
+        false,
+        || interrupted.load(Ordering::Relaxed),
+        &mut ds,
+    ) {
+        Ok(path) => path,
+        Err(e) => {
+            ds.push(Diagnostic::error("nara.replay.build_failed", "replay", e));
+            return Ok(Report::new(json!({})).with(ds));
+        }
+    };
+    let mut launch = DevLaunchConfig::new(DevLaunchMode::Headless);
+    launch.initially_paused = true;
+    let mut session = DevSession::spawn(DevSessionSpec {
+        working_dir: std::path::absolute(project)?,
+        executable,
+        launch,
+        args: options.arguments,
+        extra_env: vec![],
+        startup_timeout: Duration::from_secs(30),
+    })?;
+    session.acquire_mutation_lease("nara-replay")?;
+    let count = flags.continue_ticks.unwrap_or(1);
+    let target = recording.last_tick();
+    let result = recording.drive(
+        &mut session,
+        target,
+        flags.mode.unwrap_or_default(),
+        flags.drive.unwrap_or_default(),
+    );
+    let mut data = match result {
+        Ok(r) => json!(r),
+        Err(e) => {
+            ds.push(Diagnostic::error(
+                "nara.replay.failed",
+                "replay",
+                e.to_string(),
+            ));
+            return Ok(Report::new(json!({})).with(ds));
+        }
+    };
+    if count > 1 {
+        let epoch = session.observe_state()?.stamp.session_epoch;
+        for i in 2..=count {
+            data["final_state_digest"] = nara_project::dev_session::replay::continue_tick(
+                &mut session,
+                epoch,
+                target + u64::from(i),
+            )?
+            .into();
+        }
+    }
+    data["continue_ticks"] = count.into();
+    data["final_tick"] = (target + u64::from(count)).into();
     session.stop()?;
-    Ok(Report::new(publish("stopped", &session)?))
+    Ok(Report::new(data).with(ds))
 }
 
 #[cfg(test)]
@@ -467,6 +694,15 @@ mod tests {
                     ..Default::default()
                 };
                 let response = match wire::decode_request(&frame).unwrap() {
+                    SessionRpcRequest::Observe(q) if q.view == ObserveView::Status => {
+                        SessionRpcResponse::Observe(ObserveResponse {
+                            stamp,
+                            view: q.view,
+                            total_items: 1,
+                            truncated: false,
+                            data: json!({}),
+                        })
+                    }
                     SessionRpcRequest::Observe(q) => {
                         assert_eq!(q.filter.limit, Some(2));
                         let event=serde_json::from_value(json!({"channel":"runtime","level":"info","message":"runtime ready","fixed_tick":9})).unwrap();
@@ -598,9 +834,11 @@ mod tests {
         let start = Instant::now();
         thread::scope(|scope| {
             let owner = scope.spawn(|| {
-                supervise(project, spec, || start.elapsed() > Duration::from_secs(20))
-                    .map(|r| r.data)
-                    .map_err(|e| e.to_string())
+                supervise(project, spec, &RunOptions::default(), || {
+                    start.elapsed() > Duration::from_secs(20)
+                })
+                .map(|r| r.data)
+                .map_err(|e| e.to_string())
             });
             let epoch = loop {
                 assert!(!owner.is_finished() && start.elapsed() < Duration::from_secs(12));
@@ -743,6 +981,15 @@ mod tests {
                     report.diagnostics
                 );
             }
+            // No manifest in this fixture. The supervisor must report the failed build,
+            // preserve the same client epoch, and still service the controls below.
+            let failed=control(project,args::SessionOptions{action:"rebuild".into(),arguments:json!({"mode":"reconstruction","drive":"host_frame","binary":"game","release":true}),..Default::default()}).unwrap();
+            assert_eq!(failed.data["status"], "compile_failed_kept_previous");
+            assert_eq!(failed.data["stages"][1]["stage"], "compile");
+            assert_eq!(failed.data["drive_mode"], "host_frame");
+            assert_eq!(failed.data["replay_mode"], "reconstruction");
+            assert!(!failed.diagnostics.is_empty());
+            assert_eq!(send("status").data["session_epoch"], epoch);
             let page = control(
                 project,
                 args::SessionOptions {

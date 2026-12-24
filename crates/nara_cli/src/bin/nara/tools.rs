@@ -417,3 +417,38 @@ pub(super) fn scaffold(role: &str) -> Outcome {
     };
     Ok(Report::new(json!({"role":role,"source":source})).text(source))
 }
+
+// Replace these dispatch targets when the authoring and generator tracks land.
+pub(super) fn codegen(
+    project: &Path,
+    check: bool,
+    editor_ipc: Option<&Path>,
+    trusted: bool,
+) -> Outcome {
+    let data = json!({"project":project,"check":check,"editor_ipc":editor_ipc,"trusted":trusted,"status":"unavailable","ready":false});
+    Ok(Report::new(data)
+        .with(vec![Diagnostic::error(
+            "nara.codegen.unavailable",
+            "codegen",
+            "Project code generation helper is unavailable in this build.",
+        )])
+        .failed(FailureKind::Tool))
+}
+pub(super) fn transaction(
+    project: &Path,
+    action: &str,
+    options: args::TransactionOptions,
+) -> Outcome {
+    let mut data = serde_json::to_value(options)?;
+    data["project"] = json!(project);
+    data["action"] = action.into();
+    data["applied"] = false.into();
+    data["status"] = "unavailable".into();
+    Ok(Report::new(data)
+        .with(vec![Diagnostic::error(
+            "nara.asset.transaction_unavailable",
+            "asset",
+            "Authoring transactions are unavailable. No files changed.",
+        )])
+        .failed(FailureKind::Tool))
+}

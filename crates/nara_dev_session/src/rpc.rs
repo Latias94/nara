@@ -72,6 +72,15 @@ impl Inbox {
 }
 
 impl DevSession {
+    pub fn observe_state(&mut self) -> Result<ObserveResponse, DevSessionError> {
+        self.observe(ObserveRequest {
+            view: ObserveView::Status,
+            filter: ObserveFilter::default(),
+            fence: None,
+            max_bytes: None,
+        })
+    }
+
     fn lease(&mut self) -> Result<u64, DevSessionError> {
         self.reconcile_lease(CONTROL_TIMEOUT)?;
         self.lease_id.ok_or(DevSessionError::LeaseRequired)

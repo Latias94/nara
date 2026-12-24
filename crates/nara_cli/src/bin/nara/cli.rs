@@ -90,6 +90,8 @@ pub(super) fn run() -> ExitCode {
                 | Command::Verify { project, .. }
                 | Command::Run { project, .. }
                 | Command::Replay { project, .. }
+                | Command::Codegen { project, .. }
+                | Command::Transaction { project, .. }
                 | Command::Session { project, .. }
                 | Command::Sprite { project, .. }
                 | Command::Probe { project, .. } => root.clone_from(project),
@@ -239,31 +241,16 @@ fn execute(command: Command, g: &Global) -> Outcome {
             options,
         } => tools::run_sprite_action(&project, &action, options),
         Command::Scaffold(role) => tools::scaffold(&role),
-        Command::Codegen { project, check } => Ok(Report::new(
-            json!({"project":project,"check":check,"status":"unavailable","ready":false}),
-        )
-        .with(vec![Diagnostic::error(
-            "nara.codegen.unavailable",
-            "codegen",
-            "Project code generation helper is unavailable in this build.",
-        )])
-        .failed(FailureKind::Tool)),
+        Command::Codegen {
+            project,
+            check,
+            editor_ipc,
+        } => tools::codegen(&project, check, editor_ipc.as_deref(), g.trusted),
         Command::Transaction {
+            project,
             action,
-            paths,
-            dry_run,
-        } => {
-            let mut report = Report::new(
-                json!({"action":action,"paths":paths,"dry_run":dry_run,"applied":false,"status":"unavailable"}),
-            );
-            report.diagnostics.push(Diagnostic::error(
-                "nara.asset.transaction_unavailable",
-                "asset",
-                "Authoring transactions are unavailable. No files changed.",
-            ));
-            report.failure = Some(FailureKind::Tool);
-            Ok(report)
-        }
+            options,
+        } => tools::transaction(&project, &action, options),
         Command::ReplayCompare {
             expected,
             actual,
@@ -281,7 +268,11 @@ fn execute(command: Command, g: &Global) -> Outcome {
             log,
             options,
             trust,
+            flags,
         } => {
+            if flags.mode.is_some() || flags.drive.is_some() || flags.continue_ticks.is_some() {
+                return session::resumable(&project, &log, options, flags, g);
+            }
             let interrupted = watch_interrupt()?;
             let console = WorkflowConsole::start(g)?;
             let report = run_project(

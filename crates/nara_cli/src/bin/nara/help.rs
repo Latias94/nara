@@ -13,7 +13,8 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
   nara build export [project] --out <dir> --trusted [--preset <name>] [--target host|web] [--force] [--unlocked]
   nara build bake-lighting [project] [--scene <path|uuid>] [--samples <N>] [--bounces <N>] [--atlas-size <N>] [--output-dir <dir>] [--mode indirect|static|mixed-shadowmask] [--directional] [--include-direct] [--pin-baked] [--dry-run]
   nara build ui <in.fret> --out <out.fretb> [--check]
-  nara build codegen [project] [--check]"),
+  nara build codegen [project] [--check] [--editor-ipc <dir>]"),
+("codegen", "nara codegen [project] [--check] [--editor-ipc <dir>]"),
 ("run", "nara run [project] --trusted [--mode windowed|offscreen|headless] [--source|--cooked] [--supervised] [--bin <name>] [--features <list>] [--release] [-- <game args>]"),
 ("verify", "nara verify gameplay [project] --trusted [--log <expected.json>] [--bin <name>] [--features <list>] [--release]
   nara verify perf [project] [--scene <path|uuid>] [--max-entities N] [--max-assets N] [--max-source-bytes N] [--max-archive-bytes N] [--max-cooked-products N] [--helper <path>] [--max-draw-calls N] [--max-frame-ns N] [--baseline-draw-calls N]
@@ -21,9 +22,11 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
   nara verify all [project] --trusted [gameplay and perf options] [--budget]
   nara verify replay compare <expected.json> <actual.json> [replay options]
   nara verify replay run [project] --trusted --log <expected.json> [--wasm <module.wasm> | --bin <name> --features <list> --release] [replay options] [-- <game args>]
+    Native resumable run (also nara replay run) --mode regression|reconstruction --drive batch|per-tick|host-frame --continue-ticks N
     --tier bit-exact|tolerance  --tolerance name[unit]=eps  --default-tolerance eps  --event-tick-window ticks"),
 ("session", "nara session start [project] --trusted [run options]
   nara session <status|pause|resume|stop> [project]
+  nara session rebuild [project] [--mode regression|reconstruction] [--drive batch|per-tick|host-frame] [--replay <path>] [--target-tick N] [--binary <name>] [--release]
   nara session step [project] [--ticks N]
   nara session observe [project] --view <view> [--filter <json>]
   nara session run [project] --op <step_fixed|step_until|host_frame|input|action> [--ticks N] [--payload <json>]
@@ -52,7 +55,8 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
   nara asset sprite-slice <source> (--cols N --rows N | --cell-width N --cell-height N | --alpha-islands) [--dry-run] [--overwrite] [--output <path>]
     Choose exactly one of the three mutually exclusive slicing modes.
   nara asset sprite-atlas <source_dir> [--padding N] [--extrude N] [--max-size N] [--allow-rotation] [--dry-run] [--overwrite] [--output <path>]
-  nara asset <apply|mv|cp> <source> [destination] [--dry-run]
+  nara asset <mv|cp> <source> <destination> [--dry-run] [--overwrite] [--editor-ipc <dir>]
+  nara asset apply <source> [destination] [--dry-run] [--overwrite] [--settings <ron-or-path>] [--target-height <meters>] [--editor-ipc <dir>]
   nara asset shader-scaffold <2d|3d|post|ui>"),
 ("mcp", "nara mcp serve [project] [--trusted] [--editor-ipc]"),
 ("migrate", "nara migrate <spatial|camera> [project] --out <new-dir> [--depth-target <uuid>]..."),

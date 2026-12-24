@@ -14,6 +14,12 @@ pub(super) fn parse_replay(
     mut arguments: Arguments,
     help: &'static str,
 ) -> Result<Command, String> {
+    if arguments
+        .peek()
+        .is_some_and(|s| s.starts_with("--") && s != "--help")
+    {
+        return parse_run(arguments);
+    }
     let subcommand = arguments
         .next()
         .ok_or("replay requires a subcommand. Use run or compare")?;
@@ -55,8 +61,20 @@ fn parse_run(mut arguments: Arguments) -> Result<Command, String> {
     let trust = arguments.trust();
     let mut log = None;
     let mut options = ReplayRunOptions::default();
+    let mut flags = super::ReplayFlags::default();
     while let Some(option) = arguments.next_project_option()? {
         match option.to_str() {
+            Some("--mode") if flags.mode.is_none() => flags.mode = Some(mode(&mut arguments)?),
+            Some("--drive") if flags.drive.is_none() => flags.drive = Some(drive(&mut arguments)?),
+            Some("--continue-ticks") if flags.continue_ticks.is_none() => {
+                let n = text_arg(&mut arguments, "--continue-ticks")?
+                    .parse()
+                    .map_err(|_| "expected positive continuation count")?;
+                if !(1..=nara_project::workflow::MAX_STEP_FIXED_TICKS).contains(&n) {
+                    return Err("--continue-ticks outside fixed step range".into());
+                }
+                flags.continue_ticks = Some(n);
+            }
             Some("--log") if log.is_none() => log = Some(value_path(&mut arguments, "--log")?),
             Some("--wasm") if options.wasm.is_none() => {
                 options.wasm = Some(value_path(&mut arguments, "--wasm")?)
@@ -84,7 +102,13 @@ fn parse_run(mut arguments: Arguments) -> Result<Command, String> {
         );
     }
     options.verification = rules.finish()?;
+    if (flags.mode.is_some() || flags.drive.is_some() || flags.continue_ticks.is_some())
+        && (options.wasm.is_some() || !matches!(options.verification, ReplayVerification::BitExact))
+    {
+        return Err("resumable replay requires native bit-exact execution".into());
+    }
     Ok(Command::Replay {
+        flags,
         project: arguments.project(),
         log: log.ok_or("replay run requires --log <expected.json>")?,
         options,
@@ -171,4 +195,26 @@ fn parse_epsilon(value: &str) -> Result<f64, String> {
     value
         .parse()
         .map_err(|_| "expected a numeric absolute tolerance".into())
+}
+
+pub(super) fn mode(
+    a: &mut Arguments,
+) -> Result<nara_dev_protocol::rebuild::ReplayExecutionMode, String> {
+    use nara_dev_protocol::rebuild::ReplayExecutionMode::*;
+    match text_arg(a, "--mode")?.as_str() {
+        "regression" => Ok(Regression),
+        "reconstruction" => Ok(Reconstruction),
+        _ => Err("--mode requires regression or reconstruction".into()),
+    }
+}
+pub(super) fn drive(
+    a: &mut Arguments,
+) -> Result<nara_dev_protocol::rebuild::ReplayDriveMode, String> {
+    use nara_dev_protocol::rebuild::ReplayDriveMode::*;
+    match text_arg(a, "--drive")?.as_str() {
+        "batch" => Ok(Batch),
+        "per-tick" => Ok(PerTick),
+        "host-frame" => Ok(HostFrame),
+        _ => Err("--drive requires batch, per-tick or host-frame".into()),
+    }
 }

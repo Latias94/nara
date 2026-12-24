@@ -4,6 +4,24 @@ fn number<T: std::str::FromStr>(a: &mut Arguments, flag: &str) -> Result<T, Stri
         .parse()
         .map_err(|_| format!("invalid value for {flag}"))
 }
+pub(super) fn codegen(mut a: Arguments) -> Result<Command, String> {
+    let mut check = false;
+    let mut editor_ipc = None;
+    while let Some(opt) = a.next_project_option()? {
+        match opt.to_str() {
+            Some("--check") if !check => check = true,
+            Some("--editor-ipc") if editor_ipc.is_none() => {
+                editor_ipc = Some(value_path(&mut a, "--editor-ipc")?)
+            }
+            _ => return Err(unknown_option(&opt)),
+        }
+    }
+    Ok(Command::Codegen {
+        project: a.project(),
+        check,
+        editor_ipc,
+    })
+}
 pub(super) fn find(mut a: Arguments) -> Result<Command, String> {
     let mut query = FindQuery::default();
     while let Some(arg) = a.next_option()? {
@@ -70,24 +88,35 @@ pub(super) fn asset(mut a: Arguments) -> Result<Command, String> {
         }
         "sprite-slice" | "sprite-atlas" => sprite(a, action),
         "mv" | "cp" | "apply" => {
-            let mut paths = vec![];
-            let mut dry_run = false;
+            let mut o = TransactionOptions::default();
             while let Some(arg) = a.next_option()? {
-                if arg == "--dry-run" && !dry_run {
-                    dry_run = true
-                } else if is_positional(&arg) && paths.len() < 2 {
-                    paths.push(arg.into())
-                } else {
-                    return Err(unknown_option(&arg));
+                match arg.to_str() {
+                    Some("--dry-run") if !o.dry_run => o.dry_run = true,
+                    Some("--overwrite") if !o.overwrite => o.overwrite = true,
+                    Some("--settings") if action == "apply" && o.settings.is_none() => {
+                        o.settings = Some(text_arg(&mut a, "--settings")?)
+                    }
+                    Some("--target-height") if action == "apply" && o.target_height.is_none() => {
+                        let h: f32 = number(&mut a, "--target-height")?;
+                        if !h.is_finite() || h <= 0. {
+                            return Err("--target-height must be finite and positive".into());
+                        }
+                        o.target_height = Some(h);
+                    }
+                    Some("--editor-ipc") if o.editor_ipc.is_none() => {
+                        o.editor_ipc = Some(value_path(&mut a, "--editor-ipc")?)
+                    }
+                    _ if is_positional(&arg) && o.paths.len() < 2 => o.paths.push(arg.into()),
+                    _ => return Err(unknown_option(&arg)),
                 }
             }
-            if paths.is_empty() || matches!(action.as_str(), "mv" | "cp") && paths.len() != 2 {
+            if o.paths.is_empty() || action != "apply" && o.paths.len() != 2 {
                 return Err("expected source and, for mv/cp, destination".into());
             }
             Ok(Command::Transaction {
+                project: a.project(),
                 action,
-                paths,
-                dry_run,
+                options: o,
             })
         }
         _ => Err(format!("unknown asset action '{action}'")),
@@ -168,6 +197,24 @@ pub(super) fn session(mut a: Arguments) -> Result<Command, String> {
     let mut paths = Vec::new();
     while let Some(opt) = a.next_project_option()? {
         match (opts.action.as_str(), opt.to_str()) {
+            ("rebuild", Some("--mode")) if args.get("mode").is_none() => {
+                args["mode"] = json!(replay::mode(&mut a)?)
+            }
+            ("rebuild", Some("--drive")) if args.get("drive").is_none() => {
+                args["drive"] = json!(replay::drive(&mut a)?)
+            }
+            ("rebuild", Some("--binary")) if args.get("binary").is_none() => {
+                args["binary"] = text_arg(&mut a, "--binary")?.into()
+            }
+            ("rebuild", Some("--replay")) if args.get("replay").is_none() => {
+                args["replay"] = text_arg(&mut a, "--replay")?.into()
+            }
+            ("rebuild", Some("--target-tick")) if args.get("target_tick").is_none() => {
+                args["target_tick"] = number::<u64>(&mut a, "--target-tick")?.into()
+            }
+            ("rebuild", Some("--release")) if args.get("release").is_none() => {
+                args["release"] = true.into()
+            }
             ("events", Some("--since")) if opts.since.is_none() => {
                 opts.since = Some(number(&mut a, "--since")?)
             }
