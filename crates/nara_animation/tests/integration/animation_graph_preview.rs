@@ -1,7 +1,4 @@
-#![cfg(all(feature = "runtime", feature = "cook"))]
-#[path = "support/animation_graph.rs"]
-mod fixture;
-use fixture::*;
+use super::animation_graph::fixtures::*;
 use nara_animation::{
     PropertyPlaybackMode,
     graph::{preview::*, *},

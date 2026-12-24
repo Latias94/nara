@@ -9,12 +9,17 @@ mod convex_hull;
 #[cfg(all(feature = "cooked-portable", not(target_family = "wasm")))]
 mod cooked_assets;
 mod dependency_lease;
+#[cfg(feature = "cooked-portable")]
+mod distribution;
+mod facade_api;
 #[cfg(all(feature = "cook", any(unix, windows)))]
 mod import_cache;
 #[cfg(all(feature = "cook", any(unix, windows)))]
 mod import_cache_gc;
 #[cfg(all(feature = "authoring", any(feature = "image-import", feature = "cook")))]
 mod import_image;
+#[cfg(feature = "runtime")]
+mod manual_textures;
 mod model_assets;
 #[cfg(all(feature = "authoring", feature = "runtime"))]
 mod product_overlay;

@@ -1,5 +1,3 @@
-#![cfg(feature = "authoring")]
-
 use nara_asset_core::AssetSourcePath;
 
 fn source(path: &str) -> AssetSourcePath {

@@ -165,7 +165,13 @@ fn input_pause(cancel: &AtomicBool, deadline: Instant, duration: Duration) -> Re
         if Instant::now() >= until {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::park_timeout(
+            Duration::from_millis(2).min(
+                until
+                    .min(deadline)
+                    .saturating_duration_since(Instant::now()),
+            ),
+        );
     }
 }
 
@@ -825,6 +831,7 @@ fn native_mixed_dpi_titlebar_drag_and_retirement() {
             }
             Ok(())
         });
+        let mut delay = Duration::from_millis(1);
         let deadline = Instant::now() + Duration::from_secs(40);
         let (status, timed_out) = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -834,7 +841,8 @@ fn native_mixed_dpi_titlebar_drag_and_retirement() {
                 child.kill().unwrap();
                 break (child.wait().unwrap(), true);
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+            delay = Duration::from_millis(2);
         };
         let output_result = reader.join();
         let mut restore = MouseRestore {

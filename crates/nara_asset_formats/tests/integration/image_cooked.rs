@@ -1,5 +1,3 @@
-#![cfg(feature = "cooked-portable")]
-
 use nara_asset_core::ProductCompression;
 use nara_asset_formats::image::{
     CookedImageError, ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags,

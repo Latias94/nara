@@ -1,5 +1,3 @@
-#![cfg(feature = "cooked-portable")]
-
 use nara_asset::{
     AssetId, AssetProductRef,
     cooked::{

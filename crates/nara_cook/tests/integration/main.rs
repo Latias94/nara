@@ -1,5 +1,5 @@
 #![cfg(all(
-    any(feature = "2d", feature = "3d"),
+    feature = "delivery",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 
@@ -15,23 +15,35 @@ mod delivery_material_uv;
 mod geometry_cook;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod heightfield_delivery;
+#[cfg(all(feature = "2d", any(target_os = "linux", target_os = "macos", windows)))]
+mod import_2d_pipeline;
 #[cfg(feature = "baozi-importer")]
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod import_cache_sharing;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod mobile_textures;
+#[cfg(any(feature = "2d", feature = "3d"))]
 mod preview_dependencies;
+#[cfg(all(
+    feature = "delivery",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+mod sprite_delivery;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod tier2_material_delivery;
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 use std::{
     thread,
     time::{Duration, Instant},
 };
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 use nara_app::App;
+#[cfg(any(feature = "2d", feature = "3d"))]
 use nara_asset::AssetStates;
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 fn update_until(
     app: &mut App,
     delta: Option<Duration>,
@@ -39,6 +51,7 @@ fn update_until(
     description: &str,
     mut ready: impl FnMut(&App) -> bool,
 ) {
+    let mut delay = Duration::from_millis(1);
     let deadline = Instant::now() + timeout;
     loop {
         match delta {
@@ -55,10 +68,12 @@ fn update_until(
             app.world().get_resource::<AssetStates>()
         );
         // The app observes external filesystem batches and worker results on its next update.
-        thread::sleep(Duration::from_millis(2));
+        thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = Duration::from_millis(2);
     }
 }
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 #[test]
 fn source_inspection_skips_binary_leaf_but_cook_still_validates_it() {
     use nara_cook::{

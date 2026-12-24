@@ -19,7 +19,6 @@ use nara_net::{
 use nara_reflect::Schema;
 
 #[cfg(feature = "ecs")]
-#[path = "replication/retirement.rs"]
 mod retirement;
 
 const SESSION: NetSessionId = NetSessionId(42);

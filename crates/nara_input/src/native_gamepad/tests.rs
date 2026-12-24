@@ -215,7 +215,10 @@ fn native_evdev_preserves_button_edges_through_disconnect() {
     let mut selected = None;
     let mut routed = false;
     let mut observed = Vec::new();
+    let mut delay = Duration::ZERO;
     while Instant::now() < deadline {
+        std::thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = (delay + Duration::from_millis(1)).min(Duration::from_millis(2));
         app.step_fixed(Duration::from_millis(16)).unwrap();
         let devices = app.world().resource::<GamepadDevices>();
         assert!(devices.is_available());
@@ -227,11 +230,11 @@ fn native_evdev_preserves_button_edges_through_disconnect() {
                 .map(|device| (device.id(), device.token()));
         }
         let Some((id, token)) = &selected else {
-            std::thread::sleep(Duration::from_millis(8));
             continue;
         };
         let mut assign = false;
         for input in messages.read(app.world().resource::<Messages<GamepadInput>>()) {
+            delay = Duration::ZERO;
             if *id != input.gamepad {
                 continue;
             }
@@ -291,7 +294,6 @@ fn native_evdev_preserves_button_edges_through_disconnect() {
                 )
                 .unwrap();
         }
-        std::thread::sleep(Duration::from_millis(8));
     }
     panic!(
         "evdev gamepad {name:?} did not complete the sequence, ID {selected:?}, edges {observed:?}"

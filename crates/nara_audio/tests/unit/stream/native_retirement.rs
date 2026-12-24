@@ -122,7 +122,7 @@ fn decoder_panic_survives_a_subsequent_seek() {
     while handle.state() == PlaybackState::Playing {
         assert!(Instant::now() < deadline, "decoder panic was not reported");
         sound.process(&mut out, 1.0 / 8_000.0, &info);
-        thread::sleep(Duration::from_millis(1));
+        thread::yield_now();
     }
     assert!(sound.finished());
     assert_eq!(handle.state(), PlaybackState::Failed);
@@ -149,7 +149,7 @@ fn reaper_releases_exited_workers_while_another_decoder_is_live() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Arc::strong_count(&completed) != 1 {
         assert!(Instant::now() < deadline, "completed decoder was retained");
-        thread::sleep(Duration::from_millis(1));
+        thread::yield_now();
     }
     assert!(!stalled.exited.load(Ordering::Acquire));
     drop(unblock);

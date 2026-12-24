@@ -2135,6 +2135,7 @@ mod hot_reload {
     }
 
     fn drive_until(app: &mut App, complete: impl Fn(&World) -> bool) {
+        let mut delay = Duration::from_millis(1);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             app.update_with_delta(Duration::ZERO).unwrap();
@@ -2142,7 +2143,8 @@ mod hot_reload {
                 return;
             }
             assert!(Instant::now() < deadline, "the scene reload did not finish");
-            thread::sleep(Duration::from_millis(5));
+            thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+            delay = Duration::from_millis(2);
         }
     }
 

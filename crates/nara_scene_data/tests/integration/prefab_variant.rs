@@ -1,4 +1,3 @@
-#![cfg(feature = "authoring")]
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::ComponentSchemaCatalog;
 use nara_scene_data::authoring::{
@@ -9,9 +8,7 @@ use nara_scene_data::authoring::{
 };
 use uuid::Uuid;
 
-#[path = "prefab_variant/migration.rs"]
 mod migration;
-#[path = "prefab_variant/reconcile.rs"]
 mod reconcile;
 
 fn asset(i: u128) -> AssetId {

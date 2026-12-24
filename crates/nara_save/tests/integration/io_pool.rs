@@ -1,5 +1,3 @@
-#![cfg(any(unix, windows))]
-
 use nara_app::tasks::{IoTaskPool, TaskPoolBuilder, block_on, poll_once};
 use nara_reflect::Schema;
 use nara_save::{SaveManagerConfig, SaveSlotKey, SaveStore, manager::DesktopSaveSlot};
@@ -48,7 +46,7 @@ fn blocking_saves_progress_with_every_io_worker_occupied() {
                     .env(THREADS, count)
                     .args([
                         "--exact",
-                        "blocking_saves_progress_with_every_io_worker_occupied"
+                        "io_pool::blocking_saves_progress_with_every_io_worker_occupied"
                     ])
                     .status()
                     .unwrap()
@@ -131,6 +129,20 @@ impl SaveBackend for AsyncLoad {
 
 #[test]
 fn nested_async_load_rejects_queued_writes_on_a_single_worker() {
+    // Other integration tests can initialize the global pool with a different size.
+    const CHILD: &str = "NARA_TEST_SAVE_SINGLE_WORKER";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "io_pool::nested_async_load_rejects_queued_writes_on_a_single_worker",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let pool = IoTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
     assert_eq!(pool.thread_num(), 1);
     for case in 0..4 {

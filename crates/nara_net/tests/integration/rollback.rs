@@ -1,5 +1,3 @@
-#![cfg(feature = "rollback")]
-
 use std::time::Duration;
 
 use nara_app::{App, CoreStage, FixedEventLog, FixedTime, FrameIntent, NextState, RealTime, State};
@@ -20,9 +18,7 @@ use nara_net::{
 };
 use nara_reflect::Schema;
 
-#[path = "rollback/boundaries.rs"]
 mod boundaries;
-#[path = "rollback/transactions.rs"]
 mod transactions;
 
 const LOCAL: InputSeatId = InputSeatId::PRIMARY;
@@ -551,5 +547,4 @@ fn delayed_inputs_start_neutral_and_queue_memory_advances_with_the_window() {
         matches!(queue.input(REMOTE, NetTick(25)), Some(RollbackInput::Predicted(input)) if input == &held(REMOTE, "move"))
     );
 }
-#[path = "rollback/wire.rs"]
 mod wire;

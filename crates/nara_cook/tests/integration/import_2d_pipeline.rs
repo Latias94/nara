@@ -1,5 +1,3 @@
-#![cfg(all(feature = "2d", any(target_os = "linux", target_os = "macos", windows)))]
-
 use std::{fs, path::Path, time::Duration};
 
 use nara_asset::{

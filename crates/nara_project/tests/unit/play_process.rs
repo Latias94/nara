@@ -373,7 +373,11 @@ fn descendant_helper() {
 
 fn hold_for_supervisor() {
     // Simulate a child that stays alive until the supervisor terminates it.
-    thread::sleep(Duration::from_secs(30));
+    // Keep the child alive across spurious wakes, with a finite orphan watchdog.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        thread::park_timeout(remaining);
+    }
 }
 
 fn helper_arguments(name: &str) -> [OsString; 5] {

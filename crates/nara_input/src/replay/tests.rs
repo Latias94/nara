@@ -2,6 +2,9 @@ use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet};
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut};
 
 mod app;
+#[path = "../../tests/support/replay.rs"]
+mod support;
+use support::*;
 
 use crate::{
     ActionBinding, ActionMap, ActionMaps, ButtonTransitionPhase, InputEdge, InputEdgeKind,
@@ -9,111 +12,6 @@ use crate::{
 };
 
 use super::*;
-
-#[derive(Default, Resource)]
-struct Score(u32);
-
-fn digest(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
-    let mut bytes = [0; 32];
-    bytes[..4].copy_from_slice(&world.resource::<Score>().0.to_le_bytes());
-    Ok(ReplayObservation::digest_only(bytes))
-}
-
-fn fixture() -> App {
-    let mut app = App::new();
-    app.add_plugins((InputPlugin, FixedInputReplayPlugin))
-        .unwrap();
-    app.init_resource::<Score>().unwrap();
-    app.insert_resource(ActionMaps::new(
-        ActionMap::from_bindings([ActionBinding::key(
-            ActionId::new("fire").unwrap(),
-            KeyCode::Space,
-        )])
-        .unwrap(),
-    ))
-    .unwrap();
-    app.add_systems(
-        CoreStage::FixedUpdate,
-        (|input: Res<FixedActionState>, mut score: ResMut<Score>| {
-            score.0 += u32::from(input.button("fire"));
-            score.0 += u32::from(input.just_pressed("fire")) * 10;
-        })
-        .in_set(FixedUpdateSet::Simulate),
-    )
-    .unwrap();
-    app
-}
-
-fn edit(app: &mut App) -> nara_ecs::Mut<'_, FixedInputReplay> {
-    app.world_mut().unwrap().resource_mut::<FixedInputReplay>()
-}
-
-fn send_space(app: &mut App, phase: ButtonTransitionPhase) {
-    app.world_mut()
-        .unwrap()
-        .write_message(InputEdge::primary(InputEdgeKind::Key {
-            key: KeyCode::Space,
-            phase,
-        }))
-        .unwrap();
-}
-
-fn sample_log() -> ReplayLog {
-    let mut app = fixture();
-    edit(&mut app)
-        .start_recording_with_metadata(
-            digest,
-            ReplayMetadata {
-                seed: Some(31),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    for _ in 0..4 {
-        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
-    }
-    edit(&mut app).finish_recording().unwrap()
-}
-
-#[test]
-fn log_constructors_and_validation_require_the_current_version() {
-    assert_eq!(
-        ReplayLog::default().schema_version,
-        REPLAY_LOG_SCHEMA_VERSION
-    );
-    assert_eq!(ReplayLog::new().schema_version, REPLAY_LOG_SCHEMA_VERSION);
-    let mut log = sample_log();
-    for version in [0, 99] {
-        log.schema_version = version;
-        #[cfg(feature = "serde")]
-        assert!(serde_json::to_vec(&log).is_err());
-        assert_eq!(
-            log.validate(),
-            Err(ReplayError::UnsupportedSchemaVersion(version))
-        );
-        assert_eq!(
-            log.compare(&log).status,
-            ReplayVerificationStatus::InvalidLog
-        );
-    }
-}
-
-#[cfg(feature = "serde")]
-#[test]
-fn log_json_requires_an_explicit_supported_schema_version() {
-    let log = sample_log();
-    let json = serde_json::to_value(&log).unwrap();
-    assert_eq!(json["schema_version"], 1);
-    assert_eq!(serde_json::from_value::<ReplayLog>(json).unwrap(), log);
-    for invalid in [
-        r#"{"ticks":[]}"#,
-        r#"{"schema_version":0,"ticks":[]}"#,
-        r#"{"ticks":[],"schema_version":99}"#,
-    ] {
-        let error = serde_json::from_str::<ReplayLog>(invalid).unwrap_err();
-        assert!(error.to_string().contains("schema_version"));
-    }
-}
 
 #[test]
 fn comparison_reports_the_first_difference_and_tick_counts() {
@@ -299,33 +197,6 @@ fn postcard_round_trips_single_multi_and_mixed_frame_logs() {
 }
 
 #[test]
-fn compares_each_provenance_field_independently_of_the_simulation() {
-    let mut expected = sample_log();
-    expected
-        .set_metadata(ReplayMetadata {
-            seed: Some(42),
-            scene_fingerprint: Some("scene-a".into()),
-            cook_fingerprint: Some("cook-a".into()),
-            ..ReplayMetadata::default()
-        })
-        .unwrap();
-    let metadata = ReplayMetadata {
-        seed: Some(21),
-        scene_fingerprint: Some("scene-b".into()),
-        cook_fingerprint: None,
-        ..ReplayMetadata::default()
-    };
-    let report = expected.compare(&expected.clone().with_metadata(metadata.clone()).unwrap());
-    assert_eq!(report.status, ReplayVerificationStatus::Matched);
-    assert_eq!(
-        report.metadata_mismatches,
-        ["seed", "scene_fingerprint", "cook_fingerprint"]
-    );
-    assert_eq!(&report.expected_metadata, expected.metadata());
-    assert_eq!(report.actual_metadata, metadata);
-}
-
-#[test]
 fn invalid_baseline_has_no_actual_observations() {
     let mut log = sample_log();
     log.ticks.remove(1);
@@ -336,41 +207,6 @@ fn invalid_baseline_has_no_actual_observations() {
     assert_eq!(report.actual_tick_count, 0);
     assert!(report.metadata_mismatches.is_empty());
     assert_eq!(report.divergence.unwrap().tick, Some(2));
-}
-
-#[cfg(feature = "serde")]
-#[test]
-fn json_object_can_omit_provenance_and_rejects_bare_tick_arrays() {
-    let log = sample_log();
-    let json = serde_json::json!({"schema_version": 1, "ticks": log.ticks()});
-    let decoded: ReplayLog = serde_json::from_value(json).unwrap();
-    assert_eq!(decoded.ticks(), log.ticks());
-    assert_eq!(decoded.metadata(), &ReplayMetadata::default());
-    assert!(serde_json::from_value::<ReplayLog>(serde_json::json!(log.ticks())).is_err());
-}
-
-#[test]
-fn playback_reports_incomplete_matched_and_exhausted_sessions() {
-    let expected = sample_log();
-    let mut app = fixture();
-    edit(&mut app)
-        .start_playback(expected.clone(), digest)
-        .unwrap();
-    let report = |app: &App| {
-        app.world()
-            .resource::<FixedInputReplay>()
-            .verification_report(expected.metadata().clone())
-            .unwrap()
-    };
-    assert_eq!(report(&app).status, ReplayVerificationStatus::Incomplete);
-    for _ in expected.ticks() {
-        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
-    }
-    assert_eq!(report(&app), expected.compare(&expected));
-    assert!(app.step_fixed(FixedTime::DEFAULT_TIMESTEP).is_err());
-    let report = report(&app);
-    assert_eq!(report.status, ReplayVerificationStatus::Exhausted);
-    assert_eq!(report.divergence.unwrap().tick, Some(5));
 }
 
 #[test]
@@ -440,135 +276,6 @@ fn live_playback_detects_causal_mismatch_even_when_digests_match() {
             ..
         })
     ));
-}
-
-#[test]
-fn fixed_replay_reproduces_held_actions_edges_and_checksums() {
-    let tick = Duration::from_millis(16);
-    let mut recorder = fixture();
-    edit(&mut recorder).start_recording(digest);
-    for phase in [
-        Some(ButtonTransitionPhase::Pressed),
-        None,
-        Some(ButtonTransitionPhase::Released),
-    ] {
-        if let Some(phase) = phase {
-            send_space(&mut recorder, phase);
-        }
-        recorder.step_fixed(tick).unwrap();
-    }
-    assert_eq!(recorder.world().resource::<Score>().0, 12);
-    let log = edit(&mut recorder).finish_recording().unwrap();
-    assert_eq!(log.ticks().len(), 3);
-    #[cfg(feature = "serde")]
-    let log: ReplayLog = serde_json::from_str(&serde_json::to_string(&log).unwrap()).unwrap();
-
-    let mut playback = fixture();
-    edit(&mut playback)
-        .start_playback(log.clone(), digest)
-        .unwrap();
-    for _ in 0..3 {
-        playback.step_fixed(tick).unwrap();
-    }
-    assert_eq!(playback.world().resource::<Score>().0, 12);
-    assert_eq!(
-        playback
-            .world()
-            .resource::<FixedInputReplay>()
-            .playback_progress(),
-        Some((3, 3))
-    );
-
-    let mut different = fixture();
-    different.insert_resource(Score(1)).unwrap();
-    edit(&mut different).start_playback(log, digest).unwrap();
-    assert!(different.step_fixed(tick).is_err());
-    assert!(matches!(
-        different.world().resource::<FixedInputReplay>().error(),
-        Some(ReplayError::Diverged { tick: 1, .. })
-    ));
-}
-
-#[test]
-fn fixed_replay_restores_native_vectors_and_incomplete_hold_progress() {
-    use crate::{ActionMapBuilder, ActionMapLimits, Axis2dBinding, MouseAxis, RadialDeadZone};
-    use nara_core::{ByteLimit, Vec2};
-
-    fn replay_app() -> App {
-        let mut app = App::new();
-        app.add_plugins((InputPlugin, FixedInputReplayPlugin))
-            .unwrap();
-        app
-    }
-
-    fn vector_and_hold_digest(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
-        let inputs = world.resource::<FixedActionState>();
-        let vector = inputs.axis_2d("look");
-        let mut digest = [0; 32];
-        digest[..4].copy_from_slice(&vector.x.to_le_bytes());
-        digest[4..8].copy_from_slice(&vector.y.to_le_bytes());
-        digest[8..12].copy_from_slice(&inputs.trigger_progress("hold").to_le_bytes());
-        digest[12] = u8::from(inputs.just_pressed("hold"));
-        Ok(ReplayObservation::digest_only(digest))
-    }
-
-    let mut builder = ActionMapBuilder::new(ActionMapLimits::default());
-    builder
-        .declare_context(ActionContext::gameplay(), true)
-        .unwrap();
-    builder
-        .bind(
-            ActionBinding::key(ActionId::new("hold").unwrap(), KeyCode::Space)
-                .with_hold(Duration::from_millis(32)),
-        )
-        .unwrap();
-    builder
-        .bind_axis_2d(
-            ActionId::new("look").unwrap(),
-            Axis2dBinding::MouseMotion {
-                x: MouseAxis::X,
-                y: MouseAxis::Y,
-                dead_zone: RadialDeadZone::NONE,
-            },
-        )
-        .unwrap();
-    let map = ActionMap::new(
-        builder.compile().unwrap().into_bindings(),
-        ByteLimit::new(ActionMap::required_state_bytes()).unwrap(),
-    )
-    .unwrap();
-    let mut recorder = replay_app();
-    recorder.insert_resource(ActionMaps::new(map)).unwrap();
-    edit(&mut recorder).start_recording(vector_and_hold_digest);
-    send_space(&mut recorder, ButtonTransitionPhase::Pressed);
-    let step = Duration::from_millis(16);
-    recorder.step_fixed(step).unwrap();
-    recorder
-        .world_mut()
-        .unwrap()
-        .write_message(InputEdge::primary(InputEdgeKind::MouseMotion {
-            pointer: crate::InputPointerId::PRIMARY,
-            delta: Vec2::new(0.75, -0.25),
-        }))
-        .unwrap();
-    recorder.step_fixed(step).unwrap();
-    let input = recorder.world().resource::<FixedActionState>();
-    assert_eq!(input.axis_2d("look"), Vec2::new(0.75, -0.25));
-    assert_eq!(input.trigger_progress("hold"), 0.5);
-    recorder.step_fixed(step).unwrap();
-    let log = edit(&mut recorder).finish_recording().unwrap();
-    assert_eq!(log.ticks()[2].digest[12], 1);
-    #[cfg(feature = "serde")]
-    let log: ReplayLog = serde_json::from_str(&serde_json::to_string(&log).unwrap()).unwrap();
-
-    let mut playback = replay_app();
-    edit(&mut playback)
-        .start_playback(log, vector_and_hold_digest)
-        .unwrap();
-    for _ in 0..3 {
-        playback.step_fixed(step).unwrap();
-    }
-    assert_eq!(edit(&mut playback).playback_progress(), Some((3, 3)));
 }
 
 #[test]
@@ -707,59 +414,6 @@ fn replay_rejects_a_tick_with_more_than_the_edge_limit() {
     );
 }
 
-#[test]
-fn stop_playback_clears_buffered_replay_actions() {
-    let mut recorder = fixture();
-    edit(&mut recorder).start_recording(digest);
-    send_space(&mut recorder, ButtonTransitionPhase::Pressed);
-    recorder.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
-    recorder.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
-    let log = edit(&mut recorder).finish_recording().unwrap();
-
-    // Baseline: without stopping playback, the buffered press survives into tick 2.
-    let mut baseline = fixture();
-    baseline
-        .insert_resource(
-            crate::ActionBuffer::default().with_window("fire", FixedTime::DEFAULT_TIMESTEP * 4),
-        )
-        .unwrap();
-    edit(&mut baseline)
-        .start_playback(log.clone(), digest)
-        .unwrap();
-    baseline.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
-    baseline.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
-    assert!(
-        baseline
-            .world_mut()
-            .unwrap()
-            .resource_mut::<crate::ActionBuffer>()
-            .consume("fire")
-    );
-
-    // Stopping playback after tick 1 must clear replay-buffered presses on the next fixed tick.
-    let mut playback = fixture();
-    playback
-        .insert_resource(
-            crate::ActionBuffer::default().with_window("fire", FixedTime::DEFAULT_TIMESTEP * 4),
-        )
-        .unwrap();
-    edit(&mut playback).start_playback(log, digest).unwrap();
-    playback.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
-
-    let world = playback.world_mut().unwrap();
-    world.resource_scope(|world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
-        let mut fixed = world.resource_mut::<FixedActionState>();
-        replay.stop(&mut fixed);
-    });
-    playback.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
-    assert!(
-        !playback
-            .world_mut()
-            .unwrap()
-            .resource_mut::<crate::ActionBuffer>()
-            .consume("fire")
-    );
-}
 #[cfg(feature = "serde")]
 #[test]
 fn fixed_vectors_canonicalize_signed_zero_on_both_axes() {

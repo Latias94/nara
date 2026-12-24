@@ -212,6 +212,7 @@ fn native_atomic_saves_publish_one_revision_per_distinct_raw_payload() {
         }
         // A distinct write after each rename burst ensures a fresh watcher batch is processed.
         fs::write(&sentinel_path, [revision as u8]).unwrap();
+        let mut delay = Duration::from_millis(1);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             app.update_with_delta(Duration::ZERO).unwrap();
@@ -231,7 +232,8 @@ fn native_atomic_saves_publish_one_revision_per_distinct_raw_payload() {
                 break;
             }
             assert!(Instant::now() < deadline, "atomic save was not observed");
-            thread::sleep(Duration::from_millis(4));
+            thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+            delay = Duration::from_millis(2);
         }
     }
     let events = app.world().resource::<AssetEvents>();

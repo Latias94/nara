@@ -25,11 +25,20 @@ fn managed_peer() {
         fixed_tick: 100,
         ..Default::default()
     };
+    let mut idle_since = Instant::now();
+    let mut delay = Duration::from_millis(1);
     loop {
         let Some(frame) = peer.try_recv().unwrap() else {
-            thread::sleep(Duration::from_millis(2));
+            assert!(
+                idle_since.elapsed() < Duration::from_secs(60),
+                "managed peer idle"
+            );
+            thread::park_timeout(delay);
+            delay = Duration::from_millis(2);
             continue;
         };
+        idle_since = Instant::now();
+        delay = Duration::from_millis(1);
         if frame.topic == TOPIC_CONTROL {
             let request = DevControlRequest::from_frame(&frame).unwrap();
             let event = match request.command {
@@ -326,9 +335,13 @@ fn pending_run_and_sync_serve_fast_controls_and_never_restore_stopped_games() {
             .expect("worker");
         let wait_for = |file: &str| {
             let start = Instant::now();
+            let mut delay = Duration::from_millis(1);
             while !root.path().join(file).exists() {
                 assert!(start.elapsed() < Duration::from_secs(4), "{file}");
-                thread::sleep(Duration::from_millis(5));
+                thread::park_timeout(
+                    delay.min(Duration::from_secs(4).saturating_sub(start.elapsed())),
+                );
+                delay = Duration::from_millis(2);
             }
         };
         if !race {
@@ -373,9 +386,14 @@ fn pending_run_and_sync_serve_fast_controls_and_never_restore_stopped_games() {
         assert!(fast(&mut session, "nara_events", json!({}))["events"].is_array());
         assert!(start.elapsed() < Duration::from_secs(2));
         if race {
+            // Leave the completed response queued until after the stop call.
+            let mut delay = Duration::from_millis(1);
             while !job.handle.is_finished() {
                 assert!(start.elapsed() < Duration::from_secs(4));
-                thread::sleep(Duration::from_millis(5));
+                thread::park_timeout(
+                    delay.min(Duration::from_secs(4).saturating_sub(start.elapsed())),
+                );
+                delay = Duration::from_millis(2);
             }
         }
         assert_eq!(

@@ -1,5 +1,3 @@
-#![cfg(feature = "runtime")]
-
 use nara_core::{AssetId, EntityUuid};
 use nara_scene::{
     ChunkCoord2d, ChunkEntityState, PartitionChunkLedger, PartitionLedgerError,

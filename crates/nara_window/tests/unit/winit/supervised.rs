@@ -79,6 +79,36 @@ fn pump(session: &mut WinitSession) -> WinitRunProgress {
     })
 }
 
+// The loopback transport is nonblocking. Yield to the reader first, then
+// back off while continuing to pump the session within its original budget.
+fn wait_for_io(deadline: Instant) -> impl FnMut() {
+    let mut delay = Duration::ZERO;
+    move || {
+        if delay.is_zero() {
+            thread::yield_now();
+        } else {
+            thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+        }
+        delay = (delay + Duration::from_millis(1)).min(Duration::from_millis(2));
+    }
+}
+
+fn send_when_writable(mut send: impl FnMut() -> io::Result<u64>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut wait = wait_for_io(deadline);
+    loop {
+        match send() {
+            Ok(_) => return,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                wait()
+            }
+            result => panic!("flood disconnected the channel: {result:?}"),
+        }
+    }
+}
+
 fn receive(
     host: &mut DevChannelHost,
     session: &mut WinitSession,
@@ -87,6 +117,7 @@ fn receive(
     mut matches: impl FnMut(&DevChannelFrame) -> bool,
 ) -> DevChannelFrame {
     let start = Instant::now();
+    let mut wait = wait_for_io(start + Duration::from_secs(5));
     loop {
         let progress = pump(session);
         protocol.advance(session, progress, hooks).unwrap();
@@ -99,7 +130,7 @@ fn receive(
             start.elapsed() < Duration::from_secs(5),
             "no matching channel frame"
         );
-        thread::sleep(Duration::from_millis(1));
+        wait();
     }
 }
 
@@ -414,18 +445,20 @@ fn authenticated_disconnect_retires_the_session_even_before_readiness() {
         ))
         .unwrap();
     let start = Instant::now();
+    let mut wait = wait_for_io(start + Duration::from_secs(5));
     while host.try_recv().unwrap().is_none() {
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "peer did not authenticate"
         );
-        thread::sleep(Duration::from_millis(1));
+        wait();
     }
     drop(host);
     let mut protocol = PlayProtocol::new(Some(&client));
     let mut hooks = TestHooks::default();
     let mut session = session();
     let start = Instant::now();
+    let mut wait = wait_for_io(start + Duration::from_secs(5));
     while !session.is_retired() {
         let progress = pump(&mut session);
         protocol
@@ -435,7 +468,7 @@ fn authenticated_disconnect_retires_the_session_even_before_readiness() {
             start.elapsed() < Duration::from_secs(5),
             "session did not retire"
         );
-        thread::sleep(Duration::from_millis(1));
+        wait();
     }
     assert_eq!(hooks.announced, 0);
     assert_eq!(session.runtime().state(), RuntimeState::Stopped);
@@ -472,32 +505,8 @@ fn saturated_telemetry_and_plugin_lanes_leave_runtime_controls_available() {
         for _ in 0..16 {
             for topic in [TOPIC_TELEMETRY, "test.flood"] {
                 let frame = DevChannelFrame::event(topic, DevFrameEncoding::Binary, vec![42; 512]);
-                let deadline = Instant::now() + Duration::from_secs(2);
-                loop {
-                    match client.sender().send_frame(frame.clone()) {
-                        Ok(_) => break,
-                        Err(error)
-                            if error.kind() == io::ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        result => panic!("flood disconnected the channel: {result:?}"),
-                    }
-                }
-                let deadline = Instant::now() + Duration::from_secs(2);
-                loop {
-                    match host.send_frame(frame.clone()) {
-                        Ok(_) => break,
-                        Err(error)
-                            if error.kind() == io::ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        result => panic!("host flood disconnected the channel: {result:?}"),
-                    }
-                }
+                send_when_writable(|| client.sender().send_frame(frame.clone()));
+                send_when_writable(|| host.send_frame(frame.clone()));
             }
         }
         client.flush(Duration::from_secs(1)).unwrap();
@@ -574,9 +583,10 @@ fn hook_io_errors_propagate_without_becoming_a_disconnect() {
         io::ErrorKind::BrokenPipe
     );
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut wait = wait_for_io(deadline);
     while !host.is_connected().unwrap() {
         assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(1));
+        wait();
     }
     host.send_frame(DevChannelFrame::event(
         "test.hook",
@@ -594,7 +604,7 @@ fn hook_io_errors_propagate_without_becoming_a_disconnect() {
             break;
         }
         assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(1));
+        wait();
     }
     assert!(protocol.channel.is_some());
 }

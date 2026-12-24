@@ -8,7 +8,11 @@ use std::{
 };
 
 fn hang() -> ! {
-    thread::sleep(Duration::from_secs(60));
+    // Keep the child alive across spurious wakes, with a finite orphan watchdog.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        thread::park_timeout(remaining);
+    }
     std::process::exit(99)
 }
 fn main() {

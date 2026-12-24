@@ -1,5 +1,3 @@
-#![cfg(feature = "runtime")]
-
 use nara_asset::{
     AssetEvents, AssetProductRef, AssetServer, AssetStates, Assets, Handle, TextureRef,
     allocate_anonymous_handle,

@@ -563,7 +563,7 @@ fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
                 Instant::now() < deadline,
                 "partition cycle {cycle} did not settle to Ready"
             );
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         };
         assert_ne!(Some(current), previous);
         previous = Some(current);

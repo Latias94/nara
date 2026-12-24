@@ -31,6 +31,7 @@ fn meta(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn until(app: &mut App, condition: impl Fn(&App) -> bool) {
+    let mut delay = Duration::from_millis(1);
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         app.update_with_delta(Duration::ZERO).unwrap();
@@ -42,7 +43,8 @@ fn until(app: &mut App, condition: impl Fn(&App) -> bool) {
             "{:?}",
             app.world().resource::<AssetStates>()
         );
-        thread::sleep(Duration::from_millis(3));
+        thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = Duration::from_millis(2);
     }
 }
 

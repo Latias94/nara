@@ -1,8 +1,6 @@
 //! The review's one-tick acceleration reproduction and the feature-off startup guard.
-#![cfg(feature = "rollback")]
 
 #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
-#[path = "nav_review/boundaries.rs"]
 mod boundaries;
 
 #[cfg(any(not(feature = "nav-2d"), not(feature = "nav-3d")))]

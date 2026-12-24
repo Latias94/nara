@@ -1,5 +1,4 @@
 //! Night Relay-style fixed navigation and a host-updated follow camera in the same world.
-#![cfg(all(feature = "rollback", feature = "nav-2d", feature = "physics-2d"))]
 
 use std::{
     collections::BTreeMap,

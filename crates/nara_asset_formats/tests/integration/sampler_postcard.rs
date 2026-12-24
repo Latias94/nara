@@ -1,5 +1,3 @@
-#![cfg(feature = "serde")]
-
 use nara_asset_formats::image::{AnisotropyClamp, SamplerDescriptor};
 
 #[test]

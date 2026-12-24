@@ -139,6 +139,7 @@ fn wait_for(
     description: &str,
     ready: impl Fn(&App, &AssetState) -> bool,
 ) -> Result<(), Box<dyn Error>> {
+    let mut delay = Duration::from_millis(1);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         app.update_with_delta(Duration::ZERO)?;
@@ -150,7 +151,8 @@ fn wait_for(
             Instant::now() < deadline,
             "timed out waiting for {description}: {state:?}"
         );
-        thread::sleep(Duration::from_millis(10));
+        thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = Duration::from_millis(2);
     }
 }
 

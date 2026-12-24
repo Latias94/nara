@@ -1146,6 +1146,7 @@ fn watcher_prepares_on_io_workers_and_discards_superseded_outcomes() {
                 format!(r#"(id: "{ENTRY}", importer: "{IMPORTER}", settings: ())"#),
             )
             .unwrap();
+            let mut delay = Duration::from_millis(1);
             let deadline = Instant::now() + Duration::from_secs(5);
             while !crate::watch::project_inputs_pending(
                 app.world(),
@@ -1157,7 +1158,8 @@ fn watcher_prepares_on_io_workers_and_discards_superseded_outcomes() {
                     Instant::now() < deadline,
                     "the next watcher batch was not accepted"
                 );
-                thread::sleep(Duration::from_millis(2));
+                thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+                delay = Duration::from_millis(2);
             }
         }
         release_worker.send(()).unwrap();

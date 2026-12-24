@@ -441,6 +441,7 @@ fn native_mixed_dpi_geometry_controls_and_retirement() {
             .env("NARA_WINIT_GEOMETRY_CHILD", "1")
             .spawn()
             .unwrap();
+        let mut delay = Duration::from_millis(1);
         let deadline = Instant::now() + Duration::from_secs(35);
         loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -454,7 +455,10 @@ fn native_mixed_dpi_geometry_controls_and_retirement() {
                     "native geometry child hung; watchdog terminated it; native retirement is unproven"
                 );
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::park_timeout(
+                delay.min(deadline.saturating_duration_since(Instant::now())),
+            );
+            delay = Duration::from_millis(2);
         }
     }
     let move_failed = Rc::new(Cell::new(false));

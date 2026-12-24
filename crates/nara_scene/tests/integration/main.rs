@@ -12,6 +12,8 @@ mod dynamic_map;
 mod hot_reload_impact;
 #[cfg(feature = "cook")]
 mod migration;
+#[cfg(feature = "runtime")]
+mod partition_2d_large_map;
 mod pool;
 #[cfg(feature = "authoring")]
 mod prefab;

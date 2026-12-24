@@ -151,10 +151,12 @@ fn ignore_file_edits_request_a_full_project_catalogue_scan() {
 }
 
 fn wait_for_change(watcher: &AssetWatcher) -> notify::Result<()> {
+    let mut delay = Duration::from_millis(1);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !watcher.take_changed()? {
         assert!(Instant::now() < deadline, "missing asset notification");
-        thread::sleep(Duration::from_millis(5));
+        thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = Duration::from_millis(2);
     }
     Ok(())
 }
