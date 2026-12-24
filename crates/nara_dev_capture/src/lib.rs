@@ -23,6 +23,7 @@ pub use {
     aovs::*,
     contact_sheet::*,
     snapshot::FrozenCaptureSnapshot,
+    som::multi_mesh_instance_address,
     why::{classify_black_screen, diagnose_why_invisible},
 };
 

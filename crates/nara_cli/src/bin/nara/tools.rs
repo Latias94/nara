@@ -3,7 +3,13 @@ use probe::{
     PROBE_PROTOCOL_VERSION, PROBE_WORKER_SUBCOMMAND, ProbeLimits, ProbeRequest, ProbeStatus,
 };
 
-pub(super) fn probe_asset(project: &Path, path: &str, ram: Option<u64>, plan: bool) -> Outcome {
+pub(super) fn probe_asset(
+    project: &Path,
+    path: &str,
+    ram: Option<u64>,
+    plan: bool,
+    target_height: Option<f32>,
+) -> Outcome {
     let mut limits = ProbeLimits::default();
     if let Some(bytes) = ram {
         limits.max_worker_ram_bytes = bytes;
@@ -36,8 +42,7 @@ pub(super) fn probe_asset(project: &Path, path: &str, ram: Option<u64>, plan: bo
     );
     let mut data = json!(probe);
     if plan {
-        data["plan"] =
-            json!({"status":"preview","applied":false,"detected_kind":probe.detected_kind});
+        data["plan"] = probe::build_asset_plan(&probe, target_height);
     }
     let mut report = Report::new(data);
     report.failure = match probe.status {
@@ -63,6 +68,24 @@ pub(super) fn probe_asset(project: &Path, path: &str, ram: Option<u64>, plan: bo
         );
     }
     Ok(report)
+}
+
+pub(super) fn run_sprite_action(
+    project: &Path,
+    action: &str,
+    options: args::SpriteOptions,
+) -> Outcome {
+    let data = json!({
+        "project": project, "action": action, "options": options,
+        "applied": false, "status": "unavailable",
+    });
+    Ok(Report::new(data)
+        .with(vec![Diagnostic::error(
+            "nara.asset.sprite_unavailable",
+            "asset",
+            "sprite tools integration pending Track 2 merge",
+        )])
+        .failed(FailureKind::Tool))
 }
 
 pub(super) fn explain(code: &str) -> Outcome {

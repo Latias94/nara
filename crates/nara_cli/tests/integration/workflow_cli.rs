@@ -112,7 +112,7 @@ fn locked_export_requires_a_lockfile_and_only_unlocked_creates_it() {
     fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
     fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = 'lock-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'lock-fixture'\n",
+        "[workspace]\n[package]\nname = 'lock-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'lock-fixture'\n",
     )
     .unwrap();
     fs::write(
@@ -201,7 +201,7 @@ fn web_export_rejects_missing_startup_before_publishing() {
     let target = fixture_target("workflow-web-export");
     fs::create_dir(root.join("assets")).unwrap();
     fs::create_dir(root.join("src")).unwrap();
-    fs::write(root.join("Cargo.toml"), "[package]\nname = 'web-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'web-fixture'\n[dependencies]\nwasm-bindgen = '=0.2.130'\n").unwrap();
+    fs::write(root.join("Cargo.toml"), "[workspace]\n[package]\nname = 'web-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'web-fixture'\n[dependencies]\nwasm-bindgen = '=0.2.130'\n").unwrap();
     fs::write(
         root.join("nara.toml"),
         "[project]\nname = 'Web Fixture'\nversion = '0.1.0'\n[delivery]\n",
@@ -292,7 +292,7 @@ fn run_uses_source_features_and_force_export_bypasses_a_warm_cache() {
     fs::create_dir(root.join("assets")).unwrap();
     fs::create_dir(root.join("src")).unwrap();
     fs::write(root.join("Cargo.toml"),
-        "[package]\nname = 'cli-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'cli-fixture'\n\
+        "[workspace]\n[package]\nname = 'cli-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'cli-fixture'\n\
          [features]\ndefault = ['unexpected']\nunexpected = []\ndesktop = []\nsource = []\nhot-reload = []\n",
     ).unwrap();
     fs::write(

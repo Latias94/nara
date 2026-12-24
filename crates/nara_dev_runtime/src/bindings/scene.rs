@@ -182,6 +182,15 @@ fn observe(
         let mut item =
             json!({"entity":label(w,e),"entity_uuid":uuid,"name":name,"scene_instance":scene});
         if q.view == ObserveView::Entities {
+            #[cfg(feature = "render-data")]
+            if let Some(multi) = w.get::<nara_render_data::MultiMesh3d>(e) {
+                item["multi_mesh"] = json!({
+                    "instance_count": multi.instances.as_slice().len(),
+                    "instance_revision": multi.instances.revision(),
+                    "scene_instance": scene,
+                    "entity_uuid": uuid,
+                });
+            }
             if let Some(t) = w.get::<Transform>(e) {
                 item["transform"] = json!(t.matrix().to_cols_array())
             }

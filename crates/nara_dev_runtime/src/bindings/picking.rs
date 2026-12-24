@@ -83,8 +83,8 @@ fn sightline(w: &World, q: &SightlineQuery) -> Result<SightlineReport, String> {
             screen_pos: projected.map(|p| p.0),
             in_frustum,
             clear: sightline_is_clear(in_frustum, blocker.is_some()),
-            blocker_entity: blocker.map(|(e, _)| label(w, e)),
-            blocker_distance: blocker.map(|(_, d)| d),
+            blocker_entity: blocker.map(|(e, _, _)| label(w, e)),
+            blocker_distance: blocker.map(|(_, d, _)| d),
         })
     };
     let body_points = BODY_SAMPLE_FRACTIONS
@@ -132,13 +132,18 @@ fn sightline(w: &World, q: &SightlineQuery) -> Result<SightlineReport, String> {
     feature = "render-data",
     any(feature = "physics-3d", feature = "picking-3d")
 ))]
+type RayHit = (nara_ecs::Entity, f32, Option<(usize, u64)>);
+#[cfg(all(
+    feature = "render-data",
+    any(feature = "physics-3d", feature = "picking-3d")
+))]
 fn raycast(
     w: &World,
     camera: nara_ecs::Entity,
     ray: nara_core::Ray3d,
     max: f32,
     exclude: nara_ecs::Entity,
-) -> Result<Option<(nara_ecs::Entity, f32)>, String> {
+) -> Result<Option<RayHit>, String> {
     let eye = ray.origin();
     let direction = ray.direction();
     let layers = w
@@ -158,7 +163,7 @@ fn raycast(
             && w.get::<nara_render_data::RenderLayers>(e)
                 .is_none_or(|l| layers.intersects(*l))
     };
-    let mut nearest = None;
+    let mut nearest: Option<RayHit> = None;
     let mut available = false;
     #[cfg(feature = "physics-3d")]
     if let Some(physics) = w.get_resource::<nara_physics3d::PhysicsWorld3d>() {
@@ -166,7 +171,7 @@ fn raycast(
         nearest = physics
             .cast_ray_with_predicate(eye, direction, max, Default::default(), visible)
             .map_err(|e| e.to_string())?
-            .map(|h| (h.entity, h.distance));
+            .map(|h| (h.entity, h.distance, None));
     }
     #[cfg(feature = "picking-3d")]
     {
@@ -183,13 +188,37 @@ fn raycast(
                 if visible(sprite.entity)
                     && layers.intersects(sprite.render_layers)
                     && let Some(hit) = sprite.intersect_ray(ray, max)
-                    && hit.distance <= nearest.map_or(max, |(_, d)| d)
+                    && hit.distance <= nearest.map_or(max, |(_, d, _)| d)
                 {
-                    nearest = Some((sprite.entity, hit.distance));
+                    nearest = Some((sprite.entity, hit.distance, None));
                 }
             }
         }
         for e in entities(w) {
+            if let Some(multi) = w.get::<nara_render_data::MultiMesh3d>(e) {
+                available = true;
+                if visible(e)
+                    && layers.intersects(
+                        w.get::<nara_render_data::RenderLayers>(e)
+                            .copied()
+                            .unwrap_or(multi.layers.into()),
+                    )
+                    && let Some(pose) = super::camera_why::pose(w, e)
+                    && let Some(hit) = nara_picking::picking3d::cast_multi_mesh_3d(
+                        w,
+                        e,
+                        nara_core::Affine3A::from_mat4(pose),
+                        ray,
+                        nearest.map_or(max, |h| h.1),
+                    )
+                {
+                    nearest = Some((
+                        e,
+                        hit.distance,
+                        hit.instance_index.zip(hit.instance_revision),
+                    ));
+                }
+            }
             let Some(slot) = w.get::<nara_render_data::Mesh3d>(e) else {
                 continue;
             };
@@ -241,8 +270,8 @@ fn raycast(
                     continue;
                 }
                 let distance = ac.dot(q) / det;
-                if distance >= 0. && distance <= nearest.map_or(max, |(_, d)| d) {
-                    nearest = Some((e, distance));
+                if distance >= 0. && distance <= nearest.map_or(max, |(_, d, _)| d) {
+                    nearest = Some((e, distance, None));
                 }
             }
         }
@@ -301,11 +330,13 @@ fn pick(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveR
                     .mapping_3d(m, v)
                     .and_then(|mapping| mapping.ray_range(clip))
                     .ok_or("invalid camera ray")?;
-                let Some((e, distance)) = raycast(w, camera, ray, far.unwrap_or(f32::MAX), camera)?
+                let Some((e, distance, instance)) =
+                    raycast(w, camera, ray, far.unwrap_or(f32::MAX), camera)?
                 else {
                     continue;
                 };
-                hits.push(json!({"dimension":3,"entity":label(w,e),"camera":label(w,camera),"distance":distance,"position":pos}));
+                let hit = json!({"dimension":3,"entity":label(w,e),"camera":label(w,camera),"distance":distance,"position":pos});
+                hits.push(addressed(w, s, e, instance, hit)?);
             }
         }
         let total = hits.len();
@@ -331,8 +362,15 @@ fn pick(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveR
             let pick = event.pick();
             let pos = pick.logical_position.to_array();
             if q.filter.pick_screen_pos.is_none_or(|p| p == pos) {
-                hits.push(json!({"dimension":3,"entity":label(w,pick.hit.entity),"camera":label(w,pick.camera),
-        "position":pos,"event":format!("{event:?}").split('(').next()}))
+                let hit = json!({
+                    "dimension": 3,
+                    "entity": label(w, pick.hit.entity),
+                    "camera": label(w, pick.camera),
+                    "position": pos,
+                    "event": format!("{event:?}").split('(').next(),
+                });
+                let instance = pick.hit.instance_index.zip(pick.hit.instance_revision);
+                hits.push(addressed(w, s, pick.hit.entity, instance, hit)?);
             }
         }
     }
@@ -346,4 +384,33 @@ fn pick(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveR
         hits.len(),
         json!({"recent_pointer_events":hits}),
     ))
+}
+
+#[cfg(feature = "picking-3d")]
+fn addressed(
+    w: &World,
+    s: SessionSampleStamp,
+    e: nara_ecs::Entity,
+    instance: Option<(usize, u64)>,
+    hit: Value,
+) -> Result<Value, String> {
+    #[cfg(not(feature = "scene"))]
+    let _ = (w, s, e, instance);
+    #[cfg(feature = "scene")]
+    if let Some((index, revision)) = instance
+        && let Some(address) = w
+            .get_resource::<nara_scene::SceneManager>()
+            .and_then(|m| m.address_of(w, e))
+    {
+        let mut hit = hit;
+        hit["instance_address"] = json!(MultiMeshInstanceAddress {
+            session_epoch: s.session_epoch,
+            scene_instance: address.instance.raw(),
+            entity_uuid: address.entity.to_string(),
+            instance_index: u32::try_from(index).map_err(|_| "instance index overflow")?,
+            instance_revision: revision,
+        });
+        return Ok(hit);
+    }
+    Ok(hit)
 }

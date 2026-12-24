@@ -18,3 +18,6 @@ mod project_tools;
 mod spatial_inspection;
 #[cfg(feature = "workflow")]
 mod starter;
+
+#[cfg(feature = "delivery")]
+mod model_placement;

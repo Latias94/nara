@@ -1996,3 +1996,109 @@ fn readonly_assets_scenes_and_unavailable_commands_enforce_honest_contracts() {
         "nara.asset.transaction_unavailable"
     );
 }
+
+#[test]
+fn asset_plan_projects_nested_model_without_writing_to_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    project(root, "");
+    fs::write(
+        root.join("assets/prop.gltf"),
+        serde_json::json!({
+        "asset":{"version":"2.0"},"nodes":[{"children":[1],"translation":[3,-2,5]},
+        {"mesh":0,"matrix":[2,0,0,0,0,1,0,0,0,0,1,0,1,2,3,1]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+        "accessors":[{"count":3,"type":"VEC3","min":[0,1,0],"max":[2,5,2]}]})
+        .to_string(),
+    )
+    .unwrap();
+    let before = directory_contents(root);
+    let out = cli(root)
+        .args([
+            "asset",
+            "plan",
+            "prop.gltf",
+            "--target-height",
+            "2",
+            "--max-ram-mb",
+            "512",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let report = payload(&out, true);
+    let plan = &report["plan"];
+    assert_eq!(plan["status"], "plan");
+    assert_eq!(plan["applied"], false);
+    assert_eq!(
+        report["model"]["recommended_placement"]["uniform_scale"],
+        1.0
+    );
+    assert_eq!(
+        report["model"]["rest_bounds"],
+        serde_json::json!([[4., 1., 8.], [8., 5., 10.]])
+    );
+    assert_eq!(
+        plan["placement"]["pivot_offset"],
+        serde_json::json!([-3., -0.5, -4.5])
+    );
+    assert_eq!(
+        plan["placement"]["fitted_max"],
+        serde_json::json!([1., 2., 0.5])
+    );
+    assert_eq!(
+        plan["recommended_import_settings"]["scale_policy"],
+        "FitHeight"
+    );
+    assert!(!plan["hygiene_warnings"].as_array().unwrap().is_empty());
+    for invalid in ["0", "NaN", "inf"] {
+        assert_eq!(
+            cli(root)
+                .args(["asset", "plan", "prop.gltf", "--target-height", invalid])
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    assert_eq!(before, directory_contents(root));
+}
+
+#[test]
+fn sprite_flags_reach_only_the_sprite_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    project(root, "");
+    let before = directory_contents(root);
+    for (action, flags, field, n) in [
+        (
+            "sprite-slice",
+            "--cols 3 --rows 5 --cell-width 16 --cell-height 32 --alpha-islands",
+            "rows",
+            5,
+        ),
+        (
+            "sprite-atlas",
+            "--padding 0 --extrude 2 --max-size 1024 --allow-rotation",
+            "max_size",
+            1024,
+        ),
+    ] {
+        let out = cli(root)
+            .args(["asset", action, "sprites.png"])
+            .args(flags.split_whitespace())
+            .args(["--dry-run", "--output", "atlas.png", "--json"])
+            .output()
+            .unwrap();
+        let report = payload(&out, false);
+        assert_eq!(report["options"][field], n, "{report}");
+        assert_eq!(report["options"]["output"], "atlas.png");
+        assert_eq!(report["options"]["dry_run"], true);
+        assert_eq!(
+            report["diagnostics"][0]["message"],
+            "sprite tools integration pending Track 2 merge"
+        );
+    }
+    assert_eq!(before, directory_contents(root));
+}
