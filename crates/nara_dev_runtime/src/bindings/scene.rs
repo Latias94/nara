@@ -214,11 +214,11 @@ fn observe(
                             }
                         } else {
                             fields.push(json!({
-                                "path":path,"value":v,"field_version":patch::version(w,stamp,e,&d.component,&path)
+                                "path":path,"value":v,"field_version":patch::version(w,e,&d.component,&path)
                             }));
                         }
                     }
-                    components.push(json!({"component":id,"fields":fields,"field_version":patch::version(w,stamp,e,&d.component,"")}));
+                    components.push(json!({"component":id,"fields":fields,"field_version":patch::version(w,e,&d.component,"")}));
                 }
             }
             if components.is_empty() {

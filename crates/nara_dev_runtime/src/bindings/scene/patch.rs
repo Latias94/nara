@@ -34,13 +34,7 @@ fn live_stamp(stamp: SessionSampleStamp) -> LiveSampleStamp {
         sample_phase: phase(stamp.sample_phase.unwrap_or(SessionSamplePhase::PostFixed)),
     }
 }
-pub(super) fn version(
-    w: &mut World,
-    stamp: SessionSampleStamp,
-    e: Entity,
-    component: &ComponentTypeId,
-    path: &str,
-) -> u64 {
+pub(super) fn version(w: &World, e: Entity, component: &ComponentTypeId, path: &str) -> u64 {
     let Some(address) = w
         .get_resource::<SceneManager>()
         .and_then(|m| m.address_of(w, e))
@@ -48,7 +42,7 @@ pub(super) fn version(
         return 0;
     };
     let Ok(path) = field(path) else { return 0 };
-    read(w, live_stamp(stamp), address, component, &path).map_or(0, |(_, v)| v)
+    live_field_version(w, address, component, &path)
 }
 fn phase(p: SessionSamplePhase) -> SamplePhase {
     match p {
@@ -263,6 +257,10 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
                 Err(FieldRevertError::SessionMismatch) => {
                     r.status = Status::SessionMismatch;
                     return Err(FieldRevertError::SessionMismatch.to_string());
+                }
+                Err(e @ (FieldRevertError::Expired | FieldRevertError::OperationNotFound)) => {
+                    r.status = Status::NotFoundOrExpired;
+                    return Err(e.to_string());
                 }
                 Err(e) => return Err(e.to_string()),
             }
