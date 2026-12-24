@@ -1,0 +1,207 @@
+//! Straight-alpha linear sRGB compositing. Geometry and gradient coordinates
+//! are in pixels, with the top-left pixel centered at (0.5, 0.5).
+use crate::{Field2d, TextureGenError as Error, TileDomain, WrapMode, pack::image, sdf};
+use nara_asset::image::{ImageAsset, ImageColorSpace};
+use nara_core::{Color, Vec2};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendMode2d {
+    Normal,
+    Multiply,
+    Add,
+    Screen,
+    Overlay,
+    Max,
+    Min,
+}
+
+impl BlendMode2d {
+    /// Source-over. The blend function applies only where both layers contribute.
+    pub fn blend(self, dst: Color, src: Color) -> Color {
+        let s = src.a.clamp(0., 1.);
+        let d = dst.a.clamp(0., 1.);
+        if s == 0. {
+            return dst;
+        }
+        let alpha = s + d * (1. - s);
+        let channel = |a: f32, b: f32| {
+            let overlap = match self {
+                Self::Normal => b,
+                Self::Multiply => a * b,
+                Self::Add => (a + b).min(1.),
+                Self::Screen => a + b - a * b,
+                Self::Overlay if a <= 0.5 => 2. * a * b,
+                Self::Overlay => 1. - 2. * (1. - a) * (1. - b),
+                Self::Max => a.max(b),
+                Self::Min => a.min(b),
+            };
+            (s * (1. - d) * b + s * d * overlap + (1. - s) * d * a) / alpha
+        };
+        Color::rgba(
+            channel(dst.r, src.r),
+            channel(dst.g, src.g),
+            channel(dst.b, src.b),
+            alpha,
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct Canvas2d {
+    pub(crate) domain: TileDomain,
+    pixels: Vec<Color>,
+}
+
+impl Canvas2d {
+    pub fn new(width: u32, height: u32) -> Result<Self, Error> {
+        let domain = TileDomain::new(width, height, WrapMode::Clamp)?;
+        Ok(Self {
+            domain,
+            pixels: domain.filled(Color::TRANSPARENT)?,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.domain.width()
+    }
+
+    pub fn height(&self) -> u32 {
+        self.domain.height()
+    }
+
+    pub fn pixels(&self) -> &[Color] {
+        &self.pixels
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [Color] {
+        &mut self.pixels
+    }
+
+    pub fn fill_color(&mut self, color: Color) {
+        self.pixels.fill(color);
+    }
+
+    /// Replace each pixel, visiting integer pixel indices in row-major order.
+    pub fn fill_fn(&mut self, mut f: impl FnMut(u32, u32) -> Color) {
+        let width = self.width();
+        for (i, p) in self.pixels.iter_mut().enumerate() {
+            *p = f(i as u32 % width, i as u32 / width);
+        }
+    }
+
+    fn gradient(&mut self, a: Color, b: Color, parameter: impl Fn(Vec2) -> f32) {
+        self.fill_fn(|x, y| {
+            let t = parameter(center(x, y)).clamp(0., 1.);
+            let mix = |a: f32, b: f32| a * (1. - t) + b * t;
+            Color::rgba(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b), mix(a.a, b.a))
+        });
+    }
+
+    pub fn fill_gradient_linear(&mut self, start: Vec2, end: Vec2, a: Color, b: Color) {
+        let axis = end - start;
+        let len = axis.length_squared().max(f32::MIN_POSITIVE);
+        self.gradient(a, b, |p| (p - start).dot(axis) / len);
+    }
+
+    pub fn fill_gradient_radial(&mut self, origin: Vec2, radius: f32, a: Color, b: Color) {
+        self.gradient(a, b, |p| {
+            (p - origin).length() / radius.max(f32::MIN_POSITIVE)
+        });
+    }
+
+    pub fn fill_from_field(
+        &mut self,
+        field: &Field2d,
+        mut ramp_fn: impl FnMut(f32) -> Color,
+    ) -> Result<(), Error> {
+        self.domain.check_size(field.domain(WrapMode::Clamp))?;
+        for (p, &v) in self.pixels.iter_mut().zip(field.values()) {
+            *p = ramp_fn(v);
+        }
+        Ok(())
+    }
+
+    pub fn apply_palette_map(&mut self, mut palette: impl FnMut(Color) -> Color) {
+        for p in &mut self.pixels {
+            *p = palette(*p);
+        }
+    }
+
+    pub fn blend_layer(
+        &mut self,
+        layer: &Self,
+        mode: BlendMode2d,
+        opacity: f32,
+    ) -> Result<(), Error> {
+        self.domain.check_size(layer.domain)?;
+        for (p, &src) in self.pixels.iter_mut().zip(&layer.pixels) {
+            *p = mode.blend(
+                *p,
+                Color {
+                    a: src.a * opacity.clamp(0., 1.),
+                    ..src
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Composite a signed distance field in pixels with one-pixel antialiasing.
+    pub fn stamp_sdf_mask(
+        &mut self,
+        field: &Field2d,
+        color: Color,
+        mode: BlendMode2d,
+    ) -> Result<(), Error> {
+        self.domain.check_size(field.domain(WrapMode::Clamp))?;
+        for (p, &d) in self.pixels.iter_mut().zip(field.values()) {
+            *p = mode.blend(*p, covered(color, d));
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self, min: Vec2, max: Vec2, color: Color, distance: impl Fn(Vec2) -> f32) {
+        let w = self.width();
+        for y in min.y.floor() as u32..(max.y.ceil() as u32).min(self.height()) {
+            for x in min.x.floor() as u32..(max.x.ceil() as u32).min(w) {
+                let p = &mut self.pixels[(y * w + x) as usize];
+                *p = BlendMode2d::Normal.blend(*p, covered(color, distance(center(x, y))));
+            }
+        }
+    }
+
+    pub fn draw_rect(&mut self, min: Vec2, max: Vec2, color: Color) {
+        self.draw(min, max, color, |p| {
+            sdf::sd_box(p - (max + min) * 0.5, (max - min) * 0.5)
+        });
+    }
+
+    pub fn draw_disc(&mut self, origin: Vec2, radius: f32, color: Color) {
+        let r = Vec2::splat(radius);
+        self.draw(origin - r, origin + r, color, |p| {
+            sdf::sd_circle(p - origin, radius)
+        });
+    }
+
+    pub fn draw_line_aa(&mut self, a: Vec2, b: Vec2, width: f32, color: Color) {
+        let r = Vec2::splat(width * 0.5);
+        self.draw(a.min(b) - r, a.max(b) + r, color, |p| {
+            sdf::sd_capsule(p, a, b, width * 0.5)
+        });
+    }
+
+    pub fn into_image_asset(self, color_space: ImageColorSpace) -> Result<ImageAsset, Error> {
+        image(self.domain, color_space, |i| self.pixels[i])
+    }
+}
+
+fn center(x: u32, y: u32) -> Vec2 {
+    Vec2::new(x as f32 + 0.5, y as f32 + 0.5)
+}
+
+fn covered(color: Color, d: f32) -> Color {
+    Color {
+        a: color.a * sdf::coverage(d, 1.),
+        ..color
+    }
+}
