@@ -38,6 +38,13 @@ mod native_ui;
 mod overlay;
 #[cfg(feature = "runtime")]
 mod surface;
+#[cfg(feature = "ui-inspect")]
+pub mod ui_inspect;
+#[cfg(feature = "ui-inspect")]
+pub use ui_inspect::{
+    dispatch_synthetic_click, dispatch_synthetic_key, inspect_all_surfaces, inspect_surface,
+    observe_ui_summary, ui_hit_test,
+};
 #[cfg(feature = "runtime")]
 mod ui_overlay;
 #[cfg(feature = "runtime")]

@@ -47,10 +47,14 @@ impl FretOverlay {
                 && self.kind.owns(surface.mode)
                 && record.world.is_none_or(|view| {
                     record.world_input_revision == surface.world_input_revision
-                        && view.layout_revision == surface.document.layout_revision()
+                        && view.layout_revision == surface.document.settled_layout_revision()
                         && visible_views.contains(&view.view)
                 })
             {
+                #[cfg(feature = "ui-inspect")]
+                {
+                    surface.inspected_frame = Some((target, stamp, record.layout_revision));
+                }
                 if let Some(window) = window {
                     surface.presented = Some(UiPresentation {
                         window,
@@ -168,9 +172,12 @@ impl RenderPresentationHook for FretOverlay {
 
     fn on_image_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
         self.retire_unused_pass_states(Some(frame.target().logical_id()));
-        if matches!(self.kind, OverlayKind::World) {
+        if matches!(self.kind, OverlayKind::World) || cfg!(feature = "ui-inspect") {
             self.publish(frame);
-        } else if let Some(hud) = world.get_resource::<ProjectedWorldHud>() {
+        }
+        if matches!(self.kind, OverlayKind::Screen)
+            && let Some(hud) = world.get_resource::<ProjectedWorldHud>()
+        {
             hud.present(frame.target().logical_id(), hud.capture(frame));
         }
     }
@@ -182,6 +189,17 @@ impl RenderPresentationHook for FretOverlay {
         stamp: Option<RenderPresentationStamp>,
     ) {
         self.retire_target_pass_states(RenderTarget::Image(image));
+        #[cfg(feature = "ui-inspect")]
+        for surface in self.surfaces.borrow_mut().values_mut() {
+            if surface
+                .inspected_frame
+                .is_some_and(|(target, published, _)| {
+                    target == RenderTarget::Image(image) && stamp.is_none_or(|s| s == published)
+                })
+            {
+                surface.inspected_frame = None;
+            }
+        }
         if matches!(self.kind, OverlayKind::Screen)
             && let Some(hud) = world.get_resource::<ProjectedWorldHud>()
         {

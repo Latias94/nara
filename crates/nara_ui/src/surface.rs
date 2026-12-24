@@ -32,6 +32,11 @@ use crate::{
 pub struct UiId(pub(crate) u64);
 
 impl UiId {
+    /// Numeric identity used by inspection reports and input receipts.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
     pub(crate) fn allocate() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
@@ -169,6 +174,11 @@ pub struct Ui {
 }
 
 impl Ui {
+    /// Returns the currently mounted surfaces in ascending identity order.
+    pub fn surface_ids(&self) -> Vec<UiId> {
+        self.surfaces.borrow().keys().copied().collect()
+    }
+
     /// Registers a validated fallback font on every mounted document and all future mounts.
     pub fn register_fallback_font(&mut self, font: FontFace) {
         if self
@@ -230,6 +240,8 @@ impl Ui {
                 world_entity: None,
                 world: WorldSurfaceSettings::default(),
                 presented: None,
+                #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
+                inspected_frame: None,
                 #[cfg(feature = "wgpu")]
                 world_presented: BTreeMap::new(),
                 #[cfg(feature = "wgpu")]
@@ -413,6 +425,10 @@ impl Ui {
             surface.invalidate_world_input();
             surface.mode = mode;
             surface.presented = None;
+            #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
+            {
+                surface.inspected_frame = None;
+            }
             #[cfg(feature = "wgpu")]
             {
                 surface.screen_owner = None;
@@ -489,6 +505,8 @@ pub(crate) struct Surface {
     world_entity: Option<Entity>,
     pub(crate) world: WorldSurfaceSettings,
     pub(crate) presented: Option<UiPresentation>,
+    #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
+    pub(crate) inspected_frame: Option<(RenderTarget, RenderPresentationStamp, u64)>,
     #[cfg(feature = "wgpu")]
     pub(crate) world_presented: BTreeMap<WindowId, WorldTargetPresentation>,
     #[cfg(feature = "wgpu")]
@@ -514,6 +532,26 @@ pub(crate) struct Surface {
         fret_core::NodeId,
         nara_window::WindowImeClient,
     )>,
+}
+
+#[cfg(feature = "ui-inspect")]
+impl Surface {
+    pub(crate) fn inspection_presentation(&self) -> (Option<u64>, bool) {
+        #[cfg(feature = "wgpu")]
+        if self.document.has_consumed_extraction() {
+            let frame = self.inspected_frame.filter(|(target, stamp, _)| {
+                matches!(target, RenderTarget::Image(_))
+                    || self
+                        .presented
+                        .is_some_and(|p| p.frame_index == stamp.frame_index)
+            });
+            return (
+                frame.map(|(_, stamp, _)| stamp.frame_index),
+                frame.is_none_or(|(_, _, rev)| rev != self.document.layout_revision()),
+            );
+        }
+        (None, false)
+    }
 }
 
 #[cfg(feature = "wgpu")]
@@ -683,7 +721,7 @@ impl Surface {
         let mut views = presented
             .views
             .iter()
-            .filter(|view| view.layout_revision == self.document.layout_revision());
+            .filter(|view| view.layout_revision == self.document.settled_layout_revision());
         self.world_focus
             .and_then(|(_, id)| views.clone().find(|view| view.view.id == id))
             .or_else(|| views.next())
@@ -705,7 +743,7 @@ impl Surface {
         }
         presented.views.iter().find(|candidate| {
             candidate.view.id == view
-                && candidate.layout_revision == self.document.layout_revision()
+                && candidate.layout_revision == self.document.settled_layout_revision()
         })
     }
 }
