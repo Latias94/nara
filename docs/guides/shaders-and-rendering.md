@@ -36,10 +36,14 @@ and image detail. Use `ShaderMaterial3d` for custom hooks. Both physics plugins 
 
 ## Material hooks
 
-Save this as `beacon.3d.wesl`. Nara provides the hook structs
-and the `material_parameters` binding. Omit any hook that should keep its stock behavior.
+Save this as `beacon.3d.wesl`. Nara provides the hook input and output structs. Declare the
+uniform in the file so Cook and inline compilation can reflect the same layout. Omit any
+hook that should keep its stock behavior.
 
 ```wesl
+struct MaterialParameters { glow: f32 }
+@group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
+
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let phase = input.time_seconds * 2.0 + input.instance_custom.x;
     let offset = input.world_normal * (0.04 * sin(phase));
@@ -61,6 +65,20 @@ Set a conservative `vertex_bounds_padding` in meters. `surface_override` changes
 inputs to shading. `lighting_custom` changes the shaded RGB. Use `FullPbr` for all stock maps,
 `LeanPbr` for the common five maps, or `UnlitCustom` for base color and emissive.
 
+Save the matching `beacon.3d.wesl.meta` beside the shader. Use a unique, stable asset ID.
+
+```ron
+AssetMeta(
+    id: "0193a100-1111-7000-8000-000000000006",
+    importer: "nara.shader-3d",
+    settings: (tier: LeanPbr, vertex_bounds_padding: 0.05),
+)
+```
+
+Cook accepts `features`, `tier`, `vertex_bounds_padding` and `uses_scene_color` in settings.
+It passes `None` for the parameter layout. Use `None` inline too. Passing `Some(layout)` would
+generate a second uniform. The Rust derive below packs values for the reflected fields.
+
 `compile_material_3d_wesl` is a development and authoring API. Enable `shader-authoring` or
 `dev-3d` when compiling source WESL in a 3D build. Pass the file contents to `beacon` during
 setup, for example with `include_str!("beacon.3d.wesl")`. Shipping builds use `AssetServer` to
@@ -78,7 +96,7 @@ struct BeaconParams {
 fn beacon(world: &mut World, source: &str) -> Result<Entity, Box<dyn std::error::Error>> {
     let shader = compile_material_3d_wesl(
         WeslSource::new("beacon.3d.wesl", source),
-        Some(&BeaconParams::parameter_layout()?),
+        None,
         Material3dOptions {
             tier: MaterialLayoutTier::LeanPbr,
             vertex_bounds_padding: 0.05,

@@ -1,8 +1,15 @@
-//! Zero-corpus machine contract catalog (`nara find` & `nara explain`).
-//!
-//! Populated in full by Wave 100B Track 3 (`catalog/*`); this spine defines the stable query
-//! contract shared by `nara_cli` and `nara_project` MCP.
+//! Machine contracts shared by the CLI and MCP.
 
+mod actions;
+mod api;
+mod capabilities;
+mod cookbook;
+mod explain;
+mod fret;
+mod shaders;
+
+pub use api::extract_public_rust_items;
+pub use explain::{all_explain_codes, explain_code};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -78,56 +85,56 @@ pub struct ExplainEntry {
     pub doc_ref: String,
 }
 
-/// Queries the built-in machine-readable engine contract catalog.
+/// Queries canonical descriptors without reading the caller's project or executing its code.
 pub fn query_catalog(query: &FindQuery) -> Value {
     let topic = query.topic.unwrap_or(FindTopic::Api);
-    json!({
-        "topic": topic.as_str(),
-        "query": query.query,
-        "items": Vec::<Value>::new(),
-        "note": "Catalog spine ready; populated by Wave 100B contracts."
-    })
-}
-
-/// Looks up a human- and agent-readable explanation for a diagnostic code.
-pub fn explain_code(code: &str) -> Option<ExplainEntry> {
-    let _ = code;
-    None
-}
-
-/// Lists all documented diagnostic codes known to `nara explain`.
-pub fn all_explain_codes() -> Vec<ExplainEntry> {
-    Vec::new()
-}
-
-/// Stable Rust `syn`-based extractor returning top-level public item names from a Rust source file.
-pub fn extract_public_rust_items(source: &str) -> Result<Vec<String>, String> {
-    let parsed = syn::parse_file(source).map_err(|error| error.to_string())?;
-    let mut items = Vec::new();
-    for item in parsed.items {
-        match item {
-            syn::Item::Struct(s) if matches!(s.vis, syn::Visibility::Public(_)) => {
-                items.push(s.ident.to_string());
-            }
-            syn::Item::Enum(e) if matches!(e.vis, syn::Visibility::Public(_)) => {
-                items.push(e.ident.to_string());
-            }
-            syn::Item::Trait(t) if matches!(t.vis, syn::Visibility::Public(_)) => {
-                items.push(t.ident.to_string());
-            }
-            syn::Item::Fn(f) if matches!(f.vis, syn::Visibility::Public(_)) => {
-                items.push(f.sig.ident.to_string());
-            }
-            syn::Item::Type(t) if matches!(t.vis, syn::Visibility::Public(_)) => {
-                items.push(t.ident.to_string());
-            }
-            syn::Item::Const(c) if matches!(c.vis, syn::Visibility::Public(_)) => {
-                items.push(c.ident.to_string());
-            }
-            _ => {}
+    let needle = query
+        .query
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mut items = match topic {
+        FindTopic::Api | FindTopic::Prelude => api::items(topic),
+        FindTopic::Capabilities => capabilities::items(),
+        FindTopic::ShaderAbi => shaders::items(),
+        FindTopic::Fret => fret::items(),
+        FindTopic::Cookbook => cookbook::items(),
+        FindTopic::Actions => actions::items(),
+        FindTopic::Explain => all_explain_codes()
+            .into_iter()
+            .map(|entry| json!(entry))
+            .collect(),
+    };
+    if !needle.is_empty() {
+        if topic == FindTopic::Explain
+            && let Some(entry) = explain_code(query.query.as_deref().unwrap_or_default().trim())
+        {
+            items = vec![json!(entry)];
+        } else {
+            items.retain(|item| matches_query(item, &needle));
         }
+        // Exact identifiers win even when another entry mentions the requested item.
+        items.sort_by_key(|item| {
+            !["name", "id", "code", "suffix", "role"].iter().any(|key| {
+                item[*key]
+                    .as_str()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(&needle))
+            })
+        });
     }
-    items.sort_unstable();
-    items.dedup();
-    Ok(items)
+    let total = items.len();
+    items.truncate(query.limit.unwrap_or(total));
+    json!({"topic":topic.as_str(), "query":query.query, "total":total, "items":items})
+}
+
+fn matches_query(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::String(s) => s.to_ascii_lowercase().contains(needle),
+        Value::Array(a) => a.iter().any(|v| matches_query(v, needle)),
+        Value::Object(o) => o
+            .iter()
+            .any(|(k, v)| k.to_ascii_lowercase().contains(needle) || matches_query(v, needle)),
+        _ => false,
+    }
 }
