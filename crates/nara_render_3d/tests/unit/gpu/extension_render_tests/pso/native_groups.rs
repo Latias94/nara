@@ -65,6 +65,8 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
     let first = mesh_variant(format, false);
     let reflected = mesh_variant(format, true);
     let mut pipelines = Pipelines::new(gpu.device(), None);
+    let (finished, completion) = channel();
+    pipelines.redraw_waker = Some(Waker::from(Arc::new(CompileFinished(finished))));
     assert!(matches!(
         pipelines.ensure_group(
             material.clone(),
@@ -172,7 +174,9 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
             Instant::now() < deadline,
             "native prewarming did not finish"
         );
-        std::thread::sleep(Duration::from_millis(2));
+        completion
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("native prewarm compilation did not signal completion");
     }
 }
 

@@ -4,6 +4,12 @@
     not(target_family = "wasm")
 ))]
 mod compute_graph;
+#[cfg(feature = "wgpu")]
+mod compute_prereflected;
+#[cfg(all(feature = "wgpu", feature = "shader-reflect"))]
+mod compute_uniformity;
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+mod history_capacity;
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 mod persistent_fields;
 #[cfg(all(feature = "wgpu", feature = "runtime", not(target_family = "wasm")))]

@@ -1,7 +1,6 @@
 use modular_kit::*;
 use nara_world_3d::{modular_kit, terrain_brush};
 use terrain_brush::{TerrainBrushKind::*, *};
-#[path = "level_tools/fixtures.rs"]
 mod fixtures;
 use fixtures::*;
 

@@ -1,5 +1,3 @@
-#![cfg(all(feature = "render", not(target_family = "wasm")))]
-
 use std::sync::Arc;
 
 use nara_asset::{
@@ -21,9 +19,7 @@ use nara_world_3d::{
     WaterPlanarReflectionRig3d, plan_planar_reflection_view,
 };
 
-#[path = "clouds_reflection/support.rs"]
 mod support;
-#[path = "clouds_reflection/temporal.rs"]
 mod temporal;
 
 use support::*;

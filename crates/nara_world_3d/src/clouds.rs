@@ -28,7 +28,7 @@ use crate::gpu::{
 };
 mod authored;
 #[cfg(test)]
-#[path = "clouds/tests.rs"]
+#[path = "../tests/unit/clouds.rs"]
 mod tests;
 use authored::{AuthoredClouds, CloudIdentity, HeroUniform, MAX_HEROES, Weather};
 

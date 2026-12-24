@@ -8,6 +8,7 @@ mod camera_presentation;
 #[cfg(not(target_family = "wasm"))]
 #[path = "../common/mod.rs"]
 mod common;
+mod culling_rt_launch_criteria;
 #[cfg(not(target_arch = "wasm32"))]
 mod dynamic_reflection_probe;
 mod ergonomics;

@@ -6,10 +6,14 @@ mod clip;
 mod ergonomics;
 #[cfg(feature = "shader-reflect")]
 mod generation_workflow;
+#[cfg(feature = "sprite-source-hydration")]
+mod material_animation;
 #[cfg(feature = "material")]
 mod material_declaration;
 #[cfg(feature = "sprites")]
 mod mesh2d;
+#[cfg(feature = "sprites")]
+mod mesh2d_and_cached_shapes;
 #[cfg(all(
     feature = "wgpu",
     feature = "sprite-render",

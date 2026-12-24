@@ -1,5 +1,3 @@
-#![cfg(feature = "wgpu")]
-
 use nara_render_core::{
     ComputeBindingKind as Kind, ComputeBindingReflection as Binding,
     ComputeEntryReflection as Entry, ComputeStorageAccess,

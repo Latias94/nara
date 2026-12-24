@@ -488,7 +488,7 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
             Instant::now() < deadline,
             "the replacement PSO did not settle"
         );
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::yield_now();
     };
     assert!(
         runtime

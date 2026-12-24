@@ -378,7 +378,7 @@ fn headless_model_scene_colliders_work_without_render_3d_and_survive_reload_cycl
                 std::time::Instant::now() < deadline,
                 "timed out waiting for headless physics assets to settle"
             );
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
     };
 

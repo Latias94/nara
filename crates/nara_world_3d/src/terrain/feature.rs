@@ -48,6 +48,7 @@ mod uniforms;
 use clipmap::{TileCache, terrain_bounds, visible_tiles};
 
 #[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/terrain_gpu.rs"]
 mod gpu_tests;
 
 const TERRAIN_LABEL: &str = "nara_terrain3d";

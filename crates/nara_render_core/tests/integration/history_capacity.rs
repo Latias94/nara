@@ -1,5 +1,3 @@
-#![cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nara_core::{Color, Mat3, Mat4, RenderLayerMask, Vec3};

@@ -1,5 +1,3 @@
-#![cfg(all(feature = "wgpu", feature = "shader-reflect"))]
-
 use nara_render_core::gpu::{ComputePipelineSpec, WgpuRenderError};
 
 #[test]
