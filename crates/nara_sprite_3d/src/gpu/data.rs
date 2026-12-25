@@ -121,6 +121,7 @@ pub(super) struct Item {
     pub sprite: Sprite3d,
     pub normal: Option<Arc<ImageAsset>>,
     pub transform: GlobalTransform,
+    pub scale: Vec2,
     pub offset: Vec2,
     pub extent: Vec2,
 }
@@ -141,7 +142,7 @@ impl Item {
         }
     }
     pub fn radius(&self) -> f32 {
-        let scale = self.transform.scale().truncate().abs();
+        let scale = self.scale.abs();
         let size = match self.sprite.shadow_policy {
             Sprite3dShadowPolicy::ShadowProxy { size, y_offset } => {
                 size.abs() + Vec2::Y * y_offset.abs()
@@ -151,7 +152,7 @@ impl Item {
         (scale * size).element_sum()
     }
     fn shadow(&self, toward: Vec3) -> Option<Pose> {
-        let scale = crate::geometry::card_scale(&self.transform);
+        let scale = self.scale;
         let right = Vec3::Y.cross(toward).try_normalize().unwrap_or(Vec3::X) * scale.x.abs();
         let up = Vec3::Y * scale.y.abs();
         let (x, y, offset, extent) = match self.sprite.shadow_policy {

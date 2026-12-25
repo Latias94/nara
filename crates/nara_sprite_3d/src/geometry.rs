@@ -1,6 +1,6 @@
 use crate::*;
 use nara_core::{Vec2, Vec3};
-use nara_scene::spatial::GlobalTransform;
+use nara_scene::spatial::{GlobalTransform, Transform};
 use nara_sprite_anim::{SpriteFrameState, TextureRegion};
 
 fn horizontal(v: Vec3) -> Option<Vec3> {
@@ -54,18 +54,25 @@ pub(crate) struct Card<'a> {
     pub extent: Vec2,
 }
 
-// Global affine decomposition assigns reflections to X and loses the original local signs.
-// For upright cards, recover a reflected Y from the up axis, including sheared parents.
-pub(crate) fn card_scale(transform: &GlobalTransform) -> Vec2 {
-    let mut scale = transform.scale().truncate().abs();
-    if transform.affine().matrix3.determinant() < 0.0 {
-        if transform.up().y < 0.0 {
-            scale.y = -scale.y;
-        } else {
-            scale.x = -scale.x;
-        }
-    }
-    scale
+// Keep the transformed axis lengths (including parent scale), but take the
+// mirror signs from the authored card plane. The normal never flips a UV.
+pub(crate) fn card_scale(transform: &GlobalTransform, local: Option<&Transform>) -> Vec2 {
+    let basis = transform.affine().matrix3;
+    let lengths = Vec2::new(basis.x_axis.length(), basis.y_axis.length());
+    let signs = if let Some(local) = local {
+        local.scale.truncate()
+    } else if basis.x_axis.y == 0.
+        && basis.x_axis.z == 0.
+        && basis.y_axis.x == 0.
+        && basis.y_axis.z == 0.
+    {
+        // Global-only callers can supply a diagonal scale. For a rotated affine
+        // the mirror axes are ambiguous, so preserve its in-plane orientation.
+        Vec2::new(basis.x_axis.x, basis.y_axis.y)
+    } else {
+        Vec2::ONE
+    };
+    lengths * mirror(signs.x < 0., signs.y < 0.)
 }
 
 fn axes(
@@ -98,6 +105,7 @@ impl Sprite3d {
     pub(crate) fn resolve<'a>(
         &self,
         transform: &GlobalTransform,
+        scale: Vec2,
         toward: Vec3,
         directions: Option<&'a Sprite3dDirectionalSet>,
         frame: Option<&SpriteFrameState>,
@@ -112,7 +120,6 @@ impl Sprite3d {
             (_, Some(s)) => s.uv_rect,
             (_, None) => active.unwrap_or(self.uv_rect),
         };
-        let scale = card_scale(transform);
         let flip_x = self.flip_x ^ slice.is_some_and(|s| s.flip_x) ^ (scale.x < 0.0);
         let flip_y = self.flip_y ^ (scale.y < 0.0);
         let pivot = self.pivot.clamp(Vec2::splat(-0.5), Vec2::splat(0.5));
@@ -164,7 +171,13 @@ impl Sprite3d {
         frame: Option<&SpriteFrameState>,
     ) -> Option<Vec3> {
         let sprite = self.sanitized();
-        let card = sprite.resolve(transform, toward_view, directions, frame);
+        let card = sprite.resolve(
+            transform,
+            card_scale(transform, None),
+            toward_view,
+            directions,
+            frame,
+        );
         if let Some(socket) = card
             .slice
             .and_then(|s| s.sockets.iter().find(|p| p.name == name))

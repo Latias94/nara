@@ -390,12 +390,27 @@ pub(crate) fn check_volume_layouts(
 ) {
     use nara_render_3d::assert_webgpu_core_layout as check;
     let entries = layout_entries(checkerboard, inputs);
+    assert_eq!(
+        entries
+            .raymarch
+            .iter()
+            .filter(|entry| matches!(entry.ty, wgpu::BindingType::StorageTexture { .. }))
+            .count(),
+        VolumePass::STORAGE_TEXTURES as usize
+    );
     check(&format!("{name} raymarch"), &[&entries.raymarch]);
     check(&format!("{name} resolve"), &[&entries.resolve]);
     check(&format!("{name} composite"), &[&entries.composite]);
 }
 
 impl VolumePass {
+    // Raymarch writes both radiance and geometry, including for non-checkerboard views.
+    const STORAGE_TEXTURES: u32 = 2;
+
+    pub(crate) fn supported(caps: nara_render_core::gpu::GpuCapabilitiesSummary) -> bool {
+        caps.supports_compute_storage_textures_count(Self::STORAGE_TEXTURES)
+    }
+
     pub(crate) fn new<T: Pod>(
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         label: &'static str,

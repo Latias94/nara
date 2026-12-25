@@ -388,3 +388,28 @@ fn non_finite_authored_values_never_reach_instances_or_picks() {
         );
     }
 }
+
+#[test]
+fn extracted_cards_use_local_mirrors_under_a_rotated_parent() {
+    let mut world = World::new();
+    let id = RenderViewId::try_acquire().unwrap();
+    let frame = packet(world.spawn_empty().id(), id, image_target());
+    let parent = Transform::from_rotation_y(2.4);
+    let local = Transform::from_scale(Vec3::new(-1., 1., -1.));
+    let global = GlobalTransform::from_affine(parent.affine() * local.affine());
+    world.spawn((
+        crate::tests::sprite().with_facing_mode(crate::Sprite3dFacingMode::Fixed),
+        local,
+        global,
+        InheritedVisibility::VISIBLE,
+    ));
+    let mut feature = Sprite3dFeature::default();
+    feature.extract(&world, &[&frame]);
+    let quad = &feature.views[&id][0].quad;
+    assert!(quad.flip_x && !quad.flip_y);
+    assert!(
+        quad.right_half
+            .abs_diff_eq(parent.rotation * Vec3::X * 0.5, 1e-5)
+    );
+    assert!(quad.up_half.abs_diff_eq(Vec3::Y * 0.5, 1e-5));
+}

@@ -263,3 +263,48 @@ fn mean_water_bounds_preserve_rotated_rebased_edges_and_unbounded_oceans() {
     field.rebuild([], [body], EnvironmentFrame3d::default());
     assert!(field.sample_mean_water([0.0; 3]).is_some());
 }
+
+#[test]
+fn ocean_field_tracks_water_sampling_for_rebased_and_inherited_cameras() {
+    use nara_core::{Mat4, ViewMapping3d};
+    use nara_scene::spatial::OriginExempt;
+    let mut world = World::new();
+    world.spawn((
+        Water3d {
+            infinite_ocean: true,
+            ..Default::default()
+        },
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    let normal = world.spawn_empty().id();
+    let exempt = world.spawn(OriginExempt).id();
+    let mut feature = HydrologyFeature3d::default();
+    for (parent, is_exempt) in [(normal, false), (exempt, true)] {
+        let inherited = world
+            .spawn(nara_render_3d::PbrViewInheritance {
+                consumer: RenderViewId::try_acquire().unwrap(),
+                camera: parent,
+                override_fog: false,
+            })
+            .id();
+        for camera in [parent, inherited] {
+            for shift in [0., 1000.] {
+                let local_x = if is_exempt { 32. } else { 32. - shift };
+                let mapping =
+                    ViewMapping3d::new(Mat4::from_translation(-Vec3::X * local_x)).unwrap();
+                let frame = crate::gpu::test_frame(&world, [(camera, mapping)])
+                    .with_world_origin_offset([f64::from(shift), 0., 0.]);
+                feature.extract(&world, &[&frame]);
+                let mut metadata = ViewMetadata::default();
+                feature.publish_view_metadata(&frame.views()[0], &mut metadata);
+                let bounds = metadata
+                    .get::<WorldHydrologyFieldMetadata>()
+                    .unwrap()
+                    .bounds;
+                assert_eq!(bounds.min_xz, [-96., -128.]);
+                assert_eq!(bounds.extent_xz, [256., 256.]);
+            }
+        }
+    }
+}

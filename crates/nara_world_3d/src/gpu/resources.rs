@@ -8,7 +8,7 @@ use std::{
 
 use bytemuck::Pod;
 use nara_render_3d::RenderFeature3dPrepare;
-use nara_render_core::{Extent2d, gpu::WgpuRenderError};
+use nara_render_core::gpu::WgpuRenderError;
 
 pub(crate) fn immutable_buffer(
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
@@ -135,31 +135,6 @@ pub(crate) fn sampler_entry(binding: u32, sampler: &wgpu::Sampler) -> wgpu::Bind
     }
 }
 
-pub(crate) fn hdr_storage_image(
-    gpu: &mut RenderFeature3dPrepare<'_, '_>,
-    label: &str,
-    extent: Extent2d,
-    extra_usage: wgpu::TextureUsages,
-) -> wgpu::TextureView {
-    gpu.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: extent.width,
-            height: extent.height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::STORAGE_BINDING
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | extra_usage,
-        view_formats: &[],
-    })
-    .create_view(&Default::default())
-}
-
 pub(crate) fn uniform_buffer<T: Pod>(
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
     label: &str,
@@ -206,5 +181,74 @@ impl GpuInitialization {
             gpu.encoder()
                 .on_submitted_work_done(move || ready.store(true, Ordering::Release));
         }
+    }
+}
+
+// GL decides the texture target at allocation time. A view cannot change it.
+fn fallback_descriptors(
+    backend: wgpu::Backend,
+) -> [(
+    wgpu::TextureDescriptor<'static>,
+    wgpu::TextureViewDescriptor<'static>,
+); 2] {
+    use wgpu::TextureViewDimension::{D2, D2Array};
+    [
+        (D2, 1, wgpu::TextureUsages::TEXTURE_BINDING),
+        (
+            D2Array,
+            nara_render_core::gpu::gl_safe_d2_array_layers(backend, 1, 1, 1),
+            // Water still binds the current foam output when dispatch is skipped.
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        ),
+    ]
+    .map(|(dimension, layers, usage)| {
+        (
+            wgpu::TextureDescriptor {
+                label: Some("nara_world_empty_field"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage,
+                view_formats: &[],
+            },
+            wgpu::TextureViewDescriptor {
+                dimension: Some(dimension),
+                array_layer_count: Some(1),
+                ..Default::default()
+            },
+        )
+    })
+}
+
+pub(crate) fn fallback_views(
+    backend: wgpu::Backend,
+    mut allocate: impl FnMut(&wgpu::TextureDescriptor<'_>) -> wgpu::Texture,
+) -> [wgpu::TextureView; 2] {
+    fallback_descriptors(backend).map(|(texture, view)| allocate(&texture).create_view(&view))
+}
+
+#[test]
+fn fallback_views_use_distinct_physical_targets_on_gl() {
+    for (backend, layers) in [(wgpu::Backend::Gl, 2), (wgpu::Backend::Vulkan, 1)] {
+        let [(plane, plane_view), (array, array_view)] = fallback_descriptors(backend);
+        assert_eq!(plane.size.depth_or_array_layers, 1);
+        assert_eq!(plane_view.dimension, Some(wgpu::TextureViewDimension::D2));
+        assert_eq!(array.size.depth_or_array_layers, layers);
+        assert!(
+            array.usage.contains(
+                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING
+            )
+        );
+        assert_eq!(
+            array_view.dimension,
+            Some(wgpu::TextureViewDimension::D2Array)
+        );
+        assert_eq!(array_view.array_layer_count, Some(1));
     }
 }

@@ -193,12 +193,24 @@ impl Lens {
         if !d.mapped() {
             return Reason::NotSubmitted;
         }
-        let tint = d
-            .geometry
-            .triangles()
-            .flatten()
-            .map(|v| v.tint.w)
-            .fold(0., f32::max);
+        // An oblique depth plane can cut the bounds while missing every triangle.
+        let mut survived = false;
+        let mut front = false;
+        let mut tint = 0.0_f32;
+        for tri in d.geometry.triangles() {
+            let (poly, len) = clip_triangle_depth(tri.map(|v| self.clip * v.point.extend(1.)));
+            if len < 3 {
+                continue;
+            }
+            survived = true;
+            front |= !d.surface.cull || Self::is_front_facing(&poly[..len]);
+            for vertex in tri {
+                tint = tint.max(vertex.tint.w);
+            }
+        }
+        if !survived {
+            return Reason::NearFarClipped;
+        }
         let threshold = d.surface.threshold();
         if tint <= 0. && d.surface.alpha.is_blended() {
             return Reason::MaterialCulledOrTransparent;
@@ -206,7 +218,7 @@ impl Lens {
         if d.max_alpha() * tint < threshold {
             return Reason::AlphaCutoutDiscarded;
         }
-        if d.surface.cull && d.geometry.triangles().all(|t| !self.is_front_facing(t)) {
+        if !front {
             return Reason::MaterialCulledOrTransparent;
         }
         let Some(ids) = ids else {
@@ -221,19 +233,14 @@ impl Lens {
             Reason::NotSubmitted
         }
     }
-    fn is_front_facing(&self, tri: [crate::snapshot::Vertex; 3]) -> bool {
-        let clip = tri.map(|v| self.clip * v.point.extend(1.));
-        let (poly, len) = clip_triangle_near(clip);
-        if len < 3 {
-            return false;
-        }
-        let mut ndc = [[0.0_f64; 2]; 4];
-        for (slot, p) in ndc.iter_mut().zip(&poly[..len]) {
+    fn is_front_facing(poly: &[Vec4]) -> bool {
+        let mut ndc = [[0.0_f64; 2]; 5];
+        for (slot, p) in ndc.iter_mut().zip(poly) {
             let w = f64::from(p.w);
             *slot = [f64::from(p.x) / w, f64::from(p.y) / w];
         }
         let mut twice_area = 0.0_f64;
-        for i in 1..len - 1 {
+        for i in 1..poly.len() - 1 {
             let ab = [ndc[i][0] - ndc[0][0], ndc[i][1] - ndc[0][1]];
             let ac = [ndc[i + 1][0] - ndc[0][0], ndc[i + 1][1] - ndc[0][1]];
             twice_area += ab[0] * ac[1] - ab[1] * ac[0];
@@ -243,11 +250,11 @@ impl Lens {
     fn overlaps(&self, d: &Draw, ids: &[u32]) -> bool {
         d.geometry.triangles().any(|tri| {
             let clip = tri.map(|v| self.clip * v.point.extend(1.));
-            let (poly, len) = clip_triangle_near(clip);
+            let (poly, len) = clip_triangle_depth(clip);
             if len < 3 {
                 return false;
             }
-            let mut ndc = [Vec3::ZERO; 4];
+            let mut ndc = [Vec3::ZERO; 5];
             for (slot, p) in ndc.iter_mut().zip(&poly[..len]) {
                 *slot = p.truncate() / p.w;
             }
@@ -270,8 +277,12 @@ impl Lens {
                         let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
                         let u = (b - p).perp_dot(c - p) / area;
                         let v = (c - p).perp_dot(a - p) / area;
-                        let w = 1. - u - v;
-                        if u.min(v).min(w) > 0.
+                        // The earlier fan triangle owns its shared diagonal (c, a).
+                        // Evaluate each edge directly to keep exact zeroes on that line.
+                        let w = (a - p).perp_dot(b - p) / area;
+                        if u > 0.
+                            && w > 0.
+                            && (v > 0. || (v == 0. && i + 2 < len))
                             && (0.0..=1.0)
                                 .contains(&(u * tri_ndc[0].z + v * tri_ndc[1].z + w * tri_ndc[2].z))
                         {
@@ -285,33 +296,39 @@ impl Lens {
     }
 }
 
-/// Clips a clip-space triangle against the near plane (`z >= 0 && w > 0`) so
-/// every surviving vertex has positive `w` before perspective division.
-fn clip_triangle_near(tri: [Vec4; 3]) -> ([Vec4; 4], usize) {
-    let mut out = [Vec4::ZERO; 4];
-    let mut len = 0;
-    for i in 0..3 {
-        let a = tri[i];
-        let b = tri[(i + 1) % 3];
-        let a_in = a.z >= 0. && a.w > 0.;
-        let b_in = b.z >= 0. && b.w > 0.;
-        if a_in {
-            out[len] = a;
-            len += 1;
-        }
-        if a_in != b_in {
-            let denom = f64::from(a.z) - f64::from(b.z);
-            if denom != 0. {
-                let t = (f64::from(a.z) / denom).clamp(0., 1.);
-                let hit = a.as_dvec4().lerp(b.as_dvec4(), t).as_vec4();
+/// Clipping a convex triangle against two depth planes adds at most two vertices.
+fn clip_triangle_depth(tri: [Vec4; 3]) -> ([Vec4; 5], usize) {
+    let mut poly = [Vec4::ZERO; 5];
+    poly[..3].copy_from_slice(&tri);
+    let mut len = 3;
+    for near in [true, false] {
+        let distance = |p: Vec4| if near { p.z } else { p.w - p.z };
+        let input = poly;
+        let count = len;
+        len = 0;
+        for i in 0..count {
+            let a = input[i];
+            let b = input[(i + 1) % count];
+            let (da, db) = (distance(a), distance(b));
+            if da >= 0. && a.w > 0. {
+                poly[len] = a;
+                len += 1;
+            }
+            if (da < 0. && db > 0.) || (da > 0. && db < 0.) {
+                let t = f64::from(da) / (f64::from(da) - f64::from(db));
+                let mut hit = a.as_dvec4().lerp(b.as_dvec4(), t).as_vec4();
+                hit.z = if near { 0. } else { hit.w };
                 if hit.w > 0. && hit.is_finite() {
-                    out[len] = hit;
+                    poly[len] = hit;
                     len += 1;
                 }
             }
         }
+        if len < 3 {
+            break;
+        }
     }
-    (out, len)
+    (poly, len)
 }
 
 impl Draw {

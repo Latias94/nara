@@ -38,7 +38,7 @@ fn standing_anchor_and_facing_modes() {
     ] {
         let p = sprite()
             .with_facing_mode(mode)
-            .resolve(&global, toward, None, None)
+            .resolve(&global, Vec2::ONE, toward, None, None)
             .pose;
         assert_eq!(p.center, p.up);
         assert!(p.right.cross(p.up).normalize().abs_diff_eq(normal, 1e-5));
@@ -72,7 +72,7 @@ fn directional_slices_and_mirrored_sockets_are_view_local() {
         for i in 0..count {
             let angle = std::f32::consts::TAU * (i as f32 / count as f32);
             let toward = Vec3::new(angle.sin(), 0., angle.cos());
-            let card = sprite.resolve(&transform, toward, Some(&directions), None);
+            let card = sprite.resolve(&transform, Vec2::ONE, toward, Some(&directions), None);
             assert_eq!(card.region, directions.slices[i].uv_rect);
             let hand = sprite
                 .resolve_socket_world_position("hand", &transform, toward, Some(&directions), None)
@@ -100,7 +100,13 @@ fn trimmed_animation_uses_canvas_pivot_and_socket_before_mirroring() {
     };
     let transform = GlobalTransform::IDENTITY;
     let sprite = sprite().with_flip_x(true);
-    let card = sprite.resolve(&transform, Vec3::Z, None, Some(&frame));
+    let card = sprite.resolve(
+        &transform,
+        geometry::card_scale(&transform, None),
+        Vec3::Z,
+        None,
+        Some(&frame),
+    );
     assert_eq!(card.region, region);
     assert_eq!(card.pose.center, Vec3::new(0.25, 0.625, 0.));
     assert_eq!(card.pose.right, Vec3::X * 0.25);
@@ -147,11 +153,59 @@ fn mirrored_single_sided_cards_keep_winding_and_compose_uv_flips() {
             let transform = GlobalTransform::from(Transform::from_scale(scale));
             let mut sprite = sprite().with_flip_x(true).with_facing_mode(mode);
             sprite.double_sided = false;
-            let card = sprite.resolve(&transform, Vec3::Z, None, None);
+            let card = sprite.resolve(
+                &transform,
+                geometry::card_scale(&transform, None),
+                Vec3::Z,
+                None,
+                None,
+            );
             assert_eq!((card.flip_x, card.flip_y), flips);
             assert_eq!(card.pose.right, Vec3::X);
             assert_eq!(card.pose.up, Vec3::Y * 1.5);
             assert!(card.pose.right.cross(card.pose.up).z > 0.);
+        }
+    }
+}
+
+#[test]
+fn authored_card_mirrors_survive_parent_rotation_and_ignore_normal_scale() {
+    for parent in [
+        Transform::default(),
+        Transform::from_rotation_y(2.4),
+        Transform::from_rotation_z(2.1),
+    ] {
+        for (scale, flips) in [
+            (Vec3::new(1., 1., -1.), (false, false)),
+            (Vec3::new(-1., -1., 1.), (true, true)),
+            (Vec3::new(-1., 1., -1.), (true, false)),
+            (Vec3::new(1., -1., 1.), (false, true)),
+        ] {
+            let local = Transform::from_scale(scale);
+            let global = GlobalTransform::from_affine(parent.affine() * local.affine());
+            let signed = geometry::card_scale(&global, Some(&local));
+            if parent == Transform::default() {
+                assert_eq!(geometry::card_scale(&global, None), signed);
+            }
+            for mode in [
+                Sprite3dFacingMode::Fixed,
+                Sprite3dFacingMode::Spherical,
+                Sprite3dFacingMode::CylindricalY,
+            ] {
+                let card =
+                    sprite()
+                        .with_facing_mode(mode)
+                        .resolve(&global, signed, Vec3::Z, None, None);
+                assert_eq!((card.flip_x, card.flip_y), flips);
+                let rotation = if mode == Sprite3dFacingMode::Fixed {
+                    parent.rotation
+                } else {
+                    nara_core::Quat::IDENTITY
+                };
+                assert!(card.pose.right.abs_diff_eq(rotation * Vec3::X * 0.5, 1e-5));
+                assert!(card.pose.up.abs_diff_eq(rotation * Vec3::Y * 0.5, 1e-5));
+                assert!(card.pose.right.cross(card.pose.up).dot(rotation * Vec3::Z) > 0.);
+            }
         }
     }
 }

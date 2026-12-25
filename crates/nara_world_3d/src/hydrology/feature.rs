@@ -134,11 +134,18 @@ impl RenderFeature3d for HydrologyFeature3d {
             .flat_map(|frame| frame.views().iter().map(|view| (*frame, view)))
             .filter_map(|(frame, view)| {
                 let position = camera_position(world, view)?;
-                let origin = frame.world_origin_offset();
+                let origin = crate::gpu::camera_origin(
+                    world,
+                    view,
+                    WorldOriginOffset3d {
+                        accumulated_offset: frame.world_origin_offset(),
+                        ..Default::default()
+                    },
+                );
                 Some(HydrologyView {
                     id: view.id,
                     visibility: ViewVisibility::capture(world, view),
-                    position: std::array::from_fn(|i| origin[i] + f64::from(position[i])),
+                    position: origin.local_to_world_f64(position),
                 })
             })
             .collect();

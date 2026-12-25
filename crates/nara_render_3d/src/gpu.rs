@@ -310,7 +310,7 @@ impl Gpu3dPass {
             );
         }
         let frame = self.frame;
-        let mut report = self.device_data(context).pipelines.submit_prewarm(
+        let mut report = self.device_data(context)?.pipelines.submit_prewarm(
             plan,
             frame,
             &mut Default::default(),
@@ -330,6 +330,7 @@ impl Gpu3dPass {
         if context.is_lost() {
             return Err(WgpuRenderError::DeviceLost);
         }
+        self.device_data(context)?;
         self.driven.prepare_device(context);
         let indirect = self.driven.supports_indirect();
         let warm_opaque = target.sample_counts.contains(&MsaaSamples::Off)
@@ -341,7 +342,7 @@ impl Gpu3dPass {
         if warm_opaque && demand.is_none_or(|d| d.indirect) {
             self.driven.prewarm_culling(context.device());
         }
-        let gpu = self.device_data(context);
+        let gpu = self.gpu.as_mut().expect("3D device data initialized");
         gpu.pipelines.poll_groups(frame);
         if warm_opaque {
             if context.capabilities().supports_compute_storage_textures()
@@ -468,19 +469,22 @@ impl Gpu3dPass {
         }
     }
 
-    fn device_data(&mut self, context: &GpuContext) -> &mut DeviceData {
+    fn device_data(&mut self, context: &GpuContext) -> Result<&mut DeviceData, WgpuRenderError> {
         self.reset_device_epoch(context);
-        let waker = self.redraw_waker.clone();
-        self.gpu.get_or_insert_with(|| {
-            let cache = self
-                .pipeline_cache
-                .as_ref()
-                .and_then(|cache| cache.pipeline_cache_for(context.device()))
-                .cloned();
-            let mut gpu = DeviceData::new(context, cache);
-            gpu.pipelines.redraw_waker = waker.or_else(|| gpu.context_waker.clone());
-            gpu
-        })
+        if let Some(ref mut gpu) = self.gpu {
+            return Ok(gpu);
+        }
+        let cache = self
+            .pipeline_cache
+            .as_ref()
+            .and_then(|cache| cache.pipeline_cache_for(context.device()))
+            .cloned();
+        let mut gpu = DeviceData::new(context, cache)?;
+        gpu.pipelines.redraw_waker = self
+            .redraw_waker
+            .clone()
+            .or_else(|| gpu.context_waker.clone());
+        Ok(self.gpu.insert(gpu))
     }
 
     /// Adds a feature for every 3D view. Ordinary and [`FeatureFlags::LATE_DRAW`] features
@@ -585,9 +589,16 @@ struct DeviceData {
 }
 
 impl DeviceData {
-    fn new(context: &GpuContext, pipeline_cache: Option<wgpu::PipelineCache>) -> Self {
+    fn new(
+        context: &GpuContext,
+        pipeline_cache: Option<wgpu::PipelineCache>,
+    ) -> Result<Self, WgpuRenderError> {
         let device = context.device();
-        Self {
+        pipeline::check_raster_storage(
+            &device.limits(),
+            context.adapter().get_downlevel_capabilities().flags,
+        )?;
+        Ok(Self {
             epoch: context.epoch(),
             device: device.clone(),
             context_waker: context.callbacks().redraw_waker(),
@@ -618,7 +629,7 @@ impl DeviceData {
             msaa: None,
             oit: oit::OitComposite::default(),
             motion: motion::MotionPipelines::default(),
-        }
+        })
     }
 
     fn clear_instance_bindings(&mut self) {

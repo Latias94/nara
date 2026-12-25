@@ -51,6 +51,7 @@ pub struct GpuCapabilitiesSummary {
     pub compute_shaders: bool,
     pub storage_buffers: bool,
     pub storage_textures: bool,
+    pub max_storage_textures_per_shader_stage: u32,
     /// Four samples on the linear HDR scene format.
     pub msaa_4x: bool,
     pub timestamp_queries: bool,
@@ -66,7 +67,13 @@ impl GpuCapabilitiesSummary {
     /// Returns whether compute shaders and storage textures are both usable on this context.
     #[must_use]
     pub const fn supports_compute_storage_textures(&self) -> bool {
-        self.compute_shaders && self.storage_textures
+        self.supports_compute_storage_textures_count(1)
+    }
+
+    /// Checks the storage texture budget for one compute stage across all bind groups.
+    #[must_use]
+    pub const fn supports_compute_storage_textures_count(&self, min_per_stage: u32) -> bool {
+        self.compute_shaders && self.max_storage_textures_per_shader_stage >= min_per_stage
     }
 
     fn capture(
@@ -107,6 +114,7 @@ impl GpuCapabilitiesSummary {
             compute_shaders,
             storage_buffers,
             storage_textures: limits.max_storage_textures_per_shader_stage > 0,
+            max_storage_textures_per_shader_stage: limits.max_storage_textures_per_shader_stage,
             msaa_4x,
             timestamp_queries: features.contains(wgpu::Features::TIMESTAMP_QUERY),
         }

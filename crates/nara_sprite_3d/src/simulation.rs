@@ -1,6 +1,7 @@
 use crate::{
     Sprite3d, Sprite3dDirectionalSet, Sprite3dFacingMode, Sprite3dOccludedSilhouette,
-    Sprite3dShadowPolicy, Sprite3dSortMode, geometry::Card,
+    Sprite3dShadowPolicy, Sprite3dSortMode,
+    geometry::{Card, card_scale},
 };
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{AssetResolver, AssetServer, AssetStates, Assets, image::ImageAsset};
@@ -9,7 +10,7 @@ use nara_ecs::{Entity, IntoScheduleConfigs, Query, Res, ResMut};
 use nara_render_data::{
     CameraPresentationPoses, RenderLayers, Sprite3dPickQuad, Sprite3dPickSnapshot,
 };
-use nara_scene::spatial::{GlobalTransform, InheritedVisibility, SpatialConsumerSet};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility, SpatialConsumerSet, Transform};
 use nara_sprite_anim::SpriteFrameState;
 use std::sync::Arc;
 
@@ -81,7 +82,13 @@ impl Sprite3d {
     ) -> Option<Sprite3dPickQuad> {
         let sprite = self.sanitized();
         sprite
-            .resolve(transform, toward_view, directions, frame)
+            .resolve(
+                transform,
+                card_scale(transform, None),
+                toward_view,
+                directions,
+                frame,
+            )
             .quad(entity, &sprite, render_layers, image)
     }
 
@@ -176,6 +183,7 @@ type Source<'w> = (
     Entity,
     &'w Sprite3d,
     &'w GlobalTransform,
+    Option<&'w Transform>,
     Option<&'w Sprite3dDirectionalSet>,
     Option<&'w SpriteFrameState>,
     Option<&'w RenderLayers>,
@@ -192,7 +200,7 @@ fn publish(
     let quads = sprites
         .iter()
         .filter_map(
-            |(entity, sprite, global, directions, frame, layers, visibility)| {
+            |(entity, sprite, global, local, directions, frame, layers, visibility)| {
                 if visibility.is_some_and(|v| !v.get()) {
                     return None;
                 }
@@ -210,15 +218,17 @@ fn publish(
                     .cloned()
                     .map(Arc::new)
                 });
-                sprite.pick_quad(
-                    entity,
-                    &transform,
-                    transform.rotation() * Vec3::Z,
-                    directions,
-                    frame,
-                    layers.copied().unwrap_or(sprite.render_layers),
-                    image,
-                )
+                let sprite = sprite.sanitized();
+                let scale = card_scale(&transform, local);
+                let toward = (transform.right() * scale.x).cross(transform.up() * scale.y);
+                sprite
+                    .resolve(&transform, scale, toward, directions, frame)
+                    .quad(
+                        entity,
+                        &sprite,
+                        layers.copied().unwrap_or(sprite.render_layers),
+                        image,
+                    )
             },
         )
         .collect();

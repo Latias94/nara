@@ -832,6 +832,36 @@ fn atmosphere_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
     ]
 }
 
+// The lit motion layout has five geometry + two motion buffers in the vertex
+// stage and two geometry + five lighting buffers in the fragment stage.
+// wgpu 30 exposes a shared per-stage limit and separate downlevel stage flags.
+const RASTER_BUFFERS: u32 = 7;
+const RASTER_TEXTURES: u32 = 2; // Froxel LUT and contact shadow mask.
+
+pub(super) fn check_raster_storage(
+    limits: &wgpu::Limits,
+    flags: wgpu::DownlevelFlags,
+) -> Result<(), WgpuRenderError> {
+    let missing =
+        (wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::FRAGMENT_STORAGE) - flags;
+    if !missing.is_empty() {
+        return Err(WgpuRenderError::Device(format!(
+            "3D raster requires storage support: missing {missing:?}"
+        )));
+    }
+    if limits.max_storage_buffers_per_shader_stage < RASTER_BUFFERS {
+        return Err(WgpuRenderError::Capacity(
+            "3D raster requires 7 storage buffers per shader stage",
+        ));
+    }
+    if limits.max_storage_textures_per_shader_stage < RASTER_TEXTURES {
+        return Err(WgpuRenderError::Capacity(
+            "3D raster requires 2 storage textures per shader stage",
+        ));
+    }
+    Ok(())
+}
+
 fn geometry_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     let vertex = wgpu::ShaderStages::VERTEX;
     [
