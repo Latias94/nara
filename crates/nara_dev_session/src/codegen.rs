@@ -270,23 +270,24 @@ impl CodegenWatcherCoalescer {
             if files.iter().any(|file| file.status == WouldWrite) {
                 // A watcher can timestamp an event before the last rename or IPC release finishes.
                 let started = Instant::now();
-                let mut lease_expired = false;
-                tx.commit_with_hook(&mut |_| {
+                let lease_expired = std::cell::Cell::new(false);
+                let check_lease = || -> Result<(), TxError> {
                     if let Some(lease) = &lease
                         && lease.check().is_err()
                     {
-                        lease_expired = true;
+                        lease_expired.set(true);
                         return Err(TxError::Hook("editor authoring lease expired".into()));
                     }
                     Ok(())
-                })
-                .map_err(|err| {
-                    if lease_expired {
-                        CodegenError::InvalidLease
-                    } else {
-                        map_tx_error(err)
-                    }
-                })?;
+                };
+                tx.commit_with_hooks(&mut |_| check_lease(), &mut || check_lease())
+                    .map_err(|err| {
+                        if lease_expired.get() {
+                            CodegenError::InvalidLease
+                        } else {
+                            map_tx_error(err)
+                        }
+                    })?;
                 for file in files.iter_mut().filter(|file| file.status == WouldWrite) {
                     file.status = Written;
                 }

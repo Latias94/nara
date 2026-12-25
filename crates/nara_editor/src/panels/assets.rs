@@ -293,6 +293,8 @@ impl AssetsPanel {
             "rename" => {
                 let filename = get_str(store, "nara.assets.filename").unwrap_or("");
                 let new = VfsPath::new(join_folder(folder, filename))?;
+                ws.check_asset_write(relative)?;
+                ws.check_asset_write(new.as_str())?;
                 rename_project_asset(root, relative, new.as_str())?;
                 ws.info(format!("Renamed {relative} to {new}"));
                 ws.asset_files_changed(Some(new));
@@ -314,6 +316,7 @@ impl AssetsPanel {
                         edge.field_path
                     );
                 }
+                ws.check_asset_write(relative)?;
                 delete_project_asset(root, relative, false)?;
                 ws.info(format!(
                     "Moved {relative} and its import settings to project trash"
