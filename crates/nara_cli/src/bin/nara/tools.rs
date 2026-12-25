@@ -424,6 +424,7 @@ pub(super) fn codegen(
     editor_ipc: Option<&Path>,
     _trusted: bool,
 ) -> Outcome {
+    use nara_cook::asset_ops::TxError;
     use nara_project::workflow::codegen::{CodegenError, CodegenOptions, run_codegen};
     let options = CodegenOptions {
         check,
@@ -474,31 +475,257 @@ pub(super) fn codegen(
         Err(error) => {
             let kind = match &error {
                 CodegenError::Project(_) | CodegenError::Inventory(_) => FailureKind::Domain,
+                CodegenError::Transaction(
+                    TxError::Conflict(_) | TxError::InvalidPath { .. } | TxError::Hook(_),
+                ) => FailureKind::Domain,
                 CodegenError::Io(_)
                 | CodegenError::Json(_)
                 | CodegenError::Editor(_)
-                | CodegenError::InvalidLease => FailureKind::Tool,
+                | CodegenError::InvalidLease
+                | CodegenError::Transaction(_) => FailureKind::Tool,
                 CodegenError::EditorConflict(_) => FailureKind::Domain,
             };
-            Ok(Report::error(kind, "nara.codegen.failed", error.to_string()))
+            Ok(Report::new(json!({
+                "project": project,
+                "check": check,
+                "editor_ipc": editor_ipc,
+                "in_sync": false,
+            }))
+            .with(vec![Diagnostic::error(
+                "nara.codegen.failed",
+                "codegen",
+                error.to_string(),
+            )])
+            .failed(kind))
         }
     }
 }
+
+fn normalize_asset_rel_path(project: &Path, raw: &Path) -> Result<String, String> {
+    if raw.to_str().is_none() {
+        return Err("asset path must be valid UTF-8".into());
+    }
+    let rel = if raw.is_absolute() {
+        let root = CanonicalPath::resolve_existing(project).map_err(|e| e.to_string())?;
+        let external = root.for_external_tool();
+        raw.strip_prefix(project)
+            .or_else(|_| raw.strip_prefix(root.as_path()))
+            .or_else(|_| raw.strip_prefix(external.as_ref()))
+            .map_err(|_| format!("asset path '{}' escapes project root", raw.display()))?
+    } else {
+        raw
+    };
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                let text = part
+                    .to_str()
+                    .ok_or_else(|| "asset path must be valid UTF-8".to_owned())?;
+                parts.push(text);
+            }
+            _ => return Err(format!("invalid asset path '{}'", raw.display())),
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("invalid asset path '{}'", raw.display()));
+    }
+    Ok(parts.join("/"))
+}
+
 pub(super) fn transaction(
     project: &Path,
     action: &str,
     options: args::TransactionOptions,
 ) -> Outcome {
-    let mut data = serde_json::to_value(options)?;
-    data["project"] = json!(project);
-    data["action"] = action.into();
-    data["applied"] = false.into();
-    data["status"] = "unavailable".into();
-    Ok(Report::new(data)
-        .with(vec![Diagnostic::error(
-            "nara.asset.transaction_unavailable",
-            "asset",
-            "Authoring transactions are unavailable. No files changed.",
-        )])
-        .failed(FailureKind::Tool))
+    use nara_cook::asset_ops::{
+        AssetApplyRequest, AssetCpRequest, AssetMvRequest, AssetOpError, TxError, asset_apply,
+        asset_cp, asset_mv, prepare_apply_meta,
+    };
+    use nara_project::workflow::codegen::{AuthoringLease, AuthoringLeaseError};
+
+    let base_meta = || {
+        let mut data = serde_json::to_value(&options).unwrap_or_else(|_| json!({}));
+        data["project"] = json!(project);
+        data["action"] = action.into();
+        data["applied"] = false.into();
+        data
+    };
+
+    if let Some(ipc) = options.editor_ipc.as_deref()
+        && !ipc.is_absolute()
+    {
+        return Ok(Report::new(base_meta())
+            .with(vec![Diagnostic::error(
+                "nara.editor.lease_failed",
+                "asset",
+                "Expected an absolute --editor-ipc directory",
+            )])
+            .failed(FailureKind::Tool));
+    }
+
+    let mut norm_paths = Vec::with_capacity(options.paths.len());
+    for p in &options.paths {
+        match normalize_asset_rel_path(project, p) {
+            Ok(s) => norm_paths.push(s),
+            Err(message) => {
+                return Ok(Report::new(base_meta())
+                    .with(vec![Diagnostic::error(
+                        "nara.asset.invalid_path",
+                        "asset",
+                        message,
+                    )])
+                    .failed(FailureKind::Usage));
+            }
+        }
+    }
+
+    if action == "apply" && options.settings.is_none() && options.target_height.is_none() {
+        return Ok(Report::new(base_meta())
+            .with(vec![Diagnostic::error(
+                "nara.cli.invalid_arguments",
+                "asset",
+                "asset apply requires --settings <ron-or-path> or --target-height <meters>",
+            )])
+            .failed(FailureKind::Usage));
+    }
+
+    let mut plan_value = None;
+    let mut plan_diagnostics = Vec::new();
+    if action == "apply"
+        && let Some(target_height) = options.target_height
+    {
+        let probed = probe_asset(project, &norm_paths[0], None, true, Some(target_height))?;
+        if let Some(kind) = probed.failure {
+            let mut data = base_meta();
+            data["probe"] = probed.data;
+            return Ok(Report::new(data).with(probed.diagnostics).failed(kind));
+        }
+        plan_value = probed.data.get("plan").cloned();
+        plan_diagnostics = probed.diagnostics;
+    }
+
+    let mut lease_slot: Option<AuthoringLease> = None;
+    let mut lease_error: Option<AuthoringLeaseError> = None;
+    let mut hook = |paths: &[String]| -> Result<(), TxError> {
+        match AuthoringLease::acquire(project, options.editor_ipc.as_deref(), "asset-op", paths) {
+            Ok(lease) => {
+                lease_slot = lease;
+                Ok(())
+            }
+            Err(err) => {
+                let message = err.to_string();
+                lease_error = Some(err);
+                Err(TxError::Hook(message))
+            }
+        }
+    };
+
+    let result = match action {
+        "mv" => asset_mv(
+            project,
+            &AssetMvRequest {
+                src: norm_paths[0].clone(),
+                dst: norm_paths[1].clone(),
+                overwrite: options.overwrite,
+                dry_run: options.dry_run,
+            },
+            &mut hook,
+        ),
+        "cp" => asset_cp(
+            project,
+            &AssetCpRequest {
+                src: norm_paths[0].clone(),
+                dst: norm_paths[1].clone(),
+                overwrite: options.overwrite,
+                dry_run: options.dry_run,
+            },
+            &mut hook,
+        ),
+        "apply" => match prepare_apply_meta(project, &norm_paths[0], options.settings.as_deref()) {
+            Ok(meta_ron) => asset_apply(
+                project,
+                &AssetApplyRequest {
+                    asset_path: norm_paths[0].clone(),
+                    meta_ron,
+                    dry_run: options.dry_run,
+                    overwrite: options.overwrite,
+                },
+                &mut hook,
+            ),
+            Err(err) => Err(err),
+        },
+        _ => unreachable!(),
+    };
+    drop(lease_slot);
+
+    if let Some(err) = lease_error {
+        return match err {
+            AuthoringLeaseError::Conflict(conflicts) => {
+                let mut data = base_meta();
+                data["conflicts"] = json!(conflicts);
+                let diagnostics = conflicts
+                    .iter()
+                    .map(|c| {
+                        Diagnostic::error("nara.editor.write_lease_conflict", "asset", &c.detail)
+                            .at_path(c.path.clone())
+                    })
+                    .collect();
+                Ok(Report::new(data)
+                    .with(diagnostics)
+                    .failed(FailureKind::Domain))
+            }
+            other => Ok(Report::new(base_meta())
+                .with(vec![Diagnostic::error(
+                    "nara.editor.lease_failed",
+                    "asset",
+                    other.to_string(),
+                )])
+                .failed(FailureKind::Tool)),
+        };
+    }
+
+    match result {
+        Ok(report) => {
+            let mut data = serde_json::to_value(&report)?;
+            data["project"] = json!(project);
+            data["action"] = action.into();
+            data["overwrite"] = options.overwrite.into();
+            data["editor_ipc"] = json!(options.editor_ipc);
+            if let Some(settings) = &options.settings {
+                data["settings"] = json!(settings);
+            }
+            if let Some(target_height) = options.target_height {
+                data["target_height"] = json!(target_height);
+            }
+            if let Some(plan) = plan_value {
+                if let Some(placement) = plan.get("placement") {
+                    data["placement"] = placement.clone();
+                }
+                data["plan"] = plan;
+            }
+            let mut diagnostics = report.diagnostics;
+            diagnostics.extend(plan_diagnostics);
+            Ok(Report::new(data).with(diagnostics))
+        }
+        Err(error) => {
+            let (kind, code) = match &error {
+                AssetOpError::InvalidPath { .. }
+                | AssetOpError::Transaction(TxError::InvalidPath { .. }) => {
+                    (FailureKind::Usage, "nara.asset.invalid_path")
+                }
+                AssetOpError::InvalidMeta(_) => (FailureKind::Domain, "nara.asset.invalid_meta"),
+                AssetOpError::Conflict(_) | AssetOpError::Transaction(TxError::Conflict(_)) => {
+                    (FailureKind::Domain, "nara.asset.conflict")
+                }
+                AssetOpError::Transaction(_) | AssetOpError::Io(_) => {
+                    (FailureKind::Tool, "nara.asset.transaction_failed")
+                }
+            };
+            Ok(Report::new(base_meta())
+                .with(vec![Diagnostic::error(code, "asset", error.to_string())])
+                .failed(kind))
+        }
+    }
 }

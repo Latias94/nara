@@ -110,8 +110,14 @@ pub(super) fn asset(mut a: Arguments) -> Result<Command, String> {
                     _ => return Err(unknown_option(&arg)),
                 }
             }
-            if o.paths.is_empty() || action != "apply" && o.paths.len() != 2 {
-                return Err("expected source and, for mv/cp, destination".into());
+            if (action == "apply" && o.paths.len() != 1)
+                || (action != "apply" && o.paths.len() != 2)
+            {
+                return Err(if action == "apply" {
+                    "expected a single asset path for apply".into()
+                } else {
+                    "expected source and destination for mv/cp".into()
+                });
             }
             Ok(Command::Transaction {
                 project: a.project(),

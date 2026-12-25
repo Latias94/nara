@@ -1,22 +1,116 @@
 use super::*;
+use nara_cook::asset_ops::TxError;
 use nara_cook::project::AuthoringSession;
 use nara_cook::{
     check::{
-        CheckOptions, check_inventory_interruptible, check_project_interruptible,
+        CheckFixAction, CheckOptions, SafeFixReport, apply_safe_fixes,
+        check_inventory_interruptible, check_project_interruptible,
         check_project_sources_interruptible, is_scene_or_prefab_path,
     },
     source,
 };
+use nara_project::workflow::codegen::{AuthoringLease, AuthoringLeaseError};
 use nara_project::workflow::verify::VerifyOptions;
+
+fn fix_action_diagnostics(actions: &[CheckFixAction]) -> Vec<Diagnostic> {
+    actions
+        .iter()
+        .map(|action| match action {
+            CheckFixAction::CreateSidecar { path, asset_id, .. } => {
+                let mut diagnostic = Diagnostic::new(
+                    "nara.assets.sidecar_created",
+                    DiagnosticSeverity::Info,
+                    "assets",
+                    format!("{path} now records UUID {asset_id}"),
+                )
+                .at_path(path.clone());
+                diagnostic.asset_id = Some(*asset_id);
+                diagnostic
+            }
+            CheckFixAction::RecoverRenamedSidecar {
+                new_meta, asset_id, ..
+            } => {
+                let mut diagnostic = Diagnostic::new(
+                    "nara.assets.sidecar_recovered",
+                    DiagnosticSeverity::Info,
+                    "assets",
+                    format!("{new_meta} recovered with UUID {asset_id}"),
+                )
+                .at_path(new_meta.clone());
+                diagnostic.asset_id = Some(*asset_id);
+                diagnostic
+            }
+        })
+        .collect()
+}
 
 pub(super) fn run(root: &Path, options: args::CheckOptions, deny_warnings: bool) -> Outcome {
     let interrupted = watch_interrupt()?;
     let mut stop = || interrupted.load(Ordering::Relaxed);
     let scope = options.scope.as_deref().unwrap_or("all");
     let mut fixes = vec![];
+    let mut safe_fix_report: Option<SafeFixReport> = None;
     if options.fix && !options.dry_run {
-        match check_project_interruptible(root, CheckOptions { fix_sidecars: true }, &mut stop) {
-            Ok(ds) => fixes = ds,
+        let mut lease_slot: Option<AuthoringLease> = None;
+        let mut lease_error: Option<AuthoringLeaseError> = None;
+        let mut hook = |paths: &[String]| -> Result<(), TxError> {
+            match AuthoringLease::acquire(root, None, "check-fix", paths) {
+                Ok(lease) => {
+                    lease_slot = lease;
+                    Ok(())
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    lease_error = Some(err);
+                    Err(TxError::Hook(msg))
+                }
+            }
+        };
+        let applied = apply_safe_fixes(root, false, &mut hook, &mut stop);
+        drop(lease_slot);
+        if let Some(err) = lease_error {
+            return match err {
+                AuthoringLeaseError::Conflict(conflicts) => {
+                    let diagnostics = conflicts
+                        .iter()
+                        .map(|c| {
+                            Diagnostic::error(
+                                "nara.editor.write_lease_conflict",
+                                "assets",
+                                &c.detail,
+                            )
+                            .at_path(c.path.clone())
+                        })
+                        .collect();
+                    Ok(Report::new(json!({
+                        "applied": false,
+                        "conflicts": conflicts,
+                    }))
+                    .with(diagnostics)
+                    .failed(FailureKind::Domain))
+                }
+                other => Ok(Report::error(
+                    FailureKind::Tool,
+                    "nara.editor.lease_failed",
+                    other.to_string(),
+                )),
+            };
+        }
+        match applied {
+            Ok(report) => {
+                fixes.extend(fix_action_diagnostics(&report.actions));
+                safe_fix_report = Some(report);
+                match check_project_interruptible(
+                    root,
+                    CheckOptions {
+                        fix_sidecars: false,
+                    },
+                    &mut stop,
+                ) {
+                    Ok(ds) => fixes.extend(ds),
+                    Err(error) => fixes.push(Diagnostic::from(&error)),
+                }
+            }
             Err(error) => fixes.push(Diagnostic::from(&error)),
         }
     } else if scope == "assets" {
@@ -114,20 +208,70 @@ pub(super) fn run(root: &Path, options: args::CheckOptions, deny_warnings: bool)
         }
     }
     let mut text = String::new();
+    if let Some(report) = safe_fix_report {
+        r.data["applied"] = json!(report.applied);
+        r.data["actions"] = json!(report.actions);
+        for d in report.diagnostics {
+            if !r.diagnostics.contains(&d) {
+                r.diagnostics.push(d);
+            }
+        }
+    }
     if options.dry_run {
-        let mut paths = std::collections::BTreeSet::new();
+        let mut would_create = std::collections::BTreeSet::new();
+        let mut would_recover = Vec::new();
+        match apply_safe_fixes(root, true, &mut |_| Ok(()), &mut stop) {
+            Ok(plan) => {
+                for action in &plan.actions {
+                    match action {
+                        CheckFixAction::CreateSidecar { path, .. } => {
+                            would_create.insert(path.clone());
+                        }
+                        CheckFixAction::RecoverRenamedSidecar {
+                            old_meta,
+                            new_meta,
+                            asset_id,
+                        } => {
+                            would_recover.push(json!({
+                                "old_meta": old_meta,
+                                "new_meta": new_meta,
+                                "asset_id": asset_id,
+                            }));
+                        }
+                    }
+                }
+                for d in plan.diagnostics {
+                    if !r.diagnostics.contains(&d) {
+                        r.diagnostics.push(d);
+                    }
+                }
+                r.data["actions"] = json!(plan.actions);
+                r.data["applied"] = false.into();
+            }
+            Err(error) => r.diagnostics.push(Diagnostic::from(&error)),
+        }
         for d in &mut r.diagnostics {
             if d.code == "nara.assets.missing_sidecar"
                 && let Some(path) = &d.path
+                && would_create.contains(&format!("{path}.meta"))
             {
-                paths.insert(format!("{path}.meta"));
                 d.suggested_command = Some("nara check --fix".into());
             }
         }
-        for path in &paths {
+        for path in &would_create {
             text.push_str(&format!("Would create {path}\n"));
         }
-        r.data["would_create"] = json!(paths);
+        for item in &would_recover {
+            if let (Some(old_meta), Some(new_meta)) =
+                (item["old_meta"].as_str(), item["new_meta"].as_str())
+            {
+                text.push_str(&format!("Would recover {old_meta} -> {new_meta}\n"));
+            }
+        }
+        r.data["would_create"] = json!(would_create);
+        if !would_recover.is_empty() {
+            r.data["would_recover"] = json!(would_recover);
+        }
         r.data["dry_run"] = true.into();
     }
     if nara_cook::diagnostics::diagnostics_ok_with_policy(&r.diagnostics, deny_warnings) {

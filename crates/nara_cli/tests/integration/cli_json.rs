@@ -103,7 +103,10 @@ fn inspect_and_check_keep_stdout_machine_readable() {
             .contains(id)
     );
     assert!(root.join("assets/new.bin.meta").is_file());
-    assert!(!root.join(".nara").exists());
+    assert!(!root.join(".nara/game.npak").exists());
+    if root.join(".nara/tx").is_dir() {
+        assert_eq!(fs::read_dir(root.join(".nara/tx")).unwrap().count(), 0);
+    }
 
     fs::write(root.join("assets/unclaimed.csv"), b"col\ncontent\n").unwrap();
     let output = cli(root)
@@ -1975,25 +1978,25 @@ fn readonly_assets_scenes_and_unavailable_commands_enforce_honest_contracts() {
         "{scenes_report}"
     );
 
-    // Unimplemented codegen and transaction previews must fail with exit code 3 (not exit 0).
+    // `build codegen` runs real metadata-only codegen and `asset mv --dry-run` validates source paths.
     let codegen = cli(root)
-        .args(["build", "codegen", "--json"])
+        .args(["build", "codegen", "--check", "--json"])
         .output()
         .unwrap();
-    assert_eq!(codegen.status.code(), Some(3));
+    assert_eq!(codegen.status.code(), Some(1));
     assert_eq!(
         payload(&codegen, false)["diagnostics"][0]["code"],
-        "nara.codegen.unavailable"
+        "nara.codegen.out_of_date"
     );
 
     let mv_dry = cli(root)
         .args(["asset", "mv", "a.png", "b.png", "--dry-run", "--json"])
         .output()
         .unwrap();
-    assert_eq!(mv_dry.status.code(), Some(3));
+    assert_eq!(mv_dry.status.code(), Some(2));
     assert_eq!(
         payload(&mv_dry, false)["diagnostics"][0]["code"],
-        "nara.asset.transaction_unavailable"
+        "nara.asset.invalid_path"
     );
 }
 
@@ -2448,36 +2451,51 @@ fn wave_102a_requests_parse_before_dispatch_and_preserve_the_envelope() {
     );
     assert_eq!(r["diagnostics"][0]["code"], "nara.session.disconnected");
     for op in ["mv", "cp", "apply"] {
-        let mut args = vec![
-            "asset",
-            op,
-            "a.png",
-            "b.png",
-            "--overwrite",
-            "--dry-run",
-            "--editor-ipc",
-            "ipc",
-        ];
-        if op == "apply" {
-            args.extend(["--settings", "()", "--target-height=1.5"])
-        }
+        let mut args = if op == "apply" {
+            vec![
+                "asset",
+                op,
+                "assets/a.png",
+                "--overwrite",
+                "--dry-run",
+                "--editor-ipc",
+                "ipc",
+                "--settings",
+                "()",
+                "--target-height=1.5",
+            ]
+        } else {
+            vec![
+                "asset",
+                op,
+                "assets/a.png",
+                "assets/b.png",
+                "--overwrite",
+                "--dry-run",
+                "--editor-ipc",
+                "ipc",
+            ]
+        };
         let r = run(&args, 3);
         assert_eq!(r["action"], op);
         assert_eq!(r["overwrite"], true);
         assert_eq!(r["editor_ipc"], "ipc");
+        assert_eq!(r["diagnostics"][0]["code"], "nara.editor.lease_failed");
         if op == "apply" {
             assert_eq!(r["settings"], "()");
             assert_eq!(r["target_height"], 1.5);
         }
+        args.clear();
     }
-    for args in [
-        &["codegen", "--check", "--editor-ipc", "ipc"][..],
-        &["build", "codegen", "--editor-ipc", "ipc"],
-    ] {
-        let r = run(args, 3);
-        assert_eq!(r["check"], args.contains(&"--check"));
-        assert_eq!(r["editor_ipc"], "ipc");
-    }
+    let r = run(&["codegen", "--check", "--editor-ipc", "ipc"], 1);
+    assert_eq!(r["check"], true);
+    assert_eq!(r["editor_ipc"], "ipc");
+    assert_eq!(r["diagnostics"][0]["code"], "nara.codegen.out_of_date");
+
+    let r = run(&["build", "codegen", "--editor-ipc", "ipc"], 3);
+    assert_eq!(r["check"], false);
+    assert_eq!(r["editor_ipc"], "ipc");
+    assert_eq!(r["diagnostics"][0]["code"], "nara.codegen.failed");
     for args in [
         &[
             "verify",
@@ -2504,10 +2522,177 @@ fn wave_102a_requests_parse_before_dispatch_and_preserve_the_envelope() {
     }
     for args in [
         &["asset", "apply", "a", "--target-height", "NaN"][..],
+        &["asset", "apply", "assets/a.png", "assets/b.png"],
         &["session", "rebuild", "--mode", "unsafe"],
         &["verify", "replay", "run", "--log=x", "--drive", "unknown"],
         &["replay", "run", "--log=x", "--continue-ticks=0"],
     ] {
         run(args, 2);
     }
+}
+
+#[test]
+fn wave_102a_asset_ops_codegen_and_check_fix_work_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    project(root, "");
+    fs::create_dir_all(root.join("assets/a")).unwrap();
+    let png = nara_asset::image::encode_rgba8_png(2, 2, &[255; 16]).unwrap();
+    fs::write(root.join("assets/a/hero.png"), &png).unwrap();
+    const HERO_ID: &str = "0193f100-2222-7000-8000-000000000042";
+    fs::write(
+        root.join("assets/a/hero.png.meta"),
+        format!(
+            r#"AssetMeta(id: "{HERO_ID}", importer: "nara.image", settings: (color_space: Srgb))"#
+        ),
+    )
+    .unwrap();
+
+    // 1. `asset mv --dry-run` leaves disk untouched and reports preserved ID.
+    let before = directory_contents(root);
+    let out = cli(root)
+        .args([
+            "asset",
+            "mv",
+            "assets/a/hero.png",
+            "assets/b/hero.png",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let dry = payload(&out, true);
+    assert_eq!(dry["applied"], false);
+    assert_eq!(dry["preserved_asset_id"], HERO_ID);
+    assert_eq!(directory_contents(root), before);
+
+    // 2. Real `asset mv` preserves UUID and moves both files atomically.
+    let out = cli(root)
+        .args([
+            "asset",
+            "mv",
+            "assets/a/hero.png",
+            "assets/b/hero.png",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let moved = payload(&out, true);
+    assert_eq!(moved["applied"], true);
+    assert_eq!(moved["preserved_asset_id"], HERO_ID);
+    assert!(!root.join("assets/a/hero.png").exists());
+    assert!(root.join("assets/b/hero.png.meta").is_file());
+
+    // 3. `asset cp` mints a distinct UUIDv7 while preserving settings.
+    let out = cli(root)
+        .args([
+            "asset",
+            "cp",
+            "assets/b/hero.png",
+            "assets/c/hero.png",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let copied = payload(&out, true);
+    assert_eq!(copied["applied"], true);
+    let copy_id = copied["asset_id"].as_str().unwrap().to_owned();
+    assert_ne!(copy_id, HERO_ID);
+    assert!(
+        fs::read_to_string(root.join("assets/c/hero.png.meta"))
+            .unwrap()
+            .contains("color_space: Srgb")
+    );
+
+    // 4. `asset apply` preserves target UUID and updates sidecar settings with diff.
+    let out = cli(root)
+        .args([
+            "asset",
+            "apply",
+            "assets/c/hero.png",
+            "--settings",
+            "(color_space: Linear)",
+            "--overwrite",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let applied = payload(&out, true);
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["asset_id"], copy_id);
+    assert_eq!(applied["preserved_asset_id"], copy_id);
+    assert!(
+        applied["meta_diff"]["after"]
+            .as_str()
+            .unwrap()
+            .contains("Linear")
+    );
+
+    // 5. `asset apply --target-height` writes a valid sidecar and returns computed placement.
+    fs::write(
+        root.join("assets/prop.gltf"),
+        serde_json::json!({
+            "asset":{"version":"2.0"},
+            "nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "accessors":[{"count":3,"type":"VEC3","min":[0,0,0],"max":[1,4,1]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = cli(root)
+        .args([
+            "asset",
+            "apply",
+            "assets/prop.gltf",
+            "--target-height",
+            "2.0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let model_apply = payload(&out, true);
+    assert_eq!(model_apply["applied"], true);
+    assert!(root.join("assets/prop.gltf.meta").is_file());
+    assert_eq!(model_apply["placement"]["uniform_scale"], 0.5);
+
+    // 6. `nara codegen`: 1st run writes 3 files, 2nd run = 0 writes, `--check` passes then catches drift.
+    let out = cli(root).args(["codegen", "--json"]).output().unwrap();
+    let gen1 = payload(&out, true);
+    assert_eq!(gen1["written_files"], 3);
+    assert_eq!(gen1["in_sync"], true);
+    let out = cli(root).args(["codegen", "--json"]).output().unwrap();
+    let gen2 = payload(&out, true);
+    assert_eq!(gen2["written_files"], 0);
+    assert_eq!(gen2["unchanged_files"], 3);
+    let out = cli(root)
+        .args(["codegen", "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(payload(&out, true)["in_sync"], true);
+    fs::write(root.join("src/generated/mod.rs"), b"// drifted\n").unwrap();
+    let out = cli(root)
+        .args(["codegen", "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        payload(&out, false)["diagnostics"][0]["code"],
+        "nara.codegen.out_of_date"
+    );
+
+    // 7. `nara check --fix --dry-run` plans sidecar creation without touching disk.
+    fs::write(root.join("assets/extra.bin"), b"raw").unwrap();
+    let out = cli(root)
+        .args(["check", "--assets", "--fix", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    let plan = payload(&out, false);
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["applied"], false);
+    assert_eq!(
+        plan["would_create"],
+        serde_json::json!(["assets/extra.bin.meta"])
+    );
+    assert!(!root.join("assets/extra.bin.meta").exists());
 }

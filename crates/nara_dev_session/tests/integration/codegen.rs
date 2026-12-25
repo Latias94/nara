@@ -176,7 +176,7 @@ fn codegen_contracts_are_canonical_and_never_execute_plugins() {
     let updated = run_codegen(root, &Default::default()).unwrap();
     assert_eq!(updated.written_files, 2);
     assert_eq!(updated.provenance, drift.provenance);
-    fs::create_dir(root.join(".nara")).unwrap();
+    fs::create_dir_all(root.join(".nara")).unwrap();
     let schema = root.join(".nara/schema-cache.json");
     fs::write(root.join(".nara/schema_cache.json"), br#"{"b":2,"a":1}"#).unwrap();
     let cached = run_codegen(root, &Default::default()).unwrap();

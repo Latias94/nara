@@ -3,14 +3,15 @@
 mod lease;
 mod plan;
 
-use lease::Lease;
+pub use lease::{AuthoringLease, AuthoringLeaseError};
+use nara_asset_authoring::transaction::{AuthoringTransaction, TxError, TxOp};
 use nara_core::fs::SafeDir;
 use nara_dev_protocol::editor_ipc::{AuthoringConflictWire, transport::EditorIpcError};
 pub use nara_dev_protocol::rebuild::CodegenProvenance;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -66,6 +67,26 @@ pub enum CodegenError {
     EditorConflict(Vec<AuthoringConflictWire>),
     #[error("Editor returned an incomplete or expired authoring lease")]
     InvalidLease,
+    #[error(transparent)]
+    Transaction(TxError),
+}
+
+impl From<AuthoringLeaseError> for CodegenError {
+    fn from(error: AuthoringLeaseError) -> Self {
+        match error {
+            AuthoringLeaseError::Io(err) => Self::Io(err),
+            AuthoringLeaseError::Editor(err) => Self::Editor(err),
+            AuthoringLeaseError::Conflict(conflicts) => Self::EditorConflict(conflicts),
+            AuthoringLeaseError::InvalidLease => Self::InvalidLease,
+        }
+    }
+}
+
+fn map_tx_error(error: TxError) -> CodegenError {
+    match error {
+        TxError::Io(err) => CodegenError::Io(err),
+        other => CodegenError::Transaction(other),
+    }
 }
 
 /// Retain one per project. Record each completed batch once, then filter duplicate notifications
@@ -197,40 +218,58 @@ impl CodegenWatcherCoalescer {
         }
         let mut coalesced_rebuild_triggers = 0;
         if files.iter().any(|file| file.status == WouldWrite) {
-            let lease = Lease::acquire(project_root, options.editor_ipc_dir.as_deref(), &files)?;
-            let dir = root
-                .ensure_authored_dir("src")?
-                .ensure_authored_dir("generated")?;
-            // Recheck all destinations after waiting for the editor. Stage everything before the
-            // first atomic rename and publish the receipt last.
-            let mut staged = Vec::new();
-            for (file, (name, bytes)) in files.iter_mut().zip(&plan.outputs) {
-                if matches_disk(Some(&dir), name, bytes)? {
+            let lease_paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+            let lease = AuthoringLease::acquire(
+                project_root,
+                options.editor_ipc_dir.as_deref(),
+                "codegen",
+                &lease_paths,
+            )?;
+            // Recheck all destinations after waiting for the editor, then publish every modified
+            // file inside one crash-recoverable AuthoringTransaction while holding the lease.
+            let current = optional(generated(&root))?;
+            let mut tx = AuthoringTransaction::new(project_root).map_err(map_tx_error)?;
+            let mut to_write = Vec::new();
+            for (idx, (file, (name, bytes))) in files.iter_mut().zip(&plan.outputs).enumerate() {
+                if matches_disk(current.as_ref(), name, bytes)? {
                     file.status = Unchanged;
                     continue;
                 }
-                let mut temp = dir.stage_file(true)?;
-                temp.file().write_all(bytes)?;
-                temp.file().sync_all()?;
-                staged.push((file, name, temp));
+                tx.push(TxOp::WriteFile {
+                    rel_path: file.path.clone(),
+                    bytes: bytes.clone(),
+                    overwrite: true,
+                });
+                to_write.push(idx);
             }
-            // A watcher can timestamp an event before the last rename or IPC release finishes.
-            let started = Instant::now();
-            for (file, name, mut temp) in staged {
-                if !dir.is_same_directory(&generated(&root)?)? {
-                    return Err(
-                        io::Error::other("Generated directory changed during publication").into(),
-                    );
+            if !to_write.is_empty() {
+                // A watcher can timestamp an event before the last rename or IPC release finishes.
+                let started = Instant::now();
+                let mut lease_expired = false;
+                tx.commit_with_hook(&mut |_| {
+                    if let Some(lease) = &lease
+                        && lease.check().is_err()
+                    {
+                        lease_expired = true;
+                        return Err(TxError::Hook("editor authoring lease expired".into()));
+                    }
+                    Ok(())
+                })
+                .map_err(|err| {
+                    if lease_expired {
+                        CodegenError::InvalidLease
+                    } else {
+                        map_tx_error(err)
+                    }
+                })?;
+                for idx in to_write {
+                    files[idx].status = Written;
                 }
-                if let Some(lease) = &lease {
-                    lease.check()?;
-                }
-                temp.publish(name, true)?;
-                file.status = Written;
+                drop(lease);
+                coalesced_rebuild_triggers = self.record_window(&files, started, Instant::now());
+            } else {
+                drop(lease);
             }
-            dir.sync_entries()?;
-            drop(lease);
-            coalesced_rebuild_triggers = self.record_window(&files, started, Instant::now());
         }
         let written_files = files.iter().filter(|file| file.status == Written).count();
         let unchanged_files = files.iter().filter(|file| file.status == Unchanged).count();

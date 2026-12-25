@@ -5,8 +5,9 @@ use std::{
     path::Path,
 };
 
-use nara_asset::{AssetId, AssetMeta};
-use nara_asset_authoring::transaction::{AuthoringTransaction, TxError, TxOp, TxPreCommitHook};
+use nara_asset::{AssetId, AssetMeta, AssetSourcePath, RAW_IMPORTER, SuffixClassification};
+use nara_asset_authoring::transaction::{AuthoringTransaction, TxOp};
+pub use nara_asset_authoring::transaction::{TxError, TxPreCommitHook};
 use nara_core::{
     identity::try_uuid_v7,
     vfs::{VfsPath, read_bounded},
@@ -236,6 +237,90 @@ pub fn asset_cp(
         would_move: vec![],
         meta_diff: None,
     })
+}
+
+/// Build a validated `AssetMeta` RON proposal for `asset_apply` from inline RON (`AssetMeta(...)`
+/// or bare settings `(...)`), a project-relative `.ron`/`.meta` file path, or defaults when omitted.
+pub fn prepare_apply_meta(
+    root: &Path,
+    asset_path: &str,
+    settings_or_meta: Option<&str>,
+) -> Result<String, AssetOpError> {
+    validate(asset_path)?;
+    let tx = AuthoringTransaction::new(root)?;
+    let existing = tx
+        .open_input(&format!("{asset_path}.meta"))?
+        .map(|mut file| read_bounded(&mut file, 64 * 1024))
+        .transpose()?
+        .map(|bytes| parse(String::from_utf8(bytes).map_err(io::Error::other)?))
+        .transpose()?;
+    let Some(raw) = settings_or_meta else {
+        if let Some(meta) = existing {
+            return Ok(meta.as_ron().into());
+        }
+        let importer = default_importer(root, asset_path)?;
+        let id = fresh_id()?;
+        return AssetMeta::generated(id, &importer)
+            .map(|meta| meta.as_ron().into())
+            .map_err(|e| AssetOpError::InvalidMeta(e.to_string()));
+    };
+    let text = load_settings_text(&tx, raw)?;
+    let trimmed = text.trim();
+    if trimmed.starts_with("AssetMeta(") {
+        let _ = parse(trimmed.to_owned())?;
+        return Ok(trimmed.to_owned());
+    }
+    if !trimmed.starts_with('(') {
+        return Err(AssetOpError::InvalidMeta(
+            "expected AssetMeta(...) or settings (...) RON".into(),
+        ));
+    }
+    let importer = match &existing {
+        Some(meta) => meta.importer().to_owned(),
+        None => default_importer(root, asset_path)?,
+    };
+    let id = existing.map_or_else(fresh_id, |meta| Ok(meta.id()))?;
+    let importer_json = serde_json::to_string(&importer).map_err(io::Error::other)?;
+    let meta_ron =
+        format!("AssetMeta(id: \"{id}\", importer: {importer_json}, settings: {trimmed})\n");
+    let _ = parse(meta_ron.clone())?;
+    Ok(meta_ron)
+}
+
+fn load_settings_text(tx: &AuthoringTransaction, raw: &str) -> Result<String, AssetOpError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("AssetMeta(") || trimmed.starts_with('(') {
+        return Ok(trimmed.to_owned());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
+    let mut file = tx
+        .open_input(normalized)
+        .map_err(|e| match e {
+            TxError::InvalidPath { .. } => {
+                AssetOpError::InvalidMeta(format!("invalid settings source '{raw}'"))
+            }
+            other => AssetOpError::Transaction(other),
+        })?
+        .ok_or_else(|| AssetOpError::InvalidMeta(format!("settings file '{raw}' not found")))?;
+    let bytes = read_bounded(&mut file, 64 * 1024)?;
+    String::from_utf8(bytes).map_err(|e| AssetOpError::InvalidMeta(e.to_string()))
+}
+
+fn default_importer(root: &Path, asset_path: &str) -> Result<String, AssetOpError> {
+    let session = crate::project::AuthoringSession::open_metadata_only(root)
+        .map_err(|e| AssetOpError::Conflict(e.to_string()))?;
+    let source = AssetSourcePath::new(asset_path).map_err(|_| AssetOpError::InvalidPath {
+        path: asset_path.into(),
+        reason: "expected a portable source path under assets/",
+    })?;
+    match session.importers().classify_for_discovery(&source) {
+        Some(SuffixClassification::Importer { importer, .. }) => Ok(importer.into()),
+        None => Ok(RAW_IMPORTER.into()),
+        Some(_) => Err(AssetOpError::InvalidMeta(format!(
+            "asset '{asset_path}' requires an explicit importer in AssetMeta(...)"
+        ))),
+    }
 }
 
 /// Apply a complete authored RON proposal. The target owns its identity. New targets
