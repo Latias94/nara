@@ -14,11 +14,21 @@ use nara_render_core::{
     },
 };
 
-use nara_render_3d_passes::{auto_exposure, gtao, selection};
+mod auto_exposure;
+mod binding_budget;
+mod bindings;
+mod gtao;
+mod reflection_probe;
+mod selection;
+pub use binding_budget::assert_webgpu_core_layout;
+pub use reflection_probe::ReflectionProbe3d;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/auto_exposure.rs"]
 mod auto_exposure_tests;
 mod batch;
+#[cfg(test)]
+#[path = "../tests/unit/extract/camera/presentation.rs"]
+mod camera_presentation;
 pub mod clusters;
 mod custom_bindings;
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -33,20 +43,22 @@ mod frame;
 mod frame_images;
 pub(crate) mod gi_status;
 mod gpu_driven;
-use nara_ibl_3d as ibl;
+pub(super) mod ibl;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/ibl_capture_tests.rs"]
 mod ibl_capture_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/ibl_render_tests.rs"]
 mod ibl_render_tests;
-use nara_render_3d_extract::gpu::instances;
+mod instances;
 pub(crate) mod lighting;
-use nara_render_3d_extract::gpu::{lightmap, lod, morph};
-use nara_render_3d_passes::material;
+mod lightmap;
 mod local_shadows;
+mod lod;
+mod material;
+mod morph;
 mod motion;
-use nara_render_3d_passes::oit;
+mod oit;
 mod pipeline;
 pub use pipeline::scene_lighting_layout_entries;
 
@@ -58,12 +70,12 @@ mod raster;
 mod readback;
 mod record;
 mod reflectance;
-use nara_render_3d_passes::reflections;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/reflections/tests.rs"]
 mod reflection_tests;
+mod reflections;
 mod scene;
-pub use nara_render_3d_extract::visibility::ViewVisibility;
+pub use nara_render_data::ViewVisibility;
 pub use selection::{SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d};
 mod schedule;
 mod shadow_pass;

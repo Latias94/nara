@@ -54,6 +54,48 @@ const SHADERS: &[BuiltinShader] = &[
         features: &motion_features(true),
         ..BuiltinShader::stock("MOTION_MESH_MSAA", "pbr::motion_mesh")
     },
+    BuiltinShader::stock("AUTO_EXPOSURE", "pbr::auto_exposure"),
+    BuiltinShader::stock("GTAO", "pbr::gtao"),
+    // Resolve the stock fragment sampling helpers without enabling lighting or hooks.
+    BuiltinShader {
+        features: &[
+            ("PBR_FULL", false),
+            ("PBR_LIT", false),
+            ("CUSTOM_MATERIAL", false),
+            ("MATERIAL_HOOKS", false),
+            ("PBR_TRANSMISSION", false),
+            ("VIEW_CLOUD_SHADOW", false),
+            ("VIEW_WIND_FIELD", false),
+            ("COOK_MATERIAL_ABI", false),
+            ("DIRECT_LIGHT_HOOK", false),
+            ("INDIRECT_LIGHT_HOOK", false),
+            ("CUSTOM_SHADOW_COVERAGE", false),
+        ],
+        ..BuiltinShader::stock("SELECTION", "pbr::selection")
+    },
+    BuiltinShader::stock("FEATURE_SURFACES", "pbr::feature_surfaces"),
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("PBR_PACK_LAYER", "pbr::pack_layer")
+    },
+    BuiltinShader {
+        name: "IBL_BAKE",
+        entry: "pbr::ibl_bake",
+        hooks: &[],
+        hook_metadata: HookMetadata::None,
+        features: &[("ATMOSPHERIC_IBL", false)],
+        capabilities: BuiltinCapabilities::Default,
+    },
+    BuiltinShader {
+        name: "IBL_ATMOSPHERIC_PROJECT",
+        entry: "pbr::ibl_bake",
+        hooks: &[],
+        hook_metadata: HookMetadata::None,
+        features: &[("ATMOSPHERIC_IBL", true)],
+        capabilities: BuiltinCapabilities::Default,
+    },
+    BuiltinShader::stock("PBR_CULL", "cull"),
+    BuiltinShader::stock("PBR_SHADOW_CULL", "shadow_cull"),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

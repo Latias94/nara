@@ -10,11 +10,11 @@ use nara_render_core::{
 use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
+use crate::gpu::ibl::{FILTERED_CUBE_BYTES, IblCache};
 use crate::{
     CameraProjection, EnvironmentMap, Gpu3dPass, Mesh3d, ReflectionProbe3d, StandardMaterial,
     geometry,
 };
-use nara_ibl_3d::{FILTERED_CUBE_BYTES, IblCache};
 
 fn probe() -> ReflectionProbe3d {
     let environment =

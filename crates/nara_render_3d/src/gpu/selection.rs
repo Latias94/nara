@@ -1,0 +1,751 @@
+//! A reverse-Z selection image for post-processing and offscreen inspection.
+use crate::{Camera, ViewVisibility};
+use nara_animation::MeshSkin3d;
+use nara_asset::model::Material3dAsset;
+use nara_asset::{
+    AssetSnapshots, Handle, TextureRef,
+    image::{ImageAsset, SamplerDescriptor},
+    model::{AlphaMode, MeshAsset, MeshTopology, TextureUvSet},
+};
+use nara_ecs::{Entity, World};
+use nara_render_core::{
+    Extent2d, ExtractedViews, FrozenFeatureFrame, RenderFramePacket, RenderImage2d, RenderTarget,
+    ViewDimension, ViewMapping3d, ViewportRect,
+    gpu::{
+        GpuEpoch, PooledTextureDescriptor, RasterPipeline, RenderPass, RenderPassContext,
+        WgpuRenderError, begin_raster_pass, bind_group, binding, color_attachment,
+        depth_attachment, mesh_asset, post_process::BindingCache, sampler_binding, texture_binding,
+    },
+    view::AdditionalViews,
+};
+use nara_render_data::{DetailLayer3d, Mesh3d, SkinnedMesh, StandardMaterial};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
+use std::sync::Arc;
+
+const LABEL: &str = "3d.selection_mask";
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+fn selection_camera(
+    world: &World,
+    frame: &RenderFramePacket,
+    entity: Entity,
+) -> Option<(ViewMapping3d, ViewportRect, nara_render_data::RenderLayers)> {
+    let target = ViewportRect::from_extent(frame.target().extent())?;
+    // A separate mask image normally has no camera of its own. The extracted
+    // scene still carries the final shot after CameraShotOverrides is drained.
+    let scene = world.get_resource::<ExtractedViews>();
+    let additional = world.get_resource::<AdditionalViews>();
+    let view = frame
+        .views()
+        .iter()
+        .chain(scene.into_iter().flat_map(ExtractedViews::as_slice))
+        .chain(
+            additional
+                .and_then(|views| views.views(ViewDimension::ThreeD))
+                .unwrap_or_default(),
+        )
+        .find(|view| view.camera_entity == entity && view.mapping_3d().is_some());
+    let camera = world.get::<Camera>(entity);
+    if let Some(camera) = camera {
+        camera.pbr()?;
+        if !camera.is_active(
+            world.get::<nara_render_data::CameraBinding>(entity),
+            world.get::<InheritedVisibility>(entity),
+            world.get::<nara_ecs::Disabled>(entity).is_some(),
+        ) {
+            return None;
+        }
+    }
+    let Some(view) = view else {
+        // Never reconstruct a camera omitted by the extractor or another packet view.
+        if !frame.views().is_empty() || scene.is_some() || additional.is_some() {
+            return None;
+        }
+        let global = world.get::<GlobalTransform>(entity)?;
+        let pose = world
+            .get_resource::<nara_render_data::CameraPresentationPoses>()
+            .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global))
+            .into();
+        return Some((
+            camera?.mapping_3d(pose, target)?,
+            target,
+            camera?.render_layers,
+        ));
+    };
+    let mapping = view.mapping_3d()?;
+    let layers = nara_render_data::RenderLayers::from_mask(view.view_layers);
+    if view.target == frame.logical_target() {
+        return Some((mapping, view.viewport, layers));
+    }
+    let source_aspect = view.viewport.extent().aspect_ratio()?;
+    let target_aspect = target.extent().aspect_ratio()?;
+    if camera
+        .and_then(Camera::pbr)
+        .and_then(|c| c.aspect_ratio)
+        .is_none()
+        && source_aspect != target_aspect
+        && let Some(mut projection) = mapping.view_to_clip_matrix()
+        && let Some(normal) = mapping.world_to_view_normal_matrix()
+        && let Some(origin) = mapping.camera_world_position()
+    {
+        // Both projection types preserve vertical framing. The normal matrix
+        // is the transpose of the captured camera's world-space linear part.
+        projection.x_axis.x *= source_aspect / target_aspect;
+        let mut pose = nara_core::Mat4::from_mat3(normal.transpose());
+        pose.w_axis = origin.extend(1.0);
+        return Some((
+            ViewMapping3d::from_camera(pose, projection)?,
+            target,
+            layers,
+        ));
+    }
+    Some((mapping, target, layers))
+}
+
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct Draw {
+    clip: [[f32; 4]; 4],
+    skin: [u32; 4],
+}
+
+// Only masked draws consume a slot. Draw.skin.w is one-based so the opaque
+// path keeps its original stride and needs no extra storage or texture binds.
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct CutoutParameters {
+    u: [f32; 4],
+    v: [f32; 4],
+    alpha_cutoff: [f32; 2],
+    uv1: u32,
+    flags: u32,
+    model: [[f32; 4]; 4],
+}
+
+struct Cutout {
+    image: Option<Arc<ImageAsset>>,
+    target: Option<Handle<RenderImage2d>>,
+    sampler: SamplerDescriptor,
+    parameters: CutoutParameters,
+}
+
+impl Cutout {
+    fn projected(&self) -> bool {
+        self.parameters.u[3] > 0.0
+    }
+
+    fn capture(
+        world: &World,
+        images: &mut AssetSnapshots<ImageAsset>,
+        material: &Material3dAsset,
+        surface: &DetailLayer3d,
+        model: nara_core::Mat4,
+    ) -> Option<Self> {
+        let desc = material.descriptor();
+        let AlphaMode::Mask { cutoff } = desc.alpha_mode else {
+            return None;
+        };
+        let map = desc.base_color_texture.as_ref();
+        let image = map.and_then(|map| match &map.texture {
+            TextureRef::Image(slot) => images.resolve(world, slot),
+            TextureRef::RenderTarget(_) => None,
+        });
+        let uv = map.map(|map| map.uv_transform).unwrap_or_default();
+        let (sin, cos) = uv.rotation.sin_cos();
+        let uv1 = map.is_some_and(|map| map.uv_set == TextureUvSet::Uv1);
+        // Use the same finite scale and clamped/default exponent as stock PBR.
+        let [.., scale, sharpness] = surface.procedural_key().map(f32::from_bits);
+        Some(Self {
+            image,
+            target: map.and_then(|map| map.texture.target()),
+            sampler: map.map(|map| map.sampler).unwrap_or_default(),
+            parameters: CutoutParameters {
+                u: [cos * uv.scale.x, sin * uv.scale.y, uv.offset.x, scale],
+                v: [-sin * uv.scale.x, cos * uv.scale.y, uv.offset.y, sharpness],
+                alpha_cutoff: [desc.base_color.a, cutoff],
+                uv1: u32::from(uv1),
+                // Match USE_VERTEX_COLORS and SHARP_BILINEAR in pbr::bindings.
+                flags: (u32::from(desc.use_vertex_colors) << 2)
+                    | (u32::from(desc.sharp_bilinear) << 7),
+                model: model.to_cols_array_2d(),
+            },
+        })
+    }
+
+    fn view(&self, ctx: &mut RenderPassContext<'_>) -> Result<wgpu::TextureView, WgpuRenderError> {
+        if let Some(image) = &self.image {
+            ctx.sampled_image(image)
+        } else if let Some(view) = self.target.and_then(|target| ctx.frame_image(target)) {
+            Ok(view.clone())
+        } else {
+            ctx.white_image()
+        }
+    }
+}
+
+/// Resolved mesh and stock surface inputs for selection and occlusion.
+pub struct SelectionMesh3d {
+    pub entity: Entity,
+    pub mesh: Arc<MeshAsset>,
+    pub transform: nara_core::Mat4,
+    pub material: Option<Arc<Material3dAsset>>,
+    pub surface: DetailLayer3d,
+    selected: bool,
+    joint_offset: u32,
+    joint_count: u32,
+    cutout: u32,
+}
+
+/// All data required to prepare a selection mask, including the extracted skin palettes.
+pub struct SelectionSnapshot3d {
+    pub frame: RenderFramePacket,
+    pub camera_entity: Entity,
+    pub camera: Option<ViewMapping3d>,
+    viewport: Option<ViewportRect>,
+    classify_material: Option<fn(&SelectionMesh3d) -> bool>,
+    meshes: Vec<SelectionMesh3d>,
+    cutouts: Vec<Cutout>,
+    joints: Vec<[[f32; 4]; 4]>,
+}
+
+impl SelectionSnapshot3d {
+    /// Plan selections and occluders in the same order as the frozen mesh buffers.
+    pub fn plan(&self) -> impl ExactSizeIterator<Item = (&SelectionMesh3d, bool)> {
+        self.meshes.iter().map(move |mesh| {
+            let selected = self
+                .classify_material
+                .map_or(mesh.selected, |classify| classify(mesh));
+            (mesh, selected)
+        })
+    }
+
+    fn prepare(&self, draws: &mut Vec<Draw>) {
+        draws.clear();
+        let Some(camera) = self.camera else { return };
+        draws.extend(self.plan().map(|(mesh, selected)| Draw {
+            clip: (camera.world_to_clip_matrix() * mesh.transform).to_cols_array_2d(),
+            skin: [
+                mesh.joint_offset,
+                mesh.joint_count,
+                selected.into(),
+                mesh.cutout,
+            ],
+        }));
+    }
+}
+
+enum Classifier {
+    Entity(fn(&World, Entity) -> Option<bool>),
+    Material(fn(&SelectionMesh3d) -> bool),
+}
+
+struct Pipeline {
+    raw: wgpu::RenderPipeline,
+    groups: BindingCache<(wgpu::Buffer, wgpu::Buffer), wgpu::BindGroup>,
+}
+
+impl Pipeline {
+    fn new(ctx: &RenderPassContext<'_>, vertex: &str, fragment: &str) -> Self {
+        let shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(LABEL),
+                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SELECTION().into()),
+            });
+        let targets = [Some(ctx.target.format.into())];
+        let raw = RasterPipeline {
+            vertex: (&shader, vertex),
+            buffers: &[Some(mesh_asset::Vertex::LAYOUT)],
+            depth: Some(nara_render_core::gpu::depth_state(
+                DEPTH,
+                true,
+                wgpu::CompareFunction::GreaterEqual,
+            )),
+            ..RasterPipeline::fullscreen(LABEL, &shader, fragment, &targets)
+        }
+        .create(ctx.device);
+        Self {
+            raw,
+            groups: Default::default(),
+        }
+    }
+
+    fn bind(
+        &mut self,
+        device: &wgpu::Device,
+        draws: &wgpu::Buffer,
+        joints: &wgpu::Buffer,
+        frame: u64,
+    ) -> (&wgpu::RenderPipeline, &wgpu::BindGroup) {
+        let group = self
+            .groups
+            .get_or_create(&(draws.clone(), joints.clone()), frame, || {
+                bind_group(
+                    device,
+                    LABEL,
+                    &self.raw.get_bind_group_layout(0),
+                    &[
+                        binding(0, draws.as_entire_binding()),
+                        binding(1, joints.as_entire_binding()),
+                    ],
+                )
+            });
+        (&self.raw, group)
+    }
+}
+
+#[derive(Default)]
+struct CutoutBindings {
+    pipelines: [Option<Pipeline>; 2],
+    groups: BindingCache<(wgpu::Buffer, wgpu::TextureView, wgpu::Sampler, bool), wgpu::BindGroup>,
+}
+
+impl CutoutBindings {
+    fn prepare(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        cutouts: &[Cutout],
+        frame: u64,
+    ) -> Result<Vec<wgpu::BindGroup>, WgpuRenderError> {
+        if cutouts.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Auto layouts belong to their pipeline, even for identical bindings.
+        let mut layouts = [None, None];
+        let data: Vec<_> = cutouts.iter().map(|mask| mask.parameters).collect();
+        let buffer = ctx.upload_buffer(
+            LABEL,
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(&data),
+        )?;
+        let mut bindings = Vec::with_capacity(cutouts.len());
+        for mask in cutouts {
+            let projected = mask.projected();
+            let index = usize::from(projected);
+            let layout = layouts[index].get_or_insert_with(|| {
+                let pipeline = self.pipelines[index].get_or_insert_with(|| {
+                    if projected {
+                        Pipeline::new(ctx, "vs_projected", "fs_projected")
+                    } else {
+                        Pipeline::new(ctx, "vs_mask", "fs_mask")
+                    }
+                });
+                pipeline.raw.get_bind_group_layout(1)
+            });
+            let view = mask.view(ctx)?;
+            let sampler = ctx.image_sampler(mask.sampler);
+            let key = (buffer.clone(), view, sampler, projected);
+            let group = self.groups.get_or_create(&key, frame, || {
+                bind_group(
+                    ctx.device,
+                    LABEL,
+                    layout,
+                    &[
+                        binding(0, buffer.as_entire_binding()),
+                        texture_binding(1, &key.1),
+                        sampler_binding(2, &key.2),
+                    ],
+                )
+            });
+            bindings.push(group.clone());
+        }
+        Ok(bindings)
+    }
+}
+
+/// Register as an overlay on a mask image, then composite with `SelectionOutline::from_frame_image`.
+/// Mesh buffers use the same device residency and vertex layout as the main renderer.
+pub struct SelectionMask3dPass {
+    clock: nara_render_core::gpu::SubmissionSequence,
+    image: Handle<RenderImage2d>,
+    camera: Entity,
+    classify: Classifier,
+    snapshots: AssetSnapshots<MeshAsset>,
+    materials: AssetSnapshots<Material3dAsset>,
+    images: AssetSnapshots<ImageAsset>,
+    prepared: Option<FrozenFeatureFrame<SelectionSnapshot3d>>,
+    draws: Vec<Draw>,
+    pipeline: Option<(GpuEpoch, wgpu::TextureFormat, Pipeline)>,
+    masked: CutoutBindings,
+}
+
+impl SelectionMask3dPass {
+    /// The classifier returns `Some(true)` for selections, `Some(false)` for occluders,
+    /// and `None` for unrelated geometry.
+    pub fn new(
+        image: Handle<RenderImage2d>,
+        camera: Entity,
+        classify: fn(&World, Entity) -> Option<bool>,
+    ) -> Self {
+        Self::with_classifier(image, camera, Classifier::Entity(classify))
+    }
+
+    /// Select meshes by their frozen material during planning. Other visible meshes occlude them.
+    pub fn from_materials(
+        image: Handle<RenderImage2d>,
+        camera: Entity,
+        classify: fn(&SelectionMesh3d) -> bool,
+    ) -> Self {
+        Self::with_classifier(image, camera, Classifier::Material(classify))
+    }
+
+    fn with_classifier(image: Handle<RenderImage2d>, camera: Entity, classify: Classifier) -> Self {
+        Self {
+            image,
+            camera,
+            classify,
+            snapshots: Default::default(),
+            materials: Default::default(),
+            images: Default::default(),
+            prepared: None,
+            draws: vec![],
+            pipeline: None,
+            masked: Default::default(),
+            clock: Default::default(),
+        }
+    }
+
+    /// Capture one target without retaining any ECS borrows.
+    pub fn extract(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        gpu_epoch: u64,
+    ) -> FrozenFeatureFrame<SelectionSnapshot3d> {
+        self.snapshots.prune();
+        self.materials.prune();
+        self.images.prune();
+        let selected = selection_camera(world, frame, self.camera);
+        let (camera, viewport) = selected.map(|(m, v, _)| (m, v)).unzip();
+        let mut snapshot = SelectionSnapshot3d {
+            frame: frame.clone(),
+            camera_entity: self.camera,
+            camera,
+            viewport,
+            classify_material: match self.classify {
+                Classifier::Entity(_) => None,
+                Classifier::Material(classify) => Some(classify),
+            },
+            meshes: Vec::new(),
+            cutouts: Vec::new(),
+            joints: Vec::new(),
+        };
+        if let Some((_, _, layers)) = selected
+            && frame.logical_target() == RenderTarget::Image(self.image)
+        {
+            self.extract_meshes(world, &mut snapshot, layers);
+        }
+        frame.freeze_feature(snapshot, gpu_epoch)
+    }
+
+    fn extract_meshes(
+        &mut self,
+        world: &World,
+        snapshot: &mut SelectionSnapshot3d,
+        layers: nara_render_data::RenderLayers,
+    ) {
+        let visibility = ViewVisibility::with_layers(world, self.camera, layers);
+        let Some(mut query) =
+            world.try_query::<(Entity, &Mesh3d, &GlobalTransform, &InheritedVisibility)>()
+        else {
+            return;
+        };
+        let mut palette = Vec::new();
+        snapshot
+            .joints
+            .push(nara_core::Mat4::IDENTITY.to_cols_array_2d());
+        for (entity, mesh, pose, visible) in query.iter(world) {
+            let pose = GlobalTransform::from_affine(
+                world
+                    .get_resource::<nara_render_data::CameraPresentationPoses>()
+                    .map_or_else(|| pose.affine(), |poses| poses.resolve(entity, pose)),
+            );
+            if !visible.get()
+                || !visibility.sees(
+                    entity,
+                    world
+                        .get::<nara_render_data::RenderLayers>(entity)
+                        .copied()
+                        .unwrap_or_default(),
+                )
+            {
+                continue;
+            }
+            let selected = match self.classify {
+                Classifier::Entity(classify) => {
+                    let Some(selected) = classify(world, entity) else {
+                        continue;
+                    };
+                    selected
+                }
+                Classifier::Material(_) => false,
+            };
+            let Some(mesh) = self
+                .snapshots
+                .resolve(world, &mesh.0)
+                .filter(|m| m.topology() == MeshTopology::TriangleList)
+            else {
+                continue;
+            };
+            let offset = snapshot.joints.len();
+            if mesh.attributes().skin.is_some() {
+                let matrices = if let Some(skin) = world.get::<MeshSkin3d>(entity)
+                    && let Some(inverse) = pose.matrix().try_inverse()
+                {
+                    nara_render_data::skinning::write_presentation_palette(
+                        skin,
+                        world,
+                        inverse,
+                        &mut palette,
+                    );
+                    palette.as_slice()
+                } else {
+                    world
+                        .get::<SkinnedMesh>(entity)
+                        .map(SkinnedMesh::joint_matrices)
+                        .unwrap_or_default()
+                };
+                snapshot
+                    .joints
+                    .extend(matrices.iter().map(|m| m.to_cols_array_2d()));
+            }
+            let material = world
+                .get::<StandardMaterial>(entity)
+                .and_then(|base| self.materials.resolve(world, &base.0));
+            let surface = world
+                .get::<DetailLayer3d>(entity)
+                .cloned()
+                .unwrap_or_default();
+            let transform = pose.matrix();
+            let cutout = if let Some(mask) = material.as_deref().and_then(|base| {
+                Cutout::capture(world, &mut self.images, base, &surface, transform)
+            }) {
+                let mut mask = mask;
+                if let Some(color) = world
+                    .get::<nara_render_data::MaterialParameterOverrides>(entity)
+                    .and_then(|o| o.base_color())
+                {
+                    mask.parameters.alpha_cutoff[0] = color.a.clamp(0.0, 1.0);
+                }
+                snapshot.cutouts.push(mask);
+                snapshot.cutouts.len() as u32
+            } else {
+                0
+            };
+            snapshot.meshes.push(SelectionMesh3d {
+                entity,
+                mesh,
+                transform,
+                material,
+                cutout,
+                surface,
+                selected,
+                joint_offset: offset as u32,
+                joint_count: (snapshot.joints.len() - offset) as u32,
+            });
+        }
+    }
+
+    pub fn prepare_frozen(&mut self, frozen: FrozenFeatureFrame<SelectionSnapshot3d>) {
+        frozen.snapshot().prepare(&mut self.draws);
+        self.prepared = Some(frozen);
+    }
+}
+
+impl RenderPass for SelectionMask3dPass {
+    fn begin_frame(&mut self) {
+        let frame = self.clock.advance();
+        if let Some((_, _, pipeline)) = &mut self.pipeline {
+            pipeline.groups.prune(frame);
+        }
+        for pipeline in self.masked.pipelines.iter_mut().flatten() {
+            pipeline.groups.prune(frame);
+        }
+        self.masked.groups.prune(frame);
+    }
+    fn scratch_textures(
+        &self,
+        _: &World,
+        frame: &RenderFramePacket,
+        extent: Extent2d,
+        _: wgpu::TextureFormat,
+    ) -> Vec<PooledTextureDescriptor> {
+        if frame.logical_target() != RenderTarget::Image(self.image) {
+            return vec![];
+        }
+        vec![PooledTextureDescriptor {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ..PooledTextureDescriptor::target(extent, DEPTH)
+        }]
+    }
+    fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+        if frame.logical_target() != RenderTarget::Image(self.image) {
+            return;
+        }
+        let epoch = frame.gpu_epoch().map_or(0, |epoch| epoch.get());
+        let frozen = self.extract(world, frame, epoch);
+        self.prepare_frozen(frozen);
+    }
+
+    fn execute(&mut self, ctx: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        if ctx.frame.logical_target() != RenderTarget::Image(self.image) {
+            return Ok(());
+        }
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        let Some(frozen) = self.prepared.take().filter(|frozen| {
+            let snapshot = frozen.snapshot();
+            snapshot.camera_entity == self.camera && ctx.accepts_overlay(frozen, &snapshot.frame)
+        }) else {
+            drop(ctx.begin_color_pass(LABEL, clear));
+            return Ok(());
+        };
+        let snapshot = frozen.snapshot();
+        if !self.draws.iter().any(|d| d.skin[2] != 0) {
+            drop(ctx.begin_color_pass(LABEL, clear));
+            return Ok(());
+        }
+        let buffers = snapshot
+            .meshes
+            .iter()
+            .map(|mesh| ctx.mesh_buffers(&mesh.mesh))
+            .collect::<Result<Vec<_>, _>>()?;
+        let draws = ctx.upload_buffer(
+            LABEL,
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(&self.draws),
+        )?;
+        let joints = ctx.upload_buffer(
+            LABEL,
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(&snapshot.joints),
+        )?;
+        let format = ctx.target.format;
+        if self
+            .pipeline
+            .as_ref()
+            .is_none_or(|(epoch, f, _)| *epoch != ctx.epoch || *f != format)
+        {
+            self.masked = CutoutBindings::default();
+            self.pipeline = Some((ctx.epoch, format, Pipeline::new(ctx, "vs", "fs")));
+        }
+        let frame = self.clock.current();
+        let pipeline = &mut self.pipeline.as_mut().unwrap().2;
+        let (opaque, group) = pipeline.bind(ctx.device, &draws, &joints, frame);
+        let textures = self.masked.prepare(ctx, &snapshot.cutouts, frame)?;
+        let masked = self.masked.pipelines.each_mut().map(|pipeline| {
+            pipeline
+                .as_mut()
+                .filter(|_| !textures.is_empty())
+                .map(|pipeline| pipeline.bind(ctx.device, &draws, &joints, frame))
+        });
+        let depth = ctx.scratch_texture(0)?.target.view;
+        let mut pass = begin_raster_pass(
+            ctx.encoder,
+            LABEL,
+            &[color_attachment(ctx.target.view, clear, None)],
+            Some(depth_attachment(
+                depth,
+                Some(wgpu::LoadOp::Clear(0.0)),
+                wgpu::StoreOp::Discard,
+            )),
+        );
+        if let Some(viewport) = snapshot.viewport {
+            nara_render_core::gpu::set_viewport(&mut pass, viewport);
+        }
+        pass.set_pipeline(opaque);
+        pass.set_bind_group(0, group, &[]);
+        let mut active_mask = None;
+        let mut calls = 0;
+        for band in [0, 1] {
+            for (i, mesh) in buffers
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.draws[*i].skin[2] == band)
+            {
+                let Some(indices) = &mesh.indices else {
+                    continue;
+                };
+                let slot = self.draws[i].skin[3];
+                let cutout = slot.checked_sub(1).map(|slot| slot as usize);
+                let kind = cutout.map(|slot| usize::from(snapshot.cutouts[slot].projected()));
+                if active_mask != kind {
+                    let (raw, bindings) = kind.map_or((opaque, group), |k| masked[k].unwrap());
+                    pass.set_pipeline(raw);
+                    pass.set_bind_group(0, bindings, &[]);
+                    active_mask = kind;
+                }
+                if let Some(slot) = cutout {
+                    pass.set_bind_group(1, &textures[slot], &[]);
+                }
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(indices.buffer.slice(..), indices.format);
+                for range in mesh_asset::index_ranges(&snapshot.meshes[i].mesh) {
+                    pass.draw_indexed(range, 0, i as u32..i as u32 + 1);
+                    calls += 1;
+                }
+            }
+        }
+        drop(pass);
+        ctx.record_draw_calls(calls);
+        Ok(())
+    }
+    fn clear_caches(&mut self) {
+        self.masked = CutoutBindings::default();
+        self.pipeline = None;
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn selection_fallback_requires_a_manual_overlay_and_an_active_pbr_camera() {
+    use nara_render_core::{RenderFrameBuilder, RenderFrameSourceGeneration, RenderImagePacket};
+    use nara_scene::components::CameraSource;
+    let mut app = nara_app::App::new();
+    nara_render_data::install_camera_sources(&mut app).unwrap();
+    let world = app.world_mut().unwrap();
+    let entity = world
+        .spawn((Camera::pbr_3d(), GlobalTransform::IDENTITY))
+        .id();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let empty = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(source, 1, &empty);
+    builder.add_image(
+        RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(8, 8).unwrap(),
+        )
+        .unwrap(),
+    );
+    let frame = builder.build().unwrap();
+    let selected = |world: &World| selection_camera(world, &frame.packets()[0], entity).is_some();
+    assert!(selected(world));
+    world.entity_mut(entity).insert(nara_ecs::Disabled);
+    assert!(!selected(world));
+    world
+        .entity_mut(entity)
+        .remove::<nara_ecs::Disabled>()
+        .insert(InheritedVisibility::HIDDEN);
+    assert!(!selected(world));
+    world
+        .entity_mut(entity)
+        .insert((InheritedVisibility::VISIBLE, Camera::flat_2d()));
+    assert!(!selected(world));
+    world.entity_mut(entity).insert(Camera::pbr_3d());
+    world.insert_resource(ExtractedViews::default());
+    assert!(!selected(world));
+    world.remove_resource::<ExtractedViews>();
+    world.entity_mut(entity).insert(CameraSource {
+        enabled: false,
+        ..CameraSource::pbr_3d()
+    });
+    app.update().unwrap();
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Camera>(entity).unwrap().enabled = true;
+    assert!(
+        !world
+            .get::<nara_render_data::CameraBinding>(entity)
+            .unwrap()
+            .accepted_enabled()
+    );
+    assert!(!selected(world));
+}

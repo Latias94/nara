@@ -836,7 +836,7 @@ impl DrawBatch {
     }
 }
 
-pub(super) use nara_gpu_driven_3d::IndirectBatch;
+pub(super) use crate::gpu::gpu_driven::IndirectBatch;
 
 fn outline_batches(
     scene: &Scene,

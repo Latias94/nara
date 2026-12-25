@@ -37,16 +37,14 @@ impl Render3dShared {
     pub const SCREEN_INDIRECT: GraphResourceKey =
         GraphResourceKey::new("nara.3d", "3d.screen_indirect");
     /// Scene-linear opaque color and matching reverse-Z depth from the last committed frame.
-    pub const OPAQUE_RADIANCE_HISTORY: &str =
-        nara_render_3d_passes::screen_lighting::OPAQUE_RADIANCE_HISTORY;
-    pub const OPAQUE_DEPTH_HISTORY: &str =
-        nara_render_3d_passes::screen_lighting::OPAQUE_DEPTH_HISTORY;
+    pub const OPAQUE_RADIANCE_HISTORY: &str = crate::gpu::screen_lighting::OPAQUE_RADIANCE_HISTORY;
+    pub const OPAQUE_DEPTH_HISTORY: &str = crate::gpu::screen_lighting::OPAQUE_DEPTH_HISTORY;
 
     /// History formats retained by features declaring [`FeatureFlags::OPAQUE_HISTORY`].
     pub fn opaque_history_descriptors(
         extent: nara_render_core::Extent2d,
     ) -> [(&'static str, PooledTextureDescriptor); 2] {
-        nara_render_3d_passes::screen_lighting::opaque_history_descriptors(extent)
+        crate::gpu::screen_lighting::opaque_history_descriptors(extent)
     }
     /// 1× `Depth32Float`, readable as `texture_depth_2d`. Reverse-Z maps near to one
     /// and far/background to zero. A 4× view resolves to its closest covered sample.

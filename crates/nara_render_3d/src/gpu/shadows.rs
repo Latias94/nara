@@ -1,8 +1,8 @@
+pub(super) use crate::gpu::instances::coverage_alpha;
 use nara_core::{
     Aabb3d, Affine3A, LinearRgb, Mat4, Vec2, Vec3, Vec4, camera::rh::view::look_to_mat4,
 };
 use nara_pbr_shader::PsoAlphaMode;
-pub(super) use nara_render_3d_extract::gpu::instances::coverage_alpha;
 use nara_render_core::{
     Extent2d, ViewMapping3d,
     gpu::{GpuAllocation, PooledTextureDescriptor, RenderPassContext, ViewHistory},

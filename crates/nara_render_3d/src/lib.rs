@@ -14,7 +14,7 @@ mod authored;
 #[cfg(feature = "wgpu")]
 pub use atmosphere::{PbrViewInheritance, fog_for_view, global_godrays};
 #[cfg(feature = "runtime")]
-pub use nara_render_3d_extract::camera;
+pub mod camera;
 #[cfg(all(test, feature = "wgpu"))]
 #[path = "../tests/unit/camera/selection.rs"]
 mod camera_selection_tests;
@@ -31,9 +31,9 @@ mod gpu;
 #[cfg(feature = "wgpu")]
 mod lightmap;
 #[cfg(feature = "wgpu")]
-use nara_render_3d_extract::lod;
+mod lod;
 #[cfg(feature = "wgpu")]
-pub use nara_render_3d_extract::material;
+pub mod material;
 #[cfg(feature = "wgpu")]
 mod material_shader_loader;
 #[cfg(feature = "wgpu")]
@@ -54,6 +54,8 @@ mod shadow;
 mod skin;
 #[cfg(feature = "wgpu")]
 mod sky;
+#[cfg(feature = "wgpu")]
+mod visibility;
 #[cfg(feature = "wgpu")]
 mod wind;
 #[cfg(feature = "wgpu")]
@@ -84,6 +86,10 @@ pub use components::*;
 pub use fog::{Fog3d, FogMode3d};
 #[cfg(feature = "wgpu")]
 pub use gpu::gi_status::{Gi3dIssue, Gi3dViewStatus};
+#[cfg(feature = "wgpu")]
+pub(crate) use gpu::ibl::RadianceMap;
+#[cfg(feature = "wgpu")]
+pub use gpu::ibl::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 #[cfg(all(feature = "wgpu", any(unix, windows)))]
 pub use gpu::read_pso_manifest;
 #[cfg(feature = "wgpu")]
@@ -122,16 +128,13 @@ pub use model_scene::{
 pub use motion::{ViewJitter3d, ViewJitters3d, halton_2_3};
 #[cfg(feature = "runtime")]
 pub use nara_asset::model::{Material3dAsset, Material3dDescriptor};
-#[cfg(feature = "wgpu")]
-pub(crate) use nara_ibl_3d::RadianceMap;
-#[cfg(feature = "wgpu")]
-pub use nara_ibl_3d::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 #[cfg(feature = "runtime")]
-pub use nara_render_3d_extract::RENDER_3D_CORE_PLUGIN_ID;
+pub const RENDER_3D_CORE_PLUGIN_ID: nara_app::PluginId =
+    nara_app::PluginId::new("nara.render.3d.core");
 #[cfg(feature = "wgpu")]
-pub use nara_render_3d_passes::ReflectionProbe3d;
+pub use gpu::ReflectionProbe3d;
 #[cfg(feature = "wgpu")]
-pub use nara_render_3d_passes::assert_webgpu_core_layout;
+pub use gpu::assert_webgpu_core_layout;
 #[cfg(feature = "wgpu")]
 pub use nara_render_core::gpu::{ViewFrameContext3d, ViewTemporalContext};
 #[cfg(feature = "runtime")]

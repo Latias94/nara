@@ -11,7 +11,7 @@ impl TargetPresentation for MeshSnapshot {
         };
         presented.publish(
             frame.presentation_target(),
-            nara_render_3d_extract::visibility::presented_meshes(frame, self.0),
+            crate::visibility::presented_meshes(frame, self.0),
         );
     }
 }
