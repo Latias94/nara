@@ -28,6 +28,8 @@ pub mod importer;
 pub mod scan;
 #[cfg(feature = "authoring")]
 pub mod source;
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+pub mod transaction;
 #[cfg(feature = "hot-reload")]
 pub mod watch;
 #[cfg(feature = "authoring")]

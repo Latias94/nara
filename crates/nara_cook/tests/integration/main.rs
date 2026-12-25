@@ -3,6 +3,7 @@
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 
+mod asset_identity;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod authored_hot_reload;
 #[cfg(feature = "baozi-importer")]

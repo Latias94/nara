@@ -190,6 +190,8 @@ pub struct Diagnostic {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -224,6 +226,7 @@ impl Diagnostic {
             applicability: None,
             suggested_replacement: None,
             suggested_command: None,
+            help: None,
             doc_ref: None,
             notes: Vec::new(),
         }
