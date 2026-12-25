@@ -3,12 +3,15 @@ use std::{
     sync::Arc,
 };
 
-use nara_animation::PropertyAnimationClip;
+use nara_animation::{
+    CompiledSkinLayout, MeshSkin3d, ModelInstance3d, PoseDatabaseAsset, PropertyAnimationClip,
+    SkeletalClipAsset,
+};
 use nara_asset::{
     Asset, AssetProductRef,
     model::{
-        Material3dAsset, MeshAsset, ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind,
-        ModelLocalAxes, SkeletonAsset,
+        CharacterRigAsset, Material3dAsset, MeshAsset, ModelCamera, ModelCameraProjection,
+        ModelClipKind, ModelLight, ModelLightKind, ModelLocalAxes, SkeletonAsset,
     },
 };
 use nara_core::{Color, EntityUuid};
@@ -19,15 +22,14 @@ use nara_scene::{
     spatial::{ChildOf, MorphWeights3d, Transform},
 };
 
-use nara_animation::{MeshSkin3d, ModelInstance3d};
-
 use nara_render_data::{Camera, CameraProjection, RenderLayers};
 
 use crate::{LodGroup3d, LodLevel3d, Mesh3d, NotShadowCaster, NotShadowReceiver, StandardMaterial};
 
 use super::{
-    ModelAnimations, ModelCamera3d, ModelCameraInstantiator3d, ModelMorphWeights, ModelNode3d,
-    ModelScene3d, ModelSceneError, PropagatedEntity, RootRenderProperties,
+    ModelAnimations, ModelCamera3d, ModelCameraInstantiator3d, ModelCharacterRig3d,
+    ModelMorphWeights, ModelNode3d, ModelScene3d, ModelSceneError, ModelSkeletalClips3d,
+    ModelTypedClipHandle, PropagatedEntity, RootRenderProperties,
     assets::{linked_handle, share},
 };
 
@@ -37,13 +39,19 @@ struct Primitive {
     lod: Option<LodGroup3d>,
 }
 
+struct PreparedSkin {
+    skeleton: Arc<SkeletonAsset>,
+    joints: Vec<u32>,
+    compiled_layout: Option<Arc<CompiledSkinLayout>>,
+}
+
 struct Node {
     id: EntityUuid,
     name: String,
     parent: Option<usize>,
     pose: Transform,
     primitives: Vec<Primitive>,
-    skin: Option<(Arc<SkeletonAsset>, Vec<u32>)>,
+    skin: Option<PreparedSkin>,
     weights: Option<MorphWeights3d>,
     attachments: Vec<LocalAttachment>,
 }
@@ -52,8 +60,19 @@ pub(super) struct PreparedModel {
     pub(super) source: Arc<super::ModelAsset>,
     nodes: Vec<Node>,
     animations: ModelAnimations,
+    character_rig: Option<ModelCharacterRig3d>,
+    skeletal_clips: Option<ModelSkeletalClips3d>,
     animation_root: Option<EntityUuid>,
     collider: Option<MeshColliderMode>,
+}
+
+pub(super) struct SpawnedModel {
+    pub(super) instance: ModelInstance3d,
+    pub(super) animations: ModelAnimations,
+    pub(super) character_rig: Option<ModelCharacterRig3d>,
+    pub(super) skeletal_clips: Option<ModelSkeletalClips3d>,
+    pub(super) root_properties: RootRenderProperties,
+    pub(super) propagated: Vec<PropagatedEntity>,
 }
 
 impl PreparedModel {
@@ -74,6 +93,50 @@ impl PreparedModel {
                 ))
             })
             .collect::<Result<Arc<[_]>, ModelSceneError>>()?;
+        let character_rig = source
+            .character_rig()
+            .map(|reference| {
+                Ok::<_, ModelSceneError>(ModelCharacterRig3d(linked_handle::<CharacterRigAsset>(
+                    world, reference,
+                )?))
+            })
+            .transpose()?;
+        let skeletal_clips = (!source.typed_clips().is_empty())
+            .then(|| {
+                let entries = source
+                    .typed_clips()
+                    .iter()
+                    .copied()
+                    .map(|clip| {
+                        let handle = match clip.kind {
+                            ModelClipKind::PropertyAnimation => {
+                                ModelTypedClipHandle::PropertyAnimation(linked_handle::<
+                                    PropertyAnimationClip,
+                                >(
+                                    world, clip.product
+                                )?)
+                            }
+                            ModelClipKind::SkeletalClip => {
+                                ModelTypedClipHandle::SkeletalClip(linked_handle::<
+                                    SkeletalClipAsset,
+                                >(
+                                    world, clip.product
+                                )?)
+                            }
+                            ModelClipKind::PoseDatabase => {
+                                ModelTypedClipHandle::PoseDatabase(linked_handle::<
+                                    PoseDatabaseAsset,
+                                >(
+                                    world, clip.product
+                                )?)
+                            }
+                        };
+                        Ok((clip.product, handle))
+                    })
+                    .collect::<Result<Arc<[_]>, ModelSceneError>>()?;
+                Ok::<_, ModelSceneError>(ModelSkeletalClips3d(entries))
+            })
+            .transpose()?;
         let default_material = Arc::new(Material3dAsset::default());
         let forced_material = overrides
             .material
@@ -86,6 +149,7 @@ impl PreparedModel {
         let mut meshes = HashMap::<_, Arc<MeshAsset>>::new();
         let mut skeletons = HashMap::<_, Arc<SkeletonAsset>>::new();
         let mut nodes = Vec::with_capacity(source.nodes().len());
+        let mut skin_index = 0usize;
         for row in source.nodes() {
             let pose = Transform::try_from_affine(row.local_transform)
                 .ok_or(ModelSceneError::LocalTransform(row.id))?;
@@ -98,7 +162,15 @@ impl PreparedModel {
                     }
                     .into());
                 }
-                Some((skeleton, skin.joints.clone()))
+                let compiled_layout =
+                    CompiledSkinLayout::try_from_model_skin(&source, skin_index, &skeleton)
+                        .map(Arc::new);
+                skin_index += 1;
+                Some(PreparedSkin {
+                    skeleton,
+                    joints: skin.joints.clone(),
+                    compiled_layout,
+                })
             } else {
                 None
             };
@@ -106,8 +178,8 @@ impl PreparedModel {
             let mut weights = row.morph_weights.clone();
             for (slot, primitive) in row.primitives.iter().enumerate() {
                 let mesh = resident_link(world, &mut meshes, primitive.mesh)?;
-                if let Some((skeleton, _)) = &skin {
-                    mesh.validate_skin(skeleton)?;
+                if let Some(skin) = &skin {
+                    mesh.validate_skin(&skin.skeleton)?;
                 }
                 if !mesh.morph_targets().is_empty() || row.morph_weights.is_some() {
                     let weights =
@@ -189,6 +261,8 @@ impl PreparedModel {
             source,
             nodes,
             animations: ModelAnimations(animations),
+            character_rig,
+            skeletal_clips,
             animation_root: overrides.animation_root,
             collider: overrides.collider,
         })
@@ -238,7 +312,9 @@ impl PreparedModel {
                 if slot == 0 {
                     let same_skin = match (&node.skin, world.get::<MeshSkin3d>(entity)) {
                         (None, None) => true,
-                        (Some((skeleton, _)), Some(skin)) => skeleton.as_ref() == skin.skeleton(),
+                        (Some(prepared), Some(skin)) => {
+                            prepared.skeleton.as_ref() == skin.skeleton()
+                        }
                         _ => false,
                     };
                     if !same_skin {
@@ -293,19 +369,21 @@ impl PreparedModel {
                     .insert(StandardMaterial::from_asset(primitive.material));
             }
         }
-        world.entity_mut(root).insert(self.animations);
+        let mut root_entity = world.entity_mut(root);
+        root_entity.insert(self.animations);
+        if let Some(character_rig) = self.character_rig {
+            root_entity.insert(character_rig);
+        } else {
+            root_entity.remove::<ModelCharacterRig3d>();
+        }
+        if let Some(skeletal_clips) = self.skeletal_clips {
+            root_entity.insert(skeletal_clips);
+        } else {
+            root_entity.remove::<ModelSkeletalClips3d>();
+        }
     }
 
-    pub(super) fn spawn(
-        self,
-        world: &mut World,
-        root: Entity,
-    ) -> (
-        ModelInstance3d,
-        ModelAnimations,
-        RootRenderProperties,
-        Vec<PropagatedEntity>,
-    ) {
+    pub(super) fn spawn(self, world: &mut World, root: Entity) -> SpawnedModel {
         let root_properties = RootRenderProperties::from_world(world, root);
         let propagated_layers =
             (root_properties.layers != RenderLayers::DEFAULT).then_some(root_properties.layers);
@@ -337,12 +415,20 @@ impl PreparedModel {
             if let Some(weights) = node.weights {
                 object.insert(weights);
             }
-            let skin = node.skin.map(|(skeleton, indices)| {
-                let joints: Vec<_> = indices
+            let skin = node.skin.map(|prepared| {
+                let joints: Vec<_> = prepared
+                    .joints
                     .into_iter()
                     .map(|index| objects[index as usize])
                     .collect();
-                MeshSkin3d::new(skeleton, joints).expect("prepared skin matches the skeleton")
+                let skin = MeshSkin3d::new(prepared.skeleton, joints)
+                    .expect("prepared skin matches the skeleton");
+                match prepared.compiled_layout {
+                    Some(layout) => skin
+                        .with_compiled_layout(layout)
+                        .expect("compiled model skin layout matches the skeleton palette"),
+                    None => skin,
+                }
             });
             for (
                 slot,
@@ -421,12 +507,14 @@ impl PreparedModel {
             .and_then(|id| by_id.get(&id))
             .copied()
             .unwrap_or(root);
-        (
-            ModelInstance3d::new(roots, objects, primitives, by_id, animation_root),
-            self.animations,
+        SpawnedModel {
+            instance: ModelInstance3d::new(roots, objects, primitives, by_id, animation_root),
+            animations: self.animations,
+            character_rig: self.character_rig,
+            skeletal_clips: self.skeletal_clips,
             root_properties,
             propagated,
-        )
+        }
     }
 }
 

@@ -1,14 +1,20 @@
 use std::sync::Arc;
 
-use nara_animation::{AnimationTargetEntities, PropertyAnimationClip, PropertyAnimationLoader};
+use nara_animation::{
+    AnimationTargetEntities, PoseDatabaseAsset, PropertyAnimationClip, PropertyAnimationLoader,
+    SkeletalClipAsset, register_skeletal_asset_loaders,
+};
 use nara_app::{
     App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
     RollbackCompatibility,
 };
 use nara_asset::{
-    AssetLoadError, AssetLoadSet, Handle,
+    AssetLoadError, AssetLoadSet, AssetProductRef, Handle,
     image::AnisotropyClamp,
-    model::{Material3dAsset, ModelAsset, named_animation_product, register_model_asset_loaders},
+    model::{
+        CharacterRigAsset, Material3dAsset, ModelAsset, named_animation_product,
+        register_model_asset_loaders,
+    },
 };
 use nara_core::EntityUuid;
 use nara_ecs::{
@@ -35,7 +41,7 @@ mod source;
 mod tests;
 
 use assets::{AssetSnapshot, LoadMode, ModelRevisions};
-use prepare::PreparedModel;
+use prepare::{PreparedModel, SpawnedModel};
 use source::RejectedModelSource;
 
 /// Work performed in the latest TaskUpdate and Extract preparation stages.
@@ -160,9 +166,106 @@ pub struct ModelCameraInstantiator3d(pub fn(&mut EntityWorldMut<'_>, ModelCamera
 
 use nara_animation::ModelInstance3d;
 
+/// Cooked `NCHR` character rig handle linked by a [`ModelScene3d`] root entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Component)]
+pub struct ModelCharacterRig3d(pub Handle<CharacterRigAsset>);
+
+impl ModelCharacterRig3d {
+    /// Returns the handle to this model's cooked character rig asset.
+    #[must_use]
+    pub const fn handle(self) -> Handle<CharacterRigAsset> {
+        self.0
+    }
+}
+
+/// One resolved typed animation or pose-database handle linked by a [`ModelAsset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelTypedClipHandle {
+    PropertyAnimation(Handle<PropertyAnimationClip>),
+    SkeletalClip(Handle<SkeletalClipAsset>),
+    PoseDatabase(Handle<PoseDatabaseAsset>),
+}
+
+/// Cooked typed skeletal clips (`PCLIP`), pose databases (`PDB0`), and typed property animations
+/// linked by a [`ModelScene3d`] root entity in their authored order.
+#[derive(Debug, Clone, PartialEq, Eq, Component)]
+pub struct ModelSkeletalClips3d(Arc<[(AssetProductRef, ModelTypedClipHandle)]>);
+
+impl ModelSkeletalClips3d {
+    /// Looks up a uniquely named cooked `PCLIP` skeletal clip matching Baozi's
+    /// `skeletal_clip:name:<name>` product naming convention.
+    #[must_use]
+    pub fn named_skeletal(&self, name: &str) -> Option<Handle<SkeletalClipAsset>> {
+        if name.is_empty() {
+            return None;
+        }
+        self.0.iter().find_map(|&(reference, handle)| match handle {
+            ModelTypedClipHandle::SkeletalClip(clip)
+                if AssetProductRef::named(
+                    reference.source_id(),
+                    &format!("skeletal_clip:name:{name}"),
+                ) == Some(reference) =>
+            {
+                Some(clip)
+            }
+            _ => None,
+        })
+    }
+
+    /// Looks up any resolved typed handle by its exact product reference.
+    #[must_use]
+    pub fn product(&self, reference: AssetProductRef) -> Option<ModelTypedClipHandle> {
+        self.0
+            .iter()
+            .find_map(|&(entry, handle)| (entry == reference).then_some(handle))
+    }
+
+    /// All resolved typed entries in authored order.
+    #[must_use]
+    pub fn entries(&self) -> &[(AssetProductRef, ModelTypedClipHandle)] {
+        &self.0
+    }
+
+    /// Iterates over all cooked `PCLIP` [`SkeletalClipAsset`] handles in authored order.
+    pub fn skeletal_clips(&self) -> impl Iterator<Item = Handle<SkeletalClipAsset>> + '_ {
+        self.0.iter().filter_map(|&(_, handle)| match handle {
+            ModelTypedClipHandle::SkeletalClip(clip) => Some(clip),
+            _ => None,
+        })
+    }
+
+    /// Iterates over all cooked `PDB0` [`PoseDatabaseAsset`] handles in authored order.
+    pub fn pose_databases(&self) -> impl Iterator<Item = Handle<PoseDatabaseAsset>> + '_ {
+        self.0.iter().filter_map(|&(_, handle)| match handle {
+            ModelTypedClipHandle::PoseDatabase(db) => Some(db),
+            _ => None,
+        })
+    }
+
+    /// Iterates over all typed [`PropertyAnimationClip`] handles in authored order.
+    pub fn property_clips(&self) -> impl Iterator<Item = Handle<PropertyAnimationClip>> + '_ {
+        self.0.iter().filter_map(|&(_, handle)| match handle {
+            ModelTypedClipHandle::PropertyAnimation(clip) => Some(clip),
+            _ => None,
+        })
+    }
+
+    /// Returns the number of typed clip entries linked to this model.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` if no typed clip entries are linked.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Cooked property animation handles for this model in their authored order.
 #[derive(Debug, Clone, Component)]
-pub struct ModelAnimations(Arc<[(nara_asset::AssetProductRef, Handle<PropertyAnimationClip>)]>);
+pub struct ModelAnimations(Arc<[(AssetProductRef, Handle<PropertyAnimationClip>)]>);
 
 impl ModelAnimations {
     /// Looks up a unique name as written in the source format. Duplicate and unnamed clips
@@ -384,6 +487,7 @@ pub fn install_model_scenes(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<Render3dPrepStats>()?;
     register_model_asset_loaders(app)?;
     PropertyAnimationLoader::register(app)?;
+    register_skeletal_asset_loaders(app)?;
     app.add_systems(
         CoreStage::TaskUpdate,
         (source::hydrate, refresh, sync_render_properties)
@@ -567,7 +671,14 @@ fn publish(
             .remove::<nara_scene::spatial::ChildOf>();
     }
     retire(world, root);
-    let (instance, animations, root_properties, propagated) = model.spawn(world, root);
+    let SpawnedModel {
+        instance,
+        animations,
+        character_rig,
+        skeletal_clips,
+        root_properties,
+        propagated,
+    } = model.spawn(world, root);
     for (child, id) in plan.sockets {
         world.entity_mut(child).insert(nara_scene::spatial::ChildOf(
             instance.node(id).expect("validated socket"),
@@ -586,10 +697,20 @@ fn publish(
     };
     let binding = AnimationTargetEntities::new(instance.bindings().clone());
     world.entity_mut(animation_root).insert(binding);
-    world
-        .entity_mut(root)
+    let mut root_entity = world.entity_mut(root);
+    root_entity
         .insert((instance, animations, ownership, attempt, plan.diff))
         .remove::<(ModelSceneFailure, WaitingForProducts)>();
+    if let Some(character_rig) = character_rig {
+        root_entity.insert(character_rig);
+    } else {
+        root_entity.remove::<ModelCharacterRig3d>();
+    }
+    if let Some(skeletal_clips) = skeletal_clips {
+        root_entity.insert(skeletal_clips);
+    } else {
+        root_entity.remove::<ModelSkeletalClips3d>();
+    }
 }
 
 type Removed<T> = nara_ecs::RemovedComponents<'static, 'static, T>;
@@ -743,7 +864,13 @@ fn sync_render_properties(world: &mut World, changes: &mut PropertyChanges) {
 fn retire(world: &mut World, root: Entity) {
     let mut entity = world.entity_mut(root);
     if let Some(ownership) = entity.take::<OwnedModelHierarchy>() {
-        entity.remove::<(ModelInstance3d, ModelAnimations, ModelReimportDiff)>();
+        entity.remove::<(
+            ModelInstance3d,
+            ModelAnimations,
+            ModelCharacterRig3d,
+            ModelSkeletalClips3d,
+            ModelReimportDiff,
+        )>();
         if ownership.owns_root_animation_binding {
             entity.remove::<AnimationTargetEntities>();
         }

@@ -59,6 +59,7 @@ pub struct ModelReimportDiff {
     pub texture_changes: BTreeSet<ProductChange>,
     pub material_changes: BTreeSet<ProductChange>,
     pub animation_clip_changes: BTreeSet<ProductChange>,
+    pub character_rig_changes: BTreeSet<ProductChange>,
     pub topology_changes: Vec<TopologyChange>,
     pub conflicts: Vec<ReimportConflict>,
 }
@@ -176,6 +177,22 @@ impl ModelReimportDiff {
                     diff.animation_clip_changes
                         .insert(ProductChange::Reference(clip));
                 }
+            }
+            for (slot, &clip) in a.typed_clips().iter().enumerate() {
+                if b.typed_clips().get(slot) != Some(&clip) {
+                    diff.animation_clip_changes
+                        .insert(ProductChange::Reference(clip.product));
+                }
+            }
+        }
+        if previous.character_rig() != incoming.character_rig() {
+            for rig in previous
+                .character_rig()
+                .into_iter()
+                .chain(incoming.character_rig())
+            {
+                diff.character_rig_changes
+                    .insert(ProductChange::Reference(rig));
             }
         }
         diff

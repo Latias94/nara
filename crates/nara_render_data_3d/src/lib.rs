@@ -112,6 +112,8 @@ pub use meshlet::{
 pub use model_bounds::{
     ModelBounds3d, ModelGroundPolicy, ModelPlacement3d, ModelPlacementError, ModelScalePolicy,
 };
+#[cfg(feature = "model-scene")]
+pub use model_scene::{ModelCharacterRig3d, ModelSkeletalClips3d, ModelTypedClipHandle};
 pub use multi_mesh_3d::{
     MultiMesh3d, MultiMesh3dBatch, MultiMesh3dInstance, MultiMesh3dInstances,
     MultiMesh3dInstancesError, MultiMeshLod3d,
@@ -154,6 +156,8 @@ pub use world3d::{
 };
 
 pub mod prelude {
+    #[cfg(feature = "model-scene")]
+    pub use crate::model_scene::{ModelCharacterRig3d, ModelSkeletalClips3d, ModelTypedClipHandle};
     pub use crate::{
         CameraLightingCut3d, DetailLayer3d, InkCreaseSettings3d, PainterlySettings3d, Pickable3d,
         SurfaceMapping3d,

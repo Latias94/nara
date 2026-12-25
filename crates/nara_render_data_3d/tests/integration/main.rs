@@ -47,6 +47,8 @@ mod gi3d;
 mod hydrology3d;
 mod lighting3d;
 mod meshlet;
+#[cfg(feature = "model-scene")]
+mod model_scene_vrm_skeletal;
 mod multi_mesh_3d;
 mod multi_mesh_history;
 mod reflection_capture3d;

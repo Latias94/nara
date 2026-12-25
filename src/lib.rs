@@ -288,7 +288,8 @@ pub mod prelude {
     };
     #[cfg(feature = "scene-3d")]
     pub use nara_asset::model::{
-        MeshAsset, MeshAttributes, ModelAsset, ShadingModel3d, TextureBinding3d,
+        CharacterRigAsset, MToonDescriptor, MToonOutlineWidthMode, MeshAsset, MeshAttributes,
+        ModelAsset, ShadingModel3d, TextureBinding3d,
     };
     pub use nara_asset::prelude::*;
     pub use nara_asset::{

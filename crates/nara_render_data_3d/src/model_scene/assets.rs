@@ -4,14 +4,14 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use nara_animation::PropertyAnimationClip;
+use nara_animation::{PoseDatabaseAsset, PropertyAnimationClip, SkeletalClipAsset};
 use nara_asset::{
     Asset, AssetError, AssetHandleId, AssetLoadError, AssetProductRef, AssetResolver, AssetServer,
     AssetSlot, AssetSlotRevision, AssetState, AssetStates, AssetVersion, Assets, Handle, LoadState,
     NpakEntryKind,
     image::ImageAsset,
     load_asset_product_sync,
-    model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset},
+    model::{CharacterRigAsset, Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset},
 };
 use nara_ecs::{Resource, World};
 
@@ -28,7 +28,7 @@ pub(super) enum LoadMode {
 pub(super) struct ModelRevisions {
     mount: Option<u64>,
     events: Option<u64>,
-    stores: [Option<AssetSlotRevision>; 6],
+    stores: [Option<AssetSlotRevision>; 9],
 }
 
 impl ModelRevisions {
@@ -50,6 +50,9 @@ impl ModelRevisions {
                 revision::<ImageAsset>(world),
                 revision::<PropertyAnimationClip>(world),
                 revision::<SkeletonAsset>(world),
+                revision::<CharacterRigAsset>(world),
+                revision::<SkeletalClipAsset>(world),
+                revision::<PoseDatabaseAsset>(world),
             ],
         }
     }
@@ -68,6 +71,9 @@ enum ModelAssetHandle {
     Animation(Handle<PropertyAnimationClip>),
     Material(Handle<Material3dAsset>),
     Image(Handle<ImageAsset>),
+    CharacterRig(Handle<CharacterRigAsset>),
+    SkeletalClip(Handle<SkeletalClipAsset>),
+    PoseDatabase(Handle<PoseDatabaseAsset>),
 }
 
 impl ModelAssetHandle {
@@ -79,6 +85,9 @@ impl ModelAssetHandle {
             Self::Animation(handle) => handle.id(),
             Self::Material(handle) => handle.id(),
             Self::Image(handle) => handle.id(),
+            Self::CharacterRig(handle) => handle.id(),
+            Self::SkeletalClip(handle) => handle.id(),
+            Self::PoseDatabase(handle) => handle.id(),
         }
     }
 
@@ -90,6 +99,9 @@ impl ModelAssetHandle {
             Self::Animation(handle) => resident_revision(world, handle),
             Self::Material(handle) => resident_revision(world, handle),
             Self::Image(handle) => resident_revision(world, handle),
+            Self::CharacterRig(handle) => resident_revision(world, handle),
+            Self::SkeletalClip(handle) => resident_revision(world, handle),
+            Self::PoseDatabase(handle) => resident_revision(world, handle),
         }
     }
 }
@@ -116,7 +128,10 @@ impl AssetSnapshot {
             let changes = match handle {
                 ModelAssetHandle::Image(_) => &mut diff.texture_changes,
                 ModelAssetHandle::Material(_) => &mut diff.material_changes,
-                ModelAssetHandle::Animation(_) => &mut diff.animation_clip_changes,
+                ModelAssetHandle::Animation(_)
+                | ModelAssetHandle::SkeletalClip(_)
+                | ModelAssetHandle::PoseDatabase(_) => &mut diff.animation_clip_changes,
+                ModelAssetHandle::CharacterRig(_) => &mut diff.character_rig_changes,
                 _ => continue,
             };
             changes.insert(super::ProductChange::Resident(handle.id()));
@@ -243,6 +258,15 @@ impl AssetSnapshot {
                 }
                 NpakEntryKind::PropertyAnimation => {
                     products.link(world, reference, ModelAssetHandle::Animation)?;
+                }
+                NpakEntryKind::CharacterRig => {
+                    products.link(world, reference, ModelAssetHandle::CharacterRig)?;
+                }
+                NpakEntryKind::SkeletalClip => {
+                    products.link(world, reference, ModelAssetHandle::SkeletalClip)?;
+                }
+                NpakEntryKind::PoseDatabase => {
+                    products.link(world, reference, ModelAssetHandle::PoseDatabase)?;
                 }
                 NpakEntryKind::Material3d => {
                     if overrides.material.is_none()
