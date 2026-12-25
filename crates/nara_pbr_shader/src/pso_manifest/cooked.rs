@@ -111,6 +111,7 @@ fn read_entry(row: &[u8; ROW_BYTES]) -> Result<PsoManifestEntry, PsoManifestErro
         0 => MaterialLayoutTier::FullPbr,
         1 => MaterialLayoutTier::LeanPbr,
         2 => MaterialLayoutTier::UnlitCustom,
+        3 => MaterialLayoutTier::MToon,
         _ => return Err(Format("layout tier")),
     };
     let alpha = match alpha {

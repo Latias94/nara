@@ -342,6 +342,7 @@ fn check_texture_sampler_budgets(
         MaterialLayoutTier::FullPbr => (14, 9),
         MaterialLayoutTier::LeanPbr => (10, 7),
         MaterialLayoutTier::UnlitCustom => (1, 1),
+        MaterialLayoutTier::MToon => (14, 10),
     };
     // The wind texture and sampler in group 1 are vertex-only. Every tier already
     // reserves at least one texture and sampler in the fragment budget, so even
