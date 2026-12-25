@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use nara_core::Vec2;
 use nara_ecs::{Component, Entity};
+#[cfg(feature = "rapier")]
 use rapier2d::{
-    control::KinematicCharacterController,
     math::{Pose, Vector},
     parry::{
         bounding_volume::{Aabb, BoundingVolume},
@@ -15,10 +15,13 @@ use rapier2d::{
 use crate::{
     CharacterMovement, Collider2d, CollisionGroups2d, OneWayPassThrough2d, PhysicsError2d,
     PhysicsPose2d, PhysicsWorld2d,
-    character::{sweep_character, top_down_controller},
-    native_vector,
-    one_way::CharacterPath,
-    positive_finite, scene_vector, validate_shape_pose,
+    backend::{PreparedShape2dInner, TopDownCharacterInner, WorldInner2d},
+    positive_finite,
+};
+#[cfg(feature = "rapier")]
+use crate::{
+    backend::rapier::RapierWorld2d, character::sweep_character, native_vector,
+    one_way::CharacterPath, scene_vector, validate_shape_pose,
 };
 
 /// Selects colliders from the latest fixed-step state.
@@ -41,7 +44,7 @@ impl PhysicsQueryFilter2d {
         self
     }
 
-    fn includes(self, entity: Entity) -> bool {
+    pub(crate) fn includes_entity(self, entity: Entity) -> bool {
         self.exclude != Some(entity) && !self.exclude_entities.contains(&Some(entity))
     }
 }
@@ -49,11 +52,12 @@ impl PhysicsQueryFilter2d {
 /// Keep the motor body separate from caller filtering so one-way passage bookkeeping
 /// always uses the moving entity and a support recast cannot replace the caller exclusion.
 #[derive(Clone, Copy)]
-pub(super) struct SweepFilter {
+pub(crate) struct SweepFilter {
     pub query: PhysicsQueryFilter2d,
     pub owner: Option<Entity>,
     pub push: Option<crate::CharacterPush>,
 }
+
 impl From<PhysicsQueryFilter2d> for SweepFilter {
     fn from(query: PhysicsQueryFilter2d) -> Self {
         Self {
@@ -63,10 +67,12 @@ impl From<PhysicsQueryFilter2d> for SweepFilter {
         }
     }
 }
+
+#[cfg(feature = "rapier")]
 impl SweepFilter {
-    pub fn includes(&self, collider: &Collider) -> bool {
+    pub(crate) fn includes(&self, collider: &Collider) -> bool {
         let entity = Entity::from_bits(collider.user_data as u64);
-        collider.is_enabled() && self.owner != Some(entity) && self.query.includes(entity)
+        collider.is_enabled() && self.owner != Some(entity) && self.query.includes_entity(entity)
     }
 }
 
@@ -101,11 +107,15 @@ pub struct ShapeHit2d {
 
 /// A validated shape that can be reused across fixed-step collision queries.
 #[derive(Clone, Debug)]
-pub struct PreparedShape2d(SharedShape);
+pub struct PreparedShape2d {
+    pub(crate) inner: PreparedShape2dInner,
+}
 
 impl PreparedShape2d {
     pub fn new(shape: Collider2d) -> Result<Self, PhysicsError2d> {
-        Ok(Self(shape.native_shape()?))
+        Ok(Self {
+            inner: PreparedShape2dInner::new(shape)?,
+        })
     }
 }
 
@@ -115,23 +125,24 @@ impl PreparedShape2d {
 /// before moving if the character could start in penetration.
 #[derive(Component, Clone, Debug)]
 pub struct TopDownCharacter {
-    source: Collider2d,
-    pub(super) shape: SharedShape,
-    pub(super) controller: KinematicCharacterController,
-    pub(super) margin: f32,
+    pub(crate) inner: TopDownCharacterInner,
+    pub(crate) margin: f32,
 }
 
 impl PartialEq for TopDownCharacter {
     fn eq(&self, other: &Self) -> bool {
-        // The controller is derived from the separation margin at construction.
-        self.margin == other.margin && std::sync::Arc::ptr_eq(&self.shape.0, &other.shape.0)
+        self.margin == other.margin && self.inner.shape.source == other.inner.shape.source
     }
 }
 
 impl TopDownCharacter {
     /// Validated shape and sweep parameters from which the native controller was built.
     pub fn definition(&self) -> (&Collider2d, f32) {
-        (&self.source, self.margin)
+        (&self.inner.shape.source, self.margin)
+    }
+
+    pub(crate) const fn margin(&self) -> f32 {
+        self.margin
     }
 
     /// Builds the shape and validates its separation margin once.
@@ -139,13 +150,8 @@ impl TopDownCharacter {
         if !positive_finite(margin) {
             return Err(PhysicsError2d::InvalidMargin);
         }
-        let shape = source.native_shape()?;
-        Ok(Self {
-            source,
-            shape,
-            controller: top_down_controller(margin),
-            margin,
-        })
+        let inner = TopDownCharacterInner::new(source, margin)?;
+        Ok(Self { inner, margin })
     }
 }
 
@@ -172,10 +178,16 @@ impl PhysicsWorld2d {
         filter: PhysicsQueryFilter2d,
         include: impl Fn(Entity) -> bool,
     ) -> Result<Option<RayHit2d>, PhysicsError2d> {
-        let ray = validate_ray(origin, direction, max_distance)?;
-        Ok(self.with_queries_matching(filter, include, |query| {
-            self.nearest_ray_hit(query, ray, max_distance)
-        }))
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => {
+                world.cast_ray_with_predicate(origin, direction, max_distance, filter, include)
+            }
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => {
+                world.cast_ray_with_predicate(origin, direction, max_distance, filter, include)
+            }
+        }
     }
 
     /// Tests for any solid-ray hit, including a hit at the origin inside a collider.
@@ -197,6 +209,289 @@ impl PhysicsWorld2d {
         filter: PhysicsQueryFilter2d,
         include: impl Fn(Entity) -> bool,
     ) -> Result<bool, PhysicsError2d> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => world.intersects_ray_with_predicate(
+                origin,
+                direction,
+                max_distance,
+                filter,
+                include,
+            ),
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => world.intersects_ray_with_predicate(
+                origin,
+                direction,
+                max_distance,
+                filter,
+                include,
+            ),
+        }
+    }
+
+    /// Returns one solid-ray hit per collider, ordered by distance, then by UUID or entity.
+    pub fn cast_ray_all(
+        &self,
+        origin: Vec2,
+        direction: Vec2,
+        max_distance: f32,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Vec<RayHit2d>, PhysicsError2d> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => {
+                world.cast_ray_all(origin, direction, max_distance, filter)
+            }
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => {
+                world.cast_ray_all(origin, direction, max_distance, filter)
+            }
+        }
+    }
+
+    /// Returns colliders containing a world point in stable UUID or entity order.
+    pub fn colliders_at_point(
+        &self,
+        point: Vec2,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Vec<Entity>, PhysicsError2d> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => world.colliders_at_point(point, filter),
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => world.colliders_at_point(point, filter),
+        }
+    }
+
+    /// Projects onto the nearest collider, breaking ties as in [`Self::cast_ray`].
+    /// With `solid`, interior points project to themselves.
+    pub fn project_point(
+        &self,
+        point: Vec2,
+        solid: bool,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Option<PointProjection2d>, PhysicsError2d> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => world.project_point(point, solid, filter),
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => world.project_point(point, solid, filter),
+        }
+    }
+
+    /// Sweeps a shape along a world displacement at a constant angle. An initial overlap hits at zero.
+    /// Ties use the same ordering as [`Self::cast_ray`].
+    pub fn cast_shape(
+        &self,
+        shape: Collider2d,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Option<ShapeHit2d>, PhysicsError2d> {
+        self.cast_prepared(&PreparedShape2d::new(shape)?, pose, displacement, filter)
+    }
+
+    pub fn cast_prepared(
+        &self,
+        shape: &PreparedShape2d,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Option<ShapeHit2d>, PhysicsError2d> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => world.cast_prepared(shape, pose, displacement, filter),
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => world.cast_prepared(shape, pose, displacement, filter),
+        }
+    }
+
+    /// Returns entities whose current collider bounds touch or overlap the closed
+    /// world-space AABB, in identity order. The shapes themselves may be disjoint.
+    pub fn overlap_aabb(
+        &self,
+        min: Vec2,
+        max: Vec2,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Vec<Entity>, PhysicsError2d> {
+        let mut hits = Vec::new();
+        self.overlap_aabb_into(min, max, filter, &mut hits)?;
+        Ok(hits)
+    }
+
+    /// Replaces `hits` on success, retaining its allocation for the next query.
+    pub fn overlap_aabb_into(
+        &self,
+        min: Vec2,
+        max: Vec2,
+        filter: PhysicsQueryFilter2d,
+        hits: &mut Vec<Entity>,
+    ) -> Result<(), PhysicsError2d> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => world.overlap_aabb_into(min, max, filter, hits),
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => world.overlap_aabb_into(min, max, filter, hits),
+        }
+    }
+
+    /// Returns intersecting collider entities in identity order.
+    pub fn overlap_shape(
+        &self,
+        shape: Collider2d,
+        pose: PhysicsPose2d,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Vec<Entity>, PhysicsError2d> {
+        let mut hits = Vec::new();
+        self.overlap_prepared_into(&PreparedShape2d::new(shape)?, pose, filter, &mut hits)?;
+        Ok(hits)
+    }
+
+    /// Replaces `hits` with the ordered results, retaining its allocation for the next query.
+    pub fn overlap_prepared_into(
+        &self,
+        shape: &PreparedShape2d,
+        pose: PhysicsPose2d,
+        filter: PhysicsQueryFilter2d,
+        hits: &mut Vec<Entity>,
+    ) -> Result<(), PhysicsError2d> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => world.overlap_prepared_into(shape, pose, filter, hits),
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => world.overlap_prepared_into(shape, pose, filter, hits),
+        }
+    }
+
+    pub fn intersects_shape(
+        &self,
+        shape: Collider2d,
+        pose: PhysicsPose2d,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<bool, PhysicsError2d> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => world.intersects_shape(shape, pose, filter),
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => world.intersects_shape(shape, pose, filter),
+        }
+    }
+
+    /// Returns collider entities intersecting a world-space circle, in identity order.
+    pub fn overlap_circle(
+        &self,
+        center: Vec2,
+        radius: f32,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Vec<Entity>, PhysicsError2d> {
+        self.overlap_shape(
+            Collider2d::Circle { radius },
+            PhysicsPose2d::new(center, 0.0),
+            filter,
+        )
+    }
+
+    /// Sweeps and slides a character against solid colliders without changing ECS or physics state.
+    pub fn move_top_down_character(
+        &self,
+        character: &TopDownCharacter,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        delta: Duration,
+        exclude: Option<Entity>,
+    ) -> Result<CharacterMovement, PhysicsError2d> {
+        self.move_top_down_character_with_filter(
+            character,
+            pose,
+            displacement,
+            delta,
+            PhysicsQueryFilter2d {
+                exclude,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Sweeps and slides a character against colliders matching the filter.
+    pub fn move_top_down_character_with_filter(
+        &self,
+        character: &TopDownCharacter,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        delta: Duration,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<CharacterMovement, PhysicsError2d> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => world
+                .sweep_top_down(character, pose, displacement, delta, filter.into(), None)
+                .map(|(movement, _)| movement),
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => world
+                .move_top_down_character(character, pose, displacement, delta, filter.into(), None)
+                .map(|(movement, _, _)| movement),
+        }
+    }
+
+    /// Sweeps and slides with optional drop-through state and records the executed path.
+    pub fn move_top_down_character_with_pass(
+        &mut self,
+        character: &TopDownCharacter,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        delta: Duration,
+        filter: PhysicsQueryFilter2d,
+        pass: Option<&OneWayPassThrough2d>,
+    ) -> Result<CharacterMovement, PhysicsError2d> {
+        self.sweep_top_down_with_pass(character, pose, displacement, delta, filter.into(), pass)
+    }
+
+    pub(crate) fn sweep_top_down_with_pass(
+        &mut self,
+        character: &TopDownCharacter,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        delta: Duration,
+        filter: SweepFilter,
+        pass: Option<&OneWayPassThrough2d>,
+    ) -> Result<CharacterMovement, PhysicsError2d> {
+        match &mut self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => {
+                world.sweep_top_down_with_pass(character, pose, displacement, delta, filter, pass)
+            }
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => {
+                world.sweep_top_down_with_pass(character, pose, displacement, delta, filter, pass)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "rapier")]
+impl RapierWorld2d {
+    pub(crate) fn cast_ray_with_predicate(
+        &self,
+        origin: Vec2,
+        direction: Vec2,
+        max_distance: f32,
+        filter: PhysicsQueryFilter2d,
+        include: impl Fn(Entity) -> bool,
+    ) -> Result<Option<RayHit2d>, PhysicsError2d> {
+        let ray = validate_ray(origin, direction, max_distance)?;
+        Ok(self.with_queries_matching(filter, include, |query| {
+            self.nearest_ray_hit(query, ray, max_distance)
+        }))
+    }
+
+    pub(crate) fn intersects_ray_with_predicate(
+        &self,
+        origin: Vec2,
+        direction: Vec2,
+        max_distance: f32,
+        filter: PhysicsQueryFilter2d,
+        include: impl Fn(Entity) -> bool,
+    ) -> Result<bool, PhysicsError2d> {
         let ray = validate_ray(origin, direction, max_distance)?;
         Ok(self.with_queries_matching(filter, include, |query| {
             query
@@ -205,8 +500,7 @@ impl PhysicsWorld2d {
         }))
     }
 
-    /// Returns one solid-ray hit per collider, ordered by distance, then by UUID or entity.
-    pub fn cast_ray_all(
+    pub(crate) fn cast_ray_all(
         &self,
         origin: Vec2,
         direction: Vec2,
@@ -229,8 +523,7 @@ impl PhysicsWorld2d {
         Ok(hits)
     }
 
-    /// Returns colliders containing a world point in stable UUID or entity order.
-    pub fn colliders_at_point(
+    pub(crate) fn colliders_at_point(
         &self,
         point: Vec2,
         filter: PhysicsQueryFilter2d,
@@ -252,9 +545,7 @@ impl PhysicsWorld2d {
         Ok(hits)
     }
 
-    /// Projects onto the nearest collider, breaking ties as in [`Self::cast_ray`].
-    /// With `solid`, interior points project to themselves.
-    pub fn project_point(
+    pub(crate) fn project_point(
         &self,
         point: Vec2,
         solid: bool,
@@ -329,30 +620,25 @@ impl PhysicsWorld2d {
         })
     }
 
-    /// Sweeps a shape along a world displacement at a constant angle. An initial overlap hits at zero.
-    /// Ties use the same ordering as [`Self::cast_ray`].
-    pub fn cast_shape(
-        &self,
-        shape: Collider2d,
-        pose: PhysicsPose2d,
-        displacement: Vec2,
-        filter: PhysicsQueryFilter2d,
-    ) -> Result<Option<ShapeHit2d>, PhysicsError2d> {
-        self.cast_prepared(&PreparedShape2d::new(shape)?, pose, displacement, filter)
-    }
-
-    pub fn cast_prepared(
+    pub(crate) fn cast_prepared(
         &self,
         shape: &PreparedShape2d,
         pose: PhysicsPose2d,
         displacement: Vec2,
         filter: PhysicsQueryFilter2d,
     ) -> Result<Option<ShapeHit2d>, PhysicsError2d> {
-        let pose = validate_sweep(&shape.0, pose, displacement)?;
+        let pose = validate_sweep(&shape.inner.rapier, pose, displacement)?;
         Ok(self.with_queries_matching(
             filter,
             |_| true,
-            |query| self.nearest_shape_hit(query, &shape.0, &pose, native_vector(displacement)),
+            |query| {
+                self.nearest_shape_hit(
+                    query,
+                    &shape.inner.rapier,
+                    &pose,
+                    native_vector(displacement),
+                )
+            },
         ))
     }
 
@@ -420,21 +706,7 @@ impl PhysicsWorld2d {
             .then_with(|| self.body_order_key(a).cmp(&self.body_order_key(b)))
     }
 
-    /// Returns entities whose current collider bounds touch or overlap the closed
-    /// world-space AABB, in identity order. The shapes themselves may be disjoint.
-    pub fn overlap_aabb(
-        &self,
-        min: Vec2,
-        max: Vec2,
-        filter: PhysicsQueryFilter2d,
-    ) -> Result<Vec<Entity>, PhysicsError2d> {
-        let mut hits = Vec::new();
-        self.overlap_aabb_into(min, max, filter, &mut hits)?;
-        Ok(hits)
-    }
-
-    /// Replaces `hits` on success, retaining its allocation for the next query.
-    pub fn overlap_aabb_into(
+    pub(crate) fn overlap_aabb_into(
         &self,
         min: Vec2,
         max: Vec2,
@@ -450,8 +722,6 @@ impl PhysicsWorld2d {
             filter,
             |_| true,
             |query| {
-                // A wide compound can lose several ulps of its far endpoint at
-                // the near end. Pad traversal at scene scale, then test the original bounds.
                 let root = query.bvh.root_aabb();
                 let scale = root.mins.abs().max(root.maxs.abs()).max_element();
                 let search = bounds.loosened(scale * (16.0 * f32::EPSILON));
@@ -467,20 +737,7 @@ impl PhysicsWorld2d {
         Ok(())
     }
 
-    /// Returns intersecting collider entities in identity order.
-    pub fn overlap_shape(
-        &self,
-        shape: Collider2d,
-        pose: PhysicsPose2d,
-        filter: PhysicsQueryFilter2d,
-    ) -> Result<Vec<Entity>, PhysicsError2d> {
-        let mut hits = Vec::new();
-        self.overlap_prepared_into(&PreparedShape2d::new(shape)?, pose, filter, &mut hits)?;
-        Ok(hits)
-    }
-
-    /// Replaces `hits` with the ordered results, retaining its allocation for the next query.
-    pub fn overlap_prepared_into(
+    pub(crate) fn overlap_prepared_into(
         &self,
         shape: &PreparedShape2d,
         pose: PhysicsPose2d,
@@ -488,7 +745,7 @@ impl PhysicsWorld2d {
         hits: &mut Vec<Entity>,
     ) -> Result<(), PhysicsError2d> {
         let pose = pose.native()?;
-        validate_shape_pose(&shape.0, &pose)?;
+        validate_shape_pose(&shape.inner.rapier, &pose)?;
         hits.clear();
         self.with_queries_matching(
             filter,
@@ -496,7 +753,7 @@ impl PhysicsWorld2d {
             |query| {
                 hits.extend(
                     query
-                        .intersect_shape(pose, shape.0.as_ref())
+                        .intersect_shape(pose, shape.inner.rapier.as_ref())
                         .filter_map(|(handle, _)| self.collider_entity(handle)),
                 );
             },
@@ -505,7 +762,7 @@ impl PhysicsWorld2d {
         Ok(())
     }
 
-    pub fn intersects_shape(
+    pub(crate) fn intersects_shape(
         &self,
         shape: Collider2d,
         pose: PhysicsPose2d,
@@ -513,89 +770,20 @@ impl PhysicsWorld2d {
     ) -> Result<bool, PhysicsError2d> {
         let shape = PreparedShape2d::new(shape)?;
         let pose = pose.native()?;
-        validate_shape_pose(&shape.0, &pose)?;
+        validate_shape_pose(&shape.inner.rapier, &pose)?;
         Ok(self.with_queries_matching(
             filter,
             |_| true,
             |query| {
                 query
-                    .intersect_shape(pose, shape.0.as_ref())
+                    .intersect_shape(pose, shape.inner.rapier.as_ref())
                     .next()
                     .is_some()
             },
         ))
     }
 
-    /// Returns collider entities intersecting a world-space circle, in identity order.
-    pub fn overlap_circle(
-        &self,
-        center: Vec2,
-        radius: f32,
-        filter: PhysicsQueryFilter2d,
-    ) -> Result<Vec<Entity>, PhysicsError2d> {
-        self.overlap_shape(
-            Collider2d::Circle { radius },
-            PhysicsPose2d::new(center, 0.0),
-            filter,
-        )
-    }
-
-    /// Sweeps and slides a character against solid colliders without changing ECS or physics state.
-    ///
-    /// Pass the already integrated displacement for `delta`. Apply the effective translation
-    /// once to the character's authored pose. Pass its entity as `exclude` if it has an ECS collider.
-    pub fn move_top_down_character(
-        &self,
-        character: &TopDownCharacter,
-        pose: PhysicsPose2d,
-        displacement: Vec2,
-        delta: Duration,
-        exclude: Option<Entity>,
-    ) -> Result<CharacterMovement, PhysicsError2d> {
-        self.move_top_down_character_with_filter(
-            character,
-            pose,
-            displacement,
-            delta,
-            PhysicsQueryFilter2d {
-                exclude,
-                ..Default::default()
-            },
-        )
-    }
-
-    /// Sweeps and slides a character against colliders matching the filter.
-    ///
-    /// Pass a world-space displacement already integrated over `delta` and apply the returned
-    /// translation once. Use `filter.exclude` for the character's own entity.
-    pub fn move_top_down_character_with_filter(
-        &self,
-        character: &TopDownCharacter,
-        pose: PhysicsPose2d,
-        displacement: Vec2,
-        delta: Duration,
-        filter: PhysicsQueryFilter2d,
-    ) -> Result<CharacterMovement, PhysicsError2d> {
-        self.sweep_top_down(character, pose, displacement, delta, filter.into(), None)
-            .map(|(movement, _)| movement)
-    }
-
-    /// Sweeps and slides with optional drop-through state and records the executed path.
-    ///
-    /// Set `filter.exclude` to the character entity, pass its [`OneWayPassThrough2d`], and
-    /// apply the result once. The next fixed step consumes completed named requests on that entity.
-    pub fn move_top_down_character_with_pass(
-        &mut self,
-        character: &TopDownCharacter,
-        pose: PhysicsPose2d,
-        displacement: Vec2,
-        delta: Duration,
-        filter: PhysicsQueryFilter2d,
-        pass: Option<&OneWayPassThrough2d>,
-    ) -> Result<CharacterMovement, PhysicsError2d> {
-        self.sweep_top_down_with_pass(character, pose, displacement, delta, filter.into(), pass)
-    }
-    pub(super) fn sweep_top_down_with_pass(
+    pub(crate) fn sweep_top_down_with_pass(
         &mut self,
         character: &TopDownCharacter,
         pose: PhysicsPose2d,
@@ -609,11 +797,11 @@ impl PhysicsWorld2d {
         if let Some(push) = path.push.filter(|_| !delta.is_zero()) {
             self.push_hits(push, &path.hits);
         }
-        self.track_character_passages(character.shape.as_ref(), &path, filter, pass);
+        self.track_character_passages(character.inner.shape.rapier.as_ref(), &path, filter, pass);
         Ok(movement)
     }
 
-    fn sweep_top_down(
+    pub(crate) fn sweep_top_down(
         &self,
         character: &TopDownCharacter,
         pose: PhysicsPose2d,
@@ -622,7 +810,7 @@ impl PhysicsWorld2d {
         filter: SweepFilter,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<(CharacterMovement, CharacterPath), PhysicsError2d> {
-        let pose = validate_sweep(&character.shape, pose, displacement)?;
+        let pose = validate_sweep(&character.inner.shape.rapier, pose, displacement)?;
         if self.one_way.has_surfaces() {
             return Ok(self.sweep_directional_top_down(
                 character,
@@ -634,15 +822,15 @@ impl PhysicsWorld2d {
             ));
         }
         let queries = self.queries(filter.query);
-        let include = |_, collider: &rapier2d::prelude::Collider| filter.includes(collider);
+        let include = |_, collider: &Collider| filter.includes(collider);
         let queries = queries.with_filter(queries.filter.predicate(&include));
         let mut path = CharacterPath::default();
         path.push = filter.push;
         Ok((
             sweep_character(
-                &character.controller,
+                &character.inner.controller,
                 &queries,
-                character.shape.as_ref(),
+                character.inner.shape.rapier.as_ref(),
                 &pose,
                 displacement,
                 delta.as_secs_f32(),
@@ -660,14 +848,13 @@ impl PhysicsWorld2d {
     ) -> T {
         let predicate = |_, collider: &Collider| {
             let entity = Entity::from_bits(collider.user_data as u64);
-            collider.is_enabled() && filter.includes(entity) && include(entity)
+            collider.is_enabled() && filter.includes_entity(entity) && include(entity)
         };
         let query = self.queries(filter);
         run(query.with_filter(query.filter.predicate(&predicate)))
     }
 
-    // Character sweeps compose their own predicate using SweepFilter::includes.
-    pub(super) fn queries(&self, filter: PhysicsQueryFilter2d) -> QueryPipeline<'_> {
+    pub(crate) fn queries(&self, filter: PhysicsQueryFilter2d) -> QueryPipeline<'_> {
         let mut native = QueryFilter::default();
         if !filter.include_sensors {
             native = native.exclude_sensors();
@@ -682,6 +869,7 @@ impl PhysicsWorld2d {
     }
 }
 
+#[cfg(feature = "rapier")]
 fn world_aabb(collider: &Collider) -> Aabb {
     let Some(compound) = collider.shape().as_compound() else {
         return collider.compute_aabb();
@@ -701,7 +889,8 @@ fn world_aabb(collider: &Collider) -> Aabb {
     Aabb::new(Vector::from_array(mins), Vector::from_array(maxs))
 }
 
-pub(super) fn validate_ray(
+#[cfg(feature = "rapier")]
+pub(crate) fn validate_ray(
     origin: Vec2,
     direction: Vec2,
     max_distance: f32,
@@ -718,7 +907,8 @@ pub(super) fn validate_ray(
     Ok(Ray::new(native_vector(origin), native_vector(direction)))
 }
 
-pub(super) fn validate_sweep(
+#[cfg(feature = "rapier")]
+pub(crate) fn validate_sweep(
     shape: &SharedShape,
     origin: PhysicsPose2d,
     displacement: Vec2,

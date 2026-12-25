@@ -1,6 +1,8 @@
+#[cfg(feature = "rapier")]
 use std::collections::HashMap;
 
 use nara_core::Vec3;
+#[cfg(feature = "rapier")]
 use rapier3d::{
     math::{Pose, Vector},
     parry::{
@@ -13,30 +15,53 @@ use rapier3d::{
     },
 };
 
+#[cfg(feature = "baryx")]
+use crate::backend::baryx::BaryxStaticScene3d;
+use crate::{PhysicsBackend, PhysicsPose3d};
+#[cfg(feature = "rapier")]
 use crate::{PhysicsError3d, query::validate_ray, scene_vector};
 
+#[cfg(feature = "rapier")]
+use super::StaticShapeContact;
 use super::{
-    CollisionError, StaticColliderId, StaticQueryFilter, StaticRayHit, StaticShapeContact,
-    StaticShapeContacts,
+    CollisionError, StaticCollider3d, StaticColliderId, StaticQueryFilter, StaticRayHit,
+    StaticShape3d, StaticShapeContacts,
 };
 
-/// An immutable native query scene containing standalone static colliders.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum StaticSceneInner3d {
+    #[cfg(feature = "rapier")]
+    Rapier(RapierStaticScene3d),
+    #[cfg(feature = "baryx")]
+    Baryx(BaryxStaticScene3d),
+}
+
+/// An immutable query scene containing standalone static 3D colliders.
 ///
-/// Construction packs enabled colliders into a BVH once. No physics step or contact-pair
-/// generation runs, and every subsequent query borrows the same native scene.
+/// Construction packs enabled colliders into a spatial acceleration structure once. No physics
+/// step or contact-pair generation runs, and every subsequent query borrows the same scene.
 pub struct StaticCollisionScene {
-    colliders: ColliderSet,
-    ids: HashMap<ColliderHandle, StaticColliderId>,
-    bodies: RigidBodySet,
-    bvh: Bvh,
+    pub(crate) inner: StaticSceneInner3d,
 }
 
 impl StaticCollisionScene {
-    /// Builds a scene from standalone colliders with IDs starting at zero in insertion order.
+    /// Builds a scene from standalone colliders with IDs starting at zero in insertion order
+    /// using the default compiled backend.
     ///
     /// Use [`Self::with_ids`] for identities that survive reordered inputs.
-    pub fn new(colliders: impl IntoIterator<Item = Collider>) -> Result<Self, CollisionError> {
-        Self::build(
+    pub fn new(
+        colliders: impl IntoIterator<Item = StaticCollider3d>,
+    ) -> Result<Self, CollisionError> {
+        Self::with_backend(crate::backend::default_compiled_backend(), colliders)
+    }
+
+    /// Builds a static collision scene backed by `backend`.
+    pub fn with_backend(
+        backend: PhysicsBackend,
+        colliders: impl IntoIterator<Item = StaticCollider3d>,
+    ) -> Result<Self, CollisionError> {
+        Self::with_ids_and_backend(
+            backend,
             colliders
                 .into_iter()
                 .enumerate()
@@ -46,21 +71,210 @@ impl StaticCollisionScene {
 
     /// Builds an immutable query scene with explicit IDs, in ascending ID order.
     ///
-    /// Empty scenes are valid. Duplicate IDs, attached colliders, invalid poses, and invalid
-    /// native world AABBs are rejected. Native `user_data` is preserved.
+    /// Empty scenes are valid. Duplicate IDs, invalid poses, and invalid world AABBs are rejected.
     pub fn with_ids(
-        colliders: impl IntoIterator<Item = (StaticColliderId, Collider)>,
+        colliders: impl IntoIterator<Item = (StaticColliderId, StaticCollider3d)>,
+    ) -> Result<Self, CollisionError> {
+        Self::with_ids_and_backend(crate::backend::default_compiled_backend(), colliders)
+    }
+
+    /// Builds an immutable query scene with explicit IDs on `backend`.
+    pub fn with_ids_and_backend(
+        backend: PhysicsBackend,
+        colliders: impl IntoIterator<Item = (StaticColliderId, StaticCollider3d)>,
     ) -> Result<Self, CollisionError> {
         let mut colliders: Vec<_> = colliders.into_iter().collect();
         colliders.sort_unstable_by_key(|(id, _)| *id);
         if let Some(pair) = colliders.windows(2).find(|pair| pair[0].0 == pair[1].0) {
             return Err(CollisionError::DuplicateId(pair[0].0));
         }
-        Self::build(colliders)
+        let inner = match backend {
+            #[cfg(feature = "rapier")]
+            PhysicsBackend::Rapier => {
+                StaticSceneInner3d::Rapier(RapierStaticScene3d::build(colliders)?)
+            }
+            #[cfg(not(feature = "rapier"))]
+            PhysicsBackend::Rapier => panic!(
+                "PhysicsBackend::Rapier is not compiled into nara_physics3d; enable the `rapier` feature"
+            ),
+            #[cfg(feature = "baryx")]
+            PhysicsBackend::Baryx => {
+                StaticSceneInner3d::Baryx(BaryxStaticScene3d::build(colliders)?)
+            }
+            #[cfg(not(feature = "baryx"))]
+            PhysicsBackend::Baryx => panic!(
+                "PhysicsBackend::Baryx is not compiled into nara_physics3d; enable the `baryx` feature"
+            ),
+        };
+        Ok(Self { inner })
     }
 
+    /// Builds a static collision scene explicitly backed by `baryx-3d`.
+    #[cfg(feature = "baryx")]
+    pub fn new_baryx(
+        colliders: impl IntoIterator<Item = StaticCollider3d>,
+    ) -> Result<Self, CollisionError> {
+        Self::with_backend(PhysicsBackend::Baryx, colliders)
+    }
+
+    /// Builds a static collision scene with explicit IDs backed by `baryx-3d`.
+    #[cfg(feature = "baryx")]
+    pub fn with_ids_baryx(
+        colliders: impl IntoIterator<Item = (StaticColliderId, StaticCollider3d)>,
+    ) -> Result<Self, CollisionError> {
+        Self::with_ids_and_backend(PhysicsBackend::Baryx, colliders)
+    }
+
+    /// Returns which solver backend backs this static scene.
+    #[must_use]
+    pub fn backend(&self) -> PhysicsBackend {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            StaticSceneInner3d::Rapier(_) => PhysicsBackend::Rapier,
+            #[cfg(feature = "baryx")]
+            StaticSceneInner3d::Baryx(_) => PhysicsBackend::Baryx,
+        }
+    }
+
+    /// Returns the number of owned colliders, including sensors and disabled colliders.
+    pub fn collider_count(&self) -> usize {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            StaticSceneInner3d::Rapier(scene) => scene.collider_count(),
+            #[cfg(feature = "baryx")]
+            StaticSceneInner3d::Baryx(scene) => scene.collider_count(),
+        }
+    }
+
+    /// Casts a surface ray and returns the nearest hit, breaking ties by collider ID.
+    ///
+    /// The direction is normalized. A ray starting inside a collider hits its exit surface if
+    /// that surface is within `max_distance`. Compound colliders query their constituent surfaces.
+    pub fn cast_ray(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        filter: StaticQueryFilter<'_>,
+    ) -> Result<Option<StaticRayHit<Vec3>>, CollisionError> {
+        self.cast_ray_with_predicate(origin, direction, max_distance, filter, |_| true)
+    }
+
+    /// Casts a solid ray (interior origins hit at distance zero) and returns the nearest hit.
+    pub fn cast_ray_solid(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        filter: StaticQueryFilter<'_>,
+    ) -> Result<Option<StaticRayHit<Vec3>>, CollisionError> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            StaticSceneInner3d::Rapier(scene) => {
+                scene.cast_ray_impl(origin, direction, max_distance, filter, true, |_| true)
+            }
+            #[cfg(feature = "baryx")]
+            StaticSceneInner3d::Baryx(scene) => {
+                scene.cast_ray(origin, direction, max_distance, true, filter, |_| true)
+            }
+        }
+    }
+
+    /// Casts a surface ray filtered by an additional caller predicate on collider IDs.
+    pub fn cast_ray_with_predicate(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        filter: StaticQueryFilter<'_>,
+        include: impl Fn(StaticColliderId) -> bool,
+    ) -> Result<Option<StaticRayHit<Vec3>>, CollisionError> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            StaticSceneInner3d::Rapier(scene) => {
+                scene.cast_ray_impl(origin, direction, max_distance, filter, false, include)
+            }
+            #[cfg(feature = "baryx")]
+            StaticSceneInner3d::Baryx(scene) => {
+                scene.cast_ray(origin, direction, max_distance, false, filter, include)
+            }
+        }
+    }
+
+    /// Returns the first surface hit for each collider, ordered by distance and then ID.
+    pub fn cast_ray_all(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        filter: StaticQueryFilter<'_>,
+    ) -> Result<Vec<StaticRayHit<Vec3>>, CollisionError> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            StaticSceneInner3d::Rapier(scene) => {
+                scene.cast_ray_all(origin, direction, max_distance, filter)
+            }
+            #[cfg(feature = "baryx")]
+            StaticSceneInner3d::Baryx(scene) => {
+                scene.cast_ray_all(origin, direction, max_distance, filter)
+            }
+        }
+    }
+
+    /// Queries one closest or deepest contact per collider, in ascending ID order.
+    ///
+    /// `max_clearance` limits positive surface gaps. Zero asks for touching and penetrating
+    /// pairs. Trimeshes and heightfields are tested as surfaces, not filled volumes. Each solver
+    /// result that cannot establish a contact or separation is recorded by ID in `unsupported_ids`.
+    pub fn shape_contacts(
+        &self,
+        shape: &StaticShape3d,
+        pose: PhysicsPose3d,
+        max_clearance: f32,
+        filter: StaticQueryFilter<'_>,
+    ) -> Result<StaticShapeContacts<Vec3>, CollisionError> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            StaticSceneInner3d::Rapier(scene) => {
+                scene.shape_contacts(shape.rapier_shape().as_ref(), pose, max_clearance, filter)
+            }
+            #[cfg(feature = "baryx")]
+            StaticSceneInner3d::Baryx(scene) => {
+                scene.shape_contacts(shape, pose, max_clearance, filter)
+            }
+        }
+    }
+
+    /// Tests whether `shape` placed at `pose` intersects any collider matching `filter`.
+    pub fn overlaps_shape(
+        &self,
+        shape: &StaticShape3d,
+        pose: PhysicsPose3d,
+        filter: StaticQueryFilter<'_>,
+    ) -> Result<bool, CollisionError> {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            StaticSceneInner3d::Rapier(scene) => {
+                scene.overlaps_shape(shape.rapier_shape().as_ref(), pose, filter)
+            }
+            #[cfg(feature = "baryx")]
+            StaticSceneInner3d::Baryx(scene) => scene.overlaps_shape(shape, pose, filter),
+        }
+    }
+}
+
+#[cfg(feature = "rapier")]
+pub(crate) struct RapierStaticScene3d {
+    colliders: ColliderSet,
+    ids: HashMap<ColliderHandle, StaticColliderId>,
+    bodies: RigidBodySet,
+    bvh: Bvh,
+}
+
+#[cfg(feature = "rapier")]
+impl RapierStaticScene3d {
     fn build(
-        colliders: impl IntoIterator<Item = (StaticColliderId, Collider)>,
+        colliders: impl IntoIterator<Item = (StaticColliderId, StaticCollider3d)>,
     ) -> Result<Self, CollisionError> {
         let mut native = ColliderSet::new();
         let mut ids = HashMap::new();
@@ -68,6 +282,7 @@ impl StaticCollisionScene {
         // Enabled colliders occupy consecutive slots first, matching `from_leaves` indices.
         let mut disabled = Vec::new();
         for (id, collider) in colliders {
+            let collider = collider.to_rapier_collider()?;
             if collider.parent().is_some() {
                 return Err(CollisionError::AttachedCollider);
             }
@@ -98,13 +313,11 @@ impl StaticCollisionScene {
         })
     }
 
-    /// Returns the number of owned colliders, including sensors and disabled colliders.
-    pub fn collider_count(&self) -> usize {
+    fn collider_count(&self) -> usize {
         self.colliders.len()
     }
 
-    /// Borrows the native BVH, dispatcher, and collider set with a native query filter.
-    pub fn queries<'a>(&'a self, filter: QueryFilter<'a>) -> QueryPipeline<'a> {
+    fn queries<'a>(&'a self, filter: QueryFilter<'a>) -> QueryPipeline<'a> {
         QueryPipeline {
             dispatcher: &DefaultQueryDispatcher,
             bvh: &self.bvh,
@@ -114,23 +327,23 @@ impl StaticCollisionScene {
         }
     }
 
-    /// Casts a surface ray and returns the nearest hit, breaking ties by collider ID.
-    ///
-    /// The direction is normalized. A ray starting inside a collider hits its exit surface if
-    /// that surface is within `max_distance`. Compound colliders query their constituent surfaces.
-    pub fn cast_ray(
+    fn cast_ray_impl(
         &self,
         origin: Vec3,
         direction: Vec3,
         max_distance: f32,
         filter: StaticQueryFilter<'_>,
+        solid: bool,
+        include: impl Fn(StaticColliderId) -> bool,
     ) -> Result<Option<StaticRayHit<Vec3>>, CollisionError> {
         let ray = validate_ray(origin, direction, max_distance)?;
         let max_toi = max_distance.next_up().min(f32::MAX);
         self.with_static_queries(filter, |query| {
             query
-                .intersect_ray(ray, max_toi, false)
-                .filter(|(_, _, hit)| (0.0..=max_distance).contains(&hit.time_of_impact))
+                .intersect_ray(ray, max_toi, solid)
+                .filter(|(handle, _, hit)| {
+                    include(self.ids[handle]) && (0.0..=max_distance).contains(&hit.time_of_impact)
+                })
                 .try_fold(None, |nearest, (handle, collider, hit)| {
                     let hit = self.ray_hit(handle, collider, &ray, hit)?;
                     Ok(Some(
@@ -142,8 +355,7 @@ impl StaticCollisionScene {
         })
     }
 
-    /// Returns the first surface hit for each collider, ordered by distance and then ID.
-    pub fn cast_ray_all(
+    fn cast_ray_all(
         &self,
         origin: Vec3,
         direction: Vec3,
@@ -163,21 +375,17 @@ impl StaticCollisionScene {
         Ok(hits)
     }
 
-    /// Queries one closest or deepest contact per collider, in ascending ID order.
-    ///
-    /// `max_clearance` limits positive surface gaps. Zero asks for touching and penetrating
-    /// pairs. Trimeshes and heightfields are tested as surfaces, not filled volumes. Each solver
-    /// result that cannot establish a contact or separation is recorded by ID in `unsupported_ids`.
-    pub fn shape_contacts(
+    fn shape_contacts(
         &self,
         shape: &dyn Shape,
-        pose: Pose,
+        pose: PhysicsPose3d,
         max_clearance: f32,
         filter: StaticQueryFilter<'_>,
     ) -> Result<StaticShapeContacts<Vec3>, CollisionError> {
         if !nara_physics::valid_query_distance(max_clearance) {
             return Err(CollisionError::InvalidClearance);
         }
+        let pose = pose.native()?;
         if !valid_pose(&pose) {
             return Err(PhysicsError3d::InvalidPose.into());
         }
@@ -220,6 +428,18 @@ impl StaticCollisionScene {
         Ok(results)
     }
 
+    fn overlaps_shape(
+        &self,
+        shape: &dyn Shape,
+        pose: PhysicsPose3d,
+        filter: StaticQueryFilter<'_>,
+    ) -> Result<bool, CollisionError> {
+        let pose = pose.native()?;
+        Ok(self.with_static_queries(filter, |query| {
+            query.intersect_shape(pose, shape).next().is_some()
+        }))
+    }
+
     fn ray_hit(
         &self,
         handle: ColliderHandle,
@@ -251,10 +471,12 @@ impl StaticCollisionScene {
     }
 }
 
+#[cfg(feature = "rapier")]
 fn valid_pose(pose: &Pose) -> bool {
     pose.translation.is_finite() && pose.rotation.is_normalized()
 }
 
+#[cfg(feature = "rapier")]
 fn finite_bounds(bounds: &Aabb) -> bool {
     let extents = bounds.extents();
     bounds.mins.is_finite()
@@ -264,6 +486,7 @@ fn finite_bounds(bounds: &Aabb) -> bool {
 }
 
 /// Native composite dispatch can swallow an unsupported part and return no hit.
+#[cfg(feature = "rapier")]
 fn supports_contacts(shape: &dyn Shape) -> bool {
     if let Some(compound) = shape.as_compound() {
         return compound
@@ -277,6 +500,7 @@ fn supports_contacts(shape: &dyn Shape) -> bool {
         || shape.as_heightfield().is_some()
 }
 
+#[cfg(feature = "rapier")]
 fn shape_contact(
     query: &QueryPipeline<'_>,
     collider: &Collider,
@@ -319,6 +543,7 @@ fn shape_contact(
 }
 
 /// Uses the struck support plane to orient convex surface normals, even for rays from inside.
+#[cfg(feature = "rapier")]
 fn surface_normal(collider: &Collider, ray: &Ray, hit: RayIntersection) -> Option<Vector> {
     let normal = hit.normal.try_normalize()?;
     let mut shape = collider.shape();

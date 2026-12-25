@@ -1,3 +1,7 @@
+#![cfg(any(feature = "rapier", feature = "baryx"))]
+
+#[cfg(feature = "baryx")]
+mod baryx_parity;
 mod contacts;
 #[cfg(feature = "debug-draw")]
 mod debug_draw;

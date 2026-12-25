@@ -1,10 +1,14 @@
+#[cfg(feature = "rapier")]
 use std::f32::consts::{PI, TAU};
 
 use nara_core::Vec2;
 use nara_ecs::{Component, Entity};
+#[cfg(feature = "rapier")]
 use rapier2d::prelude::{GenericJoint, JointAxesMask, JointAxis, SpringJoint};
 
-use crate::{PhysicsError2d, PhysicsPose2d, nonnegative_finite, positive_finite};
+use crate::PhysicsPose2d;
+#[cfg(feature = "rapier")]
+use crate::{PhysicsError2d, nonnegative_finite, positive_finite};
 
 /// Connects two simulated bodies with one constraint. Each entity can own one joint.
 ///
@@ -68,7 +72,8 @@ impl Joint2d {
         self
     }
 
-    pub(super) fn native(
+    #[cfg(feature = "rapier")]
+    pub(crate) fn native(
         self,
         motor: Option<JointMotor2d>,
     ) -> Result<GenericJoint, PhysicsError2d> {
@@ -151,6 +156,7 @@ pub struct JointMotor2d {
     pub max_force: f32,
 }
 
+#[cfg(feature = "rapier")]
 fn limited_joint(
     locked: JointAxesMask,
     axis: JointAxis,

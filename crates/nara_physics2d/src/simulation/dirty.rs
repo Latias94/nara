@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d, GravityScale2d, LockedAxes2d,
+    Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d, ExternalImpulse2d,
+    ExternalImpulseAtPoint2d, GravityScale2d, LockedAxes2d, PhysicsDisablePolicy2d, Velocity2d,
 };
 use bevy_ecs::{
     change_detection::{ContiguousRef, DetectChanges, Ref, Tick},
@@ -167,13 +168,7 @@ impl BodyEdits<'_, '_> {
             self.teleport.collect(dirty, &self.ticks),
             self.transform
                 .collect_matching(dirty, &self.ticks, |entity, local, tick| {
-                    let Some(entry) = physics.bodies.get(&entity) else {
-                        return true;
-                    };
-                    !entry
-                        .written
-                        .is_some_and(|write| write.tick == tick && write.snapshot == *local)
-                        || !same_planar_pose(local, &entry.accepted)
+                    physics.body_transform_changed(entity, local, tick)
                 }),
             self.global_transform.collect(dirty, &self.ticks),
             self.velocity.collect(dirty, &self.ticks),
@@ -189,17 +184,17 @@ impl BodyEdits<'_, '_> {
         .into_iter()
         .any(|missed| missed);
         dirty.extend(self.membership.0.drain());
-        if full || missed || !physics.synchronized {
+        if full || missed || !physics.is_synchronized() {
             dirty.extend(bodies.iter().map(|input| input.entity));
-            dirty.extend(physics.bodies.keys().copied());
+            dirty.extend(physics.body_entities());
         }
-        dirty.extend(physics.errors.keys().copied());
+        dirty.extend(physics.error_entities());
         // Torque depends on the current center of mass even for a constant world-space force.
         dirty.extend(&self.point_forces);
         for entity in dirty.drain() {
             if let Ok(input) = bodies.get(entity) {
                 ordered.push((true, registration_order(input.order_key()), entity));
-            } else if physics.bodies.contains_key(&entity) {
+            } else if physics.contains_body(entity) {
                 ordered.push((
                     false,
                     registration_order(physics.body_order_key(entity)),
@@ -215,6 +210,7 @@ impl BodyEdits<'_, '_> {
     }
 }
 
+#[cfg(all(test, feature = "rapier"))]
 #[test]
 fn static_bodies_sync_only_on_edits_and_reconcile_after_restore() {
     use std::time::Duration;
@@ -228,7 +224,10 @@ fn static_bodies_sync_only_on_edits_and_reconcile_after_restore() {
     }
     let step = |app: &mut nara_app::App| {
         app.step_fixed(Duration::from_millis(16)).unwrap();
-        app.world().resource::<PhysicsWorld2d>().synced_last_tick
+        app.world()
+            .resource::<PhysicsWorld2d>()
+            .as_rapier()
+            .synced_last_tick
     };
     assert_eq!(step(&mut app), 129);
     assert_eq!(step(&mut app), 0);

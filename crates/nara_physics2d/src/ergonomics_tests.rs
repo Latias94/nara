@@ -9,10 +9,18 @@ fn collider_capsules_preserve_the_cap_distance_on_the_selected_axis() {
         (Collider2d::capsule_y(2.0, 0.5), Vec2::new(1.0, 5.0)),
         (Collider2d::capsule_x(2.0, 0.5), Vec2::new(5.0, 1.0)),
     ] {
-        let bounds = shape.native_shape().unwrap().compute_local_aabb();
-        assert_eq!(super::scene_vector(bounds.maxs - bounds.mins), size);
+        let bounds = crate::stateless::shape_collider(&shape, PhysicsPose2d::IDENTITY)
+            .unwrap()
+            .compute_aabb();
+        assert!((bounds.maxs - bounds.mins - size).length() < 1e-4);
     }
-    assert!(Collider2d::capsule_x(f32::NAN, 0.5).native_shape().is_err());
+    assert!(
+        crate::stateless::shape_collider(
+            &Collider2d::capsule_x(f32::NAN, 0.5),
+            PhysicsPose2d::IDENTITY
+        )
+        .is_err()
+    );
 }
 
 #[test]

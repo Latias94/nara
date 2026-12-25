@@ -1,16 +1,24 @@
+#[cfg(feature = "rapier")]
 use std::sync::Arc;
 
+#[cfg(feature = "rapier")]
 use nara_core::Mat3;
+#[cfg(feature = "rapier")]
+use nara_ecs::DetectChanges;
 use nara_ecs::{
-    DetectChanges, Entity, EntityHashSet, Has, Or, Ref, With,
+    Entity, EntityHashSet, Has, Or, Ref, With,
     bevy_ecs::{self, query::QueryData},
 };
+#[cfg(feature = "rapier")]
 use nara_physics::{PhysicsInterpolation, RigidBodyMode};
+#[cfg(feature = "rapier")]
+use nara_scene::EntityOrderKey;
 use nara_scene::{
-    EntityIdentity, EntityOrderKey,
+    EntityIdentity,
     components::MeshCollider3d,
     spatial::{ChildOf, GlobalTransform, Transform},
 };
+#[cfg(feature = "rapier")]
 use rapier3d::{
     math::Pose,
     prelude::{
@@ -23,37 +31,41 @@ use rapier3d::{
 use crate::{
     Ccd3d, Collider3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d, MassProperties3d,
     PhysicsError3d, PhysicsMaterial, PhysicsPose3d, RigidBody3d, Sensor3d, Sleeping3d, Teleport3d,
+    dynamics::DynamicsInput,
+};
+#[cfg(feature = "rapier")]
+use crate::{
     collider::{collider_from_mesh, native_groups, validate_shape_pose},
-    dynamics::{ConsumedImpulses, DynamicsInput},
+    dynamics::ConsumedImpulses,
 };
 
-use super::{
-    BodyCollider, BodyEntry, ColliderSpec, PhysicsWorld3d,
-    hierarchy::{HierarchyPosition, SpatialAncestors, composed_pose},
-    interpolation::PreviousPhysicsPose3d,
-};
+use super::hierarchy::{HierarchyPosition, SpatialAncestors, composed_pose};
+#[cfg(feature = "rapier")]
+use super::{ColliderSpec, interpolation::PreviousPhysicsPose3d};
+#[cfg(feature = "rapier")]
+use crate::backend::rapier::{BodyCollider, BodyEntry, RapierWorld3d};
 
 #[derive(QueryData)]
 pub(crate) struct BodyInput {
-    entity: Entity,
-    identity: Option<&'static EntityIdentity>,
-    local: &'static Transform,
-    global: &'static GlobalTransform,
-    parent: Option<&'static ChildOf>,
-    kind: Option<&'static RigidBody3d>,
-    collider: Option<Ref<'static, Collider3d>>,
-    compound: Option<Ref<'static, CompoundCollider3d>>,
-    offset: Option<&'static ColliderOffset3d>,
-    sleeping: Option<&'static Sleeping3d>,
-    mesh_collider: Option<Ref<'static, MeshCollider3d>>,
-    groups: Option<&'static CollisionGroups3d>,
-    material: Option<&'static PhysicsMaterial>,
-    mass: Option<&'static MassProperties3d>,
-    interpolation: Option<&'static PhysicsInterpolation>,
-    dynamics: DynamicsInput,
-    ccd: Has<Ccd3d>,
-    sensor: Has<Sensor3d>,
-    pub(super) teleport: Has<Teleport3d>,
+    pub(crate) entity: Entity,
+    pub(crate) identity: Option<&'static EntityIdentity>,
+    pub(crate) local: &'static Transform,
+    pub(crate) global: &'static GlobalTransform,
+    pub(crate) parent: Option<&'static ChildOf>,
+    pub(crate) kind: Option<&'static RigidBody3d>,
+    pub(crate) collider: Option<Ref<'static, Collider3d>>,
+    pub(crate) compound: Option<Ref<'static, CompoundCollider3d>>,
+    pub(crate) offset: Option<&'static ColliderOffset3d>,
+    pub(crate) sleeping: Option<&'static Sleeping3d>,
+    pub(crate) mesh_collider: Option<Ref<'static, MeshCollider3d>>,
+    pub(crate) groups: Option<&'static CollisionGroups3d>,
+    pub(crate) material: Option<&'static PhysicsMaterial>,
+    pub(crate) mass: Option<&'static MassProperties3d>,
+    pub(crate) interpolation: Option<&'static nara_physics::PhysicsInterpolation>,
+    pub(crate) dynamics: DynamicsInput,
+    pub(crate) ccd: Has<Ccd3d>,
+    pub(crate) sensor: Has<Sensor3d>,
+    pub(crate) teleport: Has<Teleport3d>,
 }
 
 pub(crate) type BodyFilter = Or<(
@@ -64,7 +76,7 @@ pub(crate) type BodyFilter = Or<(
 )>;
 
 impl BodyInputItem<'_, '_> {
-    fn authored_pose(
+    pub(crate) fn authored_pose(
         &self,
         ancestors: &SpatialAncestors,
         visited: &mut EntityHashSet,
@@ -85,8 +97,9 @@ impl BodyInputItem<'_, '_> {
     }
 }
 
-impl PhysicsWorld3d {
-    pub(super) fn synchronize(
+#[cfg(feature = "rapier")]
+impl RapierWorld3d {
+    pub(crate) fn synchronize(
         &mut self,
         input: BodyInputItem<'_, '_>,
         ancestors: &SpatialAncestors,
@@ -192,7 +205,7 @@ impl PhysicsWorld3d {
             } else {
                 Some((
                     ColliderSpec::Compound((**spec).clone()),
-                    spec.shape.clone(),
+                    spec.inner.rapier.clone(),
                     Pose::IDENTITY,
                     None,
                 ))
@@ -359,14 +372,14 @@ impl PhysicsWorld3d {
         )
     }
 
-    pub(super) fn forget_removed_colliders(&mut self) {
+    pub(crate) fn forget_removed_colliders(&mut self) {
         for handle in self.removed_colliders.drain(..) {
             self.collider_entities.remove(&handle);
         }
         self.retired_order.clear();
     }
 
-    pub(super) fn retire(&mut self, entity: Entity) {
+    pub(crate) fn retire(&mut self, entity: Entity) {
         self.posture_residuals.remove(&entity);
         self.velocity_kinematics.remove(&entity);
         if let Some(entry) = self.bodies.remove(&entity) {
@@ -377,6 +390,7 @@ impl PhysicsWorld3d {
     }
 }
 
+#[cfg(feature = "rapier")]
 impl BodyEntry {
     fn retire(&self, native: &mut PhysicsWorld, removed_colliders: &mut Vec<ColliderHandle>) {
         native.remove_body(self.handle);
@@ -387,12 +401,14 @@ impl BodyEntry {
     }
 }
 
+#[cfg(feature = "rapier")]
 struct ColliderSettings {
     sensor: bool,
     groups: InteractionGroups,
     material: PhysicsMaterial,
 }
 
+#[cfg(feature = "rapier")]
 impl ColliderSettings {
     fn insert(
         &self,

@@ -539,6 +539,7 @@ fn push_world() -> App {
     app
 }
 
+#[cfg(feature = "rapier")]
 fn sweep_push(physics: &mut PhysicsWorld2d, start: Vec2, motion: Vec2) {
     let shape = Collider2d::Circle { radius: 0.25 };
     let controller = crate::PlatformerCharacter::new(shape, Default::default()).unwrap();
@@ -558,6 +559,7 @@ fn sweep_push(physics: &mut PhysicsWorld2d, start: Vec2, motion: Vec2) {
         .unwrap();
 }
 
+#[cfg(feature = "rapier")]
 #[test]
 fn platform_carry_alone_pushes_a_dynamic_body() {
     let mut app = push_world();
@@ -584,9 +586,11 @@ fn platform_carry_alone_pushes_a_dynamic_body() {
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
     sweep_push(&mut physics, start, Vec2::ZERO);
-    assert_eq!(physics.pending_pushes.len(), 1);
-    physics.apply_character_pushes();
-    let body = &physics.native.bodies[physics.body_handle(block).unwrap()];
+    let rapier = physics.as_rapier_mut();
+    assert_eq!(rapier.pending_pushes.len(), 1);
+    rapier.apply_character_pushes();
+    let handle = rapier.body_handle(block).unwrap();
+    let body = &rapier.native.bodies[handle];
     let expected = 10.0 / (1.0 + body.mass());
     assert!(
         (body.linvel().x - expected).abs() < 0.03,
@@ -595,6 +599,7 @@ fn platform_carry_alone_pushes_a_dynamic_body() {
     );
 }
 
+#[cfg(feature = "rapier")]
 #[test]
 fn slide_then_hit_uses_projected_velocity_and_pushes_once() {
     let mut app = push_world();
@@ -615,9 +620,11 @@ fn slide_then_hit_uses_projected_velocity_and_pushes_once() {
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
     sweep_push(&mut physics, Vec2::ZERO, (Vec2::X + Vec2::Y) * 2.0);
-    assert_eq!(physics.pending_pushes.len(), 1);
-    physics.apply_character_pushes();
-    let body = &physics.native.bodies[physics.body_handle(block).unwrap()];
+    let rapier = physics.as_rapier_mut();
+    assert_eq!(rapier.pending_pushes.len(), 1);
+    rapier.apply_character_pushes();
+    let handle = rapier.body_handle(block).unwrap();
+    let body = &rapier.native.bodies[handle];
     let velocity = body.linvel();
     assert!(velocity.x < -1.0 && velocity.y > 1.0, "{velocity:?}");
     // After sliding up the wall the incident X component is zero.
@@ -628,6 +635,7 @@ fn slide_then_hit_uses_projected_velocity_and_pushes_once() {
     );
 }
 
+#[cfg(feature = "rapier")]
 #[test]
 fn spinning_obstacle_push_uses_local_witness_across_checkpoint() {
     let mut app = push_world();
@@ -648,13 +656,14 @@ fn spinning_obstacle_push_uses_local_witness_across_checkpoint() {
     let checkpoint = physics.capture_checkpoint();
     for spin in [24.0, -24.0, 0.0] {
         physics.restore_checkpoint(&checkpoint);
-        let handle = physics.body_handle(block).unwrap();
-        let body = &mut physics.native.bodies[handle];
+        let rapier = physics.as_rapier_mut();
+        let handle = rapier.body_handle(block).unwrap();
+        let body = &mut rapier.native.bodies[handle];
         body.set_angvel(spin, true);
         // Moving the body after the query must keep the same lever arm.
         body.set_translation(body.translation() + rapier2d::math::Vector::Y * 2.0, true);
-        physics.apply_character_pushes();
-        let body = &physics.native.bodies[handle];
+        rapier.apply_character_pushes();
+        let body = &rapier.native.bodies[handle];
         let expected = (5.0_f32 + 0.25 * spin).max(0.0) / (1.0 + body.mass());
         assert!(
             (body.linvel().x - expected).abs() < 0.05,

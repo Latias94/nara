@@ -3,19 +3,26 @@ use std::sync::Arc;
 use nara_asset::{convex_hull::ConvexHullSetAsset, model::MeshTopology};
 use nara_core::{Affine3A, Mat3, Quat, Vec3};
 use nara_ecs::Component;
+#[cfg(feature = "rapier")]
 use nara_physics::CollisionGroups3d;
 
 use nara_scene::{
     components::{MeshCollider3d, MeshColliderMode},
     spatial::Transform,
 };
+#[cfg(feature = "rapier")]
 use rapier3d::{
     math::{Pose, Vector},
     parry::utils::Array2,
     prelude::{Group, InteractionGroups, InteractionTestMode, SharedShape},
 };
 
-use crate::{PhysicsError3d, PhysicsPose3d, native_vector, positive_finite};
+use crate::backend::CompoundCollider3dInner;
+#[cfg(feature = "rapier")]
+use crate::native_vector;
+#[cfg(feature = "rapier")]
+use crate::positive_finite;
+use crate::{PhysicsError3d, PhysicsPose3d};
 
 mod triangulate;
 
@@ -112,18 +119,19 @@ impl Collider3d {
         world_rotation: Quat,
     ) -> Result<(Self, PhysicsPose3d), PhysicsError3d> {
         let pose =
-            PhysicsPose3d::new(world_from_local.translation.into(), world_rotation).native()?;
-        let rotation = PhysicsPose3d::from_native(&pose).rotation;
-        let residual = Mat3::from_quat(rotation.conjugate()) * Mat3::from(world_from_local.matrix3);
-        let (shape, local_offset) = collider_from_mesh(source, residual)?;
-        Ok((shape, PhysicsPose3d::from_native(&(pose * local_offset))))
+            PhysicsPose3d::new(world_from_local.translation.into(), world_rotation).validated()?;
+        let residual =
+            Mat3::from_quat(pose.rotation.conjugate()) * Mat3::from(world_from_local.matrix3);
+        let (shape, local_offset) = collider_from_mesh_pose(source, residual)?;
+        Ok((shape, pose.compose(local_offset)?))
     }
 
-    pub(super) fn is_concave(&self) -> bool {
+    pub(crate) fn is_concave(&self) -> bool {
         matches!(self, Self::TriMesh { .. } | Self::Heightfield { .. })
     }
 
-    pub(super) fn native_shape(&self) -> Result<SharedShape, PhysicsError3d> {
+    #[cfg(feature = "rapier")]
+    pub(crate) fn native_shape(&self) -> Result<SharedShape, PhysicsError3d> {
         let shape = match self {
             Self::Cuboid { half_extents } if positive_vector(*half_extents) => {
                 SharedShape::cuboid(half_extents.x, half_extents.y, half_extents.z)
@@ -208,7 +216,7 @@ pub struct ColliderOffset3d(pub PhysicsPose3d);
 #[require(Transform)]
 pub struct CompoundCollider3d {
     parts: Arc<[(PhysicsPose3d, Collider3d)]>,
-    pub(super) shape: SharedShape,
+    pub(crate) inner: CompoundCollider3dInner,
 }
 
 impl PartialEq for CompoundCollider3d {
@@ -226,27 +234,8 @@ impl CompoundCollider3d {
         if parts.is_empty() || u32::try_from(parts.len()).is_err() {
             return Err(PhysicsError3d::InvalidCollider);
         }
-        let native = parts.iter().map(|(local, part)| {
-            if part.is_concave() {
-                return Err(PhysicsError3d::InvalidCollider);
-            }
-            let pose = local.native()?;
-            let shape = part.native_shape()?;
-            validate_shape_pose(&shape, &pose)?;
-            Ok((pose, shape))
-        });
-        let shape = SharedShape::compound(native.collect::<Result<Vec<_>, _>>()?);
-        validate_shape_pose(&shape, &Pose::IDENTITY)?;
-        let mass = shape.mass_properties(1.0);
-        let inertia = mass.principal_inertia();
-        if !positive_finite(mass.mass())
-            || !mass.local_com.is_finite()
-            || !inertia.is_finite()
-            || inertia.min_element() <= 0.0
-        {
-            return Err(PhysicsError3d::InvalidCollider);
-        }
-        Ok(Self { parts, shape })
+        let inner = CompoundCollider3dInner::new(&parts)?;
+        Ok(Self { parts, inner })
     }
 
     /// Builds a compound from cooked hulls, applying the supplied mesh-to-body affine maps.
@@ -275,7 +264,40 @@ impl CompoundCollider3d {
         Self::new(parts)
     }
 
-    #[must_use]
+    /// Decomposes a triangle soup into a deterministic convex-hull compound using `baryx-vhacd`.
+    #[cfg(feature = "baryx")]
+    pub fn decompose_trimesh(
+        vertices: &[Vec3],
+        indices: &[[u32; 3]],
+        max_hulls: usize,
+    ) -> Result<Self, PhysicsError3d> {
+        let bx_verts: Vec<baryx_3d::Vec3> = vertices
+            .iter()
+            .copied()
+            .map(crate::backend::baryx::to_bx_vec3)
+            .collect();
+        let params = baryx_vhacd::VhacdParams {
+            max_convex_hulls: max_hulls.clamp(1, 256),
+            ..Default::default()
+        };
+        let output = baryx_vhacd::decompose_mesh(&bx_verts, indices, &params)
+            .map_err(|_| PhysicsError3d::InvalidCollider)?;
+        let parts: Vec<(PhysicsPose3d, Collider3d)> = output
+            .hulls
+            .into_iter()
+            .map(|hull| {
+                let points: Arc<[Vec3]> = hull
+                    .vertices()
+                    .iter()
+                    .copied()
+                    .map(crate::backend::baryx::from_bx_vec3)
+                    .collect();
+                (PhysicsPose3d::IDENTITY, Collider3d::ConvexHull { points })
+            })
+            .collect();
+        Self::new(parts)
+    }
+
     pub fn parts(&self) -> &[(PhysicsPose3d, Collider3d)] {
         &self.parts
     }
@@ -285,8 +307,7 @@ impl CompoundCollider3d {
         &self,
         pose: PhysicsPose3d,
     ) -> Result<impl Iterator<Item = (PhysicsPose3d, &Collider3d)> + '_, PhysicsError3d> {
-        let native = pose.native()?;
-        let world = PhysicsPose3d::from_native(&native);
+        let world = pose.validated()?;
         Ok(self.parts.iter().map(move |(local, part)| {
             (
                 PhysicsPose3d::new(
@@ -299,10 +320,46 @@ impl CompoundCollider3d {
     }
 }
 
-pub(super) fn collider_from_mesh(
+#[cfg(feature = "rapier")]
+pub(crate) fn build_rapier_compound(
+    parts: &[(PhysicsPose3d, Collider3d)],
+) -> Result<SharedShape, PhysicsError3d> {
+    let native = parts.iter().map(|(local, part)| {
+        if part.is_concave() {
+            return Err(PhysicsError3d::InvalidCollider);
+        }
+        let pose = local.native()?;
+        let shape = part.native_shape()?;
+        validate_shape_pose(&shape, &pose)?;
+        Ok((pose, shape))
+    });
+    let shape = SharedShape::compound(native.collect::<Result<Vec<_>, _>>()?);
+    validate_shape_pose(&shape, &Pose::IDENTITY)?;
+    let mass = shape.mass_properties(1.0);
+    let inertia = mass.principal_inertia();
+    if !positive_finite(mass.mass())
+        || !mass.local_com.is_finite()
+        || !inertia.is_finite()
+        || inertia.min_element() <= 0.0
+    {
+        return Err(PhysicsError3d::InvalidCollider);
+    }
+    Ok(shape)
+}
+
+#[cfg(feature = "rapier")]
+pub(crate) fn collider_from_mesh(
     source: &MeshCollider3d,
     residual: Mat3,
 ) -> Result<(Collider3d, Pose), PhysicsError3d> {
+    let (shape, offset) = collider_from_mesh_pose(source, residual)?;
+    Ok((shape, offset.native()?))
+}
+
+pub(crate) fn collider_from_mesh_pose(
+    source: &MeshCollider3d,
+    residual: Mat3,
+) -> Result<(Collider3d, PhysicsPose3d), PhysicsError3d> {
     if !residual.is_finite() {
         return Err(PhysicsError3d::InvalidCollider);
     }
@@ -315,7 +372,7 @@ pub(super) fn collider_from_mesh(
                 .ok_or(PhysicsError3d::InvalidCollider)?;
             // Keep zero-thickness source bounds queryable, including planar meshes.
             let half_extents = bounds.half_extents().max(Vec3::splat(0.0005));
-            let offset = Pose::from_translation(native_vector(bounds.center()));
+            let offset = PhysicsPose3d::new(bounds.center(), Quat::IDENTITY);
             Ok((Collider3d::Cuboid { half_extents }, offset))
         }
         MeshColliderMode::TriMesh if mesh.topology() == MeshTopology::TriangleList => {
@@ -343,17 +400,19 @@ pub(super) fn collider_from_mesh(
                     vertices,
                     indices: triangles.into(),
                 },
-                Pose::IDENTITY,
+                PhysicsPose3d::IDENTITY,
             ))
         }
         MeshColliderMode::TriMesh => Err(PhysicsError3d::InvalidCollider),
     }
 }
 
+#[cfg(feature = "rapier")]
 fn positive_vector(value: Vec3) -> bool {
     value.is_finite() && value.min_element() > 0.0
 }
 
+#[cfg(feature = "rapier")]
 fn trimesh(vertices: &[Vec3], indices: &[[u32; 3]]) -> Result<SharedShape, PhysicsError3d> {
     if indices.is_empty()
         || u32::try_from(indices.len()).is_err()
@@ -375,6 +434,7 @@ fn trimesh(vertices: &[Vec3], indices: &[[u32; 3]]) -> Result<SharedShape, Physi
     SharedShape::trimesh(vertices, indices.to_vec()).map_err(|_| PhysicsError3d::InvalidCollider)
 }
 
+#[cfg(feature = "rapier")]
 fn heightfield(
     rows: usize,
     columns: usize,
@@ -398,7 +458,8 @@ fn heightfield(
     Ok(SharedShape::heightfield(samples, native_vector(scale)))
 }
 
-pub(super) fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError3d> {
+#[cfg(feature = "rapier")]
+pub(crate) fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError3d> {
     let bounds = shape.compute_aabb(pose);
     let extents = bounds.extents();
     let required_axes = if shape.is_convex() { 3 } else { 2 };
@@ -415,7 +476,8 @@ pub(super) fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<()
     }
 }
 
-pub(super) fn native_groups(groups: CollisionGroups3d) -> InteractionGroups {
+#[cfg(feature = "rapier")]
+pub(crate) fn native_groups(groups: CollisionGroups3d) -> InteractionGroups {
     InteractionGroups::new(
         Group::from_bits_retain(groups.memberships.0),
         Group::from_bits_retain(groups.filters.0),

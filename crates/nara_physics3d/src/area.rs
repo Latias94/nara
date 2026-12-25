@@ -2,7 +2,7 @@ use nara_core::Vec3;
 use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use crate::nonnegative_finite;
 use crate::{CollisionLayerMask, PhysicsAreaOverrideMode, Sensor3d};
 
@@ -29,7 +29,7 @@ impl Default for PointGravity3d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl PointGravity3d {
     fn is_valid(self) -> bool {
         self.center_offset.is_finite()
@@ -64,7 +64,7 @@ impl Default for Buoyancy3d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl Buoyancy3d {
     fn is_valid(self) -> bool {
         nonnegative_finite(self.fluid_density)
@@ -129,9 +129,9 @@ impl Default for PhysicsArea3d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl PhysicsArea3d {
-    pub(super) fn is_valid(self) -> bool {
+    pub(crate) fn is_valid(self) -> bool {
         self.gravity.is_none_or(Vec3::is_finite)
             && self.point_gravity.is_none_or(PointGravity3d::is_valid)
             && self.linear_damping.is_none_or(nonnegative_finite)

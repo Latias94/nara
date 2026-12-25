@@ -1,15 +1,14 @@
-use std::collections::HashMap;
+use nara_core::Vec3;
+use nara_ecs::{Entity, EntityHashMap};
 
-use rapier3d::prelude::{RigidBody, RigidBodyHandle, Vector};
-
-use super::{VehicleWheel3d, WheelStep};
+use super::{VehicleBodySnapshot, VehicleWheel3d, WheelStep};
 
 const MAX_ITERATIONS: usize = 16;
 const SPEED_TOLERANCE: f64 = 1e-5;
 
 #[derive(Default)]
 pub(super) struct Solver {
-    velocity_deltas: HashMap<RigidBodyHandle, Motion>,
+    velocity_deltas: EntityHashMap<Motion>,
 }
 
 impl Solver {
@@ -98,7 +97,7 @@ impl Contact {
         })
     }
 
-    fn solve(&mut self, deltas: &mut HashMap<RigidBodyHandle, Motion>) -> f64 {
+    fn solve(&mut self, deltas: &mut EntityHashMap<Motion>) -> f64 {
         let speed = self.free_speed
             + self.chassis.speed_delta(deltas)
             + self.ground.map_or(0.0, |body| body.speed_delta(deltas));
@@ -119,7 +118,7 @@ impl Contact {
 
 #[derive(Clone, Copy)]
 pub(super) struct ContactBody {
-    handle: RigidBodyHandle,
+    entity: Entity,
     direction: Motion,
     response: Motion,
     acceleration: f64,
@@ -127,28 +126,44 @@ pub(super) struct ContactBody {
 
 impl ContactBody {
     pub(super) fn new(
-        handle: RigidBodyHandle,
-        body: &RigidBody,
-        point: Vector,
-        axis: Vector,
-        gravity: Vector,
+        entity: Entity,
+        body: &VehicleBodySnapshot,
+        point: Vec3,
+        axis: Vec3,
+        gravity: Vec3,
     ) -> Self {
-        let mass = body.mass_properties();
         let direction = Motion {
             linear: axis,
-            angular: (point - body.center_of_mass()).cross(axis),
+            angular: (point - body.center_of_mass).cross(axis),
         };
         let response = Motion {
-            linear: mass.effective_inv_mass * direction.linear,
-            angular: mass.effective_world_inv_inertia * direction.angular,
+            linear: body.effective_inv_mass * direction.linear,
+            angular: body.effective_world_inv_inertia * direction.angular,
         };
+        let gravity_mask = Vec3::new(
+            if body.effective_inv_mass.x > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
+            if body.effective_inv_mass.y > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
+            if body.effective_inv_mass.z > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
+        );
         let acceleration = direction.project(Motion {
-            linear: mass.effective_inv_mass
-                * (body.user_force() + gravity * mass.effective_mass() * body.gravity_scale()),
-            angular: mass.effective_world_inv_inertia * body.user_torque(),
+            linear: body.effective_inv_mass * body.user_force
+                + gravity * gravity_mask * body.gravity_scale,
+            angular: body.effective_world_inv_inertia * body.user_torque,
         });
         Self {
-            handle,
+            entity,
             direction,
             response,
             acceleration,
@@ -159,14 +174,14 @@ impl ContactBody {
         self.direction.project(self.response)
     }
 
-    fn speed_delta(self, deltas: &HashMap<RigidBodyHandle, Motion>) -> f64 {
+    fn speed_delta(self, deltas: &EntityHashMap<Motion>) -> f64 {
         deltas
-            .get(&self.handle)
+            .get(&self.entity)
             .map_or(0.0, |motion| self.direction.project(*motion))
     }
 
-    fn apply(self, deltas: &mut HashMap<RigidBodyHandle, Motion>, impulse: f32) {
-        let motion = deltas.entry(self.handle).or_default();
+    fn apply(self, deltas: &mut EntityHashMap<Motion>, impulse: f32) {
+        let motion = deltas.entry(self.entity).or_default();
         motion.linear += self.response.linear * impulse;
         motion.angular += self.response.angular * impulse;
     }
@@ -174,8 +189,8 @@ impl ContactBody {
 
 #[derive(Clone, Copy, Default)]
 struct Motion {
-    linear: Vector,
-    angular: Vector,
+    linear: Vec3,
+    angular: Vec3,
 }
 
 impl Motion {
@@ -191,13 +206,13 @@ mod tests {
     #[test]
     fn implicit_suspension_damps_motion_and_respects_force_limits() {
         let chassis = ContactBody {
-            handle: RigidBodyHandle::from_raw_parts(0, 0),
+            entity: Entity::from_bits(1),
             direction: Motion {
-                linear: Vector::Y,
+                linear: Vec3::Y,
                 ..Default::default()
             },
             response: Motion {
-                linear: Vector::Y / 100.0,
+                linear: Vec3::Y / 100.0,
                 ..Default::default()
             },
             acceleration: 0.0,
@@ -215,7 +230,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            contact.solve(&mut HashMap::new());
+            contact.solve(&mut EntityHashMap::default());
             contact.impulse
         };
         assert!(impulse(-0.1) > impulse(0.0));

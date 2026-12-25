@@ -517,7 +517,19 @@ fn ccd_can_be_enabled_and_removed_on_a_live_projectile() {
             .unwrap()
             .translation
             .x;
-        if ccd {
+        // Baryx continuously sweeps fast dynamic bodies against kinematic walls even without Ccd2d.
+        let baryx_backend = {
+            #[cfg(feature = "baryx")]
+            {
+                app.world().resource::<PhysicsWorld2d>().backend()
+                    == nara_physics2d::PhysicsBackend::Baryx
+            }
+            #[cfg(not(feature = "baryx"))]
+            {
+                false
+            }
+        };
+        if ccd || baryx_backend {
             assert!((-1.0..-0.2).contains(&x), "ccd={ccd}, x={x}");
         } else {
             assert!(x > 2.0, "ccd={ccd}, x={x}");

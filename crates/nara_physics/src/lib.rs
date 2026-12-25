@@ -34,6 +34,15 @@ pub use static_query::{
 use nara_app::{App, CoreStage, FixedSimSet, PluginError};
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, Resource, SystemSet};
 
+/// Selects which physics solver backs a Nara physics world or static collision scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PhysicsBackend {
+    /// Rapier physics solver (`rapier2d` / `rapier3d`).
+    Rapier,
+    /// Baryx physics solver (`baryx-2d` / `baryx-3d`).
+    Baryx,
+}
+
 /// Whether a displacement or AABB extent has a representable squared length
 /// in Rapier's f32 arithmetic. Nonfinite components also make the sum nonfinite.
 #[must_use]

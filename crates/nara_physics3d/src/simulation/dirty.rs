@@ -195,9 +195,9 @@ pub(crate) struct DirtyBodies {
     dirty: EntityHashSet,
     pending_branches: Vec<Entity>,
     visited: EntityHashSet,
-    pub(super) ordered: Vec<Entity>,
+    pub(crate) ordered: Vec<Entity>,
     #[cfg(test)]
-    pub(super) scanned_rows: usize,
+    pub(crate) scanned_rows: usize,
 }
 
 type UnfilteredEdits = SystemState<(BodyEdits<'static, 'static>, Res<'static, PhysicsWorld3d>)>;
@@ -267,10 +267,10 @@ impl BodyEdits<'_, '_> {
         dirty.extend(self.removed_force_at_point.read());
 
         self.transform.changed(ticks, &mut scans, |entity, tick| {
-            if physics.bodies.get(&entity).map_or_else(
-                || bodies.contains(entity),
-                |entry| entry.transform_written != Some(tick),
-            ) {
+            if physics
+                .body_transform_written(entity)
+                .map_or_else(|| bodies.contains(entity), |written| written != Some(tick))
+            {
                 dirty.insert(entity);
             }
             if self.children.contains(entity) {
@@ -278,26 +278,26 @@ impl BodyEdits<'_, '_> {
             }
         });
         self.velocity.changed(ticks, &mut scans, |entity, tick| {
-            if physics.bodies.get(&entity).map_or_else(
-                || bodies.contains(entity),
-                |entry| entry.velocity_written != Some(tick),
-            ) {
+            if physics
+                .body_velocity_written(entity)
+                .map_or_else(|| bodies.contains(entity), |written| written != Some(tick))
+            {
                 dirty.insert(entity);
             }
         });
         self.sleeping.changed(ticks, &mut scans, |entity, tick| {
-            if physics.bodies.get(&entity).map_or_else(
-                || bodies.contains(entity),
-                |entry| entry.sleeping_written != Some(tick),
-            ) {
+            if physics
+                .body_sleeping_written(entity)
+                .map_or_else(|| bodies.contains(entity), |written| written != Some(tick))
+            {
                 dirty.insert(entity);
             }
         });
         self.global.changed(ticks, &mut scans, |entity, _| {
-            if physics.bodies.get(&entity).map_or_else(
-                || bodies.contains(entity),
-                |entry| !physics.native.bodies[entry.handle].is_dynamic(),
-            ) {
+            if physics
+                .body_is_dynamic(entity)
+                .map_or_else(|| bodies.contains(entity), |is_dyn| !is_dyn)
+            {
                 dirty.insert(entity);
             }
         });
@@ -330,10 +330,9 @@ impl BodyEdits<'_, '_> {
         }
         work.visited.clear();
 
-        if !physics.initialized || physics.reconcile_ecs || missed {
+        if !physics.is_initialized() || physics.needs_reconcile_ecs() || missed {
             dirty.extend(bodies.iter());
-            dirty.extend(physics.bodies.keys().copied());
-            dirty.extend(physics.errors.keys().copied());
+            physics.extend_registered_entities(dirty);
         }
         work.ordered.clear();
         work.ordered.extend(dirty.drain());

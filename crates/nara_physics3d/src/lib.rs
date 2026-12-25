@@ -1,11 +1,12 @@
 //! Fixed-step 3D physics for Nara's ECS. Distances and velocities use scene units and seconds.
-//! Disable the default `rapier` feature to use the component schemas without the solver.
+//! Disable the default `rapier` feature (without enabling `baryx`) to use the component schemas
+//! without any solver backend.
 #![cfg_attr(
-    feature = "rapier",
+    any(feature = "rapier", feature = "baryx"),
     doc = r#"
-Install [`Physics3dPlugin`] and spawn a [`Collider3d`] or [`CompoundCollider3d`] for fixed
-geometry. Add a [`RigidBody3d`] to select motion. Read committed poses, collisions, and queries
-after [`Physics3dSet::Step`].
+Install [`Physics3dPlugin`] (or [`Physics3dPlugin::baryx()`]) and spawn a [`Collider3d`] or
+[`CompoundCollider3d`] for fixed geometry. Add a [`RigidBody3d`] to select motion. Read committed
+poses, collisions, and queries after [`Physics3dSet::Step`].
 Add [`CharacterMotor3d`] alongside a [`Collider3d`] to drive a root kinematic body
 from ECS and read its latest movement in [`CharacterState3d`]. Use [`PhysicsInterpolation`]
 to smooth local transforms for rendering. Fixed gameplay can read committed poses through
@@ -14,98 +15,103 @@ to smooth local transforms for rendering. Fixed gameplay can read committed pose
 )]
 
 mod area;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod authored;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+mod backend;
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod character;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod collider;
-#[cfg(feature = "debug-draw")]
+#[cfg(all(feature = "debug-draw", any(feature = "rapier", feature = "baryx")))]
 mod debug_draw;
-#[cfg(all(test, feature = "rapier"))]
+#[cfg(all(test, any(feature = "rapier", feature = "baryx")))]
 mod determinism_tests;
 mod dynamics;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod events;
 mod hit;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod joint;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod motor;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod query;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod simulation;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub mod stateless;
 pub mod vehicle;
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use nara_app::{
     App, CoreStage, FixedSimSet, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use nara_core::{Quat, Vec3, Vec4};
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, SystemSet,
     bevy_ecs::system::{ParamBuilder, SystemParamBuilder},
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use nara_physics::{PhysicsStep, install_physics_schedule};
 use nara_reflect::Schema;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use nara_scene::spatial::{
     OriginRebaseHandlerSet, SpatialFixedSet, SpatialPropagation, SpatialRestoreSet, SpatialSet,
     WorldOriginRebase, propagate_spatial, register_spatial,
 };
 #[cfg(feature = "rapier")]
 use rapier3d::math::{Pose, Rotation, Vector};
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use thiserror::Error;
 
 pub use area::{Buoyancy3d, PhysicsArea3d, PointGravity3d};
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use authored::{
     AuthoredCollider, HeadlessModelNode3d, ModelColliderFailure3d, ModelColliderProvider,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use character::{
     CharacterAutostep3d, CharacterConfig3d, CharacterController3d, CharacterMovement3d,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use collider::{Collider3d, ColliderMesh3d, ColliderOffset3d, CompoundCollider3d};
-#[cfg(feature = "debug-draw")]
+#[cfg(all(feature = "debug-draw", any(feature = "rapier", feature = "baryx")))]
 pub use debug_draw::{PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin, draw_physics_world_3d};
 pub use dynamics::{
     Ccd3d, ColliderMass3d, Damping3d, Dominance3d, GravityScale3d, LockedAxes3d, MassProperties3d,
     Velocity3d,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use dynamics::{
     ExternalForce3d, ExternalForceAtPoint3d, ExternalImpulse3d, ExternalImpulseAtPoint3d,
     Sleeping3d, StepForce3d,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use events::{
     CollisionEvent3d, ContactEvent3d, ContactForceEvent3d, ImpactEvent3d, PhysicsAreaEvent3d,
     SensorEvent3d,
 };
 pub use hit::RayHit3d;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use joint::{Joint3d, JointKind3d, JointMotor3d};
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use motor::{CharacterMotor3d, CharacterState3d};
 pub use nara_physics::{
     CharacterPosture, CharacterPush, CollisionGroups3d, CollisionLayerMask, ContactManifold,
     ContactPair, ContactPoint, CoyoteTimer, JumpBuffer, JumpTimers, PhysicsAreaOverrideMode,
-    PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial, RigidBodyMode,
+    PhysicsBackend, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial,
+    RigidBodyMode,
 };
 pub use nara_scene::components::{RigidBody3d, Sensor3d};
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use query::{PhysicsQueryFilter3d, PointProjection3d, PreparedShape3d, ShapeHit3d};
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+pub(crate) use simulation::ColliderSpec;
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use simulation::{
     ColliderGeometry3d, ColliderSpec as CommittedCollider3d, CompoundColliderGeometry3d,
     PhysicsCheckpoint3d, PhysicsWorld3d,
@@ -113,7 +119,7 @@ pub use simulation::{
 pub use vehicle::{RaycastVehicle3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d};
 
 /// Common components, queries, and events for fixed-step 3D physics.
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub mod prelude {
     #[cfg(feature = "ragdoll")]
     pub use crate::ragdoll::{
@@ -129,34 +135,42 @@ pub mod prelude {
         ContactPair, ContactPoint, CoyoteTimer, Damping3d, Dominance3d, ExternalForce3d,
         ExternalForceAtPoint3d, ExternalImpulse3d, ExternalImpulseAtPoint3d, GravityScale3d,
         ImpactEvent3d, Joint3d, JointKind3d, JointMotor3d, JumpBuffer, JumpTimers, LockedAxes3d,
-        MassProperties3d, ModelColliderFailure3d, ModelColliderProvider, Physics3dPlugin,
-        Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
-        PhysicsBodyOwner3d, PhysicsError3d, PhysicsInterpolation, PhysicsInterpolationSettings,
-        PhysicsMaterial, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d,
-        PointProjection3d, PreparedShape3d, RayHit3d, RaycastVehicle3d, RigidBody3d, RigidBodyMode,
-        Sensor3d, SensorEvent3d, ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d,
-        VehicleWheel3d, VehicleWheelState3d, Velocity3d,
+        MassProperties3d, ModelColliderFailure3d, ModelColliderProvider, Physics3dBackendPlugin,
+        Physics3dPlugin, Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
+        PhysicsBackend, PhysicsBodyOwner3d, PhysicsError3d, PhysicsInterpolation,
+        PhysicsInterpolationSettings, PhysicsMaterial, PhysicsPose3d, PhysicsQueryFilter3d,
+        PhysicsWorld3d, PointGravity3d, PointProjection3d, PreparedShape3d, RayHit3d,
+        RaycastVehicle3d, RigidBody3d, RigidBodyMode, Sensor3d, SensorEvent3d, ShapeHit3d,
+        Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d,
+        Velocity3d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin};
 }
 
 /// Stable ID for this plugin in Nara plugin groups.
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub const PHYSICS_3D_PLUGIN_ID: PluginId = PluginId::new("nara.physics3d");
 #[cfg(feature = "rapier")]
-pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
+pub const RAPIER_PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
     nara_physics::PhysicsProvenance::rapier("rapier3d", rapier3d::VERSION, "dim3");
+#[cfg(feature = "baryx")]
+pub const BARYX_PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
+    nara_physics::PhysicsProvenance::baryx("baryx-3d", "0.3.0", "dim3");
+#[cfg(feature = "rapier")]
+pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance = RAPIER_PHYSICS_PROVENANCE;
+#[cfg(all(not(feature = "rapier"), feature = "baryx"))]
+pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance = BARYX_PHYSICS_PROVENANCE;
 #[cfg(feature = "rapier")]
 const _: () = assert!(rapier3d::math::SIMD_WIDTH == 4);
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 const PHYSICS_3D_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(PHYSICS_3D_PLUGIN_ID, PluginCategory::Runtime)
         .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
 
 /// System sets for preparing and stepping 3D physics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub enum Physics3dSet {
     /// Restores authoritative local poses before fixed-step gameplay prepares motion.
     RestoreTransforms,
@@ -164,139 +178,218 @@ pub enum Physics3dSet {
     Step,
     /// Commits the character motors' root transforms using the latest committed colliders.
     DriveCharacters,
-    /// Synchronizes ECS bodies, steps Rapier, and publishes poses, velocities, and events.
+    /// Synchronizes ECS bodies, steps the active physics backend, and publishes results.
     SimulateBodies,
 }
 
-/// Installs [`PhysicsWorld3d`] and [`CollisionEvent3d`] messages for fixed simulation.
+/// Installs [`PhysicsWorld3d`] and [`CollisionEvent3d`] messages for fixed simulation using the
+/// default compiled backend (`rapier` when enabled, otherwise `baryx`).
 ///
-/// Author kinematic targets and dynamic inputs before [`Physics3dSet::Step`]. Read physics
-/// results after it. Install the scene's spatial plugin for propagation in frame schedules.
+/// Use [`Physics3dPlugin::baryx()`], [`Physics3dPlugin::rapier()`], or
+/// [`Physics3dPlugin::with_backend()`] to select a backend explicitly when multiple backends are
+/// compiled in.
 #[derive(Clone, Copy, Debug, Default)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub struct Physics3dPlugin;
 
-#[cfg(feature = "rapier")]
+/// Installs [`PhysicsWorld3d`] backed by a specific [`PhysicsBackend`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+pub struct Physics3dBackendPlugin {
+    pub backend: PhysicsBackend,
+}
+
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+impl Default for Physics3dBackendPlugin {
+    fn default() -> Self {
+        Self {
+            backend: backend::default_compiled_backend(),
+        }
+    }
+}
+
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+impl Physics3dPlugin {
+    /// Returns the default compiled [`PhysicsBackend`] for this build (`Rapier` when enabled,
+    /// otherwise `Baryx`).
+    #[must_use]
+    pub const fn default_backend() -> PhysicsBackend {
+        backend::default_compiled_backend()
+    }
+
+    /// Selects a specific [`PhysicsBackend`] when installing the plugin.
+    #[must_use]
+    pub const fn with_backend(backend: PhysicsBackend) -> Physics3dBackendPlugin {
+        Physics3dBackendPlugin { backend }
+    }
+
+    /// Installs 3D physics backed by `baryx-3d`.
+    #[cfg(feature = "baryx")]
+    #[must_use]
+    pub const fn baryx() -> Physics3dBackendPlugin {
+        Physics3dBackendPlugin {
+            backend: PhysicsBackend::Baryx,
+        }
+    }
+
+    /// Installs 3D physics backed by `rapier3d`.
+    #[cfg(feature = "rapier")]
+    #[must_use]
+    pub const fn rapier() -> Physics3dBackendPlugin {
+        Physics3dBackendPlugin {
+            backend: PhysicsBackend::Rapier,
+        }
+    }
+}
+
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+fn build_physics3d_plugin(app: &mut App, backend: PhysicsBackend) -> Result<(), PluginError> {
+    events::install_messages(app)?;
+    install_physics_schedule(app)?;
+    if !app.world().contains_resource::<PhysicsWorld3d>() {
+        app.insert_resource(PhysicsWorld3d::with_backend(backend))?;
+    }
+    app.init_resource::<ModelColliderProvider>()?
+        .add_systems(
+            WorldOriginRebase,
+            simulation::rebase_physics.in_set(OriginRebaseHandlerSet::Physics3d),
+        )?
+        .configure_sets(
+            CoreStage::FixedUpdate,
+            (
+                Physics3dSet::RestoreTransforms
+                    .in_set(SpatialFixedSet::RestorePhysics3d)
+                    .after(SpatialFixedSet::RestorePhysics2d)
+                    .before(FixedUpdateSet::Prepare),
+                Physics3dSet::Step.in_set(FixedUpdateSet::Simulate),
+                Physics3dSet::DriveCharacters
+                    .in_set(Physics3dSet::Step)
+                    .in_set(FixedSimSet::CharacterMotor)
+                    .in_set(SpatialFixedSet::DriveCharacters3d)
+                    .after(SpatialFixedSet::DriveCharacters2d),
+                Physics3dSet::SimulateBodies
+                    .in_set(Physics3dSet::Step)
+                    .in_set(SpatialFixedSet::Physics3d)
+                    .in_set(PhysicsStep::ThreeD),
+            ),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            simulation::restore_physics_transforms.in_set(Physics3dSet::RestoreTransforms),
+        )?
+        .add_systems(
+            CoreStage::PostUpdate,
+            simulation::interpolate_physics_transforms
+                .in_set(SpatialSet::Restore)
+                .in_set(SpatialRestoreSet::Interpolate3d)
+                .after(SpatialRestoreSet::Interpolate2d),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            (
+                motor::drive_characters.in_set(Physics3dSet::DriveCharacters),
+                (
+                    authored::hydrate_model_mesh_colliders,
+                    propagate_physics_spatial,
+                    (
+                        ParamBuilder,
+                        ParamBuilder,
+                        ParamBuilder,
+                        simulation::spatial_ancestors(),
+                        ParamBuilder,
+                    )
+                        .build_system(authored::hydrate_colliders),
+                    simulation::collect_body_edits,
+                    (
+                        ParamBuilder,
+                        ParamBuilder,
+                        simulation::spatial_ancestors(),
+                        ParamBuilder,
+                        ParamBuilder,
+                        ParamBuilder,
+                        ParamBuilder,
+                    )
+                        .build_system(simulation::step_physics),
+                    simulation::write_back_dynamic_state,
+                    vehicle::write_wheel_visuals,
+                    propagate_physics_spatial,
+                )
+                    .chain()
+                    .in_set(Physics3dSet::SimulateBodies),
+            ),
+        )?;
+    #[cfg(feature = "scene-runtime")]
+    app.add_systems(
+        CoreStage::TaskUpdate,
+        authored::hydrate_model_mesh_colliders
+            .in_set(nara_scene::spatial::SpatialTaskSet::Colliders)
+            .after(nara_asset::AssetLoadSet::Publish)
+            .after(nara_scene::SceneUpdateSet),
+    )?;
+    #[cfg(not(feature = "scene-runtime"))]
+    app.add_systems(
+        CoreStage::TaskUpdate,
+        authored::hydrate_model_mesh_colliders.after(nara_asset::AssetLoadSet::Publish),
+    )?;
+    let world = app.world_mut()?;
+    register_spatial(world);
+    simulation::register_structural_edits(world);
+    authored::register_asset_loaders(app)?;
+    #[cfg(feature = "scene-runtime")]
+    {
+        use nara_scene::{components::SceneAssetLinks, register_scene_dependency_kinds};
+        register_scene_dependency_kinds(
+            app,
+            nara_scene::components::Collider3dSource::visit_asset_links,
+        )?;
+        register_scene_dependency_kinds(
+            app,
+            nara_scene::components::ModelScene3dSource::visit_asset_links,
+        )?;
+    }
+    register_schemas(app)
+}
+
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+fn finish_physics3d_plugin(app: &mut App) -> Result<(), PluginError> {
+    authored::register_asset_loaders(app)?;
+    register_schemas(app)?;
+    if app
+        .world()
+        .contains_resource::<nara_scene::ModelSceneColliderAuthority>()
+    {
+        app.insert_resource(ModelColliderProvider::External)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl Plugin for Physics3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         &PHYSICS_3D_DECLARATION
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        events::install_messages(app)?;
-        install_physics_schedule(app)?;
-        app.init_resource::<PhysicsWorld3d>()?
-            .init_resource::<ModelColliderProvider>()?
-            .add_systems(
-                WorldOriginRebase,
-                simulation::rebase_physics.in_set(OriginRebaseHandlerSet::Physics3d),
-            )?
-            .configure_sets(
-                CoreStage::FixedUpdate,
-                (
-                    Physics3dSet::RestoreTransforms
-                        .in_set(SpatialFixedSet::RestorePhysics3d)
-                        .after(SpatialFixedSet::RestorePhysics2d)
-                        .before(FixedUpdateSet::Prepare),
-                    Physics3dSet::Step.in_set(FixedUpdateSet::Simulate),
-                    Physics3dSet::DriveCharacters
-                        .in_set(Physics3dSet::Step)
-                        .in_set(FixedSimSet::CharacterMotor)
-                        .in_set(SpatialFixedSet::DriveCharacters3d)
-                        .after(SpatialFixedSet::DriveCharacters2d),
-                    Physics3dSet::SimulateBodies
-                        .in_set(Physics3dSet::Step)
-                        .in_set(SpatialFixedSet::Physics3d)
-                        .in_set(PhysicsStep::ThreeD),
-                ),
-            )?
-            .add_systems(
-                CoreStage::FixedUpdate,
-                simulation::restore_physics_transforms.in_set(Physics3dSet::RestoreTransforms),
-            )?
-            .add_systems(
-                CoreStage::PostUpdate,
-                simulation::interpolate_physics_transforms
-                    .in_set(SpatialSet::Restore)
-                    .in_set(SpatialRestoreSet::Interpolate3d)
-                    .after(SpatialRestoreSet::Interpolate2d),
-            )?
-            .add_systems(
-                CoreStage::FixedUpdate,
-                (
-                    motor::drive_characters.in_set(Physics3dSet::DriveCharacters),
-                    (
-                        authored::hydrate_model_mesh_colliders,
-                        propagate_physics_spatial,
-                        (
-                            ParamBuilder,
-                            ParamBuilder,
-                            ParamBuilder,
-                            simulation::spatial_ancestors(),
-                            ParamBuilder,
-                        )
-                            .build_system(authored::hydrate_colliders),
-                        simulation::collect_body_edits,
-                        (
-                            ParamBuilder,
-                            ParamBuilder,
-                            simulation::spatial_ancestors(),
-                            ParamBuilder,
-                            ParamBuilder,
-                            ParamBuilder,
-                            ParamBuilder,
-                        )
-                            .build_system(simulation::step_physics),
-                        simulation::write_back_dynamic_state,
-                        vehicle::write_wheel_visuals,
-                        propagate_physics_spatial,
-                    )
-                        .chain()
-                        .in_set(Physics3dSet::SimulateBodies),
-                ),
-            )?;
-        #[cfg(feature = "scene-runtime")]
-        app.add_systems(
-            CoreStage::TaskUpdate,
-            authored::hydrate_model_mesh_colliders
-                .in_set(nara_scene::spatial::SpatialTaskSet::Colliders)
-                .after(nara_asset::AssetLoadSet::Publish)
-                .after(nara_scene::SceneUpdateSet),
-        )?;
-        #[cfg(not(feature = "scene-runtime"))]
-        app.add_systems(
-            CoreStage::TaskUpdate,
-            authored::hydrate_model_mesh_colliders.after(nara_asset::AssetLoadSet::Publish),
-        )?;
-        let world = app.world_mut()?;
-        register_spatial(world);
-        simulation::register_structural_edits(world);
-        authored::register_asset_loaders(app)?;
-        #[cfg(feature = "scene-runtime")]
-        {
-            use nara_scene::{components::SceneAssetLinks, register_scene_dependency_kinds};
-            register_scene_dependency_kinds(
-                app,
-                nara_scene::components::Collider3dSource::visit_asset_links,
-            )?;
-            register_scene_dependency_kinds(
-                app,
-                nara_scene::components::ModelScene3dSource::visit_asset_links,
-            )?;
-        }
-        register_schemas(app)
+        build_physics3d_plugin(app, backend::default_compiled_backend())
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-        authored::register_asset_loaders(app)?;
-        register_schemas(app)?;
-        if app
-            .world()
-            .contains_resource::<nara_scene::ModelSceneColliderAuthority>()
-        {
-            app.insert_resource(ModelColliderProvider::External)?;
-        }
-        Ok(())
+        finish_physics3d_plugin(app)
+    }
+}
+
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+impl Plugin for Physics3dBackendPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        &PHYSICS_3D_DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        build_physics3d_plugin(app, self.backend)
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        finish_physics3d_plugin(app)
     }
 }
 
@@ -330,7 +423,7 @@ pub fn builtin_physics3d_schemas()
     physics_components!(schemas)
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 fn register_schemas(app: &mut App) -> Result<(), PluginError> {
     #[cfg(not(feature = "scene-runtime"))]
     use nara_reflect::RegisterSchema as _;
@@ -349,7 +442,7 @@ fn register_schemas(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 fn setup_error(error: impl std::fmt::Display) -> PluginError {
     PluginError::SetupFailed {
         plugin: PHYSICS_3D_PLUGIN_ID,
@@ -357,7 +450,7 @@ fn setup_error(error: impl std::fmt::Display) -> PluginError {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 fn propagate_physics_spatial(spatial: SpatialPropagation) {
     propagate_spatial(spatial);
 }
@@ -365,7 +458,7 @@ fn propagate_physics_spatial(spatial: SpatialPropagation) {
 /// Associates a separate body entity with the character or rig that owns it.
 /// The automatic character motor excludes bodies tagged with its own entity.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub struct PhysicsBodyOwner3d(pub Entity);
 
 /// Use the authored [`nara_scene::spatial::Transform`] as an immediate pose once, before the next physics step.
@@ -374,20 +467,20 @@ pub struct PhysicsBodyOwner3d(pub Entity);
 /// A teleported dynamic body keeps its velocities and can move again during that step.
 #[derive(Component, Clone, Copy, Debug, Default)]
 #[component(summary_tick)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub struct Teleport3d;
 
 /// A rigid translation and quaternion orientation. Spatial queries use world space.
 ///
 /// Physics normalizes finite orientations and treats a zero quaternion as identity.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub struct PhysicsPose3d {
     pub translation: Vec3,
     pub rotation: Quat,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl PhysicsPose3d {
     pub const IDENTITY: Self = Self::new(Vec3::ZERO, Quat::IDENTITY);
 
@@ -399,18 +492,38 @@ impl PhysicsPose3d {
         }
     }
 
-    fn native(self) -> Result<Pose, PhysicsError3d> {
+    pub(crate) fn validated(self) -> Result<Self, PhysicsError3d> {
         if !self.translation.is_finite() || !self.rotation.is_finite() {
             return Err(PhysicsError3d::InvalidPose);
         }
-        let rotation = normalize_rotation(self.rotation);
-        Ok(Pose::from_parts(
-            native_vector(self.translation),
-            Rotation::from_array(rotation.to_array()),
+        Ok(Self::new(
+            self.translation,
+            normalize_rotation(self.rotation),
         ))
     }
 
-    fn from_native(pose: &Pose) -> Self {
+    pub(crate) fn compose(self, local: Self) -> Result<Self, PhysicsError3d> {
+        let a = self.validated()?;
+        let b = local.validated()?;
+        let translation = a.translation + a.rotation * b.translation;
+        let rotation = normalize_rotation(a.rotation * b.rotation);
+        if !translation.is_finite() || !rotation.is_finite() {
+            return Err(PhysicsError3d::InvalidPose);
+        }
+        Ok(Self::new(translation, rotation))
+    }
+
+    #[cfg(feature = "rapier")]
+    pub(crate) fn native(self) -> Result<Pose, PhysicsError3d> {
+        let valid = self.validated()?;
+        Ok(Pose::from_parts(
+            native_vector(valid.translation),
+            Rotation::from_array(valid.rotation.to_array()),
+        ))
+    }
+
+    #[cfg(feature = "rapier")]
+    pub(crate) fn from_native(pose: &Pose) -> Self {
         Self::new(
             scene_vector(pose.translation),
             Quat::from_array(pose.rotation.to_array()),
@@ -418,7 +531,7 @@ impl PhysicsPose3d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl Default for PhysicsPose3d {
     fn default() -> Self {
         Self::IDENTITY
@@ -427,7 +540,7 @@ impl Default for PhysicsPose3d {
 
 /// An invalid simulation input or spatial query.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub enum PhysicsError3d {
     #[error("a dynamic rigid body must be a scene root")]
     ParentedDynamic,
@@ -513,8 +626,8 @@ fn nonnegative_finite(value: f32) -> bool {
     value.is_finite() && value >= 0.0
 }
 
-#[cfg(feature = "rapier")]
-fn unit_vector(vector: Vec3) -> Option<Vec3> {
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+pub(crate) fn unit_vector(vector: Vec3) -> Option<Vec3> {
     if !vector.is_finite() {
         return None;
     }
@@ -522,8 +635,8 @@ fn unit_vector(vector: Vec3) -> Option<Vec3> {
     (maximum > 0.0).then(|| (vector / maximum).normalize())
 }
 
-#[cfg(feature = "rapier")]
-fn normalize_rotation(rotation: Quat) -> Quat {
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+pub(crate) fn normalize_rotation(rotation: Quat) -> Quat {
     if rotation.is_normalized() {
         return rotation;
     }
@@ -537,18 +650,18 @@ fn normalize_rotation(rotation: Quat) -> Quat {
 }
 
 #[cfg(feature = "rapier")]
-fn native_vector(vector: Vec3) -> Vector {
+pub(crate) fn native_vector(vector: Vec3) -> Vector {
     Vector::new(vector.x, vector.y, vector.z)
 }
 
 #[cfg(feature = "rapier")]
-fn scene_vector(vector: Vector) -> Vec3 {
+pub(crate) fn scene_vector(vector: Vector) -> Vec3 {
     Vec3::new(vector.x, vector.y, vector.z)
 }
 
-#[cfg(feature = "ragdoll")]
+#[cfg(all(feature = "ragdoll", any(feature = "rapier", feature = "baryx")))]
 pub mod ragdoll;
-#[cfg(feature = "ragdoll")]
+#[cfg(all(feature = "ragdoll", any(feature = "rapier", feature = "baryx")))]
 pub use ragdoll::{
     PhysicalBone3d, PhysicalBoneJoint3d, PhysicalBoneShape3d, RAGDOLL_3D_PLUGIN_ID, Ragdoll3d,
     Ragdoll3dPlugin, Ragdoll3dSet, RagdollBodies3d, RagdollMode,
@@ -557,7 +670,7 @@ pub use ragdoll::{
 /// Query the relationship between an animated rig, its joints and simulated proxy bodies.
 /// Consumers can use this without enabling any particular proxy producer.
 #[derive(nara_ecs::SystemParam)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub struct PhysicsProxyLookup3d<'w, 's> {
     #[cfg(feature = "ragdoll")]
     bodies: Option<nara_ecs::Res<'w, RagdollBodies3d>>,
@@ -566,7 +679,7 @@ pub struct PhysicsProxyLookup3d<'w, 's> {
     #[cfg(not(feature = "ragdoll"))]
     marker: std::marker::PhantomData<(&'w (), &'s ())>,
 }
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl PhysicsProxyLookup3d<'_, '_> {
     pub fn body(&self, joint: Entity) -> Option<Entity> {
         #[cfg(feature = "ragdoll")]

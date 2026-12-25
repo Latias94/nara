@@ -1,16 +1,26 @@
-use nara_scene::{EntityIdentity, EntityOrderKey};
+use nara_scene::EntityIdentity;
+#[cfg(feature = "rapier")]
+use nara_scene::EntityOrderKey;
 
-use nara_core::{Quat, Vec3};
-use nara_ecs::{Component, Entity, EntityHashMap, Query};
+#[cfg(feature = "rapier")]
+use nara_core::Quat;
+use nara_core::Vec3;
+#[cfg(feature = "rapier")]
+use nara_ecs::EntityHashMap;
+use nara_ecs::{Component, Entity, Query};
+#[cfg(feature = "rapier")]
 use rapier3d::math::Rotation;
+#[cfg(feature = "rapier")]
 use rapier3d::prelude::{
     GenericJoint, ImpulseJointHandle, InteractionGroups, JointAxesMask, JointAxis, PhysicsWorld,
     RigidBodyHandle, SpringJoint,
 };
 
+use crate::PhysicsPose3d;
+#[cfg(feature = "rapier")]
 use crate::{
-    PhysicsError3d, PhysicsPose3d, nonnegative_finite, positive_finite,
-    simulation::registration_order, unit_vector,
+    PhysicsError3d, nonnegative_finite, positive_finite, simulation::registration_order,
+    unit_vector,
 };
 
 /// The degrees of freedom allowed between two joint frames.
@@ -98,6 +108,7 @@ impl Joint3d {
         self
     }
 
+    #[cfg(feature = "rapier")]
     fn native(self, motor: Option<JointMotor3d>) -> Result<GenericJoint, PhysicsError3d> {
         let mut joint = match self.kind {
             JointKind3d::Fixed => GenericJoint::new(JointAxesMask::LOCKED_FIXED_AXES),
@@ -172,6 +183,7 @@ pub struct JointMotor3d {
     pub max_force: f32,
 }
 
+#[cfg(feature = "rapier")]
 impl JointMotor3d {
     fn apply(self, joint: &mut GenericJoint, axis: JointAxis) -> Result<(), PhysicsError3d> {
         if !self.target_pos.is_finite()
@@ -195,7 +207,7 @@ impl JointMotor3d {
     }
 }
 
-pub(super) type JointInputs<'w, 's> = Query<
+pub(crate) type JointInputs<'w, 's> = Query<
     'w,
     's,
     (
@@ -206,6 +218,7 @@ pub(super) type JointInputs<'w, 's> = Query<
     ),
 >;
 
+#[cfg(feature = "rapier")]
 #[derive(Clone)]
 struct JointEntry {
     order: EntityOrderKey,
@@ -214,24 +227,26 @@ struct JointEntry {
     motor: Option<JointMotor3d>,
 }
 
+#[cfg(feature = "rapier")]
 #[derive(Clone, Default)]
-pub(super) struct JointState {
+pub(crate) struct JointState {
     entries: EntityHashMap<JointEntry>,
     errors: EntityHashMap<PhysicsError3d>,
     retired: Vec<Entity>,
     pending: Vec<(EntityOrderKey, Entity, Joint3d, Option<JointMotor3d>)>,
 }
 
+#[cfg(feature = "rapier")]
 impl JointState {
-    pub(super) fn contains(&self, entity: Entity) -> bool {
+    pub(crate) fn contains(&self, entity: Entity) -> bool {
         self.entries.contains_key(&entity)
     }
 
-    pub(super) fn error(&self, entity: Entity) -> Option<PhysicsError3d> {
+    pub(crate) fn error(&self, entity: Entity) -> Option<PhysicsError3d> {
         self.errors.get(&entity).copied()
     }
 
-    pub(super) fn synchronize(
+    pub(crate) fn synchronize(
         &mut self,
         native: &mut PhysicsWorld,
         joints: &JointInputs,
@@ -280,16 +295,17 @@ impl JointState {
         }
     }
 
-    pub(super) fn committed(&self, entity: Entity) -> Option<(Joint3d, Option<JointMotor3d>)> {
+    pub(crate) fn committed(&self, entity: Entity) -> Option<(Joint3d, Option<JointMotor3d>)> {
         self.entries
             .get(&entity)
             .map(|entry| (entry.spec, entry.motor))
     }
-    pub(super) fn handle(&self, entity: Entity) -> Option<ImpulseJointHandle> {
+    pub(crate) fn handle(&self, entity: Entity) -> Option<ImpulseJointHandle> {
         self.entries.get(&entity).map(|entry| entry.handle)
     }
 }
 
+#[cfg(feature = "rapier")]
 fn insert_joint(
     native: &mut PhysicsWorld,
     order: EntityOrderKey,
@@ -315,6 +331,7 @@ fn insert_joint(
     })
 }
 
+#[cfg(feature = "rapier")]
 fn remove_joint(native: &mut PhysicsWorld, handle: ImpulseJointHandle) {
     let Some(joint) = native.impulse_joints.get(handle) else {
         return;
@@ -326,6 +343,7 @@ fn remove_joint(native: &mut PhysicsWorld, handle: ImpulseJointHandle) {
     }
 }
 
+#[cfg(feature = "rapier")]
 fn refresh_contacts(native: &mut PhysicsWorld, body: RigidBodyHandle) {
     // Contact recycling skips pairs with only position changes; marking GROUPS forces the narrow
     // phase to re-evaluate joint contact filtering on existing pairs.

@@ -44,14 +44,13 @@ fn route(w: &World, q: &RouteClearanceQuery) -> Result<RouteClearanceReport, Str
 #[cfg(feature = "physics-3d")]
 mod route_probe {
     use super::*;
-    use nara_core::Vec3;
+    use nara_core::{Quat, Vec3};
     use nara_dev_protocol::spatial_eval::{RouteBodyContact, RouteHit, RoutePhysicsProbe};
     use nara_ecs::Entity;
     use nara_physics3d::{
-        PhysicsPose3d, PhysicsWorld3d,
+        Collider3d, PhysicsPose3d, PhysicsWorld3d,
         stateless::{
-            StaticColliderId, StaticCollisionScene, StaticQueryFilter,
-            rapier::{math::Pose, prelude::Cylinder},
+            StaticColliderId, StaticCollisionScene, StaticQueryFilter, StaticShape3d,
             shape_collider,
         },
     };
@@ -164,8 +163,17 @@ mod route_probe {
             _: &[String],
             exclude: &[Self::HitId],
         ) -> Vec<RouteBodyContact<Self::HitId>> {
-            let cylinder = Cylinder::new((top - bottom) * 0.5, radius);
-            let pose = Pose::translation(x, bottom + (top - bottom) * 0.5, z);
+            let Ok(cylinder) = StaticShape3d::new(&Collider3d::CylinderY {
+                half_height: (top - bottom) * 0.5,
+                radius,
+            }) else {
+                let _ = self.error.set("invalid route body cylinder".into());
+                return Vec::new();
+            };
+            let pose = PhysicsPose3d::new(
+                Vec3::new(x, bottom + (top - bottom) * 0.5, z),
+                Quat::IDENTITY,
+            );
             let filter = StaticQueryFilter {
                 exclude,
                 ..Default::default()

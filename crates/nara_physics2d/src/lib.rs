@@ -1,7 +1,7 @@
 //! Fixed-step 2D physics for Nara's ECS. Distances and velocities use scene units and seconds.
-//! Disable the default `rapier` feature to use the component schemas without the solver.
+//! Disable the `rapier` and `baryx` backend features to use the component schemas without a solver.
 #![cfg_attr(
-    feature = "rapier",
+    any(feature = "rapier", feature = "baryx"),
     doc = r#"
 Install [`Physics2dPlugin`] and spawn [`RigidBody2d`] with [`Collider2d`]
 or [`CompoundCollider2d`]. Systems before [`Physics2dSet::Step`] can author kinematic
@@ -44,52 +44,54 @@ assert!(app.world().get::<Transform>(ball).unwrap().translation.y < 3.0);
 )]
 
 mod area;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+mod backend;
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod character;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod compound;
-#[cfg(feature = "debug-draw")]
+#[cfg(all(feature = "debug-draw", any(feature = "rapier", feature = "baryx")))]
 mod debug_draw;
-#[cfg(all(test, feature = "rapier"))]
+#[cfg(all(test, any(feature = "rapier", feature = "baryx")))]
 mod determinism_tests;
 mod dynamics;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod events;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod joint;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod motor;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod one_way;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod platformer;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod query;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod shape;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod simulation;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod tilemap;
 
-#[cfg(all(test, feature = "rapier"))]
+#[cfg(all(test, any(feature = "rapier", feature = "baryx")))]
 mod ergonomics_tests;
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub mod stateless;
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use nara_app::{
     App, CoreStage, FixedSimSet, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId,
 };
 use nara_core::Vec2;
 use nara_ecs::Component;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use nara_ecs::{Entity, IntoScheduleConfigs, SystemSet};
 use nara_reflect::Schema;
 use nara_scene::spatial::Transform;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use nara_scene::spatial::{
     OriginRebaseHandlerSet, SpatialFixedSet, SpatialPropagation, SpatialRestoreSet, SpatialSet,
     WorldOriginRebase, propagate_spatial, register_spatial,
@@ -99,17 +101,17 @@ use rapier2d::{
     math::{Pose, Vector},
     prelude::{Group, InteractionGroups, InteractionTestMode, SharedShape},
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use thiserror::Error;
 
 pub use area::{Buoyancy2d, PhysicsArea2d, PointGravity2d};
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use character::CharacterMovement;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use compound::{
     CompoundBox2d, CompoundCollider2d, CompoundPart2d, GridRect, merge_solid_grid_rects,
 };
-#[cfg(feature = "debug-draw")]
+#[cfg(all(feature = "debug-draw", any(feature = "rapier", feature = "baryx")))]
 pub use debug_draw::{
     PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin, draw_physics_world_2d, merged_tiles_2d,
 };
@@ -117,50 +119,51 @@ pub use dynamics::{
     Ccd2d, ColliderMass2d, Damping2d, Dominance2d, GravityScale2d, LockedAxes2d, MassProperties2d,
     Velocity2d,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use dynamics::{
     ExternalForce2d, ExternalForceAtPoint2d, ExternalImpulse2d, ExternalImpulseAtPoint2d,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use events::{
     CollisionEvent2d, ContactEvent2d, ContactForceEvent2d, ImpactEvent2d, PhysicsAreaEvent2d,
     SensorEvent2d,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use joint::{Joint2d, JointKind2d, JointMotor2d};
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use motor::{CharacterMotor2d, CharacterMotorMode2d, CharacterMovement2d, CharacterState2d};
 pub use nara_physics::{
     CharacterPosture, CharacterPush, CollisionGroups2d, CollisionLayerMask, ContactManifold,
     ContactPair, ContactPoint, CoyoteTimer, JumpBuffer, JumpTimers, PhysicsAreaOverrideMode,
-    PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial, RigidBodyMode,
+    PhysicsBackend, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial,
+    RigidBodyMode,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use one_way::OneWayPassThrough2d;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use platformer::{
     PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerMovement,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use query::{
     PhysicsQueryFilter2d, PointProjection2d, PreparedShape2d, RayHit2d, ShapeHit2d,
     TopDownCharacter,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use shape::{Collider2d, resolve_authored_collider, resolve_authored_shape};
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use simulation::{
     ColliderGeometry2d, ColliderSpec as CommittedCollider2d, CompoundColliderGeometry2d,
     Physics2dConfig, PhysicsCheckpoint2d, PhysicsWorld2d,
 };
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub use tilemap::{
     TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, TileCollision2d, TilemapColliderCheckpoint2d,
     TilemapColliderGrid2d, TilemapColliders2d,
 };
 
 /// Bodies, colliders, controllers, and queries for fixed-step 2D gameplay.
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub mod prelude {
     pub use crate::{
         Buoyancy2d, Ccd2d, CharacterMotor2d, CharacterMotorMode2d, CharacterMovement,
@@ -170,35 +173,42 @@ pub mod prelude {
         ContactPoint, CoyoteTimer, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
         ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, ImpactEvent2d, Joint2d,
         JointKind2d, JointMotor2d, JumpBuffer, JumpTimers, LockedAxes2d, MassProperties2d,
-        OneWayCollider2d, OneWayPassThrough2d, Physics2dConfig, Physics2dPlugin, Physics2dSet,
-        PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsDisablePolicy2d,
-        PhysicsError2d, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial,
-        PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep,
-        PlatformerCharacter, PlatformerConfig, PlatformerMovement, PointGravity2d,
-        PointProjection2d, PreparedShape2d, RayHit2d, RigidBody2d, RigidBodyMode, Sensor2d,
-        SensorEvent2d, ShapeHit2d, TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, Teleport2d,
-        TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
+        OneWayCollider2d, OneWayPassThrough2d, Physics2dBackendPlugin, Physics2dConfig,
+        Physics2dPlugin, Physics2dSet, PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode,
+        PhysicsBackend, PhysicsDisablePolicy2d, PhysicsError2d, PhysicsInterpolation,
+        PhysicsInterpolationSettings, PhysicsMaterial, PhysicsPose2d, PhysicsQueryFilter2d,
+        PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter, PlatformerConfig,
+        PlatformerMovement, PointGravity2d, PointProjection2d, PreparedShape2d, RayHit2d,
+        RigidBody2d, RigidBodyMode, Sensor2d, SensorEvent2d, ShapeHit2d, TILEMAP_ONE_WAY_GROUP,
+        TILEMAP_SOLID_GROUP, Teleport2d, TileCollision2d, TilemapColliderGrid2d,
+        TilemapColliders2d, TopDownCharacter, Velocity2d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin};
 }
 
 /// Stable ID for this plugin in Nara plugin groups.
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub const PHYSICS_2D_PLUGIN_ID: PluginId = PluginId::new("nara.physics2d");
 #[cfg(feature = "rapier")]
 pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
     nara_physics::PhysicsProvenance::rapier("rapier2d", rapier2d::VERSION, "dim2");
+#[cfg(all(not(feature = "rapier"), feature = "baryx"))]
+pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
+    nara_physics::PhysicsProvenance::baryx("baryx-2d", "0.3.0", "dim2");
+#[cfg(feature = "baryx")]
+pub const BARYX_PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
+    nara_physics::PhysicsProvenance::baryx("baryx-2d", "0.3.0", "dim2");
 #[cfg(feature = "rapier")]
 const _: () = assert!(rapier2d::math::SIMD_WIDTH == 4);
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 const PHYSICS_2D_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(PHYSICS_2D_PLUGIN_ID, PluginCategory::Runtime)
         .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
 
 /// System sets for preparing and stepping 2D physics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub enum Physics2dSet {
     /// Restores authoritative local poses before fixed-step gameplay prepares motion.
     RestoreTransforms,
@@ -206,99 +216,172 @@ pub enum Physics2dSet {
     Step,
     /// Solves character motion against the previous tick's colliders.
     DriveCharacters,
-    /// Synchronizes ECS inputs, steps Rapier, and publishes poses, velocities, and messages.
+    /// Synchronizes ECS inputs, steps the active physics solver, and publishes poses, velocities, and messages.
     SimulateBodies,
 }
 
-/// Installs fixed-step physics and the [`CollisionEvent2d`] message stream.
+/// Installs fixed-step 2D physics with an explicitly selected [`PhysicsBackend`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+pub struct Physics2dBackendPlugin {
+    pub backend: PhysicsBackend,
+}
+
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+impl Default for Physics2dBackendPlugin {
+    fn default() -> Self {
+        Self {
+            backend: backend::default_compiled_backend(),
+        }
+    }
+}
+
+/// Installs fixed-step physics and the [`CollisionEvent2d`] message stream using the default
+/// compiled backend (`Rapier` when `rapier` is enabled, or `Baryx` in `baryx`-only builds).
 ///
 /// The plugin handles spatial propagation before and after its fixed step. Games that change
 /// transforms in frame schedules can also run [`propagate_spatial`] in `PostUpdate`.
 #[derive(Clone, Copy, Debug, Default)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub struct Physics2dPlugin;
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+impl Physics2dPlugin {
+    /// Returns the default compiled [`PhysicsBackend`] for this build (`Rapier` when enabled,
+    /// otherwise `Baryx`).
+    #[must_use]
+    pub const fn default_backend() -> PhysicsBackend {
+        backend::default_compiled_backend()
+    }
+
+    /// Returns a plugin configured to initialize [`PhysicsWorld2d`] with `backend`.
+    #[must_use]
+    pub const fn with_backend(backend: PhysicsBackend) -> Physics2dBackendPlugin {
+        Physics2dBackendPlugin { backend }
+    }
+
+    /// Returns a plugin configured to initialize [`PhysicsWorld2d`] with the `baryx-2d` solver.
+    #[cfg(feature = "baryx")]
+    #[must_use]
+    pub const fn baryx() -> Physics2dBackendPlugin {
+        Physics2dBackendPlugin {
+            backend: PhysicsBackend::Baryx,
+        }
+    }
+
+    /// Returns a plugin configured to initialize [`PhysicsWorld2d`] with the `rapier2d` solver.
+    #[cfg(feature = "rapier")]
+    #[must_use]
+    pub const fn rapier() -> Physics2dBackendPlugin {
+        Physics2dBackendPlugin {
+            backend: PhysicsBackend::Rapier,
+        }
+    }
+}
+
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+fn build_physics2d_plugin(app: &mut App, backend: PhysicsBackend) -> Result<(), PluginError> {
+    events::install_messages(app)?;
+    app.register_fixed_checkpoint::<PhysicsDisablePolicy2d>()?;
+    app.register_fixed_checkpoint::<JointMotor2d>()?;
+    app.register_fixed_checkpoint::<CompoundCollider2d>()?;
+    nara_physics::install_physics_schedule(app)?;
+    #[cfg(feature = "scene-runtime")]
+    nara_scene::install_tilemap_resolution(app)?;
+    let hydrate_grids = tilemap::hydrate_live_tilemap_colliders;
+    #[cfg(feature = "scene-runtime")]
+    let hydrate_grids = (hydrate_grids, tilemap::hydrate_scene_tilemap_colliders).chain();
+    app.init_resource::<Physics2dConfig>()?;
+    if app.world().get_resource::<PhysicsWorld2d>().is_none() {
+        app.insert_resource(PhysicsWorld2d::with_backend(backend))?;
+    }
+    app.init_resource::<simulation::Membership>()?
+        .configure_sets(
+            CoreStage::FixedUpdate,
+            (
+                Physics2dSet::RestoreTransforms
+                    .in_set(SpatialFixedSet::RestorePhysics2d)
+                    .before(SpatialFixedSet::RestorePhysics3d)
+                    .before(FixedUpdateSet::Prepare),
+                Physics2dSet::Step.in_set(FixedUpdateSet::Simulate),
+                Physics2dSet::DriveCharacters
+                    .in_set(Physics2dSet::Step)
+                    .in_set(FixedSimSet::CharacterMotor)
+                    .in_set(SpatialFixedSet::DriveCharacters2d)
+                    .before(SpatialFixedSet::DriveCharacters3d),
+                Physics2dSet::SimulateBodies
+                    .in_set(Physics2dSet::Step)
+                    .in_set(SpatialFixedSet::Physics2d)
+                    .in_set(nara_physics::PhysicsStep::TwoD),
+            ),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            (
+                shape::hydrate_shapes,
+                simulation::configure_world,
+                simulation::restore_physics_transforms,
+            )
+                .chain()
+                .in_set(Physics2dSet::RestoreTransforms),
+        )?
+        .add_systems(
+            CoreStage::PostUpdate,
+            simulation::interpolate_physics_transforms
+                .in_set(SpatialSet::Restore)
+                .in_set(SpatialRestoreSet::Interpolate2d)
+                .before(SpatialRestoreSet::Interpolate3d),
+        )?
+        .add_systems(
+            WorldOriginRebase,
+            simulation::rebase_physics.in_set(OriginRebaseHandlerSet::Physics2d),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            motor::drive_characters.in_set(Physics2dSet::DriveCharacters),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            (
+                propagate_physics_spatial,
+                tilemap::reclaim_retired_tilemap_colliders,
+                tilemap::retire_disabled_tilemap_colliders,
+                hydrate_grids,
+                propagate_physics_spatial,
+                simulation::step_physics,
+                simulation::write_back_dynamic_state,
+                propagate_physics_spatial,
+            )
+                .chain()
+                .in_set(Physics2dSet::SimulateBodies),
+        )?;
+    register_spatial(app.world_mut()?);
+    register_schemas(app)
+}
+
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl Plugin for Physics2dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         &PHYSICS_2D_DECLARATION
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        events::install_messages(app)?;
-        app.register_fixed_checkpoint::<PhysicsDisablePolicy2d>()?;
-        app.register_fixed_checkpoint::<JointMotor2d>()?;
-        app.register_fixed_checkpoint::<CompoundCollider2d>()?;
-        nara_physics::install_physics_schedule(app)?;
-        #[cfg(feature = "scene-runtime")]
-        nara_scene::install_tilemap_resolution(app)?;
-        let hydrate_grids = tilemap::hydrate_live_tilemap_colliders;
-        #[cfg(feature = "scene-runtime")]
-        let hydrate_grids = (hydrate_grids, tilemap::hydrate_scene_tilemap_colliders).chain();
-        app.init_resource::<Physics2dConfig>()?
-            .init_resource::<PhysicsWorld2d>()?
-            .init_resource::<simulation::Membership>()?
-            .configure_sets(
-                CoreStage::FixedUpdate,
-                (
-                    Physics2dSet::RestoreTransforms
-                        .in_set(SpatialFixedSet::RestorePhysics2d)
-                        .before(SpatialFixedSet::RestorePhysics3d)
-                        .before(FixedUpdateSet::Prepare),
-                    Physics2dSet::Step.in_set(FixedUpdateSet::Simulate),
-                    Physics2dSet::DriveCharacters
-                        .in_set(Physics2dSet::Step)
-                        .in_set(FixedSimSet::CharacterMotor)
-                        .in_set(SpatialFixedSet::DriveCharacters2d)
-                        .before(SpatialFixedSet::DriveCharacters3d),
-                    Physics2dSet::SimulateBodies
-                        .in_set(Physics2dSet::Step)
-                        .in_set(SpatialFixedSet::Physics2d)
-                        .in_set(nara_physics::PhysicsStep::TwoD),
-                ),
-            )?
-            .add_systems(
-                CoreStage::FixedUpdate,
-                (
-                    shape::hydrate_shapes,
-                    simulation::configure_world,
-                    simulation::restore_physics_transforms,
-                )
-                    .chain()
-                    .in_set(Physics2dSet::RestoreTransforms),
-            )?
-            .add_systems(
-                CoreStage::PostUpdate,
-                simulation::interpolate_physics_transforms
-                    .in_set(SpatialSet::Restore)
-                    .in_set(SpatialRestoreSet::Interpolate2d)
-                    .before(SpatialRestoreSet::Interpolate3d),
-            )?
-            .add_systems(
-                WorldOriginRebase,
-                simulation::rebase_physics.in_set(OriginRebaseHandlerSet::Physics2d),
-            )?
-            .add_systems(
-                CoreStage::FixedUpdate,
-                motor::drive_characters.in_set(Physics2dSet::DriveCharacters),
-            )?
-            .add_systems(
-                CoreStage::FixedUpdate,
-                (
-                    propagate_physics_spatial,
-                    tilemap::reclaim_retired_tilemap_colliders,
-                    tilemap::retire_disabled_tilemap_colliders,
-                    hydrate_grids,
-                    propagate_physics_spatial,
-                    simulation::step_physics,
-                    simulation::write_back_dynamic_state,
-                    propagate_physics_spatial,
-                )
-                    .chain()
-                    .in_set(Physics2dSet::SimulateBodies),
-            )?;
-        register_spatial(app.world_mut()?);
+        build_physics2d_plugin(app, backend::default_compiled_backend())
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
         register_schemas(app)
+    }
+}
+
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+impl Plugin for Physics2dBackendPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        &PHYSICS_2D_DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        build_physics2d_plugin(app, self.backend)
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
@@ -335,7 +418,7 @@ pub fn builtin_physics2d_schemas()
     physics_components!(schemas)
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 fn register_schemas(app: &mut App) -> Result<(), PluginError> {
     #[cfg(not(feature = "scene-runtime"))]
     use nara_reflect::RegisterSchema as _;
@@ -354,7 +437,7 @@ fn register_schemas(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 fn setup_error(error: impl std::fmt::Display) -> PluginError {
     PluginError::SetupFailed {
         plugin: PHYSICS_2D_PLUGIN_ID,
@@ -362,7 +445,7 @@ fn setup_error(error: impl std::fmt::Display) -> PluginError {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 fn propagate_physics_spatial(spatial: SpatialPropagation) {
     propagate_spatial(spatial);
 }
@@ -371,7 +454,7 @@ fn propagate_physics_spatial(spatial: SpatialPropagation) {
 /// Despawning or removing a pooled physics component always releases its native handles.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[component(summary_tick)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub enum PhysicsDisablePolicy2d {
     /// Remove the body and recreate it when enabled. This is also the default when absent.
     #[default]
@@ -474,18 +557,18 @@ impl OneWayCollider2d {
 /// Dynamic velocity is preserved, and the object can move again during the same step.
 #[derive(Component, Clone, Copy, Debug, Default)]
 #[component(summary_tick)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub struct Teleport2d;
 
 /// World-space translation and counterclockwise angle in radians.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub struct PhysicsPose2d {
     pub translation: Vec2,
     pub rotation: f32,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl PhysicsPose2d {
     pub const IDENTITY: Self = Self::new(Vec2::ZERO, 0.0);
 
@@ -497,21 +580,35 @@ impl PhysicsPose2d {
         }
     }
 
-    fn native(self) -> Result<Pose, PhysicsError2d> {
+    #[must_use]
+    pub fn is_finite(self) -> bool {
+        self.translation.is_finite() && self.rotation.is_finite()
+    }
+
+    pub(crate) fn validate(self) -> Result<Self, PhysicsError2d> {
+        if !self.is_finite() {
+            return Err(PhysicsError2d::InvalidPose);
+        }
+        Ok(self)
+    }
+
+    #[cfg(feature = "rapier")]
+    pub(crate) fn native(self) -> Result<Pose, PhysicsError2d> {
         if !self.translation.is_finite() || !self.rotation.is_finite() {
             return Err(PhysicsError2d::InvalidPose);
         }
         Ok(Pose::new(native_vector(self.translation), self.rotation))
     }
 
-    fn from_native(pose: &Pose) -> Self {
+    #[cfg(feature = "rapier")]
+    pub(crate) fn from_native(pose: &Pose) -> Self {
         Self::new(scene_vector(pose.translation), pose.rotation.angle())
     }
 }
 
 /// An invalid simulation input or spatial query.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub enum PhysicsError2d {
     #[error("2D physics cannot write the pose of an entity with active 3D motion authority")]
     ConflictingPoseWriters,
@@ -597,17 +694,17 @@ pub enum PhysicsError2d {
     InvalidCharacterDistance,
 }
 
-fn positive_finite(value: f32) -> bool {
+pub(crate) fn positive_finite(value: f32) -> bool {
     value.is_finite() && value > 0.0
 }
 
-#[cfg(feature = "rapier")]
-fn nonnegative_finite(value: f32) -> bool {
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+pub(crate) fn nonnegative_finite(value: f32) -> bool {
     value.is_finite() && value >= 0.0
 }
 
 #[cfg(feature = "rapier")]
-fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError2d> {
+pub(crate) fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError2d> {
     validate_shape_pose(shape, &Pose::IDENTITY)?;
     if shape.as_segment().is_some() || shape.as_polyline().is_some() {
         return Ok(());
@@ -624,7 +721,7 @@ fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError2d> {
 }
 
 #[cfg(feature = "rapier")]
-fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError2d> {
+pub(crate) fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError2d> {
     let bounds = shape.compute_aabb(pose);
     let extents = bounds.extents();
     let line = || {
@@ -650,12 +747,12 @@ fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsEr
 }
 
 #[cfg(feature = "rapier")]
-fn native_vector(vector: Vec2) -> Vector {
+pub(crate) fn native_vector(vector: Vec2) -> Vector {
     Vector::new(vector.x, vector.y)
 }
 
 #[cfg(feature = "rapier")]
-fn scene_vector(vector: Vector) -> Vec2 {
+pub(crate) fn scene_vector(vector: Vector) -> Vec2 {
     Vec2::new(vector.x, vector.y)
 }
 

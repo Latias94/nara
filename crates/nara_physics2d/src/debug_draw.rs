@@ -1,3 +1,4 @@
+#[cfg(feature = "rapier")]
 use std::f32::consts::{PI, TAU};
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -7,13 +8,16 @@ use nara_render_frame::{
     DEBUG_DRAW_PLUGIN_ID, DebugDraw2d, DebugDrawDeveloperSet, DebugDrawLayers,
     DeveloperDebugGeometry,
 };
+#[cfg(feature = "rapier")]
 use rapier2d::{
     math::{Pose, Vector},
     parry::shape::{Shape, TypedShape},
     prelude::{Collider, RigidBody, RigidBodySet},
 };
 
-use crate::{PhysicsWorld2d, scene_vector};
+#[cfg(feature = "rapier")]
+use crate::scene_vector;
+use crate::{PhysicsWorld2d, backend::WorldInner2d};
 
 /// Colors for the committed 2D physics geometry. Sensor colors take precedence over body colors.
 #[derive(Clone, Copy, Debug, Resource)]
@@ -39,6 +43,7 @@ impl Default for PhysicsDebugDraw2dConfig {
     }
 }
 
+#[cfg(feature = "rapier")]
 impl PhysicsDebugDraw2dConfig {
     fn collider_color(&self, collider: &Collider, bodies: &RigidBodySet) -> Color {
         if collider.is_sensor() {
@@ -61,36 +66,43 @@ pub fn draw_physics_world_2d(
     config: &PhysicsDebugDraw2dConfig,
     draw: &mut DebugDraw2d,
 ) {
-    let native = &physics.native;
-    for (_, joint) in native.impulse_joints.iter() {
-        if draw.remaining_lines() == 0 {
-            return;
+    match &physics.inner {
+        #[cfg(feature = "rapier")]
+        WorldInner2d::Rapier(world) => {
+            let native = &world.native;
+            for (_, joint) in native.impulse_joints.iter() {
+                if draw.remaining_lines() == 0 {
+                    return;
+                }
+                if joint.data.is_enabled()
+                    && let (Some(first), Some(second)) = (
+                        native.bodies.get(joint.body1()),
+                        native.bodies.get(joint.body2()),
+                    )
+                {
+                    let from = anchor(first, joint.data.local_anchor1());
+                    let to = anchor(second, joint.data.local_anchor2());
+                    draw.line(scene_vector(first.translation()), from, config.joint_color);
+                    draw.line(from, to, config.joint_color);
+                    draw.line(to, scene_vector(second.translation()), config.joint_color);
+                }
+            }
+            for (_, collider) in native.colliders.iter() {
+                if draw.remaining_lines() == 0 {
+                    return;
+                }
+                if collider.is_enabled() {
+                    draw_shape(
+                        draw,
+                        collider.position(),
+                        collider.shape(),
+                        config.collider_color(collider, &native.bodies),
+                    );
+                }
+            }
         }
-        if joint.data.is_enabled()
-            && let (Some(first), Some(second)) = (
-                native.bodies.get(joint.body1()),
-                native.bodies.get(joint.body2()),
-            )
-        {
-            let from = anchor(first, joint.data.local_anchor1());
-            let to = anchor(second, joint.data.local_anchor2());
-            draw.line(scene_vector(first.translation()), from, config.joint_color);
-            draw.line(from, to, config.joint_color);
-            draw.line(to, scene_vector(second.translation()), config.joint_color);
-        }
-    }
-    for (_, collider) in native.colliders.iter() {
-        if draw.remaining_lines() == 0 {
-            return;
-        }
-        if collider.is_enabled() {
-            draw_shape(
-                draw,
-                collider.position(),
-                collider.shape(),
-                config.collider_color(collider, &native.bodies),
-            );
-        }
+        #[cfg(feature = "baryx")]
+        WorldInner2d::Baryx(world) => world.draw_debug(config, draw),
     }
 }
 
@@ -112,19 +124,26 @@ pub fn merged_tiles_2d(draw: &mut DebugDraw2d, world: &nara_ecs::World, color: C
         if draw.remaining_lines() == 0 {
             break;
         }
-        if let Some(collider) = physics
-            .committed_collider(entity)
-            .filter(|c| c.is_enabled())
-        {
-            draw_shape(draw, collider.position(), collider.shape(), color);
+        match &physics.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(rapier) => {
+                if let Some(collider) = rapier.committed_collider(entity).filter(|c| c.is_enabled())
+                {
+                    draw_shape(draw, collider.position(), collider.shape(), color);
+                }
+            }
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(baryx) => baryx.draw_entity_collider(entity, draw, color),
         }
     }
 }
 
+#[cfg(feature = "rapier")]
 fn anchor(body: &RigidBody, local: Vector) -> nara_core::Vec2 {
     scene_vector(body.position().translation + body.position().rotation * local)
 }
 
+#[cfg(feature = "rapier")]
 fn draw_shape(draw: &mut DebugDraw2d, pose: &Pose, shape: &dyn Shape, color: Color) {
     const CIRCLE_SEGMENTS: usize = 24;
     const CAP_SEGMENTS: usize = CIRCLE_SEGMENTS / 2;
@@ -192,10 +211,12 @@ fn draw_shape(draw: &mut DebugDraw2d, pose: &Pose, shape: &dyn Shape, color: Col
     }
 }
 
+#[cfg(feature = "rapier")]
 fn world_point(pose: &Pose, point: Vector) -> nara_core::Vec2 {
     scene_vector(pose.translation + pose.rotation * point)
 }
 
+#[cfg(feature = "rapier")]
 fn outline(
     draw: &mut DebugDraw2d,
     pose: &Pose,

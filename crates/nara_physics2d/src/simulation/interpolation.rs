@@ -2,25 +2,25 @@ use std::f32::consts::{PI, TAU};
 
 use nara_app::{FixedTime, RenderTime};
 use nara_core::Quat;
-use nara_ecs::{DetectChanges, DetectChangesMut, Has, Mut, Query, Res, ResMut, World};
+use nara_ecs::{Has, Mut, Query, Res, ResMut, World};
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::Transform;
 
-use super::{MotorTarget, PhysicsWorld2d, TransformWrite};
+use super::{MotorTarget, PhysicsWorld2d, WorldInner2d};
 use crate::{PhysicsPose2d, Teleport2d};
 
 #[derive(Clone)]
-pub(super) struct PreviousPhysicsPose2d {
-    pub(super) previous: PhysicsPose2d,
-    pub(super) current: PhysicsPose2d,
-    pub(super) visual: Option<Transform>,
-    pub(super) character_target: Option<MotorTarget>,
-    pub(super) snap: bool,
-    pub(super) tick: u64,
+pub(crate) struct PreviousPhysicsPose2d {
+    pub(crate) previous: PhysicsPose2d,
+    pub(crate) current: PhysicsPose2d,
+    pub(crate) visual: Option<Transform>,
+    pub(crate) character_target: Option<MotorTarget>,
+    pub(crate) snap: bool,
+    pub(crate) tick: u64,
 }
 
 impl PreviousPhysicsPose2d {
-    pub(super) fn new(pose: PhysicsPose2d) -> Self {
+    pub(crate) fn new(pose: PhysicsPose2d) -> Self {
         Self {
             previous: pose,
             current: pose,
@@ -31,14 +31,19 @@ impl PreviousPhysicsPose2d {
         }
     }
 
-    pub(super) fn commit(&mut self, pose: PhysicsPose2d, tick: u64) -> bool {
+    pub(crate) fn commit(&mut self, pose: PhysicsPose2d, tick: u64) -> bool {
         let moved =
             nara_physics::commit_pose(&mut self.previous, &mut self.current, &mut self.snap, pose);
         self.tick = tick;
         moved
     }
 
-    fn sample(&self, mode: PhysicsInterpolation, alpha: f32, tick: u64) -> PhysicsPose2d {
+    pub(crate) fn sample(
+        &self,
+        mode: PhysicsInterpolation,
+        alpha: f32,
+        tick: u64,
+    ) -> PhysicsPose2d {
         let current = self.current;
         let previous = self.previous;
         if previous == current {
@@ -71,61 +76,25 @@ impl PhysicsPose2d {
     }
 }
 
-pub(super) fn same_rotation(left: Quat, right: Quat) -> bool {
+pub(crate) fn same_rotation(left: Quat, right: Quat) -> bool {
     left == right || left == -right
 }
 
-pub(super) fn same_planar_pose(left: &Transform, right: &Transform) -> bool {
+pub(crate) fn same_planar_pose(left: &Transform, right: &Transform) -> bool {
     left.xy() == right.xy() && same_rotation(left.rotation, right.rotation)
 }
 
 /// Hand fixed-step gameplay the authoritative local transform. Preserve user writes made
 /// since the last render frame, including geometric Z and all scale axes.
 pub(crate) fn restore_physics_transforms(world: &mut World) {
-    if world.resource::<PhysicsWorld2d>().visual_bodies.is_empty() {
-        return;
-    }
-    world.resource_scope(|world, mut physics: Mut<PhysicsWorld2d>| {
-        let physics = &mut *physics;
-        for entity in physics.visual_bodies.drain(..) {
-            let Some(entry) = physics.bodies.get_mut(&entity) else {
-                continue;
-            };
-            // Direct access restores poses even if a disabling component hides the body
-            // from the simulation queries on this tick.
-            let (Some(visual), Ok(mut actor)) =
-                (entry.pose.visual.take(), world.get_entity_mut(entity))
-            else {
-                continue;
-            };
-            if actor.contains::<Teleport2d>() {
-                continue;
-            }
-            let Some(mut transform) = actor.get_mut::<Transform>() else {
-                continue;
-            };
-            let mut restored = *transform;
-            if restored.translation.x == visual.translation.x {
-                restored.translation.x = entry.accepted.translation.x;
-            }
-            if restored.translation.y == visual.translation.y {
-                restored.translation.y = entry.accepted.translation.y;
-            }
-            if same_rotation(restored.rotation, visual.rotation) {
-                restored.rotation = entry.accepted.rotation;
-            }
-            let wrote = transform.set_if_neq(restored);
-            if same_planar_pose(&restored, &entry.accepted) {
-                entry.accepted = restored;
-                if wrote {
-                    entry.written = Some(TransformWrite {
-                        snapshot: restored,
-                        tick: transform.last_changed(),
-                    });
-                }
-            }
-        }
-    });
+    world.resource_scope(
+        |world, mut physics: Mut<PhysicsWorld2d>| match &mut physics.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(inner) => inner.restore_physics_transforms(world),
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(inner) => inner.restore_physics_transforms(world),
+        },
+    );
 }
 
 pub(crate) fn interpolate_physics_transforms(
@@ -139,36 +108,14 @@ pub(crate) fn interpolate_physics_transforms(
         Has<Teleport2d>,
     )>,
 ) {
-    let physics = &mut *physics;
-    physics.visual_bodies.clear();
-    for &entity in &physics.moving_bodies {
-        let Some(entry) = physics.bodies.get_mut(&entity) else {
-            continue;
-        };
-        if let Ok((mut transform, mode, teleported)) = transforms.get_mut(entity) {
-            let last = entry.pose.visual.unwrap_or(entry.accepted);
-            if teleported {
-                entry.pose.visual = None;
-            } else if same_planar_pose(&transform, &last) {
-                let mode = mode.copied().unwrap_or(settings.default_mode);
-                let visual = entry
-                    .pose
-                    .sample(mode, time.interpolation_alpha(), fixed.tick());
-                let mut snapshot = *transform;
-                visual.write_transform(&mut snapshot);
-                if visual.rotation == entry.pose.current.rotation {
-                    snapshot.rotation = entry.accepted.rotation;
-                }
-                if visual.translation == entry.pose.current.translation {
-                    snapshot.set_xy(entry.accepted.xy());
-                }
-                transform.set_if_neq(snapshot);
-                entry.pose.visual =
-                    (!same_planar_pose(&snapshot, &entry.accepted)).then_some(snapshot);
-            }
+    match &mut physics.inner {
+        #[cfg(feature = "rapier")]
+        WorldInner2d::Rapier(inner) => {
+            inner.interpolate_physics_transforms(&time, &fixed, &settings, &mut transforms);
         }
-        if entry.pose.visual.is_some() {
-            physics.visual_bodies.push(entity);
+        #[cfg(feature = "baryx")]
+        WorldInner2d::Baryx(inner) => {
+            inner.interpolate_physics_transforms(&time, &fixed, &settings, &mut transforms);
         }
     }
 }

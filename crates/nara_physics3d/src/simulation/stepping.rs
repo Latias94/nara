@@ -1,31 +1,37 @@
 use crate::events::PhysicsMessages3d;
-use nara_app::{FixedTime, SpatialDiscontinuity};
+use nara_app::FixedTime;
 use nara_ecs::{
-    Commands, DetectChanges, Entity, EntityHashSet, EntityWorldMut, Local, Query, Res, ResMut,
-    With,
-    bevy_ecs::{self, error::warn, query::QueryData},
+    Commands, EntityHashSet, Local, Query, Res, ResMut, With,
+    bevy_ecs::{self, query::QueryData},
 };
 use nara_physics::PhysicsInterpolationSettings;
-use nara_scene::{EntityOrderKey, spatial::Transform};
-use rapier3d::prelude::RigidBodyType;
+use nara_scene::spatial::Transform;
 
 use crate::{
-    ExternalImpulse3d, ExternalImpulseAtPoint3d, PhysicsPose3d, RigidBody3d, Sleeping3d,
-    StepForce3d, Teleport3d, Velocity3d,
-    joint::JointInputs,
-    vehicle::{VehicleInputs, VehicleStep, refresh_vehicle_queries},
+    RigidBody3d, Sleeping3d, Velocity3d, backend::WorldInner3d, joint::JointInputs,
+    vehicle::VehicleInputs,
 };
 
+#[cfg(feature = "rapier")]
+use super::events::RapierEvents;
 use super::{
     PhysicsWorld3d,
     areas::AreaInputs,
     bodies::{BodyFilter, BodyInput},
     dirty::DirtyBodies,
-    events::RapierEvents,
     hierarchy::SpatialAncestors,
-    registration_order,
 };
+use crate::vehicle::VehicleStep;
 
+#[derive(Default)]
+pub(crate) struct StepLocals {
+    #[cfg(feature = "rapier")]
+    events: RapierEvents,
+    visited: EntityHashSet,
+    vehicles: VehicleStep,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_physics(
     (time, settings, mut physics): (
         Res<FixedTime>,
@@ -42,119 +48,50 @@ pub(crate) fn step_physics(
     joints: JointInputs,
     mut messages: PhysicsMessages3d<'_>,
     mut commands: Commands,
-    (mut events, mut visited, mut vehicles): (
-        Local<RapierEvents>,
-        Local<EntityHashSet>,
-        Local<VehicleStep>,
-    ),
+    mut locals: Local<StepLocals>,
 ) {
-    let physics = &mut *physics;
-    for entity in physics.written.drain(..) {
-        if let Some(entry) = physics.bodies.get_mut(&entity) {
-            entry.transform_written = None;
-            entry.velocity_written = None;
-            entry.sleeping_written = None;
-        }
+    let locals = &mut *locals;
+    match &mut physics.inner {
+        #[cfg(feature = "rapier")]
+        WorldInner3d::Rapier(world) => world.step_physics(
+            &time,
+            &settings,
+            &bodies,
+            &dirty,
+            &area_inputs,
+            &mut vehicle_inputs,
+            &ancestors,
+            &joints,
+            &mut messages,
+            &mut commands,
+            &mut locals.events,
+            &mut locals.visited,
+            &mut locals.vehicles,
+        ),
+        #[cfg(feature = "baryx")]
+        WorldInner3d::Baryx(world) => world.step_physics(
+            &time,
+            &settings,
+            &bodies,
+            &dirty,
+            &area_inputs,
+            &mut vehicle_inputs,
+            &ancestors,
+            &joints,
+            &mut messages,
+            &mut commands,
+            &mut locals.visited,
+            &mut locals.vehicles,
+        ),
     }
-    physics.initialized = true;
-    #[cfg(test)]
-    {
-        physics.bodies_synced_last_tick = 0;
-        physics.body_rows_scanned_last_tick = dirty.scanned_rows;
-    }
-    for &entity in &dirty.ordered {
-        if !bodies.contains(entity) {
-            physics.retire(entity);
-        }
-    }
-    for &entity in &dirty.ordered {
-        let Ok(input) = bodies.get(entity) else {
-            continue;
-        };
-        let teleport = input.teleport;
-        #[cfg(test)]
-        {
-            physics.bodies_synced_last_tick += 1;
-        }
-        match physics.synchronize(input, &ancestors, &mut visited, settings.default_mode) {
-            Ok(consumed) => {
-                physics.errors.remove(&entity);
-                if physics
-                    .body_handle(entity)
-                    .is_some_and(|handle| !physics.native.bodies[handle].is_fixed())
-                {
-                    physics.writeback.push(entity);
-                }
-                if teleport {
-                    commands.entity(entity).queue_handled(
-                        |mut body: EntityWorldMut| {
-                            body.entry::<SpatialDiscontinuity>()
-                                .and_modify(|mut discontinuity| discontinuity.bump())
-                                .or_insert_with(|| {
-                                    let mut discontinuity = SpatialDiscontinuity::default();
-                                    discontinuity.bump();
-                                    discontinuity
-                                });
-                            body.remove::<Teleport3d>();
-                        },
-                        warn,
-                    );
-                }
-                if consumed.center {
-                    commands.entity(entity).insert(ExternalImpulse3d::default());
-                }
-                if consumed.at_point {
-                    commands
-                        .entity(entity)
-                        .insert(ExternalImpulseAtPoint3d::default());
-                }
-                if consumed.step_force {
-                    commands.entity(entity).insert(StepForce3d::default());
-                }
-            }
-            Err(error) => {
-                physics.retire(entity);
-                physics.errors.insert(entity, error);
-            }
-        }
-    }
-    physics.apply_character_pushes();
-    physics.reconcile_ecs = false;
-    let entries = &physics.bodies;
-    physics
-        .joints
-        .synchronize(&mut physics.native, &joints, |entity| {
-            entries.get(&entity).map(|entry| entry.handle)
-        });
-
-    let areas = physics.active_areas(&area_inputs);
-    let dt = time.delta().as_secs_f32();
-    physics.native.integration_parameters.dt = dt;
-    physics.apply_areas(&areas, area_inputs.origin_y(), &mut messages.areas);
-    if vehicles.collect(physics, &mut vehicle_inputs) {
-        let changed = dirty
-            .ordered
-            .iter()
-            .filter_map(|entity| Some(physics.bodies.get(entity)?.collider.as_ref()?.handle));
-        refresh_vehicle_queries(&mut physics.native, changed);
-        vehicles.apply(physics, &mut vehicle_inputs, dt);
-    }
-    physics.native.step_with_events(&(), events.handler());
-    vehicles.restore(&mut physics.native);
-    physics.areas.restore_authored(&mut physics.native);
-    if !areas.is_empty() {
-        physics.finish_areas(&areas, &mut messages.areas);
-    }
-    events.publish(physics, &mut messages);
-    physics.forget_removed_colliders();
 }
 
 #[derive(QueryData)]
 #[query_data(mutable)]
 pub(crate) struct BodyOutput {
-    transform: &'static mut Transform,
-    velocity: Option<&'static mut Velocity3d>,
-    sleeping: Option<&'static mut Sleeping3d>,
+    pub(crate) transform: &'static mut Transform,
+    pub(crate) velocity: Option<&'static mut Velocity3d>,
+    pub(crate) sleeping: Option<&'static mut Sleeping3d>,
 }
 
 pub(crate) fn write_back_dynamic_state(
@@ -162,101 +99,10 @@ pub(crate) fn write_back_dynamic_state(
     mut physics: ResMut<PhysicsWorld3d>,
     mut state: Query<BodyOutput, With<RigidBody3d>>,
 ) {
-    let PhysicsWorld3d {
-        native,
-        bodies,
-        awake,
-        writeback,
-        written: pending_stamps,
-        velocity_kinematics,
-        moving_bodies,
-        ..
-    } = &mut *physics;
-    // Expire the previous sample even for a sleeping body skipped by sparse writeback.
-    // Reconciliation after rewind may visit that body again without any actual motion.
-    for entity in moving_bodies.drain(..) {
-        if let Some(entry) = bodies.get_mut(&entity) {
-            entry.pose.previous = entry.pose.current;
-            entry.pose.tick = 0;
-        }
-    }
-    let active = native.islands.active_bodies().filter_map(|handle| {
-        let body = native.bodies.get(handle)?;
-        (body.is_dynamic() && !body.is_sleeping()).then(|| Entity::from_bits(body.user_data as u64))
-    });
-    nara_physics::collect_writeback_candidates(
-        writeback,
-        awake,
-        active,
-        velocity_kinematics,
-        |entity| {
-            let order = bodies
-                .get(&entity)
-                .map_or(EntityOrderKey::Runtime(entity), |entry| entry.order);
-            registration_order(order)
-        },
-    );
-    #[cfg(test)]
-    let mut written = 0;
-    for entity in writeback.drain(..) {
-        let Some(entry) = bodies.get_mut(&entity) else {
-            continue;
-        };
-        let body = &native.bodies[entry.handle];
-        let Ok(mut output) = state.get_mut(entity) else {
-            continue;
-        };
-        let local = PhysicsPose3d::from_transform(&output.transform);
-        if body.body_type() == RigidBodyType::KinematicPositionBased {
-            if entry.pose.commit(local, time.tick()) {
-                moving_bodies.push(entity);
-            }
-        } else if !body.is_fixed() {
-            #[cfg(test)]
-            {
-                written += 1;
-            }
-            let pose = PhysicsPose3d::from_native(body.position());
-            if entry.pose.commit(pose, time.tick()) {
-                moving_bodies.push(entity);
-            }
-            let pose_changed = local != pose;
-            if pose_changed {
-                pose.write_transform(&mut output.transform);
-                entry.transform_written = Some(output.transform.last_changed());
-            }
-            let mut velocity_changed = false;
-            entry.last_velocity = None;
-            if body.is_dynamic()
-                && let Some(mut velocity) = output.velocity
-            {
-                let result = Velocity3d::from_native(body);
-                entry.last_velocity = Some(result);
-                if *velocity != result {
-                    *velocity = result;
-                    entry.velocity_written = Some(velocity.last_changed());
-                    velocity_changed = true;
-                }
-            }
-            let mut sleep_changed = false;
-            if body.is_dynamic()
-                && let Some(ref mut state) = output.sleeping
-            {
-                let sleeping = body.is_sleeping();
-                if state.sleeping != sleeping {
-                    state.sleeping = sleeping;
-                    entry.sleeping_written = Some(state.last_changed());
-                    sleep_changed = true;
-                }
-                entry.sleeping = Some(**state);
-            }
-            if pose_changed || velocity_changed || sleep_changed {
-                pending_stamps.push(entity);
-            }
-        }
-    }
-    #[cfg(test)]
-    {
-        physics.bodies_written_back_last_tick = written;
+    match &mut physics.inner {
+        #[cfg(feature = "rapier")]
+        WorldInner3d::Rapier(world) => world.write_back_dynamic_state(&time, &mut state),
+        #[cfg(feature = "baryx")]
+        WorldInner3d::Baryx(world) => world.write_back_dynamic_state(&time, &mut state),
     }
 }

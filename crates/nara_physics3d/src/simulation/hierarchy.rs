@@ -39,12 +39,12 @@ pub(crate) fn spatial_ancestors()
 
 #[derive(Clone, Copy)]
 pub(crate) struct HierarchyPosition {
-    pub(super) translation_root: Option<Entity>,
-    pub(super) translation: [f64; 3],
+    pub(crate) translation_root: Option<Entity>,
+    pub(crate) translation: [f64; 3],
 }
 
 impl HierarchyPosition {
-    pub(super) fn rounded(self) -> Vec3 {
+    pub(crate) fn rounded(self) -> Vec3 {
         Vec3::from_array(self.translation.map(|axis| axis as f32))
     }
 }

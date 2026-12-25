@@ -1,24 +1,32 @@
+#[cfg(feature = "rapier")]
 use std::{
     collections::HashSet,
     f32::consts::{PI, TAU},
 };
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_core::{Color, Vec3};
+use nara_core::Color;
+#[cfg(feature = "rapier")]
+use nara_core::Vec3;
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource};
 use nara_render_frame::{
     DEBUG_DRAW_PLUGIN_ID, DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers,
     DeveloperDebugGeometry,
 };
+#[cfg(feature = "rapier")]
 use rapier3d::{
     math::{Pose, Vector},
     parry::shape::{ConvexPolyhedron, HeightField, Shape, TriMesh, TypedShape},
     prelude::{Collider, RigidBody, RigidBodySet},
 };
 
-use crate::{PhysicsWorld3d, scene_vector};
+#[cfg(feature = "rapier")]
+use crate::scene_vector;
+use crate::{PhysicsWorld3d, backend::WorldInner3d};
 
+#[cfg(feature = "rapier")]
 const RING_SEGMENTS: usize = 24;
+#[cfg(feature = "rapier")]
 const CAP_SEGMENTS: usize = RING_SEGMENTS / 2;
 
 /// Colors and terrain budget for the committed 3D physics geometry.
@@ -50,6 +58,7 @@ impl Default for PhysicsDebugDraw3dConfig {
     }
 }
 
+#[cfg(feature = "rapier")]
 impl PhysicsDebugDraw3dConfig {
     fn collider_color(&self, collider: &Collider, bodies: &RigidBodySet) -> Color {
         if collider.is_sensor() {
@@ -69,6 +78,20 @@ impl PhysicsDebugDraw3dConfig {
 /// Large meshes sample their indexed triangles and heightfields sample a bounded grid.
 pub fn draw_physics_world_3d(
     physics: &PhysicsWorld3d,
+    config: &PhysicsDebugDraw3dConfig,
+    draw: &mut DebugDraw3d,
+) {
+    match &physics.inner {
+        #[cfg(feature = "rapier")]
+        WorldInner3d::Rapier(rapier) => draw_rapier_world_3d(rapier, config, draw),
+        #[cfg(feature = "baryx")]
+        WorldInner3d::Baryx(baryx) => baryx.debug_draw(config, draw),
+    }
+}
+
+#[cfg(feature = "rapier")]
+fn draw_rapier_world_3d(
+    physics: &crate::backend::rapier::RapierWorld3d,
     config: &PhysicsDebugDraw3dConfig,
     draw: &mut DebugDraw3d,
 ) {
@@ -107,16 +130,19 @@ pub fn draw_physics_world_3d(
     }
 }
 
+#[cfg(feature = "rapier")]
 fn anchor(body: &RigidBody, local: Vector) -> Vec3 {
     scene_vector(body.position().translation + body.position().rotation * local)
 }
 
+#[cfg(feature = "rapier")]
 struct ShapeLines<'a> {
     draw: &'a mut DebugDraw3d,
     pose: Pose,
     color: Color,
 }
 
+#[cfg(feature = "rapier")]
 impl ShapeLines<'_> {
     fn world_point(&self, point: Vector) -> Vec3 {
         scene_vector(self.pose.translation + self.pose.rotation * point)
@@ -322,7 +348,7 @@ impl ShapeLines<'_> {
     }
 }
 
-// Evenly samples at most `budget` indices, including both ends when there are at least two.
+#[cfg(feature = "rapier")]
 fn sampled_indices(total: usize, budget: usize) -> impl Iterator<Item = usize> {
     let count = total.min(budget);
     let span = total.saturating_sub(1) as u128;
@@ -369,7 +395,7 @@ fn populate(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rapier"))]
 mod tests {
     use rapier3d::prelude::ColliderBuilder;
 
@@ -378,8 +404,8 @@ mod tests {
     // The native dispatcher recognizes cones even though Collider3d currently exposes no cone variant.
     #[test]
     fn native_cone_has_a_base_ring_and_spokes_to_its_tip() {
-        let mut physics = PhysicsWorld3d::default();
-        physics.native.colliders.insert(
+        let mut physics = PhysicsWorld3d::new_rapier();
+        physics.as_rapier_mut().native.colliders.insert(
             ColliderBuilder::cone(2.0, 1.0)
                 .translation(Vector::new(3.0, 4.0, 5.0))
                 .build(),
