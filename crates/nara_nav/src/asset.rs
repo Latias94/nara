@@ -410,6 +410,16 @@ impl<const AXES: usize> LinkBudget<AXES> {
             }
         }
     }
+
+    #[cfg(feature = "3d")]
+    pub(crate) fn contains_key(&self, key: &LinkKey<AXES>) -> bool {
+        self.keys.contains(key)
+    }
+
+    #[cfg(feature = "3d")]
+    pub(crate) fn face_degree(&self, face: u32) -> usize {
+        self.degree.get(&face).copied().unwrap_or(0)
+    }
 }
 
 impl Topology {

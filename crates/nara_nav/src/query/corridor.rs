@@ -49,6 +49,14 @@ impl OffMeshLinks {
         self.endpoints.contains_key(&component)
     }
 
+    pub(super) fn contains_key(&self, key: &LinkKey<3>) -> bool {
+        self.budget.contains_key(key)
+    }
+
+    pub(super) fn face_degree(&self, face: u32) -> usize {
+        self.budget.face_degree(face)
+    }
+
     pub(super) fn add_link(
         &mut self,
         link: ResolvedLink,

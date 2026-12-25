@@ -324,6 +324,68 @@ mod native {
     }
 
     #[test]
+    fn canonical_path_rejects_traversing_through_regular_file_while_preserving_missing_parent_collapse()
+     {
+        use nara_core::vfs::canonical_path;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = sandbox.path();
+        let file = dir.join("regular.txt");
+        let existing = dir.join("existing.txt");
+        fs::write(&file, b"file").unwrap();
+        fs::write(&existing, b"existing").unwrap();
+
+        let canonical_file = canonical_path(&file).unwrap();
+        let canonical_existing = canonical_path(&existing).unwrap();
+        assert_eq!(canonical_file, fs::canonicalize(&file).unwrap());
+        assert_eq!(canonical_existing, fs::canonicalize(&existing).unwrap());
+
+        // Traversing `..` or any child component through an existing regular file must fail
+        // with NotADirectory on both Unix and Windows.
+        for bad in [
+            file.join("..").join("existing.txt"),
+            file.join(".."),
+            file.join("child"),
+            file.join("..").join("missing.txt"),
+        ] {
+            assert_eq!(
+                canonical_path(&bad).unwrap_err().kind(),
+                ErrorKind::NotADirectory,
+                "{}",
+                bad.display()
+            );
+        }
+
+        // Traversing `..` through a symlink targeting a regular file must also fail with
+        // NotADirectory.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link_to_regular.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(
+                canonical_path(&link.join("..").join("existing.txt"))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::NotADirectory
+            );
+        }
+
+        // Missing components followed by `..` must still collapse to existing or missing siblings.
+        assert_eq!(
+            canonical_path(&dir.join("missing/../existing.txt")).unwrap(),
+            canonical_existing
+        );
+        let missing_sibling = canonical_path(&dir.join("missing/nested/../other.txt")).unwrap();
+        assert_eq!(
+            missing_sibling,
+            fs::canonicalize(dir)
+                .unwrap()
+                .join("missing")
+                .join("other.txt")
+        );
+    }
+
+    #[test]
     fn canonical_path_rejects_link_loops_and_chains_over_40_hops() {
         use nara_core::vfs::canonical_path;
 
