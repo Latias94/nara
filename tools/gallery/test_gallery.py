@@ -422,16 +422,16 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         destination = str(output / entry.slug)
 
         def write_captures(args, **kwargs):
-            if args[-2:] == ["--", "--help"] or args[-3:] == ["cook", "game", "--trusted"]:
+            if args[-2:] == ["--", "--help"] or args[-4:] == ["build", "cook", "game", "--trusted"]:
                 return
             for name in entry.captures():
                 capture(output / entry.slug / name)
 
         with patch.object(subprocess, "run", side_effect=write_captures) as run:
-            capture_showcases.capture(replace(entry, prepare="cargo run --locked -- cook game --trusted",
+            capture_showcases.capture(replace(entry, prepare="cargo run --locked -- build cook game --trusted",
                                               capture_cmd="cargo test --locked -- --dir={output_dir}"), output)
             self.assertEqual(run.call_count, 2)
-            self.assertEqual(run.call_args_list[0].args[0][-3:], ["cook", "game", "--trusted"])
+            self.assertEqual(run.call_args_list[0].args[0][-4:], ["build", "cook", "game", "--trusted"])
             self.assertEqual(run.call_args.args[0], ["cargo", "test", "--locked", "--", "--dir=" + destination])
             self.assertEqual(run.call_args.kwargs["env"]["NARA_GALLERY_OUTPUT_DIR"], destination)
             run.reset_mock()
@@ -522,11 +522,11 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
 
         def fake_cli(args, **kwargs):
             if args[0] == str(cli):
-                self.assertEqual(args[1], "export")
-                self.assertEqual(args[3:6], ["--target", "web", "--out"])
+                self.assertEqual(args[1:3], ["build", "export"])
+                self.assertEqual(args[4:7], ["--target", "web", "--out"])
                 self.assertEqual(args[-2:], ["--trusted", "--json"])
-                self.assertIn("Nara First Game", (Path(args[2]) / "nara.toml").read_text(encoding="utf-8"))
-                shutil.copytree(bundle, args[6])
+                self.assertIn("Nara First Game", (Path(args[3]) / "nara.toml").read_text(encoding="utf-8"))
+                shutil.copytree(bundle, args[7])
                 return subprocess.CompletedProcess(args, 0, stdout=self.project_export_json(bundle))
 
         with patch.object(subprocess, "run", side_effect=fake_cli) as run:
@@ -546,7 +546,7 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
             entry, = read_entries(self.manifest)
             with patch.object(exporter, "REPO", self.root):
                 exporter.export(replace(entry, web_project="reference-game"), cli, self.root, output)
-                self.assertEqual(Path(run.call_args.args[0][2]), project)
+                self.assertEqual(Path(run.call_args.args[0][3]), project)
                 implicit = replace(entry, run="cargo run --locked --manifest-path reference-game/Cargo.toml --bin game")
                 self.assertEqual(exporter.project_directory(implicit, self.root), project)
             validate_web_bundle(output)

@@ -33,7 +33,7 @@ def _export_project(cli: Path, project: Path, output: Path) -> dict:
     pinned = lockfile.read_bytes()
     try:
         result = subprocess.run(
-            [str(cli), "export", str(project), "--target", "web", "--out", str(output), "--trusted", "--json"],
+            [str(cli), "build", "export", str(project), "--target", "web", "--out", str(output), "--trusted", "--json"],
             cwd=REPO, stdout=subprocess.PIPE, text=True, encoding="utf-8", check=True,
         )
     finally:
@@ -45,9 +45,9 @@ def _export_project(cli: Path, project: Path, output: Path) -> dict:
         optimized = delivery["web_wasm"]["optimized"]
         size = delivery["web_wasm"]["bytes"]
     except (KeyError, TypeError) as error:
-        raise ValueError("missing build or web_wasm metadata in nara export JSON") from error
+        raise ValueError("missing build or web_wasm metadata in nara build export JSON") from error
     if not isinstance(features, list) or not all(isinstance(name, str) for name in features):
-        raise ValueError("invalid build.features in nara export JSON")
+        raise ValueError("invalid build.features in nara build export JSON")
     if not isinstance(optimized, bool) or size != (output / "game_bg.wasm").stat().st_size:
         raise ValueError("web_wasm metadata does not match the exported module")
     return {"features": features, "optimized": optimized}
