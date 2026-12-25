@@ -1,20 +1,17 @@
 //! Procedural presentation poses evaluated after animation and spatial propagation.
+//!
+//! All 3D IK, look-at, node constraint, motion warping, hit reaction, and spring bone
+//! solvers delegate to `afterpose 0.3.0`'s deterministic solvers through `afterpose_bridge`.
 
-mod chain;
-mod fabrik;
-mod look_at;
-mod math;
+mod afterpose_bridge;
 mod order;
-mod reach;
 mod socket;
-mod spring;
 mod topology;
-mod two_bone;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_core::{Affine3A, Quat};
+use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, Resource, SystemSet, World,
     bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader},
@@ -23,13 +20,20 @@ use nara_ecs::{
 };
 use nara_scene::spatial::hierarchy_into;
 use nara_scene::spatial::{
-    GlobalTransform, OriginRebaseHandlerSet, OriginRebaseRefreshAttachments, SPATIAL_PLUGIN_ID,
-    SpatialFixedSet, SpatialRestoreSet, SpatialSet, Transform, propagate_spatial,
+    ChildOf, GlobalTransform, OriginRebaseHandlerSet, OriginRebaseRefreshAttachments,
+    SPATIAL_PLUGIN_ID, SpatialFixedSet, SpatialRestoreSet, SpatialSet, Transform,
+    propagate_spatial,
 };
 use nara_scene::{WorldOriginRebase, WorldOriginRebaseEvent};
 
-use crate::{BoneSocket, IkPole3d, LookAtIk3d, TwoBoneIk3d};
-use crate::{FabrikIk3d, SpringBone3d, SpringCollider3d};
+use afterpose_bridge::{
+    fabrik, hit_reaction, look_at, motion_warp, node_constraint, spring, two_bone,
+};
+
+use crate::{
+    BoneSocket, FabrikIk3d, HitReaction3d, IkPole3d, LookAtIk3d, MotionWarp3d, NodeConstraint3d,
+    SpringBone3d, SpringCollider3d, TwoBoneIk3d,
+};
 
 /// Presentation pose stages in `CoreStage::PostUpdate`, before render extraction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
@@ -101,7 +105,10 @@ fn register_schemas(app: &mut App) -> Result<(), PluginError> {
     register::<BoneSocket>(app).map_err(error)?;
     register::<FabrikIk3d>(app).map_err(error)?;
     register::<SpringBone3d>(app).map_err(error)?;
-    register::<SpringCollider3d>(app).map_err(error)
+    register::<SpringCollider3d>(app).map_err(error)?;
+    register::<NodeConstraint3d>(app).map_err(error)?;
+    register::<MotionWarp3d>(app).map_err(error)?;
+    register::<HitReaction3d>(app).map_err(error)
 }
 
 fn install(app: &mut App) -> Result<(), PluginError> {
@@ -160,7 +167,9 @@ fn install(app: &mut App) -> Result<(), PluginError> {
                     .in_set(SpatialRestoreSet::ProceduralPose),
                 prepare.in_set(PosePostProcessSet::Prepare),
                 solve_ik.in_set(PosePostProcessSet::SolveIk),
-                spring::solve.in_set(PosePostProcessSet::SecondaryMotion),
+                (hit_reaction::solve_all, spring::solve)
+                    .chain()
+                    .in_set(PosePostProcessSet::SecondaryMotion),
                 publish_sockets.in_set(PosePostProcessSet::SyncSockets),
             ),
         )?
@@ -200,14 +209,42 @@ pub(crate) fn rebase_ik(world: &mut World) {
             settings.target -= delta;
         }
     }
+    for mut warp in query_including_disabled::<&mut MotionWarp3d, ()>(world).iter_mut(world) {
+        if warp.warp_root {
+            warp.target_position -= delta;
+            warp.authored_end_translation -= delta;
+        }
+    }
+    let root_entities: Vec<Entity> = world
+        .get_resource::<PoseState>()
+        .map(|state| {
+            state
+                .translations
+                .keys()
+                .copied()
+                .filter(|&entity| world.get::<ChildOf>(entity).is_none())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(mut state) = world.get_resource_mut::<PoseState>() {
+        for entity in root_entities {
+            if let Some(saved) = state.translations.get_mut(&entity) {
+                saved.base -= delta;
+                saved.output -= delta;
+            }
+        }
+    }
 }
 
 #[derive(Resource, Default)]
 struct PoseState {
     rotations: EntityHashMap<SavedRotation>,
+    translations: EntityHashMap<SavedTranslation>,
     look_at: BTreeMap<Entity, look_at::ReferencePose>,
     removed_look_at: RemovedComponentReader<LookAtIk3d>,
     bends: BTreeMap<Entity, two_bone::BendFrame>,
+    node_constraint_rests: BTreeMap<Entity, node_constraint::NodeConstraintRest>,
+    hit_reactions: BTreeMap<Entity, hit_reaction::HitReactionEntry>,
     operations: Vec<order::PreparedOperation>,
     topology_statuses: order::Statuses,
     evaluated_statuses: EntityHashMap<PoseConstraintStatus>,
@@ -223,6 +260,11 @@ struct PoseState {
 struct SavedRotation {
     base: Quat,
     output: Quat,
+}
+
+struct SavedTranslation {
+    base: Vec3,
+    output: Vec3,
 }
 
 impl PoseState {
@@ -243,8 +285,17 @@ impl PoseState {
         }
     }
 
-    // Restore only rotations still owned by the previous pose pass. Game writes between frames
-    // survive, as do translation and scale changes. Animation receives a clean base every frame.
+    fn remember_translation(&mut self, entity: Entity, base: Vec3, output: Vec3) {
+        if base != output {
+            self.translations
+                .entry(entity)
+                .and_modify(|saved| saved.output = output)
+                .or_insert(SavedTranslation { base, output });
+        }
+    }
+
+    // Restore only rotations and motion-warped translations still owned by the previous pose
+    // pass. Game and animation writes between frames survive cleanly.
     fn restore_rotations(&mut self, world: &mut World) -> bool {
         let mut changed = false;
         for (entity, saved) in self.rotations.drain() {
@@ -252,6 +303,14 @@ impl PoseState {
                 && local.rotation == saved.output
             {
                 local.rotation = saved.base;
+                changed = true;
+            }
+        }
+        for (entity, saved) in self.translations.drain() {
+            if let Some(mut local) = world.get_mut::<Transform>(entity)
+                && local.translation == saved.output
+            {
+                local.translation = saved.base;
                 changed = true;
             }
         }
@@ -268,6 +327,7 @@ fn restore_procedural_pose(world: &mut World) {
 fn capture_references(world: &mut World) {
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
         look_at::capture_references(world, &mut state);
+        node_constraint::capture_references(world, &mut state);
     });
 }
 
@@ -290,12 +350,16 @@ fn prepare(world: &mut World) -> Result<(), BevyError> {
             propagate(world)?;
         }
         look_at::capture_references(world, &mut state);
+        node_constraint::capture_references(world, &mut state);
         state.springs_changed = false;
         state.bends.retain(|&entity, _| {
             world
                 .get::<TwoBoneIk3d>(entity)
                 .is_some_and(|solver| solver.enabled && solver.weight > 0.0)
         });
+        state
+            .node_constraint_rests
+            .retain(|&entity, _| world.get::<NodeConstraint3d>(entity).is_some());
         refresh_topology(world, &mut state)
     })
 }
@@ -414,6 +478,14 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                         fabrik::solve(world, &mut state, entity, solver)?
                     }
                     Operation::Fabrik(_) => {}
+                    Operation::NodeConstraint(constraint) if ready => {
+                        node_constraint::solve(world, &mut state, entity, constraint)?
+                    }
+                    Operation::NodeConstraint(_) => {}
+                    Operation::MotionWarp(warp) if ready => {
+                        motion_warp::solve(world, &mut state, warp)?
+                    }
+                    Operation::MotionWarp(_) => {}
                     Operation::Socket(joint) => {
                         socket::sync_socket(world, &mut state, entity, joint.filter(|_| ready))?;
                     }

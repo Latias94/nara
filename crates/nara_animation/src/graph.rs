@@ -47,6 +47,8 @@ pub use definition::{
     AnimationState, Blend1DNode, Blend2DNode, BlendTimeSync, BoneMask, ClipNode, LayerMode,
     LayerWeight, StateAlias, StateMachineNode, StateTransition, TransitionSource,
 };
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+pub use loader::GraphClipHandle;
 #[cfg(feature = "runtime")]
 pub use loader::{AnimationGraph, AnimationGraphAssetLoader, AnimationGraphLoaderError};
 #[cfg(feature = "runtime")]
@@ -63,6 +65,150 @@ pub use state_machine::StateMachineBuilder;
 pub(super) use playback::{advance_fixed, advance_frame};
 #[cfg(feature = "runtime")]
 pub(super) use root_motion::publish_fixed_root_motion;
+
+/// Role of a node inside a named BlendSpace sync group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize, serde::Serialize))]
+pub enum SyncGroupRole {
+    /// Highest-influence active member leads the group clock; all others follow its phase.
+    #[default]
+    Auto,
+    /// Explicitly leads the named sync group's cycle clock whenever active.
+    Leader,
+    /// Always follows the active leader's normalized foot-cycle phase.
+    Follower,
+}
+
+/// Binding of a blend space or clip slot to a named phase-aligned sync group.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize, serde::Serialize))]
+pub struct SyncGroupBinding {
+    pub group: String,
+    pub role: SyncGroupRole,
+}
+
+impl SyncGroupBinding {
+    #[must_use]
+    pub fn new(group: impl Into<String>, role: SyncGroupRole) -> Self {
+        Self {
+            group: group.into(),
+            role,
+        }
+    }
+}
+
+/// Time interval on a clip that emits rollback-safe `Begin` / `Tick` / `End` state events.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimNotifyStateWindow {
+    pub name: String,
+    pub start: Duration,
+    pub end: Duration,
+}
+
+#[cfg(feature = "runtime")]
+impl AnimNotifyStateWindow {
+    #[must_use]
+    pub fn new(name: impl Into<String>, start: Duration, end: Duration) -> Self {
+        Self {
+            name: name.into(),
+            start,
+            end,
+        }
+    }
+}
+
+/// Lifecycle phase of a rollback-safe [`AnimNotifyStateEvent`].
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnimNotifyStatePhase {
+    Begin,
+    Tick,
+    End,
+}
+
+/// Rollback-safe animation notify state event emitted for [`AnimNotifyStateWindow`] intervals.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Debug, PartialEq, Message)]
+pub struct AnimNotifyStateEvent {
+    pub entity: Entity,
+    pub clock: SimClock,
+    pub play_id: AnimationPlayId,
+    pub name: String,
+    pub phase: AnimNotifyStatePhase,
+    /// Clip-relative playback position when the phase fired.
+    pub clip_time: Duration,
+    /// Normalized progress within `[start, end]` in `0.0..=1.0`.
+    pub normalized_time: f32,
+}
+
+/// Update Rate Optimization (URO) cadence for decimating pose evaluation on distant or
+/// offscreen characters while keeping clocks, state transitions, notify events, sync groups,
+/// and Root Motion 100% deterministic.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimationUpdateCadence {
+    /// Evaluate and write ECS / skeletal poses once every `eval_interval` ticks (`>= 1`).
+    pub eval_interval: u32,
+    /// Deterministic tick phase offset to stagger crowd updates across frames.
+    pub phase_offset: u32,
+    /// When `true`, pose sampling and writeback are skipped while simulation clocks,
+    /// transitions, notify windows, and Root Motion continue advancing every tick.
+    pub offscreen: bool,
+}
+
+#[cfg(feature = "runtime")]
+impl Default for AnimationUpdateCadence {
+    fn default() -> Self {
+        Self::EVERY_TICK
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl AnimationUpdateCadence {
+    pub const EVERY_TICK: Self = Self {
+        eval_interval: 1,
+        phase_offset: 0,
+        offscreen: false,
+    };
+
+    /// Evaluates poses once every `interval` ticks (`interval` is clamped to at least 1).
+    #[must_use]
+    pub const fn every(interval: u32) -> Self {
+        Self {
+            eval_interval: if interval == 0 { 1 } else { interval },
+            phase_offset: 0,
+            offscreen: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_phase_offset(mut self, phase_offset: u32) -> Self {
+        self.phase_offset = phase_offset;
+        self
+    }
+
+    #[must_use]
+    pub const fn offscreen() -> Self {
+        Self {
+            eval_interval: 1,
+            phase_offset: 0,
+            offscreen: true,
+        }
+    }
+}
+
+/// Selects how state-machine transitions blend between outgoing and incoming animations.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum TransitionBlendMode {
+    /// Classic dual-sample linear crossfade over the authored transition duration.
+    #[default]
+    CrossFade,
+    /// Single-cut critically damped spring inertialization powered by `afterpose`.
+    /// Samples only the destination state after the cut and smoothly decays pose/velocity offsets.
+    Inertialize { halflife_secs: f32 },
+}
 
 /// Identifies one activation of a clip node in an animation graph player.
 #[cfg(feature = "runtime")]
@@ -143,6 +289,18 @@ pub enum AnimationGraphError {
     UnsupportedVersion(u16),
     #[error("animation marker threshold must be in 0..=1")]
     InvalidMarkerThreshold,
+    #[error("invalid animation notify state window: {0}")]
+    InvalidNotifyWindow(&'static str),
+    #[error("invalid sync group binding: {0}")]
+    InvalidSyncGroup(&'static str),
+    #[error("inertialization halflife must be finite and positive")]
+    InvalidInertializeHalflife,
+    #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+    #[error("skeletal animation clip {0:?} failed to load")]
+    FailedSkeletalClip(Handle<crate::SkeletalClipAsset>),
+    #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+    #[error("skeletal clip sample error: {0}")]
+    SkeletalSample(String),
     #[error("bone mask weight must be in 0..=1")]
     InvalidBoneWeight,
     #[error("animation graph exceeded the transition limit in one update")]

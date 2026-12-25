@@ -89,6 +89,7 @@ fn spring_stage_reuses_storage_for_wind_collision_and_pose_writeback() {
         });
     }
 }
+
 #[test]
 fn broadphase_keeps_cross_character_contacts_under_nonuniform_scale() {
     let mut world = World::new();
@@ -123,8 +124,8 @@ fn broadphase_keeps_cross_character_contacts_under_nonuniform_scale() {
         .iter(&world)
         .map(|(id, shape, global)| {
             let origin = socket::precise_point(&world, id, Vec3::ZERO, &mut path).unwrap();
-            let collider = Collider::from_world(origin, *shape, global).unwrap();
-            (id, collider, Bounds::collider(collider))
+            let collider = ColliderWorld::from_world(origin, *shape, global).unwrap();
+            (id, collider)
         })
         .collect();
     colliders.sort_unstable_by_key(|c| c.0);

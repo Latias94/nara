@@ -12,8 +12,9 @@ use nara_ecs::{Component, DetectChangesMut, Entity, Local, QueryState, With, Wor
 use nara_reflect::Schema;
 
 use super::{
-    AnimParam, AnimationEvent, AnimationGraph, AnimationGraphError, AnimationPlayId,
-    AnimationStateEvent, AnimationStateEventKind, RootMotion3d, RootMotionDelta,
+    AnimNotifyStateEvent, AnimNotifyStateWindow, AnimParam, AnimationEvent, AnimationGraph,
+    AnimationGraphError, AnimationPlayId, AnimationStateEvent, AnimationStateEventKind,
+    AnimationUpdateCadence, RootMotion3d, RootMotionDelta, SyncGroupBinding, TransitionBlendMode,
     definition::{MAX_NAME_BYTES, MAX_NODES, Machine, State},
     loader::RuntimeNode as Node,
     pose::{Bindings, Motion, MotionScratch, Pose, PoseScratch, Sample},
@@ -34,6 +35,7 @@ mod assets;
 mod checkpoint;
 mod controls;
 mod evaluate;
+mod inertialize;
 mod reload;
 #[cfg(test)]
 #[path = "../../tests/unit/animation/graph/playback/tests.rs"]
@@ -44,10 +46,12 @@ pub(super) use tick::preview_tick;
 
 use assets::{Candidate, request_clips, resolve_graph};
 use evaluate::{Evaluation, Influence};
+use inertialize::GraphInertializer;
 use reload::{DeadBlend, Snapshot};
 pub(crate) use tick::{advance_fixed, advance_frame};
 
 const STATE_EVENTS_PER_TICK: usize = 1024;
+const NOTIFY_EVENTS_PER_TICK: usize = 2048;
 
 /// Advances an independent instance of a shared animation graph.
 /// On the same entity, this player owns sampling while a property player is suspended.
@@ -61,6 +65,23 @@ pub struct AnimationGraphPlayer {
     next_request: u64,
     marker_threshold: f32,
     marker_overlays: HashMap<Handle<PropertyAnimationClip>, Vec<PropertyMarker>>,
+    notify_config_rev: u64,
+    notify_windows: HashMap<Handle<PropertyAnimationClip>, (u64, Vec<AnimNotifyStateWindow>)>,
+    #[cfg(feature = "skeletal-3d")]
+    skeletal_notify_windows:
+        HashMap<Handle<crate::SkeletalClipAsset>, (u64, Vec<AnimNotifyStateWindow>)>,
+    active_notify_windows: BTreeMap<NotifyWindowKey, ActiveNotifyWindow>,
+    sync_group_bindings: BTreeMap<Vec<String>, SyncGroupBinding>,
+    sync_groups: BTreeMap<String, SyncGroupState>,
+    update_cadence: AnimationUpdateCadence,
+    uro_tick: u64,
+    uro_skipped_pose_evals: u64,
+    uro_accumulated_delta: Duration,
+    pending_inertialize_cut: Option<f32>,
+    transition_blend_mode: TransitionBlendMode,
+    inertializer: GraphInertializer,
+    #[cfg(feature = "skeletal-3d")]
+    skeletal_scalars: Vec<f32>,
     playing: bool,
     sampling: bool,
     runtime: Option<Playback>,
@@ -114,6 +135,32 @@ struct StateRequest {
     id: u64,
     state: String,
     duration: Duration,
+    inertialize_halflife: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SyncGroupState {
+    phase: f64,
+    cycles: f64,
+    leader_period: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct NotifyWindowKey {
+    slot: usize,
+    play_id_clock: u8,
+    play_id_seq: u64,
+    config_rev: u64,
+    window_index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveNotifyWindow {
+    play_id: AnimationPlayId,
+    name: String,
+    start: Duration,
+    end: Duration,
+    last_clip_time: Duration,
 }
 
 #[derive(Clone)]
@@ -132,6 +179,26 @@ struct ResolvedGraph {
 }
 
 impl super::loader::RuntimeGraph {
+    pub(super) fn base_slot_public(&self, slot: usize) -> usize {
+        self.base_slot(slot)
+    }
+
+    pub(super) fn state_clock_slot<'a>(
+        &self,
+        machine_path: impl Iterator<Item = &'a str>,
+        state: &str,
+    ) -> Result<usize, AnimationGraphError> {
+        let (_, machine) = self.machine_at(machine_path).ok_or_else(|| {
+            AnimationGraphError::UnknownMachine("sync group machine path not found".into())
+        })?;
+        let entry = machine
+            .states
+            .iter()
+            .find(|entry| entry.name == state)
+            .ok_or_else(|| AnimationGraphError::UnknownState(state.to_owned()))?;
+        Ok(self.base_slot(entry.node))
+    }
+
     fn base_slot(&self, mut slot: usize) -> usize {
         while let Node::Layer { base, .. } = self.nodes[slot].kind {
             slot = base;
@@ -186,6 +253,13 @@ enum NodeState {
         elapsed: Duration,
         revision: AssetSlotRevision,
     },
+    #[cfg(feature = "skeletal-3d")]
+    SkeletalClip {
+        handle: Handle<crate::SkeletalClipAsset>,
+        play_id: AnimationPlayId,
+        elapsed: Duration,
+        revision: AssetSlotRevision,
+    },
     Blend {
         cycles: f64,
     },
@@ -207,6 +281,18 @@ impl Clone for NodeState {
                 elapsed,
                 revision,
             } => Self::Clip {
+                handle: *handle,
+                play_id: *play_id,
+                elapsed: *elapsed,
+                revision: *revision,
+            },
+            #[cfg(feature = "skeletal-3d")]
+            Self::SkeletalClip {
+                handle,
+                play_id,
+                elapsed,
+                revision,
+            } => Self::SkeletalClip {
                 handle: *handle,
                 play_id: *play_id,
                 elapsed: *elapsed,
@@ -291,8 +377,17 @@ pub(crate) struct TickScratch {
     consumed: Vec<bool>,
     machine_triggers: HashSet<(usize, usize)>,
     visited_machines: Vec<bool>,
-    navigation: HashMap<usize, (u64, usize, Duration)>,
+    navigation: HashMap<usize, (u64, usize, Duration, Option<f32>)>,
     resolved_requests: Vec<u64>,
+    slot_sync_groups: BTreeMap<usize, SyncGroupBinding>,
+    sync_groups: BTreeMap<String, SyncGroupState>,
+    sync_group_plans: BTreeMap<String, evaluate::SyncGroupPlan>,
+    active_notify_windows: BTreeMap<NotifyWindowKey, ActiveNotifyWindow>,
+    visited_notify_keys: HashSet<NotifyWindowKey>,
+    notify_state_events: BinaryHeap<QueuedEvent<AnimNotifyStateEvent>>,
+    ordered_notify_state_events: Vec<AnimNotifyStateEvent>,
+    notify_event_order: usize,
+    inertialize_cut: Option<f32>,
     pending_bindings: Bindings,
     despawned_targets: Vec<Entity>,
     binding_remap: Vec<Option<usize>>,
@@ -362,7 +457,47 @@ impl TickScratch {
             }
         }
         self.nodes[subtree.clone()].fill(NodeState::New);
-        self.visited_machines[subtree].fill(false);
+        self.visited_machines[subtree.clone()].fill(false);
+        let mut ended = Vec::new();
+        self.active_notify_windows.retain(|key, active| {
+            if subtree.contains(&key.slot) {
+                ended.push(AnimNotifyStateEvent {
+                    entity,
+                    clock: self.clock,
+                    play_id: active.play_id,
+                    name: active.name.clone(),
+                    phase: super::AnimNotifyStatePhase::End,
+                    clip_time: active.last_clip_time,
+                    normalized_time: notify_normalized_time(
+                        active.last_clip_time,
+                        active.start,
+                        active.end,
+                    ),
+                });
+                false
+            } else {
+                true
+            }
+        });
+        for event in ended {
+            self.queue_notify_state_event(time, event);
+        }
+    }
+
+    pub(super) fn queue_notify_state_event(&mut self, time: Duration, event: AnimNotifyStateEvent) {
+        let order = (time, self.notify_event_order);
+        if self.notify_state_events.len() == NOTIFY_EVENTS_PER_TICK {
+            if self
+                .notify_state_events
+                .peek()
+                .is_some_and(|last| last.order <= order)
+            {
+                return;
+            }
+            self.notify_state_events.pop();
+        }
+        self.notify_event_order += 1;
+        self.notify_state_events.push(QueuedEvent { order, event });
     }
 
     fn queue_state_events(
@@ -418,4 +553,12 @@ impl From<PropertyAnimationError> for EvalError {
     fn from(error: PropertyAnimationError) -> Self {
         AnimationGraphError::from(error).into()
     }
+}
+
+pub(super) fn notify_normalized_time(clip_time: Duration, start: Duration, end: Duration) -> f32 {
+    let span = end.saturating_sub(start).as_secs_f64();
+    if span <= 0.0 {
+        return 1.0;
+    }
+    (clip_time.saturating_sub(start).as_secs_f64() / span).clamp(0.0, 1.0) as f32
 }

@@ -212,6 +212,11 @@ impl RetainedSkeleton {
 struct StagedJob {
     reads: Vec<Entity>,
     writes: Vec<(Entity, Transform)>,
+    src_models: Vec<nara_core::Mat3>,
+    src_locals: Vec<Option<(Transform, RetargetFrame)>>,
+    tgt_models: Vec<nara_core::Mat3>,
+    tgt_locals: Vec<Option<(Transform, RetargetFrame)>>,
+    tgt_mapped_rule: Vec<Option<usize>>,
 }
 
 fn apply_fixed_retarget(world: &mut World, drivers: &mut Drivers, clips: &mut ClipDrivers) {
@@ -345,7 +350,7 @@ impl<'a> JobInput<'a> {
                 let clip = world
                     .resource::<Assets<SkeletalAnimationClip>>()
                     .get(clip)?;
-                SourcePose::Clip(clip, clip.clip().sample_time(elapsed))
+                SourcePose::Clip(clip, clip.sample_time(elapsed))
             }
         };
         let target = Rig::resolve(world, rigs, target_entity)?;
@@ -440,16 +445,130 @@ impl<'a> JobInput<'a> {
     ) -> Option<()> {
         job.reads.clear();
         job.writes.clear();
-        for bone in binding.bones() {
-            let (animated, source_frame) =
-                self.source
-                    .sample(world, bone.source_joint(), &mut job.reads)?;
-            let target = bone.target_joint();
-            let entity = self.target.skin.joints()[target];
+        let src_skel = binding.source_skeleton();
+        let tgt_skel = binding.target_skeleton();
+        let src_remap = binding.source_remap();
+        let tgt_remap = binding.target_remap();
+        let src_required = binding.source_required();
+        let tgt_required = binding.target_required();
+        let src_len = src_skel.len();
+        let tgt_len = tgt_skel.len();
+
+        job.src_locals.clear();
+        job.src_locals.resize(src_len, None);
+        job.src_models.clear();
+        job.src_models.resize(src_len, nara_core::Mat3::IDENTITY);
+        job.tgt_locals.clear();
+        job.tgt_locals.resize(tgt_len, None);
+        job.tgt_models.clear();
+        job.tgt_models.resize(tgt_len, nara_core::Mat3::IDENTITY);
+        job.tgt_mapped_rule.clear();
+        job.tgt_mapped_rule.resize(tgt_len, None);
+
+        for (rule_idx, bone) in binding.bones().iter().enumerate() {
+            job.tgt_mapped_rule[bone.target_bone_id().index()] = Some(rule_idx);
+        }
+
+        // Parse any PCLIP view ONCE across the whole retarget job instead of per-bone.
+        let clip_sampler = match &self.source {
+            SourcePose::Clip(clip, time) => Some(clip.sampler(*time)),
+            SourcePose::Live(_, _) => None,
+        };
+
+        // 1) Gather all required source joints (including unmapped animated ancestors) in DFS order
+        //    and compute live model-space linear matrices matching batch `retarget_pose`.
+        for dfs in 0..src_len {
+            let palette_idx = src_remap.new_to_old[dfs] as usize;
+            if !src_required.get(palette_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let (local, relay) = match (&self.source, &clip_sampler) {
+                (SourcePose::Live(_, rig), _) => {
+                    let entity = rig.skin.joints()[palette_idx];
+                    job.reads.push(entity);
+                    let local = *world.get::<Transform>(entity)?;
+                    let relay = rig.relay_frame(world, palette_idx, &mut job.reads)?;
+                    (local, relay)
+                }
+                (SourcePose::Clip(_, _), Some(sampler)) => {
+                    (sampler.sample_joint(palette_idx)?, RetargetFrame::IDENTITY)
+                }
+                _ => return None,
+            };
+            if !local.rotation.is_finite() || !local.scale.is_finite() {
+                return None;
+            }
+            let parent_mat = src_skel
+                .parent(afterpose::BoneId(dfs as u16))
+                .map_or(nara_core::Mat3::IDENTITY, |p| job.src_models[p.index()]);
+            let rest_scale = src_skel.rest_local(afterpose::BoneId(dfs as u16)).scale;
+            let eff_scale = if local.scale.abs().min_element() == 0.0 {
+                rest_scale
+            } else {
+                local.scale
+            };
+            let local_mat = nara_core::Mat3::from_quat(local.orientation())
+                * nara_core::Mat3::from_diagonal(eff_scale);
+            let model_mat = parent_mat * nara_core::Mat3::from(relay.affine.matrix3) * local_mat;
+            if !model_mat.is_finite() {
+                return None;
+            }
+            job.src_locals[dfs] = Some((local, relay));
+            job.src_models[dfs] = model_mat;
+        }
+
+        // 2) Walk required target joints in DFS parent-before-child order so mapped children see
+        //    both live unmapped target ancestors AND freshly retargeted mapped target parents.
+        for dfs in 0..tgt_len {
+            let palette_idx = tgt_remap.new_to_old[dfs] as usize;
+            if !tgt_required.get(palette_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let entity = self.target.skin.joints()[palette_idx];
             let base = *world.get::<Transform>(entity)?;
-            let target_frame = self.target.relay_frame(world, target, &mut job.reads)?;
-            let local = bone.retarget_local(animated, source_frame, base, target_frame)?;
-            job.writes.push((entity, local));
+            let target_frame = self
+                .target
+                .relay_frame(world, palette_idx, &mut job.reads)?;
+            let tgt_parent_mat = tgt_skel
+                .parent(afterpose::BoneId(dfs as u16))
+                .map_or(nara_core::Mat3::IDENTITY, |p| job.tgt_models[p.index()]);
+
+            let final_local = if let Some(rule_idx) = job.tgt_mapped_rule[dfs] {
+                let bone = &binding.bones()[rule_idx];
+                let src_dfs = bone.source_bone_id().index();
+                let (animated, source_frame) = job.src_locals[src_dfs]?;
+                let src_parent_mat = src_skel
+                    .parent(bone.source_bone_id())
+                    .map_or(nara_core::Mat3::IDENTITY, |p| job.src_models[p.index()]);
+                let solved = bone.retarget_local_with_parents(
+                    animated,
+                    src_parent_mat,
+                    source_frame,
+                    base,
+                    tgt_parent_mat,
+                    target_frame,
+                )?;
+                job.writes.push((entity, solved));
+                solved
+            } else {
+                base
+            };
+
+            let rest_scale = tgt_skel.rest_local(afterpose::BoneId(dfs as u16)).scale;
+            let eff_scale = if final_local.scale.abs().min_element() == 0.0 {
+                rest_scale
+            } else {
+                final_local.scale
+            };
+            let local_mat = nara_core::Mat3::from_quat(final_local.orientation())
+                * nara_core::Mat3::from_diagonal(eff_scale);
+            let model_mat =
+                tgt_parent_mat * nara_core::Mat3::from(target_frame.affine.matrix3) * local_mat;
+            if !model_mat.is_finite() {
+                return None;
+            }
+            job.tgt_locals[dfs] = Some((final_local, target_frame));
+            job.tgt_models[dfs] = model_mat;
         }
         Some(())
     }
@@ -539,26 +658,6 @@ impl SourcePose<'_> {
         match self {
             Self::Live(_, rig) => rig.skin.skeleton(),
             Self::Clip(clip, _) => clip.skeleton(),
-        }
-    }
-
-    fn sample(
-        &self,
-        world: &World,
-        index: usize,
-        reads: &mut Vec<Entity>,
-    ) -> Option<(Transform, RetargetFrame)> {
-        match self {
-            Self::Live(_, rig) => {
-                let entity = rig.skin.joints()[index];
-                reads.push(entity);
-                let local = *world.get::<Transform>(entity)?;
-                let relay = rig.relay_frame(world, index, reads)?;
-                Some((local, relay))
-            }
-            Self::Clip(clip, time) => {
-                Some((clip.sample_joint(index, *time)?, RetargetFrame::IDENTITY))
-            }
         }
     }
 }

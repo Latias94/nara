@@ -24,6 +24,8 @@ pub mod retarget;
 #[cfg(feature = "skeletal-3d")]
 pub mod retarget3d;
 #[cfg(feature = "skeletal-3d")]
+pub mod skeletal_clip;
+#[cfg(feature = "skeletal-3d")]
 mod skin3d;
 #[cfg(feature = "runtime")]
 mod targets;
@@ -36,7 +38,8 @@ pub use pose::{
 };
 #[cfg(feature = "skeletal-3d")]
 pub use pose3d::{
-    BoneSocket, BoneSocketTarget, FabrikIk3d, IkPole3d, LookAtIk3d, PoseEntity3d, SpringBone3d,
+    BoneSocket, BoneSocketTarget, FabrikIk3d, HitImpulse3d, HitReaction3d, IkPole3d, LookAtIk3d,
+    MotionWarp3d, NodeConstraint3d, NodeConstraintKind3d, PoseEntity3d, SpringBone3d,
     SpringCollider3d, TwoBoneIk3d,
 };
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
@@ -50,7 +53,20 @@ pub use retarget3d::{
     AnimationRetargetMap, BoneRetargetRule, HumanoidBone, RetargetRootMotion, RetargetTwist,
 };
 #[cfg(feature = "skeletal-3d")]
-pub use skin3d::{MeshSkin3d, MeshSkinError};
+pub use skeletal_clip::{
+    AfterposePoseWriter, AfterposeVelocityWriter, BulkChunkAsset, DEFAULT_LOD_FAST_LANE_BONES,
+    MountedChunkProvider, PoseDatabaseAsset, SkeletalClipAsset, SkeletalLodError,
+    SkeletalLodFastLane, afterpose_to_nara_transform, afterpose_to_prepose_transform,
+    nara_to_afterpose_transform, nara_to_prepose_transform, prepose_to_afterpose_transform,
+    prepose_to_nara_transform,
+};
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+pub use skeletal_clip::{
+    PoseDatabaseLoader, PoseDatabaseLoaderError, SkeletalClipLoader, SkeletalClipLoaderError,
+    register_skeletal_asset_loaders,
+};
+#[cfg(feature = "skeletal-3d")]
+pub use skin3d::{CompiledSkinLayout, MeshSkin3d, MeshSkinError, SkinPoseBuffer3d};
 
 /// The authored skeleton and procedural pose component schemas.
 #[cfg(feature = "skeletal-3d")]
@@ -64,6 +80,9 @@ pub fn builtin_pose_schemas()
         FabrikIk3d::type_schema()?,
         SpringBone3d::type_schema()?,
         SpringCollider3d::type_schema()?,
+        NodeConstraint3d::type_schema()?,
+        MotionWarp3d::type_schema()?,
+        HitReaction3d::type_schema()?,
         AnimationRetargetMap::type_schema()?,
     ])
 }
@@ -102,9 +121,10 @@ pub mod prelude {
         AnimationTargetEntities, AnimationTargetScope, PropertyAnimationEvent, SimClock, Tween2d,
         Tween3d, TweenEvent, TweenId, TweenPlugin, TweenRepeat, TweenSequence, Tweens,
         graph::{
-            AnimationEvent, AnimationGraph, AnimationGraphPlayer, AnimationPlayId,
-            AnimationRootMotionSet, AnimationStateEvent, AnimationStateEventKind, RootMotion3d,
-            RootMotionDelta, RootMotionMode,
+            AnimNotifyStateEvent, AnimNotifyStatePhase, AnimNotifyStateWindow, AnimationEvent,
+            AnimationGraph, AnimationGraphPlayer, AnimationPlayId, AnimationRootMotionSet,
+            AnimationStateEvent, AnimationStateEventKind, AnimationUpdateCadence, RootMotion3d,
+            RootMotionDelta, RootMotionMode, TransitionBlendMode,
         },
         timeline::{
             TimelineActivationEvent, TimelineAudioCueEvent, TimelineBindings,
@@ -117,13 +137,15 @@ pub mod prelude {
         AnimationRetarget3d, AnimationRetargetBindFailed, AnimationRetargetClock,
         AnimationRetargetError, AnimationRetargetPlugin, AnimationRetargetSet,
         AnimationRetargetSource, PosePostProcessPlugin, PosePostProcessSet, SkeletalAnimationClip,
+        graph::GraphClipHandle,
     };
     #[cfg(feature = "skeletal-3d")]
     pub use crate::{
-        AnimationRetargetMap, BoneRetargetRule, BoneSocket, BoneSocketTarget, FabrikIk3d,
-        HumanoidBone, IkPole3d, LookAtIk3d, MeshSkin3d, MeshSkinError, ModelInstance3d,
-        PoseEntity3d, RetargetRootMotion, RetargetTwist, SpringBone3d, SpringCollider3d,
-        TwoBoneIk3d,
+        AnimationRetargetMap, BoneRetargetRule, BoneSocket, BoneSocketTarget, CompiledSkinLayout,
+        FabrikIk3d, HitImpulse3d, HitReaction3d, HumanoidBone, IkPole3d, LookAtIk3d, MeshSkin3d,
+        MeshSkinError, ModelInstance3d, MotionWarp3d, NodeConstraint3d, NodeConstraintKind3d,
+        PoseDatabaseAsset, PoseEntity3d, RetargetRootMotion, RetargetTwist, SkeletalClipAsset,
+        SkeletalLodFastLane, SkinPoseBuffer3d, SpringBone3d, SpringCollider3d, TwoBoneIk3d,
     };
     #[cfg(any(feature = "authoring", feature = "cooked"))]
     pub use crate::{
@@ -132,7 +154,8 @@ pub mod prelude {
             AddLayerNode, AnimComparison, AnimCondition, AnimParam, AnimParameter,
             AnimationGraphError, AnimationNode, AnimationState, Blend1DNode, Blend2DNode,
             BlendTimeSync, BoneMask, ClipNode, LayerMode, LayerWeight, StateAlias,
-            StateMachineBuilder, StateMachineNode, StateTransition, TransitionSource,
+            StateMachineBuilder, StateMachineNode, StateTransition, SyncGroupBinding,
+            SyncGroupRole, TransitionSource,
         },
     };
     pub use crate::{

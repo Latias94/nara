@@ -13,6 +13,35 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             && self.hot_reload_blend_duration == saved.hot_reload_blend_duration
             && self.parameters == saved.parameters
             && self.marker_overlays == saved.marker_overlays
+            && self.notify_config_rev == saved.notify_config_rev
+            && self.notify_windows == saved.notify_windows
+            && {
+                #[cfg(feature = "skeletal-3d")]
+                {
+                    self.skeletal_notify_windows == saved.skeletal_notify_windows
+                        && self.skeletal_scalars.len() == saved.skeletal_scalars.len()
+                        && self
+                            .skeletal_scalars
+                            .iter()
+                            .zip(&saved.skeletal_scalars)
+                            .all(|(a, b)| (a + 0.0).to_bits() == (b + 0.0).to_bits())
+                }
+                #[cfg(not(feature = "skeletal-3d"))]
+                {
+                    true
+                }
+            }
+            && self.active_notify_windows == saved.active_notify_windows
+            && self.sync_group_bindings == saved.sync_group_bindings
+            && self.sync_groups == saved.sync_groups
+            && self.update_cadence == saved.update_cadence
+            && self.uro_tick == saved.uro_tick
+            && self.uro_skipped_pose_evals == saved.uro_skipped_pose_evals
+            && self.uro_accumulated_delta == saved.uro_accumulated_delta
+            && self.pending_inertialize_cut.map(|h| (h + 0.0).to_bits())
+                == saved.pending_inertialize_cut.map(|h| (h + 0.0).to_bits())
+            && self.transition_blend_mode == saved.transition_blend_mode
+            && self.inertializer == saved.inertializer
             && self.bindings == saved.bindings
             && self.snapshot == saved.snapshot
             && self.dead_blend == saved.dead_blend
@@ -22,11 +51,22 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             && self
                 .navigation
                 .iter()
-                .map(|(path, r)| (path, &r.state, r.duration))
-                .eq(saved
-                    .navigation
-                    .iter()
-                    .map(|(path, r)| (path, &r.state, r.duration)))
+                .map(|(path, r)| {
+                    (
+                        path,
+                        &r.state,
+                        r.duration,
+                        r.inertialize_halflife.map(|h| (h + 0.0).to_bits()),
+                    )
+                })
+                .eq(saved.navigation.iter().map(|(path, r)| {
+                    (
+                        path,
+                        &r.state,
+                        r.duration,
+                        r.inertialize_halflife.map(|h| (h + 0.0).to_bits()),
+                    )
+                }))
             && match (&self.runtime, &saved.runtime) {
                 (None, None) => true,
                 (Some(a), Some(b)) => {
@@ -44,6 +84,16 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
     fn related(&self, w: &World, e: Entity, out: &mut Vec<Entity>) {
         crate::checkpoint::targets(w, e, out);
         out.extend(self.bindings.targets());
+        #[cfg(feature = "skeletal-3d")]
+        if let Some(skin) = w.get::<crate::MeshSkin3d>(e) {
+            out.extend(skin.joints().iter().copied());
+        }
+        #[cfg(feature = "skeletal-3d")]
+        if let Some(buffer) = w.get::<crate::SkinPoseBuffer3d>(e)
+            && let Some(entities) = buffer.scene_entities()
+        {
+            out.extend(entities.iter().flatten().copied());
+        }
         if let Some(graph) = w.resource::<Assets<AnimationGraph>>().get(self.graph) {
             for entry in &graph.0.nodes {
                 if let Node::Clip(clip) = &entry.kind
@@ -63,6 +113,8 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         let targets =
             crate::checkpoint::save_components::<crate::AnimationTargetEntities>(w, owners);
         let roots = crate::checkpoint::save_components::<RootMotion3d>(w, owners);
+        #[cfg(feature = "skeletal-3d")]
+        let skin_buffers = crate::checkpoint::save_components::<crate::SkinPoseBuffer3d>(w, owners);
         // The optional lens field can cross the perspective/orthographic boundary in a tick.
         let mut bound = owners.to_vec();
         for &owner in owners {
@@ -86,6 +138,8 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         Box::new(move |world, phase, _| {
             targets(world, phase);
             roots(world, phase);
+            #[cfg(feature = "skeletal-3d")]
+            skin_buffers(world, phase);
             if phase == nara_app::FixedRestorePhase::Write {
                 for &(entity, height) in &heights {
                     if let Some(mut camera) =
@@ -107,6 +161,10 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
     }
     fn encode(&self, w: &World, e: Entity, out: &mut nara_app::FixedBytes<'_>) {
         crate::checkpoint::encode_targets(w, e, out);
+        #[cfg(feature = "skeletal-3d")]
+        out.option(w.get::<crate::SkinPoseBuffer3d>(e), |out, buffer| {
+            buffer.encode_fixed(out);
+        });
         out.option(w.get::<RootMotion3d>(e), |out, r| {
             out.tag(r.mode() as u8);
             out.option(r.root(), |out, id| out.bytes(id.as_uuid().as_bytes()));
@@ -166,6 +224,103 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             }
             out.text(&request.state);
             out.duration(request.duration);
+            out.option(request.inertialize_halflife, |o, h| o.f32(h));
+        }
+        out.len_prefix(self.sync_group_bindings.len());
+        for (path, binding) in &self.sync_group_bindings {
+            out.len_prefix(path.len());
+            for segment in path {
+                out.text(segment);
+            }
+            out.text(&binding.group);
+            out.tag(binding.role as u8);
+        }
+        out.len_prefix(self.sync_groups.len());
+        for (group, state) in &self.sync_groups {
+            out.text(group);
+            out.f64(state.phase);
+            out.f64(state.cycles);
+            out.duration(state.leader_period);
+        }
+        out.u64(u64::from(self.update_cadence.eval_interval));
+        out.u64(u64::from(self.update_cadence.phase_offset));
+        out.flag(self.update_cadence.offscreen);
+        out.u64(self.uro_tick);
+        out.u64(self.uro_skipped_pose_evals);
+        out.duration(self.uro_accumulated_delta);
+        out.option(self.pending_inertialize_cut, |o, h| o.f32(h));
+        out.u64(self.notify_config_rev);
+        match self.transition_blend_mode {
+            TransitionBlendMode::CrossFade => out.tag(0),
+            TransitionBlendMode::Inertialize { halflife_secs } => {
+                out.tag(1);
+                out.f32(halflife_secs);
+            }
+        }
+        self.inertializer.encode(out);
+        #[cfg(feature = "skeletal-3d")]
+        {
+            out.len_prefix(self.skeletal_scalars.len());
+            for &scalar in &self.skeletal_scalars {
+                out.f32(scalar);
+            }
+        }
+        let mut notify_prop: Vec<_> = self
+            .notify_windows
+            .iter()
+            .map(|(h, (rev, windows))| {
+                out.entry_bytes(|entry| {
+                    crate::checkpoint::clip(w, *h, entry);
+                    entry.u64(*rev);
+                    entry.len_prefix(windows.len());
+                    for win in windows {
+                        entry.text(&win.name);
+                        entry.duration(win.start);
+                        entry.duration(win.end);
+                    }
+                })
+            })
+            .collect();
+        notify_prop.sort_unstable();
+        out.len_prefix(notify_prop.len());
+        for entry in notify_prop {
+            out.bytes(&entry);
+        }
+        #[cfg(feature = "skeletal-3d")]
+        {
+            let mut notify_skel: Vec<_> = self
+                .skeletal_notify_windows
+                .iter()
+                .map(|(h, (rev, windows))| {
+                    out.entry_bytes(|entry| {
+                        crate::checkpoint::skeletal_clip(w, *h, entry);
+                        entry.u64(*rev);
+                        entry.len_prefix(windows.len());
+                        for win in windows {
+                            entry.text(&win.name);
+                            entry.duration(win.start);
+                            entry.duration(win.end);
+                        }
+                    })
+                })
+                .collect();
+            notify_skel.sort_unstable();
+            out.len_prefix(notify_skel.len());
+            for entry in notify_skel {
+                out.bytes(&entry);
+            }
+        }
+        out.len_prefix(self.active_notify_windows.len());
+        for (key, active) in &self.active_notify_windows {
+            out.len_prefix(key.slot);
+            out.tag(key.play_id_clock);
+            out.u64(key.play_id_seq);
+            out.u64(key.config_rev);
+            out.len_prefix(key.window_index);
+            out.text(&active.name);
+            out.duration(active.start);
+            out.duration(active.end);
+            out.duration(active.last_clip_time);
         }
         let mut overlays: Vec<_> = self
             .marker_overlays
@@ -205,6 +360,19 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
                     } => {
                         out.tag(1);
                         crate::checkpoint::clip(w, *handle, out);
+                        out.tag(play_id.0 as u8);
+                        out.u64(play_id.1);
+                        out.duration(*elapsed);
+                    }
+                    #[cfg(feature = "skeletal-3d")]
+                    NodeState::SkeletalClip {
+                        handle,
+                        play_id,
+                        elapsed,
+                        ..
+                    } => {
+                        out.tag(5);
+                        crate::checkpoint::skeletal_clip(w, *handle, out);
                         out.tag(play_id.0 as u8);
                         out.u64(play_id.1);
                         out.duration(*elapsed);

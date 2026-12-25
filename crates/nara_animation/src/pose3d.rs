@@ -444,6 +444,10 @@ impl Default for BoneSocket {
 }
 
 /// World-space Verlet secondary motion layered over the post-IK pose.
+///
+/// Secondary spring integration runs in the presentation `PostUpdate` layer (`VirtualTime`) and
+/// its internal particle velocity history is intentionally excluded from `FixedCheckpoint`
+/// rollback snapshots.
 #[derive(Component, Clone, Debug, PartialEq, Schema)]
 #[schema(
     id = "nara.SpringBone3d",
@@ -502,6 +506,9 @@ impl Default for SpringBone3d {
 
 /// A solid shape in the collider entity's local space. Parent scale and shear expand the
 /// radius conservatively. Colliders are sampled from the animated pose before springs run.
+///
+/// `InsideSphere`, `InsideCapsule`, and `Plane` implement VRM 1.0 extended spring colliders
+/// and map 1:1 to `afterpose::spring_bone::ColliderShape`.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
 #[schema(id = "nara.SpringCollider3d", version = 1, group = "Gameplay")]
 #[require(Transform)]
@@ -510,4 +517,345 @@ pub enum SpringCollider3d {
     Sphere { offset: Vec3, radius: f32 },
     #[schema(discriminant = 1)]
     Capsule { start: Vec3, end: Vec3, radius: f32 },
+    #[schema(discriminant = 2)]
+    InsideSphere { offset: Vec3, radius: f32 },
+    #[schema(discriminant = 3)]
+    InsideCapsule { start: Vec3, end: Vec3, radius: f32 },
+    #[schema(discriminant = 4)]
+    Plane { offset: Vec3, normal: Vec3 },
+}
+
+impl SpringCollider3d {
+    /// Converts this component into an `afterpose::spring_bone::ColliderShape`.
+    #[must_use]
+    pub const fn to_afterpose_shape(self) -> afterpose::spring_bone::ColliderShape {
+        match self {
+            Self::Sphere { offset, radius } => afterpose::spring_bone::ColliderShape::Sphere {
+                offset,
+                radius,
+                inside: false,
+            },
+            Self::Capsule { start, end, radius } => {
+                afterpose::spring_bone::ColliderShape::Capsule {
+                    head: start,
+                    tail: end,
+                    radius,
+                    inside: false,
+                }
+            }
+            Self::InsideSphere { offset, radius } => {
+                afterpose::spring_bone::ColliderShape::Sphere {
+                    offset,
+                    radius,
+                    inside: true,
+                }
+            }
+            Self::InsideCapsule { start, end, radius } => {
+                afterpose::spring_bone::ColliderShape::Capsule {
+                    head: start,
+                    tail: end,
+                    radius,
+                    inside: true,
+                }
+            }
+            Self::Plane { offset, normal } => {
+                afterpose::spring_bone::ColliderShape::HalfSpacePlane { offset, normal }
+            }
+        }
+    }
+}
+
+/// Rule kind for [`NodeConstraint3d`], matching VRM 1.0 `VRMC_node_constraint` and
+/// `afterpose::constraint::ConstraintKind` 1:1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, SchemaValue)]
+pub enum NodeConstraintKind3d {
+    #[schema(discriminant = 0)]
+    Roll { axis: Vec3 },
+    #[schema(discriminant = 1)]
+    Aim { axis: Vec3 },
+    #[schema(discriminant = 2)]
+    #[default]
+    Rotation,
+}
+
+impl NodeConstraintKind3d {
+    /// Converts into `afterpose::constraint::ConstraintKind`.
+    #[must_use]
+    pub const fn to_afterpose(self) -> afterpose::constraint::ConstraintKind {
+        match self {
+            Self::Roll { axis } => afterpose::constraint::ConstraintKind::Roll { axis },
+            Self::Aim { axis } => afterpose::constraint::ConstraintKind::Aim { axis },
+            Self::Rotation => afterpose::constraint::ConstraintKind::Rotation,
+        }
+    }
+}
+
+/// Evaluates a VRM 1.0 node constraint (`Roll`, `Aim`, or `Rotation`) through
+/// `afterpose::constraint::apply_node_constraints`.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
+#[schema(
+    id = "nara.NodeConstraint3d",
+    version = 1,
+    group = "Gameplay",
+    default,
+    authoring_initial
+)]
+pub struct NodeConstraint3d {
+    pub source: PoseEntity3d,
+    pub destination: PoseEntity3d,
+    pub kind: NodeConstraintKind3d,
+    pub weight: f32,
+    pub enabled: bool,
+}
+
+impl NodeConstraint3d {
+    #[must_use]
+    pub fn roll(
+        source: impl Into<PoseEntity3d>,
+        destination: impl Into<PoseEntity3d>,
+        axis: Vec3,
+        weight: f32,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            destination: destination.into(),
+            kind: NodeConstraintKind3d::Roll { axis },
+            weight,
+            enabled: true,
+        }
+    }
+
+    #[must_use]
+    pub fn aim(
+        source: impl Into<PoseEntity3d>,
+        destination: impl Into<PoseEntity3d>,
+        axis: Vec3,
+        weight: f32,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            destination: destination.into(),
+            kind: NodeConstraintKind3d::Aim { axis },
+            weight,
+            enabled: true,
+        }
+    }
+
+    #[must_use]
+    pub fn rotation(
+        source: impl Into<PoseEntity3d>,
+        destination: impl Into<PoseEntity3d>,
+        weight: f32,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            destination: destination.into(),
+            kind: NodeConstraintKind3d::Rotation,
+            weight,
+            enabled: true,
+        }
+    }
+}
+
+impl Default for NodeConstraint3d {
+    fn default() -> Self {
+        Self {
+            source: PoseEntity3d::default(),
+            destination: PoseEntity3d::default(),
+            kind: NodeConstraintKind3d::Rotation,
+            weight: 1.0,
+            enabled: true,
+        }
+    }
+}
+
+/// Deterministic locomotion orientation warping and traversal root warping backed by
+/// `afterpose::warping`.
+#[derive(Component, Clone, Debug, PartialEq, Schema)]
+#[schema(
+    id = "nara.MotionWarp3d",
+    version = 1,
+    group = "Gameplay",
+    default,
+    authoring_initial
+)]
+pub struct MotionWarp3d {
+    /// Lower-body pelvis joint for orientation warping (optional).
+    pub pelvis: PoseEntity3d,
+    /// Strict descendants from pelvis toward chest/head receiving counter-rotation.
+    pub spine: Vec<PoseEntity3d>,
+    /// Authored clip forward direction in world space for orientation warping.
+    pub forward_ws: Vec3,
+    /// Desired horizontal world velocity for orientation warping.
+    pub velocity_ws: Vec3,
+    /// Maximum orientation warp yaw in radians, clamped to `[0, PI]`.
+    pub max_yaw_rad: f32,
+    /// Eased orientation warp blend weight in `[0, 1]`.
+    pub orientation_alpha: f32,
+    /// Root traversal warp window start (seconds or normalized phase).
+    pub window_start: f32,
+    /// Root traversal warp window end (must exceed `window_start`).
+    pub window_end: f32,
+    /// Current clip time/phase for root traversal warping.
+    pub current_time: f32,
+    /// Unwarped authored root translation at `window_end`.
+    pub authored_end_translation: Vec3,
+    /// Unwarped authored root rotation at `window_end`.
+    pub authored_end_rotation: Quat,
+    /// World-space landing position target at `window_end`.
+    pub target_position: Vec3,
+    /// World-space landing yaw in radians at `window_end`.
+    pub target_yaw_rad: f32,
+    /// Apply root traversal warping to the owner entity's `Transform`.
+    pub warp_root: bool,
+    pub enabled: bool,
+}
+
+impl MotionWarp3d {
+    /// Creates an orientation-warp component turning `pelvis` toward travel while counter-rotating `spine`.
+    #[must_use]
+    pub fn orientation(
+        pelvis: impl Into<PoseEntity3d>,
+        spine: impl IntoIterator<Item = Entity>,
+        max_yaw_rad: f32,
+    ) -> Self {
+        Self {
+            pelvis: pelvis.into(),
+            spine: spine.into_iter().map(Into::into).collect(),
+            max_yaw_rad,
+            orientation_alpha: 1.0,
+            ..Self::default()
+        }
+    }
+
+    /// Creates a traversal root-warp component easing the entity's root toward `(target_position, target_yaw_rad)`.
+    #[must_use]
+    pub fn traversal(
+        window_start: f32,
+        window_end: f32,
+        authored_end: Transform,
+        target_position: Vec3,
+        target_yaw_rad: f32,
+    ) -> Self {
+        Self {
+            window_start,
+            window_end,
+            current_time: window_start,
+            authored_end_translation: authored_end.translation,
+            authored_end_rotation: authored_end.orientation(),
+            target_position,
+            target_yaw_rad,
+            warp_root: true,
+            ..Self::default()
+        }
+    }
+
+    /// Builds an `afterpose::warping::MotionWarpConfig` for root traversal warping.
+    #[must_use]
+    pub fn to_afterpose_root_config(&self) -> afterpose::warping::MotionWarpConfig {
+        afterpose::warping::MotionWarpConfig {
+            window: afterpose::warping::MotionWarpWindow {
+                start: self.window_start,
+                end: self.window_end,
+            },
+            authored_end: afterpose::Transform::new(
+                self.authored_end_translation,
+                self.authored_end_rotation,
+                Vec3::ONE,
+            ),
+            target: afterpose::warping::MotionWarpTarget {
+                position_ws: self.target_position,
+                yaw: afterpose::Radians::from_radians(self.target_yaw_rad),
+            },
+        }
+    }
+}
+
+impl Default for MotionWarp3d {
+    fn default() -> Self {
+        Self {
+            pelvis: PoseEntity3d::default(),
+            spine: Vec::new(),
+            forward_ws: Vec3::NEG_Z,
+            velocity_ws: Vec3::ZERO,
+            max_yaw_rad: FRAC_PI_2,
+            orientation_alpha: 0.0,
+            window_start: 0.0,
+            window_end: 1.0,
+            current_time: 0.0,
+            authored_end_translation: Vec3::ZERO,
+            authored_end_rotation: Quat::IDENTITY,
+            target_position: Vec3::ZERO,
+            target_yaw_rad: 0.0,
+            warp_root: false,
+            enabled: true,
+        }
+    }
+}
+
+/// Queued world-space angular impact kick consumed by [`HitReaction3d`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, SchemaValue)]
+pub struct HitImpulse3d {
+    pub bone: PoseEntity3d,
+    pub angular_velocity_ws: Vec3,
+}
+
+/// Deterministic spring-damped hit recoil layered over animation via `afterpose::hit_reaction`.
+///
+/// Hit recoil integration runs in the presentation `PostUpdate` layer (`VirtualTime`) and its
+/// internal spring recoil state is intentionally excluded from `FixedCheckpoint` rollback snapshots.
+#[derive(Component, Clone, Debug, PartialEq, Schema)]
+#[schema(
+    id = "nara.HitReaction3d",
+    version = 1,
+    group = "Gameplay",
+    default,
+    authoring_initial
+)]
+pub struct HitReaction3d {
+    /// Skeleton joints participating in hit recoil propagation (parent before child).
+    pub joints: Vec<PoseEntity3d>,
+    /// Falloff weights toward ancestors (parent first).
+    pub ancestor_weights: Vec<f32>,
+    /// Falloff weights toward descendants (children first).
+    pub descendant_weights: Vec<f32>,
+    /// Maximum per-joint recoil angle in radians, clamped to `[0, PI]`.
+    pub max_angle_rad: f32,
+    /// Critical spring half-life in seconds.
+    pub halflife: f32,
+    /// Impulses queued since the previous pose tick.
+    pub pending_impulses: Vec<HitImpulse3d>,
+    pub enabled: bool,
+}
+
+impl HitReaction3d {
+    #[must_use]
+    pub fn new(joints: impl IntoIterator<Item = Entity>) -> Self {
+        Self {
+            joints: joints.into_iter().map(Into::into).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Queues a world-space angular recoil kick on `bone`.
+    pub fn apply_impulse(&mut self, bone: impl Into<PoseEntity3d>, angular_velocity_ws: Vec3) {
+        self.pending_impulses.push(HitImpulse3d {
+            bone: bone.into(),
+            angular_velocity_ws,
+        });
+    }
+}
+
+impl Default for HitReaction3d {
+    fn default() -> Self {
+        Self {
+            joints: Vec::new(),
+            ancestor_weights: vec![0.5, 0.25],
+            descendant_weights: vec![0.25],
+            max_angle_rad: 30.0_f32.to_radians(),
+            halflife: 0.1,
+            pending_impulses: Vec::new(),
+            enabled: true,
+        }
+    }
 }
