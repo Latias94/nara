@@ -146,6 +146,33 @@ impl<C> ClipNode<C> {
         self.mode = Some(mode);
         self
     }
+
+    #[must_use]
+    pub const fn with_speed(mut self, speed: f32) -> Self {
+        self.speed = speed;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_mirror(mut self, mirror: bool) -> Self {
+        self.mirror = mirror;
+        self
+    }
+}
+
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+impl ClipNode<super::GraphClipHandle> {
+    /// Builds a graph clip node referencing a compressed `prepose` [`crate::SkeletalClipAsset`].
+    #[must_use]
+    pub const fn skeletal(clip: Handle<crate::SkeletalClipAsset>) -> Self {
+        Self::new(super::GraphClipHandle::Skeletal(clip))
+    }
+
+    /// Builds a graph clip node referencing an `NPAN` [`PropertyAnimationClip`].
+    #[must_use]
+    pub const fn property(clip: Handle<PropertyAnimationClip>) -> Self {
+        Self::new(super::GraphClipHandle::Property(clip))
+    }
 }
 
 #[derive(Clone, Debug)]

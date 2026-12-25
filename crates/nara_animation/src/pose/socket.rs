@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nara_core::Vec3;
+use nara_core::{Affine3A, Mat3, Quat, Vec3, try_decompose_affine_trs};
 use nara_ecs::{
     DetectChanges, DetectChangesMut, Disabled, Entity, World, bevy_ecs::change_detection::Tick,
     error::BevyError,
@@ -12,9 +12,50 @@ use nara_scene::spatial::{
 
 use crate::{MeshSkin3d, ModelInstance3d};
 
-use super::{PoseState, hierarchy_into, hierarchy_path, math, parent_affine};
+use super::{PoseState, hierarchy_into, hierarchy_path, parent_affine};
 
 use crate::{BoneSocket, BoneSocketTarget};
+
+pub(super) fn invertible(affine: Affine3A) -> bool {
+    affine.is_finite() && affine.as_daffine3().matrix3.determinant() != 0.0
+}
+
+pub(super) fn extract_rotation(affine: Affine3A) -> Option<Quat> {
+    if let Some((_, rotation, _)) = try_decompose_affine_trs(affine) {
+        return Some(rotation);
+    }
+    if !invertible(affine) {
+        return None;
+    }
+    let basis = affine.as_daffine3().matrix3;
+    let mut x = basis.x_axis.try_normalize()?;
+    if basis.determinant() < 0.0 {
+        x = -x;
+    }
+    let y = (basis.y_axis - x * x.dot(basis.y_axis)).try_normalize()?;
+    let z = x.cross(y);
+    Some(Quat::from_mat3(&Mat3::from_cols(x.as_vec3(), y.as_vec3(), z.as_vec3())).normalize())
+}
+
+fn local_transform_from_affine(affine: Affine3A) -> Option<Transform> {
+    if let Some(transform) = Transform::try_from_affine(affine) {
+        return Some(transform);
+    }
+    let rotation = extract_rotation(affine)?;
+    let basis = Mat3::from_quat(rotation).as_dmat3();
+    let matrix = affine.as_daffine3().matrix3;
+    let scale = Vec3::new(
+        basis.x_axis.dot(matrix.x_axis) as f32,
+        basis.y_axis.dot(matrix.y_axis) as f32,
+        basis.z_axis.dot(matrix.z_axis) as f32,
+    );
+    let transform = Transform {
+        translation: affine.translation.into(),
+        rotation,
+        scale,
+    };
+    transform.affine().is_finite().then_some(transform)
+}
 
 pub(super) fn owns_pose(world: &World, entity: Entity) -> bool {
     world.get::<BoneSocket>(entity).is_some() && world.get::<Disabled>(entity).is_none()
@@ -150,15 +191,6 @@ pub(super) fn double_trs(local: Transform) -> DAffine3 {
     )
 }
 
-pub(super) fn precise_local_affine(world: &World, entity: Entity) -> Option<DAffine3> {
-    let local = *world.get::<Transform>(entity)?;
-    Some(
-        world
-            .get::<SpatialAffineOverride>(entity)
-            .map_or_else(|| double_trs(local), |exact| exact.0),
-    )
-}
-
 pub(super) fn affine_in_path(world: &World, path: &[Entity]) -> DAffine3 {
     let mut pose = None;
     for (index, &node) in path.iter().enumerate().rev() {
@@ -230,16 +262,16 @@ pub(super) fn sync_socket(
         let published = world.get::<GlobalTransform>(joint)?.affine();
         let mut bone = world_affine(world, joint, &mut Vec::new())?;
         let parent = parent_affine(world, entity)?;
-        if !math::invertible(parent) || !socket.local_offset.rotation.is_finite() {
+        if !invertible(parent) || !socket.local_offset.rotation.is_finite() {
             return None;
         }
         if !socket.inherit_scale {
-            let rotation = math::rotation(published)?.as_dquat().normalize();
+            let rotation = extract_rotation(published)?.as_dquat().normalize();
             bone = DAffine3::from_rotation_translation(rotation, bone.translation);
         }
         let desired_world = bone * double_trs(socket.local_offset);
         let exact = parent.as_daffine3().inverse() * desired_world;
-        let local = math::local_transform(exact.as_affine3a())?;
+        let local = local_transform_from_affine(exact.as_affine3a())?;
         Some((local, SpatialAffineOverride(exact)))
     });
     let hide = solved.is_none()

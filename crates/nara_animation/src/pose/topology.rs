@@ -12,7 +12,10 @@ use nara_scene::{
     spatial::{ChildOf, GlobalTransform, Transform},
 };
 
-use crate::{BoneSocket, FabrikIk3d, LookAtIk3d, MeshSkin3d, ModelInstance3d, TwoBoneIk3d};
+use crate::{
+    BoneSocket, FabrikIk3d, HitReaction3d, LookAtIk3d, MeshSkin3d, ModelInstance3d, MotionWarp3d,
+    NodeConstraint3d, TwoBoneIk3d,
+};
 
 #[derive(Resource, Default)]
 pub(super) struct StructureChanged(bool);
@@ -27,6 +30,9 @@ pub(super) fn observe(world: &mut World) {
         world.register_component::<LookAtIk3d>(),
         world.register_component::<TwoBoneIk3d>(),
         world.register_component::<FabrikIk3d>(),
+        world.register_component::<NodeConstraint3d>(),
+        world.register_component::<MotionWarp3d>(),
+        world.register_component::<HitReaction3d>(),
         world.register_component::<MeshSkin3d>(),
         world.register_component::<ModelInstance3d>(),
         world.register_component::<EntityIdentity>(),
@@ -58,6 +64,9 @@ type ChangedInputs = (
         Changed<LookAtIk3d>,
         Changed<TwoBoneIk3d>,
         Changed<FabrikIk3d>,
+        Changed<NodeConstraint3d>,
+        Changed<MotionWarp3d>,
+        Changed<HitReaction3d>,
         Changed<MeshSkin3d>,
         Changed<ModelInstance3d>,
         Changed<EntityIdentity>,

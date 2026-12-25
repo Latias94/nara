@@ -37,6 +37,33 @@ pub(crate) fn clip(world: &World, handle: Handle<PropertyAnimationClip>, out: &m
     );
 }
 
+#[cfg(feature = "skeletal-3d")]
+pub(crate) fn skeletal_clip(
+    world: &World,
+    handle: Handle<crate::SkeletalClipAsset>,
+    out: &mut FixedBytes<'_>,
+) {
+    asset(world, handle, out);
+    out.option(
+        world
+            .get_resource::<Assets<crate::SkeletalClipAsset>>()
+            .and_then(|a| a.get(handle)),
+        |out, clip| {
+            out.cached_asset_bytes(key(world, handle), |out| {
+                out.bytes(clip.as_bytes());
+                out.len_prefix(clip.joint_names().len());
+                for name in clip.joint_names() {
+                    out.text(name);
+                }
+                out.len_prefix(clip.scalar_names().len());
+                for name in clip.scalar_names() {
+                    out.text(name);
+                }
+            });
+        },
+    );
+}
+
 pub(crate) fn targets(world: &World, owner: Entity, entities: &mut Vec<Entity>) {
     if let Some(targets) = world.get::<AnimationTargetEntities>(owner) {
         entities.extend(targets.0.values().copied());

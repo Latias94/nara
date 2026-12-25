@@ -3,33 +3,36 @@ use std::collections::{BTreeMap, BTreeSet};
 use nara_ecs::{Disabled as DisabledEntity, Entity, World, query_including_disabled};
 use nara_scene::spatial::{GlobalTransform, Transform};
 
+use super::afterpose_bridge::{fabrik, motion_warp, node_constraint, two_bone};
 use super::{
-    BoneSocket, FabrikIk3d, IkPole3d, LookAtIk3d, PoseConstraintStatus, TwoBoneIk3d, fabrik,
-    hierarchy_path, joint, socket, two_bone,
+    BoneSocket, FabrikIk3d, IkPole3d, LookAtIk3d, MotionWarp3d, NodeConstraint3d,
+    PoseConstraintStatus, TwoBoneIk3d, hierarchy_path, joint, socket,
 };
 
 pub(super) enum Operation {
     LookAt(LookAtIk3d),
     TwoBone(two_bone::ResolvedTwoBone),
     Fabrik(fabrik::ResolvedFabrik),
+    NodeConstraint(node_constraint::ResolvedNodeConstraint),
+    MotionWarp(motion_warp::ResolvedMotionWarp),
     Socket(Option<Entity>),
 }
 
 impl Operation {
-    fn writes(&self, owner: Entity) -> impl Iterator<Item = Entity> + '_ {
-        let (fixed, chain) = match self {
-            Self::LookAt(_) | Self::Socket(_) => ([Some(owner), None, None], &[][..]),
-            Self::TwoBone(solver) => (
-                [
-                    Some(solver.root),
-                    Some(solver.mid),
-                    solver.align_tip_rotation.map(|_| solver.tip),
-                ],
-                &[][..],
-            ),
-            Self::Fabrik(solver) => ([None; 3], solver.rotating_joints()),
-        };
-        fixed.into_iter().flatten().chain(chain.iter().copied())
+    fn writes(&self, owner: Entity) -> Vec<Entity> {
+        match self {
+            Self::LookAt(_) | Self::Socket(_) => vec![owner],
+            Self::TwoBone(solver) => {
+                let mut out = vec![solver.root, solver.mid];
+                if solver.align_tip_rotation.is_some() {
+                    out.push(solver.tip);
+                }
+                out
+            }
+            Self::Fabrik(solver) => solver.rotating_joints().to_vec(),
+            Self::NodeConstraint(constraint) => vec![constraint.destination],
+            Self::MotionWarp(warp) => warp.writes(),
+        }
     }
 }
 
@@ -78,6 +81,8 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
         nara_ecs::With<LookAtIk3d>,
         nara_ecs::With<TwoBoneIk3d>,
         nara_ecs::With<FabrikIk3d>,
+        nara_ecs::With<NodeConstraint3d>,
+        nara_ecs::With<MotionWarp3d>,
     )>;
     for entity in
         query_including_disabled::<Entity, (Constraint, nara_ecs::With<DisabledEntity>)>(world)
@@ -197,22 +202,49 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
         };
         admit(&mut candidates, &mut statuses, entity, assemble());
     }
+    for (entity, &constraint) in world.query::<(Entity, &NodeConstraint3d)>().iter(world) {
+        let assemble = || {
+            let (resolved, depth, inputs) =
+                node_constraint::ResolvedNodeConstraint::prepare(world, entity, constraint)?;
+            Ok(Candidate {
+                entity,
+                depth,
+                operation: Operation::NodeConstraint(resolved),
+                inputs,
+            })
+        };
+        admit(&mut candidates, &mut statuses, entity, assemble());
+    }
+    for (entity, warp) in world.query::<(Entity, &MotionWarp3d)>().iter(world) {
+        let assemble = || {
+            let (resolved, depth, inputs) =
+                motion_warp::ResolvedMotionWarp::prepare(world, entity, warp)?;
+            Ok(Candidate {
+                entity,
+                depth,
+                operation: Operation::MotionWarp(resolved),
+                inputs,
+            })
+        };
+        admit(&mut candidates, &mut statuses, entity, assemble());
+    }
+
     // Resolve write ownership before data dependencies. A shallower chain keeps its joints even
     // if a target dependency moves it later in the execution order.
     candidates.sort_by_key(|candidate| (candidate.depth, candidate.entity));
     let mut producers = BTreeMap::new();
     let mut accepted = Vec::with_capacity(candidates.len());
     for candidate in candidates {
+        let writes = candidate.operation.writes(candidate.entity);
         if !matches!(candidate.operation, Operation::Socket(_))
-            && candidate
-                .operation
-                .writes(candidate.entity)
-                .any(|joint| socket_entities.contains(&joint) || producers.contains_key(&joint))
+            && writes
+                .iter()
+                .any(|joint| socket_entities.contains(joint) || producers.contains_key(joint))
         {
             report(&mut statuses, candidate.entity, WriteConflict);
             continue;
         }
-        for joint in candidate.operation.writes(candidate.entity) {
+        for joint in writes {
             producers.insert(joint, accepted.len());
         }
         accepted.push(candidate);

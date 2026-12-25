@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 #[cfg(any(feature = "authoring", feature = "runtime"))]
 use nara_core::Vec2;
@@ -11,20 +14,21 @@ use super::{
 #[cfg(any(feature = "authoring", feature = "runtime"))]
 use super::{AnimCondition, AnimationNode, LayerWeight};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::graph) struct GraphData<C, S> {
     pub(in crate::graph) parameters: Vec<AnimParameter>,
     pub(in crate::graph) nodes: Vec<NodeEntry<C, S>>,
+    pub(in crate::graph) sync_groups: BTreeMap<usize, crate::graph::SyncGroupBinding>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::graph) struct NodeEntry<C, S> {
     pub(in crate::graph) kind: Node<C, S>,
     /// The first slot in this subtree. The node itself follows its children.
     pub(in crate::graph) start: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::graph) enum Node<C, S> {
     Clip(ClipNode<C>),
     Blend1D {
@@ -50,13 +54,13 @@ pub(in crate::graph) enum Node<C, S> {
     Machine(Machine),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::graph) enum Weight {
     Constant(f32),
     Parameter(usize),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::graph) struct State {
     pub(in crate::graph) name: String,
     pub(in crate::graph) node: usize,
@@ -64,7 +68,7 @@ pub(in crate::graph) struct State {
     pub(in crate::graph) on_exit: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::graph) struct Machine {
     pub(in crate::graph) initial: usize,
     pub(in crate::graph) states: Vec<State>,
@@ -72,7 +76,7 @@ pub(in crate::graph) struct Machine {
     pub(in crate::graph) transitions: Vec<Transition>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::graph) struct Transition {
     pub(in crate::graph) from: TransitionSource,
     pub(in crate::graph) to: usize,
@@ -81,7 +85,7 @@ pub(in crate::graph) struct Transition {
     pub(in crate::graph) crossfade: Duration,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::graph) struct Condition {
     pub(in crate::graph) parameter: usize,
     pub(in crate::graph) comparison: AnimComparison,
@@ -120,6 +124,7 @@ impl<C, S> GraphData<C, S> {
         let mut data = Self {
             parameters,
             nodes: Vec::new(),
+            sync_groups: BTreeMap::new(),
         };
         data.compile_node(root, 1, &clip, &space)?;
         data.validate(point_count)?;
@@ -138,6 +143,7 @@ impl<C, S> GraphData<C, S> {
                 .into_iter()
                 .map(|kind| NodeEntry { kind, start: 0 })
                 .collect(),
+            sync_groups: BTreeMap::new(),
         };
         data.validate(point_count)?;
         Ok(data)
@@ -556,6 +562,7 @@ impl<C, S> GraphData<C, S> {
         Ok(GraphData {
             parameters: self.parameters,
             nodes,
+            sync_groups: self.sync_groups,
         })
     }
 }

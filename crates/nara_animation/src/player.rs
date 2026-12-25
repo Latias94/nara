@@ -332,6 +332,12 @@ impl Plugin for AnimationPlugin {
         crate::events::register::<PropertyAnimationEvent>(app)?;
         crate::events::register::<AnimationEvent>(app)?;
         crate::events::register::<AnimationStateEvent>(app)?;
+        crate::events::register::<crate::graph::AnimNotifyStateEvent>(app)?;
+        #[cfg(feature = "skeletal-3d")]
+        {
+            app.init_resource::<Assets<crate::SkeletalClipAsset>>()?
+                .init_resource::<Assets<crate::PoseDatabaseAsset>>()?;
+        }
         AnimationGraphAssetLoader::register(app)?
             .init_resource::<PropertyAppliers>()?
             .init_resource::<crate::AnimationIds>()?
