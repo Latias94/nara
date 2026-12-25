@@ -667,10 +667,15 @@ pub(crate) fn texture_options(
     {
         return Err("texture strength must be one for this role");
     }
-    let uv_set = match binding.uv_set {
-        0 => TextureUvSet::Uv0,
-        1 => TextureUvSet::Uv1,
-        _ => return Err("only UV sets 0 and 1 are supported"),
+    let uv_set = if binding.role == Matcap {
+        // MatCap samples view-space normals rather than mesh UVs; ignore any authored texCoord.
+        TextureUvSet::Uv0
+    } else {
+        match binding.uv_set {
+            0 => TextureUvSet::Uv0,
+            1 => TextureUvSet::Uv1,
+            _ => return Err("only UV sets 0 and 1 are supported"),
+        }
     };
     let color = match binding.color_interpretation {
         ColorInterpretation::SrgbColor => ImageColorSpace::Srgb,

@@ -18,19 +18,23 @@ use nara_asset::{
 use nara_core::{EntityUuid, Quat, Vec3, Vec4};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 use nara_scene::spatial::{MorphWeights3d, Transform};
-use prepose::BulkTier;
+use prepose::{BulkTier, ValidationLimits as PreposeValidationLimits};
 use prepose_baozi::{
-    ClipDiagnostic, ClipDiagnosticKind, ClipExtractConfig, ExtractedSkeleton, PointerPolicy,
-    SkeletonConfig as PreposeSkeletonConfig, extract_clip as extract_prepose_clip,
+    ClipDiagnostic, ClipDiagnosticKind, ClipExtractConfig, ExtractedClip, ExtractedSkeleton,
+    PointerPolicy, ScalarChannelBinding, SkeletonConfig as PreposeSkeletonConfig,
+    TransformDecomposePolicy as PreposeTransformPolicy, extract_clip as extract_prepose_clip,
     extract_clips as extract_prepose_clips, extract_skeleton as extract_prepose_skeleton,
 };
 use prepose_cook::{
     AssetDiagnostic, AssetDiagnosticKind, BonePrecisionPreset, CookConfig, CookDiagnostic,
-    DatabaseBudget, DatabaseConfig, PrecisionOutcome, build_database, cook as cook_skeletal_clip,
-    diagnose_clip, plan_database_budget,
+    DatabaseBudget, DatabaseConfig, PrecisionOutcome, RawClip, RawKeyframeTrack, RawScalarTrack,
+    build_database, cook as cook_skeletal_clip, diagnose_clip, plan_database_budget,
 };
 
-use crate::{BaoziImportSettings, ModelImportAnimation, ModelImportWarning, geometry, preflight};
+use crate::{
+    BaoziImportSettings, ModelImportAnimation, ModelImportWarning, collect_baozi_diagnostics,
+    geometry, gltf_diagnostics, preflight,
+};
 
 #[derive(Debug, thiserror::Error)]
 enum AnimationError {
@@ -121,19 +125,26 @@ pub fn cook_pose_database(
     let settings = BaoziImportSettings::read(ctx)?;
     let (outcome, preflight) = preflight::inspect(bytes, ctx, &settings)?;
     preflight.check(&settings.compatibility)?;
-    let format = outcome.report.format.id;
+    let report = outcome.report;
+    let format = report.format.id;
     let mut warnings = Vec::new();
+    let vrm_lenient = outcome.vrm_lenient_fallback.is_some();
     if let Some(strict_error) = outcome.vrm_lenient_fallback {
         warnings.push(ModelImportWarning::VrmLenientFallback { strict_error });
     }
-    let prepared = geometry::prepare(outcome.report.scene, format, &mut warnings)?;
-    cook_pose_database_from_scene(&prepared.scene, ctx, budget, warnings)
+    collect_baozi_diagnostics(report.diagnostics, &mut warnings);
+    if format == "gltf" {
+        gltf_diagnostics::record_ignored_tangents(bytes, &report.scene, &mut warnings);
+    }
+    let prepared = geometry::prepare(report.scene, format, &mut warnings)?;
+    cook_pose_database_from_scene(&prepared.scene, ctx, budget, vrm_lenient, warnings)
 }
 
 pub(crate) fn cook_pose_database_from_scene(
     scene: &Scene,
     ctx: &ImportContext<'_>,
     budget: Option<PoseDatabaseBudget>,
+    lenient: bool,
     mut warnings: Vec<ModelImportWarning>,
 ) -> Result<CookedPoseDatabase, ImportError> {
     if scene.animations.is_empty() {
@@ -142,7 +153,7 @@ pub(crate) fn cook_pose_database_from_scene(
         ));
     }
     debug_assert_eq!(scene.space, baozi::SceneSpace::WGPU);
-    let pb_skeleton = extract_prepose_skeleton(scene, &PreposeSkeletonConfig::default())
+    let pb_skeleton = extract_prepose_skeleton(scene, &prepose_skeleton_config(lenient))
         .map_err(ImportError::adapter)?;
     for lossy in &pb_skeleton.lossy_transforms {
         warnings.push(ModelImportWarning::AnimationDiagnostic {
@@ -156,8 +167,13 @@ pub(crate) fn cook_pose_database_from_scene(
         });
     }
     let clip_cfg = skeletal_clip_extract_config();
-    let extracted_clips =
+    let mut extracted_clips =
         extract_prepose_clips(scene, &pb_skeleton, &clip_cfg).map_err(ImportError::adapter)?;
+    let morph_layout = CanonicalMorphLayout::from_scene(scene)?;
+    for clip in &mut extracted_clips {
+        morph_layout.remap_clip(clip)?;
+        normalize_raw_clip_sampling(&mut clip.raw);
+    }
     let cook_cfg = build_skeletal_cook_config(scene, &pb_skeleton);
 
     for clip in &extracted_clips {
@@ -200,7 +216,13 @@ pub(crate) fn cook_pose_database_from_scene(
         let clip_name = extracted_clips
             .get(clip_index)
             .and_then(|c| c.name.as_deref());
-        push_cook_diagnostics(clip_index, clip_name, diags, &mut warnings);
+        push_cook_diagnostics(
+            clip_index,
+            clip_name,
+            diags,
+            cook_cfg.rebase_extreme_translations,
+            &mut warnings,
+        );
     }
 
     let mut hot_clip_products = Vec::with_capacity(report.hot_clips.len());
@@ -251,12 +273,14 @@ pub(crate) fn cook_pose_database_from_scene(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encode(
     scene: &Scene,
     ctx: &ImportContext<'_>,
     nodes: &[ModelNode],
     instance_nodes: &[usize],
     bounds: &crate::bounds::ModelBounds,
+    lenient: bool,
     products: &mut Vec<ImportedProduct>,
     warnings: &mut Vec<ModelImportWarning>,
 ) -> Result<(Vec<ModelImportAnimation>, Vec<ModelTypedClip>), ImportError> {
@@ -273,7 +297,7 @@ pub(super) fn encode(
         !scene.animations.is_empty() && (!scene.skins.is_empty() || scene.vrm.is_some());
     let skeletal_context = if emit_skeletal {
         debug_assert_eq!(scene.space, baozi::SceneSpace::WGPU);
-        let pb_skeleton = extract_prepose_skeleton(scene, &PreposeSkeletonConfig::default())
+        let pb_skeleton = extract_prepose_skeleton(scene, &prepose_skeleton_config(lenient))
             .map_err(ImportError::adapter)?;
         for lossy in &pb_skeleton.lossy_transforms {
             warnings.push(ModelImportWarning::AnimationDiagnostic {
@@ -288,7 +312,8 @@ pub(super) fn encode(
         }
         let cook_cfg = build_skeletal_cook_config(scene, &pb_skeleton);
         let clip_cfg = skeletal_clip_extract_config();
-        Some((pb_skeleton, cook_cfg, clip_cfg))
+        let morph_layout = CanonicalMorphLayout::from_scene(scene)?;
+        Some((pb_skeleton, cook_cfg, clip_cfg, morph_layout))
     } else {
         None
     };
@@ -330,9 +355,11 @@ pub(super) fn encode(
             clip.duration as f32,
         )?;
 
-        if let Some((pb_skeleton, cook_cfg, clip_cfg)) = &skeletal_context {
-            let extracted = extract_prepose_clip(scene, pb_skeleton, id.index(), clip_cfg)
+        if let Some((pb_skeleton, cook_cfg, clip_cfg, morph_layout)) = &skeletal_context {
+            let mut extracted = extract_prepose_clip(scene, pb_skeleton, id.index(), clip_cfg)
                 .map_err(ImportError::adapter)?;
+            morph_layout.remap_clip(&mut extracted)?;
+            normalize_raw_clip_sampling(&mut extracted.raw);
             let diag_report = diagnose_clip(&pb_skeleton.raw, &extracted.raw);
             push_asset_diagnostics(
                 id.index(),
@@ -362,6 +389,7 @@ pub(super) fn encode(
                 id.index(),
                 clip.name.as_deref(),
                 &cook_report.diagnostics,
+                cook_cfg.rebase_extreme_translations,
                 warnings,
             );
 
@@ -390,6 +418,284 @@ pub(super) fn encode(
     }
 
     Ok((animations, typed_clips))
+}
+
+fn prepose_skeleton_config(lenient: bool) -> PreposeSkeletonConfig {
+    let mut cfg = PreposeSkeletonConfig::default();
+    if lenient {
+        cfg.transform_policy = PreposeTransformPolicy::Lossy {
+            max_reconstruction_error: Some(1e-3),
+        };
+    }
+    cfg
+}
+
+/// Deterministic per-model morph scalar slot table in `(instance_index, target_index)` order so
+/// every `PCLIP` and `PDB0` clip in a model assigns identical Section `[6]` curve indices across
+/// multi-mesh morph instances regardless of per-clip channel ordering or omitted channels.
+struct CanonicalMorphLayout {
+    slot_of: HashMap<(MeshInstanceId, u32), usize>,
+    rest_weights: Vec<f32>,
+}
+
+impl CanonicalMorphLayout {
+    fn from_scene(scene: &Scene) -> Result<Self, ImportError> {
+        let mut slot_of = HashMap::new();
+        let mut rest_weights = Vec::new();
+        for (instance_idx, instance) in scene.mesh_instances.iter().enumerate() {
+            let instance_id =
+                MeshInstanceId::new(u32::try_from(instance_idx).map_err(ImportError::adapter)?);
+            let mesh = &scene[instance.mesh];
+            let target_count = mesh
+                .morph_targets
+                .len()
+                .max(mesh.default_morph_weights.len())
+                .max(instance.morph_weights.as_ref().map_or(0, Vec::len));
+            for target in 0..target_count {
+                let target_index = u32::try_from(target).map_err(ImportError::adapter)?;
+                let slot = rest_weights.len();
+                let rest = instance
+                    .morph_weights
+                    .as_deref()
+                    .and_then(|weights| weights.get(target).copied())
+                    .or_else(|| mesh.default_morph_weights.get(target).copied())
+                    .unwrap_or(0.0);
+                slot_of.insert((instance_id, target_index), slot);
+                rest_weights.push(rest);
+            }
+        }
+        let max_scalars = usize::from(PreposeValidationLimits::default().max_scalars);
+        if rest_weights.len() > max_scalars {
+            return Err(ImportError::adapter(format!(
+                "model morph target count {} exceeds PCLIP scalar track limit {max_scalars}",
+                rest_weights.len()
+            )));
+        }
+        Ok(Self {
+            slot_of,
+            rest_weights,
+        })
+    }
+
+    fn remap_clip(&self, clip: &mut ExtractedClip) -> Result<(), ImportError> {
+        if self.rest_weights.is_empty() && clip.scalar_bindings.is_empty() {
+            return Ok(());
+        }
+        if clip.raw.scalars.len() != clip.scalar_bindings.len() {
+            return Err(ImportError::adapter(
+                "extracted clip scalar track count does not match scalar_bindings length",
+            ));
+        }
+        let mut remapped: Vec<Option<RawScalarTrack>> = vec![None; self.rest_weights.len()];
+        let extracted_scalars = std::mem::take(&mut clip.raw.scalars);
+        let extracted_bindings = std::mem::take(&mut clip.scalar_bindings);
+        for (binding, track) in extracted_bindings.into_iter().zip(extracted_scalars) {
+            let ScalarChannelBinding::MorphWeight {
+                instance,
+                target_index,
+            } = binding;
+            let &slot = self.slot_of.get(&(instance, target_index)).ok_or_else(|| {
+                ImportError::adapter(format!(
+                    "morph scalar binding ({instance}, target {target_index}) missing from canonical model morph layout"
+                ))
+            })?;
+            if remapped[slot].replace(track).is_some() {
+                return Err(ImportError::adapter(format!(
+                    "duplicate morph scalar binding for ({instance}, target {target_index})"
+                )));
+            }
+        }
+        clip.raw.scalars = remapped
+            .into_iter()
+            .zip(&self.rest_weights)
+            .map(|(track, &rest)| {
+                track.unwrap_or(RawScalarTrack {
+                    values: RawKeyframeTrack::Uniform(vec![rest]),
+                    error_tolerance: None,
+                    per_interval_step: None,
+                })
+            })
+            .collect();
+        Ok(())
+    }
+}
+
+const GRID_SNAP_TOLERANCE_SEC: f64 = 1e-5;
+
+/// Normalizes a `RawClip`'s rational sample rate, snaps `f32`-widened timestamps within `1e-5` s
+/// onto exact uniform-grid instants, and ensures the final grid frame covers `>= max_sparse_time`
+/// so `prepose-cook`'s uniform resampler never truncates `STEP` final keys or collapses short clips.
+fn normalize_raw_clip_sampling(raw: &mut RawClip) {
+    let max_sparse = max_sparse_timestamp(raw);
+    let max_time = max_sparse.max(raw.duration_sec.unwrap_or(0.0));
+    if !max_time.is_finite() || max_time <= 0.0 {
+        return;
+    }
+
+    let (num, den) = choose_sample_rate(max_time, raw.sample_rate_num, raw.sample_rate_den);
+    raw.sample_rate_num = num;
+    raw.sample_rate_den = den;
+
+    snap_clip_sparse_timestamps(raw, num, den);
+
+    let snapped_max_sparse = max_sparse_timestamp(raw);
+    let rate = f64::from(num) / f64::from(den);
+    if let Some(duration) = &mut raw.duration_sec {
+        let k = (*duration * rate).round();
+        let grid_t = exact_frame_time(k, num, den);
+        if (*duration - grid_t).abs() <= GRID_SNAP_TOLERANCE_SEC {
+            *duration = grid_t;
+        }
+    }
+
+    if snapped_max_sparse > 0.0 {
+        let effective_duration = raw.duration_sec.unwrap_or(0.0).max(snapped_max_sparse);
+        let rounded_last = (effective_duration * rate).round() as usize;
+        if rounded_last == 0 || exact_frame_time(rounded_last as f64, num, den) < snapped_max_sparse
+        {
+            let mut ceil_last = (snapped_max_sparse * rate).ceil().max(1.0) as usize;
+            while exact_frame_time(ceil_last as f64, num, den) < snapped_max_sparse {
+                ceil_last += 1;
+            }
+            let max_last = PreposeValidationLimits::default()
+                .max_frames
+                .saturating_sub(1) as usize;
+            let final_last = ceil_last.min(max_last);
+            raw.duration_sec = Some(exact_frame_time(final_last as f64, num, den));
+        }
+    }
+}
+
+/// Computes the exact IEEE-754 frame instant matching `prepose-cook::preprocess::frame_time`.
+fn exact_frame_time(frame: f64, num: u32, den: u32) -> f64 {
+    (frame * f64::from(den)) / f64::from(num)
+}
+
+fn choose_sample_rate(max_time: f64, default_num: u32, default_den: u32) -> (u32, u32) {
+    let max_last = f64::from(
+        PreposeValidationLimits::default()
+            .max_frames
+            .saturating_sub(1),
+    );
+    let default_rate = f64::from(default_num) / f64::from(default_den);
+    if max_time >= 1.0 / default_rate {
+        if aligns_to_grid(max_time, default_num, default_den) {
+            return (default_num, default_den);
+        }
+        for &(num, den) in &[(60_u32, 1_u32), (120_u32, 1_u32)] {
+            let rate = f64::from(num) / f64::from(den);
+            if max_time * rate <= max_last && aligns_to_grid(max_time, num, den) {
+                return (num, den);
+            }
+        }
+        return (default_num, default_den);
+    }
+
+    // Short clip (`0 < max_time < 1 / default_rate`): prefer a standard rate if it aligns
+    // cleanly with at least 2 frames; otherwise derive an exact rational rate so frame 1 lands
+    // directly on `max_time`.
+    for &(num, den) in &[(30_u32, 1_u32), (60_u32, 1_u32), (120_u32, 1_u32)] {
+        let rate = f64::from(num) / f64::from(den);
+        if (max_time * rate).round() >= 1.0 && aligns_to_grid(max_time, num, den) {
+            return (num, den);
+        }
+    }
+
+    let us = (max_time * 1_000_000.0).round();
+    if us >= 1.0 && us <= f64::from(u32::MAX) {
+        let den_u64 = us as u64;
+        let g = gcd_u64(1_000_000, den_u64);
+        let num = (1_000_000 / g) as u32;
+        let den = (den_u64 / g) as u32;
+        if num > 0 && den > 0 {
+            return (num, den);
+        }
+    }
+
+    let num = (1.0 / max_time).ceil().clamp(30.0, 1_000_000.0) as u32;
+    (num, 1)
+}
+
+fn aligns_to_grid(time: f64, num: u32, den: u32) -> bool {
+    let rate = f64::from(num) / f64::from(den);
+    let k = (time * rate).round();
+    (time - exact_frame_time(k, num, den)).abs() <= GRID_SNAP_TOLERANCE_SEC
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn max_sparse_timestamp(raw: &RawClip) -> f64 {
+    fn track_max<T>(track: &RawKeyframeTrack<T>) -> f64 {
+        match track {
+            RawKeyframeTrack::Sparse { times_sec, .. } => times_sec.last().copied().unwrap_or(0.0),
+            RawKeyframeTrack::Uniform(_) => 0.0,
+        }
+    }
+    let mut max_t = 0.0_f64;
+    for joint in &raw.joints {
+        if let Some(t) = &joint.rotation {
+            max_t = max_t.max(track_max(t));
+        }
+        if let Some(t) = &joint.translation {
+            max_t = max_t.max(track_max(t));
+        }
+        if let Some(t) = &joint.scale {
+            max_t = max_t.max(track_max(t));
+        }
+    }
+    if let Some(root) = &raw.root_motion {
+        max_t = max_t.max(track_max(&root.translations));
+        max_t = max_t.max(track_max(&root.rotations));
+    }
+    for scalar in &raw.scalars {
+        max_t = max_t.max(track_max(&scalar.values));
+    }
+    max_t
+}
+
+fn snap_clip_sparse_timestamps(raw: &mut RawClip, num: u32, den: u32) {
+    fn snap_track<T>(track: &mut RawKeyframeTrack<T>, num: u32, den: u32) {
+        if let RawKeyframeTrack::Sparse { times_sec, .. } = track {
+            let rate = f64::from(num) / f64::from(den);
+            let len = times_sec.len();
+            for i in 0..len {
+                let t = times_sec[i];
+                let grid_t = exact_frame_time((t * rate).round(), num, den);
+                if (t - grid_t).abs() <= GRID_SNAP_TOLERANCE_SEC {
+                    let after_prev = i == 0 || grid_t > times_sec[i - 1];
+                    let before_next = i + 1 == len || grid_t < times_sec[i + 1];
+                    if after_prev && before_next {
+                        times_sec[i] = grid_t;
+                    }
+                }
+            }
+        }
+    }
+    for joint in &mut raw.joints {
+        if let Some(t) = &mut joint.rotation {
+            snap_track(t, num, den);
+        }
+        if let Some(t) = &mut joint.translation {
+            snap_track(t, num, den);
+        }
+        if let Some(t) = &mut joint.scale {
+            snap_track(t, num, den);
+        }
+    }
+    if let Some(root) = &mut raw.root_motion {
+        snap_track(&mut root.translations, num, den);
+        snap_track(&mut root.rotations, num, den);
+    }
+    for scalar in &mut raw.scalars {
+        snap_track(&mut scalar.values, num, den);
+    }
 }
 
 fn skeletal_clip_extract_config() -> ClipExtractConfig {
@@ -524,6 +830,7 @@ fn push_cook_diagnostics(
     clip_index: usize,
     clip_name: Option<&str>,
     diagnostics: &[CookDiagnostic],
+    rebase_extreme_translations: bool,
     warnings: &mut Vec<ModelImportWarning>,
 ) {
     for diag in diagnostics {
@@ -536,12 +843,19 @@ fn push_cook_diagnostics(
                 joint,
                 distance_m,
                 origin,
-            } => (
-                "nara.model.skeletal_extreme_translation",
-                format!(
-                    "rebased extreme translation ({distance_m:.2} m from origin {origin:?}) on joint {joint:?}"
-                ),
-            ),
+            } => {
+                let rebased = rebase_extreme_translations && origin.iter().any(|&v| v != 0.0);
+                let message = if rebased {
+                    format!(
+                        "rebased extreme translation ({distance_m:.2} m from origin {origin:?}) on joint {joint:?}"
+                    )
+                } else {
+                    format!(
+                        "detected extreme root translation ({distance_m:.2} m) on joint {joint:?}"
+                    )
+                };
+                ("nara.model.skeletal_extreme_translation", message)
+            }
             CookDiagnostic::LoopEndRemoved => continue,
             other => (
                 "nara.model.skeletal_cook_diagnostic",
@@ -1538,6 +1852,636 @@ mod v03_tests {
                 .unwrap()
                 .clip_count(),
             2
+        );
+    }
+
+    fn two_key_skinned_glb(end_time: f32, interpolation: &str, end_y: f32) -> Vec<u8> {
+        let mut bin = Vec::new();
+        // View 0: POSITION (36 B)
+        for v in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            bin.extend(v.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 1: NORMAL (36 B)
+        for n in [[0.0_f32, 0.0, 1.0]; 3] {
+            bin.extend(n.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 2: JOINTS_0 (12 B)
+        bin.extend([0_u8, 0, 0, 0].repeat(3));
+        // View 3: WEIGHTS_0 (48 B)
+        for w in [[1.0_f32, 0.0, 0.0, 0.0]; 3] {
+            bin.extend(w.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 4: IBM (64 B)
+        bin.extend(
+            nara_core::Mat4::IDENTITY
+                .to_cols_array()
+                .into_iter()
+                .flat_map(f32::to_le_bytes),
+        );
+        // View 5: times (8 B)
+        for t in [0.0_f32, end_time] {
+            bin.extend(t.to_le_bytes());
+        }
+        // View 6: translations (24 B)
+        for p in [[0.0_f32, 0.0, 0.0], [0.0, end_y, 0.0]] {
+            bin.extend(p.into_iter().flat_map(f32::to_le_bytes));
+        }
+        assert_eq!(bin.len(), 228);
+
+        let json = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "scene":0,
+              "scenes":[{{"nodes":[0,1]}}],
+              "nodes":[
+                {{"name":"Mesh","mesh":0,"skin":0}},
+                {{"name":"Root","translation":[0,0,0]}}
+              ],
+              "skins":[{{"name":"Rig","joints":[1],"inverseBindMatrices":4}}],
+              "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}}}}]}}],
+              "animations":[{{
+                "name":"ShortClip",
+                "samplers":[{{"input":5,"output":6,"interpolation":"{interpolation}"}}],
+                "channels":[{{"sampler":0,"target":{{"node":1,"path":"translation"}}}}]
+              }}],
+              "buffers":[{{"byteLength":228}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":36,"byteLength":36}},
+                {{"buffer":0,"byteOffset":72,"byteLength":12,"byteStride":4}},
+                {{"buffer":0,"byteOffset":84,"byteLength":48}},
+                {{"buffer":0,"byteOffset":132,"byteLength":64}},
+                {{"buffer":0,"byteOffset":196,"byteLength":8}},
+                {{"buffer":0,"byteOffset":204,"byteLength":24}}
+              ],
+              "accessors":[
+                {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
+                {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"}},
+                {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}},
+                {{"bufferView":4,"componentType":5126,"count":1,"type":"MAT4"}},
+                {{"bufferView":5,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[{end_time}]}},
+                {{"bufferView":6,"componentType":5126,"count":2,"type":"VEC3"}}
+              ]
+            }}"#
+        );
+        glb(json.as_bytes(), bin)
+    }
+
+    #[test]
+    fn step_final_key_at_f32_point_one_sec_is_not_truncated_by_30hz_grid() {
+        use nara_animation::{
+            AfterposePoseWriter, BulkChunkAsset, MountedChunkProvider, PoseDatabaseAsset,
+            SkeletalClipAsset,
+        };
+        use nara_asset::{AssetSourcePath, model::ModelAsset};
+
+        // glTF FLOAT 0.1_f32 widens to 0.10000000149011612_f64, which exceeds 3/30 = 0.1_f64.
+        let bytes = two_key_skinned_glb(0.1_f32, "STEP", 1.0);
+        let meta = test_meta();
+        let path = AssetSourcePath::new("characters/step_0_1.glb").unwrap();
+        let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+
+        let report = crate::import_with_report(&bytes, &ctx).unwrap();
+        let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+        let pclip_ref = model.typed_clips()[0].product;
+        let clip =
+            SkeletalClipAsset::from_bytes(report.bundle.get(pclip_ref).unwrap().bytes.clone())
+                .unwrap();
+        let rest = prepose::LocalPose::from_transforms(&[
+            prepose::Transform::IDENTITY,
+            prepose::Transform::IDENTITY,
+        ]);
+        let binding = prepose::ClipBinding::Identity { joint_count: 2 };
+        let mut posed = vec![afterpose::Transform::IDENTITY; 2];
+        clip.sample_into_afterpose(
+            clip.duration_secs_f64(),
+            binding.as_ref(),
+            Some(rest.as_ref()),
+            &mut posed,
+        )
+        .unwrap();
+        assert!(
+            (posed[1].translation - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-3,
+            "STEP final key at 0.1_f32 must not be dropped, got {:?}",
+            posed[1].translation
+        );
+
+        // Verify the same STEP final key survives PDB0 cooking as well.
+        let cooked = cook_pose_database(&bytes, &ctx, None).unwrap();
+        let db = PoseDatabaseAsset::from_bytes(cooked.database_product.bytes).unwrap();
+        let hot = SkeletalClipAsset::from_bytes(cooked.hot_clip_products[0].bytes.clone()).unwrap();
+        let mut provider = MountedChunkProvider::new();
+        for chunk in &cooked.chunks {
+            provider.mount(BulkChunkAsset::from_bytes(chunk.bytes.clone()).unwrap());
+        }
+        let mut db_posed = vec![afterpose::Transform::IDENTITY; 2];
+        let mut writer = AfterposePoseWriter(&mut db_posed);
+        db.view()
+            .sample_pose_writer(
+                0,
+                hot.view(),
+                hot.sample_time(hot.duration_secs_f64()).unwrap(),
+                binding.as_ref(),
+                Some(rest.as_ref()),
+                &provider,
+                &mut writer,
+            )
+            .unwrap();
+        assert!(
+            (db_posed[1].translation - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-3,
+            "PDB0 STEP final key at 0.1_f32 must not be dropped, got {:?}",
+            db_posed[1].translation
+        );
+    }
+
+    #[test]
+    fn short_0_01s_linear_clip_preserves_two_or_more_frames_and_exact_end_pose() {
+        use nara_animation::SkeletalClipAsset;
+        use nara_asset::{AssetSourcePath, model::ModelAsset};
+
+        let bytes = two_key_skinned_glb(0.01_f32, "LINEAR", 1.0);
+        let meta = test_meta();
+        let path = AssetSourcePath::new("characters/short_10ms.glb").unwrap();
+        let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+
+        let report = crate::import_with_report(&bytes, &ctx).unwrap();
+        let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+        let pclip_ref = model.typed_clips()[0].product;
+        let clip =
+            SkeletalClipAsset::from_bytes(report.bundle.get(pclip_ref).unwrap().bytes.clone())
+                .unwrap();
+        assert!(
+            clip.logical_frames() >= 2,
+            "0.01s clip must not collapse to 1 frame, got {}",
+            clip.logical_frames()
+        );
+        assert!(
+            (clip.duration_secs_f64() - 0.01).abs() < 1e-5,
+            "expected ~0.01s duration, got {}",
+            clip.duration_secs_f64()
+        );
+
+        let rest = prepose::LocalPose::from_transforms(&[
+            prepose::Transform::IDENTITY,
+            prepose::Transform::IDENTITY,
+        ]);
+        let binding = prepose::ClipBinding::Identity { joint_count: 2 };
+        let mut posed = vec![afterpose::Transform::IDENTITY; 2];
+        clip.sample_into_afterpose(0.01, binding.as_ref(), Some(rest.as_ref()), &mut posed)
+            .unwrap();
+        assert!(
+            (posed[1].translation - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-3,
+            "expected exact end pose (0, 1, 0) at t=0.01s, got {:?}",
+            posed[1].translation
+        );
+    }
+
+    #[test]
+    fn multi_mesh_morph_clips_share_canonical_scalar_indices_across_pclip_and_pdb0() {
+        use nara_animation::{PoseDatabaseAsset, SkeletalClipAsset};
+        use nara_asset::{AssetSourcePath, model::ModelAsset};
+
+        // 2 morphed mesh instances:
+        //   Instance 0 ("Face"): 2 morph targets (default weights [0.1, 0.2]) -> canonical slots 0, 1
+        //   Instance 1 ("Body"): 1 morph target  (default weight  [0.3])      -> canonical slot  2
+        // Clip A ("FaceThenBody"): channels [Face, Body]
+        // Clip B ("BodyThenFace"): channels [Body, Face] (reversed authoring order!)
+        // Clip C ("BodyOnly"):     channels [Body]       (Face omitted -> must hold rest [0.1, 0.2])
+        let mut bin = Vec::new();
+        // View 0: POSITION (36 B)
+        for v in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            bin.extend(v.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 1: NORMAL (36 B)
+        for n in [[0.0_f32, 0.0, 1.0]; 3] {
+            bin.extend(n.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 2: JOINTS_0 (12 B)
+        bin.extend([0_u8, 0, 0, 0].repeat(3));
+        // View 3: WEIGHTS_0 (48 B)
+        for w in [[1.0_f32, 0.0, 0.0, 0.0]; 3] {
+            bin.extend(w.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 4: Morph delta POSITION (36 B)
+        for d in [[0.0_f32, 0.1, 0.0]; 3] {
+            bin.extend(d.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 5: IBM (64 B)
+        bin.extend(
+            nara_core::Mat4::IDENTITY
+                .to_cols_array()
+                .into_iter()
+                .flat_map(f32::to_le_bytes),
+        );
+        // View 6: times [0.0, 1.0] (8 B)
+        for t in [0.0_f32, 1.0] {
+            bin.extend(t.to_le_bytes());
+        }
+        // View 7: Face weights (2 targets * 2 keys = 16 B): [0.1, 0.2] -> [0.8, 0.4]
+        for w in [0.1_f32, 0.2, 0.8, 0.4] {
+            bin.extend(w.to_le_bytes());
+        }
+        // View 8: Body weights (1 target * 2 keys = 8 B): [0.3] -> [0.9]
+        for w in [0.3_f32, 0.9] {
+            bin.extend(w.to_le_bytes());
+        }
+        assert_eq!(bin.len(), 264);
+
+        let json = br#"{
+          "asset":{"version":"2.0"},
+          "scene":0,
+          "scenes":[{"nodes":[0,1,2]}],
+          "nodes":[
+            {"name":"FaceNode","mesh":0,"skin":0},
+            {"name":"BodyNode","mesh":1,"skin":0},
+            {"name":"RootJoint"}
+          ],
+          "skins":[{"name":"Rig","joints":[2],"inverseBindMatrices":5}],
+          "meshes":[
+            {
+              "name":"Face",
+              "weights":[0.1,0.2],
+              "primitives":[{
+                "attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3},
+                "targets":[{"POSITION":4},{"POSITION":4}]
+              }]
+            },
+            {
+              "name":"Body",
+              "weights":[0.3],
+              "primitives":[{
+                "attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3},
+                "targets":[{"POSITION":4}]
+              }]
+            }
+          ],
+          "animations":[
+            {
+              "name":"FaceThenBody",
+              "samplers":[{"input":6,"output":7},{"input":6,"output":8}],
+              "channels":[
+                {"sampler":0,"target":{"node":0,"path":"weights"}},
+                {"sampler":1,"target":{"node":1,"path":"weights"}}
+              ]
+            },
+            {
+              "name":"BodyThenFace",
+              "samplers":[{"input":6,"output":8},{"input":6,"output":7}],
+              "channels":[
+                {"sampler":0,"target":{"node":1,"path":"weights"}},
+                {"sampler":1,"target":{"node":0,"path":"weights"}}
+              ]
+            },
+            {
+              "name":"BodyOnly",
+              "samplers":[{"input":6,"output":8}],
+              "channels":[
+                {"sampler":0,"target":{"node":1,"path":"weights"}}
+              ]
+            }
+          ],
+          "buffers":[{"byteLength":264}],
+          "bufferViews":[
+            {"buffer":0,"byteOffset":0,"byteLength":36},
+            {"buffer":0,"byteOffset":36,"byteLength":36},
+            {"buffer":0,"byteOffset":72,"byteLength":12,"byteStride":4},
+            {"buffer":0,"byteOffset":84,"byteLength":48},
+            {"buffer":0,"byteOffset":132,"byteLength":36},
+            {"buffer":0,"byteOffset":168,"byteLength":64},
+            {"buffer":0,"byteOffset":232,"byteLength":8},
+            {"buffer":0,"byteOffset":240,"byteLength":16},
+            {"buffer":0,"byteOffset":256,"byteLength":8}
+          ],
+          "accessors":[
+            {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},
+            {"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"},
+            {"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"},
+            {"bufferView":4,"componentType":5126,"count":3,"type":"VEC3","min":[0,0.1,0],"max":[0,0.1,0]},
+            {"bufferView":5,"componentType":5126,"count":1,"type":"MAT4"},
+            {"bufferView":6,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+            {"bufferView":7,"componentType":5126,"count":4,"type":"SCALAR"},
+            {"bufferView":8,"componentType":5126,"count":2,"type":"SCALAR"}
+          ]
+        }"#;
+        let bytes = glb(json, bin);
+        let meta = test_meta();
+        let path = AssetSourcePath::new("characters/multi_morph.glb").unwrap();
+        let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+
+        let report = crate::import_with_report(&bytes, &ctx).unwrap();
+        let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+        assert_eq!(model.typed_clips().len(), 3);
+
+        let expected = [
+            ("FaceThenBody", [0.8_f32, 0.4, 0.9]),
+            ("BodyThenFace", [0.8_f32, 0.4, 0.9]),
+            ("BodyOnly", [0.1_f32, 0.2, 0.9]),
+        ];
+        for (idx, (label, expected_weights)) in expected.iter().enumerate() {
+            let pclip_ref = model.typed_clips()[idx].product;
+            let clip =
+                SkeletalClipAsset::from_bytes(report.bundle.get(pclip_ref).unwrap().bytes.clone())
+                    .unwrap();
+            assert_eq!(
+                clip.scalar_count(),
+                3,
+                "{label} must expose all 3 canonical morph slots"
+            );
+            let mut out = [0.0_f32; 3];
+            clip.sample_scalars(1.0, &mut out).unwrap();
+            for slot in 0..3 {
+                assert!(
+                    (out[slot] - expected_weights[slot]).abs() < 1e-2,
+                    "{label} slot {slot}: expected {}, got {}",
+                    expected_weights[slot],
+                    out[slot]
+                );
+            }
+        }
+
+        // Verify identical canonical scalar layout across all 3 clips in PDB0 as well.
+        let cooked = cook_pose_database(&bytes, &ctx, None).unwrap();
+        let db = PoseDatabaseAsset::from_bytes(cooked.database_product.bytes).unwrap();
+        assert_eq!(db.clip_count(), 3);
+        for (idx, (label, expected_weights)) in expected.iter().enumerate() {
+            let hot =
+                SkeletalClipAsset::from_bytes(cooked.hot_clip_products[idx].bytes.clone()).unwrap();
+            assert_eq!(hot.scalar_count(), 3);
+            let mut out = [0.0_f32; 3];
+            hot.sample_scalars(1.0, &mut out).unwrap();
+            for slot in 0..3 {
+                assert!(
+                    (out[slot] - expected_weights[slot]).abs() < 1e-2,
+                    "PDB0 {label} slot {slot}: expected {}, got {}",
+                    expected_weights[slot],
+                    out[slot]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_translation_warning_distinguishes_detected_vs_rebased() {
+        let diag = CookDiagnostic::ExtremeTranslation {
+            joint: Some(0),
+            distance_m: 150_000.0,
+            origin: [0.0, 0.0, 0.0],
+        };
+        let mut detected_warnings = Vec::new();
+        push_cook_diagnostics(0, Some("FarRun"), &[diag], false, &mut detected_warnings);
+        let [
+            ModelImportWarning::AnimationDiagnostic {
+                code,
+                message: detected_msg,
+                ..
+            },
+        ] = detected_warnings.as_slice()
+        else {
+            panic!("expected one warning: {detected_warnings:?}");
+        };
+        assert_eq!(*code, "nara.model.skeletal_extreme_translation");
+        assert!(
+            detected_msg.contains("detected extreme root translation"),
+            "expected detected wording when rebase disabled, got: {detected_msg}"
+        );
+        assert!(!detected_msg.contains("rebased"));
+
+        let rebased_diag = CookDiagnostic::ExtremeTranslation {
+            joint: Some(0),
+            distance_m: 150_000.0,
+            origin: [150_000.0, 0.0, 0.0],
+        };
+        let mut rebased_warnings = Vec::new();
+        push_cook_diagnostics(
+            0,
+            Some("FarRun"),
+            &[rebased_diag],
+            true,
+            &mut rebased_warnings,
+        );
+        let [
+            ModelImportWarning::AnimationDiagnostic {
+                message: rebased_msg,
+                ..
+            },
+        ] = rebased_warnings.as_slice()
+        else {
+            panic!("expected one warning: {rebased_warnings:?}");
+        };
+        assert!(
+            rebased_msg.contains("rebased extreme translation"),
+            "expected rebased wording when rebase enabled with nonzero origin, got: {rebased_msg}"
+        );
+    }
+
+    #[test]
+    fn pclip_joint_indices_align_with_model_asset_dfs_preorder_and_multi_skin_palettes() {
+        use nara_animation::SkeletalClipAsset;
+        use nara_asset::{AssetSourcePath, model::ModelAsset};
+
+        // Construct a multi-skin scene with non-DFS glTF node ordering AND a non-joint ancestor
+        // (`Avatar` -> `Spacer` -> `RootJoint` -> `ChildJoint`, plus second skin on `CapeMesh`
+        // referencing `[RootJoint, ChildJoint]`):
+        //   glTF node 0: ChildJoint (child of 1, animated translation [0, 2, 0] -> [0, 3, 0])
+        //   glTF node 1: RootJoint  (child of 2, animated translation [0, 1, 0] -> [0, 1, 2] -> WGPU [0, 1, -2])
+        //   glTF node 2: Spacer     (child of 3, non-joint ancestor!)
+        //   glTF node 3: Avatar     (root)
+        //   glTF node 4: BodyMesh   (root, skin 0)
+        //   glTF node 5: CapeMesh   (root, skin 1)
+        let mut bin = Vec::new();
+        // View 0: POSITION (36 B)
+        for v in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            bin.extend(v.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 1: NORMAL (36 B)
+        for n in [[0.0_f32, 0.0, 1.0]; 3] {
+            bin.extend(n.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 2: JOINTS_0 (12 B)
+        bin.extend([0_u8, 1, 0, 0].repeat(3));
+        // View 3: WEIGHTS_0 (48 B)
+        for w in [[0.5_f32, 0.5, 0.0, 0.0]; 3] {
+            bin.extend(w.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 4: IBMs (2 * 64 = 128 B)
+        for y in [-1.0_f32, -3.0] {
+            let m = nara_core::Mat4::from_translation(Vec3::new(0.0, y, 0.0));
+            bin.extend(m.to_cols_array().into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 5: times [0.0, 1.0] (8 B)
+        for t in [0.0_f32, 1.0] {
+            bin.extend(t.to_le_bytes());
+        }
+        // View 6: RootJoint translation (24 B): [0, 1, 0] -> [0, 1, 2] (WGPU [0, 1, -2])
+        for p in [[0.0_f32, 1.0, 0.0], [0.0, 1.0, 2.0]] {
+            bin.extend(p.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 7: ChildJoint translation (24 B): [0, 2, 0] -> [0, 3, 0]
+        for p in [[0.0_f32, 2.0, 0.0], [0.0, 3.0, 0.0]] {
+            bin.extend(p.into_iter().flat_map(f32::to_le_bytes));
+        }
+        assert_eq!(bin.len(), 316);
+
+        let json = br#"{
+          "asset":{"version":"2.0"},
+          "scene":0,
+          "scenes":[{"nodes":[3,4,5]}],
+          "nodes":[
+            {"name":"ChildJoint","translation":[0,2,0]},
+            {"name":"RootJoint","children":[0],"translation":[0,1,0]},
+            {"name":"Spacer","children":[1],"translation":[0,0.5,0]},
+            {"name":"Avatar","children":[2]},
+            {"name":"BodyMesh","mesh":0,"skin":0},
+            {"name":"CapeMesh","mesh":0,"skin":1}
+          ],
+          "skins":[
+            {"name":"BodySkin","skeleton":3,"joints":[1,0],"inverseBindMatrices":4},
+            {"name":"CapeSkin","joints":[1,0],"inverseBindMatrices":4}
+          ],
+          "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}}]}],
+          "animations":[{
+            "name":"MultiSkinMove",
+            "samplers":[{"input":5,"output":6},{"input":5,"output":7}],
+            "channels":[
+              {"sampler":0,"target":{"node":1,"path":"translation"}},
+              {"sampler":1,"target":{"node":0,"path":"translation"}}
+            ]
+          }],
+          "buffers":[{"byteLength":316}],
+          "bufferViews":[
+            {"buffer":0,"byteOffset":0,"byteLength":36},
+            {"buffer":0,"byteOffset":36,"byteLength":36},
+            {"buffer":0,"byteOffset":72,"byteLength":12,"byteStride":4},
+            {"buffer":0,"byteOffset":84,"byteLength":48},
+            {"buffer":0,"byteOffset":132,"byteLength":128},
+            {"buffer":0,"byteOffset":260,"byteLength":8},
+            {"buffer":0,"byteOffset":268,"byteLength":24},
+            {"buffer":0,"byteOffset":292,"byteLength":24}
+          ],
+          "accessors":[
+            {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},
+            {"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"},
+            {"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"},
+            {"bufferView":4,"componentType":5126,"count":2,"type":"MAT4"},
+            {"bufferView":5,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+            {"bufferView":6,"componentType":5126,"count":2,"type":"VEC3"},
+            {"bufferView":7,"componentType":5126,"count":2,"type":"VEC3"}
+          ]
+        }"#;
+        let bytes = glb(json, bin);
+        let meta = test_meta();
+        let path = AssetSourcePath::new("characters/multi_skin.glb").unwrap();
+        let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+
+        let report = crate::import_with_report(&bytes, &ctx).unwrap();
+        let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+        let pclip_ref = model.typed_clips()[0].product;
+        let pclip =
+            SkeletalClipAsset::from_bytes(report.bundle.get(pclip_ref).unwrap().bytes.clone())
+                .unwrap();
+
+        // Compute DFS preorder directly from ModelAsset::nodes() (matching scene.nodes_preorder()).
+        let nodes = model.nodes();
+        let mut children = vec![Vec::<usize>::new(); nodes.len()];
+        let mut roots = Vec::<usize>::new();
+        for (row, node) in nodes.iter().enumerate() {
+            match node.parent {
+                Some(parent) => children[parent as usize].push(row),
+                None => roots.push(row),
+            }
+        }
+        let mut dfs_preorder = Vec::with_capacity(nodes.len());
+        let mut stack = Vec::new();
+        for &root in roots.iter().rev() {
+            stack.push(root);
+        }
+        while let Some(row) = stack.pop() {
+            dfs_preorder.push(row);
+            for &child in children[row].iter().rev() {
+                stack.push(child);
+            }
+        }
+        let mut node_to_pclip_joint = HashMap::new();
+        for (joint_idx, &node_row) in dfs_preorder.iter().enumerate() {
+            node_to_pclip_joint.insert(node_row as u32, joint_idx);
+        }
+
+        assert_eq!(pclip.joint_count(), dfs_preorder.len());
+        let dfs_names: Vec<&str> = dfs_preorder
+            .iter()
+            .map(|&row| nodes[row].name.as_str())
+            .collect();
+        assert_eq!(
+            dfs_names,
+            [
+                "Avatar",
+                "Spacer",
+                "RootJoint",
+                "ChildJoint",
+                "BodyMesh",
+                "CapeMesh"
+            ]
+        );
+
+        // Verify every ModelSkin::joints() entry maps unambiguously into PCLIP DFS joint indices.
+        let body_skin = nodes
+            .iter()
+            .find(|n| n.name == "BodyMesh")
+            .unwrap()
+            .skin
+            .as_ref()
+            .unwrap();
+        let cape_skin = nodes
+            .iter()
+            .find(|n| n.name == "CapeMesh")
+            .unwrap()
+            .skin
+            .as_ref()
+            .unwrap();
+        for skin in [body_skin, cape_skin] {
+            for &node_row in &skin.joints {
+                assert!(node_to_pclip_joint.contains_key(&node_row));
+            }
+        }
+        let root_node_row = nodes.iter().position(|n| n.name == "RootJoint").unwrap() as u32;
+        let child_node_row = nodes.iter().position(|n| n.name == "ChildJoint").unwrap() as u32;
+        assert!(body_skin.joints.contains(&root_node_row));
+        assert!(body_skin.joints.contains(&child_node_row));
+        assert!(cape_skin.joints.contains(&root_node_row));
+        assert!(cape_skin.joints.contains(&child_node_row));
+
+        // Sample PCLIP using the ModelAsset DFS rest pose and assert exact animated joint values
+        // at the mapped PCLIP indices for RootJoint and ChildJoint.
+        let rest_transforms: Vec<prepose::Transform> = dfs_preorder
+            .iter()
+            .map(|&row| {
+                let (s, r, t) = nodes[row].local_transform.to_scale_rotation_translation();
+                prepose::Transform::new(t, r, s)
+            })
+            .collect();
+        let rest_pose = prepose::LocalPose::from_transforms(&rest_transforms);
+        let binding = prepose::ClipBinding::Identity {
+            joint_count: pclip.joint_count(),
+        };
+        let mut posed = vec![afterpose::Transform::IDENTITY; pclip.joint_count()];
+        pclip
+            .sample_into_afterpose(1.0, binding.as_ref(), Some(rest_pose.as_ref()), &mut posed)
+            .unwrap();
+
+        let root_joint = node_to_pclip_joint[&root_node_row];
+        let child_joint = node_to_pclip_joint[&child_node_row];
+        assert!(
+            (posed[root_joint].translation - Vec3::new(0.0, 1.0, -2.0)).length() < 1e-2,
+            "expected RootJoint at WGPU (0, 1, -2), got {:?}",
+            posed[root_joint].translation
+        );
+        assert!(
+            (posed[child_joint].translation - Vec3::new(0.0, 3.0, 0.0)).length() < 1e-2,
+            "expected ChildJoint at (0, 3, 0), got {:?}",
+            posed[child_joint].translation
         );
     }
 }

@@ -1118,3 +1118,336 @@ fn animated_vrm_10_emits_native_mtoon_nchr_and_wgpu_pclip_together() {
         sampled_hips.translation
     );
 }
+
+#[test]
+fn strict_vrm_spring_bone_helper_node_and_center_eq_first_joint_emit_nchr_with_warning() {
+    let base = vrm_10_glb();
+    let (json, bin) = crate::gltf_diagnostics::gltf_parts(&base).unwrap();
+    let json_str = std::str::from_utf8(json).unwrap();
+    let bin = bin.unwrap();
+    let path = AssetSourcePath::new("avatars/nonstandard_spring.vrm").unwrap();
+    let meta = meta_with_settings("()");
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+
+    // Counterexample (i): SpringBone chain skips an intermediate helper node (`HairHelper`)
+    // between `HairRoot` (node 14) and `HairTip` (node 15).
+    let helper_json = json_str
+        .replace(
+            r#"{"name": "HairRoot", "children": [15], "translation": [0, 0.1, -0.1]},"#,
+            r#"{"name": "HairRoot", "children": [20], "translation": [0, 0.1, -0.1]},"#,
+        )
+        .replace(
+            r#""constraint": {"rotation": {"source": 18, "weight": 0.25}}
+                }
+              }
+            }
+          ],"#,
+            r#""constraint": {"rotation": {"source": 18, "weight": 0.25}}
+                }
+              }
+            },
+            {"name": "HairHelper", "children": [15], "translation": [0, -0.05, 0]}
+          ],"#,
+        );
+    assert_ne!(helper_json, json_str);
+    let helper_glb = glb(helper_json.as_bytes(), bin.to_vec());
+    let helper_report = import_with_report(&helper_glb, &ctx).unwrap();
+    assert!(
+        helper_report.warnings.iter().any(|w| matches!(
+            w,
+            ModelImportWarning::CharacterRigDiagnostic {
+                code: "nara.model.character_rig_spring_diagnostic",
+                ..
+            }
+        )),
+        "expected SpringBone CharacterRigDiagnostic warning for helper node: {:?}",
+        helper_report.warnings
+    );
+    let helper_rig = decode_character_rig(
+        &helper_report
+            .bundle
+            .get(helper_report.character_rig.unwrap())
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    assert_eq!(helper_rig.spring_bone.as_ref().unwrap().springs.len(), 1);
+    assert_eq!(
+        helper_rig.spring_bone.as_ref().unwrap().springs[0]
+            .joints
+            .len(),
+        2
+    );
+
+    // Counterexample (ii): SpringBone chain sets `center == first_joint` (`"center": 14`).
+    let center_json = json_str.replace(r#""center": 1,"#, r#""center": 14,"#);
+    assert_ne!(center_json, json_str);
+    let center_glb = glb(center_json.as_bytes(), bin.to_vec());
+    let center_report = import_with_report(&center_glb, &ctx).unwrap();
+    assert!(
+        center_report.warnings.iter().any(|w| matches!(
+            w,
+            ModelImportWarning::CharacterRigDiagnostic {
+                code: "nara.model.character_rig_spring_diagnostic",
+                ..
+            }
+        )),
+        "expected SpringBone CharacterRigDiagnostic warning for center == first_joint: {:?}",
+        center_report.warnings
+    );
+    let center_rig = decode_character_rig(
+        &center_report
+            .bundle
+            .get(center_report.character_rig.unwrap())
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let chain = &center_rig.spring_bone.as_ref().unwrap().springs[0];
+    assert_eq!(chain.center_bone, Some(chain.joints[0].bone));
+}
+
+#[test]
+fn matcap_texcoord_ge_2_normalizes_to_uv0_on_uv0_only_mesh() {
+    let base = vrm_10_glb();
+    let (json, bin) = crate::gltf_diagnostics::gltf_parts(&base).unwrap();
+    let patched_json = std::str::from_utf8(json).unwrap().replace(
+        r#""matcapTexture": {"index": 0},"#,
+        r#""matcapTexture": {"index": 0, "texCoord": 2},"#,
+    );
+    assert_ne!(patched_json, std::str::from_utf8(json).unwrap());
+    let bytes = glb(patched_json.as_bytes(), bin.unwrap().to_vec());
+
+    let path = AssetSourcePath::new("avatars/matcap_tc2.vrm").unwrap();
+    let meta = meta_with_settings("()");
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+
+    let preflight = preflight_model_source(&bytes, &ctx).unwrap();
+    assert!(
+        preflight.findings.iter().all(|f| matches!(
+            f.disposition,
+            PreflightDisposition::Ready | PreflightDisposition::Warning
+        )),
+        "MatCap texCoord >= 2 must not block preflight: {preflight:?}"
+    );
+    assert!(
+        !preflight
+            .findings
+            .iter()
+            .any(|f| f.subject == "Matcap" && f.disposition == PreflightDisposition::Warning),
+        "MatCap must not warn about missing UV set 2: {preflight:?}"
+    );
+
+    let report = import_with_report(&bytes, &ctx).unwrap();
+    let mat_ref = report.material_slots["material:name:ToonBody"];
+    let mat = Material3dAsset::from_cooked(&report.bundle.get(mat_ref).unwrap().bytes).unwrap();
+    let matcap = mat
+        .descriptor()
+        .mtoon
+        .as_deref()
+        .unwrap()
+        .matcap_texture
+        .as_ref()
+        .unwrap();
+    assert_eq!(matcap.uv_set, TextureUvSet::Uv0);
+}
+
+#[test]
+fn lenient_vrm_handles_slight_matrix_shear_with_warning_and_rejects_excessive_shear() {
+    // Helper: inject a sheared node matrix onto `Hips` (and optionally a translation animation)
+    // in the VRM 1.0 GLB. Under `.vrm`, `baozi` Strict rejects matrix shear -> triggers Lenient
+    // fallback -> both `afterpose-baozi` and `prepose-baozi` apply `Lossy(1e-3)`.
+    let build_sheared_vrm = |shear: f32, animated: bool| -> Vec<u8> {
+        let base = vrm_10_glb();
+        let (json, bin) = crate::gltf_diagnostics::gltf_parts(&base).unwrap();
+        let mut bin = bin.unwrap().to_vec();
+        let mut json_str = std::str::from_utf8(json).unwrap().replace(
+            r#"{"name": "Hips", "children": [2, 8, 11], "translation": [0, 1, 0]}"#,
+            &format!(
+                r#"{{"name": "Hips", "children": [2, 8, 11], "matrix": [1, 0, 0, 0, {shear}, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1]}}"#
+            ),
+        );
+        if animated {
+            let times_offset = bin.len();
+            for t in [0.0_f32, 1.0] {
+                bin.extend(t.to_le_bytes());
+            }
+            let trans_offset = bin.len();
+            for p in [[0.0_f32, 0.2, 0.0], [0.0, 0.4, 0.0]] {
+                bin.extend(p.into_iter().flat_map(f32::to_le_bytes));
+            }
+            let total_len = bin.len();
+            json_str = json_str
+                .replace(
+                    r#""buffers": [{"byteLength": 132}]"#,
+                    &format!(r#""buffers": [{{"byteLength": {total_len}}}]"#),
+                )
+                .replace(
+                    r#"{"buffer": 0, "byteOffset": 96, "byteLength": 36}"#,
+                    &format!(
+                        r#"{{"buffer": 0, "byteOffset": 96, "byteLength": 36}},
+            {{"buffer": 0, "byteOffset": {times_offset}, "byteLength": 8}},
+            {{"buffer": 0, "byteOffset": {trans_offset}, "byteLength": 24}}"#
+                    ),
+                )
+                .replace(
+                    r#"{"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0.1,0], "max": [0,0.1,0]}"#,
+                    r#"{"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0.1,0], "max": [0,0.1,0]},
+            {"bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]},
+            {"bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC3"}"#,
+                )
+                .replace(
+                    r#""meshes": ["#,
+                    r#""animations": [{"name": "Bob", "samplers": [{"input": 4, "output": 5}], "channels": [{"sampler": 0, "target": {"node": 2, "path": "translation"}}]}], "meshes": ["#,
+                );
+        }
+        glb(json_str.as_bytes(), bin)
+    };
+
+    let path = AssetSourcePath::new("avatars/sheared.vrm").unwrap();
+    let meta = meta_with_settings("()");
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+
+    // 1. Slight shear (1e-4, within both Nara's 1e-4 TRS tolerance and Lossy 1e-3 budget):
+    //    succeeds for both static and animated imports + cook_pose_database with lossy warnings.
+    let static_slight = build_sheared_vrm(1e-4, false);
+    let static_report = import_with_report(&static_slight, &ctx).unwrap();
+    assert!(
+        static_report
+            .warnings
+            .iter()
+            .any(|w| matches!(w, ModelImportWarning::VrmLenientFallback { .. })),
+        "slight shear must enter VRM lenient fallback: {:?}",
+        static_report.warnings
+    );
+    assert!(
+        static_report.warnings.iter().any(|w| matches!(
+            w,
+            ModelImportWarning::CharacterRigDiagnostic {
+                code: "nara.model.character_rig_lossy_transform",
+                ..
+            }
+        )),
+        "expected character_rig_lossy_transform warning: {:?}",
+        static_report.warnings
+    );
+
+    let anim_slight = build_sheared_vrm(1e-4, true);
+    let anim_report = import_with_report(&anim_slight, &ctx).unwrap();
+    assert!(
+        anim_report.warnings.iter().any(|w| matches!(
+            w,
+            ModelImportWarning::AnimationDiagnostic {
+                code: "nara.model.skeletal_lossy_transform",
+                ..
+            }
+        )),
+        "expected skeletal_lossy_transform warning on animated lenient VRM: {:?}",
+        anim_report.warnings
+    );
+    let pdb = crate::cook_pose_database(&anim_slight, &ctx, None).unwrap();
+    assert!(
+        pdb.warnings.iter().any(|w| matches!(
+            w,
+            ModelImportWarning::AnimationDiagnostic {
+                code: "nara.model.skeletal_lossy_transform",
+                ..
+            }
+        )),
+        "expected skeletal_lossy_transform warning from cook_pose_database: {:?}",
+        pdb.warnings
+    );
+
+    // 2. Excessive shear (5e-3 > 1e-3): fails cleanly for static, animated, and cook_pose_database.
+    let static_heavy = build_sheared_vrm(5e-3, false);
+    assert!(
+        import_with_report(&static_heavy, &ctx).is_err(),
+        "excessive matrix shear (> 1e-3) must fail cleanly"
+    );
+    let anim_heavy = build_sheared_vrm(5e-3, true);
+    assert!(
+        import_with_report(&anim_heavy, &ctx).is_err(),
+        "animated excessive matrix shear (> 1e-3) must fail cleanly"
+    );
+    assert!(
+        crate::cook_pose_database(&anim_heavy, &ctx, None).is_err(),
+        "cook_pose_database must reject excessive matrix shear (> 1e-3)"
+    );
+}
+
+#[test]
+fn cook_pose_database_preserves_baozi_diagnostics_matching_import_with_report() {
+    // Extend our VRM 0.x fixture (which emits VrmLenientFallback + Baozi dragForce diagnostic +
+    // NormalizeVrm postprocess diagnostics) with a simple animation clip so cook_pose_database runs.
+    let base = vrm_0x_with_stiffness_typo_glb();
+    let (json, bin) = crate::gltf_diagnostics::gltf_parts(&base).unwrap();
+    let mut bin = bin.unwrap().to_vec();
+    let times_offset = bin.len();
+    for t in [0.0_f32, 1.0] {
+        bin.extend(t.to_le_bytes());
+    }
+    let trans_offset = bin.len();
+    for p in [[0.0_f32, 1.0, 0.0], [0.0, 1.2, 0.0]] {
+        bin.extend(p.into_iter().flat_map(f32::to_le_bytes));
+    }
+    let total_len = bin.len();
+    let patched_json = std::str::from_utf8(json)
+        .unwrap()
+        .replace(
+            r#""buffers": [{"byteLength": 132}]"#,
+            &format!(r#""buffers": [{{"byteLength": {total_len}}}]"#),
+        )
+        .replace(
+            r#"{"buffer": 0, "byteOffset": 72, "byteLength": 24}"#,
+            &format!(
+                r#"{{"buffer": 0, "byteOffset": 72, "byteLength": 24}},
+            {{"buffer": 0, "byteOffset": {times_offset}, "byteLength": 8}},
+            {{"buffer": 0, "byteOffset": {trans_offset}, "byteLength": 24}}"#
+            ),
+        )
+        .replace(
+            r#"{"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"}"#,
+            r#"{"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+            {"bufferView": 3, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]},
+            {"bufferView": 4, "componentType": 5126, "count": 2, "type": "VEC3"}"#,
+        )
+        .replace(
+            r#""meshes": ["#,
+            r#""animations": [{"name": "Idle", "samplers": [{"input": 3, "output": 4}], "channels": [{"sampler": 0, "target": {"node": 1, "path": "translation"}}]}], "meshes": ["#,
+        );
+    let bytes = glb(patched_json.as_bytes(), bin);
+
+    let path = AssetSourcePath::new("avatars/legacy_anim.vrm").unwrap();
+    let meta = meta_with_settings("()");
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+
+    let import_report = import_with_report(&bytes, &ctx).unwrap();
+    let pdb = crate::cook_pose_database(&bytes, &ctx, None).unwrap();
+
+    let baozi_diags = |warnings: &[ModelImportWarning]| -> Vec<_> {
+        warnings
+            .iter()
+            .filter(|w| {
+                matches!(
+                    w,
+                    ModelImportWarning::VrmLenientFallback { .. } | ModelImportWarning::Baozi(_)
+                )
+            })
+            .cloned()
+            .collect()
+    };
+    let expected = baozi_diags(&import_report.warnings);
+    let actual = baozi_diags(&pdb.warnings);
+    assert!(
+        !expected.is_empty(),
+        "expected non-empty Baozi diagnostics on VRM 0.x fixture"
+    );
+    assert!(
+        actual.iter().any(|w| matches!(
+            w,
+            ModelImportWarning::Baozi(diag) if diag.message.contains("dragForce")
+        )),
+        "cook_pose_database must preserve Baozi dragForce diagnostic: {actual:?}"
+    );
+    assert_eq!(actual, expected);
+}

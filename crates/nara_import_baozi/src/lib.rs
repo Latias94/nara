@@ -92,6 +92,11 @@ impl AssetImporter for BaoziImporter {
 /// Imports model bytes and reports recoverable issues alongside the cooked products.
 /// Warnings are available for the current import only.
 ///
+/// Native `VRMC_materials_mtoon` surfaces are cooked directly to `NMAT` v1 (`ShadingModel3d::MToon`),
+/// VRM character rigs are emitted as `NCHR` v1 (`NpakEntryKind::CharacterRig`), and skinned/character
+/// animations emit compressed `PCLIP` (`NpakEntryKind::SkeletalClip`) products alongside `NPAN` v1
+/// property clips.
+///
 /// The glTF vendor extension `NARA_materials_subsurface` is supported on materials with
 /// `subsurfaceFactor` in `[0, 1]` (default zero), linear RGB `subsurfaceColorFactor` in
 /// `[0, 1]` (default white), a nonnegative `subsurfaceRadius` (default zero), and optional
@@ -110,18 +115,7 @@ pub fn import_with_report(
     if let Some(strict_error) = outcome.vrm_lenient_fallback {
         warnings.push(ModelImportWarning::VrmLenientFallback { strict_error });
     }
-    warnings.extend(
-        report
-            .diagnostics
-            .into_iter()
-            .filter(|diagnostic| {
-                matches!(
-                    diagnostic.severity,
-                    baozi::Severity::Warning | baozi::Severity::Error
-                )
-            })
-            .map(ModelImportWarning::Baozi),
-    );
+    collect_baozi_diagnostics(report.diagnostics, &mut warnings);
     if format == "gltf" {
         gltf_diagnostics::record_ignored_tangents(bytes, &report.scene, &mut warnings);
     }
@@ -143,8 +137,8 @@ pub fn import_with_report(
             },
         ));
     }
-    // Extract typed MToon surface descriptors in converted WGPU UV space before explicit
-    // degradation strips `material.toon` and toon-only texture bindings for PBR cooking.
+    // Extract typed MToon surface descriptors in converted WGPU UV space alongside native MToon
+    // NMAT v1 cooking.
     let mtoon_materials = vrm::extract_mtoon_materials(&prepared.scene, format);
     preflight.apply(&mut prepared.scene, &settings.compatibility)?;
     let rig = rig::inspect(&prepared.scene, &mut warnings);
@@ -198,6 +192,7 @@ pub fn import_with_report(
         &nodes,
         &instance_nodes,
         &bounds,
+        vrm_lenient,
         &mut products,
         &mut warnings,
     )?;
@@ -238,6 +233,23 @@ pub fn import_with_report(
         character_rig,
         mtoon_materials,
     })
+}
+
+pub(crate) fn collect_baozi_diagnostics(
+    diagnostics: Vec<baozi::Diagnostic>,
+    warnings: &mut Vec<ModelImportWarning>,
+) {
+    warnings.extend(
+        diagnostics
+            .into_iter()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic.severity,
+                    baozi::Severity::Warning | baozi::Severity::Error
+                )
+            })
+            .map(ModelImportWarning::Baozi),
+    );
 }
 
 fn node_id(ctx: &ImportContext<'_>, name: &str) -> Result<EntityUuid, ImportError> {

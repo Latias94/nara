@@ -1,4 +1,5 @@
-//! Typed VRM character metadata and MToon surface descriptors extracted from Baozi 0.3 scenes.
+//! Typed VRM character metadata, cooked `NCHR` v1 character rig emission, and native MToon
+//! surface descriptors extracted from Baozi 0.3.1 scenes.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -56,8 +57,8 @@ pub struct MToonTextureBinding {
     pub scale: f32,
 }
 
-/// Typed `VRMC_materials_mtoon` parameters preserved on [`crate::ModelImportReport`] before
-/// optional PBR fallback degradation.
+/// Typed `VRMC_materials_mtoon` parameters reported on [`crate::ModelImportReport`] alongside
+/// native `ShadingModel3d::MToon` `NMAT` v1 cooking.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MToonMaterialInfo {
     pub material_ordinal: usize,
@@ -258,8 +259,8 @@ pub struct VrmCharacterMetadata {
     pub expressions: Option<VrmExpressionsMetadata>,
 }
 
-/// Extracts typed MToon material descriptors and texture bindings after `ConvertSpace::wgpu()`
-/// and before optional PBR fallback degradation strips `material.toon` and MToon bindings.
+/// Extracts typed MToon material descriptors and texture bindings in converted `SceneSpace::WGPU`
+/// UV space alongside native MToon `NMAT` v1 cooking.
 pub(crate) fn extract_mtoon_materials(scene: &Scene, format: &str) -> Vec<MToonMaterialInfo> {
     let names = if format == "gltf" {
         name_counts(scene.materials_iter().filter_map(|(id, material)| {
@@ -381,6 +382,9 @@ pub(crate) fn encode_character_rig_product(
         });
     }
 
+    // Run `afterpose-baozi` runtime-simulation checks as diagnostics only so Baozi-valid VRM
+    // rigs (for example, SpringBone chains skipping helper nodes or using `center == first_joint`)
+    // always emit their `NCHR` v1 asset alongside structured warnings instead of aborting import.
     let mut vrm_diags = Vec::new();
     let humanoid_profile = match extract_humanoid_profile(
         scene,
@@ -392,14 +396,13 @@ pub(crate) fn encode_character_rig_product(
         &mut vrm_diags,
     ) {
         Ok(profile) => Some(profile),
-        Err(error) if lenient => {
+        Err(error) => {
             warnings.push(ModelImportWarning::CharacterRigDiagnostic {
                 code: "nara.model.character_rig_humanoid_diagnostic",
                 message: format!("afterpose-baozi humanoid extraction warning: {error}"),
             });
             None
         }
-        Err(error) => return Err(ImportError::adapter(error)),
     };
 
     if let Err(error) = extract_spring_rig(
@@ -408,25 +411,17 @@ pub(crate) fn encode_character_rig_product(
         &SpringExtractConfig::default(),
         &mut vrm_diags,
     ) {
-        if lenient {
-            warnings.push(ModelImportWarning::CharacterRigDiagnostic {
-                code: "nara.model.character_rig_spring_diagnostic",
-                message: format!("afterpose-baozi SpringBone extraction warning: {error}"),
-            });
-        } else {
-            return Err(ImportError::adapter(error));
-        }
+        warnings.push(ModelImportWarning::CharacterRigDiagnostic {
+            code: "nara.model.character_rig_spring_diagnostic",
+            message: format!("afterpose-baozi SpringBone extraction warning: {error}"),
+        });
     }
 
     if let Err(error) = extract_node_constraints(scene, &ab_skel) {
-        if lenient {
-            warnings.push(ModelImportWarning::CharacterRigDiagnostic {
-                code: "nara.model.character_rig_constraint_diagnostic",
-                message: format!("afterpose-baozi node constraint extraction warning: {error}"),
-            });
-        } else {
-            return Err(ImportError::adapter(error));
-        }
+        warnings.push(ModelImportWarning::CharacterRigDiagnostic {
+            code: "nara.model.character_rig_constraint_diagnostic",
+            message: format!("afterpose-baozi node constraint extraction warning: {error}"),
+        });
     }
 
     if let Some(profile) = &humanoid_profile
@@ -438,14 +433,10 @@ pub(crate) fn encode_character_rig_product(
             &mut vrm_diags,
         )
     {
-        if lenient {
-            warnings.push(ModelImportWarning::CharacterRigDiagnostic {
-                code: "nara.model.character_rig_look_at_diagnostic",
-                message: format!("afterpose-baozi LookAt extraction warning: {error}"),
-            });
-        } else {
-            return Err(ImportError::adapter(error));
-        }
+        warnings.push(ModelImportWarning::CharacterRigDiagnostic {
+            code: "nara.model.character_rig_look_at_diagnostic",
+            message: format!("afterpose-baozi LookAt extraction warning: {error}"),
+        });
     }
 
     for diag in vrm_diags {
