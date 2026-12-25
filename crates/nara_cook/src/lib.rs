@@ -2,6 +2,8 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod asset_ops;
 pub mod baked_scene;
 pub mod cargo;
 pub mod check;

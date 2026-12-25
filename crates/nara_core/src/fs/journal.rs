@@ -329,6 +329,38 @@ pub fn optional_not_found<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+/// Removes an empty journal directory relative to its parent. Windows needs a second
+/// handle with DELETE access. Verify its identity before requesting disposition.
+pub fn remove_empty_directory(
+    parent: &SafeDir,
+    name: &str,
+    path: &std::path::Path,
+) -> io::Result<()> {
+    super::check_name(name)?;
+    #[cfg(unix)]
+    {
+        let _ = path;
+        rustix::fs::unlinkat(&parent.handle, name, rustix::fs::AtFlags::REMOVEDIR)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        let child = parent.open_dir(name)?;
+        let handle = File::options()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if !super::same_file(&child.handle, &handle)? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        parent.remove_staging(&handle, name)?;
+    }
+    parent.sync_entries()
+}
+
 fn backup_file(
     directory: &SafeDir,
     mut original: File,

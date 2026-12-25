@@ -19,6 +19,106 @@ use crate::{
     },
 };
 
+/// Read-only NIC1 evidence. Companion observations carry explicit hashes. For a primary
+/// source, rederive the key from the proposed bytes and the original sidecar and context.
+#[derive(Default)]
+pub struct RenameEvidence {
+    keys: std::collections::HashSet<ImportCacheKey>,
+    companions:
+        std::collections::HashSet<(crate::AssetId, AssetSourcePath, blake3::Hash, blake3::Hash)>,
+}
+impl RenameEvidence {
+    pub fn read(project: &Path, stop: &mut dyn FnMut() -> bool) -> io::Result<Self> {
+        let mut result = Self::default();
+        let root = SourceDirectory::open_root(project)?;
+        let Some(mut cache) =
+            missing_as_none(root.open_dir(".nara").and_then(|d| d.open_dir("cache")))?
+        else {
+            return Ok(result);
+        };
+        for entry in cache.read_dir()? {
+            if stop() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let Some(hex) = entry
+                .name
+                .to_str()
+                .and_then(|n| n.strip_prefix("bundle-"))
+                .and_then(|n| n.strip_suffix(".bin"))
+            else {
+                continue;
+            };
+            let Ok(hash) = blake3::Hash::from_hex(hex) else {
+                continue;
+            };
+            let key = ImportCacheKey(hash);
+            let start = std::time::Instant::now();
+            let mut cancel = || stop() || start.elapsed() > Duration::from_secs(2);
+            let mut options = ImportCacheOptions::unbounded(&mut cancel);
+            // read_cached verifies the complete envelope before visiting the manifest.
+            // Declining the bundle avoids product allocation, timestamp refresh and writes.
+            let read = read_cached(&cache, key, Duration::MAX, None, &mut options, |manifest| {
+                result.keys.insert(key);
+                for (path, f) in manifest.files() {
+                    if let Some(content) = f.content {
+                        result
+                            .companions
+                            .insert((f.id, path.clone(), f.meta, content.hash));
+                    }
+                }
+                Ok(false)
+            });
+            if let Err(e) = read
+                && e.kind() == io::ErrorKind::Interrupted
+            {
+                return Err(e);
+            }
+        }
+        Ok(result)
+    }
+    pub fn matches(
+        &self,
+        path: &AssetSourcePath,
+        bytes: &[u8],
+        digest: blake3::Hash,
+        context: &ImportContext<'_>,
+        registry: &ImporterRegistry,
+    ) -> bool {
+        let meta = context.meta().as_ron().as_bytes();
+        if self.companions.contains(&(
+            context.source_id(),
+            path.clone(),
+            blake3::hash(meta),
+            digest,
+        )) {
+            return true;
+        }
+        if self.keys.is_empty() {
+            return false;
+        }
+        let Ok(importer) = registry.resolve(context.meta()) else {
+            return false;
+        };
+        let Ok(settings) = importer.cache_settings_fingerprint(context) else {
+            return false;
+        };
+        let key = ImportCacheKey::for_import(
+            bytes,
+            importer.version(),
+            importer.uses_source_path(),
+            settings,
+            context,
+        );
+        self.keys.contains(&key)
+            || self.keys.contains(&ImportCacheKey::new(
+                bytes,
+                meta,
+                importer.version(),
+                context.target(),
+            ))
+    }
+}
+
 mod bundle;
 mod disk;
 mod gc;
