@@ -50,8 +50,8 @@ nara_manifest = { workspace = true, features = ["asset-scan"] }
 nara_nav = { workspace = true, optional = true }
 nara_nav_bake = { workspace = true, optional = true }
 nara_pbr_shader = { workspace = true, optional = true, features = ["authoring", "shader-reflect", "shader-wesl"] }
-nara_physics2d = { workspace = true, optional = true }
-nara_physics3d = { workspace = true, optional = true }
+nara_physics2d = { workspace = true, default-features = false, optional = true }
+nara_physics3d = { workspace = true, default-features = false, optional = true }
 nara_reflect = { workspace = true, features = ["serde"] }
 nara_render_2d = { workspace = true, optional = true, features = ["material-authoring", "shader-wesl"] }
 nara_render_frame = { workspace = true, optional = true, features = ["authoring", "material", "shader-reflect", "shader-wesl"] }
@@ -86,6 +86,7 @@ nara_asset = { workspace = true, features = ["hot-reload"] }
 nara_audio = { workspace = true, features = ["scene-runtime"] }
 nara_content = { workspace = true, features = ["runtime"] }
 nara_ecs.workspace = true
+nara_physics3d.workspace = true
 nara_reflect = { workspace = true, features = ["runtime"] }
 nara_render_2d = { workspace = true, features = ["runtime"] }
 nara_render_frame = { workspace = true, features = ["runtime"] }

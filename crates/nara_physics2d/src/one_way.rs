@@ -4,9 +4,9 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+#[cfg(test)]
 use nara_core::Vec2;
 use nara_ecs::{Component, Entity, bevy_ecs::entity::Entities};
-use nara_reflect::Schema;
 use rapier2d::{
     math::{Pose, Vector},
     parry::bounding_volume::{Aabb, BoundingVolume},
@@ -14,47 +14,14 @@ use rapier2d::{
     prelude::{Collider, ColliderHandle, RigidBodyType, Shape},
 };
 
-use crate::{PhysicsError2d, PhysicsWorld2d, native_vector, nonnegative_finite};
+use crate::{OneWayCollider2d, PhysicsError2d, PhysicsWorld2d, native_vector, nonnegative_finite};
 
 mod solver;
 
 pub(super) use solver::OneWayPhysicsHooks;
 use solver::{ColliderSweep, cast_motion, intersects_parts, with_part};
 
-/// A collider with a single supporting face direction for rigid bodies and character sweeps.
-/// A body can pass through the back and sides, and land on the front while approaching it.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
-#[schema(
-    id = "nara.OneWayCollider2d",
-    version = 1,
-    group = "Physics",
-    default,
-    authoring_initial
-)]
-#[component(summary_tick)]
-pub struct OneWayCollider2d {
-    /// Local-space outward direction of the supporting face. Physics normalizes this vector.
-    pub normal: Vec2,
-    /// Contact slop in scene units for bodies resting on the supporting face.
-    pub surface_tolerance: f32,
-}
-
-impl Default for OneWayCollider2d {
-    fn default() -> Self {
-        Self::for_pixels_per_meter(1.0)
-    }
-}
-
 impl OneWayCollider2d {
-    /// Uses the default normal and expresses the default 2 cm contact slop in scene units.
-    #[must_use]
-    pub const fn for_pixels_per_meter(pixels_per_meter: f32) -> Self {
-        Self {
-            normal: Vec2::Y,
-            surface_tolerance: 0.02 * pixels_per_meter,
-        }
-    }
-
     pub(super) fn surface(self) -> Result<OneWaySurface, PhysicsError2d> {
         let scale = self.normal.abs().max_element();
         if !self.normal.is_finite() || scale == 0.0 || !nonnegative_finite(self.surface_tolerance) {
