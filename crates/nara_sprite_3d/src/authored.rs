@@ -27,7 +27,7 @@ pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
     app.add_systems(
         CoreStage::TaskUpdate,
         hydrate_sprite3d_sources
-            .in_set(SpatialTaskSet::Sprites)
+            .in_set(SpatialTaskSet::Sprites3d)
             .after(AssetLoadSet::Publish)
             .after(SceneUpdateSet),
     )?;
