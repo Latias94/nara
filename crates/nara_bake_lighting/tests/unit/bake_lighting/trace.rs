@@ -32,7 +32,7 @@ fn local_light_falloff_matches_the_shader_inside_and_outside_the_cone() {
 fn cookie_uvs_filter_linear_rgb_with_shader_addressing() {
     use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
     use nara_core::{Affine3A, Color};
-    use nara_render_data::LightCookie3d;
+    use nara_render_data_3d::LightCookie3d;
 
     use super::super::light::Cookie;
 

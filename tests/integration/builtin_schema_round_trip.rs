@@ -28,20 +28,22 @@ use nara::{
     },
     render_core::RenderViewId,
     render_data::{
-        AmbientCubeGrid3d, BackBufferCopy2d, BackBufferSprite2d, BloomSettings,
-        CameraOcclusionFade3d, CloudWeatherMap3d, ColorGradingSettings, DdgiVolume3d,
-        DetailLayer3d, DirectionalLight2d, Emissive2d, FogVolume3d, FoliageField3dSource,
-        FxaaSettings, GiDirtyRegion3d, GiEmissiveProxy3d, HdrSettings, HeroCloudVolume3d,
-        InkCreaseSettings3d, LightBlendMode2d, LightInfluence2d, LightMaskChannel2d,
-        LightOccluderOptions2d, LightReceiver2d, LightSurface2d, LightTransmittance2d,
-        LightZRange2d, LightingRaster2d, LightingSnap2d, Lightmap3dSource, LocalLightOptics2d,
-        MaterialParameterOverrides, MotionVectors3d, Msaa2d, OutlineSettings3d,
-        PainterlySettings3d, River3d, ScreenFadeSettings, SelfShadow2d, SharpenSettings,
-        SpriteMask2d, SpriteMaskReceiver2d, SscsSettings, SsilSettings, SurfaceAccumulation3d,
+        BackBufferCopy2d, BackBufferSprite2d, BloomSettings, ColorGradingSettings,
+        DirectionalLight2d, Emissive2d, FxaaSettings, HdrSettings, LightBlendMode2d,
+        LightInfluence2d, LightMaskChannel2d, LightOccluderOptions2d, LightReceiver2d,
+        LightSurface2d, LightTransmittance2d, LightZRange2d, LightingRaster2d, LightingSnap2d,
+        LocalLightOptics2d, MaterialParameterOverrides, Msaa2d, ScreenFadeSettings, SelfShadow2d,
+        SharpenSettings, SpriteMask2d, SpriteMaskReceiver2d, TilemapOccluderSource2d,
+        VignetteSettings,
+    },
+    render_data_3d::{
+        AmbientCubeGrid3d, CameraOcclusionFade3d, CloudWeatherMap3d, DdgiVolume3d, DetailLayer3d,
+        FogVolume3d, FoliageField3dSource, GiDirtyRegion3d, GiEmissiveProxy3d, HeroCloudVolume3d,
+        InkCreaseSettings3d, Lightmap3dSource, MotionVectors3d, OutlineSettings3d,
+        PainterlySettings3d, River3d, SscsSettings, SsilSettings, SurfaceAccumulation3d,
         SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
-        SurfaceAccumulationWarmSource3d, TemporalJitter3d, Terrain3dSource,
-        TilemapOccluderSource2d, VignetteSettings, VolumetricClouds3d, VolumetricFog3d,
-        VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d,
+        SurfaceAccumulationWarmSource3d, TemporalJitter3d, Terrain3dSource, VolumetricClouds3d,
+        VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d,
     },
     render2d::sprite_render::SpriteRenderPlugin,
     render3d::{LodSettings3d, ShadowLodPolicy},
@@ -82,6 +84,7 @@ fn app() -> App {
     ))
     .unwrap();
     register_render_data_schemas(&mut app).unwrap();
+    register_render_data_3d_schemas(&mut app).unwrap();
     app
 }
 
@@ -663,6 +666,7 @@ fn wave98a_companions_round_trip_ron_postcard_prefab_overrides_and_cook_referenc
     let mut app = App::new();
     app.add_plugins(MinimalPlugins).unwrap();
     register_render_data_schemas(&mut app).unwrap();
+    register_render_data_3d_schemas(&mut app).unwrap();
     app.world()
         .resource::<SceneRegistry>()
         .validate_asset(SCENE.parse().unwrap(), &asset, &source, |prepared| {

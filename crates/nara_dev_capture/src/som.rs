@@ -478,7 +478,7 @@ pub(crate) fn summarize(
 #[test]
 fn multimesh_hit_json_tracks_only_the_edited_scene_buffer() {
     use nara_core::{Vec3, Vec4};
-    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
     use nara_scene::{EntityIdentity, SceneInstanceId, SceneMember, spatial::GlobalTransform};
     let mut world = nara_ecs::World::new();
     let uuid = "b77b1875-a263-4fd1-b493-c73b4c69104a";

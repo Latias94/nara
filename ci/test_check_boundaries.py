@@ -1109,7 +1109,7 @@ class CoreDependencyTests(unittest.TestCase):
 
     def test_rejects_3d_render_extensions_from_2d_profiles(self):
         for profile in ("2d", "full-2d"):
-            for package in ("nara_post_process_3d", "nara_vfx_3d", "nara_gi_3d", "nara_sprite_3d"):
+            for package in ("nara_render_data_3d", "nara_post_process_3d", "nara_vfx_3d", "nara_gi_3d", "nara_sprite_3d"):
                 with self.subTest(profile=profile, package=package):
                     def graph(*args, edges):
                         if args == ("-p", "nara", "--no-default-features", "--features", profile, "--target", "all"):
@@ -1121,7 +1121,7 @@ class CoreDependencyTests(unittest.TestCase):
                             check_boundaries.check_core_dependency_boundaries()
 
     def test_vfx_runtime_checks_normal_and_build_edges_on_all_targets(self):
-        runtime = {"nara_vfx_3d", "nara_app", "nara_render_data", "nara_scene"}
+        runtime = {"nara_vfx_3d", "nara_app", "nara_render_data", "nara_render_data_3d", "nara_scene"}
         with patch.object(check_boundaries, "packages", return_value=runtime) as graph:
             check_boundaries.check_vfx_3d_runtime()
         graph.assert_called_once_with(
@@ -1150,6 +1150,7 @@ class CoreDependencyTests(unittest.TestCase):
             ("nara_render_core", "nara_post_process"),
             ("nara_render_core", "nara_ui"),
             ("nara_render_core", "nara_render_2d"),
+            ("nara_render_core", "nara_render_data_3d"),
             ("nara_render_host", "nara_post_process"),
             ("nara_render_host", "nara_ui"),
             ("nara_render_host", "nara_render_3d"),
@@ -1168,6 +1169,7 @@ class CoreDependencyTests(unittest.TestCase):
             ("nara_render_2d", "nara_ui"),
             ("nara_render_2d", "nara_post_process_3d"),
             ("nara_render_2d", "nara_render_3d"),
+            ("nara_render_2d", "nara_render_data_3d"),
             ("nara_render_3d", "nara_render_host"),
             ("nara_render_3d", "nara_render_2d"),
             ("nara_render_3d", "nara_vfx_3d"),
@@ -1311,7 +1313,7 @@ class CoreDependencyTests(unittest.TestCase):
             ("nara_cook", ("--all-features", "--target", "all"), "normal,build", ("wgpu", "winit")),
             ("nara_cook", ("--no-default-features", "--features", "2d", "--target", "all"), "normal,build",
              ("wgpu", "winit", "nara_physics3d", "rapier2d", "parry2d", "rapier3d", "parry3d", "rerecast",
-              "nara_bake_lighting", "nara_pbr_shader", "nara_render_3d", "nara_window", "nara_input")),
+              "nara_bake_lighting", "nara_pbr_shader", "nara_render_3d", "nara_render_data_3d", "nara_window", "nara_input")),
             ("nara_cook", ("--no-default-features", "--features", "2d", "--target", "all"), "normal,build,dev",
              ("rapier2d", "parry2d", "rapier3d", "parry3d")),
             ("nara_cook", ("--no-default-features", "--features", "3d", "--target", "all"), "normal,build",
@@ -1337,6 +1339,32 @@ class CoreDependencyTests(unittest.TestCase):
                     ):
                         with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {dependency}$"):
                             check_boundaries.check_tooling_boundaries()
+
+    def test_cook_schema_2d_rejects_nara_render_data_3d(self):
+        def allowed_packages(*args, edges):
+            allowed = {"nara_nav", "nara_nav_bake"}
+            if args[:2] == ("-p", "nara_cook"):
+                if "2d" in args:
+                    allowed.update(("nara_physics2d", "nara_render_2d"))
+                if "3d" in args:
+                    allowed.add("nara_physics3d")
+            return allowed
+
+        def features(*args):
+            if "schema-2d" in args:
+                return {"nara_cook": set(), "nara_render_data_3d": set()}
+            return {"nara_cook": set(), "nara_render_data_3d": set()}
+
+        with patch.object(check_boundaries, "packages", side_effect=allowed_packages), patch.object(
+            check_boundaries, "resolved_features", side_effect=features,
+        ):
+            with self.assertRaisesRegex(SystemExit, r"includes forbidden packages: nara_render_data_3d$"):
+                check_boundaries.check_tooling_boundaries()
+
+    def test_render_data_3d_is_classified_as_3d_data_crate_and_flat_ban(self):
+        self.assertIn("nara_render_data_3d", check_boundaries.DATA_CRATES)
+        self.assertIn("nara_render_data_3d", check_boundaries.CRATES_3D)
+        self.assertIn("nara_render_data_3d", check_boundaries.FLAT_PROFILE_BANS.split("|"))
 
     def test_navigation_graphs_reject_unselected_dimension_and_baking_dependencies(self):
         three_d = ("nara_physics3d", "rapier3d", "parry3d", "rerecast")
@@ -1795,8 +1823,9 @@ class PbrBoundaryTests(unittest.TestCase):
 
     def test_camera_schema_profiles_reject_runtime_dependencies(self):
         for profile in ("schema-2d", "schema-3d"):
+            extra = ("nara_render_data_3d",) if profile == "schema-2d" else ()
             for dep in ("nara_render_2d", "nara_render_3d", "nara_render_frame", "nara_window",
-                        "nara_input", "nara_app", "wgpu", "winit", "nara_audio", "nara_pbr_shader"):
+                        "nara_input", "nara_app", "wgpu", "winit", "nara_audio", "nara_pbr_shader", *extra):
                 def graph(*args, edges):
                     if args == ("-p", "nara_camera_rig", "--no-default-features", "--features", profile,
                                 "--target", "all"):
@@ -1809,6 +1838,17 @@ class PbrBoundaryTests(unittest.TestCase):
                 with self.subTest(profile=profile, dep=dep), patch.object(check_boundaries, "packages", side_effect=graph):
                     with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {dep}$"):
                         check_boundaries.check_camera_and_picking_boundaries()
+
+        def graph_2d(*args, edges):
+            if args == ("-p", "nara_camera_rig", "--no-default-features", "--features", "2d", "--target", "all"):
+                return {"nara_camera_rig", "nara_render_data_3d"}
+            if args[1] == "nara":
+                return {"nara_camera_rig", "nara_picking", "nara_input", "nara_render_2d", "nara_render_3d"}
+            return set()
+
+        with patch.object(check_boundaries, "packages", side_effect=graph_2d):
+            with self.assertRaisesRegex(SystemExit, r"includes forbidden packages: nara_render_data_3d$"):
+                check_boundaries.check_camera_and_picking_boundaries()
 
     def test_core_rejects_retired_3d_features_and_pbr_sources(self):
         with tempfile.TemporaryDirectory() as directory:

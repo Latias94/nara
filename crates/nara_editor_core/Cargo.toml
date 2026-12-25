@@ -15,6 +15,7 @@ nara_dev_protocol.workspace = true
 nara_manifest = { workspace = true, features = ["asset-scan"] }
 nara_reflect = { workspace = true, features = ["runtime"] }
 nara_render_data = { workspace = true, features = ["authoring"] }
+nara_render_data_3d = { workspace = true, features = ["authoring"] }
 nara_scene = { workspace = true, features = ["authoring", "cook", "runtime", "serde"] }
 nara_sprite_anim = { workspace = true, features = ["authoring"] }
 ron.workspace = true

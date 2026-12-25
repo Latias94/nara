@@ -4,9 +4,10 @@ use nara_asset::{
 };
 use nara_core::Affine3A;
 use nara_reflect::{ComponentTypeId, Schema};
-use nara_render_data::{
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{
     AreaLight3d, LightCookie3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
-    NotShadowCaster, NotShadowReceiver, RenderLayers,
+    NotShadowCaster, NotShadowReceiver,
 };
 use nara_scene::{components::RigidBody3d, spatial::Visibility};
 

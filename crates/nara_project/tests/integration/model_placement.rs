@@ -1,7 +1,7 @@
 use nara_asset::model::MeshAsset;
 use nara_core::{Quat, Vec3};
 use nara_physics3d::stateless::{StaticCollisionScene, mesh_collider};
-use nara_render_data::{ModelBounds3d, ModelGroundPolicy, ModelPlacement3d, ModelScalePolicy};
+use nara_render_data_3d::{ModelBounds3d, ModelGroundPolicy, ModelPlacement3d, ModelScalePolicy};
 use nara_scene::{
     components::{MeshCollider3d, MeshColliderMode},
     spatial::{ChildOf, GlobalTransform, Transform, propagate_spatial, register_spatial},

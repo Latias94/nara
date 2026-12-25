@@ -5,7 +5,8 @@ use std::{
 
 use nara_asset::image::{ImageAsset, SamplerDescriptor};
 use nara_core::{Affine3A, EntityUuid, Vec2, Vec3};
-use nara_render_data::{AreaLight3d, LightCookie3d, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{AreaLight3d, LightCookie3d};
 
 use super::texture::{rgb, sample};
 

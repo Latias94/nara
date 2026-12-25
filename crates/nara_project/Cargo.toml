@@ -41,6 +41,7 @@ nara_physics = { workspace = true, optional = true }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true, features = ["authoring"] }
+nara_render_data_3d = { workspace = true, optional = true, features = ["authoring"] }
 nara_scene = { workspace = true, optional = true, features = ["authoring"] }
 serde_json = { workspace = true, optional = true }
 syn = { workspace = true, optional = true }
@@ -63,6 +64,7 @@ delivery = [
     "dep:nara_nav",
     "dep:nara_nav_bake",
     "nara_render_data/cooked",
+    "nara_render_data_3d/cooked",
     "nara_scene/cook",
 ]
 workflow = [
@@ -81,6 +83,7 @@ workflow = [
     "dep:nara_physics3d",
     "nara_reflect/serde",
     "dep:nara_render_data",
+    "dep:nara_render_data_3d",
     "dep:nara_scene",
     "dep:serde_json",
     "dep:syn",

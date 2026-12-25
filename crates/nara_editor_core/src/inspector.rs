@@ -79,7 +79,11 @@ impl EditorRegistry {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let subsystem = nara_cook::schema::builtin_subsystem_schemas()?;
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        let subsystem = nara_render_data::builtin_render_data_schemas()?;
+        let subsystem = {
+            let mut schemas = nara_render_data::builtin_render_data_schemas()?;
+            schemas.extend(nara_render_data_3d::builtin_render_data_3d_schemas()?);
+            schemas
+        };
         let subsystem = ComponentSchemaCatalog::from_components(subsystem)?;
         let mut schemas: BTreeMap<_, _> = subsystem
             .components()

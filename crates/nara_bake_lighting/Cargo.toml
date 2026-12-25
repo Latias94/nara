@@ -18,6 +18,7 @@ nara_cook = { workspace = true, features = ["3d", "schema-2d"] }
 nara_core = { workspace = true, features = ["journal-fs"] }
 nara_reflect.workspace = true
 nara_render_data = { workspace = true, features = ["authoring", "cooked"] }
+nara_render_data_3d = { workspace = true, features = ["authoring", "cooked"] }
 nara_scene = { workspace = true, features = ["cook"] }
 serde.workspace = true
 tempfile.workspace = true

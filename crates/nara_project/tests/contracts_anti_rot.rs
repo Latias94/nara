@@ -149,7 +149,10 @@ fn syn_extractor_parses_real_facade_and_matches_catalog() {
         assert!(exports.contains(&name.to_owned()), "{name}");
     }
     let data = extract_public_rust_items(&source("crates/nara_render_data/src/lib.rs")).unwrap();
-    assert!(data.contains(&"MultiMesh3d".into()));
+    assert!(data.contains(&"MultiMesh2d".into()));
+    let data_3d =
+        extract_public_rust_items(&source("crates/nara_render_data_3d/src/lib.rs")).unwrap();
+    assert!(data_3d.contains(&"MultiMesh3d".into()));
     let symbols = items(FindTopic::Prelude);
     let mut owners: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for row in &symbols {

@@ -13,7 +13,8 @@ use nara_asset::{AssetProductRef, SCENE_IMPORTER, source::LinkedSourceEntry};
 use nara_core::vfs::{join_native_path, to_slash_path};
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema};
-use nara_render_data::{LightCookie3d, LightmapAtlas3d, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{LightCookie3d, LightmapAtlas3d};
 use nara_scene::{
     authoring::{SceneEntity, prefab::expand_prefabs},
     components::{DirectionalLight, PointLight, SpotLight},
@@ -580,7 +581,7 @@ fn bake_scene(
             let layers = faces.iter().fold(RenderLayers::NONE, |layers, face| {
                 layers.union(triangles[face.triangle].layers)
             });
-            nara_render_data::LightmapPageLayout {
+            nara_render_data_3d::LightmapPageLayout {
                 directional: report.directional_lightmaps,
                 shadowmask_lights: if report.mode == BakeLightingMode::MixedShadowmask {
                     light::shadowmask_lights(&lights, layers)

@@ -26,9 +26,10 @@ use nara_cook::{
 use nara_core::{AssetId, DocumentId, IVec3, Vec3, vfs::DirAssetSource};
 use nara_reflect::ComponentSchema;
 use nara_render_data::{
-    AtmosphereSettings, CloudWeatherMap3d, ColorGradingLut, ColorGradingSettings,
-    GpuParticleEmitter2d, GpuParticleEmitter3d, MeshSkin2d,
+    AtmosphereSettings, ColorGradingLut, ColorGradingSettings, GpuParticleEmitter2d, MeshSkin2d,
 };
+#[cfg(feature = "schema-3d")]
+use nara_render_data_3d::{CloudWeatherMap3d, GpuParticleEmitter3d};
 use nara_scene::{
     PrefabAssetLoader, SceneAsset, SceneAssetLoader, StreamingVolume3d, WorldPartitionCellSource,
     WorldPartitionGridSource,
@@ -97,6 +98,7 @@ fn atmosphere_lut_is_a_hard_image_dependency_on_cold_and_warm_cook() {
     }
 }
 
+#[cfg(feature = "schema-3d")]
 #[test]
 fn cook_and_preview_require_weather_map_and_secondary_lut_images() {
     let project = Project::new();
@@ -137,6 +139,7 @@ fn cook_and_preview_require_weather_map_and_secondary_lut_images() {
     }
 }
 
+#[cfg(feature = "schema-3d")]
 #[test]
 fn cook_and_preview_require_mesh_and_atlas_products_for_3d_particles() {
     let mesh = AssetProductRef::named(asset_id(IMAGES), "particle-mesh").unwrap();

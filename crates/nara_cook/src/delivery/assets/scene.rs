@@ -7,7 +7,8 @@ use nara_asset::{
 };
 use nara_audio::AudioStreamPlayer;
 use nara_core::AssetId;
-use nara_render_data::{LodGroup3d, MultiMesh3d};
+#[cfg(feature = "schema-3d")]
+use nara_render_data_3d::{DetailLayer3d, LodGroup3d, MultiMesh3d};
 use nara_scene::{
     MAX_SOURCE_DOCUMENT_BYTES,
     authoring::{
@@ -210,16 +211,20 @@ pub(super) fn record_component_links(
                 demand == AssetReferenceDemand::Immediate,
             ));
         });
+        #[cfg(feature = "schema-3d")]
         let detail_uv = row
-            .get::<nara_render_data::DetailLayer3d>()
-            .and_then(nara_render_data::DetailLayer3d::required_uv_set)
+            .get::<DetailLayer3d>()
+            .and_then(DetailLayer3d::required_uv_set)
             .map(|set| (row.id(), set));
+        #[cfg(not(feature = "schema-3d"))]
+        let detail_uv = None;
         let material = row
             .get::<StandardMaterial>()
             .and_then(|source| source.0.product_ref());
         if let Some(mesh) = row.get::<Mesh3d>().and_then(|mesh| mesh.0.product_ref()) {
             links.record_draw(owner, mesh, material, detail_uv);
         }
+        #[cfg(feature = "schema-3d")]
         if let Some(multi) = row.get::<MultiMesh3d>() {
             let multi_material = multi
                 .material
@@ -265,6 +270,7 @@ pub(super) fn record_component_links(
                 clip,
             });
         }
+        #[cfg(feature = "schema-3d")]
         if let Some(lod) = row.get::<LodGroup3d>() {
             for level in &lod.levels {
                 let override_material = level

@@ -18,9 +18,10 @@ use nara_asset::{ImportedBundle, MODEL_IMPORTER};
 use nara_cook::{baked_scene::BakeDependencies, delivery::BakeArchive, schema::RigidBody2d};
 use nara_core::{Affine3A, AssetId, EntityUuid, Vec2, Vec3, Vec4};
 use nara_reflect::Schema;
-use nara_render_data::{
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{
     AmbientCubeGrid3d, AreaLight3d, IrradianceProbe3d, LightCookie3d, Lightmap3dSource,
-    LightmapUvSet, LodGroup3d, MultiMesh3d, NotShadowCaster, NotShadowReceiver, RenderLayers,
+    LightmapUvSet, LodGroup3d, MultiMesh3d, NotShadowCaster, NotShadowReceiver,
 };
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},

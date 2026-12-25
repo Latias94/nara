@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use nara_asset::model::MeshAsset;
 use nara_core::Vec2;
-use nara_render_data::{Lightmap3dSource, LightmapUvSet};
+use nara_render_data_3d::{Lightmap3dSource, LightmapUvSet};
 
 use super::{atlas, input};
 

@@ -6,11 +6,14 @@ use nara_asset::{
 };
 use nara_audio::{AudioClipSource, AudioStreamPlayer};
 use nara_render_data::{
-    AtmosphereSettings, CloudWeatherMap3d, ColorGradingSettings, DetailLayer3d,
-    FoliageField3dSource, GpuParticleEmitter2d, GpuParticleEmitter3d, IrradianceProbe3d,
-    LightCookie3d, LightSurface2d, LightmapAtlas3d, LocalLightOptics2d, LodGroup3d, Mesh2dSource,
-    MeshSkin2d, MultiMesh2d, MultiMesh3d, ParticleEmitter2d, Terrain3dSource, WorldUi3d,
-    WorldUiSource,
+    AtmosphereSettings, ColorGradingSettings, GpuParticleEmitter2d, LightSurface2d,
+    LocalLightOptics2d, Mesh2dSource, MeshSkin2d, MultiMesh2d, ParticleEmitter2d,
+};
+#[cfg(feature = "schema-3d")]
+use nara_render_data_3d::{
+    CloudWeatherMap3d, DetailLayer3d, FoliageField3dSource, GpuParticleEmitter3d,
+    IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d, MultiMesh3d, Terrain3dSource,
+    WorldUi3d, WorldUiSource,
 };
 use nara_scene::{
     StreamingVolume3d, WorldPartitionGridSource,
@@ -42,24 +45,26 @@ pub(crate) fn registry() -> Result<&'static CookedRegistry, CookedSceneError> {
         .register_builtins()?
         .register::<AudioClipSource>()?
         .register::<AudioStreamPlayer>()?
-        .register::<CloudWeatherMap3d>()?
         .register::<ColorGradingSettings>()?
         .register::<AtmosphereSettings>()?
-        .register::<DetailLayer3d>()?
         .register::<MeshSkin2d>()?
         .register::<GpuParticleEmitter2d>()?
+        .register::<Mesh2dSource>()?
+        .register::<MultiMesh2d>()?
+        .register::<LocalLightOptics2d>()?
+        .register::<LightSurface2d>()?
+        .register::<ParticleEmitter2d>()?;
+    #[cfg(feature = "schema-3d")]
+    built
+        .register::<CloudWeatherMap3d>()?
+        .register::<DetailLayer3d>()?
         .register::<GpuParticleEmitter3d>()?
         .register::<LightmapAtlas3d>()?
         .register::<IrradianceProbe3d>()?
         .register::<LodGroup3d>()?
-        .register::<Mesh2dSource>()?
-        .register::<MultiMesh2d>()?
         .register::<MultiMesh3d>()?
         .register::<LightCookie3d>()?
-        .register::<LocalLightOptics2d>()?
-        .register::<LightSurface2d>()?
         .register::<WorldUi3d>()?
-        .register::<ParticleEmitter2d>()?
         .register::<Terrain3dSource>()?
         .register::<FoliageField3dSource>()?;
     let _ = LINK_REGISTRY.set(built);
@@ -93,6 +98,7 @@ pub(crate) fn visit_component_links(
         trail: row.get(),
     }
     .visit(&mut immediate);
+    #[cfg(feature = "schema-3d")]
     if let Some(layer) = row.get::<DetailLayer3d>() {
         layer.visit_asset_links(&mut immediate);
     }
@@ -111,6 +117,7 @@ pub(crate) fn visit_component_links(
     if let Some(source) = row.get::<AudioClipSource>() {
         source.visit_asset_links(&mut immediate);
     }
+    #[cfg(feature = "schema-3d")]
     if let Some(emitter) = row.get::<GpuParticleEmitter3d>() {
         emitter.visit_asset_links(&mut immediate);
     }
@@ -123,14 +130,10 @@ pub(crate) fn visit_component_links(
     for image in [
         row.get::<AtmosphereSettings>()
             .and_then(|settings| settings.lut.as_ref()?.image().product_ref()),
-        row.get::<CloudWeatherMap3d>()
-            .and_then(|map| map.image.as_ref()?.product_ref()),
         row.get::<MeshSkin2d>()
             .and_then(|skin| skin.normal_map.as_ref()?.product_ref()),
         row.get::<GpuParticleEmitter2d>()
             .and_then(|emitter| emitter.texture.as_ref().and_then(AssetSlot::product_ref)),
-        row.get::<LightCookie3d>()
-            .and_then(|cookie| cookie.texture.as_ref()?.product_ref()),
         row.get::<ParticleEmitter2d>()
             .and_then(|particles| particles.config.texture),
     ]
@@ -144,54 +147,69 @@ pub(crate) fn visit_component_links(
     {
         visit(image, NpakEntryKind::Image, AssetReferenceDemand::Immediate);
     }
-    let terrain = row.get::<Terrain3dSource>();
-    for heightfield in [
-        terrain.and_then(|source| source.heightfield),
-        row.get::<FoliageField3dSource>()
-            .and_then(|source| source.heightfield),
+    #[cfg(feature = "schema-3d")]
+    for image in [
+        row.get::<CloudWeatherMap3d>()
+            .and_then(|map| map.image.as_ref()?.product_ref()),
+        row.get::<LightCookie3d>()
+            .and_then(|cookie| cookie.texture.as_ref()?.product_ref()),
     ]
     .into_iter()
     .flatten()
     {
-        visit(
-            heightfield,
-            NpakEntryKind::Heightfield,
-            AssetReferenceDemand::Immediate,
-        );
+        visit(image, NpakEntryKind::Image, AssetReferenceDemand::Immediate);
     }
-    if let Some(terrain) = terrain {
-        for layer in &terrain.settings.layers {
-            for texture in [
-                layer.albedo_texture.as_ref(),
-                layer.normal_texture.as_ref(),
-                layer.ao_roughness_height_texture.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .filter_map(AssetSlot::product_ref)
+    #[cfg(feature = "schema-3d")]
+    {
+        let terrain = row.get::<Terrain3dSource>();
+        for heightfield in [
+            terrain.and_then(|source| source.heightfield),
+            row.get::<FoliageField3dSource>()
+                .and_then(|source| source.heightfield),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            visit(
+                heightfield,
+                NpakEntryKind::Heightfield,
+                AssetReferenceDemand::Immediate,
+            );
+        }
+        if let Some(terrain) = terrain {
+            for layer in &terrain.settings.layers {
+                for texture in [
+                    layer.albedo_texture.as_ref(),
+                    layer.normal_texture.as_ref(),
+                    layer.ao_roughness_height_texture.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(AssetSlot::product_ref)
+                {
+                    visit(
+                        texture,
+                        NpakEntryKind::Image,
+                        AssetReferenceDemand::Immediate,
+                    );
+                }
+            }
+        }
+        if let Some(multi) = row.get::<MultiMesh3d>() {
+            for mesh in std::iter::once(&multi.mesh)
+                .chain(multi.lods.iter().map(|lod| &lod.mesh))
+                .chain(multi.shadow_proxy.iter())
+                .filter_map(AssetSlot::product_ref)
             {
+                visit(mesh, NpakEntryKind::Mesh, AssetReferenceDemand::Immediate);
+            }
+            if let Some(material) = multi.material.as_ref().and_then(AssetSlot::product_ref) {
                 visit(
-                    texture,
-                    NpakEntryKind::Image,
+                    material,
+                    NpakEntryKind::Material3d,
                     AssetReferenceDemand::Immediate,
                 );
             }
-        }
-    }
-    if let Some(multi) = row.get::<MultiMesh3d>() {
-        for mesh in std::iter::once(&multi.mesh)
-            .chain(multi.lods.iter().map(|lod| &lod.mesh))
-            .chain(multi.shadow_proxy.iter())
-            .filter_map(AssetSlot::product_ref)
-        {
-            visit(mesh, NpakEntryKind::Mesh, AssetReferenceDemand::Immediate);
-        }
-        if let Some(material) = multi.material.as_ref().and_then(AssetSlot::product_ref) {
-            visit(
-                material,
-                NpakEntryKind::Material3d,
-                AssetReferenceDemand::Immediate,
-            );
         }
     }
     if let Some(stream) = row.get::<AudioStreamPlayer>()
@@ -203,30 +221,33 @@ pub(crate) fn visit_component_links(
             AssetReferenceDemand::Deferred,
         );
     }
-    if let Some(lod) = row.get::<LodGroup3d>() {
-        for level in &lod.levels {
-            if let Some(mesh) = level.mesh.product_ref() {
-                visit(mesh, NpakEntryKind::Mesh, AssetReferenceDemand::Immediate);
-            }
-            if let Some(material) = level.material.as_ref().and_then(AssetSlot::product_ref) {
-                visit(
-                    material,
-                    NpakEntryKind::Material3d,
-                    AssetReferenceDemand::Immediate,
-                );
+    #[cfg(feature = "schema-3d")]
+    {
+        if let Some(lod) = row.get::<LodGroup3d>() {
+            for level in &lod.levels {
+                if let Some(mesh) = level.mesh.product_ref() {
+                    visit(mesh, NpakEntryKind::Mesh, AssetReferenceDemand::Immediate);
+                }
+                if let Some(material) = level.material.as_ref().and_then(AssetSlot::product_ref) {
+                    visit(
+                        material,
+                        NpakEntryKind::Material3d,
+                        AssetReferenceDemand::Immediate,
+                    );
+                }
             }
         }
-    }
-    if let Some(ui) = row.get::<WorldUi3d>()
-        && let WorldUiSource::Document {
-            asset: document, ..
-        } = &ui.source
-    {
-        visit(
-            *document,
-            NpakEntryKind::FretBundle,
-            AssetReferenceDemand::Immediate,
-        );
+        if let Some(ui) = row.get::<WorldUi3d>()
+            && let WorldUiSource::Document {
+                asset: document, ..
+            } = &ui.source
+        {
+            visit(
+                *document,
+                NpakEntryKind::FretBundle,
+                AssetReferenceDemand::Immediate,
+            );
+        }
     }
     if let Some(mesh) = row.get::<Mesh2dSource>() {
         visit(

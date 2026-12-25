@@ -17,7 +17,7 @@ use nara_cook::{
     source::{Inspection, inspection_catalog},
 };
 use nara_core::{AssetId, Vec2, Vec3};
-use nara_render_data::{Lightmap3dSource, LightmapUvRect};
+use nara_render_data_3d::{Lightmap3dSource, LightmapUvRect};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
     components::Mesh3d,

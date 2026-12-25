@@ -14,7 +14,7 @@ use nara_render_3d::{
 };
 use nara_render_core::gpu::Renderer;
 use nara_render_core::{ExtractedView, ViewDimension, ViewPipelineId};
-use nara_render_data::LightCookie3d;
+use nara_render_data_3d::LightCookie3d;
 
 fn stock_pass<'a>(renderer: &'a mut Renderer, options: &Options) -> Option<&'a Gpu3dPass> {
     let passes = renderer.passes_mut();

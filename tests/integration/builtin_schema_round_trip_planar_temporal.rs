@@ -10,7 +10,8 @@ use nara_render_core::{
     },
     graph::PassId,
 };
-use nara_render_data::{RenderLayers, TaaSettings};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::TaaSettings;
 use nara_scene::spatial::GlobalTransform;
 use nara_world_3d::{
     PlanarReflectionError, VolumetricClouds3d, Water3d, WaterPlanarReflectionRig3d,

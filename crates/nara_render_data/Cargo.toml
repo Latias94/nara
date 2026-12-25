@@ -30,9 +30,6 @@ authoring = ["dep:ron", "dep:serde", "nara_scene/authoring", "nara_asset/authori
 cooked = ["nara_scene/cooked", "nara_reflect/postcard"]
 runtime = ["dep:nara_app", "nara_reflect/runtime", "nara_scene/runtime", "nara_render_frame/camera-bridge"]
 material-animation = ["runtime", "dep:nara_animation"]
-# Transient empty bridge until C2-A (nara_render_3d) and Merge Tail (nara_editor, nara_editor_viewport_wgpu)
-# drop nara_render_data/model-scene; remove this line in Merge Tail.
-model-scene = []
 serde = [
     "dep:serde",
     "nara_core/serde",

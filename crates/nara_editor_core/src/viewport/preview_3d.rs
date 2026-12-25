@@ -10,19 +10,20 @@ use nara_asset::AssetProductRef;
 use nara_core::EntityUuid;
 use nara_reflect::Schema as _;
 use nara_render_data::{
-    AmbientCubeGrid3d, AreaLight3d, AtmosphericSky3d, AutoExposure3d, BloomSettings,
-    CloudWeatherMap3d, ColorGradingSettings, DayNightCycle3d, DdgiVolume3d, DepthOfFieldSettings,
-    EnvironmentSettings3d, FogVolume3d, FoliageField3dSource, FxaaSettings, GiDirtyRegion3d,
-    GiEmissiveProxy3d, GpuParticleEmitter3d, GtaoSettings, HdrSettings, HeroCloudVolume3d,
-    InkCreaseSettings3d, IrradianceProbe3d, LightCookie3d, Lightmap3dSource, LightmapAtlas3d,
-    LodGroup3d, LodSettings3d, MaterialInstanceData3d, Mesh3d, MotionBlurSettings, MotionVectors3d,
-    MultiMesh3d, NotShadowCaster, NotShadowReceiver, Outline3d, OutlineSettings3d,
+    BloomSettings, ColorGradingSettings, FxaaSettings, HdrSettings, RenderLayers,
+    RenderQualityTier, ScreenFadeSettings, SharpenSettings, VignetteSettings,
+};
+use nara_render_data_3d::{
+    AmbientCubeGrid3d, AreaLight3d, AtmosphericSky3d, AutoExposure3d, CloudWeatherMap3d,
+    DayNightCycle3d, DdgiVolume3d, DepthOfFieldSettings, EnvironmentSettings3d, FogVolume3d,
+    FoliageField3dSource, GiDirtyRegion3d, GiEmissiveProxy3d, GpuParticleEmitter3d, GtaoSettings,
+    HeroCloudVolume3d, InkCreaseSettings3d, IrradianceProbe3d, LightCookie3d, Lightmap3dSource,
+    LightmapAtlas3d, LodGroup3d, LodSettings3d, MaterialInstanceData3d, Mesh3d, MotionBlurSettings,
+    MotionVectors3d, MultiMesh3d, NotShadowCaster, NotShadowReceiver, Outline3d, OutlineSettings3d,
     PainterlySettings3d, Pickable3d, PortalLink3d, PortalRoom3d, ProceduralSky,
-    ReflectionCapture3d, RenderLayers, RenderQualityTier, River3d, ScreenFadeSettings,
-    SharpenSettings, SscsSettings, SsilSettings, SsrSettings, StandardMaterial,
-    SurfaceAccumulation3d, TaaSettings, TemporalJitter3d, Terrain3dSource, VignetteSettings,
-    VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d,
-    WorldInteractor3d, WorldUi3d,
+    ReflectionCapture3d, River3d, SscsSettings, SsilSettings, SsrSettings, StandardMaterial,
+    SurfaceAccumulation3d, TaaSettings, TemporalJitter3d, Terrain3dSource, VolumetricClouds3d,
+    VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d, WorldUi3d,
 };
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
@@ -687,7 +688,8 @@ mod tests {
     use nara_asset::AssetProductRef;
     use nara_core::{AssetId, EntityUuid};
     use nara_reflect::{ComponentSchemaVersion, ComponentTypeId, ComponentValue, Schema as _};
-    use nara_render_data::{BloomSettings, DdgiVolume3d, GpuParticleEmitter3d, RenderQualityTier};
+    use nara_render_data::{BloomSettings, RenderQualityTier};
+    use nara_render_data_3d::{DdgiVolume3d, GpuParticleEmitter3d};
     use nara_scene::{
         authoring::{SceneComponent, SceneDocument, SceneEntity, SpriteSource},
         components::{

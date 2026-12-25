@@ -7,7 +7,7 @@ use nara_asset::{
 };
 use nara_core::{Aabb3d, Affine3A, Mat3};
 use nara_render_3d::{Mesh3d, StandardMaterial};
-use nara_render_data::{
+use nara_render_data_3d::{
     MultiMesh3d, SkinnedMesh,
     model_scene::ModelMorphWeights,
     skinning::{SkinWinding, skin_joint_range, write_presentation_palette},
@@ -237,7 +237,8 @@ fn pose(
 mod tests {
     use super::*;
     use nara_asset::model::{Indices, MeshAttributes, MeshMorphTarget};
-    use nara_render_data::{CameraPresentationPoses, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_render_data::CameraPresentationPoses;
+    use nara_render_data_3d::{MultiMesh3dInstance, MultiMesh3dInstances};
     #[test]
     fn valid_influences_renormalize_and_empty_influences_keep_bind_pose() {
         let joint = Mat4::from_translation(Vec3::X);

@@ -19,7 +19,7 @@ use nara_cook::{
 };
 use nara_core::{AssetId, Color, EntityUuid, UVec3, Vec2, Vec3};
 use nara_reflect::PackedU32;
-use nara_render_data::{
+use nara_render_data_3d::{
     AmbientCubeGrid3d, IrradianceProbe3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect,
 };
 use nara_scene::{
@@ -371,7 +371,8 @@ fn emissive_panel_bakes_a_penumbra_between_shadow_and_open_floor() {
 fn model_expansion_preserves_mask4_layers_and_shadow_flags_like_layers_scene() {
     use nara_asset::model::{ModelAsset, ModelNode, ModelPrimitive};
     use nara_core::Affine3A;
-    use nara_render_data::{NotShadowCaster, NotShadowReceiver, RenderLayers};
+    use nara_render_data::RenderLayers;
+    use nara_render_data_3d::{NotShadowCaster, NotShadowReceiver};
     use nara_scene::components::ModelScene3dSource;
 
     let project = tempfile::tempdir().unwrap();
@@ -620,19 +621,19 @@ fn registry() -> CookedRegistry {
         .unwrap()
         .register::<IrradianceProbe3d>()
         .unwrap()
-        .register::<nara_render_data::ProceduralSky>()
+        .register::<nara_render_data_3d::ProceduralSky>()
         .unwrap()
-        .register::<nara_render_data::AtmosphericSky3d>()
+        .register::<nara_render_data_3d::AtmosphericSky3d>()
         .unwrap()
-        .register::<nara_render_data::AreaLight3d>()
+        .register::<nara_render_data_3d::AreaLight3d>()
         .unwrap()
-        .register::<nara_render_data::LightCookie3d>()
+        .register::<nara_render_data_3d::LightCookie3d>()
         .unwrap()
-        .register::<nara_render_data::MultiMesh3d>()
+        .register::<nara_render_data_3d::MultiMesh3d>()
         .unwrap()
-        .register::<nara_render_data::NotShadowCaster>()
+        .register::<nara_render_data_3d::NotShadowCaster>()
         .unwrap()
-        .register::<nara_render_data::NotShadowReceiver>()
+        .register::<nara_render_data_3d::NotShadowReceiver>()
         .unwrap()
         .register::<nara_render_data::RenderLayers>()
         .unwrap();

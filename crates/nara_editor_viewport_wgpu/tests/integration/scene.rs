@@ -656,7 +656,8 @@ fn game_camera_mode_disables_studio_fill_and_never_mutates_scene_document() {
 fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
     use nara_editor_core::viewport::{Preview3dCameraStatus, Preview3dViewMode};
     use nara_render_3d::{CameraProjection, MsaaSamples, RenderQualityTier, ShadowConfig3d};
-    use nara_render_data::{BloomSettings, DdgiVolume3d};
+    use nara_render_data::BloomSettings;
+    use nara_render_data_3d::DdgiVolume3d;
     use nara_scene::components::ParticleEmitter3dSource;
 
     let [cam_id, lamp_id, proxy_id, missing_model_id, fx_id] =

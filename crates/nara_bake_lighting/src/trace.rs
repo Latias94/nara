@@ -8,7 +8,8 @@ use nara_asset::{
     model::{AlphaMode, TextureUvSet, UvTransform2d},
 };
 use nara_core::{Vec2, Vec3, Vec4};
-use nara_render_data::{AmbientCubeGrid3d, IrradianceSh3d, LightmapPageLayout, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{AmbientCubeGrid3d, IrradianceSh3d, LightmapPageLayout};
 
 use super::{
     BakeError,

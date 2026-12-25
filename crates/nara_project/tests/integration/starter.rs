@@ -476,7 +476,7 @@ fn starter_3d_snapshot_cooks_the_prefab_schema_and_heightfield()
     };
     use nara_physics3d::PhysicsMaterial;
     use nara_reflect::{ComponentRegistryPlugin, ComponentTypeId, Schema};
-    use nara_render_data::Terrain3dSource;
+    use nara_render_data_3d::Terrain3dSource;
     use nara_scene::{
         RegisterSceneComponent, SceneInstantiateOptions, ScenePlugin,
         cooked::{CookedScene, UnknownComponentPolicy, skipped_component},

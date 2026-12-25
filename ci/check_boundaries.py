@@ -147,7 +147,11 @@ def check_core_dependency_boundaries():
     headless_tooling_bans = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
     check_dependencies("nara_dev_protocol", headless_tooling_bans, *all_configurations)
     for profile in SHIPPING_PROFILES:
-        extra_opposite = f"|{RENDER_3D_EXTENSIONS_PATTERN}" if profile in ("2d", "full-2d") else ""
+        extra_opposite = (
+            f"|nara_render_data_3d|{RENDER_3D_EXTENSIONS_PATTERN}"
+            if profile in ("2d", "full-2d")
+            else ""
+        )
         check_dependencies(
             "nara", re.compile(rf"{SHIPPING_BANS.pattern}|^(?:tempfile|nara_asset_authoring|nara_dev_protocol{extra_opposite})$"),
             "--no-default-features", "--features", profile, "--target", "all",
@@ -186,10 +190,10 @@ def check_renderer_boundaries():
     for renderer, banned in (
         ("nara_render_shaders", "wgpu|winit|nara_render_core|nara_render_frame|nara_render_host|nara_post_process|nara_shader_build|nara_ui|nara_render_2d|nara_render_3d"),
         ("nara_render_frame", "wgpu|winit|nara_render_core|nara_render_host|nara_post_process|nara_ui|nara_render_2d|nara_render_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
-        ("nara_render_core", "winit|nara_render_host|nara_post_process|nara_ui|nara_render_2d|nara_render_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
+        ("nara_render_core", "winit|nara_render_host|nara_post_process|nara_ui|nara_render_2d|nara_render_3d|nara_render_data_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
         ("nara_render_host", "nara_post_process|nara_ui|nara_render_2d|nara_render_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d|nara_world_3d"),
         ("nara_post_process", "winit|nara_render_host|nara_render_2d|nara_render_3d|nara_post_process_3d|nara_gi_3d|nara_vfx_3d|nara_world_3d|nara_ui"),
-        ("nara_render_2d", f"nara_render_host|nara_post_process|nara_ui|nara_render_3d|{RENDER_3D_EXTENSIONS_PATTERN}"),
+        ("nara_render_2d", f"nara_render_host|nara_post_process|nara_ui|nara_render_3d|nara_render_data_3d|{RENDER_3D_EXTENSIONS_PATTERN}"),
         ("nara_render_3d", "nara_render_host|nara_ui|nara_render_2d|nara_vfx_3d|nara_gi_3d"),
         ("nara_gi_3d", "nara_render_host|nara_ui|nara_render_2d|nara_world_3d|nara_post_process_3d|nara_vfx_3d"),
         ("nara_post_process_3d", "nara_render_host|nara_ui|nara_render_2d"),
@@ -318,7 +322,7 @@ def check_vfx_3d_runtime():
     check_dependencies(
         "nara_vfx_3d", re.compile(rf"{renderer}|{RUNTIME_WESL.pattern}"),
         "--no-default-features", "--features", "runtime", "--target", "all",
-        required=("nara_app", "nara_render_data", "nara_scene"),
+        required=("nara_app", "nara_render_data", "nara_render_data_3d", "nara_scene"),
     )
 
 
@@ -329,7 +333,7 @@ def check_sprite_3d_boundaries():
     check_dependencies(
         "nara_sprite_3d", re.compile(forbidden_sim),
         "--no-default-features", "--features", "runtime", "--target", "all",
-        required=("nara_app", "nara_render_data", "nara_scene", "nara_sprite_anim"),
+        required=("nara_app", "nara_render_data", "nara_render_data_3d", "nara_scene", "nara_sprite_anim"),
     )
     forbidden_gpu = rf"{EDITOR_PACKAGE_PATTERN}|^(?:winit|{physics_backends}|nara_input|nara_camera_rig|nara_picking|nara_asset_authoring)$"
     check_dependencies(
@@ -363,14 +367,15 @@ def check_tooling_boundaries():
     for profile in ("schema-2d", "schema-3d"):
         options = ("--no-default-features", "--features", profile, "--target", "all")
         graph = resolved_features("-p", "nara_cook", *options)
+        extra = "|nara_render_data_3d" if profile == "schema-2d" else ""
         check_dependency_bans("nara_cook", graph, re.compile(
-            r"^(?:nara_render_[23]d|nara_window|nara_input|wgpu|winit|(?:rapier|parry)[23]d.*)$"), options)
+            rf"^(?:nara_render_[23]d|nara_window|nara_input|wgpu|winit|(?:rapier|parry)[23]d.*{extra})$"), options)
         if "runtime" in graph.get("nara_render_frame", ()):
             raise SystemExit(f"nara_cook {profile} enables nara_render_frame/runtime")
     check_dependencies(
         "nara_cook",
         re.compile(rf"{PHYSICS_3D_PACKAGES}|^(?:wgpu|winit|nara_bake_lighting|nara_pbr_shader|"
-                   r"nara_render_3d|nara_window|nara_input|(?:rapier|parry)2d.*)$"),
+                   r"nara_render_3d|nara_render_data_3d|nara_window|nara_input|(?:rapier|parry)2d.*)$"),
         "--no-default-features", "--features", "2d", "--target", "all",
         required=("nara_nav", "nara_nav_bake", "nara_physics2d", "nara_render_2d"),
     )
@@ -561,9 +566,10 @@ def check_camera_and_picking_boundaries():
                        "--no-default-features", "--features", "camera-data", "--target", "all")
     no_renderer_backend = re.compile(r"^(?:wgpu|winit|nara_pbr_shader)$")
     for dimension in ("2d", "3d"):
+        extra = "|nara_render_data_3d" if dimension == "2d" else ""
         check_dependencies(
             "nara_camera_rig",
-            re.compile(r"^(?:nara_render_(?:[23]d|frame)|nara_window|nara_input|nara_app|nara_audio|nara_pbr_shader|wgpu|winit)$"),
+            re.compile(rf"^(?:nara_render_(?:[23]d|frame)|nara_window|nara_input|nara_app|nara_audio|nara_pbr_shader|wgpu|winit{extra})$"),
             "--no-default-features", "--features", f"schema-{dimension}", "--target", "all",
         )
         check_dependencies(
@@ -571,6 +577,10 @@ def check_camera_and_picking_boundaries():
             "--no-default-features", "--features", f"headless,camera-rig-{dimension},picking-{dimension}",
             "--target", "all", required=("nara_camera_rig", "nara_picking", f"nara_render_{dimension}", "nara_input"),
         )
+    check_dependencies(
+        "nara_camera_rig", re.compile(r"^(?:nara_render_data_3d|wgpu|winit|nara_audio|nara_pbr_shader)$"),
+        "--no-default-features", "--features", "2d", "--target", "all",
+    )
     check_dependencies("nara_camera_rig", re.compile(r"^nara_audio$"), "--all-features", "--target", "all")
     for package in ("nara_camera_rig", "nara_picking"):
         check_dependencies(package, no_renderer_backend, "--all-features", "--target", "all", edges="normal,build,dev")
@@ -593,7 +603,7 @@ def check_pbr_ownership(
         if any(part.lower().startswith("pbr") for part in parts):
             raise SystemExit(f"{shader} belongs in nara_pbr_shader")
     check_dependencies(
-        "nara_render_core", re.compile(r"^nara_(?:pbr_shader|render_3d|render_data|scene)$"),
+        "nara_render_core", re.compile(r"^nara_(?:pbr_shader|render_3d|render_data|render_data_3d|scene)$"),
         "--all-features", "--target", "all",
     )
     check_dependencies(
@@ -809,7 +819,8 @@ def check_workspace_manifests(root=Path(".")):
 
 DATA_CRATES = {
     *ASSET_CRATES,
-    "nara_core", "nara_ecs", "nara_reflect", "nara_scene_data", "nara_render_data", "nara_sprite_anim",
+    "nara_core", "nara_ecs", "nara_reflect", "nara_scene_data", "nara_render_data",
+    "nara_render_data_3d", "nara_sprite_anim",
     "nara_render_settings", "nara_manifest", "nara_dev_protocol", "nara_import_baozi", "nara_project",
 }
 HEAVY_DEPENDENCIES = {
@@ -818,7 +829,7 @@ HEAVY_DEPENDENCIES = {
 }
 CRATES_2D = {"nara_render_2d", "nara_physics2d"}
 CRATES_3D = {
-    "nara_render_3d", "nara_physics3d", "nara_world_3d", *RENDER_3D_EXTENSIONS,
+    "nara_render_3d", "nara_render_data_3d", "nara_physics3d", "nara_world_3d", *RENDER_3D_EXTENSIONS,
 }
 FLAT_PROFILE_BANS = "|".join(sorted(CRATES_3D | {
     "nara_pbr_shader", "rerecast", "nara_sprite_3d", "nara_gridmap_3d",
@@ -2011,7 +2022,7 @@ def check_source_size(root=Path(".")):
         if package.name in TOOLING_PACKAGES:
             print(f"{source.as_posix()}: {total:,} Rust lines")
         report_production = package.name in (
-            "nara_render_data", "nara_render_2d", *ASSET_CRATES, *EDITOR_CRATES,
+            "nara_render_data", "nara_render_data_3d", "nara_render_2d", *ASSET_CRATES, *EDITOR_CRATES,
             "nara_nav", "nara_nav_bake", "nara_render_3d",
         )
         if total <= limit and not report_production:
@@ -2207,7 +2218,10 @@ def main(argv=None):
         "--no-default-features", "--features", "presentation-ui", *wasm, edges="normal",
         required=("nara_ui",),
     )
-    check_dependencies("nara_ui", SHIPPING_BANS, "--no-default-features", "--features", "runtime", "--target", "all")
+    check_dependencies(
+        "nara_ui", re.compile(rf"{SHIPPING_BANS.pattern}|^nara_render_data_3d$"),
+        "--no-default-features", "--features", "runtime", "--target", "all",
+    )
     check_dependencies("nara_sprite_anim", SPRITE_ANIM_BANS, "--all-features", "--target", "all")
     for proc_crate in ("nara_texture_gen", "nara_geometry_gen"):
         check_dependencies(
@@ -2216,18 +2230,27 @@ def main(argv=None):
         )
         check_dependencies(
             proc_crate,
-            re.compile(rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|{native_devices})$"),
+            re.compile(rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|nara_render_data_3d|{native_devices})$"),
             "--all-features",
             "--target",
             "all",
         )
     check_dependencies("nara_cook", re.compile(r"^jagua-rs$"), "--all-features", "--target", "all")
-    check_dependencies("nara_animation", re.compile(r"^(?:wgpu|winit|nara_render_data)$"), "--all-features", "--target", "all")
+    check_dependencies("nara_animation", re.compile(r"^(?:wgpu|winit|nara_render_data|nara_render_data_3d)$"), "--all-features", "--target", "all")
     check_dependencies("nara_scene_data", re.compile(r"^(?:nara_animation|spade|wgpu|winit)$"), "--all-features", "--target", "all")
     check_dependencies("nara_shader_build", re.compile(r"^(?:wgpu|winit|nara_ecs|bevy_ecs)$"), "--all-features")
     check_dependencies("nara_import_baozi", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$"))
     check_dependencies(
         "nara_render_data",
+        re.compile(
+            rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|nara_render_data_3d|{native_devices})$"
+        ),
+        "--all-features",
+        "--target",
+        "all",
+    )
+    check_dependencies(
+        "nara_render_data_3d",
         re.compile(
             rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|{native_devices})$"
         ),

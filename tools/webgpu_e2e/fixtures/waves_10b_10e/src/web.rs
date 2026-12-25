@@ -6,7 +6,7 @@ use nara::{
     ecs::{Local, Single, With, Without},
     prelude::*,
     render_core::{RenderFramePacket, ViewPipelineId, shader::PostProcessShaderAsset},
-    render_data::gpu_particles3d::GpuParticleSpawnClock,
+    render_data_3d::gpu_particles3d::GpuParticleSpawnClock,
     render_wgpu::{CustomPostProcess, PostProcessStage, WgpuRenderError, wgpu},
     render3d::{
         FeatureDescriptor, FeatureHook, FeatureTextureRead, ProjectedLightMask, RenderFeature3d,

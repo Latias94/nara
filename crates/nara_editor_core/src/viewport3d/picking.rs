@@ -10,7 +10,7 @@ pub struct PickCandidate3D {
     entity: EntityUuid,
     bounds: Aabb3d,
     world_from_local: Affine3A,
-    sprite_quad: Option<nara_render_data::Sprite3dPickQuad>,
+    sprite_quad: Option<nara_render_data_3d::Sprite3dPickQuad>,
     triangles: Option<Arc<[[Vec3; 3]]>>,
 }
 
@@ -30,7 +30,7 @@ impl PickCandidate3D {
     #[must_use]
     pub fn from_sprite_3d_quad(
         entity: EntityUuid,
-        quad: nara_render_data::Sprite3dPickQuad,
+        quad: nara_render_data_3d::Sprite3dPickQuad,
     ) -> Option<Self> {
         let (c, r, u) = (quad.center, quad.right_half, quad.up_half);
         let bounds = Aabb3d::from_points([c - r - u, c + r - u, c + r + u, c - r + u])?;

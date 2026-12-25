@@ -326,10 +326,9 @@ mod tests {
         let uuid = "0193f300-657f-7000-8000-000000000002".parse().unwrap();
         let mut doc = SceneDocument::new("0193f300-657f-7000-8000-000000000001".parse().unwrap());
         doc.entities.push(SceneEntity::new(uuid, "Camera child"));
-        let catalog = ComponentSchemaCatalog::from_components(
-            nara_render_data::builtin_render_data_schemas().unwrap(),
-        )
-        .unwrap();
+        let mut schemas = nara_render_data::builtin_render_data_schemas().unwrap();
+        schemas.extend(nara_render_data_3d::builtin_render_data_3d_schemas().unwrap());
+        let catalog = ComponentSchemaCatalog::from_components(schemas).unwrap();
         let asset =
             SceneAsset::from_cooked(cook_flattened_scene(&doc, &catalog).unwrap().bytes).unwrap();
         let instance = switch_scene_asset_sync(

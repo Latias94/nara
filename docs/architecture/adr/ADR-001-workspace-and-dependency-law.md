@@ -23,9 +23,9 @@ Dependencies point inward toward a dimension-independent, GPU- and window-free c
 crates own game services. `nara_scene_data` owns scene authoring documents, built-in component
 schemas, and spatial propagation. `nara_content` owns localization and typed game tables, and
 `nara_save` owns NSAV v1 checkpoints. Both are independent of `nara_scene` and exposed through
-`nara::content` and `nara::save`. `nara_render_data` owns GPU- and window-free rendering authoring
-components, the unified camera and per-view atmosphere values. It uses the window-free runtime `camera-bridge` and `camera-data` from
-`nara_render_frame` and depends inward on scene services. The native shell connects the UI-framework-independent
+`nara::content` and `nara::save`. `nara_render_data` owns GPU- and window-free shared/2D rendering components, cameras, and base
+atmosphere; `nara_render_data_3d` splits out 3D-only authoring components and schemas. Both use
+window-free `nara_render_frame` (`camera-bridge`/`camera-data`) and depend inward on scene services. The native shell connects the UI-framework-independent
 `nara_editor_core` to those services. `nara_animation` owns skeletal poses, retargeting, and skin
 bindings and depends inward on scene services. `nara_camera_rig` and `nara_picking` own paired 2D
 and 3D features. They use CPU camera and presentation contracts. `nara_physics3d/ragdoll` owns
@@ -67,7 +67,7 @@ Fret's runtime PNG decoder is limited to bitmap font rasterization through `fret
 mount `.fretb` and cooked UI with zero `fret-compiler` or `fret-syntax` dependencies.
 Source authoring uses `ui-source` (included in `dev-2d` and `dev-3d`) or `ui-authoring` for Cook.
 Headless project tooling, including `nara_nav_bake`, stays free of WGPU and Winit. `nara_manifest`
-also excludes Rapier, Recast, and `nara_audio`. `nara_cook/2d` excludes Rapier 3D, Recast,
+also excludes Rapier, Recast, and `nara_audio`. `nara_cook/2d` excludes `nara_render_data_3d`, Rapier 3D, Recast,
 `nara_bake_lighting`, and `nara_pbr_shader`.
 `nara_dev_protocol` owns supervised Play transport, Editor Control IPC, and visual verification DTOs.
 `physics-2d` extends `runtime-core` and works independently of `runtime-2d` and `render-2d`.
@@ -112,15 +112,15 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   WESL (`edges="normal"`). Native full profiles and native reference-game `desktop` graphs exclude
   `web-sys`. The script enforces one registry WGPU identity per lockfile, the shared Fret Git pin
   and its presence in this ADR, and aligned package versions. `nara_ui` with only `fret-authoring` stays free of `wgpu` and
-  `winit` across all targets. `nara_animation`, `nara_render_data`, `nara_project`, and
+  `winit` across all targets. `nara_animation`, `nara_render_data`, `nara_render_data_3d`, `nara_project`, and
   `nara_import_baozi` stay GPU- and window-free. `nara_animation/runtime` excludes Spade and RON,
   and all features of `nara_scene` exclude Spade. Rapier 2D uses Spade through Parry in 2D profiles.
   Across all targets, `nara_reflect` excludes all asset crates, `nara_scene` excludes `nara_save` and
   `nara_content`, and all five shipping profiles exclude `tempfile` and `nara_dev_protocol`.
   `headless,physics-2d` excludes cooked archives, Zstd, `nara_input`, `nara_window`, `nara_render_2d`, `wgpu`, and `winit`.
   `headless,physics-3d` and `headless,ragdoll,world-3d-sim` preserve the same isolation.
-  Both `nara_camera_rig` and `nara_picking` exclude WGPU, Winit, and `nara_pbr_shader` across all features and targets. `nara_render_shaders`, `nara_render_frame`, and `nara_render_data` stay
-  GPU- and window-free; `nara_render_core` excludes `winit`, `nara_render_host`, and
+  Both `nara_camera_rig` and `nara_picking` exclude WGPU, Winit, and `nara_pbr_shader` across all features and targets. `nara_render_shaders`, `nara_render_frame`, `nara_render_data`, and `nara_render_data_3d` stay
+  GPU- and window-free; `2d`/`full-2d`, `nara_ui/runtime`, `nara_cook/{2d,schema-2d}`, `nara_camera_rig/{2d,schema-2d}`, `nara_render_data`, `nara_render_2d`, `nara_render_core`, `nara_animation`, `nara_geometry_gen`, and `nara_texture_gen` exclude `nara_render_data_3d`. `nara_render_core` excludes `winit`, `nara_render_host`, and
   `nara_post_process`, and `nara_animation` excludes `nara_render_data`. `nara_editor_core` unites
   headless documents, animation timelines, viewport math, Play, and IPC while excluding WGPU,
   Winit, UI frameworks, `nara_project`, and non-proc-macro `syn` across all targets. The WGPU viewport and gizmo exclude UI frameworks. The script rejects retired Rust patterns,

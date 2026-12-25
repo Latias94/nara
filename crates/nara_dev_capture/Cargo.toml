@@ -27,6 +27,7 @@ nara_render_2d = { workspace = true, optional = true, features = ["wgpu", "sprit
 nara_render_3d = { workspace = true, optional = true, features = ["wgpu"] }
 nara_render_core = { workspace = true, optional = true, features = ["wgpu", "image-runtime"] }
 nara_render_data = { workspace = true, optional = true, features = ["runtime"] }
+nara_render_data_3d = { workspace = true, optional = true, features = ["runtime", "model-scene"] }
 nara_render_frame = { workspace = true, optional = true, features = ["runtime", "image-runtime"] }
 nara_render_host = { workspace = true, optional = true, features = ["offscreen", "png"] }
 nara_scene = { workspace = true, optional = true, features = ["runtime"] }
@@ -77,6 +78,7 @@ shot = [
     "nara_render_2d/animation-scene",
     "nara_render_2d/camera-scene",
     "nara_render_2d/sprite-source-hydration",
+    "nara_ui/world-ui",
 ]
 wgpu-capture = [
     "dep:nara_asset",
@@ -91,7 +93,7 @@ wgpu-capture = [
     "dep:wgpu",
 ]
 2d = ["wgpu-capture", "dep:nara_render_2d"]
-3d = ["wgpu-capture", "dep:nara_animation", "dep:nara_render_3d"]
+3d = ["wgpu-capture", "dep:nara_animation", "dep:nara_render_3d", "dep:nara_render_data_3d"]
 ui = [
     "dep:nara_app",
     "dep:nara_asset",

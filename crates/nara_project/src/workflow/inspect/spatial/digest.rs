@@ -2,7 +2,8 @@ use std::{collections::BTreeMap, path::Path};
 
 use nara_core::{Aabb3d, Affine2, Affine3A, AssetId, DocumentId, EntityUuid, Vec2};
 use nara_reflect::{ComponentTypeId, Schema};
-use nara_render_data::{Mesh2dSource, MultiMesh2d, MultiMesh3d};
+use nara_render_data::{Mesh2dSource, MultiMesh2d};
+use nara_render_data_3d::MultiMesh3d;
 use nara_scene::{
     authoring::{SceneEntity, SpatialSnapshotEntity, SpatialUnresolvedPrefab},
     components::{

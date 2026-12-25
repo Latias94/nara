@@ -2,7 +2,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use nara_asset::{cooked::MAX_NPAK_ENTRY_BYTES, image::ImageExtent};
 use nara_core::{Vec2, Vec4};
-use nara_render_data::{LightmapAtlas3d, LightmapPageLayout, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{LightmapAtlas3d, LightmapPageLayout};
 
 use super::{BakeError, environment::Environment, invalid, trace::Tracer};
 

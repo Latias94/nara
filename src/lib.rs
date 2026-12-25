@@ -26,16 +26,7 @@ pub use nara_texture_gen as texture_gen;
 
 macro_rules! cfg_desktop_os {
     ([$($extra:meta),*] $($body:tt)+) => {
-        #[cfg(any(
-            windows,
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            $($extra),*
-        ))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd", $($extra),*))]
         $($body)+
     };
 }
@@ -138,20 +129,10 @@ pub mod render_wgpu {
     };
     pub use nara_render_core::gpu::pass::{GpuCapabilitiesSummary, GpuFeatureTier};
     pub use nara_render_core::gpu::*;
-    #[cfg(all(
-        feature = "desktop-winit",
-        any(
-            all(target_arch = "wasm32", target_os = "unknown"),
-            target_os = "windows",
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "netbsd",
-            target_os = "openbsd"
-        )
-    ))]
-    pub use nara_render_host::desktop;
+    cfg_desktop_os! { [all(target_arch = "wasm32", target_os = "unknown")]
+        #[cfg(feature = "desktop-winit")]
+        pub use nara_render_host::desktop;
+    }
     #[cfg(not(target_family = "wasm"))]
     pub use nara_render_host::offscreen::*;
     #[cfg(not(target_family = "wasm"))]
@@ -159,10 +140,7 @@ pub mod render_wgpu {
     pub use nara_render_host::png::{ReadbackError, encode_rgba8_png};
     #[cfg(all(
         feature = "desktop-winit",
-        any(
-            not(target_family = "wasm"),
-            all(target_arch = "wasm32", target_os = "unknown")
-        )
+        any(not(target_family = "wasm"), target_os = "unknown")
     ))]
     pub use nara_render_host::surface::{
         DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame, SurfaceFrameView,
@@ -180,12 +158,22 @@ pub use nara_render_core::{NoUninit, Pod, Zeroable};
     feature = "camera-rig-3d",
     feature = "picking-3d",
     feature = "world-3d-sim",
+    feature = "gridmap-3d",
     feature = "sprite-3d-sim",
     feature = "render-3d",
     feature = "runtime-ui",
     feature = "render-wgpu"
 ))]
 pub use nara_render_data as render_data;
+#[cfg(any(
+    feature = "camera-rig-3d",
+    feature = "picking-3d",
+    feature = "world-3d-sim",
+    feature = "gridmap-3d",
+    feature = "sprite-3d-sim",
+    feature = "render-3d"
+))]
+pub use nara_render_data_3d as render_data_3d;
 /// Portable NSAV persistence. The browser `full-2d` and `full-3d` profiles include
 /// `install_web_save_backend` for a game-owned project ID and role, plus direct IndexedDB access.
 #[cfg(feature = "save")]
@@ -414,6 +402,18 @@ pub mod prelude {
     pub use nara_render_data::{
         RENDER_DATA_PLUGIN_ID, RenderDataPlugin, register_render_data_schemas,
     };
+    #[cfg(any(
+        feature = "camera-rig-3d",
+        feature = "picking-3d",
+        feature = "world-3d-sim",
+        feature = "gridmap-3d",
+        feature = "sprite-3d-sim",
+        feature = "render-3d"
+    ))]
+    pub use nara_render_data_3d::{
+        RENDER_DATA_3D_PLUGIN_ID, RenderData3dPlugin, builtin_render_data_3d_schemas, prelude::*,
+        register_render_data_3d_schemas,
+    };
     #[cfg(all(feature = "render-wgpu", not(target_family = "wasm")))]
     pub use nara_render_host::OffscreenRunner;
     #[cfg(feature = "save")]
@@ -465,7 +465,7 @@ pub mod prelude {
     pub use nara_ui::{
         FontFace, FretAction, FretHostBindings, Ui, UiActionEvent, UiDocument, UiDocumentAsset,
         UiId, UiOverlay, UiOverlayError, UiOverlayStatus, UiPlugin, UiSafeAreaMode, UiSurfaceMode,
-        UiValue, WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource,
+        UiValue,
         binding::{
             UiBindable, UiBindingAppExt, UiBindingResult, UiCommitError, UiEditPhase,
             UiLivePreviewMode, UiTransactionOutcome, cancel_all_live_edits,
@@ -474,6 +474,10 @@ pub mod prelude {
     };
     #[cfg(feature = "presentation-ui")]
     pub use nara_ui::{UiInputSeat, UiInputSeats, UiNavigationRepeatSettings, UiPointerState};
+    #[cfg(all(feature = "runtime-ui", feature = "scene-3d"))]
+    pub use nara_ui::{
+        WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource,
+    };
     #[cfg(feature = "ui-source")]
     pub use nara_ui::{compile_fretb, parse_blueprint};
     #[cfg(feature = "render-3d")]

@@ -4,7 +4,7 @@ use nara_asset::{
     model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, VertexSkin},
 };
 use nara_core::Mat4;
-use nara_render_data::{Mesh3d, SkinnedMesh, StandardMaterial};
+use nara_render_data_3d::{Mesh3d, SkinnedMesh, StandardMaterial};
 
 fn capture(world: &World, renderer: &mut Renderer) -> CapturedView {
     let snapshot = FrozenCaptureSnapshot::extract(world, 1);
@@ -150,7 +150,7 @@ fn reflected_skin_normal_aov_and_oversized_texture_recovery() {
 #[test]
 #[ignore = "requires native Vulkan"]
 fn imported_siblings_attribute_only_winning_draws_and_report_skips() {
-    use nara_render_data::model_scene::ModelPrimitiveKey;
+    use nara_render_data_3d::model_scene::ModelPrimitiveKey;
     use nara_scene::spatial::ChildOf;
     let mut world = World::new();
     let root = world.spawn(identity(1)).id();

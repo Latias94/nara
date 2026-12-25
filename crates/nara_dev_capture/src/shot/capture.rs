@@ -603,6 +603,7 @@ fn check_skipped_camera_component(hash: u64) -> Result<(), CaptureError> {
     use nara_camera_rig::*;
     use nara_reflect::Schema;
     use nara_render_data::*;
+    use nara_render_data_3d::*;
     use nara_scene::components::{CameraSource, Fog3dSource};
     for id in [
         CameraSource::COMPONENT_ID,
@@ -757,6 +758,7 @@ pub(super) fn preview_app(
         nara_scene::SpatialPlugin,
         nara_scene::ScenePlugin,
         nara_render_data::RenderDataPlugin,
+        nara_render_data_3d::RenderData3dPlugin,
         nara_input::InputPlugin,
     ))?
     .add_plugins((
@@ -950,10 +952,9 @@ mod tests {
         );
         camera.set(&Fog3dSource::default()).unwrap();
         scene.entities.push(camera);
-        let catalog = ComponentSchemaCatalog::from_components(
-            nara_render_data::builtin_render_data_schemas().unwrap(),
-        )
-        .unwrap();
+        let mut schemas = nara_render_data::builtin_render_data_schemas().unwrap();
+        schemas.extend(nara_render_data_3d::builtin_render_data_3d_schemas().unwrap());
+        let catalog = ComponentSchemaCatalog::from_components(schemas).unwrap();
         let cooked = cook_flattened_scene(&scene, &catalog).unwrap();
         let parsed = CookedScene::parse(&cooked.bytes).unwrap();
         let prepared = parsed
@@ -992,7 +993,7 @@ mod tests {
         assert!(app.has_plugin(nara_sprite_3d::SPRITE_3D_RENDER_PLUGIN_ID));
         assert!(
             app.world()
-                .contains_resource::<nara_render_data::Sprite3dPickSnapshot>()
+                .contains_resource::<nara_render_data_3d::Sprite3dPickSnapshot>()
         );
         assert!(
             app.world()

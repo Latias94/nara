@@ -1047,7 +1047,7 @@ impl PreviewScene {
         id: EntityUuid,
         pose: Affine3A,
         camera: ViewportCamera3D,
-    ) -> Option<nara_render_data::Sprite3dPickQuad> {
+    ) -> Option<nara_render_data_3d::Sprite3dPickQuad> {
         use nara_editor_core::viewport3d::ViewportProjection3D;
         let entity = *self.entities.get(&id)?;
         let world = self.world();
@@ -1681,7 +1681,7 @@ struct SceneRow {
     material_3d: Option<StandardMaterial>,
     camera_3d: Option<Camera>,
     camera_owned: bool,
-    gtao: Option<nara_render_data::GtaoSettings>,
+    gtao: Option<nara_render_data_3d::GtaoSettings>,
     directional: Option<DirectionalLight>,
     point: Option<PointLight>,
     spot: Option<SpotLight>,

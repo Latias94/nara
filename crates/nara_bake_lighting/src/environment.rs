@@ -8,9 +8,8 @@ use nara_asset::{
     image::{AddressMode, ImageAsset, SamplerDescriptor},
 };
 use nara_core::{EntityUuid, Vec2, Vec3};
-use nara_render_data::{
-    AtmosphericSky3d, Camera, EnvironmentSettings3d, ProceduralSky, RenderLayers,
-};
+use nara_render_data::{Camera, RenderLayers};
+use nara_render_data_3d::{AtmosphericSky3d, EnvironmentSettings3d, ProceduralSky};
 use nara_scene::{
     authoring::SceneEntity,
     components::{CameraSource, EnvironmentMapSource, SkyboxSource},

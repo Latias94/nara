@@ -30,7 +30,7 @@ nara_project = { workspace = true, features = ["workflow"] }
 nara_reflect = { workspace = true, features = ["runtime"] }
 nara_render_2d = { workspace = true, features = ["sprite-render"] }
 nara_render_3d = { workspace = true, features = ["wgpu"] }
-nara_render_data = { workspace = true, features = ["runtime", "model-scene"] }
+nara_render_data = { workspace = true, features = ["runtime"] }
 nara_render_core = { workspace = true, features = ["wgpu"] }
 nara_render_host = { workspace = true, features = ["png"] }
 nara_scene = { workspace = true, features = ["authoring", "runtime"] }

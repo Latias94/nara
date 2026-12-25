@@ -215,7 +215,7 @@ impl Source<'_> {
             kind,
             SomDrawKind::Mesh3dOpaque | SomDrawKind::Mesh3dCutout | SomDrawKind::Mesh3dSkinned
         ) && world
-            .get::<nara_render_data::model_scene::ModelPrimitiveKey>(entity)
+            .get::<nara_render_data_3d::model_scene::ModelPrimitiveKey>(entity)
             .is_some();
         #[cfg(not(feature = "3d"))]
         let primitive = false;

@@ -16,7 +16,7 @@ use nara_render_core::{
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewPipelineId,
     ViewportRect, gpu::FrameReadback,
 };
-use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
 use std::{sync::Arc, time::Duration};
 
 pub struct Game {

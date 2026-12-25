@@ -20,7 +20,7 @@ use nara_cook::{
 use nara_core::{Affine3A, AssetId, EntityUuid, Vec2, Vec3};
 use nara_pbr_shader::{PsoManifest, PsoPassMask};
 use nara_reflect::{ComponentSchemaCatalog, Schema};
-use nara_render_data::{
+use nara_render_data_3d::{
     IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d, LodLevel3d, MultiMesh3d,
     MultiMeshLod3d,
 };
@@ -99,7 +99,7 @@ fn cook_checks_multimesh_lod_kinds_and_includes_lod_only_products() {
 
 #[test]
 fn detail_image_kinds_and_uv_sets_belong_to_each_draw() {
-    use nara_render_data::{DetailLayer3d, SurfaceMapping3d};
+    use nara_render_data_3d::{DetailLayer3d, SurfaceMapping3d};
 
     let project = project();
     let root = project.path();

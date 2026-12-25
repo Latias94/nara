@@ -281,7 +281,7 @@ const SYMBOLS: &[(&str, &str, &str, &[&str])] = &[
     ("Mesh3d", "nara_scene_data", "render-3d", &["from_mesh"]),
     (
         "MultiMesh3d",
-        "nara_render_data",
+        "nara_render_data_3d",
         "render-3d",
         &[
             "new",

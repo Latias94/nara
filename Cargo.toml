@@ -258,6 +258,7 @@ nara_gi_3d = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_host = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true }
+nara_render_data_3d = { workspace = true, optional = true }
 nara_save = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
 nara_sprite_3d = { workspace = true, optional = true }
@@ -315,7 +316,7 @@ runtime-input = ["runtime-core", "dep:nara_input"]
 runtime-window = ["runtime-core", "dep:nara_window"]
 scene-authoring = ["runtime-core", "nara_scene/authoring", "nara_animation/authoring", "nara_content?/authoring"]
 scene-cooked = ["runtime-core", "nara_scene/runtime", "nara_animation/runtime", "nara_sprite_anim?/scene", "nara_render_2d?/animation-scene", "nara_render_2d?/camera-scene", "nara_render_2d?/sprite-source-hydration", "nara_render_2d?/tilemap-source-hydration", "nara_audio?/scene-runtime", "nara_physics2d?/scene-runtime", "nara_physics3d?/scene-runtime"]
-scene-3d = ["runtime-core"]
+scene-3d = ["runtime-core", "nara_ui?/world-ui"]
 scene-hot-reload = ["scene-cook", "asset-watch", "nara_scene/hot-reload"]
 scene-cook = ["nara_test_support/scene-cook", "scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_sprite_anim?/authoring", "nara_render_2d?/animation-authoring", "nara_content?/cook", "asset-authoring"]
 content = ["runtime-core", "dep:nara_content", "nara_content/runtime"]
@@ -338,15 +339,15 @@ presentation-2d = ["runtime-2d", "nara_render_2d/sprite-render"]
 render-2d = ["presentation-2d", "render-wgpu"]
 animation-3d = ["scene-3d", "nara_animation/runtime", "nara_animation/skeletal-3d", "nara_dev_runtime?/animation"]
 camera-rig-2d = ["runtime-2d", "nara_camera_rig/2d"]
-camera-rig-3d = ["runtime-input", "runtime-window", "animation-3d", "dep:nara_render_data", "dep:nara_render_core", "nara_render_3d/runtime", "nara_camera_rig/3d", "nara_dev_runtime?/render-data"]
+camera-rig-3d = ["runtime-input", "runtime-window", "animation-3d", "dep:nara_render_data", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_render_core", "nara_render_3d/runtime", "nara_camera_rig/3d", "nara_dev_runtime?/render-data-3d"]
 picking-2d = ["runtime-2d", "nara_picking/2d", "nara_dev_runtime?/picking-2d"]
-picking-3d = ["runtime-input", "runtime-window", "scene-3d", "dep:nara_render_core", "dep:nara_render_data", "nara_render_data/runtime", "nara_picking/3d", "nara_dev_runtime?/picking-3d"]
+picking-3d = ["runtime-input", "runtime-window", "scene-3d", "dep:nara_render_core", "dep:nara_render_data", "nara_render_data/runtime", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "nara_picking/3d", "nara_dev_runtime?/picking-3d"]
 ragdoll = ["physics-3d", "animation-3d", "nara_physics3d/ragdoll"]
 audio-occlusion-3d = ["audio", "physics-3d", "nara_audio/occlusion-3d"]
-world-3d-sim = ["scene-3d", "dep:nara_render_data", "dep:nara_world_3d"]
-sprite-3d-sim = ["scene-3d", "sprite-anim", "dep:nara_render_data", "dep:nara_sprite_3d", "nara_sprite_3d/runtime"]
-gridmap-3d = ["scene-3d", "dep:nara_render_data", "dep:nara_gridmap_3d", "nara_gridmap_3d/runtime"]
-render-3d = ["sprite-anim", "animation-3d", "render-wgpu", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu", "nara_vfx_3d/wgpu"]
+world-3d-sim = ["scene-3d", "dep:nara_render_data", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_world_3d"]
+sprite-3d-sim = ["scene-3d", "sprite-anim", "dep:nara_render_data", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_sprite_3d", "nara_sprite_3d/runtime"]
+gridmap-3d = ["scene-3d", "dep:nara_render_data", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_gridmap_3d", "nara_gridmap_3d/runtime"]
+render-3d = ["sprite-anim", "animation-3d", "render-wgpu", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu", "nara_vfx_3d/wgpu", "nara_dev_runtime?/render-data-3d"]
 sprite-3d = ["render-3d", "sprite-3d-sim", "nara_sprite_3d/wgpu"]
 world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render"]
 gi-3d = ["render-3d", "dep:nara_gi_3d"]
@@ -396,6 +397,7 @@ serde = [
     "nara_render_2d?/serde",
     "nara_render_core?/serde",
     "nara_render_data?/serde",
+    "nara_render_data_3d?/serde",
     "nara_gridmap_3d?/serde",
     "nara_sprite_3d?/serde",
     "nara_sprite_anim?/serde",

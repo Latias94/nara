@@ -24,6 +24,15 @@ impl PluginGroup for MinimalPlugins {
             feature = "runtime-ui"
         ))]
         let plugins = plugins.add_default::<nara_render_data::RenderDataPlugin>();
+        #[cfg(any(
+            feature = "camera-rig-3d",
+            feature = "picking-3d",
+            feature = "world-3d-sim",
+            feature = "gridmap-3d",
+            feature = "sprite-3d-sim",
+            feature = "render-3d"
+        ))]
+        let plugins = plugins.add_default::<nara_render_data_3d::RenderData3dPlugin>();
         #[cfg(any(feature = "render-wgpu", feature = "runtime-2d"))]
         let plugins = plugins.add_default::<SpatialRenderSchedulePlugin>();
         #[cfg(feature = "runtime-input")]
@@ -265,35 +274,25 @@ impl DefaultPlugins {
     }
 
     /// Sets the initial width and height for a desktop run.
-    pub fn with_window_size(self, width: u32, height: u32) -> Self {
+    #[allow(unused_mut)]
+    pub fn with_window_size(mut self, width: u32, height: u32) -> Self {
         #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
-        {
-            let mut plugins = self;
-            if let Some(window) = &mut plugins.window {
-                window.resolution = nara_window::WindowResolution::new(width, height);
-            }
-            plugins
+        if let Some(window) = &mut self.window {
+            window.resolution = nara_window::WindowResolution::new(width, height);
         }
-        #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
-        {
-            let _ = (width, height);
-            self
-        }
+        let _ = (width, height);
+        self
     }
 
     /// Sets the pixels-per-meter scale used by 2D physics solver tolerances and default gravity.
-    pub const fn with_physics_2d_ppm(self, pixels_per_meter: f32) -> Self {
+    #[allow(unused_mut)]
+    pub const fn with_physics_2d_ppm(mut self, pixels_per_meter: f32) -> Self {
         #[cfg(feature = "physics-2d")]
         {
-            let mut plugins = self;
-            plugins.physics_2d_ppm = Some(pixels_per_meter);
-            plugins
+            self.physics_2d_ppm = Some(pixels_per_meter);
         }
-        #[cfg(not(feature = "physics-2d"))]
-        {
-            let _ = pixels_per_meter;
-            self
-        }
+        let _ = pixels_per_meter;
+        self
     }
 }
 
@@ -567,7 +566,7 @@ macro_rules! missing_backend_plugin {
                 );
                 &DECL
             }
-            fn build(&self, _app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+            fn build(&self, _: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
                 Err(nara_app::PluginError::SetupFailed {
                     plugin: Self::declaration().id,
                     message: $msg.into(),

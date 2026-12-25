@@ -6,7 +6,8 @@ use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
 };
 use nara_core::{AssetId, Vec2};
-use nara_render_data::{MultiMesh2d, Terrain3dSource, TerrainLayer3d};
+use nara_render_data::MultiMesh2d;
+use nara_render_data_3d::{Terrain3dSource, TerrainLayer3d};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, SpriteSource},
     cooked::{CookedPrefab, CookedScene},

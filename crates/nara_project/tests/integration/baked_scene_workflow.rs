@@ -13,7 +13,7 @@ use nara_project::workflow::{
     inspect::{inspect_project, inspect_scene},
     verify::{VerifyOptions, verify_project},
 };
-use nara_render_data::{Lightmap3dSource, LightmapUvSet};
+use nara_render_data_3d::{Lightmap3dSource, LightmapUvSet};
 use nara_scene::{
     authoring::{PrefabInstance, SceneDocument, SceneEntity, builtin_component_schemas},
     components::ModelScene3dSource,

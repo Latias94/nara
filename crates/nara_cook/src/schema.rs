@@ -29,6 +29,8 @@ pub const SCHEMA_CACHE_PATH: &str = ".nara/schema_cache.json";
 /// Returns the subsystem schemas available to Cook and the editor.
 pub fn builtin_subsystem_schemas() -> Result<Vec<ComponentSchema>, ComponentCodecError> {
     let mut schemas = nara_render_data::builtin_render_data_schemas()?;
+    #[cfg(feature = "schema-3d")]
+    schemas.extend(nara_render_data_3d::builtin_render_data_3d_schemas()?);
     schemas.extend(nara_audio::builtin_audio_schemas()?);
     #[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
     schemas.extend(nara_camera_rig::builtin_camera_rig_schemas()?);

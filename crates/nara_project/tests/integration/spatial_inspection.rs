@@ -824,7 +824,7 @@ fn navigation_reports_partial_routes_and_three_raycast_outcomes() {
 fn digest_unions_world_bounds_of_visible_multimesh_instances() {
     use nara_asset::AssetProductRef;
     use nara_core::{Aabb3d, Affine3A, Quat};
-    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -7,6 +7,7 @@ use nara_reflect::{
     ComponentSchemaCatalog, ComponentValue, Schema, component_registry, validate_component_value,
 };
 use nara_render_data::*;
+use nara_render_data_3d::*;
 use nara_scene::WorldWind3d;
 use nara_scene::{
     Easing,

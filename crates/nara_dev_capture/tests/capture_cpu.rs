@@ -103,9 +103,9 @@ mod scene {
     use nara_asset::model::{AlphaMode, Material3dAsset, Material3dDescriptor};
     use nara_core::{Affine3A, Color, Vec3};
     use nara_ecs::World;
-    use nara_render_data::{
-        Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, RenderLayers,
-        StandardMaterial,
+    use nara_render_data::RenderLayers;
+    use nara_render_data_3d::{
+        Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, StandardMaterial,
     };
     use nara_scene::{
         EntityIdentity, SceneInstanceId, SceneMember,

@@ -32,7 +32,7 @@ preserves earlier results.
 | Layer | Owners |
 | --- | --- |
 | Core | `nara_core` owns math, linear color, `RenderLayerMask`, `DeterministicRng`, durable IDs, product references, VFS, and diagnostics. `nara_ecs` and `nara_ecs_derive` expose Bevy ECS. `nara_app` owns plugins, schedules, states, fixed steps, and tasks. |
-| Data and scenes | `nara_reflect` and `nara_reflect_derive` own `Schema`, `SchemaValue`, native Schema field operations, `Enum`/`Set`/`Bitmask` shapes, and wire-only Postcard v1 hashes. Reflection uses source identities from `nara_core` and has zero `nara_asset` dependencies. `nara_scene_data` owns transforms, scene and prefab authoring, and built-in component schemas. `nara_scene` owns cooked scene and prefab loading. `nara_animation` owns property and skeletal clips, pose processing, retargeting, graphs, tweens, and timelines. `nara_render_data` owns GPU- and window-free rendering authoring components and schema registration shared by renderers and headless Cook. |
+| Data and scenes | `nara_reflect` and `nara_reflect_derive` own `Schema`, `SchemaValue`, native Schema field operations, `Enum`/`Set`/`Bitmask` shapes, and wire-only Postcard v1 hashes. Reflection uses source identities from `nara_core` and has zero `nara_asset` dependencies. `nara_scene_data` owns transforms, scene and prefab authoring, and built-in component schemas. `nara_scene` owns cooked scene and prefab loading. `nara_animation` owns property and skeletal clips, pose processing, retargeting, graphs, tweens, and timelines. `nara_render_data` owns GPU- and window-free shared and 2D rendering authoring components and schema registration, while `nara_render_data_3d` owns 3D-only rendering authoring components, PBR view extraction, and 3D schema registration (excluded from `2d`, `full-2d`, `nara_ui/runtime`, and `nara_cook/2d`). |
 | Assets | `nara_asset` re-exports the asset API and orchestrates runtime sources, loaders, publication and reload. `nara_asset_core` owns handles, stores, catalogues and suffix rules. `nara_asset_npak` reads archives and manifests with `cooked-portable` or `cooked` and adds native writers with `write`. `nara_asset_formats` owns domain values, optional media codecs, and portable sidecar and importer APIs. `nara_asset_authoring` owns native scans, file watching, project imports, and the cook cache. |
 | Game content and saves | `nara_content` owns localization and typed game tables. `nara_save` stores `NSAV` v1 checkpoints from plain `Schema` values. Both are independent of `nara_scene`. The facade exposes them through `nara::content` and `nara::save`. |
 | Simulation and I/O | `nara_input` owns actions and replay. `nara_net` provides transport-independent replication and fixed-step rollback. `nara_physics2d` and `nara_physics3d` integrate Rapier and share contacts through `nara_physics`. The `ragdoll` feature adds physical skeletons to `nara_physics3d`. `nara_nav` owns 2D and 3D pathfinding, dynamic tiles, and steering. `nara_audio` owns playback, spatial audio, streams, and buses. Its `occlusion-3d` feature samples the committed collision world. `nara_window` owns Winit. |
@@ -60,8 +60,10 @@ Only 2D Cook registers Tiled and LDtk maps. The native Cook crate alone uses `te
 with default features disabled for upright, synchronized sprite pages and optional convex hulls.
 UVs start at the top left. Mesh positions use pivot-relative source pixels with Y down.
 
-Dependencies point inward toward the headless core. `nara_render_data` sits above `nara_scene` and
-stays excluded from `headless`. `nara_scene_data` owns the shared prefab target bindings.
+Dependencies point inward toward the headless core. `nara_render_data` (shared/2D) and
+`nara_render_data_3d` (3D-only) sit above `nara_scene` and stay excluded from `headless`, while
+flat/2D profiles (`2d`, `full-2d`, `nara_cook/{2d,schema-2d}`, `nara_camera_rig/{2d,schema-2d}`,
+`nara_ui/runtime`) exclude `nara_render_data_3d` entirely. `nara_scene_data` owns the shared prefab target bindings.
 `nara_camera_rig` reads timeline cuts from `nara_animation`. Cook can use Spade to bake animation
 blend spaces, and `nara_animation/runtime` loads them without Spade or RON.
 

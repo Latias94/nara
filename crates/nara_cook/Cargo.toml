@@ -13,7 +13,7 @@ default = ["2d", "3d", "baozi-importer", "web-export"]
 3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "nara_nav/3d", "nara_nav_bake/physics-3d"]
 baozi-importer = ["3d", "dep:nara_import_baozi"]
 schema-2d = ["dep:nara_physics2d", "nara_camera_rig/schema-2d"]
-schema-3d = ["dep:nara_physics3d", "nara_camera_rig/schema-3d", "nara_animation/skeletal-3d"]
+schema-3d = ["dep:nara_physics3d", "dep:nara_render_data_3d", "nara_camera_rig/schema-3d", "nara_animation/skeletal-3d"]
 source-preview = ["delivery", "nara_scene/hot-reload"]
 test-fixtures = []
 parallel-hash = ["blake3/rayon", "nara_asset_authoring/parallel-hash"]
@@ -30,6 +30,7 @@ delivery = [
     "nara_content/cook",
     "nara_core/journal-fs",
     "nara_render_data/cooked",
+    "nara_render_data_3d?/cooked",
     "nara_scene/cook",
 ]
 
@@ -56,6 +57,7 @@ nara_reflect = { workspace = true, features = ["serde"] }
 nara_render_2d = { workspace = true, optional = true, features = ["material-authoring", "shader-wesl"] }
 nara_render_frame = { workspace = true, optional = true, features = ["authoring", "material", "shader-reflect", "shader-wesl"] }
 nara_render_data = { workspace = true, features = ["authoring"] }
+nara_render_data_3d = { workspace = true, optional = true, features = ["authoring"] }
 nara_scene = { workspace = true, features = ["authoring", "cooked"] }
 nara_ui = { workspace = true, optional = true, features = ["font", "fret-authoring"] }
 serde.workspace = true

@@ -8,7 +8,8 @@ use nara_asset::{
     },
 };
 use nara_core::{AssetId, Color, EntityUuid};
-use nara_render_data::{Lightmap3dSource, NotShadowCaster, NotShadowReceiver, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{Lightmap3dSource, NotShadowCaster, NotShadowReceiver};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
     components::{

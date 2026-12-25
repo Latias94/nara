@@ -61,7 +61,8 @@ const MASKED_QUAD: &str = "0193f300-657f-7000-8000-000000000008";
 const MASKED_MATERIAL: &str = "0193f300-657f-7000-8000-000000000009";
 
 fn cook_authoring(source: &str) -> Vec<u8> {
-    let schemas = nara::render_data::builtin_render_data_schemas().unwrap();
+    let mut schemas = nara::render_data::builtin_render_data_schemas().unwrap();
+    schemas.extend(nara::render_data_3d::builtin_render_data_3d_schemas().unwrap());
     let scene = SceneDocument::parse_with(source, &schemas).unwrap();
     let catalog = ComponentSchemaCatalog::from_components(schemas).unwrap();
     cook_flattened_scene(&scene, &catalog).unwrap().bytes
@@ -750,10 +751,9 @@ fn taa_camera(id: &str, name: &str, msaa_4x: bool, height: f32) -> SceneEntity {
 }
 
 fn write_scene_archive(path: &Path, scene: &SceneDocument, assets: &[NpakInput<'_>]) {
-    let catalog = ComponentSchemaCatalog::from_components(
-        nara::render_data::builtin_render_data_schemas().unwrap(),
-    )
-    .unwrap();
+    let mut schemas = nara::render_data::builtin_render_data_schemas().unwrap();
+    schemas.extend(nara::render_data_3d::builtin_render_data_3d_schemas().unwrap());
+    let catalog = ComponentSchemaCatalog::from_components(schemas).unwrap();
     let cooked = cook_flattened_scene(scene, &catalog).unwrap();
     let mut entries = vec![NpakInput::new(
         SCENE_ID.parse().unwrap(),

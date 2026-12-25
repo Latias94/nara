@@ -29,7 +29,8 @@ nara_render_3d = { workspace = true, optional = true, features = ["wgpu"] }
 nara_sprite_3d = { workspace = true, optional = true, features = ["wgpu"] }
 nara_render_core = { workspace = true, features = ["wgpu", "gpu-timestamps"] }
 nara_geometry_gen = { workspace = true, optional = true }
-nara_render_data = { workspace = true, optional = true, features = ["runtime", "model-scene"] }
+nara_render_data = { workspace = true, optional = true, features = ["runtime"] }
+nara_render_data_3d = { workspace = true, optional = true, features = ["runtime", "model-scene"] }
 nara_render_host = { workspace = true, features = ["png"] }
 nara_scene = { workspace = true, optional = true, features = ["authoring", "runtime"] }
 nara_sprite_anim = { workspace = true, optional = true, features = ["authoring", "runtime"] }
@@ -60,6 +61,7 @@ scene-preview = [
     "dep:nara_sprite_3d",
     "dep:nara_geometry_gen",
     "dep:nara_render_data",
+    "dep:nara_render_data_3d",
     "dep:nara_scene",
     "dep:nara_sprite_anim",
     "nara_render_core/debug-draw",

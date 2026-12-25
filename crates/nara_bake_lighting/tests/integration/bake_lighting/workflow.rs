@@ -5,7 +5,8 @@ use nara_asset::model::{
 };
 use nara_cook::schema::RigidBody2d;
 use nara_core::Affine3A;
-use nara_render_data::{AtmosphericSky3d, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::AtmosphericSky3d;
 use nara_scene::components::ModelScene3dSource;
 
 #[cfg(windows)]
@@ -795,7 +796,7 @@ fn standalone_sky_lights_probes_outside_the_camera_mask() {
     fixture(root);
     edit_scene(&root.join("assets/box.scene.ron"), |scene| {
         let mut sky = SceneEntity::new(entity(21), "Standalone sky");
-        sky.set(&nara_render_data::ProceduralSky::default())
+        sky.set(&nara_render_data_3d::ProceduralSky::default())
             .unwrap();
         let mut camera = SceneEntity::new(entity(22), "Other layer");
         camera

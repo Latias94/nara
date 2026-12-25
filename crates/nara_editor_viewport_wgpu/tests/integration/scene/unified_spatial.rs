@@ -644,7 +644,8 @@ fn sampled_camera_selection_layers_pose_and_projection_restore_across_bindings()
 
 #[test]
 fn game_camera_preserves_viewport_and_gtao_and_uses_only_matching_global_skies() {
-    use nara_render_data::{GtaoSettings, ProceduralSky, RenderLayers};
+    use nara_render_data::RenderLayers;
+    use nara_render_data_3d::{GtaoSettings, ProceduralSky};
     use nara_scene::components::{RasterRect, UnitRect};
     let [private, mismatch, global, active] = [570, 571, 572, 573].map(entity_id);
     let mut a = SceneEntity::new(private, "Private");

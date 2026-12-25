@@ -11,9 +11,9 @@ fn cook_validates_builtin_render_ui_particle_and_stream_audio_links_for_scenes_a
     use nara_audio::AudioStreamPlayer;
     use nara_core::{Affine3A, DocumentId, EntityUuid, Vec2, Vec3};
     use nara_render_data::{
-        LightSurface2d, LocalLightOptics2d, LodGroup3d, LodLevel3d, ParticleEmitter2d,
-        ParticleEmitterConfig, WorldUi3d, WorldUiResolution,
+        LightSurface2d, LocalLightOptics2d, ParticleEmitter2d, ParticleEmitterConfig,
     };
+    use nara_render_data_3d::{LodGroup3d, LodLevel3d, WorldUi3d, WorldUiResolution};
     use nara_scene::authoring::{SceneDocument, SceneEntity};
     use nara_scene::cooked::{CookedPrefab, CookedScene};
 
