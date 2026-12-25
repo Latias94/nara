@@ -6,7 +6,7 @@ use nara_ecs::{Entity, EntityRef, World};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
 
-use nara_render_data::IrradianceProbe3d;
+use nara_render_data_3d::IrradianceProbe3d;
 
 use super::ProbeBox;
 use nara_ecs::CachedQuery;

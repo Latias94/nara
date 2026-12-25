@@ -18,6 +18,7 @@ nara_reflect = { workspace = true, features = ["runtime"], optional = true }
 nara_render_3d = { workspace = true, features = ["wgpu"], optional = true }
 nara_render_core = { workspace = true, features = ["wgpu"], optional = true }
 nara_render_data = { workspace = true, features = ["runtime"], optional = true }
+nara_render_data_3d = { workspace = true, features = ["runtime"], optional = true }
 nara_render_shaders = { workspace = true, optional = true }
 nara_scene = { workspace = true, features = ["runtime"], optional = true }
 nara_sprite_anim = { workspace = true, features = ["scene"], optional = true }
@@ -34,6 +35,7 @@ runtime = [
     "dep:nara_ecs",
     "dep:nara_reflect",
     "dep:nara_render_data",
+    "dep:nara_render_data_3d",
     "dep:nara_scene",
     "dep:nara_sprite_anim",
     "dep:thiserror",
@@ -49,7 +51,13 @@ wgpu = [
     "dep:wgpu",
 ]
 shader-reflect = ["nara_pbr_shader?/shader-reflect", "nara_render_3d?/shader-reflect"]
-serde = ["dep:serde", "nara_core?/serde", "nara_render_data?/serde", "nara_sprite_anim?/serde"]
+serde = [
+    "dep:serde",
+    "nara_core?/serde",
+    "nara_render_data?/serde",
+    "nara_render_data_3d?/serde",
+    "nara_sprite_anim?/serde",
+]
 
 [build-dependencies]
 nara_shader_build = { workspace = true, features = ["wesl"], optional = true }

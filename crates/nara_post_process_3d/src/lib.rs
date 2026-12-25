@@ -6,7 +6,7 @@ mod stylized;
 
 pub use camera::{DepthOfFieldPass, MotionBlurPass, SsrPass, TaaPass};
 pub use multi_pass::{MultiPassEffect, MultiPassInput, MultiPassScratchSpec, MultiPassStage};
-pub use nara_render_data::{InkCreaseSettings3d, PainterlySettings3d};
+pub use nara_render_data_3d::{InkCreaseSettings3d, PainterlySettings3d};
 pub use stylized::{InkCreasePass3d, PainterlyPass3d};
 
 pub mod prelude {
@@ -16,7 +16,7 @@ pub mod prelude {
         PainterlyPass3d, PainterlySettings3d, PostProcess3dPlugin, SsrPass, TaaPass,
         register_camera_post_process,
     };
-    pub use nara_render_data::{
+    pub use nara_render_data_3d::{
         DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d, SsrSettings, TaaSettings,
         TemporalJitter3d,
     };
@@ -75,9 +75,9 @@ mod builtin {
 /// Installs SSR, depth of field, motion blur, TAA, painterly filtering, and ink before tone mapping.
 /// The target pipeline must already be owned by a [`Gpu3dPass`]. Attach a settings component to a
 /// camera routed to that pipeline to opt in.
-/// [`nara_render_data::TaaSettings`] enables motion vectors and the default eight-sample [`nara_render_data::TemporalJitter3d`]
+/// [`nara_render_data_3d::TaaSettings`] enables motion vectors and the default eight-sample [`nara_render_data_3d::TemporalJitter3d`]
 /// sequence. Add an explicit jitter component to override the sequence or disable jitter.
-/// [`nara_render_data::MotionBlurSettings`] also enables motion vectors and leaves jitter under camera control.
+/// [`nara_render_data_3d::MotionBlurSettings`] also enables motion vectors and leaves jitter under camera control.
 pub fn register_camera_post_process(
     registry: &mut RenderPassRegistry,
     pipeline: ViewPipelineId,

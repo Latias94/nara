@@ -10,7 +10,7 @@ use nara_render_3d::{
     CameraProjection, IrradianceProbe3d, IrradianceSh3d, Lightmap3d, LightmapAtlas3d,
     LightmapUvSet, Mesh3d, geometry,
 };
-use nara_render_data::LightmapPageLayout;
+use nara_render_data_3d::LightmapPageLayout;
 use nara_scene::{
     EntityIdentity, SceneInstanceId, SceneMember,
     authoring::{SceneDocument, SceneEntity},

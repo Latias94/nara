@@ -18,7 +18,7 @@ use nara_render_core::{
     },
     view::AdditionalViews,
 };
-use nara_render_data::{DetailLayer3d, Mesh3d, SkinnedMesh, StandardMaterial};
+use nara_render_data_3d::{DetailLayer3d, Mesh3d, SkinnedMesh, StandardMaterial};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 use std::sync::Arc;
 
@@ -492,7 +492,7 @@ impl SelectionMask3dPass {
                 let matrices = if let Some(skin) = world.get::<MeshSkin3d>(entity)
                     && let Some(inverse) = pose.matrix().try_inverse()
                 {
-                    nara_render_data::skinning::write_presentation_palette(
+                    nara_render_data_3d::skinning::write_presentation_palette(
                         skin,
                         world,
                         inverse,

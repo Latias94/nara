@@ -682,7 +682,7 @@ impl RenderFeature3dLocalShadowView<'_> {
     }
 }
 
-pub(crate) use nara_render_data::local_shadows::ShadowProjection;
+pub(crate) use nara_render_data_3d::local_shadows::ShadowProjection;
 /// Camera and attachment information shared by a feature's preparation and recording.
 #[derive(Clone, Debug)]
 pub struct RenderFeature3dView<'a> {

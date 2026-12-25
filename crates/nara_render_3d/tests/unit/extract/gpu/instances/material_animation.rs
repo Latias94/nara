@@ -84,7 +84,7 @@ fn material_tween_isolates_shared_asset_and_cached_draw_surfaces() {
             };
             let expected = crate::material::surface::pack_surface(
                 extracted.images.surface_data(&surface),
-                nara_render_data::DetailLayer3d::default().procedural_key(),
+                nara_render_data_3d::DetailLayer3d::default().procedural_key(),
             );
             assert_eq!(
                 bytemuck::bytes_of(&table.materials.surfaces[index]),

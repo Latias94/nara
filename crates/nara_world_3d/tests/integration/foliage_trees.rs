@@ -106,7 +106,7 @@ fn instanced_grove_shares_records_and_registers_no_additional_products() {
     use nara_core::{Affine3A, Vec3, Vec4};
     use nara_ecs::{ChildOf, World};
     use nara_render_3d::ShaderMaterial3d;
-    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
     use nara_world_3d::TreeSpawnError;
 
     let tree = ProceduralTree3d::new(&TreeParams::from_species(TreeSpecies3d::Pine, 6)).unwrap();
@@ -734,7 +734,8 @@ mod gpu {
             WgpuRenderError, post_process::HdrSettings,
         },
     };
-    use nara_render_data::{MaterialInstanceData3d, RenderLayers};
+    use nara_render_data::RenderLayers;
+    use nara_render_data_3d::MaterialInstanceData3d;
     use nara_render_host::write_rgba8_png;
     use nara_scene::WorldWind3d;
     use nara_scene::spatial::{GlobalTransform, SpatialPlugin, Transform};
@@ -1852,7 +1853,7 @@ mod gpu {
         let terrain = world
             .spawn(Terrain3dSource {
                 heightfield: Some(product),
-                settings: nara_render_data::TerrainSettings3d {
+                settings: nara_render_data_3d::TerrainSettings3d {
                     ring_grid_resolution: 16,
                     ..Default::default()
                 },
@@ -1862,7 +1863,7 @@ mod gpu {
             world
                 .spawn(FoliageField3dSource {
                     heightfield: Some(product),
-                    settings: nara_render_data::FoliageSettings3d {
+                    settings: nara_render_data_3d::FoliageSettings3d {
                         max_blades: 1024,
                         seed,
                         ..Default::default()

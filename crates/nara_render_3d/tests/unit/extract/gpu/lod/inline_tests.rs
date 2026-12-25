@@ -369,7 +369,7 @@ fn automatic_bands_select_resident_products_for_independent_views_and_shadows() 
         model::{ModelAsset, ModelNode, ModelPrimitive, ModelPrimitiveLod},
     };
     use nara_geometry_gen::quad;
-    use nara_render_data::model_scene::{ModelScene3dPlugin, Render3dPrepStats};
+    use nara_render_data_3d::model_scene::{ModelScene3dPlugin, Render3dPrepStats};
     use nara_scene::{components::ModelScene3dSource, spatial::SpatialPlugin};
     use std::time::Duration;
     let mut app = App::new();
@@ -577,7 +577,7 @@ fn automatic_bands_select_resident_products_for_independent_views_and_shadows() 
 fn blend_only_fades_keep_shadow_cache_and_atlas_shared() {
     use crate::gpu::instances::{InstanceTable, caster_geometry};
     use nara_asset::{BlendMode, model::AlphaMode};
-    use nara_render_data::{CameraOcclusionFade3d, StandardMaterial, ViewOcclusionFades3d};
+    use nara_render_data_3d::{CameraOcclusionFade3d, StandardMaterial, ViewOcclusionFades3d};
 
     let mut world = World::new();
     let handle = mesh(&mut world);
@@ -617,7 +617,9 @@ fn blend_only_fades_keep_shadow_cache_and_atlas_shared() {
 #[test]
 fn occlusion_preserves_lod_and_resolves_each_view_and_secondary_policy() {
     use crate::gpu::instances::InstanceTable;
-    use nara_render_data::{CameraOcclusionFade3d, OcclusionFadeViewPolicy, ViewOcclusionFades3d};
+    use nara_render_data_3d::{
+        CameraOcclusionFade3d, OcclusionFadeViewPolicy, ViewOcclusionFades3d,
+    };
     let mut world = World::new();
     let handles = std::array::from_fn(|_| mesh(&mut world));
     let wall = group(&mut world, handles);

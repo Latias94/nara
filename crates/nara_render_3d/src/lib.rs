@@ -37,7 +37,7 @@ pub mod material;
 #[cfg(feature = "wgpu")]
 mod material_shader_loader;
 #[cfg(feature = "wgpu")]
-use nara_render_data::model_scene;
+use nara_render_data_3d::model_scene;
 #[cfg(feature = "wgpu")]
 mod motion;
 #[cfg(feature = "wgpu")]
@@ -141,20 +141,20 @@ pub use nara_render_core::gpu::{ViewFrameContext3d, ViewTemporalContext};
 pub use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
 #[cfg(feature = "runtime")]
 pub use nara_render_data::{
-    AlphaMode, BlendMode, DetailLayer3d, Mesh3dExt, Mesh3dSpawn, MeshletCullingSeam, MeshletData3d,
-    PortalLink3d, PortalRoom3d, PortalRoomId, PortalVisibilityCamera3d, PortalVisibilityConfig,
-    RenderQualityTier, SoftwareOccluder3d, SoftwareOccluderConfig, StandardMaterial,
-    SurfaceMapping3d, TextureRef, register_visibility_schemas,
+    AlphaMode, BlendMode, RenderLayers, RenderQualityTier, TextureRef, builtin_render_data_schemas,
 };
 #[cfg(feature = "runtime")]
-pub use nara_render_data::{
-    AmbientCubeGrid3d, AreaLight3d, CameraOcclusionFade3d, DepthOfFieldSettings, GtaoSettings,
-    LightCookie3d, MaterialInstanceData3d, MotionBlurSettings, MotionVectors3d, MultiMesh3d,
+pub use nara_render_data_3d::{
+    AmbientCubeGrid3d, AreaLight3d, CameraOcclusionFade3d, DepthOfFieldSettings, DetailLayer3d,
+    GtaoSettings, LightCookie3d, MaterialInstanceData3d, Mesh3dExt, Mesh3dSpawn,
+    MeshletCullingSeam, MeshletData3d, MotionBlurSettings, MotionVectors3d, MultiMesh3d,
     MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError, MultiMeshLod3d,
-    OcclusionFadeViewPolicy, OutlineSettings3d, ReflectionCapture3d, ReflectionCaptureError,
-    ReflectionCaptureMode, RenderLayers, Sprite3dPickHit, Sprite3dPickQuad, Sprite3dPickSnapshot,
-    SsilSettings, SsrSettings, TaaSettings, TemporalJitter3d, ViewOcclusionFades3d,
-    builtin_render_data_schemas,
+    OcclusionFadeViewPolicy, OutlineSettings3d, PortalLink3d, PortalRoom3d, PortalRoomId,
+    PortalVisibilityCamera3d, PortalVisibilityConfig, ReflectionCapture3d, ReflectionCaptureError,
+    ReflectionCaptureMode, SoftwareOccluder3d, SoftwareOccluderConfig, Sprite3dPickHit,
+    Sprite3dPickQuad, Sprite3dPickSnapshot, SsilSettings, SsrSettings, StandardMaterial,
+    SurfaceMapping3d, TaaSettings, TemporalJitter3d, ViewOcclusionFades3d,
+    builtin_render_data_3d_schemas, register_visibility_schemas,
 };
 #[cfg(feature = "wgpu")]
 pub use nara_scene::components::MeshColliderMode;

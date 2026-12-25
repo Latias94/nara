@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use nara_ecs::{Component, Entity};
-use nara_render_data::{FoliageField3dSource, FoliageSettings3d, RenderQualityTier};
+use nara_render_data::RenderQualityTier;
+use nara_render_data_3d::{FoliageField3dSource, FoliageSettings3d};
 use nara_scene::spatial::Transform;
 
 use crate::Heightfield3dAsset;

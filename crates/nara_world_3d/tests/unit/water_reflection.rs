@@ -988,9 +988,10 @@ fn every_n_frames_forces_immediate_refresh_on_plane_resize_camera_jump_cut_and_h
 fn managed_reflection_inherits_resolved_consumer_fog_once_unless_overridden() {
     use nara_render_core::{ExtractedViews, RenderFrameBuilder};
     use nara_render_data::{
-        AtmosphereSet, AtmosphereSettings, FogVolumeSettings, ResolvedAtmosphere,
-        ViewVolumeWeights, VolumeObserver, VolumeWeight,
+        AtmosphereSet, AtmosphereSettings, FogVolumeSettings, ViewVolumeWeights, VolumeObserver,
+        VolumeWeight,
     };
+    use nara_render_data_3d::ResolvedAtmosphere;
     use nara_scene::spatial::Transform;
     let mut app = App::new();
     app.add_plugins(nara_render_3d::Render3dPlugins).unwrap();
@@ -1015,7 +1016,7 @@ fn managed_reflection_inherits_resolved_consumer_fog_once_unless_overridden() {
         .id();
     let rig = WaterPlanarReflectionRig3d::create(world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
     let (producer, target, id) = (rig.camera_entity, rig.target, rig.view_id);
-    use nara_render_data::VolumetricGodrays3d;
+    use nara_render_data_3d::VolumetricGodrays3d;
     world.entity_mut(camera).insert(VolumetricGodrays3d {
         enabled: true,
         ..Default::default()

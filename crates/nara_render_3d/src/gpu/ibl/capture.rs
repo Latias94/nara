@@ -3,7 +3,7 @@ use std::{collections::HashSet, ops::Range, sync::Arc};
 use nara_asset::image::SamplerDescriptor;
 use nara_ecs::{Entity, bevy_ecs::world::WorldId};
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
-use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
+use nara_render_data_3d::{ReflectionCapture3d, ReflectionCaptureMode};
 
 use super::{
     atlas::SpecularAtlas,
@@ -48,7 +48,7 @@ impl CaptureRequest {
         key: CaptureKey,
         absolute_origin: [f64; 3],
         settings: ReflectionCapture3d,
-    ) -> Result<Self, nara_render_data::ReflectionCaptureError> {
+    ) -> Result<Self, nara_render_data_3d::ReflectionCaptureError> {
         settings.validate()?;
         Ok(Self {
             key,

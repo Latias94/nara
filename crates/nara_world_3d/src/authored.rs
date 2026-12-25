@@ -102,7 +102,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
 }
 
 fn request_cloud_weather_maps(
-    maps: Query<&nara_render_data::CloudWeatherMap3d>,
+    maps: Query<&nara_render_data_3d::CloudWeatherMap3d>,
     server: Option<ResMut<AssetServer>>,
     images: Option<Res<Assets<ImageAsset>>>,
     states: Option<Res<AssetStates>>,

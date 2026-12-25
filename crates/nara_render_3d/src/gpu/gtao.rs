@@ -12,12 +12,12 @@ use nara_render_core::{
     },
 };
 
-use nara_render_data::SsilSettings;
-use nara_render_data::{GtaoSettings, view_geometry::ViewJitter3d};
+use nara_render_data_3d::SsilSettings;
+use nara_render_data_3d::{GtaoSettings, view_geometry::ViewJitter3d};
 
 use super::bindings::{PassBindings, buffer_entry, depth_texture_entry};
 use nara_render_core::gpu::{RasterPipeline, set_viewport, validate_viewport};
-use nara_render_data::view_geometry::CameraGeometry3d as Camera;
+use nara_render_data_3d::view_geometry::CameraGeometry3d as Camera;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 mod feature_surfaces;

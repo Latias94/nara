@@ -64,7 +64,7 @@ fn dof_graph_candidate_reports_missing_linear_color_or_resolved_depth_once() {
 #[test]
 fn dof_tilt_recovers_projected_plane_depth_across_lenses() {
     use nara_core::{Quat, Vec3};
-    use nara_render_data::DepthOfFieldSettings;
+    use nara_render_data_3d::DepthOfFieldSettings;
 
     let viewport = ViewportRect::new(7, 11, 960, 540).unwrap();
     for projection in [
@@ -131,7 +131,8 @@ fn tilt_shift_full_band_radius_tracks_volume_weight_continuously() {
 
 #[test]
 fn tilt_shift_sanitizes_parameters_and_respects_authored_band() {
-    use nara_render_data::{DepthOfFieldSettings, TiltShiftHook};
+    use nara_render_data::TiltShiftHook;
+    use nara_render_data_3d::DepthOfFieldSettings;
     let hook = TiltShiftHook {
         center_y: 0.25,
         half_width: 0.75,

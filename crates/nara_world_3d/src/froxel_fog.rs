@@ -1,4 +1,4 @@
-pub(crate) use nara_render_data::{FogVolume3d, FogVolumeBlend3d, VolumetricFog3d};
+pub(crate) use nara_render_data_3d::{FogVolume3d, FogVolumeBlend3d, VolumetricFog3d};
 
 mod extraction;
 mod pass;

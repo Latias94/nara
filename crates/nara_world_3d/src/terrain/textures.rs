@@ -14,7 +14,7 @@ use nara_core::{Color, Diagnostic, DiagnosticSeverity};
 use nara_ecs::{IntoScheduleConfigs, Local, World};
 use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::gpu::WgpuRenderError;
-use nara_render_data::{TerrainMaterialSet3d, resolve_image_product};
+use nara_render_data_3d::{TerrainMaterialSet3d, resolve_image_product};
 
 use super::{Terrain3d, Terrain3dSource, TerrainLayer3d, layer_texture_refs, layer_texture_slots};
 use crate::{

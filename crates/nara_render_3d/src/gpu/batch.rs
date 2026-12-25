@@ -97,7 +97,7 @@ struct ViewInput<'a, 'pool> {
     shadow_samples: &'a mut Vec<usize>,
 }
 
-pub(super) use nara_render_data::meshlet::too_small_projected;
+pub(super) use nara_render_data_3d::meshlet::too_small_projected;
 
 fn visibility_clip(
     clip: nara_core::Mat4,
@@ -125,7 +125,7 @@ pub(super) struct ViewDraws {
     views: HashMap<RenderViewId, usize>,
     batches: Vec<ViewBatches>,
     scratch: BatchScratch,
-    cpu_visibility: nara_render_data::VisibilityScratch3d,
+    cpu_visibility: nara_render_data_3d::VisibilityScratch3d,
     pub(super) instances: Vec<u32>,
     capacity_error: Option<&'static str>,
     shared_atlas: OnceCell<Option<RenderViewId>>,
@@ -256,7 +256,7 @@ impl ViewDraws {
                     let cpu = scene
                         .cpu_visibility
                         .prepare_for_view(
-                            nara_render_data::MeshletView {
+                            nara_render_data_3d::MeshletView {
                                 clip: camera.mapping.world_to_clip_matrix(),
                                 eye: camera
                                     .relative_origin(settings.and_then(|s| s.camera_position)),

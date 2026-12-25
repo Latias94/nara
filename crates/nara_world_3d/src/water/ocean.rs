@@ -3,7 +3,7 @@ use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::{
     RenderFramePacket, RenderPresentationStamp, RenderTarget, gpu::GpuByteReservation,
 };
-use nara_render_data::world3d::CASCADE_COUNT;
+use nara_render_data_3d::world3d::CASCADE_COUNT;
 
 use crate::{
     gpu::{

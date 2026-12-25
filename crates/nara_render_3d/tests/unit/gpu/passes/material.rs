@@ -116,7 +116,7 @@ fn scalar_atlas_budget_counts_unique_pending_gpu_products() {
 #[test]
 fn stock_material_controls_only_use_reserved_lanes_and_flags() {
     use nara_asset::model::Material3dDescriptor;
-    use nara_render_data::{DetailLayer3d, surface_packing::pack_surface};
+    use nara_render_data_3d::{DetailLayer3d, surface_packing::pack_surface};
 
     let stock = MaterialImages::default().surface_data(&Material3dDescriptor::default());
     let defaults = DetailLayer3d::default();

@@ -1,7 +1,7 @@
 use super::*;
 use nara_asset::{AssetProductRef, AssetVersion};
 use nara_ecs::{Component, QueryState, With, bevy_ecs::change_detection::ContiguousRef};
-use nara_render_data::{DetailLayer3d, Lightmap3d, Lightmap3dSource};
+use nara_render_data_3d::{DetailLayer3d, Lightmap3d, Lightmap3dSource};
 use nara_scene::spatial::{ChildOf, WorldOriginOffset3d};
 
 type MeshQuery = (

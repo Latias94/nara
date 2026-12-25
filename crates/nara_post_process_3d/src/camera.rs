@@ -7,7 +7,7 @@ mod tests;
 
 use nara_core::Mat4;
 use nara_ecs::{Component, World};
-use nara_render_data::{
+use nara_render_data_3d::{
     DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d, SsrSettings, TaaSettings,
 };
 
@@ -64,7 +64,7 @@ impl CameraEffect for DepthOfFieldSettings {
         if frame.post_process_mode() == nara_render_core::PostProcessMode::Disabled {
             return None;
         }
-        match frame.view_override::<nara_render_data::ResolvedAtmosphere>(view.id) {
+        match frame.view_override::<nara_render_data_3d::ResolvedAtmosphere>(view.id) {
             Some(atmosphere) => atmosphere.dof.as_ref(),
             None => world.get::<Self>(view.camera_entity),
         }
@@ -561,7 +561,7 @@ impl DepthOfFieldPass {
         };
         let hook = context
             .frame
-            .view_override::<nara_render_data::ResolvedAtmosphere>(id)
+            .view_override::<nara_render_data_3d::ResolvedAtmosphere>(id)
             .and_then(|a| Some((a.tilt_shift?, a.tilt_shift_weight)));
         let (tilt, [near, far], weight) = tilt_parameters(settings, hook);
         let mut uniform =

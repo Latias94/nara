@@ -3,7 +3,7 @@ use nara_core::ViewMapping3d;
 use nara_scene::spatial::InheritedVisibility;
 
 use super::*;
-use nara_render_data::skinning::{SkinWinding, skin_joint_range};
+use nara_render_data_3d::skinning::{SkinWinding, skin_joint_range};
 
 #[test]
 fn orthographic_post_projection_measures_depth_from_the_camera_origin() {

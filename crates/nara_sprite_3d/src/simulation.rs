@@ -7,9 +7,8 @@ use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, Plugin
 use nara_asset::{AssetResolver, AssetServer, AssetStates, Assets, image::ImageAsset};
 use nara_core::{Color, LinearRgb, Vec2, Vec3};
 use nara_ecs::{Entity, IntoScheduleConfigs, Query, Res, ResMut};
-use nara_render_data::{
-    CameraPresentationPoses, RenderLayers, Sprite3dPickQuad, Sprite3dPickSnapshot,
-};
+use nara_render_data::{CameraPresentationPoses, RenderLayers};
+use nara_render_data_3d::{Sprite3dPickQuad, Sprite3dPickSnapshot};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, SpatialConsumerSet, Transform};
 use nara_sprite_anim::SpriteFrameState;
 use std::sync::Arc;

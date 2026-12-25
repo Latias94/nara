@@ -17,6 +17,7 @@ nara_render_3d = { workspace = true, features = ["wgpu"] }
 nara_render_core = { workspace = true, features = ["wgpu"] }
 nara_render_shaders.workspace = true
 nara_render_data.workspace = true
+nara_render_data_3d.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true
 

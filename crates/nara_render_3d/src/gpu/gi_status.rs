@@ -4,7 +4,7 @@ use nara_app::diagnostics::emit_diagnostic_to_tracing;
 use nara_core::{Diagnostic, DiagnosticSeverity};
 use nara_ecs::{Entity, World};
 use nara_render_core::{RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId};
-use nara_render_data::{DdgiVolume3d, SscsSettings};
+use nara_render_data_3d::{DdgiVolume3d, SscsSettings};
 
 use crate::{Camera, CameraShading3d, Gpu3dPass, Render3dShared};
 

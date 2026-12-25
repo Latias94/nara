@@ -20,10 +20,10 @@ use nara_ecs::{
 };
 use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::{RenderViewId, gpu::mesh_asset::MeshKey};
-use nara_render_data::{
-    CameraPresentationPoses, DetailLayer3d, LodGroup3d, MaterialInstanceData3d, Mesh3d,
-    MultiMesh3dInstance, NotDecalReceiver, NotShadowCaster, NotShadowReceiver, Outline3d,
-    RenderLayers, SkinnedMesh, StandardMaterial,
+use nara_render_data::{CameraPresentationPoses, RenderLayers};
+use nara_render_data_3d::{
+    DetailLayer3d, LodGroup3d, MaterialInstanceData3d, Mesh3d, MultiMesh3dInstance,
+    NotDecalReceiver, NotShadowCaster, NotShadowReceiver, Outline3d, SkinnedMesh, StandardMaterial,
     model_scene::ModelMorphWeights,
     skinning::{SkinWinding, skin_joint_range, skinned_bounds},
 };
@@ -996,7 +996,7 @@ impl InstanceTable {
             &[][..]
         } else if let Some(binding) = entity.get::<MeshSkin3d>() {
             if let Some(host_from_world) = Mat4::from(world_from_host).try_inverse() {
-                nara_render_data::skinning::write_presentation_palette(
+                nara_render_data_3d::skinning::write_presentation_palette(
                     binding,
                     world,
                     host_from_world,

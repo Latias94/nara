@@ -665,7 +665,7 @@ fn parity_shadows_and_contact_shadow_fallback() {
     let base = parity.draw("no-shadow", &world, &targets, true);
     world
         .entity_mut(eye)
-        .insert(nara_render_data::SscsSettings::default());
+        .insert(nara_render_data_3d::SscsSettings::default());
     for (name, csm, local, filter) in [
         ("csm-pcf", true, false, ShadowFilterMode::Pcf),
         ("local-pcf", false, true, ShadowFilterMode::Pcf),
@@ -731,7 +731,7 @@ fn parity_gi_lightmap_shadowmask_dropped_page_ambient_cube_and_ssil_history() {
     assert!(baked[0][2080][1] > baseline[0][2080][1]);
     let atlas = LightmapAtlas3d::from_gi_pages(
         ImageExtent::new(2, 1),
-        nara_render_data::LightmapPageLayout {
+        nara_render_data_3d::LightmapPageLayout {
             directional: false,
             shadowmask_lights: vec![uuid],
         },

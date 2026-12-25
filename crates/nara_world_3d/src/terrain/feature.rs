@@ -21,7 +21,8 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
     gpu::{GpuAllocationId, SubmissionFieldTexture, WgpuRenderError, bind_group},
 };
-use nara_render_data::{RenderLayers, TerrainMaterialSet3d, TerrainMaterialSplat3d};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{TerrainMaterialSet3d, TerrainMaterialSplat3d};
 
 use crate::{
     clipmap::{MAX_RINGS, RingIndices, effective_ring_count, ring_resolution, ring_transforms},

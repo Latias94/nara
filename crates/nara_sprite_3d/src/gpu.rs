@@ -14,9 +14,8 @@ use nara_render_core::{
     RenderPresentationStamp, RenderTarget, RenderViewId, ViewPipelineId,
     gpu::{GraphResourceKey, WgpuRenderError},
 };
-use nara_render_data::{
-    CameraPresentationPoses, RenderLayers, Sprite3dPickQuad, Sprite3dPickSnapshot,
-};
+use nara_render_data::{CameraPresentationPoses, RenderLayers};
+use nara_render_data_3d::{Sprite3dPickQuad, Sprite3dPickSnapshot};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, is_origin_exempt};
 use std::{
     collections::HashMap,

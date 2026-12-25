@@ -538,7 +538,7 @@ fn tree_lod2_keeps_primary_limbs_across_the_full_height_of_a_tall_oak() {
 fn spawn_grove_attaches_valid_bark_and_canopy_shadow_proxies() {
     use nara_asset::AssetServer;
     use nara_ecs::World;
-    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
     use std::sync::Arc;
 
     let mut world = World::new();

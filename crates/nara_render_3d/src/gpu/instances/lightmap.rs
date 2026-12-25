@@ -1,7 +1,7 @@
 use nara_ecs::{EntityRef, World};
 use nara_scene::{LiveEntityAddress, SceneInstanceId, SceneManager, SceneMember, spatial::ChildOf};
 
-use nara_render_data::{
+use nara_render_data_3d::{
     Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet,
     model_scene::{ModelNode3d, ModelScene3d},
 };

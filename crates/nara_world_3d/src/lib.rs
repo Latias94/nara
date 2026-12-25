@@ -50,17 +50,17 @@ pub use interactors::{
     WorldInteractorState3d,
 };
 pub use nara_asset::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
-pub use nara_render_data::{
+pub use nara_render_data_3d::{
     CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d,
 };
-pub use nara_render_data::{
+pub use nara_render_data_3d::{
     DepthOfFieldSettings, FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d,
     FoliageField3dSource, FoliageSettings3d, MotionBlurSettings, OceanSpectrumConfig, SsrSettings,
     TaaSettings, Terrain3dSource, TerrainLayer3d, TerrainSettings3d, VolumetricClouds3d,
     VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterExclusion3d, WaterExclusionShape3d,
     WaterFloater3d, WaterSurfaceSample, WaterWaveModel,
 };
-pub use nara_render_data::{
+pub use nara_render_data_3d::{
     HydrologyField3d, HydrologySample3d, River3d, RiverControlPoint3d, SurfaceAccumulation3d,
     SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d,
     TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSplatTexel3d, WaterPhase3d,

@@ -1,4 +1,4 @@
-pub use nara_render_data::{
+pub use nara_render_data_3d::{
     Mesh3d, MorphTargetNames3d, MorphWeightByNameError, Outline3d, ProceduralSky, SkinnedMesh,
     SkinnedMeshError, Skybox, resolve_image_product, set_weight_by_name,
 };

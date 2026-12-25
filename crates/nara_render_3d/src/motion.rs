@@ -8,7 +8,7 @@ use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, gpu::View
 
 use crate::{TemporalJitter3d, ViewTemporalContext};
 
-pub use nara_render_data::view_geometry::{ViewJitter3d, halton_2_3};
+pub use nara_render_data_3d::view_geometry::{ViewJitter3d, halton_2_3};
 /// Per-view jitter lookup shared with post-process passes. [`crate::Render3dCorePlugin`] installs
 /// this resource. A custom render host can clone the handle from [`crate::Gpu3dPass::view_jitters`].
 ///

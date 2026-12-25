@@ -3,7 +3,7 @@ use std::time::Duration;
 use nara_app::{App, VirtualTime};
 use nara_core::{Affine3A, Vec2, Vec3};
 use nara_ecs::{ChildOf, Disabled, World};
-use nara_render_data::world3d::Gerstner;
+use nara_render_data_3d::world3d::Gerstner;
 use nara_scene::{
     FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
     spatial::{GlobalTransform, OriginExempt, SpatialPlugin, Transform},

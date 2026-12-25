@@ -8,7 +8,7 @@ use nara_render_core::{
         post_process::{PostProcessInvocation, PostProcessPass, PostProcessViewScope},
     },
 };
-use nara_render_data::{InkCreaseSettings3d, PainterlySettings3d};
+use nara_render_data_3d::{InkCreaseSettings3d, PainterlySettings3d};
 
 use crate::multi_pass::{MultiPassEffect, MultiPassInput, MultiPassScratchSpec, MultiPassStage};
 

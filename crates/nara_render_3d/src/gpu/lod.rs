@@ -10,10 +10,8 @@ use nara_ecs::{
     },
 };
 use nara_render_core::{RenderFramePacket, RenderTarget, RenderViewId};
-use nara_render_data::{
-    CameraPresentationPoses, NotShadowCaster, RenderLayers,
-    view_geometry::CameraGeometry3d as Camera,
-};
+use nara_render_data::{CameraPresentationPoses, RenderLayers};
+use nara_render_data_3d::{NotShadowCaster, view_geometry::CameraGeometry3d as Camera};
 use nara_scene::spatial::GlobalTransform;
 use nara_window::{PrimaryWindowId, WindowId};
 
@@ -338,7 +336,7 @@ impl LodFrame {
                 .filter(|&index| resident(index));
             let selected = match desired {
                 Selection::Level(index) if !resident(index) => {
-                    nara_render_data::lod_selection::nearest_resident(
+                    nara_render_data_3d::lod_selection::nearest_resident(
                         bands,
                         index,
                         previous_resident,
@@ -394,7 +392,9 @@ impl LodFrame {
             let distance = origin.distance(transform.translation.into());
             let selected = match select(bands, distance, None, 0.0) {
                 Selection::Level(index) if !resident(index) => {
-                    nara_render_data::lod_selection::nearest_resident(bands, index, None, resident)
+                    nara_render_data_3d::lod_selection::nearest_resident(
+                        bands, index, None, resident,
+                    )
                 }
                 selected => selected,
             };
@@ -418,7 +418,7 @@ impl LodFrame {
                 ShadowLodPolicy::HighestDetail | ShadowLodPolicy::Coarsest
             ) && let Some(index) = policy
             {
-                nara_render_data::lod_selection::nearest_resident(bands, index, None, resident)
+                nara_render_data_3d::lod_selection::nearest_resident(bands, index, None, resident)
             } else {
                 policy
                     .filter(|&index| resident(index))

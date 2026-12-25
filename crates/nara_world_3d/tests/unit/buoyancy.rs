@@ -9,7 +9,7 @@ use nara_scene::spatial::Transform;
 #[test]
 fn fft_buoyancy_samples_the_resolved_wind_and_integrated_clock() {
     use nara_core::Affine3A;
-    use nara_render_data::HydrologyWaterBody3d;
+    use nara_render_data_3d::HydrologyWaterBody3d;
     use nara_scene::{
         EnvironmentFrame3d, EnvironmentHistory3d, WindPhase3d, WorldWind3d,
         spatial::wind3d::EnvironmentSnapshot3d,

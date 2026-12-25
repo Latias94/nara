@@ -7,7 +7,7 @@ use nara_render_3d::{
     GpuDrivenConfig, GpuDrivenMode, Material3dOptions, MaterialLayoutTier, ShaderMaterial3d,
 };
 use nara_render_core::gpu::GpuDeviceRequirements;
-use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d};
+use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d};
 
 use super::*;
 

@@ -11,7 +11,7 @@ use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, ViewDimension,
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
-use nara_render_data::{DayNightSample, atmosphere3d::AtmosphereParams};
+use nara_render_data_3d::{DayNightSample, atmosphere3d::AtmosphereParams};
 use nara_scene::{WindPhase3d, WorldWind3d};
 
 use super::{

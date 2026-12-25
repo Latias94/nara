@@ -573,7 +573,7 @@ fn pbr_dispatch_freezes_layers_and_ignores_flat_or_disabled_entities() {
     let world = app.world_mut().unwrap();
     world.get_mut::<Camera>(entity).unwrap().render_layers = RenderLayers::NONE;
     assert_eq!(
-        nara_render_data::ViewVisibility::capture(world, &frozen).layers(),
+        nara_render_data_3d::ViewVisibility::capture(world, &frozen).layers(),
         RenderLayers::layer(3)
     );
     app.update().unwrap();

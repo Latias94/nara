@@ -519,7 +519,7 @@ fn transmissive_casters_preserve_alpha_holes_and_textured_blockers() {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn occlusion_dither_shadows_are_opt_in_for_cascades_and_local_tiles() {
-    use nara_render_data::{OcclusionFadeViewPolicy, ViewOcclusionFades3d};
+    use nara_render_data_3d::{OcclusionFadeViewPolicy, ViewOcclusionFades3d};
     let mut fixture = Fixture::new();
     let view = fixture.view.id;
     let material = Material3dDescriptor {

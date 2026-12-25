@@ -1,4 +1,4 @@
-use nara_render_data::local_shadows::POINT_FACE_COUNT;
+use nara_render_data_3d::local_shadows::POINT_FACE_COUNT;
 
 const TILE_SIDE: u32 = 512;
 

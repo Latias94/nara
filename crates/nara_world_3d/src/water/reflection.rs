@@ -21,7 +21,8 @@ use nara_render_core::{
     gpu::{GpuContext, GpuWorkStatus, WgpuImageOutput, WgpuRenderError},
     view::{AdditionalViews, RenderExtractSet},
 };
-use nara_render_data::{RenderLayers, TemporalJitter3d};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::TemporalJitter3d;
 use nara_scene::{
     WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
     components::EnvironmentMapSource,

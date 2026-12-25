@@ -5,7 +5,7 @@ use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
 };
 use nara_core::{Vec2, Vec3};
-use nara_render_data::Sprite3dPickSnapshot;
+use nara_render_data_3d::Sprite3dPickSnapshot;
 use nara_scene::spatial::{GlobalTransform, SpatialPlugin, Transform};
 use nara_sprite_anim::{FrameLayout, SpriteFrameState, TextureRegion};
 use std::sync::Arc;

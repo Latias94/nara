@@ -17,7 +17,8 @@ use nara_render_core::{
     RenderViewId,
     gpu::{PooledTextureDescriptor, ViewHistory, WgpuRenderError},
 };
-use nara_render_data::{DayNightSample, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::DayNightSample;
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, WorldOriginOffset3d};
 use nara_scene::{WindPhase3d, WorldWind3d};
 
@@ -34,7 +35,7 @@ mod tests;
 use authored::{AuthoredClouds, CloudIdentity, HeroUniform, MAX_HEROES, Weather};
 
 /// A world-wide cloud layer. The enabled layer with the lowest entity index is used.
-pub use nara_render_data::VolumetricClouds3d;
+pub use nara_render_data_3d::VolumetricClouds3d;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

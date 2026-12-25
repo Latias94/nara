@@ -561,7 +561,7 @@ fn late_velocity_effect_requests_motion_unless_the_camera_disables_it() {
 #[cfg(feature = "shader-reflect")]
 fn pso_decal_exclusions_skip_indirect_displaced_multimesh_depth() {
     use nara_render_3d::{GpuDrivenConfig, GpuDrivenMode, ShaderMaterial3d};
-    use nara_render_data::{
+    use nara_render_data_3d::{
         MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, NotDecalReceiver,
     };
     let gpu = request_gpu();

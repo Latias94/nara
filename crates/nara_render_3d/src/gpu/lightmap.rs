@@ -5,12 +5,12 @@ use nara_asset::image::{ImageAsset, ImageContentHash};
 use nara_core::{Diagnostic, DiagnosticSeverity, EntityUuid, Vec2};
 use nara_ecs::Entity;
 use nara_render_core::gpu::{GpuAllocation, GpuAllocationId, RenderPassContext};
-use nara_render_data::{CookieAtlasRegion, CookiePixels, LightmapAtlas3d, LightmapUvSet};
+use nara_render_data_3d::{CookieAtlasRegion, CookiePixels, LightmapAtlas3d, LightmapUvSet};
 use nara_scene::SceneInstanceId;
 
 use super::instances::{DrawLightmap, InstanceTable};
 
-use nara_render_data::lightmap_packing as packing;
+use nara_render_data_3d::lightmap_packing as packing;
 
 // Match pbr/gi.wesl.
 const HAS_LIGHTMAP: u32 = 1;

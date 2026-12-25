@@ -3,7 +3,7 @@ use nara_ecs::Component;
 use nara_scene::spatial::Transform;
 
 use crate::gpu::ibl::EnvironmentMap;
-use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
+use nara_render_data_3d::{ReflectionCapture3d, ReflectionCaptureMode};
 
 /// Supplies local specular lighting inside a box placed by the entity's 3D transform.
 /// The renderer prefilters a supplied linear environment or captures the surrounding scene.

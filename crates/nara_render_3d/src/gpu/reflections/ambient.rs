@@ -1,10 +1,11 @@
 use nara_core::{Aabb3d, Vec3};
 use nara_ecs::{EntityRef, World};
-use nara_render_data::{AmbientCubeGrid3d, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::AmbientCubeGrid3d;
 use nara_scene::{WorldOriginOffset3d, spatial::Frustum};
 
 use nara_ecs::CachedQuery;
-use nara_render_data::light_extraction::visible;
+use nara_render_data_3d::light_extraction::visible;
 
 use super::MAX_PROBE_BYTES;
 

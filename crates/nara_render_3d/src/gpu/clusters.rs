@@ -1,9 +1,9 @@
 use nara_render_core::gpu::WgpuRenderError;
-pub use nara_render_data::clusters::{ClusterGrid, ClusterSpan, ClusterView};
+pub use nara_render_data_3d::clusters::{ClusterGrid, ClusterSpan, ClusterView};
 
 /// Adapts the CPU table limit to the renderer's binding capacity error.
 #[derive(Default)]
-pub struct ClusterLists(nara_render_data::clusters::ClusterLists);
+pub struct ClusterLists(nara_render_data_3d::clusters::ClusterLists);
 impl ClusterLists {
     pub fn pack(
         &mut self,

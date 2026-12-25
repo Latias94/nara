@@ -1,9 +1,9 @@
 //! Curated 3D water presets and unified CPU water surface sampling.
 
 use nara_core::{Affine3A, Color, Vec2, Vec3};
-use nara_render_data::{
-    OceanSpectrumConfig, RenderLayers, River3d, RiverControlPoint3d, Water3d, WaterWaveModel,
-    world3d::Gerstner,
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{
+    OceanSpectrumConfig, River3d, RiverControlPoint3d, Water3d, WaterWaveModel, world3d::Gerstner,
 };
 use nara_scene::WorldWind3d;
 

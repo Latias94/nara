@@ -375,7 +375,7 @@ fn equal_depth_foot_y_winner_survives_texture_swap() {
         scene.change(|w| {
             let ray = nara_core::Ray3d::new(Vec3::Z * 6., Vec3::NEG_Z).unwrap();
             let hits = w
-                .resource::<nara_render_data::Sprite3dPickSnapshot>()
+                .resource::<nara_render_data_3d::Sprite3dPickSnapshot>()
                 .quads_for_view(None)
                 .iter()
                 .filter_map(|q| q.intersect_ray(ray, 10.));

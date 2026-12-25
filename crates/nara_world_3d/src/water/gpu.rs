@@ -112,7 +112,7 @@ pub(super) struct GridKey {
 impl GridKey {
     pub(super) fn new(water: Water3d) -> Self {
         Self {
-            resolution: nara_render_data::resolve_water_subdivisions(
+            resolution: nara_render_data_3d::resolve_water_subdivisions(
                 water.subdivisions,
                 water.infinite_ocean,
             ),

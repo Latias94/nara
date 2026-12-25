@@ -9,7 +9,7 @@ use nara_render_3d::{
     WorldFieldShared, WorldHydrologyFieldMetadata,
 };
 use nara_render_core::gpu::WgpuRenderError;
-use nara_render_data::NotShadowReceiver;
+use nara_render_data_3d::NotShadowReceiver;
 use nara_scene::EnvironmentHistory3d;
 use nara_world_3d::{River3d, RiverControlPoint3d, WaterPhase3d};
 

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use nara_asset::image::{AddressMode, SamplerDescriptor};
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
-use nara_render_data::atmosphere3d::AtmosphereParams;
+use nara_render_data_3d::atmosphere3d::AtmosphereParams;
 
 use super::{
     atlas::{copy_slot, storage_slot},

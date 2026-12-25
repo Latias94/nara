@@ -132,7 +132,7 @@ impl MorphFrame {
 }
 
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
-use nara_render_data::morph_packing::{MorphMesh, append_words, displaced_bounds};
+use nara_render_data_3d::morph_packing::{MorphMesh, append_words, displaced_bounds};
 use std::sync::{Arc, Weak};
 
 #[derive(Default)]

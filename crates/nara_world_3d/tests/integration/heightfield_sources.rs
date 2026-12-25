@@ -126,14 +126,14 @@ fn source_hydration_tracks_residency_settings_revision_and_removal() {
         .spawn((
             Terrain3dSource {
                 heightfield: Some(reference),
-                settings: nara_render_data::TerrainSettings3d {
+                settings: nara_render_data_3d::TerrainSettings3d {
                     lod_rings: 5,
                     ..Default::default()
                 },
             },
             FoliageField3dSource {
                 heightfield: Some(reference),
-                settings: nara_render_data::FoliageSettings3d {
+                settings: nara_render_data_3d::FoliageSettings3d {
                     seed: 42,
                     ..Default::default()
                 },
@@ -233,7 +233,7 @@ fn source_hydration_tracks_residency_settings_revision_and_removal() {
 fn authored_terrain_requests_and_publishes_layer_images() {
     use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin};
     use nara_render_3d::Render3dCorePlugin;
-    use nara_render_data::resolve_image_product;
+    use nara_render_data_3d::resolve_image_product;
     use nara_world_3d::World3dRenderPlugin;
 
     let mut app = app();

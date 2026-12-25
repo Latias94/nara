@@ -858,7 +858,7 @@ fn terrain_settings_reuse_the_gpu_splat_until_texels_change() {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
-    use nara_render_data::{
+    use nara_render_data_3d::{
         FoliageSettings3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
     };
     use nara_world_3d::{FoliageField3d, ProceduralTree3d, TreeParams, TreeSpecies3d};
