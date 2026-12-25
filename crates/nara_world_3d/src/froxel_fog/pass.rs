@@ -48,7 +48,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
         _backend: wgpu::Backend,
     ) {
-        self.compute_unavailable = !capabilities.supports_compute_storage_textures();
+        self.compute_unavailable = !capabilities.supports_compute_storage_textures_count(2);
     }
 
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {

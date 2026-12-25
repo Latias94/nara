@@ -257,7 +257,7 @@ fn exempt_camera_skips_large_world_translation_on_every_axis() {
 }
 
 #[test]
-fn cloud_demand_tracks_device_compute_and_storage_support() {
+fn cloud_and_godray_demand_tracks_compute_and_storage_texture_count() {
     use nara_render_core::gpu::{GpuCapabilitiesSummary, GpuFeatureTier};
     let mut world = World::new();
     world.spawn(VolumetricClouds3d {
@@ -266,31 +266,41 @@ fn cloud_demand_tracks_device_compute_and_storage_support() {
         coverage: 1.,
         ..Default::default()
     });
-    let camera = world.spawn_empty().id();
+    world.spawn(nara_render_3d::DirectionalLight {
+        shadows_enabled: true,
+        intensity: 1.,
+        ..Default::default()
+    });
+    let camera = world.spawn(crate::VolumetricGodrays3d::default()).id();
     let frame = crate::gpu::test_frame(
         &world,
         [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
     );
     let mut clouds = VolumetricCloudsFeature3d::default();
-    for (compute, storage) in [(true, true), (false, true), (true, false), (true, true)] {
-        clouds.prepare_device(
-            GpuCapabilitiesSummary {
-                tier: if compute {
-                    GpuFeatureTier::FullCompute
-                } else {
-                    GpuFeatureTier::DownlevelNoCompute
-                },
-                compute_shaders: compute,
-                storage_buffers: true,
-                storage_textures: storage,
-                msaa_4x: false,
-                timestamp_queries: false,
+    let mut rays = crate::VolumetricGodraysFeature3d::default();
+    for (compute, storage) in [(true, 2), (false, 2), (true, 0), (true, 1), (true, 2)] {
+        let caps = GpuCapabilitiesSummary {
+            tier: if compute {
+                GpuFeatureTier::FullCompute
+            } else {
+                GpuFeatureTier::DownlevelNoCompute
             },
-            wgpu::Backend::Vulkan,
-        );
-        clouds.extract(&world, &[&frame]);
+            compute_shaders: compute,
+            storage_buffers: true,
+            storage_textures: storage > 0,
+            max_storage_textures_per_shader_stage: storage,
+            msaa_4x: false,
+            timestamp_queries: false,
+        };
         let view = &frame.views()[0];
-        assert_eq!(clouds.is_active_for_view(view), compute && storage);
-        assert_eq!(clouds.scratch_texture(view).is_some(), compute && storage);
+        for feature in [&mut clouds as &mut dyn RenderFeature3d, &mut rays] {
+            feature.prepare_device(caps, wgpu::Backend::Vulkan);
+            feature.extract(&world, &[&frame]);
+            assert_eq!(feature.is_active_for_view(view), compute && storage >= 2);
+            assert_eq!(
+                feature.scratch_texture(view).is_some(),
+                compute && storage >= 2
+            );
+        }
     }
 }

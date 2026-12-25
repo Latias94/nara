@@ -16,7 +16,7 @@ pub(crate) use lighting::{
 };
 pub(crate) use pipeline::{PipelineKey, SurfacePipeline, compute_pipeline, shader_module};
 pub(crate) use resources::{
-    GpuInitialization, buffer_layout, copy_uniform, hdr_storage_image, immutable_buffer,
+    GpuInitialization, buffer_layout, copy_uniform, fallback_views, immutable_buffer,
     repeat_linear_sampler, sampler_entry, sampler_layout, storage_image_layout, texture_entry,
     texture_layout, uniform_buffer, uniform_entry,
 };

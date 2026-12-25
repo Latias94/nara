@@ -144,3 +144,63 @@ fn webgpu_core_stock_and_custom_pipeline_layouts() {
         );
     }
 }
+
+#[test]
+fn raster_preflight_matches_stock_stage_visibility_without_requiring_compute() {
+    use crate::gpu::pipeline::{
+        RASTER_BUFFERS, RASTER_TEXTURES, check_raster_storage, geometry_entries,
+    };
+    use nara_render_core::gpu::WgpuRenderError;
+    use wgpu::{BindingType, BufferBindingType, DownlevelFlags, ShaderStages};
+    let geometry = geometry_entries();
+    let lit_motion = PbrViewLayoutKey::new(PbrViewPass::LitMotion, false, false).entries();
+    for stage in [ShaderStages::VERTEX, ShaderStages::FRAGMENT] {
+        let mut buffers = 0;
+        let mut textures = 0;
+        for entry in geometry
+            .iter()
+            .chain(&lit_motion)
+            .filter(|entry| entry.visibility.contains(stage))
+        {
+            match entry.ty {
+                BindingType::Buffer {
+                    ty: BufferBindingType::Storage { .. },
+                    ..
+                } => buffers += 1,
+                BindingType::StorageTexture { .. } => textures += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(buffers, RASTER_BUFFERS);
+        if stage == ShaderStages::FRAGMENT {
+            assert_eq!(textures, RASTER_TEXTURES);
+        }
+    }
+    let flags = DownlevelFlags::VERTEX_STORAGE | DownlevelFlags::FRAGMENT_STORAGE;
+    let limits = wgpu::Limits {
+        max_storage_buffers_per_shader_stage: 7,
+        max_storage_textures_per_shader_stage: 2,
+        ..Default::default()
+    };
+    check_raster_storage(&limits, flags).unwrap();
+    for partial in [
+        DownlevelFlags::VERTEX_STORAGE,
+        DownlevelFlags::FRAGMENT_STORAGE,
+    ] {
+        assert!(matches!(
+            check_raster_storage(&limits, partial),
+            Err(WgpuRenderError::Device(_))
+        ));
+    }
+    for (buffers, textures) in [(0, 2), (4, 2), (5, 2), (6, 2), (7, 1)] {
+        let limited = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: buffers,
+            max_storage_textures_per_shader_stage: textures,
+            ..Default::default()
+        };
+        assert!(matches!(
+            check_raster_storage(&limited, flags),
+            Err(WgpuRenderError::Capacity(_))
+        ));
+    }
+}

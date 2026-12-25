@@ -234,13 +234,14 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
     let mut pass = Gpu3dPass::default();
     let ready = Rc::new(Cell::new(false));
     let completion = Rc::clone(&ready);
-    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
-        if completion.get() {
-            Poll::Ready(Err(WgpuRenderError::Validation("prewarm failure".into())))
-        } else {
-            Poll::Pending
-        }
-    })));
+    pass.device_data(&gpu).unwrap().pipelines.test_validation =
+        Some(Box::pin(poll_fn(move |_| {
+            if completion.get() {
+                Poll::Ready(Err(WgpuRenderError::Validation("prewarm failure".into())))
+            } else {
+                Poll::Pending
+            }
+        })));
     let demand = Some(target.view());
     let first = pass
         .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
@@ -296,14 +297,15 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
     let waker: Rc<std::cell::RefCell<Option<std::task::Waker>>> = Rc::default();
     let completion = Rc::clone(&ready);
     let completion_waker = Rc::clone(&waker);
-    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |cx| {
-        if completion.get() {
-            Poll::Ready(Ok(()))
-        } else {
-            *completion_waker.borrow_mut() = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    })));
+    pass.device_data(&gpu).unwrap().pipelines.test_validation =
+        Some(Box::pin(poll_fn(move |cx| {
+            if completion.get() {
+                Poll::Ready(Ok(()))
+            } else {
+                *completion_waker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })));
     let demand = Some(target.view());
     let first = pass
         .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
@@ -373,15 +375,16 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
     let release = Rc::clone(&ready);
     let observed = Rc::clone(&settled);
     let release_waker = Rc::clone(&waker);
-    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |cx| {
-        if release.get() {
-            observed.set(true);
-            Poll::Ready(Ok(()))
-        } else {
-            *release_waker.borrow_mut() = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    })));
+    pass.device_data(&gpu).unwrap().pipelines.test_validation =
+        Some(Box::pin(poll_fn(move |cx| {
+            if release.get() {
+                observed.set(true);
+                Poll::Ready(Ok(()))
+            } else {
+                *release_waker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })));
     for samples in SAMPLE_MODES {
         pass.startup_prewarm.as_ref().unwrap().plan(
             wgpu::TextureFormat::Rgba16Float,
@@ -659,9 +662,9 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
         .passes_mut()
         .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
         .unwrap();
-    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(std::future::ready(Err(
-        WgpuRenderError::Validation("candidate failure".into()),
-    ))));
+    pass.device_data(&gpu).unwrap().pipelines.test_validation = Some(Box::pin(std::future::ready(
+        Err(WgpuRenderError::Validation("candidate failure".into())),
+    )));
     let (output, _) = renderer
         .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
         .unwrap();
@@ -1225,13 +1228,14 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
         .passes_mut()
         .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
         .unwrap();
-    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
-        if completion.get() {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
-        }
-    })));
+    pass.device_data(&gpu).unwrap().pipelines.test_validation =
+        Some(Box::pin(poll_fn(move |_| {
+            if completion.get() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })));
     for (frame, gain, complete) in [(1, 0.25, false), (2, 0.5, false), (3, 0.75, true)] {
         ready.set(complete);
         // Switch output demand while validation is pending and again on promotion.
@@ -2155,7 +2159,8 @@ fn gpu_epoch_change_rebuilds_required_inventory_during_async_prewarm() {
         );
     }
     let first = request_gpu();
-    pass.device_data(&first).pipelines.test_validation = Some(Box::pin(std::future::pending()));
+    pass.device_data(&first).unwrap().pipelines.test_validation =
+        Some(Box::pin(std::future::pending()));
     let old = pass.step_startup_prewarm(&first, Some(2)).unwrap().unwrap();
     assert_eq!((old.validating, old.resident, old.blocking), (1, 1, 1));
 
@@ -2165,7 +2170,10 @@ fn gpu_epoch_change_rebuilds_required_inventory_during_async_prewarm() {
     assert_eq!((delta.compiled, delta.queued, delta.validating), (1, 1, 0));
     let ready = pass.step_startup_prewarm(&next, Some(1)).unwrap().unwrap();
     assert_eq!((ready.planned, ready.compiled, ready.blocking), (2, 2, 0));
-    assert_eq!(pass.device_data(&next).pipelines.creations.get(), 2);
+    assert_eq!(
+        pass.device_data(&next).unwrap().pipelines.creations.get(),
+        2
+    );
 }
 
 #[test]
@@ -2185,16 +2193,17 @@ fn invalid_custom_without_last_good_prepares_fallback_after_async_validation() {
     );
     let polls = Rc::new(Cell::new(0));
     let count = Rc::clone(&polls);
-    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
-        count.set(count.get() + 1);
-        if count.get() == 1 {
-            Poll::Pending
-        } else {
-            Poll::Ready(Err(WgpuRenderError::Validation(
-                "rejected candidate".into(),
-            )))
-        }
-    })));
+    pass.device_data(&gpu).unwrap().pipelines.test_validation =
+        Some(Box::pin(poll_fn(move |_| {
+            count.set(count.get() + 1);
+            if count.get() == 1 {
+                Poll::Pending
+            } else {
+                Poll::Ready(Err(WgpuRenderError::Validation(
+                    "rejected candidate".into(),
+                )))
+            }
+        })));
     for _ in 0..3 {
         let step = pass.step_startup_prewarm(&gpu, Some(1)).unwrap().unwrap();
         assert_eq!((step.validating, step.resident, step.planned), (1, 0, 1));
@@ -2244,15 +2253,16 @@ fn prewarm_lanes_suppress_duplicate_polls_but_honor_explicit_same_frame_wake() {
         let count = polls.clone();
         let waker = Rc::new(std::cell::RefCell::new(None));
         let signal = waker.clone();
-        pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |cx| {
-            count.set(count.get() + 1);
-            if count.get() == 1 {
-                *signal.borrow_mut() = Some(cx.waker().clone());
-                Poll::Pending
-            } else {
-                Poll::Ready(Ok(()))
-            }
-        })));
+        pass.device_data(&gpu).unwrap().pipelines.test_validation =
+            Some(Box::pin(poll_fn(move |cx| {
+                count.set(count.get() + 1);
+                if count.get() == 1 {
+                    *signal.borrow_mut() = Some(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            })));
         let mut step = || {
             if background {
                 pass.step_background_prewarm(&gpu, 1)
@@ -2310,13 +2320,14 @@ fn prewarm_failed_depth_recovers_new_tier_without_warming_an_independent_ready_t
     assert_eq!(ready.compiled, 1);
     let released = Rc::new(Cell::new(false));
     let signal = released.clone();
-    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
-        if signal.get() {
-            Poll::Ready(Err(WgpuRenderError::Validation("depth rejected".into())))
-        } else {
-            Poll::Pending
-        }
-    })));
+    pass.device_data(&gpu).unwrap().pipelines.test_validation =
+        Some(Box::pin(poll_fn(move |_| {
+            if signal.get() {
+                Poll::Ready(Err(WgpuRenderError::Validation("depth rejected".into())))
+            } else {
+                Poll::Pending
+            }
+        })));
     pass.queue_startup_pso_material(format, MsaaSamples::Off, Default::default(), depth);
     assert_eq!(
         pass.step_startup_prewarm(&gpu, None)
@@ -2368,9 +2379,9 @@ fn pso_two_targets_sharing_one_shader_recover_only_the_rejected_entity() {
     pass.set_pso_manifest_with_shaders(PsoManifest::new([]).unwrap(), []);
     // The lighting-only hook runs for mesh, not depth. Reject exactly one mesh key,
     // independent of target order, and verify its sibling still uses the shader.
-    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(std::future::ready(Err(
-        WgpuRenderError::Validation("one target".into()),
-    ))));
+    pass.device_data(&gpu).unwrap().pipelines.test_validation = Some(Box::pin(std::future::ready(
+        Err(WgpuRenderError::Validation("one target".into())),
+    )));
     let mut renderer = renderer(&gpu, pass);
     let mut world = World::new();
     world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));

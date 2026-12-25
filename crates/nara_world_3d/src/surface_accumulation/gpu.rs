@@ -274,39 +274,17 @@ impl AccumulationGpu {
             &accumulation_layout(),
             size_of::<AccumulationParams>(),
         );
-        let empty = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nara_world_empty_field"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: nara_render_core::gpu::gl_safe_d2_array_layers(
-                    gpu.gpu_context().adapter().get_info().backend,
-                    1,
-                    1,
-                    1,
-                ),
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let [empty_height, empty_history] =
+            crate::gpu::fallback_views(gpu.gpu_context().adapter().get_info().backend, |desc| {
+                device.create_texture(desc)
+            });
         Self {
             scope,
             epoch: gpu.gpu_context().epoch(),
             height,
             accumulation,
-            empty_history: empty.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            }),
-            empty_height: empty.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                array_layer_count: Some(1),
-                ..Default::default()
-            }),
+            empty_history,
+            empty_height,
             source_buffer: buffer(
                 device,
                 "surface accumulation sources",
