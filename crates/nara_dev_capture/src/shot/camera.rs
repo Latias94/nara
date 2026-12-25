@@ -1,23 +1,21 @@
 use std::collections::BTreeSet;
 
-use nara::{
-    core::{Color, Vec3},
-    ecs::{Entity, Or, With, World},
-    render_core::{ExtractedView, ExtractedViews, RenderImagePacket, RenderTarget, ViewDimension},
-    render3d::{Camera, CameraProjection, Pbr3dCameraConfig, PbrViewPose, PbrViewPoses},
-    scene::{
-        Name, SceneManager,
-        components::{
-            AmbientLight, CameraKind, CameraSource, DirectionalLight, PointLight, SpotLight,
-        },
-        spatial::{InheritedVisibility, Transform},
-    },
-};
+use nara_core::{Color, Vec3};
 use nara_dev_protocol::visual_verification::{
     CameraOverride, CameraTarget, CaptureSettings, viewport_height,
 };
+use nara_ecs::{Entity, Or, With, World};
+use nara_render_3d::{Camera, CameraProjection, Pbr3dCameraConfig, PbrViewPose, PbrViewPoses};
+use nara_render_core::{
+    ExtractedView, ExtractedViews, RenderImagePacket, RenderTarget, ViewDimension,
+};
+use nara_scene::{
+    Name, SceneManager,
+    components::{AmbientLight, CameraKind, CameraSource, DirectionalLight, PointLight, SpotLight},
+    spatial::{InheritedVisibility, Transform},
+};
 
-use crate::wire::{
+use crate::shot::wire::{
     CaptureCamera, CaptureCameraPose, CaptureCameraSource, CaptureProjection, CaptureViewport,
 };
 
@@ -172,7 +170,7 @@ fn spawn_override(
     })
 }
 
-#[derive(nara::ecs::Resource, Default)]
+#[derive(nara_ecs::Resource, Default)]
 struct RoutedCameras(Vec<(Entity, bool, RenderTarget)>);
 
 pub fn restore(world: &mut World) {
@@ -336,7 +334,7 @@ pub fn describe(
     let pose = if let Some(mapping) = view.mapping_2d() {
         let (world_from_camera, viewport_height, zoom) = mapping.camera();
         CaptureCameraPose::TwoD {
-            center: mapping.clip_to_world(nara::core::Vec2::ZERO).to_array(),
+            center: mapping.clip_to_world(nara_core::Vec2::ZERO).to_array(),
             zoom,
             viewport_height,
             world_from_camera: [
@@ -415,11 +413,9 @@ pub fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nara::{
-        ecs::bevy_ecs::schedule::Schedule,
-        render_core::{Extent2d, RenderImage2d},
-        scene::spatial::{ChildOf, Visibility, propagate_spatial, register_spatial},
-    };
+    use nara_ecs::bevy_ecs::schedule::Schedule;
+    use nara_render_core::{Extent2d, RenderImage2d};
+    use nara_scene::spatial::{ChildOf, Visibility, propagate_spatial, register_spatial};
 
     #[test]
     fn same_order_prefers_flat_and_two_selections_route_to_distinct_images() {

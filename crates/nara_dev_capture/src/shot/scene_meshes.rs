@@ -4,34 +4,32 @@ use std::{
     sync::Arc,
 };
 
-use nara::animation::ModelInstance3d;
+use nara_animation::ModelInstance3d;
 
-use nara::{
-    asset::{
-        AssetResolver, AssetSnapshots, Assets, Handle,
-        model::{AlphaMode, Indices, MeshAsset, MeshTopology, ModelAsset},
-    },
-    core::{Aabb3d, Affine3A, EntityUuid, Vec3},
-    ecs::{Entity, EntityRef, Or, With, World},
-    render_core::{
-        ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderViewId,
-        ViewPipelineId,
-    },
-    render_wgpu::{
-        GpuContext, RenderPassContext, RenderPresentationHook, RenderViewPass, Renderer, ViewGraph,
-        ViewPassResources, ViewStepId, WgpuRenderError, wgpu,
-    },
-    render3d::{
-        Camera, CameraShading3d, Gpu3dPass, LodGroup3d, MaterialBindingError, Mesh3d, ModelScene3d,
-        RenderLayers, ShaderMaterial3d, StandardMaterial,
-    },
-    scene::{
-        SceneManager,
-        spatial::{ChildOf, Children, Frustum, GlobalTransform, InheritedVisibility},
-    },
+use nara_asset::{
+    AssetResolver, AssetSnapshots, Assets, Handle,
+    model::{AlphaMode, Indices, MeshAsset, MeshTopology, ModelAsset},
+};
+use nara_core::{Aabb3d, Affine3A, EntityUuid, Vec3};
+use nara_ecs::{Entity, EntityRef, Or, With, World};
+use nara_render_3d::{
+    Camera, CameraShading3d, Gpu3dPass, LodGroup3d, MaterialBindingError, Mesh3d, ModelScene3d,
+    RenderLayers, ShaderMaterial3d, StandardMaterial,
+};
+use nara_render_core::gpu::{
+    GpuContext, RenderPassContext, RenderPresentationHook, RenderViewPass, Renderer, ViewGraph,
+    ViewPassResources, ViewStepId, WgpuRenderError, wgpu,
+};
+use nara_render_core::{
+    ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderViewId,
+    ViewPipelineId,
+};
+use nara_scene::{
+    SceneManager,
+    spatial::{ChildOf, Children, Frustum, GlobalTransform, InheritedVisibility},
 };
 
-use crate::wire::{
+use crate::shot::wire::{
     CaptureMissingMatProbe, CaptureMissingMaterial, CaptureMissingMaterialReason, CaptureSomMapping,
 };
 
@@ -39,7 +37,7 @@ const MAX_MATERIAL_FINDINGS: usize = 256;
 
 #[derive(Default)]
 pub struct SceneMeshes {
-    visibility: HashMap<RenderViewId, nara::render3d::ViewVisibility>,
+    visibility: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
     meshes: Vec<SceneMesh>,
 }
 
@@ -63,7 +61,7 @@ impl SceneMeshes {
         let mut query = world.query_filtered::<EntityRef, Or<(With<Mesh3d>, With<LodGroup3d>)>>();
         let unassigned = model_primitives_using_default(world);
         let manager = world.resource::<SceneManager>();
-        let presentation = world.get_resource::<nara::render_data::CameraPresentationPoses>();
+        let presentation = world.get_resource::<nara_render_data::CameraPresentationPoses>();
         let mut snapshots = AssetSnapshots::default();
         let mut meshes: Vec<_> = query
             .iter(world)
@@ -134,14 +132,14 @@ impl SceneMeshes {
             .collect();
         meshes.sort_unstable_by_key(|mesh| (mesh.uuid, mesh.entity.to_bits()));
         let visibility = world
-            .get_resource::<nara::render_core::ExtractedViews>()
+            .get_resource::<nara_render_core::ExtractedViews>()
             .into_iter()
             .flat_map(|views| views.as_slice())
             .filter(|view| view.mapping_3d().is_some())
             .map(|view| {
                 (
                     view.id,
-                    nara::render3d::ViewVisibility::capture(world, view),
+                    nara_render_3d::ViewVisibility::capture(world, view),
                 )
             })
             .collect();

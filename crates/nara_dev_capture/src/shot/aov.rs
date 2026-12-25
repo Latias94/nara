@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
-use nara::{
-    ecs::World,
-    render_core::{Extent2d, RenderFramePacket, RenderFrameTarget, ViewDimension, graph::PassId},
-    render_wgpu::{
-        GraphPass, GraphTexture, PooledTextureDescriptor, PostProcessPass, PostProcessViewScope,
-        RenderPassContext, WgpuRenderError, begin_color_pass, wgpu,
-    },
-    render3d::Render3dShared,
-};
 use nara_dev_protocol::visual_verification::{Aov, CaptureSettings, VisualProbe};
+use nara_ecs::World;
+use nara_render_3d::Render3dShared;
+use nara_render_core::gpu::{
+    GraphPass, GraphTexture, PooledTextureDescriptor, PostProcessPass, PostProcessViewScope,
+    RenderPassContext, WgpuRenderError, begin_color_pass, wgpu,
+};
+use nara_render_core::{
+    Extent2d, RenderFramePacket, RenderFrameTarget, ViewDimension, graph::PassId,
+};
 
-use crate::{
+use crate::shot::{
     readback::TextureReadback, scene_meshes::SceneMeshes, som::SomCapture, wire::CaptureSomCoverage,
 };
 
@@ -69,7 +69,7 @@ impl CapturePass {
         Some(self.outputs.swap_remove(index).1)
     }
 
-    pub fn take_mapping(&mut self) -> Vec<crate::wire::CaptureSomMapping> {
+    pub fn take_mapping(&mut self) -> Vec<crate::shot::wire::CaptureSomMapping> {
         if self
             .outputs
             .iter()
@@ -139,7 +139,7 @@ impl PostProcessPass for CapturePass {
         &mut self,
         world: &World,
         _: &RenderFramePacket,
-        invocation: nara::render_wgpu::PostProcessInvocation<'_>,
+        invocation: nara_render_core::gpu::PostProcessInvocation<'_>,
     ) {
         if let (Some(som), Some(&view)) = (&mut self.som, invocation.view) {
             som.prepare(world, view);
@@ -224,7 +224,7 @@ impl CopyPipelines {
     fn new(device: &wgpu::Device, depth: bool, normals: bool) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara-shot graph readback"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("readback.wesl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::som::builtin::SHOT_READBACK.into()),
         });
         let pipeline = |entry_point, format| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

@@ -8,20 +8,18 @@ description = "Offscreen scene capture and visual verification for Nara."
 repository.workspace = true
 
 [target.'cfg(any(unix, windows))'.dependencies]
-blake3.workspace = true
-image.workspace = true
-nara = { version = "0.1.0", path = "../..", default-features = false, features = ["render-2d", "camera-rig-2d", "camera-rig-3d", "world-3d", "sprite-3d", "gi-3d", "scene-cooked", "presentation-ui", "gpu-timestamps"] }
-nara_dev_capture = { workspace = true, default-features = false, features = ["ui"] }
+nara_core.workspace = true
+nara_dev_capture = { workspace = true, default-features = false, features = ["shot"] }
 nara_dev_protocol.workspace = true
-nara_project = { workspace = true, features = ["capture-evidence"] }
 serde_json.workspace = true
-thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
-nara = { version = "0.1.0", path = "../..", default-features = false, features = ["scene-cook"] }
+blake3.workspace = true
+image.workspace = true
+nara = { version = "0.1.0", path = "../..", default-features = false, features = ["scene-cook", "render-2d", "gi-3d"] }
 nara_project = { workspace = true, features = ["replay"] }
 tempfile.workspace = true
 

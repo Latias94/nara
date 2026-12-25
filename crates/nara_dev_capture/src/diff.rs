@@ -6,7 +6,7 @@ use image::{
     DynamicImage, ImageEncoder, Limits, RgbaImage,
     codecs::png::{PngDecoder, PngEncoder},
 };
-use nara::core::vfs::{open_and_read_bounded, write_atomic};
+use nara_core::vfs::{open_and_read_bounded, write_atomic};
 use nara_dev_protocol::visual_verification::validate_png_output;
 pub use nara_dev_protocol::visual_verification::{VisualDiffReport, VisualTolerance};
 

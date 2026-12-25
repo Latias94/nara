@@ -6,9 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
+use crate::shot::{
+    Options,
     aov::{self, CapturePass},
-    args::Options,
     camera, diagnostic,
     evidence::{SubmittedView, ViewWriter},
     gi,
@@ -20,66 +20,65 @@ use crate::{
         CaptureReport, CaptureSeverity, CaptureSkippedComponent,
     },
 };
-use nara::{
-    MinimalPlugins,
-    animation::PosePostProcessPlugin,
-    animation::{AnimationPlugin, TweenPlugin},
-    app::{
-        AddPluginsError, App, AppRunError, CoreStage, FixedTime, PluginError, RuntimeTimeSettings,
-        TimeSettingsError,
-    },
-    asset::{
-        AssetError, AssetLoadError, AssetProductRef, AssetSourcePath, Assets, NpakEntryKind,
-        RuntimeAssetSource,
-        cooked::{NpakArchive, NpakError},
-        image::ImageAsset,
-        load_asset_product_sync,
-        model::Material3dAsset,
-        set_runtime_asset_source,
-        source::asset_product_path,
-    },
-    camera_rig::CameraRigPlugin,
-    ecs::{Entity, IntoScheduleConfigs, World, bevy_ecs::query::With},
-    render_core::{
-        Extent2d, ExtractedViews, RenderFramePacketError, RenderFrameSourceGeneration,
-        RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderPlugin,
-        ViewPipelineId,
-        image::{ImagePlugin, ImagePreparePlugin},
-    },
-    render_wgpu::{
-        GpuDeviceRequirements, OffscreenFrame, OffscreenRunner, PostProcessStage,
-        RenderFrameOutput, Renderer, WgpuRenderError, wgpu,
-    },
-    render2d::{
-        FlatViewPlugin,
-        animation::{SpriteAnimation2dProjectionPlugin, SpriteAnimationPlugin},
-        mesh2d::{Mesh2dPlugin, Mesh2dSourceHydrationPlugin},
-        particles::ParticlePlugin,
-        sprite::{SpritePropertyAnimationPlugin, SpriteSourceHydrationPlugin},
-        sprite_render::SpriteRenderPlugin,
-        tilemap::TilemapSourceHydrationPlugin,
-    },
-    render3d::{ModelScene3d, ModelSceneError, Render3dPlugin},
-    scene::{
-        SceneAsset, SceneError, SceneSpawnOptions, SceneSpawnOutcome,
-        components::{ModelScene3dSource, ParticleEmitter3dSource, Trail3dSource},
-        cooked::{CookedSceneError, UnknownComponentPolicy},
-        spatial::propagate_spatial,
-        switch_scene_asset_sync_with_options,
-    },
-    ui::UiPlugin,
-    vfx3d::{GpuParticleEmitter3d, ParticleEmitter3d, Trail3d},
-    world3d::World3dPlugin,
+use nara_animation::{AnimationPlugin, PosePostProcessPlugin, TweenPlugin};
+use nara_app::{
+    AddPluginsError, App, AppRunError, CoreStage, FixedTime, PluginError, RuntimeTimeSettings,
+    TimeSettingsError,
 };
+use nara_asset::{
+    AssetError, AssetLoadError, AssetProductRef, AssetSourcePath, Assets, NpakEntryKind,
+    RuntimeAssetSource,
+    cooked::{NpakArchive, NpakError},
+    image::ImageAsset,
+    load_asset_product_sync,
+    model::Material3dAsset,
+    set_runtime_asset_source,
+    source::asset_product_path,
+};
+use nara_camera_rig::CameraRigPlugin;
 use nara_dev_protocol::visual_verification::{
     Aov, Backend, CaptureSettings, VisualProbe, open_regular,
 };
+use nara_ecs::{Entity, IntoScheduleConfigs, World, bevy_ecs::query::With};
+use nara_render_2d::{
+    FlatViewPlugin,
+    animation::SpriteAnimation2dProjectionPlugin,
+    mesh2d::{Mesh2dPlugin, Mesh2dSourceHydrationPlugin},
+    particles::ParticlePlugin,
+    sprite::{SpritePropertyAnimationPlugin, SpriteSourceHydrationPlugin},
+    sprite_render::SpriteRenderPlugin,
+    tilemap::TilemapSourceHydrationPlugin,
+};
+use nara_render_3d::{ModelScene3d, ModelSceneError, Render3dCorePlugin};
+use nara_render_core::gpu::{
+    GpuDeviceRequirements, PostProcessStage, RenderFrameOutput, Renderer, WgpuRenderError, wgpu,
+};
+use nara_render_core::{
+    Extent2d, ExtractedViews, RenderFramePacketError, RenderFrameSourceGeneration,
+    RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderPlugin,
+    ViewPipelineId,
+    image::{ImagePlugin, ImagePreparePlugin},
+};
+use nara_render_host::offscreen::{OffscreenFrame, OffscreenRunner};
+use nara_scene::{
+    SceneAsset, SceneError, SceneSpawnOptions, SceneSpawnOutcome,
+    components::{ModelScene3dSource, ParticleEmitter3dSource, Trail3dSource},
+    cooked::{CookedSceneError, UnknownComponentPolicy},
+    spatial::propagate_spatial,
+    switch_scene_asset_sync_with_options,
+};
+use nara_sprite_anim::SpriteAnimationPlugin;
+use nara_ui::UiPlugin;
+use nara_vfx_3d::{GpuParticleEmitter3d, ParticleEmitter3d, Trail3d};
+use nara_world_3d::World3dPlugin;
 
 const MAX_SCENE_PARTICLES: u64 = 250_000;
 const MAX_SCENE_TRAIL_POINTS: u64 = 100_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
+    #[error(transparent)]
+    InvalidRequest(#[from] super::wire::CaptureValidationError),
     #[error("could not read archive: {0}")]
     ArchiveIo(#[from] io::Error),
     #[error(transparent)]
@@ -133,6 +132,7 @@ pub enum CaptureError {
 impl CaptureError {
     pub const fn exit_code(&self) -> u8 {
         match self {
+            Self::InvalidRequest(_) => 2,
             Self::ArchiveIo(_) | Self::Gpu(_) | Self::MissingOutput => 3,
             _ => 1,
         }
@@ -140,6 +140,7 @@ impl CaptureError {
 
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::InvalidRequest(_) => "nara.shot.invalid_arguments",
             Self::SceneSelection(..) => "nara.shot.scene_selection",
             Self::NoCamera(_) => "nara.shot.no_camera",
             Self::InvalidCamera(_) => "nara.shot.invalid_camera",
@@ -179,11 +180,13 @@ pub(super) fn adapter_info(renderer: &Renderer) -> CaptureAdapter {
     }
 }
 
+/// Capture the selected views and publish their images and diagnostics.
 pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError> {
     run_with_setup(options, out, |_| {})
 }
 
-pub(crate) fn run_with_setup(
+/// Customize the prepared scene before the first frame is rendered.
+pub fn run_with_setup(
     options: &Options,
     out: &Path,
     configure_app: impl FnOnce(&mut App),
@@ -291,7 +294,7 @@ pub(crate) fn run_with_setup(
         .then(|| gi::light_atlas(&mut renderer, options, app.world(), &mut diagnostics))
         .flatten();
     if options.require_gi
-        && nara_project::capture_evidence::has_gi_degradation(&views, light_atlas.as_ref())
+        && nara_dev_protocol::visual_verification::has_gi_degradation(&views, light_atlas.as_ref())
         && diagnostics
             .iter()
             .all(|entry| entry.severity != CaptureSeverity::Error)
@@ -374,6 +377,15 @@ pub(super) fn skipped_diagnostics(
     diagnostics
 }
 
+/// Load the scene and its cameras for inspection without requesting a GPU adapter.
+pub fn load_preview(options: &Options) -> Result<(App, SceneSpawnOutcome), CaptureError> {
+    options.validate_request(None, None, false)?;
+    let (archive, _) = open_hashed_archive(&options.archive)?;
+    let scene = select_scene(&archive, options.scene.as_deref())?;
+    let preview = prepare_preview(archive, scene, options.view_count(), options)?;
+    Ok((preview.app, preview.spawned))
+}
+
 pub(super) fn prepare_preview(
     archive: NpakArchive,
     scene: AssetProductRef,
@@ -450,7 +462,7 @@ pub(super) fn prepare_preview(
     })
 }
 
-pub(super) fn backends(backend: Backend) -> Option<wgpu::Backends> {
+pub fn backends(backend: Backend) -> Option<wgpu::Backends> {
     match backend {
         Backend::Auto => None,
         Backend::Dx12 => Some(wgpu::Backends::DX12),
@@ -465,23 +477,13 @@ pub(super) fn preview_renderer(app: &mut App, backend: Backend) -> Result<Render
     let requirements = app.world().resource::<GpuDeviceRequirements>().clone();
     let gpu = OffscreenRunner::request_gpu(backends, Some(requirements))?;
     let mut renderer = Renderer::new(gpu);
-    #[cfg(test)]
-    {
-        let info = adapter_info(&renderer);
-        eprintln!("Capture adapter {} ({})", info.name, info.backend);
-        if let Ok(backend) = std::env::var("WGPU_BACKEND")
-            && matches!(backend.as_str(), "vulkan" | "dx12")
-        {
-            assert_eq!(info.backend, backend);
-        }
-    }
     renderer.adopt_passes(app.world_mut()?)?;
     Ok(renderer)
 }
 
 struct CapturedFrames {
     last: RenderFrameOutput,
-    shots: std::collections::HashMap<nara::render_core::RenderViewId, camera::PbrShot>,
+    shots: std::collections::HashMap<nara_render_core::RenderViewId, camera::PbrShot>,
     metrics: Vec<CaptureFrameMetrics>,
     meshes: Option<Arc<SceneMeshes>>,
 }
@@ -597,12 +599,10 @@ fn component_hash(id: &str) -> u64 {
     u64::from_le_bytes(*hash.finalize().as_bytes().first_chunk().unwrap())
 }
 fn check_skipped_camera_component(hash: u64) -> Result<(), CaptureError> {
-    use nara::{
-        camera_rig::*,
-        prelude::Schema,
-        render_data::*,
-        scene::components::{CameraSource, Fog3dSource},
-    };
+    use nara_camera_rig::*;
+    use nara_reflect::Schema;
+    use nara_render_data::*;
+    use nara_scene::components::{CameraSource, Fog3dSource};
     for id in [
         CameraSource::COMPONENT_ID,
         CameraBrain::COMPONENT_ID,
@@ -669,7 +669,7 @@ fn validate_scene_budget(world: &mut World) -> Result<(), CaptureError> {
     let mut particles = 0_u64;
     let mut emitters = world.query_filtered::<
         (Option<&ParticleEmitter3dSource>, Option<&ParticleEmitter3d>),
-        nara::ecs::bevy_ecs::query::Or<(With<ParticleEmitter3dSource>, With<ParticleEmitter3d>)>,
+        nara_ecs::bevy_ecs::query::Or<(With<ParticleEmitter3dSource>, With<ParticleEmitter3d>)>,
     >();
     for (source, runtime) in emitters.iter(world) {
         let (limit, rate, lifetime) = if let Some(source) = source {
@@ -707,7 +707,7 @@ fn validate_scene_budget(world: &mut World) -> Result<(), CaptureError> {
     let mut points = 0_u64;
     let mut trails = world.query_filtered::<
         (Option<&Trail3dSource>, Option<&Trail3d>),
-        nara::ecs::bevy_ecs::query::Or<(With<Trail3dSource>, With<Trail3d>)>,
+        nara_ecs::bevy_ecs::query::Or<(With<Trail3dSource>, With<Trail3d>)>,
     >();
     for (source, runtime) in trails.iter(world) {
         let limit = source.map_or_else(
@@ -743,40 +743,77 @@ fn prepare_models_and_textures(world: &mut World) -> Result<(), CaptureError> {
     Ok(())
 }
 
-fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, CaptureError> {
+pub(super) fn preview_app(
+    images: &[RenderImagePacket],
+    fixed_dt: Duration,
+) -> Result<App, CaptureError> {
     let mut app = App::new();
-    // MinimalPlugins supplies the input and spatial plugins required by CameraRigPlugin.
-    app.add_plugins(MinimalPlugins)?
-        .add_plugins((
-            ImagePlugin,
-            AnimationPlugin,
-            TweenPlugin,
-            SpriteAnimationPlugin,
-            SpriteAnimation2dProjectionPlugin,
-            ParticlePlugin,
-            Mesh2dPlugin,
-            Mesh2dSourceHydrationPlugin,
-            SpriteSourceHydrationPlugin,
-            TilemapSourceHydrationPlugin,
-            SpritePropertyAnimationPlugin,
-        ))?
-        .add_plugins((
-            RenderPlugin::default(),
-            nara::post_process::PostProcessPlugin,
-            FlatViewPlugin,
-            ImagePreparePlugin,
-            SpriteRenderPlugin,
-            Render3dPlugin,
-            CameraRigPlugin,
-            PosePostProcessPlugin,
-            World3dPlugin,
-            UiPlugin,
-            nara::AtmosphereUiSchedulePlugin,
-        ))?
-        .add_plugins((
-            nara::sprite_3d::Sprite3dSimulationPlugin,
-            nara::sprite_3d::Sprite3dRenderPlugin,
-        ))?;
+    use nara_scene::spatial::{SpatialExtractSet, SpatialFixedSet, SpatialTaskSet};
+    app.add_plugins((
+        nara_reflect::ComponentRegistryPlugin,
+        nara_app::diagnostics::DiagnosticsPlugin,
+        nara_asset::AssetPlugin,
+        nara_scene::SpatialPlugin,
+        nara_scene::ScenePlugin,
+        nara_render_data::RenderDataPlugin,
+        nara_input::InputPlugin,
+    ))?
+    .add_plugins((
+        ImagePlugin,
+        AnimationPlugin,
+        TweenPlugin,
+        SpriteAnimationPlugin,
+        SpriteAnimation2dProjectionPlugin,
+        ParticlePlugin,
+        Mesh2dPlugin,
+        Mesh2dSourceHydrationPlugin,
+        SpriteSourceHydrationPlugin,
+        TilemapSourceHydrationPlugin,
+        SpritePropertyAnimationPlugin,
+    ))?
+    .add_plugins((
+        RenderPlugin::default(),
+        nara_post_process::PostProcessPlugin,
+        FlatViewPlugin,
+        ImagePreparePlugin,
+        SpriteRenderPlugin,
+    ))?
+    .add_plugins((
+        Render3dCorePlugin,
+        nara_vfx_3d::Vfx3dSimulationPlugin,
+        nara_vfx_3d::Vfx3dRenderPlugin,
+        nara_post_process_3d::PostProcess3dPlugin,
+        nara_gi_3d::Gi3dPlugin,
+    ))?
+    .add_plugins((
+        CameraRigPlugin,
+        PosePostProcessPlugin,
+        World3dPlugin,
+        UiPlugin,
+    ))?
+    .add_plugins((
+        nara_sprite_3d::Sprite3dSimulationPlugin,
+        nara_sprite_3d::Sprite3dRenderPlugin,
+    ))?;
+    // Keep asset publication, spatial propagation and the two view pipelines ordered.
+    app.configure_sets(
+        CoreStage::TaskUpdate,
+        SpatialTaskSet::Partition.after(nara_asset::AssetLoadSet::Refresh),
+    )?
+    .configure_sets(
+        CoreStage::FixedUpdate,
+        nara_scene::ResolveTilemapAssets.in_set(SpatialFixedSet::ResolveTilemapAssets),
+    )?
+    .configure_sets(
+        CoreStage::Extract,
+        (
+            nara_render_2d::FlatViewSet::PrepareOverrides.in_set(SpatialExtractSet::FlatViews),
+            nara_render_core::view::RenderExtractSet::Views
+                .in_set(SpatialExtractSet::MergeViews)
+                .after(SpatialExtractSet::FlatViews),
+            nara_render_data::AtmosphereSet::Pbr.before(nara_ui::UiExtractSet::SyncOverlays),
+        ),
+    )?;
     app.insert_resource(FixedTime::new(fixed_dt)?)?
         .insert_resource(RuntimeTimeSettings::default().with_max_delta(Duration::from_secs(1))?)?;
     let mut targets = app.world_mut()?.resource_mut::<RenderImageTargets>();
@@ -786,7 +823,7 @@ fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, 
     Ok(app)
 }
 
-#[derive(nara::ecs::Resource)]
+#[derive(nara_ecs::Resource)]
 struct RoutingFailure(String);
 fn check_routes(app: &App) -> Result<(), CaptureError> {
     match app.world().get_resource::<RoutingFailure>() {
@@ -812,8 +849,8 @@ fn bind_preview_cameras(
             }
         })
         .after(propagate_spatial)
-        .after(nara::scene::spatial::SpatialExtractSet::PrepareCamera)
-        .before(nara::render_core::CameraCanvasSet::Collect),
+        .after(nara_scene::spatial::SpatialExtractSet::PrepareCamera)
+        .before(nara_render_core::CameraCanvasSet::Collect),
     )?;
     Ok(bindings)
 }
@@ -870,19 +907,17 @@ pub(super) fn select_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nara::{
-        animation::{BoneSocket, BoneSocketTarget},
-        app::Plugin,
-        camera_rig::{CameraBrain, VirtualCamera},
-        core::{Quat, Vec3},
-        render3d::Gi3dPlugin,
-        scene::{
-            Name,
-            components::CameraSource,
-            spatial::{GlobalTransform, Transform},
-        },
-    };
+    use nara_animation::{BoneSocket, BoneSocketTarget};
+    use nara_app::Plugin;
+    use nara_camera_rig::{CameraBrain, VirtualCamera};
+    use nara_core::{Quat, Vec3};
     use nara_dev_protocol::visual_verification::CameraTarget;
+    use nara_gi_3d::Gi3dPlugin;
+    use nara_scene::{
+        Name,
+        components::CameraSource,
+        spatial::{GlobalTransform, Transform},
+    };
 
     #[test]
     fn missing_camera_registration_is_fatal_but_unknown_game_data_can_skip() {
@@ -900,14 +935,12 @@ mod tests {
         check_skipped_camera_component(component_hash("game.Health")).unwrap();
 
         // Deliberately omit all registrations and inspect the actual skipped wire column.
-        use nara::{
-            reflect::ComponentSchemaCatalog,
-            scene::{
-                authoring::{SceneDocument, SceneEntity},
-                components::Fog3dSource,
-                cook::cook_flattened_scene,
-                cooked::{CookedRegistry, CookedScene},
-            },
+        use nara_reflect::ComponentSchemaCatalog;
+        use nara_scene::{
+            authoring::{SceneDocument, SceneEntity},
+            components::Fog3dSource,
+            cook::cook_flattened_scene,
+            cooked::{CookedRegistry, CookedScene},
         };
         let mut scene = SceneDocument::new("0193f300-657f-7000-8000-000000000001".parse().unwrap());
         let mut camera = SceneEntity::new(
@@ -917,7 +950,7 @@ mod tests {
         camera.set(&Fog3dSource::default()).unwrap();
         scene.entities.push(camera);
         let catalog = ComponentSchemaCatalog::from_components(
-            nara::render_data::builtin_render_data_schemas().unwrap(),
+            nara_render_data::builtin_render_data_schemas().unwrap(),
         )
         .unwrap();
         let cooked = cook_flattened_scene(&scene, &catalog).unwrap();
@@ -940,7 +973,7 @@ mod tests {
     #[test]
     fn preview_app_installs_world_3d_and_gi_without_plugin_conflicts() {
         let mut app = preview_app(&[], Duration::from_millis(16)).unwrap();
-        use nara::ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+        use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
         app.set_schedule_build_settings(
             CoreStage::Extract,
             ScheduleBuildSettings {
@@ -951,30 +984,28 @@ mod tests {
         .unwrap();
         let report = app.inspect_schedule(CoreStage::Extract).unwrap();
         assert!(report.ambiguities.is_empty(), "{:?}", report.ambiguities);
-        assert!(app.has_plugin(nara::world3d::WORLD_3D_SIMULATION_PLUGIN_ID));
-        assert!(app.has_plugin(nara::world3d::WORLD_3D_RENDER_PLUGIN_ID));
+        assert!(app.has_plugin(nara_world_3d::WORLD_3D_SIMULATION_PLUGIN_ID));
+        assert!(app.has_plugin(nara_world_3d::WORLD_3D_RENDER_PLUGIN_ID));
         assert!(app.has_plugin(Gi3dPlugin::declaration().id));
-        assert!(app.has_plugin(nara::sprite_3d::SPRITE_3D_SIMULATION_PLUGIN_ID));
-        assert!(app.has_plugin(nara::sprite_3d::SPRITE_3D_RENDER_PLUGIN_ID));
+        assert!(app.has_plugin(nara_sprite_3d::SPRITE_3D_SIMULATION_PLUGIN_ID));
+        assert!(app.has_plugin(nara_sprite_3d::SPRITE_3D_RENDER_PLUGIN_ID));
         assert!(
             app.world()
-                .contains_resource::<nara::render_data::Sprite3dPickSnapshot>()
+                .contains_resource::<nara_render_data::Sprite3dPickSnapshot>()
         );
         assert!(
             app.world()
-                .resource::<nara::asset::AssetServer>()
+                .resource::<nara_asset::AssetServer>()
                 .loader_registry()
-                .contains::<nara::asset::Heightfield3dAsset>()
+                .contains::<nara_asset::Heightfield3dAsset>()
         );
         app.update_with_delta(Duration::ZERO).unwrap();
     }
 
     #[test]
     fn flat_metadata_preserves_parent_shear_and_virtual_lens() {
-        use nara::{
-            render_data::{Camera, CameraProjection},
-            scene::spatial::ChildOf,
-        };
+        use nara_render_data::{Camera, CameraProjection};
+        use nara_scene::spatial::ChildOf;
         let settings = CaptureSettings::default();
         let extent = Extent2d::new(settings.width, settings.height).unwrap();
         let images =
@@ -1016,7 +1047,7 @@ mod tests {
         assert_eq!((height, zoom), (100., 1.));
         assert_eq!(
             pose,
-            nara::core::Mat3::from_cols(x.extend(0.), y.extend(0.), origin.extend(1.))
+            nara_core::Mat3::from_cols(x.extend(0.), y.extend(0.), origin.extend(1.))
         );
         world.entity_mut(physical).insert(CameraBrain::default());
         world.spawn(VirtualCamera {
@@ -1031,12 +1062,10 @@ mod tests {
     }
     #[test]
     fn capture_build_isolates_unselected_viewports_and_canvas_requests() {
-        use nara::{
-            core::Vec2,
-            render_core::{PixelArtPreset2d, ViewportRect},
-            render_data::{Camera, CameraPipeline},
-        };
+        use nara_core::Vec2;
         use nara_dev_protocol::visual_verification::CameraOverride;
+        use nara_render_core::{PixelArtPreset2d, ViewportRect};
+        use nara_render_data::{Camera, CameraPipeline};
         for camera in [
             None,
             Some(CameraOverride::TwoD {
@@ -1116,7 +1145,7 @@ mod tests {
         let shot = world
             .spawn((
                 VirtualCamera {
-                    projection: Some(nara::render3d::CameraProjection::Orthographic {
+                    projection: Some(nara_render_3d::CameraProjection::Orthographic {
                         height: 6.,
                         zoom: 2.,
                         near: 0.25,
@@ -1145,7 +1174,7 @@ mod tests {
                 .translation()
                 .abs_diff_eq(physical_eye, 1e-5)
         );
-        let presentation = world.resource::<nara::render_data::CameraPresentationPoses>();
+        let presentation = world.resource::<nara_render_data::CameraPresentationPoses>();
         assert!(
             Vec3::from(presentation.get(physical_camera).unwrap().translation)
                 .abs_diff_eq(expected_eye, 1e-5)
@@ -1162,7 +1191,7 @@ mod tests {
         app.world_mut()
             .unwrap()
             .entity_mut(physical_camera)
-            .remove::<nara::render3d::Camera>();
+            .remove::<nara_render_3d::Camera>();
         let CaptureCameraPose::ThreeD {
             eye,
             forward,
@@ -1176,7 +1205,7 @@ mod tests {
         };
         assert!(matches!(
             projection,
-            crate::wire::CaptureProjection::Orthographic {
+            crate::shot::wire::CaptureProjection::Orthographic {
                 viewport_height: 3.,
                 near: 0.25,
                 far: 50.

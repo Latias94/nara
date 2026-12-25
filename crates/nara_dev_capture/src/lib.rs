@@ -1,8 +1,14 @@
 //! Frozen scene capture and standalone UI previews for native development tools (ADR-011 §4).
+//! Enable the optional shot feature for cooked scene rendering or diff for CPU image comparisons.
 #![forbid(unsafe_code)]
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 pub use nara_dev_protocol::capture::*;
+
+#[cfg(feature = "diff")]
+pub mod diff;
+#[cfg(feature = "shot")]
+pub mod shot;
 
 #[cfg(feature = "wgpu-capture")]
 mod aovs;

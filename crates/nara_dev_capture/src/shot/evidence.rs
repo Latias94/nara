@@ -1,18 +1,16 @@
 use std::{collections::BTreeMap, path::Path};
 
 use image::{ExtendedColorType, RgbaImage};
-use nara::{
-    ecs::World,
-    render_core::{ExtractedView, RenderFramePacket, ViewDimension},
-    render_wgpu::{Renderer, WgpuImageOutput},
-};
 use nara_dev_protocol::visual_verification::{
     Aov, CameraTarget, CaptureViewOutput, VisualProbe, validate_png_output,
 };
+use nara_ecs::World;
+use nara_render_core::gpu::{Renderer, WgpuImageOutput};
+use nara_render_core::{ExtractedView, RenderFramePacket, ViewDimension};
 
-use crate::{
+use crate::shot::{
+    Options,
     aov::{self, CapturePass},
-    args::Options,
     camera::{self, CameraBinding},
     capture::CaptureError,
     diagnostic, gi, pixels, probes, readback,
@@ -27,7 +25,7 @@ use crate::{
 
 pub struct SubmittedView<'a> {
     pub packet: &'a RenderFramePacket,
-    pub shots: &'a std::collections::HashMap<nara::render_core::RenderViewId, camera::PbrShot>,
+    pub shots: &'a std::collections::HashMap<nara_render_core::RenderViewId, camera::PbrShot>,
     pub binding: &'a CameraBinding,
     pub image: &'a WgpuImageOutput,
     pub draw_calls: u64,

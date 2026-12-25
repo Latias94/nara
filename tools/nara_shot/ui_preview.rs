@@ -1,93 +1,15 @@
-use std::{
-    io::{self, Write},
-    process::ExitCode,
-};
-
-use crate::{
-    args::UiPreviewArgs,
-    wire::{CaptureSeverity, validate_png_output},
-};
-use nara::core::vfs::write_atomic;
-use nara_dev_capture::{UiPreviewError, render_fret_ui_preview_with_detail};
+use nara_dev_capture::shot::{UiPreviewRequest, capture_ui_preview};
 use nara_dev_protocol::ui_inspect::{UiPreviewDiagnostic, UiPreviewEvidence, UiPreviewReport};
 
-fn failure(code: &str, message: String) -> UiPreviewDiagnostic {
-    UiPreviewDiagnostic {
-        code: format!("nara.shot.{code}"),
-        severity: CaptureSeverity::Error,
-        stage: "ui_preview".into(),
-        message,
-        path: None,
-        line: None,
-        column: None,
-        end_line: None,
-        end_column: None,
-        suggestion: None,
-    }
-}
-
-fn classify(error: UiPreviewError, diagnostics: &mut Vec<UiPreviewDiagnostic>) -> u8 {
-    match error {
-        UiPreviewError::Invalid(message) => {
-            diagnostics.push(failure("invalid_arguments", message.into()));
-            2
-        }
-        UiPreviewError::Content(message, entries) => {
-            diagnostics.extend(entries);
-            if !diagnostics
-                .iter()
-                .any(|d| matches!(d.severity, CaptureSeverity::Error))
-            {
-                diagnostics.push(failure("ui_preview_failed", message));
-            }
-            1
-        }
-        UiPreviewError::Gpu(error, entries) => {
-            diagnostics.extend(entries);
-            diagnostics.push(failure("gpu_failed", error.to_string()));
-            3
-        }
-    }
-}
-
 fn capture(
-    args: UiPreviewArgs,
+    args: UiPreviewRequest,
     diagnostics: &mut Vec<UiPreviewDiagnostic>,
 ) -> Result<UiPreviewEvidence, u8> {
-    let input = args
-        .project
-        .as_deref()
-        .map_or_else(|| args.file.clone(), |root| root.join(&args.file));
-    let output_error = |error: io::Error, diagnostics: &mut Vec<_>| {
-        diagnostics.push(failure("output_failed", error.to_string()));
-        3
-    };
-    let out =
-        validate_png_output(&args.out, &[&input]).map_err(|e| output_error(e, diagnostics))?;
-    let frame = render_fret_ui_preview_with_detail(
-        &args.file,
-        args.project.as_deref(),
-        &args.options,
-        args.summary_only,
-    )
-    .map_err(|error| classify(error, diagnostics))?;
-    diagnostics.extend(frame.diagnostics);
-    write_atomic(&out, &frame.png).map_err(|e| output_error(e, diagnostics))?;
-    Ok(UiPreviewEvidence {
-        out: out.to_string_lossy().into_owned(),
-        fret_file: args.file.to_string_lossy().into_owned(),
-        width: frame.width,
-        logical_width: frame.logical_width,
-        logical_height: frame.logical_height,
-        height: frame.height,
-        physical_width: frame.physical_width,
-        physical_height: frame.physical_height,
-        scale_factor: frame.scale_factor,
-        inspect: frame.inspect,
-    })
+    capture_ui_preview(args, diagnostics).map_err(|error| error.record(diagnostics))
 }
+use std::process::ExitCode;
 
-pub fn run(args: UiPreviewArgs, machine: bool) -> ExitCode {
+pub fn run(args: UiPreviewRequest, machine: bool) -> ExitCode {
     let mut diagnostics = Vec::new();
     let (ui_preview, code) = match capture(args, &mut diagnostics) {
         Ok(frame) => (Some(frame), 0),
@@ -100,41 +22,21 @@ pub fn run(args: UiPreviewArgs, machine: bool) -> ExitCode {
         diagnostics,
     };
     if machine {
-        let mut stdout = io::stdout().lock();
-        let failure_kind = match code {
-            1 => Some("domain"),
-            2 => Some("usage"),
-            3 => Some("tool"),
-            _ => None,
-        };
-        if let Err(error) = serde_json::to_value(report)
-            .and_then(|mut response| {
-                if let Some(kind) = failure_kind {
-                    response["failure_kind"] = kind.into();
-                }
-                serde_json::to_writer(&mut stdout, &response)
-            })
-            .map_err(io::Error::other)
-            .and_then(|()| writeln!(stdout))
-        {
-            eprintln!("Could not write preview report: {error}");
-            return ExitCode::from(3);
-        }
-    } else {
-        if let Some(frame) = report.ui_preview {
-            println!(
-                "Captured {} x {} ({} nodes) to {}.",
-                frame.physical_width, frame.physical_height, frame.inspect.total_nodes, frame.out
-            );
-        }
-        for error in report.diagnostics {
-            eprintln!(
-                "{}[{}]: {}",
-                error.severity.name(),
-                error.code,
-                error.message
-            );
-        }
+        return crate::write_json(serde_json::to_value(report), code);
+    }
+    if let Some(frame) = report.ui_preview {
+        println!(
+            "Captured {} x {} ({} nodes) to {}.",
+            frame.physical_width, frame.physical_height, frame.inspect.total_nodes, frame.out
+        );
+    }
+    for error in report.diagnostics {
+        eprintln!(
+            "{}[{}]: {}",
+            error.severity.name(),
+            error.code,
+            error.message
+        );
     }
     ExitCode::from(code)
 }
@@ -142,9 +44,10 @@ pub fn run(args: UiPreviewArgs, machine: bool) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::CaptureSeverity;
     use std::{fs, path::Path};
-    fn options(root: &Path) -> UiPreviewArgs {
-        UiPreviewArgs {
+    fn options(root: &Path) -> UiPreviewRequest {
+        UiPreviewRequest {
             file: "panel.fret".into(),
             project: Some(root.into()),
             out: root.join("panel.png"),
@@ -200,17 +103,6 @@ mod tests {
         let mut diagnostics = Vec::new();
         assert_eq!(capture(args, &mut diagnostics).unwrap_err(), 1);
         assert!(diagnostics.iter().any(|d| d.message.contains("traversal")));
-    }
-
-    #[test]
-    fn gpu_failure_has_tool_exit_status() {
-        let mut diagnostics = Vec::new();
-        let error = UiPreviewError::Gpu(
-            nara_dev_capture::CaptureError::Setup("no adapter".into()),
-            Vec::new(),
-        );
-        assert_eq!(classify(error, &mut diagnostics), 3);
-        assert_eq!(diagnostics[0].code, "nara.shot.gpu_failed");
     }
 
     #[test]

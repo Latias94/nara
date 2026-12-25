@@ -1,10 +1,8 @@
-use nara::{
-    core::{Aabb3d, Vec2, Vec3},
-    render_core::ExtractedView,
-    scene::spatial::Frustum,
-};
+use nara_core::{Aabb3d, Vec2, Vec3};
+use nara_render_core::ExtractedView;
+use nara_scene::spatial::Frustum;
 
-use crate::{
+use crate::shot::{
     scene_meshes::SceneMeshes,
     wire::{
         CaptureCoplanarPair, CaptureCoplanarProbe, CaptureDepthEdges, CaptureDepthSummary,
@@ -179,7 +177,7 @@ pub fn coplanar(meshes: &SceneMeshes, view: &ExtractedView) -> Option<CaptureCop
 }
 
 struct Triangle {
-    uuid: Option<nara::core::EntityUuid>,
+    uuid: Option<nara_core::EntityUuid>,
     index: u32,
     points: [Vec3; 3],
     normal: Vec3,
@@ -187,7 +185,7 @@ struct Triangle {
 }
 
 impl Triangle {
-    fn new(uuid: Option<nara::core::EntityUuid>, index: u32, points: [Vec3; 3]) -> Option<Self> {
+    fn new(uuid: Option<nara_core::EntityUuid>, index: u32, points: [Vec3; 3]) -> Option<Self> {
         let [first, second, third] = points;
         if !points.iter().all(|point| point.is_finite()) {
             return None;
