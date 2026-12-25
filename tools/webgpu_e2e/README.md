@@ -26,7 +26,7 @@ comparisons also write `_before.png` images. Wave 11 writes `_before.png`,
 
 ## Browser policy and reports
 
-The runner uses `nara export --target web --trusted`. Node serves each export over
+The runner uses `nara build export --target web --trusted`. Node serves each export over
 plain HTTP on an ephemeral IPv4 loopback port. The page runs without cross-origin
 isolation. CDP records request URLs and fails HTTP(S) requests outside the fixture's
 origin, WebSocket connections, and failed page loads. The JSON report includes
