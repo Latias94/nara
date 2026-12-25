@@ -252,8 +252,11 @@ fn pole_in_parent_space(
             if !hint.is_finite() {
                 return None;
             }
-            let dir = root_local.orientation() * hint;
-            dir.is_finite().then_some(dir)
+            // Apply full linear transform (orientation + scale/mirror) so mirrored and
+            // non-uniformly scaled roots preserve the authored local bend plane.
+            let dir = root_local.affine().matrix3 * hint;
+            let len_sq = dir.length_squared();
+            (dir.is_finite() && len_sq > 1e-12).then(|| dir / len_sq.sqrt())
         }
     }
 }
@@ -384,7 +387,7 @@ pub(super) mod two_bone {
         let Some((root_local, _)) = joint(world, solver.root) else {
             return Ok(());
         };
-        let Some((mid_local, _)) = joint(world, solver.mid) else {
+        let Some((_, _)) = joint(world, solver.mid) else {
             return Ok(());
         };
         let Some((tip_local, tip_global)) = joint(world, solver.tip) else {
@@ -458,45 +461,6 @@ pub(super) mod two_bone {
         }
 
         let anisotropic = is_anisotropic_scale(root_local.scale);
-        let clamped_target = if anisotropic {
-            // Avoid f32 overflow on extreme targets like 1e30 while allowing scaled_bend
-            // to reach the full anisotropic ellipse optimum.
-            let max_scale = root_local.scale.abs().max_element().max(1.0);
-            let safe_cap = (l1 + l2) * max_scale * 4.0;
-            let dist = raw_target.length();
-            if dist > safe_cap && dist.is_finite() {
-                raw_target.normalize() * safe_cap
-            } else if !dist.is_finite() {
-                let Some(dir) = raw_target.as_dvec3().try_normalize() else {
-                    return Ok(());
-                };
-                dir.as_vec3() * safe_cap
-            } else if dist <= EPS {
-                upper_vec.normalize()
-                    * ((l1 - l2)
-                        .abs()
-                        .max((l1 + l2) * solver.min_stretch.clamp(0.0, 1.0)))
-            } else {
-                raw_target
-            }
-        } else {
-            let outer = l1 + l2;
-            let inner = (l1 - l2).abs();
-            let min_reach = (outer * solver.min_stretch.clamp(0.0, 1.0)).max(inner);
-            let max_reach = (outer * solver.max_stretch.clamp(0.0, 1.0)).max(min_reach);
-            let dist = raw_target.as_dvec3().length();
-            if !dist.is_finite() {
-                return Ok(());
-            }
-            let dir = if dist > 1e-12 {
-                (raw_target.as_dvec3() / dist).as_vec3()
-            } else {
-                upper_vec.normalize()
-            };
-            let clamped = (dist as f32).clamp(min_reach, max_reach);
-            dir * clamped
-        };
-
         let pole_vec = pole_in_parent_space(
             world,
             owner,
@@ -506,8 +470,10 @@ pub(super) mod two_bone {
             parent_f64,
         );
 
-        let target_dir = clamped_target
+        let raw_dir = raw_target
+            .as_dvec3()
             .try_normalize()
+            .map(|d| d.as_vec3())
             .unwrap_or_else(|| upper_vec.normalize());
         let upper_dir = upper_vec.normalize();
 
@@ -520,10 +486,10 @@ pub(super) mod two_bone {
 
         let pole_normal = pole_vec
             .and_then(|pole| {
-                let perp = pole - target_dir * pole.dot(target_dir);
+                let perp = pole - raw_dir * pole.dot(raw_dir);
                 (perp.length_squared() > 1e-10).then(|| perp.normalize())
             })
-            .map(|pole_perp| pole_perp.cross(target_dir).normalize());
+            .map(|pole_perp| pole_perp.cross(raw_dir).normalize());
 
         let mut desired_normal = if let Some(pn) = pole_normal {
             pn
@@ -562,14 +528,119 @@ pub(super) mod two_bone {
             },
         );
 
-        // Pull `desired_normal` into `mid`'s local frame for `mid_axis`.
-        let mid_inv = mid_model.matrix3.inverse();
+        // Pull `desired_normal` into `mid`'s unscaled frame (matching afterpose::ik::two_bone).
+        let start_local = pose.local(start_bone);
+        let start_frame =
+            AfterTransform::new(start_local.translation, start_local.rotation, Vec3::ONE)
+                .to_affine3a();
+        let mid_parent_model = pose.model_lazy(&skeleton, ids[mid_idx - 1]);
+        let mid_local = pose.local(mid_bone);
+        let mid_frame = mid_parent_model
+            * AfterTransform::new(mid_local.translation, mid_local.rotation, Vec3::ONE)
+                .to_affine3a();
+        let mid_inv = mid_frame.matrix3.inverse();
         let mut mid_axis = (mid_inv * desired_normal)
             .try_normalize()
             .unwrap_or(Vec3::Z);
         if !mid_axis.is_finite() {
             mid_axis = Vec3::Z;
         }
+
+        let clamped_target = if anisotropic {
+            // Compute the exact reachable radius interval [inner, outer] swept by afterpose's
+            // scaled elbow half-ellipse in `start_frame`, then enforce `min_stretch` / `max_stretch`.
+            let start_inv = start_frame.matrix3.inverse();
+            let in_start = |v: Vec3| start_inv * v;
+            let to_mid = |v: Vec3| mid_inv * v;
+            let u_s = in_start(upper_vec).as_dvec3();
+            let axis = to_mid(upper_vec).try_normalize().unwrap_or(Vec3::X);
+            let local_lower_len = to_mid(lower_vec).length();
+            let side = mid_axis
+                .cross(axis)
+                .try_normalize()
+                .unwrap_or_else(|| perpendicular(axis));
+            let along = in_start(mid_frame.matrix3 * (axis * local_lower_len)).as_dvec3();
+            let across = in_start(mid_frame.matrix3 * (side * local_lower_len)).as_dvec3();
+
+            let radius_at = |theta: f64| -> f64 {
+                let (s, c) = theta.sin_cos();
+                (u_s + along * c + across * s).length()
+            };
+            const SAMPLES: usize = 32;
+            let step = std::f64::consts::PI / SAMPLES as f64;
+            let mut min_t = 0.0_f64;
+            let mut max_t = 0.0_f64;
+            let mut inner = f64::INFINITY;
+            let mut outer = 0.0_f64;
+            for i in 0..=SAMPLES {
+                let t = i as f64 * step;
+                let r = radius_at(t);
+                if r < inner {
+                    inner = r;
+                    min_t = t;
+                }
+                if r > outer {
+                    outer = r;
+                    max_t = t;
+                }
+            }
+            let refine = |center: f64, find_max: bool| -> f64 {
+                const PHI: f64 = 0.618_033_988_749_894_9;
+                let mut lo = (center - step).max(0.0);
+                let mut hi = (center + step).min(std::f64::consts::PI);
+                for _ in 0..24 {
+                    let m1 = hi - PHI * (hi - lo);
+                    let m2 = lo + PHI * (hi - lo);
+                    let r1 = radius_at(m1);
+                    let r2 = radius_at(m2);
+                    if (find_max && r1 < r2) || (!find_max && r1 > r2) {
+                        lo = m1;
+                    } else {
+                        hi = m2;
+                    }
+                }
+                radius_at(0.5 * (lo + hi))
+            };
+            inner = inner.min(refine(min_t, false));
+            outer = outer.max(refine(max_t, true));
+            if !inner.is_finite() || !outer.is_finite() || outer <= 1e-9 {
+                return Ok(());
+            }
+            let min_reach = (outer * f64::from(solver.min_stretch.clamp(0.0, 1.0)))
+                .max(inner)
+                .max(outer * 1e-9);
+            let max_reach = (outer * f64::from(solver.max_stretch.clamp(0.0, 1.0)))
+                .max(inner)
+                .max(outer * 1e-9);
+            let near = min_reach.min(max_reach);
+            let dist = raw_target.as_dvec3().length();
+            let clamped = if dist.is_finite() {
+                dist.clamp(near, max_reach)
+            } else {
+                max_reach
+            };
+            raw_dir * (clamped as f32)
+        } else {
+            let outer = l1 + l2;
+            let inner = (l1 - l2).abs();
+            let min_reach = (outer * solver.min_stretch.clamp(0.0, 1.0)).max(inner);
+            let max_reach = (outer * solver.max_stretch.clamp(0.0, 1.0)).max(min_reach);
+            let dist = raw_target.as_dvec3().length();
+            if !dist.is_finite() {
+                return Ok(());
+            }
+            let dir = if dist > 1e-12 {
+                (raw_target.as_dvec3() / dist).as_vec3()
+            } else {
+                upper_vec.normalize()
+            };
+            let clamped = (dist as f32).clamp(min_reach, max_reach);
+            dir * clamped
+        };
+
+        let target_dir = clamped_target
+            .try_normalize()
+            .unwrap_or_else(|| upper_vec.normalize());
         // Choose `pole_vector` in parent space matching `desired_normal` (cross(pole, target) ~ normal).
         let effective_pole = pole_vec
             .filter(|p| {
@@ -768,36 +839,49 @@ pub(super) mod fabrik {
             return Ok(());
         }
 
-        // Gather rotating joints + tip, collapsing any intermediate fixed relays into the
-        // following joint's local transform so identity/zero-offset relays never create
-        // zero-length bones in `afterpose::ik::apply_fabrik`. Reject socket-owned nodes.
+        // Gather rotating joints + tip, preserving intermediate fixed relay linear transforms
+        // (both rotation AND scale). Relays with non-zero offsets are inserted as fixed (weight=0)
+        // bones in `afterpose::Skeleton` so exact ECS FK is preserved; zero-offset relays fold
+        // their full affine TRS into the following bone to avoid zero-length segments.
         let mut chain_locals = Vec::with_capacity(solver.joints.len());
         let mut relay_rots = Vec::with_capacity(solver.joints.len());
+        let mut joint_indices = Vec::with_capacity(solver.joints.len());
         let mut root_clean = root_local;
         root_clean.translation = Vec3::ZERO;
         chain_locals.push(root_clean);
         relay_rots.push(Quat::IDENTITY);
+        joint_indices.push(0usize);
         for pair in solver.joints.windows(2) {
             let Some(segment) = collect_segment_nodes(world, pair[0], pair[1], true) else {
                 return Ok(());
             };
-            let mut relay_affine = Affine3A::IDENTITY;
+            let mut pending_relay = Affine3A::IDENTITY;
             for &node in &segment[..segment.len() - 1] {
-                if let Some(tf) = world.get::<Transform>(node) {
-                    relay_affine *= tf.affine();
+                if let Some(&tf) = world.get::<Transform>(node) {
+                    let composed = pending_relay * tf.affine();
+                    if Vec3::from(composed.translation).length_squared() > 1e-12 {
+                        let Some(relay_tf) = Transform::try_from_affine(composed) else {
+                            return Ok(());
+                        };
+                        chain_locals.push(relay_tf);
+                        pending_relay = Affine3A::IDENTITY;
+                    } else {
+                        pending_relay = composed;
+                    }
                 }
             }
             let child_local = *world.get::<Transform>(pair[1]).unwrap();
-            let composed_affine = relay_affine * child_local.affine();
-            let relay_rot = socket::extract_rotation(relay_affine).unwrap_or(Quat::IDENTITY);
-            let combined_local = Transform {
+            let composed_affine = pending_relay * child_local.affine();
+            let relay_rot = socket::extract_rotation(pending_relay).unwrap_or(Quat::IDENTITY);
+            let combined_local = Transform::try_from_affine(composed_affine).unwrap_or(Transform {
                 translation: Vec3::from(composed_affine.translation),
                 rotation: (relay_rot * child_local.orientation()).normalize(),
                 scale: child_local.scale,
-            };
+            });
             if !combined_local.affine().is_finite() {
                 return Ok(());
             }
+            joint_indices.push(chain_locals.len());
             chain_locals.push(combined_local);
             relay_rots.push(relay_rot);
         }
@@ -826,34 +910,36 @@ pub(super) mod fabrik {
         let ids: Vec<BoneId> = (0..chain_locals.len())
             .map(|i| remap.old_to_new[i])
             .collect();
-        let joint_indices: Vec<usize> = (0..ids.len()).collect();
         let base_locals: Vec<Quat> = ids.iter().map(|&b| pose.local(b).rotation).collect();
 
-        // Build ChainIkJointConfig: rotating joints get weight 1.0 unless locked at 0 limit;
-        // locked joints and tip get weight 0.0 so they never drift by floating-point ULPs.
+        // Build ChainIkJointConfig: authored rotating joints get weight 1.0 unless locked at 0
+        // limit; intermediate fixed relays, locked joints, and tip get weight 0.0.
         let mut joint_configs = Vec::with_capacity(ids.len());
-        for (i, &bone) in ids.iter().enumerate() {
-            let (weight, limit) = if i + 1 < ids.len() {
-                match solver.swing_limits.get(i).copied().flatten() {
-                    Some(angle) if angle.is_finite() && angle <= 0.0 => (0.0, JointLimit::None),
-                    Some(angle) => {
-                        let angle = if angle.is_finite() {
-                            angle.clamp(0.0, PI)
-                        } else {
-                            PI
-                        };
-                        (
-                            1.0,
-                            JointLimit::Cone {
-                                max_angle: Radians(angle),
-                                local_frame: Quat::IDENTITY,
-                            },
-                        )
+        let tip_skel_idx = *joint_indices.last().unwrap();
+        for (skel_idx, &bone) in ids.iter().enumerate() {
+            let authored_pos = joint_indices.binary_search(&skel_idx).ok();
+            let (weight, limit) = match authored_pos {
+                Some(i) if skel_idx < tip_skel_idx => {
+                    match solver.swing_limits.get(i).copied().flatten() {
+                        Some(angle) if angle.is_finite() && angle <= 0.0 => (0.0, JointLimit::None),
+                        Some(angle) => {
+                            let angle = if angle.is_finite() {
+                                angle.clamp(0.0, PI)
+                            } else {
+                                PI
+                            };
+                            (
+                                1.0,
+                                JointLimit::Cone {
+                                    max_angle: Radians(angle),
+                                    local_frame: Quat::IDENTITY,
+                                },
+                            )
+                        }
+                        None => (1.0, JointLimit::None),
                     }
-                    None => (1.0, JointLimit::None),
                 }
-            } else {
-                (0.0, JointLimit::None)
+                _ => (0.0, JointLimit::None),
             };
             joint_configs.push(ChainIkJointConfig {
                 bone,
@@ -1009,11 +1095,12 @@ pub(super) mod fabrik {
         let weight = solver.weight.clamp(0.0, 1.0);
         let mut changed = false;
         for i in 0..solver.joints.len() - 1 {
+            let skel_idx = joint_indices[i];
             let entity = solver.joints[i];
             let relay_inv = relay_rots[i].conjugate();
-            let base = (relay_inv * base_locals[i]).normalize();
-            let solved = (relay_inv * pose.local(ids[i]).rotation).normalize();
-            let final_rot = if cfg.joints[i].weight == 0.0 {
+            let base = (relay_inv * base_locals[skel_idx]).normalize();
+            let solved = (relay_inv * pose.local(ids[skel_idx]).rotation).normalize();
+            let final_rot = if cfg.joints[skel_idx].weight == 0.0 {
                 world.get::<Transform>(entity).map_or(base, |t| t.rotation)
             } else if weight >= 1.0 {
                 solved
@@ -1437,6 +1524,16 @@ pub(super) mod node_constraint {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub(in crate::pose) struct NodeConstraintRest {
+        source: Entity,
+        destination: Entity,
+        src_parent: Option<Entity>,
+        dst_parent: Option<Entity>,
+        src_rest: Quat,
+        dst_rest: Quat,
+    }
+
     pub(in crate::pose) fn capture_references(world: &mut World, state: &mut PoseState) {
         let mut query = world.query::<(Entity, &NodeConstraint3d)>();
         let entries: Vec<_> = query
@@ -1444,22 +1541,40 @@ pub(super) mod node_constraint {
             .map(|(owner, constraint)| (owner, *constraint))
             .collect();
         for (owner, constraint) in entries {
-            if state.node_constraint_rests.contains_key(&owner) {
-                continue;
-            }
             let Some(source) = constraint.source.resolve(world, owner) else {
+                state.node_constraint_rests.remove(&owner);
                 continue;
             };
             let Some(destination) = constraint.destination.resolve(world, owner) else {
+                state.node_constraint_rests.remove(&owner);
                 continue;
             };
+            let src_parent = world.get::<ChildOf>(source).map(ChildOf::parent);
+            let dst_parent = world.get::<ChildOf>(destination).map(ChildOf::parent);
+            let unchanged = state.node_constraint_rests.get(&owner).is_some_and(|rest| {
+                rest.source == source
+                    && rest.destination == destination
+                    && rest.src_parent == src_parent
+                    && rest.dst_parent == dst_parent
+            });
+            if unchanged {
+                continue;
+            }
             if let (Some(src), Some(dst)) = (
                 world.get::<Transform>(source),
                 world.get::<Transform>(destination),
             ) {
-                state
-                    .node_constraint_rests
-                    .insert(owner, (src.orientation(), dst.orientation()));
+                state.node_constraint_rests.insert(
+                    owner,
+                    NodeConstraintRest {
+                        source,
+                        destination,
+                        src_parent,
+                        dst_parent,
+                        src_rest: src.orientation(),
+                        dst_rest: dst.orientation(),
+                    },
+                );
             }
         }
     }
@@ -1470,41 +1585,72 @@ pub(super) mod node_constraint {
         owner: Entity,
         constraint: &ResolvedNodeConstraint,
     ) -> Result<(), BevyError> {
-        let Some((src_local, src_global)) = joint(world, constraint.source) else {
+        let Some((src_local, _)) = joint(world, constraint.source) else {
             return Ok(());
         };
         let Some((dst_local, _)) = joint(world, constraint.destination) else {
             return Ok(());
         };
-        let Some(dst_parent) = parent_affine(world, constraint.destination) else {
+        let mut dst_path = Vec::new();
+        if !hierarchy_into(world, constraint.destination, &mut dst_path) {
+            return Ok(());
+        }
+        let dst_parent_f64 = socket::affine_in_path(world, &dst_path[1..]);
+        if !dst_parent_f64.is_finite() || dst_parent_f64.matrix3.determinant() == 0.0 {
+            return Ok(());
+        }
+        let src_parent = world.get::<ChildOf>(constraint.source).map(ChildOf::parent);
+        let dst_parent = world
+            .get::<ChildOf>(constraint.destination)
+            .map(ChildOf::parent);
+        let cached = state.node_constraint_rests.get(&owner).copied();
+        let rest = match cached {
+            Some(r)
+                if r.source == constraint.source
+                    && r.destination == constraint.destination
+                    && r.src_parent == src_parent
+                    && r.dst_parent == dst_parent =>
+            {
+                r
+            }
+            _ => {
+                let fresh = NodeConstraintRest {
+                    source: constraint.source,
+                    destination: constraint.destination,
+                    src_parent,
+                    dst_parent,
+                    src_rest: src_local.orientation(),
+                    dst_rest: dst_local.orientation(),
+                };
+                state.node_constraint_rests.insert(owner, fresh);
+                fresh
+            }
+        };
+
+        // Compute source position in destination's parent frame in f64 so Aim stays accurate
+        // at large world coordinates (~1e8) without f32 cancellation.
+        let mut src_path = Vec::new();
+        let Some(src_ws) =
+            socket::precise_point(world, constraint.source, Vec3::ZERO, &mut src_path)
+        else {
             return Ok(());
         };
-        if !socket::invertible(dst_parent) {
+        let src_rel_f64 = dst_parent_f64
+            .inverse()
+            .transform_point3(dvec3!(src_ws[0], src_ws[1], src_ws[2]));
+        if !src_rel_f64.is_finite() {
             return Ok(());
         }
-        let rest_entry = state
-            .node_constraint_rests
-            .entry(owner)
-            .or_insert_with(|| (src_local.orientation(), dst_local.orientation()));
-        let (src_rest_rot, dst_rest_rot) = *rest_entry;
-
-        // Express source and destination in destination's parent frame so Aim works accurately
-        // even across disconnected hierarchies or large coordinates.
-        let dst_parent_inv = dst_parent.inverse();
-        let src_in_dst_parent = dst_parent_inv * src_global;
-        if !src_in_dst_parent.is_finite() {
-            return Ok(());
-        }
-        let src_pos_rel = Vec3::from(src_in_dst_parent.translation);
+        let src_pos_rel = src_rel_f64.as_vec3();
 
         let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
         let src_idx = builder.add_bone(
             None,
-            AfterTransform::new(src_pos_rel, src_rest_rot, Vec3::ONE),
+            AfterTransform::new(src_pos_rel, rest.src_rest, Vec3::ONE),
         );
         let dst_idx = builder.add_bone(
             None,
-            AfterTransform::new(dst_local.translation, dst_rest_rot, dst_local.scale),
+            AfterTransform::new(dst_local.translation, rest.dst_rest, dst_local.scale),
         );
         let Ok((skeleton, remap)) = builder.build() else {
             return Ok(());
@@ -1638,31 +1784,48 @@ pub(super) mod motion_warp {
         state: &mut PoseState,
         warp: &ResolvedMotionWarp,
     ) -> Result<(), BevyError> {
-        // 1. Traversal root warp (translates + yaws root smoothly onto target).
+        // 1. Traversal root warp (operates in world space, pulls back through parent inverse,
+        //    and records both base translation & rotation in PoseState so paused / URO /
+        //    post-window frames never double-accumulate).
         if warp.warp_root
-            && let Some((local, _)) = joint(world, warp.owner)
+            && let Some((local, global)) = joint(world, warp.owner)
+            && let Some(parent) = parent_affine(world, warp.owner)
+            && socket::invertible(parent)
         {
-            let authored = nara_to_afterpose_transform(local);
-            if let Some(warped) = warp_root_transform(
+            let world_rot = socket::extract_rotation(global).unwrap_or(local.orientation());
+            let authored_ws =
+                AfterTransform::new(Vec3::from(global.translation), world_rot, Vec3::ONE);
+            if let Some(warped_ws) = warp_root_transform(
                 CoordSystem::RH_Y_UP,
                 &warp.root_config,
                 warp.current_time,
-                authored,
+                authored_ws,
             ) {
-                let mut changed = false;
-                if let Some(mut tf) = world.get_mut::<Transform>(warp.owner) {
-                    if tf.translation != warped.translation {
-                        tf.translation = warped.translation;
-                        changed = true;
+                let parent_inv = parent.inverse();
+                let warped_local_t = parent_inv.transform_point3(warped_ws.translation);
+                let parent_rot = socket::extract_rotation(parent).unwrap_or(Quat::IDENTITY);
+                let warped_local_r = (parent_rot.conjugate() * warped_ws.rotation).normalize();
+                if warped_local_t.is_finite() && warped_local_r.is_finite() {
+                    let mut changed = false;
+                    if let Some(mut tf) = world.get_mut::<Transform>(warp.owner) {
+                        if tf.translation != warped_local_t {
+                            state.remember_translation(
+                                warp.owner,
+                                local.translation,
+                                warped_local_t,
+                            );
+                            tf.translation = warped_local_t;
+                            changed = true;
+                        }
+                        if tf.rotation != warped_local_r {
+                            state.remember_rotation(warp.owner, local.rotation, warped_local_r);
+                            tf.rotation = warped_local_r;
+                            changed = true;
+                        }
                     }
-                    if tf.rotation != warped.rotation {
-                        state.remember_rotation(warp.owner, local.rotation, warped.rotation);
-                        tf.rotation = warped.rotation;
-                        changed = true;
+                    if changed {
+                        propagate_pose(world, state, warp.owner)?;
                     }
-                }
-                if changed {
-                    propagate_pose(world, state, warp.owner)?;
                 }
             }
         }
@@ -1737,6 +1900,8 @@ pub(super) mod hit_reaction {
 
     pub(in crate::pose) struct HitReactionEntry {
         joints: Vec<Entity>,
+        parent_entities: Vec<Option<Entity>>,
+        root_indices: Vec<usize>,
         skeleton: Skeleton,
         ids: Vec<BoneId>,
         state: HitReactionState,
@@ -1771,12 +1936,14 @@ pub(super) mod hit_reaction {
                 }
 
                 let mut resolved_joints = Vec::with_capacity(component.joints.len());
+                let mut parent_entities = Vec::with_capacity(component.joints.len());
                 let mut valid = true;
                 for j in &component.joints {
                     if let Some(e) = j.resolve(world, owner)
                         && joint(world, e).is_some()
                     {
                         resolved_joints.push(e);
+                        parent_entities.push(world.get::<ChildOf>(e).map(ChildOf::parent));
                     } else {
                         valid = false;
                         break;
@@ -1796,24 +1963,44 @@ pub(super) mod hit_reaction {
                     Vec::new()
                 };
 
-                // Rebuild cached skeleton if joint list changed.
-                let needs_rebuild = pose_state
-                    .hit_reactions
-                    .get(&owner)
-                    .is_none_or(|entry| entry.joints != resolved_joints);
+                // Rebuild cached skeleton if joint list OR ChildOf parent topology changed.
+                let needs_rebuild = pose_state.hit_reactions.get(&owner).is_none_or(|entry| {
+                    entry.joints != resolved_joints || entry.parent_entities != parent_entities
+                });
                 if needs_rebuild {
                     let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
+                    let mut root_indices = Vec::new();
+                    let mut topology_valid = true;
                     for (idx, &entity) in resolved_joints.iter().enumerate() {
-                        let parent_idx = world
-                            .get::<ChildOf>(entity)
-                            .and_then(|p| {
-                                resolved_joints[..idx].iter().position(|&e| e == p.parent())
-                            })
-                            .map(|p| p as u16);
+                        // Walk ancestors so intermediate relays between listed joints are detected.
+                        let mut parent_idx = None;
+                        let mut cursor = parent_entities[idx];
+                        let mut has_intermediate_relay = false;
+                        while let Some(anc) = cursor {
+                            if let Some(pos) = resolved_joints[..idx].iter().position(|&e| e == anc)
+                            {
+                                parent_idx = Some(pos as u16);
+                                break;
+                            }
+                            has_intermediate_relay = true;
+                            cursor = world.get::<ChildOf>(anc).map(ChildOf::parent);
+                        }
+                        if parent_idx.is_some() && has_intermediate_relay {
+                            topology_valid = false;
+                            break;
+                        }
+                        if parent_idx.is_none() {
+                            root_indices.push(idx);
+                        }
                         let local = *world.get::<Transform>(entity).unwrap();
                         builder.add_bone(parent_idx, nara_to_afterpose_transform(local));
                     }
+                    if !topology_valid {
+                        pose_state.hit_reactions.remove(&owner);
+                        continue;
+                    }
                     let Ok((skeleton, remap)) = builder.build() else {
+                        pose_state.hit_reactions.remove(&owner);
                         continue;
                     };
                     let ids: Vec<BoneId> = (0..resolved_joints.len())
@@ -1824,6 +2011,8 @@ pub(super) mod hit_reaction {
                         owner,
                         HitReactionEntry {
                             joints: resolved_joints.clone(),
+                            parent_entities: parent_entities.clone(),
+                            root_indices,
                             skeleton,
                             ids,
                             state,
@@ -1843,10 +2032,21 @@ pub(super) mod hit_reaction {
                 let mut pose = Pose::from_rest(&entry.skeleton);
                 pose.set_root(root_parent);
                 let mut base_rots = Vec::with_capacity(resolved_joints.len());
-                for (&entity, &bone) in resolved_joints.iter().zip(&entry.ids) {
+                for (idx, (&entity, &bone)) in resolved_joints.iter().zip(&entry.ids).enumerate() {
                     let local = *world.get::<Transform>(entity).unwrap();
                     base_rots.push(local.rotation);
-                    pose.set_local(&entry.skeleton, bone, nara_to_afterpose_transform(local));
+                    if idx > 0 && entry.root_indices.contains(&idx) {
+                        let own_parent = parent_affine(world, entity).unwrap_or(Affine3A::IDENTITY);
+                        let rel = if socket::invertible(root_parent) {
+                            root_parent.inverse() * own_parent * local.affine()
+                        } else {
+                            local.affine()
+                        };
+                        let tr = Transform::try_from_affine(rel).unwrap_or(local);
+                        pose.set_local(&entry.skeleton, bone, nara_to_afterpose_transform(tr));
+                    } else {
+                        pose.set_local(&entry.skeleton, bone, nara_to_afterpose_transform(local));
+                    }
                 }
                 pose.refresh_all(&entry.skeleton);
 
@@ -1874,13 +2074,27 @@ pub(super) mod hit_reaction {
                     }
                 }
 
+                let roots_to_propagate = entry.root_indices.clone();
                 if step_hit_reaction(&entry.skeleton, &mut pose, &cfg, &mut entry.state, dt) {
                     let mut changed = false;
                     let mut writeback = Vec::with_capacity(resolved_joints.len());
-                    for ((&entity, &bone), base) in
-                        resolved_joints.iter().zip(&entry.ids).zip(base_rots)
+                    for (idx, ((&entity, &bone), base)) in resolved_joints
+                        .iter()
+                        .zip(&entry.ids)
+                        .zip(base_rots)
+                        .enumerate()
                     {
-                        let solved = pose.local(bone).rotation.normalize();
+                        let mut solved = pose.local(bone).rotation.normalize();
+                        if idx > 0
+                            && roots_to_propagate.contains(&idx)
+                            && let Some(own_parent) = parent_affine(world, entity)
+                        {
+                            let rp_rot =
+                                socket::extract_rotation(root_parent).unwrap_or(Quat::IDENTITY);
+                            let op_rot =
+                                socket::extract_rotation(own_parent).unwrap_or(Quat::IDENTITY);
+                            solved = (op_rot.conjugate() * rp_rot * solved).normalize();
+                        }
                         if solved.is_finite() {
                             writeback.push((entity, base, solved));
                         }
@@ -1893,7 +2107,9 @@ pub(super) mod hit_reaction {
                         }
                     }
                     if changed {
-                        propagate_pose(world, &mut pose_state, resolved_joints[0])?;
+                        for root_idx in roots_to_propagate {
+                            propagate_pose(world, &mut pose_state, resolved_joints[root_idx])?;
+                        }
                     }
                 }
             }
@@ -2222,23 +2438,27 @@ pub(super) mod spring {
         let u = perpendicular(rest_dir);
         let v = rest_dir.cross(u).normalize();
         let min_clearance = |d: Vec3| -> f32 {
-            let p = parent.matrix3 * (d * length);
+            let p = parent.transform_point3(d * length);
             colliders
                 .iter()
                 .map(|c| match c.shape {
                     ColliderShape::Sphere {
                         offset,
                         radius,
-                        inside: false,
+                        inside,
                     } => {
                         let center = c.world_transform.transform_point3(offset);
-                        p.distance(center) - (radius + hit_radius)
+                        if inside {
+                            (radius - hit_radius) - p.distance(center)
+                        } else {
+                            p.distance(center) - (radius + hit_radius)
+                        }
                     }
                     ColliderShape::Capsule {
                         head,
                         tail,
                         radius,
-                        inside: false,
+                        inside,
                     } => {
                         let a = c.world_transform.transform_point3(head);
                         let b = c.world_transform.transform_point3(tail);
@@ -2249,7 +2469,17 @@ pub(super) mod spring {
                         } else {
                             0.0
                         };
-                        p.distance(a + ab * t) - (radius + hit_radius)
+                        let dist = p.distance(a + ab * t);
+                        if inside {
+                            (radius - hit_radius) - dist
+                        } else {
+                            dist - (radius + hit_radius)
+                        }
+                    }
+                    ColliderShape::HalfSpacePlane { offset, normal } => {
+                        let plane_p = c.world_transform.transform_point3(offset);
+                        let n = (c.world_transform.matrix3 * normal).normalize_or_zero();
+                        (p - plane_p).dot(n) - hit_radius
                     }
                     _ => f32::INFINITY,
                 })
@@ -2667,12 +2897,15 @@ pub(super) mod spring {
         } else {
             JointLimit::None
         };
+        let mut link_parent = parent_a;
         for idx in 0..link_count {
             let mut rot = cached.pose.local(BoneId(idx as u16)).rotation.normalize();
+            let local = work.locals[idx];
             if idx > 0 && !child_limit.is_none() {
-                let local = work.locals[idx];
                 let scaled = local.scale * work.offsets[idx];
-                if let Some(rest_dir) = scaled.try_normalize() {
+                let seg_len = scaled.length();
+                if seg_len > EPS {
+                    let rest_dir = scaled / seg_len;
                     let solved_dir = (local.orientation().conjugate() * rot * rest_dir).normalize();
                     let clamped = child_limit.clamp_direction(
                         solved_dir,
@@ -2682,11 +2915,27 @@ pub(super) mod spring {
                     if clamped.dot(solved_dir) < 1.0 - 1e-7 {
                         let arc = Quat::from_rotation_arc(rest_dir, clamped);
                         rot = (local.orientation() * arc).normalize();
+                        if !work.colliders.is_empty() {
+                            let rest_p = (local.orientation() * scaled) / seg_len;
+                            let solved_p = (rot * scaled) / seg_len;
+                            let refined = enforce_cone_and_contact(
+                                solved_p,
+                                rest_p,
+                                max_angle,
+                                link_parent,
+                                seg_len,
+                                spring.radius.max(0.0),
+                                &work.colliders,
+                            );
+                            if refined.dot(solved_p) < 1.0 - 1e-7 {
+                                let refine_arc = Quat::from_rotation_arc(rest_p, refined);
+                                rot = (refine_arc * local.orientation()).normalize();
+                            }
+                        }
                     }
                 }
             }
-            if idx == 0 && link_count == 1 && max_angle < PI - 1e-4 && !work.colliders.is_empty() {
-                let local = work.locals[0];
+            if idx == 0 && max_angle < PI - 1e-4 && !work.colliders.is_empty() {
                 let scaled = local.scale * work.offsets[0];
                 let seg_len = scaled.length();
                 if seg_len > EPS {
@@ -2696,7 +2945,7 @@ pub(super) mod spring {
                         solved_dir,
                         rest_dir,
                         max_angle,
-                        parent_a,
+                        link_parent,
                         seg_len,
                         spring.radius.max(0.0),
                         &work.colliders,
@@ -2710,6 +2959,16 @@ pub(super) mod spring {
             if !rot.is_finite() {
                 return None;
             }
+            let solved_local = Transform {
+                translation: if idx == 0 {
+                    Vec3::ZERO
+                } else {
+                    work.offsets[idx - 1]
+                },
+                rotation: rot,
+                scale: local.scale,
+            };
+            link_parent *= solved_local.affine();
             work.rotations.push(rot);
         }
         Some(())
@@ -2764,8 +3023,13 @@ pub(super) mod spring {
                 .unwrap_or(usize::MAX);
             work.owners.push((owner, depth));
         }
-        work.histories
-            .retain(|&owner, _| world.get::<SpringBone3d>(owner).is_some());
+        // Clear history when a spring is removed, disabled, or invalid (< 2 joints) so
+        // re-enabling starts cleanly without inheriting stale momentum.
+        work.histories.retain(|&owner, _| {
+            world
+                .get::<SpringBone3d>(owner)
+                .is_some_and(|spring| spring.enabled && spring.joints.len() >= 2)
+        });
 
         if work.owners.is_empty() {
             return;

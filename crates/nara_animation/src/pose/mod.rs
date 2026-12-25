@@ -11,7 +11,7 @@ mod topology;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_core::{Affine3A, Quat};
+use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, Resource, SystemSet, World,
     bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader},
@@ -20,8 +20,9 @@ use nara_ecs::{
 };
 use nara_scene::spatial::hierarchy_into;
 use nara_scene::spatial::{
-    GlobalTransform, OriginRebaseHandlerSet, OriginRebaseRefreshAttachments, SPATIAL_PLUGIN_ID,
-    SpatialFixedSet, SpatialRestoreSet, SpatialSet, Transform, propagate_spatial,
+    ChildOf, GlobalTransform, OriginRebaseHandlerSet, OriginRebaseRefreshAttachments,
+    SPATIAL_PLUGIN_ID, SpatialFixedSet, SpatialRestoreSet, SpatialSet, Transform,
+    propagate_spatial,
 };
 use nara_scene::{WorldOriginRebase, WorldOriginRebaseEvent};
 
@@ -214,15 +215,35 @@ pub(crate) fn rebase_ik(world: &mut World) {
             warp.authored_end_translation -= delta;
         }
     }
+    let root_entities: Vec<Entity> = world
+        .get_resource::<PoseState>()
+        .map(|state| {
+            state
+                .translations
+                .keys()
+                .copied()
+                .filter(|&entity| world.get::<ChildOf>(entity).is_none())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(mut state) = world.get_resource_mut::<PoseState>() {
+        for entity in root_entities {
+            if let Some(saved) = state.translations.get_mut(&entity) {
+                saved.base -= delta;
+                saved.output -= delta;
+            }
+        }
+    }
 }
 
 #[derive(Resource, Default)]
 struct PoseState {
     rotations: EntityHashMap<SavedRotation>,
+    translations: EntityHashMap<SavedTranslation>,
     look_at: BTreeMap<Entity, look_at::ReferencePose>,
     removed_look_at: RemovedComponentReader<LookAtIk3d>,
     bends: BTreeMap<Entity, two_bone::BendFrame>,
-    node_constraint_rests: BTreeMap<Entity, (Quat, Quat)>,
+    node_constraint_rests: BTreeMap<Entity, node_constraint::NodeConstraintRest>,
     hit_reactions: BTreeMap<Entity, hit_reaction::HitReactionEntry>,
     operations: Vec<order::PreparedOperation>,
     topology_statuses: order::Statuses,
@@ -239,6 +260,11 @@ struct PoseState {
 struct SavedRotation {
     base: Quat,
     output: Quat,
+}
+
+struct SavedTranslation {
+    base: Vec3,
+    output: Vec3,
 }
 
 impl PoseState {
@@ -259,8 +285,17 @@ impl PoseState {
         }
     }
 
-    // Restore only rotations still owned by the previous pose pass. Game writes between frames
-    // survive, as do translation and scale changes. Animation receives a clean base every frame.
+    fn remember_translation(&mut self, entity: Entity, base: Vec3, output: Vec3) {
+        if base != output {
+            self.translations
+                .entry(entity)
+                .and_modify(|saved| saved.output = output)
+                .or_insert(SavedTranslation { base, output });
+        }
+    }
+
+    // Restore only rotations and motion-warped translations still owned by the previous pose
+    // pass. Game and animation writes between frames survive cleanly.
     fn restore_rotations(&mut self, world: &mut World) -> bool {
         let mut changed = false;
         for (entity, saved) in self.rotations.drain() {
@@ -268,6 +303,14 @@ impl PoseState {
                 && local.rotation == saved.output
             {
                 local.rotation = saved.base;
+                changed = true;
+            }
+        }
+        for (entity, saved) in self.translations.drain() {
+            if let Some(mut local) = world.get_mut::<Transform>(entity)
+                && local.translation == saved.output
+            {
+                local.translation = saved.base;
                 changed = true;
             }
         }

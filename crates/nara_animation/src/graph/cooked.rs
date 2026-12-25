@@ -658,13 +658,7 @@ fn write_runtime(
             #[cfg(feature = "skeletal-3d")]
             super::loader::ClipLink::Skeletal(handle) => {
                 writer.byte(2);
-                crate::checkpoint::asset(world, *handle, out);
-                if let Some(assets) =
-                    world.get_resource::<nara_asset::Assets<crate::SkeletalClipAsset>>()
-                    && let Some(clip) = assets.get(*handle)
-                {
-                    out.bytes(clip.as_bytes());
-                }
+                crate::checkpoint::skeletal_clip(world, *handle, out);
             }
         })?;
     }

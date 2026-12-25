@@ -2,18 +2,19 @@ use std::{collections::BTreeSet, f32::consts::FRAC_PI_2, sync::Arc, time::Durati
 
 use nara_animation::{
     AnimationPlugin, AnimationRetarget3d, AnimationRetargetClock, AnimationRetargetMap,
-    AnimationRetargetPlugin, BoneRetargetRule, BoneSocket, BoneSocketTarget, BulkChunkAsset,
-    DEFAULT_LOD_FAST_LANE_BONES, Easing, FabrikIk3d, HitReaction3d, HumanoidBone, KeyframeValue,
-    LookAtIk3d, MeshSkin3d, MotionWarp3d, MountedChunkProvider, NodeConstraint3d,
-    PoseDatabaseAsset, PoseEntity3d, PosePostProcessPlugin, PropertyAnimationClip,
-    PropertyKeyframe, PropertyPlaybackMode, PropertyTrack, SimClock, SkeletalAnimationClip,
-    SkeletalClipAsset, SkeletalLodFastLane, SkinPoseBuffer3d, SpringBone3d, SpringCollider3d,
-    TwoBoneIk3d,
+    AnimationRetargetPlugin, AnimationTargetEntities, BoneRetargetRule, BoneSocket,
+    BoneSocketTarget, BulkChunkAsset, DEFAULT_LOD_FAST_LANE_BONES, Easing, FabrikIk3d,
+    HitReaction3d, HumanoidBone, IkPole3d, KeyframeValue, LookAtIk3d, MeshSkin3d, MotionWarp3d,
+    MountedChunkProvider, NodeConstraint3d, PoseDatabaseAsset, PoseEntity3d, PosePostProcessPlugin,
+    PropertyAnimationClip, PropertyKeyframe, PropertyPlaybackMode, PropertyTrack,
+    RetargetRootMotion, SimClock, SkeletalAnimationClip, SkeletalClipAsset, SkeletalLodFastLane,
+    SkinPoseBuffer3d, SpringBone3d, SpringCollider3d, TwoBoneIk3d,
     graph::{
-        AnimNotifyStateEvent, AnimNotifyStatePhase, AnimNotifyStateWindow, AnimParam,
+        AddLayerNode, AnimNotifyStateEvent, AnimNotifyStatePhase, AnimNotifyStateWindow, AnimParam,
         AnimParameter, AnimationGraph, AnimationGraphPlayer, AnimationNode, AnimationState,
-        AnimationUpdateCadence, Blend1DNode, BlendTimeSync, ClipNode, RootMotion3d,
-        RootMotionDelta, StateMachineNode, SyncGroupRole, TransitionBlendMode,
+        AnimationUpdateCadence, Blend1DNode, BlendTimeSync, BoneMask, ClipNode, LayerMode,
+        LayerWeight, RootMotion3d, RootMotionDelta, RootMotionMode, StateMachineNode,
+        StateTransition, SyncGroupRole, TransitionBlendMode, TransitionSource,
     },
 };
 use nara_app::{App, FixedBytes, FixedEventLog, FixedMessage};
@@ -21,7 +22,7 @@ use nara_asset::{
     AssetPlugin, add_asset,
     model::{SkeletonAsset, SkeletonJoint},
 };
-use nara_core::{Affine3A, Mat4, Quat, Vec3};
+use nara_core::{Affine3A, EntityUuid, Mat4, Quat, Vec3};
 use nara_ecs::{Entity, World};
 use nara_reflect::{ComponentRegistryPlugin, ComponentTypeId, Schema};
 use nara_scene::{
@@ -777,31 +778,48 @@ fn prepose_to_afterpose_seven_stage_handoff_with_vrm_colliders_constraints_warp_
     ];
     world.spawn(spring);
 
-    // Separate SpringBone3d specifically testing VRM 1.0 InsideCapsule collider.
+    // Separate SpringBone3d specifically testing VRM 1.0 InsideCapsule collider:
+    // Use a 1.0m link inside a 0.35m radius capsule alongside an unconstrained control spring
+    // so removing the InsideCapsule collider visibly breaks the containment invariant!
     let cap_root = world
         .spawn(Transform::from_translation(Vec3::new(5.0, 2.0, 0.0)))
         .id();
     let cap_tip = world
         .spawn((
-            Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+            Transform::from_translation(Vec3::new(0.0, -1.0, 0.0)),
             ChildOf(cap_root),
         ))
         .id();
     let inside_capsule = world
         .spawn((
-            Transform::from_translation(Vec3::new(5.0, 1.8, 0.0)),
+            Transform::from_translation(Vec3::new(5.0, 1.5, 0.0)),
             SpringCollider3d::InsideCapsule {
-                start: Vec3::new(0.0, -0.2, 0.0),
-                end: Vec3::new(0.0, 0.2, 0.0),
-                radius: 0.5,
+                start: Vec3::new(0.0, -0.5, 0.0),
+                end: Vec3::new(0.0, 0.5, 0.0),
+                radius: 0.35,
             },
         ))
         .id();
     let mut cap_spring = SpringBone3d::new([cap_root, cap_tip]);
-    cap_spring.gravity = Vec3::new(20.0, -10.0, 0.0);
+    cap_spring.gravity = Vec3::new(40.0, -5.0, 0.0);
     cap_spring.stiffness = 0.05;
     cap_spring.colliders = vec![PoseEntity3d::from(inside_capsule)];
     world.spawn(cap_spring);
+
+    let free_cap_root = world
+        .spawn(Transform::from_translation(Vec3::new(15.0, 2.0, 0.0)))
+        .id();
+    let free_cap_tip = world
+        .spawn((
+            Transform::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+            ChildOf(free_cap_root),
+        ))
+        .id();
+    let mut free_cap_spring = SpringBone3d::new([free_cap_root, free_cap_tip]);
+    free_cap_spring.gravity = Vec3::new(40.0, -5.0, 0.0);
+    free_cap_spring.stiffness = 0.05;
+    free_cap_spring.colliders = vec![PoseEntity3d::from(free_cap_root)]; // no collider component -> unconstrained
+    world.spawn(free_cap_spring);
 
     // NodeConstraint3d (Roll + Aim + Rotation) — spawned at rest so CaptureRest records
     // pre-animation bind rotations, then driven by animated source rotations below.
@@ -908,10 +926,19 @@ fn prepose_to_afterpose_seven_stage_handoff_with_vrm_colliders_constraints_warp_
         sp_pos.distance(Vec3::new(0.0, 1.8, 0.0)) <= 0.65,
         "SpringBone3d violated VRM InsideSphere collider: {sp_pos:?}"
     );
-    // Verify InsideCapsule kept cap_tip within capsule radius 0.5 around x=5.0
+    // Verify InsideCapsule kept 1.0m cap_tip within radius 0.35 around x=5.0 while the
+    // unconstrained identical control spring swung far past 0.55m!
     let cap_pos = world.get::<GlobalTransform>(cap_tip).unwrap().translation();
+    let free_cap_pos = world
+        .get::<GlobalTransform>(free_cap_tip)
+        .unwrap()
+        .translation();
     assert!(
-        (cap_pos.x - 5.0).abs() <= 0.55,
+        (free_cap_pos.x - 15.0).abs() > 0.55,
+        "unconstrained control spring should swing outside 0.55m, got {free_cap_pos:?}"
+    );
+    assert!(
+        (cap_pos.x - 5.0).abs() <= 0.40,
         "SpringBone3d violated VRM InsideCapsule collider: {cap_pos:?}"
     );
     // Verify NodeConstraint3d Roll / Aim / Rotation all applied
@@ -1159,6 +1186,7 @@ fn skin_pose_buffer_fast_path_palette_and_selective_ecs_sync() {
             joint("mid", Some(0), Transform::from_translation(Vec3::Y)),
             joint("hand_socket", Some(1), Transform::from_translation(Vec3::Y)),
             joint("finger", Some(2), Transform::from_translation(Vec3::Y)),
+            joint("other_arm", Some(0), Transform::from_translation(Vec3::X)),
         ])
         .unwrap(),
     );
@@ -1175,12 +1203,20 @@ fn skin_pose_buffer_fast_path_palette_and_selective_ecs_sync() {
     let j3 = world
         .spawn((Transform::from_translation(Vec3::Y), ChildOf(j2)))
         .id();
-    let skin = MeshSkin3d::new(skel, vec![j0, j1, j2, j3]).unwrap();
+    let j4 = world
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(j0)))
+        .id();
+    let skin = MeshSkin3d::new(skel, vec![j0, j1, j2, j3, j4]).unwrap();
 
-    // Mark ONLY joint 2 (hand_socket) for selective ECS Transform sync.
-    let mut buf = SkinPoseBuffer3d::from_skin(&skin)
-        .unwrap()
-        .with_ecs_sync_palette_joints([2]);
+    // Default SkinPoseBuffer3d syncs ALL ECS joints so existing ECS skinning consumers stay live.
+    let default_buf = SkinPoseBuffer3d::from_skin(&skin).unwrap();
+    assert!(default_buf.is_full_ecs_sync());
+
+    // Mark ONLY joint 2 (hand_socket) for selective ECS sync: ancestor closure [0, 1, 2] MUST
+    // sync so `BoneSocket` on `j2` reaches its exact world position when shoulder/elbow rotate,
+    // while descendant `j3` (finger) and sibling `j4` (other_arm) stay untouched!
+    let mut buf = default_buf.with_ecs_sync_palette_joints([2]);
+    assert!(!buf.is_full_ecs_sync());
     let socket_target_entity = world.spawn(Transform::IDENTITY).id();
     world
         .entity_mut(socket_target_entity)
@@ -1199,6 +1235,7 @@ fn skin_pose_buffer_fast_path_palette_and_selective_ecs_sync() {
             Vec3::ONE,
         ),
         prepose::Transform::new(Vec3::Y, Quat::from_rotation_z(-0.2), Vec3::ONE),
+        prepose::Transform::new(Vec3::X, Quat::from_rotation_z(0.9), Vec3::ONE),
     ];
     let pclip = SkeletalClipAsset::from_bytes(build_pclip_bytes(
         &[animated_frame],
@@ -1213,12 +1250,28 @@ fn skin_pose_buffer_fast_path_palette_and_selective_ecs_sync() {
     buf.sample_pclip(
         &pclip,
         0.0,
-        prepose::ClipBindingRef::Identity { joint_count: 4 },
+        prepose::ClipBindingRef::Identity { joint_count: 5 },
     )
     .unwrap();
     buf.sync_selected_ecs_transforms(&skin, world);
 
-    // Joint 2 synced; joints 0, 1, 3 left untouched at rest!
+    // Ancestor closure [0, 1, 2] synced; descendant j3 & sibling branch j4 left untouched at rest!
+    assert!(
+        world
+            .get::<Transform>(j0)
+            .unwrap()
+            .orientation()
+            .angle_between(Quat::from_rotation_y(0.3))
+            < 1e-4
+    );
+    assert!(
+        world
+            .get::<Transform>(j1)
+            .unwrap()
+            .orientation()
+            .angle_between(Quat::from_rotation_z(0.4))
+            < 1e-4
+    );
     assert!(
         world
             .get::<Transform>(j2)
@@ -1227,14 +1280,32 @@ fn skin_pose_buffer_fast_path_palette_and_selective_ecs_sync() {
             .angle_between(Quat::from_rotation_x(0.5))
             < 1e-4
     );
-    assert_eq!(*world.get::<Transform>(j0).unwrap(), Transform::IDENTITY);
-    assert_eq!(
-        *world.get::<Transform>(j1).unwrap(),
-        Transform::from_translation(Vec3::Y)
-    );
     assert_eq!(
         *world.get::<Transform>(j3).unwrap(),
         Transform::from_translation(Vec3::Y)
+    );
+    assert_eq!(
+        *world.get::<Transform>(j4).unwrap(),
+        Transform::from_translation(Vec3::X)
+    );
+
+    // Verify hand socket moves to exact world position matching flat FK when shoulder & elbow rotate!
+    let hand_bone = buf.layout().palette_bones()[2];
+    let mut pose_copy = buf.pose().clone();
+    let expected_hand_ws = Vec3::from(
+        pose_copy
+            .model_lazy(buf.layout().afterpose_skeleton(), hand_bone)
+            .translation,
+    );
+    app.update_with_delta(STEP).unwrap();
+    let socket_ws = app
+        .world()
+        .get::<GlobalTransform>(socket_target_entity)
+        .unwrap()
+        .translation();
+    assert!(
+        socket_ws.distance(expected_hand_ws) < 1e-4,
+        "hand socket world position diverged under selective sync: socket={socket_ws:?}, expected={expected_hand_ws:?}"
     );
 
     // Fast-path palette from flat afterpose::Pose matches ECS palette when all joints are synced.
@@ -1244,8 +1315,9 @@ fn skin_pose_buffer_fast_path_palette_and_selective_ecs_sync() {
         Affine3A::IDENTITY,
         &mut fast_palette
     ));
-    let full_sync_buf = buf.clone().with_ecs_sync_palette_joints([0, 1, 2, 3]);
-    full_sync_buf.sync_selected_ecs_transforms(&skin, world);
+    let mut full_sync_buf = buf.clone();
+    full_sync_buf.set_full_ecs_sync(true);
+    full_sync_buf.sync_selected_ecs_transforms(&skin, app.world_mut().unwrap());
     app.update_with_delta(STEP).unwrap();
 
     let mut ecs_palette = Vec::new();
@@ -1929,5 +2001,1961 @@ fn graph_afterpose_single_cut_inertialization_smooths_and_replays_on_rollback() 
     assert!(
         px1 > 0.05 && px1 < 5.0,
         "NPAN single-cut inertializer should bridge smoothly: px1={px1}"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum ScaleChannelMode {
+    Constant,
+    Animated,
+}
+
+/// Builds a spec-valid `PCLIP` v0.1 fixture that encodes scale channels as either Constant (from
+/// frame 0) or Animated (per frame) with raw f32 precision.
+fn build_pclip_bytes_with_scales(
+    frames: &[Vec<prepose::Transform>],
+    fps: u32,
+    looping: bool,
+    scale_mode: ScaleChannelMode,
+) -> Vec<u8> {
+    use prepose::format;
+
+    let logical_frames = frames.len() as u32;
+    assert!((1..=16).contains(&logical_frames));
+    let joint_count = frames[0].len();
+    let full_mask = format::full_resident_mask(logical_frames as u8);
+    let mut req_features = if looping {
+        format::required_features::LOOP_WRAP
+    } else {
+        0
+    };
+    if matches!(scale_mode, ScaleChannelMode::Animated) {
+        req_features |= format::required_features::HAS_ANIMATED_SCALE;
+    }
+
+    let mut words: Vec<u32> = vec![0u32; format::FRONT_MATTER_WORDS];
+    let mut sections = [(0u32, 0u32); format::SECTION_COUNT];
+
+    let sec0_off = words.len() as u32;
+    let cw = joint_count.div_ceil(16);
+    let groups = joint_count.div_ceil(32);
+    let scale_code: u32 = match scale_mode {
+        ScaleChannelMode::Constant => 1,
+        ScaleChannelMode::Animated => 2,
+    };
+    for ch in 0..3 {
+        let code = if ch < 2 { 2u32 } else { scale_code };
+        for w_idx in 0..cw {
+            let mut w = 0u32;
+            for j in 0..16 {
+                if w_idx * 16 + j < joint_count {
+                    w |= code << (2 * j);
+                }
+            }
+            words.push(w);
+        }
+    }
+    // Constant prefix counts per group for ch 0, 1, 2
+    for ch in 0..3 {
+        for g in 0..groups {
+            let cnt = if ch == 2 && matches!(scale_mode, ScaleChannelMode::Constant) {
+                (g * 32) as u32
+            } else {
+                0
+            };
+            words.push(cnt);
+        }
+    }
+    // Animated prefix counts per group for ch 0, 1, 2
+    for ch in 0..3 {
+        for g in 0..groups {
+            let animated = if ch < 2 || matches!(scale_mode, ScaleChannelMode::Animated) {
+                (g * 32) as u32
+            } else {
+                0
+            };
+            words.push(animated << 16);
+        }
+    }
+    sections[0] = (sec0_off, words.len() as u32 - sec0_off);
+
+    // Section [1]: Constants
+    if matches!(scale_mode, ScaleChannelMode::Constant) {
+        let sec1_off = words.len() as u32;
+        for tr in &frames[0] {
+            for c in tr.scale.to_array() {
+                words.push(c.to_bits());
+            }
+        }
+        sections[1] = (sec1_off, words.len() as u32 - sec1_off);
+    }
+
+    // Section [2]: Clip Ranges
+    let sec2_off = words.len() as u32;
+    let anim_scale_count = if matches!(scale_mode, ScaleChannelMode::Animated) {
+        joint_count
+    } else {
+        0
+    };
+    let range_words = 2 * joint_count * 4 + 2 * joint_count * 3 + 2 * anim_scale_count * 3;
+    words.extend(std::iter::repeat_n(0u32, range_words));
+    sections[2] = (sec2_off, range_words as u32);
+
+    // Section [3]: Segment Directory
+    let sec3_off = words.len() as u32;
+    words.extend(std::iter::repeat_n(0u32, format::SEGMENT_DESC_WORDS));
+    sections[3] = (sec3_off, format::SEGMENT_DESC_WORDS as u32);
+
+    // Section [4]: Transform Payload
+    let sec4_off = words.len() as u32;
+    let fmt_off = words.len() as u32;
+    let mut fmt_bytes = Vec::with_capacity(joint_count * 2 + anim_scale_count);
+    fmt_bytes.extend(std::iter::repeat_n(format::WIDTH_QUAT_F32, joint_count));
+    fmt_bytes.extend(std::iter::repeat_n(format::WIDTH_RAW, joint_count));
+    fmt_bytes.extend(std::iter::repeat_n(format::WIDTH_RAW, anim_scale_count));
+    words.extend(pack_bytes_as_words(&fmt_bytes));
+
+    let prefix_off = words.len() as u32;
+    for g in 0..joint_count.div_ceil(8) {
+        words.push((g * 8 * 128) as u32);
+    }
+    let rot_bits = joint_count * 128;
+    for g in 0..joint_count.div_ceil(8) {
+        words.push((rot_bits + g * 8 * 96) as u32);
+    }
+    let trans_end_bits = rot_bits + joint_count * 96;
+    for g in 0..anim_scale_count.div_ceil(8) {
+        words.push((trans_end_bits + g * 8 * 96) as u32);
+    }
+
+    let anim_off = words.len() as u32;
+    let bits_per_frame = (joint_count as u32) * (128 + 96) + (anim_scale_count as u32) * 96;
+    for frame in frames {
+        for tr in frame {
+            for c in tr.rotation.normalize().to_array() {
+                words.push(c.to_bits());
+            }
+        }
+        for tr in frame {
+            for c in tr.translation.to_array() {
+                words.push(c.to_bits());
+            }
+        }
+        if matches!(scale_mode, ScaleChannelMode::Animated) {
+            for tr in frame {
+                for c in tr.scale.to_array() {
+                    words.push(c.to_bits());
+                }
+            }
+        }
+    }
+    sections[4] = (sec4_off, words.len() as u32 - sec4_off);
+
+    let s3 = sec3_off as usize;
+    words[s3] = logical_frames;
+    words[s3 + 1] = full_mask;
+    words[s3 + 2] = bits_per_frame;
+    words[s3 + 3] = fmt_off;
+    words[s3 + 4] = 0;
+    words[s3 + 5] = prefix_off;
+    words[s3 + 6] = anim_off;
+    words[s3 + 7] = bits_per_frame * full_mask.count_ones();
+
+    while !words.len().is_multiple_of(4) {
+        words.push(0);
+    }
+    let total_words = words.len() as u32;
+    words[0] = format::MAGIC;
+    words[1] = u32::from(format::VERSION_MAJOR) | (u32::from(format::VERSION_MINOR) << 16);
+    words[2] = total_words;
+    words[3] = req_features;
+    words[4] = 0;
+    words[5] = joint_count as u32;
+    words[6] = logical_frames;
+    words[7] = fps;
+    words[8] = 1;
+    words[9] = 1;
+    words[10] = u32::from(format::SEGMENT_SHIFT_16)
+        | (u32::from(format::DefaultPoseSource::Identity as u8) << 8)
+        | (u32::from(format::AdditiveMode::None as u8) << 16);
+    words[11] = 0x1234_5678;
+    words[12] = 0x9ABC_DEF0;
+    words[13] = (joint_count as u32) | ((joint_count as u32) << 16);
+    words[14] = anim_scale_count as u32;
+    words[15] = 0;
+    for (i, &(off, len)) in sections.iter().enumerate() {
+        words[format::COMMON_HEADER_WORDS + i * 2] = off;
+        words[format::COMMON_HEADER_WORDS + i * 2 + 1] = len;
+    }
+
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in &words {
+        push_u32(&mut bytes, w);
+    }
+    let hash = format::compute_content_hash(&bytes);
+    write_u32_at(&mut bytes, 15, hash);
+    bytes
+}
+
+#[test]
+fn p1_01_mesh_skin_only_fixed_rollback_restores_joints_even_across_uro_skip() {
+    let mut app = build_app();
+    let skel = Arc::new(
+        SkeletonAsset::new(vec![
+            joint("root", None, Transform::IDENTITY),
+            joint("child", Some(0), Transform::from_translation(Vec3::Y)),
+        ])
+        .unwrap(),
+    );
+    let frames: Vec<Vec<prepose::Transform>> = (0..10)
+        .map(|f| {
+            vec![
+                prepose::Transform::new(
+                    Vec3::new(f as f32 * 0.5, 0.0, 0.0),
+                    Quat::IDENTITY,
+                    Vec3::ONE,
+                ),
+                prepose::Transform::new(Vec3::Y, Quat::from_rotation_z(f as f32 * 0.1), Vec3::ONE),
+            ]
+        })
+        .collect();
+    let clip_a = add_asset(
+        app.world_mut().unwrap(),
+        SkeletalClipAsset::from_bytes(build_pclip_bytes(&frames, 10, true, None, None, &[]))
+            .unwrap(),
+    )
+    .unwrap();
+    let frames_b: Vec<Vec<prepose::Transform>> = (0..10)
+        .map(|f| {
+            vec![
+                prepose::Transform::new(
+                    Vec3::new(-(f as f32), 0.0, 0.0),
+                    Quat::IDENTITY,
+                    Vec3::ONE,
+                ),
+                prepose::Transform::new(Vec3::Y, Quat::from_rotation_x(f as f32 * 0.2), Vec3::ONE),
+            ]
+        })
+        .collect();
+    let clip_b = add_asset(
+        app.world_mut().unwrap(),
+        SkeletalClipAsset::from_bytes(build_pclip_bytes(&frames_b, 10, true, None, None, &[]))
+            .unwrap(),
+    )
+    .unwrap();
+    let graph = AnimationGraph::new_skeletal(ClipNode::skeletal(clip_a).into(), []).unwrap();
+    let graph_handle = add_asset(app.world_mut().unwrap(), graph).unwrap();
+
+    // Spawn MeshSkin3d ONLY (no AnimationTargetEntities!) + SkinPoseBuffer3d + URO every(4).
+    let world = app.world_mut().unwrap();
+    let host = world.spawn(Transform::IDENTITY).id();
+    let j0 = world.spawn((Transform::IDENTITY, ChildOf(host))).id();
+    let j1 = world
+        .spawn((Transform::from_translation(Vec3::Y), ChildOf(j0)))
+        .id();
+    let skin = MeshSkin3d::new(skel, vec![j0, j1]).unwrap();
+    let buf = SkinPoseBuffer3d::from_skin(&skin).unwrap();
+    let mut player = AnimationGraphPlayer::new(graph_handle);
+    player.set_update_cadence(AnimationUpdateCadence::every(4));
+    player
+        .set_skeletal_notify_windows(
+            clip_a,
+            vec![AnimNotifyStateWindow::new(
+                "w",
+                Duration::from_millis(10),
+                Duration::from_millis(50),
+            )],
+        )
+        .unwrap();
+    world.entity_mut(host).insert((skin, buf, player));
+
+    // Tick 1 evaluates (uro_tick 0 -> eval); capture checkpoint AND verify fixed_checkpoint_entities
+    // includes MeshSkin3d joints j0 & j1 even with NO AnimationTargetEntities (P1-1)!
+    app.step_fixed_simulation(STEP).unwrap();
+    let mut scope = Vec::new();
+    app.fixed_checkpoint_entities(&mut scope);
+    assert!(
+        scope.contains(&j0) && scope.contains(&j1),
+        "AnimationGraphPlayer::related() must export MeshSkin3d joints for rollback spatial capture: scope={scope:?}"
+    );
+    let expected_j0 = *app.world().get::<Transform>(j0).unwrap();
+    let expected_j1 = *app.world().get::<Transform>(j1).unwrap();
+    // Capture spatial Transforms over `scope` (mirroring nara_net::RollbackWorldRunner).
+    let saved_transforms: Vec<(Entity, Transform)> = scope
+        .iter()
+        .filter_map(|&e| Some((e, *app.world().get::<Transform>(e)?)))
+        .collect();
+    let cp = app.capture_fixed_timeline().unwrap();
+    let cp_digest = fixed_checkpoint_bytes(&app);
+
+    // Verify P2-3: swapping anonymous SkeletalClipAsset notify binding changes digest!
+    let mut alt_digest_world = app
+        .world()
+        .get::<AnimationGraphPlayer>(host)
+        .unwrap()
+        .clone();
+    alt_digest_world
+        .set_skeletal_notify_windows(
+            clip_b,
+            vec![AnimNotifyStateWindow::new(
+                "w",
+                Duration::from_millis(10),
+                Duration::from_millis(50),
+            )],
+        )
+        .unwrap();
+    let mut alt_bytes = FixedBytes::new(&|_| None);
+    use nara_app::FixedCheckpoint;
+    alt_digest_world.encode(app.world(), host, &mut alt_bytes);
+    let mut orig_bytes = FixedBytes::new(&|_| None);
+    app.world()
+        .get::<AnimationGraphPlayer>(host)
+        .unwrap()
+        .encode(app.world(), host, &mut orig_bytes);
+    assert_ne!(
+        orig_bytes.finish(),
+        alt_bytes.finish(),
+        "anonymous SkeletalClipAsset notify bindings must have distinct checkpoint digests"
+    );
+
+    // Advance 4 ticks so j0 and j1 move to a future pose, AND mutate SkinPoseBuffer3d root (P2-2).
+    for _ in 0..4 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SkinPoseBuffer3d>(host)
+        .unwrap()
+        .pose_mut()
+        .set_root(Affine3A::from_translation(Vec3::new(99.0, 0.0, 0.0)));
+    assert_ne!(*app.world().get::<Transform>(j0).unwrap(), expected_j0);
+
+    // Rollback to tick 1 (restoring both FixedCheckpoint timeline & scoped spatial Transforms)
+    // -> BOTH j0/j1 ECS transforms AND SkinPoseBuffer3d root MUST restore cleanly, even when
+    // the very next tick is a URO skipped tick!
+    app.restore_fixed_timeline(&cp).unwrap();
+    for &(e, tf) in &saved_transforms {
+        *app.world_mut().unwrap().get_mut::<Transform>(e).unwrap() = tf;
+    }
+    assert_eq!(fixed_checkpoint_bytes(&app), cp_digest);
+    assert_eq!(*app.world().get::<Transform>(j0).unwrap(), expected_j0);
+    assert_eq!(*app.world().get::<Transform>(j1).unwrap(), expected_j1);
+    assert_eq!(
+        app.world()
+            .get::<SkinPoseBuffer3d>(host)
+            .unwrap()
+            .pose()
+            .root(),
+        Affine3A::IDENTITY
+    );
+    app.step_fixed_simulation(STEP).unwrap();
+    assert_eq!(*app.world().get::<Transform>(j0).unwrap(), expected_j0);
+    assert_eq!(*app.world().get::<Transform>(j1).unwrap(), expected_j1);
+}
+
+#[test]
+fn p1_04_direct_clip_sync_group_fires_exit_time_for_property_and_skeletal() {
+    // 1) Property direct Clip bound to a Named Sync Group with exit_time = 0.5 on 1.0s clip.
+    let mut app = build_app();
+    let clip_a = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_secs(1),
+            PropertyPlaybackMode::Loop,
+            Vec3::ZERO,
+            Vec3::X,
+        ),
+    )
+    .unwrap();
+    let clip_b = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_secs(1),
+            PropertyPlaybackMode::Loop,
+            Vec3::Y,
+            Vec3::Y,
+        ),
+    )
+    .unwrap();
+    let machine = AnimationNode::StateMachine(StateMachineNode {
+        initial: 0,
+        states: vec![
+            AnimationState::new("a", ClipNode::new(clip_a).into()),
+            AnimationState::new("b", ClipNode::new(clip_b).into()),
+        ],
+        aliases: Vec::new(),
+        transitions: vec![StateTransition {
+            from: TransitionSource::State(0),
+            to: 1,
+            conditions: Vec::new(),
+            exit_time: Some(0.5),
+            crossfade: Duration::ZERO,
+        }],
+    });
+    let graph = AnimationGraph::new(machine, [])
+        .unwrap()
+        .with_state_sync_group(&[], "a", "loco", SyncGroupRole::Auto)
+        .unwrap();
+    let gh = add_asset(app.world_mut().unwrap(), graph).unwrap();
+    let e_prop = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(gh)))
+        .id();
+
+    for _ in 0..19 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    assert_eq!(
+        app.world()
+            .get::<AnimationGraphPlayer>(e_prop)
+            .unwrap()
+            .current_state(),
+        Some("a")
+    );
+    // Tick 20 reaches 500ms (0.5 cycles) -> MUST transition to "b"!
+    app.step_fixed_simulation(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<AnimationGraphPlayer>(e_prop)
+            .unwrap()
+            .current_state(),
+        Some("b")
+    );
+
+    // 2) Skeletal direct Clip bound to a Named Sync Group with exit_time = 0.5 on 0.5s clip.
+    let skel =
+        Arc::new(SkeletonAsset::new(vec![joint("root", None, Transform::IDENTITY)]).unwrap());
+    let frames: Vec<Vec<prepose::Transform>> =
+        (0..5).map(|_| vec![prepose::Transform::IDENTITY]).collect();
+    let sclip_a = add_asset(
+        app.world_mut().unwrap(),
+        SkeletalClipAsset::from_bytes(build_pclip_bytes(&frames, 10, true, None, None, &[]))
+            .unwrap(),
+    )
+    .unwrap();
+    let sclip_b = add_asset(
+        app.world_mut().unwrap(),
+        SkeletalClipAsset::from_bytes(build_pclip_bytes(&frames, 10, true, None, None, &[]))
+            .unwrap(),
+    )
+    .unwrap();
+    let smachine = AnimationNode::StateMachine(StateMachineNode {
+        initial: 0,
+        states: vec![
+            AnimationState::new("sa", ClipNode::skeletal(sclip_a).into()),
+            AnimationState::new("sb", ClipNode::skeletal(sclip_b).into()),
+        ],
+        aliases: Vec::new(),
+        transitions: vec![StateTransition {
+            from: TransitionSource::State(0),
+            to: 1,
+            conditions: Vec::new(),
+            exit_time: Some(0.5),
+            crossfade: Duration::ZERO,
+        }],
+    });
+    let sgraph = AnimationGraph::new_skeletal(smachine, [])
+        .unwrap()
+        .with_state_sync_group(&[], "sa", "sk_loco", SyncGroupRole::Auto)
+        .unwrap();
+    let sgh = add_asset(app.world_mut().unwrap(), sgraph).unwrap();
+    let world = app.world_mut().unwrap();
+    let e_skel = world.spawn(Transform::IDENTITY).id();
+    let j0 = world.spawn((Transform::IDENTITY, ChildOf(e_skel))).id();
+    let skin = MeshSkin3d::new(skel, vec![j0]).unwrap();
+    world
+        .entity_mut(e_skel)
+        .insert((skin, AnimationGraphPlayer::new(sgh)));
+
+    // 0.5s clip * 0.5 exit_time = 250ms = 10 ticks of 25ms.
+    for _ in 0..9 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    assert_eq!(
+        app.world()
+            .get::<AnimationGraphPlayer>(e_skel)
+            .unwrap()
+            .current_state(),
+        Some("sa")
+    );
+    app.step_fixed_simulation(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<AnimationGraphPlayer>(e_skel)
+            .unwrap()
+            .current_state(),
+        Some("sb")
+    );
+}
+
+#[test]
+fn p1_05_cross_layer_sync_group_honors_explicit_leader_and_never_double_advances_split_spans() {
+    let mut app = build_app();
+    // Base layer (visited FIRST!) is a Follower state machine (1.0s clip) with an exit_time = 0.25
+    // that splits a 100ms tick cleanly in half at 50ms when driven by the 0.5s Leader!
+    let slow_clip = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_secs(1),
+            PropertyPlaybackMode::Loop,
+            Vec3::ZERO,
+            Vec3::X,
+        ),
+    )
+    .unwrap();
+    let fast_clip = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_millis(500),
+            PropertyPlaybackMode::Loop,
+            Vec3::ZERO,
+            Vec3::Y,
+        ),
+    )
+    .unwrap();
+
+    // Two nested branches where State 0 (`Follower`, 1.0s, with an internal mid-tick transition
+    // splitting `[0, 100ms]` into `[0, 50ms]` + `[50ms, 100ms]`) is visited BEFORE State 1
+    // (`Leader`, 0.5s, evaluating full `[0, 100ms]`). Exercises both traversal-order Leader
+    // election and overlapping split spans without double-advancement!
+    let inner_follower = AnimationNode::StateMachine(StateMachineNode {
+        initial: 0,
+        states: vec![
+            AnimationState::new("sub_a", ClipNode::new(slow_clip).into()),
+            AnimationState::new("sub_b", ClipNode::new(slow_clip).into()),
+        ],
+        aliases: Vec::new(),
+        transitions: vec![StateTransition {
+            from: TransitionSource::State(0),
+            to: 1,
+            conditions: Vec::new(),
+            exit_time: Some(0.1), // 0.1 * 0.5s = 50ms -> splits 100ms tick into [0,50ms] + [50ms,100ms]!
+            crossfade: Duration::ZERO,
+        }],
+    });
+    let outer = AnimationNode::StateMachine(StateMachineNode {
+        initial: 0,
+        states: vec![
+            AnimationState::new("follower_branch", inner_follower),
+            AnimationState::new("leader_branch", ClipNode::new(fast_clip).into()),
+        ],
+        aliases: Vec::new(),
+        transitions: Vec::new(),
+    });
+    let graph = AnimationGraph::new(outer, [])
+        .unwrap()
+        .with_state_sync_group(
+            &["follower_branch"],
+            "sub_a",
+            "sync_g",
+            SyncGroupRole::Follower,
+        )
+        .unwrap()
+        .with_state_sync_group(
+            &["follower_branch"],
+            "sub_b",
+            "sync_g",
+            SyncGroupRole::Follower,
+        )
+        .unwrap()
+        .with_state_sync_group(&[], "leader_branch", "sync_g", SyncGroupRole::Leader)
+        .unwrap();
+    let gh = add_asset(app.world_mut().unwrap(), graph).unwrap();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(gh)))
+        .id();
+
+    // Start crossfade from follower_branch (1.0s Follower, visited FIRST!) to leader_branch (0.5s Leader, visited SECOND!)
+    // over 200ms, then step ONE 100ms tick!
+    // Expected:
+    // - Explicit Leader (0.5s) MUST win even though Follower (1.0s) is visited first!
+    // - follower_branch splits [0, 100ms] at 50ms (0.1 cycles of 0.5s!) into sub_a [0,50ms] + sub_b [50,100ms].
+    // - leader_branch evaluates [0, 100ms].
+    // - Total sync_group_cycles MUST be EXACTLY 100ms / 500ms = 0.2 (NEVER 0.4 from double advancement, and NEVER 0.1 from Follower period!).
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .cross_fade_state("root", "leader_branch", Duration::from_millis(200))
+        .unwrap();
+    app.step_fixed_simulation(Duration::from_millis(100))
+        .unwrap();
+
+    let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+    let cycles = player.sync_group_cycles("sync_g").unwrap();
+    assert!(
+        (cycles - 0.2).abs() < 1e-6,
+        "expected exact 0.2 cycles (0.5s explicit Leader, zero double-advance across split spans), got {cycles}"
+    );
+    assert_eq!(
+        player.machine("follower_branch").unwrap().current_state(),
+        Some("sub_b"),
+        "nested Follower sub_a should have split the 100ms tick at 50ms using Leader's 0.5s period"
+    );
+}
+
+#[test]
+fn p1_06_uro_never_swallows_inertialize_cut_and_tracks_accumulated_delta() {
+    let mut app = build_app();
+    // Moving clip A (0 -> 4m over 1s => 4 m/s velocity) and stationary clip B (at x = 10m).
+    let clip_a = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_secs(1),
+            PropertyPlaybackMode::Loop,
+            Vec3::ZERO,
+            Vec3::new(4.0, 0.0, 0.0),
+        ),
+    )
+    .unwrap();
+    let clip_b = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_secs(1),
+            PropertyPlaybackMode::Loop,
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+        ),
+    )
+    .unwrap();
+    let graph = AnimationGraph::new(
+        AnimationNode::StateMachine(StateMachineNode {
+            initial: 0,
+            states: vec![
+                AnimationState::new("a", ClipNode::new(clip_a).into()),
+                AnimationState::new("b", ClipNode::new(clip_b).into()),
+            ],
+            aliases: Vec::new(),
+            transitions: Vec::new(),
+        }),
+        [],
+    )
+    .unwrap();
+    let gh = add_asset(app.world_mut().unwrap(), graph).unwrap();
+
+    let mut player = AnimationGraphPlayer::new(gh);
+    player.set_update_cadence(AnimationUpdateCadence::every(4));
+    player
+        .set_transition_blend_mode(TransitionBlendMode::Inertialize {
+            halflife_secs: 0.15,
+        })
+        .unwrap();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform::IDENTITY, player))
+        .id();
+
+    // Tick 1 (uro_tick 0): evaluated. Tick 2 (uro_tick 1): skipped.
+    app.step_fixed_simulation(STEP).unwrap();
+    app.step_fixed_simulation(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<AnimationGraphPlayer>(entity)
+            .unwrap()
+            .uro_skipped_pose_evals(),
+        1
+    );
+
+    // Trigger inertialize_state on Tick 3 (uro_tick 2 -> would normally be SKIPPED by every(4)!).
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .inertialize_state("root", "b", 0.15)
+        .unwrap();
+    app.step_fixed_simulation(STEP).unwrap();
+
+    let p = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+    assert!(
+        p.is_inertializing(),
+        "URO skipped tick must NOT swallow inertialize_state cut!"
+    );
+    let x_after_cut = app.world().get::<Transform>(entity).unwrap().translation.x;
+    assert!(
+        x_after_cut > 0.05 && x_after_cut < 6.0,
+        "inertializer must smoothly bridge gap on cut tick instead of popping to 10.0, got {x_after_cut}"
+    );
+
+    // Now test consecutive URO skipped ticks under VARIABLE dt (P2-6: InvalidFixedDt handling)
+    // AND verify triggering a second cut right after skipped ticks does NOT panic on skipped_ticks > 0!
+    app.step_fixed_simulation(Duration::from_millis(10))
+        .unwrap(); // skipped tick (dt=10ms)
+    app.step_fixed_simulation(Duration::from_millis(30))
+        .unwrap(); // skipped tick (dt=30ms != 10ms -> InvalidFixedDt fallback)
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .inertialize_state("root", "a", 0.15)
+        .unwrap();
+    app.step_fixed_simulation(STEP).unwrap();
+    assert!(
+        app.world()
+            .get::<AnimationGraphPlayer>(entity)
+            .unwrap()
+            .is_inertializing()
+    );
+}
+
+#[test]
+fn p1_07_notify_windows_cover_first_frame_multi_loop_pingpong_influence_order_and_replacement() {
+    let mut app = build_app();
+    let collect_at = |app: &App, tick_index: u64| -> Vec<AnimNotifyStateEvent> {
+        app.world()
+            .resource::<FixedEventLog<FixedMessage<AnimNotifyStateEvent>>>()
+            .at(tick_index)
+            .iter()
+            .map(|msg| msg.0.clone())
+            .collect()
+    };
+
+    // 1) First-frame full crossing [5ms, 15ms) on 25ms tick 1 + out-of-order registration chronological sort!
+    let clip_once = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_millis(100),
+            PropertyPlaybackMode::Once,
+            Vec3::ZERO,
+            Vec3::X,
+        ),
+    )
+    .unwrap();
+    let g_once = AnimationGraph::new(ClipNode::new(clip_once).into(), []).unwrap();
+    let gh_once = add_asset(app.world_mut().unwrap(), g_once).unwrap();
+    let mut p_once = AnimationGraphPlayer::new(gh_once);
+    // Register later window BEFORE earlier window to verify chronological sorting (P2-5)!
+    p_once
+        .set_notify_windows(
+            clip_once,
+            vec![
+                AnimNotifyStateWindow::new(
+                    "second",
+                    Duration::from_millis(18),
+                    Duration::from_millis(22),
+                ),
+                AnimNotifyStateWindow::new(
+                    "first",
+                    Duration::from_millis(5),
+                    Duration::from_millis(15),
+                ),
+            ],
+        )
+        .unwrap();
+    let e_once = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform::IDENTITY, p_once))
+        .id();
+
+    // 2) Multi-loop (>2 cycles in one tick): 10ms clip, window [2ms, 5ms), single 25ms tick -> 3 Begins & 2 Ends (active on 3rd? 25ms -> 2.5 cycles -> 3 Begins + 3 Ends)!
+    let clip_loop = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_millis(10),
+            PropertyPlaybackMode::Loop,
+            Vec3::ZERO,
+            Vec3::X,
+        ),
+    )
+    .unwrap();
+    let g_loop = AnimationGraph::new(ClipNode::new(clip_loop).into(), []).unwrap();
+    let gh_loop = add_asset(app.world_mut().unwrap(), g_loop).unwrap();
+    let mut p_loop = AnimationGraphPlayer::new(gh_loop);
+    p_loop
+        .set_notify_windows(
+            clip_loop,
+            vec![AnimNotifyStateWindow::new(
+                "spin",
+                Duration::from_millis(2),
+                Duration::from_millis(5),
+            )],
+        )
+        .unwrap();
+    let e_loop = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform::IDENTITY, p_loop))
+        .id();
+
+    // 3) PingPong reverse crossing: 100ms clip, window [30ms, 60ms).
+    let clip_pp = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_millis(100),
+            PropertyPlaybackMode::PingPong,
+            Vec3::ZERO,
+            Vec3::X,
+        ),
+    )
+    .unwrap();
+    let g_pp = AnimationGraph::new(ClipNode::new(clip_pp).into(), []).unwrap();
+    let gh_pp = add_asset(app.world_mut().unwrap(), g_pp).unwrap();
+    let mut p_pp = AnimationGraphPlayer::new(gh_pp);
+    p_pp.set_notify_windows(
+        clip_pp,
+        vec![AnimNotifyStateWindow::new(
+            "pong",
+            Duration::from_millis(30),
+            Duration::from_millis(60),
+        )],
+    )
+    .unwrap();
+    let e_pp = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform::IDENTITY, p_pp))
+        .id();
+
+    // 4) Live replacement test (P2-4): clip with active window "A" replaced by "B" mid-window!
+    let clip_rep = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_millis(200),
+            PropertyPlaybackMode::Loop,
+            Vec3::ZERO,
+            Vec3::X,
+        ),
+    )
+    .unwrap();
+    let g_rep = AnimationGraph::new(ClipNode::new(clip_rep).into(), []).unwrap();
+    let gh_rep = add_asset(app.world_mut().unwrap(), g_rep).unwrap();
+    let mut p_rep = AnimationGraphPlayer::new(gh_rep);
+    p_rep
+        .set_notify_windows(
+            clip_rep,
+            vec![
+                AnimNotifyStateWindow::new(
+                    "win_a",
+                    Duration::from_millis(0),
+                    Duration::from_millis(100),
+                ),
+                AnimNotifyStateWindow::new(
+                    "win_extra",
+                    Duration::from_millis(0),
+                    Duration::from_millis(100),
+                ),
+            ],
+        )
+        .unwrap();
+    let e_rep = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform::IDENTITY, p_rep))
+        .id();
+
+    // Tick 1 (25ms)
+    app.step_fixed_simulation(STEP).unwrap();
+    let t1 = collect_at(&app, 1);
+
+    // Check 1: first-frame full crossings in strict chronological order!
+    let once_ev: Vec<(&str, AnimNotifyStatePhase)> = t1
+        .iter()
+        .filter(|e| e.entity == e_once)
+        .map(|e| (e.name.as_str(), e.phase))
+        .collect();
+    assert_eq!(
+        once_ev,
+        vec![
+            ("first", AnimNotifyStatePhase::Begin),
+            ("first", AnimNotifyStatePhase::End),
+            ("second", AnimNotifyStatePhase::Begin),
+            ("second", AnimNotifyStatePhase::End),
+        ],
+        "first-frame full crossings must emit in chronological order"
+    );
+
+    // Check 2: multi-loop 25ms over 10ms clip -> crosses [2,5) at cycles 0, 1, 2 (3 Begins + 3 Ends)!
+    let loop_ev: Vec<AnimNotifyStatePhase> = t1
+        .iter()
+        .filter(|e| e.entity == e_loop)
+        .map(|e| e.phase)
+        .collect();
+    assert_eq!(
+        loop_ev,
+        vec![
+            AnimNotifyStatePhase::Begin,
+            AnimNotifyStatePhase::End,
+            AnimNotifyStatePhase::Begin,
+            AnimNotifyStatePhase::End,
+            AnimNotifyStatePhase::Begin,
+            AnimNotifyStatePhase::End,
+        ],
+        "multi-loop single tick must emit all 3 cycles"
+    );
+
+    // Check 4: Replace windows on e_rep mid-window (shrink from 2 windows to 1 renamed "win_b")
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(e_rep)
+        .unwrap()
+        .set_notify_windows(
+            clip_rep,
+            vec![AnimNotifyStateWindow::new(
+                "win_b",
+                Duration::from_millis(0),
+                Duration::from_millis(100),
+            )],
+        )
+        .unwrap();
+    app.step_fixed_simulation(STEP).unwrap();
+    let t2 = collect_at(&app, 2);
+    let rep_ev: Vec<(&str, AnimNotifyStatePhase)> = t2
+        .iter()
+        .filter(|e| e.entity == e_rep)
+        .map(|e| (e.name.as_str(), e.phase))
+        .collect();
+    assert_eq!(
+        rep_ev,
+        vec![
+            ("win_a", AnimNotifyStatePhase::End),
+            ("win_extra", AnimNotifyStatePhase::End),
+            ("win_b", AnimNotifyStatePhase::Begin),
+        ],
+        "replacing/shrinking windows mid-window must cleanly End old windows and Begin replacement"
+    );
+
+    // Check 3: Advance e_pp into PingPong reverse leg (currently at 50ms -> step 70ms to 120ms=phase 80ms,
+    // then step 60ms to 180ms=phase 20ms crossing [30ms, 60ms) IN REVERSE!).
+    app.step_fixed_simulation(Duration::from_millis(70))
+        .unwrap(); // t=120ms (reverse at 80ms)
+    app.step_fixed_simulation(Duration::from_millis(60))
+        .unwrap(); // t=180ms (reverse 80ms -> 20ms)
+    let t4 = collect_at(&app, 4);
+    let pp_ev: Vec<(AnimNotifyStatePhase, Duration)> = t4
+        .iter()
+        .filter(|e| e.entity == e_pp)
+        .map(|e| (e.phase, e.clip_time))
+        .collect();
+    assert_eq!(
+        pp_ev,
+        vec![
+            (AnimNotifyStatePhase::Begin, Duration::from_millis(60)),
+            (AnimNotifyStatePhase::End, Duration::from_millis(30)),
+        ],
+        "PingPong reverse crossing must Begin at win.end and End at win.start"
+    );
+
+    // Check 5 (P2-5): Crossing-time Influence::at evaluation on a fading-out clip whose weight
+    // drops to 0.0 by span.end!
+    let clip_fade_out = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_millis(200),
+            PropertyPlaybackMode::Once,
+            Vec3::ZERO,
+            Vec3::X,
+        ),
+    )
+    .unwrap();
+    let clip_fade_in = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_millis(200),
+            PropertyPlaybackMode::Once,
+            Vec3::Y,
+            Vec3::Y,
+        ),
+    )
+    .unwrap();
+    let fade_graph = AnimationGraph::new(
+        AnimationNode::StateMachine(StateMachineNode {
+            initial: 0,
+            states: vec![
+                AnimationState::new("out", ClipNode::new(clip_fade_out).into()),
+                AnimationState::new("in", ClipNode::new(clip_fade_in).into()),
+            ],
+            aliases: Vec::new(),
+            transitions: Vec::new(),
+        }),
+        [],
+    )
+    .unwrap();
+    let fgh = add_asset(app.world_mut().unwrap(), fade_graph).unwrap();
+    let mut p_fade = AnimationGraphPlayer::new(fgh);
+    p_fade.set_marker_threshold(0.5).unwrap();
+    p_fade
+        .set_notify_windows(
+            clip_fade_out,
+            vec![AnimNotifyStateWindow::new(
+                "early_hit",
+                Duration::from_millis(10),
+                Duration::from_millis(30),
+            )],
+        )
+        .unwrap();
+    let e_fade = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform::IDENTITY, p_fade))
+        .id();
+    // Crossfade out -> in over 100ms in ONE 100ms tick: at t=10ms weight=0.9 >= 0.5, at t=100ms weight=0.0!
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(e_fade)
+        .unwrap()
+        .cross_fade_state("root", "in", Duration::from_millis(100))
+        .unwrap();
+    app.step_fixed_simulation(Duration::from_millis(100))
+        .unwrap();
+    let t5 = collect_at(&app, 5);
+    let fade_ev: Vec<AnimNotifyStatePhase> = t5
+        .iter()
+        .filter(|e| e.entity == e_fade)
+        .map(|e| e.phase)
+        .collect();
+    assert_eq!(
+        fade_ev,
+        vec![AnimNotifyStatePhase::Begin, AnimNotifyStatePhase::End],
+        "crossing-time Influence::at must emit window crossed while weight >= threshold even if end weight is 0"
+    );
+}
+
+#[test]
+fn p1_08_09_skeletal_root_motion_honors_node_modes_parent_frame_and_planar_projection() {
+    let mut app = build_app();
+    let skel =
+        Arc::new(SkeletonAsset::new(vec![joint("root", None, Transform::IDENTITY)]).unwrap());
+    // NON-LOOPING 5-frame clip at 10fps -> duration = (5 - 1) / 10 = 0.4s.
+    // Root moves linearly from (0, 0, 0) to (4, 2, 0) AND pitches around X by 0.4 rad + yaws around Y by 0.8 rad!
+    let frames: Vec<Vec<prepose::Transform>> =
+        (0..5).map(|_| vec![prepose::Transform::IDENTITY]).collect();
+    let rm_frames: Vec<(Vec3, Quat)> = (0..5)
+        .map(|f| {
+            let u = f as f32 / 4.0;
+            (
+                Vec3::new(4.0 * u, 2.0 * u, 0.0),
+                (Quat::from_rotation_y(0.8 * u) * Quat::from_rotation_x(0.4 * u)).normalize(),
+            )
+        })
+        .collect();
+    let non_loop_clip = add_asset(
+        app.world_mut().unwrap(),
+        SkeletalClipAsset::from_bytes(build_pclip_bytes(
+            &frames,
+            10,
+            false, // NON-looping file header!
+            None,
+            Some(((Vec3::ZERO, Quat::IDENTITY), rm_frames)),
+            &[],
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1) Non-looping PCLIP overridden to Loop mode MUST keep emitting root motion past 0.4s!
+    let loop_graph = AnimationGraph::new_skeletal(
+        ClipNode::skeletal(non_loop_clip)
+            .with_mode(PropertyPlaybackMode::Loop)
+            .into(),
+        [],
+    )
+    .unwrap();
+    let lgh = add_asset(app.world_mut().unwrap(), loop_graph).unwrap();
+    let e_loop = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform::IDENTITY,
+            RootMotion3d::new(None),
+            AnimationGraphPlayer::new(lgh),
+        ))
+        .id();
+    // Advance 0.5s (1.25 cycles) in 0.1s steps; 5th step (0.4 -> 0.5s) MUST still emit nonzero root motion!
+    for _ in 0..5 {
+        app.step_fixed_simulation(Duration::from_millis(100))
+            .unwrap();
+    }
+    let rm_cycle2 = app.world().get::<RootMotion3d>(e_loop).unwrap().delta();
+    assert!(
+        rm_cycle2.translation.x > 0.5,
+        "non-looping PCLIP forced to Loop must continue generating root motion past cycle 1, got {:?}",
+        rm_cycle2.translation
+    );
+
+    // 2) Non-looping PCLIP overridden to PingPong mode MUST reverse root motion on return leg!
+    let pp_graph = AnimationGraph::new_skeletal(
+        ClipNode::skeletal(non_loop_clip)
+            .with_mode(PropertyPlaybackMode::PingPong)
+            .into(),
+        [],
+    )
+    .unwrap();
+    let pgh = add_asset(app.world_mut().unwrap(), pp_graph).unwrap();
+    let e_pp = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform::IDENTITY,
+            RootMotion3d::new(None),
+            AnimationGraphPlayer::new(pgh),
+        ))
+        .id();
+    // Advance 0.4s (end of forward leg), then 0.2s into reverse leg -> negative X displacement!
+    app.step_fixed_simulation(Duration::from_millis(400))
+        .unwrap();
+    let fwd = app.world().get::<RootMotion3d>(e_pp).unwrap().delta();
+    assert!(fwd.translation.x > 3.5);
+    app.step_fixed_simulation(Duration::from_millis(200))
+        .unwrap();
+    let rev = app.world().get::<RootMotion3d>(e_pp).unwrap().delta();
+    assert!(
+        rev.translation.x < -0.5,
+        "PingPong return leg must emit reverse root displacement, got {:?}",
+        rev.translation
+    );
+
+    // 3) Descendant root under rotated (+90 deg Y) + scaled (2x) parent AND PlanarXZAndYaw!
+    let root_uuid = EntityUuid::try_random().unwrap();
+    let planar_graph =
+        AnimationGraph::new_skeletal(ClipNode::skeletal(non_loop_clip).into(), []).unwrap();
+    let plgh = add_asset(app.world_mut().unwrap(), planar_graph).unwrap();
+    let world = app.world_mut().unwrap();
+    let owner = world.spawn(Transform::IDENTITY).id();
+    let rig_parent = world
+        .spawn((
+            Transform::from_rotation(Quat::from_rotation_y(FRAC_PI_2)).with_scale(Vec3::splat(2.0)),
+            ChildOf(owner),
+        ))
+        .id();
+    let rig_root = world.spawn((Transform::IDENTITY, ChildOf(rig_parent))).id();
+    let skin = MeshSkin3d::new(skel, vec![rig_root]).unwrap();
+    world.entity_mut(owner).insert((
+        skin,
+        AnimationTargetEntities::new([(root_uuid, rig_root)].into()),
+        RootMotion3d::new(Some(root_uuid)).with_mode(RootMotionMode::PlanarXZAndYaw),
+        AnimationGraphPlayer::new(plgh),
+    ));
+
+    app.step_fixed_simulation(Duration::from_millis(200))
+        .unwrap();
+    let rm = app.world().get::<RootMotion3d>(owner).unwrap().delta();
+    // Authored +X (2.0m at t=0.2s) rotated +90 deg Y -> -Z, scaled 2x -> z ≈ -4.0, y == 0!
+    assert!(
+        rm.translation.y.abs() < 1e-4,
+        "PlanarXZAndYaw must project out Y translation: {:?}",
+        rm.translation
+    );
+    assert!(
+        (rm.translation.z + 4.0).abs() < 0.1 && rm.translation.x.abs() < 0.1,
+        "ParentFrame (+90° Y, 2x scale) must rotate/scale skeletal root motion to -4 Z: {:?}",
+        rm.translation
+    );
+    // Planar rotation must be pure Y yaw (no X/Z tilt in delta), while vertical residual bob
+    // is preserved in rig_root local transform!
+    assert!(
+        rm.rotation.x.abs() < 1e-4 && rm.rotation.z.abs() < 1e-4 && rm.rotation.y.abs() > 0.1,
+        "PlanarXZAndYaw delta rotation must be pure yaw: {:?}",
+        rm.rotation
+    );
+    let root_visual_y = app
+        .world()
+        .get::<Transform>(rig_root)
+        .unwrap()
+        .translation
+        .y;
+    assert!(
+        root_visual_y.abs() > 0.2,
+        "PlanarXZAndYaw must preserve vertical bob residual on visual root joint, got y={root_visual_y}"
+    );
+}
+
+#[test]
+fn p1_10_skeletal_layers_apply_bone_mask_rest_blend_additive_reference_and_clear_on_exit() {
+    let mut app = build_app();
+    let skel = Arc::new(
+        SkeletonAsset::new(vec![
+            joint(
+                "hips",
+                None,
+                Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            ),
+            joint("arm", Some(0), Transform::from_translation(Vec3::Y)),
+        ])
+        .unwrap(),
+    );
+    let hips_uuid = EntityUuid::try_random().unwrap();
+    let arm_uuid = EntityUuid::try_random().unwrap();
+
+    // Base skeletal clip: hips at x=1, arm rot Z=0.2, scalar=0.2, root motion +1.0 X
+    let base_frames: Vec<Vec<prepose::Transform>> = (0..5)
+        .map(|_| {
+            vec![
+                prepose::Transform::new(Vec3::new(1.0, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+                prepose::Transform::new(Vec3::Y, Quat::from_rotation_z(0.2), Vec3::ONE),
+            ]
+        })
+        .collect();
+    let base_rm: Vec<(Vec3, Quat)> = (0..5)
+        .map(|f| (Vec3::new(f as f32 * 0.25, 0.0, 0.0), Quat::IDENTITY))
+        .collect();
+    let base_clip = add_asset(
+        app.world_mut().unwrap(),
+        SkeletalClipAsset::from_bytes(build_pclip_bytes(
+            &base_frames,
+            10,
+            false,
+            None,
+            Some(((Vec3::ZERO, Quat::IDENTITY), base_rm)),
+            &[vec![0.2; 5]],
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Upper override clip: hips at x=99, arm rot Z=1.2, scalar=0.9, root motion +50.0 X
+    let upper_frames: Vec<Vec<prepose::Transform>> = (0..5)
+        .map(|_| {
+            vec![
+                prepose::Transform::new(Vec3::new(99.0, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+                prepose::Transform::new(Vec3::Y, Quat::from_rotation_z(1.2), Vec3::ONE),
+            ]
+        })
+        .collect();
+    let upper_rm: Vec<(Vec3, Quat)> = (0..5)
+        .map(|f| (Vec3::new(f as f32 * 12.5, 0.0, 0.0), Quat::IDENTITY))
+        .collect();
+    let upper_clip = add_asset(
+        app.world_mut().unwrap(),
+        SkeletalClipAsset::from_bytes(build_pclip_bytes(
+            &upper_frames,
+            10,
+            false,
+            None,
+            Some(((Vec3::ZERO, Quat::IDENTITY), upper_rm)),
+            &[vec![0.9; 5]],
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1) BoneMask ONLY allows `arm_uuid` (excludes `hips_uuid` and root motion!).
+    let mask = BoneMask::new([arm_uuid]);
+    let masked_graph = AnimationGraph::new_skeletal(
+        AnimationNode::AddLayer(AddLayerNode {
+            base: Box::new(ClipNode::skeletal(base_clip).into()),
+            layer: Box::new(ClipNode::skeletal(upper_clip).into()),
+            mask: Some(mask),
+            mode: LayerMode::Override,
+            weight: LayerWeight::Constant(1.0),
+        }),
+        [],
+    )
+    .unwrap();
+    let mgh = add_asset(app.world_mut().unwrap(), masked_graph).unwrap();
+    let world = app.world_mut().unwrap();
+    let host = world.spawn(Transform::IDENTITY).id();
+    let j_hips = world
+        .spawn((Transform::from_translation(Vec3::Y), ChildOf(host)))
+        .id();
+    let j_arm = world
+        .spawn((Transform::from_translation(Vec3::Y), ChildOf(j_hips)))
+        .id();
+    let skin = MeshSkin3d::new(skel.clone(), vec![j_hips, j_arm]).unwrap();
+    world.entity_mut(host).insert((
+        skin,
+        AnimationTargetEntities::new([(hips_uuid, j_hips), (arm_uuid, j_arm)].into()),
+        RootMotion3d::new(Some(hips_uuid)),
+        AnimationGraphPlayer::new(mgh),
+    ));
+    app.step_fixed_simulation(Duration::from_millis(100))
+        .unwrap();
+    // Hips MUST remain at base x=1.0 (NOT overwritten to 99.0), arm MUST be 1.2 rad,
+    // scalar (owner mask=0) MUST stay 0.2, and masked upper root motion MUST NOT override base +0.25!
+    assert!((app.world().get::<Transform>(j_hips).unwrap().translation.x - 1.0).abs() < 1e-3);
+    assert!(
+        app.world()
+            .get::<Transform>(j_arm)
+            .unwrap()
+            .orientation()
+            .angle_between(Quat::from_rotation_z(1.2))
+            < 1e-3
+    );
+    assert!(
+        (app.world()
+            .get::<AnimationGraphPlayer>(host)
+            .unwrap()
+            .skeletal_scalars()[0]
+            - 0.2)
+            .abs()
+            < 1e-4
+    );
+    let rm = app.world().get::<RootMotion3d>(host).unwrap().delta();
+    assert!(
+        (rm.translation.x - 0.25).abs() < 1e-2,
+        "masked upper layer root motion leaked past BoneMask: {:?}",
+        rm.translation
+    );
+
+    // 2) Missing base skeletal pose blends from real MeshSkin3d rest pose at weight=0.1 (never snapping to 1.0!).
+    let prop_clip = add_asset(
+        app.world_mut().unwrap(),
+        linear_vec3_clip(
+            Duration::from_secs(1),
+            PropertyPlaybackMode::Once,
+            Vec3::ZERO,
+            Vec3::ZERO,
+        ),
+    )
+    .unwrap();
+    let no_base_graph = AnimationGraph::new_skeletal(
+        AnimationNode::AddLayer(AddLayerNode {
+            base: Box::new(ClipNode::property(prop_clip).into()),
+            layer: Box::new(ClipNode::skeletal(upper_clip).into()),
+            mask: None,
+            mode: LayerMode::Override,
+            weight: LayerWeight::Constant(0.1),
+        }),
+        [],
+    )
+    .unwrap();
+    let nbgh = add_asset(app.world_mut().unwrap(), no_base_graph).unwrap();
+    let world = app.world_mut().unwrap();
+    let host2 = world.spawn(Transform::IDENTITY).id();
+    let h2_hips = world
+        .spawn((Transform::from_translation(Vec3::Y), ChildOf(host2)))
+        .id();
+    let h2_arm = world
+        .spawn((Transform::from_translation(Vec3::Y), ChildOf(h2_hips)))
+        .id();
+    let skin2 = MeshSkin3d::new(skel.clone(), vec![h2_hips, h2_arm]).unwrap();
+    world
+        .entity_mut(host2)
+        .insert((skin2, AnimationGraphPlayer::new(nbgh)));
+    app.step_fixed_simulation(STEP).unwrap();
+    let hips_x = app.world().get::<Transform>(h2_hips).unwrap().translation.x;
+    assert!(
+        (hips_x - 9.9).abs() < 0.1,
+        "weight 0.1 layer over non-skeletal base should blend 10% from rest (0 -> 9.9), got {hips_x}"
+    );
+    // Also verify rest Y=1.0 came from MeshSkin3d::compiled_layout (NOT identity 0.0)!
+    assert!(
+        (app.world().get::<Transform>(h2_hips).unwrap().translation.y - 1.0).abs() < 1e-3,
+        "rest pose Y must come from MeshSkin3d compiled layout"
+    );
+
+    // 3) Skeletal LayerMode::Additive (P2-8): time-zero reference (t=0 changes nothing!), scale ratio
+    // (2 -> 3 yields 1.5x!), local right-multiply, AND leaving skeletal state clears scalars (P2-9)!
+    let add_frames = vec![
+        vec![
+            prepose::Transform::new(
+                Vec3::new(5.0, 0.0, 0.0),
+                Quat::from_rotation_x(0.4),
+                Vec3::splat(2.0),
+            ),
+            prepose::Transform::IDENTITY,
+        ],
+        vec![
+            prepose::Transform::new(
+                Vec3::new(7.0, 0.0, 0.0),
+                Quat::from_rotation_x(0.4) * Quat::from_rotation_y(0.5),
+                Vec3::splat(3.0),
+            ),
+            prepose::Transform::IDENTITY,
+        ],
+    ];
+    let add_clip = add_asset(
+        app.world_mut().unwrap(),
+        SkeletalClipAsset::from_bytes(build_pclip_bytes_with_scales(
+            &add_frames,
+            10,
+            false,
+            ScaleChannelMode::Animated,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let base_scaled = add_asset(
+        app.world_mut().unwrap(),
+        SkeletalClipAsset::from_bytes(build_pclip_bytes_with_scales(
+            &[
+                vec![
+                    prepose::Transform::new(
+                        Vec3::new(1.0, 0.0, 0.0),
+                        Quat::from_rotation_z(0.6),
+                        Vec3::splat(2.0),
+                    ),
+                    prepose::Transform::IDENTITY,
+                ],
+                vec![
+                    prepose::Transform::new(
+                        Vec3::new(1.0, 0.0, 0.0),
+                        Quat::from_rotation_z(0.6),
+                        Vec3::splat(2.0),
+                    ),
+                    prepose::Transform::IDENTITY,
+                ],
+            ],
+            10,
+            false,
+            ScaleChannelMode::Animated,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let add_graph = AnimationGraph::new_skeletal(
+        AnimationNode::StateMachine(StateMachineNode {
+            initial: 0,
+            states: vec![
+                AnimationState::new(
+                    "skeletal",
+                    AnimationNode::AddLayer(AddLayerNode {
+                        base: Box::new(ClipNode::skeletal(base_scaled).into()),
+                        layer: Box::new(ClipNode::skeletal(add_clip).into()),
+                        mask: None,
+                        mode: LayerMode::Additive,
+                        weight: LayerWeight::Constant(1.0),
+                    }),
+                ),
+                AnimationState::new("prop_only", ClipNode::property(prop_clip).into()),
+            ],
+            aliases: Vec::new(),
+            transitions: Vec::new(),
+        }),
+        [],
+    )
+    .unwrap();
+    let agh = add_asset(app.world_mut().unwrap(), add_graph).unwrap();
+    let world = app.world_mut().unwrap();
+    let host3 = world.spawn(Transform::IDENTITY).id();
+    let h3_hips = world.spawn((Transform::IDENTITY, ChildOf(host3))).id();
+    let h3_arm = world
+        .spawn((Transform::from_translation(Vec3::Y), ChildOf(h3_hips)))
+        .id();
+    let skin3 = MeshSkin3d::new(skel, vec![h3_hips, h3_arm]).unwrap();
+    world
+        .entity_mut(host3)
+        .insert((skin3, AnimationGraphPlayer::new(agh)));
+
+    // Step 100ms -> frame 1 of add_clip:
+    // trans: base(1) + (7 - 5) = 3.0
+    // scale: base(2) * (3 / 2) = 3.0 (ratio 1.5x!)
+    // rot: local right-multiply base(Rz(0.6)) * (Rx(0.4)^-1 * Rx(0.4) * Ry(0.5)) = Rz(0.6) * Ry(0.5)!
+    app.step_fixed_simulation(Duration::from_millis(100))
+        .unwrap();
+    let h3_tf = *app.world().get::<Transform>(h3_hips).unwrap();
+    assert!(
+        (h3_tf.translation.x - 3.0).abs() < 1e-3,
+        "additive trans: {:?}",
+        h3_tf.translation
+    );
+    assert!(
+        (h3_tf.scale.x - 3.0).abs() < 1e-3,
+        "additive scale ratio 2*(3/2)=3: {:?}",
+        h3_tf.scale
+    );
+    let expected_rot = (Quat::from_rotation_z(0.6) * Quat::from_rotation_y(0.5)).normalize();
+    assert!(
+        h3_tf.orientation().angle_between(expected_rot) < 1e-3,
+        "additive rotation must right-multiply in local space: actual={:?} expected={:?}",
+        h3_tf.orientation(),
+        expected_rot
+    );
+
+    // Verify P2-9: leaving skeletal state clears skeletal_scalars & skeletal inertializer!
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(host3)
+        .unwrap()
+        .travel_state("root", "prop_only")
+        .unwrap();
+    app.step_fixed_simulation(STEP).unwrap();
+    assert!(
+        app.world()
+            .get::<AnimationGraphPlayer>(host3)
+            .unwrap()
+            .skeletal_scalars()
+            .is_empty()
+    );
+}
+
+#[test]
+fn p1_11_motion_warp_traversal_never_double_accumulates_and_handles_rotated_parent() {
+    let mut app = build_app();
+    let world = app.world_mut().unwrap();
+    // Parent rotated +90° around Y and scaled 2x at world (10, 0, 0).
+    let parent = world
+        .spawn(
+            Transform::from_translation(Vec3::new(10.0, 0.0, 0.0))
+                .with_rotation(Quat::from_rotation_y(FRAC_PI_2))
+                .with_scale(Vec3::splat(2.0)),
+        )
+        .id();
+    // Unwarped local translation = (1, 0, 0) -> world = (10, 0, -2).
+    // Authored end world = (10, 0, -2); target world = (10, 0, -6).
+    let mut warp = MotionWarp3d::traversal(
+        0.0,
+        0.2,
+        Transform::from_translation(Vec3::new(10.0, 0.0, -2.0)),
+        Vec3::new(10.0, 0.0, -6.0),
+        0.0,
+    );
+    warp.current_time = 0.2;
+    let child = world
+        .spawn((
+            Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+            ChildOf(parent),
+            warp,
+        ))
+        .id();
+
+    // Run 6 frames WITHOUT overwriting child's Transform (simulating paused animation / URO skip):
+    // MUST stay pinned at world (10, 0, -6) (local (3, 0, 0)) — NEVER double-accumulating!
+    for _ in 0..6 {
+        app.update_with_delta(STEP).unwrap();
+        let ws = app
+            .world()
+            .get::<GlobalTransform>(child)
+            .unwrap()
+            .translation();
+        assert!(
+            ws.distance(Vec3::new(10.0, 0.0, -6.0)) < 1e-3,
+            "traversal MotionWarp drifted or mis-transformed under rotated parent: {ws:?}"
+        );
+    }
+    // Disable warp -> restores original unwarped local translation (1, 0, 0)!
+    app.world_mut()
+        .unwrap()
+        .get_mut::<MotionWarp3d>(child)
+        .unwrap()
+        .enabled = false;
+    app.update_with_delta(STEP).unwrap();
+    assert!(
+        app.world()
+            .get::<Transform>(child)
+            .unwrap()
+            .translation
+            .distance(Vec3::new(1.0, 0.0, 0.0))
+            < 1e-4
+    );
+}
+
+#[test]
+fn p1_12_anisotropic_two_bone_enforces_stretch_bounds_and_mirrored_local_hint() {
+    let mut app = build_app();
+    let world = app.world_mut().unwrap();
+
+    // 1) Anisotropic root scale (1, 4, 1) with max_stretch = 0.25 MUST clamp tip distance!
+    let root = world
+        .spawn(Transform::from_scale(Vec3::new(1.0, 4.0, 1.0)))
+        .id();
+    let mid = world
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(root)))
+        .id();
+    let tip = world
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(mid)))
+        .id();
+    let mut ik = TwoBoneIk3d::new(root, mid, tip, Vec3::new(0.0, 6.0, 0.0));
+    ik.max_stretch = 0.25;
+    ik.min_stretch = 0.05;
+    world.spawn(ik);
+
+    // 2) Mirrored root (-1, 1, 1) with LocalHint(Vec3::X) vs LocalHint(Vec3::NEG_X) (P2-15):
+    let m_root = world
+        .spawn(Transform::from_scale(Vec3::new(-1.0, 1.0, 1.0)))
+        .id();
+    let m_mid = world
+        .spawn((Transform::from_translation(Vec3::Y), ChildOf(m_root)))
+        .id();
+    let m_tip = world
+        .spawn((Transform::from_translation(Vec3::Y), ChildOf(m_mid)))
+        .id();
+    let mut m_ik = TwoBoneIk3d::new(m_root, m_mid, m_tip, Vec3::new(0.0, 1.0, 0.0));
+    m_ik.pole = Some(IkPole3d::LocalHint(Vec3::X)); // local +X maps to world -X under (-1, 1, 1)!
+    world.spawn(m_ik);
+
+    app.update_with_delta(STEP).unwrap();
+    let tip_dist = app
+        .world()
+        .get::<GlobalTransform>(tip)
+        .unwrap()
+        .translation()
+        .length();
+    // Outer reach along Y ellipse is <= ~4.5m -> 25% max_stretch MUST keep tip_dist < 1.5m (far below 6.0m)!
+    assert!(
+        tip_dist < 1.5,
+        "anisotropic TwoBoneIk3d ignored max_stretch=0.25, tip_dist={tip_dist}"
+    );
+    let m_elbow_x = app
+        .world()
+        .get::<GlobalTransform>(m_mid)
+        .unwrap()
+        .translation()
+        .x;
+    assert!(
+        m_elbow_x < -0.3,
+        "LocalHint(+X) under mirrored (-1,1,1) root should bend toward world -X, got elbow_x={m_elbow_x}"
+    );
+}
+
+#[test]
+fn p1_13_non_hips_humanoid_root_motion_preserves_scaled_delta_and_animated_unmapped_parent() {
+    let mut app = build_app();
+    let src_skel = Arc::new(
+        SkeletonAsset::new(vec![
+            joint("unmapped_parent", None, Transform::IDENTITY),
+            joint("spine", Some(0), Transform::from_translation(Vec3::Y)),
+            joint("arm", Some(1), Transform::from_translation(Vec3::X)),
+        ])
+        .unwrap(),
+    );
+    let tgt_skel = Arc::new(
+        SkeletonAsset::new(vec![
+            joint("tgt_parent", None, Transform::IDENTITY),
+            joint(
+                "tgt_spine",
+                Some(0),
+                Transform::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+            ),
+            joint("tgt_arm", Some(1), Transform::from_translation(Vec3::X)),
+        ])
+        .unwrap(),
+    );
+    // Map Spine (NON-Hips humanoid bone!) as RetargetRootMotion::Joint AND arm as mapped child.
+    let map = AnimationRetargetMap {
+        rules: vec![
+            BoneRetargetRule::humanoid(HumanoidBone::Spine, "spine", "tgt_spine"),
+            BoneRetargetRule::humanoid(HumanoidBone::LeftUpperArm, "arm", "tgt_arm"),
+        ],
+        root_motion: RetargetRootMotion::Joint {
+            target: "tgt_spine".into(),
+            source_hip_height: Some(1.0),
+            target_hip_height: Some(2.0), // 2x height scale!
+        },
+        ..Default::default()
+    };
+    let bound = map.bind(&src_skel, &tgt_skel).unwrap();
+
+    // Rotate UNMAPPED source parent by +90° Y (P2-21) AND translate spine by +1.0 X (P1-13)!
+    let src_pose = vec![
+        Transform::from_rotation(Quat::from_rotation_y(FRAC_PI_2)),
+        Transform::from_translation(Vec3::new(1.0, 1.0, 0.0)),
+        Transform::from_translation(Vec3::X),
+    ];
+    let mut batch_tgt = vec![
+        Transform::IDENTITY,
+        Transform::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+        Transform::from_translation(Vec3::X),
+    ];
+    bound.retarget_pose(&src_pose, &mut batch_tgt).unwrap();
+    // P1-13: spine local +1.0 X under +90° Y unmapped source parent becomes model -1.0 Z,
+    // scaled 2x -> target spine translation MUST be (0, 2.0, -2.0)!
+    assert!(
+        batch_tgt[1].translation.distance(Vec3::new(0.0, 2.0, -2.0)) < 1e-3,
+        "non-Hips humanoid root motion dropped ScaledDelta in retarget_pose: {:?}",
+        batch_tgt[1].translation
+    );
+    // P2-21: rotating unmapped source parent by +90° Y must rotate target spine in model space!
+    assert!(
+        batch_tgt[1]
+            .orientation()
+            .angle_between(Quat::from_rotation_y(FRAC_PI_2))
+            < 1e-3,
+        "unmapped source parent rotation must propagate to target spine: {:?}",
+        batch_tgt[1].orientation()
+    );
+
+    // Now verify ECS AnimationRetarget3d produces the EXACT SAME result as batch retarget_pose!
+    let pclip = SkeletalClipAsset::from_bytes(build_pclip_bytes(
+        &[src_pose
+            .iter()
+            .map(|&t| prepose::Transform::new(t.translation, t.orientation(), t.scale))
+            .collect()],
+        30,
+        false,
+        None,
+        None,
+        &[],
+    ))
+    .unwrap();
+    let sclip =
+        SkeletalAnimationClip::from_pclip(pclip, src_skel.clone(), PropertyPlaybackMode::Once)
+            .unwrap();
+    let clip_h = add_asset(app.world_mut().unwrap(), sclip).unwrap();
+    let world = app.world_mut().unwrap();
+    let host = world.spawn(Transform::IDENTITY).id();
+    let t0 = world.spawn((Transform::IDENTITY, ChildOf(host))).id();
+    let t1 = world
+        .spawn((
+            Transform::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+            ChildOf(t0),
+        ))
+        .id();
+    let t2 = world
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(t1)))
+        .id();
+    let skin = MeshSkin3d::new(tgt_skel, vec![t0, t1, t2]).unwrap();
+    world.entity_mut(host).insert((
+        skin,
+        map,
+        AnimationRetarget3d::play_clip(clip_h),
+        AnimationRetargetClock(SimClock::Fixed),
+    ));
+    app.step_fixed_simulation(STEP).unwrap();
+
+    let ecs_spine = *app.world().get::<Transform>(t1).unwrap();
+    assert!(
+        ecs_spine.translation.distance(batch_tgt[1].translation) < 1e-3,
+        "ECS vs batch non-Hips ScaledDelta mismatch: ecs={:?} batch={:?}",
+        ecs_spine.translation,
+        batch_tgt[1].translation
+    );
+    assert!(
+        ecs_spine
+            .orientation()
+            .angle_between(batch_tgt[1].orientation())
+            < 1e-3,
+        "ECS vs batch unmapped parent rotation mismatch: ecs={:?} batch={:?}",
+        ecs_spine.orientation(),
+        batch_tgt[1].orientation()
+    );
+}
+
+#[test]
+fn p1_14_lod_fast_lane_constant_scale_multi_root_ignore_parent_scale_and_custom_limits() {
+    // 1) Multi-root skeleton: Tree 0 (joints 0 -> 1) has non-uniform scale on joint 0,
+    //    Tree 1 (joint 2 -> 3) is completely INACTIVE with non-zero root offset (5, 0, 0)!
+    let rest_transforms = vec![
+        prepose::Transform::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(2.0, 1.0, 1.0)),
+        prepose::Transform::new(Vec3::X, Quat::IDENTITY, Vec3::ONE),
+        prepose::Transform::new(Vec3::new(5.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+        prepose::Transform::new(Vec3::Y, Quat::IDENTITY, Vec3::ONE),
+    ];
+    let parents: Vec<u16> = vec![prepose::NO_PARENT, 0, prepose::NO_PARENT, 2];
+    let palette_bones: Vec<u16> = vec![0, 1, 2, 3];
+    let inv_bind = vec![Affine3A::IDENTITY; 4];
+
+    // Constant non-unit scale PCLIP (anim_scale_count == 0, constant scale (3, 1, 1) on joint 0!)
+    let frame = vec![
+        prepose::Transform::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(3.0, 1.0, 1.0)),
+        prepose::Transform::new(Vec3::X, Quat::IDENTITY, Vec3::ONE),
+        prepose::Transform::new(Vec3::new(5.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+        prepose::Transform::new(Vec3::Y, Quat::IDENTITY, Vec3::ONE),
+    ];
+    let bytes = build_pclip_bytes_with_scales(&[frame], 30, false, ScaleChannelMode::Constant);
+    let clip = SkeletalClipAsset::from_bytes(bytes).unwrap();
+    assert!(!clip.header().has_animated_scale());
+
+    // Activate ONLY joint 0 (joints 1, 2, 3 are inactive)!
+    let mut lane = SkeletalLodFastLane::compile(
+        &parents,
+        &rest_transforms,
+        &[0],
+        &palette_bones,
+        &inv_bind,
+        0x1234_5678_9ABC_DEF0,
+    )
+    .unwrap();
+    let mut out_full = vec![Mat4::IDENTITY; 4];
+    lane.evaluate_skinning_matrices(
+        &clip,
+        0.0,
+        prepose::ClipBindingRef::Identity { joint_count: 4 },
+        Affine3A::IDENTITY,
+        Affine3A::IDENTITY,
+        prepose::ScaleInheritance::FullAffine,
+        &mut out_full,
+    )
+    .expect("constant non-unit scale clip must NOT fail with MissingScaleStorage");
+
+    // Joint 2 (inactive second root) MUST preserve its rest offset (5, 0, 0), NOT collapse to (0,0,0)!
+    assert!(
+        out_full[2]
+            .w_axis
+            .truncate()
+            .distance(Vec3::new(5.0, 0.0, 0.0))
+            < 1e-4,
+        "inactive root branch collapsed to origin: {:?}",
+        out_full[2].w_axis
+    );
+    assert!(
+        out_full[3]
+            .w_axis
+            .truncate()
+            .distance(Vec3::new(5.0, 1.0, 0.0))
+            < 1e-4,
+        "inactive child of inactive root lost rest offset: {:?}",
+        out_full[3].w_axis
+    );
+    // Joint 1 under FullAffine inherits parent 3x X scale -> x_axis length 3.0!
+    assert!((out_full[1].x_axis.length() - 3.0).abs() < 1e-4);
+
+    // Under IgnoreParentScale (P2-12), inactive joint 1 MUST NOT inherit parent's 3x scale!
+    let mut out_ignore = vec![Mat4::IDENTITY; 4];
+    lane.evaluate_skinning_matrices(
+        &clip,
+        0.0,
+        prepose::ClipBindingRef::Identity { joint_count: 4 },
+        Affine3A::IDENTITY,
+        Affine3A::IDENTITY,
+        prepose::ScaleInheritance::IgnoreParentScale,
+        &mut out_ignore,
+    )
+    .unwrap();
+    assert!(
+        (out_ignore[1].x_axis.length() - 1.0).abs() < 1e-4,
+        "IgnoreParentScale must not propagate parent 3x scale to inactive child: {:?}",
+        out_ignore[1].x_axis
+    );
+
+    // 2) Custom ValidationLimits exceeding default limits (P2-10): view() must NEVER panic!
+    let tight_limits = prepose::ValidationLimits {
+        max_bytes: 16 * 1024 * 1024,
+        max_joints: 1024,
+        max_frames: 4,
+        max_segments: 4,
+        max_scalars: 16,
+        verify_checksum: true,
+    };
+    let custom_clip =
+        SkeletalClipAsset::from_bytes_with_limits(clip.as_bytes().to_vec(), tight_limits).unwrap();
+    let _view = custom_clip.view();
+}
+
+#[test]
+fn p2_pose_rebind_large_world_aim_spring_disable_reset_and_hit_reaction_reparent() {
+    let mut app = build_app();
+    let world = app.world_mut().unwrap();
+
+    // 1) NodeConstraint3d rebind recaptures rest pose (P2-13)
+    let src_a = world
+        .spawn(Transform::from_rotation(Quat::from_rotation_x(0.5)))
+        .id();
+    let src_b = world
+        .spawn(Transform::from_rotation(Quat::from_rotation_y(0.9)))
+        .id();
+    let dst = world.spawn(Transform::IDENTITY).id();
+    let constraint_e = world
+        .spawn(NodeConstraint3d::rotation(src_a, dst, 1.0))
+        .id();
+
+    // 2) NodeConstraint3d Aim at ~1e8 world coordinates preserves target direction (P2-14)
+    let huge = world
+        .spawn(Transform::from_translation(Vec3::new(1.0e8, 0.0, 0.0)))
+        .id();
+    let aim_src = world
+        .spawn((
+            Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            ChildOf(huge),
+        ))
+        .id();
+    let aim_dst = world.spawn((Transform::IDENTITY, ChildOf(huge))).id();
+    world.spawn(NodeConstraint3d::aim(aim_src, aim_dst, Vec3::X, 1.0));
+
+    // 3) SpringBone3d disabled clears stale velocity history (P2-18)
+    let sp_root = world
+        .spawn(Transform::from_translation(Vec3::new(0.0, 5.0, 0.0)))
+        .id();
+    let sp_tip = world
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(sp_root)))
+        .id();
+    let mut sp = SpringBone3d::new([sp_root, sp_tip]);
+    sp.gravity = Vec3::new(0.0, -30.0, 0.0);
+    sp.stiffness = 0.05;
+    let sp_e = world.spawn(sp).id();
+
+    // 4) HitReaction3d reparent invalidates cached skeleton topology (P2-20)
+    let hr_a = world.spawn(Transform::IDENTITY).id();
+    let hr_b = world
+        .spawn((Transform::from_translation(Vec3::Y), ChildOf(hr_a)))
+        .id();
+    let hr_e = world.spawn(HitReaction3d::new([hr_a, hr_b])).id();
+
+    // Tick 1: settle initial states.
+    app.update_with_delta(STEP).unwrap();
+    // Aim at 1e8 world coordinates MUST point +X accurately toward +Y!
+    let aim_dir = app.world().get::<Transform>(aim_dst).unwrap().orientation() * Vec3::X;
+    assert!(
+        aim_dir.y > 0.99,
+        "NodeConstraint Aim lost precision at 1e8 world coordinates: {aim_dir:?}"
+    );
+
+    // Rebind NodeConstraint3d from src_a to src_b (which has rest Ry(0.9)):
+    // Since src_b hasn't moved since rebind, dst MUST stay at IDENTITY (NOT jump by Ry(0.9)-Rx(0.5))!
+    app.world_mut()
+        .unwrap()
+        .get_mut::<NodeConstraint3d>(constraint_e)
+        .unwrap()
+        .source = PoseEntity3d::from(src_b);
+    app.update_with_delta(STEP).unwrap();
+    assert!(
+        app.world()
+            .get::<Transform>(dst)
+            .unwrap()
+            .orientation()
+            .angle_between(Quat::IDENTITY)
+            < 1e-3,
+        "NodeConstraint rebind carried stale rest pose: {:?}",
+        app.world().get::<Transform>(dst).unwrap().orientation()
+    );
+
+    // Let spring build downward velocity for 6 frames, then disable for 1 frame and re-enable
+    // with ZERO gravity: history must be cleared so it stays at rest (zero leftover swing)!
+    for _ in 0..6 {
+        app.update_with_delta(STEP).unwrap();
+    }
+    assert!(
+        app.world()
+            .get::<Transform>(sp_root)
+            .unwrap()
+            .orientation()
+            .angle_between(Quat::IDENTITY)
+            > 0.1
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpringBone3d>(sp_e)
+        .unwrap()
+        .enabled = false;
+    app.update_with_delta(STEP).unwrap();
+    {
+        let mut s = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<SpringBone3d>(sp_e)
+            .unwrap();
+        s.gravity = Vec3::ZERO;
+        s.enabled = true;
+    }
+    app.update_with_delta(STEP).unwrap();
+    assert!(
+        app.world()
+            .get::<Transform>(sp_root)
+            .unwrap()
+            .orientation()
+            .angle_between(Quat::IDENTITY)
+            < 1e-4,
+        "re-enabled SpringBone inherited stale velocity history: {:?}",
+        app.world().get::<Transform>(sp_root).unwrap().orientation()
+    );
+
+    // Reparent hr_b to a separate root (detaching from hr_a) and apply impulse on hr_b:
+    // Both independent roots must solve & propagate cleanly without panicking or stale parent use!
+    let other_parent = app
+        .world_mut()
+        .unwrap()
+        .spawn(Transform::from_rotation(Quat::from_rotation_y(FRAC_PI_2)))
+        .id();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(hr_b)
+        .insert(ChildOf(other_parent));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<HitReaction3d>(hr_e)
+        .unwrap()
+        .apply_impulse(hr_b, Vec3::new(0.0, 0.0, 10.0));
+    app.update_with_delta(STEP).unwrap();
+    assert!(
+        app.world()
+            .get::<Transform>(hr_b)
+            .unwrap()
+            .orientation()
+            .angle_between(Quat::IDENTITY)
+            > 1e-3,
+        "reparented HitReaction independent root should respond cleanly to impulse"
     );
 }

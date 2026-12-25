@@ -26,6 +26,8 @@ struct PropertyInertializer {
     config: InertializerConfig,
     state: InertializerState,
     cut_generation: u64,
+    has_skipped: bool,
+    unfastforwarded_dt: f32,
     last_output: Vec<afterpose::Transform>,
 }
 
@@ -36,6 +38,8 @@ struct SkeletalInertializer {
     config: InertializerConfig,
     state: InertializerState,
     cut_generation: u64,
+    has_skipped: bool,
+    unfastforwarded_dt: f32,
     last_output: Vec<afterpose::Transform>,
 }
 
@@ -85,6 +89,11 @@ impl GraphInertializer {
         }
     }
 
+    #[cfg(feature = "skeletal-3d")]
+    pub(super) fn clear_skeletal(&mut self) {
+        self.skeletal = None;
+    }
+
     #[must_use]
     pub(super) fn is_active(&self) -> bool {
         let prop = self
@@ -116,25 +125,36 @@ impl GraphInertializer {
     }
 
     /// Advances active spring inertializers analytically during URO skipped ticks so
-    /// pose-decimated characters converge identically when evaluation resumes.
+    /// pose-decimated characters converge identically when evaluation resumes. Also tracks
+    /// elapsed time while inactive or when variable step sizes prevent fixed-dt fast-forward.
     pub(super) fn fast_forward_uro(&mut self, dt_secs: f32) {
         if !(dt_secs.is_finite() && dt_secs > 0.0) {
             return;
         }
-        if let Some(prop) = &mut self.property
-            && prop.state.is_active()
-        {
-            let _ = prop
-                .state
-                .fast_forward_spring_ticks(&prop.config, 1, dt_secs);
+        if let Some(prop) = &mut self.property {
+            if prop.state.is_active()
+                && prop
+                    .state
+                    .fast_forward_spring_ticks(&prop.config, 1, dt_secs)
+                    .is_ok()
+            {
+                prop.has_skipped = true;
+            } else {
+                prop.unfastforwarded_dt = (prop.unfastforwarded_dt + dt_secs).min(f32::MAX);
+            }
         }
         #[cfg(feature = "skeletal-3d")]
-        if let Some(skel) = &mut self.skeletal
-            && skel.state.is_active()
-        {
-            let _ = skel
-                .state
-                .fast_forward_spring_ticks(&skel.config, 1, dt_secs);
+        if let Some(skel) = &mut self.skeletal {
+            if skel.state.is_active()
+                && skel
+                    .state
+                    .fast_forward_spring_ticks(&skel.config, 1, dt_secs)
+                    .is_ok()
+            {
+                skel.has_skipped = true;
+            } else {
+                skel.unfastforwarded_dt = (skel.unfastforwarded_dt + dt_secs).min(f32::MAX);
+            }
         }
     }
 
@@ -170,23 +190,38 @@ impl GraphInertializer {
                 config,
                 state,
                 cut_generation: 0,
+                has_skipped: false,
+                unfastforwarded_dt: 0.0,
                 last_output: locals.to_vec(),
             });
         }
         let skel = self.skeletal.as_mut().expect("skeletal inertializer");
-        if let Some(halflife) = cut_halflife {
-            skel.config.default_halflife = halflife.max(1e-4);
-            skel.config.inertialize_scale = true;
-            skel.state
-                .trigger_transition(&skel.config, locals, None, None);
-            skel.cut_generation = skel.cut_generation.wrapping_add(1);
-        }
         let dt = if dt_secs.is_finite() && dt_secs >= 0.0 {
             dt_secs
         } else {
             0.0
         };
-        skel.state.update_locals(&skel.config, locals, None, dt);
+        if let Some(halflife) = cut_halflife {
+            if skel.has_skipped {
+                let mut held = skel.last_output.clone();
+                skel.state
+                    .update_locals(&skel.config, &mut held, None, skel.unfastforwarded_dt);
+                skel.last_output = held;
+                skel.has_skipped = false;
+                skel.unfastforwarded_dt = 0.0;
+            }
+            skel.config.default_halflife = halflife.max(1e-4);
+            skel.config.inertialize_scale = true;
+            skel.state
+                .trigger_transition(&skel.config, locals, None, None);
+            skel.cut_generation = skel.cut_generation.wrapping_add(1);
+            skel.unfastforwarded_dt = 0.0;
+        }
+        let step_dt = (dt + skel.unfastforwarded_dt).min(f32::MAX);
+        skel.has_skipped = false;
+        skel.unfastforwarded_dt = 0.0;
+        skel.state
+            .update_locals(&skel.config, locals, None, step_dt);
         skel.last_output.clear();
         skel.last_output.extend_from_slice(locals);
     }
@@ -355,26 +390,40 @@ impl GraphInertializer {
                 config,
                 state,
                 cut_generation: 0,
+                has_skipped: false,
+                unfastforwarded_dt: 0.0,
                 last_output: seed_locals,
             });
         }
 
         let prop = self.property.as_mut().expect("property inertializer");
         let was_active = prop.state.is_active();
-        if let Some(halflife) = cut_halflife {
-            prop.config.default_halflife = halflife.max(1e-4);
-            prop.config.inertialize_scale = true;
-            prop.state
-                .trigger_transition(&prop.config, &dst_locals, None, None);
-            prop.cut_generation = prop.cut_generation.wrapping_add(1);
-        }
         let dt = if dt_secs.is_finite() && dt_secs >= 0.0 {
             dt_secs
         } else {
             0.0
         };
+        if let Some(halflife) = cut_halflife {
+            if prop.has_skipped {
+                let mut held = prop.last_output.clone();
+                prop.state
+                    .update_locals(&prop.config, &mut held, None, prop.unfastforwarded_dt);
+                prop.last_output = held;
+                prop.has_skipped = false;
+                prop.unfastforwarded_dt = 0.0;
+            }
+            prop.config.default_halflife = halflife.max(1e-4);
+            prop.config.inertialize_scale = true;
+            prop.state
+                .trigger_transition(&prop.config, &dst_locals, None, None);
+            prop.cut_generation = prop.cut_generation.wrapping_add(1);
+            prop.unfastforwarded_dt = 0.0;
+        }
+        let step_dt = (dt + prop.unfastforwarded_dt).min(f32::MAX);
+        prop.has_skipped = false;
+        prop.unfastforwarded_dt = 0.0;
         prop.state
-            .update_locals(&prop.config, &mut dst_locals, None, dt);
+            .update_locals(&prop.config, &mut dst_locals, None, step_dt);
         prop.last_output.clone_from(&dst_locals);
 
         if was_active || cut_halflife.is_some() || prop.state.is_active() {
@@ -401,9 +450,16 @@ impl GraphInertializer {
     pub(super) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
         out.option(self.property.as_ref(), |out, prop| {
             out.len_prefix(prop.entities.len());
+            for &entity in &prop.entities {
+                out.entity(entity);
+            }
             out.flag(prop.state.is_active());
             out.f32(prop.config.default_halflife);
+            out.flag(prop.config.inertialize_scale);
             out.u64(prop.cut_generation);
+            out.flag(prop.has_skipped);
+            out.f32(prop.unfastforwarded_dt);
+            out.text(&canonical_state_debug(&prop.state));
             out.len_prefix(prop.last_output.len());
             for &tr in &prop.last_output {
                 encode_afterpose_transform(tr, out);
@@ -414,11 +470,43 @@ impl GraphInertializer {
             out.len_prefix(skel.bone_count);
             out.flag(skel.state.is_active());
             out.f32(skel.config.default_halflife);
+            out.flag(skel.config.inertialize_scale);
             out.u64(skel.cut_generation);
+            out.flag(skel.has_skipped);
+            out.f32(skel.unfastforwarded_dt);
+            out.text(&canonical_state_debug(&skel.state));
             out.len_prefix(skel.last_output.len());
             for &tr in &skel.last_output {
                 encode_afterpose_transform(tr, out);
             }
         });
     }
+}
+
+/// Canonicalizes `InertializerState`'s full `Debug` representation (capturing clocks, skipped
+/// ticks, previous samples, velocities, spring displacements/derivatives, and halflives) while
+/// normalizing signed `-0.0` tokens to `0.0` so `PartialEq`-equal states share identical digests.
+fn canonical_state_debug(state: &InertializerState) -> String {
+    let raw = format!("{state:?}");
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"-0.0") {
+            let prev_is_num =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.');
+            let next_is_digit = bytes
+                .get(i + 4)
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'e' || *b == b'E');
+            if !prev_is_num && !next_is_digit {
+                out.push_str("0.0");
+                i += 4;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().expect("valid utf-8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }

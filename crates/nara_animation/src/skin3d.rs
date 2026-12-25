@@ -132,22 +132,38 @@ impl CompiledSkinLayout {
 }
 
 /// Flat contiguous `parent < child` skeletal pose buffer attached alongside [`MeshSkin3d`].
-/// Allows `prepose` / `afterpose` pipelines to skin directly into GPU palettes and only
-/// scatter ECS `Transform` writes onto joints that actually host `BoneSocket`, ragdoll, or
-/// external ECS constraints.
+/// Allows `prepose` / `afterpose` pipelines to skin directly into GPU palettes and optionally
+/// restrict ECS `Transform` writeback to the ancestor closure of joints that host `BoneSocket`,
+/// ragdoll, or external ECS constraints.
+///
+/// Defaults to full ECS joint writeback (`sync_all_ecs = true`) so renderers reading ECS
+/// `GlobalTransform` palettes stay synchronized out of the box; calling
+/// [`Self::with_ecs_sync_palette_joints`] or [`Self::mark_ecs_sync_palette_joint`] switches to
+/// selective writeback over the requested joints and all of their ancestors so world-space
+/// sockets and constraints always receive exact parent transforms.
 #[derive(Clone, Debug, Component)]
 pub struct SkinPoseBuffer3d {
     layout: Arc<CompiledSkinLayout>,
     pose: afterpose::Pose,
-    /// Sorted unique DFS bone indices whose local transforms are mirrored into ECS `Transform`.
+    /// When `true` (the default), every joint in the skeleton is written back to ECS `Transform`
+    /// so renderers consuming ECS `GlobalTransform` palettes never stall.
+    sync_all_ecs: bool,
+    /// Sorted unique DFS bone indices (closed under parent ancestors) mirrored into ECS
+    /// `Transform` when `sync_all_ecs` is `false`.
     ecs_sync_bones: Vec<afterpose::BoneId>,
 }
 
 impl PartialEq for SkinPoseBuffer3d {
     fn eq(&self, other: &Self) -> bool {
-        (Arc::ptr_eq(&self.layout, &other.layout)
+        let same_layout = Arc::ptr_eq(&self.layout, &other.layout)
             || (self.layout.parents_u16 == other.layout.parents_u16
-                && self.layout.palette_bones_u16 == other.layout.palette_bones_u16))
+                && self.layout.palette_bones_u16 == other.layout.palette_bones_u16
+                && self.layout.afterpose_skeleton.rest_locals()
+                    == other.layout.afterpose_skeleton.rest_locals()
+                && self.layout.inverse_bind == other.layout.inverse_bind);
+        same_layout
+            && self.sync_all_ecs == other.sync_all_ecs
+            && self.pose.root() == other.pose.root()
             && self.pose.locals() == other.pose.locals()
             && self.ecs_sync_bones == other.ecs_sync_bones
     }
@@ -155,6 +171,7 @@ impl PartialEq for SkinPoseBuffer3d {
 
 impl SkinPoseBuffer3d {
     /// Allocates a flat `parent < child` pose buffer initialized to `skin`'s rest pose.
+    /// Defaults to full ECS `Transform` writeback so existing ECS skinning consumers stay live.
     /// Returns `None` if the skin's skeleton cannot be compiled into a finite DFS layout.
     #[must_use]
     pub fn from_skin(skin: &MeshSkin3d) -> Option<Self> {
@@ -163,34 +180,55 @@ impl SkinPoseBuffer3d {
         Some(Self {
             layout,
             pose,
+            sync_all_ecs: true,
             ecs_sync_bones: Vec::new(),
         })
     }
 
-    /// Marks the given palette joint indices for selective ECS `Transform` writeback (for example,
-    /// joints bound to `BoneSocket`, ragdoll bodies, or ECS pose constraints).
+    /// Enables or disables full ECS `Transform` writeback for all joints in this buffer.
+    pub fn set_full_ecs_sync(&mut self, enabled: bool) {
+        self.sync_all_ecs = enabled;
+    }
+
+    /// Whether all joints (rather than only `ecs_sync_bones`) are written back to ECS `Transform`.
+    #[inline]
+    #[must_use]
+    pub const fn is_full_ecs_sync(&self) -> bool {
+        self.sync_all_ecs
+    }
+
+    /// Switches to selective ECS `Transform` writeback covering the given palette joint indices
+    /// and their full ancestor chains (so world-space `BoneSocket`s and constraints stay exact
+    /// even when shoulder/elbow/spine ancestors rotate).
     #[must_use]
     pub fn with_ecs_sync_palette_joints(
         mut self,
         palette_indices: impl IntoIterator<Item = usize>,
     ) -> Self {
+        self.sync_all_ecs = false;
         for index in palette_indices {
             self.mark_ecs_sync_palette_joint(index);
         }
         self
     }
 
-    /// Registers one palette joint index for selective ECS `Transform` writeback.
+    /// Switches to selective ECS `Transform` writeback and registers `palette_index` along with
+    /// every ancestor bone up to the root so world transforms remain accurate.
     pub fn mark_ecs_sync_palette_joint(&mut self, palette_index: usize) {
-        if let Some(bone) = self.layout.palette_to_dfs(palette_index)
-            && let Err(pos) = self.ecs_sync_bones.binary_search(&bone)
-        {
-            self.ecs_sync_bones.insert(pos, bone);
+        self.sync_all_ecs = false;
+        let skeleton = self.layout.afterpose_skeleton();
+        let mut cursor = self.layout.palette_to_dfs(palette_index);
+        while let Some(bone) = cursor {
+            if let Err(pos) = self.ecs_sync_bones.binary_search(&bone) {
+                self.ecs_sync_bones.insert(pos, bone);
+            }
+            cursor = skeleton.parent(bone);
         }
     }
 
-    /// Clears the selective ECS sync list.
+    /// Clears the selective ECS sync list and disables full ECS writeback (pure GPU buffer mode).
     pub fn clear_ecs_sync_joints(&mut self) {
+        self.sync_all_ecs = false;
         self.ecs_sync_bones.clear();
     }
 
@@ -237,10 +275,23 @@ impl SkinPoseBuffer3d {
         )
     }
 
-    /// Writes ONLY the registered `ecs_sync_bones` (sockets / constrained / ragdoll-bound joints)
-    /// back into their live ECS `Transform` components, skipping all unattached skinned joints.
+    /// Writes either all joints (when `sync_all_ecs` is `true`) or the ancestor-closed
+    /// `ecs_sync_bones` subset back into their live ECS `Transform` components.
     pub fn sync_selected_ecs_transforms(&self, skin: &MeshSkin3d, world: &mut World) {
         let joints = skin.joints();
+        if self.sync_all_ecs {
+            for (palette_index, &entity) in joints.iter().enumerate() {
+                if let Some(bone) = self.layout.palette_to_dfs(palette_index)
+                    && let Some(mut local) = world.get_mut::<Transform>(entity)
+                {
+                    let sampled = afterpose_to_nara_transform(self.pose.local(bone));
+                    if *local != sampled {
+                        *local = sampled;
+                    }
+                }
+            }
+            return;
+        }
         for &bone in &self.ecs_sync_bones {
             if let Some(palette_index) = self.layout.dfs_to_palette(bone)
                 && let Some(&entity) = joints.get(palette_index)
@@ -250,6 +301,44 @@ impl SkinPoseBuffer3d {
                 if *local != sampled {
                     *local = sampled;
                 }
+            }
+        }
+    }
+
+    /// Deterministically encodes this buffer's fixed simulation state for `FixedCheckpoint`.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn encode_fixed(&self, out: &mut nara_app::FixedBytes<'_>) {
+        out.flag(self.sync_all_ecs);
+        out.len_prefix(self.ecs_sync_bones.len());
+        for &bone in &self.ecs_sync_bones {
+            out.u64(u64::from(bone.0));
+        }
+        out.len_prefix(self.layout.parents_u16.len());
+        for &p in &self.layout.parents_u16 {
+            out.u64(u64::from(p));
+        }
+        out.len_prefix(self.layout.palette_bones_u16.len());
+        for &b in &self.layout.palette_bones_u16 {
+            out.u64(u64::from(b));
+        }
+        for affine in &self.layout.inverse_bind {
+            for x in affine.to_cols_array() {
+                out.f32(x);
+            }
+        }
+        for x in self.pose.root().to_cols_array() {
+            out.f32(x);
+        }
+        out.len_prefix(self.pose.locals().len());
+        for tr in self.pose.locals() {
+            for x in tr
+                .translation
+                .to_array()
+                .into_iter()
+                .chain(tr.rotation.to_array())
+                .chain(tr.scale.to_array())
+            {
+                out.f32(x);
             }
         }
     }

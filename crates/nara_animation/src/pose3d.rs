@@ -444,6 +444,10 @@ impl Default for BoneSocket {
 }
 
 /// World-space Verlet secondary motion layered over the post-IK pose.
+///
+/// Secondary spring integration runs in the presentation `PostUpdate` layer (`VirtualTime`) and
+/// its internal particle velocity history is intentionally excluded from `FixedCheckpoint`
+/// rollback snapshots.
 #[derive(Component, Clone, Debug, PartialEq, Schema)]
 #[schema(
     id = "nara.SpringBone3d",
@@ -797,6 +801,9 @@ pub struct HitImpulse3d {
 }
 
 /// Deterministic spring-damped hit recoil layered over animation via `afterpose::hit_reaction`.
+///
+/// Hit recoil integration runs in the presentation `PostUpdate` layer (`VirtualTime`) and its
+/// internal spring recoil state is intentionally excluded from `FixedCheckpoint` rollback snapshots.
 #[derive(Component, Clone, Debug, PartialEq, Schema)]
 #[schema(
     id = "nara.HitReaction3d",

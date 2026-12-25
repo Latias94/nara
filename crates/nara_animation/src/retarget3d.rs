@@ -575,6 +575,7 @@ impl AnimationRetargetMap {
                         source_rest: src_joints[source_joint].local_transform.translation.into(),
                         target_rest: tgt_joints[target_joint].local_transform.translation.into(),
                         basis,
+                        ratio,
                     },
                 ))
             })
@@ -617,6 +618,7 @@ impl AnimationRetargetMap {
 
             if let Some(ap_bone) = rule.humanoid.and_then(HumanoidBone::to_afterpose)
                 && used_src_profile.insert(src_bone)
+                && (!is_root_trans || ap_bone == AfterHumanoidBone::Hips)
                 && (ap_bone != AfterHumanoidBone::Hips
                     || !is_root_trans
                     || hips == Some((source_joint, target_joint)))
@@ -747,6 +749,18 @@ impl BoundAnimationRetargetMap {
         &self.config
     }
 
+    /// Source palette indices required to compute model-space orientations for all active rules.
+    #[must_use]
+    pub(crate) fn source_required(&self) -> &[bool] {
+        &self.src_required
+    }
+
+    /// Target palette indices required to compute model-space parent orientations for all active rules.
+    #[must_use]
+    pub(crate) fn target_required(&self) -> &[bool] {
+        &self.tgt_required
+    }
+
     /// Retargets directly between two `afterpose::Pose` buffers using `afterpose::retarget::retarget_pose`,
     /// followed by any configured [`RetargetTwist`] compensation.
     pub fn retarget_afterpose(
@@ -757,7 +771,17 @@ impl BoundAnimationRetargetMap {
         let map = RetargetMap::build(&self.src_skeleton, &self.tgt_skeleton, &self.config)
             .map_err(|_| AnimationRetargetError::InvalidRootBasis)?;
         let mut scratch = RetargetScratch::new(&map);
-        afterpose_retarget(&map, source, target, &mut scratch).map_err(|err| match err {
+        self.retarget_afterpose_with_map(&map, source, target, &mut scratch)
+    }
+
+    fn retarget_afterpose_with_map(
+        &self,
+        map: &RetargetMap<'_>,
+        source: &AfterPose,
+        target: &mut AfterPose,
+        scratch: &mut RetargetScratch,
+    ) -> Result<(), AnimationRetargetError> {
+        afterpose_retarget(map, source, target, scratch).map_err(|err| match err {
             afterpose::retarget::RetargetError::BoneCountMismatch { expected, actual } => {
                 AnimationRetargetError::PoseLength {
                     skeleton: if source.len() != self.src_skeleton.len() {
@@ -920,7 +944,7 @@ pub enum AnimationRetargetError {
 /// A transform between a joint's immediate parent and its parent in the skeleton palette.
 #[derive(Clone, Copy)]
 pub struct RetargetFrame {
-    affine: Affine3A,
+    pub(crate) affine: Affine3A,
 }
 
 impl RetargetFrame {
@@ -1076,6 +1100,7 @@ struct RootTranslation {
     source_rest: Vec3,
     target_rest: Vec3,
     basis: Mat3,
+    ratio: f64,
 }
 
 /// A retarget rule resolved to source and target joints in two skeleton palettes.
@@ -1129,10 +1154,32 @@ impl BoundBone {
         target: Transform,
         target_frame: RetargetFrame,
     ) -> Option<Transform> {
+        self.retarget_local_with_parents(
+            source,
+            self.src_parent_rest_mat,
+            source_frame,
+            target,
+            self.tgt_parent_rest_mat,
+            target_frame,
+        )
+    }
+
+    /// Model-space unified variant accepting current animated parent linear matrices so live
+    /// ECS retargeting matches batch `retarget_pose` / `retarget_afterpose` when unmapped
+    /// source or target ancestors rotate.
+    pub(crate) fn retarget_local_with_parents(
+        &self,
+        source: Transform,
+        src_parent_mat: Mat3,
+        source_frame: RetargetFrame,
+        target: Transform,
+        tgt_parent_mat: Mat3,
+        target_frame: RetargetFrame,
+    ) -> Option<Transform> {
         if !source.rotation.is_finite() || !source.scale.is_finite() {
             return None;
         }
-        // Compute current source model orientation using parent bind + static relay + animated local.
+        // Compute current source model orientation using parent matrix + static relay + animated local.
         let src_scale = if source.scale.abs().min_element() == 0.0 {
             self.src_bind_scale
         } else {
@@ -1140,7 +1187,7 @@ impl BoundBone {
         };
         let src_local_mat = Mat3::from_quat(source.orientation()) * Mat3::from_diagonal(src_scale);
         let src_model_mat =
-            self.src_parent_rest_mat * Mat3::from(source_frame.affine.matrix3) * src_local_mat;
+            src_parent_mat * Mat3::from(source_frame.affine.matrix3) * src_local_mat;
         if !src_model_mat.is_finite() {
             return None;
         }
@@ -1148,9 +1195,9 @@ impl BoundBone {
         let model_delta = (src_curr_rot * self.src_rest_model_rot.conjugate()).normalize();
         let desired_model_rot = (model_delta * self.tgt_rest_model_rot).normalize();
 
-        // Pull back desired model orientation through target parent bind + target static relay,
+        // Pull back desired model orientation through target parent matrix + target static relay,
         // matching afterpose::retarget::local_rotation's signed-scale basis pullback.
-        let tgt_parent_mat = self.tgt_parent_rest_mat * Mat3::from(target_frame.affine.matrix3);
+        let tgt_parent_mat = tgt_parent_mat * Mat3::from(target_frame.affine.matrix3);
         let tgt_parent_d = tgt_parent_mat.as_dmat3();
         if !tgt_parent_d.is_finite() || tgt_parent_d.determinant() == 0.0 {
             return None;
@@ -1179,8 +1226,23 @@ impl BoundBone {
                 .affine
                 .as_daffine3()
                 .transform_point3(source.translation.as_dvec3());
-            let displacement = src_pos - root.source_rest.as_dvec3();
-            let world_trans = root.target_rest.as_dvec3() + root.basis.as_dmat3() * displacement;
+            let world_trans = if src_parent_mat == self.src_parent_rest_mat
+                && tgt_parent_mat == self.tgt_parent_rest_mat
+            {
+                let displacement = src_pos - root.source_rest.as_dvec3();
+                root.target_rest.as_dvec3() + root.basis.as_dmat3() * displacement
+            } else {
+                let src_model_disp = src_parent_mat.as_dmat3() * src_pos
+                    - self.src_parent_rest_mat.as_dmat3() * root.source_rest.as_dvec3();
+                let tgt_model_pos = self.tgt_parent_rest_mat.as_dmat3()
+                    * root.target_rest.as_dvec3()
+                    + src_model_disp * root.ratio;
+                let tgt_p_d = tgt_parent_mat.as_dmat3();
+                if !tgt_p_d.is_finite() || tgt_p_d.determinant() == 0.0 {
+                    return None;
+                }
+                tgt_p_d.inverse() * tgt_model_pos
+            };
             let frame = target_frame.affine.as_daffine3();
             if frame.matrix3.determinant() == 0.0 || !world_trans.is_finite() {
                 return None;

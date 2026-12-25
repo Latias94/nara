@@ -19,6 +19,7 @@ impl AnimationGraphPlayer {
             next_request: 0,
             marker_threshold: 0.5,
             marker_overlays: HashMap::new(),
+            notify_config_rev: 0,
             notify_windows: HashMap::new(),
             #[cfg(feature = "skeletal-3d")]
             skeletal_notify_windows: HashMap::new(),
@@ -28,6 +29,8 @@ impl AnimationGraphPlayer {
             update_cadence: AnimationUpdateCadence::EVERY_TICK,
             uro_tick: 0,
             uro_skipped_pose_evals: 0,
+            uro_accumulated_delta: Duration::ZERO,
+            pending_inertialize_cut: None,
             transition_blend_mode: TransitionBlendMode::CrossFade,
             inertializer: GraphInertializer::new(),
             #[cfg(feature = "skeletal-3d")]
@@ -68,6 +71,8 @@ impl AnimationGraphPlayer {
         self.sync_groups.clear();
         self.uro_tick = 0;
         self.uro_skipped_pose_evals = 0;
+        self.uro_accumulated_delta = Duration::ZERO;
+        self.pending_inertialize_cut = None;
         self.inertializer.reset();
         #[cfg(feature = "skeletal-3d")]
         self.skeletal_scalars.clear();
@@ -249,10 +254,12 @@ impl AnimationGraphPlayer {
         windows: Vec<AnimNotifyStateWindow>,
     ) -> Result<(), AnimationGraphError> {
         validate_notify_windows(&windows)?;
+        self.notify_config_rev = self.notify_config_rev.wrapping_add(1);
         if windows.is_empty() {
             self.notify_windows.remove(&clip);
         } else {
-            self.notify_windows.insert(clip, windows);
+            self.notify_windows
+                .insert(clip, (self.notify_config_rev, windows));
         }
         Ok(())
     }
@@ -265,10 +272,12 @@ impl AnimationGraphPlayer {
         windows: Vec<AnimNotifyStateWindow>,
     ) -> Result<(), AnimationGraphError> {
         validate_notify_windows(&windows)?;
+        self.notify_config_rev = self.notify_config_rev.wrapping_add(1);
         if windows.is_empty() {
             self.skeletal_notify_windows.remove(&clip);
         } else {
-            self.skeletal_notify_windows.insert(clip, windows);
+            self.skeletal_notify_windows
+                .insert(clip, (self.notify_config_rev, windows));
         }
         Ok(())
     }

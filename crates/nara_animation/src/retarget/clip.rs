@@ -225,32 +225,57 @@ impl SkeletalAnimationClip {
         }
     }
 
+    /// Prepares a single-pass sampler for `time` that parses any underlying `PCLIP` view once
+    /// across all queried joints (avoiding per-joint re-validation on hot retarget ticks).
+    #[must_use]
+    pub(crate) fn sampler(&self, time: Duration) -> SkeletalClipSampler<'_> {
+        let time = time.min(self.duration());
+        let prepose_view = match &self.source {
+            ClipSource::Prepose { clip, .. } => {
+                let view = clip.view();
+                let sample_t =
+                    prepose::sample_time_from_seconds_f64(view.header(), time.as_secs_f64()).ok();
+                sample_t.map(|t| (view, t))
+            }
+            ClipSource::Property { .. } => None,
+        };
+        SkeletalClipSampler {
+            clip: self,
+            time,
+            prepose_view,
+        }
+    }
+
     /// Samples one joint at a clip-relative time in `0..=self.duration()`.
     #[must_use]
     pub fn sample_joint(&self, joint: usize, time: Duration) -> Option<Transform> {
-        let mut local = *self.rest.get(joint)?;
-        let time = time.min(self.duration());
-        match &self.source {
+        self.sampler(time).sample_joint(joint)
+    }
+}
+
+pub(crate) struct SkeletalClipSampler<'a> {
+    clip: &'a SkeletalAnimationClip,
+    time: Duration,
+    prepose_view: Option<(prepose::ClipView<'a>, prepose::SampleTime)>,
+}
+
+impl SkeletalClipSampler<'_> {
+    pub(crate) fn sample_joint(&self, joint: usize) -> Option<Transform> {
+        let mut local = *self.clip.rest.get(joint)?;
+        match &self.clip.source {
             ClipSource::Property { clip, tracks } => {
                 if let Some(tracks) = tracks.get(&joint) {
                     for &(index, field) in tracks {
-                        let value = clip.tracks()[index].sample(time);
+                        let value = clip.tracks()[index].sample(self.time);
                         if !field.write(&mut local, value.as_ref()) {
                             return None;
                         }
                     }
                 }
             }
-            ClipSource::Prepose {
-                clip,
-                joint_to_track,
-                ..
-            } => {
+            ClipSource::Prepose { joint_to_track, .. } => {
                 if let Some(track) = joint_to_track.get(joint).copied().flatten() {
-                    let view = clip.view();
-                    let sample_t =
-                        prepose::sample_time_from_seconds_f64(view.header(), time.as_secs_f64())
-                            .ok()?;
+                    let (view, sample_t) = self.prepose_view?;
                     let sampled = view
                         .sample_joint(
                             sample_t,

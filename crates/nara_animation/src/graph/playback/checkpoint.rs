@@ -13,6 +13,7 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             && self.hot_reload_blend_duration == saved.hot_reload_blend_duration
             && self.parameters == saved.parameters
             && self.marker_overlays == saved.marker_overlays
+            && self.notify_config_rev == saved.notify_config_rev
             && self.notify_windows == saved.notify_windows
             && {
                 #[cfg(feature = "skeletal-3d")]
@@ -36,6 +37,9 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             && self.update_cadence == saved.update_cadence
             && self.uro_tick == saved.uro_tick
             && self.uro_skipped_pose_evals == saved.uro_skipped_pose_evals
+            && self.uro_accumulated_delta == saved.uro_accumulated_delta
+            && self.pending_inertialize_cut.map(|h| (h + 0.0).to_bits())
+                == saved.pending_inertialize_cut.map(|h| (h + 0.0).to_bits())
             && self.transition_blend_mode == saved.transition_blend_mode
             && self.inertializer == saved.inertializer
             && self.bindings == saved.bindings
@@ -80,6 +84,10 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
     fn related(&self, w: &World, e: Entity, out: &mut Vec<Entity>) {
         crate::checkpoint::targets(w, e, out);
         out.extend(self.bindings.targets());
+        #[cfg(feature = "skeletal-3d")]
+        if let Some(skin) = w.get::<crate::MeshSkin3d>(e) {
+            out.extend(skin.joints().iter().copied());
+        }
         if let Some(graph) = w.resource::<Assets<AnimationGraph>>().get(self.graph) {
             for entry in &graph.0.nodes {
                 if let Node::Clip(clip) = &entry.kind
@@ -147,6 +155,10 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
     }
     fn encode(&self, w: &World, e: Entity, out: &mut nara_app::FixedBytes<'_>) {
         crate::checkpoint::encode_targets(w, e, out);
+        #[cfg(feature = "skeletal-3d")]
+        out.option(w.get::<crate::SkinPoseBuffer3d>(e), |out, buffer| {
+            buffer.encode_fixed(out);
+        });
         out.option(w.get::<RootMotion3d>(e), |out, r| {
             out.tag(r.mode() as u8);
             out.option(r.root(), |out, id| out.bytes(id.as_uuid().as_bytes()));
@@ -229,6 +241,9 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         out.flag(self.update_cadence.offscreen);
         out.u64(self.uro_tick);
         out.u64(self.uro_skipped_pose_evals);
+        out.duration(self.uro_accumulated_delta);
+        out.option(self.pending_inertialize_cut, |o, h| o.f32(h));
+        out.u64(self.notify_config_rev);
         match self.transition_blend_mode {
             TransitionBlendMode::CrossFade => out.tag(0),
             TransitionBlendMode::Inertialize { halflife_secs } => {
@@ -247,9 +262,10 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         let mut notify_prop: Vec<_> = self
             .notify_windows
             .iter()
-            .map(|(h, windows)| {
+            .map(|(h, (rev, windows))| {
                 out.entry_bytes(|entry| {
                     crate::checkpoint::clip(w, *h, entry);
+                    entry.u64(*rev);
                     entry.len_prefix(windows.len());
                     for win in windows {
                         entry.text(&win.name);
@@ -269,9 +285,10 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             let mut notify_skel: Vec<_> = self
                 .skeletal_notify_windows
                 .iter()
-                .map(|(h, windows)| {
+                .map(|(h, (rev, windows))| {
                     out.entry_bytes(|entry| {
-                        crate::checkpoint::asset(w, *h, entry);
+                        crate::checkpoint::skeletal_clip(w, *h, entry);
+                        entry.u64(*rev);
                         entry.len_prefix(windows.len());
                         for win in windows {
                             entry.text(&win.name);
@@ -292,6 +309,7 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             out.len_prefix(key.slot);
             out.tag(key.play_id_clock);
             out.u64(key.play_id_seq);
+            out.u64(key.config_rev);
             out.len_prefix(key.window_index);
             out.text(&active.name);
             out.duration(active.start);
@@ -348,7 +366,7 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
                         ..
                     } => {
                         out.tag(5);
-                        crate::checkpoint::asset(w, *handle, out);
+                        crate::checkpoint::skeletal_clip(w, *handle, out);
                         out.tag(play_id.0 as u8);
                         out.u64(play_id.1);
                         out.duration(*elapsed);

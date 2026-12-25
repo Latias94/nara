@@ -247,9 +247,42 @@ impl<'a> Evaluation<'a, '_> {
                 }
             }
         }
-        for (_, (_, _, clock_slot, binding)) in group_leaders {
-            let own_period = self.cycle_duration(clock_slot)?;
-            let _ = self.resolve_sync_group_step(&binding, own_period, shared);
+        for (group, (prio, avg_weight, clock_slot, binding)) in group_leaders {
+            let needs_upgrade = match self.scratch.sync_group_plans.get(&group) {
+                None => true,
+                Some(plan) => {
+                    !plan.touched
+                        && (prio > plan.leader_priority
+                            || (prio == plan.leader_priority && avg_weight > plan.leader_weight))
+                }
+            };
+            if needs_upgrade
+                && let Some(period) = self.cycle_duration(clock_slot)?
+                && !period.is_zero()
+            {
+                let existing = self
+                    .scratch
+                    .sync_groups
+                    .get(&group)
+                    .copied()
+                    .unwrap_or_default();
+                let inv = 1.0 / period.as_secs_f64();
+                let base_cycles = existing.cycles - shared.start.as_secs_f64() * inv;
+                self.scratch.sync_group_plans.insert(
+                    group,
+                    super::SyncGroupPlan {
+                        base_cycles,
+                        period,
+                        leader_priority: prio,
+                        leader_weight: avg_weight,
+                        max_end: Duration::ZERO,
+                        touched: false,
+                    },
+                );
+            } else if !self.scratch.sync_group_plans.contains_key(&group) {
+                let own_period = self.cycle_duration(clock_slot)?;
+                let _ = self.resolve_sync_group_step(&binding, own_period, shared);
+            }
         }
         for (index, from) in fade.sources.iter().copied().chain(missing_destination) {
             let influence = Influence::Crossfade {
@@ -366,7 +399,21 @@ impl<'a> Evaluation<'a, '_> {
                 Some(time) if time > 0.0 => {
                     let period = match duration {
                         Some(duration) => duration,
-                        None => *duration.insert(self.cycle_duration(state_node)?),
+                        None => {
+                            let resolved =
+                                if let Some(binding) = self.slot_sync_group(state_node).cloned() {
+                                    if let Some(plan) =
+                                        self.scratch.sync_group_plans.get(&binding.group)
+                                    {
+                                        Some(plan.period)
+                                    } else {
+                                        self.cycle_duration(state_node)?
+                                    }
+                                } else {
+                                    self.cycle_duration(state_node)?
+                                };
+                            *duration.insert(resolved)
+                        }
                     };
                     let Some(period) = period else { continue };
                     let time = f64::from(time);

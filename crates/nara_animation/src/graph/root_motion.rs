@@ -180,11 +180,6 @@ impl RootMotionContext {
         self.root
     }
 
-    #[cfg(feature = "skeletal-3d")]
-    pub(super) fn mode(&self) -> RootMotionMode {
-        self.mode
-    }
-
     pub(super) fn keeps_owner_plane(&self) -> bool {
         self.root_is_owner && self.mode == RootMotionMode::PlanarXZAndYaw
     }
@@ -259,6 +254,102 @@ impl RootMotionContext {
             }
         }
         Some(sampled)
+    }
+
+    /// Samples a `prepose` `PCLIP` Section `[5]` root track through the exact same node playback
+    /// mode, `ParentFrame` linear/rotation basis, and `PlanarXZAndYaw` pre-differencing projection
+    /// rules as `NPAN` root motion.
+    ///
+    /// Returns the extracted [`RootMotionDelta`] plus optional planar visual residual
+    /// `(vertical_translation_delta, tilt_rotation_delta)` to apply on top of the in-place root
+    /// joint when `PlanarXZAndYaw` is active.
+    #[cfg(feature = "skeletal-3d")]
+    pub(super) fn sample_skeletal(
+        &self,
+        clip: &crate::SkeletalClipAsset,
+        view: &prepose::ClipView<'_>,
+        playback: PropertyPlaybackMode,
+        before: Duration,
+        after: Duration,
+        mirror: bool,
+    ) -> Option<(RootMotionDelta, Option<(Vec3, Quat)>)> {
+        let duration = clip.duration();
+        if !clip.has_root_motion() || duration.is_zero() {
+            return Some((RootMotionDelta::IDENTITY, None));
+        }
+        let planar = self.mode == RootMotionMode::PlanarXZAndYaw;
+        let interval = clip_interval(duration, playback, before, after);
+        let mirror_delta = mirror && !planar && self.frame == ParentFrame::IDENTITY;
+        let mirror_samples = mirror && !mirror_delta;
+
+        let is_looping_file = clip.is_looping();
+        let sample_raw = |time: Duration| -> Option<RootMotionDelta> {
+            let (translation, rotation) = if is_looping_file && time >= duration {
+                let (t0, q0) = view.sample_root(prepose::SampleTime::ZERO).ok()?;
+                let cycle = view
+                    .sample_root_delta(
+                        prepose::RootTime::new(0, prepose::SampleTime::ZERO),
+                        prepose::RootTime::new(1, prepose::SampleTime::ZERO),
+                    )
+                    .ok()?;
+                let q0_d = q0.as_dquat().normalize();
+                let t_end = (t0.as_dvec3() + q0_d * cycle.translation.as_dvec3()).as_vec3();
+                let q_end = (q0_d * cycle.rotation.as_dquat().normalize())
+                    .normalize()
+                    .as_quat();
+                (t_end, q_end)
+            } else {
+                let st = clip.sample_time(time.as_secs_f64()).ok()?;
+                view.sample_root(st).ok()?
+            };
+            if !translation.is_finite() || !rotation.is_finite() || rotation.length_squared() <= 0.0
+            {
+                return None;
+            }
+            Some(RootMotionDelta {
+                translation,
+                rotation: rotation.normalize(),
+            })
+        };
+
+        let delta = sample_displacement_with(duration, interval, self.frame, planar, |time| {
+            let pose = sample_raw(time)?;
+            Some(if mirror_samples {
+                mirror_pose(pose)
+            } else {
+                pose
+            })
+        })?;
+        let delta = if mirror_delta {
+            mirror_pose(delta)
+        } else {
+            delta
+        };
+
+        let residual = if planar {
+            let phase_raw = sample_raw(interval.1)?;
+            let ref_raw = sample_raw(Duration::ZERO)?;
+            let phase = if mirror {
+                mirror_pose(phase_raw)
+            } else {
+                phase_raw
+            };
+            let reference = if mirror {
+                mirror_pose(ref_raw)
+            } else {
+                ref_raw
+            };
+            let vertical_res = self
+                .frame
+                .vertical_residual(phase.translation, reference.translation)?;
+            let vertical_delta = vertical_res - reference.translation;
+            let tilt_res = self.frame.tilt_residual(phase.rotation, reference.rotation);
+            let tilt_delta = (reference.rotation.conjugate() * tilt_res).normalize();
+            Some((vertical_delta, tilt_delta))
+        } else {
+            None
+        };
+        Some((delta, residual))
     }
 }
 
@@ -428,7 +519,7 @@ pub(super) fn yaw_free_tilt(rotation: Quat) -> Quat {
 fn sample_displacement(
     tracks: RootTracks<'_>,
     duration: Duration,
-    (before_time, after_time, wraps): (Duration, Duration, i128),
+    interval: (Duration, Duration, i128),
     frame: ParentFrame,
     planar: bool,
     mirror: bool,
@@ -436,10 +527,21 @@ fn sample_displacement(
     if tracks.0.is_none() && tracks.1.is_none() {
         return Some(RootMotionDelta::IDENTITY);
     }
+    sample_displacement_with(duration, interval, frame, planar, |time| {
+        sample_mirrored_pose(tracks, time, mirror)
+    })
+}
 
+fn sample_displacement_with(
+    duration: Duration,
+    (before_time, after_time, wraps): (Duration, Duration, i128),
+    frame: ParentFrame,
+    planar: bool,
+    mut sample_pose: impl FnMut(Duration) -> Option<RootMotionDelta>,
+) -> Option<RootMotionDelta> {
     let linear = (frame.linear != Mat3::IDENTITY).then(|| frame.linear.as_dmat3());
-    let sample = |time| {
-        let pose = sample_mirrored_pose(tracks, time, mirror)?;
+    let mut sample = |time| {
+        let pose = sample_pose(time)?;
         let mut position = pose.translation.as_dvec3();
         if let Some(linear) = linear {
             position = linear * position;

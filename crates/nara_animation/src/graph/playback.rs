@@ -51,6 +51,7 @@ use reload::{DeadBlend, Snapshot};
 pub(crate) use tick::{advance_fixed, advance_frame};
 
 const STATE_EVENTS_PER_TICK: usize = 1024;
+const NOTIFY_EVENTS_PER_TICK: usize = 2048;
 
 /// Advances an independent instance of a shared animation graph.
 /// On the same entity, this player owns sampling while a property player is suspended.
@@ -64,15 +65,19 @@ pub struct AnimationGraphPlayer {
     next_request: u64,
     marker_threshold: f32,
     marker_overlays: HashMap<Handle<PropertyAnimationClip>, Vec<PropertyMarker>>,
-    notify_windows: HashMap<Handle<PropertyAnimationClip>, Vec<AnimNotifyStateWindow>>,
+    notify_config_rev: u64,
+    notify_windows: HashMap<Handle<PropertyAnimationClip>, (u64, Vec<AnimNotifyStateWindow>)>,
     #[cfg(feature = "skeletal-3d")]
-    skeletal_notify_windows: HashMap<Handle<crate::SkeletalClipAsset>, Vec<AnimNotifyStateWindow>>,
+    skeletal_notify_windows:
+        HashMap<Handle<crate::SkeletalClipAsset>, (u64, Vec<AnimNotifyStateWindow>)>,
     active_notify_windows: BTreeMap<NotifyWindowKey, ActiveNotifyWindow>,
     sync_group_bindings: BTreeMap<Vec<String>, SyncGroupBinding>,
     sync_groups: BTreeMap<String, SyncGroupState>,
     update_cadence: AnimationUpdateCadence,
     uro_tick: u64,
     uro_skipped_pose_evals: u64,
+    uro_accumulated_delta: Duration,
+    pending_inertialize_cut: Option<f32>,
     transition_blend_mode: TransitionBlendMode,
     inertializer: GraphInertializer,
     #[cfg(feature = "skeletal-3d")]
@@ -140,11 +145,12 @@ struct SyncGroupState {
     leader_period: Duration,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct NotifyWindowKey {
     slot: usize,
     play_id_clock: u8,
     play_id_seq: u64,
+    config_rev: u64,
     window_index: usize,
 }
 
@@ -375,10 +381,12 @@ pub(crate) struct TickScratch {
     resolved_requests: Vec<u64>,
     slot_sync_groups: BTreeMap<usize, SyncGroupBinding>,
     sync_groups: BTreeMap<String, SyncGroupState>,
-    sync_group_steps: BTreeMap<(String, Duration, Duration), evaluate::SyncStep>,
+    sync_group_plans: BTreeMap<String, evaluate::SyncGroupPlan>,
     active_notify_windows: BTreeMap<NotifyWindowKey, ActiveNotifyWindow>,
-    visited_notify_slots: HashSet<(usize, AnimationPlayId)>,
-    notify_state_events: Vec<AnimNotifyStateEvent>,
+    visited_notify_keys: HashSet<NotifyWindowKey>,
+    notify_state_events: BinaryHeap<QueuedEvent<AnimNotifyStateEvent>>,
+    ordered_notify_state_events: Vec<AnimNotifyStateEvent>,
+    notify_event_order: usize,
     inertialize_cut: Option<f32>,
     pending_bindings: Bindings,
     despawned_targets: Vec<Entity>,
@@ -471,7 +479,25 @@ impl TickScratch {
                 true
             }
         });
-        self.notify_state_events.extend(ended);
+        for event in ended {
+            self.queue_notify_state_event(time, event);
+        }
+    }
+
+    pub(super) fn queue_notify_state_event(&mut self, time: Duration, event: AnimNotifyStateEvent) {
+        let order = (time, self.notify_event_order);
+        if self.notify_state_events.len() == NOTIFY_EVENTS_PER_TICK {
+            if self
+                .notify_state_events
+                .peek()
+                .is_some_and(|last| last.order <= order)
+            {
+                return;
+            }
+            self.notify_state_events.pop();
+        }
+        self.notify_event_order += 1;
+        self.notify_state_events.push(QueuedEvent { order, event });
     }
 
     fn queue_state_events(

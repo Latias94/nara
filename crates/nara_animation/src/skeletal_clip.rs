@@ -8,9 +8,9 @@ use nara_scene_data::spatial::Transform as NaraTransform;
 use prepose::{
     BulkChunkView, BulkTier, ChunkProvider, ClipBindingRef, ClipError, ClipHeader, ClipView,
     CompiledLodMask, DatabaseError, DatabaseLimits, DatabaseView, FkError, JointVelocity,
-    LocalPose, LocalPoseRef, NO_PARENT, PoseWriter, RootMotionDelta, RootTime, SampleError,
-    SampleTier, SampleTime, ScaleInheritance, SkeletonView, ValidationLimits, VelocityWriter,
-    local_to_model_lod, root_time_from_seconds_f64, sample_time_from_seconds_f64,
+    LocalPose, LocalPoseRef, PoseWriter, RootMotionDelta, RootTime, SampleError, SampleTier,
+    SampleTime, ScaleInheritance, SkeletonView, ValidationLimits, VelocityWriter, local_to_model,
+    root_time_from_seconds_f64, sample_time_from_seconds_f64,
 };
 
 /// Default joint budget for far-field LOD crowd skinning fast-lanes.
@@ -141,6 +141,7 @@ impl VelocityWriter for AfterposeVelocityWriter<'_> {
 pub struct SkeletalClipAsset {
     bytes: Arc<[u8]>,
     header: ClipHeader,
+    limits: ValidationLimits,
     joint_names: Arc<[String]>,
     scalar_names: Arc<[String]>,
 }
@@ -172,6 +173,10 @@ impl SkeletalClipAsset {
         Ok(Self {
             bytes,
             header,
+            limits: ValidationLimits {
+                verify_checksum: false,
+                ..limits
+            },
             joint_names: Arc::from([]),
             scalar_names: Arc::from([]),
         })
@@ -195,14 +200,8 @@ impl SkeletalClipAsset {
     #[inline]
     #[must_use]
     pub fn view(&self) -> ClipView<'_> {
-        ClipView::parse_with_limits(
-            &self.bytes,
-            ValidationLimits {
-                verify_checksum: false,
-                ..ValidationLimits::default()
-            },
-        )
-        .expect("SkeletalClipAsset bytes were validated on construction")
+        ClipView::parse_with_limits(&self.bytes, self.limits)
+            .expect("SkeletalClipAsset bytes were validated on construction")
     }
 
     /// Underlying immutable `PCLIP` bytes.
@@ -365,9 +364,21 @@ impl SkeletalClipAsset {
         out: &mut [afterpose::Transform],
     ) -> Result<(), SampleError> {
         let time = self.sample_time(seconds)?;
+        let view = self.view();
+        Self::sample_view_into_afterpose(&view, time, binding, rest, out)
+    }
+
+    /// Samples an already-parsed [`ClipView`] directly into 48-byte `afterpose::Transform`s without
+    /// re-parsing or re-validating the underlying `PCLIP` container.
+    pub(crate) fn sample_view_into_afterpose(
+        view: &ClipView<'_>,
+        time: SampleTime,
+        binding: ClipBindingRef<'_>,
+        rest: Option<LocalPoseRef<'_>>,
+        out: &mut [afterpose::Transform],
+    ) -> Result<(), SampleError> {
         let mut writer = AfterposePoseWriter(out);
-        self.view()
-            .sample_pose_writer(time, binding, rest, &mut writer)
+        view.sample_pose_writer(time, binding, rest, &mut writer)
     }
 
     /// Single-pass decompression + analytic velocity output directly into `afterpose` buffers.
@@ -427,22 +438,22 @@ pub enum SkeletalLodError {
 #[derive(Clone, Debug)]
 pub struct SkeletalLodFastLane {
     parents: Box<[u16]>,
+    rest_transforms: Box<[prepose::Transform]>,
     rest_pose: LocalPose,
     skeleton_hash: u64,
     lod_mask: CompiledLodMask,
     active_flags: Box<[bool]>,
-    /// Nearest active ancestor (or self if active) for every skeleton joint, so inactive
-    /// palette slots inherit their nearest active parent transform deterministically.
-    fallback_joint: Box<[u16]>,
     palette_bones: Box<[u16]>,
     inverse_bind: Box<[Affine3A]>,
+    local_transforms: Box<[prepose::Transform]>,
     local_scratch: LocalPose,
     model_scratch: Vec<Affine3A>,
 }
 
 impl SkeletalLodFastLane {
     /// Compiles a LOD fast-lane from `parent < child` topology, active leaf joints (e.g. a 16-bone
-    /// core body subset), and palette mapping. Inactive joints inherit their nearest active ancestor.
+    /// core body subset), and palette mapping. Inactive joints rigidly retain their rest pose
+    /// relative to their parent under the requested [`ScaleInheritance`] policy.
     pub fn compile(
         parents: &[u16],
         rest_transforms: &[prepose::Transform],
@@ -469,14 +480,6 @@ impl SkeletalLodFastLane {
         for &j in lod_mask.active_joints() {
             active_flags[j as usize] = true;
         }
-        let mut fallback_joint = vec![NO_PARENT; n];
-        for (j, slot) in fallback_joint.iter_mut().enumerate().take(n) {
-            let mut cur = j as u16;
-            while cur != NO_PARENT && !active_flags[cur as usize] {
-                cur = parents[cur as usize];
-            }
-            *slot = cur;
-        }
         for &bone in palette_bones {
             if bone as usize >= n {
                 return Err(FkError::PaletteBoneOutOfBounds {
@@ -486,17 +489,19 @@ impl SkeletalLodFastLane {
             }
         }
         let rest_pose = LocalPose::from_transforms(rest_transforms);
-        let with_scale = !rest_pose.as_ref().all_scales_unit();
         Ok(Self {
             parents: parents.into(),
+            rest_transforms: rest_transforms.into(),
             rest_pose,
             skeleton_hash,
             lod_mask,
             active_flags: active_flags.into(),
-            fallback_joint: fallback_joint.into(),
             palette_bones: palette_bones.into(),
             inverse_bind: inverse_bind.into(),
-            local_scratch: LocalPose::identity(n, with_scale),
+            local_transforms: rest_transforms.into(),
+            // Always pre-allocate scale storage so clips with constant OR animated non-unit
+            // scale tracks never fail with `MissingScaleStorage` or reallocate mid-frame.
+            local_scratch: LocalPose::identity(n, true),
             model_scratch: vec![Affine3A::IDENTITY; n],
         })
     }
@@ -530,7 +535,8 @@ impl SkeletalLodFastLane {
         self.lod_mask.active_joints()
     }
 
-    /// Samples `clip` at `seconds`, runs partial `prepose::local_to_model_lod`, and writes GPU
+    /// Samples `clip` at `seconds` into active LOD joints, keeps inactive joints at their rest
+    /// transforms, runs `prepose::local_to_model` under `scale_inheritance`, and writes GPU
     /// skinning `Mat4` matrices into `out` without allocating.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_skinning_matrices(
@@ -551,71 +557,97 @@ impl SkeletalLodFastLane {
         }
         let time = clip.sample_time(seconds)?;
         let view = clip.view();
-        let needs_scale =
-            view.header().has_animated_scale() || !self.rest_pose.as_ref().all_scales_unit();
-        if self.local_scratch.as_ref().all_scales_unit() && needs_scale {
-            self.local_scratch = LocalPose::identity(self.parents.len(), true);
+        self.local_transforms.copy_from_slice(&self.rest_transforms);
+
+        struct ActiveOnlyWriter<'a> {
+            dst: &'a mut [prepose::Transform],
+            active: &'a [bool],
         }
-        view.sample_pose(
-            time,
-            binding,
-            Some(self.rest_pose.as_ref()),
-            &mut self.local_scratch.as_mut(),
-        )?;
+        impl PoseWriter for ActiveOnlyWriter<'_> {
+            #[inline]
+            fn expected_len(&self) -> Option<usize> {
+                Some(self.dst.len())
+            }
+            #[inline]
+            fn write_rotation(&mut self, joint: usize, rotation: Quat) {
+                if self.active[joint] {
+                    self.dst[joint].rotation = rotation;
+                }
+            }
+            #[inline]
+            fn write_translation(&mut self, joint: usize, translation: Vec3) {
+                if self.active[joint] {
+                    self.dst[joint].translation = translation;
+                }
+            }
+            #[inline]
+            fn write_scale(&mut self, joint: usize, scale: Vec3) {
+                if self.active[joint] {
+                    self.dst[joint].scale = scale;
+                }
+            }
+            #[inline]
+            fn write_transform(&mut self, joint: usize, transform: prepose::Transform) {
+                if self.active[joint] {
+                    self.dst[joint] = transform;
+                }
+            }
+        }
+
+        if !self.lod_mask.active_joints().is_empty() {
+            let mut writer = ActiveOnlyWriter {
+                dst: &mut self.local_transforms,
+                active: &self.active_flags,
+            };
+            view.sample_pose_writer(time, binding, Some(self.rest_pose.as_ref()), &mut writer)?;
+        }
+        self.local_scratch
+            .as_mut()
+            .copy_from_transforms(&self.local_transforms)
+            .expect("local_scratch is pre-allocated with matching length and scale storage");
         let skeleton = SkeletonView {
             parents: &self.parents,
             rest_pose: self.rest_pose.as_ref(),
             skeleton_hash: self.skeleton_hash,
         };
-        local_to_model_lod(
+        local_to_model(
             &skeleton,
             self.local_scratch.as_ref(),
-            self.lod_mask.active_joints(),
             character_root,
             scale_inheritance,
             &mut self.model_scratch,
         )?;
-        // Propagate inactive joints rigidly from rest relative to their nearest active ancestor
-        // (or character_root if no active ancestor exists) so skinning matrices stay coherent.
-        for j in 0..self.parents.len() {
-            if !self.active_flags[j] {
-                let parent = self.parents[j];
-                let parent_model = if parent == NO_PARENT {
-                    character_root
-                } else {
-                    self.model_scratch[parent as usize]
-                };
-                let rest = self.rest_pose.as_ref().transform(j);
-                let local_affine = Affine3A::from_scale_rotation_translation(
-                    rest.scale,
-                    rest.rotation,
-                    rest.translation,
-                );
-                self.model_scratch[j] = parent_model * local_affine;
-            }
-        }
         for (slot, dst) in out.iter_mut().enumerate() {
             let bone = self.palette_bones[slot] as usize;
-            let model = if self.active_flags[bone] || self.fallback_joint[bone] != NO_PARENT {
-                self.model_scratch[bone]
-            } else {
-                character_root
-            };
-            *dst = Mat4::from(space_from_world * model * self.inverse_bind[slot]);
+            *dst =
+                Mat4::from(space_from_world * self.model_scratch[bone] * self.inverse_bind[slot]);
         }
         Ok(())
     }
 }
 
 /// Validated `PBCK` bulk transform page mounted into a [`PoseDatabaseAsset`] stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct BulkChunkAsset {
     bytes: Arc<[u8]>,
+    limits: DatabaseLimits,
     chunk_id: u32,
     tier: BulkTier,
     database_hash: u32,
     content_hash: u32,
 }
+
+impl PartialEq for BulkChunkAsset {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+            && self.chunk_id == other.chunk_id
+            && self.tier == other.tier
+            && self.database_hash == other.database_hash
+            && self.content_hash == other.content_hash
+    }
+}
+
+impl Eq for BulkChunkAsset {}
 
 impl BulkChunkAsset {
     /// Parses and validates an owned `PBCK` chunk page using default limits.
@@ -635,6 +667,10 @@ impl BulkChunkAsset {
             tier: view.tier(),
             database_hash: view.database_hash(),
             content_hash: view.content_hash(),
+            limits: DatabaseLimits {
+                verify_checksum: false,
+                ..limits
+            },
             bytes,
         })
     }
@@ -643,14 +679,8 @@ impl BulkChunkAsset {
     #[inline]
     #[must_use]
     pub fn view(&self) -> BulkChunkView<'_> {
-        BulkChunkView::parse_with_limits(
-            &self.bytes,
-            DatabaseLimits {
-                verify_checksum: false,
-                ..DatabaseLimits::default()
-            },
-        )
-        .expect("BulkChunkAsset bytes were validated on construction")
+        BulkChunkView::parse_with_limits(&self.bytes, self.limits)
+            .expect("BulkChunkAsset bytes were validated on construction")
     }
 
     #[inline]
@@ -729,13 +759,25 @@ impl ChunkProvider for MountedChunkProvider {
 }
 
 /// Validated `PDB0` streaming pose database directory backed by `prepose 0.3.0`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct PoseDatabaseAsset {
     bytes: Arc<[u8]>,
+    limits: DatabaseLimits,
     clip_count: u32,
     chunk_count: u32,
     content_hash: u32,
 }
+
+impl PartialEq for PoseDatabaseAsset {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+            && self.clip_count == other.clip_count
+            && self.chunk_count == other.chunk_count
+            && self.content_hash == other.content_hash
+    }
+}
+
+impl Eq for PoseDatabaseAsset {}
 
 impl PoseDatabaseAsset {
     /// Parses and validates an owned `PDB0` directory using default limits.
@@ -754,6 +796,10 @@ impl PoseDatabaseAsset {
             clip_count: view.clip_count(),
             chunk_count: view.chunk_count(),
             content_hash: view.content_hash(),
+            limits: DatabaseLimits {
+                verify_checksum: false,
+                ..limits
+            },
             bytes,
         })
     }
@@ -762,14 +808,8 @@ impl PoseDatabaseAsset {
     #[inline]
     #[must_use]
     pub fn view(&self) -> DatabaseView<'_> {
-        DatabaseView::parse_with_limits(
-            &self.bytes,
-            DatabaseLimits {
-                verify_checksum: false,
-                ..DatabaseLimits::default()
-            },
-        )
-        .expect("PoseDatabaseAsset bytes were validated on construction")
+        DatabaseView::parse_with_limits(&self.bytes, self.limits)
+            .expect("PoseDatabaseAsset bytes were validated on construction")
     }
 
     /// Underlying immutable `PDB0` directory bytes.

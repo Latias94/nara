@@ -158,7 +158,7 @@ fn commit(
             world,
             player.bindings.with_pending(&scratch.pending_bindings),
             &scratch.samples,
-            tick.delta,
+            tick.effective_delta,
         );
         Some((active, snapshot))
     };
@@ -190,6 +190,8 @@ fn commit(
     if tick.skipped_pose_eval {
         player.uro_skipped_pose_evals = player.uro_skipped_pose_evals.wrapping_add(1);
     }
+    player.uro_accumulated_delta = tick.uro_accumulated_delta;
+    player.pending_inertialize_cut = tick.pending_inertialize_cut;
     std::mem::swap(&mut player.sync_groups, &mut scratch.sync_groups);
     std::mem::swap(
         &mut player.active_notify_windows,
@@ -197,8 +199,12 @@ fn commit(
     );
     player.inertializer = tick.inertializer;
     #[cfg(feature = "skeletal-3d")]
-    if let Some(skeletal) = tick.skeletal_pose {
-        player.skeletal_scalars = skeletal.scalars;
+    if !tick.skipped_pose_eval {
+        if let Some(skeletal) = tick.skeletal_pose {
+            player.skeletal_scalars = skeletal.scalars;
+        } else {
+            player.skeletal_scalars.clear();
+        }
     }
     if let Some((active, snapshot)) = active_materials {
         player.bindings.commit(&mut scratch.pending_bindings);
@@ -245,7 +251,10 @@ fn commit(
     for event in scratch.ordered_state_events.drain(..).rev() {
         crate::events::emit(world, clock, event);
     }
-    for event in scratch.notify_state_events.drain(..) {
+    while let Some(queued) = scratch.notify_state_events.pop() {
+        scratch.ordered_notify_state_events.push(queued.event);
+    }
+    for event in scratch.ordered_notify_state_events.drain(..).rev() {
         crate::events::emit(world, clock, event);
     }
     tick.motion
@@ -297,7 +306,9 @@ struct PreparedTick {
     writes: Vec<CommitProperty>,
     #[cfg(feature = "skeletal-3d")]
     skeletal_pose: Option<crate::graph::pose::SkeletalPoseOutput>,
-    delta: Duration,
+    effective_delta: Duration,
+    uro_accumulated_delta: Duration,
+    pending_inertialize_cut: Option<f32>,
     installing: bool,
     swapping: bool,
     skipped_pose_eval: bool,
@@ -393,6 +404,22 @@ fn prepare(
     delta: Duration,
     installing: bool,
 ) -> Result<PreparedTick, EvalError> {
+    prepare_inner(
+        world, entity, player, asset, scratch, delta, installing, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_inner(
+    world: &World,
+    entity: Entity,
+    player: &AnimationGraphPlayer,
+    asset: &ResolvedGraph,
+    scratch: &mut TickScratch,
+    delta: Duration,
+    installing: bool,
+    force_pose_eval: bool,
+) -> Result<PreparedTick, EvalError> {
     let data = &asset.graph.0;
     let swapping = installing && player.runtime.is_some();
     scratch.clock = player.clock;
@@ -400,6 +427,9 @@ fn prepare(
     scratch.pending_bindings.clear();
     scratch.state_events.clear();
     scratch.state_event_order = 0;
+    scratch.notify_state_events.clear();
+    scratch.ordered_notify_state_events.clear();
+    scratch.notify_event_order = 0;
     if !installing && let Some(runtime) = &player.runtime {
         scratch.nodes.clone_from(&runtime.nodes);
     } else {
@@ -435,12 +465,11 @@ fn prepare(
         }
     }
     scratch.sync_groups.clone_from(&player.sync_groups);
-    scratch.sync_group_steps.clear();
+    scratch.sync_group_plans.clear();
     scratch
         .active_notify_windows
         .clone_from(&player.active_notify_windows);
-    scratch.visited_notify_slots.clear();
-    scratch.notify_state_events.clear();
+    scratch.visited_notify_keys.clear();
     scratch.inertialize_cut = None;
     let mut navigation_error = None;
     for (name, request) in &player.navigation {
@@ -487,7 +516,8 @@ fn prepare(
     };
 
     let interval = u64::from(player.update_cadence.eval_interval.max(1));
-    let skip_pose_eval = !swapping
+    let skip_pose_eval = !force_pose_eval
+        && !swapping
         && (player.update_cadence.offscreen
             || player
                 .uro_tick
@@ -497,6 +527,17 @@ fn prepare(
 
     let mut pose = Evaluation::new(world, entity, player, asset, root, skip_pose_eval, scratch)
         .evaluate(delta)?;
+    let cut_halflife = scratch.inertialize_cut.or(player.pending_inertialize_cut);
+    // Never swallow a single-cut inertialization on an onscreen URO skipped tick: force an
+    // idempotent re-evaluation with pose sampling enabled so the spring offset initializes cleanly
+    // regardless of URO cadence phase. Offscreen characters defer the cut until returning onscreen.
+    if skip_pose_eval && cut_halflife.is_some() && !player.update_cadence.offscreen {
+        scratch.poses.recycle(pose);
+        return prepare_inner(
+            world, entity, player, asset, scratch, delta, installing, true,
+        );
+    }
+
     let motion = pose
         .motion
         .map_or_else(RootMotionDelta::default, Motion::delta);
@@ -510,7 +551,9 @@ fn prepare(
             writes: Vec::new(),
             #[cfg(feature = "skeletal-3d")]
             skeletal_pose: None,
-            delta,
+            effective_delta: delta,
+            uro_accumulated_delta: player.uro_accumulated_delta.saturating_add(delta),
+            pending_inertialize_cut: cut_halflife,
             installing,
             swapping,
             skipped_pose_eval: true,
@@ -519,6 +562,7 @@ fn prepare(
             reload_error: navigation_error,
         });
     }
+    let effective_delta = player.uro_accumulated_delta.saturating_add(delta);
     let fields = player.bindings.with_pending(&scratch.pending_bindings);
     scratch.unavailable_restores.clear();
     for &index in &player.held_fields {
@@ -611,9 +655,9 @@ fn prepare(
             &player.snapshot,
             delta.as_secs_f32(),
             keep_tracking,
-            scratch.inertialize_cut,
+            cut_halflife,
         );
-        if inertializer.is_active() || scratch.inertialize_cut.is_some() {
+        if inertializer.is_active() || cut_halflife.is_some() {
             preserve_planar_pose(
                 &mut pose,
                 player.bindings.with_pending(&scratch.pending_bindings),
@@ -625,11 +669,9 @@ fn prepare(
         let mut skeletal_pose = pose.skeletal.take();
         #[cfg(feature = "skeletal-3d")]
         if let Some(skeletal) = &mut skeletal_pose {
-            inertializer.apply_skeletal(
-                &mut skeletal.locals,
-                delta.as_secs_f32(),
-                scratch.inertialize_cut,
-            );
+            inertializer.apply_skeletal(&mut skeletal.locals, delta.as_secs_f32(), cut_halflife);
+        } else {
+            inertializer.clear_skeletal();
         }
         let writes = stage_pose(world, player, scratch, &pose)?;
         Ok(PreparedTick {
@@ -638,7 +680,9 @@ fn prepare(
             writes,
             #[cfg(feature = "skeletal-3d")]
             skeletal_pose,
-            delta,
+            effective_delta,
+            uro_accumulated_delta: Duration::ZERO,
+            pending_inertialize_cut: None,
             installing,
             swapping,
             skipped_pose_eval: false,
