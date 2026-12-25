@@ -393,15 +393,24 @@ impl AuthoringTransaction {
     }
 }
 
+const PENDING_RECOVERY_MSG: &str =
+    "pending authoring transaction requires recovery; run 'nara asset recover'";
+
+impl TxError {
+    /// Returns whether this conflict came from an unrecovered transaction journal in `.nara/tx`.
+    #[must_use]
+    pub fn is_pending_recovery(&self) -> bool {
+        matches!(self, Self::Conflict(message) if message == PENDING_RECOVERY_MSG)
+    }
+}
+
 fn check_pending(tx: &mut SafeDir) -> Result<(), TxError> {
     if tx
         .read_dir()?
         .iter()
         .any(|e| e.name.to_string_lossy().ends_with(".journal"))
     {
-        return Err(TxError::Conflict(
-            "pending authoring transaction requires recovery; run 'nara asset recover'".into(),
-        ));
+        return Err(TxError::Conflict(PENDING_RECOVERY_MSG.into()));
     }
     Ok(())
 }
@@ -823,6 +832,14 @@ pub fn recover_pending_transactions(project_root: &Path) -> Result<TxRecoveryRep
     recover_pending_transactions_with_hook(project_root, &mut |_| Ok(()))
 }
 
+fn is_recoverable_tx_entry(name: &str) -> bool {
+    name.ends_with(".journal")
+        || name.ends_with(".backups")
+        || name.strip_prefix(".nara-tx-").is_some_and(|suffix| {
+            suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
 /// Acquire the caller's write lease once under tx.lock, before any workspace rollback.
 pub fn recover_pending_transactions_with_hook(
     project_root: &Path,
@@ -834,10 +851,21 @@ pub fn recover_pending_transactions_with_hook(
     let Some(state) = optional_not_found(root.open_dir(".nara"))? else {
         return Ok(report);
     };
+    let Some(mut precheck) = optional_not_found(state.open_dir("tx"))? else {
+        return Ok(report);
+    };
+    if !precheck
+        .read_dir()?
+        .iter()
+        .any(|entry| entry.name.to_str().is_some_and(is_recoverable_tx_entry))
+    {
+        return Ok(report);
+    }
+    drop(precheck);
+    let _lock = lock(&state)?;
     let Some(mut tx) = optional_not_found(state.open_dir("tx"))? else {
         return Ok(report);
     };
-    let _lock = lock(&state)?;
     let mut ids = BTreeSet::new();
     let mut stages = Vec::new();
     for entry in tx.read_dir()? {
@@ -958,3 +986,34 @@ fn fault(_point: TxFaultPoint) -> Result<(), TxError> {
 #[cfg(test)]
 #[path = "../tests/unit/transaction.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_fast_path_skips_tx_lock_when_no_journals_or_backups_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".nara/tx")).unwrap();
+        let state = SafeDir::open_root(root).unwrap().open_dir(".nara").unwrap();
+        let held = state.lock_file("tx.lock").unwrap();
+        held.try_lock().unwrap();
+        assert_eq!(
+            recover_pending_transactions(root).unwrap(),
+            TxRecoveryReport::default()
+        );
+        // Once a journal or backup appears, recovery must still respect tx.lock.
+        let tx_id = nara_core::identity::try_uuid_v7().unwrap().to_string();
+        std::fs::create_dir(root.join(".nara/tx").join(format!("{tx_id}.backups"))).unwrap();
+        assert!(matches!(
+            recover_pending_transactions(root),
+            Err(TxError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(held);
+        assert_eq!(
+            recover_pending_transactions(root).unwrap().cleaned_orphans,
+            1
+        );
+    }
+}

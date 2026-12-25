@@ -565,20 +565,54 @@ impl EditorApp {
                         }
                         "nara.palette.open" => {
                             mutated |= self.execute_command(CMD_PALETTE, &mut commands);
+                            if id == OVERLAY && self.palette_open {
+                                self.reset_palette_store(&mut ui.store);
+                            }
                         }
                         "nara.palette.close" => {
-                            self.palette_open = false;
+                            self.set_palette_open(false, (id == OVERLAY).then_some(&mut ui.store));
                             mutated = true;
                         }
                         "nara.palette.select" => {
-                            self.palette_open = false;
+                            self.set_palette_open(false, (id == OVERLAY).then_some(&mut ui.store));
                             if let Some(key) = payload.as_ref().and_then(UiValue::as_u64) {
                                 mutated |= self.execute_command(key, &mut commands);
                             }
+                            commands.push(HostCommand::Redraw(OVERLAY));
                         }
                         "nara.palette.submit" => {
-                            self.palette_open = false;
-                            mutated = true;
+                            let query = ui
+                                .store
+                                .find_path("nara.palette.query")
+                                .and_then(|query_path| {
+                                    actions.iter().rev().find_map(|published| {
+                                        match &published.action {
+                                            UiAction::SetPath {
+                                                path,
+                                                mode: EditMode::Absolute(UiValue::Str(text)),
+                                                ..
+                                            } if *path == query_path => Some(text.as_ref()),
+                                            _ => None,
+                                        }
+                                    })
+                                })
+                                .or_else(|| get_str(&ui.store, "nara.palette.query"))
+                                .unwrap_or("");
+                            if let Some(key) = first_enabled_palette_command(
+                                &mut self.palette_index,
+                                query,
+                                self.workspace.as_ref(),
+                                MenuInspector::new(&self.inspector_panel, &self.panels),
+                                self.viewport.can_cycle_shading_3d(),
+                                self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
+                            ) {
+                                self.set_palette_open(
+                                    false,
+                                    (id == OVERLAY).then_some(&mut ui.store),
+                                );
+                                mutated |= self.execute_command(key, &mut commands);
+                                commands.push(HostCommand::Redraw(OVERLAY));
+                            }
                         }
                         "nara.scene.fix" if id == SCENE => {
                             if let Some(key) = payload.as_ref().and_then(UiValue::as_str) {
@@ -1126,6 +1160,10 @@ impl EditorApp {
                                 commands.push(HostCommand::Redraw(ASSETS));
                             }
                         }
+                        "nara.assets.toggle_folders" => {
+                            self.assets_panel.toggle_folders(&mut ui.store);
+                            commands.push(HostCommand::Redraw(ASSETS));
+                        }
                         "nara.assets.breadcrumb" => {
                             if let Some(idx) = payload.as_ref().and_then(UiValue::as_u64) {
                                 self.assets_panel.set_folder_by_index(idx);
@@ -1345,6 +1383,8 @@ impl EditorApp {
                             && ui.store.find_path("nara.assets.query") == Some(*path))
                             || (id == HIERARCHY
                                 && ui.store.find_path("nara.hierarchy.query") == Some(*path))
+                            || (id == OVERLAY
+                                && ui.store.find_path("nara.palette.query") == Some(*path))
                         {
                             commands.push(HostCommand::Redraw(id));
                         } else {

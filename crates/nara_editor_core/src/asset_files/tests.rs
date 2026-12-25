@@ -416,3 +416,140 @@ fn restore_without_sidecar_rejects_an_orphan_and_recreates_missing_parents() {
     assert!(!sidecar.exists());
     assert!(trashed_assets(root).unwrap().is_empty());
 }
+
+#[test]
+fn canonical_project_path_deletes_and_restores_trash_cleanly() {
+    let temp = project();
+    // On Windows fs::canonicalize yields a verbatim \\?\... path where '/' suffixes fail.
+    let canonical = fs::canonicalize(temp.path()).unwrap();
+    let path = "sprites/a.png";
+    let mut draft = AssetImportDraft::load(&canonical, path).unwrap();
+    draft.apply().unwrap();
+    let meta = fs::read(canonical.join("assets").join("sprites").join("a.png.meta")).unwrap();
+
+    // Exercise discard on a clean failure (busy lock) through the canonical path first.
+    let state = SafeDir::open_root(&canonical)
+        .unwrap()
+        .open_dir(".nara")
+        .unwrap();
+    let held = state.lock_file("tx.lock").unwrap();
+    held.try_lock().unwrap();
+    assert!(delete_project_asset(&canonical, path, true).is_err());
+    assert_eq!(
+        fs::read_dir(canonical.join(".nara").join("trash"))
+            .unwrap()
+            .count(),
+        0
+    );
+    drop(held);
+
+    // Exercise delete + restore + trash cleanup through the canonical path.
+    let entry = delete_project_asset(&canonical, path, false).unwrap();
+    assert_eq!(
+        trashed_assets(&canonical).unwrap(),
+        std::slice::from_ref(&entry)
+    );
+    assert_eq!(
+        restore_trashed_asset(&canonical, &entry.key)
+            .unwrap()
+            .as_str(),
+        path
+    );
+    assert_eq!(
+        fs::read(canonical.join("assets").join("sprites").join("a.png")).unwrap(),
+        [21]
+    );
+    assert_eq!(
+        fs::read(canonical.join("assets").join("sprites").join("a.png.meta")).unwrap(),
+        meta
+    );
+    assert!(trashed_assets(&canonical).unwrap().is_empty());
+    assert_eq!(
+        fs::read_dir(canonical.join(".nara").join("trash"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn delete_retains_trash_backup_when_rollback_fails_on_conflict() {
+    let temp = project();
+    let root = temp.path();
+    let path = "sprites/a.png";
+    AssetImportDraft::load(root, path).unwrap().apply().unwrap();
+    let original_meta = fs::read(root.join("assets/sprites/a.png.meta")).unwrap();
+
+    let mut calls = 0usize;
+    let err =
+        trash::delete_project_asset_with_hooks(root, path, true, &mut |_| Ok(()), &mut || {
+            calls += 1;
+            if calls == 2 {
+                // Asset was deleted in step 1; replace it with conflicting bytes so rollback
+                // fails with TxError::Conflict and leaves the pending journal on disk.
+                fs::write(root.join("assets/sprites/a.png"), [99])?;
+                return Err(TxError::Hook("interrupted before sidecar delete".into()));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AssetFileError::Transaction(TxError::Conflict(_))
+    ));
+    let trashed = trashed_assets(root).unwrap();
+    assert_eq!(
+        trashed.len(),
+        1,
+        "backup must be preserved on rollback conflict"
+    );
+    let backup_dir = root.join(".nara/trash").join(&trashed[0].key);
+    assert_eq!(fs::read(backup_dir.join("asset")).unwrap(), [21]);
+    assert_eq!(
+        fs::read(backup_dir.join("asset.meta")).unwrap(),
+        original_meta
+    );
+    assert!(fs::read_dir(root.join(".nara/tx")).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".journal")
+    }));
+}
+
+#[test]
+fn import_apply_distinguishes_pending_journal_recovery_from_disk_conflicts() {
+    let temp = project();
+    let root = temp.path();
+    let path = "sprites/a.png";
+    let mut draft = AssetImportDraft::load(root, path).unwrap();
+    let tx_dir = root.join(".nara/tx");
+    fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(
+        tx_dir.join("0193f100-2222-7000-8000-000000000099.journal"),
+        b"pending",
+    )
+    .unwrap();
+    let err = draft.apply().unwrap_err();
+    assert!(
+        matches!(err, AssetFileError::Transaction(ref tx) if tx.is_pending_recovery()),
+        "expected pending recovery error, got {err:?}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("requires recovery"),
+        "expected recovery guidance in '{message}'"
+    );
+    assert!(
+        !message.contains("changed on disk"),
+        "pending journal must not masquerade as disk change: '{message}'"
+    );
+
+    // Clear the pending journal and confirm a real disk change still yields Conflict.
+    fs::remove_file(tx_dir.join("0193f100-2222-7000-8000-000000000099.journal")).unwrap();
+    fs::write(root.join("assets/sprites/a.png"), [77]).unwrap();
+    let disk_err = draft.apply().unwrap_err();
+    assert!(matches!(disk_err, AssetFileError::Conflict(_)));
+    assert!(disk_err.to_string().contains("changed on disk"));
+}
