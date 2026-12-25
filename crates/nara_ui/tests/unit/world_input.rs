@@ -1728,3 +1728,200 @@ fn crossing_panels_without_depth_testing_use_painted_anchor_order_for_press_and_
         ["front"]
     );
 }
+
+#[test]
+fn keyboard_repeat_is_not_cancelled_by_other_seat_modal_or_gamepad_routing() {
+    let mut fixture = Fixture::new();
+    let screen_mode = UiSurfaceMode::ScreenOverlay {
+        target: RenderTarget::PrimaryWindow,
+    };
+    let seat1_menu = fixture.mount_source(MENU, screen_mode, fixture.view);
+    let modal_source = r#"@fret(1)
+
+action modal_ok() = "modal-ok"
+
+export component Hud() {
+    dialog(default_open: true, w: 100px, h: 100px) {
+        row(w: 100px, h: 100px) as part content {
+            button(key: "confirm", w: 100px, h: 100px, label: "Modal") {
+                on click => emit modal_ok()
+            }
+        }
+    }
+}"#;
+    let seat2_modal = fixture.mount_source(modal_source, screen_mode, fixture.view);
+
+    let seat1 = InputSeatId::PRIMARY;
+    let seat2 = InputSeatId::new(2);
+    let mut seats = UiInputSeats::new([seat1, seat2]);
+    // seat1 is unassigned (`pointer_seat(seat1_menu) == Some(seat1)`), while seat2 owns
+    // `seat2_modal`. With `gamepad = false` (keyboard), `seat2_modal` is ineligible for seat1,
+    // whereas with `gamepad = true`, `seat2_modal` would preempt seat1's targets as a modal!
+    assert!(seats.set_target(seat2, Some(seat2_modal)));
+    fixture.app.world_mut().unwrap().insert_resource(seats);
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .insert_resource(UiNavigationRepeatSettings {
+            initial_delay: Duration::from_millis(40),
+            repeat_interval: Duration::from_millis(20),
+        });
+
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = ui.document_mut(seat1_menu).unwrap();
+        let col = doc.tree().children(doc.root())[0];
+        let first = doc.tree().children(col)[0];
+        doc.set_focus(Some(first));
+    }
+    assert_eq!(
+        fixture.focused_key(seat1_menu, seat1).as_deref(),
+        Some("one")
+    );
+
+    fixture.send_to(seat1, [key(KeyCode::ArrowDown, Pressed)], false, 16);
+    assert_eq!(
+        fixture.focused_key(seat1_menu, seat1).as_deref(),
+        Some("two")
+    );
+    fixture.tick(40);
+    assert_eq!(
+        fixture.focused_key(seat1_menu, seat1).as_deref(),
+        Some("three")
+    );
+    fixture.tick(20);
+    assert_eq!(
+        fixture.focused_key(seat1_menu, seat1).as_deref(),
+        Some("four")
+    );
+}
+
+#[test]
+fn held_keyboard_and_gamepad_repeats_track_independent_polarity_targets_without_leaking() {
+    let mut fixture = Fixture::new();
+    let seat = InputSeatId::new(2);
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .insert_resource(UiInputSeat(seat));
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .insert_resource(UiNavigationRepeatSettings {
+            initial_delay: Duration::from_millis(40),
+            repeat_interval: Duration::from_millis(20),
+        });
+
+    let world_menu = fixture.mount_source(MENU, panel(0.5, false), fixture.view);
+    let screen_menu = fixture.mount_source(
+        MENU,
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+        fixture.view,
+    );
+    // Settle the initial seat change and screen route ownership before setting focus.
+    fixture.tick(16);
+
+    // Give `screen_menu` primary/keyboard focus and `world_menu` seat-2 gamepad focus.
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut screen_doc = ui.document_mut(screen_menu).unwrap();
+        let screen_col = screen_doc.tree().children(screen_doc.root())[0];
+        let screen_first = screen_doc.tree().children(screen_col)[0];
+        screen_doc.set_focus(Some(screen_first));
+        drop(screen_doc);
+
+        let mut world_doc = ui.document_mut(world_menu).unwrap();
+        assert!(
+            world_doc
+                .tab_focus_for_seat(SeatId(seat.get()), false)
+                .consumed
+        );
+    }
+
+    // Hold keyboard ArrowDown (routes to `screen_menu`) AND gamepad DPadDown (routes to `world_menu`).
+    fixture.send_to(
+        seat,
+        [
+            key(KeyCode::ArrowDown, Pressed),
+            pad(GamepadButton::DPadDown, Pressed),
+        ],
+        false,
+        16,
+    );
+    assert_eq!(
+        fixture
+            .focused_key(screen_menu, InputSeatId::PRIMARY)
+            .as_deref(),
+        Some("two")
+    );
+    assert_eq!(
+        fixture.focused_key(world_menu, seat).as_deref(),
+        Some("two")
+    );
+
+    // Both polarities must repeat independently on their own surfaces.
+    fixture.tick(40);
+    assert_eq!(
+        fixture
+            .focused_key(screen_menu, InputSeatId::PRIMARY)
+            .as_deref(),
+        Some("three")
+    );
+    assert_eq!(
+        fixture.focused_key(world_menu, seat).as_deref(),
+        Some("three")
+    );
+
+    // Now move keyboard focus to `world_menu` and hold ArrowDown on `world_menu`, then move
+    // keyboard focus away back to `screen_menu` while `world_menu` retains seat-2 gamepad focus.
+    // The held keyboard key on `world_menu` must cancel immediately instead of leaking via gamepad focus.
+    fixture.send_to(
+        seat,
+        [
+            key(KeyCode::ArrowDown, Released),
+            pad(GamepadButton::DPadDown, Released),
+        ],
+        false,
+        16,
+    );
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        ui.document_mut(screen_menu).unwrap().set_focus(None);
+        let mut world_doc = ui.document_mut(world_menu).unwrap();
+        let world_col = world_doc.tree().children(world_doc.root())[0];
+        let world_first = world_doc.tree().children(world_col)[0];
+        world_doc.set_focus(Some(world_first));
+    }
+    fixture.send_to(seat, [key(KeyCode::ArrowDown, Pressed)], false, 16);
+    assert_eq!(
+        fixture
+            .focused_key(world_menu, InputSeatId::PRIMARY)
+            .as_deref(),
+        Some("two")
+    );
+    // Clear keyboard focus on `world_menu` while keeping `seat` gamepad focus on `world_menu`.
+    {
+        let mut ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+        ui.document_mut(world_menu).unwrap().set_focus(None);
+        let mut screen_doc = ui.document_mut(screen_menu).unwrap();
+        let screen_col = screen_doc.tree().children(screen_doc.root())[0];
+        let screen_first = screen_doc.tree().children(screen_col)[0];
+        screen_doc.set_focus(Some(screen_first));
+    }
+    fixture.tick(80);
+    assert_eq!(
+        fixture.focused_key(world_menu, InputSeatId::PRIMARY),
+        None,
+        "keyboard repeat must not leak onto world_menu via seat gamepad focus"
+    );
+    assert_eq!(
+        fixture.focused_key(world_menu, seat).as_deref(),
+        Some("three"),
+        "world_menu seat gamepad focus must remain untouched"
+    );
+}

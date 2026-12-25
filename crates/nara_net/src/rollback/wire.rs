@@ -31,9 +31,11 @@ struct Header {
 
 /// Call `submit` or `capture` once per tick, then `advance`. Pump the transport with `poll`
 /// even when simulation stalls. A cumulative input ACK retires only contiguous deliveries.
-/// Each unreliable datagram repeats the oldest outstanding inputs that fit. Confirmed digest
+/// Each poll repeats outstanding inputs in whole frames. Confirmed digest
 /// samples use the transport's ordered reliable channel and never include predictions.
-pub struct RollbackDriver {
+pub struct RollbackDriver<T> {
+    transport: T,
+    max_input_header: usize,
     id: NetSessionId,
     session: RollbackSession,
     local: Vec<InputSeatId>,
@@ -46,13 +48,14 @@ pub struct RollbackDriver {
     sent_digest: NetTick,
     start: NetTick,
 }
-impl RollbackDriver {
+impl<T: NetTransport> RollbackDriver<T> {
     /// Start on both peers at the same fixed boundary with complementary seat sets and interval.
     pub fn new(
         id: NetSessionId,
         mut session: RollbackSession,
         mut local: Vec<InputSeatId>,
         interval: NonZeroU32,
+        transport: T,
     ) -> Result<Self, NetError> {
         let config = session.config();
         local.sort_unstable();
@@ -78,7 +81,9 @@ impl RollbackDriver {
                 .checked_add(config.input_delay_ticks.into())
                 .ok_or(NetError::InvalidConfig("input delay overflow"))?,
         );
-        Ok(Self {
+        let mut driver = Self {
+            transport,
+            max_input_header: 0,
             id,
             session,
             local,
@@ -90,7 +95,22 @@ impl RollbackDriver {
             peer_confirmed: start,
             sent_digest: start,
             start,
-        })
+        };
+        // Only the cumulative watermarks can grow while a frame awaits retransmission.
+        let mut header = driver.header(None);
+        header.ack = NetTick(u64::MAX);
+        header.confirmed = NetTick(u64::MAX);
+        driver.max_input_header = postcard::to_stdvec(&header)?.len();
+        Ok(driver)
+    }
+    /// Access the peer link for transport-specific pumping and statistics.
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+    fn packet_limit(&self) -> usize {
+        self.transport
+            .max_packet_bytes()
+            .min(NetDecodeLimits::default().max_packet_bytes)
     }
     pub fn session(&self) -> &RollbackSession {
         &self.session
@@ -134,7 +154,12 @@ impl RollbackDriver {
         if let Some(seat) = actions.seats().find(|seat| !self.local.contains(seat)) {
             return Err(NetError::InvalidSeat(seat));
         }
-        let bytes = encode_input(tick, &actions)?;
+        let bytes = postcard::to_stdvec(&(tick, &actions))?;
+        cap(
+            "rollback input packet",
+            self.max_input_header + bytes.len(),
+            self.packet_limit(),
+        )?;
         self.session.submit_inputs(
             self.local
                 .iter()
@@ -192,12 +217,18 @@ impl RollbackDriver {
         }
     }
     /// Returns the earliest corrected tick, if a prediction was rolled back.
-    pub fn poll(&mut self, transport: &mut impl NetTransport) -> Result<Option<NetTick>, NetError> {
+    pub fn poll(&mut self) -> Result<Option<NetTick>, NetError> {
         let mut earliest: Option<NetTick> = None;
-        while let Some(packet) = transport.recv() {
+        while let Some(packet) = self.transport.recv() {
             if let Some(tick) = self.receive(packet)? {
                 earliest = Some(earliest.map_or(tick, |t| t.min(tick)));
             }
+        }
+        let limit = self.packet_limit();
+        let header = postcard::to_stdvec(&self.header(None))?;
+        cap("rollback header", header.len(), limit)?;
+        for frame in self.pending.values() {
+            cap("rollback input packet", header.len() + frame.len(), limit)?;
         }
         while let Some(at) = self
             .sent_digest
@@ -213,23 +244,42 @@ impl RollbackDriver {
                 .digest_record(tick)
                 .and_then(|r| r.confirmed)
                 .ok_or(NetError::MissingBaseline(tick))?;
-            transport.send(TransportPacket {
+            let bytes = postcard::to_stdvec(&self.header(Some((tick, digest))))?;
+            cap("rollback checksum", bytes.len(), limit)?;
+            self.transport.send(TransportPacket {
                 channel: NetChannel::ReliableOrdered,
-                bytes: postcard::to_stdvec(&self.header(Some((tick, digest))))?,
+                bytes,
             })?;
             self.sent_digest = tick;
         }
-        let mut bytes = postcard::to_stdvec(&self.header(None))?;
+        // A sequencer can discard every packet except the last. Give the oldest
+        // unacknowledged range the newest sequence number so the gap always advances.
+        let header_len = header.len();
+        let mut bytes = header;
+        let mut oldest = None;
         for frame in self.pending.values() {
-            if bytes.len() + frame.len() > NetDecodeLimits::default().max_packet_bytes {
-                break;
+            if bytes.len() + frame.len() > limit {
+                let next = bytes[..header_len].to_vec();
+                let packet = TransportPacket {
+                    channel: NetChannel::UnreliableSequenced,
+                    bytes,
+                };
+                if oldest.is_none() {
+                    oldest = Some(packet);
+                } else {
+                    self.transport.send(packet)?;
+                }
+                bytes = next;
             }
             bytes.extend_from_slice(frame);
         }
-        transport.send(TransportPacket {
+        self.transport.send(TransportPacket {
             channel: NetChannel::UnreliableSequenced,
             bytes,
         })?;
+        if let Some(packet) = oldest {
+            self.transport.send(packet)?;
+        }
         Ok(earliest)
     }
     fn receive(&mut self, packet: TransportPacket) -> Result<Option<NetTick>, NetError> {
@@ -319,16 +369,6 @@ impl RollbackDriver {
         Ok(earliest)
     }
 }
-fn encode_input(tick: NetTick, actions: &RecordedActions) -> Result<Vec<u8>, NetError> {
-    let bytes = postcard::to_stdvec(&(tick, actions))?;
-    cap(
-        "rollback input bytes",
-        bytes.len(),
-        NetDecodeLimits::default().max_packet_bytes - 96,
-    )?;
-    Ok(bytes)
-}
-
 fn seat_mask(seats: &[InputSeatId]) -> u64 {
     const {
         assert!(nara_input::MAX_SEAT_ACTION_MAPS <= 64);

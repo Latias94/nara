@@ -195,11 +195,12 @@ impl NavigationRoute {
         &mut self,
         now: Duration,
         settings: UiNavigationRepeatSettings,
-        mut dispatch: impl FnMut(UiId, Option<(InputEvent, Option<u64>)>) -> bool,
+        mut dispatch: impl FnMut(UiId, bool, Option<(InputEvent, Option<u64>)>) -> bool,
     ) {
         let modifiers = self.translation.modifiers.current();
         let seat = self.translation.seat;
         self.held.retain(|control, held| {
+            let is_gamepad = control.gamepad().is_some();
             let event = (!settings.repeat_interval.is_zero() && now >= held.due)
                 .then(|| match *control {
                     RepeatControl::Key(key) => fret_key(key).map(|key| InputEvent::KeyDown {
@@ -224,7 +225,7 @@ impl NavigationRoute {
                     Duration::new((late / 1_000_000_000) as u64, (late % 1_000_000_000) as u32);
                 held.due = now.saturating_add(settings.repeat_interval - late);
             }
-            dispatch(held.owner, event)
+            dispatch(held.owner, is_gamepad, event)
         });
     }
 

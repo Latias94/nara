@@ -71,6 +71,7 @@ struct HydrologyView {
 /// Publishes a calm water column for each distinct set of visible sources.
 #[derive(Default)]
 pub struct HydrologyFeature3d {
+    compute_unavailable: bool,
     world: Option<WorldId>,
     rivers: Option<QueryState<(Entity, &'static River3d)>>,
     waters: Option<QueryState<Bodies>>,
@@ -101,6 +102,14 @@ impl HydrologyScope {
 }
 
 impl RenderFeature3d for HydrologyFeature3d {
+    fn prepare_device(
+        &mut self,
+        capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
+        _backend: wgpu::Backend,
+    ) {
+        self.compute_unavailable = !capabilities.supports_compute_storage_textures();
+    }
+
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
             flags: FeatureFlags::COMPUTE_ONLY,
@@ -109,6 +118,10 @@ impl RenderFeature3d for HydrologyFeature3d {
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        if self.compute_unavailable {
+            self.scopes.clear();
+            return;
+        }
         if self.world != Some(world.id()) {
             self.rivers = None;
             self.waters = None;
@@ -121,11 +134,18 @@ impl RenderFeature3d for HydrologyFeature3d {
             .flat_map(|frame| frame.views().iter().map(|view| (*frame, view)))
             .filter_map(|(frame, view)| {
                 let position = camera_position(world, view)?;
-                let origin = frame.world_origin_offset();
+                let origin = crate::gpu::camera_origin(
+                    world,
+                    view,
+                    WorldOriginOffset3d {
+                        accumulated_offset: frame.world_origin_offset(),
+                        ..Default::default()
+                    },
+                );
                 Some(HydrologyView {
                     id: view.id,
                     visibility: ViewVisibility::capture(world, view),
-                    position: std::array::from_fn(|i| origin[i] + f64::from(position[i])),
+                    position: origin.local_to_world_f64(position),
                 })
             })
             .collect();

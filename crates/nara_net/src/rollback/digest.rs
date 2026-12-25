@@ -31,15 +31,8 @@ pub(super) fn push_rotation(
     digest: &mut CanonicalDigest,
     value: nara_core::Quat,
 ) -> Result<(), crate::NetError> {
-    if !value.is_finite() {
-        return Err(crate::NetError::NonFinite);
-    }
-    let [first, second, third, scalar] = value.to_array();
-    let flip = scalar < 0.0
-        || scalar == 0.0
-            && (first < 0.0 || first == 0.0 && (second < 0.0 || second == 0.0 && third < 0.0));
-    for channel in (if flip { -value } else { value }).to_array() {
-        digest.push_f32(if channel == 0.0 { 0.0 } else { channel })?;
+    for channel in nara_core::canonical_quat_hemisphere(value).ok_or(crate::NetError::NonFinite)? {
+        digest.push_f32(channel)?;
     }
     Ok(())
 }

@@ -270,4 +270,296 @@ mod native {
         assert_eq!(fs::read(&target).unwrap(), b"previous");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
+
+    fn create_dir_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            // Prefer an NTFS directory junction so the test runs reliably without Developer Mode
+            // or elevated symlink privileges, and exercises Windows reparse point handling.
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "mklink /J failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&status.stdout),
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_path_resolves_dangling_intermediate_links_and_detects_escape() {
+        use nara_core::vfs::{canonical_path, contains_path};
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("root");
+        let outside = sandbox.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // Dangling intermediate link pointing outside the root to a missing target directory.
+        let missing_outside = outside.join("missing_target");
+        create_dir_link(&missing_outside, &root.join("escape_dangling"));
+
+        let canonical_root = canonical_path(&root).unwrap();
+        let canonical_outside = canonical_path(&outside).unwrap();
+        let resolved = canonical_path(&root.join("escape_dangling/nested/file.txt")).unwrap();
+        assert!(!contains_path(&canonical_root, &resolved));
+        assert!(contains_path(&canonical_outside, &resolved));
+        assert!(resolved.ends_with(Path::new("missing_target").join("nested").join("file.txt")));
+
+        // A missing component followed by `..` must still resolve a sibling escaping link.
+        create_dir_link(&outside, &root.join("escape_live"));
+        let sneaky = canonical_path(&root.join("nonexistent/../escape_live/child.bin")).unwrap();
+        assert!(!contains_path(&canonical_root, &sneaky));
+        assert!(contains_path(&canonical_outside, &sneaky));
+    }
+
+    #[test]
+    fn canonical_path_rejects_traversing_through_regular_file_while_preserving_missing_parent_collapse()
+     {
+        use nara_core::vfs::canonical_path;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = sandbox.path();
+        let file = dir.join("regular.txt");
+        let existing = dir.join("existing.txt");
+        fs::write(&file, b"file").unwrap();
+        fs::write(&existing, b"existing").unwrap();
+
+        let canonical_file = canonical_path(&file).unwrap();
+        let canonical_existing = canonical_path(&existing).unwrap();
+        assert_eq!(canonical_file, fs::canonicalize(&file).unwrap());
+        assert_eq!(canonical_existing, fs::canonicalize(&existing).unwrap());
+
+        // Traversing `..` or any child component through an existing regular file must fail
+        // with NotADirectory on both Unix and Windows.
+        for bad in [
+            file.join("..").join("existing.txt"),
+            file.join(".."),
+            file.join("child"),
+            file.join("..").join("missing.txt"),
+        ] {
+            assert_eq!(
+                canonical_path(&bad).unwrap_err().kind(),
+                ErrorKind::NotADirectory,
+                "{}",
+                bad.display()
+            );
+        }
+
+        // Traversing `..` through a symlink targeting a regular file must also fail with
+        // NotADirectory.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link_to_regular.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(
+                canonical_path(&link.join("..").join("existing.txt"))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::NotADirectory
+            );
+        }
+
+        // Missing components followed by `..` must still collapse to existing or missing siblings.
+        assert_eq!(
+            canonical_path(&dir.join("missing/../existing.txt")).unwrap(),
+            canonical_existing
+        );
+        let missing_sibling = canonical_path(&dir.join("missing/nested/../other.txt")).unwrap();
+        assert_eq!(
+            missing_sibling,
+            fs::canonicalize(dir)
+                .unwrap()
+                .join("missing")
+                .join("other.txt")
+        );
+    }
+
+    #[test]
+    fn canonical_path_rejects_link_loops_and_chains_over_40_hops() {
+        use nara_core::vfs::canonical_path;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = sandbox.path();
+
+        // Two-node cycle (`loop_a -> loop_b`, `loop_b -> loop_a`).
+        let a = dir.join("loop_a");
+        let b = dir.join("loop_b");
+        create_dir_link(&b, &a);
+        create_dir_link(&a, &b);
+        assert_eq!(
+            canonical_path(&a).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            canonical_path(&a.join("missing.txt")).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Acyclic 41-hop chain (`hop_0 -> hop_1 -> ... -> hop_41 -> real_leaf`).
+        let leaf = dir.join("real_leaf");
+        fs::create_dir(&leaf).unwrap();
+        let mut target = leaf;
+        for index in (0..41).rev() {
+            let link = dir.join(format!("hop_{index:02}"));
+            create_dir_link(&target, &link);
+            target = link;
+        }
+        assert_eq!(
+            canonical_path(&target).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            canonical_path(&target.join("future.txt"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn reject_link_components_under_allows_trusted_ancestors_and_rejects_interior_links() {
+        use nara_core::vfs::{canonical_path, reject_link_components_under};
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let real_mount = sandbox.path().join("real_mount");
+        let proj = real_mount.join("project");
+        let real_sub = proj.join("real_sub");
+        fs::create_dir_all(&real_sub).unwrap();
+
+        // Trusted ancestor above `base` is a link (simulating macOS `/var/folders` or mounted repo).
+        let linked_mount = sandbox.path().join("linked_mount");
+        create_dir_link(&real_mount, &linked_mount);
+        let linked_proj = linked_mount.join("project");
+
+        // Clean path under `linked_proj` must pass even though `linked_mount` is a link.
+        reject_link_components_under(&linked_proj, &linked_proj.join("out/new_file.txt")).unwrap();
+
+        // Verbatim canonical base + ordinary target spelling must also work cleanly on Windows.
+        let canonical_proj = canonical_path(&proj).unwrap();
+        reject_link_components_under(&canonical_proj, &proj.join("out/new_file.txt")).unwrap();
+
+        // Interior live link and dangling link beneath `base` must be rejected.
+        create_dir_link(&real_sub, &proj.join("interior_link"));
+        create_dir_link(&proj.join("missing_dir"), &proj.join("dangling_link"));
+        assert_eq!(
+            reject_link_components_under(&linked_proj, &linked_proj.join("interior_link/out"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            reject_link_components_under(&canonical_proj, &proj.join("dangling_link/out"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Paths escaping or outside `base` must be rejected.
+        assert_eq!(
+            reject_link_components_under(&linked_proj, &linked_proj.join("../escape/out"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            reject_link_components_under(&proj, &sandbox.path().join("other/out"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(feature = "native-fs")]
+    #[test]
+    fn safe_dir_open_canonical_root_and_write_atomic_confine_writes() {
+        use nara_core::fs::SafeDir;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let real_dir = sandbox.path().join("real_dir");
+        fs::create_dir(&real_dir).unwrap();
+        let linked_dir = sandbox.path().join("linked_dir");
+        create_dir_link(&real_dir, &linked_dir);
+
+        let dir = SafeDir::open_canonical_root(&linked_dir).unwrap();
+        dir.write_atomic("state.json", b"v1", false).unwrap();
+        assert_eq!(fs::read(real_dir.join("state.json")).unwrap(), b"v1");
+
+        dir.write_atomic("state.json", b"v2-updated", false)
+            .unwrap();
+        assert_eq!(
+            fs::read(real_dir.join("state.json")).unwrap(),
+            b"v2-updated"
+        );
+        assert_eq!(fs::read_dir(&real_dir).unwrap().count(), 1);
+
+        assert_eq!(
+            dir.write_atomic("../escape.txt", b"no", false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            dir.write_atomic("nested/file.txt", b"no", false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Replacing a symlink name must not overwrite the external file it pointed to.
+        let outside = sandbox.path().join("outside.txt");
+        fs::write(&outside, b"untouched").unwrap();
+        let link_file = real_dir.join("linked.txt");
+        let linked = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &link_file).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&outside, &link_file).is_ok()
+            }
+        };
+        if linked {
+            dir.write_atomic("linked.txt", b"replaced", false).unwrap();
+            assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+            assert_eq!(fs::read(&link_file).unwrap(), b"replaced");
+            assert!(!nara_core::fs::is_link_at(&link_file).unwrap());
+        }
+    }
+
+    #[test]
+    fn dir_asset_source_list_dir_filters_escaping_and_dangling_links() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("assets");
+        let inside_dir = root.join("inside_dir");
+        let outside_dir = sandbox.path().join("outside_dir");
+        fs::create_dir_all(&inside_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(inside_dir.join("ok.txt"), b"ok").unwrap();
+        fs::write(outside_dir.join("secret.txt"), b"secret").unwrap();
+
+        create_dir_link(&inside_dir, &root.join("in_root_link"));
+        create_dir_link(&outside_dir, &root.join("escape_link"));
+        create_dir_link(&outside_dir.join("missing"), &root.join("dangling_link"));
+
+        let source = DirAssetSource::new(&root).unwrap();
+        assert!(source.exists(&path("in_root_link")));
+        assert!(!source.exists(&path("escape_link")));
+        assert!(!source.exists(&path("dangling_link")));
+        assert_eq!(
+            source.list_dir(&VfsPath::ROOT).unwrap(),
+            [path("in_root_link"), path("inside_dir")]
+        );
+    }
 }

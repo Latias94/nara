@@ -249,13 +249,17 @@ impl GpuDriven {
             let config = self.config;
             *self = Self {
                 epoch: Some(gpu.epoch()),
-                limits: CullLimits::new(
-                    &gpu.device().limits(),
-                    gpu.adapter().get_downlevel_capabilities().flags,
-                    gpu.adapter()
-                        .get_texture_format_features(wgpu::TextureFormat::R32Float)
-                        .allowed_usages,
-                ),
+                limits: if gpu.capabilities().supports_compute_storage_textures() {
+                    CullLimits::new(
+                        &gpu.device().limits(),
+                        gpu.adapter().get_downlevel_capabilities().flags,
+                        gpu.adapter()
+                            .get_texture_format_features(wgpu::TextureFormat::R32Float)
+                            .allowed_usages,
+                    )
+                } else {
+                    None
+                },
                 multi_draw: gpu
                     .device()
                     .features()

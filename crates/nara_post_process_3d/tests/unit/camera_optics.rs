@@ -166,3 +166,39 @@ fn tilt_shift_sanitizes_parameters_and_respects_authored_band() {
         ([-1.2, 1.0, 0.2, 0.35], [0.0, 4.0], 1.0)
     );
 }
+
+#[test]
+fn temporal_passes_require_hdr_and_only_ssr_requires_two_storage_textures() {
+    use nara_render_core::gpu::{GpuCapabilitiesSummary, GpuFeatureTier};
+
+    use super::{HDR_SCENE_FORMAT, Kernel, supports_effect};
+
+    for compute in [false, true] {
+        for storage_textures in [0_u32, 1, 2] {
+            let capabilities = GpuCapabilitiesSummary {
+                tier: if compute {
+                    GpuFeatureTier::FullCompute
+                } else {
+                    GpuFeatureTier::DownlevelNoCompute
+                },
+                compute_shaders: compute,
+                storage_buffers: compute,
+                storage_textures: storage_textures > 0,
+                max_storage_textures_per_shader_stage: storage_textures,
+                msaa_4x: false,
+                timestamp_queries: false,
+            };
+            for kernel in [Kernel::Taa, Kernel::MotionBlur, Kernel::Ssr] {
+                assert!(!supports_effect(
+                    kernel,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    capabilities
+                ));
+                assert_eq!(
+                    supports_effect(kernel, HDR_SCENE_FORMAT, capabilities),
+                    !matches!(kernel, Kernel::Ssr) || (compute && storage_textures >= 2)
+                );
+            }
+        }
+    }
+}

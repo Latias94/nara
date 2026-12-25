@@ -4,6 +4,31 @@ use nara_render_core::{ViewLoadOp, gpu::TextureCache};
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn raster_preflight_rejects_a_limited_device_before_creating_layouts() {
+    use nara_render_core::gpu::GpuDeviceRequirements;
+    let gpu = GpuContext::request_with_requirements(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+        GpuDeviceRequirements {
+            required_limits: wgpu::Limits {
+                max_storage_buffers_per_shader_stage: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut pass = Gpu3dPass::default();
+    assert!(
+        matches!(pass.device_data(&gpu), Err(WgpuRenderError::Capacity(message)) if message.contains("storage buffers"))
+    );
+    assert!(pass.gpu.is_none());
+    gpu.poll().unwrap();
+    gpu.collect(&gpu.owner().unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn blended_rtt_color_and_bindings_survive_reuse_resize_and_eviction() {
     let gpu = request_gpu();
     let consumer = image_target(32, 32);

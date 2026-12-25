@@ -292,7 +292,7 @@ impl FrameData {
             let clip = camera.relative_clip(origin);
             let temporal = super::scene::prepare_temporal(camera, context, view, extent, settings);
             let jitter = crate::ViewJitter3d::sample(
-                settings.and_then(|settings| settings.jitter),
+                settings.and_then(super::scene::ViewSettings::effective_jitter),
                 temporal.frame_index,
                 view.viewport,
             );

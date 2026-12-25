@@ -36,12 +36,21 @@ type ViewKey = (RenderTarget, RenderViewId);
 /// Height fog and local media lit through the stock 3D view's lights and shadows.
 #[derive(Default)]
 pub struct VolumetricFogFeature3d {
+    compute_unavailable: bool,
     extraction: FogExtraction,
     gpu: Option<FogGpu>,
     world: Option<WorldId>,
 }
 
 impl RenderFeature3d for VolumetricFogFeature3d {
+    fn prepare_device(
+        &mut self,
+        capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
+        _backend: wgpu::Backend,
+    ) {
+        self.compute_unavailable = !capabilities.supports_compute_storage_textures_count(2);
+    }
+
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::SCENE_LIGHTING
@@ -117,6 +126,10 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         }
     }
     fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        if self.compute_unavailable {
+            self.extraction.views.clear();
+            return;
+        }
         self.extraction.capture(world, frames);
         self.world = Some(world.id());
     }
@@ -482,8 +495,10 @@ impl FogParameters {
             density: [
                 settings.base_density,
                 settings.height_falloff,
-                (f64::from(settings.base_height) - view.temporal.world_position_f64(origin).y)
-                    as f32,
+                (f64::from(settings.base_height)
+                    - crate::gpu::effective_temporal(view)
+                        .world_position_f64(origin)
+                        .y) as f32,
                 settings.extinction_scale,
             ],
             albedo_phase: settings

@@ -82,6 +82,7 @@ impl ExtractedField {
 /// Computes and draws visible grass in the stock 3D opaque pass.
 #[derive(Default)]
 pub struct FoliageFeature3d {
+    compute_unavailable: bool,
     query: Option<(WorldId, QueryState<FieldQuery>)>,
     terrains: Option<(WorldId, QueryState<TerrainQuery>)>,
     heightfield_buffers: SharedHeightfieldBuffers,
@@ -104,6 +105,14 @@ pub struct FoliageFeature3d {
 }
 
 impl RenderFeature3d for FoliageFeature3d {
+    fn prepare_device(
+        &mut self,
+        capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
+        _backend: wgpu::Backend,
+    ) {
+        self.compute_unavailable = !capabilities.supports_compute();
+    }
+
     fn finish_frame_extraction(&mut self, _submitted: bool) {
         self.lighting = None;
         if let Some(gpu) = &mut self.gpu {
@@ -133,6 +142,9 @@ impl RenderFeature3d for FoliageFeature3d {
         self.fields.clear();
         self.views.clear();
         self.reflections.clear();
+        if self.compute_unavailable {
+            return;
+        }
         self.views.extend(
             frames
                 .iter()
@@ -374,6 +386,12 @@ impl RenderFeature3d for FoliageFeature3d {
         let Some(draws) = self.depth_draws.remove(&view.view.id) else {
             return self.prepare_blades(view, gpu, board, true, None);
         };
+        if !draws.is_empty()
+            && let Some(state) = &self.gpu
+        {
+            let mask = board.get::<nara_render_3d::ProjectedLightMask>().copied();
+            state.refresh_view(gpu, draws.clone(), view, mask)?;
+        }
         self.draws = draws;
         self.prepare_pipeline(view, gpu, board, true, false)
     }

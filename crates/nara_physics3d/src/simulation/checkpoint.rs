@@ -152,7 +152,7 @@ use nara_app::FixedBytes;
 
 fn pose(out: &mut FixedBytes<'_>, value: PhysicsPose3d) {
     out.floats(value.translation.to_array());
-    out.floats(value.rotation.to_array());
+    out.quat(value.rotation.to_array());
 }
 
 impl PhysicsWorld3d {
@@ -317,5 +317,28 @@ impl PhysicsWorld3d {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn solver_pose_digest_ignores_quaternion_sign() {
+    use nara_core::Quat;
+    let encode = |rotation| {
+        let mut out = FixedBytes::new(&|_| None);
+        pose(
+            &mut out,
+            PhysicsPose3d {
+                rotation,
+                ..PhysicsPose3d::IDENTITY
+            },
+        );
+        out.try_finish().unwrap()
+    };
+    for q in [
+        Quat::from_rotation_x(0.75),
+        Quat::from_xyzw(0., -1., 0., -0.),
+    ] {
+        assert_eq!(encode(q), encode(-q));
+        assert_ne!(encode(q), encode(Quat::IDENTITY));
     }
 }

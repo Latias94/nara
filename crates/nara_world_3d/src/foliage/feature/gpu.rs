@@ -108,6 +108,7 @@ impl From<&crate::FoliageSettings3d> for BladeControls {
 }
 
 const _: () = {
+    assert!(std::mem::offset_of!(FoliageUniform, view) == 0);
     assert!(size_of::<BladeControls>() == 16);
     assert!(std::mem::offset_of!(FoliageUniform, controls).is_multiple_of(16));
     assert!(size_of::<FoliageUniform>().is_multiple_of(16));
@@ -135,7 +136,7 @@ impl FoliageUniform {
         }
         let spacing = effective_spacing(&field.settings, distance, limits);
         let camera = view.raster_origin();
-        let world_camera = view.temporal.world_position_f64(camera);
+        let world_camera = crate::gpu::effective_temporal(view).world_position_f64(camera);
         let transform = surface.world_from_local;
         let size = terrain.size();
 
@@ -214,7 +215,6 @@ impl FoliageUniform {
             .transpose()
             .to_cols_array_2d()
             .map(Vec4::from_array);
-        let projection = Mat4::from_cols(row_x, row_y, row_z, row_w).transpose();
         let pixel_x = 2.0 / view.viewport.physical_width as f32;
         let pixel_y = 2.0 / view.viewport.physical_height as f32;
         // The vertex shader widens edges by up to half a pixel. Expanding the clip inequalities
@@ -249,7 +249,7 @@ impl FoliageUniform {
                 )
             });
         Some(Self {
-            view: ViewUniform::new(view, projection, light_mask),
+            view: ViewUniform::new(view, view.raster_relative_world_to_clip, light_mask),
             grid_axes: padded_mat3(grid_axes),
             height_from_eye: height_from_eye.to_array(),
             normal_from_local: padded_mat3(
@@ -273,7 +273,8 @@ impl FoliageUniform {
                 size.y,
                 terrain.height_scale(),
                 (f64::from(finite(field.settings.min_elevation, 0.35))
-                    - view.temporal.world_origin_offset[1]) as f32,
+                    - crate::gpu::effective_temporal(view).world_origin_offset[1])
+                    as f32,
             ],
             splat_grid: [
                 splats.columns() as f32,
@@ -868,6 +869,32 @@ impl FoliageGpu {
         }
 
         Ok(key)
+    }
+
+    // Depth and color share blade data. Only color sees the final cascade and lighting bindings.
+    pub(super) fn refresh_view(
+        &self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        draws: Range<usize>,
+        view: &RenderFeature3dView<'_>,
+        light_mask: Option<nara_render_3d::ProjectedLightMask>,
+    ) -> Result<(), WgpuRenderError> {
+        let uniform = ViewUniform::new(view, view.raster_relative_world_to_clip, light_mask);
+        let upload = gpu.upload_buffer(
+            "nara_foliage3d_color_view",
+            wgpu::BufferUsages::COPY_SRC,
+            bytemuck::bytes_of(&uniform),
+        )?;
+        for slot in &self.slots[draws] {
+            gpu.encoder().copy_buffer_to_buffer(
+                &upload,
+                0,
+                &slot.parameters,
+                0,
+                size_of::<ViewUniform>() as u64,
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn prepare_draw(

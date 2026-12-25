@@ -302,14 +302,14 @@ fn report_parent_breach(
     mut partial: ProbeReport,
     limits: &ProbeLimits,
     breach: IsolatedBreach,
-    peak_memory_bytes: u64,
-    cpu_time_ms: u64,
+    peak_memory_bytes: Option<u64>,
+    cpu_time_ms: Option<u64>,
 ) -> ProbeReport {
     let (kind, limit, observed, code, detail) = match breach {
         IsolatedBreach::Memory => (
             ProbeLimitKind::WorkerMemory,
             limits.max_worker_ram_bytes,
-            (peak_memory_bytes > 0).then_some(peak_memory_bytes),
+            peak_memory_bytes,
             "nara.probe.resource_limit",
             format!(
                 "Isolated probe worker exceeded memory cap ({} MiB)",
@@ -319,7 +319,7 @@ fn report_parent_breach(
         IsolatedBreach::CpuTime => (
             ProbeLimitKind::WorkerCpuTime,
             limits.worker_cpu_secs,
-            (cpu_time_ms > 0).then_some(cpu_time_ms / 1000),
+            cpu_time_ms.map(|ms| ms / 1000),
             "nara.probe.resource_limit",
             format!(
                 "Isolated probe worker exceeded CPU time cap ({}s)",

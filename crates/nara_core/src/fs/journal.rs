@@ -131,6 +131,19 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
         mut check_prior: impl FnMut(usize, bool) -> Result<(), E>,
         mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
     ) -> Result<PendingJournal<'dir, 'spec>, E> {
+        if self
+            .has_pending()
+            .map_err(|error| map_io(JournalOp::OpenJournal, None, error))?
+        {
+            return Err(map_io(
+                JournalOp::OpenJournal,
+                None,
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "pending journal commit must be recovered before starting a new commit",
+                ),
+            ));
+        }
         if self.spec.record_next_digests {
             let expected = next.ok_or_else(|| {
                 map_io(
@@ -726,6 +739,74 @@ mod tests {
         drop(pending);
 
         assert!(journal.has_pending().unwrap());
+        journal.recover().unwrap();
+        assert!(!journal.has_pending().unwrap());
+        assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"v1-a");
+        assert_eq!(fs::read(tmp.path().join("b.bin")).unwrap(), b"v1-b");
+    }
+
+    #[test]
+    fn begin_rejects_unrecovered_pending_commit_without_destroying_backups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let journal = JournaledDirCommit::new(&dir, SPEC);
+
+        journal
+            .commit_staged(
+                vec![
+                    Some(stage_bytes(&dir, b"v1-a")),
+                    Some(stage_bytes(&dir, b"v1-b")),
+                ],
+                &[None, None],
+            )
+            .unwrap();
+
+        let next_v2 = [Some(blake3::hash(b"v2-a")), Some(blake3::hash(b"v2-b"))];
+        let pending = journal.begin(Some(&next_v2)).unwrap();
+        let mut partial = stage_bytes(&dir, b"v2-a");
+        partial.publish("a.bin", true).unwrap();
+        drop(pending);
+
+        assert!(journal.has_pending().unwrap());
+        let backup_a = fs::read(tmp.path().join(".a.bak")).unwrap();
+        let backup_b = fs::read(tmp.path().join(".b.bak")).unwrap();
+        assert_eq!(backup_a, b"v1-a");
+        assert_eq!(backup_b, b"v1-b");
+
+        let mut prior_checked = false;
+        let err = journal
+            .begin_with(
+                Some(&[Some(blake3::hash(b"v3-a")), Some(blake3::hash(b"v3-b"))]),
+                |_, _| {
+                    prior_checked = true;
+                    Ok(())
+                },
+                |op, slot, error| (op, slot, error.kind()),
+            )
+            .err()
+            .expect("begin_with must fail while a pending commit exists");
+        assert_eq!(
+            err,
+            (JournalOp::OpenJournal, None, io::ErrorKind::AlreadyExists)
+        );
+        assert!(!prior_checked, "check_prior must not run while pending");
+
+        let err = journal
+            .commit_staged(
+                vec![
+                    Some(stage_bytes(&dir, b"v3-a")),
+                    Some(stage_bytes(&dir, b"v3-b")),
+                ],
+                &[None, None],
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        // Both backups and the pending marker must survive intact for recovery.
+        assert_eq!(fs::read(tmp.path().join(".a.bak")).unwrap(), b"v1-a");
+        assert_eq!(fs::read(tmp.path().join(".b.bak")).unwrap(), b"v1-b");
+        assert!(journal.has_pending().unwrap());
+
         journal.recover().unwrap();
         assert!(!journal.has_pending().unwrap());
         assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"v1-a");

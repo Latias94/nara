@@ -188,6 +188,25 @@ impl<'a> FixedBytes<'a> {
             self.f32(v);
         }
     }
+    /// Encodes a quaternion (`[x, y, z, w]`) in a sign-invariant canonical hemisphere with signed
+    /// zeros normalized to `+0.0`, so `q` and `-q` hash identically.
+    pub fn quat(&mut self, xyzw: [f32; 4]) {
+        if !xyzw.iter().all(|c| c.is_finite()) {
+            self.fail(FixedDigestError::NonFinite);
+            return;
+        }
+        let mut comps = [xyzw[0] + 0.0, xyzw[1] + 0.0, xyzw[2] + 0.0, xyzw[3] + 0.0];
+        let flip = [comps[3], comps[2], comps[1], comps[0]]
+            .into_iter()
+            .find(|&c| c != 0.0)
+            .is_some_and(|c| c < 0.0);
+        if flip {
+            for c in &mut comps {
+                *c = -*c + 0.0;
+            }
+        }
+        self.floats(comps);
+    }
     pub fn f64(&mut self, v: f64) {
         if !v.is_finite() {
             self.fail(FixedDigestError::NonFinite);

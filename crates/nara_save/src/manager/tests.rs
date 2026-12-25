@@ -919,6 +919,34 @@ mod native {
     }
 
     #[test]
+    fn manager_reuses_a_slot_only_for_its_registered_role() {
+        let mut manager = SaveManager::<Progress>::default();
+        let name = format!("test-{}", SaveOperationId::generate().unwrap().0);
+        let game = SaveManagerConfig::for_app(&name, "main").unwrap();
+        manager.open(game.clone()).unwrap();
+        assert!(matches!(
+            manager.open(game.clone().with_role("settings")),
+            Err(SaveError::WrongSlotRole { slot, expected, actual })
+                if slot == "main" && expected == "game" && actual == "settings"
+        ));
+        assert_eq!(manager.open(game).unwrap().role(), "game");
+    }
+
+    #[test]
+    fn app_rejects_a_second_role_for_the_same_slot() {
+        let mut app = App::new();
+        let name = format!("test-{}", SaveOperationId::generate().unwrap().0);
+        let game = SaveManagerConfig::<Progress>::for_app(&name, "main").unwrap();
+        app.register_save_slot(game.clone()).unwrap();
+        assert!(matches!(
+            app.register_save_slot(game.with_role("settings")),
+            Err(RegisterSaveSlotError::Save(SaveError::WrongSlotRole { .. }))
+        ));
+        let manager = app.world().resource::<SaveManager<Progress>>();
+        assert_eq!(manager.get("main").unwrap().role(), "game");
+    }
+
+    #[test]
     fn independent_modules_register_each_schema_once() {
         use nara_ecs::bevy_ecs::schedule::Schedules;
 
@@ -950,6 +978,10 @@ mod native {
     fn portable_app_names_select_a_validated_desktop_directory() {
         let config = SaveManagerConfig::<Progress>::for_app("My-Game", "slot1").unwrap();
         assert_eq!(config.namespace(), "my-game");
+        assert!(matches!(
+            DesktopSaveSlot::new(config.clone().with_role("../invalid")),
+            Err(SaveError::InvalidSlot(_))
+        ));
         assert_eq!(config.slot.as_str(), "slot1");
         let store = SaveStore::for_app(config.namespace()).unwrap();
         assert!(

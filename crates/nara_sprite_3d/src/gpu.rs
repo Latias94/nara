@@ -270,7 +270,8 @@ impl RenderFeature3d for Sprite3dFeature {
                     camera.relative_origin(None) - transform.translation()
                 };
                 let sprite = sprite.sanitized();
-                let card = sprite.resolve(&transform, toward, entity.get(), entity.get());
+                let scale = crate::geometry::card_scale(&transform, entity.get());
+                let card = sprite.resolve(&transform, scale, toward, entity.get(), entity.get());
                 let image = self.images.resolve(world, &sprite.image);
                 let Some(quad) = card.quad(entity.id(), &sprite, layers, image) else {
                     continue;
@@ -284,6 +285,7 @@ impl RenderFeature3d for Sprite3dFeature {
                         .and_then(|i| self.images.resolve(world, i)),
                     sprite,
                     transform,
+                    scale,
                     offset: card.offset,
                     extent: card.extent,
                 });

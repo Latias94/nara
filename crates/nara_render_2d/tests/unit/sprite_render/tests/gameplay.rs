@@ -718,3 +718,33 @@ fn authored_group_tracks_the_parent_foot_line_through_flips() {
         runtime.finish().unwrap();
     }
 }
+
+#[test]
+fn nine_slice_retains_uvs_for_separately_bound_surface_normals() {
+    use crate::sprite::{NineSlice, SpriteScaleMode};
+    use nara_asset::allocate_anonymous_handle;
+    use nara_render_data::LightSurface2d;
+    let mut app = sprite_app();
+    let image = allocate_anonymous_handle().unwrap();
+    insert_loaded_image(&mut app, image);
+    let world = app.world_mut().unwrap();
+    world.spawn(offscreen_camera());
+    world.spawn((
+        Sprite::from_image(image, Vec2::splat(16.))
+            .with_scale_mode(SpriteScaleMode::Sliced(NineSlice::new(0.5, 0.5, 0.5, 0.5))),
+        LightSurface2d {
+            normal_map: Some(allocate_anonymous_handle::<ImageAsset>().unwrap().into()),
+            ..Default::default()
+        },
+    ));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let quads = app.world().resource::<ExtractedSprites>().as_slice();
+    assert_eq!(quads.len(), 9);
+    for quad in quads {
+        assert!(quad.normal_map.is_none());
+        let slice = quad.slice_uv.expect("missing surface UV mapping");
+        assert_eq!(slice.uv, TextureUvRect::FULL);
+        #[cfg(feature = "wgpu")]
+        assert_eq!(slice.region(ImageExtent::new(2, 2)), quad.texture_region);
+    }
+}

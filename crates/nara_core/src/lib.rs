@@ -43,7 +43,7 @@ pub mod vfs;
 pub mod viewport;
 pub mod wire;
 
-pub use affine::try_decompose_affine_trs;
+pub use affine::{canonical_quat_hemisphere, try_decompose_affine_trs};
 pub use diagnostic::{Diagnostic, DiagnosticSeverity, SourceLoc};
 pub use geometry::{Aabb3d, BoundingSphere, Ray3d};
 pub use glam::camera;

@@ -18,6 +18,7 @@ use nara_asset::{
 use super::{GpuContext, GpuEpoch, RenderPassContext, WgpuNativeWorkStats, WgpuRenderError};
 
 mod array;
+pub use array::{gl_safe_d2_array_layers, is_gl_cube_ambiguous_d2_array};
 mod bc;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/cache_image.rs"]

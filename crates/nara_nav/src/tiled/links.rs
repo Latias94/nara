@@ -20,6 +20,44 @@ pub(super) struct Link {
     pub(super) policy: OffMeshLinkPolicy,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TiledLinkKey {
+    anchors: [(FaceId, [u64; 3]); 2],
+    bidirectional: bool,
+    cost: u32,
+    area: crate::NavAreaId,
+    tag: u32,
+}
+
+impl TiledLinkKey {
+    fn from_link(link: &Link) -> Self {
+        let mut anchors = link.anchors.map(|anchor| {
+            (
+                anchor.face,
+                anchor
+                    .position
+                    .to_array()
+                    .map(|value| if value == 0.0 { 0 } else { value.to_bits() }),
+            )
+        });
+        if link.spec.bidirectional {
+            anchors.sort_unstable();
+        }
+        let cost = if link.spec.cost_multiplier == 0.0 {
+            0
+        } else {
+            link.spec.cost_multiplier.to_bits()
+        };
+        Self {
+            anchors,
+            bidirectional: link.spec.bidirectional,
+            cost,
+            area: link.spec.area,
+            tag: link.spec.tag,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Links {
     pub(super) entries: BTreeMap<OffMeshLinkId, Link>,
@@ -29,6 +67,17 @@ pub(super) struct Links {
 impl Links {
     fn faces([a, b]: [Projection; 2]) -> impl Iterator<Item = FaceId> {
         std::iter::once(a.face).chain((a.face != b.face).then_some(b.face))
+    }
+
+    fn contains_key(&self, key: &TiledLinkKey) -> bool {
+        self.incident.get(&key.anchors[0].0).is_some_and(|ids| {
+            ids.iter()
+                .any(|id| TiledLinkKey::from_link(&self.entries[id]) == *key)
+        })
+    }
+
+    fn face_degree(&self, face: FaceId) -> usize {
+        self.incident.get(&face).map_or(0, Vec::len)
     }
 
     fn insert(&mut self, id: OffMeshLinkId, link: Link) -> Result<(), NavQueryError> {
@@ -136,21 +185,28 @@ impl TiledNavMesh3d {
                 ));
             }
         }
-        let mut moved = BTreeSet::new();
-        for &(id, _, next) in &batch {
-            if self.links.insert(id, next).is_err() {
-                for &key in &moved {
-                    self.links.remove(key);
+        let (moved, _rejected) = crate::traversal::commit_link_batch(
+            &mut self.links,
+            &batch,
+            MAX_LINKS_PER_FACE,
+            |link| crate::traversal::PlacementSpec {
+                key: TiledLinkKey::from_link(link),
+                faces: crate::traversal::PlacementFaces::from_iter(Links::faces(link.anchors)),
+            },
+            Links::contains_key,
+            Links::face_degree,
+            |conflict| match conflict {
+                crate::traversal::BatchConflict::Duplicate => NavQueryError::DuplicateLink,
+                crate::traversal::BatchConflict::FaceDegree(face) => {
+                    NavQueryError::LinkDegree(face.triangle)
                 }
-                for (key, old, _) in batch {
-                    self.links.insert(key, old).expect("original indices");
-                }
-                return BTreeSet::new();
+            },
+            Links::insert,
+        );
+        for &(id, old, _) in &batch {
+            if moved.contains(&id) {
+                self.link_changed(old.anchors);
             }
-            moved.insert(id);
-        }
-        for (_, old, _) in batch {
-            self.link_changed(old.anchors);
         }
         moved
     }
@@ -330,5 +386,138 @@ impl TiledNavMesh3d {
             anchors,
             allowed,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NavAreaId, NavLinkAnchor::World, NavMesh3dAsset, NavTileConfig};
+    use nara_core::{Vec2, Vec3};
+
+    fn strip_mesh(segments: usize) -> NavMesh3dAsset {
+        let mut vertices = Vec::with_capacity(segments * 8);
+        let mut faces = Vec::with_capacity(segments * 4);
+        for seg in 0..segments {
+            let z0 = (seg as f32) * 4.0;
+            let z1 = z0 + 4.0;
+            for x in [0.0_f32, 6.0_f32] {
+                let base = vertices.len() as u32;
+                vertices.extend_from_slice(&[
+                    Vec3::new(x, 0.0, z0),
+                    Vec3::new(x + 3.0, 0.0, z0),
+                    Vec3::new(x + 3.0, 0.0, z1),
+                    Vec3::new(x, 0.0, z1),
+                ]);
+                faces.push([base, base + 1, base + 2]);
+                faces.push([base, base + 2, base + 3]);
+            }
+        }
+        NavMesh3dAsset::new(vertices, faces).unwrap()
+    }
+
+    fn dock(z: f32) -> OffMeshLink3d {
+        OffMeshLink3d {
+            start: Vec3::new(2.0, 0.0, z),
+            end: Vec3::new(8.0, 0.0, z),
+            bidirectional: false,
+            cost_multiplier: 1.0,
+            area: NavAreaId(0),
+            tag: 1,
+        }
+    }
+
+    #[test]
+    fn tiled_move_links_long_conflict_chain_commits_with_linear_inserts() {
+        const CHAIN_LEN: usize = 256;
+        let mesh = strip_mesh(32);
+        let mut grid = TiledNavMesh3d::from_mesh(
+            NavTileConfig {
+                tile_size: 16.0,
+                tile_border: 0.0,
+                origin: Vec2::ZERO,
+                ..Default::default()
+            },
+            &mesh,
+        )
+        .unwrap();
+        let mut ids = Vec::with_capacity(CHAIN_LEN);
+        for i in 0..CHAIN_LEN {
+            let z = 0.25 + (i as f32) * 0.45;
+            ids.push(grid.add_off_mesh_link(dock(z), 0.0).unwrap());
+        }
+        let stationary_z = 0.25 + (CHAIN_LEN as f32) * 0.45;
+        let stationary = grid.add_off_mesh_link(dock(stationary_z), 0.0).unwrap();
+        grid.set_off_mesh_link_policy(stationary, OffMeshLinkPolicy::Closed);
+
+        // Verify linear O(N) insert count directly against real tiled `Links`.
+        let mut batch = Vec::with_capacity(CHAIN_LEN);
+        for (i, &id) in ids.iter().enumerate() {
+            let old = grid.links.entries[&id];
+            let target = dock(0.25 + ((i + 1) as f32) * 0.45);
+            let a = grid
+                .project(
+                    target.start.as_dvec3(),
+                    old.snap,
+                    &NavQueryFilter::default(),
+                    false,
+                )
+                .unwrap();
+            let b = grid
+                .project(
+                    target.end.as_dvec3(),
+                    old.snap,
+                    &NavQueryFilter::default(),
+                    false,
+                )
+                .unwrap();
+            grid.links.remove(id);
+            batch.push((
+                id,
+                old,
+                Link {
+                    anchors: [a, b],
+                    ..old
+                },
+            ));
+        }
+        let mut insert_calls = 0usize;
+        let (moved, rejected) = crate::traversal::commit_link_batch(
+            &mut grid.links,
+            &batch,
+            MAX_LINKS_PER_FACE,
+            |link| crate::traversal::PlacementSpec {
+                key: TiledLinkKey::from_link(link),
+                faces: crate::traversal::PlacementFaces::from_iter(Links::faces(link.anchors)),
+            },
+            Links::contains_key,
+            Links::face_degree,
+            |conflict| match conflict {
+                crate::traversal::BatchConflict::Duplicate => NavQueryError::DuplicateLink,
+                crate::traversal::BatchConflict::FaceDegree(face) => {
+                    NavQueryError::LinkDegree(face.triangle)
+                }
+            },
+            |links, id, next| {
+                insert_calls += 1;
+                links.insert(id, next)
+            },
+        );
+        assert!(moved.is_empty());
+        assert_eq!(rejected.len(), CHAIN_LEN);
+        assert_eq!(insert_calls, CHAIN_LEN);
+
+        // Also exercise public `update_link_anchors` end-to-end on the 256-link chain.
+        for (i, &id) in ids.iter().enumerate() {
+            let target = dock(0.25 + ((i + 1) as f32) * 0.45);
+            grid.set_off_mesh_link_anchors(id, World(target.start), World(target.end));
+        }
+        assert!(grid.update_link_anchors(|_, _| None));
+        assert!(ids.iter().all(|&id| !grid.motions[&id].ready));
+
+        // Removing the stationary blocker unblocks the entire 256-link chain in one batch.
+        assert!(grid.remove_off_mesh_link(stationary));
+        assert!(grid.update_link_anchors(|_, _| None));
+        assert!(ids.iter().all(|&id| grid.motions[&id].ready));
     }
 }

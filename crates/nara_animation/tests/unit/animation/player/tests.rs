@@ -309,3 +309,143 @@ fn marker_scan_budgets_count_rejections_and_emissions_separately_across_calls() 
     );
     assert_eq!(count, 1024);
 }
+
+#[test]
+fn scan_markers_after_seek_is_monotonic_across_before_at_and_after_markers() {
+    let make_clip = |duration_ns: u64, mode, items: &[(u64, &str)]| {
+        PropertyAnimationClip::new(
+            Duration::from_nanos(duration_ns),
+            mode,
+            vec![],
+            items
+                .iter()
+                .map(|&(nanos, name)| PropertyMarker {
+                    time: Duration::from_nanos(nanos),
+                    name: name.to_owned(),
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let collect = |clip: &PropertyAnimationClip, mode, first, before, after| {
+        let mut hit = Vec::new();
+        visit_markers(
+            clip,
+            mode,
+            first,
+            Duration::from_nanos(before),
+            Duration::from_nanos(after),
+            |offset, marker| hit.push((offset, marker.name.clone())),
+        );
+        hit
+    };
+
+    // Minimal 2-marker case where a non-monotonic predicate `[false, false]`
+    // caused `partition_point` to return 0 and emit the `t == 0` marker on seek(t > 0).
+    let minimal = make_clip(
+        10,
+        PropertyPlaybackMode::Once,
+        &[(0, "start"), (8, "after")],
+    );
+    assert_eq!(
+        collect(&minimal, PropertyPlaybackMode::Once, true, 5, 9),
+        [(8, "after".into())]
+    );
+    assert!(collect(&minimal, PropertyPlaybackMode::Once, true, 5, 5).is_empty());
+
+    // Dense markers before, at, and after `t` including multiple `t == 0` entries.
+    let dense = make_clip(
+        10,
+        PropertyPlaybackMode::Loop,
+        &[
+            (0, "zero_a"),
+            (0, "zero_b"),
+            (2, "before"),
+            (5, "at"),
+            (7, "after"),
+            (10, "end"),
+        ],
+    );
+    // Seeking to `t = 5` with `first = true` must skip markers at 0, 2, and 5,
+    // emitting only markers strictly after `t = 5`.
+    assert_eq!(
+        collect(&dense, PropertyPlaybackMode::Once, true, 5, 8),
+        [(7, "after".into())]
+    );
+    assert_eq!(
+        collect(&dense, PropertyPlaybackMode::Loop, true, 5, 11),
+        [
+            (7, "after".into()),
+            (10, "end".into()),
+            (10, "zero_a".into()),
+            (10, "zero_b".into()),
+        ]
+    );
+    // Seeking into the backward leg of a PingPong clip (cycle = 20, reverse at 10..20):
+    // interior markers map to backward offsets 18 (time=2), 15 (time=5), 13 (time=7).
+    assert_eq!(
+        collect(&dense, PropertyPlaybackMode::PingPong, true, 13, 16),
+        [(15, "at".into())]
+    );
+
+    // `t == 0` on first tick emits `t == 0` markers once; non-first tick at `t == 0`
+    // does not re-emit them; looping across `end` emits the next cycle's `t == 0` once.
+    assert_eq!(
+        collect(&dense, PropertyPlaybackMode::Loop, true, 0, 0),
+        [(0, "zero_a".into()), (0, "zero_b".into())]
+    );
+    assert!(collect(&dense, PropertyPlaybackMode::Loop, false, 0, 0).is_empty());
+    assert_eq!(
+        collect(&dense, PropertyPlaybackMode::Loop, false, 0, 3),
+        [(2, "before".into())]
+    );
+    assert_eq!(
+        collect(&dense, PropertyPlaybackMode::Loop, false, 10, 13),
+        [(12, "before".into())]
+    );
+
+    // End-to-end `AnimationPlayer::seek(t > 0)` emits only markers strictly after `t`.
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AnimationPlugin)).unwrap();
+    let clip = make_clip(
+        40_000_000,
+        PropertyPlaybackMode::Loop,
+        &[
+            (0, "start"),
+            (10_000_000, "before"),
+            (20_000_000, "at"),
+            (25_000_000, "after"),
+            (40_000_000, "end"),
+        ],
+    );
+    let handle = nara_asset::add_asset(app.world_mut().unwrap(), clip).unwrap();
+    let mut player = super::AnimationPlayer::new(handle);
+    player.seek(Duration::from_millis(20));
+    app.world_mut().unwrap().spawn(player);
+    let mut cursor = app
+        .world()
+        .resource::<nara_ecs::bevy_ecs::message::Messages<super::PropertyAnimationEvent>>()
+        .get_cursor_current();
+    let drain_names = |app: &App,
+                       cursor: &mut nara_ecs::bevy_ecs::message::MessageCursor<
+        super::PropertyAnimationEvent,
+    >| {
+        cursor
+            .read(
+                app.world()
+                    .resource::<nara_ecs::bevy_ecs::message::Messages<super::PropertyAnimationEvent>>(
+                    ),
+            )
+            .filter_map(|event| match event {
+                super::PropertyAnimationEvent::Marker { name, .. } => Some(name.clone()),
+                super::PropertyAnimationEvent::Completed { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    assert_eq!(drain_names(&app, &mut cursor), ["after"]);
+    // Next step crosses the loop boundary at 40 ms -> emits "end" and the next cycle's "start".
+    app.step_fixed(Duration::from_millis(15)).unwrap();
+    assert_eq!(drain_names(&app, &mut cursor), ["end", "start"]);
+}

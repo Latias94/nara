@@ -325,7 +325,7 @@ fn lod_readback_survives_device_replacement_and_missing_tiers() {
     let next = request_gpu();
     assert_ne!(gpu.epoch(), next.epoch());
     let mut pass = Gpu3dPass::default();
-    pass.device_data(&gpu);
+    pass.device_data(&gpu).unwrap();
     pass.reset_device_epoch(&next);
     assert!(pass.gpu.is_none());
     let mut first = renderer(&gpu, Gpu3dPass::default());

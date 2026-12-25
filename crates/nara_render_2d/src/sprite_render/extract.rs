@@ -1042,15 +1042,14 @@ fn visit_slices(
             let start = Vec2::new(x.uvs[column], y.uvs[row]);
             let end = Vec2::new(x.uvs[column + 1], y.uvs[row + 1]);
             let mut quad = sprite.clone();
-            if sprite.material_extension.is_some() || sprite.normal_map.is_some() {
-                quad.slice_uv = Some(SliceUv {
-                    uv,
-                    borders,
-                    size,
-                    column,
-                    row,
-                });
-            }
+            // A surface normal map may be resolved separately from the sprite material.
+            quad.slice_uv = Some(SliceUv {
+                uv,
+                borders,
+                size,
+                column,
+                row,
+            });
             quad.texture_region = TextureUvRect::new(start, end - start);
             let column_offset = sprite.world_x_axis * ((left + right) * 0.5);
             quad.world_center = row_center + column_offset;

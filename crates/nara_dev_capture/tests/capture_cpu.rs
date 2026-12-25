@@ -362,6 +362,164 @@ mod scene {
             Some(BlackScreenClassification::CameraInsideGeometry)
         );
     }
+
+    fn tri_mesh(verts: [Vec3; 3]) -> Mesh3d {
+        Mesh3d::from_mesh(
+            nara_asset::model::MeshAsset::new(verts.to_vec(), vec![0, 1, 2], Default::default())
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn oblique_depth_planes_can_miss_a_triangle_inside_intersecting_bounds() {
+        let mut cam = camera();
+        cam.target = Vec3::new(1., 0., -1.).normalize().to_array();
+        for (offset, double_sided) in [
+            (Vec3::ZERO, false),
+            (Vec3::ZERO, true),
+            (Vec3::new(7., 0., -7.), true),
+        ] {
+            let mut world = World::new();
+            world.spawn((
+                identity(1),
+                tri_mesh([
+                    Vec3::new(-1., -1., -2.),
+                    Vec3::new(2., -1., 1.),
+                    Vec3::new(0.5, 1., -0.5),
+                ]),
+                pos(offset),
+                StandardMaterial::from_asset(
+                    Material3dAsset::new(Material3dDescriptor {
+                        double_sided,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ),
+            ));
+            let snapshot = FrozenCaptureSnapshot::extract(&world, 1);
+            let reports = diagnose_why_invisible(&snapshot, &cam, None, None, &[uuid(1)]);
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].reasons, [WhyInvisibleReason::NearFarClipped]);
+        }
+    }
+
+    #[test]
+    fn clipped_fan_covers_pixel_center_on_internal_diagonal() {
+        let mut world = World::new();
+        let s = 1. / 16.;
+        world.spawn((
+            identity(1),
+            tri_mesh([
+                Vec3::new(0., -s, -2.),
+                Vec3::new(0., -s, 0.),
+                Vec3::new(s, -s, -2.),
+            ]),
+            pos(Vec3::ZERO),
+        ));
+        let snapshot = FrozenCaptureSnapshot::extract(&world, 1);
+        let mut ids = vec![0; 64 * 64];
+        ids[33 * 64 + 32] = 99;
+        let reports = diagnose_why_invisible(&snapshot, &camera(), Some(&ids), None, &[uuid(1)]);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].reasons, [WhyInvisibleReason::OccludedByDepth]);
+    }
+
+    #[test]
+    fn backface_culling_clips_behind_camera_vertices_before_perspective_divide() {
+        use WhyInvisibleReason::*;
+        use nara_asset::model::MeshAsset;
+
+        let mut world = World::new();
+
+        // 1. Front-facing floor triangle with vertex behind camera (z = +2 => clip.w = -2 < 0).
+        world.spawn((
+            identity(1),
+            tri_mesh([
+                Vec3::new(-2., -1., -4.),
+                Vec3::new(0., -1., 2.),
+                Vec3::new(2., -1., -4.),
+            ]),
+            pos(Vec3::ZERO),
+        ));
+        // 2. Back-facing floor triangle with vertex behind camera (w = -2 < 0).
+        world.spawn((
+            identity(2),
+            tri_mesh([
+                Vec3::new(-2., -1., -4.),
+                Vec3::new(2., -1., -4.),
+                Vec3::new(0., -1., 2.),
+            ]),
+            pos(Vec3::ZERO),
+        ));
+        // 3. Front-facing triangle with vertex right on camera plane (z = 0 => clip.w = 0).
+        world.spawn((
+            identity(3),
+            tri_mesh([
+                Vec3::new(-2., -1., -4.),
+                Vec3::new(0., -1., 0.),
+                Vec3::new(2., -1., -4.),
+            ]),
+            pos(Vec3::ZERO),
+        ));
+        // 4. Back-facing triangle with vertex right on camera plane (clip.w = 0).
+        world.spawn((
+            identity(4),
+            tri_mesh([
+                Vec3::new(-2., -1., -4.),
+                Vec3::new(2., -1., -4.),
+                Vec3::new(0., -1., 0.),
+            ]),
+            pos(Vec3::ZERO),
+        ));
+        // 5. Front-facing triangle completely behind near plane (z = +4 => w = -4 < 0)
+        //    combined with a back-facing triangle in view (z = -4).
+        let mixed = MeshAsset::new(
+            vec![
+                Vec3::new(-1., -1., 4.),
+                Vec3::new(0., 1., 4.),
+                Vec3::new(1., -1., 4.),
+                Vec3::new(-1., -1., -4.),
+                Vec3::new(0., 1., -4.),
+                Vec3::new(1., -1., -4.),
+            ],
+            vec![0, 1, 2, 3, 4, 5],
+            Default::default(),
+        )
+        .unwrap();
+        world.spawn((identity(5), Mesh3d::from_mesh(mixed), pos(Vec3::ZERO)));
+
+        let snapshot = FrozenCaptureSnapshot::extract(&world, 1);
+        let cam = camera();
+        let targets: Vec<_> = (1..=5).map(uuid).collect();
+
+        // Geometric eligibility check (no ID buffer).
+        let reports = diagnose_why_invisible(&snapshot, &cam, None, None, &targets);
+        assert_eq!(reports.len(), 5);
+        for (report, expected) in reports.iter().zip([
+            Visible,
+            MaterialCulledOrTransparent,
+            Visible,
+            MaterialCulledOrTransparent,
+            MaterialCulledOrTransparent,
+        ]) {
+            assert_eq!(report.reasons, [expected], "{report:?}");
+        }
+
+        // Depth-occlusion check: the clipped front-facing triangles (1 and 3) covered by
+        // a foreign ID must report OccludedByDepth rather than falling through to NotSubmitted.
+        let foreign_ids = vec![99; 4096];
+        let occluded = diagnose_why_invisible(
+            &snapshot,
+            &cam,
+            Some(&foreign_ids),
+            None,
+            &[uuid(1), uuid(3)],
+        );
+        assert_eq!(occluded.len(), 2);
+        for report in occluded {
+            assert_eq!(report.reasons, [OccludedByDepth], "{report:?}");
+        }
+    }
 }
 #[cfg(feature = "2d")]
 #[test]

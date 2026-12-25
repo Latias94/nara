@@ -11,8 +11,8 @@ use nara_render_data::RenderLayers;
 
 use crate::{
     gpu::{
-        PipelineKey, WorldLighting, grid_cell, hdr_storage_image, immutable_buffer, sampler_entry,
-        sampler_layout, shader_module, texture_entry, texture_layout, uniform_entry,
+        PipelineKey, WorldLighting, grid_cell, immutable_buffer, sampler_entry, sampler_layout,
+        shader_module, texture_entry, texture_layout, uniform_entry,
     },
     interactors::{GpuWorldInteractor3d, MAX_WORLD_INTERACTORS},
     shader::builtin::WATER_3D,
@@ -403,15 +403,10 @@ impl WaterGpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let flat_ocean = hdr_storage_image(
-            gpu,
-            "nara_water3d_fallback",
-            Extent2d {
-                width: 1,
-                height: 1,
-            },
-            wgpu::TextureUsages::empty(),
-        );
+        let [flat_hydrology, flat_ocean] =
+            crate::gpu::fallback_views(gpu.gpu_context().adapter().get_info().backend, |desc| {
+                gpu.create_texture(desc)
+            });
         // Procedural grids supply one constant vertex for the shared water entry point.
         let grid_vertex_defaults = gpu.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nara_water_grid_vertex_defaults"),
@@ -429,14 +424,9 @@ impl WaterGpu {
             bindings: VecDeque::new(),
             sampler,
             ocean_sampler,
-            flat_hydrology: flat_ocean.clone(),
+            flat_hydrology,
+            flat_ocean,
             grid_vertex_defaults,
-            flat_ocean: flat_ocean
-                .texture()
-                .create_view(&wgpu::TextureViewDescriptor {
-                    dimension: Some(ARRAY_VIEW),
-                    ..Default::default()
-                }),
             grids: WaterGridCache::new(WATER_GRID_CACHE_BYTES),
             ocean_compute: None,
             oceans: HashMap::new(),
@@ -581,6 +571,15 @@ impl WaterGpu {
         entity: Entity,
         config: OceanSpectrumConfig,
     ) -> bool {
+        // FFT writes displacement and normals together. Keep one-output foam
+        // and the Gerstner fallback available on a one-slot device.
+        if !gpu
+            .gpu_context()
+            .capabilities()
+            .supports_compute_storage_textures_count(2)
+        {
+            return false;
+        }
         if self
             .oceans
             .get(&entity)
@@ -673,7 +672,11 @@ impl WaterGpu {
         let pending = &mut pending[..layers as usize];
         let [pair] = match gpu.prepare_history_group(
             view,
-            [(FOAM_LABEL, foam_descriptor(layers), reset_geometry)],
+            [(
+                FOAM_LABEL,
+                foam_descriptor(layers, Some(gpu.gpu_context().adapter().get_info().backend)),
+                reset_geometry,
+            )],
         ) {
             Ok(pairs) => pairs,
             Err(WgpuRenderError::TargetsBusy) => {
@@ -757,13 +760,18 @@ impl WaterGpu {
     }
 }
 
-pub(super) fn foam_descriptor(layers: u32) -> PooledTextureDescriptor {
+pub(super) fn foam_descriptor(
+    layers: u32,
+    backend: Option<wgpu::Backend>,
+) -> PooledTextureDescriptor {
     let extent = Extent2d {
         width: FOAM_SIZE,
         height: FOAM_SIZE,
     };
     let mut descriptor = PooledTextureDescriptor::target(extent, OCEAN_FORMAT);
-    descriptor.size.depth_or_array_layers = layers;
+    descriptor.size.depth_or_array_layers = backend.map_or(layers, |backend| {
+        nara_render_core::gpu::gl_safe_d2_array_layers(backend, FOAM_SIZE, FOAM_SIZE, layers)
+    });
     descriptor.view_dimension = Some(ARRAY_VIEW);
     descriptor.usage = OCEAN_TEXTURE_USAGE | wgpu::TextureUsages::COPY_SRC;
     descriptor

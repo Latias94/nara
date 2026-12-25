@@ -174,6 +174,28 @@ pub fn run_tool(
     SupervisedProcess::spawn(directory, executable, arguments)?.wait(stop, &mut emit)
 }
 
+/// OS-measured resource usage observed for a supervised process tree.
+///
+/// Fields are `None` when the host platform did not report a measurement (for example,
+/// before a Unix child has been reaped, when a worker was cancelled before spawn, or when
+/// an OS accounting query failed), distinguishing "unavailable" from a measured zero.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessResourceUsage {
+    pub peak_memory_bytes: Option<u64>,
+    pub cpu_time_ms: Option<u64>,
+}
+
+impl ProcessResourceUsage {
+    pub(crate) fn merge_max(&mut self, sample: Self) {
+        if let Some(mem) = sample.peak_memory_bytes {
+            self.peak_memory_bytes = Some(self.peak_memory_bytes.map_or(mem, |prev| prev.max(mem)));
+        }
+        if let Some(cpu) = sample.cpu_time_ms {
+            self.cpu_time_ms = Some(self.cpu_time_ms.map_or(cpu, |prev| prev.max(cpu)));
+        }
+    }
+}
+
 /// Owns a native child and its process group or job.
 pub struct SupervisedProcess {
     child: Option<native::Process>,
@@ -181,6 +203,7 @@ pub struct SupervisedProcess {
     stderr: LinePipe,
     shutdown: Option<Shutdown>,
     exit: Option<(ExitStatus, Instant)>,
+    resource_usage: ProcessResourceUsage,
 }
 
 #[derive(Clone, Copy)]
@@ -220,6 +243,7 @@ impl SupervisedProcess {
             stderr,
             shutdown: None,
             exit: None,
+            resource_usage: ProcessResourceUsage::default(),
         };
         write_stdin(stdin_writer)?;
         Ok(run)
@@ -279,6 +303,22 @@ impl SupervisedProcess {
         }
     }
 
+    /// Returns the peak OS-measured resource usage observed before the child handle closed.
+    ///
+    /// Fields remain `None` when the host platform has not reported a measurement (for instance,
+    /// on Unix prior to reaping the exited leader, or if an OS accounting call fails), so callers
+    /// can distinguish unavailable telemetry from a measured zero.
+    #[must_use]
+    pub const fn resource_usage(&self) -> ProcessResourceUsage {
+        self.resource_usage
+    }
+
+    fn sample_resource_usage(&mut self) {
+        if let Some(child) = self.child.as_ref() {
+            self.resource_usage.merge_max(child.resource_usage());
+        }
+    }
+
     fn advance(&mut self, stop: bool) -> io::Result<()> {
         let Some(child) = self.child.as_mut() else {
             return Ok(());
@@ -288,12 +328,15 @@ impl SupervisedProcess {
         if leader_exited {
             match child.reap_if_idle() {
                 Ok(Some(status)) => {
+                    // Sample Job Object / wait4 rusage accounting before dropping `self.child`.
+                    self.resource_usage.merge_max(child.resource_usage());
                     self.child = None;
                     self.exit = Some((status, now));
                     return Ok(());
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    self.resource_usage.merge_max(child.resource_usage());
                     let _ = child.terminate(true);
                     return Err(error);
                 }
@@ -366,8 +409,8 @@ pub struct IsolatedRun {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub breach: Option<IsolatedBreach>,
-    pub peak_memory_bytes: u64,
-    pub cpu_time_ms: u64,
+    pub peak_memory_bytes: Option<u64>,
+    pub cpu_time_ms: Option<u64>,
 }
 
 /// Runs a short-lived isolated worker under OS Job Object / `setrlimit` caps and wallclock bounds.
@@ -387,8 +430,8 @@ pub fn exchange_isolated(
             stdout: Vec::new(),
             stderr: Vec::new(),
             breach: Some(IsolatedBreach::Cancelled),
-            peak_memory_bytes: 0,
-            cpu_time_ms: 0,
+            peak_memory_bytes: None,
+            cpu_time_ms: None,
         });
     }
     let started = Instant::now();
@@ -412,6 +455,7 @@ pub fn exchange_isolated(
             stderr: stderr_pipe,
             shutdown: None,
             exit: None,
+            resource_usage: ProcessResourceUsage::default(),
         };
         let writer = thread::Builder::new()
             .name("nara-isolated-stdin".into())
@@ -422,8 +466,6 @@ pub fn exchange_isolated(
         let mut output_capped = false;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let mut peak_memory_bytes = 0u64;
-        let mut cpu_time_ms = 0u64;
         let append = |output: &mut Vec<u8>, cap: usize, chunk: &[u8]| {
             if chunk.len() > cap.saturating_sub(output.len()) {
                 return Err(io::ErrorKind::FileTooLarge.into());
@@ -443,11 +485,7 @@ pub fn exchange_isolated(
                 stop_breach.is_some()
             },
             |run| {
-                if let Some(child) = run.child.as_ref() {
-                    let (mem, cpu) = child.resource_usage();
-                    peak_memory_bytes = peak_memory_bytes.max(mem);
-                    cpu_time_ms = cpu_time_ms.max(cpu);
-                }
+                run.sample_resource_usage();
                 let out = run.stdout.drain_raw(run.exit, |chunk| {
                     append(&mut stdout, limits.max_stdout_bytes, chunk)
                 });
@@ -467,11 +505,8 @@ pub fn exchange_isolated(
             },
         );
         let mut breach = stop_breach.or(output_capped.then_some(IsolatedBreach::OutputCap));
-        if let Some(child) = process.child.as_ref() {
-            let (mem, cpu) = child.resource_usage();
-            peak_memory_bytes = peak_memory_bytes.max(mem);
-            cpu_time_ms = cpu_time_ms.max(cpu);
-        }
+        process.sample_resource_usage();
+        let usage = process.resource_usage();
         drop(process);
         let _ = writer.join();
         let status = match wait_result {
@@ -483,15 +518,15 @@ pub fn exchange_isolated(
             && let Some(status) = status
             && !status.success()
         {
-            breach = classify_exit_breach(status, limits, peak_memory_bytes, cpu_time_ms);
+            breach = classify_exit_breach(status, limits, usage);
         }
         Ok(IsolatedRun {
             status,
             stdout,
             stderr,
             breach,
-            peak_memory_bytes,
-            cpu_time_ms,
+            peak_memory_bytes: usage.peak_memory_bytes,
+            cpu_time_ms: usage.cpu_time_ms,
         })
     })
 }
@@ -499,8 +534,7 @@ pub fn exchange_isolated(
 fn classify_exit_breach(
     status: ExitStatus,
     limits: &ProcessLimits,
-    peak_memory_bytes: u64,
-    cpu_time_ms: u64,
+    usage: ProcessResourceUsage,
 ) -> Option<IsolatedBreach> {
     #[cfg(unix)]
     {
@@ -518,16 +552,19 @@ fn classify_exit_breach(
     {
         // ERROR_NOT_ENOUGH_QUOTA (1816) is Windows Job Object CPU time termination code.
         if status.code() == Some(1816)
-            || limits
-                .cpu_time_secs
-                .is_some_and(|secs| cpu_time_ms >= secs.saturating_mul(1000).saturating_sub(100))
+            || limits.cpu_time_secs.is_some_and(|secs| {
+                usage.cpu_time_ms.is_some_and(|cpu_time_ms| {
+                    cpu_time_ms >= secs.saturating_mul(1000).saturating_sub(100)
+                })
+            })
         {
             return Some(IsolatedBreach::CpuTime);
         }
-        if limits
-            .memory_bytes
-            .is_some_and(|cap| peak_memory_bytes >= cap.saturating_mul(9) / 10)
-        {
+        if limits.memory_bytes.is_some_and(|cap| {
+            usage
+                .peak_memory_bytes
+                .is_some_and(|peak_memory_bytes| peak_memory_bytes >= cap.saturating_mul(9) / 10)
+        }) {
             return Some(IsolatedBreach::Memory);
         }
         // STATUS_NO_MEMORY (0xC0000017) or Rust abort on alloc failure.
@@ -535,7 +572,7 @@ fn classify_exit_breach(
             return Some(IsolatedBreach::Memory);
         }
     }
-    let _ = (limits, peak_memory_bytes, cpu_time_ms);
+    let _ = (limits, usage);
     None
 }
 
@@ -616,4 +653,118 @@ pub(crate) fn exchange_tool_frame(
         }
         Ok((status, stdout, stderr))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_resource_usage_distinguishes_unavailable_from_measured_zero() {
+        let mut usage = ProcessResourceUsage::default();
+        assert_eq!(usage.peak_memory_bytes, None);
+        assert_eq!(usage.cpu_time_ms, None);
+
+        // Merging an unavailable sample keeps fields as `None`.
+        usage.merge_max(ProcessResourceUsage::default());
+        assert_eq!(usage.peak_memory_bytes, None);
+        assert_eq!(usage.cpu_time_ms, None);
+
+        // Merging a measured zero transitions from `None` to `Some(0)` and retains peaks.
+        usage.merge_max(ProcessResourceUsage {
+            peak_memory_bytes: Some(4096),
+            cpu_time_ms: Some(0),
+        });
+        assert_eq!(usage.peak_memory_bytes, Some(4096));
+        assert_eq!(usage.cpu_time_ms, Some(0));
+
+        usage.merge_max(ProcessResourceUsage {
+            peak_memory_bytes: Some(2048),
+            cpu_time_ms: Some(15),
+        });
+        assert_eq!(usage.peak_memory_bytes, Some(4096));
+        assert_eq!(usage.cpu_time_ms, Some(15));
+    }
+
+    #[test]
+    fn supervised_process_samples_resource_usage_before_dropping_reaped_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        // Produce minimal stdout so the child exits immediately without blocking on a full pipe.
+        let args = vec![
+            OsString::from("--list"),
+            OsString::from("--exact"),
+            OsString::from("__nonexistent_nara_process_probe__"),
+        ];
+
+        let mut process = SupervisedProcess::spawn(dir.path(), &exe, &args).unwrap();
+        // Wait for the child to exit before calling `wait()` so `advance()` reaps and drops
+        // `self.child` on its very first poll before any caller drain callback runs.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !process.leader_exited().unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "test helper did not exit in time"
+            );
+            thread::sleep(POLL_INTERVAL);
+        }
+        let status = process.wait(|| false, &mut |_| {}).unwrap();
+        assert!(status.success());
+
+        let usage = process.resource_usage();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            assert!(
+                usage.peak_memory_bytes.is_some_and(|bytes| bytes > 0),
+                "reaped child must report positive peak memory on Windows/Linux/macOS, got {usage:?}"
+            );
+            assert!(
+                usage.cpu_time_ms.is_some(),
+                "reaped child must report explicit CPU measurement on Windows/Linux/macOS, got {usage:?}"
+            );
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        assert_eq!(usage.peak_memory_bytes, None);
+    }
+
+    #[test]
+    fn exchange_isolated_preserves_resource_usage_for_fast_exiting_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let args = vec![
+            OsString::from("--list"),
+            OsString::from("--exact"),
+            OsString::from("__nonexistent_nara_process_probe__"),
+        ];
+        let limits = ProcessLimits {
+            memory_bytes: Some(512 * 1024 * 1024),
+            cpu_time_secs: Some(5),
+            wall_time: Duration::from_secs(10),
+            max_active_processes: Some(4),
+            read_only_fs: false,
+            max_stdout_bytes: 256 * 1024,
+            max_stderr_bytes: 64 * 1024,
+        };
+        let cancelled =
+            exchange_isolated(dir.path(), &exe, &args, &[], b"", &limits, || true).unwrap();
+        assert_eq!(cancelled.breach, Some(IsolatedBreach::Cancelled));
+        assert_eq!(cancelled.peak_memory_bytes, None);
+        assert_eq!(cancelled.cpu_time_ms, None);
+
+        let run = exchange_isolated(dir.path(), &exe, &args, &[], b"", &limits, || false).unwrap();
+        assert!(run.status.is_some_and(|status| status.success()));
+        assert_eq!(run.breach, None);
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            assert!(
+                run.peak_memory_bytes.is_some_and(|bytes| bytes > 0),
+                "exchange_isolated must report positive peak memory after child exit, got {:?}",
+                run.peak_memory_bytes
+            );
+            assert!(
+                run.cpu_time_ms.is_some(),
+                "exchange_isolated must report explicit CPU measurement after child exit"
+            );
+        }
+    }
 }

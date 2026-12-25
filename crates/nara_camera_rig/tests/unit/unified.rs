@@ -893,3 +893,54 @@ fn near_orthogonal_obb_uses_true_inverse_even_when_reflected() {
 #[cfg(any(feature = "3d", not(feature = "2d")))]
 #[path = "audit.rs"]
 mod audit;
+
+#[cfg(any(feature = "3d", not(feature = "2d")))]
+#[test]
+fn singular_confined_camera_discards_only_shake_translation() {
+    let (offset, _) = confined_shake(Vec3::new(1., 0., 1.));
+    assert_eq!(offset, Vec3::ZERO);
+}
+
+#[cfg(any(feature = "3d", not(feature = "2d")))]
+#[test]
+fn small_invertible_camera_corrects_shake_to_the_confiner_boundary() {
+    let (offset, eye) = confined_shake(Vec3::splat(0.001));
+    assert_ne!(offset, Vec3::ZERO);
+    assert!((eye.x - 1.).abs() < 1e-5, "{eye:?}");
+}
+
+#[cfg(any(feature = "3d", not(feature = "2d")))]
+fn confined_shake(scale: Vec3) -> (Vec3, Vec3) {
+    use nara_render_data::{CameraShotOverrides, ShotOverride};
+    let mut app = app();
+    let mut pose = Transform::from_xyz(12., 0., 0.);
+    pose.scale = scale;
+    let eye = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Camera::pbr_3d(),
+            pose,
+            CameraConfiner::default(),
+            CameraShake {
+                initial_trauma: 1.,
+                max_translation: Vec3::splat(100.),
+                ..CameraShake::pbr_3d()
+            },
+        ))
+        .id();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let Some(ShotOverride::Pbr {
+        world_from_camera,
+        local_offset: Some(shake),
+        ..
+    }) = app.world().resource::<CameraShotOverrides>().get(eye)
+    else {
+        panic!("missing PBR shake")
+    };
+    assert!(shake.is_finite());
+    (
+        shake.w_axis.truncate(),
+        (*world_from_camera * *shake).w_axis.truncate(),
+    )
+}

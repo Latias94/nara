@@ -45,12 +45,10 @@ impl Pass {
             "vs_main"
         }
     }
-    fn format(self) -> Option<Format> {
+    fn format(self, attachment: Format) -> Option<Format> {
         match self {
-            Self::Color | Self::Normals | Self::OccludedSilhouette => Some(Format::Rgba16Float),
-            Self::Velocity => Some(Format::Rg16Float),
-            Self::Reactive => Some(Format::R8Unorm),
-            _ => None,
+            Self::Depth | Self::Shadow => None,
+            _ => Some(attachment),
         }
     }
     fn groups(self) -> usize {
@@ -130,7 +128,7 @@ pub(super) struct Lighting {
 pub(super) struct Pipelines {
     pub layouts: [wgpu::BindGroupLayout; 3],
     shader: wgpu::ShaderModule,
-    variants: HashMap<(Pass, u32, bool), wgpu::RenderPipeline>,
+    variants: HashMap<(Pass, Option<Format>, u32, bool), wgpu::RenderPipeline>,
     pub linear: wgpu::Sampler,
     compare: wgpu::Sampler,
     empty: wgpu::TextureView,
@@ -188,11 +186,13 @@ impl Pipelines {
         &mut self,
         device: &wgpu::Device,
         kind: Pass,
+        attachment: Format,
         samples: u32,
         mirrored: bool,
     ) -> wgpu::RenderPipeline {
+        let format = kind.format(attachment);
         self.variants
-            .entry((kind, samples, mirrored))
+            .entry((kind, format, samples, mirrored))
             .or_insert_with(|| {
                 let groups = self.layouts.each_ref().map(Some);
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -205,7 +205,7 @@ impl Pipelines {
                     dst_factor: wgpu::BlendFactor::One,
                     operation: wgpu::BlendOperation::Max,
                 };
-                let target = kind.format().map(|format| wgpu::ColorTargetState {
+                let target = format.map(|format| wgpu::ColorTargetState {
                     format,
                     blend: match kind {
                         Pass::Reactive => Some(wgpu::BlendState {
@@ -309,6 +309,28 @@ impl Pipelines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_color_attachments_specialize_the_format() {
+        for format in [
+            Format::Rgba8Unorm,
+            Format::Rgba16Float,
+            Format::Rg16Float,
+            Format::R8Unorm,
+        ] {
+            for kind in [
+                Pass::Color,
+                Pass::Normals,
+                Pass::Velocity,
+                Pass::Reactive,
+                Pass::OccludedSilhouette,
+            ] {
+                assert_eq!(kind.format(format), Some(format));
+            }
+            assert_eq!(Pass::Depth.format(format), None);
+            assert_eq!(Pass::Shadow.format(format), None);
+        }
+    }
+
     fn check(kind: Pass) {
         let entries = layouts();
         let groups = entries.each_ref().map(Vec::as_slice);

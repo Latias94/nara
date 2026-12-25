@@ -603,7 +603,10 @@ fn prewarm_resource_fallback_waits_for_stock_validation_and_never_publishes_reje
         .physical(mesh_variant(wgpu::TextureFormat::Rgba16Float, false));
     let ready = Rc::new(Cell::new(false));
     let release = ready.clone();
-    pass.device_data(&gpu).pipelines.test_stock_validation = Some(Box::pin(poll_fn(move |_| {
+    pass.device_data(&gpu)
+        .unwrap()
+        .pipelines
+        .test_stock_validation = Some(Box::pin(poll_fn(move |_| {
         if release.get() {
             Poll::Ready(Err(WgpuRenderError::Validation("rejected fallback".into())))
         } else {
@@ -614,7 +617,13 @@ fn prewarm_resource_fallback_waits_for_stock_validation_and_never_publishes_reje
         pass.prepare_fallbacks(&gpu, HashSet::from([key.clone()])),
         Err(WgpuRenderError::GpuBoundaryBusy)
     ));
-    assert!(!pass.device_data(&gpu).pipelines.is_resident(&key, 0));
+    assert!(
+        !pass
+            .device_data(&gpu)
+            .unwrap()
+            .pipelines
+            .is_resident(&key, 0)
+    );
     assert_eq!(pass.startup_prewarm_report().unwrap().validating, 1);
     ready.set(true);
     pass.frame += 1;
@@ -624,7 +633,7 @@ fn prewarm_resource_fallback_waits_for_stock_validation_and_never_publishes_reje
     ));
     let report = pass.startup_prewarm_report().unwrap();
     assert_eq!((report.failed, report.resident, report.pending), (1, 0, 0));
-    let pipelines = &mut pass.device_data(&gpu).pipelines;
+    let pipelines = &mut pass.device_data(&gpu).unwrap().pipelines;
     assert!(
         pipelines
             .stock_pipeline(key.0, key.1.tier, false, false, 1)
@@ -644,7 +653,7 @@ fn prewarm_critical_background_and_resource_fallback_share_capacity_and_repair_e
     let format = wgpu::TextureFormat::Rgba16Float;
     let mut pass = crate::Gpu3dPass::default();
     pass.set_pso_manifest_with_shaders(PsoManifest::new([row]).unwrap(), []);
-    pass.device_data(&gpu).pipelines.entries =
+    pass.device_data(&gpu).unwrap().pipelines.entries =
         nara_render_core::gpu::RenderPipelineCache::new(gpu.device(), 1);
     pass.queue_startup_pso_material(format, MsaaSamples::Off, Default::default(), row);
     pass.queue_background_pso_view(format, MsaaSamples::X4, Default::default());
@@ -666,7 +675,7 @@ fn prewarm_critical_background_and_resource_fallback_share_capacity_and_repair_e
     let fallback = stock.clone().physical(mesh_variant(format, true));
     pass.prepare_fallbacks(&gpu, HashSet::from([fallback.clone()]))
         .unwrap();
-    let pipelines = &mut pass.device_data(&gpu).pipelines;
+    let pipelines = &mut pass.device_data(&gpu).unwrap().pipelines;
     pipelines
         .stock_pipeline(mesh_variant(format, false), row.tier, false, false, 1)
         .unwrap();

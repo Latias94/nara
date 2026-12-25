@@ -68,6 +68,15 @@ pub struct ParallaxAnchor2d {
 }
 
 impl ParallaxAnchor2d {
+    #[cfg(feature = "sprites")]
+    pub(crate) fn encode(self, out: &mut nara_app::FixedBytes<'_>) {
+        for pair in [self.authored_origin, self.presented_origin, self.factor] {
+            out.f64(pair[0]);
+            out.f64(pair[1]);
+        }
+        out.flag(self.root_layer);
+    }
+
     /// Applies the sampled parallax translation to a world-space point for one view.
     #[must_use]
     pub fn place(self, point: Vec2, camera_center: Vec2) -> Vec2 {

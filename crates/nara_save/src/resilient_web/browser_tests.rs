@@ -130,13 +130,24 @@ pub async fn run_indexed_db_browser_tests() {
         assert_eq!(read_only.kind(), WebSaveBackendKind::IndexedDb);
         assert!(read_only.fallback_reason().is_none());
         assert!(!read_only.capabilities().writable);
-        let manager = crate::SaveManager::<Progress>::open_named_with_store(
+        let mut manager = crate::SaveManager::<Progress>::open_named_with_store(
             crate::SaveStore::with_backend(read_only.clone()),
             key.as_str(),
             Default::default(),
         )
         .await
         .unwrap();
+        let config = crate::manager::SaveManagerConfig::<Progress>::new(project, key.clone());
+        let fallback = ResilientWebSaveBackend::memory_fallback(SaveError::PermissionDenied);
+        assert!(matches!(
+            manager.open_with_backend(config.clone().with_role("settings"), fallback),
+            Err(SaveError::WrongSlotRole { expected, actual, .. })
+                if expected == ROLE && actual == "settings"
+        ));
+        assert!(matches!(
+            manager.open_with_backend(config.clone(), read_only.clone()),
+            Err(SaveError::WrongSlotRole { .. })
+        ));
         let slot = manager.get(key.as_str()).unwrap();
         assert_eq!(slot.namespace(), project.to_string());
         assert_eq!(slot.role(), ROLE);
@@ -147,7 +158,6 @@ pub async fn run_indexed_db_browser_tests() {
             )
         );
         assert_eq!(slot.snapshot().unwrap().checkpoint, CHECKPOINT);
-        let config = crate::manager::SaveManagerConfig::<Progress>::new(project, key.clone());
         let mut standard =
             crate::manager::WebSaveSlot::with_backend(config, read_only.clone()).unwrap();
         for _ in 0..32 {

@@ -9,6 +9,12 @@ use crate::{SceneInstanceId, SceneLoadState, SceneManager, WorldPartitionState};
 
 const LEDGER_MAGIC: &[u8; 4] = b"NPL1";
 const MAX_CROSSED_CHUNKS: i64 = 65_536;
+const MAX_LEDGER_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LEDGER_CHUNKS: usize = 1_048_576;
+const MAX_ENTITIES_PER_CHUNK: usize = 262_144;
+const MAX_TOTAL_ENTITIES: usize = 4_194_304;
+const MAX_STATE_PAIRS_PER_ENTITY: usize = 4_096;
+const MAX_STRING_BYTES: usize = 65_536;
 
 /// Signed 2D chunk coordinate on the XY plane, using Euclidean division for negative coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -213,7 +219,7 @@ pub struct ChunkStateSnapshot {
     pub entities: Vec<ChunkEntityStateSnapshot>,
 }
 
-/// Errors returned while decoding a binary [`PartitionLedgerSnapshot`].
+/// Errors returned while encoding or decoding a binary [`PartitionLedgerSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum PartitionLedgerError {
     #[error("partition ledger payload is missing its header magic")]
@@ -230,53 +236,175 @@ pub enum PartitionLedgerError {
     InvalidStateTag(u8),
     #[error("partition ledger payload has {0} trailing byte(s)")]
     TrailingBytes(usize),
+    #[error("partition ledger payload exceeds limit for {0}")]
+    LimitExceeded(&'static str),
+    #[error("partition ledger payload contains duplicate {0}")]
+    DuplicateEntry(&'static str),
+    #[error("partition ledger allocation failed")]
+    AllocationFailed,
 }
 
 /// Serializable save/load snapshot of cross-chunk partition entity states.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PartitionLedgerSnapshot {
     pub version: u32,
     pub chunks: Vec<ChunkStateSnapshot>,
 }
 
+impl Default for PartitionLedgerSnapshot {
+    fn default() -> Self {
+        Self {
+            version: Self::CURRENT_VERSION,
+            chunks: Vec::new(),
+        }
+    }
+}
+
 impl PartitionLedgerSnapshot {
     pub const CURRENT_VERSION: u32 = 1;
 
-    /// Encodes this snapshot into a deterministic, self-framing little-endian byte stream.
-    #[must_use]
-    pub fn encode_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(LEDGER_MAGIC);
-        out.extend_from_slice(&self.version.to_le_bytes());
-        out.extend_from_slice(&(self.chunks.len() as u32).to_le_bytes());
+    /// Validates all codec invariants and returns the exact encoded byte length without
+    /// allocating the output byte buffer.
+    fn validate_and_measure(&self) -> Result<usize, PartitionLedgerError> {
+        if self.version != Self::CURRENT_VERSION {
+            return Err(PartitionLedgerError::UnsupportedVersion(self.version));
+        }
+        if self.chunks.len() > MAX_LEDGER_CHUNKS {
+            return Err(PartitionLedgerError::LimitExceeded("chunk count"));
+        }
+        // Header: 4-byte magic + 4-byte version + 4-byte chunk_count.
+        let mut total_bytes = 12usize;
+        // Reject impossible chunk counts upfront before iterating or allocating dedup sets.
+        let min_chunk_bytes = self
+            .chunks
+            .len()
+            .checked_mul(36)
+            .ok_or(PartitionLedgerError::LimitExceeded("payload bytes"))?;
+        if total_bytes
+            .checked_add(min_chunk_bytes)
+            .is_none_or(|min_total| min_total > MAX_LEDGER_PAYLOAD_BYTES)
+        {
+            return Err(PartitionLedgerError::LimitExceeded("payload bytes"));
+        }
+
+        let mut seen_chunks = BTreeSet::new();
+        let mut total_entities = 0usize;
         for chunk in &self.chunks {
-            out.extend_from_slice(&chunk.chunk.x.to_le_bytes());
-            out.extend_from_slice(&chunk.chunk.y.to_le_bytes());
-            out.extend_from_slice(chunk.scene.as_uuid().as_bytes());
-            out.extend_from_slice(&chunk.visit_count.to_le_bytes());
-            out.extend_from_slice(&(chunk.entities.len() as u32).to_le_bytes());
+            if !seen_chunks.insert((chunk.chunk, chunk.scene)) {
+                return Err(PartitionLedgerError::DuplicateEntry("chunk record"));
+            }
+            if chunk.entities.len() > MAX_ENTITIES_PER_CHUNK {
+                return Err(PartitionLedgerError::LimitExceeded("entities per chunk"));
+            }
+            total_entities = total_entities
+                .checked_add(chunk.entities.len())
+                .filter(|&total| total <= MAX_TOTAL_ENTITIES)
+                .ok_or(PartitionLedgerError::LimitExceeded("total entities"))?;
+
+            // Chunk header: x (4) + y (4) + scene UUID (16) + visit_count (8) + entity_count (4) = 36 bytes.
+            add_payload_bytes(&mut total_bytes, 36)?;
+            let min_entity_bytes = chunk
+                .entities
+                .len()
+                .checked_mul(17)
+                .ok_or(PartitionLedgerError::LimitExceeded("payload bytes"))?;
+            if total_bytes
+                .checked_add(min_entity_bytes)
+                .is_none_or(|min_total| min_total > MAX_LEDGER_PAYLOAD_BYTES)
+            {
+                return Err(PartitionLedgerError::LimitExceeded("payload bytes"));
+            }
+
+            let mut seen_entities = BTreeSet::new();
             for entry in &chunk.entities {
-                out.extend_from_slice(entry.entity.as_uuid().as_bytes());
+                if !seen_entities.insert(entry.entity) {
+                    return Err(PartitionLedgerError::DuplicateEntry("chunk entity"));
+                }
+                // Entity prefix: entity UUID (16) + state tag (1) = 17 bytes.
+                add_payload_bytes(&mut total_bytes, 17)?;
+                if let ChunkEntityState::Mutated { state, .. } = &entry.state {
+                    if state.len() > MAX_STATE_PAIRS_PER_ENTITY {
+                        return Err(PartitionLedgerError::LimitExceeded(
+                            "state pairs per entity",
+                        ));
+                    }
+                    // Mutated header: revision (8) + pair_count (4) = 12 bytes.
+                    add_payload_bytes(&mut total_bytes, 12)?;
+                    let min_pair_bytes = state
+                        .len()
+                        .checked_mul(8)
+                        .ok_or(PartitionLedgerError::LimitExceeded("payload bytes"))?;
+                    if total_bytes
+                        .checked_add(min_pair_bytes)
+                        .is_none_or(|min_total| min_total > MAX_LEDGER_PAYLOAD_BYTES)
+                    {
+                        return Err(PartitionLedgerError::LimitExceeded("payload bytes"));
+                    }
+                    for (key, value) in state {
+                        if key.len() > MAX_STRING_BYTES || value.len() > MAX_STRING_BYTES {
+                            return Err(PartitionLedgerError::LimitExceeded("string length"));
+                        }
+                        add_payload_bytes(&mut total_bytes, 4)?;
+                        add_payload_bytes(&mut total_bytes, key.len())?;
+                        add_payload_bytes(&mut total_bytes, 4)?;
+                        add_payload_bytes(&mut total_bytes, value.len())?;
+                    }
+                }
+            }
+        }
+        Ok(total_bytes)
+    }
+
+    /// Encodes this snapshot into a deterministic, self-framing little-endian byte stream,
+    /// returning a typed error if the version is unsupported, counts/strings/payload size exceed
+    /// codec bounds, duplicate chunk/entity entries are present, or allocation fails.
+    pub fn try_encode_bytes(&self) -> Result<Vec<u8>, PartitionLedgerError> {
+        let exact_bytes = self.validate_and_measure()?;
+        let mut writer = BoundedWriter::with_capacity(exact_bytes)?;
+        writer.write_bytes(LEDGER_MAGIC)?;
+        writer.write_u32(self.version)?;
+        writer.write_len(self.chunks.len(), "chunk count")?;
+        for chunk in &self.chunks {
+            writer.write_i32(chunk.chunk.x)?;
+            writer.write_i32(chunk.chunk.y)?;
+            writer.write_bytes(chunk.scene.as_uuid().as_bytes())?;
+            writer.write_u64(chunk.visit_count)?;
+            writer.write_len(chunk.entities.len(), "entity count")?;
+            for entry in &chunk.entities {
+                writer.write_bytes(entry.entity.as_uuid().as_bytes())?;
                 match &entry.state {
-                    ChunkEntityState::Despawned => out.push(0),
+                    ChunkEntityState::Despawned => writer.write_u8(0)?,
                     ChunkEntityState::Mutated { revision, state } => {
-                        out.push(1);
-                        out.extend_from_slice(&revision.to_le_bytes());
-                        out.extend_from_slice(&(state.len() as u32).to_le_bytes());
+                        writer.write_u8(1)?;
+                        writer.write_u64(*revision)?;
+                        writer.write_len(state.len(), "state pair count")?;
                         for (key, value) in state {
-                            write_str(&mut out, key);
-                            write_str(&mut out, value);
+                            writer.write_str(key)?;
+                            writer.write_str(value)?;
                         }
                     }
                 }
             }
         }
-        out
+        let bytes = writer.into_bytes();
+        debug_assert_eq!(bytes.len(), exact_bytes);
+        Ok(bytes)
+    }
+
+    /// Encodes this snapshot into a deterministic, self-framing little-endian byte stream.
+    ///
+    /// Returns a typed [`PartitionLedgerError`] instead of panicking if the snapshot exceeds
+    /// binary codec limits, carries an unsupported version, or contains duplicate records.
+    pub fn encode_bytes(&self) -> Result<Vec<u8>, PartitionLedgerError> {
+        self.try_encode_bytes()
     }
 
     /// Decodes a snapshot previously produced by [`Self::encode_bytes`].
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, PartitionLedgerError> {
+        if bytes.len() > MAX_LEDGER_PAYLOAD_BYTES {
+            return Err(PartitionLedgerError::LimitExceeded("payload bytes"));
+        }
         let mut reader = ByteReader::new(bytes);
         let magic = reader.read_array::<4>()?;
         if &magic != LEDGER_MAGIC {
@@ -286,41 +414,88 @@ impl PartitionLedgerSnapshot {
         if version != Self::CURRENT_VERSION {
             return Err(PartitionLedgerError::UnsupportedVersion(version));
         }
-        let chunk_count = reader.read_u32()? as usize;
+        let chunk_count = usize::try_from(reader.read_u32()?)
+            .map_err(|_| PartitionLedgerError::LimitExceeded("chunk count"))?;
+        if chunk_count > MAX_LEDGER_CHUNKS {
+            return Err(PartitionLedgerError::LimitExceeded("chunk count"));
+        }
         // Each chunk record is at least 36 bytes on wire; reject impossible counts upfront.
-        if chunk_count.saturating_mul(36) > reader.remaining() {
+        if chunk_count
+            .checked_mul(36)
+            .is_none_or(|min_bytes| min_bytes > reader.remaining())
+        {
             return Err(PartitionLedgerError::UnexpectedEof);
         }
-        let mut chunks = Vec::with_capacity(chunk_count);
+        let mut chunks = Vec::new();
+        chunks
+            .try_reserve_exact(chunk_count)
+            .map_err(|_| PartitionLedgerError::AllocationFailed)?;
+        let mut seen_chunks = BTreeSet::new();
+        let mut total_entities = 0usize;
         for _ in 0..chunk_count {
             let x = reader.read_i32()?;
             let y = reader.read_i32()?;
             let scene = AssetId::try_from_uuid(Uuid::from_bytes(reader.read_array::<16>()?))
                 .map_err(|_| PartitionLedgerError::InvalidUuid)?;
+            let coord = ChunkCoord2d::new(x, y);
+            if !seen_chunks.insert((coord, scene)) {
+                return Err(PartitionLedgerError::DuplicateEntry("chunk record"));
+            }
             let visit_count = reader.read_u64()?;
-            let entity_count = reader.read_u32()? as usize;
-            if entity_count.saturating_mul(17) > reader.remaining() {
+            let entity_count = usize::try_from(reader.read_u32()?)
+                .map_err(|_| PartitionLedgerError::LimitExceeded("entity count"))?;
+            if entity_count > MAX_ENTITIES_PER_CHUNK {
+                return Err(PartitionLedgerError::LimitExceeded("entities per chunk"));
+            }
+            total_entities = total_entities
+                .checked_add(entity_count)
+                .filter(|&total| total <= MAX_TOTAL_ENTITIES)
+                .ok_or(PartitionLedgerError::LimitExceeded("total entities"))?;
+            if entity_count
+                .checked_mul(17)
+                .is_none_or(|min_bytes| min_bytes > reader.remaining())
+            {
                 return Err(PartitionLedgerError::UnexpectedEof);
             }
-            let mut entities = Vec::with_capacity(entity_count);
+            let mut entities = Vec::new();
+            entities
+                .try_reserve_exact(entity_count)
+                .map_err(|_| PartitionLedgerError::AllocationFailed)?;
+            let mut seen_entities = BTreeSet::new();
             for _ in 0..entity_count {
                 let entity =
                     EntityUuid::try_from_uuid(Uuid::from_bytes(reader.read_array::<16>()?))
                         .map_err(|_| PartitionLedgerError::InvalidUuid)?;
+                if !seen_entities.insert(entity) {
+                    return Err(PartitionLedgerError::DuplicateEntry("chunk entity"));
+                }
                 let tag = reader.read_u8()?;
                 let state = match tag {
                     0 => ChunkEntityState::Despawned,
                     1 => {
                         let revision = reader.read_u64()?;
-                        let pair_count = reader.read_u32()? as usize;
-                        if pair_count.saturating_mul(8) > reader.remaining() {
+                        let pair_count = usize::try_from(reader.read_u32()?)
+                            .map_err(|_| PartitionLedgerError::LimitExceeded("state pair count"))?;
+                        if pair_count > MAX_STATE_PAIRS_PER_ENTITY {
+                            return Err(PartitionLedgerError::LimitExceeded(
+                                "state pairs per entity",
+                            ));
+                        }
+                        if pair_count
+                            .checked_mul(8)
+                            .is_none_or(|min_bytes| min_bytes > reader.remaining())
+                        {
                             return Err(PartitionLedgerError::UnexpectedEof);
                         }
                         let mut map = BTreeMap::new();
                         for _ in 0..pair_count {
                             let key = reader.read_string()?;
                             let value = reader.read_string()?;
-                            map.insert(key, value);
+                            if map.insert(key, value).is_some() {
+                                return Err(PartitionLedgerError::DuplicateEntry(
+                                    "entity state key",
+                                ));
+                            }
                         }
                         ChunkEntityState::Mutated {
                             revision,
@@ -332,7 +507,7 @@ impl PartitionLedgerSnapshot {
                 entities.push(ChunkEntityStateSnapshot { entity, state });
             }
             chunks.push(ChunkStateSnapshot {
-                chunk: ChunkCoord2d::new(x, y),
+                chunk: coord,
                 scene,
                 visit_count,
                 entities,
@@ -345,9 +520,89 @@ impl PartitionLedgerSnapshot {
     }
 }
 
-fn write_str(out: &mut Vec<u8>, text: &str) {
-    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
-    out.extend_from_slice(text.as_bytes());
+fn add_payload_bytes(
+    total_bytes: &mut usize,
+    additional: usize,
+) -> Result<(), PartitionLedgerError> {
+    let next = total_bytes
+        .checked_add(additional)
+        .filter(|&len| len <= MAX_LEDGER_PAYLOAD_BYTES)
+        .ok_or(PartitionLedgerError::LimitExceeded("payload bytes"))?;
+    *total_bytes = next;
+    Ok(())
+}
+
+struct BoundedWriter {
+    out: Vec<u8>,
+}
+
+impl BoundedWriter {
+    fn with_capacity(exact_bytes: usize) -> Result<Self, PartitionLedgerError> {
+        if exact_bytes > MAX_LEDGER_PAYLOAD_BYTES {
+            return Err(PartitionLedgerError::LimitExceeded("payload bytes"));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(exact_bytes)
+            .map_err(|_| PartitionLedgerError::AllocationFailed)?;
+        Ok(Self { out })
+    }
+
+    fn reserve_for(&mut self, additional: usize) -> Result<(), PartitionLedgerError> {
+        let next_len = self
+            .out
+            .len()
+            .checked_add(additional)
+            .filter(|&len| len <= MAX_LEDGER_PAYLOAD_BYTES)
+            .ok_or(PartitionLedgerError::LimitExceeded("payload bytes"))?;
+        let needed = next_len - self.out.len();
+        self.out
+            .try_reserve(needed)
+            .map_err(|_| PartitionLedgerError::AllocationFailed)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), PartitionLedgerError> {
+        self.reserve_for(bytes.len())?;
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_u8(&mut self, value: u8) -> Result<(), PartitionLedgerError> {
+        self.write_bytes(&[value])
+    }
+
+    fn write_u32(&mut self, value: u32) -> Result<(), PartitionLedgerError> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    fn write_i32(&mut self, value: i32) -> Result<(), PartitionLedgerError> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    fn write_u64(&mut self, value: u64) -> Result<(), PartitionLedgerError> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    fn write_len(&mut self, len: usize, field: &'static str) -> Result<(), PartitionLedgerError> {
+        let count = u32::try_from(len).map_err(|_| PartitionLedgerError::LimitExceeded(field))?;
+        self.write_u32(count)
+    }
+
+    fn write_str(&mut self, text: &str) -> Result<(), PartitionLedgerError> {
+        if text.len() > MAX_STRING_BYTES {
+            return Err(PartitionLedgerError::LimitExceeded("string length"));
+        }
+        let field_bytes = 4usize
+            .checked_add(text.len())
+            .ok_or(PartitionLedgerError::LimitExceeded("payload bytes"))?;
+        self.reserve_for(field_bytes)?;
+        self.write_len(text.len(), "string length")?;
+        self.out.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.out
+    }
 }
 
 struct ByteReader<'a> {
@@ -401,7 +656,11 @@ impl<'a> ByteReader<'a> {
     }
 
     fn read_string(&mut self) -> Result<String, PartitionLedgerError> {
-        let len = self.read_u32()? as usize;
+        let len = usize::try_from(self.read_u32()?)
+            .map_err(|_| PartitionLedgerError::LimitExceeded("string length"))?;
+        if len > MAX_STRING_BYTES {
+            return Err(PartitionLedgerError::LimitExceeded("string length"));
+        }
         let slice = self.read_slice(len)?;
         std::str::from_utf8(slice)
             .map(str::to_owned)
@@ -615,6 +874,13 @@ impl PartitionChunkLedger {
     }
 
     /// Records a key-value mutation for an entity and returns its updated monotonic revision.
+    ///
+    /// Note that values exceeding [`PartitionLedgerSnapshot`]'s binary codec bounds (for example,
+    /// strings over 64 KiB or more than 4,096 distinct keys on one entity) are surfaced as a typed
+    /// [`PartitionLedgerError`] when encoding the snapshot via
+    /// [`PartitionLedgerSnapshot::encode_bytes`] / [`PartitionLedgerSnapshot::try_encode_bytes`].
+    /// Use [`Self::try_record_mutated`] to reject out-of-bound writes immediately before mutating
+    /// the ledger.
     pub fn record_mutated(
         &mut self,
         chunk: ChunkCoord2d,
@@ -647,6 +913,59 @@ impl PartitionChunkLedger {
         }
     }
 
+    /// Validates codec bounds (`<= 64 KiB` per string, `<= 4,096` state pairs per entity, and
+    /// chunk/entity counts) before recording a key-value mutation. On error, the ledger is left
+    /// completely unchanged.
+    pub fn try_record_mutated(
+        &mut self,
+        chunk: ChunkCoord2d,
+        scene: AssetId,
+        entity: EntityUuid,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<u64, PartitionLedgerError> {
+        let key = key.into();
+        let value = value.into();
+        if key.len() > MAX_STRING_BYTES || value.len() > MAX_STRING_BYTES {
+            return Err(PartitionLedgerError::LimitExceeded("string length"));
+        }
+        let existing_record = self
+            .chunks
+            .get(&chunk)
+            .and_then(|scenes| scenes.get(&scene));
+        if existing_record.is_none() {
+            let chunk_count: usize = self.chunks.values().map(BTreeMap::len).sum();
+            if chunk_count >= MAX_LEDGER_CHUNKS {
+                return Err(PartitionLedgerError::LimitExceeded("chunk count"));
+            }
+        }
+        let existing_entity = existing_record.and_then(|rec| rec.persisted_entities.get(&entity));
+        if existing_entity.is_none() {
+            if let Some(rec) = existing_record
+                && rec.persisted_entities.len() >= MAX_ENTITIES_PER_CHUNK
+            {
+                return Err(PartitionLedgerError::LimitExceeded("entities per chunk"));
+            }
+            let total_entities: usize = self
+                .chunks
+                .values()
+                .flat_map(BTreeMap::values)
+                .map(|rec| rec.persisted_entities.len())
+                .sum();
+            if total_entities >= MAX_TOTAL_ENTITIES {
+                return Err(PartitionLedgerError::LimitExceeded("total entities"));
+            }
+        } else if let Some(ChunkEntityState::Mutated { state, .. }) = existing_entity
+            && !state.contains_key(&key)
+            && state.len() >= MAX_STATE_PAIRS_PER_ENTITY
+        {
+            return Err(PartitionLedgerError::LimitExceeded(
+                "state pairs per entity",
+            ));
+        }
+        Ok(self.record_mutated(chunk, scene, entity, key, value))
+    }
+
     /// Records a mutation and updates [`ChunkEntityPersistedState`] on the live ECS entity.
     pub fn record_mutated_in_world(
         &mut self,
@@ -658,6 +977,34 @@ impl PartitionChunkLedger {
         value: impl Into<String>,
     ) -> u64 {
         let revision = self.record_mutated(chunk, scene, entity, key, value);
+        self.sync_live_entity_component(world, chunk, scene, entity, revision);
+        revision
+    }
+
+    /// Validated counterpart to [`Self::record_mutated_in_world`] that rejects writes exceeding
+    /// codec bounds without mutating either the ledger or the live ECS entity.
+    pub fn try_record_mutated_in_world(
+        &mut self,
+        world: &mut World,
+        chunk: ChunkCoord2d,
+        scene: AssetId,
+        entity: EntityUuid,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<u64, PartitionLedgerError> {
+        let revision = self.try_record_mutated(chunk, scene, entity, key, value)?;
+        self.sync_live_entity_component(world, chunk, scene, entity, revision);
+        Ok(revision)
+    }
+
+    fn sync_live_entity_component(
+        &self,
+        world: &mut World,
+        chunk: ChunkCoord2d,
+        scene: AssetId,
+        entity: EntityUuid,
+        revision: u64,
+    ) {
         if let Some(live) = self.live_entity((chunk, scene), entity)
             && let Some(ChunkEntityState::Mutated { state, .. }) =
                 self.entity_state((chunk, scene), entity)
@@ -672,7 +1019,6 @@ impl PartitionChunkLedger {
                 target.insert(component);
             }
         }
-        revision
     }
 
     /// Clears live handles on chunk unload while retaining persisted entity states and visit count.
@@ -856,4 +1202,343 @@ pub(super) fn reconcile_world_partition_ledger(world: &mut World) -> Vec<Reconci
         }
     });
     reports
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset_id(n: u8) -> AssetId {
+        format!("0193f200-2222-7000-8000-0000000000{n:02x}")
+            .parse()
+            .unwrap()
+    }
+
+    fn entity_id(n: u8) -> EntityUuid {
+        format!("0193f200-3333-7000-8000-0000000000{n:02x}")
+            .parse()
+            .unwrap()
+    }
+
+    fn push_str(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    #[test]
+    fn decode_rejects_duplicate_state_keys_entities_and_chunks() {
+        let scene_a = asset_id(1);
+        let scene_b = asset_id(2);
+        let entity_a = entity_id(1);
+
+        // 1. Duplicate state key inside a mutated entity.
+        let mut dup_key = Vec::new();
+        dup_key.extend_from_slice(LEDGER_MAGIC);
+        dup_key.extend_from_slice(&PartitionLedgerSnapshot::CURRENT_VERSION.to_le_bytes());
+        dup_key.extend_from_slice(&1u32.to_le_bytes()); // 1 chunk
+        dup_key.extend_from_slice(&0i32.to_le_bytes());
+        dup_key.extend_from_slice(&0i32.to_le_bytes());
+        dup_key.extend_from_slice(scene_a.as_uuid().as_bytes());
+        dup_key.extend_from_slice(&1u64.to_le_bytes()); // visits
+        dup_key.extend_from_slice(&1u32.to_le_bytes()); // 1 entity
+        dup_key.extend_from_slice(entity_a.as_uuid().as_bytes());
+        dup_key.push(1); // Mutated
+        dup_key.extend_from_slice(&1u64.to_le_bytes()); // revision
+        dup_key.extend_from_slice(&2u32.to_le_bytes()); // 2 pairs with duplicate key
+        push_str(&mut dup_key, "door");
+        push_str(&mut dup_key, "open");
+        push_str(&mut dup_key, "door");
+        push_str(&mut dup_key, "closed");
+        assert_eq!(
+            PartitionLedgerSnapshot::decode_bytes(&dup_key),
+            Err(PartitionLedgerError::DuplicateEntry("entity state key"))
+        );
+
+        // 2. Duplicate entity UUID inside a single chunk.
+        let mut dup_entity = Vec::new();
+        dup_entity.extend_from_slice(LEDGER_MAGIC);
+        dup_entity.extend_from_slice(&PartitionLedgerSnapshot::CURRENT_VERSION.to_le_bytes());
+        dup_entity.extend_from_slice(&1u32.to_le_bytes()); // 1 chunk
+        dup_entity.extend_from_slice(&0i32.to_le_bytes());
+        dup_entity.extend_from_slice(&0i32.to_le_bytes());
+        dup_entity.extend_from_slice(scene_a.as_uuid().as_bytes());
+        dup_entity.extend_from_slice(&1u64.to_le_bytes());
+        dup_entity.extend_from_slice(&2u32.to_le_bytes()); // 2 entries for same entity
+        dup_entity.extend_from_slice(entity_a.as_uuid().as_bytes());
+        dup_entity.push(0);
+        dup_entity.extend_from_slice(entity_a.as_uuid().as_bytes());
+        dup_entity.push(0);
+        assert_eq!(
+            PartitionLedgerSnapshot::decode_bytes(&dup_entity),
+            Err(PartitionLedgerError::DuplicateEntry("chunk entity"))
+        );
+
+        // 3. Duplicate (chunk, scene) pair rejected, while distinct scenes on the same chunk pass.
+        let mut dup_chunk = Vec::new();
+        dup_chunk.extend_from_slice(LEDGER_MAGIC);
+        dup_chunk.extend_from_slice(&PartitionLedgerSnapshot::CURRENT_VERSION.to_le_bytes());
+        dup_chunk.extend_from_slice(&2u32.to_le_bytes());
+        for _ in 0..2 {
+            dup_chunk.extend_from_slice(&(-1i32).to_le_bytes());
+            dup_chunk.extend_from_slice(&2i32.to_le_bytes());
+            dup_chunk.extend_from_slice(scene_a.as_uuid().as_bytes());
+            dup_chunk.extend_from_slice(&1u64.to_le_bytes());
+            dup_chunk.extend_from_slice(&0u32.to_le_bytes());
+        }
+        assert_eq!(
+            PartitionLedgerSnapshot::decode_bytes(&dup_chunk),
+            Err(PartitionLedgerError::DuplicateEntry("chunk record"))
+        );
+
+        let distinct_scenes = PartitionLedgerSnapshot {
+            version: PartitionLedgerSnapshot::CURRENT_VERSION,
+            chunks: vec![
+                ChunkStateSnapshot {
+                    chunk: ChunkCoord2d::new(-1, 2),
+                    scene: scene_a,
+                    visit_count: 1,
+                    entities: Vec::new(),
+                },
+                ChunkStateSnapshot {
+                    chunk: ChunkCoord2d::new(-1, 2),
+                    scene: scene_b,
+                    visit_count: 2,
+                    entities: Vec::new(),
+                },
+            ],
+        };
+        let encoded = distinct_scenes.try_encode_bytes().unwrap();
+        assert_eq!(
+            PartitionLedgerSnapshot::decode_bytes(&encoded).unwrap(),
+            distinct_scenes
+        );
+    }
+
+    #[test]
+    fn codec_enforces_count_and_string_limits() {
+        let scene = asset_id(1);
+        let entity = entity_id(1);
+
+        // Chunk count past MAX_LEDGER_CHUNKS is rejected immediately with LimitExceeded.
+        let mut huge_chunks = Vec::new();
+        huge_chunks.extend_from_slice(LEDGER_MAGIC);
+        huge_chunks.extend_from_slice(&PartitionLedgerSnapshot::CURRENT_VERSION.to_le_bytes());
+        huge_chunks.extend_from_slice(&((MAX_LEDGER_CHUNKS as u32) + 1).to_le_bytes());
+        assert_eq!(
+            PartitionLedgerSnapshot::decode_bytes(&huge_chunks),
+            Err(PartitionLedgerError::LimitExceeded("chunk count"))
+        );
+
+        // Entity count past MAX_ENTITIES_PER_CHUNK is rejected.
+        let mut huge_entities = Vec::new();
+        huge_entities.extend_from_slice(LEDGER_MAGIC);
+        huge_entities.extend_from_slice(&PartitionLedgerSnapshot::CURRENT_VERSION.to_le_bytes());
+        huge_entities.extend_from_slice(&1u32.to_le_bytes());
+        huge_entities.extend_from_slice(&0i32.to_le_bytes());
+        huge_entities.extend_from_slice(&0i32.to_le_bytes());
+        huge_entities.extend_from_slice(scene.as_uuid().as_bytes());
+        huge_entities.extend_from_slice(&1u64.to_le_bytes());
+        huge_entities.extend_from_slice(&((MAX_ENTITIES_PER_CHUNK as u32) + 1).to_le_bytes());
+        assert_eq!(
+            PartitionLedgerSnapshot::decode_bytes(&huge_entities),
+            Err(PartitionLedgerError::LimitExceeded("entities per chunk"))
+        );
+
+        // State pair count past MAX_STATE_PAIRS_PER_ENTITY is rejected.
+        let mut huge_pairs = Vec::new();
+        huge_pairs.extend_from_slice(LEDGER_MAGIC);
+        huge_pairs.extend_from_slice(&PartitionLedgerSnapshot::CURRENT_VERSION.to_le_bytes());
+        huge_pairs.extend_from_slice(&1u32.to_le_bytes());
+        huge_pairs.extend_from_slice(&0i32.to_le_bytes());
+        huge_pairs.extend_from_slice(&0i32.to_le_bytes());
+        huge_pairs.extend_from_slice(scene.as_uuid().as_bytes());
+        huge_pairs.extend_from_slice(&1u64.to_le_bytes());
+        huge_pairs.extend_from_slice(&1u32.to_le_bytes());
+        huge_pairs.extend_from_slice(entity.as_uuid().as_bytes());
+        huge_pairs.push(1);
+        huge_pairs.extend_from_slice(&1u64.to_le_bytes());
+        huge_pairs.extend_from_slice(&((MAX_STATE_PAIRS_PER_ENTITY as u32) + 1).to_le_bytes());
+        assert_eq!(
+            PartitionLedgerSnapshot::decode_bytes(&huge_pairs),
+            Err(PartitionLedgerError::LimitExceeded(
+                "state pairs per entity"
+            ))
+        );
+
+        // Oversized string length is rejected on both decode and try_encode_bytes.
+        let mut huge_str = Vec::new();
+        huge_str.extend_from_slice(LEDGER_MAGIC);
+        huge_str.extend_from_slice(&PartitionLedgerSnapshot::CURRENT_VERSION.to_le_bytes());
+        huge_str.extend_from_slice(&1u32.to_le_bytes());
+        huge_str.extend_from_slice(&0i32.to_le_bytes());
+        huge_str.extend_from_slice(&0i32.to_le_bytes());
+        huge_str.extend_from_slice(scene.as_uuid().as_bytes());
+        huge_str.extend_from_slice(&1u64.to_le_bytes());
+        huge_str.extend_from_slice(&1u32.to_le_bytes());
+        huge_str.extend_from_slice(entity.as_uuid().as_bytes());
+        huge_str.push(1);
+        huge_str.extend_from_slice(&1u64.to_le_bytes());
+        huge_str.extend_from_slice(&1u32.to_le_bytes());
+        huge_str.extend_from_slice(&((MAX_STRING_BYTES as u32) + 1).to_le_bytes());
+        huge_str.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            PartitionLedgerSnapshot::decode_bytes(&huge_str),
+            Err(PartitionLedgerError::LimitExceeded("string length"))
+        );
+
+        let oversized_snapshot = PartitionLedgerSnapshot {
+            version: PartitionLedgerSnapshot::CURRENT_VERSION,
+            chunks: vec![ChunkStateSnapshot {
+                chunk: ChunkCoord2d::new(0, 0),
+                scene,
+                visit_count: 1,
+                entities: vec![ChunkEntityStateSnapshot {
+                    entity,
+                    state: ChunkEntityState::Mutated {
+                        revision: 1,
+                        state: [("k".to_owned(), "x".repeat(MAX_STRING_BYTES + 1))]
+                            .into_iter()
+                            .collect(),
+                    },
+                }],
+            }],
+        };
+        assert_eq!(
+            oversized_snapshot.try_encode_bytes(),
+            Err(PartitionLedgerError::LimitExceeded("string length"))
+        );
+    }
+
+    #[test]
+    fn default_snapshot_roundtrips_and_invalid_version_fails_encode_before_writing() {
+        let default_snapshot = PartitionLedgerSnapshot::default();
+        assert_eq!(
+            default_snapshot.version,
+            PartitionLedgerSnapshot::CURRENT_VERSION
+        );
+        let encoded = default_snapshot.try_encode_bytes().unwrap();
+        assert_eq!(default_snapshot.encode_bytes().unwrap(), encoded);
+        assert_eq!(
+            PartitionLedgerSnapshot::decode_bytes(&encoded).unwrap(),
+            default_snapshot
+        );
+
+        for bad_version in [0_u32, 2, 99, u32::MAX] {
+            let invalid = PartitionLedgerSnapshot {
+                version: bad_version,
+                chunks: Vec::new(),
+            };
+            assert_eq!(
+                invalid.try_encode_bytes(),
+                Err(PartitionLedgerError::UnsupportedVersion(bad_version))
+            );
+            assert_eq!(
+                invalid.encode_bytes(),
+                Err(PartitionLedgerError::UnsupportedVersion(bad_version))
+            );
+        }
+    }
+
+    #[test]
+    fn encode_rejects_payload_budget_overflow_before_allocating_output_buffer() {
+        let scene = asset_id(1);
+        let entity = entity_id(1);
+
+        // Single entity with 1,050 pairs of 64 KiB values (~68.8 MiB wire payload):
+        // every individual string and pair count is within per-field limits, yet the aggregate
+        // payload exceeds MAX_LEDGER_PAYLOAD_BYTES (64 MiB). `validate_and_measure` must reject
+        // it before any output byte buffer is allocated.
+        let value = "v".repeat(MAX_STRING_BYTES);
+        let state: BTreeMap<String, String> = (0..1_050)
+            .map(|i| (format!("k{i:04}"), value.clone()))
+            .collect();
+        let oversized_entity = PartitionLedgerSnapshot {
+            version: PartitionLedgerSnapshot::CURRENT_VERSION,
+            chunks: vec![ChunkStateSnapshot {
+                chunk: ChunkCoord2d::new(0, 0),
+                scene,
+                visit_count: 1,
+                entities: vec![ChunkEntityStateSnapshot {
+                    entity,
+                    state: ChunkEntityState::Mutated { revision: 1, state },
+                }],
+            }],
+        };
+        assert_eq!(
+            oversized_entity.validate_and_measure(),
+            Err(PartitionLedgerError::LimitExceeded("payload bytes"))
+        );
+        assert_eq!(
+            oversized_entity.try_encode_bytes(),
+            Err(PartitionLedgerError::LimitExceeded("payload bytes"))
+        );
+
+        // BoundedWriter itself also refuses writes exceeding the 64 MiB budget upfront.
+        let mut writer = BoundedWriter::with_capacity(0).unwrap();
+        assert_eq!(
+            writer.reserve_for(MAX_LEDGER_PAYLOAD_BYTES + 1),
+            Err(PartitionLedgerError::LimitExceeded("payload bytes"))
+        );
+        assert_eq!(writer.out.capacity(), 0);
+    }
+
+    #[test]
+    fn record_mutated_oversized_value_returns_typed_save_error_and_try_record_guards_writes() {
+        let chunk = ChunkCoord2d::new(0, 0);
+        let scene = asset_id(1);
+        let entity = entity_id(1);
+
+        // End-to-end: recording a 65,537 B value via `record_mutated` and saving via
+        // `snapshot().encode_bytes()` must return a typed error instead of panicking.
+        let mut ledger = PartitionChunkLedger::new();
+        assert_eq!(
+            ledger.record_mutated(
+                chunk,
+                scene,
+                entity,
+                "note",
+                "x".repeat(MAX_STRING_BYTES + 1)
+            ),
+            1
+        );
+        assert_eq!(
+            ledger.snapshot().encode_bytes(),
+            Err(PartitionLedgerError::LimitExceeded("string length"))
+        );
+
+        // `try_record_mutated` rejects oversized strings and > MAX_STATE_PAIRS_PER_ENTITY keys
+        // without mutating revision or state, while permitting in-place updates at the cap.
+        let mut guarded = PartitionChunkLedger::new();
+        assert_eq!(
+            guarded
+                .try_record_mutated(chunk, scene, entity, "k", "x".repeat(MAX_STRING_BYTES + 1),),
+            Err(PartitionLedgerError::LimitExceeded("string length"))
+        );
+        assert!(guarded.entity_state((chunk, scene), entity).is_none());
+
+        for i in 0..MAX_STATE_PAIRS_PER_ENTITY {
+            assert_eq!(
+                guarded
+                    .try_record_mutated(chunk, scene, entity, format!("k{i:04}"), "ok")
+                    .unwrap(),
+                (i + 1) as u64
+            );
+        }
+        assert_eq!(
+            guarded.try_record_mutated(chunk, scene, entity, "overflow_key", "no"),
+            Err(PartitionLedgerError::LimitExceeded(
+                "state pairs per entity"
+            ))
+        );
+        // Updating an existing key at the cap succeeds and still encodes cleanly.
+        assert_eq!(
+            guarded
+                .try_record_mutated(chunk, scene, entity, "k0000", "updated")
+                .unwrap(),
+            (MAX_STATE_PAIRS_PER_ENTITY + 1) as u64
+        );
+        let bytes = guarded.snapshot().encode_bytes().unwrap();
+        let decoded = PartitionLedgerSnapshot::decode_bytes(&bytes).unwrap();
+        assert_eq!(decoded, guarded.snapshot());
+    }
 }

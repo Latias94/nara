@@ -182,6 +182,14 @@ impl<T> ViewHistory<T> {
             .retain(|id, _| self.submitted.contains_key(id));
     }
 
+    pub fn retire_matching(&mut self, mut is_retired: impl FnMut(RenderTarget) -> bool) {
+        self.submitted
+            .retain(|_, sample| !is_retired(sample.target));
+        self.pending.retain(|_, sample| !is_retired(sample.target));
+        self.recycled
+            .retain(|id, _| self.submitted.contains_key(id));
+    }
+
     pub fn abort(&mut self) {
         self.finish_retirements(false);
         for (id, sample) in self.pending.drain() {

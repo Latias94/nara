@@ -50,11 +50,7 @@ impl Gpu3dPass {
         let attachment_extent = context.target.extent;
         let temporal =
             super::scene::prepare_temporal(camera, context, view, attachment_extent, settings);
-        let jitter_settings = settings.and_then(|settings| {
-            settings
-                .jitter
-                .filter(|jitter| !jitter.taa_only || settings.taa)
-        });
+        let jitter_settings = settings.and_then(super::scene::ViewSettings::effective_jitter);
         if self
             .view_jitters
             .needs_sample(view.id, jitter_settings.is_some())
@@ -118,7 +114,7 @@ impl Gpu3dPass {
             let color = pass.read(GraphResourceKey::SCENE_COLOR)?.target;
             if let Some(exposure) = settings.and_then(|settings| settings.auto_exposure) {
                 context.record_scope("3d.auto_exposure", |context| {
-                    self.device_data(context.gpu_context())
+                    self.device_data(context.gpu_context())?
                         .auto_exposure
                         .get_or_insert_with(|| auto_exposure::Exposure::new(context.device))
                         .record(context, view, color.view, temporal, exposure)
@@ -148,7 +144,7 @@ impl Gpu3dPass {
             let Some(color) = view.load.clear_color() else {
                 return Ok(());
             };
-            self.device_data(context.gpu_context());
+            self.device_data(context.gpu_context())?;
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             let preserve_outside = pass.has_read(GraphResourceKey::SCENE_COLOR);
             return gpu.raster_msaa(context.device).clear_viewport_color(
@@ -177,7 +173,7 @@ impl Gpu3dPass {
             return Ok(());
         }
         if !self.selected_for_target {
-            self.device_data(context.gpu_context());
+            self.device_data(context.gpu_context())?;
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             let mut requests = self.target_captures.requests().borrow_mut();
             gpu.pipelines.probe_demands(requests.probes.drain());

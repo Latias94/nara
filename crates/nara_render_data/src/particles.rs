@@ -97,6 +97,12 @@ impl EmissionState {
         count.min(max_spawn)
     }
 
+    /// Exposes the deterministic emission state for fixed-step checkpoints.
+    #[must_use]
+    pub const fn fixed_state_fields(&self) -> (f64, f64, u64) {
+        (self.credit_ns, self.elapsed, self.bursts)
+    }
+
     pub(crate) fn advance_gpu(
         &mut self,
         dt: f64,
@@ -329,6 +335,87 @@ impl ParticleEmitter2d {
 
     pub fn set_alpha_mode(&mut self, alpha_mode: AlphaMode) {
         self.config.alpha_mode = alpha_mode;
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl ParticleEmitter2d {
+    // Keep presentation settings (including the authored image) live across rollback.
+    fn copy_simulation_from(&mut self, saved: &Self) {
+        let src = &saved.config;
+        let dst = &mut self.config;
+        dst.clock = src.clock;
+        dst.max_particles = src.max_particles;
+        dst.rate = src.rate;
+        dst.burst = src.burst;
+        dst.lifetime_range = src.lifetime_range;
+        dst.speed_range = src.speed_range;
+        dst.angle_range = src.angle_range;
+        dst.shape = src.shape;
+        dst.initial_rotation_range = src.initial_rotation_range;
+        dst.angular_velocity_range = src.angular_velocity_range;
+        dst.gravity = src.gravity;
+        dst.local_space = src.local_space;
+        dst.seed = src.seed;
+    }
+
+    fn fixed_state_fields(&self) -> ParticleEmitterConfig {
+        let mut fields = Self::default();
+        fields.copy_simulation_from(self);
+        fields.config
+    }
+
+    fn encode_fixed_state(&self, out: &mut nara_app::FixedBytes<'_>) {
+        let c = self.fixed_state_fields();
+        out.flag(c.clock == ParticleClock2d::Fixed);
+        out.u64(c.max_particles.into());
+        out.f32(c.rate);
+        out.u64(c.burst.into());
+        for range in [
+            c.lifetime_range,
+            c.speed_range,
+            c.angle_range,
+            c.initial_rotation_range,
+            c.angular_velocity_range,
+        ] {
+            out.floats([range.min, range.max]);
+        }
+        match c.shape {
+            EmissionShape2d::Point => out.tag(0),
+            EmissionShape2d::Circle { radius, edge_only } => {
+                out.tag(1);
+                out.f32(radius);
+                out.flag(edge_only);
+            }
+            EmissionShape2d::Box { half_extents } => {
+                out.tag(2);
+                out.floats(half_extents.to_array());
+            }
+        }
+        out.floats(c.gravity.to_array());
+        out.flag(c.local_space);
+        out.u64(c.seed);
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl nara_app::FixedCheckpoint for ParticleEmitter2d {
+    const KEY: &'static str = "nara.particles.2d.emitter";
+
+    fn fixed(&self) -> bool {
+        self.config.clock == ParticleClock2d::Fixed
+    }
+
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.fixed_state_fields() == saved.fixed_state_fields()
+    }
+
+    fn restore(&mut self, saved: &Self) {
+        self.copy_simulation_from(saved);
+    }
+
+    fn encode(&self, _: &nara_ecs::World, _: nara_ecs::Entity, out: &mut nara_app::FixedBytes<'_>) {
+        self.encode_fixed_state(out);
     }
 }
 

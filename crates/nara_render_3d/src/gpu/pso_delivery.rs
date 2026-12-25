@@ -339,7 +339,7 @@ impl Gpu3dPass {
     ) -> Result<(), WgpuRenderError> {
         let frame = self.frame;
         if !self.starting_pso() {
-            let pipelines = &mut self.device_data(gpu).pipelines;
+            let pipelines = &mut self.device_data(gpu)?.pipelines;
             pipelines.reserve_keys(&keys);
             for key in keys {
                 pipelines.prewarm_one(key.1, None, key.0, frame, false);
@@ -363,7 +363,7 @@ impl Gpu3dPass {
             return Err(WgpuRenderError::GpuBoundaryBusy);
         }
         self.step_startup_prewarm(gpu, None)?;
-        let pipelines = &mut self.device_data(gpu).pipelines;
+        let pipelines = &mut self.device_data(gpu)?.pipelines;
         for key in keys {
             if let Some(error) = pipelines.failed_singleton(&key) {
                 return Err(error);
@@ -449,7 +449,7 @@ impl Gpu3dPass {
             return Err(WgpuRenderError::DeviceLost);
         }
 
-        self.device_data(gpu);
+        self.device_data(gpu)?;
         let prewarm = self
             .startup_prewarm
             .as_mut()
@@ -565,12 +565,12 @@ impl Gpu3dPass {
                         Some(demand),
                     );
                 }
-                self.device_data(gpu)
+                self.device_data(gpu)?
                     .pipelines
                     .enqueue_prewarm(plan, &mut lane.capacity, queue);
                 target.pending.clear();
             }
-            let pipelines = &mut self.device_data(gpu).pipelines;
+            let pipelines = &mut self.device_data(gpu)?.pipelines;
             lane.recover();
             pipelines.ensure_prewarm_capacity(&lane.capacity);
             let mut validating = HashSet::new();

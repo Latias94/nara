@@ -14,8 +14,8 @@ use nara_render_data::{
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderViewId, ViewDimension, ViewportRect,
     gpu::{
-        GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext, ViewFrameContext3d,
-        WgpuRenderError,
+        GpuCapabilitiesSummary, GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext,
+        ViewFrameContext3d, WgpuRenderError,
     },
 };
 
@@ -24,6 +24,18 @@ use nara_render_core::gpu::post_process::{
     HDR_SCENE_FORMAT, MOTION_VECTORS_DEMAND, PostProcessInvocation, PostProcessPass,
     PostProcessViewScope, TEMPORAL_AA_DEMAND,
 };
+
+const SSR_STORAGE_TEXTURE_BINDINGS: u32 = 2;
+
+fn supports_effect(
+    kernel: Kernel,
+    format: wgpu::TextureFormat,
+    capabilities: GpuCapabilitiesSummary,
+) -> bool {
+    format == HDR_SCENE_FORMAT
+        && (!matches!(kernel, Kernel::Ssr)
+            || capabilities.supports_compute_storage_textures_count(SSR_STORAGE_TEXTURE_BINDINGS))
+}
 
 struct ViewEffect<S, const N: usize> {
     labels: [&'static str; N],
@@ -202,7 +214,17 @@ camera_pass!(
     3,
     Taa,
     [depth, velocity, reactive],
-    [depth, velocity, reactive]
+    [depth, velocity, reactive],
+    fn plan_view_with_gpu(
+        &self,
+        _: &World,
+        _: &RenderFramePacket,
+        output: PooledTextureDescriptor,
+        gpu: &GpuContext,
+        _: PostProcessInvocation<'_>,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        Ok(supports_effect(Kernel::Taa, output.format, gpu.capabilities()).then(Vec::new))
+    }
 );
 
 const TAA_HISTORY: &str = "nara.taa.color";
@@ -293,13 +315,18 @@ camera_pass!(
     MotionBlur,
     [depth, velocity],
     [depth, velocity],
-    fn plan(
+    fn plan_view_with_gpu(
         &self,
-        _world: &World,
-        _frame: &RenderFramePacket,
-        extent: Extent2d,
-        _device: &wgpu::Device,
+        _: &World,
+        _: &RenderFramePacket,
+        output: PooledTextureDescriptor,
+        gpu: &GpuContext,
+        _: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        if !supports_effect(Kernel::MotionBlur, output.format, gpu.capabilities()) {
+            return Ok(None);
+        }
+        let extent = output.size;
         let tiles = Extent2d {
             width: extent.width.div_ceil(MIN_TILE_SIZE),
             height: extent.height.div_ceil(MIN_TILE_SIZE),
@@ -580,10 +607,13 @@ camera_pass!(
         &self,
         _: &World,
         _: &RenderFramePacket,
-        _: PooledTextureDescriptor,
-        _: &GpuContext,
+        output: PooledTextureDescriptor,
+        gpu: &GpuContext,
         invocation: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        if !supports_effect(Kernel::Ssr, output.format, gpu.capabilities()) {
+            return Ok(None);
+        }
         Ok(invocation
             .view
             .map(|view| vec![ssr_storage(view.viewport.extent())]))

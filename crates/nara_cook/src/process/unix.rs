@@ -2,7 +2,10 @@ use std::{
     ffi::{OsStr, OsString},
     io::{self, PipeReader, PipeWriter, Read},
     mem::MaybeUninit,
-    os::{fd::AsRawFd, unix::process::CommandExt as _},
+    os::{
+        fd::AsRawFd,
+        unix::process::{CommandExt as _, ExitStatusExt as _},
+    },
     path::Path,
     process::{Child, Command, ExitStatus},
     thread,
@@ -14,6 +17,7 @@ use libc::{SIGKILL, SIGTERM, pid_t};
 pub(super) struct Process {
     group: pid_t,
     child: Option<Child>,
+    usage: super::ProcessResourceUsage,
 }
 
 impl Process {
@@ -54,14 +58,39 @@ impl Process {
         if group_has_active_members(self.group)? {
             return Ok(None);
         }
-        let Some(child) = self.child.as_mut() else {
+        if self.child.is_none() {
             return Err(io::Error::from_raw_os_error(libc::ECHILD));
-        };
-        let status = child.try_wait();
-        if matches!(status, Ok(Some(_))) {
-            self.child = None;
         }
-        self.check_wait_error(status)
+        let mut raw_status: libc::c_int = 0;
+        let mut rusage = MaybeUninit::<libc::rusage>::zeroed();
+        let waited = loop {
+            // SAFETY: `self.group` is the owned child leader PID, and `raw_status` and `rusage`
+            // are writable. `wait4` reaps the exited leader and returns its kernel `rusage`.
+            let pid = unsafe {
+                libc::wait4(
+                    self.group,
+                    &mut raw_status,
+                    libc::WNOHANG,
+                    rusage.as_mut_ptr(),
+                )
+            };
+            if pid == -1 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return self.check_wait_error(Err(error));
+            }
+            break pid;
+        };
+        if waited == 0 {
+            return Ok(None);
+        }
+        // SAFETY: `wait4` reaped the child (`waited > 0`) and initialized `rusage`.
+        let rusage = unsafe { rusage.assume_init() };
+        self.usage = rusage_to_resource_usage(&rusage);
+        self.child = None;
+        Ok(Some(ExitStatus::from_raw(raw_status)))
     }
 
     pub(super) fn terminate(&mut self, force: bool) -> io::Result<()> {
@@ -100,8 +129,33 @@ impl Process {
         result
     }
 
-    pub(super) fn resource_usage(&self) -> (u64, u64) {
-        (0, 0)
+    pub(super) fn resource_usage(&self) -> super::ProcessResourceUsage {
+        self.usage
+    }
+}
+
+fn rusage_to_resource_usage(rusage: &libc::rusage) -> super::ProcessResourceUsage {
+    #[cfg(target_os = "linux")]
+    let peak_memory_bytes = u64::try_from(rusage.ru_maxrss)
+        .ok()
+        .map(|kib| kib.saturating_mul(1024));
+    #[cfg(target_os = "macos")]
+    let peak_memory_bytes = u64::try_from(rusage.ru_maxrss).ok();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let peak_memory_bytes = None;
+
+    let timeval_to_ms = |tv: libc::timeval| -> Option<u64> {
+        let secs = u64::try_from(tv.tv_sec).ok()?;
+        let usecs = u64::try_from(tv.tv_usec).ok()?;
+        Some(secs.saturating_mul(1000).saturating_add(usecs / 1000))
+    };
+    let cpu_time_ms = timeval_to_ms(rusage.ru_utime)
+        .zip(timeval_to_ms(rusage.ru_stime))
+        .map(|(user, sys)| user.saturating_add(sys));
+
+    super::ProcessResourceUsage {
+        peak_memory_bytes,
+        cpu_time_ms,
     }
 }
 
@@ -223,6 +277,7 @@ pub(super) fn spawn_with_limits(
     Ok(Process {
         group: child.id() as pid_t,
         child: Some(child),
+        usage: super::ProcessResourceUsage::default(),
     })
 }
 
@@ -245,11 +300,26 @@ pub(super) fn read_pipe(reader: &mut PipeReader, buffer: &mut [u8]) -> io::Resul
 }
 
 #[cfg(target_os = "linux")]
+fn is_skippable_proc_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+    ) || matches!(
+        error.raw_os_error(),
+        Some(libc::ESRCH | libc::EPERM | libc::EACCES)
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn group_has_active_members(group: pid_t) -> io::Result<bool> {
     use std::fs;
 
     for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if is_skippable_proc_error(&error) => continue,
+            Err(error) => return Err(error),
+        };
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -264,7 +334,7 @@ fn group_has_active_members(group: pid_t) -> io::Result<bool> {
         let current_group = unsafe { libc::getpgid(pid) };
         if current_group == -1 {
             let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
+            if is_skippable_proc_error(&error) {
                 continue;
             }
             return Err(error);
@@ -282,16 +352,34 @@ fn group_has_active_members(group: pid_t) -> io::Result<bool> {
                     return Ok(true);
                 }
             }
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    || error.raw_os_error() == Some(libc::ESRCH) =>
-            {
+            Err(error) if is_skippable_proc_error(&error) => {
                 continue;
             }
             Err(error) => return Err(error),
         }
     }
     Ok(false)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn skippable_proc_errors_include_eperm_eacces_and_esrch() {
+        for code in [libc::ESRCH, libc::EPERM, libc::EACCES] {
+            assert!(is_skippable_proc_error(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(is_skippable_proc_error(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(is_skippable_proc_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_skippable_proc_error(&io::Error::from_raw_os_error(
+            libc::EIO
+        )));
+    }
 }
 
 #[cfg(target_os = "macos")]

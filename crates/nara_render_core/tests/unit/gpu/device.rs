@@ -299,3 +299,29 @@ fn feature_tier_requires_all_compute_prerequisites_and_obeys_ceiling() {
         assert_eq!(summary.tier, DownlevelNoCompute);
     }
 }
+
+#[test]
+fn compute_storage_texture_budget_respects_device_limits_and_tier() {
+    for count in 0..=2 {
+        for cap in [None, Some(GpuFeatureTier::DownlevelNoCompute)] {
+            let caps = GpuCapabilitiesSummary::derive(
+                wgpu::DownlevelFlags::COMPUTE_SHADERS,
+                &wgpu::Limits {
+                    max_storage_textures_per_shader_stage: count,
+                    ..Default::default()
+                },
+                wgpu::Features::empty(),
+                false,
+                cap,
+            );
+            assert_eq!(
+                caps.supports_compute_storage_textures(),
+                cap.is_none() && count >= 1
+            );
+            assert_eq!(
+                caps.supports_compute_storage_textures_count(2),
+                cap.is_none() && count >= 2
+            );
+        }
+    }
+}

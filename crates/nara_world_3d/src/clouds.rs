@@ -13,7 +13,8 @@ use nara_render_3d::{
     RenderFeature3dView, WindField3d,
 };
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket, RenderViewId,
+    Extent2d, ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget,
+    RenderViewId,
     gpu::{PooledTextureDescriptor, ViewHistory, WgpuRenderError},
 };
 use nara_render_data::{DayNightSample, RenderLayers};
@@ -126,7 +127,9 @@ impl CloudUniform {
         authored: &AuthoredClouds,
     ) -> Self {
         let origin = VolumeView::origin(view);
-        let altitude = view.temporal.world_position_f64(origin).y as f32;
+        let altitude = crate::gpu::effective_temporal(view)
+            .world_position_f64(origin)
+            .y as f32;
         let lighting = view.lighting;
         let sky_irradiance = (lighting.ambient_color * 0.45
             + lighting.sky_zenith.lerp(lighting.sky_horizon, 0.20))
@@ -547,6 +550,7 @@ impl CloudShadowProjections {
                 })
                 .min_by_key(|(key, _)| *key)
                 .map_or(Vec3::ZERO, |(_, direction)| direction);
+            let origin = crate::gpu::camera_origin(world, view, origin);
             let [x, _, z] = origin.local_to_world_f64(eye);
             let [offset_x, _, offset_z] = origin.accumulated_offset;
             let texel = f64::from(clouds.shadow_extent) / f64::from(SHADOW_SIZE);
@@ -588,12 +592,15 @@ impl CloudSample {
 /// Raymarches and composites [`VolumetricClouds3d`] after transparent draws.
 #[derive(Default)]
 pub struct VolumetricCloudsFeature3d {
+    compute_unavailable: bool,
     query: ComponentQuery<VolumetricClouds3d>,
     config: Option<VolumetricClouds3d>,
     authored: AuthoredClouds,
     atmospheres: VolumeAtmospheres,
     shadows: CloudShadowProjections,
     history: ViewHistory<CloudSample>,
+    // The retirement callback distinguishes replaced presentations of the same image.
+    presentations: HashMap<RenderViewId, (RenderTarget, RenderPresentationStamp)>,
     reflections: std::collections::HashSet<RenderViewId>,
     world: Option<WorldId>,
     origin: WorldOriginOffset3d,
@@ -610,6 +617,14 @@ impl VolumetricCloudsFeature3d {
 }
 
 impl RenderFeature3d for VolumetricCloudsFeature3d {
+    fn prepare_device(
+        &mut self,
+        capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
+        _backend: wgpu::Backend,
+    ) {
+        self.compute_unavailable = !VolumePass::supported(capabilities);
+    }
+
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::OPAQUE_DEPTH,
@@ -631,6 +646,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     ) {
         if self.world.replace(world.id()) != Some(world.id()) {
             self.history = ViewHistory::default();
+            self.presentations.clear();
         }
         let retained = |target| {
             world
@@ -648,6 +664,8 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     fn finish_frame_extraction(&mut self, submitted: bool) {
         if submitted {
             self.history.finish_retirements(true);
+            self.presentations
+                .retain(|id, _| self.history.submitted(*id).is_some());
         } else {
             self.history.abort();
         }
@@ -663,6 +681,29 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         } else {
             self.history.finish(frame, submitted);
         }
+        if submitted {
+            let target = frame.temporal_target();
+            self.presentations
+                .retain(|_, (previous, _)| *previous != target);
+            for view in frame.views() {
+                if self.history.submitted(view.id).is_some() {
+                    self.presentations
+                        .insert(view.id, (target, frame.presentation_stamp()));
+                }
+            }
+        }
+    }
+
+    fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
+        let targets: std::collections::HashSet<_> = self
+            .presentations
+            .values()
+            .filter_map(|&(target, stamp)| retired(target, stamp).then_some(target))
+            .collect();
+        self.history
+            .retire_matching(|target| targets.contains(&target));
+        self.presentations
+            .retain(|_, (target, _)| !targets.contains(target));
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
@@ -760,6 +801,11 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        if self.compute_unavailable {
+            self.config = None;
+            self.shadows.views.clear();
+            return;
+        }
         self.reflections.clear();
         self.reflections.extend(
             frames
@@ -839,7 +885,13 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             advection += volume_wind(wind_field).1.advection();
         }
         let sample = CloudSample {
-            identity: self.authored.identity(view.view.id, self.origin),
+            identity: self.authored.identity(
+                view.view.id,
+                WorldOriginOffset3d {
+                    accumulated_offset: crate::gpu::effective_temporal(view).world_origin_offset,
+                    ..self.origin
+                },
+            ),
             advection: advection.to_array(),
         };
         let offset = self
@@ -902,5 +954,6 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     fn clear_caches(&mut self) {
         self.gpu = None;
         self.history = ViewHistory::default();
+        self.presentations.clear();
     }
 }
