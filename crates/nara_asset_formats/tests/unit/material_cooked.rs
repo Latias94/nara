@@ -85,6 +85,7 @@ fn nmat_v1_preserves_factors_and_all_fifteen_texture_slots() {
         subsurface_texture: Some(texture(13)),
         anisotropy_texture: Some(texture(14)),
         height_texture: Some(texture(15)),
+        mtoon: None,
     };
     let asset = Material3dAsset::new(descriptor.clone()).unwrap();
     let bytes = asset.encode_cooked().unwrap();
@@ -257,12 +258,16 @@ fn nmat_rejects_malformed_extension_data() {
     .encode_cooked()
     .unwrap();
     let sheen_roughness_presence = OPAQUE_TEXTURES + 9;
-    for (offset, reason) in [
-        (OPAQUE_SHADING_TAG, "unknown shading model"),
-        (sheen_roughness_presence, "invalid boolean or presence tag"),
+    for (offset, bad_byte, reason) in [
+        (OPAQUE_SHADING_TAG, 3, "unknown shading model"),
+        (
+            sheen_roughness_presence,
+            2,
+            "invalid boolean or presence tag",
+        ),
     ] {
         let mut invalid = bytes.clone();
-        invalid[offset] = 2;
+        invalid[offset] = bad_byte;
         assert!(matches!(
             Material3dAsset::from_cooked(&invalid),
             Err(InvalidCooked(found)) if found == reason
@@ -435,4 +440,200 @@ fn layered_material_validates_texture_transforms_and_accepts_factor_boundaries()
         let decoded = Material3dAsset::from_cooked(&material.encode_cooked().unwrap()).unwrap();
         assert_eq!(decoded.descriptor().ior, ior);
     }
+}
+
+#[test]
+fn nmat_v1_pbr_and_unlit_bytes_remain_bit_identical() {
+    // Regression lock: default PBR and Unlit NMAT v1 wire layouts must not shift by a single byte.
+    let pbr = Material3dAsset::default().encode_cooked().unwrap();
+    let expected_len = OPAQUE_TEXTURES + 15;
+    assert_eq!(pbr.len(), expected_len);
+    assert_eq!(&pbr[..HEADER_BYTES], b"NMAT\x01\x00");
+    assert_eq!(pbr[OPAQUE_SHADING_TAG], 0);
+    assert_eq!(&pbr[OPAQUE_TEXTURES..], &[0_u8; 15]);
+
+    let unlit = Material3dAsset::new(Material3dDescriptor {
+        shading_model: ShadingModel3d::Unlit,
+        ..Default::default()
+    })
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    assert_eq!(unlit.len(), expected_len);
+    assert_eq!(unlit[OPAQUE_SHADING_TAG], 1);
+    let mut expected_unlit = pbr.clone();
+    expected_unlit[OPAQUE_SHADING_TAG] = 1;
+    assert_eq!(unlit, expected_unlit);
+}
+
+#[test]
+fn nmat_v1_mtoon_round_trips_all_factors_and_textures_and_rejects_malformed() {
+    let mtoon = MToonDescriptor {
+        shade_color: LinearRgb::new(0.6, 0.4, 0.5),
+        shading_shift: -0.15,
+        shading_shift_scale: 0.35,
+        shading_toony: 0.85,
+        gi_equalization: 0.5,
+        matcap_color: LinearRgb::new(0.9, 0.8, 0.7),
+        parametric_rim_color: LinearRgb::new(0.2, 0.4, 0.8),
+        parametric_rim_fresnel_power: 4.0,
+        parametric_rim_lift: 0.1,
+        rim_lighting_mix: 0.6,
+        outline_width_mode: MToonOutlineWidthMode::ScreenCoordinates,
+        outline_width_factor: 0.005,
+        outline_color: LinearRgb::new(0.1, 0.15, 0.2),
+        outline_lighting_mix: 0.4,
+        uv_animation_scroll_x_speed: 0.25,
+        uv_animation_scroll_y_speed: -0.5,
+        uv_animation_rotation_speed: 1.25,
+        transparent_with_z_write: true,
+        render_queue_offset: -7,
+        shade_color_texture: Some(texture(16)),
+        shading_shift_texture: Some(texture(17)),
+        matcap_texture: Some(texture(18)),
+        rim_texture: Some(texture(19)),
+        outline_width_texture: Some(texture(20)),
+        uv_animation_mask_texture: Some(texture(21)),
+    };
+    assert_eq!(mtoon.clamped_render_queue_offset(), -7);
+    let descriptor = Material3dDescriptor {
+        shading_model: ShadingModel3d::MToon,
+        base_color: Color::rgba(0.9, 0.85, 0.8, 0.95),
+        alpha_mode: AlphaMode::Blend(BlendMode::Straight),
+        base_color_texture: Some(texture(1)),
+        normal_texture: Some(texture(3)),
+        emissive_texture: Some(texture(5)),
+        mtoon: Some(Box::new(mtoon.clone())),
+        ..Default::default()
+    };
+    let asset = Material3dAsset::new(descriptor.clone()).unwrap();
+    let bytes = asset.encode_cooked().unwrap();
+    assert_eq!(bytes[OPAQUE_SHADING_TAG], 2);
+
+    let decoded = Material3dAsset::from_cooked(&bytes).unwrap();
+    assert_eq!(decoded.descriptor(), &descriptor);
+    assert_eq!(decoded.encode_cooked().unwrap(), bytes);
+    assert!(
+        decoded
+            .dependencies()
+            .eq([1_u8, 3, 5, 16, 17, 18, 19, 20, 21].map(|slot| (
+                texture(slot).texture.product_ref().unwrap(),
+                NpakEntryKind::Image
+            )))
+    );
+
+    // MToon with absent descriptor also round-trips cleanly.
+    let minimal = Material3dAsset::new(Material3dDescriptor {
+        shading_model: ShadingModel3d::MToon,
+        mtoon: None,
+        ..Default::default()
+    })
+    .unwrap();
+    let minimal_bytes = minimal.encode_cooked().unwrap();
+    assert_eq!(minimal_bytes.len(), OPAQUE_TEXTURES + 15 + 1);
+    assert_eq!(
+        Material3dAsset::from_cooked(&minimal_bytes).unwrap(),
+        minimal
+    );
+
+    // Every truncated prefix of a full MToon NMAT payload is rejected.
+    for len in 0..bytes.len() {
+        assert!(
+            Material3dAsset::from_cooked(&bytes[..len]).is_err(),
+            "prefix len {len} should fail"
+        );
+    }
+
+    // Trailing byte rejected.
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(matches!(
+        Material3dAsset::from_cooked(&trailing),
+        Err(InvalidCooked("unexpected trailing bytes"))
+    ));
+
+    // Reject MToon descriptor attached to PBR or Unlit.
+    assert!(matches!(
+        Material3dAsset::new(Material3dDescriptor {
+            shading_model: ShadingModel3d::Pbr,
+            mtoon: Some(Box::new(MToonDescriptor::default())),
+            ..Default::default()
+        }),
+        Err(Material3dAssetError::InvalidFactor("mtoon descriptor"))
+    ));
+
+    // Reject invalid outline mode, invalid render queue offset, invalid factors, and nonfinite UV.
+    let plain_mtoon = Material3dAsset::new(Material3dDescriptor {
+        shading_model: ShadingModel3d::MToon,
+        mtoon: Some(Box::new(MToonDescriptor::default())),
+        ..Default::default()
+    })
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    let mtoon_start = OPAQUE_TEXTURES + 15;
+    let mtoon_body = mtoon_start + 1;
+    let outline_mode_offset = mtoon_body + 16 * size_of::<f32>();
+    let transparent_z_offset = outline_mode_offset + 1 + 8 * size_of::<f32>();
+    let render_queue_offset_pos = transparent_z_offset + 1;
+
+    let mut bad_presence = plain_mtoon.clone();
+    bad_presence[mtoon_start] = 2;
+    assert!(matches!(
+        Material3dAsset::from_cooked(&bad_presence),
+        Err(InvalidCooked("invalid boolean or presence tag"))
+    ));
+
+    let mut bad_outline_mode = plain_mtoon.clone();
+    bad_outline_mode[outline_mode_offset] = 3;
+    assert!(matches!(
+        Material3dAsset::from_cooked(&bad_outline_mode),
+        Err(InvalidCooked("unknown MToon outline width mode"))
+    ));
+
+    let mut bad_zwrite = plain_mtoon.clone();
+    bad_zwrite[transparent_z_offset] = 2;
+    assert!(matches!(
+        Material3dAsset::from_cooked(&bad_zwrite),
+        Err(InvalidCooked("invalid boolean or presence tag"))
+    ));
+
+    for bad_offset in [-10_i8, 10, i8::MIN, i8::MAX] {
+        let mut bad_queue = plain_mtoon.clone();
+        bad_queue[render_queue_offset_pos] = bad_offset.to_le_bytes()[0];
+        assert!(matches!(
+            Material3dAsset::from_cooked(&bad_queue),
+            Err(CookedModelAssetError::Material(
+                Material3dAssetError::InvalidFactor("mtoon render queue offset")
+            ))
+        ));
+    }
+
+    for bad_toony in [-0.1_f32, 1.1, f32::NAN] {
+        let mut invalid = plain_mtoon.clone();
+        let offset = mtoon_body + 5 * size_of::<f32>();
+        invalid[offset..][..4].copy_from_slice(&bad_toony.to_le_bytes());
+        assert!(matches!(
+            Material3dAsset::from_cooked(&invalid),
+            Err(CookedModelAssetError::Material(
+                Material3dAssetError::InvalidFactor("mtoon shading toony")
+            ))
+        ));
+    }
+
+    let mut bad_uv = texture(16);
+    bad_uv.uv_transform.offset.x = f32::INFINITY;
+    assert!(matches!(
+        Material3dAsset::new(Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            mtoon: Some(Box::new(MToonDescriptor {
+                shade_color_texture: Some(bad_uv),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }),
+        Err(Material3dAssetError::InvalidUvTransform {
+            slot: "shade color"
+        })
+    ));
 }

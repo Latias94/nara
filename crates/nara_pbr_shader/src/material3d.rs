@@ -9,16 +9,16 @@ use naga::{
     diagnostic_filter::{FilterableTriggeringRule, Severity, StandardFilterableTriggeringRule},
 };
 
+use crate::builtin::{
+    MTOON, PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_COVERAGE, PBR_MATERIAL_FULL_SCENE,
+    PBR_MATERIAL_FULL_SCENE_COVERAGE, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_COVERAGE,
+    PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_COVERAGE,
+};
 #[cfg(feature = "shader-reflect")]
 use crate::builtin::{
     PBR_FALLBACK_FULL, PBR_MATERIAL_FULL_DEFAULT_HOOKS, PBR_MATERIAL_FULL_RESERVED_NAMES,
     PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES, PBR_MATERIAL_LEAN_RESERVED_NAMES,
     PBR_MATERIAL_UNLIT_RESERVED_NAMES,
-};
-use crate::builtin::{
-    PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_COVERAGE, PBR_MATERIAL_FULL_SCENE,
-    PBR_MATERIAL_FULL_SCENE_COVERAGE, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_COVERAGE,
-    PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_COVERAGE,
 };
 #[cfg(feature = "shader-reflect")]
 use nara_render_frame::shader::wgsl;
@@ -77,6 +77,8 @@ pub enum MaterialLayoutTier {
     LeanPbr = 1,
     /// Unlit, with the base color map and stock emissive factor.
     UnlitCustom = 2,
+    /// Native VRM 1.0 MToon shading with dedicated Group 2 maps and `MToonParams` uniform.
+    MToon = 3,
 }
 
 /// Unsupported inputs for the stock authored detail layer.
@@ -119,6 +121,7 @@ impl MaterialLayoutTier {
             Self::FullPbr => 10,
             Self::LeanPbr => 5,
             Self::UnlitCustom => 1,
+            Self::MToon => 9,
         }
     }
 
@@ -127,6 +130,7 @@ impl MaterialLayoutTier {
             Self::FullPbr => PBR_MATERIAL_FULL(),
             Self::LeanPbr => PBR_MATERIAL_LEAN(),
             Self::UnlitCustom => PBR_MATERIAL_UNLIT(),
+            Self::MToon => MTOON(),
         }
     }
 
@@ -136,6 +140,7 @@ impl MaterialLayoutTier {
             Self::FullPbr => PBR_MATERIAL_FULL_RESERVED_NAMES,
             Self::LeanPbr => PBR_MATERIAL_LEAN_RESERVED_NAMES,
             Self::UnlitCustom => PBR_MATERIAL_UNLIT_RESERVED_NAMES,
+            Self::MToon => &[],
         }
     }
 }
@@ -188,6 +193,7 @@ impl Material3dOptions {
                 MaterialLayoutTier::FullPbr => PBR_MATERIAL_FULL_COVERAGE(),
                 MaterialLayoutTier::LeanPbr => PBR_MATERIAL_LEAN_COVERAGE(),
                 MaterialLayoutTier::UnlitCustom => PBR_MATERIAL_UNLIT_COVERAGE(),
+                MaterialLayoutTier::MToon => MTOON(),
             }
         } else if self.supports_transmission() {
             PBR_MATERIAL_FULL_SCENE()
@@ -527,6 +533,11 @@ fn compile(
     if !options.vertex_bounds_padding.is_finite() || options.vertex_bounds_padding < 0.0 {
         return Err(ShaderCompileError::InvalidVertexBoundsPadding);
     }
+    if options.tier == MaterialLayoutTier::MToon {
+        return Err(ShaderCompileError::Invalid(
+            "MaterialLayoutTier::MToon uses dedicated stock MToon shaders and does not support custom .3d.wesl hooks".to_owned(),
+        ));
+    }
     if authored.len() > MAX_MATERIAL_3D_SOURCE_BYTES {
         return Err(ShaderCompileError::TooLarge);
     }
@@ -551,6 +562,7 @@ fn compile(
             MaterialLayoutTier::FullPbr => PBR_MATERIAL_FULL_COVERAGE_RESERVED_NAMES,
             MaterialLayoutTier::LeanPbr => PBR_MATERIAL_LEAN_COVERAGE_RESERVED_NAMES,
             MaterialLayoutTier::UnlitCustom => PBR_MATERIAL_UNLIT_COVERAGE_RESERVED_NAMES,
+            MaterialLayoutTier::MToon => &[],
         }
     } else if options.supports_transmission() {
         PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES

@@ -4,13 +4,148 @@ use crate::{AlphaMode, AssetProductRef, NpakEntryKind, TextureRef, image::Sample
 
 use super::in_unit_interval;
 
+/// Minimum valid VRM 1.0 MToon render queue offset.
+pub const MTOON_RENDER_QUEUE_OFFSET_MIN: i8 = -9;
+/// Maximum valid VRM 1.0 MToon render queue offset.
+pub const MTOON_RENDER_QUEUE_OFFSET_MAX: i8 = 9;
+
 /// The lighting model authored for a 3D material.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
 pub enum ShadingModel3d {
     #[default]
     Pbr,
     Unlit,
+    /// Native VRM 1.0 `VRMC_materials_mtoon` cel/toon shading.
+    MToon,
+}
+
+/// Coordinate space in which an MToon inverted-hull outline width is evaluated.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+pub enum MToonOutlineWidthMode {
+    #[default]
+    None,
+    /// Outline width is measured in world-space meters.
+    WorldCoordinates,
+    /// Outline width is measured relative to screen height.
+    ScreenCoordinates,
+}
+
+/// Native VRM 1.0 (`VRMC_materials_mtoon`) factors and texture bindings.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", serde(default, deny_unknown_fields))]
+pub struct MToonDescriptor {
+    /// Linear RGB color of the shaded band (`shadeColorFactor`).
+    pub shade_color: LinearRgb,
+    /// Signed terminator shift (`shadingShiftFactor`).
+    pub shading_shift: f32,
+    /// Multiplier for `shading_shift_texture` red channel (`shadingShiftTexture.scale`).
+    pub shading_shift_scale: f32,
+    /// Band sharpness in `[0, 1]` (`shadingToonyFactor`).
+    pub shading_toony: f32,
+    /// Global illumination equalization factor in `[0, 1]` (`giEqualizationFactor`).
+    pub gi_equalization: f32,
+    /// Linear RGB multiplier for the view-space MatCap texture (`matcapFactor`).
+    pub matcap_color: LinearRgb,
+    /// Linear RGB color of the parametric Fresnel rim (`parametricRimColorFactor`).
+    pub parametric_rim_color: LinearRgb,
+    /// Nonnegative Fresnel exponent for parametric rim (`parametricRimFresnelPowerFactor`).
+    pub parametric_rim_fresnel_power: f32,
+    /// Signed offset applied before Fresnel exponentiation (`parametricRimLiftFactor`).
+    pub parametric_rim_lift: f32,
+    /// Fraction of scene lighting mixed into rim lighting in `[0, 1]` (`rimLightingMixFactor`).
+    pub rim_lighting_mix: f32,
+    /// Coordinate space for inverted-hull outline extrusion (`outlineWidthMode`).
+    pub outline_width_mode: MToonOutlineWidthMode,
+    /// Nonnegative outline width (`outlineWidthFactor`).
+    pub outline_width_factor: f32,
+    /// Linear RGB color of the outline (`outlineColorFactor`).
+    pub outline_color: LinearRgb,
+    /// Fraction of scene lighting mixed into the outline color in `[0, 1]` (`outlineLightingMixFactor`).
+    pub outline_lighting_mix: f32,
+    /// Horizontal UV animation scroll speed in cycles per second.
+    pub uv_animation_scroll_x_speed: f32,
+    /// Vertical UV animation scroll speed in cycles per second.
+    pub uv_animation_scroll_y_speed: f32,
+    /// UV animation rotation speed in radians per second around `(0.5, 0.5)`.
+    pub uv_animation_rotation_speed: f32,
+    /// Whether blended surfaces write depth (`transparentWithZWrite`).
+    pub transparent_with_z_write: bool,
+    /// Signed transparent render-queue offset clamped to `-9..=+9` (`renderQueueOffsetNumber`).
+    pub render_queue_offset: i8,
+    /// RGB multiplier for `shade_color` (`shadeMultiplyTexture`).
+    pub shade_color_texture: Option<TextureBinding3d>,
+    /// Red-channel additive terminator shift (`shadingShiftTexture`).
+    pub shading_shift_texture: Option<TextureBinding3d>,
+    /// Sphere-mapped view-space reflection map (`matcapTexture`).
+    pub matcap_texture: Option<TextureBinding3d>,
+    /// RGB multiplier for parametric rim + MatCap (`rimMultiplyTexture`).
+    pub rim_texture: Option<TextureBinding3d>,
+    /// Green-channel multiplier for vertex-stage outline extrusion (`outlineWidthMultiplyTexture`).
+    pub outline_width_texture: Option<TextureBinding3d>,
+    /// Blue-channel mask scaling UV animation speed (`uvAnimationMaskTexture`).
+    pub uv_animation_mask_texture: Option<TextureBinding3d>,
+}
+
+impl Default for MToonDescriptor {
+    fn default() -> Self {
+        Self {
+            shade_color: LinearRgb::WHITE,
+            shading_shift: 0.0,
+            shading_shift_scale: 1.0,
+            shading_toony: 0.9,
+            gi_equalization: 0.9,
+            matcap_color: LinearRgb::WHITE,
+            parametric_rim_color: LinearRgb::BLACK,
+            parametric_rim_fresnel_power: 1.0,
+            parametric_rim_lift: 0.0,
+            rim_lighting_mix: 1.0,
+            outline_width_mode: MToonOutlineWidthMode::None,
+            outline_width_factor: 0.0,
+            outline_color: LinearRgb::BLACK,
+            outline_lighting_mix: 1.0,
+            uv_animation_scroll_x_speed: 0.0,
+            uv_animation_scroll_y_speed: 0.0,
+            uv_animation_rotation_speed: 0.0,
+            transparent_with_z_write: false,
+            render_queue_offset: 0,
+            shade_color_texture: None,
+            shading_shift_texture: None,
+            matcap_texture: None,
+            rim_texture: None,
+            outline_width_texture: None,
+            uv_animation_mask_texture: None,
+        }
+    }
+}
+
+impl MToonDescriptor {
+    /// Returns [`Self::render_queue_offset`] clamped to `-9..=+9`.
+    #[must_use]
+    pub const fn clamped_render_queue_offset(&self) -> i8 {
+        if self.render_queue_offset < MTOON_RENDER_QUEUE_OFFSET_MIN {
+            MTOON_RENDER_QUEUE_OFFSET_MIN
+        } else if self.render_queue_offset > MTOON_RENDER_QUEUE_OFFSET_MAX {
+            MTOON_RENDER_QUEUE_OFFSET_MAX
+        } else {
+            self.render_queue_offset
+        }
+    }
+
+    /// The six named MToon texture slots in NMAT wire order, including absent bindings.
+    #[must_use]
+    pub fn texture_slots(&self) -> [(&'static str, Option<&TextureBinding3d>); 6] {
+        [
+            ("shade color", self.shade_color_texture.as_ref()),
+            ("shading shift", self.shading_shift_texture.as_ref()),
+            ("matcap", self.matcap_texture.as_ref()),
+            ("rim", self.rim_texture.as_ref()),
+            ("outline width", self.outline_width_texture.as_ref()),
+            ("uv animation mask", self.uv_animation_mask_texture.as_ref()),
+        ]
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +307,8 @@ pub struct Material3dDescriptor {
     pub anisotropy_texture: Option<TextureBinding3d>,
     /// Height uses the red channel.
     pub height_texture: Option<TextureBinding3d>,
+    /// Optional native VRM 1.0 MToon parameters and texture bindings (`shading_model == MToon`).
+    pub mtoon: Option<Box<MToonDescriptor>>,
 }
 
 impl Default for Material3dDescriptor {
@@ -219,6 +356,7 @@ impl Default for Material3dDescriptor {
             subsurface_texture: None,
             anisotropy_texture: None,
             height_texture: None,
+            mtoon: None,
         }
     }
 }
@@ -372,6 +510,12 @@ impl Material3dAsset {
                 return Err(Material3dAssetError::ScalarAtlasRenderTarget { slot });
             }
         }
+        if descriptor.shading_model != ShadingModel3d::MToon && descriptor.mtoon.is_some() {
+            return Err(Material3dAssetError::InvalidFactor("mtoon descriptor"));
+        }
+        if let Some(mtoon) = descriptor.mtoon.as_deref() {
+            validate_mtoon(mtoon)?;
+        }
         Ok(Self { descriptor })
     }
 
@@ -381,13 +525,98 @@ impl Material3dAsset {
     }
 
     /// Visits texture product links in the order in which the descriptor defines their slots.
-    pub fn dependencies(&self) -> impl Iterator<Item = (AssetProductRef, NpakEntryKind)> {
-        self.descriptor
+    pub fn dependencies(&self) -> impl Iterator<Item = (AssetProductRef, NpakEntryKind)> + '_ {
+        let base = self
+            .descriptor
             .texture_slots()
             .into_iter()
-            .filter_map(|(_, binding)| binding?.texture.product_ref())
+            .filter_map(|(_, binding)| binding?.texture.product_ref());
+        let mtoon = self
+            .descriptor
+            .mtoon
+            .as_deref()
+            .into_iter()
+            .flat_map(MToonDescriptor::texture_slots)
+            .filter_map(|(_, binding)| binding?.texture.product_ref());
+        base.chain(mtoon)
             .map(|product| (product, NpakEntryKind::Image))
     }
+}
+
+fn validate_mtoon(mtoon: &MToonDescriptor) -> Result<(), Material3dAssetError> {
+    let nonnegative_color =
+        |color: LinearRgb| color.is_finite() && color.to_vec3().min_element() >= 0.0;
+    for (factor, valid) in [
+        ("mtoon shade color", nonnegative_color(mtoon.shade_color)),
+        ("mtoon shading shift", mtoon.shading_shift.is_finite()),
+        (
+            "mtoon shading shift scale",
+            mtoon.shading_shift_scale.is_finite(),
+        ),
+        ("mtoon shading toony", in_unit_interval(mtoon.shading_toony)),
+        (
+            "mtoon gi equalization",
+            in_unit_interval(mtoon.gi_equalization),
+        ),
+        ("mtoon matcap color", nonnegative_color(mtoon.matcap_color)),
+        (
+            "mtoon parametric rim color",
+            nonnegative_color(mtoon.parametric_rim_color),
+        ),
+        (
+            "mtoon parametric rim fresnel power",
+            mtoon.parametric_rim_fresnel_power.is_finite()
+                && mtoon.parametric_rim_fresnel_power >= 0.0,
+        ),
+        (
+            "mtoon parametric rim lift",
+            mtoon.parametric_rim_lift.is_finite(),
+        ),
+        (
+            "mtoon rim lighting mix",
+            in_unit_interval(mtoon.rim_lighting_mix),
+        ),
+        (
+            "mtoon outline width factor",
+            mtoon.outline_width_factor.is_finite() && mtoon.outline_width_factor >= 0.0,
+        ),
+        (
+            "mtoon outline color",
+            nonnegative_color(mtoon.outline_color),
+        ),
+        (
+            "mtoon outline lighting mix",
+            in_unit_interval(mtoon.outline_lighting_mix),
+        ),
+        (
+            "mtoon uv animation scroll x speed",
+            mtoon.uv_animation_scroll_x_speed.is_finite(),
+        ),
+        (
+            "mtoon uv animation scroll y speed",
+            mtoon.uv_animation_scroll_y_speed.is_finite(),
+        ),
+        (
+            "mtoon uv animation rotation speed",
+            mtoon.uv_animation_rotation_speed.is_finite(),
+        ),
+        (
+            "mtoon render queue offset",
+            (MTOON_RENDER_QUEUE_OFFSET_MIN..=MTOON_RENDER_QUEUE_OFFSET_MAX)
+                .contains(&mtoon.render_queue_offset),
+        ),
+    ] {
+        if !valid {
+            return Err(Material3dAssetError::InvalidFactor(factor));
+        }
+    }
+    for (slot, texture) in mtoon.texture_slots() {
+        let Some(texture) = texture else { continue };
+        if !texture.uv_transform.is_finite() {
+            return Err(Material3dAssetError::InvalidUvTransform { slot });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -57,6 +57,12 @@ pub enum NpakEntryKind {
     Heightfield,
     /// An indexed walkable XY surface encoded as NNAV.
     NavMesh2d,
+    /// A compressed skeletal and morph animation clip encoded as PCLIP.
+    SkeletalClip,
+    /// A streaming pose database encoded as PDB0.
+    PoseDatabase,
+    /// A unified character rig encoded as NCHR.
+    CharacterRig,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
@@ -125,6 +131,9 @@ impl NpakEntryKind {
             Self::AudioMix => 27,
             Self::Heightfield => 28,
             Self::NavMesh2d => 29,
+            Self::SkeletalClip => 30,
+            Self::PoseDatabase => 31,
+            Self::CharacterRig => 32,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -171,6 +180,9 @@ impl NpakEntryKind {
             27 => Some(Self::AudioMix),
             28 => Some(Self::Heightfield),
             29 => Some(Self::NavMesh2d),
+            30 => Some(Self::SkeletalClip),
+            31 => Some(Self::PoseDatabase),
+            32 => Some(Self::CharacterRig),
             _ => Self::custom_raw(tag),
         }
     }
@@ -206,6 +218,9 @@ impl NpakEntryKind {
             Self::AudioMix => "audio_mix",
             Self::Heightfield => "heightfield",
             Self::NavMesh2d => "nav_mesh2d",
+            Self::SkeletalClip => "skeletal_clip",
+            Self::PoseDatabase => "pose_database",
+            Self::CharacterRig => "character_rig",
             Self::Custom(_) => return None,
         })
     }
