@@ -60,7 +60,7 @@ pub use allocation::{
 };
 pub use cache::{
     BindingCache, GpuImageCache, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload,
-    RenderPipelineCache, SamplerCache,
+    RenderPipelineCache, SamplerCache, gl_safe_d2_array_layers, is_gl_cube_ambiguous_d2_array,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use compute::readback_compute_buffer;

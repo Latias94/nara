@@ -159,6 +159,18 @@ impl SafeDir {
         check_name(name)?;
         native::publish_staging(&self.handle, file, staging, name, replace)
     }
+
+    /// Atomically writes `bytes` to direct child `name` via a staged temporary file, flushing file
+    /// contents and directory entries without following symlinks or reparse points.
+    pub fn write_atomic(&self, name: &str, bytes: &[u8], public: bool) -> io::Result<()> {
+        use std::io::Write;
+        check_name(name)?;
+        let mut staged = self.stage_file(public)?;
+        staged.file().write_all(bytes)?;
+        staged.file().sync_all()?;
+        staged.publish(name, true)?;
+        self.sync_entries()
+    }
 }
 
 /// An opened file for directory-relative atomic publication.

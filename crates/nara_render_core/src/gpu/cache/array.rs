@@ -24,6 +24,33 @@ impl ImageArrayKey {
     }
 }
 
+/// Returns whether `(width, height, layers)` hits `wgpu`'s OpenGL 2D-array ambiguity
+/// (single-layer arrays or square cube-compatible multiples of 6).
+#[must_use]
+pub const fn is_gl_cube_ambiguous_d2_array(width: u32, height: u32, layers: u32) -> bool {
+    layers == 1 || (width == height && layers > 0 && layers.is_multiple_of(6))
+}
+
+/// Returns a layer count `>= layers` safe to sample as `TextureViewDimension::D2Array` on
+/// `backend`. On `Backend::Gl`, single-layer arrays pad to 2 and square multiples of 6 pad by 1.
+#[must_use]
+pub const fn gl_safe_d2_array_layers(
+    backend: wgpu::Backend,
+    width: u32,
+    height: u32,
+    layers: u32,
+) -> u32 {
+    if !matches!(backend, wgpu::Backend::Gl) {
+        return layers;
+    }
+    let min_two = if layers < 2 { 2 } else { layers };
+    if width == height && min_two.is_multiple_of(6) {
+        min_two + 1
+    } else {
+        min_two
+    }
+}
+
 impl GpuImageCache {
     pub(in crate::gpu) fn array_view(
         &mut self,
@@ -39,7 +66,7 @@ impl GpuImageCache {
             return Ok(view);
         }
         let extent = first.extent();
-        if (layer_count == 1 || (extent.width == extent.height && layer_count.is_multiple_of(6)))
+        if is_gl_cube_ambiguous_d2_array(extent.width, extent.height, layer_count)
             && context.adapter().get_info().backend == wgpu::Backend::Gl
         {
             return Err(WgpuRenderError::InvalidTarget(

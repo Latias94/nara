@@ -22,8 +22,8 @@ pub use native::{
 pub use native_path::encode_wide_nul;
 #[cfg(any(unix, windows))]
 pub use native_path::{
-    canonical_path, is_link, join_native_path, reject_link_components, same_path,
-    strip_verbatim_prefix, to_slash_path,
+    canonical_path, is_link, join_native_path, reject_link_components,
+    reject_link_components_under, same_path, strip_verbatim_prefix, to_slash_path,
 };
 
 /// Checks canonical component boundaries, including the root itself.

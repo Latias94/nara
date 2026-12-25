@@ -57,6 +57,18 @@ pub struct GpuCapabilitiesSummary {
 }
 
 impl GpuCapabilitiesSummary {
+    /// Returns whether compute shaders and storage buffers are usable on this context.
+    #[must_use]
+    pub const fn supports_compute(&self) -> bool {
+        self.compute_shaders
+    }
+
+    /// Returns whether compute shaders and storage textures are both usable on this context.
+    #[must_use]
+    pub const fn supports_compute_storage_textures(&self) -> bool {
+        self.compute_shaders && self.storage_textures
+    }
+
     fn capture(
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
@@ -453,6 +465,17 @@ impl GpuContext {
 
     pub fn capabilities(&self) -> GpuCapabilitiesSummary {
         self.binding.capabilities
+    }
+
+    /// Returns whether every format in `formats` supports 4x multisampled attachments on this adapter.
+    #[must_use]
+    pub fn supports_msaa_4x(&self, formats: &[wgpu::TextureFormat]) -> bool {
+        formats.iter().all(|&format| {
+            self.adapter()
+                .get_texture_format_features(format)
+                .flags
+                .sample_count_supported(4)
+        })
     }
 
     pub fn feature_tier(&self) -> GpuFeatureTier {

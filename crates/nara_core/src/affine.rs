@@ -58,6 +58,27 @@ pub fn try_decompose_affine_trs(affine: Affine3A) -> Option<(Vec3, Quat, Vec3)> 
         .then_some((scale, rotation, translation))
 }
 
+/// Canonicalizes a finite quaternion to a sign-invariant hemisphere (`[x, y, z, w]`) with signed
+/// zeros normalized to `+0.0`, so equivalent rotations `q` and `-q` hash identically.
+/// Returns `None` if any component is non-finite.
+#[must_use]
+pub fn canonical_quat_hemisphere(q: Quat) -> Option<[f32; 4]> {
+    if !q.is_finite() {
+        return None;
+    }
+    let mut comps = [q.x + 0.0, q.y + 0.0, q.z + 0.0, q.w + 0.0];
+    let flip = [comps[3], comps[2], comps[1], comps[0]]
+        .into_iter()
+        .find(|&c| c != 0.0)
+        .is_some_and(|c| c < 0.0);
+    if flip {
+        for c in &mut comps {
+            *c = -*c + 0.0;
+        }
+    }
+    Some(comps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

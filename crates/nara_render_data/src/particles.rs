@@ -97,6 +97,12 @@ impl EmissionState {
         count.min(max_spawn)
     }
 
+    /// Exposes the deterministic emission state for fixed-step checkpoints.
+    #[must_use]
+    pub const fn fixed_state_fields(&self) -> (f64, f64, u64) {
+        (self.credit_ns, self.elapsed, self.bursts)
+    }
+
     pub(crate) fn advance_gpu(
         &mut self,
         dt: f64,

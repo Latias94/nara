@@ -132,6 +132,13 @@ impl SafeDir {
         Self::open(path, true)
     }
 
+    /// Canonicalizes an existing root directory (for example under macOS `/var/folders` or `/tmp`)
+    /// before opening it as a confined [`SafeDir`].
+    pub fn open_canonical_root(path: &Path) -> io::Result<Self> {
+        let canonical = CanonicalPath::resolve_existing(path)?;
+        Self::open_root(canonical.as_path())
+    }
+
     /// Opens a trusted root path for child lookups without directory listing rights.
     pub fn open_for_lookup(path: &Path) -> io::Result<Self> {
         Self::open(path, false)
