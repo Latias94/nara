@@ -3,7 +3,7 @@
 export component ExtensionPane() {
     col(skin: PaneRootSkin) @theme(apply: nara_dark) {
         row(skin: SubBarSkin) {
-            text(panel_title, w: 1fr, font_weight: 600, truncate: true, selectable: false)
+            text(panel_title, w: 1fr, font_weight: 600, max_lines: 1, truncate: true, selectable: false)
             button(key: "close-extension", skin: ActionButtonSkin(), a11y_label: "Close panel") {
                 on click => emit panel_close()
                 text("Close", selectable: false)
@@ -24,7 +24,7 @@ export component InspectorPane() {
         if inspector_pinned || (!inspector_single_selected && !inspector_empty && !import_visible && !anim_visible && !flipbook_visible) {
             row(skin: SubBarSkin, h: $Density.size.row_height) {
                 if inspector_pinned { Icon(glyph: $Icons.pin, size: $Density.size.icon_size, color: $Studio.accent.primary, a11y: .decorative) }
-                text(inspector_title, w: 1fr, font_weight: 600, truncate: true, selectable: false)
+                text(inspector_title, w: 1fr, font_weight: 600, max_lines: 1, truncate: true, selectable: false)
             }
         }
         if inspector_single_selected {
@@ -54,7 +54,7 @@ export component InspectorPane() {
                 border_bottom_width: 1px,
                 border_bottom_color: $Studio.border.hairline,
             ) {
-                text(inspector_subtitle, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, truncate: true, selectable: false)
+                text(inspector_subtitle, w: 1fr, max_lines: 1, font_size: $Studio.font.size_sm, font_numeric: .tabular, color: $Studio.text.secondary, truncate: true, selectable: false)
             }
         }
         if inspector_draft_count > 0 {
@@ -67,9 +67,12 @@ export component InspectorPane() {
                 bg: $Studio.status.info_tint,
             ) {
                 text(
-                    f"{inspector_draft_count} pending draft(s)",
+                    inspector_draft_count == 1 ? "1 pending draft" : f"{inspector_draft_count} pending drafts",
                     w: 1fr,
+                    max_lines: 1,
+                    truncate: true,
                     font_size: $Studio.font.size_sm,
+                    font_numeric: .tabular,
                     color: $Studio.status.info,
                     selectable: false,
                 )
@@ -127,9 +130,9 @@ component AssetChoices() {
             text("No compatible assets", color: $Studio.text.muted, font_size: $Studio.font.size_sm, selectable: false)
         }
         for path in asset_picker_options key path {
-            button(key: "asset-option", skin: ToolSkin(), w: .fill, h: 23dp, a11y_label: path) {
+            button(key: "asset-option", skin: ToolSkin(), w: .fill, h: $Density.size.row_height, a11y_label: path) {
                 on click => emit inspector_choose_asset(path)
-                text(path, w: 1fr, truncate: true, selectable: false)
+                text(path, w: 1fr, max_lines: 1, truncate: true, selectable: false)
             }
         }
     }
@@ -148,7 +151,7 @@ component InspectorContents() {
                 col(skin: DetailCardSkin) {
                     row(w: .fill, align_y: .center, gap: 8dp) {
                         Icon(glyph: $Icons.scene, size: $Density.size.icon_size, color: $Studio.text.secondary, a11y: .decorative)
-                        text(scene_path, w: 1fr, truncate: true, font_weight: 600, selectable: true)
+                        text(scene_path, w: 1fr, max_lines: 1, truncate: true, font_weight: 600, selectable: true)
                     }
                     row(w: .fill, gap: $Density.size.section_spacing, align_y: .center) {
                         text(scene_mode, pad_x: 6dp, pad_y: 2dp, radius: $Studio.radius.xs, bg: $Studio.accent.subtle,
@@ -160,9 +163,11 @@ component InspectorContents() {
                         on click => emit hierarchy_create()
                         text("+ Create Entity", font_weight: 600, selectable: false)
                     }
-                    button(key: "overview-save", skin: ActionButtonSkin(), w: .fill, h: 28dp, disabled: !scene_can_save, a11y_label: "Save Scene") {
-                        on click => emit editor_save()
-                        text("Save Scene", selectable: false)
+                    if scene_can_save {
+                        button(key: "overview-save", skin: ActionButtonSkin(), w: .fill, h: 28dp, a11y_label: "Save Scene") {
+                            on click => emit editor_save()
+                            text("Save Scene", selectable: false)
+                        }
                     }
                 }
             }
@@ -189,7 +194,7 @@ component InspectorContents() {
                                 a11y: .decorative,
                             )
                             Icon(glyph: $Icons.layers, size: $Density.size.icon_size, color: $Studio.text.muted, a11y: .decorative)
-                            text(item.label, font_weight: 600, font_size: $Studio.font.size_md, truncate: true, selectable: false)
+                            text(item.label, w: 1fr, max_lines: 1, font_weight: 600, font_size: $Studio.font.size_md, truncate: true, selectable: false)
                         }
                     }
                     if item.kind == "collider2d" {
@@ -201,7 +206,7 @@ component InspectorContents() {
                             on click => emit inspector_collider_2d("circle")
                             text("Circle", selectable: false)
                         }
-                    } else if item.subtitle != "" {
+                    } else if item.subtitle != "" && item.subtitle != "nara" {
                         text(item.subtitle, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, max_lines: 1, selectable: false)
                     }
                     if item.can_remove {
@@ -302,27 +307,26 @@ component InspectorContents() {
                                     } else if item.kind == "enum" {
                                         EnumSelect(label: item.label, locked: item.read_only, options: item.options, choice <=> inspector_rows[index].choice)
                                     } else if item.kind == "asset" || item.kind == "entity" {
-                                        row(key: "asset-slot", w: 1fr, h: $Density.size.row_height, pad_x: 4dp, gap: 3dp, radius: $Studio.radius.lg, bg: $Studio.surface.input,
+                                        row(key: "asset-slot", w: 1fr, h: $Density.size.row_height, pad_x: 4dp, gap: 2dp, radius: $Studio.radius.lg, bg: $Studio.surface.input,
                                             border: { width: 1px, color: $Studio.border.subtle }, align_y: .center, hit: .opaque,
                                             drop_kinds: item.read_only ? null : (item.kind == "entity" ? hierarchy_drag_kind : assets_drag_kind), a11y_label: item.id) {
                                             on drop => emit inspector_asset_drop(item.id)
                                             when .drop_target { bg: $Studio.accent.subtle }
                                             Icon(glyph: item.kind == "entity" ? $Icons.layers : $Icons.file, size: $Density.size.icon_size, color: $Studio.text.secondary, a11y: .decorative)
-                                            text(item.mixed ? "Mixed" : item.short_name, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
-                                            text(item.kind == "asset" ? "Asset" : "Entity", pad_x: 3dp, radius: $Studio.radius.xs, bg: $Studio.surface.track, color: $Studio.text.muted, font_size: $Studio.font.size_2xs, max_lines: 1, selectable: false)
+                                            text(item.mixed ? "Mixed" : item.short_name, w: 1fr, max_lines: 1, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
                                             if item.kind == "asset" {
-                                                button(key: "asset-pick", skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: f"Pick {item.label}") {
+                                                button(key: "asset-pick", skin: ActionButtonSkin(), pad_x: 6dp, disabled: item.read_only, a11y_label: f"Pick {item.label}") {
                                                     on click => emit inspector_pick_asset(item.id)
-                                                    text("Pick", selectable: false)
+                                                    text("Pick", max_lines: 1, selectable: false)
                                                 }
                                             }
-                                            button(skin: ToolSkin(), w: 18dp, pad: 1dp, disabled: item.mixed || item.short_name == "None", a11y_label: "Locate") {
+                                            button(skin: ToolSkin(), w: $Density.size.row_height, h: $Density.size.row_height, pad: 0dp, disabled: item.mixed || item.short_name == "None", a11y_label: "Locate") {
                                                 on click => emit inspector_locate(item.id)
                                                 Icon(glyph: $Icons.search, size: $Density.size.icon_size, color: null, a11y: .decorative)
                                             }
-                                            button(skin: ToolSkin(), w: 18dp, pad: 1dp, disabled: !item.optional || item.read_only, a11y_label: "Clear reference") {
+                                            button(skin: ToolSkin(), w: $Density.size.row_height, h: $Density.size.row_height, pad: 0dp, disabled: !item.optional || item.read_only, a11y_label: "Clear reference") {
                                                 on click => emit inspector_clear_reference(item.id)
-                                                text("×", selectable: false)
+                                                text("×", max_lines: 1, selectable: false)
                                             }
                                         }
                                     } else {
@@ -371,6 +375,7 @@ component InspectorContents() {
                             item.live_diff_text,
                             pad_start: 12dp,
                             font_family: $Studio.font.mono,
+                            font_numeric: .tabular,
                             font_size: $Studio.font.size_2xs,
                             color: $Studio.accent.text,
                             selectable: false,

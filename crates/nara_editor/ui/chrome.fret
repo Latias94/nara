@@ -5,14 +5,14 @@ export component EditorHeader() {
         row(w: 1fr, align_y: .center, gap: 4dp, pad_x: 8dp) {
             if window_macos { spacer(78dp) }
             NamedIcon(name: "nara.brand", size: 22dp, color: $Studio.accent.primary, hit: .none, a11y: .decorative)
-            if 100vw >= 1080dp {
+            if 100vw >= 1200dp {
                 text("nara", font_size: $Studio.font.size_lg, font_weight: 700, color: $Studio.text.primary, selectable: false)
             }
             Divider()
             button(key: "project-selector", skin: ToolSkin(), w: clamp(30dp, 1fr, 154dp), bg: $Studio.surface.section, a11y_label: "Open Project") {
                 on click => emit editor_menu_command(24u64)
                 row(w: 1fr, align_y: .center, gap: 4dp, hit: .none) {
-                    text(project_name, w: 1fr, truncate: true, selectable: false)
+                    text(project_name, w: 1fr, max_lines: 1, truncate: true, selectable: false)
                     Icon(glyph: $Icons.chevron_down, size: $Density.size.icon_size, color: null, a11y: .decorative)
                 }
             }
@@ -78,14 +78,13 @@ export component EditorHeader() {
                         a11y_label: "Keep Live Changes",
                     ) {
                         on click => emit editor_keep_live_all()
-                        text(f"Keep ({live_changes_count})", max_lines: 1, selectable: false)
+                        text(f"Keep ({live_changes_count})", max_lines: 1, font_numeric: .tabular, selectable: false)
                     }
                 }
             }
-            if project_open {
-                row(align_y: .center, h: $Density.size.field_height, pad_x: 8dp, gap: $Density.size.section_spacing, radius: $Studio.radius.pill,
+            if project_open && play_status_label != "" && play_status_label != "Idle" {
+                row(align_y: .center, h: $Density.size.field_height, pad_x: 8dp, radius: $Studio.radius.pill,
                     bg: play_active ? $Studio.accent.subtle : $Studio.surface.section) {
-                    frame(w: 6dp, h: 6dp, radius: $Studio.radius.xs, bg: play_active ? $Studio.status.success : $Studio.text.muted)
                     text(play_status_label == "Running" ? "Playing" : play_status_label, max_lines: 1, font_size: $Studio.font.size_sm,
                         color: play_active ? $Studio.accent.text : $Studio.text.secondary, selectable: false)
                 }
@@ -93,6 +92,7 @@ export component EditorHeader() {
             if play_steps_label != "" && 100vw >= 1200dp {
                 text(
                     play_steps_label,
+                    max_lines: 1,
                     font_family: $Studio.font.mono,
                     font_numeric: .tabular,
                     font_size: $Studio.font.size_sm,
@@ -120,12 +120,12 @@ export component EditorHeader() {
                 Icon(glyph: $Icons.reset, size: $Density.size.icon_size, color: null, a11y: .decorative)
             }
             // Relative to the window, not the right-hand group.
-            button(key: "palette-open", skin: ActionButtonSkin(), w: 100vw >= 1140dp ? clamp(184dp, 16vw, 224dp) : 32dp, h: $Density.size.row_height,
-                pad_x: 7dp, bg: $Studio.surface.input, color: $Studio.text.secondary, a11y_label: "Command Palette") {
+            button(key: "palette-open", skin: ActionButtonSkin(), w: 100vw >= 1180dp ? clamp(148dp, 15vw, 210dp) : $Density.size.row_height, h: $Density.size.row_height,
+                pad_x: 100vw >= 1180dp ? 7dp : 4dp, bg: $Studio.surface.input, color: $Studio.text.secondary, a11y_label: "Command Palette") {
                 on click => emit editor_palette_open()
                 row(w: 1fr, gap: $Density.size.section_spacing, align_y: .center, hit: .none) {
                     Icon(glyph: $Icons.search, size: $Density.size.icon_size, color: null, a11y: .decorative)
-                    if 100vw >= 1140dp {
+                    if 100vw >= 1180dp {
                         text("Search commands", w: 1fr, max_lines: 1, truncate: true, selectable: false)
                         text(window_macos ? "⌘K" : "Ctrl+K", pad_x: 4dp, radius: $Studio.radius.xs, bg: $Studio.surface.control,
                             font_family: $Studio.font.mono, font_size: $Studio.font.size_2xs, selectable: false)
@@ -142,7 +142,7 @@ export component EditorHeader() {
                         on click => emit window_maximize()
                         NamedIcon(name: "nara.window_max", size: $Density.size.icon_size, color: null, a11y: .decorative)
                     }
-                    button(key: "window-close", skin: ToolSkin(), w: 46dp, h: 34dp, radius: 0dp, a11y_label: "Close") {
+                    button(key: "window-close", skin: WindowCloseSkin, w: 46dp, h: 34dp, radius: 0dp, a11y_label: "Close") {
                         on click => emit window_close()
                         NamedIcon(name: "nara.window_close", size: $Density.size.icon_size, color: null, a11y: .decorative)
                     }
@@ -157,10 +157,12 @@ export component EditorHeader() {
 export component EditorStatusBar() {
     row(skin: PaneRootSkin, h: $Density.size.row_height, align_y: .center, pad_x: 10dp, gap: 8dp, bg: $Studio.surface.frame, border_top_width: 1px, border_top_color: $Studio.border.default)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
-        frame(w: 7dp, h: 7dp, radius: $Studio.radius.xs, bg: play_active ? $Studio.status.success : $Studio.accent.primary)
+        if play_active || (play_status_label != "" && play_status_label != "Idle") {
+            frame(w: 6dp, h: 6dp, radius: $Studio.radius.full, bg: play_active ? $Studio.status.success : $Studio.accent.primary)
+        }
         text(status_text, w: 1fr, max_lines: 1, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
         Divider()
-        if status_source != "" {
+        if status_source != "" && status_source != "Editor Viewport" {
             text(status_source, pad_x: 5dp, radius: $Studio.radius.xs, bg: $Studio.accent.subtle, color: $Studio.accent.text, font_size: $Studio.font.size_2xs, max_lines: 1, selectable: false)
         }
         text(status_metric, w: clamp(0dp, .fit, 68%), max_lines: 1, truncate: true, font_family: $Studio.font.mono, font_size: $Studio.font.size_sm, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)

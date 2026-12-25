@@ -4,18 +4,18 @@ component AnimationTimeline() {
     col(skin: DetailCardSkin, gap: 7dp) {
         row(w: .fill, gap: 6dp, align_y: .center) {
             Icon(glyph: $Icons.keyframe, size: 14dp, color: $Studio.accent.text, a11y: .decorative)
-            text(anim_path, w: 1fr, font_weight: 600, truncate: true, selectable: true)
+            text(anim_path, w: 1fr, font_weight: 600, max_lines: 1, truncate: true, selectable: true)
             if anim_ready && anim_dirty {
-                frame(w: 7dp, h: 7dp, radius: $Studio.radius.xs, bg: $Studio.status.warning, a11y_label: "Unsaved animation")
+                frame(w: 6dp, h: 6dp, radius: $Studio.radius.full, bg: $Studio.status.warning, a11y_label: "Unsaved animation")
             }
         }
         if anim_error != "" { text(anim_error, w: .fill, color: $Studio.status.warning, selectable: true) }
         if anim_ready {
             row(w: .fill, gap: 8dp, align_y: .center) {
                 text(anim_mode, pad_x: 6dp, pad_y: 2dp, radius: $Studio.radius.xs, bg: $Studio.accent.subtle, color: $Studio.accent.text, selectable: false)
-                text(f"{anim_playhead} / {anim_duration}", w: 1fr, font_numeric: .tabular, truncate: true, selectable: false)
+                text(f"{anim_playhead} / {anim_duration}", w: 1fr, max_lines: 1, font_numeric: .tabular, truncate: true, selectable: false)
             }
-            text(anim_counts, color: $Studio.text.secondary, font_size: $Studio.font.size_sm, selectable: false)
+            text(anim_counts, max_lines: 1, truncate: true, font_numeric: .tabular, color: $Studio.text.secondary, font_size: $Studio.font.size_sm, selectable: false)
             row(w: .fill, gap: 4dp) {
                 text_input(key: "anim-time", skin: SmallInputSkin, placeholder: "Time (ms) · auto", value <=> anim_time_input using .change, a11y_label: "Key or marker time in milliseconds")
                 text_input(key: "anim-value", skin: SmallInputSkin, disabled: !anim_editable, placeholder: "Value or x, y, …", value <=> anim_value_input using .change, a11y_label: "Key value, comma separated")
@@ -61,7 +61,7 @@ component AnimationTimeline() {
                 button(key: "anim-track", w: .fill, skin: TabChipSkin(active: track.selected), a11y_label: track.label) {
                     on click => emit anim_track(track.id)
                     row(w: .fill, align_y: .center, hit: .none) {
-                        text(track.label, w: 1fr, truncate: true, selectable: false)
+                        text(track.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
                         text(track.count, font_numeric: .tabular, max_lines: 1, selectable: false)
                     }
                 }
@@ -73,7 +73,7 @@ component AnimationTimeline() {
                         on click => emit anim_seek(k.id)
                         text(k.time, font_numeric: .tabular, max_lines: 1, selectable: false)
                     }
-                    text(k.value, w: 1fr, truncate: true, font_numeric: .tabular, selectable: true)
+                    text(k.value, w: 1fr, max_lines: 1, truncate: true, font_numeric: .tabular, selectable: true)
                     button(key: "anim-cycle", disabled: !anim_can_cycle, skin: ToolSkin(), a11y_label: "Cycle key easing") {
                         on click => emit anim_cycle(k.id)
                         text(k.badge, max_lines: 1, selectable: false)
@@ -88,7 +88,7 @@ component AnimationTimeline() {
             for marker in anim_markers key marker.id {
                 row(w: .fill, h: 26dp, pad_x: 6dp, gap: 8dp, align_y: .center, bg: $Studio.surface.input, radius: $Studio.radius.xs) {
                     text(marker.time, color: $Studio.status.warning, font_numeric: .tabular, max_lines: 1, selectable: false)
-                    text(marker.name, w: 1fr, truncate: true, selectable: true)
+                    text(marker.name, w: 1fr, max_lines: 1, truncate: true, selectable: true)
                     button(key: "anim-remove-marker", w: $Density.size.row_height, h: $Density.size.row_height, skin: ToolSkin(), a11y_label: "Remove marker") {
                         on click => emit anim_remove_marker(marker.id)
                         Icon(glyph: $Icons.minus, size: 12dp, color: null, a11y: .decorative)

@@ -117,7 +117,7 @@ impl InspectorPanel {
                 let subtitle = if session.is_inherited_entity(single.id) {
                     "Prefab instance · overrides highlighted"
                 } else {
-                    "Scene entity"
+                    ""
                 };
                 set_str(store, "nara.inspector.subtitle", subtitle);
                 set_bool(store, "nara.inspector.single_selected", true);
@@ -174,6 +174,7 @@ impl InspectorPanel {
                 .rsplit_once('.')
                 .or_else(|| section_key.rsplit_once("::"))
                 .unwrap_or(("", &section_key));
+            let display_namespace = if namespace == "nara" { "" } else { namespace };
             let schema = session.registry().schema(&component.id);
             let title = schema
                 .and_then(|s| s.aliases().first())
@@ -210,7 +211,7 @@ impl InspectorPanel {
                 ("optional", UiValue::Bool(false)),
                 ("short_name", "".into()),
                 ("label", title.into()),
-                ("subtitle", namespace.into()),
+                ("subtitle", display_namespace.into()),
                 ("kind", if shape_2d { "collider2d" } else { "" }.into()),
                 ("value_text", "".into()),
                 ("bool_value", UiValue::Bool(false)),

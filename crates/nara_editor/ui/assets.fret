@@ -2,12 +2,12 @@
 // ---- 4. Asset Browser Pane ----
 export component AssetsPane() {
     state list_mode: Bool = false
-    state folders_open: Bool = true
+    state folders_toggled: Bool = false
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         row(skin: BarSkin) {
-            button(key: "assets-toggle-folders", w: $Density.size.row_height, h: $Density.size.row_height, skin: TabChipSkin(active: folders_open), a11y_label: "Toggle folders") {
-                on click => set folders_open = !folders_open
+            button(key: "assets-toggle-folders", w: $Density.size.row_height, h: $Density.size.row_height, skin: TabChipSkin(active: len(assets_folders) > 1 ? !folders_toggled : folders_toggled), a11y_label: "Toggle folders") {
+                on click => set folders_toggled = !folders_toggled
                 Icon(glyph: $Icons.folder, size: $Density.size.icon_size, color: null, a11y: .decorative)
             }
             button(key: "assets-view", w: $Density.size.row_height, h: $Density.size.row_height, skin: ToolSkin(active: list_mode), a11y_label: list_mode ? "Grid view" : "List view") {
@@ -17,7 +17,7 @@ export component AssetsPane() {
             studio::Breadcrumb(items: assets_breadcrumbs, w: .fit) {
                 on select(key) => emit assets_breadcrumb(key)
             }
-            text(assets_selected_label, w: 1fr, truncate: true, font_size: $Studio.font.size_2xs, color: $Studio.text.secondary, selectable: false)
+            text(assets_selected_label, w: 1fr, max_lines: 1, truncate: true, font_size: $Studio.font.size_2xs, color: $Studio.text.secondary, selectable: false)
             text_input(
                 key: "assets-search",
                 w: clamp(110dp, 24%, 220dp),
@@ -44,8 +44,8 @@ export component AssetsPane() {
             }
         }
         row(w: .fill, h: 1fr, gap: 1px) {
-            if folders_open {
-                studio::StudioScrollArea(label: "Asset folders", w: 152dp, bg: $Studio.surface.frame, border_end_width: 1px, border_end_color: $Studio.border.subtle, h: .fill) {
+            if len(assets_folders) > 1 ? !folders_toggled : folders_toggled {
+                studio::StudioScrollArea(label: "Asset folders", w: clamp(112dp, 18%, 160dp), bg: $Studio.surface.frame, border_end_width: 1px, border_end_color: $Studio.border.subtle, h: .fill) {
                     fill viewport {
                         scroll_view(key: "assets-folders", w: 100%, h: 100%, axis: .y, overscroll: .contain,
                             focusable: false, a11y_label: "Asset folders") {
@@ -65,20 +65,21 @@ export component AssetsPane() {
                     }
                     button(skin: ToolSkin(), a11y_label: "Create Scene") {
                         on click => emit assets_create("scene")
-                        text("+ Scene", selectable: false)
+                        text("+ Scene", max_lines: 1, selectable: false)
                     }
                     button(skin: ToolSkin(), a11y_label: "Create Prefab") {
                         on click => emit assets_create("prefab")
-                        text("+ Prefab", selectable: false)
+                        text("+ Prefab", max_lines: 1, selectable: false)
                     }
                     button(skin: ToolSkin(), a11y_label: "Create Folder") {
                         on click => emit assets_create("folder")
-                        text("+ Folder", selectable: false)
+                        text("+ Folder", max_lines: 1, selectable: false)
                     }
+                    AssetSelectionActions()
                 }
                 if assets_back || assets_more {
                     row(skin: SubBarSkin) {
-                        text(assets_delivery_summary, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
+                        text(assets_delivery_summary, w: 1fr, max_lines: 1, truncate: true, font_numeric: .tabular, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
                         if assets_back {
                             button(key: "assets-prev", skin: ActionButtonSkin(), a11y_label: "Previous asset page") {
                                 on click => emit assets_page("back")
@@ -119,8 +120,8 @@ component FolderTree() {
                 row(w: .fill, gap: 4dp, align_y: .center) {
                     frame(w: 7dp * folder.depth, hit: .none)
                     Icon(glyph: folder.active ? $Icons.folder_open : $Icons.folder, size: $Density.size.icon_size, color: null, a11y: .decorative)
-                    text(folder.label, w: 1fr, truncate: true, selectable: false)
-                    text(f"{folder.count}", font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                    text(folder.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
+                    text(f"{folder.count}", font_size: $Studio.font.size_2xs, font_numeric: .tabular, max_lines: 1, color: $Studio.text.muted, selectable: false)
                 }
             }
         }
@@ -130,19 +131,19 @@ component FolderTree() {
 component AssetListPage() {
     col(w: .fill, h: .fit, gap: 1dp, pad: 4dp) {
         row(w: .fill, h: $Density.size.row_height, gap: $Density.size.section_spacing, pad_x: 6dp, align_y: .center) {
-            button(w: 2fr, skin: ToolSkin(active: assets_sort == "label"), a11y_label: "Sort by Name") {
+            button(w: 2fr, skin: ToolSkin(active: assets_sort == "label"), align_x: .start, pad_x: 4dp, a11y_label: "Sort by Name") {
                 on click => emit assets_sort_by("label")
                 text(assets_sort == "label" ? (assets_descending ? "Name ↓" : "Name ↑") : "Name", max_lines: 1, selectable: false)
             }
-            button(w: 88dp, skin: ToolSkin(active: assets_sort == "kind"), a11y_label: "Sort by Type") {
+            button(w: 88dp, skin: ToolSkin(active: assets_sort == "kind"), align_x: .start, pad_x: 4dp, a11y_label: "Sort by Type") {
                 on click => emit assets_sort_by("kind")
                 text(assets_sort == "kind" ? (assets_descending ? "Type ↓" : "Type ↑") : "Type", max_lines: 1, selectable: false)
             }
-            button(w: 104dp, skin: ToolSkin(active: assets_sort == "dimensions"), a11y_label: "Sort by Details") {
+            button(w: 104dp, skin: ToolSkin(active: assets_sort == "dimensions"), align_x: .start, pad_x: 4dp, a11y_label: "Sort by Details") {
                 on click => emit assets_sort_by("dimensions")
                 text(assets_sort == "dimensions" ? (assets_descending ? "Details ↓" : "Details ↑") : "Details", max_lines: 1, selectable: false)
             }
-            button(w: 3fr, skin: ToolSkin(active: assets_sort == "path"), a11y_label: "Sort by Path") {
+            button(w: 3fr, skin: ToolSkin(active: assets_sort == "path"), align_x: .start, pad_x: 4dp, a11y_label: "Sort by Path") {
                 on click => emit assets_sort_by("path")
                 text(assets_sort == "path" ? (assets_descending ? "Path ↓" : "Path ↑") : "Path", max_lines: 1, selectable: false)
             }
@@ -153,10 +154,10 @@ component AssetListPage() {
                 draggable: true, drag_kind: assets_drag_kind, drag_handle: asset.id, drag_preview: "self") {
                 on click => emit assets_select(asset.id)
                 row(w: .fill, h: .fill, align_y: .center, gap: $Density.size.section_spacing, hit: .none) {
-                    text(asset.name, w: 2fr, truncate: true, selectable: false)
-                    text(asset.kind, w: 88dp, truncate: true, color: $Studio.accent.text, selectable: false)
-                    text(asset.dimensions, w: 104dp, truncate: true, font_numeric: .tabular, selectable: false)
-                    text(asset.path, w: 3fr, truncate: true, color: $Studio.text.secondary, selectable: false)
+                    text(asset.name, w: 2fr, max_lines: 1, truncate: true, selectable: false)
+                    text(asset.kind, w: 88dp, max_lines: 1, truncate: true, color: $Studio.accent.text, selectable: false)
+                    text(asset.dimensions, w: 104dp, max_lines: 1, truncate: true, font_numeric: .tabular, selectable: false)
+                    text(asset.path, w: 3fr, max_lines: 1, truncate: true, color: $Studio.text.secondary, selectable: false)
                 }
             }
         }

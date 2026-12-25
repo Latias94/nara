@@ -3,28 +3,30 @@ component EntityAction(id: RowKey, label: String, shortcut: String = "", destruc
     event select()
     row(w: .fill, h: $Density.size.row_height, skin: ListRowSkin(selected: false), item_key: id, a11y_label: label, close_on_select: true) {
         on select => emit self::select()
-        text(label, w: 1fr, truncate: true, color: destructive ? $Studio.status.danger : $Studio.text.primary, font_size: $Studio.font.size_sm, selectable: false)
+        text(label, w: 1fr, max_lines: 1, truncate: true, color: destructive ? $Studio.status.danger : $Studio.text.primary, font_size: $Studio.font.size_sm, selectable: false)
         text(shortcut, color: $Studio.text.muted, font_size: $Studio.font.size_2xs, max_lines: 1, selectable: false)
     }
 }
 
 component EntityContextMenu(inout open: Bool) wraps headless::ContextMenu {
     col(open <=>? open, placement_point: (context_x, context_y)) {
-        scroll_view(key: "context_panel", w: min(context_width * 1dp, 100vw), h: min(context_height * 1dp, 100vh), skin: ModalCardSkin, pad: $Density.size.popup_padding, axis: .y, overscroll: .contain, focusable: false) as part content {
+        col(key: "context_panel", w: min(context_width * 1dp, 100vw), h: min(context_height * 1dp, 100vh), skin: MenuPopupSkin, pad: $Density.size.popup_padding, gap: 0dp) as part content {
             on dismiss => set open = false
-            col(w: .fill, h: .fit) {
-                for entry in [
-                    { id: 4u64, label: "Create Entity", shortcut: "" },
-                    { id: 33u64, label: "Create Child Entity", shortcut: "" },
-                    { id: 34u64, label: "Duplicate", shortcut: window_macos ? "⌘D" : "Ctrl+D" },
-                    { id: 35u64, label: "Rename", shortcut: "F2" },
-                    { id: 36u64, label: "Unparent", shortcut: "" },
-                    { id: 37u64, label: "Parent to Previous Sibling", shortcut: "" },
-                    { id: 6u64, label: "Frame Selection", shortcut: "F" },
-                    { id: 5u64, label: "Delete", shortcut: "Delete" },
-                ] key entry.id {
-                    EntityAction(id: entry.id, label: entry.label, shortcut: entry.shortcut, destructive: entry.id == 5u64) {
-                        on select => { set open = false; emit editor_menu_command(entry.id) }
+            scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
+                col(w: .fill, h: .fit) {
+                    for entry in [
+                        { id: 4u64, label: "Create Entity", shortcut: "" },
+                        { id: 33u64, label: "Create Child Entity", shortcut: "" },
+                        { id: 34u64, label: "Duplicate", shortcut: window_macos ? "⌘D" : "Ctrl+D" },
+                        { id: 35u64, label: "Rename", shortcut: "F2" },
+                        { id: 36u64, label: "Unparent", shortcut: "" },
+                        { id: 37u64, label: "Parent to Previous Sibling", shortcut: "" },
+                        { id: 6u64, label: "Frame Selection", shortcut: "F" },
+                        { id: 5u64, label: "Delete", shortcut: "Delete" },
+                    ] key entry.id {
+                        EntityAction(id: entry.id, label: entry.label, shortcut: entry.shortcut, destructive: entry.id == 5u64) {
+                            on select => { set open = false; emit editor_menu_command(entry.id) }
+                        }
                     }
                 }
             }
@@ -98,7 +100,7 @@ export component HierarchyPane() {
         }
         if hierarchy_back || hierarchy_more {
             row(skin: SubBarSkin) {
-                text(hierarchy_summary, key: "hierarchy-count", truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
+                text(hierarchy_summary, key: "hierarchy-count", max_lines: 1, truncate: true, font_numeric: .tabular, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
                 spacer(1fr)
                 if hierarchy_back {
                     button(key: "hierarchy-prev", skin: ActionButtonSkin(), a11y_label: "Previous page") {
@@ -167,15 +169,15 @@ component RemoteEntities() {
                     frame(w: 1dp * entity.indent_px, hit: .none)
                     Icon(glyph: $Icons.keyframe, size: $Density.size.icon_size, color: $Studio.accent.text, a11y: .decorative)
                     col(w: 1fr, gap: 2dp, hit: .none) {
-                        text(entity.label, w: .fill, truncate: true, selectable: false)
+                        text(entity.label, w: .fill, max_lines: 1, truncate: true, selectable: false)
                         if entity.summary != "" {
-                            text(entity.summary, w: .fill, truncate: true, color: $Studio.text.secondary,
+                            text(entity.summary, w: .fill, max_lines: 1, truncate: true, font_numeric: .tabular, color: $Studio.text.secondary,
                                 font_size: $Studio.font.size_sm, selectable: false)
                         }
                     }
                     if entity.badge != "" {
                         text(entity.badge, pad_x: 5dp, radius: $Studio.radius.xs, bg: $Studio.accent.subtle,
-                            font_size: $Studio.font.size_2xs, color: $Studio.accent.text, selectable: false)
+                            font_size: $Studio.font.size_2xs, font_numeric: .tabular, max_lines: 1, color: $Studio.accent.text, selectable: false)
                     }
                 }
             }
@@ -197,9 +199,9 @@ component HierarchyPage() {
                     fill accessories {
                         if row_item.badge != "" && (100vw >= 250dp || row_item.badge != "Prefab") {
                             text(row_item.badge, pad_x: 3dp, radius: $Studio.radius.xs, bg: $Studio.accent.subtle,
-                                font_size: $Studio.font.size_2xs, color: $Studio.accent.text, selectable: false)
+                                font_size: $Studio.font.size_2xs, font_numeric: .tabular, max_lines: 1, color: $Studio.accent.text, selectable: false)
                         }
-                        frame(w: 44dp, hit: .none)
+                        frame(w: 48dp, hit: .none)
                     }
                 }
                 // OutlinerRow owns its disclosure and consumes hits on its body.
@@ -220,11 +222,11 @@ component HierarchyPage() {
                             if !row_item.locked && !row_item.hidden { emit hierarchy_context() }
                         }
                     }
-                    button(key: "entity-visibility", skin: ToolSkin(active: row_item.hidden), w: 22dp, h: $Density.size.field_height, pad: 2dp, a11y_label: row_item.hidden ? "Show entity" : "Hide entity") {
+                    button(key: "entity-visibility", skin: HierarchyToggleSkin(active: row_item.hidden, warn: false, selected: row_item.selected), a11y_label: row_item.hidden ? "Show entity" : "Hide entity") {
                         on click => emit hierarchy_visibility(row_item.id)
                         NamedIcon(name: row_item.hidden ? "nara.eye_off" : "nara.eye", size: $Density.size.icon_size, color: null, a11y: .decorative)
                     }
-                    button(key: "entity-lock", skin: ToolSkin(active: row_item.locked), w: 22dp, h: $Density.size.field_height, pad: 2dp, a11y_label: row_item.locked ? "Unlock entity" : "Lock entity") {
+                    button(key: "entity-lock", skin: HierarchyToggleSkin(active: row_item.locked, warn: true, selected: row_item.selected), a11y_label: row_item.locked ? "Unlock entity" : "Lock entity") {
                         on click => emit hierarchy_lock(row_item.id)
                         NamedIcon(name: row_item.locked ? "nara.lock" : "nara.unlock", size: $Density.size.icon_size, color: null, a11y: .decorative)
                     }
