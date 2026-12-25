@@ -10,6 +10,8 @@ fn webgpu_core_weighted_oit() {
         builtin::PBR_NO_CLOUD(),
         builtin::PBR_LEAN(),
         builtin::PBR_LEAN_NO_CLOUD(),
+        builtin::MTOON(),
+        builtin::MTOON_NO_CLOUD(),
     ] {
         let (prefix, source) =
             crate::replay::append_source(stock, "nara_surface_", builtin::oit_material());
@@ -230,5 +232,254 @@ fn pcss_and_triplanar_lower_in_both_stock_pbr_tiers_without_extra_bindings() {
                 .iter()
                 .all(|(_, var)| var.binding.as_ref().is_none_or(|b| b.group < 4))
         );
+    }
+}
+
+#[test]
+fn webgpu_core_mtoon_binding_budget() {
+    use core::mem::offset_of;
+    use naga::{ShaderStage, TypeInner, valid};
+
+    use crate::{MTOON_PARAMS_SIZE, MToonParams, stock_shader_digest};
+
+    const FRAGMENT_TARGET: [u32; 5] = [14, 10, 7, 2, 4];
+
+    assert_eq!(
+        stock_shader_digest(MaterialLayoutTier::MToon),
+        *blake3::hash(builtin::MTOON().as_bytes()).as_bytes()
+    );
+    assert!(
+        compile_material_3d(
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
+            None,
+            Material3dOptions {
+                tier: MaterialLayoutTier::MToon,
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+
+    let variants = [
+        ("MTOON", builtin::MTOON(), true, false),
+        ("MTOON_NO_CLOUD", builtin::MTOON_NO_CLOUD(), false, false),
+        ("MTOON_OUTLINE", builtin::MTOON_OUTLINE(), true, true),
+        (
+            "MTOON_OUTLINE_NO_CLOUD",
+            builtin::MTOON_OUTLINE_NO_CLOUD(),
+            false,
+            true,
+        ),
+    ];
+
+    for (name, source, cloud, outline) in variants {
+        let entries = assert_webgpu_core(name, source, false);
+        assert!(entries.iter().any(|(id, _)| id.ends_with("/vs_mesh")));
+        assert!(entries.iter().any(|(id, _)| id.ends_with("/fs_opaque")));
+        assert!(entries.iter().any(|(id, _)| id.ends_with("/fs_mask")));
+        assert!(entries.iter().any(|(id, _)| id.ends_with("/fs_blend")));
+
+        for (entry, counts) in &entries {
+            eprintln!("{entry} {counts:?}");
+            if entry.contains("/fs_") {
+                assert!(
+                    counts
+                        .iter()
+                        .zip(FRAGMENT_TARGET)
+                        .all(|(&used, max)| used <= max),
+                    "{entry}: {counts:?} exceeds MToon fragment target {FRAGMENT_TARGET:?}"
+                );
+            }
+        }
+
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let validated =
+            valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all())
+                .validate(&module)
+                .unwrap();
+
+        // Verify exact Group 2 stage isolation: 0..=15 fragment only, 16..=17 vertex only, 18 uniform.
+        let mut saw_vs_mesh = false;
+        let mut saw_fs_opaque = false;
+        for (index, entry) in module.entry_points.iter().enumerate() {
+            let info = validated.get_entry_point(index);
+            let mut g2: Vec<u32> = module
+                .global_variables
+                .iter()
+                .filter_map(|(handle, var)| {
+                    let binding = var.binding.as_ref()?;
+                    (binding.group == 2 && !info[handle].is_empty()).then_some(binding.binding)
+                })
+                .collect();
+            g2.sort_unstable();
+
+            if entry.stage == ShaderStage::Fragment {
+                assert!(
+                    !g2.contains(&16) && !g2.contains(&17),
+                    "{name}/{} must not bind vertex-only outline_width slots 16..=17 in fragment stage: {g2:?}",
+                    entry.name
+                );
+            }
+            if entry.name == "vs_mesh" {
+                saw_vs_mesh = true;
+                if outline {
+                    assert_eq!(g2, [16, 17, 18], "{name}/vs_mesh group 2 bindings");
+                } else {
+                    assert!(g2.is_empty(), "{name}/vs_mesh group 2 bindings: {g2:?}");
+                }
+            }
+            if entry.name == "fs_opaque" {
+                saw_fs_opaque = true;
+                let expected: Vec<u32> = (0..=15).chain([18]).collect();
+                assert_eq!(g2, expected, "{name}/fs_opaque group 2 bindings");
+                let has_cloud = module.global_variables.iter().any(|(handle, var)| {
+                    var.binding
+                        .as_ref()
+                        .is_some_and(|b| b.group == 0 && b.binding == crate::CLOUD_SHADOW_BINDING)
+                        && !info[handle].is_empty()
+                });
+                assert_eq!(has_cloud, cloud, "{name}/fs_opaque cloud_shadow presence");
+            }
+        }
+        assert!(saw_vs_mesh && saw_fs_opaque, "{name}");
+
+        // Verify WGSL MToonParams struct span and every member offset against Rust MToonParams.
+        let mtoon_ty = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("MToonParams"))
+            .expect("MToonParams struct present in WGSL")
+            .1;
+        let TypeInner::Struct { span, ref members } = mtoon_ty.inner else {
+            panic!("MToonParams must be a WGSL struct");
+        };
+        assert_eq!(span as usize, MTOON_PARAMS_SIZE);
+        let expected_offsets = [
+            ("base_color", offset_of!(MToonParams, base_color)),
+            (
+                "shade_color_shift",
+                offset_of!(MToonParams, shade_color_shift),
+            ),
+            ("shading_params", offset_of!(MToonParams, shading_params)),
+            ("emissive_normal", offset_of!(MToonParams, emissive_normal)),
+            ("matcap_color", offset_of!(MToonParams, matcap_color)),
+            ("rim_color_power", offset_of!(MToonParams, rim_color_power)),
+            (
+                "rim_outline_params",
+                offset_of!(MToonParams, rim_outline_params),
+            ),
+            ("outline_color", offset_of!(MToonParams, outline_color)),
+            ("uv_animation", offset_of!(MToonParams, uv_animation)),
+            ("flags", offset_of!(MToonParams, flags)),
+            ("uv_offset_scale", offset_of!(MToonParams, uv_offset_scale)),
+            ("uv_rotations", offset_of!(MToonParams, uv_rotations)),
+        ];
+        assert_eq!(members.len(), expected_offsets.len());
+        for (member, (field, expected_offset)) in members.iter().zip(expected_offsets) {
+            assert_eq!(member.name.as_deref(), Some(field));
+            assert_eq!(
+                member.offset as usize, expected_offset,
+                "{name} MToonParams.{field} offset mismatch"
+            );
+        }
+    }
+
+    // Verify MToonParams::to_bytes matches the #[repr(C)] layout cleanly.
+    let params = MToonParams::default();
+    let bytes = params.to_bytes();
+    assert_eq!(bytes.len(), MTOON_PARAMS_SIZE);
+    assert_eq!(
+        &bytes[..16],
+        &[1.0_f32; 4]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()[..]
+    );
+}
+
+#[test]
+fn webgpu_core_mtoon_replay_extensions_compose_within_budget() {
+    const FRAGMENT_TARGET: [u32; 5] = [14, 10, 7, 2, 4];
+
+    // Verify MTOON + oit_material() stays strictly within MToon's fragment target [14, 10, 7, 2, 4].
+    for (name, stock) in [
+        ("MTOON_OIT", builtin::MTOON()),
+        ("MTOON_NO_CLOUD_OIT", builtin::MTOON_NO_CLOUD()),
+    ] {
+        let (prefix, source) =
+            crate::replay::append_source(stock, "nara_surface_", builtin::oit_material());
+        let entries = assert_webgpu_core(name, &source, false);
+        for suffix in ["fs_blend", "fs_blend_lod"] {
+            let id = format!("{name}/{prefix}{suffix}");
+            let (_, counts) = entries
+                .iter()
+                .find(|(entry, _)| entry == &id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            eprintln!("{id} {counts:?}");
+            assert!(
+                counts
+                    .iter()
+                    .zip(FRAGMENT_TARGET)
+                    .all(|(&used, max)| used <= max),
+                "{id}: {counts:?} exceeds MToon fragment target {FRAGMENT_TARGET:?}"
+            );
+        }
+    }
+
+    // Verify MTOON exposes the exact shared pass replay ABI required by transparent, normal,
+    // opaque MRT, and motion mask extensions in nara_render_3d without depending on SurfaceData.
+    const REPLAY_ABI_PROBE: &str = "
+        struct nara_surface_MrtProbe {
+            @location(0) color: vec4f,
+            @location(1) normal: vec4f,
+        };
+        @fragment
+        fn nara_surface_fs_transparent_probe(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+            let g = material_gradients(input);
+            clip_lod(input);
+            return nara_blend_output(input, blended_color(input, front, g));
+        }
+        @fragment
+        fn nara_surface_fs_mrt_probe(input: Varyings, @builtin(front_facing) front: bool) -> nara_surface_MrtProbe {
+            let g = material_gradients(input);
+            let draw = draws[input.draw_index];
+            let surface_index = draw.surface_index;
+            let mapped = material_varyings(input, surface_index, g, front);
+            let surface = material_surface(mapped, input.uv, surface_index, g, front);
+            clip_alpha(surface);
+            let shaded = shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u);
+            return nara_surface_MrtProbe(vec4f(shaded, 1.0), vec4f(surface.world_normal, 1.0));
+        }
+        @fragment
+        fn nara_surface_fs_motion_mask_probe(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec2f {
+            clip_alpha(coverage_surface(input, front));
+            clip_lod(input);
+            return vec2f(0.0);
+        }
+    ";
+    for (name, stock) in [
+        ("MTOON_REPLAY", builtin::MTOON()),
+        ("MTOON_NO_CLOUD_REPLAY", builtin::MTOON_NO_CLOUD()),
+    ] {
+        let (_, source) = crate::replay::append_source(stock, "nara_surface_", REPLAY_ABI_PROBE);
+        let entries = assert_webgpu_core(name, &source, false);
+        for suffix in [
+            "nara_surface_fs_transparent_probe",
+            "nara_surface_fs_mrt_probe",
+            "nara_surface_fs_motion_mask_probe",
+        ] {
+            let id = format!("{name}/{suffix}");
+            let (_, counts) = entries
+                .iter()
+                .find(|(entry, _)| entry == &id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert!(
+                counts
+                    .iter()
+                    .zip(FRAGMENT_TARGET)
+                    .all(|(&used, max)| used <= max),
+                "{id}: {counts:?} exceeds MToon fragment target {FRAGMENT_TARGET:?}"
+            );
+        }
     }
 }
