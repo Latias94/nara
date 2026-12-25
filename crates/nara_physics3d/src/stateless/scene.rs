@@ -94,17 +94,13 @@ impl StaticCollisionScene {
                 StaticSceneInner3d::Rapier(RapierStaticScene3d::build(colliders)?)
             }
             #[cfg(not(feature = "rapier"))]
-            PhysicsBackend::Rapier => panic!(
-                "PhysicsBackend::Rapier is not compiled into nara_physics3d; enable the `rapier` feature"
-            ),
+            PhysicsBackend::Rapier => return Err(CollisionError::BackendUnavailable(backend)),
             #[cfg(feature = "baryx")]
             PhysicsBackend::Baryx => {
                 StaticSceneInner3d::Baryx(BaryxStaticScene3d::build(colliders)?)
             }
             #[cfg(not(feature = "baryx"))]
-            PhysicsBackend::Baryx => panic!(
-                "PhysicsBackend::Baryx is not compiled into nara_physics3d; enable the `baryx` feature"
-            ),
+            PhysicsBackend::Baryx => return Err(CollisionError::BackendUnavailable(backend)),
         };
         Ok(Self { inner })
     }

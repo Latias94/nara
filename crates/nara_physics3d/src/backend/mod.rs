@@ -37,21 +37,21 @@ impl Default for WorldInner3d {
 }
 
 impl WorldInner3d {
-    pub(crate) fn new(backend: PhysicsBackend) -> Self {
+    pub(crate) fn try_new(backend: PhysicsBackend) -> Result<Self, PhysicsError3d> {
         match backend {
             #[cfg(feature = "rapier")]
-            PhysicsBackend::Rapier => Self::Rapier(rapier::RapierWorld3d::default()),
+            PhysicsBackend::Rapier => Ok(Self::Rapier(rapier::RapierWorld3d::default())),
             #[cfg(not(feature = "rapier"))]
-            PhysicsBackend::Rapier => panic!(
-                "PhysicsBackend::Rapier is not compiled into nara_physics3d; enable the `rapier` feature"
-            ),
+            PhysicsBackend::Rapier => Err(PhysicsError3d::BackendUnavailable(backend)),
             #[cfg(feature = "baryx")]
-            PhysicsBackend::Baryx => Self::Baryx(baryx::BaryxWorld3d::default()),
+            PhysicsBackend::Baryx => Ok(Self::Baryx(baryx::BaryxWorld3d::default())),
             #[cfg(not(feature = "baryx"))]
-            PhysicsBackend::Baryx => panic!(
-                "PhysicsBackend::Baryx is not compiled into nara_physics3d; enable the `baryx` feature"
-            ),
+            PhysicsBackend::Baryx => Err(PhysicsError3d::BackendUnavailable(backend)),
         }
+    }
+
+    pub(crate) fn new(backend: PhysicsBackend) -> Self {
+        Self::try_new(backend).unwrap_or_else(|error| panic!("{error}"))
     }
 
     pub(crate) fn backend(&self) -> PhysicsBackend {

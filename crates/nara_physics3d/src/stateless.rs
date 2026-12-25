@@ -11,7 +11,7 @@ use nara_core::{Affine3A, Quat, Vec3};
 use nara_scene::components::MeshCollider3d;
 use thiserror::Error;
 
-use crate::{Collider3d, CompoundCollider3d, PhysicsError3d, PhysicsPose3d};
+use crate::{Collider3d, CompoundCollider3d, PhysicsBackend, PhysicsError3d, PhysicsPose3d};
 #[cfg(feature = "rapier")]
 use crate::{collider::validate_shape_pose, scene_vector};
 
@@ -35,6 +35,13 @@ pub enum CollisionError {
     /// The ray hit cannot supply a finite surface point and normal.
     #[error("Ray hit on static collider {0} has unrepresentable surface geometry")]
     InvalidRayHit(StaticColliderId),
+    /// The requested physics backend feature is not compiled into `nara_physics3d`.
+    #[error("Physics backend {0:?} is not compiled into nara_physics3d")]
+    BackendUnavailable(PhysicsBackend),
+    /// The overlap query encountered a shape pair (such as concave-vs-concave) whose
+    /// intersection cannot be determined by the active backend.
+    #[error("Overlap query encountered an unsupported shape pair")]
+    UnsupportedShapePair,
     /// A shared physics shape, pose, or ray validation failed.
     #[error(transparent)]
     Physics(#[from] PhysicsError3d),

@@ -818,6 +818,11 @@ fn wheel_local_rotation(orientation: Quat, parent_scale: Vec3) -> Option<Quat> {
 }
 
 impl Support {
+    #[cfg(feature = "baryx")]
+    pub(crate) fn coupled_bodies(&self) -> Option<(Entity, Entity)> {
+        self.ground.map(|ground| (self.chassis, ground))
+    }
+
     pub(crate) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
         out.entity(self.chassis);
         out.option(self.ground, |o, entity| o.entity(entity));
