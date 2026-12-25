@@ -1,60 +1,74 @@
+#[cfg(feature = "rapier")]
 use std::{cmp::Reverse, collections::BTreeMap};
 
+#[cfg(feature = "rapier")]
 use nara_core::Vec3;
-use nara_ecs::{Entity, Messages, Query, Res, SystemParam};
+#[cfg(feature = "rapier")]
+use nara_ecs::Messages;
+use nara_ecs::{Entity, Query, Res, SystemParam};
+#[cfg(feature = "rapier")]
 use nara_physics::{
     AreaOverlaps, AreaProperty, FluidEffects, point_acceleration, submerged_fraction,
 };
+#[cfg(feature = "rapier")]
 use nara_scene::EntityOrderKey;
 use nara_scene::WorldOriginOffset3d;
+#[cfg(feature = "rapier")]
 use rapier3d::{
     math::Pose,
-    parry::query::intersection_test,
+    parry::{bounding_volume::Aabb, query::intersection_test},
     prelude::{
         Collider, ColliderHandle, PhysicsWorld, QueryFilter, RigidBody, RigidBodyHandle,
         RigidBodySet, Vector,
     },
 };
 
-use rapier3d::parry::bounding_volume::Aabb;
-
-use super::PhysicsWorld3d;
-use crate::{PhysicsArea3d, PhysicsAreaEvent3d, PhysicsError3d, native_vector, scene_vector};
+use crate::PhysicsArea3d;
+#[cfg(feature = "rapier")]
+use crate::{
+    PhysicsAreaEvent3d, PhysicsError3d,
+    backend::rapier::{RapierWorld3d, entity_order},
+    native_vector, scene_vector,
+};
 
 #[derive(SystemParam)]
 pub(crate) struct AreaInputs<'w, 's> {
-    areas: Query<'w, 's, (Entity, &'static PhysicsArea3d)>,
+    pub(crate) areas: Query<'w, 's, (Entity, &'static PhysicsArea3d)>,
     origin: Option<Res<'w, WorldOriginOffset3d>>,
 }
 
 impl AreaInputs<'_, '_> {
-    pub(super) fn origin_y(&self) -> f64 {
+    pub(crate) fn origin_y(&self) -> f64 {
         self.origin
             .as_deref()
             .map_or(0.0, |origin| origin.accumulated_offset[1])
     }
 }
 
+#[cfg(feature = "rapier")]
 #[derive(Default, Clone)]
-pub(super) struct AreaState {
+pub(crate) struct AreaState {
     overlaps: AreaOverlaps,
     applied: BTreeMap<Entity, BodyForces>,
     restore: Vec<(RigidBodyHandle, BodyForces)>,
-    pub(super) moved_colliders: Vec<ColliderHandle>,
-    pub(super) errors: BTreeMap<Entity, PhysicsError3d>,
+    pub(crate) moved_colliders: Vec<ColliderHandle>,
+    pub(crate) errors: BTreeMap<Entity, PhysicsError3d>,
 }
 
-pub(super) struct ActiveArea<'a> {
+#[cfg(feature = "rapier")]
+pub(crate) struct ActiveArea<'a> {
     entity: Entity,
     collider: ColliderHandle,
     settings: &'a PhysicsArea3d,
 }
 
+#[cfg(feature = "rapier")]
 type BodyAreas<'a> =
     BTreeMap<(EntityOrderKey, Entity), (Aabb, ColliderHandle, Vec<&'a ActiveArea<'a>>)>;
 
-impl PhysicsWorld3d {
-    pub(super) fn active_areas<'a>(&mut self, inputs: &'a AreaInputs) -> Vec<ActiveArea<'a>> {
+#[cfg(feature = "rapier")]
+impl RapierWorld3d {
+    pub(crate) fn active_areas<'a>(&mut self, inputs: &'a AreaInputs) -> Vec<ActiveArea<'a>> {
         self.areas.errors.clear();
         let mut areas = Vec::new();
         for (entity, settings) in &inputs.areas {
@@ -93,7 +107,7 @@ impl PhysicsWorld3d {
         areas
     }
 
-    pub(super) fn apply_areas(
+    pub(crate) fn apply_areas(
         &mut self,
         active: &[ActiveArea<'_>],
         origin_y: f64,
@@ -153,7 +167,7 @@ impl PhysicsWorld3d {
         self.areas.applied = applied;
     }
 
-    pub(super) fn finish_areas(
+    pub(crate) fn finish_areas(
         &mut self,
         active: &[ActiveArea<'_>],
         messages: &mut Messages<PhysicsAreaEvent3d>,
@@ -211,7 +225,7 @@ impl PhysicsWorld3d {
         }
         let entries = &self.bodies;
         let retired = &self.retired_order;
-        let order = |entity| super::entity_order(entries, retired, entity);
+        let order = |entity| entity_order(entries, retired, entity);
         self.areas.overlaps.finish_sample(
             |area, body| (order(area), order(body)),
             |area, body, entered| {
@@ -226,6 +240,7 @@ impl PhysicsWorld3d {
 }
 
 // Before Rapier consumes the edits, the parent pose and local collider offset are current.
+#[cfg(feature = "rapier")]
 fn collider_pose(bodies: &RigidBodySet, collider: &Collider) -> Pose {
     match (collider.parent(), collider.position_wrt_parent()) {
         (Some(parent), Some(local)) => *bodies[parent].position() * *local,
@@ -233,6 +248,7 @@ fn collider_pose(bodies: &RigidBodySet, collider: &Collider) -> Pose {
     }
 }
 
+#[cfg(feature = "rapier")]
 impl AreaState {
     fn refresh_query_bounds(&mut self, native: &mut PhysicsWorld) {
         // Only newly inserted, reshaped, or repositioned dynamic colliders can be missing from
@@ -251,13 +267,14 @@ impl AreaState {
         }
     }
 
-    pub(super) fn restore_authored(&mut self, native: &mut PhysicsWorld) {
+    pub(crate) fn restore_authored(&mut self, native: &mut PhysicsWorld) {
         for (handle, authored) in self.restore.drain(..) {
             authored.write(&mut native.bodies[handle]);
         }
     }
 }
 
+#[cfg(feature = "rapier")]
 #[derive(Clone, Copy, PartialEq)]
 struct BodyForces {
     gravity_scale: f32,
@@ -266,6 +283,7 @@ struct BodyForces {
     force: Vector,
 }
 
+#[cfg(feature = "rapier")]
 impl BodyForces {
     fn read(body: &RigidBody) -> Self {
         Self {
@@ -294,6 +312,7 @@ impl BodyForces {
     }
 }
 
+#[cfg(feature = "rapier")]
 fn resolve_effects(
     native: &PhysicsWorld,
     body: &RigidBody,
@@ -393,8 +412,9 @@ fn resolve_effects(
     .then_some(effect)
 }
 
+#[cfg(feature = "rapier")]
 impl AreaState {
-    pub(super) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
+    pub(crate) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
         let mut overlaps: Vec<_> = self
             .overlaps
             .pairs()

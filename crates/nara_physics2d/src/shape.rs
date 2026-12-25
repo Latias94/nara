@@ -6,9 +6,12 @@ use nara_scene::{
     components::{ColliderGeometrySource, ColliderShapeSource, ColliderSource},
     spatial::Transform,
 };
+#[cfg(feature = "rapier")]
 use rapier2d::prelude::SharedShape;
 
-use crate::{PhysicsError2d, native_vector, positive_finite, validate_local_shape};
+use crate::PhysicsError2d;
+#[cfg(feature = "rapier")]
+use crate::{native_vector, positive_finite, validate_local_shape};
 
 /// One collision shape centered on its entity. Sizes are explicit scene units.
 ///
@@ -56,7 +59,7 @@ pub enum Collider2d {
 /// Later visual scale changes leave the runtime shape unchanged until rehydrated.
 ///
 /// Returns [`PhysicsError2d::InvalidCollider`] for collapsed or nonfinite scale, or
-/// dimensions that cannot produce a valid Rapier shape.
+/// dimensions that cannot produce a valid collision shape.
 pub fn resolve_authored_collider(
     source: &ColliderSource,
     transform: &Transform,
@@ -91,7 +94,7 @@ pub fn resolve_authored_shape(
         Shape::Polyline { vertices } => Collider2d::polyline(vertices),
         Shape::ConvexPolygon { vertices } => Collider2d::convex_polygon(vertices),
     };
-    shape.native_shape()?;
+    shape.validate()?;
     Ok(shape)
 }
 
@@ -144,11 +147,23 @@ impl Collider2d {
         }
     }
 
-    pub(super) fn is_line(&self) -> bool {
+    pub(crate) fn is_line(&self) -> bool {
         matches!(self, Self::Segment { .. } | Self::Polyline { .. })
     }
 
-    pub(super) fn native_shape(&self) -> Result<SharedShape, PhysicsError2d> {
+    pub(crate) fn validate(&self) -> Result<(), PhysicsError2d> {
+        #[cfg(feature = "rapier")]
+        {
+            self.native_shape().map(|_| ())
+        }
+        #[cfg(all(not(feature = "rapier"), feature = "baryx"))]
+        {
+            crate::backend::baryx::BaryxShape2d::from_collider(self).map(|_| ())
+        }
+    }
+
+    #[cfg(feature = "rapier")]
+    pub(crate) fn native_shape(&self) -> Result<SharedShape, PhysicsError2d> {
         let valid_edge = |a: Vec2, b: Vec2| positive_finite((b - a).length_squared());
         let shape = match self {
             Self::Box { half_extents }
@@ -194,6 +209,7 @@ impl Collider2d {
     }
 }
 
+#[cfg(feature = "rapier")]
 fn has_nondegenerate_triangle(points: &[Vec2]) -> bool {
     let Some((&first, rest)) = points.split_first() else {
         return false;

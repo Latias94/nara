@@ -3,12 +3,12 @@ use std::sync::{Arc, OnceLock};
 use nara_core::Vec2;
 use nara_ecs::Component;
 use nara_scene::spatial::Transform;
+#[cfg(feature = "rapier")]
 use rapier2d::{math::Pose, prelude::SharedShape};
 
-use crate::{
-    Collider2d, PhysicsError2d, PhysicsPose2d, native_vector, validate_local_shape,
-    validate_shape_pose,
-};
+use crate::{Collider2d, PhysicsError2d, PhysicsPose2d, backend::CompoundCollider2dInner};
+#[cfg(feature = "rapier")]
+use crate::{native_vector, validate_local_shape, validate_shape_pose};
 
 /// One axis-aligned box in a compound collider's local space, in scene units.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,8 +46,8 @@ pub struct CompoundCollider2d {
     boxes: Arc<[CompoundBox2d]>,
     // Tilemap chunks only need the compact box slice until a caller requests parts.
     parts: OnceLock<Arc<[CompoundPart2d]>>,
-    pub(super) massless: bool,
-    pub(super) shape: SharedShape,
+    pub(crate) massless: bool,
+    pub(crate) inner: CompoundCollider2dInner,
 }
 
 impl CompoundCollider2d {
@@ -57,23 +57,40 @@ impl CompoundCollider2d {
         if boxes.is_empty() || u32::try_from(boxes.len()).is_err() {
             return Err(PhysicsError2d::InvalidCollider);
         }
-        let mut native = Vec::with_capacity(boxes.len());
-        for part in boxes.iter() {
-            let shape = Collider2d::Box {
-                half_extents: part.half_extents,
+        #[cfg(feature = "rapier")]
+        let rapier = {
+            let mut native = Vec::with_capacity(boxes.len());
+            for part in boxes.iter() {
+                let shape = Collider2d::Box {
+                    half_extents: part.half_extents,
+                }
+                .native_shape()?;
+                let pose = Pose::from_translation(native_vector(part.center));
+                validate_shape_pose(&shape, &pose)?;
+                native.push((pose, shape));
             }
-            .native_shape()?;
-            let pose = Pose::from_translation(native_vector(part.center));
-            validate_shape_pose(&shape, &pose)?;
-            native.push((pose, shape));
-        }
-        let shape = SharedShape::compound(native);
-        validate_local_shape(&shape)?;
+            let shape = SharedShape::compound(native);
+            validate_local_shape(&shape)?;
+            shape
+        };
+        #[cfg(not(feature = "rapier"))]
+        let derived_parts: Vec<CompoundPart2d> =
+            boxes.iter().copied().map(CompoundPart2d::from).collect();
+        #[cfg(feature = "rapier")]
+        let derived_parts: &[CompoundPart2d] = &[];
+        let inner = CompoundCollider2dInner::from_parts(
+            #[cfg(not(feature = "rapier"))]
+            &derived_parts,
+            #[cfg(feature = "rapier")]
+            derived_parts,
+            #[cfg(feature = "rapier")]
+            rapier,
+        )?;
         Ok(Self {
             boxes,
             parts: OnceLock::new(),
             massless: false,
-            shape,
+            inner,
         })
     }
 
@@ -96,38 +113,50 @@ impl CompoundCollider2d {
             })
             .collect::<Option<Arc<[_]>>>()
             .unwrap_or_default();
-        let mut native = Vec::with_capacity(parts.len());
         let mut massless = true;
         for part in parts.iter() {
-            let pose = part.pose.native()?;
-            let shape = part.shape.native_shape()?;
-            validate_shape_pose(&shape, &pose)?;
+            part.pose.validate()?;
             massless &= part.shape.is_line();
-            // Parry treats polylines as composites and forbids nested composites.
-            if let Some(line) = shape.as_polyline() {
-                for segment in line.segments() {
-                    let edge = SharedShape::new(segment);
-                    validate_shape_pose(&edge, &pose)?;
-                    native.push((pose, edge));
+        }
+        #[cfg(feature = "rapier")]
+        let rapier = {
+            let mut native = Vec::with_capacity(parts.len());
+            for part in parts.iter() {
+                let pose = part.pose.native()?;
+                let shape = part.shape.native_shape()?;
+                validate_shape_pose(&shape, &pose)?;
+                // Parry treats polylines as composites and forbids nested composites.
+                if let Some(line) = shape.as_polyline() {
+                    for segment in line.segments() {
+                        let edge = SharedShape::new(segment);
+                        validate_shape_pose(&edge, &pose)?;
+                        native.push((pose, edge));
+                    }
+                } else {
+                    native.push((pose, shape));
                 }
-            } else {
-                native.push((pose, shape));
             }
-        }
-        if u32::try_from(native.len()).is_err() {
-            return Err(PhysicsError2d::InvalidCollider);
-        }
-        let shape = SharedShape::compound(native);
-        if massless {
-            validate_shape_pose(&shape, &Pose::IDENTITY)?;
-        } else {
-            validate_local_shape(&shape)?;
-        }
+            if u32::try_from(native.len()).is_err() {
+                return Err(PhysicsError2d::InvalidCollider);
+            }
+            let shape = SharedShape::compound(native);
+            if massless {
+                validate_shape_pose(&shape, &Pose::IDENTITY)?;
+            } else {
+                validate_local_shape(&shape)?;
+            }
+            shape
+        };
+        let inner = CompoundCollider2dInner::from_parts(
+            &parts,
+            #[cfg(feature = "rapier")]
+            rapier,
+        )?;
         Ok(Self {
             parts: OnceLock::from(parts),
             boxes,
             massless,
-            shape,
+            inner,
         })
     }
 
@@ -150,13 +179,16 @@ impl CompoundCollider2d {
         &self.boxes
     }
 
-    pub(super) fn validate_world_edges(&self, world: &Pose) -> Result<(), PhysicsError2d> {
+    #[cfg(feature = "rapier")]
+    pub(crate) fn validate_world_edges(&self, world: &Pose) -> Result<(), PhysicsError2d> {
         if !self.boxes.is_empty() {
             return Ok(());
         }
-        // The aggregate bounds can remain valid after a short edge collapses.
-        // Native parts include each individual edge of an authored polyline.
-        let compound = self.shape.as_compound().expect("constructed compound");
+        let compound = self
+            .inner
+            .rapier
+            .as_compound()
+            .expect("constructed compound");
         for (local, part) in compound.shapes() {
             if part.as_segment().is_some() {
                 validate_shape_pose(part, &(*world * *local))?;

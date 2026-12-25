@@ -1,25 +1,30 @@
-use nara_ecs::{DetectChanges, Local, MessageCursor, Messages, Query, Ref, SystemParam};
+use nara_ecs::{Messages, Query, Ref, SystemParam};
 use nara_scene::spatial::{SpatialRoots, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
-use rapier2d::prelude::{
-    ActiveHooks, ContactModificationContext, ImpulseJointSet, PairFilterContext, PhysicsHooks,
-    SolverFlags,
-};
 
 use super::*;
-use crate::{ContactEvent2d, ExternalForceAtPoint2d, ImpactEvent2d};
+#[cfg(feature = "rapier")]
+use crate::OneWayPassThrough2d;
+use crate::{ContactEvent2d, ExternalForceAtPoint2d, ExternalImpulseAtPoint2d, ImpactEvent2d};
 
 #[derive(SystemParam)]
 pub(crate) struct RebaseInputs<'w, 's> {
-    transforms: Query<'w, 's, Ref<'static, Transform>>,
-    passes: Query<'w, 's, &'static OneWayPassThrough2d>,
-    forces: Query<'w, 's, (Entity, &'static mut ExternalForceAtPoint2d)>,
-    impulses: Query<'w, 's, (Entity, &'static mut ExternalImpulseAtPoint2d)>,
+    pub(crate) transforms: Query<'w, 's, Ref<'static, Transform>>,
+    #[cfg(feature = "rapier")]
+    pub(crate) passes: Query<'w, 's, &'static OneWayPassThrough2d>,
+    pub(crate) forces: Query<'w, 's, (Entity, &'static mut ExternalForceAtPoint2d)>,
+    pub(crate) impulses: Query<'w, 's, (Entity, &'static mut ExternalImpulseAtPoint2d)>,
 }
 
-fn rebase_order(physics: &PhysicsWorld2d) -> Vec<Entity> {
-    let mut entities: Vec<_> = physics.bodies.keys().copied().collect();
-    entities.sort_unstable_by_key(|&entity| (physics.body_order_key(entity), entity));
-    entities
+#[cfg(feature = "rapier")]
+#[derive(SystemParam)]
+pub(crate) struct RebaseScratch<'s> {
+    events: Local<'s, RapierEvents>,
+}
+
+#[cfg(not(feature = "rapier"))]
+#[derive(SystemParam)]
+pub(crate) struct RebaseScratch<'s> {
+    _marker: std::marker::PhantomData<&'s ()>,
 }
 
 pub(crate) fn rebase_physics(
@@ -28,196 +33,45 @@ pub(crate) fn rebase_physics(
     mut physics: ResMut<PhysicsWorld2d>,
     mut roots: SpatialRoots,
     mut inputs: RebaseInputs,
-    mut events: Local<RapierEvents>,
+    #[allow(unused_mut, unused_variables)] mut scratch: RebaseScratch,
     (mut contacts, mut impacts): (
         ResMut<Messages<ContactEvent2d>>,
         ResMut<Messages<ImpactEvent2d>>,
     ),
 ) {
-    let delta = -event.delta;
-    let translate = |entity, point: Vec2| {
-        poses
-            .translate_position(entity, point.extend(0.0), delta)
-            .truncate()
-    };
-    let translate_snapshot = |entity, snapshot: &mut Transform| {
-        snapshot.set_xy(translate(entity, snapshot.xy()));
-        snapshot.translation.z += delta.z;
-    };
-    let translate_contact = |first_entity, second_entity, point: Vec2| {
-        let first = translate(first_entity, point);
-        let second = translate(second_entity, point);
-        if first == second {
-            first
-        } else {
-            first * 0.5 + second * 0.5
+    match &mut physics.inner {
+        #[cfg(feature = "rapier")]
+        WorldInner2d::Rapier(world) => {
+            world.rebase_physics(
+                &event,
+                &poses,
+                &mut roots,
+                &mut inputs,
+                &mut scratch.events,
+                &mut contacts,
+                &mut impacts,
+            );
         }
-    };
-    let physics = &mut *physics;
-    for entity in rebase_order(physics) {
-        let Some(entry) = physics.bodies.get_mut(&entity) else {
-            continue;
-        };
-        if roots.contains(entity) {
-            translate_snapshot(entity, &mut entry.accepted);
-            if let Some(write) = &mut entry.written {
-                translate_snapshot(entity, &mut write.snapshot);
-                if let Ok(local) = inputs.transforms.get(entity)
-                    && *local == write.snapshot
-                {
-                    write.tick = local.last_changed();
-                }
-            }
-            entry.pose.previous.translation = translate(entity, entry.pose.previous.translation);
-            entry.pose.current.translation = translate(entity, entry.pose.current.translation);
-            entry.local_target.translation = translate(entity, entry.local_target.translation);
-            if let Some(visual) = &mut entry.pose.visual {
-                translate_snapshot(entity, visual);
-            }
-            if let Some(motor) = &mut entry.pose.character_target {
-                translate_snapshot(entity, &mut motor.before);
-                translate_snapshot(entity, &mut motor.written);
-                motor.target.translation = translate(entity, motor.target.translation);
-            }
-            if let Some(residual) = physics.posture_residuals.get_mut(&entity) {
-                let rounding = poses.root_translation_rounding(entity, event.delta);
-                for (axis, error) in residual.iter_mut().enumerate() {
-                    *error -= f64::from(rounding[axis]);
-                }
-            }
+        #[cfg(feature = "baryx")]
+        WorldInner2d::Baryx(world) => {
+            world.rebase_physics(
+                &event,
+                &poses,
+                &mut roots,
+                &mut inputs,
+                &mut contacts,
+                &mut impacts,
+            );
         }
-        if let Some(axes) = &mut entry.parent_axes {
-            axes.translation = translate(entity, axes.translation);
-        }
-        let body = &mut physics.native.bodies[entry.handle];
-        let mut current = *body.position();
-        let mut next = *body.next_position();
-        current.translation = native_vector(translate(entity, scene_vector(current.translation)));
-        next.translation = native_vector(translate(entity, scene_vector(next.translation)));
-        if current != *body.position() || next != *body.next_position() {
-            body.set_position(current, false);
-            if body.is_kinematic() && next != current {
-                let activation = *body.activation();
-                body.set_next_kinematic_position(next);
-                *body.activation_mut() = activation;
-            }
-        }
-    }
-    for pair in physics.active_contacts.values_mut() {
-        pair.point = translate_contact(pair.a, pair.b, pair.point);
-    }
-    for (pair, _) in &mut physics.pending_rebase_contacts {
-        pair.point = translate_contact(pair.a, pair.b, pair.point);
-    }
-    for contact in MessageCursor::default().read_mut(&mut contacts) {
-        contact.point = translate_contact(contact.a, contact.b, contact.point);
-    }
-    for impact in MessageCursor::default().read_mut(&mut impacts) {
-        impact.point = translate_contact(impact.a, impact.b, impact.point);
-    }
-    for (entity, mut force) in &mut inputs.forces {
-        let point = translate(entity, force.point);
-        if force.point != point {
-            force.point = point;
-        }
-    }
-    for (entity, mut impulse) in &mut inputs.impulses {
-        let point = translate(entity, impulse.point);
-        if impulse.point != point {
-            impulse.point = point;
-        }
-    }
-    physics
-        .one_way
-        .translate_origin(&physics.native.colliders, &poses, delta);
-    refresh_collisions(
-        &mut physics.native,
-        &physics.one_way,
-        &inputs.passes,
-        &events,
-    );
-    events.queue_rebase_contacts(physics);
-}
-
-fn refresh_collisions(
-    native: &mut PhysicsWorld,
-    one_way: &OneWayState,
-    passes: &Query<&OneWayPassThrough2d>,
-    events: &RapierEvents,
-) {
-    let scratch = one_way.clone();
-    let hooks = OneWayPhysicsHooks {
-        state: &scratch,
-        passes: &|entity| passes.get(entity).ok(),
-        dt: native.integration_parameters.dt,
-    };
-    if native.impulse_joints.is_empty() {
-        native.detect_collisions(&hooks, events.handler());
-        return;
-    }
-    let flags: Vec<_> = native
-        .colliders
-        .iter_mut()
-        .map(|(handle, collider)| {
-            let flags = collider.active_hooks();
-            collider.set_active_hooks(flags | ActiveHooks::FILTER_CONTACT_PAIRS);
-            (handle, flags)
-        })
-        .collect();
-    native.collision_pipeline.step(
-        native.integration_parameters.prediction_distance(),
-        &mut native.islands,
-        &mut native.broad_phase,
-        &mut native.narrow_phase,
-        &mut native.bodies,
-        &mut native.colliders,
-        &RebaseContactFilter {
-            joints: &native.impulse_joints,
-            hooks,
-        },
-        events.handler(),
-    );
-    for (handle, flags) in flags {
-        native.colliders[handle].set_active_hooks(flags);
-    }
-    let joint = native.impulse_joints.iter().next().map(|(id, _)| id);
-    if let Some(joint) = joint {
-        native.impulse_joints.get_mut(joint, false);
     }
 }
 
-struct RebaseContactFilter<'a> {
-    joints: &'a ImpulseJointSet,
-    hooks: OneWayPhysicsHooks<'a>,
-}
-
-impl PhysicsHooks for RebaseContactFilter<'_> {
-    fn filter_contact_pair(&self, pair: &PairFilterContext<'_>) -> Option<SolverFlags> {
-        let blocked = pair
-            .rigid_body1
-            .zip(pair.rigid_body2)
-            .is_some_and(|(a, b)| {
-                self.joints
-                    .joints_between(a, b)
-                    .any(|(_, joint)| !joint.data.contacts_enabled())
-            });
-        if blocked {
-            None
-        } else {
-            self.hooks.filter_contact_pair(pair)
-        }
-    }
-
-    fn modify_solver_contacts(&self, context: &mut ContactModificationContext<'_>) {
-        self.hooks.modify_solver_contacts(context);
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "rapier"))]
 mod tests {
     use super::*;
     use nara_app::{App, FixedTime};
     use nara_ecs::DetectChanges;
+    use nara_physics::PhysicsInterpolationSettings;
     use nara_scene::spatial::{
         FloatingOrigin3d, FloatingOriginSettings3d, SpatialPlugin, WorldOriginOffset3d,
     };
@@ -254,7 +108,8 @@ mod tests {
         let tick = world.resource::<FixedTime>().tick();
         {
             let mut physics = world.resource_mut::<PhysicsWorld2d>();
-            let entry = physics.bodies.get_mut(&entity).unwrap();
+            let rapier = physics.as_rapier_mut();
+            let entry = rapier.bodies.get_mut(&entity).unwrap();
             entry.pose.previous = PhysicsPose2d::from_transform(&previous);
             entry.pose.current = PhysicsPose2d::from_transform(&accepted);
             entry.pose.visual = Some(previous);
@@ -269,7 +124,7 @@ mod tests {
                 written: previous,
                 target: entry.pose.previous,
             });
-            physics.moving_bodies.push(entity);
+            rapier.moving_bodies.push(entity);
         }
         let mut settings = world.resource_mut::<FloatingOriginSettings3d>();
         settings.rebase_threshold = 0.5;
@@ -280,7 +135,7 @@ mod tests {
         assert_eq!(world.resource::<WorldOriginOffset3d>().last_delta.x, -1.0);
         assert_eq!(*world.get::<Transform>(entity).unwrap(), previous);
         let physics = world.resource::<PhysicsWorld2d>();
-        let entry = &physics.bodies[&entity];
+        let entry = &physics.as_rapier().bodies[&entity];
         assert_eq!(entry.accepted, accepted);
         assert_eq!(entry.written.unwrap().snapshot, accepted);
         assert_eq!(entry.written.unwrap().tick, stamp);
@@ -330,7 +185,6 @@ mod tests {
                     .id();
                 entities.push(entity);
             }
-            // The authored UUID suffix is the ordinal, independent of the allocator.
             if reverse {
                 entities.reverse();
             }
@@ -340,11 +194,12 @@ mod tests {
             let world = app.world_mut().unwrap();
             {
                 let mut physics = world.resource_mut::<PhysicsWorld2d>();
-                assert_eq!(rebase_order(&physics), entities);
-                let original = std::mem::take(&mut physics.bodies);
-                physics.bodies.reserve(128);
-                physics.bodies.extend(original);
-                assert_eq!(rebase_order(&physics), entities);
+                let rapier = physics.as_rapier_mut();
+                assert_eq!(rapier.rebase_order(), entities);
+                let original = std::mem::take(&mut rapier.bodies);
+                rapier.bodies.reserve(128);
+                rapier.bodies.extend(original);
+                assert_eq!(rapier.rebase_order(), entities);
             }
             let mut settings = world.resource_mut::<FloatingOriginSettings3d>();
             settings.rebase_threshold = 64.;

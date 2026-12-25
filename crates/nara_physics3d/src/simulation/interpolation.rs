@@ -6,20 +6,20 @@ use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::Transform;
 
 use super::PhysicsWorld3d;
-use crate::{PhysicsPose3d, Teleport3d, normalize_rotation};
+use crate::{PhysicsPose3d, Teleport3d, backend::WorldInner3d, normalize_rotation};
 
 #[derive(Clone)]
-pub(super) struct PreviousPhysicsPose3d {
-    pub(super) previous: PhysicsPose3d,
-    pub(super) current: PhysicsPose3d,
-    visual: Option<PhysicsPose3d>,
-    pub(super) character_target: Option<PhysicsPose3d>,
-    pub(super) snap: bool,
-    pub(super) tick: u64,
+pub(crate) struct PreviousPhysicsPose3d {
+    pub(crate) previous: PhysicsPose3d,
+    pub(crate) current: PhysicsPose3d,
+    pub(crate) visual: Option<PhysicsPose3d>,
+    pub(crate) character_target: Option<PhysicsPose3d>,
+    pub(crate) snap: bool,
+    pub(crate) tick: u64,
 }
 
 impl PreviousPhysicsPose3d {
-    pub(super) fn translate(&mut self, delta: Vec3) {
+    pub(crate) fn translate(&mut self, delta: Vec3) {
         self.previous.translation += delta;
         self.current.translation += delta;
         if let Some(visual) = &mut self.visual {
@@ -30,7 +30,7 @@ impl PreviousPhysicsPose3d {
         }
     }
 
-    pub(super) fn new(pose: PhysicsPose3d) -> Self {
+    pub(crate) fn new(pose: PhysicsPose3d) -> Self {
         Self {
             previous: pose,
             current: pose,
@@ -41,14 +41,19 @@ impl PreviousPhysicsPose3d {
         }
     }
 
-    pub(super) fn commit(&mut self, pose: PhysicsPose3d, tick: u64) -> bool {
+    pub(crate) fn commit(&mut self, pose: PhysicsPose3d, tick: u64) -> bool {
         let moved =
             nara_physics::commit_pose(&mut self.previous, &mut self.current, &mut self.snap, pose);
         self.tick = if moved { tick } else { 0 };
         moved
     }
 
-    fn sample(&self, mode: PhysicsInterpolation, alpha: f32, tick: u64) -> PhysicsPose3d {
+    pub(crate) fn sample(
+        &self,
+        mode: PhysicsInterpolation,
+        alpha: f32,
+        tick: u64,
+    ) -> PhysicsPose3d {
         let current = self.current;
         let previous = self.previous;
         if previous == current {
@@ -79,66 +84,135 @@ impl PhysicsPose3d {
     }
 }
 
+fn restore_entry(
+    world: &mut World,
+    entity: nara_ecs::Entity,
+    pose: &mut PreviousPhysicsPose3d,
+    transform_written: &mut Option<nara_ecs::bevy_ecs::change_detection::Tick>,
+    written: &mut Vec<nara_ecs::Entity>,
+) {
+    let (Some(visual), Ok(mut actor)) = (pose.visual.take(), world.get_entity_mut(entity)) else {
+        return;
+    };
+    if actor.contains::<Teleport3d>() {
+        return;
+    }
+    let Some(mut transform) = actor.get_mut::<Transform>() else {
+        return;
+    };
+    let local = PhysicsPose3d::from_transform(&transform);
+    let current = pose.current;
+    let authoritative = PhysicsPose3d::new(
+        Vec3::new(
+            if local.translation.x == visual.translation.x {
+                current.translation.x
+            } else {
+                local.translation.x
+            },
+            if local.translation.y == visual.translation.y {
+                current.translation.y
+            } else {
+                local.translation.y
+            },
+            if local.translation.z == visual.translation.z {
+                current.translation.z
+            } else {
+                local.translation.z
+            },
+        ),
+        if local.rotation == visual.rotation {
+            current.rotation
+        } else {
+            local.rotation
+        },
+    );
+    if authoritative != local {
+        authoritative.write_transform(&mut transform);
+        if local == visual {
+            *transform_written = Some(transform.last_changed());
+            written.push(entity);
+        }
+    }
+}
+
 /// Hand fixed-step gameplay the authoritative local transform. Preserve user writes made
 /// since the last render frame, including writes to visual scale and draw depth.
 pub(crate) fn restore_physics_transforms(world: &mut World) {
-    if world.resource::<PhysicsWorld3d>().visual_bodies.is_empty() {
+    let empty = match &world.resource::<PhysicsWorld3d>().inner {
+        #[cfg(feature = "rapier")]
+        WorldInner3d::Rapier(w) => w.visual_bodies.is_empty(),
+        #[cfg(feature = "baryx")]
+        WorldInner3d::Baryx(w) => w.visual_bodies.is_empty(),
+    };
+    if empty {
         return;
     }
-    world.resource_scope(|world, mut physics: Mut<PhysicsWorld3d>| {
-        let physics = &mut *physics;
-        for entity in physics.visual_bodies.drain(..) {
-            let Some(entry) = physics.bodies.get_mut(&entity) else {
-                continue;
-            };
-            // Direct access restores poses even if a disabling component hides the body
-            // from the simulation queries on this tick.
-            let (Some(visual), Ok(mut actor)) =
-                (entry.pose.visual.take(), world.get_entity_mut(entity))
-            else {
-                continue;
-            };
-            if actor.contains::<Teleport3d>() {
-                continue;
-            }
-            let Some(mut transform) = actor.get_mut::<Transform>() else {
-                continue;
-            };
-            let local = PhysicsPose3d::from_transform(&transform);
-            let current = entry.pose.current;
-            let authoritative = PhysicsPose3d::new(
-                Vec3::new(
-                    if local.translation.x == visual.translation.x {
-                        current.translation.x
-                    } else {
-                        local.translation.x
-                    },
-                    if local.translation.y == visual.translation.y {
-                        current.translation.y
-                    } else {
-                        local.translation.y
-                    },
-                    if local.translation.z == visual.translation.z {
-                        current.translation.z
-                    } else {
-                        local.translation.z
-                    },
-                ),
-                if local.rotation == visual.rotation {
-                    current.rotation
-                } else {
-                    local.rotation
-                },
-            );
-            if authoritative != local {
-                authoritative.write_transform(&mut transform);
-                if local == visual {
-                    entry.transform_written = Some(transform.last_changed());
-                    physics.written.push(entity);
+    world.resource_scope(
+        |world, mut physics: Mut<PhysicsWorld3d>| match &mut physics.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(w) => {
+                for entity in w.visual_bodies.drain(..) {
+                    let Some(entry) = w.bodies.get_mut(&entity) else {
+                        continue;
+                    };
+                    restore_entry(
+                        world,
+                        entity,
+                        &mut entry.pose,
+                        &mut entry.transform_written,
+                        &mut w.written,
+                    );
                 }
             }
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(w) => {
+                for entity in w.visual_bodies.drain(..) {
+                    let Some(entry) = w.bodies.get_mut(&entity) else {
+                        continue;
+                    };
+                    restore_entry(
+                        world,
+                        entity,
+                        &mut entry.pose,
+                        &mut entry.transform_written,
+                        &mut w.written,
+                    );
+                }
+            }
+        },
+    );
+}
+
+fn interpolate_entry(
+    entity: nara_ecs::Entity,
+    pose: &mut PreviousPhysicsPose3d,
+    transforms: &mut Query<(
+        &mut Transform,
+        Option<&PhysicsInterpolation>,
+        Has<Teleport3d>,
+    )>,
+    settings: &PhysicsInterpolationSettings,
+    alpha: f32,
+    tick: u64,
+    visual_bodies: &mut Vec<nara_ecs::Entity>,
+) {
+    if let Ok((mut transform, mode, teleported)) = transforms.get_mut(entity) {
+        let local = PhysicsPose3d::from_transform(&transform);
+        let last = pose.visual.unwrap_or(pose.current);
+        if teleported {
+            pose.visual = None;
+        } else if local == last {
+            let mode = mode.copied().unwrap_or(settings.default_mode);
+            let visual = pose.sample(mode, alpha, tick);
+            if visual != local {
+                visual.write_transform(&mut transform);
+            }
+            pose.visual = (visual != pose.current).then_some(visual);
         }
-    });
+    }
+    if pose.visual.is_some() {
+        visual_bodies.push(entity);
+    }
 }
 
 pub(crate) fn interpolate_physics_transforms(
@@ -152,30 +226,44 @@ pub(crate) fn interpolate_physics_transforms(
         Has<Teleport3d>,
     )>,
 ) {
-    let physics = &mut *physics;
-    physics.visual_bodies.clear();
-    for &entity in &physics.moving_bodies {
-        let Some(entry) = physics.bodies.get_mut(&entity) else {
-            continue;
-        };
-        if let Ok((mut transform, mode, teleported)) = transforms.get_mut(entity) {
-            let local = PhysicsPose3d::from_transform(&transform);
-            let last = entry.pose.visual.unwrap_or(entry.pose.current);
-            if teleported {
-                entry.pose.visual = None;
-            } else if local == last {
-                let mode = mode.copied().unwrap_or(settings.default_mode);
-                let visual = entry
-                    .pose
-                    .sample(mode, time.interpolation_alpha(), fixed.tick());
-                if visual != local {
-                    visual.write_transform(&mut transform);
-                }
-                entry.pose.visual = (visual != entry.pose.current).then_some(visual);
+    let alpha = time.interpolation_alpha();
+    let tick = fixed.tick();
+    match &mut physics.inner {
+        #[cfg(feature = "rapier")]
+        WorldInner3d::Rapier(w) => {
+            w.visual_bodies.clear();
+            for &entity in &w.moving_bodies {
+                let Some(entry) = w.bodies.get_mut(&entity) else {
+                    continue;
+                };
+                interpolate_entry(
+                    entity,
+                    &mut entry.pose,
+                    &mut transforms,
+                    &settings,
+                    alpha,
+                    tick,
+                    &mut w.visual_bodies,
+                );
             }
         }
-        if entry.pose.visual.is_some() {
-            physics.visual_bodies.push(entity);
+        #[cfg(feature = "baryx")]
+        WorldInner3d::Baryx(w) => {
+            w.visual_bodies.clear();
+            for &entity in &w.moving_bodies {
+                let Some(entry) = w.bodies.get_mut(&entity) else {
+                    continue;
+                };
+                interpolate_entry(
+                    entity,
+                    &mut entry.pose,
+                    &mut transforms,
+                    &settings,
+                    alpha,
+                    tick,
+                    &mut w.visual_bodies,
+                );
+            }
         }
     }
 }

@@ -1,12 +1,16 @@
+#[cfg(feature = "rapier")]
 use std::{
     collections::{BTreeMap, BTreeSet},
     f32::consts::FRAC_1_SQRT_2,
     sync::{Mutex, PoisonError},
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rapier"))]
 use nara_core::Vec2;
-use nara_ecs::{Component, Entity, bevy_ecs::entity::Entities};
+#[cfg(feature = "rapier")]
+use nara_ecs::bevy_ecs::entity::Entities;
+use nara_ecs::{Component, Entity};
+#[cfg(feature = "rapier")]
 use rapier2d::{
     math::{Pose, Vector},
     parry::bounding_volume::{Aabb, BoundingVolume},
@@ -14,15 +18,23 @@ use rapier2d::{
     prelude::{Collider, ColliderHandle, RigidBodyType, Shape},
 };
 
-use crate::{OneWayCollider2d, PhysicsError2d, PhysicsWorld2d, native_vector, nonnegative_finite};
+#[cfg(feature = "rapier")]
+use crate::{
+    OneWayCollider2d, PhysicsError2d, backend::rapier::RapierWorld2d, native_vector,
+    nonnegative_finite,
+};
 
+#[cfg(feature = "rapier")]
 mod solver;
 
-pub(super) use solver::OneWayPhysicsHooks;
+#[cfg(feature = "rapier")]
+pub(crate) use solver::OneWayPhysicsHooks;
+#[cfg(feature = "rapier")]
 use solver::{ColliderSweep, cast_motion, intersects_parts, with_part};
 
+#[cfg(feature = "rapier")]
 impl OneWayCollider2d {
-    pub(super) fn surface(self) -> Result<OneWaySurface, PhysicsError2d> {
+    pub(crate) fn surface(self) -> Result<OneWaySurface, PhysicsError2d> {
         let scale = self.normal.abs().max_element();
         if !self.normal.is_finite() || scale == 0.0 || !nonnegative_finite(self.surface_tolerance) {
             return Err(PhysicsError2d::InvalidOneWayCollider);
@@ -45,569 +57,585 @@ pub struct OneWayPassThrough2d {
 }
 
 impl OneWayPassThrough2d {
-    pub(super) fn ignores(&self, platform: Entity) -> bool {
+    pub(crate) fn ignores(&self, platform: Entity) -> bool {
         (self.remaining_seconds.is_finite() && self.remaining_seconds > 0.0)
             || self.ignored_platforms.contains(&platform)
     }
 
-    pub(super) fn requested(&self) -> bool {
+    pub(crate) fn requested(&self) -> bool {
         self.remaining_seconds > 0.0 || !self.ignored_platforms.is_empty()
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct OneWaySurface {
-    normal: Vector,
-    pub(super) tolerance: f32,
-}
+#[cfg(feature = "rapier")]
+mod rapier_impl {
+    use super::*;
 
-impl OneWaySurface {
-    pub(super) fn normal(self, pose: &Pose) -> Vector {
-        pose.rotation * self.normal
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) struct OneWaySurface {
+        pub(super) normal: Vector,
+        pub(crate) tolerance: f32,
     }
 
-    pub(super) fn faces(normal: Vector, outward: Vector) -> bool {
-        normal.dot(outward) >= FRAC_1_SQRT_2
-    }
-}
+    impl OneWaySurface {
+        pub(crate) fn normal(self, pose: &Pose) -> Vector {
+            pose.rotation * self.normal
+        }
 
-// Rapier handles include the generation, so reusing a collider slot cannot inherit a passage.
-type ColliderKey = (u32, u32);
-type SolverPair = (ColliderKey, ColliderKey);
-type EntityPair = (Entity, Entity);
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SubshapePair {
-    colliders: SolverPair,
-    body: u32,
-    platform: u32,
-}
-
-#[derive(Clone, Default)]
-struct SolverPassages {
-    natural: BTreeSet<SubshapePair>,
-    pending_natural: BTreeSet<SubshapePair>,
-    explicit: BTreeMap<SolverPair, EntityPair>,
-    pending_explicit: BTreeMap<SolverPair, EntityPair>,
-    swept_explicit: BTreeMap<SolverPair, (ColliderSweep, ColliderSweep)>,
-    exits: BTreeSet<EntityPair>,
-}
-
-fn handle((index, generation): ColliderKey) -> ColliderHandle {
-    ColliderHandle::from_raw_parts(index, generation)
-}
-
-fn owner(collider: &Collider) -> Entity {
-    Entity::from_bits(collider.user_data as u64)
-}
-
-#[derive(Default)]
-pub(super) struct OneWayState {
-    surfaces: BTreeMap<ColliderKey, OneWaySurface>,
-    solver: Mutex<SolverPassages>,
-    sweep_pairs: BTreeMap<Entity, BTreeMap<ColliderKey, CharacterPassage>>,
-    sweep_exits: BTreeSet<(Entity, Entity)>,
-}
-
-impl Clone for OneWayState {
-    fn clone(&self) -> Self {
-        let solver = self
-            .solver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self {
-            surfaces: self.surfaces.clone(),
-            solver: Mutex::new(solver.clone()),
-            sweep_pairs: self.sweep_pairs.clone(),
-            sweep_exits: self.sweep_exits.clone(),
+        pub(crate) fn faces(normal: Vector, outward: Vector) -> bool {
+            normal.dot(outward) >= FRAC_1_SQRT_2
         }
     }
-}
 
-impl OneWayState {
-    pub(super) fn translate_origin(
-        &mut self,
-        colliders: &rapier2d::prelude::ColliderSet,
-        poses: &nara_scene::WorldOriginRebasePoses3d,
-        delta: nara_core::Vec3,
-    ) {
-        let solver = self
-            .solver
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        for (&(first, second), (platform, body)) in &mut solver.swept_explicit {
-            for (key, sweep) in [(first, platform), (second, body)] {
-                if let Some(collider) = colliders.get(handle(key)) {
-                    let shift = poses
-                        .translate_position(owner(collider), nara_core::Vec3::ZERO, delta)
-                        .truncate();
-                    sweep.translate_origin(native_vector(shift));
-                }
+    // Rapier handles include the generation, so reusing a collider slot cannot inherit a passage.
+    pub(super) type ColliderKey = (u32, u32);
+    pub(super) type SolverPair = (ColliderKey, ColliderKey);
+    pub(super) type EntityPair = (Entity, Entity);
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) struct SubshapePair {
+        pub(super) colliders: SolverPair,
+        pub(super) body: u32,
+        pub(super) platform: u32,
+    }
+
+    #[derive(Clone, Default)]
+    pub(super) struct SolverPassages {
+        pub(super) natural: BTreeSet<SubshapePair>,
+        pub(super) pending_natural: BTreeSet<SubshapePair>,
+        pub(super) explicit: BTreeMap<SolverPair, EntityPair>,
+        pub(super) pending_explicit: BTreeMap<SolverPair, EntityPair>,
+        pub(super) swept_explicit: BTreeMap<SolverPair, (ColliderSweep, ColliderSweep)>,
+        pub(super) exits: BTreeSet<EntityPair>,
+    }
+
+    fn handle((index, generation): ColliderKey) -> ColliderHandle {
+        ColliderHandle::from_raw_parts(index, generation)
+    }
+
+    pub(super) fn owner(collider: &Collider) -> Entity {
+        Entity::from_bits(collider.user_data as u64)
+    }
+
+    #[derive(Default)]
+    pub(crate) struct OneWayState {
+        surfaces: BTreeMap<ColliderKey, OneWaySurface>,
+        pub(super) solver: Mutex<SolverPassages>,
+        pub(crate) sweep_pairs: BTreeMap<Entity, BTreeMap<ColliderKey, CharacterPassage>>,
+        sweep_exits: BTreeSet<(Entity, Entity)>,
+    }
+
+    impl Clone for OneWayState {
+        fn clone(&self) -> Self {
+            let solver = self
+                .solver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self {
+                surfaces: self.surfaces.clone(),
+                solver: Mutex::new(solver.clone()),
+                sweep_pairs: self.sweep_pairs.clone(),
+                sweep_exits: self.sweep_exits.clone(),
             }
         }
     }
 
-    pub(super) fn has_surfaces(&self) -> bool {
-        !self.surfaces.is_empty()
-    }
-
-    pub(super) fn surface(&self, collider: ColliderHandle) -> Option<OneWaySurface> {
-        self.surfaces.get(&collider.into_raw_parts()).copied()
-    }
-
-    pub(super) fn set_surface(&mut self, collider: ColliderHandle, surface: Option<OneWaySurface>) {
-        let key = collider.into_raw_parts();
-        if let Some(surface) = surface {
-            self.surfaces.insert(key, surface);
-        } else {
-            self.surfaces.remove(&key);
-        }
-    }
-
-    pub(super) fn invalidate_geometry(&mut self, collider: ColliderHandle, entity: Entity) {
-        // set_shape preserves the handle, but the old leaf ids no longer identify contacts.
-        // Explicit drop-through requests belong to the pair, independent of its geometry.
-        let key = collider.into_raw_parts();
-        let solver = self
-            .solver
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        let unaffected = |pair: &SubshapePair| pair.colliders.0 != key && pair.colliders.1 != key;
-        solver.natural.retain(unaffected);
-        solver.pending_natural.retain(unaffected);
-        self.sweep_pairs.retain(|&body, platforms| {
-            platforms.retain(|&platform, passage| {
-                if body == entity || platform == key {
-                    passage.natural.clear();
-                    return passage.explicit;
+    impl OneWayState {
+        pub(crate) fn translate_origin(
+            &mut self,
+            colliders: &rapier2d::prelude::ColliderSet,
+            poses: &nara_scene::WorldOriginRebasePoses3d,
+            delta: nara_core::Vec3,
+        ) {
+            let solver = self
+                .solver
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (&(first, second), (platform, body)) in &mut solver.swept_explicit {
+                for (key, sweep) in [(first, platform), (second, body)] {
+                    if let Some(collider) = colliders.get(handle(key)) {
+                        let shift = poses
+                            .translate_position(owner(collider), nara_core::Vec3::ZERO, delta)
+                            .truncate();
+                        sweep.translate_origin(native_vector(shift));
+                    }
                 }
-                true
-            });
-            !platforms.is_empty()
-        });
-    }
-
-    pub(super) fn finish_step(
-        &mut self,
-        world: &rapier2d::prelude::PhysicsWorld,
-        entities: &Entities,
-    ) -> PassThroughContacts {
-        let solver = self
-            .solver
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut contacts = PassThroughContacts {
-            exited: std::mem::take(&mut self.sweep_exits),
-            active: BTreeSet::new(),
-        };
-        contacts.exited.append(&mut solver.exits);
-        let colliders = &world.colliders;
-        let live_pair = |(body, platform)| {
-            if !self.surfaces.contains_key(&platform) {
-                return None;
             }
-            Some((
-                colliders.get(handle(body)).filter(|c| c.is_enabled())?,
-                colliders.get(handle(platform))?,
-            ))
-        };
-        let touching = |key| {
-            live_pair(key)
-                .is_some_and(|(body, platform)| intersects(body.position(), body.shape(), platform))
-        };
-        let touching_subshapes = |key: &SubshapePair| {
-            live_pair(key.colliders).is_some_and(|(body, platform)| {
-                intersects_parts(body, key.body, platform, key.platform)
-            })
-        };
-        solver.natural.retain(touching_subshapes);
-        solver.natural.extend(
-            std::mem::take(&mut solver.pending_natural)
-                .into_iter()
-                .filter(touching_subshapes),
-        );
-        solver.explicit.retain(|&key, &mut entities| {
-            if touching(key) {
-                contacts.active.insert(entities);
-                true
+        }
+
+        pub(crate) fn has_surfaces(&self) -> bool {
+            !self.surfaces.is_empty()
+        }
+
+        pub(crate) fn surface(&self, collider: ColliderHandle) -> Option<OneWaySurface> {
+            self.surfaces.get(&collider.into_raw_parts()).copied()
+        }
+
+        pub(crate) fn set_surface(
+            &mut self,
+            collider: ColliderHandle,
+            surface: Option<OneWaySurface>,
+        ) {
+            let key = collider.into_raw_parts();
+            if let Some(surface) = surface {
+                self.surfaces.insert(key, surface);
             } else {
-                contacts.exited.insert(entities);
-                false
-            }
-        });
-        for (key, entities) in std::mem::take(&mut solver.pending_explicit) {
-            if touching(key) {
-                solver.explicit.insert(key, entities);
-                contacts.active.insert(entities);
+                self.surfaces.remove(&key);
             }
         }
-        for (key, (platform_start, body_start)) in std::mem::take(&mut solver.swept_explicit) {
-            let Some((body, platform)) = live_pair(key) else {
-                continue;
-            };
-            let entities = (owner(body), owner(platform));
-            // CCD hooks see candidate motion before any nearer obstacle clamps it. Check the
-            // committed segment to avoid consuming a request for a platform it never reached.
-            if !solver.explicit.contains_key(&key)
-                && cast_motion(
-                    &platform_start.to(*platform.position()),
-                    platform.shape(),
-                    &body_start.to(*body.position()),
-                    body.shape(),
-                )
-                .is_some_and(|hit| hit.status == ShapeCastStatus::Converged)
-            {
-                contacts.exited.insert(entities);
-            }
-        }
-        self.sweep_pairs.retain(|&body, platforms| {
-            if !entities.contains_spawned(body) {
-                return false;
-            }
-            platforms.retain(|&key, passage| {
-                let live = self.surfaces.contains_key(&key) && colliders.contains(handle(key));
-                if passage.explicit {
-                    let pair = (body, passage.platform);
-                    if live {
-                        contacts.active.insert(pair);
-                    } else {
-                        contacts.exited.insert(pair);
+
+        pub(crate) fn invalidate_geometry(&mut self, collider: ColliderHandle, entity: Entity) {
+            // set_shape preserves the handle, but the old leaf ids no longer identify contacts.
+            // Explicit drop-through requests belong to the pair, independent of its geometry.
+            let key = collider.into_raw_parts();
+            let solver = self
+                .solver
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            let unaffected =
+                |pair: &SubshapePair| pair.colliders.0 != key && pair.colliders.1 != key;
+            solver.natural.retain(unaffected);
+            solver.pending_natural.retain(unaffected);
+            self.sweep_pairs.retain(|&body, platforms| {
+                platforms.retain(|&platform, passage| {
+                    if body == entity || platform == key {
+                        passage.natural.clear();
+                        return passage.explicit;
                     }
-                }
-                live
-            });
-            !platforms.is_empty()
-        });
-        contacts
-    }
-
-    pub(super) fn ignores_sweep(
-        &self,
-        entity: Option<Entity>,
-        pass: Option<&OneWayPassThrough2d>,
-        collider: ColliderHandle,
-        platform: &Collider,
-        pose: &Pose,
-        shape: &dyn Shape,
-    ) -> bool {
-        pass.is_some_and(|pass| pass.ignores(owner(platform)))
-            || self
-                .character_passage(entity, collider)
-                .is_some_and(|passage| passage.explicit && intersects(pose, shape, platform))
-    }
-
-    fn character_passage(
-        &self,
-        entity: Option<Entity>,
-        collider: ColliderHandle,
-    ) -> Option<&CharacterPassage> {
-        self.sweep_pairs
-            .get(&entity?)?
-            .get(&collider.into_raw_parts())
-    }
-
-    pub(super) fn ignores_sweep_part(
-        &self,
-        entity: Option<Entity>,
-        collider: ColliderHandle,
-        part: u32,
-    ) -> bool {
-        self.character_passage(entity, collider)
-            .is_some_and(|passage| passage.natural.contains(&part))
-    }
-}
-
-#[derive(Clone)]
-struct CharacterPassage {
-    platform: Entity,
-    explicit: bool,
-    natural: BTreeSet<u32>,
-}
-
-#[derive(Default)]
-pub(super) struct CharacterPath {
-    poses: Vec<Pose>,
-    pub(super) push: Option<crate::CharacterPush>,
-    pub(super) hits: Vec<crate::character::PushHit>,
-}
-
-impl CharacterPath {
-    pub(super) fn from_start(start: Pose) -> Self {
-        Self {
-            poses: vec![start],
-            ..Default::default()
-        }
-    }
-
-    pub(super) fn hit(&mut self, hit: crate::character::PushHit) {
-        if self.push.is_some() {
-            self.hits.push(hit);
-        }
-    }
-
-    pub(super) fn record(&mut self, pose: Pose) {
-        if self.poses.last().is_some_and(|last| *last != pose) {
-            self.poses.push(pose);
-        }
-    }
-
-    pub(super) fn segments(&self) -> impl Iterator<Item = (&Pose, &Pose)> {
-        self.poses.iter().zip(self.poses.iter().skip(1))
-    }
-}
-
-pub(super) struct PassThroughContacts {
-    active: BTreeSet<(Entity, Entity)>,
-    exited: BTreeSet<(Entity, Entity)>,
-}
-
-impl PassThroughContacts {
-    pub(super) fn ended(&self, body: Entity, platform: Entity) -> bool {
-        let pair = (body, platform);
-        self.exited.contains(&pair) && !self.active.contains(&pair)
-    }
-}
-
-impl PhysicsWorld2d {
-    pub(super) fn track_character_passages(
-        &mut self,
-        shape: &dyn Shape,
-        path: &CharacterPath,
-        filter: crate::query::SweepFilter,
-        pass: Option<&OneWayPassThrough2d>,
-    ) {
-        let (Some(entity), Some(start), Some(end)) =
-            (filter.owner, path.poses.first(), path.poses.last())
-        else {
-            return;
-        };
-        let queries = self.queries(filter.query);
-        let mut active = BTreeMap::new();
-        let mut exited = BTreeSet::new();
-        for (handle, platform) in queries.intersect_shape(*end, shape) {
-            if !filter.includes(platform) {
-                continue;
-            }
-            let Some(surface) = self.one_way.surface(handle) else {
-                continue;
-            };
-            let explicit =
-                self.one_way
-                    .ignores_sweep(Some(entity), pass, handle, platform, start, shape);
-            let mut natural = BTreeSet::new();
-            if !explicit {
-                let previous = self.one_way.character_passage(Some(entity), handle);
-                let normal = surface.normal(platform.position());
-                let bounds = shape.compute_aabb(end);
-                for_each_part_in_bounds(platform, &bounds, |part, pose, platform_shape| {
-                    if !shapes_intersect(end, shape, pose, platform_shape) {
-                        return;
-                    }
-                    let latched = previous.is_some_and(|passage| passage.natural.contains(&part))
-                        && shapes_intersect(start, shape, pose, platform_shape);
-                    let started_supported =
-                        contact(pose, platform_shape, start, shape, surface.tolerance)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|hit| {
-                                OneWaySurface::faces(hit.normal1, normal)
-                                    && hit.dist >= -surface.tolerance
-                            });
-                    if latched || !started_supported {
-                        natural.insert(part);
-                    }
+                    true
                 });
-            }
-            if explicit || !natural.is_empty() {
-                active.insert(
-                    handle.into_raw_parts(),
-                    CharacterPassage {
-                        platform: owner(platform),
-                        explicit,
-                        natural,
-                    },
-                );
-            }
+                !platforms.is_empty()
+            });
         }
-        // Only executed motion can complete a request. Include the starting pose for a drop
-        // that starts overlapping and ends clear, even if no cast reports an initial hit.
-        if let Some(pass) = pass {
-            for &platform in &pass.ignored_platforms {
-                let Some(body) = self.body_handle(platform) else {
+
+        pub(crate) fn finish_step(
+            &mut self,
+            world: &rapier2d::prelude::PhysicsWorld,
+            entities: &Entities,
+        ) -> PassThroughContacts {
+            let solver = self
+                .solver
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut contacts = PassThroughContacts {
+                exited: std::mem::take(&mut self.sweep_exits),
+                active: BTreeSet::new(),
+            };
+            contacts.exited.append(&mut solver.exits);
+            let colliders = &world.colliders;
+            let live_pair = |(body, platform)| {
+                if !self.surfaces.contains_key(&platform) {
+                    return None;
+                }
+                Some((
+                    colliders.get(handle(body)).filter(|c| c.is_enabled())?,
+                    colliders.get(handle(platform))?,
+                ))
+            };
+            let touching = |key| {
+                live_pair(key).is_some_and(|(body, platform)| {
+                    intersects(body.position(), body.shape(), platform)
+                })
+            };
+            let touching_subshapes = |key: &SubshapePair| {
+                live_pair(key.colliders).is_some_and(|(body, platform)| {
+                    intersects_parts(body, key.body, platform, key.platform)
+                })
+            };
+            solver.natural.retain(touching_subshapes);
+            solver.natural.extend(
+                std::mem::take(&mut solver.pending_natural)
+                    .into_iter()
+                    .filter(touching_subshapes),
+            );
+            solver.explicit.retain(|&key, &mut entities| {
+                if touching(key) {
+                    contacts.active.insert(entities);
+                    true
+                } else {
+                    contacts.exited.insert(entities);
+                    false
+                }
+            });
+            for (key, entities) in std::mem::take(&mut solver.pending_explicit) {
+                if touching(key) {
+                    solver.explicit.insert(key, entities);
+                    contacts.active.insert(entities);
+                }
+            }
+            for (key, (platform_start, body_start)) in std::mem::take(&mut solver.swept_explicit) {
+                let Some((body, platform)) = live_pair(key) else {
                     continue;
                 };
-                for &handle in queries.bodies[body].colliders() {
-                    let collider = &queries.colliders[handle];
-                    if self.one_way.surface(handle).is_some()
-                        && !active.contains_key(&handle.into_raw_parts())
-                        && filter.includes(collider)
-                        && queries.filter.test(queries.bodies, handle, collider)
-                        && (intersects(start, shape, collider)
-                            || path
-                                .segments()
-                                .any(|(from, to)| crosses(from, to, shape, collider)))
-                    {
-                        exited.insert((entity, platform));
+                let entities = (owner(body), owner(platform));
+                // CCD hooks see candidate motion before any nearer obstacle clamps it. Check the
+                // committed segment to avoid consuming a request for a platform it never reached.
+                if !solver.explicit.contains_key(&key)
+                    && cast_motion(
+                        &platform_start.to(*platform.position()),
+                        platform.shape(),
+                        &body_start.to(*body.position()),
+                        body.shape(),
+                    )
+                    .is_some_and(|hit| hit.status == ShapeCastStatus::Converged)
+                {
+                    contacts.exited.insert(entities);
+                }
+            }
+            self.sweep_pairs.retain(|&body, platforms| {
+                if !entities.contains_spawned(body) {
+                    return false;
+                }
+                platforms.retain(|&key, passage| {
+                    let live = self.surfaces.contains_key(&key) && colliders.contains(handle(key));
+                    if passage.explicit {
+                        let pair = (body, passage.platform);
+                        if live {
+                            contacts.active.insert(pair);
+                        } else {
+                            contacts.exited.insert(pair);
+                        }
+                    }
+                    live
+                });
+                !platforms.is_empty()
+            });
+            contacts
+        }
+
+        pub(crate) fn ignores_sweep(
+            &self,
+            entity: Option<Entity>,
+            pass: Option<&OneWayPassThrough2d>,
+            collider: ColliderHandle,
+            platform: &Collider,
+            pose: &Pose,
+            shape: &dyn Shape,
+        ) -> bool {
+            pass.is_some_and(|pass| pass.ignores(owner(platform)))
+                || self
+                    .character_passage(entity, collider)
+                    .is_some_and(|passage| passage.explicit && intersects(pose, shape, platform))
+        }
+
+        fn character_passage(
+            &self,
+            entity: Option<Entity>,
+            collider: ColliderHandle,
+        ) -> Option<&CharacterPassage> {
+            self.sweep_pairs
+                .get(&entity?)?
+                .get(&collider.into_raw_parts())
+        }
+
+        pub(crate) fn ignores_sweep_part(
+            &self,
+            entity: Option<Entity>,
+            collider: ColliderHandle,
+            part: u32,
+        ) -> bool {
+            self.character_passage(entity, collider)
+                .is_some_and(|passage| passage.natural.contains(&part))
+        }
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct CharacterPassage {
+        platform: Entity,
+        explicit: bool,
+        natural: BTreeSet<u32>,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct CharacterPath {
+        poses: Vec<Pose>,
+        pub(crate) push: Option<crate::CharacterPush>,
+        pub(crate) hits: Vec<crate::character::PushHit>,
+    }
+
+    impl CharacterPath {
+        pub(crate) fn from_start(start: Pose) -> Self {
+            Self {
+                poses: vec![start],
+                ..Default::default()
+            }
+        }
+
+        pub(crate) fn hit(&mut self, hit: crate::character::PushHit) {
+            if self.push.is_some() {
+                self.hits.push(hit);
+            }
+        }
+
+        pub(crate) fn record(&mut self, pose: Pose) {
+            if self.poses.last().is_some_and(|last| *last != pose) {
+                self.poses.push(pose);
+            }
+        }
+
+        pub(crate) fn segments(&self) -> impl Iterator<Item = (&Pose, &Pose)> {
+            self.poses.iter().zip(self.poses.iter().skip(1))
+        }
+    }
+
+    pub(crate) struct PassThroughContacts {
+        active: BTreeSet<(Entity, Entity)>,
+        exited: BTreeSet<(Entity, Entity)>,
+    }
+
+    impl PassThroughContacts {
+        pub(crate) fn ended(&self, body: Entity, platform: Entity) -> bool {
+            let pair = (body, platform);
+            self.exited.contains(&pair) && !self.active.contains(&pair)
+        }
+    }
+
+    impl RapierWorld2d {
+        pub(crate) fn track_character_passages(
+            &mut self,
+            shape: &dyn Shape,
+            path: &CharacterPath,
+            filter: crate::query::SweepFilter,
+            pass: Option<&OneWayPassThrough2d>,
+        ) {
+            let (Some(entity), Some(start), Some(end)) =
+                (filter.owner, path.poses.first(), path.poses.last())
+            else {
+                return;
+            };
+            let queries = self.queries(filter.query);
+            let mut active = BTreeMap::new();
+            let mut exited = BTreeSet::new();
+            for (handle, platform) in queries.intersect_shape(*end, shape) {
+                if !filter.includes(platform) {
+                    continue;
+                }
+                let Some(surface) = self.one_way.surface(handle) else {
+                    continue;
+                };
+                let explicit =
+                    self.one_way
+                        .ignores_sweep(Some(entity), pass, handle, platform, start, shape);
+                let mut natural = BTreeSet::new();
+                if !explicit {
+                    let previous = self.one_way.character_passage(Some(entity), handle);
+                    let normal = surface.normal(platform.position());
+                    let bounds = shape.compute_aabb(end);
+                    for_each_part_in_bounds(platform, &bounds, |part, pose, platform_shape| {
+                        if !shapes_intersect(end, shape, pose, platform_shape) {
+                            return;
+                        }
+                        let latched = previous
+                            .is_some_and(|passage| passage.natural.contains(&part))
+                            && shapes_intersect(start, shape, pose, platform_shape);
+                        let started_supported =
+                            contact(pose, platform_shape, start, shape, surface.tolerance)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|hit| {
+                                    OneWaySurface::faces(hit.normal1, normal)
+                                        && hit.dist >= -surface.tolerance
+                                });
+                        if latched || !started_supported {
+                            natural.insert(part);
+                        }
+                    });
+                }
+                if explicit || !natural.is_empty() {
+                    active.insert(
+                        handle.into_raw_parts(),
+                        CharacterPassage {
+                            platform: owner(platform),
+                            explicit,
+                            natural,
+                        },
+                    );
+                }
+            }
+            // Only executed motion can complete a request. Include the starting pose for a drop
+            // that starts overlapping and ends clear, even if no cast reports an initial hit.
+            if let Some(pass) = pass {
+                for &platform in &pass.ignored_platforms {
+                    let Some(body) = self.body_handle(platform) else {
+                        continue;
+                    };
+                    for &handle in queries.bodies[body].colliders() {
+                        let collider = &queries.colliders[handle];
+                        if self.one_way.surface(handle).is_some()
+                            && !active.contains_key(&handle.into_raw_parts())
+                            && filter.includes(collider)
+                            && queries.filter.test(queries.bodies, handle, collider)
+                            && (intersects(start, shape, collider)
+                                || path
+                                    .segments()
+                                    .any(|(from, to)| crosses(from, to, shape, collider)))
+                        {
+                            exited.insert((entity, platform));
+                        }
                     }
                 }
             }
+            if let Some(previous) = self.one_way.sweep_pairs.remove(&entity) {
+                for (key, passage) in previous {
+                    if passage.explicit && !active.get(&key).is_some_and(|next| next.explicit) {
+                        exited.insert((entity, passage.platform));
+                    }
+                }
+            }
+            self.one_way.sweep_exits.append(&mut exited);
+            if !active.is_empty() {
+                self.one_way.sweep_pairs.insert(entity, active);
+            }
         }
-        if let Some(previous) = self.one_way.sweep_pairs.remove(&entity) {
-            for (key, passage) in previous {
-                if passage.explicit && !active.get(&key).is_some_and(|next| next.explicit) {
-                    exited.insert((entity, passage.platform));
+
+        pub(crate) fn retire_character_passages(&mut self, entity: Entity) {
+            self.one_way.sweep_pairs.remove(&entity);
+        }
+    }
+
+    /// Use the same leaf ids for support casts and for latching character passages.
+    pub(crate) fn for_each_part_in_bounds(
+        collider: &Collider,
+        bounds: &Aabb,
+        mut visit: impl FnMut(u32, &Pose, &dyn Shape),
+    ) {
+        if let Some(composite) = collider.shape().as_composite_shape() {
+            let local = bounds.transform_by(&collider.position().inverse());
+            for part in composite
+                .bvh()
+                .leaves(|node| node.aabb().intersects(&local))
+            {
+                with_part(collider, part, |pose, shape| visit(part, pose, shape));
+            }
+        } else {
+            visit(0, collider.position(), collider.shape());
+        }
+    }
+
+    pub(super) fn intersects(pose: &Pose, shape: &dyn Shape, platform: &Collider) -> bool {
+        shapes_intersect(pose, shape, platform.position(), platform.shape())
+    }
+
+    pub(crate) fn shapes_intersect(
+        first: &Pose,
+        first_shape: &dyn Shape,
+        second: &Pose,
+        second_shape: &dyn Shape,
+    ) -> bool {
+        intersection_test(first, first_shape, second, second_shape)
+            .is_ok_and(|hit| hit.intersecting)
+    }
+
+    fn crosses(start: &Pose, end: &Pose, shape: &dyn Shape, platform: &Collider) -> bool {
+        cast_shapes(
+            start,
+            end.translation - start.translation,
+            shape,
+            platform.position(),
+            Vector::ZERO,
+            platform.shape(),
+            ShapeCastOptions::with_max_time_of_impact(1.0),
+        )
+        .is_ok_and(|hit| hit.is_some())
+    }
+
+    impl OneWayState {
+        pub(crate) fn encode(
+            &self,
+            colliders: &rapier2d::prelude::ColliderSet,
+            out: &mut nara_app::FixedBytes<'_>,
+        ) {
+            let id = |key| {
+                colliders
+                    .get(handle(key))
+                    .map(owner)
+                    .unwrap_or(Entity::PLACEHOLDER)
+            };
+            let mut surfaces: Vec<_> = self
+                .surfaces
+                .iter()
+                .map(|(&key, v)| (out.order(id(key)), v))
+                .collect();
+            surfaces.sort_unstable_by_key(|p| p.0);
+            out.len_prefix(surfaces.len());
+            for (e, s) in surfaces {
+                out.u64(e);
+                out.floats(s.normal.to_array());
+                out.f32(s.tolerance);
+            }
+            let solver = self
+                .solver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for set in [&solver.natural, &solver.pending_natural] {
+                let mut pairs: Vec<_> = set
+                    .iter()
+                    .map(|s| {
+                        (
+                            out.order(id(s.colliders.0)),
+                            out.order(id(s.colliders.1)),
+                            s.body,
+                            s.platform,
+                        )
+                    })
+                    .collect();
+                pairs.sort_unstable();
+                out.len_prefix(pairs.len());
+                for (a, b, x, y) in pairs {
+                    out.u64(a);
+                    out.u64(b);
+                    out.u64(x.into());
+                    out.u64(y.into());
+                }
+            }
+            let mut pairs = |entries: Vec<EntityPair>| {
+                let mut rows: Vec<_> = entries
+                    .into_iter()
+                    .map(|(a, b)| (out.order(a), out.order(b)))
+                    .collect();
+                rows.sort_unstable();
+                out.len_prefix(rows.len());
+                for (a, b) in rows {
+                    out.u64(a);
+                    out.u64(b);
+                }
+            };
+            pairs(solver.explicit.values().copied().collect());
+            pairs(solver.pending_explicit.values().copied().collect());
+            pairs(solver.exits.iter().copied().collect());
+            pairs(self.sweep_exits.iter().copied().collect());
+            let mut passages = Vec::new();
+            for (&e, map) in &self.sweep_pairs {
+                for p in map.values() {
+                    passages.push((out.order(e), out.order(p.platform), p.explicit, &p.natural));
+                }
+            }
+            passages.sort_unstable();
+            out.len_prefix(passages.len());
+            for (a, b, explicit, parts) in passages {
+                out.u64(a);
+                out.u64(b);
+                out.flag(explicit);
+                out.len_prefix(parts.len());
+                for &part in parts {
+                    out.u64(part.into());
                 }
             }
         }
-        self.one_way.sweep_exits.append(&mut exited);
-        if !active.is_empty() {
-            self.one_way.sweep_pairs.insert(entity, active);
-        }
     }
+} // mod rapier_impl
 
-    pub(super) fn retire_character_passages(&mut self, entity: Entity) {
-        self.one_way.sweep_pairs.remove(&entity);
-    }
-}
+#[cfg(feature = "rapier")]
+pub(crate) use rapier_impl::*;
 
-/// Use the same leaf ids for support casts and for latching character passages.
-pub(super) fn for_each_part_in_bounds(
-    collider: &Collider,
-    bounds: &Aabb,
-    mut visit: impl FnMut(u32, &Pose, &dyn Shape),
-) {
-    if let Some(composite) = collider.shape().as_composite_shape() {
-        let local = bounds.transform_by(&collider.position().inverse());
-        for part in composite
-            .bvh()
-            .leaves(|node| node.aabb().intersects(&local))
-        {
-            with_part(collider, part, |pose, shape| visit(part, pose, shape));
-        }
-    } else {
-        visit(0, collider.position(), collider.shape());
-    }
-}
-
-fn intersects(pose: &Pose, shape: &dyn Shape, platform: &Collider) -> bool {
-    shapes_intersect(pose, shape, platform.position(), platform.shape())
-}
-
-pub(super) fn shapes_intersect(
-    first: &Pose,
-    first_shape: &dyn Shape,
-    second: &Pose,
-    second_shape: &dyn Shape,
-) -> bool {
-    intersection_test(first, first_shape, second, second_shape).is_ok_and(|hit| hit.intersecting)
-}
-
-fn crosses(start: &Pose, end: &Pose, shape: &dyn Shape, platform: &Collider) -> bool {
-    cast_shapes(
-        start,
-        end.translation - start.translation,
-        shape,
-        platform.position(),
-        Vector::ZERO,
-        platform.shape(),
-        ShapeCastOptions::with_max_time_of_impact(1.0),
-    )
-    .is_ok_and(|hit| hit.is_some())
-}
-
-impl OneWayState {
-    pub(super) fn encode(
-        &self,
-        colliders: &rapier2d::prelude::ColliderSet,
-        out: &mut nara_app::FixedBytes<'_>,
-    ) {
-        let id = |key| {
-            colliders
-                .get(handle(key))
-                .map(owner)
-                .unwrap_or(Entity::PLACEHOLDER)
-        };
-        let mut surfaces: Vec<_> = self
-            .surfaces
-            .iter()
-            .map(|(&key, v)| (out.order(id(key)), v))
-            .collect();
-        surfaces.sort_unstable_by_key(|p| p.0);
-        out.len_prefix(surfaces.len());
-        for (e, s) in surfaces {
-            out.u64(e);
-            out.floats(s.normal.to_array());
-            out.f32(s.tolerance);
-        }
-        let solver = self
-            .solver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for set in [&solver.natural, &solver.pending_natural] {
-            let mut pairs: Vec<_> = set
-                .iter()
-                .map(|s| {
-                    (
-                        out.order(id(s.colliders.0)),
-                        out.order(id(s.colliders.1)),
-                        s.body,
-                        s.platform,
-                    )
-                })
-                .collect();
-            pairs.sort_unstable();
-            out.len_prefix(pairs.len());
-            for (a, b, x, y) in pairs {
-                out.u64(a);
-                out.u64(b);
-                out.u64(x.into());
-                out.u64(y.into());
-            }
-        }
-        let mut pairs = |entries: Vec<EntityPair>| {
-            let mut rows: Vec<_> = entries
-                .into_iter()
-                .map(|(a, b)| (out.order(a), out.order(b)))
-                .collect();
-            rows.sort_unstable();
-            out.len_prefix(rows.len());
-            for (a, b) in rows {
-                out.u64(a);
-                out.u64(b);
-            }
-        };
-        pairs(solver.explicit.values().copied().collect());
-        pairs(solver.pending_explicit.values().copied().collect());
-        pairs(solver.exits.iter().copied().collect());
-        pairs(self.sweep_exits.iter().copied().collect());
-        let mut passages = Vec::new();
-        for (&e, map) in &self.sweep_pairs {
-            for p in map.values() {
-                passages.push((out.order(e), out.order(p.platform), p.explicit, &p.natural));
-            }
-        }
-        passages.sort_unstable();
-        out.len_prefix(passages.len());
-        for (a, b, explicit, parts) in passages {
-            out.u64(a);
-            out.u64(b);
-            out.flag(explicit);
-            out.len_prefix(parts.len());
-            for &part in parts {
-                out.u64(part.into());
-            }
-        }
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "rapier"))]
 mod tests {
     use std::time::Duration;
 
     use nara_app::App;
 
     use super::*;
-    use crate::{Collider2d, Physics2dPlugin, PhysicsPose2d, TopDownCharacter};
+    use crate::{Collider2d, Physics2dPlugin, PhysicsPose2d, PhysicsWorld2d, TopDownCharacter};
 
     #[test]
     fn stale_polyline_indices_do_not_reach_parry() {
@@ -662,13 +690,13 @@ mod tests {
             )
             .unwrap();
         app.step_fixed(step).unwrap();
-        let physics = app.world().resource::<PhysicsWorld2d>();
+        let physics = app.world().resource::<PhysicsWorld2d>().as_rapier();
         assert!(physics.body_handle(character).is_none());
         assert!(physics.one_way.sweep_pairs.contains_key(&character));
 
         app.world_mut().unwrap().entity_mut(character).despawn();
         app.step_fixed(step).unwrap();
-        let physics = app.world().resource::<PhysicsWorld2d>();
+        let physics = app.world().resource::<PhysicsWorld2d>().as_rapier();
         assert!(physics.body_handle(platform).is_some());
         assert!(!physics.one_way.sweep_pairs.contains_key(&character));
     }

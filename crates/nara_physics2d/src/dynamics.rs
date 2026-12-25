@@ -1,6 +1,6 @@
 use nara_core::Vec2;
 use nara_ecs::Component;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use nara_ecs::bevy_ecs::{self, query::QueryData};
 
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
@@ -10,8 +10,10 @@ use rapier2d::prelude::{
 };
 
 use crate::positive_finite;
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+use crate::{PhysicsError2d, nonnegative_finite};
 #[cfg(feature = "rapier")]
-use crate::{PhysicsError2d, native_vector, nonnegative_finite, scene_vector};
+use crate::{native_vector, scene_vector};
 
 /// Enables full continuous collision detection for a dynamic [`crate::RigidBody2d`].
 ///
@@ -53,7 +55,7 @@ impl Velocity2d {
     }
 
     #[cfg(feature = "rapier")]
-    pub(super) fn from_native(body: &RigidBody) -> Self {
+    pub(crate) fn from_native(body: &RigidBody) -> Self {
         Self {
             linear: scene_vector(body.linvel()),
             angular: body.angvel(),
@@ -61,7 +63,7 @@ impl Velocity2d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 /// Force at a dynamic body's center of mass and torque, applied every fixed step.
 ///
 /// Remove this component or set both fields to zero to stop applying the force and torque.
@@ -74,7 +76,7 @@ pub struct ExternalForce2d {
     pub torque: f32,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 /// A one-time impulse at a dynamic body's center of mass and an angular impulse.
 ///
 /// Physics zeroes the fields after the fixed step that applies them. The values remain queued
@@ -156,8 +158,8 @@ impl LockedAxes2d {
         axes
     }
 
-    #[cfg(feature = "rapier")]
-    fn constrain_velocity(self, velocity: &mut Velocity2d) {
+    #[cfg(any(feature = "rapier", feature = "baryx"))]
+    pub(crate) fn constrain_velocity(self, velocity: &mut Velocity2d) {
         if self.lock_translation_x {
             velocity.linear.x = 0.0;
         }
@@ -170,7 +172,7 @@ impl LockedAxes2d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 /// A persistent world-space force applied at a world-space point, producing force and torque.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(summary_tick)]
@@ -179,7 +181,7 @@ pub struct ExternalForceAtPoint2d {
     pub point: Vec2,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 /// A queued world-space impulse at a world-space point. Physics clears it once applied.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(summary_tick)]
@@ -256,15 +258,15 @@ impl MassProperties2d {
         positive_finite(value) && self.center_of_mass.is_none_or(Vec2::is_finite)
     }
 
-    #[cfg(feature = "rapier")]
-    pub(super) fn validate(self) -> Result<(), PhysicsError2d> {
+    #[cfg(any(feature = "rapier", feature = "baryx"))]
+    pub(crate) fn validate(self) -> Result<(), PhysicsError2d> {
         self.is_valid()
             .then_some(())
             .ok_or(PhysicsError2d::InvalidMassProperties)
     }
 
     #[cfg(feature = "rapier")]
-    pub(super) fn native(self, shape: &dyn Shape) -> Result<MassProperties, PhysicsError2d> {
+    pub(crate) fn native(self, shape: &dyn Shape) -> Result<MassProperties, PhysicsError2d> {
         let mut mass = match self.mass {
             ColliderMass2d::Mass(value) => {
                 let mut properties = shape.mass_properties(1.0);
@@ -298,16 +300,16 @@ impl MassProperties2d {
 #[component(summary_tick)]
 pub struct Dominance2d(pub i8);
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 #[derive(Default)]
-pub(super) struct ConsumedImpulses {
-    pub(super) center: bool,
-    pub(super) at_point: bool,
+pub(crate) struct ConsumedImpulses {
+    pub(crate) center: bool,
+    pub(crate) at_point: bool,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 #[derive(QueryData)]
-pub(super) struct DynamicsInput {
+pub(crate) struct DynamicsInput {
     velocity: Option<&'static Velocity2d>,
     force: Option<&'static ExternalForce2d>,
     impulse: Option<&'static ExternalImpulse2d>,
@@ -319,9 +321,9 @@ pub(super) struct DynamicsInput {
     locked_axes: Option<&'static LockedAxes2d>,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl DynamicsInputItem<'_, '_> {
-    pub(super) fn validate(&self) -> Result<(), PhysicsError2d> {
+    pub(crate) fn validate(&self) -> Result<(), PhysicsError2d> {
         if let Some(velocity) = self.velocity
             && (!velocity.linear.is_finite() || !velocity.angular.is_finite())
         {
@@ -362,14 +364,63 @@ impl DynamicsInputItem<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn synchronize(
+    #[cfg(feature = "baryx")]
+    pub(crate) fn velocity_opt(&self) -> Option<Velocity2d> {
+        self.velocity.copied()
+    }
+
+    #[cfg(feature = "baryx")]
+    pub(crate) fn velocity_or_default(&self) -> Velocity2d {
+        self.velocity.copied().unwrap_or_default()
+    }
+
+    #[cfg(feature = "baryx")]
+    pub(crate) fn locked_axes_or_default(&self) -> LockedAxes2d {
+        self.locked_axes.copied().unwrap_or_default()
+    }
+
+    #[cfg(feature = "baryx")]
+    pub(crate) fn dominance_or_default(&self) -> Dominance2d {
+        self.dominance.copied().unwrap_or_default()
+    }
+
+    #[cfg(feature = "baryx")]
+    pub(crate) fn damping_or_default(&self) -> Damping2d {
+        self.damping.copied().unwrap_or_default()
+    }
+
+    #[cfg(feature = "baryx")]
+    pub(crate) fn gravity_scale_or_default(&self) -> f32 {
+        self.gravity_scale.copied().unwrap_or_default().0
+    }
+
+    #[cfg(feature = "baryx")]
+    pub(crate) fn force_or_default(&self) -> ExternalForce2d {
+        self.force.copied().unwrap_or_default()
+    }
+
+    #[cfg(feature = "baryx")]
+    pub(crate) fn force_at_point_or_default(&self) -> ExternalForceAtPoint2d {
+        self.force_at_point.copied().unwrap_or_default()
+    }
+
+    #[cfg(feature = "baryx")]
+    pub(crate) fn impulse_opt(&self) -> Option<ExternalImpulse2d> {
+        self.impulse.copied()
+    }
+
+    #[cfg(feature = "baryx")]
+    pub(crate) fn impulse_at_point_opt(&self) -> Option<ExternalImpulseAtPoint2d> {
+        self.impulse_at_point.copied()
+    }
+
+    #[cfg(feature = "rapier")]
+    pub(crate) fn synchronize(
         &self,
         native: &mut PhysicsWorld,
         handle: RigidBodyHandle,
         mass_changed: bool,
     ) -> Result<ConsumedImpulses, PhysicsError2d> {
-        // Mutable indexing queues a Rapier modification even if no setter runs.
-        // ECS writeback dirties moving bodies, so compare before borrowing mutably.
         let dominance = self.dominance.copied().unwrap_or_default().0;
         if native.bodies[handle].dominance_group() != dominance {
             native.bodies[handle].set_dominance_group(dominance);
@@ -403,7 +454,6 @@ impl DynamicsInputItem<'_, '_> {
         locks.constrain_velocity(&mut velocity);
         let axes = locks.native();
         if mass_changed {
-            // Force application points and impulses use the updated center of mass immediately.
             native.bodies[handle].recompute_mass_properties_from_colliders(&native.colliders);
         }
         let linear_force = native_vector(force.force + force_at_point.force);

@@ -1,7 +1,7 @@
 use std::{cmp::Reverse, collections::BTreeMap};
 
 use nara_core::Vec2;
-use nara_ecs::{Entity, Messages, Query};
+use nara_ecs::{Entity, Messages};
 use nara_physics::{
     AreaOverlaps, AreaProperty, FluidEffects, point_acceleration, submerged_fraction,
 };
@@ -16,21 +16,23 @@ use rapier2d::{
 
 use rapier2d::parry::bounding_volume::Aabb;
 
-use super::{BodyOrder, PhysicsWorld2d};
-use crate::{PhysicsArea2d, PhysicsAreaEvent2d, PhysicsError2d, native_vector, scene_vector};
-
-pub(super) type AreaInputs<'w, 's> = Query<'w, 's, (Entity, &'static PhysicsArea2d)>;
+use super::{AreaInputs, BodyOrder};
+use crate::{
+    PhysicsArea2d, PhysicsAreaEvent2d, PhysicsError2d,
+    backend::rapier::{RapierWorld2d, entity_order},
+    native_vector, scene_vector,
+};
 
 #[derive(Default, Clone)]
-pub(super) struct AreaState {
+pub(crate) struct AreaState {
     overlaps: AreaOverlaps,
     applied: Vec<(Entity, BodyForces)>,
     restore: Vec<(RigidBodyHandle, BodyForces)>,
-    pub(super) moved_colliders: Vec<ColliderHandle>,
-    pub(super) errors: BTreeMap<Entity, PhysicsError2d>,
+    pub(crate) moved_colliders: Vec<ColliderHandle>,
+    pub(crate) errors: BTreeMap<Entity, PhysicsError2d>,
 }
 
-pub(super) struct ActiveArea {
+pub(crate) struct ActiveArea {
     entity: Entity,
     collider: ColliderHandle,
     settings: PhysicsArea2d,
@@ -47,14 +49,14 @@ struct AreaHit {
 // this tick's priority-sorted input and never outlive that sample.
 #[derive(Default)]
 pub(crate) struct AreaScratch {
-    pub(super) active: Vec<ActiveArea>,
+    pub(crate) active: Vec<ActiveArea>,
     hits: Vec<AreaHit>,
     applied: Vec<(Entity, BodyForces)>,
     exited: Vec<(BodyOrder, Entity)>,
 }
 
-impl PhysicsWorld2d {
-    pub(super) fn active_areas(&mut self, inputs: &AreaInputs, areas: &mut Vec<ActiveArea>) {
+impl RapierWorld2d {
+    pub(crate) fn active_areas(&mut self, inputs: &AreaInputs, areas: &mut Vec<ActiveArea>) {
         self.areas.errors.clear();
         areas.clear();
         for (entity, settings) in inputs.iter() {
@@ -92,7 +94,7 @@ impl PhysicsWorld2d {
         });
     }
 
-    pub(super) fn apply_areas(
+    pub(crate) fn apply_areas(
         &mut self,
         scratch: &mut AreaScratch,
         messages: &mut Messages<PhysicsAreaEvent2d>,
@@ -169,7 +171,7 @@ impl PhysicsWorld2d {
         std::mem::swap(&mut self.areas.applied, applied);
     }
 
-    pub(super) fn finish_areas(
+    pub(crate) fn finish_areas(
         &mut self,
         active: &[ActiveArea],
         messages: &mut Messages<PhysicsAreaEvent2d>,
@@ -226,7 +228,7 @@ impl PhysicsWorld2d {
         }
         let entries = &self.bodies;
         let retired = &self.retired_order;
-        let order = |entity| super::entity_order(entries, retired, entity);
+        let order = |entity| entity_order(entries, retired, entity);
         self.areas.overlaps.finish_sample(
             |area, body| (order(area), order(body)),
             |area, body, entered| {
@@ -266,7 +268,7 @@ impl AreaState {
         }
     }
 
-    pub(super) fn restore_authored(&mut self, native: &mut PhysicsWorld) {
+    pub(crate) fn restore_authored(&mut self, native: &mut PhysicsWorld) {
         for (handle, authored) in self.restore.drain(..) {
             authored.write(&mut native.bodies[handle]);
         }
@@ -407,7 +409,7 @@ fn resolve_effects<'a>(
 }
 
 impl AreaState {
-    pub(super) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
+    pub(crate) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
         let mut overlaps: Vec<_> = self
             .overlaps
             .pairs()

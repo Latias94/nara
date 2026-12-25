@@ -5,7 +5,7 @@
 //! Cooked scene and prefab hierarchies bind the same wheel children to each spawned chassis.
 //! The chassis uses local `+Y` up, `-Z` forward, and `+X` right.
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 mod solver;
 
 use std::f32::consts::FRAC_PI_2;
@@ -21,8 +21,11 @@ use nara_scene::spatial::Transform;
 use crate::{CollisionLayerMask, RayHit3d, RigidBody3d, nonnegative_finite, positive_finite};
 
 #[cfg(feature = "rapier")]
+pub(crate) use solver::refresh_vehicle_queries;
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 pub(crate) use solver::{
-    Support, VehicleInputs, VehicleStep, refresh_vehicle_queries, write_wheel_visuals,
+    Support, VehicleBodySnapshot, VehicleInputs, VehiclePhysicsBackend, VehicleStep,
+    write_wheel_visuals,
 };
 
 /// Enables raycast suspension and tire forces on a dynamic chassis during fixed simulation.
@@ -61,7 +64,7 @@ impl Default for RaycastVehicle3d {
 }
 
 impl RaycastVehicle3d {
-    fn is_valid(self) -> bool {
+    pub(crate) fn is_valid(self) -> bool {
         (0.0..FRAC_PI_2).contains(&self.max_steering_angle)
             && nonnegative_finite(self.anti_roll_stiffness)
     }
@@ -166,7 +169,7 @@ impl Default for VehicleWheel3d {
 }
 
 impl VehicleWheel3d {
-    fn is_valid(self) -> bool {
+    pub(crate) fn is_valid(self) -> bool {
         self.mount.is_finite()
             && positive_finite(self.radius)
             && positive_finite(self.rest_length)

@@ -14,7 +14,7 @@ use rapier3d::{
     },
 };
 
-use super::PhysicsWorld3d;
+use crate::backend::rapier::RapierWorld3d;
 use crate::scene_vector;
 use crate::{ContactForceEvent3d, ImpactEvent3d, events::PhysicsMessages3d};
 use nara_physics::{ContactManifold, ContactPair, ContactPoint};
@@ -62,17 +62,16 @@ impl ContactGeometry {
     }
 }
 
-impl PhysicsWorld3d {
-    /// Enable per-contact Coulomb friction for fully accumulated tangent telemetry.
-    /// Select before the first step. This changes friction response. The default grouped
-    /// model preserves existing simulation behavior and exposes only the final iteration.
-    pub fn enable_per_contact_friction(&mut self) {
+impl RapierWorld3d {
+    pub(crate) fn enable_per_contact_friction(&mut self) {
         self.native.integration_parameters.friction_model = FrictionModel::Coulomb;
     }
 
-    /// Active non-sensor patches for this unordered pair at the last committed fixed step.
-    /// Reads the checkpointed solver state, including sleeping contacts.
-    pub fn contact_manifolds(&self, first: Entity, second: Entity) -> Vec<ContactManifold<Vec3>> {
+    pub(crate) fn contact_manifolds(
+        &self,
+        first: Entity,
+        second: Entity,
+    ) -> Vec<ContactManifold<Vec3>> {
         let handle = |entity| {
             self.bodies
                 .get(&entity)?
@@ -116,8 +115,7 @@ impl PhysicsWorld3d {
             .collect()
     }
 
-    /// Returns active solid contacts and sensor overlaps in identity order.
-    pub fn contacts_with(&self, entity: Entity) -> Vec<ContactPair<Vec3>> {
+    pub(crate) fn contacts_with(&self, entity: Entity) -> Vec<ContactPair<Vec3>> {
         let Some(collider) = self
             .bodies
             .get(&entity)
@@ -293,11 +291,11 @@ pub(crate) struct RapierEvents {
 }
 
 impl RapierEvents {
-    pub(super) fn handler(&self) -> &impl EventHandler {
+    pub(crate) fn handler(&self) -> &impl EventHandler {
         &self.collector
     }
 
-    fn collect_contacts(&mut self, physics: &mut PhysicsWorld3d) {
+    fn collect_contacts(&mut self, physics: &mut RapierWorld3d) {
         for (event, geometry) in self.collector.collisions.get_mut().unwrap().drain(..) {
             let is_sensor = event.sensor();
             let Some(pair) =
@@ -310,14 +308,14 @@ impl RapierEvents {
         }
     }
 
-    pub(super) fn queue_rebase_contacts(&mut self, physics: &mut PhysicsWorld3d) {
+    pub(crate) fn queue_rebase_contacts(&mut self, physics: &mut RapierWorld3d) {
         self.collect_contacts(physics);
         physics.pending_rebase_contacts.append(&mut self.contacts);
     }
 
-    pub(super) fn publish(
+    pub(crate) fn publish(
         &mut self,
-        physics: &mut PhysicsWorld3d,
+        physics: &mut RapierWorld3d,
         messages: &mut PhysicsMessages3d<'_>,
     ) {
         self.contacts.append(&mut physics.pending_rebase_contacts);
@@ -399,7 +397,7 @@ mod tests {
     use nara_ecs::{Message, Messages, ResMut};
 
     use super::*;
-    use crate::Physics3dPlugin;
+    use crate::{Physics3dPlugin, PhysicsWorld3d};
 
     fn drain<M: Message>(world: &mut World) -> Vec<M> {
         world.resource_mut::<Messages<M>>().drain().collect()
@@ -408,7 +406,7 @@ mod tests {
     #[test]
     fn publishes_canonical_pairs_and_preserves_same_pair_transitions() {
         let mut app = App::new();
-        app.add_plugin(Physics3dPlugin).unwrap();
+        app.add_plugin(Physics3dPlugin::rapier()).unwrap();
         let world = app.world_mut().unwrap();
         let mut pairs: [(Entity, Entity); 4] = std::array::from_fn(|_| {
             let a = world.spawn_empty().id();
@@ -421,12 +419,13 @@ mod tests {
         {
             let mut state = SystemState::<(ResMut<PhysicsWorld3d>, PhysicsMessages3d)>::new(world);
             let (mut physics, mut messages) = state.get_mut(world).unwrap();
+            let rapier = physics.as_rapier_mut();
             // Queue pairs in reverse order and send their collider handles in the opposite orientation.
             for (index, &(a, b)) in pairs.iter().enumerate().rev() {
                 let first = ColliderHandle::from_raw_parts(index as u32 * 2, 0);
                 let second = ColliderHandle::from_raw_parts(index as u32 * 2 + 1, 0);
-                physics.collider_entities.insert(first, b);
-                physics.collider_entities.insert(second, a);
+                rapier.collider_entities.insert(first, b);
+                rapier.collider_entities.insert(second, a);
                 let flags = if index % 2 == 0 {
                     CollisionEventFlags::SENSOR
                 } else {
@@ -467,7 +466,7 @@ mod tests {
                     ));
                 }
             }
-            events.publish(&mut physics, &mut messages);
+            events.publish(rapier, &mut messages);
         }
 
         let solids = [pairs[1], pairs[3]];
@@ -538,7 +537,7 @@ mod tests {
         struct AlternateArchetype;
 
         let mut app = App::new();
-        app.add_plugin(Physics3dPlugin).unwrap();
+        app.add_plugin(Physics3dPlugin::rapier()).unwrap();
         let world = app.world_mut().unwrap();
         let anchor = world.spawn(RigidBody3d::Static).id();
         let bodies: [Entity; 8] = std::array::from_fn(|index| {
@@ -561,7 +560,7 @@ mod tests {
             }
         };
         let body_slots = |app: &App| {
-            let physics = app.world().resource::<PhysicsWorld3d>();
+            let physics = app.world().resource::<PhysicsWorld3d>().as_rapier();
             bodies.map(|entity| {
                 let entry = &physics.bodies[&entity];
                 (
@@ -571,7 +570,7 @@ mod tests {
             })
         };
         let joint_slots = |app: &App| {
-            let physics = app.world().resource::<PhysicsWorld3d>();
+            let physics = app.world().resource::<PhysicsWorld3d>().as_rapier();
             owners.map(|owner| physics.joints.handle(owner).unwrap().into_raw_parts().0)
         };
         let step = Duration::from_millis(10);

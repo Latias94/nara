@@ -6,7 +6,7 @@ use nara_core::{Affine2, EntityUuid, Vec2};
 use nara_physics::{RigidBodyMode, parented_collider_rotation_2d};
 use nara_physics2d::{
     Collider2d, GravityScale2d, PhysicsPose2d, RigidBody2d, Sensor2d, merge_solid_grid_rects,
-    stateless::{rapier::prelude::Collider, shape_collider},
+    stateless::{StaticCollider2d, shape_collider},
 };
 use nara_reflect::Schema;
 use nara_scene::{
@@ -31,7 +31,7 @@ pub(in super::super) fn gather_2d(
     scene: &SpatialScene,
     frames: &WorldFrames,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Geometry<Collider> {
+) -> Geometry<StaticCollider2d> {
     let mut result = Geometry::new(
         scene,
         &[
@@ -120,7 +120,7 @@ fn build_collider<T: Schema>(
     entity: EntityUuid,
     source: ColliderShapeSource,
     frame: Option<Affine2>,
-) -> Result<Collider, GeometryProblem> {
+) -> Result<StaticCollider2d, GeometryProblem> {
     let invalid_pose =
         || GeometryProblem::invalid::<Transform>("Cannot resolve the collider's world pose.");
     let frame = frame.ok_or_else(invalid_pose)?;
@@ -141,7 +141,7 @@ fn tile_colliders(
     scene: &SpatialScene,
     map: &TilemapSource,
     frame: Option<Affine2>,
-) -> Result<Vec<Collider>, GeometryProblem> {
+) -> Result<Vec<StaticCollider2d>, GeometryProblem> {
     map.validate()
         .map_err(GeometryProblem::invalid::<TilemapSource>)?;
     if map.cells.0.iter().all(|&cell| cell == 0) {

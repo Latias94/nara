@@ -1,13 +1,16 @@
+#[cfg(feature = "rapier")]
 use std::f32::consts::PI;
 
 use nara_core::Vec2;
+#[cfg(feature = "rapier")]
 use rapier2d::{
     control::{CharacterLength, KinematicCharacterController},
     math::{Pose, Vector},
     prelude::{QueryPipeline, Shape},
 };
 
-use crate::{native_vector, scene_vector};
+#[cfg(feature = "rapier")]
+use crate::{backend::rapier::RapierWorld2d, native_vector, scene_vector};
 
 /// The native controller's effective world displacement and number of collision callbacks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,7 +21,8 @@ pub struct CharacterMovement {
     pub collision_count: u32,
 }
 
-pub(super) fn top_down_controller(margin: f32) -> KinematicCharacterController {
+#[cfg(feature = "rapier")]
+pub(crate) fn top_down_controller(margin: f32) -> KinematicCharacterController {
     KinematicCharacterController {
         up: Vector::Y,
         offset: CharacterLength::Absolute(margin),
@@ -31,7 +35,8 @@ pub(super) fn top_down_controller(margin: f32) -> KinematicCharacterController {
     }
 }
 
-pub(super) fn sweep_character(
+#[cfg(feature = "rapier")]
+pub(crate) fn sweep_character(
     controller: &KinematicCharacterController,
     queries: &QueryPipeline,
     shape: &dyn Shape,
@@ -62,23 +67,23 @@ pub(super) fn sweep_character(
     }
 }
 
+#[cfg(feature = "rapier")]
 #[derive(Clone, Copy)]
-pub(super) struct PushHit {
+pub(crate) struct PushHit {
     pub handle: rapier2d::prelude::ColliderHandle,
     pub normal: Vector,
     pub point: Vector,
     pub velocity: Vector,
 }
 
-// Rapier reports the untraveled part of the current cast before sliding. Recover
-// its incoming velocity over the time left at the start of that cast. Cap tiny
-// separating nudges by the speed of this segment, especially near the end of a tick.
+#[cfg(feature = "rapier")]
 struct IncidentMotion {
     seconds: f32,
     max_speed: f32,
     previous: Vector,
 }
 
+#[cfg(feature = "rapier")]
 impl IncidentMotion {
     fn new(desired: Vector, seconds: f32) -> Self {
         Self {
@@ -120,8 +125,9 @@ impl IncidentMotion {
     }
 }
 
+#[cfg(feature = "rapier")]
 #[derive(Clone)]
-pub(super) struct PendingPush {
+pub(crate) struct PendingPush {
     local_point: Vector,
     handle: rapier2d::prelude::ColliderHandle,
     direction: Vector,
@@ -129,8 +135,9 @@ pub(super) struct PendingPush {
     push: crate::CharacterPush,
 }
 
-impl crate::PhysicsWorld2d {
-    pub(super) fn encode_pending_pushes(&self, out: &mut nara_app::FixedBytes<'_>) {
+#[cfg(feature = "rapier")]
+impl RapierWorld2d {
+    pub(crate) fn encode_pending_pushes(&self, out: &mut nara_app::FixedBytes<'_>) {
         out.len_prefix(self.pending_pushes.len());
         for pending in &self.pending_pushes {
             out.option(
@@ -146,7 +153,7 @@ impl crate::PhysicsWorld2d {
         }
     }
 
-    pub(super) fn push_hits(&mut self, push: crate::CharacterPush, hits: &[PushHit]) {
+    pub(crate) fn push_hits(&mut self, push: crate::CharacterPush, hits: &[PushHit]) {
         let start = self.pending_pushes.len();
         for &PushHit {
             handle,
@@ -173,8 +180,6 @@ impl crate::PhysicsWorld2d {
             if velocity.dot(direction) <= 0.0 {
                 continue;
             }
-            // The first approaching hit wins across slide, step and carry segments.
-            // A later character can still push the same body in its own sweep.
             if self.pending_pushes[start..]
                 .iter()
                 .any(|p| self.native.colliders[p.handle].parent() == Some(parent))
@@ -192,9 +197,7 @@ impl crate::PhysicsWorld2d {
         }
     }
 
-    // ECS velocity reconciliation (including the first tick after rollback) precedes
-    // every push. Generational handles reject obstacles retired during synchronization.
-    pub(super) fn apply_character_pushes(&mut self) {
+    pub(crate) fn apply_character_pushes(&mut self) {
         for PendingPush {
             local_point,
             handle,

@@ -1,27 +1,17 @@
 use nara_core::{Mat3, Vec2, Vec3};
-use nara_physics2d::stateless::{
-    affine_box_collider,
-    rapier::{math::Pose, prelude::Collider},
+use nara_physics2d::{
+    PhysicsPose2d,
+    stateless::{StaticCollider2d, affine_box_collider},
 };
 
-fn assert_corners(collider: &Collider, center: Vec2, half_extents: Vec2, transform: Mat3) {
-    assert!(collider.parent().is_none());
+fn assert_corners(collider: &StaticCollider2d, center: Vec2, half_extents: Vec2, transform: Mat3) {
     let world_center = transform.transform_point2(center);
-    assert_eq!(
-        *collider.position(),
-        Pose::translation(world_center.x, world_center.y)
-    );
-    let polygon = collider.shape().as_convex_polygon().unwrap();
-    assert_eq!(polygon.points().len(), 4);
-    assert_eq!(polygon.normals().len(), 4);
-    for normal in polygon.normals() {
-        assert!(normal.is_finite());
-        assert!((normal.length() - 1.0).abs() < 1e-5);
-    }
-    let actual: Vec<_> = polygon
-        .points()
+    assert_eq!(*collider.position(), PhysicsPose2d::new(world_center, 0.0));
+    let points = collider.convex_polygon_points().unwrap();
+    assert_eq!(points.len(), 4);
+    let actual: Vec<_> = points
         .iter()
-        .map(|point| collider.position().transform_point(*point))
+        .map(|point| collider.position().translation + *point)
         .collect();
     let mut matched = [false; 4];
     for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
@@ -43,7 +33,7 @@ fn assert_corners(collider: &Collider, center: Vec2, half_extents: Vec2, transfo
                     && (f64::from(point.x) - expected[0]).abs() <= 1e-4 + 1e-5 * expected[0].abs()
                     && (f64::from(point.y) - expected[1]).abs() <= 1e-4 + 1e-5 * expected[1].abs()
             })
-            .unwrap_or_else(|| panic!("Native corners {actual:?} omit {expected:?}"));
+            .unwrap_or_else(|| panic!("Corners {actual:?} omit {expected:?}"));
         matched[index] = true;
     }
 }

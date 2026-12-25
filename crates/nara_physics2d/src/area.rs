@@ -2,7 +2,7 @@ use nara_core::Vec2;
 use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use crate::nonnegative_finite;
 use crate::{CollisionLayerMask, PhysicsAreaOverrideMode, Sensor2d};
 
@@ -29,7 +29,7 @@ impl Default for PointGravity2d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl PointGravity2d {
     fn is_valid(self) -> bool {
         self.center_offset.is_finite()
@@ -63,7 +63,7 @@ impl Default for Buoyancy2d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl Buoyancy2d {
     fn is_valid(self) -> bool {
         nonnegative_finite(self.fluid_density)
@@ -128,9 +128,9 @@ impl Default for PhysicsArea2d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl PhysicsArea2d {
-    pub(super) fn is_valid(self) -> bool {
+    pub(crate) fn is_valid(self) -> bool {
         self.gravity.is_none_or(Vec2::is_finite)
             && self.point_gravity.is_none_or(PointGravity2d::is_valid)
             && self.linear_damping.is_none_or(nonnegative_finite)

@@ -1,6 +1,6 @@
 use nara_core::Vec3;
 use nara_ecs::Component;
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 use nara_ecs::bevy_ecs::{self, query::QueryData};
 
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
@@ -14,8 +14,10 @@ use rapier3d::{
 };
 
 use crate::positive_finite;
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+use crate::{PhysicsError3d, nonnegative_finite};
 #[cfg(feature = "rapier")]
-use crate::{PhysicsError3d, native_vector, nonnegative_finite, scene_vector};
+use crate::{native_vector, scene_vector};
 
 /// World-space velocity input for dynamic and velocity-driven kinematic bodies.
 ///
@@ -47,7 +49,7 @@ impl Velocity3d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 /// World-space force at the center of mass and torque, applied every fixed step.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(summary_tick)]
@@ -56,7 +58,7 @@ pub struct ExternalForce3d {
     pub torque: Vec3,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 /// One-step continuous world-space force at the center of mass and torque, summed with
 /// [`ExternalForce3d`] during the next fixed step and zeroed afterward.
 ///
@@ -69,7 +71,7 @@ pub struct StepForce3d {
     pub torque: Vec3,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 /// One-time world-space impulse at the center of mass and angular impulse.
 ///
 /// Physics zeroes the fields when applied. They remain queued while the body is invalid,
@@ -155,8 +157,11 @@ impl LockedAxes3d {
         axes.set(LockedAxes::ROTATION_LOCKED_Z, self.lock_rotation_z);
         axes
     }
+}
 
-    fn constrain_velocity(self, velocity: &mut Velocity3d) {
+#[cfg(any(feature = "rapier", feature = "baryx"))]
+impl LockedAxes3d {
+    pub(crate) fn constrain_velocity(self, velocity: &mut Velocity3d) {
         if self.lock_translation_x {
             velocity.linear.x = 0.0;
         }
@@ -178,7 +183,7 @@ impl LockedAxes3d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 /// A persistent world-space force applied at a world-space point, producing force and torque.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(summary_tick)]
@@ -187,7 +192,7 @@ pub struct ExternalForceAtPoint3d {
     pub point: Vec3,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 /// A queued world-space impulse at a world-space point. Physics clears it once applied.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(summary_tick)]
@@ -264,8 +269,8 @@ impl MassProperties3d {
         positive_finite(value) && self.center_of_mass.is_none_or(Vec3::is_finite)
     }
 
-    #[cfg(feature = "rapier")]
-    pub(super) fn validate(self) -> Result<(), PhysicsError3d> {
+    #[cfg(any(feature = "rapier", feature = "baryx"))]
+    pub(crate) fn validate(self) -> Result<(), PhysicsError3d> {
         self.is_valid()
             .then_some(())
             .ok_or(PhysicsError3d::InvalidMassProperties)
@@ -313,15 +318,15 @@ impl MassProperties3d {
 )]
 pub struct Dominance3d(pub i8);
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 #[derive(Default)]
-pub(super) struct ConsumedImpulses {
-    pub(super) center: bool,
-    pub(super) at_point: bool,
-    pub(super) step_force: bool,
+pub(crate) struct ConsumedImpulses {
+    pub(crate) center: bool,
+    pub(crate) at_point: bool,
+    pub(crate) step_force: bool,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 /// Optional sleep control and readback for dynamic bodies.
 ///
 /// Edit `sleeping` to request sleep or wake. Physics publishes actual state after each change.
@@ -333,7 +338,7 @@ pub struct Sleeping3d {
     pub can_sleep: bool,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl Default for Sleeping3d {
     fn default() -> Self {
         Self {
@@ -345,6 +350,7 @@ impl Default for Sleeping3d {
 
 #[cfg(feature = "rapier")]
 impl Sleeping3d {
+    #[cfg(feature = "rapier")]
     pub(super) fn synchronize(self, body: &mut RigidBody, requested_sleep: Option<bool>) {
         let thresholds = if self.can_sleep {
             RigidBodyActivation::active()
@@ -366,9 +372,9 @@ impl Sleeping3d {
     }
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 #[derive(QueryData)]
-pub(super) struct DynamicsInput {
+pub(crate) struct DynamicsInput {
     velocity: Option<&'static Velocity3d>,
     force: Option<&'static ExternalForce3d>,
     step_force: Option<&'static StepForce3d>,
@@ -381,9 +387,50 @@ pub(super) struct DynamicsInput {
     locked_axes: Option<&'static LockedAxes3d>,
 }
 
-#[cfg(feature = "rapier")]
+#[cfg(any(feature = "rapier", feature = "baryx"))]
 impl DynamicsInputItem<'_, '_> {
-    pub(super) fn validate(&self) -> Result<(), PhysicsError3d> {
+    #[cfg(feature = "baryx")]
+    pub(crate) fn velocity_opt(&self) -> Option<Velocity3d> {
+        self.velocity.copied()
+    }
+    #[cfg(feature = "baryx")]
+    pub(crate) fn velocity_or_default(&self) -> Velocity3d {
+        self.velocity.copied().unwrap_or_default()
+    }
+    #[cfg(feature = "baryx")]
+    pub(crate) fn force_or_default(&self) -> ExternalForce3d {
+        self.force.copied().unwrap_or_default()
+    }
+    #[cfg(feature = "baryx")]
+    pub(crate) fn step_force_or_default(&self) -> StepForce3d {
+        self.step_force.copied().unwrap_or_default()
+    }
+    #[cfg(feature = "baryx")]
+    pub(crate) fn force_at_point_or_default(&self) -> ExternalForceAtPoint3d {
+        self.force_at_point.copied().unwrap_or_default()
+    }
+    #[cfg(feature = "baryx")]
+    pub(crate) fn impulse_opt(&self) -> Option<ExternalImpulse3d> {
+        self.impulse.copied()
+    }
+    #[cfg(feature = "baryx")]
+    pub(crate) fn impulse_at_point_opt(&self) -> Option<ExternalImpulseAtPoint3d> {
+        self.impulse_at_point.copied()
+    }
+    #[cfg(feature = "baryx")]
+    pub(crate) fn damping_or_default(&self) -> Damping3d {
+        self.damping.copied().unwrap_or_default()
+    }
+    #[cfg(feature = "baryx")]
+    pub(crate) fn gravity_scale_or_default(&self) -> f32 {
+        self.gravity_scale.copied().unwrap_or_default().0
+    }
+    #[cfg(feature = "baryx")]
+    pub(crate) fn locked_axes_or_default(&self) -> LockedAxes3d {
+        self.locked_axes.copied().unwrap_or_default()
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), PhysicsError3d> {
         if let Some(velocity) = self.velocity
             && (!velocity.linear.is_finite() || !velocity.angular.is_finite())
         {
@@ -429,6 +476,7 @@ impl DynamicsInputItem<'_, '_> {
         Ok(())
     }
 
+    #[cfg(feature = "rapier")]
     pub(super) fn synchronize(
         &self,
         native: &mut PhysicsWorld,

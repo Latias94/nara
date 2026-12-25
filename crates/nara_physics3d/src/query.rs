@@ -1,18 +1,10 @@
 use nara_core::{Quat, Vec3};
 use nara_ecs::Entity;
-use rapier3d::{
-    math::{Pose, Vector},
-    parry::{
-        bounding_volume::{Aabb, BoundingVolume},
-        query::{RayIntersection, ShapeCastOptions},
-    },
-    prelude::{Collider, ColliderHandle, QueryFilter, QueryPipeline, Ray, SharedShape},
-};
 
 pub use crate::hit::RayHit3d;
 use crate::{
     Collider3d, CollisionGroups3d, PhysicsError3d, PhysicsPose3d, PhysicsWorld3d,
-    collider::validate_shape_pose, native_vector, scene_vector, unit_vector,
+    backend::{PreparedShape3dInner, WorldInner3d},
 };
 
 /// Selects colliders from the latest fixed-step state.
@@ -26,33 +18,6 @@ pub struct PhysicsQueryFilter3d {
     pub include_sensors: bool,
     /// Apply bilateral collision groups. `None` queries every group.
     pub groups: Option<CollisionGroups3d>,
-}
-
-impl PhysicsQueryFilter3d {
-    pub(super) fn includes(
-        self,
-        collider: &Collider,
-        include: impl FnOnce(Entity) -> bool,
-    ) -> bool {
-        let entity = Entity::from_bits(collider.user_data as u64);
-        self.exclude != Some(entity)
-            && !self.exclude_entities.contains(&Some(entity))
-            && include(entity)
-    }
-
-    pub(super) fn native<'a>(
-        self,
-        predicate: &'a impl Fn(ColliderHandle, &Collider) -> bool,
-    ) -> QueryFilter<'a> {
-        let mut filter = QueryFilter::default().predicate(predicate);
-        if !self.include_sensors {
-            filter = filter.exclude_sensors();
-        }
-        if let Some(groups) = self.groups {
-            filter = filter.groups(crate::collider::native_groups(groups));
-        }
-        filter
-    }
 }
 
 /// Closest point on a collider matching a point projection query.
@@ -78,11 +43,15 @@ pub struct ShapeHit3d {
 
 /// A validated shape that can be reused across fixed-step collision queries.
 #[derive(Clone, Debug)]
-pub struct PreparedShape3d(SharedShape);
+pub struct PreparedShape3d {
+    pub(crate) inner: PreparedShape3dInner,
+}
 
 impl PreparedShape3d {
     pub fn new(shape: &Collider3d) -> Result<Self, PhysicsError3d> {
-        Ok(Self(shape.native_shape()?))
+        Ok(Self {
+            inner: PreparedShape3dInner::new(shape)?,
+        })
     }
 }
 
@@ -108,12 +77,24 @@ impl PhysicsWorld3d {
         filter: PhysicsQueryFilter3d,
         include: impl Fn(Entity) -> bool,
     ) -> Result<bool, PhysicsError3d> {
-        let ray = validate_ray(origin, direction, max_distance)?;
-        Ok(self.with_queries_matching(filter, include, |query| {
-            query
-                .cast_ray(&ray, max_distance.next_up(), true)
-                .is_some_and(|(_, distance)| distance <= max_distance)
-        }))
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(world) => world.intersects_ray_with_predicate(
+                origin,
+                direction,
+                max_distance,
+                filter,
+                include,
+            ),
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(world) => world.intersects_ray_with_predicate(
+                origin,
+                direction,
+                max_distance,
+                filter,
+                include,
+            ),
+        }
     }
 
     /// Casts a solid ray. The direction is normalized so `max_distance` uses scene units.
@@ -138,17 +119,16 @@ impl PhysicsWorld3d {
         filter: PhysicsQueryFilter3d,
         include: impl Fn(Entity) -> bool,
     ) -> Result<Option<RayHit3d>, PhysicsError3d> {
-        let ray = validate_ray(origin, direction, max_distance)?;
-        Ok(self.with_queries_matching(filter, include, |query| {
-            let (_, nearest) = query
-                .cast_ray_and_get_normal(&ray, max_distance.next_up(), true)
-                .filter(|(_, hit)| hit.time_of_impact <= max_distance)?;
-            query
-                .intersect_ray(ray, nearest.time_of_impact.next_up(), true)
-                .filter(|(_, _, hit)| hit.time_of_impact <= nearest.time_of_impact)
-                .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
-                .min_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity))
-        }))
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(world) => {
+                world.cast_ray_with_predicate(origin, direction, max_distance, filter, include)
+            }
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(world) => {
+                world.cast_ray_with_predicate(origin, direction, max_distance, filter, include)
+            }
+        }
     }
 
     /// Returns one solid-ray hit per collider, ordered by distance, then by UUID or entity.
@@ -159,16 +139,16 @@ impl PhysicsWorld3d {
         max_distance: f32,
         filter: PhysicsQueryFilter3d,
     ) -> Result<Vec<RayHit3d>, PhysicsError3d> {
-        let ray = validate_ray(origin, direction, max_distance)?;
-        let mut hits: Vec<_> = self.with_queries(filter, |query| {
-            query
-                .intersect_ray(ray, max_distance.next_up(), true)
-                .filter(|(_, _, hit)| hit.time_of_impact <= max_distance)
-                .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
-                .collect()
-        });
-        hits.sort_unstable_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity));
-        Ok(hits)
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(world) => {
+                world.cast_ray_all(origin, direction, max_distance, filter)
+            }
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(world) => {
+                world.cast_ray_all(origin, direction, max_distance, filter)
+            }
+        }
     }
 
     /// Projects onto the nearest collider, breaking ties as in [`Self::cast_ray`].
@@ -179,10 +159,12 @@ impl PhysicsWorld3d {
         solid: bool,
         filter: PhysicsQueryFilter3d,
     ) -> Result<Option<PointProjection3d>, PhysicsError3d> {
-        if !point.is_finite() {
-            return Err(PhysicsError3d::InvalidQueryPoint);
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(world) => world.project_point(point, solid, filter),
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(world) => world.project_point(point, solid, filter),
         }
-        Ok(self.with_queries(filter, |query| self.point_projection(query, point, solid)))
     }
 
     /// Returns colliders containing a world point in identity order.
@@ -191,60 +173,12 @@ impl PhysicsWorld3d {
         point: Vec3,
         filter: PhysicsQueryFilter3d,
     ) -> Result<Vec<Entity>, PhysicsError3d> {
-        if !point.is_finite() {
-            return Err(PhysicsError3d::InvalidQueryPoint);
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(world) => world.colliders_at_point(point, filter),
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(world) => world.colliders_at_point(point, filter),
         }
-        let mut hits: Vec<_> = self.with_queries(filter, |query| {
-            query
-                .intersect_point(native_vector(point))
-                .filter_map(|(handle, _)| self.collider_entity(handle))
-                .collect()
-        });
-        hits.sort_unstable_by_key(|&entity| self.entity_order(entity));
-        Ok(hits)
-    }
-
-    fn point_projection(
-        &self,
-        query: QueryPipeline<'_>,
-        point: Vec3,
-        solid: bool,
-    ) -> Option<PointProjection3d> {
-        let origin = native_vector(point);
-        let (handle, projection) = query.project_point(origin, f32::MAX, solid)?;
-        let make_hit = |handle, projection: rapier3d::parry::query::PointProjection| {
-            let projected = scene_vector(projection.point);
-            Some(PointProjection3d {
-                entity: self.collider_entity(handle)?,
-                point: projected,
-                distance: point.distance(projected),
-                is_inside: projection.is_inside,
-            })
-        };
-        let nearest = make_hit(handle, projection)?;
-        let margin = Vector::splat(nearest.distance.next_up());
-        query
-            .intersect_aabb_conservative(Aabb::new(origin - margin, origin + margin))
-            .filter(|(candidate, _)| *candidate != handle)
-            .filter_map(|(candidate, collider)| {
-                make_hit(
-                    candidate,
-                    collider
-                        .shape()
-                        .project_point(collider.position(), origin, solid),
-                )
-            })
-            .chain([nearest])
-            .min_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity))
-    }
-
-    fn ray_hit(&self, ray: &Ray, handle: ColliderHandle, hit: RayIntersection) -> Option<RayHit3d> {
-        Some(RayHit3d {
-            entity: self.collider_entity(handle)?,
-            distance: hit.time_of_impact,
-            point: scene_vector(ray.point_at(hit.time_of_impact)),
-            normal: scene_vector(hit.normal),
-        })
     }
 
     /// Sweeps a shape along a world displacement at a constant orientation.
@@ -296,10 +230,16 @@ impl PhysicsWorld3d {
         filter: PhysicsQueryFilter3d,
         include: impl Fn(Entity) -> bool,
     ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
-        let pose = validate_sweep(&shape.0, pose, displacement)?;
-        Ok(self.with_queries_matching(filter, include, |query| {
-            self.nearest_shape_hit(query, &shape.0, &pose, native_vector(displacement))
-        }))
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(world) => {
+                world.cast_prepared_with_predicate(shape, pose, displacement, filter, include)
+            }
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(world) => {
+                world.cast_prepared_with_predicate(shape, pose, displacement, filter, include)
+            }
+        }
     }
 
     /// Sweeps a sphere along a world displacement, returning the first hit.
@@ -316,67 +256,6 @@ impl PhysicsWorld3d {
             displacement,
             filter,
         )
-    }
-
-    fn nearest_shape_hit(
-        &self,
-        query: QueryPipeline<'_>,
-        shape: &SharedShape,
-        pose: &Pose,
-        displacement: Vector,
-    ) -> Option<ShapeHit3d> {
-        let options = ShapeCastOptions::with_max_time_of_impact(1.0_f32.next_up());
-        let (handle, hit) = query
-            .cast_shape(pose, displacement, shape.as_ref(), options)
-            .filter(|(_, hit)| hit.time_of_impact <= 1.0)?;
-        let make_hit = |handle, hit: rapier3d::parry::query::ShapeCastHit| {
-            Some(ShapeHit3d {
-                entity: self.collider_entity(handle)?,
-                fraction: hit.time_of_impact,
-                point: scene_vector(hit.witness1),
-                normal: scene_vector(hit.normal1),
-            })
-        };
-        let nearest = make_hit(handle, hit)?;
-        let bounds = shape.compute_aabb(pose);
-        let offset = displacement * nearest.fraction.next_up().min(1.0);
-        let swept = Aabb::new(
-            bounds.mins + offset.min(Vector::ZERO),
-            bounds.maxs + offset.max(Vector::ZERO),
-        );
-        query
-            .intersect_aabb_conservative(swept)
-            .filter(|(candidate, _)| *candidate != handle)
-            .filter_map(|(candidate, collider)| {
-                let target = collider.position();
-                let hit = query
-                    .dispatcher
-                    .cast_shapes(
-                        &target.inv_mul(pose),
-                        target.rotation.inverse() * displacement,
-                        collider.shape(),
-                        shape.as_ref(),
-                        options,
-                    )
-                    .ok()
-                    .flatten()?;
-                (hit.time_of_impact <= nearest.fraction)
-                    .then(|| make_hit(candidate, hit.transform1_by(target)))?
-            })
-            .chain([nearest])
-            .min_by(|a, b| self.compare_hits(a.fraction, a.entity, b.fraction, b.entity))
-    }
-
-    fn compare_hits(
-        &self,
-        a_distance: f32,
-        a: Entity,
-        b_distance: f32,
-        b: Entity,
-    ) -> std::cmp::Ordering {
-        (a_distance + 0.0)
-            .total_cmp(&(b_distance + 0.0))
-            .then_with(|| self.entity_order(a).cmp(&self.entity_order(b)))
     }
 
     /// Returns entities whose current collider bounds touch or overlap the closed
@@ -400,26 +279,12 @@ impl PhysicsWorld3d {
         filter: PhysicsQueryFilter3d,
         hits: &mut Vec<Entity>,
     ) -> Result<(), PhysicsError3d> {
-        if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
-            return Err(PhysicsError3d::InvalidQueryBounds);
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(world) => world.overlap_aabb_into(min, max, filter, hits),
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(world) => world.overlap_aabb_into(min, max, filter, hits),
         }
-        let bounds = Aabb::new(native_vector(min), native_vector(max));
-        hits.clear();
-        self.with_queries(filter, |query| {
-            // A wide compound can lose several ulps of its far endpoint at
-            // the near end. Pad traversal at scene scale, then test the original bounds.
-            let root = query.bvh.root_aabb();
-            let scale = root.mins.abs().max(root.maxs.abs()).max_element();
-            let search = bounds.loosened(scale * (16.0 * f32::EPSILON));
-            hits.extend(
-                query
-                    .intersect_aabb_conservative(search)
-                    .filter(|(_, collider)| world_aabb(collider).intersects(&bounds))
-                    .filter_map(|(handle, _)| self.collider_entity(handle)),
-            );
-        });
-        hits.sort_unstable_by_key(|&entity| (self.entity_order(entity), entity));
-        Ok(())
     }
 
     /// Returns the colliders intersecting a shape, in identity order.
@@ -442,18 +307,12 @@ impl PhysicsWorld3d {
         filter: PhysicsQueryFilter3d,
         hits: &mut Vec<Entity>,
     ) -> Result<(), PhysicsError3d> {
-        let pose = pose.native()?;
-        validate_shape_pose(&shape.0, &pose)?;
-        hits.clear();
-        self.with_queries(filter, |query| {
-            hits.extend(
-                query
-                    .intersect_shape(pose, shape.0.as_ref())
-                    .filter_map(|(handle, _)| self.collider_entity(handle)),
-            );
-        });
-        hits.sort_unstable_by_key(|&entity| self.entity_order(entity));
-        Ok(())
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(world) => world.overlap_prepared_into(shape, pose, filter, hits),
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(world) => world.overlap_prepared_into(shape, pose, filter, hits),
+        }
     }
 
     pub fn intersects_shape(
@@ -462,15 +321,13 @@ impl PhysicsWorld3d {
         pose: PhysicsPose3d,
         filter: PhysicsQueryFilter3d,
     ) -> Result<bool, PhysicsError3d> {
-        let shape = PreparedShape3d::new(shape)?;
-        let pose = pose.native()?;
-        validate_shape_pose(&shape.0, &pose)?;
-        Ok(self.with_queries(filter, |query| {
-            query
-                .intersect_shape(pose, shape.0.as_ref())
-                .next()
-                .is_some()
-        }))
+        let prepared = PreparedShape3d::new(shape)?;
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(world) => world.intersects_prepared(&prepared, pose, filter),
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(world) => world.intersects_prepared(&prepared, pose, filter),
+        }
     }
 
     pub fn overlap_sphere(
@@ -507,77 +364,406 @@ impl PhysicsWorld3d {
             filter,
         )
     }
-
-    pub(super) fn with_queries<T>(
-        &self,
-        filter: PhysicsQueryFilter3d,
-        run: impl FnOnce(QueryPipeline<'_>) -> T,
-    ) -> T {
-        self.with_queries_matching(filter, |_| true, run)
-    }
-
-    pub(super) fn with_queries_matching<T>(
-        &self,
-        filter: PhysicsQueryFilter3d,
-        include: impl Fn(Entity) -> bool,
-        run: impl FnOnce(QueryPipeline<'_>) -> T,
-    ) -> T {
-        let predicate = |_, collider: &Collider| filter.includes(collider, &include);
-        run(self
-            .native
-            .query_pipeline_with_filter(filter.native(&predicate)))
-    }
 }
 
-fn world_aabb(collider: &Collider) -> Aabb {
-    let Some(compound) = collider.shape().as_compound() else {
-        return collider.compute_aabb();
+#[cfg(feature = "rapier")]
+pub(crate) use rapier_query::{validate_ray, validate_sweep};
+
+#[cfg(feature = "rapier")]
+mod rapier_query {
+    use super::*;
+    use rapier3d::{
+        math::{Pose, Vector},
+        parry::{
+            bounding_volume::{Aabb, BoundingVolume},
+            query::{RayIntersection, ShapeCastOptions},
+        },
+        prelude::{Collider, ColliderHandle, QueryFilter, QueryPipeline, Ray, SharedShape},
     };
-    let local = compound.local_aabb();
-    let pose = collider.position();
-    if pose.rotation == Pose::IDENTITY.rotation {
-        return local.translated(pose.translation);
-    }
-    let rotation = PhysicsPose3d::from_native(pose).rotation.as_dquat();
-    let basis = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| (rotation * axis.as_dvec3()).to_array());
-    let (mins, maxs) = nara_physics::transformed_aabb(
-        local.mins.to_array(),
-        local.maxs.to_array(),
-        pose.translation.to_array(),
-        basis,
-    );
-    Aabb::new(Vector::from_array(mins), Vector::from_array(maxs))
-}
 
-pub(super) fn validate_ray(
-    origin: Vec3,
-    direction: Vec3,
-    max_distance: f32,
-) -> Result<Ray, PhysicsError3d> {
-    let direction = unit_vector(direction).ok_or(PhysicsError3d::InvalidRay)?;
-    if !origin.is_finite()
-        || !nara_physics::valid_query_distance(max_distance)
-        || !(origin + direction * max_distance).is_finite()
-    {
-        return Err(PhysicsError3d::InvalidRay);
-    }
-    Ok(Ray::new(native_vector(origin), native_vector(direction)))
-}
+    use crate::{
+        backend::rapier::RapierWorld3d, collider::validate_shape_pose, native_vector, scene_vector,
+        unit_vector,
+    };
 
-pub(super) fn validate_sweep(
-    shape: &SharedShape,
-    origin: PhysicsPose3d,
-    displacement: Vec3,
-) -> Result<Pose, PhysicsError3d> {
-    let pose = origin.native()?;
-    let destination = origin.translation + displacement;
-    if !nara_physics::has_finite_squared_length(displacement.to_array()) || !destination.is_finite()
-    {
-        return Err(PhysicsError3d::InvalidDisplacement);
+    impl PhysicsQueryFilter3d {
+        pub(crate) fn includes(
+            self,
+            collider: &Collider,
+            include: impl FnOnce(Entity) -> bool,
+        ) -> bool {
+            let entity = Entity::from_bits(collider.user_data as u64);
+            self.exclude != Some(entity)
+                && !self.exclude_entities.contains(&Some(entity))
+                && include(entity)
+        }
+
+        pub(crate) fn native<'a>(
+            self,
+            predicate: &'a impl Fn(ColliderHandle, &Collider) -> bool,
+        ) -> QueryFilter<'a> {
+            let mut filter = QueryFilter::default().predicate(predicate);
+            if !self.include_sensors {
+                filter = filter.exclude_sensors();
+            }
+            if let Some(groups) = self.groups {
+                filter = filter.groups(crate::collider::native_groups(groups));
+            }
+            filter
+        }
     }
-    validate_shape_pose(shape, &pose)?;
-    let mut end = pose;
-    end.translation = native_vector(destination);
-    validate_shape_pose(shape, &end)?;
-    Ok(pose)
+
+    impl RapierWorld3d {
+        pub(crate) fn intersects_ray_with_predicate(
+            &self,
+            origin: Vec3,
+            direction: Vec3,
+            max_distance: f32,
+            filter: PhysicsQueryFilter3d,
+            include: impl Fn(Entity) -> bool,
+        ) -> Result<bool, PhysicsError3d> {
+            let ray = validate_ray(origin, direction, max_distance)?;
+            Ok(self.with_queries_matching(filter, include, |query| {
+                query
+                    .cast_ray(&ray, max_distance.next_up(), true)
+                    .is_some_and(|(_, distance)| distance <= max_distance)
+            }))
+        }
+
+        pub(crate) fn cast_ray_with_predicate(
+            &self,
+            origin: Vec3,
+            direction: Vec3,
+            max_distance: f32,
+            filter: PhysicsQueryFilter3d,
+            include: impl Fn(Entity) -> bool,
+        ) -> Result<Option<RayHit3d>, PhysicsError3d> {
+            let ray = validate_ray(origin, direction, max_distance)?;
+            Ok(self.with_queries_matching(filter, include, |query| {
+                let (_, nearest) = query
+                    .cast_ray_and_get_normal(&ray, max_distance.next_up(), true)
+                    .filter(|(_, hit)| hit.time_of_impact <= max_distance)?;
+                query
+                    .intersect_ray(ray, nearest.time_of_impact.next_up(), true)
+                    .filter(|(_, _, hit)| hit.time_of_impact <= nearest.time_of_impact)
+                    .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
+                    .min_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity))
+            }))
+        }
+
+        pub(crate) fn cast_ray_all(
+            &self,
+            origin: Vec3,
+            direction: Vec3,
+            max_distance: f32,
+            filter: PhysicsQueryFilter3d,
+        ) -> Result<Vec<RayHit3d>, PhysicsError3d> {
+            let ray = validate_ray(origin, direction, max_distance)?;
+            let mut hits: Vec<_> = self.with_queries(filter, |query| {
+                query
+                    .intersect_ray(ray, max_distance.next_up(), true)
+                    .filter(|(_, _, hit)| hit.time_of_impact <= max_distance)
+                    .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
+                    .collect()
+            });
+            hits.sort_unstable_by(|a, b| {
+                self.compare_hits(a.distance, a.entity, b.distance, b.entity)
+            });
+            Ok(hits)
+        }
+
+        pub(crate) fn project_point(
+            &self,
+            point: Vec3,
+            solid: bool,
+            filter: PhysicsQueryFilter3d,
+        ) -> Result<Option<PointProjection3d>, PhysicsError3d> {
+            if !point.is_finite() {
+                return Err(PhysicsError3d::InvalidQueryPoint);
+            }
+            Ok(self.with_queries(filter, |query| self.point_projection(query, point, solid)))
+        }
+
+        pub(crate) fn colliders_at_point(
+            &self,
+            point: Vec3,
+            filter: PhysicsQueryFilter3d,
+        ) -> Result<Vec<Entity>, PhysicsError3d> {
+            if !point.is_finite() {
+                return Err(PhysicsError3d::InvalidQueryPoint);
+            }
+            let mut hits: Vec<_> = self.with_queries(filter, |query| {
+                query
+                    .intersect_point(native_vector(point))
+                    .filter_map(|(handle, _)| self.collider_entity(handle))
+                    .collect()
+            });
+            hits.sort_unstable_by_key(|&entity| self.entity_order(entity));
+            Ok(hits)
+        }
+
+        fn point_projection(
+            &self,
+            query: QueryPipeline<'_>,
+            point: Vec3,
+            solid: bool,
+        ) -> Option<PointProjection3d> {
+            let origin = native_vector(point);
+            let (handle, projection) = query.project_point(origin, f32::MAX, solid)?;
+            let make_hit = |handle, projection: rapier3d::parry::query::PointProjection| {
+                let projected = scene_vector(projection.point);
+                Some(PointProjection3d {
+                    entity: self.collider_entity(handle)?,
+                    point: projected,
+                    distance: point.distance(projected),
+                    is_inside: projection.is_inside,
+                })
+            };
+            let nearest = make_hit(handle, projection)?;
+            let margin = Vector::splat(nearest.distance.next_up());
+            query
+                .intersect_aabb_conservative(Aabb::new(origin - margin, origin + margin))
+                .filter(|(candidate, _)| *candidate != handle)
+                .filter_map(|(candidate, collider)| {
+                    make_hit(
+                        candidate,
+                        collider
+                            .shape()
+                            .project_point(collider.position(), origin, solid),
+                    )
+                })
+                .chain([nearest])
+                .min_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity))
+        }
+
+        fn ray_hit(
+            &self,
+            ray: &Ray,
+            handle: ColliderHandle,
+            hit: RayIntersection,
+        ) -> Option<RayHit3d> {
+            Some(RayHit3d {
+                entity: self.collider_entity(handle)?,
+                distance: hit.time_of_impact,
+                point: scene_vector(ray.point_at(hit.time_of_impact)),
+                normal: scene_vector(hit.normal),
+            })
+        }
+
+        pub(crate) fn cast_prepared_with_predicate(
+            &self,
+            shape: &PreparedShape3d,
+            pose: PhysicsPose3d,
+            displacement: Vec3,
+            filter: PhysicsQueryFilter3d,
+            include: impl Fn(Entity) -> bool,
+        ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
+            let rapier = &shape.inner.rapier;
+            let pose = validate_sweep(rapier, pose, displacement)?;
+            Ok(self.with_queries_matching(filter, include, |query| {
+                self.nearest_shape_hit(query, rapier, &pose, native_vector(displacement))
+            }))
+        }
+
+        fn nearest_shape_hit(
+            &self,
+            query: QueryPipeline<'_>,
+            shape: &SharedShape,
+            pose: &Pose,
+            displacement: Vector,
+        ) -> Option<ShapeHit3d> {
+            let options = ShapeCastOptions::with_max_time_of_impact(1.0_f32.next_up());
+            let (handle, hit) = query
+                .cast_shape(pose, displacement, shape.as_ref(), options)
+                .filter(|(_, hit)| hit.time_of_impact <= 1.0)?;
+            let make_hit = |handle, hit: rapier3d::parry::query::ShapeCastHit| {
+                Some(ShapeHit3d {
+                    entity: self.collider_entity(handle)?,
+                    fraction: hit.time_of_impact,
+                    point: scene_vector(hit.witness1),
+                    normal: scene_vector(hit.normal1),
+                })
+            };
+            let nearest = make_hit(handle, hit)?;
+            let bounds = shape.compute_aabb(pose);
+            let offset = displacement * nearest.fraction.next_up().min(1.0);
+            let swept = Aabb::new(
+                bounds.mins + offset.min(Vector::ZERO),
+                bounds.maxs + offset.max(Vector::ZERO),
+            );
+            query
+                .intersect_aabb_conservative(swept)
+                .filter(|(candidate, _)| *candidate != handle)
+                .filter_map(|(candidate, collider)| {
+                    let target = collider.position();
+                    let hit = query
+                        .dispatcher
+                        .cast_shapes(
+                            &target.inv_mul(pose),
+                            target.rotation.inverse() * displacement,
+                            collider.shape(),
+                            shape.as_ref(),
+                            options,
+                        )
+                        .ok()
+                        .flatten()?;
+                    (hit.time_of_impact <= nearest.fraction)
+                        .then(|| make_hit(candidate, hit.transform1_by(target)))?
+                })
+                .chain([nearest])
+                .min_by(|a, b| self.compare_hits(a.fraction, a.entity, b.fraction, b.entity))
+        }
+
+        fn compare_hits(
+            &self,
+            a_distance: f32,
+            a: Entity,
+            b_distance: f32,
+            b: Entity,
+        ) -> std::cmp::Ordering {
+            (a_distance + 0.0)
+                .total_cmp(&(b_distance + 0.0))
+                .then_with(|| self.entity_order(a).cmp(&self.entity_order(b)))
+        }
+
+        pub(crate) fn overlap_aabb_into(
+            &self,
+            min: Vec3,
+            max: Vec3,
+            filter: PhysicsQueryFilter3d,
+            hits: &mut Vec<Entity>,
+        ) -> Result<(), PhysicsError3d> {
+            if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
+                return Err(PhysicsError3d::InvalidQueryBounds);
+            }
+            let bounds = Aabb::new(native_vector(min), native_vector(max));
+            hits.clear();
+            self.with_queries(filter, |query| {
+                let root = query.bvh.root_aabb();
+                let scale = root.mins.abs().max(root.maxs.abs()).max_element();
+                let search = bounds.loosened(scale * (16.0 * f32::EPSILON));
+                hits.extend(
+                    query
+                        .intersect_aabb_conservative(search)
+                        .filter(|(_, collider)| world_aabb(collider).intersects(&bounds))
+                        .filter_map(|(handle, _)| self.collider_entity(handle)),
+                );
+            });
+            hits.sort_unstable_by_key(|&entity| (self.entity_order(entity), entity));
+            Ok(())
+        }
+
+        pub(crate) fn overlap_prepared_into(
+            &self,
+            shape: &PreparedShape3d,
+            pose: PhysicsPose3d,
+            filter: PhysicsQueryFilter3d,
+            hits: &mut Vec<Entity>,
+        ) -> Result<(), PhysicsError3d> {
+            let rapier = &shape.inner.rapier;
+            let pose = pose.native()?;
+            validate_shape_pose(rapier, &pose)?;
+            hits.clear();
+            self.with_queries(filter, |query| {
+                hits.extend(
+                    query
+                        .intersect_shape(pose, rapier.as_ref())
+                        .filter_map(|(handle, _)| self.collider_entity(handle)),
+                );
+            });
+            hits.sort_unstable_by_key(|&entity| self.entity_order(entity));
+            Ok(())
+        }
+
+        pub(crate) fn intersects_prepared(
+            &self,
+            shape: &PreparedShape3d,
+            pose: PhysicsPose3d,
+            filter: PhysicsQueryFilter3d,
+        ) -> Result<bool, PhysicsError3d> {
+            let rapier = &shape.inner.rapier;
+            let pose = pose.native()?;
+            validate_shape_pose(rapier, &pose)?;
+            Ok(self.with_queries(filter, |query| {
+                query
+                    .intersect_shape(pose, rapier.as_ref())
+                    .next()
+                    .is_some()
+            }))
+        }
+
+        pub(crate) fn with_queries<T>(
+            &self,
+            filter: PhysicsQueryFilter3d,
+            run: impl FnOnce(QueryPipeline<'_>) -> T,
+        ) -> T {
+            self.with_queries_matching(filter, |_| true, run)
+        }
+
+        pub(crate) fn with_queries_matching<T>(
+            &self,
+            filter: PhysicsQueryFilter3d,
+            include: impl Fn(Entity) -> bool,
+            run: impl FnOnce(QueryPipeline<'_>) -> T,
+        ) -> T {
+            let predicate = |_, collider: &Collider| filter.includes(collider, &include);
+            run(self
+                .native
+                .query_pipeline_with_filter(filter.native(&predicate)))
+        }
+    }
+
+    fn world_aabb(collider: &Collider) -> Aabb {
+        let Some(compound) = collider.shape().as_compound() else {
+            return collider.compute_aabb();
+        };
+        let local = compound.local_aabb();
+        let pose = collider.position();
+        if pose.rotation == Pose::IDENTITY.rotation {
+            return local.translated(pose.translation);
+        }
+        let rotation = PhysicsPose3d::from_native(pose).rotation.as_dquat();
+        let basis = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| (rotation * axis.as_dvec3()).to_array());
+        let (mins, maxs) = nara_physics::transformed_aabb(
+            local.mins.to_array(),
+            local.maxs.to_array(),
+            pose.translation.to_array(),
+            basis,
+        );
+        Aabb::new(Vector::from_array(mins), Vector::from_array(maxs))
+    }
+
+    pub(crate) fn validate_ray(
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+    ) -> Result<Ray, PhysicsError3d> {
+        let direction = unit_vector(direction).ok_or(PhysicsError3d::InvalidRay)?;
+        if !origin.is_finite()
+            || !nara_physics::valid_query_distance(max_distance)
+            || !(origin + direction * max_distance).is_finite()
+        {
+            return Err(PhysicsError3d::InvalidRay);
+        }
+        Ok(Ray::new(native_vector(origin), native_vector(direction)))
+    }
+
+    pub(crate) fn validate_sweep(
+        shape: &SharedShape,
+        origin: PhysicsPose3d,
+        displacement: Vec3,
+    ) -> Result<Pose, PhysicsError3d> {
+        let pose = origin.native()?;
+        let destination = origin.translation + displacement;
+        if !nara_physics::has_finite_squared_length(displacement.to_array())
+            || !destination.is_finite()
+        {
+            return Err(PhysicsError3d::InvalidDisplacement);
+        }
+        validate_shape_pose(shape, &pose)?;
+        let mut end = pose;
+        end.translation = native_vector(destination);
+        validate_shape_pose(shape, &end)?;
+        Ok(pose)
+    }
 }

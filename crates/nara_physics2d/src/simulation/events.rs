@@ -13,7 +13,7 @@ use rapier2d::{
     },
 };
 
-use super::PhysicsWorld2d;
+use crate::backend::rapier::RapierWorld2d;
 use crate::scene_vector;
 use crate::{ContactForceEvent2d, ImpactEvent2d, events::PhysicsMessages2d};
 use nara_physics::{ContactManifold, ContactPair, ContactPoint};
@@ -61,10 +61,14 @@ impl ContactGeometry {
     }
 }
 
-impl PhysicsWorld2d {
+impl RapierWorld2d {
     /// Active non-sensor patches for this unordered pair at the last committed fixed step.
     /// Reads the checkpointed solver state, including sleeping contacts.
-    pub fn contact_manifolds(&self, first: Entity, second: Entity) -> Vec<ContactManifold<Vec2>> {
+    pub(crate) fn contact_manifolds(
+        &self,
+        first: Entity,
+        second: Entity,
+    ) -> Vec<ContactManifold<Vec2>> {
         let handle = |entity| {
             self.bodies
                 .get(&entity)?
@@ -108,15 +112,8 @@ impl PhysicsWorld2d {
             .collect()
     }
 
-    /// Returns active solid contacts and sensor overlaps in identity order.
-    pub fn contacts_with(&self, entity: Entity) -> Vec<ContactPair<Vec2>> {
-        let mut contacts = Vec::new();
-        self.contacts_with_into(entity, &mut contacts);
-        contacts
-    }
-
     /// Reuse caller-owned storage for repeated contact queries in identity order.
-    pub fn contacts_with_into(&self, entity: Entity, contacts: &mut Vec<ContactPair<Vec2>>) {
+    pub(crate) fn contacts_with_into(&self, entity: Entity, contacts: &mut Vec<ContactPair<Vec2>>) {
         contacts.clear();
         let Some(collider) = self
             .bodies
@@ -285,11 +282,11 @@ pub(crate) struct RapierEvents {
 }
 
 impl RapierEvents {
-    pub(super) fn handler(&self) -> &impl EventHandler {
+    pub(crate) fn handler(&self) -> &impl EventHandler {
         &self.collector
     }
 
-    fn collect_contacts(&mut self, physics: &mut PhysicsWorld2d) {
+    fn collect_contacts(&mut self, physics: &mut RapierWorld2d) {
         for (event, geometry) in self.collector.collisions.get_mut().unwrap().drain(..) {
             let is_sensor = event.sensor();
             let Some(pair) =
@@ -302,14 +299,14 @@ impl RapierEvents {
         }
     }
 
-    pub(super) fn queue_rebase_contacts(&mut self, physics: &mut PhysicsWorld2d) {
+    pub(crate) fn queue_rebase_contacts(&mut self, physics: &mut RapierWorld2d) {
         self.collect_contacts(physics);
         physics.pending_rebase_contacts.append(&mut self.contacts);
     }
 
-    pub(super) fn publish(
+    pub(crate) fn publish(
         &mut self,
-        physics: &mut PhysicsWorld2d,
+        physics: &mut RapierWorld2d,
         messages: &mut PhysicsMessages2d<'_>,
     ) {
         self.contacts.append(&mut physics.pending_rebase_contacts);
@@ -380,7 +377,7 @@ mod tests {
     use nara_ecs::{World, bevy_ecs::system::SystemState};
     use rapier2d::geometry::CollisionEventFlags;
 
-    use crate::{CollisionEvent2d, ContactEvent2d, SensorEvent2d};
+    use crate::{CollisionEvent2d, ContactEvent2d, PhysicsWorld2d, SensorEvent2d};
     use nara_ecs::{Message, Messages, ResMut};
 
     use super::*;
@@ -410,8 +407,8 @@ mod tests {
             for (index, &(a, b)) in pairs.iter().enumerate().rev() {
                 let first = ColliderHandle::from_raw_parts(index as u32 * 2, 0);
                 let second = ColliderHandle::from_raw_parts(index as u32 * 2 + 1, 0);
-                physics.collider_entities.insert(first, b);
-                physics.collider_entities.insert(second, a);
+                physics.as_rapier_mut().collider_entities.insert(first, b);
+                physics.as_rapier_mut().collider_entities.insert(second, a);
                 let flags = if index % 2 == 0 {
                     CollisionEventFlags::SENSOR
                 } else {
@@ -452,7 +449,7 @@ mod tests {
                     ));
                 }
             }
-            events.publish(&mut physics, &mut messages);
+            events.publish(physics.as_rapier_mut(), &mut messages);
         }
 
         let solids = [pairs[1], pairs[3]];
@@ -546,7 +543,7 @@ mod tests {
             }
         };
         let body_slots = |app: &App| {
-            let physics = app.world().resource::<PhysicsWorld2d>();
+            let physics = app.world().resource::<PhysicsWorld2d>().as_rapier();
             bodies.map(|entity| {
                 let entry = &physics.bodies[&entity];
                 (
@@ -556,7 +553,7 @@ mod tests {
             })
         };
         let joint_slots = |app: &App| {
-            let physics = app.world().resource::<PhysicsWorld2d>();
+            let physics = app.world().resource::<PhysicsWorld2d>().as_rapier();
             owners.map(|owner| physics.joints[&owner].handle.into_raw_parts().0)
         };
         let step = Duration::from_millis(10);

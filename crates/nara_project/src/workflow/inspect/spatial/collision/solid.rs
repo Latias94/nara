@@ -3,7 +3,7 @@ use nara_core::{Affine3A, Mat3};
 use nara_physics::RigidBodyMode;
 use nara_physics3d::{
     Collider3d, CompoundCollider3d, GravityScale3d, PhysicsPose3d,
-    stateless::{compound_collider, mesh_collider, rapier::prelude::Collider, shape_collider},
+    stateless::{StaticCollider3d, compound_collider, mesh_collider, shape_collider},
 };
 use nara_reflect::Schema;
 use nara_scene::{
@@ -70,7 +70,7 @@ pub(in super::super) fn gather_3d(
     frames: &WorldFrames,
     meshes: &mut MeshSources<'_>,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Geometry<Collider> {
+) -> Geometry<StaticCollider3d> {
     let mut result = Geometry::new(
         scene,
         &[
@@ -157,7 +157,7 @@ fn build_collider(
     source: &Collider3dSource,
     frame: Option<SpatialFrame>,
     motion: Motion,
-) -> Result<Collider, GeometryProblem> {
+) -> Result<StaticCollider3d, GeometryProblem> {
     source
         .validate()
         .map_err(GeometryProblem::invalid::<Collider3dSource>)?;
@@ -203,7 +203,7 @@ fn model_compound(
     meshes: &mut MeshSources<'_>,
     source: &ModelScene3dSource,
     frame: Option<SpatialFrame>,
-) -> Result<Collider, GeometryProblem> {
+) -> Result<StaticCollider3d, GeometryProblem> {
     let frame = frame.ok_or_else(|| {
         GeometryProblem::invalid::<ModelScene3dSource>(
             "Cannot resolve the model collision transforms.",
@@ -251,7 +251,7 @@ fn model_colliders(
     meshes: &mut MeshSources<'_>,
     source: &ModelScene3dSource,
     frame: Option<SpatialFrame>,
-) -> Result<Vec<Collider>, GeometryProblem> {
+) -> Result<Vec<StaticCollider3d>, GeometryProblem> {
     let Some(mode) = source
         .collider_mode()
         .map_err(GeometryProblem::invalid::<ModelScene3dSource>)?

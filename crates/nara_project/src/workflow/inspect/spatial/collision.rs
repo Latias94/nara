@@ -8,7 +8,7 @@ use nara_physics::RigidBodyMode;
 use nara_physics2d::stateless::{StaticQueryFilter, StaticRayHit, StaticShapeContacts};
 use nara_physics3d::{
     Collider3d, PhysicsPose3d,
-    stateless::{StaticCollisionScene, rapier::prelude::Collider, shape_collider},
+    stateless::{StaticCollider3d, StaticCollisionScene, shape_collider},
 };
 use nara_reflect::{ComponentTypeId, Schema};
 use nara_scene::{
@@ -675,7 +675,7 @@ pub(super) fn diagnose(
 // The protocol probe is infallible. Preserve the first geometry error and skip later work.
 struct OfflineProbe<'a> {
     world: &'a StaticCollisionScene,
-    parts: &'a StaticParts<'a, Collider>,
+    parts: &'a StaticParts<'a, StaticCollider3d>,
     stop: RefCell<&'a mut dyn FnMut() -> bool>,
     error: RefCell<Option<String>>,
 }

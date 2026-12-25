@@ -2,66 +2,127 @@ use std::f64::consts::FRAC_PI_2;
 
 use nara_core::{Mat3, Quat, Vec3};
 use nara_ecs::{
-    DetectChangesMut, Entity, Query, SystemParam, With, Without,
+    DetectChangesMut, Entity, EntityHashMap, Query, SystemParam, With, Without,
     bevy_ecs::{self, query::QueryData},
 };
 use nara_scene::{
     EntityIdentity, EntityOrderKey,
     spatial::{ChildOf, Transform},
 };
-use rapier3d::prelude::{
-    ColliderHandle, PhysicsWorld, RigidBody, RigidBodyHandle, RigidBodyPosition, RigidBodyType,
-    Vector,
-};
+#[cfg(feature = "rapier")]
+use rapier3d::prelude::{ColliderHandle, PhysicsWorld};
 
 use super::{RaycastVehicle3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d};
-use crate::{
-    CollisionGroups3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, RayHit3d,
-    native_vector, scene_vector,
-};
+use crate::{CollisionGroups3d, PhysicsError3d, PhysicsPose3d, PhysicsQueryFilter3d, RayHit3d};
 
 mod suspension;
 
 const MIN_SUPPORT_DOT: f32 = 0.2;
 const MIN_SLIP_SPEED: f64 = 1.0;
 
+#[derive(Clone, Copy)]
+pub(crate) struct VehicleBodySnapshot {
+    pub(crate) pose: PhysicsPose3d,
+    pub(crate) is_dynamic: bool,
+    pub(crate) is_sleeping: bool,
+    pub(crate) center_of_mass: Vec3,
+    pub(crate) linear_velocity: Vec3,
+    pub(crate) angular_velocity: Vec3,
+    pub(crate) effective_inv_mass: Vec3,
+    pub(crate) effective_world_inv_inertia: Mat3,
+    pub(crate) user_force: Vec3,
+    pub(crate) user_torque: Vec3,
+    pub(crate) gravity_scale: f32,
+}
+
+impl VehicleBodySnapshot {
+    fn velocity_at_point(&self, point: Vec3) -> Vec3 {
+        self.linear_velocity + self.angular_velocity.cross(point - self.center_of_mass)
+    }
+
+    fn inverse_mass_at_point(&self, point: Vec3, axis: Vec3) -> f32 {
+        if !self.is_dynamic {
+            return 0.0;
+        }
+        let torque = (point - self.center_of_mass).cross(axis);
+        axis.dot(self.effective_inv_mass * axis)
+            + torque.dot(self.effective_world_inv_inertia * torque)
+    }
+}
+
+pub(crate) trait VehiclePhysicsBackend {
+    fn vehicle_entity_order(&self, entity: Entity) -> EntityOrderKey;
+    fn vehicle_gravity(&self) -> Vec3;
+    fn vehicle_supports_mut(&mut self) -> &mut EntityHashMap<Support>;
+    fn dynamic_chassis_snapshot(&self, entity: Entity) -> Option<VehicleBodySnapshot>;
+    fn body_snapshot(&self, entity: Entity) -> Option<VehicleBodySnapshot>;
+    fn body_velocity_at_contact(&self, entity: Entity, point: Vec3, dt: f32) -> Vec3;
+    fn vehicle_cast_ray(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<Option<RayHit3d>, PhysicsError3d>;
+    fn vehicle_cast_ray_all(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<Vec<RayHit3d>, PhysicsError3d>;
+    fn wake_dynamic_body(&mut self, entity: Entity);
+    fn apply_vehicle_wrench(
+        &mut self,
+        entity: Entity,
+        force: Vec3,
+        torque: Vec3,
+    ) -> Option<(Vec3, Vec3)>;
+    fn restore_vehicle_wrench(
+        &mut self,
+        entity: Entity,
+        original_force: Vec3,
+        original_torque: Vec3,
+    );
+}
+
 #[derive(SystemParam)]
 pub(crate) struct VehicleInputs<'w, 's> {
-    chassis: Query<
+    pub(crate) chassis: Query<
         'w,
         's,
         (
             &'static RaycastVehicle3d,
             Option<&'static VehicleInput3d>,
-            Option<&'static CollisionGroups3d>,
+            Option<&'static crate::CollisionGroups3d>,
         ),
     >,
-    wheels: Query<'w, 's, WheelInput>,
+    pub(crate) wheels: Query<'w, 's, WheelInput>,
 }
 
 #[derive(QueryData)]
 #[query_data(mutable)]
-struct WheelInput {
-    entity: Entity,
-    identity: Option<&'static EntityIdentity>,
-    parent: Option<&'static ChildOf>,
-    settings: &'static VehicleWheel3d,
-    state: &'static mut VehicleWheelState3d,
+pub(crate) struct WheelInput {
+    pub(crate) entity: Entity,
+    pub(crate) identity: Option<&'static EntityIdentity>,
+    pub(crate) parent: Option<&'static ChildOf>,
+    pub(crate) settings: &'static VehicleWheel3d,
+    pub(crate) state: &'static mut VehicleWheelState3d,
 }
 
 #[derive(Default)]
 pub(crate) struct VehicleStep {
     wheels: Vec<WheelStep>,
     suspension: suspension::Solver,
-    wake: Vec<RigidBodyHandle>,
+    wake: Vec<Entity>,
     forces: Vec<ContactForce>,
-    saved: Vec<(RigidBodyHandle, Wrench)>,
+    saved: Vec<(Entity, Wrench)>,
 }
 
 impl VehicleStep {
-    pub(crate) fn collect(
+    pub(crate) fn collect<W: VehiclePhysicsBackend>(
         &mut self,
-        physics: &mut PhysicsWorld3d,
+        physics: &mut W,
         inputs: &mut VehicleInputs,
     ) -> bool {
         self.wheels.clear();
@@ -72,15 +133,17 @@ impl VehicleStep {
                     .chassis
                     .get(entity)
                     .is_ok_and(|(vehicle, _, _)| vehicle.enabled && vehicle.is_valid())
-                    && dynamic_chassis(physics, entity).is_some()
+                    && physics.dynamic_chassis_snapshot(entity).is_some()
             });
             if let Some(chassis) = parent
                 && wheel.settings.is_valid()
             {
+                let chassis_key = physics.vehicle_entity_order(chassis);
+                let support = physics.vehicle_supports_mut().remove(&wheel.entity);
                 self.wheels.push(WheelStep {
                     entity: wheel.entity,
                     chassis,
-                    chassis_key: physics.entity_order(chassis),
+                    chassis_key,
                     wheel_key: EntityOrderKey::new(wheel.entity, wheel.identity),
                     settings: *wheel.settings,
                     state: VehicleWheelState3d {
@@ -90,7 +153,7 @@ impl VehicleStep {
                         ..Default::default()
                     },
                     patch: None,
-                    support: physics.vehicle_supports.remove(&wheel.entity),
+                    support,
                 });
             } else {
                 wheel.state.set_if_neq(VehicleWheelState3d::default());
@@ -103,7 +166,7 @@ impl VehicleStep {
                 (wheel.wheel_key, wheel.entity),
             )
         });
-        for (_, support) in physics.vehicle_supports.drain() {
+        for (_, support) in physics.vehicle_supports_mut().drain() {
             if support.ground.is_some() {
                 support.queue_wake(&mut self.wake);
             }
@@ -111,9 +174,9 @@ impl VehicleStep {
         !self.wheels.is_empty() || !self.wake.is_empty()
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn apply<W: VehiclePhysicsBackend>(
         &mut self,
-        physics: &mut PhysicsWorld3d,
+        physics: &mut W,
         inputs: &mut VehicleInputs,
         dt: f32,
     ) {
@@ -154,7 +217,7 @@ impl VehicleStep {
                     }
                 }
                 // While parked, compare gradual changes against the last solved support.
-                let support = if chassis.body.is_sleeping() && !changed {
+                let support = if chassis.body.is_sleeping && !changed {
                     previous.unwrap_or(support)
                 } else {
                     support
@@ -166,83 +229,65 @@ impl VehicleStep {
                 }
             }
         }
-        physics.vehicle_supports.extend(
+        physics.vehicle_supports_mut().extend(
             self.wheels
                 .iter()
                 .filter_map(|wheel| wheel.support.map(|support| (wheel.entity, support))),
         );
         self.wake
-            .sort_unstable_by_key(|handle| handle.into_raw_parts());
+            .sort_unstable_by_key(|&entity| (physics.vehicle_entity_order(entity), entity));
         self.wake.dedup();
-        for &handle in &self.wake {
-            if physics
-                .native
-                .bodies
-                .get(handle)
-                .is_some_and(|body| body.is_dynamic() && body.is_sleeping())
-            {
-                physics.native.wake_up(handle, true);
-            }
+        for &entity in &self.wake {
+            physics.wake_dynamic_body(entity);
         }
-        self.apply_forces(&mut physics.native);
+        self.apply_forces(physics);
     }
 
-    fn apply_forces(&mut self, native: &mut PhysicsWorld) {
-        self.forces
-            .sort_unstable_by_key(|force| (force.body.into_raw_parts(), force.order));
+    fn apply_forces<W: VehiclePhysicsBackend>(&mut self, physics: &mut W) {
+        self.forces.sort_unstable_by_key(|force| {
+            (
+                physics.vehicle_entity_order(force.body),
+                force.body,
+                force.order,
+            )
+        });
         for forces in self.forces.chunk_by(|a, b| a.body == b.body) {
-            let handle = forces[0].body;
-            let body = &mut native.bodies[handle];
-            let original = Wrench {
-                force: body.user_force(),
-                torque: body.user_torque(),
+            let entity = forces[0].body;
+            let Some(snapshot) = physics.body_snapshot(entity) else {
+                continue;
             };
-            let center = body.center_of_mass();
+            let center = snapshot.center_of_mass;
             let total = forces.iter().fold(Wrench::default(), |sum, force| Wrench {
                 force: sum.force + force.force,
                 torque: sum.torque + (force.point - center).cross(force.force),
             });
-            if (total.force == Vector::ZERO && total.torque == Vector::ZERO)
-                || !(original.force + total.force).is_finite()
-                || !(original.torque + total.torque).is_finite()
-            {
+            if total.force == Vec3::ZERO && total.torque == Vec3::ZERO {
                 continue;
             }
-            self.saved.push((handle, original));
-            body.add_force(total.force, false);
-            body.add_torque(total.torque, false);
-        }
-    }
-
-    pub(crate) fn restore(&mut self, native: &mut PhysicsWorld) {
-        // Rapier's user forces persist across steps. Restore the exact pre-vehicle forces so
-        // the next dirty-body sync sees its usual authored values, including force at point.
-        for (handle, original) in self.saved.drain(..) {
-            let body = &mut native.bodies[handle];
-            if body.user_force() != original.force {
-                body.reset_forces(false);
-                body.add_force(original.force, false);
-            }
-            if body.user_torque() != original.torque {
-                body.reset_torques(false);
-                body.add_torque(original.torque, false);
+            if let Some((original_force, original_torque)) =
+                physics.apply_vehicle_wrench(entity, total.force, total.torque)
+            {
+                self.saved.push((
+                    entity,
+                    Wrench {
+                        force: original_force,
+                        torque: original_torque,
+                    },
+                ));
             }
         }
     }
-}
 
-fn dynamic_chassis(
-    physics: &PhysicsWorld3d,
-    entity: Entity,
-) -> Option<(RigidBodyHandle, &RigidBody)> {
-    let handle = physics.body_handle(entity)?;
-    let body = physics.native.bodies.get(handle)?;
-    (body.is_dynamic() && body.is_enabled() && body.mass().is_finite() && body.mass() > 0.0)
-        .then_some((handle, body))
+    pub(crate) fn restore<W: VehiclePhysicsBackend>(&mut self, physics: &mut W) {
+        for (entity, original) in self.saved.drain(..) {
+            physics.restore_vehicle_wrench(entity, original.force, original.torque);
+        }
+    }
 }
 
 /// Publish synchronized collider poses to the ray query before the fixed integration begins.
 /// Rapier considers these same BVH edits in its upcoming collision pass.
+#[cfg(feature = "rapier")]
 pub(crate) fn refresh_vehicle_queries(
     native: &mut PhysicsWorld,
     changed: impl IntoIterator<Item = ColliderHandle>,
@@ -286,8 +331,8 @@ struct WheelStep {
 }
 
 struct ContactPatch {
-    ground: Option<RigidBodyHandle>,
-    ground_velocity: Vector,
+    ground: Option<Entity>,
+    ground_velocity: Vec3,
     suspension: Option<suspension::Contact>,
     forward: Vec3,
     side: Vec3,
@@ -297,9 +342,9 @@ struct ContactPatch {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Support {
-    chassis: RigidBodyHandle,
-    ground: Option<RigidBodyHandle>,
-    ground_velocity: Vector,
+    chassis: Entity,
+    ground: Option<Entity>,
+    ground_velocity: Vec3,
     normal: Vec3,
     length: f32,
     normal_load: f32,
@@ -309,12 +354,12 @@ pub(crate) struct Support {
 impl Support {
     fn from_wheel(chassis: &ChassisStep, wheel: &WheelStep) -> Self {
         Self {
-            chassis: chassis.handle,
+            chassis: chassis.entity,
             ground: wheel.patch.as_ref().and_then(|patch| patch.ground),
             ground_velocity: wheel
                 .patch
                 .as_ref()
-                .map_or(Vector::ZERO, |patch| patch.ground_velocity),
+                .map_or(Vec3::ZERO, |patch| patch.ground_velocity),
             normal: wheel.state.contact.map_or(Vec3::ZERO, |hit| hit.normal),
             length: wheel.state.suspension_length,
             normal_load: wheel.state.normal_load,
@@ -333,16 +378,15 @@ impl Support {
                 > 0.02 * self.normal_load.max(previous.normal_load).max(1.0)
     }
 
-    fn queue_wake(self, wake: &mut Vec<RigidBodyHandle>) {
+    fn queue_wake(self, wake: &mut Vec<Entity>) {
         wake.push(self.chassis);
         wake.extend(self.ground);
     }
 }
 
-struct ChassisStep<'a> {
-    handle: RigidBodyHandle,
-    body: &'a RigidBody,
-    pose: PhysicsPose3d,
+struct ChassisStep {
+    entity: Entity,
+    body: VehicleBodySnapshot,
     filter: PhysicsQueryFilter3d,
     input: VehicleInput3d,
     anti_roll_stiffness: f32,
@@ -351,21 +395,20 @@ struct ChassisStep<'a> {
     dt: f32,
 }
 
-impl<'a> ChassisStep<'a> {
-    fn new(
-        physics: &'a PhysicsWorld3d,
+impl ChassisStep {
+    fn new<W: VehiclePhysicsBackend>(
+        physics: &W,
         inputs: &VehicleInputs,
         wheels: &[WheelStep],
         dt: f32,
     ) -> Option<Self> {
         let entity = wheels.first()?.chassis;
-        let (handle, body) = dynamic_chassis(physics, entity)?;
+        let body = physics.dynamic_chassis_snapshot(entity)?;
         let (settings, input, groups) = inputs.chassis.get(entity).ok()?;
         let input = input.copied().unwrap_or_default().bounded();
         Some(Self {
-            handle,
+            entity,
             body,
-            pose: PhysicsPose3d::from_native(body.position()),
             filter: PhysicsQueryFilter3d {
                 exclude: Some(entity),
                 groups: Some(CollisionGroups3d::new(
@@ -382,7 +425,7 @@ impl<'a> ChassisStep<'a> {
         })
     }
 
-    fn sample(&self, physics: &PhysicsWorld3d, wheel: &mut WheelStep) {
+    fn sample<W: VehiclePhysicsBackend>(&self, physics: &W, wheel: &mut WheelStep) {
         let settings = wheel.settings;
         let state = &mut wheel.state;
         let extended = settings.rest_length + settings.max_droop;
@@ -390,40 +433,39 @@ impl<'a> ChassisStep<'a> {
         if settings.steerable {
             state.steering_angle = ackermann(settings.mount, self.steer_pivot, self.steer_angle);
         }
-        let up = self.pose.rotation * Vec3::Y;
-        let origin = self.pose.translation + self.pose.rotation * settings.mount;
+        let up = self.body.pose.rotation * Vec3::Y;
+        let origin = self.body.pose.translation + self.body.pose.rotation * settings.mount;
         if let Some(hit) = support_hit(physics, origin, up, extended + settings.radius, self.filter)
         {
-            let ground = physics.body_handle(hit.entity);
-            let ground_body =
-                ground.and_then(|handle| Some((handle, physics.native.bodies.get(handle)?)));
-            let point = native_vector(hit.point);
-            let ground_velocity = ground_body.map_or(Vector::ZERO, |(_, body)| {
-                velocity_at_contact(body, point, self.dt)
+            let ground_body = physics.body_snapshot(hit.entity);
+            let ground = ground_body.map(|_| hit.entity);
+            let point = hit.point;
+            let ground_velocity = ground.map_or(Vec3::ZERO, |entity| {
+                physics.body_velocity_at_contact(entity, point, self.dt)
             });
-            let relative = scene_vector(self.body.velocity_at_point(point)).as_dvec3()
-                - scene_vector(ground_velocity).as_dvec3();
+            let relative =
+                self.body.velocity_at_point(point).as_dvec3() - ground_velocity.as_dvec3();
             if relative.is_finite() {
                 let length = (hit.distance - settings.radius)
                     .clamp(settings.rest_length - settings.max_compression, extended);
                 state.suspension_length = length;
                 state.contact = Some(hit);
                 let steer = Quat::from_rotation_y(state.steering_angle);
-                let heading = self.pose.rotation * (steer * Vec3::NEG_Z);
+                let heading = self.body.pose.rotation * (steer * Vec3::NEG_Z);
                 let side = heading.cross(hit.normal).normalize_or_zero();
                 let forward = hit.normal.cross(side);
                 let forward_speed = relative.dot(forward.as_dvec3());
                 let side_speed = relative.dot(side.as_dvec3());
-                let normal = native_vector(hit.normal);
-                let gravity = physics.native.gravity;
+                let normal = hit.normal;
+                let gravity = physics.vehicle_gravity();
                 let chassis_contact =
-                    suspension::ContactBody::new(self.handle, self.body, point, normal, gravity);
-                let ground_contact =
-                    ground_body
-                        .filter(|(_, body)| body.is_dynamic())
-                        .map(|(handle, body)| {
-                            suspension::ContactBody::new(handle, body, point, -normal, gravity)
-                        });
+                    suspension::ContactBody::new(self.entity, &self.body, point, normal, gravity);
+                let ground_contact = ground
+                    .zip(ground_body)
+                    .filter(|(_, body)| body.is_dynamic)
+                    .map(|(entity, body)| {
+                        suspension::ContactBody::new(entity, &body, point, -normal, gravity)
+                    });
                 let suspension = suspension::Contact::new(
                     settings,
                     length,
@@ -452,9 +494,9 @@ impl<'a> ChassisStep<'a> {
         .rem_euclid(std::f64::consts::TAU) as f32;
     }
 
-    fn queue_forces(
+    fn queue_forces<W: VehiclePhysicsBackend>(
         &self,
-        physics: &PhysicsWorld3d,
+        physics: &W,
         wheel: &WheelStep,
         stop_share: f64,
         forces: &mut Vec<ContactForce>,
@@ -466,14 +508,13 @@ impl<'a> ChassisStep<'a> {
         if load <= 0.0 {
             return;
         }
-        let point = native_vector(hit.point);
+        let point = hit.point;
         let ground = patch
             .ground
-            .and_then(|handle| physics.native.bodies.get(handle));
+            .and_then(|entity| physics.body_snapshot(entity));
         let stop_force = |axis: Vec3, speed: f64| {
-            let axis = native_vector(axis);
-            let response = inverse_mass_at_point(self.body, point, axis)
-                + ground.map_or(0.0, |body| inverse_mass_at_point(body, point, axis));
+            let response = self.body.inverse_mass_at_point(point, axis)
+                + ground.map_or(0.0, |body| body.inverse_mass_at_point(point, axis));
             if response > 0.0 {
                 speed.abs() * stop_share / (f64::from(response) * f64::from(self.dt))
             } else {
@@ -501,10 +542,12 @@ impl<'a> ChassisStep<'a> {
         let braking = if brake_force > 0.0 {
             // Bound point braking by the rolling component as well. Pitch about a stationary
             // chassis can move both patches together, while yaw gives genuine opposing slip.
-            let radius = scene_vector(point - self.body.center_of_mass()).as_dvec3();
+            let radius = (point - self.body.center_of_mass).as_dvec3();
             let normal = hit.normal.as_dvec3();
             let vertical_lever = normal * radius.dot(normal);
-            let pitch_speed = scene_vector(self.body.angvel())
+            let pitch_speed = self
+                .body
+                .angular_velocity
                 .as_dvec3()
                 .cross(vertical_lever)
                 .dot(patch.forward.as_dvec3());
@@ -523,32 +566,34 @@ impl<'a> ChassisStep<'a> {
             * (side_limit * lateral_grip(settings, slip))
                 .min(stop_force(patch.side, patch.side_speed));
         let (long, side) = limit_combined_grip(drive + braking, side, long_limit, side_limit);
-        let force = native_vector(hit.normal * load + patch.forward * long + patch.side * side);
+        let force = hit.normal * load + patch.forward * long + patch.side * side;
         if force.is_finite() {
-            ContactForce::push(forces, self.handle, point, force);
-            if let Some(handle) = patch.ground
-                && ground.is_some_and(RigidBody::is_dynamic)
+            ContactForce::push(forces, self.entity, point, force);
+            if let Some(ground_entity) = patch.ground
+                && ground.is_some_and(|body| body.is_dynamic)
             {
-                ContactForce::push(forces, handle, point, -force);
+                ContactForce::push(forces, ground_entity, point, -force);
             }
         }
     }
 }
 
-fn support_hit(
-    physics: &PhysicsWorld3d,
+fn support_hit<W: VehiclePhysicsBackend>(
+    physics: &W,
     origin: Vec3,
     up: Vec3,
     distance: f32,
     filter: PhysicsQueryFilter3d,
 ) -> Option<RayHit3d> {
     let supports = |hit: &RayHit3d| hit.normal.dot(up) >= MIN_SUPPORT_DOT;
-    let nearest = physics.cast_ray(origin, -up, distance, filter).ok()??;
+    let nearest = physics
+        .vehicle_cast_ray(origin, -up, distance, filter)
+        .ok()??;
     if supports(&nearest) {
         return Some(nearest);
     }
     physics
-        .cast_ray_all(origin, -up, distance, filter)
+        .vehicle_cast_ray_all(origin, -up, distance, filter)
         .ok()?
         .into_iter()
         .find(supports)
@@ -576,30 +621,6 @@ impl VehicleInput3d {
             .max((self.handbrake - previous.handbrake).abs());
         delta > 0.01
     }
-}
-
-fn velocity_at_contact(body: &RigidBody, point: Vector, dt: f32) -> Vector {
-    if body.body_type() == RigidBodyType::KinematicPositionBased {
-        let position = RigidBodyPosition {
-            position: *body.position(),
-            next_position: *body.next_position(),
-        };
-        let center = body.local_center_of_mass();
-        position
-            .interpolate_velocity(dt.recip(), center)
-            .velocity_at_point(point, position.position * center)
-    } else {
-        body.velocity_at_point(point)
-    }
-}
-
-fn inverse_mass_at_point(body: &RigidBody, point: Vector, axis: Vector) -> f32 {
-    if !body.is_dynamic() {
-        return 0.0;
-    }
-    let mass = body.mass_properties();
-    let torque = (point - body.center_of_mass()).cross(axis);
-    axis.dot(mass.effective_inv_mass * axis) + torque.dot(mass.effective_world_inv_inertia * torque)
 }
 
 fn lateral_grip(wheel: VehicleWheel3d, slip: f64) -> f64 {
@@ -717,14 +738,14 @@ fn balance_axle(wheels: &mut [WheelStep], stiffness: f32) {
 }
 
 struct ContactForce {
-    body: RigidBodyHandle,
+    body: Entity,
     order: usize,
-    point: Vector,
-    force: Vector,
+    point: Vec3,
+    force: Vec3,
 }
 
 impl ContactForce {
-    fn push(forces: &mut Vec<Self>, body: RigidBodyHandle, point: Vector, force: Vector) {
+    fn push(forces: &mut Vec<Self>, body: Entity, point: Vec3, force: Vec3) {
         forces.push(Self {
             body,
             order: forces.len(),
@@ -736,8 +757,8 @@ impl ContactForce {
 
 #[derive(Default)]
 struct Wrench {
-    force: Vector,
-    torque: Vector,
+    force: Vec3,
+    torque: Vec3,
 }
 
 #[derive(QueryData)]
@@ -797,13 +818,9 @@ fn wheel_local_rotation(orientation: Quat, parent_scale: Vec3) -> Option<Quat> {
 }
 
 impl Support {
-    pub(crate) fn encode(
-        &self,
-        out: &mut nara_app::FixedBytes<'_>,
-        order: impl Fn(RigidBodyHandle) -> u64,
-    ) {
-        out.u64(order(self.chassis));
-        out.option(self.ground, |o, h| o.u64(order(h)));
+    pub(crate) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
+        out.entity(self.chassis);
+        out.option(self.ground, |o, entity| o.entity(entity));
         out.floats(self.ground_velocity.to_array());
         out.floats(self.normal.to_array());
         out.floats([

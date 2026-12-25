@@ -8,6 +8,9 @@ description = "Fixed-step 3D physics and spatial queries for Nara games."
 repository.workspace = true
 
 [dependencies]
+baryx-3d = { version = "0.3", default-features = false, features = ["glam"], optional = true }
+baryx-character = { version = "0.3", default-features = false, features = ["3d"], optional = true }
+baryx-vhacd = { version = "0.3", default-features = false, optional = true }
 nara_animation = { workspace = true, optional = true, features = ["runtime", "skeletal-3d"] }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
@@ -28,11 +31,19 @@ nara_scene = { workspace = true, features = ["cooked"] }
 [features]
 default = ["rapier"]
 rapier = ["dep:rapier3d", "dep:nara_app", "dep:nara_asset", "nara_reflect/runtime", "dep:thiserror"]
-ragdoll = ["rapier", "dep:nara_animation"]
-debug-draw = ["rapier", "dep:nara_render_frame"]
-cooked = ["rapier", "nara_asset/cooked"]
+baryx = [
+    "dep:baryx-3d",
+    "dep:baryx-character",
+    "dep:baryx-vhacd",
+    "dep:nara_app",
+    "dep:nara_asset",
+    "nara_reflect/runtime",
+    "dep:thiserror",
+]
+ragdoll = ["dep:nara_animation"]
+debug-draw = ["dep:nara_render_frame"]
+cooked = ["nara_asset?/cooked"]
 scene-runtime = ["cooked", "nara_scene/runtime"]
 
 [[test]]
 name = "integration"
-required-features = ["rapier"]

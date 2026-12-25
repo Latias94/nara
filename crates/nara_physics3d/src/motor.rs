@@ -137,9 +137,7 @@ pub(super) fn drive_characters(
     mut derived: Local<EntityHashMap<DerivedController>>,
 ) {
     derived.retain(|&entity, _| entities.contains(entity));
-    physics
-        .posture_residuals
-        .retain(|&entity, _| entities.contains(entity));
+    physics.retain_posture_residuals(|entity| entities.contains(entity));
     ordered.extend(
         entities
             .iter()
@@ -223,7 +221,7 @@ fn sweep_motor(
             };
         }
         let origin = match input.offset {
-            Some(offset) => PhysicsPose3d::from_native(&(base.native()? * offset.0.native()?)),
+            Some(offset) => base.compose(offset.0)?,
             None => base,
         };
         (cached.controller.as_ref().map_err(|&error| error)?, origin)
@@ -271,7 +269,7 @@ fn adjust_posture(
     include: impl Fn(Entity) -> bool,
 ) -> Result<(), PhysicsError3d> {
     let Some(posture) = input.posture.as_deref_mut() else {
-        physics.posture_residuals.remove(&entity);
+        physics.remove_posture_residual(entity);
         return Ok(());
     };
     if input.parented || input.kind != Some(&RigidBody3d::KinematicPosition) {
@@ -287,10 +285,10 @@ fn adjust_posture(
         return Err(PhysicsError3d::InvalidCharacterPosture);
     }
     let origin = match input.offset {
-        Some(offset) => PhysicsPose3d::from_native(&(base.native()? * offset.0.native()?)),
+        Some(offset) => base.compose(offset.0)?,
         None => *base,
     };
-    let up = crate::scene_vector(origin.native()?.rotation * rapier3d::math::Vector::Y);
+    let up = origin.validated()?.rotation * Vec3::Y;
     let config = input
         .controller
         .as_deref()
@@ -310,32 +308,19 @@ fn adjust_posture(
     let next = posture
         .next_height(2.0 * (half + radius), 2.0 * radius, seconds)
         .ok_or(PhysicsError3d::InvalidCharacterPosture)?;
-    // Subtract the cap radius before comparing. A requested full height may not
-    // survive conversion to a capsule and back, even when its shape is unchanged.
     let next_half = next * 0.5 - radius;
     if next_half == half {
         posture.stand_blocked = false;
         return Ok(());
     }
     if next_half > half {
-        let shape = collider.native_shape()?;
         let travel = up * (2.0 * (posture.standing_height * 0.5 - radius - half));
-        let pose = crate::query::validate_sweep(&shape, origin, travel)?;
-        let options = rapier3d::parry::query::ShapeCastOptions {
-            max_time_of_impact: 1.0,
-            stop_at_penetration: false,
-            ..Default::default()
-        };
         let filter = PhysicsQueryFilter3d {
             include_sensors: false,
             groups: input.motor.filter.groups.or(input.groups.copied()),
             ..input.motor.filter
         };
-        let blocked = physics.body_handle(entity).is_none()
-            || physics.with_queries_matching(filter, include, |q| {
-                q.cast_shape(&pose, crate::native_vector(travel), shape.as_ref(), options)
-                    .is_some()
-            });
+        let blocked = physics.posture_blocked(entity, collider, origin, travel, filter, include)?;
 
         posture.stand_blocked = blocked;
         if blocked {
@@ -348,13 +333,7 @@ fn adjust_posture(
         Collider3d::CapsuleY { half_height, .. } => *half_height = next_half,
         _ => unreachable!(),
     }
-    // Accumulate only the sub-ULP part of each resize. Ordinary movement and
-    // platform carry remain authoritative in the published transform.
-    let mut residual = physics
-        .posture_residuals
-        .get(&entity)
-        .copied()
-        .unwrap_or_default();
+    let mut residual = physics.posture_residual(entity);
     let mut center = base.translation;
     let rise = f64::from(next_half) - f64::from(half);
     for (axis, error) in residual.iter_mut().enumerate() {
@@ -363,19 +342,16 @@ fn adjust_posture(
         *error = exact - f64::from(center[axis]);
     }
     let new_base = PhysicsPose3d::new(center, base.rotation);
-    let native = new_base.native()?;
-    resized.native_shape()?;
+    new_base.validated()?;
+    crate::PreparedShape3d::new(&resized)?;
     if let Some(controller) = input.controller.as_deref_mut() {
         *controller = CharacterController3d::new(&resized, controller.definition().1)?;
     }
     if let Some(collider) = input.collider.as_deref_mut() {
         *collider = resized;
     }
-    physics.posture_residuals.insert(entity, residual);
-    // A height edit must not become a kinematic velocity or launch nearby bodies.
-    if let Some(handle) = physics.body_handle(entity) {
-        physics.native.bodies[handle].set_position(native, true);
-    }
+    physics.insert_posture_residual(entity, residual);
+    physics.set_posture_pose(entity, new_base)?;
     posture.stand_blocked = false;
     *base = new_base;
     base.write_transform(&mut input.transform);

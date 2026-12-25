@@ -174,9 +174,7 @@ pub(super) fn drive_characters(
 ) {
     warnings.0.retain(|entity| entities.contains(*entity));
     derived.retain(|&entity, _| entities.contains(entity));
-    physics
-        .posture_residuals
-        .retain(|&entity, _| entities.contains(entity));
+    physics.retain_posture_residuals(|entity| entities.contains(entity));
     ordered.extend(
         entities
             .iter()
@@ -302,9 +300,9 @@ fn controller<'a>(
 
 fn motor_mode(input: &MotorInputItem<'_, '_>) -> CharacterMotorMode2d {
     match (input.platformer.as_deref(), input.top_down.as_deref()) {
-        (Some(controller), _) => CharacterMotorMode2d::Platformer(controller.config),
+        (Some(controller), _) => CharacterMotorMode2d::Platformer(controller.config()),
         (_, Some(controller)) => CharacterMotorMode2d::TopDown {
-            margin: controller.margin,
+            margin: controller.margin(),
         },
         _ => input.motor.mode,
     }
@@ -329,7 +327,7 @@ fn adjust_posture(
         },
     };
     let Some(posture) = input.posture.as_deref_mut() else {
-        physics.posture_residuals.remove(&entity);
+        physics.remove_posture_residual(entity);
         return Ok(());
     };
     if input.parented || input.kind != Some(&RigidBody2d::KinematicPosition) {
@@ -344,8 +342,8 @@ fn adjust_posture(
         .or_else(|| input.platformer.as_deref().map(|c| c.definition().0))
         .or_else(|| input.top_down.as_deref().map(|c| c.definition().0))
         .ok_or(PhysicsError2d::MissingCharacterCollider)?;
-    let origin = *base;
-    let up = crate::scene_vector(origin.native()?.rotation * rapier2d::math::Vector::Y);
+    let origin = base.validate()?;
+    let up = Vec2::from_angle(origin.rotation).perp();
     let expected = (config.up / config.up.abs().max_element())
         .try_normalize()
         .ok_or(PhysicsError2d::InvalidCharacterUp)?;
@@ -371,18 +369,10 @@ fn adjust_posture(
         return Ok(());
     }
     if next_half > half {
-        let shape = collider.native_shape()?;
         let travel = up * (2.0 * (posture.standing_height * 0.5 - radius - half));
-        let pose = crate::query::validate_sweep(&shape, origin, travel)?;
-        let blocked = physics.body_handle(entity).is_none()
-            || physics.posture_blocked(
-                &shape,
-                &pose,
-                crate::native_vector(travel),
-                config,
-                filter,
-                input.pass,
-            );
+        let blocked = !physics.has_body(entity)
+            || physics
+                .posture_blocked_collider(collider, origin, travel, config, filter, input.pass)?;
         posture.stand_blocked = blocked;
         if blocked {
             return Ok(());
@@ -396,11 +386,7 @@ fn adjust_posture(
     }
     // Accumulate only the sub-ULP part of each resize. Ordinary movement and
     // platform carry remain authoritative in the published transform.
-    let mut residual = physics
-        .posture_residuals
-        .get(&entity)
-        .copied()
-        .unwrap_or_default();
+    let mut residual = physics.posture_residual(entity);
     let mut center = base.translation;
     let rise = f64::from(next_half) - f64::from(half);
     for (axis, error) in residual.iter_mut().enumerate() {
@@ -408,21 +394,18 @@ fn adjust_posture(
         center[axis] = exact as f32;
         *error = exact - f64::from(center[axis]);
     }
-    let new_base = PhysicsPose2d::new(center, base.rotation);
-    let native = new_base.native()?;
+    let new_base = PhysicsPose2d::new(center, base.rotation).validate()?;
     if let Some(collider) = input.collider.as_deref_mut() {
-        resized.native_shape()?;
+        resized.validate()?;
         *collider = resized;
     } else if let Some(controller) = input.platformer.as_deref_mut() {
-        *controller = PlatformerCharacter::new(resized, controller.config)?;
+        *controller = PlatformerCharacter::new(resized, controller.config())?;
     } else if let Some(controller) = input.top_down.as_deref_mut() {
-        *controller = TopDownCharacter::new(resized, controller.margin)?;
+        *controller = TopDownCharacter::new(resized, controller.margin())?;
     }
-    physics.posture_residuals.insert(entity, residual);
+    physics.set_posture_residual(entity, residual);
     // A height edit must not become a kinematic velocity or launch nearby bodies.
-    if let Some(handle) = physics.body_handle(entity) {
-        physics.native.bodies[handle].set_position(native, true);
-    }
+    physics.set_character_pose_immediate(entity, new_base)?;
     posture.stand_blocked = false;
     *base = new_base;
     input.transform.set_xy(base.translation);
