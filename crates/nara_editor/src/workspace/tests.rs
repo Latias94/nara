@@ -1,5 +1,5 @@
 use super::*;
-use nara_editor_play::play::{
+use nara_editor_core::play::{
     LiveFieldAddress, LiveFieldSample, LiveSampleStamp, LiveSceneInstanceId, PlayBaselineSnapshot,
     PostPlayReview, SamplePhase,
 };

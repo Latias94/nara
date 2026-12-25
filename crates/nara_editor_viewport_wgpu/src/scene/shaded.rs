@@ -4,7 +4,7 @@ use nara_asset::{
     Asset, AssetBatch, AssetServer, AssetSlot, TextureRef,
     model::{ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind},
 };
-use nara_editor_viewport::{
+use nara_editor_core::{
     viewport::{
         Preview3dCameraStatus, Preview3dLiveObservations, Preview3dMissingProduct,
         Preview3dProxyEntry, Preview3dViewMode,

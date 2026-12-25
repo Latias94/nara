@@ -105,7 +105,7 @@ fn mounted_import_rename_and_reference_checked_delete() {
 
 #[test]
 fn duplicate_selects_an_independent_asset_and_honors_the_destination_lease() {
-    use nara_editor_ipc::editor_ipc::{
+    use nara_editor_core::editor_ipc::{
         EditorControlClient, EditorControlEnvelope, EditorControlRequest, EditorControlResponse,
     };
     let (project, mut ws) = fixture();

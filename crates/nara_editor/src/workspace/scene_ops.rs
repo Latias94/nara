@@ -66,7 +66,7 @@ impl Workspace {
     pub fn place_3d(
         &mut self,
         path: &VfsPath,
-        preview: nara_editor_viewport::viewport3d::PlacementPreview3D,
+        preview: nara_editor_core::viewport3d::PlacementPreview3D,
     ) -> Result<()> {
         use nara_scene::authoring::{PrefabInstance, SceneDocument};
         let asset = self
@@ -90,7 +90,7 @@ impl Workspace {
             )?;
             self.documents.reload_sources(document, None, prefabs)?;
         }
-        let command = nara_editor_viewport::viewport3d::project_asset_drop_command_3d(
+        let command = nara_editor_core::viewport3d::project_asset_drop_command_3d(
             &self.project,
             self.session(),
             entity,

@@ -165,7 +165,7 @@ fn particle_mesh_uses_the_imported_product_and_undoes_in_one_step() {
 fn editor_control_arbitrates_real_tabs_drafts_and_redo() {
     use nara_project::dev_session::codegen::{CodegenError, CodegenOptions, run_codegen};
 
-    use nara_editor_ipc::editor_ipc::{
+    use nara_editor_core::editor_ipc::{
         AuthoringConflictKind as Kind, EditorControlClient, EditorControlEnvelope,
         EditorControlRequest as Request, EditorControlResponse as Response,
     };

@@ -7,21 +7,23 @@ license.workspace = true
 publish = false
 
 [dependencies]
+dopesheet.workspace = true
 nara_animation = { workspace = true, features = ["authoring", "runtime"] }
 nara_asset.workspace = true
-nara_sprite_anim = { workspace = true, features = ["authoring"] }
 nara_core = { workspace = true, features = ["serde"] }
-nara_editor_animation.workspace = true
+nara_dev_protocol.workspace = true
 nara_manifest = { workspace = true, features = ["asset-scan"] }
-nara_reflect.workspace = true
+nara_reflect = { workspace = true, features = ["runtime"] }
 nara_render_data = { workspace = true, features = ["authoring"] }
-nara_scene = { workspace = true, features = ["authoring", "cook", "runtime"] }
+nara_scene = { workspace = true, features = ["authoring", "cook", "runtime", "serde"] }
+nara_sprite_anim = { workspace = true, features = ["authoring"] }
 ron.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-nara_project = { workspace = true, features = ["workflow"] }
+nara_cook = { workspace = true, default-features = false, features = ["schema-2d", "schema-3d", "private-tempdir"] }
+nara_dev_protocol = { workspace = true, features = ["editor-ipc-transport"] }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 nara_asset = { workspace = true, features = ["authoring"] }
@@ -30,3 +32,12 @@ tempfile.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_app.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }

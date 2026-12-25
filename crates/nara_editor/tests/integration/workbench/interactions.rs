@@ -5,7 +5,7 @@ use nara_editor::{
     docking::{ASSETS, HIERARCHY},
     panels::{get_bool, set_str},
 };
-use nara_editor_ipc::spatial_ai::ProposalStateWire;
+use nara_editor_core::spatial_ai::ProposalStateWire;
 use nara_project::workflow::mcp::{McpOptions, serve_io};
 use nara_scene::components::SpriteSource;
 use std::{
@@ -563,7 +563,7 @@ fn studio_scale_link_scrubs_all_axes_in_one_edit() {
 
 #[test]
 fn game_camera_blocks_viewport_drag_drop_without_mutating_scene_or_history() {
-    use nara_editor_viewport::{
+    use nara_editor_core::{
         viewport::Preview3dViewMode,
         viewport3d::{ViewportCamera3D, ViewportProjection3D},
     };
@@ -666,8 +666,7 @@ fn game_camera_blocks_viewport_drag_drop_without_mutating_scene_or_history() {
         // Aim the Studio camera squarely at the origin ground plane and present a Studio snapshot.
         let vp_bounds = editor.scene.tree.bounds(node).expect("viewport bounds");
         editor.app.viewport_context().unwrap().0.camera_3d = ViewportCamera3D::new(
-            nara_editor_viewport::viewport::PanelSize::new(vp_bounds.width, vp_bounds.height)
-                .unwrap(),
+            nara_editor_core::viewport::PanelSize::new(vp_bounds.width, vp_bounds.height).unwrap(),
             nara_core::Vec3::new(6.0, 5.0, 8.0),
             nara_core::Vec3::ZERO,
             ViewportProjection3D::default(),

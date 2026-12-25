@@ -5,9 +5,9 @@ use nara_asset::{AssetProductRef, AssetServer, Assets};
 use nara_core::vfs::DirAssetSource;
 use nara_core::{Affine2, Color, EntityUuid, Vec2, Vec3};
 use nara_ecs::Component;
+use nara_editor_core::viewport::ViewportCamera2D;
+use nara_editor_core::viewport3d::ViewportCamera3D;
 use nara_editor_core::{SceneChangeSet, animation_timeline::PropertyAnimationClip};
-use nara_editor_viewport::viewport::ViewportCamera2D;
-use nara_editor_viewport::viewport3d::ViewportCamera3D;
 use nara_reflect::Schema;
 use nara_render_3d::{CameraShading3d, RenderLayers};
 use nara_render_core::{Extent2d, ViewportRect, image::ImageAsset};
@@ -26,7 +26,7 @@ use nara_editor_viewport_wgpu::{PreviewAssets, PreviewError, PreviewScene, Previ
 use std::fs;
 
 use nara_core::Quat;
-use nara_editor_viewport::viewport::{PanelPoint, PanelSize, WorldPoint};
+use nara_editor_core::viewport::{PanelPoint, PanelSize, WorldPoint};
 use nara_render_data::{
     LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, PointLight2d, SpotLight2d,
     Unlit2d,
@@ -304,7 +304,7 @@ fn bare_camera_retains_pick_bounds_without_a_clay_mesh() {
             .is_none()
     );
     assert!(
-        nara_editor_viewport::viewport3d::PickCandidate3D::new(
+        nara_editor_core::viewport3d::PickCandidate3D::new(
             id,
             marker.bounds(),
             scene.world_3d(id).unwrap()
@@ -359,7 +359,7 @@ fn hidden_parent_light_restores_studio_lighting() {
 
 #[test]
 fn preview_2d_lighting_updates_removes_and_surfaces_support_manifest() {
-    use nara_editor_viewport::viewport::Preview2dSupportLevel;
+    use nara_editor_core::viewport::Preview2dSupportLevel;
     use nara_reflect::ComponentTypeId;
     use nara_render_2d::lighting::capture_lighting_2d;
     use nara_render_data::ParticleEmitter2d;
@@ -514,7 +514,7 @@ fn preview_2d_lighting_updates_removes_and_surfaces_support_manifest() {
 
 #[test]
 fn game_camera_mode_disables_studio_fill_and_never_mutates_scene_document() {
-    use nara_editor_viewport::viewport::{Preview3dCameraStatus, Preview3dViewMode};
+    use nara_editor_core::viewport::{Preview3dCameraStatus, Preview3dViewMode};
     use nara_render_3d::{OutlineSettings3d, ProceduralSky};
 
     let room_id = entity_id(401);
@@ -654,7 +654,7 @@ fn game_camera_mode_disables_studio_fill_and_never_mutates_scene_document() {
 
 #[test]
 fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
-    use nara_editor_viewport::viewport::{Preview3dCameraStatus, Preview3dViewMode};
+    use nara_editor_core::viewport::{Preview3dCameraStatus, Preview3dViewMode};
     use nara_render_3d::{CameraProjection, MsaaSamples, RenderQualityTier, ShadowConfig3d};
     use nara_render_data::{BloomSettings, DdgiVolume3d};
     use nara_scene::components::ParticleEmitter3dSource;

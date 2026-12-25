@@ -1,8 +1,27 @@
 //! Headless authoring state for the Nara editor.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
+#![cfg_attr(test, deny(unsafe_code))]
 
 pub mod actions;
+pub mod animation_graph_preview;
+pub mod animation_timeline;
+#[cfg(any(unix, windows))]
+mod asset_baseline;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod editor_ipc;
+pub mod flipbook;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod play;
+pub mod spatial_ai;
+pub mod viewport;
+pub mod viewport3d;
+pub mod viewport_common;
+
+/// Logical view ID for headless consumers. A renderer can supply its own exact ID type instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RenderViewId(pub u64);
+
 mod preview_owner;
 pub use preview_owner::bind_preview_owner;
 pub mod jobs;
@@ -13,7 +32,6 @@ pub use animation_timeline::{
 pub use jobs::{
     CancellationFlag, EditorJobScheduler, JobLane, JobProgressSnapshot, JobStatusItem, JobSubmitter,
 };
-pub use nara_editor_animation::{animation_graph_preview, animation_timeline, flipbook};
 #[cfg(any(unix, windows))]
 mod asset_files;
 #[cfg(any(unix, windows))]
@@ -47,6 +65,8 @@ mod tools;
 pub use tools::{TileBrushMode, ToolMode};
 pub mod value_draft;
 
+#[cfg(any(unix, windows))]
+pub use document::lock::DocumentLock;
 #[cfg(any(unix, windows))]
 pub use document::{
     AutosaveRecovery, AutosaveSnapshot, CloseRequirements, SavePlan, SaveRecoveryReport,

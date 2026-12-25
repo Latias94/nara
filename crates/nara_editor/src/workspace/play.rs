@@ -137,7 +137,7 @@ impl Workspace {
     fn poll_with_state(
         &mut self,
         inspector_has_drafts: bool,
-        inspect: impl FnOnce(&Self, &mut nara_editor_ipc::editor_ipc::AuthoringEditorState),
+        inspect: impl FnOnce(&Self, &mut nara_editor_core::editor_ipc::AuthoringEditorState),
     ) -> bool {
         let mut changed = self.poll_jobs();
         changed |= self.poll_job();

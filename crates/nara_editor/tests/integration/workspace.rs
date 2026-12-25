@@ -4,7 +4,7 @@ use nara_core::{EntityUuid, Vec2, Vec3, vfs::VfsPath};
 use nara_editor::workspace::Workspace;
 use nara_editor_core::EditorCommand;
 use nara_editor_core::EditorRegistry;
-use nara_editor_viewport::viewport::{Gizmo2D, GizmoDelta2D, GizmoSelection2D, WorldPoint};
+use nara_editor_core::viewport::{Gizmo2D, GizmoDelta2D, GizmoSelection2D, WorldPoint};
 use nara_project::workflow::ProjectTrust;
 use nara_reflect::ComponentSchemaCatalog;
 use nara_reflect::{ComponentFieldPath, ComponentTypeId, ComponentValue};

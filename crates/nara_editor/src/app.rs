@@ -21,8 +21,8 @@ use fret_host::{
 };
 use fret_render::UiSurface;
 use fret_wgpu::{BackdropSource, FrameStats, PassTargetKey, UiRenderPass};
-use nara_editor_play::play::PlayControl;
-use nara_editor_viewport::viewport::ToolMode;
+use nara_editor_core::play::PlayControl;
+use nara_editor_core::viewport::ToolMode;
 use nara_project::workflow::ProjectTrust;
 use nara_render_core::gpu::readback_rgba8;
 use nara_render_host::encode_rgba8_png;

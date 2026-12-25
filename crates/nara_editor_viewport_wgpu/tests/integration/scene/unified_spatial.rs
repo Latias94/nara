@@ -1,6 +1,6 @@
+use nara_editor_core::viewport::{GizmoDelta2D, GizmoSelection2D, Preview3dViewMode};
+use nara_editor_core::viewport3d::GizmoSpace;
 use nara_editor_core::{EditorDocument, EditorRegistry, EditorSession, ToolMode};
-use nara_editor_viewport::viewport::{GizmoDelta2D, GizmoSelection2D, Preview3dViewMode};
-use nara_editor_viewport::viewport3d::GizmoSpace;
 use nara_reflect::ComponentTypeId;
 use nara_render_2d::sprite_render::batching::ExtractedSprites;
 use nara_render_data::{LightInfluence2d, LightReceiver2d, LightZRange2d};
@@ -754,7 +754,7 @@ fn game_camera_preserves_viewport_and_gtao_and_uses_only_matching_global_skies()
 
 #[test]
 fn virtual_pbr_camera_suggests_spatial_mode_but_needs_a_physical_camera() {
-    use nara_editor_viewport::viewport::{SceneIssue, SceneReadinessReport};
+    use nara_editor_core::viewport::{SceneIssue, SceneReadinessReport};
     let registry =
         EditorRegistry::new(builtin_component_schemas().unwrap(), Default::default()).unwrap();
     let schemas = registry.schemas().cloned().collect::<Vec<_>>();

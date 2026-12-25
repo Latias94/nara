@@ -4,7 +4,7 @@ impl InspectorPanel {
     pub(crate) fn record_authoring_state(
         &self,
         ws: &Workspace,
-        state: &mut nara_editor_ipc::editor_ipc::AuthoringEditorState,
+        state: &mut nara_editor_core::editor_ipc::AuthoringEditorState,
     ) {
         for ((_, key), draft) in &self.pending_drafts {
             let field = key.as_ref().map_or_else(
@@ -13,7 +13,7 @@ impl InspectorPanel {
             );
             ws.record_draft(state, draft.stamp.id, &field);
         }
-        use nara_editor_ipc::editor_ipc::AuthoringConflictKind as Kind;
+        use nara_editor_core::editor_ipc::AuthoringConflictKind as Kind;
         let root = &ws.project.manifest().paths.assets;
         if self.import.dirty()
             && let Some(path) = &self.import.selection

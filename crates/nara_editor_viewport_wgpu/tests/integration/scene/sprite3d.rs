@@ -1,6 +1,6 @@
 use super::*;
+use nara_editor_core::viewport3d::GizmoSpace;
 use nara_editor_core::{EditorDocument, EditorRegistry, EditorSession, ToolMode};
-use nara_editor_viewport::viewport3d::GizmoSpace;
 use nara_editor_viewport_wgpu::{
     AssetRevision, OverlaySettings3d, ViewportGpu, ViewportLayout, ViewportMode,
     ViewportSnapshotRequest,

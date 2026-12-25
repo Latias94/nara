@@ -807,7 +807,7 @@ mod tests {
 
     #[test]
     fn asset_confirmation_checks_both_rename_endpoints_and_trash() {
-        use nara_editor_ipc::editor_ipc::{
+        use nara_editor_core::editor_ipc::{
             EditorControlClient, EditorControlEnvelope, EditorControlRequest, EditorControlResponse,
         };
         let (project, mut ws) = crate::workspace::fixture();

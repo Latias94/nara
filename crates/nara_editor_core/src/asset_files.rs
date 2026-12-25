@@ -18,11 +18,11 @@ use nara_asset::{
     AssetId, AssetMeta, AssetMetaError, classify_authoring_filename,
     transaction::{AuthoringTransaction, TxError, TxOp},
 };
+use nara_cook::asset_ops::{self, AssetCpRequest, AssetMvRequest};
 use nara_core::{
     fs::SafeDir,
     vfs::{VfsPath, read_stream_bounded},
 };
-use nara_project::workflow::asset_ops::{self, AssetCpRequest, AssetMvRequest};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AssetFileError {

@@ -408,7 +408,7 @@ impl DocumentWorkspace {
         hint: impl Fn(AssetId) -> Option<nara_core::vfs::VfsPath>,
         staged: Option<StagedDocument>,
         deadline: std::time::Instant,
-        transaction_locks: Option<&nara_editor_animation::document_lock::DocumentLockSet>,
+        transaction_locks: Option<&crate::document::lock::DocumentLockSet>,
     ) -> Result<(), EditorError> {
         self.require_idle_for_edit()?;
         let mut next = self.session(id)?.stage_edit();
@@ -666,7 +666,7 @@ impl DocumentWorkspace {
         path: &Path,
         staged: Option<StagedDocument>,
         deadline: std::time::Instant,
-        transaction_locks: Option<&nara_editor_animation::document_lock::DocumentLockSet>,
+        transaction_locks: Option<&crate::document::lock::DocumentLockSet>,
     ) -> Result<(), EditorError> {
         self.require_idle_for_edit()?;
         let session = self.session(document)?;

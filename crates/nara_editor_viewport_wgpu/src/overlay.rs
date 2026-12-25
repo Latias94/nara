@@ -1,13 +1,6 @@
 use nara_core::{Aabb3d, Color, EntityUuid, Mat4, Quat, Vec2, Vec3};
 use nara_editor_core::{SelectionState, ToolMode};
-use nara_editor_gizmo::{
-    CharacterClearanceOverlay3d, DepthMode3d, DoorwayCalloutOverlay3d, GizmoVisual3d,
-    JointOverlay3d, OverlayFrame, OverlayFrame3d, OverlayGrid, OverlayGrid3d, OverlayPrimitive,
-    OverlayPrimitive3d, OverlayStroke, character_clearance_3d_primitives, collider_3d_primitives,
-    doorway_callout_3d_primitives, gizmo_3d_primitives, joint_3d_primitives, light_3d_primitives,
-    orientation_triad_layout,
-};
-use nara_editor_viewport::{
+use nara_editor_core::{
     viewport::{
         CameraFramingGuide2d, Gizmo2D, GizmoGeometry2D, GridSnap, PanelPoint, PanelSize,
         Preview3dViewMode, ViewportCamera2D, WorldPoint,
@@ -16,6 +9,13 @@ use nara_editor_viewport::{
         Gizmo3d, GizmoGeometry3d, GizmoHandle3d, GizmoMode3d, GizmoSpace, PickCandidate3D,
         PlacementPreview3D, PlacementSurface3D, ViewportCamera3D, pick_box_3d,
     },
+};
+use nara_editor_gizmo::{
+    CharacterClearanceOverlay3d, DepthMode3d, DoorwayCalloutOverlay3d, GizmoVisual3d,
+    JointOverlay3d, OverlayFrame, OverlayFrame3d, OverlayGrid, OverlayGrid3d, OverlayPrimitive,
+    OverlayPrimitive3d, OverlayStroke, character_clearance_3d_primitives, collider_3d_primitives,
+    doorway_callout_3d_primitives, gizmo_3d_primitives, joint_3d_primitives, light_3d_primitives,
+    orientation_triad_layout,
 };
 use nara_scene::authoring::SceneDocument;
 

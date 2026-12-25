@@ -77,7 +77,7 @@ impl EditorRegistry {
     ) -> Result<Self, EditorRegistryError> {
         let engine = ComponentSchemaCatalog::from_components(engine)?;
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let subsystem = nara_project::workflow::builtin_subsystem_schemas()?;
+        let subsystem = nara_cook::schema::builtin_subsystem_schemas()?;
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let subsystem = nara_render_data::builtin_render_data_schemas()?;
         let subsystem = ComponentSchemaCatalog::from_components(subsystem)?;

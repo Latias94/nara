@@ -11,6 +11,7 @@ fn copy_relay_project(root: &std::path::Path) -> anyhow::Result<tempfile::TempDi
     Ok(project)
 }
 mod animation;
+mod mcp_editor_ipc_e2e;
 mod panels;
 mod viewport;
 mod workbench;

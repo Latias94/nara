@@ -10,8 +10,8 @@ use fret_host::{
     session::{HostCommand, SolvedSurface},
 };
 use nara_core::{EntityUuid, Vec2, vfs::VfsPath};
+use nara_editor_core::play::PlayControl;
 use nara_editor_core::{EditorCommand, EditorDocument, InspectorModel, InspectorValue};
-use nara_editor_play::play::PlayControl;
 use nara_reflect::{ComponentFieldId, ComponentTypeId, ComponentValue};
 use tempfile::TempDir;
 
@@ -270,7 +270,7 @@ impl VerifyDriver {
                 let ready = if stats.rendered_frames >= 2 {
                     self.is_night_relay = workspace.is_night_relay();
                     if viewport.capture_tile_hover {
-                        nara_editor_viewport::viewport::selected_tilemap(workspace.session())
+                        nara_editor_core::viewport::selected_tilemap(workspace.session())
                             .is_some_and(|(_, map)| {
                                 workspace.preview_assets().tileset(map.tileset).is_some()
                             })

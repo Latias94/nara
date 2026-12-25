@@ -12,8 +12,8 @@ fn id(name: &str) -> EditorExtensionId {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod tool_cache {
+    use nara_cook::{process::ProjectTrust, tool_cache::TOOL_DESCRIPTOR_CACHE_PATH};
     use nara_editor_core::{ProjectToolStatusSnapshot, ToolHealth};
-    use nara_project::workflow::{ProjectTrust, project_tools::TOOL_DESCRIPTOR_CACHE_PATH};
     use std::fs;
 
     const CACHE: &str = r#"{

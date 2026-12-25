@@ -31,6 +31,8 @@ mod disk;
 #[cfg(any(unix, windows))]
 pub(crate) mod journal;
 #[cfg(any(unix, windows))]
+pub(crate) mod lock;
+#[cfg(any(unix, windows))]
 pub use autosave::{AutosaveRecovery, AutosaveSnapshot, detect_autosave_recovery};
 pub use changes::SceneChangeSet;
 pub use clipboard::EditorClipboard;
@@ -61,7 +63,7 @@ use edits::{RowSlot, row_index, row_mut};
 use gesture::ActiveGesture;
 use history::{CommandHistory, ScenePatch};
 #[cfg(any(unix, windows))]
-pub(crate) use nara_editor_animation::DocumentLock;
+pub use lock::DocumentLock;
 #[cfg(any(unix, windows))]
 pub use paired::{CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary};
 pub use paired::{

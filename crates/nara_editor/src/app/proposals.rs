@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use nara_editor_ipc::spatial_ai::{
+use nara_editor_core::spatial_ai::{
     ProposalDecisionWire, ProposalOpWire, ProposalStateWire, ProposalStatus,
 };
 

@@ -423,7 +423,7 @@ impl EditorApp {
                             ),
                         };
                         let point = drop_point.zip(ui.tree.bounds(*target)).map(|(point, b)| {
-                            nara_editor_viewport::viewport::PanelPoint(nara_core::Vec2::new(
+                            nara_editor_core::viewport::PanelPoint(nara_core::Vec2::new(
                                 point[0] - b.x,
                                 point[1] - b.y,
                             ))

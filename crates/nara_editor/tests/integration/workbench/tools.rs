@@ -1,6 +1,6 @@
 use super::*;
 use nara_editor::{app::Command, panels::get_bool};
-use nara_editor_viewport::viewport::{
+use nara_editor_core::viewport::{
     PanelSize, TileBrushMode, ViewportCamera2D, WorldPoint, selected_tilemap,
 };
 use std::{
@@ -52,9 +52,9 @@ fn phase3_reset_camera_returns_to_default_framing() {
         let (project, _ws) = fixture();
         let mut ui = Workbench::new(project.path());
         ui.app.viewport_context().unwrap().0.camera_2d =
-            nara_editor_viewport::viewport::ViewportCamera2D::new(
+            nara_editor_core::viewport::ViewportCamera2D::new(
                 ui.app.viewport().camera_2d.panel_size(),
-                nara_editor_viewport::viewport::WorldPoint(Vec2::new(500.0, -300.0)),
+                nara_editor_core::viewport::WorldPoint(Vec2::new(500.0, -300.0)),
                 4.0,
             )
             .unwrap();

@@ -11,8 +11,7 @@ use fret_core::{
 use fret_host::SharedGpuContext;
 use nara_core::{EntityUuid, Vec2, Vec3};
 use nara_editor_core::{EditorSession, TileBrushMode, ToolMode};
-use nara_editor_gizmo::OverlayFrame;
-use nara_editor_viewport::{
+use nara_editor_core::{
     viewport::{
         CameraFramingGuide2d, Gizmo2D, GizmoDrag2D, GizmoSelection2D, GizmoSnap, GridSnap,
         PanelPoint, PanelSize, Pick2dPolicy, PickEntry2D, TileBrushState, TileGrid, TileStroke,
@@ -20,6 +19,7 @@ use nara_editor_viewport::{
     },
     viewport3d::{GizmoSelection3d, ViewportCamera3D, ViewportProjection3D},
 };
+use nara_editor_gizmo::OverlayFrame;
 use nara_editor_viewport_wgpu::{
     OverlaySettings2d, OverlayTool2d, PreviewAssets, PreviewError, PreviewScene, PreviewStamp,
     TileBrushOverlay, ViewportError, ViewportLayout, ViewportSnapshot, is_3d, physical_extent,
@@ -179,7 +179,7 @@ pub struct EditorViewport {
     pub shading_3d: CameraShading3d,
     pub mode: ViewportMode,
     manual_mode: bool,
-    manual_space: Option<nara_editor_viewport::viewport3d::GizmoSpace>,
+    manual_space: Option<nara_editor_core::viewport3d::GizmoSpace>,
     pending_frame: bool,
     initial_models: Vec<nara_asset::AssetProductRef>,
     initial_camera: Option<ViewportCamera3D>,
@@ -202,7 +202,7 @@ pub struct EditorViewport {
     pub debug_overlays_3d: DebugOverlays3d,
     pub dirty: bool,
     requested_frames: u32,
-    drop_preview: Option<nara_editor_viewport::viewport3d::PlacementPreview3D>,
+    drop_preview: Option<nara_editor_core::viewport3d::PlacementPreview3D>,
     last_revision: Option<PreviewStamp>,
     last_extent: Option<Extent2d>,
     last_selection: Vec<EntityUuid>,
@@ -308,15 +308,15 @@ impl EditorViewport {
         self.stats
     }
 
-    pub fn preview_2d_support(&self) -> &nara_editor_viewport::viewport::Preview2dSupportReport {
+    pub fn preview_2d_support(&self) -> &nara_editor_core::viewport::Preview2dSupportReport {
         self.scene.support_2d()
     }
 
-    pub fn preview_3d_parity(&self) -> &nara_editor_viewport::viewport::Preview3dParityReport {
+    pub fn preview_3d_parity(&self) -> &nara_editor_core::viewport::Preview3dParityReport {
         self.scene.parity_3d()
     }
 
-    pub const fn view_mode_3d(&self) -> nara_editor_viewport::viewport::Preview3dViewMode {
+    pub const fn view_mode_3d(&self) -> nara_editor_core::viewport::Preview3dViewMode {
         self.scene.view_mode_3d()
     }
 
@@ -326,7 +326,7 @@ impl EditorViewport {
 
     pub fn set_3d_view_mode(
         &mut self,
-        mode: nara_editor_viewport::viewport::Preview3dViewMode,
+        mode: nara_editor_core::viewport::Preview3dViewMode,
     ) -> bool {
         if self.dragging() || self.scene.view_mode_3d() == mode {
             return false;
@@ -489,7 +489,7 @@ impl EditorViewport {
     }
 
     pub fn gizmo_snap(&self, shift: bool) -> GizmoSnap {
-        use nara_editor_viewport::viewport3d::{AngleSnap, ScaleSnap};
+        use nara_editor_core::viewport3d::{AngleSnap, ScaleSnap};
         if !self.snap_enabled && !shift {
             return GizmoSnap::default();
         }

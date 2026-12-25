@@ -4,4 +4,4 @@
     feature = "scene-cook",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
-pub use {nara_cook, nara_editor_core, nara_editor_play, nara_manifest};
+pub use {nara_cook, nara_editor_core, nara_manifest};
