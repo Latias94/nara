@@ -12,7 +12,6 @@ glam.workspace = true
 nara_asset_formats.workspace = true
 nara_core.workspace = true
 nara_render_data = { workspace = true, optional = true, default-features = false }
-nara_scene_data = { workspace = true, default-features = false }
 thiserror.workspace = true
 
 [dev-dependencies]

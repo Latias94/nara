@@ -1,9 +1,225 @@
 use nara_reflect::{ComponentCodecError, ComponentValue, ComponentValueRef, Schema, TypeSchema};
 
-use super::{Spline2d, Spline3d, SplineDef2d, SplineDef3d};
+use super::{Spline2d, Spline3d};
+
+mod wire {
+    use glam::{Vec2, Vec3};
+    use nara_reflect::SchemaValue;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, SchemaValue)]
+    pub(super) enum CatmullRomKind {
+        #[default]
+        #[schema(discriminant = 0)]
+        Centripetal,
+        #[schema(discriminant = 1)]
+        Uniform,
+        #[schema(discriminant = 2)]
+        Chordal,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, SchemaValue)]
+    pub(super) struct BezierKnot2d {
+        pub(super) position: Vec2,
+        pub(super) handle_in: Vec2,
+        pub(super) handle_out: Vec2,
+    }
+
+    #[derive(Debug, Clone, PartialEq, SchemaValue)]
+    pub(super) enum SplineDef2d {
+        #[schema(discriminant = 0)]
+        CatmullRom {
+            points: Vec<Vec2>,
+            kind: CatmullRomKind,
+            closed: bool,
+        },
+        #[schema(discriminant = 1)]
+        Bezier {
+            knots: Vec<BezierKnot2d>,
+            closed: bool,
+        },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, SchemaValue)]
+    pub(super) struct BezierKnot3d {
+        pub(super) position: Vec3,
+        pub(super) handle_in: Vec3,
+        pub(super) handle_out: Vec3,
+    }
+
+    #[derive(Debug, Clone, PartialEq, SchemaValue)]
+    pub(super) enum SplineDef3d {
+        #[schema(discriminant = 0)]
+        CatmullRom {
+            points: Vec<Vec3>,
+            kind: CatmullRomKind,
+            closed: bool,
+            up_hint: Option<Vec3>,
+        },
+        #[schema(discriminant = 1)]
+        Bezier {
+            knots: Vec<BezierKnot3d>,
+            closed: bool,
+            up_hint: Option<Vec3>,
+        },
+    }
+
+    impl From<nara_core::spline::CatmullRomKind> for CatmullRomKind {
+        fn from(kind: nara_core::spline::CatmullRomKind) -> Self {
+            match kind {
+                nara_core::spline::CatmullRomKind::Centripetal => Self::Centripetal,
+                nara_core::spline::CatmullRomKind::Uniform => Self::Uniform,
+                nara_core::spline::CatmullRomKind::Chordal => Self::Chordal,
+            }
+        }
+    }
+
+    impl From<CatmullRomKind> for nara_core::spline::CatmullRomKind {
+        fn from(kind: CatmullRomKind) -> Self {
+            match kind {
+                CatmullRomKind::Centripetal => Self::Centripetal,
+                CatmullRomKind::Uniform => Self::Uniform,
+                CatmullRomKind::Chordal => Self::Chordal,
+            }
+        }
+    }
+
+    impl From<nara_core::spline::BezierKnot2d> for BezierKnot2d {
+        fn from(knot: nara_core::spline::BezierKnot2d) -> Self {
+            Self {
+                position: knot.position,
+                handle_in: knot.handle_in,
+                handle_out: knot.handle_out,
+            }
+        }
+    }
+
+    impl From<BezierKnot2d> for nara_core::spline::BezierKnot2d {
+        fn from(knot: BezierKnot2d) -> Self {
+            Self {
+                position: knot.position,
+                handle_in: knot.handle_in,
+                handle_out: knot.handle_out,
+            }
+        }
+    }
+
+    impl From<&nara_core::spline::SplineDef2d> for SplineDef2d {
+        fn from(definition: &nara_core::spline::SplineDef2d) -> Self {
+            match definition {
+                nara_core::spline::SplineDef2d::CatmullRom {
+                    points,
+                    kind,
+                    closed,
+                } => Self::CatmullRom {
+                    points: points.clone(),
+                    kind: (*kind).into(),
+                    closed: *closed,
+                },
+                nara_core::spline::SplineDef2d::Bezier { knots, closed } => Self::Bezier {
+                    knots: knots.iter().copied().map(Into::into).collect(),
+                    closed: *closed,
+                },
+            }
+        }
+    }
+
+    impl From<SplineDef2d> for nara_core::spline::SplineDef2d {
+        fn from(definition: SplineDef2d) -> Self {
+            match definition {
+                SplineDef2d::CatmullRom {
+                    points,
+                    kind,
+                    closed,
+                } => Self::CatmullRom {
+                    points,
+                    kind: kind.into(),
+                    closed,
+                },
+                SplineDef2d::Bezier { knots, closed } => Self::Bezier {
+                    knots: knots.into_iter().map(Into::into).collect(),
+                    closed,
+                },
+            }
+        }
+    }
+
+    impl From<nara_core::spline::BezierKnot3d> for BezierKnot3d {
+        fn from(knot: nara_core::spline::BezierKnot3d) -> Self {
+            Self {
+                position: knot.position,
+                handle_in: knot.handle_in,
+                handle_out: knot.handle_out,
+            }
+        }
+    }
+
+    impl From<BezierKnot3d> for nara_core::spline::BezierKnot3d {
+        fn from(knot: BezierKnot3d) -> Self {
+            Self {
+                position: knot.position,
+                handle_in: knot.handle_in,
+                handle_out: knot.handle_out,
+            }
+        }
+    }
+
+    impl From<&nara_core::spline::SplineDef3d> for SplineDef3d {
+        fn from(definition: &nara_core::spline::SplineDef3d) -> Self {
+            match definition {
+                nara_core::spline::SplineDef3d::CatmullRom {
+                    points,
+                    kind,
+                    closed,
+                    up_hint,
+                } => Self::CatmullRom {
+                    points: points.clone(),
+                    kind: (*kind).into(),
+                    closed: *closed,
+                    up_hint: *up_hint,
+                },
+                nara_core::spline::SplineDef3d::Bezier {
+                    knots,
+                    closed,
+                    up_hint,
+                } => Self::Bezier {
+                    knots: knots.iter().copied().map(Into::into).collect(),
+                    closed: *closed,
+                    up_hint: *up_hint,
+                },
+            }
+        }
+    }
+
+    impl From<SplineDef3d> for nara_core::spline::SplineDef3d {
+        fn from(definition: SplineDef3d) -> Self {
+            match definition {
+                SplineDef3d::CatmullRom {
+                    points,
+                    kind,
+                    closed,
+                    up_hint,
+                } => Self::CatmullRom {
+                    points,
+                    kind: kind.into(),
+                    closed,
+                    up_hint,
+                },
+                SplineDef3d::Bezier {
+                    knots,
+                    closed,
+                    up_hint,
+                } => Self::Bezier {
+                    knots: knots.into_iter().map(Into::into).collect(),
+                    closed,
+                    up_hint,
+                },
+            }
+        }
+    }
+}
 
 macro_rules! spline_schema {
-    ($spline:ident, $definition:ty, $codec:ident, $id:literal, $alias:literal) => {
+    ($spline:ident, $core_definition:ty, $definition:ty, $codec:ident, $id:literal, $alias:literal) => {
         #[derive(Schema)]
         #[schema(id = $id, version = 1, alias = $alias, group = "Spatial", default, authoring_initial, validate = Self::validate)]
         struct $codec {
@@ -13,7 +229,7 @@ macro_rules! spline_schema {
         impl Default for $codec {
             fn default() -> Self {
                 Self {
-                    definition: $spline::default().definition().clone(),
+                    definition: $spline::default().definition().into(),
                 }
             }
         }
@@ -28,7 +244,8 @@ macro_rules! spline_schema {
             }
 
             fn into_spline(self) -> Result<$spline, ComponentCodecError> {
-                $spline::try_from(self.definition)
+                let definition: $core_definition = self.definition.into();
+                $spline::try_from(definition)
                     .map_err(|error| ComponentCodecError::Message(error.to_string()))
             }
         }
@@ -46,14 +263,14 @@ macro_rules! spline_schema {
 
             fn encode_component(&self) -> Result<ComponentValue, ComponentCodecError> {
                 $codec {
-                    definition: self.definition().clone(),
+                    definition: self.definition().into(),
                 }
                 .encode_component()
             }
 
             nara_reflect::__schema_postcard_methods! {
                 fn encode_postcard(&self) -> Result<Vec<u8>, ComponentCodecError> {
-                    $codec { definition: self.definition().clone() }.encode_postcard()
+                    $codec { definition: self.definition().into() }.encode_postcard()
                 }
 
                 fn decode_postcard(bytes: &[u8]) -> Result<Self, ComponentCodecError> {
@@ -61,7 +278,7 @@ macro_rules! spline_schema {
                 }
 
                 fn encode_postcard_with_limits(&self, limits: nara_reflect::PostcardLimits) -> Result<Vec<u8>, ComponentCodecError> {
-                    $codec { definition: self.definition().clone() }.encode_postcard_with_limits(limits)
+                    $codec { definition: self.definition().into() }.encode_postcard_with_limits(limits)
                 }
 
                 fn decode_postcard_with_limits(bytes: &[u8], limits: nara_reflect::PostcardLimits) -> Result<Self, ComponentCodecError> {
@@ -80,14 +297,16 @@ macro_rules! spline_schema {
 
 spline_schema!(
     Spline2d,
-    SplineDef2d,
+    super::SplineDef2d,
+    wire::SplineDef2d,
     Spline2dCodec,
     "nara.Spline2d",
     "Spline2d"
 );
 spline_schema!(
     Spline3d,
-    SplineDef3d,
+    super::SplineDef3d,
+    wire::SplineDef3d,
     Spline3dCodec,
     "nara.Spline3d",
     "Spline3d"

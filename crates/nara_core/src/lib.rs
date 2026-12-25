@@ -37,6 +37,7 @@ pub mod limits;
 mod linear_rgb;
 pub mod rng;
 pub mod source;
+pub mod spline;
 pub mod time;
 pub mod vfs;
 pub mod viewport;
