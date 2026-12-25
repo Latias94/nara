@@ -1,6 +1,6 @@
 //! Immutable Windows generations. Only the final verified swap touches the live owner.
 mod staging;
-use crate::{
+use super::{
     DevSession, DevSessionError, DevSessionSpec,
     events::{EventChannel, EventLevel, EventSpool, EventStamp},
     replay::{Recording, ResumableReplayReceipt},

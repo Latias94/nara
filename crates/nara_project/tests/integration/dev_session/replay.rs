@@ -4,14 +4,14 @@ use nara_dev_protocol::{
     session_rpc::*,
 };
 use nara_dev_runtime::{DevLaunchPlugin, DevRuntimeProviders, SimulationRunner};
-use nara_dev_session::{
-    DevLaunchConfig, DevLaunchMode, DevSession, DevSessionSpec,
-    replay::{ReplayDriveError, drive_resumable_replay},
-};
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource, World};
 use nara_input::{
     ActionBinding, ActionId, ActionMap, ActionMaps, ButtonTransitionPhase, FixedActionState,
     InputEdge, InputEdgeKind, InputPlugin, KeyCode, replay::*,
+};
+use nara_project::dev_session::{
+    DevLaunchConfig, DevLaunchMode, DevSession, DevSessionSpec,
+    replay::{ReplayDriveError, drive_resumable_replay},
 };
 use std::{env, path::Path, time::Duration};
 
@@ -164,7 +164,7 @@ pub(super) fn spec(root: &Path) -> DevSessionSpec {
         executable: env::current_exe().unwrap(),
         working_dir: root.into(),
         launch,
-        args: vec!["--exact".into(), "replay::game_child".into()],
+        args: vec!["--exact".into(), "dev_session::replay::game_child".into()],
         extra_env: vec![("NARA_REPLAY_FIXTURE".into(), "1".into())],
         startup_timeout: Duration::from_secs(15),
     }
@@ -356,7 +356,8 @@ fn digest_only_ignores_observer_events_and_second_continuation_keeps_gameplay_in
     assert_eq!(result.continuation_tick, 2);
     let epoch = stamp(&mut s).session_epoch;
     let final_digest =
-        nara_dev_session::replay::continue_tick(&mut s, epoch, 3, false, &mut || false).unwrap();
+        nara_project::dev_session::replay::continue_tick(&mut s, epoch, 3, false, &mut || false)
+            .unwrap();
     let mut d = [0; 32];
     d[0] = 53;
     assert_eq!(final_digest, digest_hex(d));

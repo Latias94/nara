@@ -1,5 +1,5 @@
 //! Shared single-source spatial evaluation math for both live (`nara_dev_runtime`) and
-//! offline (`nara_dev_session` / `nara_project`) Route Clearance and Sightline diagnostics.
+//! offline (`nara_project`) Route Clearance and Sightline diagnostics.
 
 use nara_core::Vec3;
 

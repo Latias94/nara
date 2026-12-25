@@ -1,17 +1,16 @@
 //! Runs one trusted game executable in a contained native process tree and provides
 //! bounded development session services (`events`, `ops`, `probe`, `catalog`).
 
-#![cfg(any(target_os = "linux", target_os = "macos", windows))]
-
 pub mod catalog;
 pub mod codegen;
 pub mod events;
 pub mod ops;
 pub mod probe;
 pub mod rebuild;
-pub mod replay;
 pub mod rpc;
 pub mod spatial;
+
+pub use crate::workflow::replay;
 
 use std::{
     ffi::{OsStr, OsString},

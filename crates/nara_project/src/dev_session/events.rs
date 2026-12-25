@@ -11,6 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use super::DevSession;
 pub use nara_dev_protocol::events::{
     DEFAULT_EVENT_SPOOL_CAPACITY, EventChannel, EventLevel, EventRecord, EventSpoolPage,
     MAX_EVENT_ENTRY_BYTES,
@@ -44,17 +45,17 @@ struct SpoolState {
 #[derive(Clone)]
 pub struct EventSpool {
     inner: Arc<Mutex<SpoolState>>,
-    supervisor: Arc<Mutex<std::sync::Weak<Mutex<crate::DevSession>>>>,
+    supervisor: Arc<Mutex<std::sync::Weak<Mutex<DevSession>>>>,
 }
 
 impl EventSpool {
     /// Share the live source with workers that only have this session's event stream.
     /// The foreground owner remains responsible for process lifetime.
-    pub fn bind_session(&self, host: &Arc<Mutex<crate::DevSession>>) {
+    pub fn bind_session(&self, host: &Arc<Mutex<DevSession>>) {
         *self.supervisor.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(host);
     }
 
-    pub fn session(&self) -> Option<Arc<Mutex<crate::DevSession>>> {
+    pub fn session(&self) -> Option<Arc<Mutex<DevSession>>> {
         self.supervisor
             .lock()
             .unwrap_or_else(|e| e.into_inner())

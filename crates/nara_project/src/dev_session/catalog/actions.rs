@@ -51,7 +51,7 @@ pub(super) fn items() -> Vec<Value> {
             "offline":"nara inspect space --query with kind route_clearance or camera_sightline"}),
         json!({"name":"nara_run", "owner":"nara_dev_protocol", "ops":["step_fixed","step_until","host_frame","input","action"],
             "batch":"Use ticks for step_fixed, max_ticks and condition for step_until. Schedule inputs and actions by tick_offset. Invoke action with action_id and args.",
-            "limits":{"ticks":crate::MAX_STEP_FIXED_TICKS,"inputs":nara_dev_protocol::session_rpc::MAX_SYNTHETIC_INPUTS_PER_BATCH,"actions":nara_dev_protocol::session_rpc::MAX_ACTIONS_PER_BATCH}}),
+            "limits":{"ticks":crate::dev_session::MAX_STEP_FIXED_TICKS,"inputs":nara_dev_protocol::session_rpc::MAX_SYNTHETIC_INPUTS_PER_BATCH,"actions":nara_dev_protocol::session_rpc::MAX_ACTIONS_PER_BATCH}}),
         json!({"name":"nara_patch", "owner":"nara_dev_protocol", "ops":["field_write","multi_mesh_write","field_revert","lookup_op"],
             "multi_mesh_write":{"target":["session_epoch","scene_instance","entity_uuid","instance_index","instance_revision"],
                 "fields":["transform","color","custom"]},

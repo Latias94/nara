@@ -563,7 +563,7 @@ pub(super) fn diagnose(
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<SpatialQueryResult, InspectError> {
     use super::SpatialQuerySpec;
-    use nara_dev_session::spatial::{Projection, route_clearance};
+    use crate::dev_session::spatial::{Projection, route_clearance};
     use nara_scene::components::{CameraKind, CameraSource};
     let frames = world_frames(scene);
     let mut geometry = gather_3d(scene, &frames, meshes, diagnostics);

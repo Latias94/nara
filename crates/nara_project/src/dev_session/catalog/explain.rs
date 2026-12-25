@@ -48,10 +48,18 @@ const GUIDES: &[Guide] = &[
         TOOLS,
     ),
     Guide(
-        "nara.asset.pending_transaction",
-        "Interrupted asset transaction",
-        "A previous authoring transaction still needs recovery.",
-        "Run nara asset recover before retrying the write.",
+        "nara.asset.committed_cleanup_failed",
+        "Asset transaction cleanup failed",
+        "The asset changes were committed, but transaction cleanup failed.",
+        "Run nara asset recover to finish cleanup. Do not repeat the committed write.",
+        "nara asset recover --help",
+        TOOLS,
+    ),
+    Guide(
+        "nara.asset.rollback_failed",
+        "Asset transaction rollback failed",
+        "Rollback failed and the final state of the affected files is unknown.",
+        "Run nara asset recover and inspect the affected files before retrying the write.",
         "nara asset recover --help",
         TOOLS,
     ),
@@ -288,19 +296,19 @@ const GUIDES: &[Guide] = &[
         TOOLS,
     ),
     Guide(
-        "nara.asset.transaction_unavailable",
-        "Authoring transactions unavailable",
-        "Cross-file move/copy transactions are not enabled in this build yet.",
-        "Move the asset and its .meta file together manually until Wave 102A transactions land.",
+        "nara.asset.transaction_failed",
+        "Asset transaction failed",
+        "An I/O or transaction error interrupted the asset operation.",
+        "Check the reported path and permissions, then run nara check before retrying.",
         "nara check",
         TOOLS,
     ),
     Guide(
-        "nara.codegen.unavailable",
-        "Project code generation unavailable",
-        "No trusted project codegen helper is configured for this build yet.",
-        "Check project helper configuration after Wave 102A lands.",
-        "nara check",
+        "nara.codegen.failed",
+        "Project code generation failed",
+        "The generator could not read the project inventory or publish generated sources.",
+        "Resolve the reported project or file error, then run nara codegen again.",
+        "nara codegen --check",
         TOOLS,
     ),
     Guide(
@@ -398,7 +406,8 @@ pub fn all_explain_codes() -> Vec<ExplainEntry> {
 fn asset_diagnostics_have_exact_remedies() {
     for (code, remedy) in [
         ("nara.assets.rename_detected", "nara asset mv"),
-        ("nara.asset.pending_transaction", "nara asset recover"),
+        ("nara.asset.committed_cleanup_failed", "nara asset recover"),
+        ("nara.asset.rollback_failed", "nara asset recover"),
         ("nara.assets.duplicate_asset_id", "UUID"),
     ] {
         assert!(explain_code(code).unwrap().fix.contains(remedy));

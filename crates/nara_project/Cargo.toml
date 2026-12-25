@@ -22,6 +22,7 @@ tempfile.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_app.workspace = true
 nara_cook = { workspace = true, features = ["test-fixtures"] }
+nara_dev_runtime.workspace = true
 nara_ecs.workspace = true
 nara_import_baozi.workspace = true
 nara_scene = { workspace = true, features = ["authoring", "runtime"] }
@@ -29,9 +30,10 @@ nara_scene = { workspace = true, features = ["authoring", "runtime"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 blake3 = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["authoring"] }
+nara_asset_authoring = { workspace = true, optional = true, features = ["authoring"] }
+nara_asset_core = { workspace = true, optional = true }
 nara_bake_lighting = { workspace = true, optional = true }
 nara_cook = { workspace = true, optional = true, features = ["schema-2d", "schema-3d"] }
-nara_dev_session = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true, features = ["replay", "serde"] }
 nara_nav = { workspace = true, optional = true, features = ["3d"] }
 nara_nav_bake = { workspace = true, optional = true, features = ["physics-3d"] }
@@ -41,6 +43,7 @@ nara_physics3d = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true, features = ["authoring"] }
 nara_scene = { workspace = true, optional = true, features = ["authoring"] }
 serde_json = { workspace = true, optional = true }
+syn = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -53,11 +56,10 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 default = ["baozi-importer"]
 baozi-importer = ["delivery", "nara_bake_lighting/baozi-importer", "nara_cook/baozi-importer"]
 capture-evidence = ["dep:nara_dev_protocol"]
-replay = ["workflow", "nara_cook/private-tempdir", "dep:nara_input", "dep:tempfile"]
+replay = ["workflow", "dep:tempfile"]
 delivery = [
     "replay",
     "capture-evidence",
-    "dep:blake3",
     "dep:nara_bake_lighting",
     "nara_cook/2d",
     "nara_cook/3d",
@@ -69,13 +71,16 @@ delivery = [
     "nara_scene/cook",
 ]
 workflow = [
+    "dep:blake3",
     "dep:nara_asset",
+    "dep:nara_asset_authoring",
+    "dep:nara_asset_core",
     "nara_asset/heightfield-import",
     "dep:nara_cook",
     "nara_cook/private-tempdir",
     "dep:nara_dev_protocol",
-    "dep:nara_dev_session",
     "nara_dev_protocol/editor-ipc-transport",
+    "dep:nara_input",
     "dep:nara_physics",
     "dep:nara_physics2d",
     "dep:nara_physics3d",
@@ -83,6 +88,7 @@ workflow = [
     "dep:nara_render_data",
     "dep:nara_scene",
     "dep:serde_json",
-    "nara_core/native-fs",
+    "dep:syn",
+    "nara_core/journal-fs",
     "nara_core/serde",
 ]

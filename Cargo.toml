@@ -37,7 +37,6 @@ members = [
     "crates/nara_dev_capture",
     "crates/nara_dev_protocol",
     "crates/nara_dev_runtime",
-    "crates/nara_dev_session",
     "crates/nara_ecs",
     "crates/nara_ecs_derive",
     "crates/nara_editor",
@@ -119,7 +118,6 @@ nara_core = { version = "0.1.0", path = "crates/nara_core" }
 nara_dev_capture = { path = "crates/nara_dev_capture", default-features = false }
 nara_dev_protocol = { version = "0.1.0", path = "crates/nara_dev_protocol" }
 nara_dev_runtime = { version = "0.1.0", path = "crates/nara_dev_runtime" }
-nara_dev_session = { version = "0.1.0", path = "crates/nara_dev_session" }
 nara_ecs = { version = "0.1.0", path = "crates/nara_ecs" }
 nara_ecs_derive = { version = "0.1.0", path = "crates/nara_ecs_derive" }
 nara_editor_animation = { version = "0.1.0", path = "crates/nara_editor_animation" }

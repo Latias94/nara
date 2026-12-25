@@ -1,12 +1,12 @@
 //! Paused, lease-controlled replay. Each StepFixed action acknowledges one resolved input
 //! and returns its own post-step gameplay observation, including intermediate batch ticks.
-mod input;
-use crate::{DevSession, DevSessionError};
+use super::input::{self, Event, events};
+use crate::dev_session::{DevSession, DevSessionError};
 use nara_dev_protocol::{
     rebuild::{ReplayDriveMode, ReplayExecutionMode},
     session_rpc::*,
 };
-use nara_input::replay::{RecordedTick, ReplayEmptyFrame, ReplayLog, digest_hex};
+use nara_input::replay::{ReplayEmptyFrame, ReplayLog, digest_hex};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -53,18 +53,6 @@ fn invalid(tick: u64, detail: impl ToString) -> ReplayDriveError {
     }
 }
 
-type Event = (String, Option<u64>, Option<u64>, Vec<i64>);
-fn events(entry: &RecordedTick) -> Option<Vec<Event>> {
-    entry.sample.as_ref()?;
-    Some(
-        entry
-            .sample
-            .iter()
-            .flat_map(|s| &s.events)
-            .map(|e| (e.kind.clone(), e.actor, e.target, e.payload.clone()))
-            .collect(),
-    )
-}
 #[derive(Deserialize)]
 struct Sample {
     digest: [u8; 32],

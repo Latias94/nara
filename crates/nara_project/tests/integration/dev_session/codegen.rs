@@ -2,7 +2,7 @@ use nara_dev_protocol::editor_ipc::{
     AuthoringConflictKind, AuthoringConflictWire, EditorControlRequest as Request,
     EditorControlResponse as Response, transport::ControlTransport,
 };
-use nara_dev_session::codegen::{
+use nara_project::dev_session::codegen::{
     CodegenError, CodegenFileStatus, CodegenOptions, CodegenProvenance, CodegenWatcherCoalescer,
     run_codegen,
 };
@@ -451,7 +451,7 @@ fn codegen_respects_manifest_inventory_and_never_discovers_sidecars() {
 
 #[test]
 fn authoring_lease_releases_every_chunk_on_drop_or_partial_denial() {
-    use nara_dev_session::codegen::{AuthoringLease, AuthoringLeaseError};
+    use nara_project::dev_session::codegen::{AuthoringLease, AuthoringLeaseError};
     let dir = project();
     let runtime = tempfile::tempdir().unwrap();
     let mut transport = ControlTransport::bind_next(runtime.path(), dir.path()).unwrap();

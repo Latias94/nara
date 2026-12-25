@@ -1,5 +1,5 @@
-//! Typed JSON RPC contracts shared by `nara_dev_runtime`, `nara_dev_session`,
-//! `nara_project`, and `nara_cli` for Wave 101B live session control and spatial diagnostics.
+//! Typed JSON RPC contracts shared by `nara_dev_runtime`, `nara_project`, and `nara_cli`
+//! for live session control and spatial diagnostics.
 
 use std::io;
 
