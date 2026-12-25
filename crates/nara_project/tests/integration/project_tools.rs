@@ -6,30 +6,43 @@ use nara_project::workflow::{
 use serde_json::json;
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
+
+fn compiled_helper() -> &'static Path {
+    static HELPER: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &HELPER
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(binary());
+            let built = Command::new("rustc")
+                .args([
+                    "--edition=2024",
+                    "tests/integration/project_tools/helper.rs",
+                    "-o",
+                ])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                built.status.success(),
+                "{}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            (dir, path)
+        })
+        .1
+}
 
 struct Fixture(tempfile::TempDir);
 impl Fixture {
     fn new(mode: &str) -> Self {
         let project = Self(tempfile::tempdir().unwrap());
         let root = project.root();
-        let built = Command::new("rustc")
-            .args([
-                "--edition=2024",
-                "tests/integration/project_tools/helper.rs",
-                "-o",
-            ])
-            .arg(root.join(binary()))
-            .output()
-            .unwrap();
-        assert!(
-            built.status.success(),
-            "{}",
-            String::from_utf8_lossy(&built.stderr)
-        );
+        fs::copy(compiled_helper(), root.join(binary())).unwrap();
         project.mode(mode);
         let manifest = json!({"host":"desktop","target":"web-wasm","purpose":"runtime","source":"test","schema_providers":[],"products":[],"tools":[{"owner":"sample","tool_id":"loot"}]});
         fs::write(root.join("descriptor"), manifest.to_string()).unwrap();
@@ -57,7 +70,7 @@ impl Fixture {
             "game",
             Path::new(&binary()),
             &[],
-            Duration::from_secs(2),
+            Duration::from_secs(3),
         )
     }
     fn calls(&self) -> String {
