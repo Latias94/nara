@@ -8,9 +8,9 @@ description = "Fixed-step 3D physics and spatial queries for Nara games."
 repository.workspace = true
 
 [dependencies]
-baryx-3d = { version = "0.3", default-features = false, features = ["glam"], optional = true }
-baryx-character = { version = "0.3", default-features = false, features = ["3d"], optional = true }
-baryx-vhacd = { version = "0.3", default-features = false, optional = true }
+baryx-3d = { workspace = true, features = ["glam"], optional = true }
+baryx-character = { workspace = true, features = ["3d"], optional = true }
+baryx-vhacd = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true, features = ["runtime", "skeletal-3d"] }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }

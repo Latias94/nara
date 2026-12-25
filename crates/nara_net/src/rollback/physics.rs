@@ -147,11 +147,25 @@ mod two_d {
                 .map(PhysicsWorld2d::capture_checkpoint);
             SavedWorld::custom(Vec::new(), move |world| {
                 if let Some(checkpoint) = &checkpoint {
-                    world.init_resource::<PhysicsWorld2d>();
+                    let needs_recreate = world
+                        .get_resource::<PhysicsWorld2d>()
+                        .is_none_or(|physics| physics.backend() != checkpoint.backend());
+                    if needs_recreate {
+                        let rebuilt = PhysicsWorld2d::try_with_backend(checkpoint.backend())
+                            .map_err(|_| {
+                                NetError::InvalidConfig(
+                                    "2D physics rollback checkpoint requires an uncompiled backend",
+                                )
+                            })?;
+                        world.insert_resource(rebuilt);
+                    }
                     world
                         .resource_mut::<PhysicsWorld2d>()
                         .bypass_change_detection()
-                        .restore_checkpoint(checkpoint);
+                        .try_restore_checkpoint(checkpoint)
+                        .map_err(|_| {
+                            NetError::InvalidConfig("failed to restore 2D physics checkpoint")
+                        })?;
                 } else {
                     world.remove_resource::<PhysicsWorld2d>();
                 }
@@ -369,11 +383,25 @@ mod three_d {
                 .map(PhysicsWorld3d::capture_checkpoint);
             SavedWorld::custom(Vec::new(), move |world| {
                 if let Some(checkpoint) = &checkpoint {
-                    world.init_resource::<PhysicsWorld3d>();
+                    let needs_recreate = world
+                        .get_resource::<PhysicsWorld3d>()
+                        .is_none_or(|physics| physics.backend() != checkpoint.backend());
+                    if needs_recreate {
+                        let rebuilt = PhysicsWorld3d::try_with_backend(checkpoint.backend())
+                            .map_err(|_| {
+                                NetError::InvalidConfig(
+                                    "3D physics rollback checkpoint requires an uncompiled backend",
+                                )
+                            })?;
+                        world.insert_resource(rebuilt);
+                    }
                     world
                         .resource_mut::<PhysicsWorld3d>()
                         .bypass_change_detection()
-                        .restore_checkpoint(checkpoint);
+                        .try_restore_checkpoint(checkpoint)
+                        .map_err(|_| {
+                            NetError::InvalidConfig("failed to restore 3D physics checkpoint")
+                        })?;
                 } else {
                     world.remove_resource::<PhysicsWorld3d>();
                 }

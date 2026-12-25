@@ -25,6 +25,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "afterpose"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0d5d9ed0fb62aa4e9551fe465a60e065e6717707da77888e1e490971579e21d"
+dependencies = [
+ "glam 0.34.3",
+ "libm",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1445,6 +1455,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
 dependencies = [
  "encase",
+ "libm",
  "mint",
  "serde_core",
 ]
@@ -2327,6 +2338,7 @@ dependencies = [
 name = "nara_animation"
 version = "0.1.0"
 dependencies = [
+ "afterpose",
  "nara_app",
  "nara_asset",
  "nara_core",
@@ -2334,6 +2346,7 @@ dependencies = [
  "nara_reflect",
  "nara_scene",
  "nara_scene_data",
+ "prepose",
  "ron",
  "serde",
  "spade",
@@ -4023,6 +4036,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "prepose"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3e2b607ac7cc9c6d5f861ce5a46c83b7f223f01423741ec9c49293aeec6b43d"
+dependencies = [
+ "glam 0.34.3",
+ "verim",
+]
+
+[[package]]
 name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5121,6 +5144,12 @@ name = "vec_map"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
+
+[[package]]
+name = "verim"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4296b6cf6fb6631f473db85ddafef6e8bf1a4e09c3dd0a0e4832bc45c22d3890"
 
 [[package]]
 name = "version_check"

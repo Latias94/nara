@@ -52,7 +52,10 @@ SHIPPING_ASSET_BANS = re.compile(
 )
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
 STOCK_WASM_SHADER_COMPILERS = re.compile(rf"^(?:naga|nara_shader_build)$|{RUNTIME_WESL.pattern}")
-PHYSICS_3D_PACKAGES = r"^(?:nara_physics3d|(?:rapier|parry)3d.*|rerecast)$"
+BARYX_2D = r"baryx-2d|baryx-geom2d"
+BARYX_3D = r"baryx-3d|baryx-geom3d|baryx-character|baryx-vehicle|baryx-vhacd"
+BARYX_ANY = r"baryx(?:[-_].*)?"
+PHYSICS_3D_PACKAGES = rf"^(?:nara_physics3d|(?:rapier|parry)3d.*|{BARYX_3D}|rerecast)$"
 RENDER_3D_EXTENSIONS = (
     "nara_post_process_3d", "nara_vfx_3d", "nara_gi_3d", "nara_sprite_3d",
 )
@@ -134,15 +137,15 @@ def check_core_dependency_boundaries():
     )
     check_dependencies("nara_scene", re.compile(r"^nara_(?:content|save)$"), *all_configurations)
     check_dependencies(
-        "nara_physics", re.compile(r"^(?:wgpu|winit|(?:rapier|parry).*|rerecast)$"),
+        "nara_physics", re.compile(rf"^(?:wgpu|winit|(?:rapier|parry).*|{BARYX_ANY}|rerecast)$"),
         *all_configurations,
     )
     check_dependencies(
-        "nara_physics2d", re.compile(r"^(?:wgpu|winit|spade|(?:rapier|parry)[23]d.*)$"),
+        "nara_physics2d", re.compile(rf"^(?:wgpu|winit|spade|(?:rapier|parry)[23]d.*|{BARYX_ANY})$"),
         "--no-default-features", "--target", "all",
     )
     check_dependencies(
-        "nara_physics3d", re.compile(r"^(?:wgpu|winit|(?:rapier|parry)[23]d.*)$"),
+        "nara_physics3d", re.compile(rf"^(?:wgpu|winit|(?:rapier|parry)[23]d.*|{BARYX_ANY})$"),
         "--no-default-features", "--target", "all",
     )
     headless_tooling_bans = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
@@ -159,9 +162,22 @@ def check_core_dependency_boundaries():
         )
 
 
+def check_physics_backend_isolation():
+    check_dependencies(
+        "nara_physics2d", re.compile(rf"^(?:wgpu|winit|(?:rapier|parry)[23]d.*|{BARYX_3D})$"),
+        "--no-default-features", "--features", "baryx", "--target", "all",
+        required=("baryx-2d",),
+    )
+    check_dependencies(
+        "nara_physics3d", re.compile(rf"^(?:wgpu|winit|(?:rapier|parry)[23]d.*|{BARYX_2D})$"),
+        "--no-default-features", "--features", "baryx", "--target", "all",
+        required=("baryx-3d",),
+    )
+
+
 def check_headless_editor_boundaries():
     headless = re.compile(
-        rf"{EDITOR_PACKAGE_PATTERN}|{UI_PACKAGE_PATTERN}|^(?:wgpu|winit|nara_project)(?:[-_]|$)|^(?:rapier|parry)[23]d.*$"
+        rf"{EDITOR_PACKAGE_PATTERN}|{UI_PACKAGE_PATTERN}|^(?:wgpu|winit|nara_project)(?:[-_]|$)|^(?:(?:rapier|parry)[23]d.*|{BARYX_ANY})$"
     )
     all_configurations = ("--all-features", "--target", "all")
     check_dependencies(
@@ -273,9 +289,9 @@ def check_network_boundaries():
         ((), (), r"|^(?:nara_input|nara_physics.*)$"),
         (("--features", "rollback"), ("nara_app", "nara_input"), r"|^nara_physics.*$"),
         (("--features", "rollback,physics-2d"), ("nara_app", "nara_input", "nara_physics2d"),
-         r"|^(?:nara_physics3d|rapier3d|parry3d)$"),
+         rf"|^(?:nara_physics3d|rapier3d|parry3d|{BARYX_3D})$"),
         (("--features", "rollback,physics-3d"), ("nara_app", "nara_input", "nara_physics3d"),
-         r"|^(?:nara_physics2d|rapier2d|parry2d)$"),
+         rf"|^(?:nara_physics2d|rapier2d|parry2d|{BARYX_2D})$"),
     )
     facade_configurations = (
         ("headless,net", set(), {"nara_core", "nara_reflect"}),
@@ -329,7 +345,7 @@ def check_vfx_3d_runtime():
 
 def check_sprite_3d_boundaries():
     renderer = r"^(?:wgpu|winit|nara_pbr_shader|nara_render_core|nara_render_3d|nara_shader_build)$"
-    physics_backends = r"nara_physics[23]d|(?:rapier|parry)[23]d.*"
+    physics_backends = rf"nara_physics[23]d|(?:rapier|parry)[23]d.*|{BARYX_ANY}"
     forbidden_sim = rf"{renderer}|{RUNTIME_WESL.pattern}|{EDITOR_PACKAGE_PATTERN}|^(?:{physics_backends}|nara_input|nara_camera_rig|nara_picking|nara_asset_authoring)$"
     check_dependencies(
         "nara_sprite_3d", re.compile(forbidden_sim),
@@ -346,7 +362,7 @@ def check_sprite_3d_boundaries():
 
 def check_gridmap_3d_boundaries():
     renderer = r"^(?:wgpu|winit|nara_pbr_shader|nara_render_core|nara_render_3d|nara_shader_build)$"
-    physics_backends = r"nara_physics[23]d|(?:rapier|parry)[23]d.*"
+    physics_backends = rf"nara_physics[23]d|(?:rapier|parry)[23]d.*|{BARYX_ANY}"
     forbidden = rf"{renderer}|{RUNTIME_WESL.pattern}|{EDITOR_PACKAGE_PATTERN}|^(?:{physics_backends}|nara_input|nara_camera_rig|nara_picking|nara_asset_authoring|rayon|rayon-core)$"
     check_dependencies(
         "nara_gridmap_3d", re.compile(forbidden),
@@ -362,7 +378,7 @@ def check_tooling_boundaries():
         check_dependencies(package, headless, *all_configurations)
     check_dependencies(
         "nara_manifest",
-        re.compile(r"^(?:wgpu|winit|rapier.*|rerecast|nara_audio)$"),
+        re.compile(rf"^(?:wgpu|winit|rapier.*|{BARYX_ANY}|rerecast|nara_audio)$"),
         *all_configurations,
     )
     for profile in ("schema-2d", "schema-3d"):
@@ -370,19 +386,19 @@ def check_tooling_boundaries():
         graph = resolved_features("-p", "nara_cook", *options)
         extra = "|nara_render_data_3d" if profile == "schema-2d" else ""
         check_dependency_bans("nara_cook", graph, re.compile(
-            rf"^(?:nara_render_[23]d|nara_window|nara_input|wgpu|winit|(?:rapier|parry)[23]d.*{extra})$"), options)
+            rf"^(?:nara_render_[23]d|nara_window|nara_input|wgpu|winit|(?:rapier|parry)[23]d.*|{BARYX_ANY}{extra})$"), options)
         if "runtime" in graph.get("nara_render_frame", ()):
             raise SystemExit(f"nara_cook {profile} enables nara_render_frame/runtime")
     check_dependencies(
         "nara_cook",
         re.compile(rf"{PHYSICS_3D_PACKAGES}|^(?:wgpu|winit|nara_bake_lighting|nara_pbr_shader|"
-                   r"nara_render_3d|nara_render_data_3d|nara_window|nara_input|(?:rapier|parry)2d.*)$"),
+                   rf"nara_render_3d|nara_render_data_3d|nara_window|nara_input|(?:rapier|parry)2d.*|{BARYX_2D})$"),
         "--no-default-features", "--features", "2d", "--target", "all",
         required=("nara_nav", "nara_nav_bake", "nara_physics2d", "nara_render_2d"),
     )
     check_dependencies(
         "nara_cook",
-        re.compile(r"^(?:rapier|parry)[23]d.*$"),
+        re.compile(rf"^(?:(?:rapier|parry)[23]d.*|{BARYX_ANY})$"),
         "--no-default-features", "--features", "2d", "--target", "all",
         edges="normal,build,dev",
     )
@@ -396,13 +412,13 @@ def check_tooling_boundaries():
 def check_navigation_boundaries():
     presentation = r"fret(?:[-_]|$)|^(?:wgpu|winit|nara_ui|nara_render_.*)$"
     runtime_bans = (
-        r"^(?:nara_nav_bake|rerecast|spade|polyanya|geo|rayon|ron|serde|nara_physics[23]d|(?:rapier|parry)[23]d.*|zstd-sys)$"
+        rf"^(?:nara_nav_bake|rerecast|spade|polyanya|geo|rayon|ron|serde|nara_physics[23]d|(?:rapier|parry)[23]d.*|{BARYX_ANY}|zstd-sys)$"
     )
     # The optional developer overlay shares the CPU drawing queues with other domains.
     check_dependencies("nara_nav", re.compile(rf"{presentation}|{runtime_bans}"),
                        "--all-features", "--target", "all", allowed=("nara_render_frame",))
-    opposite_2d = r"^(?:nara_physics2d|(?:rapier|parry)2d.*|spade)$"
-    physics_3d = r"^(?:nara_physics3d|(?:rapier|parry)3d.*)$"
+    opposite_2d = rf"^(?:nara_physics2d|(?:rapier|parry)2d.*|{BARYX_2D}|spade)$"
+    physics_3d = rf"^(?:nara_physics3d|(?:rapier|parry)3d.*|{BARYX_3D})$"
     for package, profile, dimension, banned, required in (
         ("nara_nav", "2d", "2d", runtime_bans, ()),
         ("nara_nav", "3d", "3d", runtime_bans, ()),
@@ -2124,6 +2140,7 @@ def main(argv=None):
     check_tooling_boundaries()
     check_dev_session_profiles()
     check_navigation_boundaries()
+    check_physics_backend_isolation()
     check_headless_physics_2d()
     check_headless_3d_simulation()
     check_camera_and_picking_boundaries()
@@ -2140,13 +2157,14 @@ def main(argv=None):
     native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     wasm = ("--target", "wasm32-unknown-unknown")
     profile_bans = {
-        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_post_process|nara_post_process_3d|nara_world_3d|nara_gridmap_3d|nara_sprite_3d|nara_vfx_3d|nara_gi_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|wgpu|winit|{native_devices})$",
+        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_post_process|nara_post_process_3d|nara_world_3d|nara_gridmap_3d|nara_sprite_3d|nara_vfx_3d|nara_gi_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|{BARYX_ANY}|wgpu|winit|{native_devices})$",
         "nav-2d": SHIPPING_BANS.pattern,
         "nav-3d": SHIPPING_BANS.pattern,
     }
     for profile, other in (("2d", "3d"), ("3d", "2d")):
         extra_opposite = f"|{FLAT_PROFILE_BANS}" if other == "3d" else ""
-        opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other}{extra_opposite})$"
+        baryx_other = BARYX_3D if other == "3d" else BARYX_2D
+        opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other}|{baryx_other}{extra_opposite})$"
         desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
         profile_bans[f"full-{profile}"] = opposite

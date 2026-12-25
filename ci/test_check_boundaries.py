@@ -728,11 +728,31 @@ class EditorDependencyTests(unittest.TestCase):
                 check_boundaries.check_core_dependency_boundaries()
 
         for pkg, extras in (
-            ("nara_physics2d", ("rapier2d", "rapier2d-f64", "parry2d", "rapier3d", "parry3d-f64", "spade")),
-            ("nara_physics3d", ("rapier3d", "rapier3d-f64", "parry3d", "rapier2d", "parry2d-f64")),
+            ("nara_physics2d", ("rapier2d", "rapier2d-f64", "parry2d", "rapier3d", "parry3d-f64", "baryx-2d", "baryx-3d", "spade")),
+            ("nara_physics3d", ("rapier3d", "rapier3d-f64", "parry3d", "rapier2d", "parry2d-f64", "baryx-3d", "baryx-2d")),
         ):
             for forbidden in extras:
                 with self.subTest(package=pkg, forbidden=forbidden):
+                    with self.assertRaisesRegex(SystemExit, rf"{pkg} .* includes forbidden packages: {re.escape(forbidden)}"):
+                        run_with(pkg, forbidden)
+
+    def test_baryx_physics_backend_isolation_forbids_rapier_and_opposite_dimension(self):
+        def run_with(target_pkg, extra):
+            def fake_packages(selector, package, *features, edges):
+                deps = {package, "baryx-2d" if package == "nara_physics2d" else "baryx-3d"}
+                if package == target_pkg:
+                    deps.add(extra)
+                return deps
+
+            with patch.object(check_boundaries, "packages", side_effect=fake_packages):
+                check_boundaries.check_physics_backend_isolation()
+
+        for pkg, extras in (
+            ("nara_physics2d", ("rapier2d", "parry2d", "baryx-3d", "baryx-vhacd")),
+            ("nara_physics3d", ("rapier3d", "parry3d", "baryx-2d")),
+        ):
+            for forbidden in extras:
+                with self.subTest(package=pkg, baryx_forbidden=forbidden):
                     with self.assertRaisesRegex(SystemExit, rf"{pkg} .* includes forbidden packages: {re.escape(forbidden)}"):
                         run_with(pkg, forbidden)
 

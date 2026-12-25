@@ -3087,6 +3087,7 @@ pub(super) mod spring {
     }
 
     #[cfg(test)]
-    #[path = "../../../../tests/unit/pose/spring_allocations.rs"]
-    mod allocation_tests;
+    mod allocation_tests {
+        include!("../../tests/unit/pose/spring_allocations.rs");
+    }
 }

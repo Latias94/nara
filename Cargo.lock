@@ -133,6 +133,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "afterpose"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0d5d9ed0fb62aa4e9551fe465a60e065e6717707da77888e1e490971579e21d"
+dependencies = [
+ "glam 0.34.3",
+ "libm",
+]
+
+[[package]]
+name = "afterpose-baozi"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b9edf3ac32d0bd168e704562730a101e1e3a4bfa12b217441b88426c1dbfe71"
+dependencies = [
+ "afterpose",
+ "baozi",
+ "glam 0.34.3",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -571,9 +592,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "baozi"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bae0f761e0f001b369818b36dabf3c45218c1c6893bb9c55586de6bb541d047f"
+checksum = "ac6371b6e85b41991c0f19738f3f7559b5c8a9499b4fab722b7a39fb4d788913"
 dependencies = [
  "baozi-core",
  "baozi-eval",
@@ -585,27 +606,27 @@ dependencies = [
 
 [[package]]
 name = "baozi-core"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f0fb0264ef523dbbf92a22458a2667830a35e314d6364f2285ad918bb78270f"
+checksum = "76b76a98652a2f0c0a4a6d80f9aed273d7439a33e99d276dd3fe3770cd01df98"
 dependencies = [
  "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "baozi-eval"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e85d031f450b9a3333690f98017fa14784d6db45cb6044f1af2cae352a5beac"
+checksum = "746806d38c87ded66a9431786336ce12c77e0cff7272decd0e5c1a5d7c419f8d"
 dependencies = [
  "baozi-core",
 ]
 
 [[package]]
 name = "baozi-format-gltf"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c1a964d80b7e5b139b3c706e2df9a41020fc9c807a08ec90e50d04fdfcd7064"
+checksum = "d85ede777942d5ad7a7229fdac12c7b39414cd7ddbed4954866837328e3895dd"
 dependencies = [
  "baozi-core",
  "baozi-import",
@@ -616,9 +637,9 @@ dependencies = [
 
 [[package]]
 name = "baozi-format-mesh"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c366d347dd4fb6239df6158da4c8c94999134cf15abb8fb2ea911e2989e8abfd"
+checksum = "697f99668fe7191ea32b83030daadf4c6f8b29b92a214fb688ef6a82a8d44bbb"
 dependencies = [
  "baozi-core",
  "baozi-import",
@@ -626,9 +647,9 @@ dependencies = [
 
 [[package]]
 name = "baozi-import"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "477d8f86dff98bdb1c86be63086af329b230761586934be895503b2a6057eb5b"
+checksum = "d675f55b8f996683f7b6f4a338ab80bb9512b5757efa346a1b4a7ff48df38c34"
 dependencies = [
  "baozi-core",
  "base64",
@@ -640,15 +661,96 @@ dependencies = [
 
 [[package]]
 name = "baozi-postprocess"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7eb3a6935c7d03ec32e6f453d38be71fff17ed381668ea4aa4c1706be8c5fb2"
+checksum = "8ff4547d1c00ee1d71bda55415cae9888f52505e407c4754e34879b0643af487"
 dependencies = [
  "baozi-core",
  "bevy_mikktspace",
  "bitflags 2.13.2",
  "earcut",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "baryx-2d"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68316d5a9c83a4a9b3c11a2997332d2fb3e8461e04819ba72817004e149e8a81"
+dependencies = [
+ "baryx-core",
+ "baryx-foundation",
+ "baryx-geom2d",
+]
+
+[[package]]
+name = "baryx-3d"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39747cef14884847f41023526601e54ae2817012ff77b68f796a3a1b2a30a9bf"
+dependencies = [
+ "baryx-core",
+ "baryx-foundation",
+ "baryx-geom3d",
+]
+
+[[package]]
+name = "baryx-character"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13d98cbb9411f39ec87d8f972216b2fcf2b2d98c122b361b97c3ea50133c44fa"
+dependencies = [
+ "baryx-3d",
+ "baryx-core",
+ "baryx-foundation",
+ "baryx-geom3d",
+]
+
+[[package]]
+name = "baryx-core"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "001f0f53717f3a46beab9f3ffe9392ee2f6b29d5940a38b60dccb99f5753cb90"
+dependencies = [
+ "baryx-foundation",
+]
+
+[[package]]
+name = "baryx-foundation"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f28af6250e3094b9ecd048ac5873e151b1c3ff14ea02c82f330cfb43472afa1"
+dependencies = [
+ "blake3",
+ "verim",
+]
+
+[[package]]
+name = "baryx-geom2d"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a7630f88f9d628f41827fdc93acba4ae556c5af5fc79d6bf2d133726c290565"
+dependencies = [
+ "baryx-foundation",
+]
+
+[[package]]
+name = "baryx-geom3d"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "695a1ef78632d8f515b0c870a3f0afd69f5f3f53b39b52695226c00c360b7e4f"
+dependencies = [
+ "baryx-foundation",
+]
+
+[[package]]
+name = "baryx-vhacd"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab6f9a53f30375ce0ff41d97e0cee571f42fe722d03e80bb750eaa8522ade59d"
+dependencies = [
+ "baryx-foundation",
+ "baryx-geom3d",
 ]
 
 [[package]]
@@ -2321,6 +2423,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
 dependencies = [
  "encase",
+ "libm",
  "mint",
  "serde_core",
 ]
@@ -3350,6 +3453,7 @@ dependencies = [
 name = "nara_animation"
 version = "0.1.0"
 dependencies = [
+ "afterpose",
  "nara_app",
  "nara_asset",
  "nara_core",
@@ -3357,6 +3461,7 @@ dependencies = [
  "nara_reflect",
  "nara_scene",
  "nara_scene_data",
+ "prepose",
  "ron",
  "serde",
  "spade",
@@ -3913,6 +4018,8 @@ dependencies = [
 name = "nara_import_baozi"
 version = "0.1.0"
 dependencies = [
+ "afterpose",
+ "afterpose-baozi",
  "baozi",
  "image",
  "nara_animation",
@@ -3920,6 +4027,9 @@ dependencies = [
  "nara_core",
  "nara_reflect",
  "nara_scene",
+ "prepose",
+ "prepose-baozi",
+ "prepose-cook",
  "tempfile",
  "thiserror 2.0.24",
  "uuid",
@@ -4063,6 +4173,7 @@ dependencies = [
 name = "nara_physics2d"
 version = "0.1.0"
 dependencies = [
+ "baryx-2d",
  "nara_app",
  "nara_asset",
  "nara_core",
@@ -4080,6 +4191,9 @@ dependencies = [
 name = "nara_physics3d"
 version = "0.1.0"
 dependencies = [
+ "baryx-3d",
+ "baryx-character",
+ "baryx-vhacd",
  "nara_animation",
  "nara_app",
  "nara_asset",
@@ -5748,6 +5862,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "prepose"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3e2b607ac7cc9c6d5f861ce5a46c83b7f223f01423741ec9c49293aeec6b43d"
+dependencies = [
+ "glam 0.34.3",
+ "verim",
+]
+
+[[package]]
+name = "prepose-baozi"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68d406a81265400078b8c66a97ea987e08328858931538babedad5a137cc14e9"
+dependencies = [
+ "baozi",
+ "glam 0.34.3",
+ "prepose",
+ "prepose-cook",
+]
+
+[[package]]
+name = "prepose-cook"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b32fd25f4a2a49e1b20b956e20c3779fe37e27ed830d2464bcf7cdf67b7cc62d"
+dependencies = [
+ "glam 0.34.3",
+ "prepose",
+]
+
+[[package]]
 name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7198,6 +7344,15 @@ name = "vec_map"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
+
+[[package]]
+name = "verim"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4296b6cf6fb6631f473db85ddafef6e8bf1a4e09c3dd0a0e4832bc45c22d3890"
+dependencies = [
+ "glam 0.34.3",
+]
 
 [[package]]
 name = "version-compare"

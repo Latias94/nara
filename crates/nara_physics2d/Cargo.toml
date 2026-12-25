@@ -8,7 +8,7 @@ description = "Fixed-step ECS physics and stateless collision queries for Nara g
 repository.workspace = true
 
 [dependencies]
-baryx-2d = { version = "0.3", default-features = false, features = ["glam"], optional = true }
+baryx-2d = { workspace = true, features = ["glam"], optional = true }
 nara_app = { workspace = true, features = ["diagnostics"], optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
 nara_core.workspace = true
