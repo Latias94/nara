@@ -1417,3 +1417,218 @@ fn prewarm_concrete_replays_motion_probe_oit_and_direct_exclusion_keys() {
         );
     }
 }
+
+#[test]
+fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically() {
+    use crate::{
+        Material3dAsset, Material3dDescriptor, MsaaSamples, StandardMaterial, TransparencyMode,
+        gpu::{
+            MaterialRequests,
+            pipeline::{OpaqueMrt, PassPipeline, WarmCapacity},
+        },
+    };
+    use nara_asset::{
+        BlendMode,
+        model::{AlphaMode, MToonDescriptor, MToonOutlineWidthMode, ShadingModel3d},
+    };
+
+    let make_mtoon = |alpha: AlphaMode, mtoon: MToonDescriptor| {
+        StandardMaterial::from_asset(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                shading_model: ShadingModel3d::MToon,
+                alpha_mode: alpha,
+                mtoon: Some(Box::new(mtoon)),
+                ..Default::default()
+            })
+            .unwrap(),
+        ))
+    };
+
+    let mut world = World::new();
+    world.insert_resource(TransparencyMode::WeightedBlendedOit);
+    let frame = batch_frame(&mut world);
+    let id = frame.views()[0].id;
+    let quad = geometry::quad(Vec2::ONE).unwrap();
+    let pose = |z: f32| GlobalTransform::from_transform(Transform::from_translation(Vec3::Z * z));
+
+    // Opaque MToon with active WorldCoordinates outline -> included in mtoon_outlines.
+    let outlined = world
+        .spawn((
+            Mesh3d::from_mesh(Arc::clone(&quad)),
+            pose(-2.0),
+            make_mtoon(
+                AlphaMode::Opaque,
+                MToonDescriptor {
+                    outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                    outline_width_factor: 0.03,
+                    ..Default::default()
+                },
+            ),
+        ))
+        .id();
+    // Opaque MToon with outline_width_factor == 0 -> excluded from mtoon_outlines.
+    world.spawn((
+        Mesh3d::from_mesh(Arc::clone(&quad)),
+        pose(-2.5),
+        make_mtoon(
+            AlphaMode::Opaque,
+            MToonDescriptor {
+                outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                outline_width_factor: 0.0,
+                ..Default::default()
+            },
+        ),
+    ));
+    // Opaque MToon with outline_width_mode == None -> excluded from mtoon_outlines.
+    world.spawn((
+        Mesh3d::from_mesh(Arc::clone(&quad)),
+        pose(-2.6),
+        make_mtoon(
+            AlphaMode::Opaque,
+            MToonDescriptor {
+                outline_width_mode: MToonOutlineWidthMode::None,
+                outline_width_factor: 0.05,
+                ..Default::default()
+            },
+        ),
+    ));
+    // TransparentWithZWrite pair: nearer has offset -2, farther has offset +2.
+    // Must stay in transparent_z_write() (excluded from OIT!) and sort ascending by offset.
+    let zw_front_neg = world
+        .spawn((
+            Mesh3d::from_mesh(Arc::clone(&quad)),
+            pose(-3.0),
+            make_mtoon(
+                AlphaMode::Blend(BlendMode::Straight),
+                MToonDescriptor {
+                    transparent_with_z_write: true,
+                    render_queue_offset: -2,
+                    ..Default::default()
+                },
+            ),
+        ))
+        .id();
+    let zw_back_pos = world
+        .spawn((
+            Mesh3d::from_mesh(Arc::clone(&quad)),
+            pose(-5.0),
+            make_mtoon(
+                AlphaMode::Blend(BlendMode::Straight),
+                MToonDescriptor {
+                    transparent_with_z_write: true,
+                    render_queue_offset: 2,
+                    ..Default::default()
+                },
+            ),
+        ))
+        .id();
+    // Regular transparent MToon with explicit render_queue_offset != 0: sorted ascending by offset,
+    // overriding back-to-front distance order (and kept sorted even under WeightedBlendedOit).
+    let sorted_near_neg = world
+        .spawn((
+            Mesh3d::from_mesh(Arc::clone(&quad)),
+            pose(-3.2),
+            make_mtoon(
+                AlphaMode::Blend(BlendMode::Straight),
+                MToonDescriptor {
+                    render_queue_offset: -4,
+                    ..Default::default()
+                },
+            ),
+        ))
+        .id();
+    let sorted_far_pos = world
+        .spawn((
+            Mesh3d::from_mesh(Arc::clone(&quad)),
+            pose(-6.0),
+            make_mtoon(
+                AlphaMode::Blend(BlendMode::Straight),
+                MToonDescriptor {
+                    render_queue_offset: 3,
+                    ..Default::default()
+                },
+            ),
+        ))
+        .id();
+    // Regular transparent MToon with render_queue_offset == 0 under WeightedBlendedOit -> OIT.
+    let oit_entity = world
+        .spawn((
+            Mesh3d::from_mesh(Arc::clone(&quad)),
+            pose(-4.0),
+            make_mtoon(
+                AlphaMode::Blend(BlendMode::Straight),
+                MToonDescriptor::default(),
+            ),
+        ))
+        .id();
+
+    let mut scene = Scene::default();
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut draws = ViewDraws::default();
+    draws.prepare(&scene, &frame, None, 0.0);
+    let view = draws.view(id).unwrap();
+
+    // Only the active outline entity enters mtoon_outlines.
+    assert_eq!(view.mtoon_outlines.len(), 1);
+    assert_eq!(
+        scene.instances.draws[view.mtoon_outlines[0].draw].entity,
+        outlined
+    );
+
+    // TransparentWithZWrite is excluded from OIT and sorted ascending by render_queue_offset.
+    let zw_entities: Vec<_> = view
+        .transparent_z_write()
+        .iter()
+        .map(|b| scene.instances.draws[b.draw].entity)
+        .collect();
+    assert_eq!(zw_entities, vec![zw_front_neg, zw_back_pos]);
+
+    // Explicit non-zero render_queue_offset sorts ascending (-4 before +3) despite distance.
+    let sorted_entities: Vec<_> = view
+        .sorted_transparent()
+        .iter()
+        .map(|b| scene.instances.draws[b.draw].entity)
+        .collect();
+    assert_eq!(sorted_entities, vec![sorted_near_neg, sorted_far_pos]);
+
+    // Zero-offset non-z-write MToon Blend enters OIT under WeightedBlendedOit.
+    let oit_entities: Vec<_> = view
+        .oit()
+        .iter()
+        .map(|b| scene.instances.draws[b.draw].entity)
+        .collect();
+    assert_eq!(oit_entities, vec![oit_entity]);
+
+    // Concrete prewarm captures MToonOutline and TransparentWithZWrite pipelines.
+    let mut requests = MaterialRequests::default();
+    requests.concrete = Some(Default::default());
+    requests.capture(
+        &scene,
+        view,
+        (
+            wgpu::TextureFormat::Rgba16Float,
+            MsaaSamples::Off,
+            OpaqueMrt::COLOR,
+        ),
+        (false, false),
+    );
+    let mut queue = nara_render_core::gpu::PsoPrewarmQueue::default();
+    requests
+        .concrete
+        .unwrap()
+        .enqueue(&mut WarmCapacity::default(), &mut queue);
+    let passes: Vec<_> = queue.begin().drain(..).map(|(_, kind)| kind).collect();
+    assert!(
+        passes
+            .iter()
+            .any(|pass| matches!(pass, PassPipeline::MToonOutline(..)))
+    );
+    assert!(passes.iter().any(|pass| matches!(
+        pass,
+        PassPipeline::Mesh(_, _, MsaaSamples::Off, DrawLayer::TransparentWithZWrite, ..)
+    )));
+    assert!(passes.iter().any(|pass| matches!(
+        pass,
+        PassPipeline::Mesh(_, _, MsaaSamples::Off, DrawLayer::Oit, ..)
+    )));
+}

@@ -241,7 +241,8 @@ impl Gpu3dPass {
         let before_transparent = before.active || composite.active;
         let after_transparent = after.active;
         let feature_depth = shared_plan.stages.iter().any(|stage| stage.depth_prepass);
-        let continues_color = !batches.scene_color_opaque().is_empty()
+        let continues_color = !batches.mtoon_outlines.is_empty()
+            || !batches.scene_color_opaque().is_empty()
             || before_transparent
             || transparent
             || after_transparent;
@@ -409,8 +410,15 @@ impl Gpu3dPass {
             schedule::ATLAS => Some(FeatureHook::LocalShadow),
             schedule::CULL_MAIN => Some(FeatureHook::Cull),
             schedule::MOTION | schedule::MOTION_INPUTS => Some(FeatureHook::Motion),
-            schedule::OIT_ACCUM => Some(FeatureHook::Transparent),
-            schedule::TRANSPARENT if batches.oit().is_empty() => Some(FeatureHook::Transparent),
+            schedule::TRANSPARENT_Z_WRITE => Some(FeatureHook::Transparent),
+            schedule::OIT_ACCUM if batches.transparent_z_write().is_empty() => {
+                Some(FeatureHook::Transparent)
+            }
+            schedule::TRANSPARENT
+                if batches.transparent_z_write().is_empty() && batches.oit().is_empty() =>
+            {
+                Some(FeatureHook::Transparent)
+            }
             _ => None,
         };
         if let Some(hook) = input_hook {
@@ -932,7 +940,17 @@ impl Gpu3dPass {
                 );
                 Ok(())
             }
+            schedule::MTOON_OUTLINE => gpu.record_mtoon_outline(context, record, pass),
             schedule::SCENE_COLOR_OPAQUE => gpu.record_scene_color_opaque(context, record, pass),
+            schedule::TRANSPARENT_Z_WRITE => {
+                let later_transparent = !batches.oit().is_empty()
+                    || batches.has_sorted()
+                    || self
+                        .effects
+                        .as_ref()
+                        .is_some_and(|effects| effects.has_transparency(&batches.visibility));
+                gpu.record_transparent_z_write(context, record, pass, later_transparent)
+            }
             schedule::OIT_ACCUM => gpu.record_oit_accum(context, record, pass),
             schedule::TRANSPARENT => {
                 let effects = if let Some(effects) = &mut self.effects

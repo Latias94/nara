@@ -333,10 +333,18 @@ impl SharedPlan {
             && (COLOR_STEPS.contains(&step)
                 || matches!(
                     step,
-                    SCENE_COLOR_OPAQUE | TRANSPARENT | SHADING_NORMALS | REFLECTANCE
+                    MTOON_OUTLINE
+                        | SCENE_COLOR_OPAQUE
+                        | TRANSPARENT_Z_WRITE
+                        | TRANSPARENT
+                        | SHADING_NORMALS
+                        | REFLECTANCE
                 ))
             || key == crate::AtmosphereLut::TEXTURE
-                && matches!(step, TRANSPARENT | AFTER_TRANSPARENT | SHADING_NORMALS)
+                && matches!(
+                    step,
+                    TRANSPARENT_Z_WRITE | TRANSPARENT | AFTER_TRANSPARENT | SHADING_NORMALS
+                )
     }
 }
 

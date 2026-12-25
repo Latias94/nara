@@ -143,6 +143,43 @@ fn webgpu_core_stock_and_custom_pipeline_layouts() {
             ],
         );
     }
+    let mtoon = stock_material_entries(MaterialLayoutTier::MToon);
+    assert_eq!(mtoon.len(), 19);
+    for entry in &mtoon[..16] {
+        assert_eq!(entry.visibility, wgpu::ShaderStages::FRAGMENT);
+    }
+    assert_eq!(
+        mtoon[16].binding,
+        nara_pbr_shader::MTOON_BINDING_OUTLINE_WIDTH_IMAGE
+    );
+    assert_eq!(mtoon[16].visibility, wgpu::ShaderStages::VERTEX);
+    assert_eq!(
+        mtoon[17].binding,
+        nara_pbr_shader::MTOON_BINDING_OUTLINE_WIDTH_SAMPLER
+    );
+    assert_eq!(mtoon[17].visibility, wgpu::ShaderStages::VERTEX);
+    assert_eq!(
+        mtoon[18].binding,
+        nara_pbr_shader::MTOON_BINDING_PARAMS_UNIFORM
+    );
+    assert_eq!(mtoon[18].visibility, wgpu::ShaderStages::VERTEX_FRAGMENT);
+    for pass in [
+        PbrViewPass::Lit,
+        PbrViewPass::LitMotion,
+        PbrViewPass::Depth,
+        PbrViewPass::Motion,
+        PbrViewPass::Shadow,
+    ] {
+        let cloud = matches!(pass, PbrViewPass::Lit | PbrViewPass::LitMotion);
+        check(
+            &format!("MToon/{pass:?}"),
+            &[
+                &PbrViewLayoutKey::new(pass, cloud, false).entries(),
+                &geometry,
+                &mtoon,
+            ],
+        );
+    }
 }
 
 #[test]

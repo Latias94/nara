@@ -129,10 +129,12 @@ pub(super) fn plan(
             || needs_gtao && settings.is_some_and(|settings| settings.ssil.is_some()));
     let needs_screen_depth = needs_gtao || shared_plan.screen_depth;
     let needs_decals = renderer.has_decals(batches, opaque.active);
+    let has_mtoon_outline = !batches.mtoon_outlines.is_empty();
+    let has_transparent_z_write = !batches.transparent_z_write().is_empty();
     let transparency_effects = renderer.has_transparency_effects(batches);
-    let sorted = !batches.sorted().is_empty() || transparency_effects;
+    let sorted = batches.has_sorted() || transparency_effects;
     let weighted = !batches.oit().is_empty();
-    let transparent = sorted || weighted;
+    let transparent = has_transparent_z_write || sorted || weighted;
     let after_opaque = opaque.active;
     let before_transparent = before.active || composite.active;
     let after_transparent = after.active;
@@ -148,7 +150,7 @@ pub(super) fn plan(
         && settings.is_some_and(|settings| settings.ssr)
         && !batches.all_opaque().is_empty();
     let after_ssr = before_transparent || transparent || after_transparent;
-    let continues_color = scene_color_opaque || reflectance || after_ssr;
+    let continues_color = has_mtoon_outline || scene_color_opaque || reflectance || after_ssr;
     let shading_normals = publish_normal
         && batches.shading != crate::CameraShading3d::Wireframe
         && !batches.all_opaque().is_empty();
@@ -302,8 +304,10 @@ pub(super) fn plan(
     let mut resolve_final = multisampled
         && needs_final_depth
         && (after_opaque
+            || has_mtoon_outline
             || scene_color_opaque
             || before_transparent
+            || has_transparent_z_write
             || transmission_depth
             || after_transparent);
     let resolve_early = multisampled && (needs_screen_depth || needs_final_depth && !resolve_final);
@@ -410,7 +414,7 @@ pub(super) fn plan(
     }
     let lighting_inputs = [atlas, ao];
     let opaque_resolves_final = multisampled && !continues_color && !needs_decals;
-    let snapshot_from_opaque = snapshot_resolve.is_some() && !needs_decals;
+    let snapshot_from_opaque = snapshot_resolve.is_some() && !needs_decals && !has_mtoon_outline;
     let mut scene_color = if opaque_resolves_final {
         graph.next_version(prior_scene)
     } else {
@@ -542,7 +546,7 @@ pub(super) fn plan(
         };
         let decal_resolve = decal_resolves_final
             .then_some(scene_color)
-            .or(snapshot_resolve);
+            .or(snapshot_resolve.filter(|_| !has_mtoon_outline));
         graph.add_pass(
             PassId("3d.decals"),
             DECALS,
@@ -555,6 +559,27 @@ pub(super) fn plan(
                     .with_key(texture::RESOLVE_COLOR),
             ][..1 + usize::from(decal_resolve.is_some())],
         );
+    }
+    if has_mtoon_outline {
+        let color = graph.next_version(mesh_color);
+        let later_after_outline = scene_color_opaque || reflectance || after_ssr;
+        let resolves_final = multisampled && !later_after_outline;
+        scene_color = if resolves_final {
+            graph.next_version(prior_scene)
+        } else {
+            color
+        };
+        let outline_resolve = resolves_final.then_some(scene_color).or(snapshot_resolve);
+        surfaces.before_feature(graph, raster_depth, None);
+        let next_depth = graph.next_version(raster_depth);
+        let (mut inputs, _) = shared_plan.bindings(MTOON_OUTLINE, &shared);
+        inputs.extend([raster_depth, mesh_color]);
+        inputs.extend(lighting_inputs.into_iter().flatten());
+        let mut writes = vec![color.with_key(texture::COLOR), next_depth];
+        writes.extend(outline_resolve.map(|target| target.with_key(texture::RESOLVE_COLOR)));
+        graph.add_pass(PassId("3d.mtoon_outline"), MTOON_OUTLINE, &inputs, &writes);
+        mesh_color = color;
+        raster_depth = next_depth;
     }
     if !multisampled && let Some(copy) = scene_color_copy {
         graph.add_pass(
@@ -805,6 +830,31 @@ pub(super) fn plan(
                 (mesh_color, raster_depth),
             );
         }
+    }
+    if has_transparent_z_write {
+        let color = graph.next_version(mesh_color);
+        let later = weighted || sorted || after_transparent;
+        let resolves = multisampled && !later;
+        scene_color = if resolves {
+            graph.next_version(prior_scene)
+        } else {
+            color
+        };
+        surfaces.before_feature(graph, raster_depth, None);
+        let next_depth = graph.next_version(raster_depth);
+        let (mut inputs, _) = shared_plan.bindings(TRANSPARENT_Z_WRITE, &shared);
+        inputs.extend([raster_depth, mesh_color]);
+        inputs.extend(lighting_inputs.into_iter().flatten());
+        let mut outputs = vec![color.with_key(texture::COLOR), next_depth];
+        outputs.extend(resolves.then_some(scene_color.with_key(texture::RESOLVE_COLOR)));
+        graph.add_pass(
+            PassId("3d.transparent_z_write"),
+            TRANSPARENT_Z_WRITE,
+            &inputs,
+            &outputs,
+        );
+        mesh_color = color;
+        raster_depth = next_depth;
     }
     if weighted {
         // Accumulate against the latest single-sample reverse-Z depth. Reuse this

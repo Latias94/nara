@@ -8,10 +8,16 @@ use nara_asset::{
         AddressMode, FilterMode, ImageAsset, ImageColorSpace, ImageContentHash, ImageFormat,
         MipmapFilterMode, SamplerDescriptor,
     },
-    model::{AlphaMode, Material3dDescriptor, ShadingModel3d, TextureUvSet, UvTransform2d},
+    model::{
+        AlphaMode, MToonDescriptor, MToonOutlineWidthMode, Material3dDescriptor, ShadingModel3d,
+        TextureBinding3d, TextureUvSet, UvTransform2d,
+    },
 };
 use nara_ecs::World;
 pub const MATERIAL_MAPS: usize = 15;
+/// Number of Group 2 texture/sampler pairs bound for native VRM 1.0 MToon materials
+/// (8 fragment maps + 1 vertex-only outline width map).
+pub const MTOON_TEXTURE_SLOTS: usize = 9;
 const IMAGE_SLOTS: usize = MATERIAL_MAPS + 4;
 // Source slot and RGBA channel mask. Contiguous RGB/RG detail channels share one descriptor.
 pub const SCALAR_MAPS: [(usize, u32); 14] = [
@@ -366,6 +372,48 @@ pub struct SampledSlot {
     transform: UvTransform2d,
 }
 
+/// Native VRM 1.0 MToon rendering state extracted alongside [`MaterialImages`] without
+/// enlarging PBR [`SurfaceData`] (which remains locked at 960 bytes).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MToonSurfaceState {
+    pub outline_width_mode: MToonOutlineWidthMode,
+    pub outline_width_factor: f32,
+    pub render_queue_offset: i8,
+    pub transparent_with_z_write: bool,
+    pub normal_two_channel: bool,
+    pub base_color_premultiplied: bool,
+}
+
+impl MToonSurfaceState {
+    /// Whether this MToon material emits an inverted-hull outline pass.
+    #[must_use]
+    pub const fn has_outline(self) -> bool {
+        !matches!(self.outline_width_mode, MToonOutlineWidthMode::None)
+            && self.outline_width_factor > 0.0
+    }
+}
+
+/// Returns the 9 MToon texture bindings in exact Group 2 slot order:
+/// 0..=7 fragment (`base`, `shade_color`, `normal`, `emissive`, `matcap`, `rim`, `shading_shift`,
+/// `uv_anim_mask`) and slot 8 vertex-only (`outline_width`).
+#[must_use]
+pub fn mtoon_texture_slots(
+    material: &Material3dDescriptor,
+) -> [Option<&TextureBinding3d>; MTOON_TEXTURE_SLOTS] {
+    let mtoon = material.mtoon.as_deref();
+    [
+        material.base_color_texture.as_ref(),
+        mtoon.and_then(|m| m.shade_color_texture.as_ref()),
+        material.normal_texture.as_ref(),
+        material.emissive_texture.as_ref(),
+        mtoon.and_then(|m| m.matcap_texture.as_ref()),
+        mtoon.and_then(|m| m.rim_texture.as_ref()),
+        mtoon.and_then(|m| m.shading_shift_texture.as_ref()),
+        mtoon.and_then(|m| m.uv_animation_mask_texture.as_ref()),
+        mtoon.and_then(|m| m.outline_width_texture.as_ref()),
+    ]
+}
+
 impl MaterialImages {
     pub fn targets(&self) -> impl Iterator<Item = Handle<RenderImage2d>> + Clone + '_ {
         self.slots.iter().filter_map(|slot| slot.target)
@@ -381,6 +429,28 @@ impl MaterialImages {
         images
     }
 
+    fn refresh_slot(slot: &mut SampledSlot, world: &World, map: &TextureBinding3d) -> bool {
+        let mut changed = false;
+        if let TextureRef::Image(source) = &map.texture {
+            let r = AssetResolver::resolve(world, Some(source));
+            let key = Some((r.handle, r.state));
+            if slot.resolution == key
+                && slot.image.as_ref().map(ImageAsset::content_hash)
+                    == r.value.map(ImageAsset::content_hash)
+            {
+                return false;
+            }
+            slot.resolution = key;
+            slot.image = r.value.cloned();
+            changed = true;
+        }
+        slot.target = map.texture.target();
+        slot.sampler = map.sampler;
+        slot.uv1 = map.uv_set == TextureUvSet::Uv1;
+        slot.transform = map.uv_transform;
+        changed
+    }
+
     pub fn refresh(
         &mut self,
         world: &World,
@@ -388,6 +458,18 @@ impl MaterialImages {
         preserve_all_slots: bool,
     ) -> u16 {
         let mut changed = 0;
+
+        if material.shading_model == ShadingModel3d::MToon && !preserve_all_slots {
+            for (i, map) in mtoon_texture_slots(material).into_iter().enumerate() {
+                let Some(map) = map else {
+                    continue;
+                };
+                if Self::refresh_slot(&mut self.slots[i], world, map) {
+                    changed |= 1 << i;
+                }
+            }
+            return changed;
+        }
 
         let active = |index| match index {
             5..=7 => material.clearcoat_factor > 0.0,
@@ -403,26 +485,38 @@ impl MaterialImages {
             let Some(map) = map.filter(|_| preserve_all_slots || active(i)) else {
                 continue;
             };
-            let slot = &mut self.slots[i];
-            if let TextureRef::Image(source) = &map.texture {
-                let r = AssetResolver::resolve(world, Some(source));
-                let key = Some((r.handle, r.state));
-                if slot.resolution == key
-                    && slot.image.as_ref().map(ImageAsset::content_hash)
-                        == r.value.map(ImageAsset::content_hash)
-                {
-                    continue;
-                }
-                slot.resolution = key;
-                slot.image = r.value.cloned();
+            if Self::refresh_slot(&mut self.slots[i], world, map) {
                 changed |= 1 << i;
             }
-            slot.target = map.texture.target();
-            slot.sampler = map.sampler;
-            slot.uv1 = map.uv_set == TextureUvSet::Uv1;
-            slot.transform = map.uv_transform;
         }
         changed
+    }
+
+    /// Extracts native MToon pass state when `material.shading_model == ShadingModel3d::MToon`.
+    #[must_use]
+    pub fn mtoon_state(&self, material: &Material3dDescriptor) -> Option<MToonSurfaceState> {
+        if material.shading_model != ShadingModel3d::MToon {
+            return None;
+        }
+        let default_mtoon = MToonDescriptor::default();
+        let mtoon = material.mtoon.as_deref().unwrap_or(&default_mtoon);
+        let outline_width_factor =
+            if mtoon.outline_width_factor.is_finite() && mtoon.outline_width_factor > 0.0 {
+                mtoon.outline_width_factor
+            } else {
+                0.0
+            };
+        Some(MToonSurfaceState {
+            outline_width_mode: mtoon.outline_width_mode,
+            outline_width_factor,
+            render_queue_offset: mtoon.clamped_render_queue_offset(),
+            transparent_with_z_write: mtoon.transparent_with_z_write,
+            normal_two_channel: self.slots[2]
+                .image
+                .as_ref()
+                .is_some_and(|image| image.format() == ImageFormat::Bc5),
+            base_color_premultiplied: self.slots[0].target.is_some(),
+        })
     }
 
     pub fn set_detail(&mut self, snapshot: Option<&DetailSnapshot>) {
@@ -561,13 +655,14 @@ impl MaterialImages {
 
 /// Whether stock shading needs the extended PBR lobes or height mapping.
 pub fn uses_tier2_layers(material: &Material3dDescriptor) -> bool {
-    material.height_scale > 0.0
-        || (material.shading_model == ShadingModel3d::Pbr
-            && (material.clearcoat_factor > 0.0
-                || material.sheen_color.to_vec3().max_element() > 0.0
-                || uses_stock_transmission(material)
-                || (material.subsurface_factor > 0.0 && material.subsurface_radius > 0.0)
-                || material.anisotropy_strength > 0.0))
+    material.shading_model != ShadingModel3d::MToon
+        && (material.height_scale > 0.0
+            || (material.shading_model == ShadingModel3d::Pbr
+                && (material.clearcoat_factor > 0.0
+                    || material.sheen_color.to_vec3().max_element() > 0.0
+                    || uses_stock_transmission(material)
+                    || (material.subsurface_factor > 0.0 && material.subsurface_radius > 0.0)
+                    || material.anisotropy_strength > 0.0)))
 }
 
 pub fn uses_stock_transmission(material: &Material3dDescriptor) -> bool {
@@ -843,5 +938,71 @@ mod tests {
             material.shading_model = ShadingModel3d::Unlit;
             assert_eq!(uses_tier2_layers(&material), material.height_scale > 0.0);
         }
+    }
+
+    #[test]
+    fn mtoon_captures_nine_slots_and_preserves_surface_data_size() {
+        use nara_asset::model::{MToonDescriptor, MToonOutlineWidthMode};
+        assert_eq!(size_of::<SurfaceData>(), 960);
+
+        let world = World::new();
+        let make = |rgba: [u8; 4]| TextureBinding3d::from(TextureRef::inline(pixel(rgba)));
+        let bc5_normal = ImageAsset::new(
+            nara_asset::image::ImageExtent::new(4, 4),
+            ImageFormat::Bc5,
+            ImageColorSpace::Linear,
+            vec![0; 16],
+        )
+        .unwrap();
+        let rt_handle = RenderImage2d::allocate_handle().unwrap();
+        let desc = Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            height_scale: 0.5,
+            base_color_texture: Some(TextureBinding3d::from(TextureRef::render_target(rt_handle))),
+            normal_texture: Some(TextureBinding3d::from(TextureRef::inline(bc5_normal))),
+            emissive_texture: Some(make([10, 20, 30, 255])),
+            mtoon: Some(Box::new(MToonDescriptor {
+                outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                outline_width_factor: 0.02,
+                render_queue_offset: 25,
+                transparent_with_z_write: true,
+                shade_color_texture: Some(make([1, 2, 3, 255])),
+                matcap_texture: Some(make([4, 5, 6, 255])),
+                rim_texture: Some(make([7, 8, 9, 255])),
+                shading_shift_texture: Some(make([11, 12, 13, 255])),
+                uv_animation_mask_texture: Some(make([14, 15, 16, 255])),
+                outline_width_texture: Some(make([17, 18, 19, 255])),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(!uses_tier2_layers(&desc));
+        assert!(!uses_stock_transmission(&desc));
+
+        let images = MaterialImages::capture(&world, &desc, false);
+        assert_eq!(images.slots[0].target, Some(rt_handle));
+        for (slot, bound) in images
+            .slots
+            .iter()
+            .enumerate()
+            .take(MTOON_TEXTURE_SLOTS)
+            .skip(1)
+        {
+            assert!(bound.image.is_some(), "missing MToon slot {slot}");
+        }
+        for (slot, bound) in images.slots.iter().enumerate().skip(MTOON_TEXTURE_SLOTS) {
+            assert!(bound.image.is_none(), "unexpected slot {slot}");
+        }
+        let state = images.mtoon_state(&desc).expect("MToon state");
+        assert!(state.has_outline());
+        assert_eq!(
+            state.outline_width_mode,
+            MToonOutlineWidthMode::WorldCoordinates
+        );
+        assert_eq!(state.outline_width_factor, 0.02);
+        assert_eq!(state.render_queue_offset, 9);
+        assert!(state.transparent_with_z_write);
+        assert!(state.normal_two_channel);
+        assert!(state.base_color_premultiplied);
     }
 }

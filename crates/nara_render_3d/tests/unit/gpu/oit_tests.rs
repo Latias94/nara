@@ -91,7 +91,10 @@ fn extraction_routes_only_stock_source_over_layers_to_oit() {
         pass.extract(&world, &packet, &|_, _| false);
         let batches = pass.draws.view(packet.views()[0].id).unwrap();
         assert_eq!(batches.oit().len(), expected);
-        assert_eq!(batches.sorted().len(), 4 - expected);
+        assert_eq!(
+            batches.transmission_opaque().len() + batches.sorted_transparent().len(),
+            4 - expected
+        );
         assert!(batches.stock_transmission);
         assert!(batches.transmission_writes_depth());
         if expected > 0 {

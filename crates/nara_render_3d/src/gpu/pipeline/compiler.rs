@@ -69,7 +69,10 @@ impl PipelineCompiler {
                     (PsoAlphaMode::Blend(_), true) => "fs_blend_lod",
                 }),
                 key.primitive(),
-                layer == DrawLayer::SceneColorOpaque,
+                matches!(
+                    layer,
+                    DrawLayer::SceneColorOpaque | DrawLayer::TransparentWithZWrite
+                ),
                 if layer == DrawLayer::Opaque {
                     wgpu::CompareFunction::Equal
                 } else {
@@ -188,6 +191,23 @@ impl PipelineCompiler {
                     write_mask: wgpu::ColorWrites::ALL,
                 }),
             ),
+            PassPipeline::MToonOutline(key, format, _, _) => (
+                view_layout,
+                true,
+                "vs_mesh",
+                Some(match (key.alpha, key.dithered) {
+                    (PsoAlphaMode::Opaque, false) => "fs_opaque",
+                    (PsoAlphaMode::Mask, false) => "fs_mask",
+                    (PsoAlphaMode::Blend(_), false) => "fs_blend",
+                    (PsoAlphaMode::Opaque, true) => "fs_opaque_lod",
+                    (PsoAlphaMode::Mask, true) => "fs_mask_lod",
+                    (PsoAlphaMode::Blend(_), true) => "fs_blend_lod",
+                }),
+                key.mtoon_outline_primitive(),
+                true,
+                wgpu::CompareFunction::GreaterEqual,
+                Some(color_target(format, key.alpha.blend())),
+            ),
             PassPipeline::Shadow(key) => (
                 view_layout,
                 key.alpha == PsoAlphaMode::Mask,
@@ -219,6 +239,7 @@ impl PipelineCompiler {
             | PassPipeline::Motion(key, ..)
             | PassPipeline::SurfaceReplay(key, ..)
             | PassPipeline::Outline(key, ..)
+            | PassPipeline::MToonOutline(key, ..)
             | PassPipeline::Shadow(key) => key.has_aux,
             PassPipeline::Sky(..) => false,
         };
@@ -285,7 +306,8 @@ impl PipelineCompiler {
             | PassPipeline::Depth(_, samples, _)
             | PassPipeline::Motion(_, samples, _)
             | PassPipeline::SurfaceReplay(_, samples, ..)
-            | PassPipeline::Outline(_, samples, _) => samples,
+            | PassPipeline::Outline(_, samples, _)
+            | PassPipeline::MToonOutline(_, _, samples, _) => samples,
             PassPipeline::Shadow(..) => MsaaSamples::Off,
         };
         let sky = matches!(kind, PassPipeline::Sky(..));

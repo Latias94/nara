@@ -67,7 +67,12 @@ impl DeviceData {
             ..MeshPipeline::for_draw(draw, alpha).for_view(view_reflected)
         };
         let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
-        let layer = DrawLayer::new(key.alpha, draw.route.scene_color, wireframe);
+        let layer = DrawLayer::for_material(
+            key.alpha,
+            draw.route.scene_color,
+            material.transparent_with_z_write(),
+            wireframe,
+        );
         let kind = PassPipeline::new(pass, key, occluded, layer).with_cloud(cloud);
         let (prepared, custom_group) =
             self.material_pipeline(context, kind, draw, material, scene_color, frame)?;
@@ -78,6 +83,7 @@ impl DeviceData {
                     context,
                     (tier, self.pipelines.material_layout(tier)),
                     &material.images,
+                    material.mtoon.as_ref(),
                     frame,
                 )
             })
@@ -156,13 +162,18 @@ pub(super) enum DrawPass {
     Motion(MsaaSamples, bool),
     SurfaceReplay(MsaaSamples, super::reflectance::SurfaceReplay),
     Outline(MsaaSamples),
+    MToonOutline(wgpu::TextureFormat, MsaaSamples),
     Shadow,
 }
 
 impl DrawPass {
     fn uses_surface(self, alpha: PsoAlphaMode) -> bool {
         match self {
-            Self::Scene(..) | Self::Oit | Self::Probe | Self::SurfaceReplay(..) => true,
+            Self::Scene(..)
+            | Self::Oit
+            | Self::Probe
+            | Self::SurfaceReplay(..)
+            | Self::MToonOutline(..) => true,
             Self::Wireframe(..) => false,
             Self::Depth(..) | Self::Motion(..) | Self::Shadow => alpha == PsoAlphaMode::Mask,
             Self::Outline(..) => alpha != PsoAlphaMode::Opaque,

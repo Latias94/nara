@@ -4,7 +4,11 @@ use std::{
     sync::Arc,
 };
 
-use nara_asset::{AssetSlotRevision, image::ImageAsset, model::Material3dAsset};
+use nara_asset::{
+    AssetSlotRevision,
+    image::ImageAsset,
+    model::{MToonOutlineWidthMode, Material3dAsset, Material3dDescriptor, ShadingModel3d},
+};
 use nara_ecs::World;
 use nara_render_data::{
     MaterialParameterOverrides,
@@ -12,7 +16,9 @@ use nara_render_data::{
 };
 use nara_render_data_3d::{
     DetailLayer3d,
-    surface_packing::{DetailSnapshot, MaterialImages, SurfaceData, uses_stock_transmission},
+    surface_packing::{
+        DetailSnapshot, MToonSurfaceState, MaterialImages, SurfaceData, uses_stock_transmission,
+    },
 };
 
 use crate::material::{Material3dOptions, MaterialLayoutTier, ShaderMaterial3d};
@@ -32,6 +38,23 @@ impl MaterialRoute {
             .shader
             .map_or_else(Material3dOptions::default, ShaderMaterial3d::options);
         let last_good = last_good.unwrap_or(requested);
+        let is_mtoon = material.shader.is_none()
+            && material
+                .base
+                .is_some_and(|asset| asset.descriptor().shading_model == ShadingModel3d::MToon);
+        let mtoon_outline_padding = if is_mtoon {
+            material
+                .base
+                .and_then(|asset| asset.descriptor().mtoon.as_deref())
+                .filter(|mtoon| {
+                    mtoon.outline_width_mode == MToonOutlineWidthMode::WorldCoordinates
+                        && mtoon.outline_width_factor.is_finite()
+                        && mtoon.outline_width_factor > 0.0
+                })
+                .map_or(0.0, |mtoon| mtoon.outline_width_factor)
+        } else {
+            0.0
+        };
         let stock_transmission = last_good.tier == MaterialLayoutTier::FullPbr
             && (material.shader.is_none() || last_good.uses_scene_color)
             && material
@@ -46,7 +69,8 @@ impl MaterialRoute {
                 || last_good.tier == MaterialLayoutTier::UnlitCustom,
             padding: requested
                 .vertex_bounds_padding
-                .max(last_good.vertex_bounds_padding),
+                .max(last_good.vertex_bounds_padding)
+                .max(mtoon_outline_padding),
         }
     }
 }
@@ -105,7 +129,15 @@ impl<'a> MaterialInputs<'a> {
         }
         if let Some(layer) = entity.get::<DetailLayer3d>() {
             inputs.surface = layer.procedural_key();
-            if shader.is_none_or(|shader| shader.options().tier == MaterialLayoutTier::FullPbr) {
+            let supports_detail = shader.map_or_else(
+                || {
+                    base.is_none_or(|asset| {
+                        asset.descriptor().shading_model != ShadingModel3d::MToon
+                    })
+                },
+                |shader| shader.options().tier == MaterialLayoutTier::FullPbr,
+            );
+            if supports_detail {
                 inputs.detail = DetailSnapshot::capture(world, layer).map(Arc::new);
             }
         }
@@ -132,11 +164,37 @@ impl<'a> MaterialInputs<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu) struct MToonMaterial {
+    pub(in crate::gpu) params: nara_pbr_shader::MToonParams,
+    pub(in crate::gpu) params_hash: blake3::Hash,
+    pub(in crate::gpu) state: MToonSurfaceState,
+}
+
+fn pack_mtoon(descriptor: &Material3dDescriptor, images: &MaterialImages) -> Option<MToonMaterial> {
+    let state = images.mtoon_state(descriptor)?;
+    let mut params = nara_pbr_shader::MToonParams::from_descriptor(descriptor)
+        .with_two_channel_normal(state.normal_two_channel)
+        .with_base_color_premultiplied(state.base_color_premultiplied);
+    // Keep normal mapping neutral while an authored product normal map is still unresolved.
+    if images.slots[2].image.is_none() && images.slots[2].target.is_none() {
+        params.flags[1] &= !nara_pbr_shader::MTOON_FLAG_HAS_NORMAL_MAP;
+    }
+    let bytes = params.to_bytes();
+    let params_hash = blake3::hash(&bytes);
+    Some(MToonMaterial {
+        params,
+        params_hash,
+        state,
+    })
+}
+
 pub(in crate::gpu) struct Material {
     pub(in crate::gpu) uses_tier2: bool,
     pub(in crate::gpu) images: MaterialImages,
     pub(in crate::gpu) alpha: PsoAlphaMode,
     pub(in crate::gpu) custom: Option<ShaderMaterial3d>,
+    pub(in crate::gpu) mtoon: Option<MToonMaterial>,
     pub(super) double_sided: bool,
     pub(super) source: Option<Arc<Material3dAsset>>,
     pub(super) key: MaterialKey,
@@ -175,11 +233,30 @@ impl Material {
     pub(in crate::gpu) fn tier(&self) -> MaterialLayoutTier {
         if let Some(custom) = &self.custom {
             custom.options().tier
+        } else if self.mtoon.is_some() {
+            MaterialLayoutTier::MToon
         } else if self.uses_tier2 {
             MaterialLayoutTier::FullPbr
         } else {
             MaterialLayoutTier::LeanPbr
         }
+    }
+
+    pub(in crate::gpu) fn has_mtoon_outline(&self) -> bool {
+        self.custom.is_none() && self.mtoon.is_some_and(|mtoon| mtoon.state.has_outline())
+    }
+
+    pub(in crate::gpu) fn transparent_with_z_write(&self) -> bool {
+        self.custom.is_none()
+            && self.alpha.blend().is_some()
+            && self
+                .mtoon
+                .is_some_and(|mtoon| mtoon.state.transparent_with_z_write)
+    }
+
+    pub(in crate::gpu) fn render_queue_offset(&self) -> i8 {
+        self.mtoon
+            .map_or(0, |mtoon| mtoon.state.render_queue_offset)
     }
 
     pub(in crate::gpu) fn alpha_mode(&self) -> nara_asset::model::AlphaMode {
@@ -242,17 +319,24 @@ impl MaterialTable {
         }
         let surface =
             crate::material::surface::pack_surface(images.surface_data(descriptor), key.surface);
+        let mtoon = inputs
+            .shader
+            .is_none()
+            .then(|| pack_mtoon(descriptor, &images))
+            .flatten();
         let custom = inputs.shader.cloned().map(|mut material| {
             material.capture_textures(world);
             material
         });
         let material = Some(Material {
-            uses_tier2: images.has_detail()
-                || nara_render_data_3d::surface_packing::uses_tier2_layers(descriptor),
+            uses_tier2: mtoon.is_none()
+                && (images.has_detail()
+                    || nara_render_data_3d::surface_packing::uses_tier2_layers(descriptor)),
             alpha: descriptor.alpha_mode.into(),
             double_sided: descriptor.double_sided,
             images,
             custom,
+            mtoon,
             source,
             key: key.clone(),
             image_delta: 0,
@@ -344,6 +428,9 @@ impl MaterialTable {
                     material.images.surface_data(desc),
                     material.key.surface,
                 );
+                if material.custom.is_none() {
+                    material.mtoon = pack_mtoon(desc, &material.images);
+                }
                 changed = true;
             }
         }

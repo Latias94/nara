@@ -75,7 +75,7 @@ impl PsoPrewarmDemand {
     pub(in crate::gpu) fn for_row(mut self, row: &PsoManifestEntry) -> Self {
         use super::MaterialLayoutTier::*;
         match row.tier {
-            UnlitCustom => {
+            UnlitCustom | MToon => {
                 self.specialization = Default::default();
                 self
             }
@@ -653,7 +653,10 @@ fn expand(
                     if let Some(view) = demand {
                         let pipeline = pipeline
                             .with_cloud(
-                                matches!(pipeline, PassPipeline::Mesh(..)) && view.cloud_shadow,
+                                matches!(
+                                    pipeline,
+                                    PassPipeline::Mesh(..) | PassPipeline::MToonOutline(..)
+                                ) && view.cloud_shadow,
                             )
                             .for_tier(entry.tier);
                         // Shadow caster admission uses its own limits and instance stream.
@@ -727,6 +730,12 @@ fn expand(
                             false,
                         );
                     }
+                    if entry.passes.contains(PsoPassMask::MTOON_OUTLINE)
+                        && entry.tier == super::MaterialLayoutTier::MToon
+                        && demand.is_none_or(|d| !d.wireframe)
+                    {
+                        add(DrawPass::MToonOutline(format, samples), mesh, false);
+                    }
                     if wireframe {
                         add(DrawPass::Wireframe(format, samples), mesh, false);
                     }
@@ -745,7 +754,12 @@ fn expand(
         let cloudy: Vec<_> = variants
             .iter()
             .copied()
-            .filter(|pass| matches!(pass, PassPipeline::Mesh(..)))
+            .filter(|pass| {
+                matches!(
+                    pass,
+                    PassPipeline::Mesh(..) | PassPipeline::MToonOutline(..)
+                )
+            })
             .map(|pass| pass.with_cloud(true))
             .collect();
         variants.extend(cloudy);

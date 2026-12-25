@@ -34,13 +34,26 @@ pub(super) enum DrawLayer {
     Opaque,
     SceneColorOpaque,
     TransmissionOpaque,
+    TransparentWithZWrite,
     Transparent,
     Oit,
 }
 
 impl DrawLayer {
     pub(super) fn new(alpha: PsoAlphaMode, scene_color: bool, wireframe: bool) -> Self {
+        Self::for_material(alpha, scene_color, false, wireframe)
+    }
+
+    pub(super) fn for_material(
+        alpha: PsoAlphaMode,
+        scene_color: bool,
+        transparent_with_z_write: bool,
+        wireframe: bool,
+    ) -> Self {
         match alpha {
+            PsoAlphaMode::Blend(_) if transparent_with_z_write && !wireframe => {
+                Self::TransparentWithZWrite
+            }
             PsoAlphaMode::Blend(_) => Self::Transparent,
             _ if scene_color && !wireframe => Self::SceneColorOpaque,
             _ => Self::Opaque,
@@ -54,11 +67,15 @@ impl DrawLayer {
         mode: crate::TransparencyMode,
     ) -> Self {
         let wireframe = shading == CameraShading3d::Wireframe;
+        if !wireframe && material.transparent_with_z_write() {
+            return Self::TransparentWithZWrite;
+        }
         let layer = Self::new(material.alpha, draw.route.scene_color, wireframe);
         if mode == crate::TransparencyMode::WeightedBlendedOit
             && !wireframe
             && !draw.route.scene_color
             && material.custom.is_none()
+            && material.render_queue_offset() == 0
             && matches!(
                 material.alpha,
                 PsoAlphaMode::Blend(BlendMode::Straight | BlendMode::Premultiplied)
@@ -195,8 +212,10 @@ impl ViewDraws {
                     viewport: view.viewport,
                     min_screen_pixels,
                     outlines: Vec::new(),
+                    mtoon_outlines: Vec::new(),
                     scene_color_opaque: 0,
                     transmission_opaque: 0,
+                    transparent_z_write: 0,
                     transparent: 0,
                     oit: 0,
                     indirect_arguments: 0,
@@ -312,6 +331,16 @@ impl ViewDraws {
                     &self.instances,
                     &mut batches.outlines,
                     &mut batches.outline_materials,
+                )?;
+            }
+            batches.mtoon_outlines.clear();
+            if shading != CameraShading3d::Wireframe {
+                mtoon_outline_batches(
+                    scene,
+                    &frustum,
+                    &batches.batches,
+                    &self.instances,
+                    &mut batches.mtoon_outlines,
                 )?;
             }
             batches.partition_layers(scene);
@@ -543,6 +572,16 @@ impl ViewDraws {
                     &mut view.outline_materials,
                 )?;
             }
+            view.mtoon_outlines.clear();
+            if view.shading != CameraShading3d::Wireframe {
+                mtoon_outline_batches(
+                    scene,
+                    &view.frustum,
+                    &view.batches,
+                    &self.instances,
+                    &mut view.mtoon_outlines,
+                )?;
+            }
             view.partition_layers(scene);
         }
         Ok(())
@@ -619,8 +658,10 @@ pub(super) struct ViewBatches {
     pub(super) has_unlit: bool,
     batches: Vec<DrawBatch>,
     pub(super) outlines: Vec<DrawBatch>,
+    pub(super) mtoon_outlines: Vec<DrawBatch>,
     scene_color_opaque: usize,
     transmission_opaque: usize,
+    transparent_z_write: usize,
     transparent: usize,
     oit: usize,
     pub(super) indirect_arguments: u32,
@@ -715,6 +756,9 @@ impl ViewBatches {
         self.transmission_opaque = self
             .batches
             .partition_point(|batch| batch.layer < DrawLayer::TransmissionOpaque);
+        self.transparent_z_write = self
+            .batches
+            .partition_point(|batch| batch.layer < DrawLayer::TransparentWithZWrite);
         self.transparent = self
             .batches
             .partition_point(|batch| batch.layer < DrawLayer::Transparent);
@@ -794,12 +838,16 @@ impl ViewBatches {
         &self.batches[self.scene_color_opaque..self.transmission_opaque]
     }
 
+    pub(super) fn transmission_opaque(&self) -> &[DrawBatch] {
+        &self.batches[self.transmission_opaque..self.transparent_z_write]
+    }
+
     pub(super) fn transmission_writes_depth(&self) -> bool {
-        self.transmission_opaque < self.transparent
+        self.transmission_opaque < self.transparent_z_write
     }
 
     pub(super) fn all_opaque(&self) -> &[DrawBatch] {
-        &self.batches[..self.transparent]
+        &self.batches[..self.transparent_z_write]
     }
 
     pub(super) fn all(&self) -> &[DrawBatch] {
@@ -810,8 +858,16 @@ impl ViewBatches {
         &self.batches[self.transmission_opaque..]
     }
 
-    pub(super) fn sorted(&self) -> &[DrawBatch] {
-        &self.batches[self.transmission_opaque..self.oit]
+    pub(super) fn transparent_z_write(&self) -> &[DrawBatch] {
+        &self.batches[self.transparent_z_write..self.transparent]
+    }
+
+    pub(super) fn sorted_transparent(&self) -> &[DrawBatch] {
+        &self.batches[self.transparent..self.oit]
+    }
+
+    pub(super) fn has_sorted(&self) -> bool {
+        self.transmission_writes_depth() || self.transparent < self.oit
     }
 
     pub(super) fn oit(&self) -> &[DrawBatch] {
@@ -837,6 +893,59 @@ impl DrawBatch {
 }
 
 pub(super) use crate::gpu::gpu_driven::IndirectBatch;
+
+fn mtoon_outline_batches(
+    scene: &Scene,
+    frustum: &Frustum,
+    batches: &[DrawBatch],
+    instances: &[u32],
+    outlines: &mut Vec<DrawBatch>,
+) -> Result<(), &'static str> {
+    for batch in batches {
+        let draw = &scene.instances.draws[batch.draw];
+        let material = scene.instances.materials.get(draw.material);
+        if !material.has_mtoon_outline()
+            || draw.mesh.0.topology() != nara_asset::model::MeshTopology::TriangleList
+        {
+            continue;
+        }
+        if batch.indirect.is_none() {
+            outlines
+                .try_reserve(1)
+                .map_err(|_| "3D MToon outline batches")?;
+            outlines.push(DrawBatch {
+                draw: batch.draw,
+                instances: batch.instances.clone(),
+                indirect: None,
+                layer: batch.layer,
+            });
+            continue;
+        }
+        let mut start = batch.instances.start;
+        let indices = &instances[start as usize..batch.instances.end as usize];
+        let visible = |index: u32| {
+            scene.instances.draws[index as usize]
+                .bounds
+                .is_none_or(|bounds| frustum.intersects_aabb(bounds))
+        };
+        for run in indices.chunk_by(|&a, &b| visible(a) == visible(b)) {
+            let end = start + run.len() as u32;
+            if visible(run[0]) {
+                outlines
+                    .try_reserve(1)
+                    .map_err(|_| "3D MToon outline batches")?;
+                outlines.push(DrawBatch {
+                    draw: run[0] as usize,
+                    instances: start..end,
+                    indirect: None,
+                    layer: batch.layer,
+                });
+            }
+            start = end;
+        }
+    }
+    Ok(())
+}
 
 fn outline_batches(
     scene: &Scene,

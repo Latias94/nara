@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_animation::MeshSkin3d;
 use nara_asset::{
     Asset, AssetServer, AssetSlotRevision, AssetSnapshots, AssetStates, Assets,
-    model::{Material3dAsset, MeshAsset, MeshTopology},
+    model::{Material3dAsset, MeshAsset, MeshTopology, ShadingModel3d},
 };
 use nara_core::{Aabb3d, Affine3A, Color, Mat4, Vec3, Vec4};
 use nara_ecs::{
@@ -48,7 +48,7 @@ pub(super) use lightmap::DrawLightmap;
 use lightmap::draw_lightmap;
 pub(super) use lightmap::has_lightmaps;
 use materials::MaterialInputs;
-pub(super) use materials::{Material, MaterialRoute, MaterialTable};
+pub(super) use materials::{MToonMaterial, Material, MaterialRoute, MaterialTable};
 pub(super) use multi::MultiDraw;
 use multi::{MultiExtractor, MultiSource};
 
@@ -653,8 +653,18 @@ impl InstanceTable {
         (
             Host {
                 material: material.key(),
-                detail_tier: shader
-                    .map_or(MaterialLayoutTier::FullPbr, |shader| shader.options().tier),
+                detail_tier: shader.map_or_else(
+                    || {
+                        if base.as_ref().is_some_and(|asset| {
+                            asset.descriptor().shading_model == ShadingModel3d::MToon
+                        }) {
+                            MaterialLayoutTier::MToon
+                        } else {
+                            MaterialLayoutTier::FullPbr
+                        }
+                    },
+                    |shader| shader.options().tier,
+                ),
                 route,
                 lightmap,
                 unresolved_lightmap,

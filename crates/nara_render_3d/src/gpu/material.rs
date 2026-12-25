@@ -1,14 +1,20 @@
 use nara_render_core::gpu::{GpuAllocation, GpuAllocationId, GpuByteBudget, GpuByteReservation};
 use std::{
     collections::{HashMap, hash_map::Entry},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/passes/material.rs"]
 mod tests;
 
-use nara_asset::image::{ImageAsset, ImageContentHash, SamplerDescriptor};
+use nara_asset::image::{
+    ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat, SamplerDescriptor,
+};
+use nara_pbr_shader::{
+    MTOON_BINDING_OUTLINE_WIDTH_IMAGE, MTOON_BINDING_OUTLINE_WIDTH_SAMPLER,
+    MTOON_BINDING_PARAMS_UNIFORM, MTOON_PARAMS_SIZE, MToonParams,
+};
 use nara_render_core::{
     RenderFramePacket, RenderPresentationStamp, RenderTarget,
     gpu::{
@@ -19,6 +25,7 @@ use nara_render_core::{
 pub(super) use nara_render_data_3d::surface_packing::{MaterialImages, SurfaceData};
 use nara_render_data_3d::surface_packing::{SCALAR_COUNT, SCALAR_MAPS, ScalarLayout};
 
+use super::instances::MToonMaterial;
 use crate::material::{MaterialBindingError, MaterialLayoutTier};
 
 use nara_render_core::gpu::dispatch_compute;
@@ -28,6 +35,50 @@ const MAX_MATERIAL_BINDINGS: usize = 1024;
 const SCALAR_ATLAS_BINDING: u32 = 10;
 const SCALAR_ATLAS_BYTES: u64 = 192 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FallbackTexture {
+    White,
+    Black,
+    FlatNormal,
+}
+
+fn mtoon_fallback(slot: usize) -> FallbackTexture {
+    match slot {
+        // normal_image -> identity (0, 0, 1) tangent normal
+        2 => FallbackTexture::FlatNormal,
+        // matcap_image & shading_shift_image -> neutral zero when unresolved
+        4 | 6 => FallbackTexture::Black,
+        // base, shade_color, emissive, rim, uv_anim_mask, outline_width -> multiplicative 1.0
+        _ => FallbackTexture::White,
+    }
+}
+
+fn static_fallback_asset(kind: FallbackTexture) -> &'static ImageAsset {
+    static BLACK: OnceLock<ImageAsset> = OnceLock::new();
+    static FLAT_NORMAL: OnceLock<ImageAsset> = OnceLock::new();
+    match kind {
+        FallbackTexture::White => unreachable!("white fallback uses context.white_image()"),
+        FallbackTexture::Black => BLACK.get_or_init(|| {
+            ImageAsset::new(
+                ImageExtent::new(1, 1),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                vec![0, 0, 0, 255],
+            )
+            .expect("1x1 black fallback image")
+        }),
+        FallbackTexture::FlatNormal => FLAT_NORMAL.get_or_init(|| {
+            ImageAsset::new(
+                ImageExtent::new(1, 1),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                vec![128, 128, 255, 255],
+            )
+            .expect("1x1 flat normal fallback image")
+        }),
+    }
+}
+
 fn stock_texture_binding(tier: MaterialLayoutTier, binding: u32) -> bool {
     binding < 2 * tier.material_texture_slots() as u32
         && (tier != MaterialLayoutTier::FullPbr || !matches!(binding, 11 | 12 | 13 | 18 | 19))
@@ -35,6 +86,31 @@ fn stock_texture_binding(tier: MaterialLayoutTier, binding: u32) -> bool {
 
 /// Bind group layout entries for the stock material textures and samplers.
 pub(super) fn stock_material_entries(tier: MaterialLayoutTier) -> Vec<wgpu::BindGroupLayoutEntry> {
+    if tier == MaterialLayoutTier::MToon {
+        let mut entries = Vec::with_capacity(19);
+        for binding in 0..MTOON_BINDING_OUTLINE_WIDTH_IMAGE {
+            entries.push(if binding.is_multiple_of(2) {
+                texture_layout_entry(binding)
+            } else {
+                sampler_layout_entry(binding)
+            });
+        }
+        // Vertex-only bindings 16..=17 for inverted-hull outline extrusion (0 fragment slots).
+        entries.push(wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::VERTEX,
+            ..texture_layout_entry(MTOON_BINDING_OUTLINE_WIDTH_IMAGE)
+        });
+        entries.push(wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::VERTEX,
+            ..sampler_layout_entry(MTOON_BINDING_OUTLINE_WIDTH_SAMPLER)
+        });
+        entries.push(super::pipeline::buffer_entry::<MToonParams>(
+            MTOON_BINDING_PARAMS_UNIFORM,
+            wgpu::ShaderStages::VERTEX_FRAGMENT,
+            wgpu::BufferBindingType::Uniform,
+        ));
+        return entries;
+    }
     (0..(TEXTURE_SLOTS * 2) as u32)
         .filter(|&binding| stock_texture_binding(tier, binding))
         .map(|binding| match binding {
@@ -98,6 +174,7 @@ pub(super) struct ImageBindings {
     // Solid-color draws share the same fallback textures and sampler layout.
     solid: Option<(MaterialLayoutTier, wgpu::BindGroup)>,
     storage: HashMap<blake3::Hash, (wgpu::Buffer, u64)>,
+    mtoon_uniforms: HashMap<blake3::Hash, (wgpu::Buffer, u64)>,
     packer: Option<ScalarPacker>,
     packed: HashMap<ScalarImages, PackedScalars>,
     pending: HashMap<ScalarImages, (TargetEncoder, PackedScalars)>,
@@ -119,6 +196,7 @@ struct MaterialKey {
     slots: [(Option<ImageContentHash>, SamplerDescriptor); TEXTURE_SLOTS],
     frame_views: [Option<wgpu::TextureView>; TEXTURE_SLOTS],
     packed_view: Option<wgpu::TextureView>,
+    mtoon_params: Option<blake3::Hash>,
 }
 
 struct MaterialBinding {
@@ -141,6 +219,7 @@ impl ImageBindings {
             materials: HashMap::new(),
             solid: None,
             storage: HashMap::new(),
+            mtoon_uniforms: HashMap::new(),
             packer: None,
             packed: HashMap::new(),
             pending: HashMap::new(),
@@ -159,6 +238,8 @@ impl ImageBindings {
         self.packed
             .retain(|_, entry| frame.saturating_sub(entry.used) <= 3);
         self.storage
+            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
+        self.mtoon_uniforms
             .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
         self.materials.retain(|_, binding| {
             frame.saturating_sub(binding.used) <= 3
@@ -268,29 +349,58 @@ impl ImageBindings {
         })
     }
 
+    fn mtoon_uniform(
+        mtoon_uniforms: &mut HashMap<blake3::Hash, (wgpu::Buffer, u64)>,
+        context: &mut RenderPassContext<'_>,
+        params: &MToonParams,
+        digest: blake3::Hash,
+        frame: u64,
+    ) -> wgpu::Buffer {
+        if let Some((buffer, used)) = mtoon_uniforms.get_mut(&digest) {
+            *used = frame;
+            return buffer.clone();
+        }
+        let bytes = params.to_bytes();
+        let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nara_3d_mtoon_params"),
+            size: MTOON_PARAMS_SIZE as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        context.write_buffer(&buffer, 0, &bytes);
+        if mtoon_uniforms.len() < MAX_MATERIAL_BINDINGS {
+            mtoon_uniforms.insert(digest, (buffer.clone(), frame));
+        }
+        buffer
+    }
+
     pub(super) fn material(
         &mut self,
         context: &mut RenderPassContext<'_>,
         (tier, layout): (MaterialLayoutTier, &wgpu::BindGroupLayout),
         images: &MaterialImages,
+        mtoon: Option<&MToonMaterial>,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        // Full PBR packs additional scalar maps beyond the directly bound slots.
-        if images.slots.iter().all(|slot| {
-            slot.image.is_none()
-                && slot.target.is_none()
-                && slot.sampler == SamplerDescriptor::default()
-        }) {
+        // Full PBR packs additional scalar maps beyond the directly bound slots;
+        // MToon embeds per-material uniform parameters at Group 2 binding 18.
+        if tier != MaterialLayoutTier::MToon
+            && images.slots.iter().all(|slot| {
+                slot.image.is_none()
+                    && slot.target.is_none()
+                    && slot.sampler == SamplerDescriptor::default()
+            })
+        {
             if let Some((cached_tier, group)) = &self.solid
                 && *cached_tier == tier
             {
                 return Ok(group.clone());
             }
-            let group = self.resolve_material(context, (tier, layout), images, frame)?;
+            let group = self.resolve_material(context, (tier, layout), images, mtoon, frame)?;
             self.solid = Some((tier, group.clone()));
             return Ok(group);
         }
-        self.resolve_material(context, (tier, layout), images, frame)
+        self.resolve_material(context, (tier, layout), images, mtoon, frame)
     }
 
     fn resolve_material(
@@ -298,6 +408,7 @@ impl ImageBindings {
         context: &mut RenderPassContext<'_>,
         (tier, layout): (MaterialLayoutTier, &wgpu::BindGroupLayout),
         images: &MaterialImages,
+        mtoon: Option<&MToonMaterial>,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let slot_count = tier.material_texture_slots();
@@ -315,15 +426,37 @@ impl ImageBindings {
                 residency[index] = Some(output.allocation_id());
             }
         }
+        let slot_image = |index: usize| -> Option<&ImageAsset> {
+            let slot = &images.slots[index];
+            if let Some(image) = slot.image.as_ref() {
+                return Some(image);
+            }
+            if tier == MaterialLayoutTier::MToon {
+                let fallback = mtoon_fallback(index);
+                if fallback != FallbackTexture::White {
+                    return Some(static_fallback_asset(fallback));
+                }
+            }
+            None
+        };
         let slots = std::array::from_fn(|index| {
             if index >= slot_count {
                 return (None, SamplerDescriptor::default());
             }
             let slot = &images.slots[index];
             (
-                slot.image.as_ref().map(ImageAsset::content_hash),
+                slot_image(index).map(ImageAsset::content_hash),
                 slot.sampler,
             )
+        });
+        let mtoon_entry = (tier == MaterialLayoutTier::MToon).then(|| {
+            if let Some(mtoon) = mtoon {
+                (mtoon.params, mtoon.params_hash)
+            } else {
+                let params = MToonParams::default();
+                let hash = blake3::hash(&params.to_bytes());
+                (params, hash)
+            }
         });
         let packed = if tier == MaterialLayoutTier::FullPbr {
             if !context
@@ -383,6 +516,7 @@ impl ImageBindings {
             slots,
             frame_views,
             packed_view: packed.as_ref().map(|entry| entry.view.clone()),
+            mtoon_params: mtoon_entry.map(|(_, hash)| hash),
         };
         let cached = self.materials.get_mut(&key);
         if let Some(binding) = &cached
@@ -394,7 +528,7 @@ impl ImageBindings {
             context.retain_for_submission(entry.reservation.clone());
         }
         // Touch the shared images used directly by the draw, including on a bind group hit.
-        for (index, slot) in images.slots[..slot_count].iter().enumerate() {
+        for index in 0..slot_count {
             if key.frame_views[index].is_none()
                 && (tier != MaterialLayoutTier::FullPbr || !matches!(index, 5 | 6 | 9))
             {
@@ -402,10 +536,13 @@ impl ImageBindings {
                     &mut self.views,
                     context,
                     key.slots[index].0,
-                    slot.image.as_ref(),
+                    slot_image(index),
                 )?;
             }
         }
+        let mtoon_buffer = mtoon_entry.map(|(params, hash)| {
+            Self::mtoon_uniform(&mut self.mtoon_uniforms, context, &params, hash, frame)
+        });
         if let Some(binding) = cached {
             binding.used = frame;
             return Ok(binding.group.clone());
@@ -414,7 +551,7 @@ impl ImageBindings {
             stock_texture_binding(tier, index as u32 * 2 + 1)
                 .then(|| context.image_sampler(key.slots[index].1))
         });
-        let entries: Vec<_> = (0..slot_count * 2)
+        let mut entries: Vec<_> = (0..slot_count * 2)
             .filter(|&index| stock_texture_binding(tier, index as u32))
             .map(|index| {
                 let slot = index / 2;
@@ -438,6 +575,12 @@ impl ImageBindings {
                 }
             })
             .collect();
+        if let Some(buffer) = mtoon_buffer.as_ref() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: MTOON_BINDING_PARAMS_UNIFORM,
+                resource: buffer.as_entire_binding(),
+            });
+        }
         let group = bind_group(
             context.device,
             "nara_3d_material_textures",

@@ -90,6 +90,7 @@ impl Telemetry {
             PassPipeline::SurfaceReplay(_, _, SurfaceReplay::Reflectance, _) => "reflectance",
             PassPipeline::Motion(..) => "motion",
             PassPipeline::Outline(..) => "outline",
+            PassPipeline::MToonOutline(..) => "mtoon_outline",
             PassPipeline::Wireframe(..) => "wireframe",
             PassPipeline::Sky(..) => "sky",
         }

@@ -527,8 +527,8 @@ fn lean_fallback_and_stock_share_non_sky_keys() {
         let fallback = MaterialPipelineKey::stock(LeanPbr, true, false);
         assert!(normal == fallback && !fallback.fallback);
         assert_eq!(
-            super::super::stock_source(LeanPbr, true, false, cloud),
-            super::super::stock_source(LeanPbr, false, false, cloud)
+            super::super::stock_source(LeanPbr, true, false, cloud, false),
+            super::super::stock_source(LeanPbr, false, false, cloud, false)
         );
         assert!(MaterialPipelineKey::stock(UnlitCustom, true, false).fallback);
     }
@@ -541,7 +541,7 @@ fn full_transmission_shadow_keeps_distinct_coverage() {
     let fallback = MaterialPipelineKey::stock(full, true, true);
     assert!(!stock.fallback && fallback.fallback);
     for cloud in [false, true] {
-        let source = |fallback| super::super::stock_source(full, fallback, false, cloud);
+        let source = |fallback| super::super::stock_source(full, fallback, false, cloud, false);
         let shadow = |src: &'static str| {
             src.split_once("fn fs_shadow_mask")
                 .unwrap()
@@ -553,4 +553,44 @@ fn full_transmission_shadow_keeps_distinct_coverage() {
         assert!(shadow(source(false)).contains("transmission"));
         assert!(!shadow(source(true)).contains("transmission"));
     }
+}
+
+#[test]
+fn mtoon_outline_manifest_entry_expands_mtoon_outline_with_cloud_variants() {
+    let entry = PsoManifestEntry {
+        tier: MaterialLayoutTier::MToon,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: true,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: Some(stock_shader_digest(MaterialLayoutTier::MToon)),
+        passes: PsoPassMask::MESH | PsoPassMask::MTOON_OUTLINE,
+    };
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    let passes = expand(
+        &entry,
+        &target,
+        false,
+        false,
+        Some(PsoPrewarmDemand {
+            cloud_shadow: true,
+            ..Default::default()
+        }),
+        Default::default(),
+    );
+    assert_eq!(passes.len(), 2);
+    assert!(passes.iter().any(|p| matches!(
+        p,
+        PassPipeline::MToonOutline(key, wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off, true)
+            if !key.double_sided && !key.indirect
+    )));
+    assert!(passes.iter().any(|p| matches!(
+        p,
+        PassPipeline::Mesh(_, wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off, DrawLayer::Opaque, spec, _, true)
+            if *spec == super::super::PbrSpecialization::default()
+    )));
 }
