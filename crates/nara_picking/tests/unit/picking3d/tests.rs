@@ -18,7 +18,7 @@ use nara_scene::spatial::{SpatialPlugin, Transform};
 use nara_window::WindowResolution;
 
 use super::mesh::tests::test_cuboid;
-use nara_render_data::Mesh3d;
+use nara_render_data_3d::Mesh3d;
 
 use super::*;
 
@@ -730,7 +730,7 @@ fn presented_50k_instances_match_direct_ties_layers_and_reject_stale_ordinals() 
     use nara_core::Affine3A;
     use nara_ecs::World;
     use nara_ecs::bevy_ecs::system::RunSystemOnce;
-    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
     use nara_render_frame::{PresentedMeshDraw, PresentedMeshPick3d, TargetMeshes};
 
     let mut fixture = Fixture::new();
@@ -1327,8 +1327,8 @@ fn presented_picking_never_falls_back_to_the_authored_mesh_of_a_culled_lod() {
     let world = fixture.app.world_mut().unwrap();
     world
         .entity_mut(fixture.mesh)
-        .insert(nara_render_data::LodGroup3d {
-            levels: vec![nara_render_data::LodLevel3d {
+        .insert(nara_render_data_3d::LodGroup3d {
+            levels: vec![nara_render_data_3d::LodLevel3d {
                 max_distance: Some(0.1),
                 mesh: nara_asset::AssetProductRef::primary(
                     "d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap(),
@@ -1346,7 +1346,7 @@ fn presented_picking_never_falls_back_to_the_authored_mesh_of_a_culled_lod() {
 #[test]
 fn multimesh_from_mesh_supports_ray_picking() {
     use nara_core::Affine3A;
-    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
 
     let mut fixture = Fixture::new();
     let world = fixture.app.world_mut().unwrap();
@@ -1386,7 +1386,7 @@ fn multimesh_from_mesh_supports_ray_picking() {
 #[test]
 fn ui_reorder_after_query_cannot_dispatch_a_click_to_the_replacement_record() {
     use nara_core::Affine3A;
-    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
     let mut app = App::new();
     app.add_systems(
         FrameIntent,
@@ -1430,7 +1430,7 @@ fn ui_reorder_after_query_cannot_dispatch_a_click_to_the_replacement_record() {
 }
 
 fn sibling_instances() -> Fixture {
-    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
     let mut fixture = Fixture::new();
     let instances = [0., 0.5].map(|x| MultiMesh3dInstance {
         transform: nara_core::Affine3A::from_translation(Vec3::X * x),
@@ -1468,7 +1468,7 @@ fn sibling_instances_have_distinct_hover_and_drop_targets() {
 
 #[test]
 fn stale_multimesh_press_and_drag_cancel_before_release() {
-    use nara_render_data::MultiMesh3d;
+    use nara_render_data_3d::MultiMesh3d;
     for dragging in [false, true] {
         for edit in ["reorder", "shrink", "remove"] {
             let mut fixture = sibling_instances();

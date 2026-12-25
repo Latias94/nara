@@ -175,7 +175,7 @@ fn raycast(
     }
     #[cfg(feature = "picking-3d")]
     {
-        if let Some(sprites) = w.get_resource::<nara_render_data::Sprite3dPickSnapshot>() {
+        if let Some(sprites) = w.get_resource::<nara_render_data_3d::Sprite3dPickSnapshot>() {
             available = true;
             let view = super::camera_why::extracted_view(w, camera)
                 .map(|v| {
@@ -200,7 +200,7 @@ fn raycast(
             nara_picking::picking3d::cast_multi_mesh_3d
         };
         for e in entities(w) {
-            if let Some(multi) = w.get::<nara_render_data::MultiMesh3d>(e) {
+            if let Some(multi) = w.get::<nara_render_data_3d::MultiMesh3d>(e) {
                 available = true;
                 if visible(e)
                     && layers.intersects(
@@ -224,7 +224,7 @@ fn raycast(
                     ));
                 }
             }
-            let Some(slot) = w.get::<nara_render_data::Mesh3d>(e) else {
+            let Some(slot) = w.get::<nara_render_data_3d::Mesh3d>(e) else {
                 continue;
             };
             available = true;

@@ -134,8 +134,8 @@ fn players(w: &World, e: Entity) -> Vec<Value> {
             }
         }
     }
-    #[cfg(all(feature = "animation", feature = "render-data"))]
-    if let Some(skin) = w.get::<nara_render_data::SkinnedMesh>(e) {
+    #[cfg(all(feature = "animation", feature = "render-data-3d"))]
+    if let Some(skin) = w.get::<nara_render_data_3d::SkinnedMesh>(e) {
         let joints = skin.joint_matrices();
         let invalid = joints.iter().filter(|m| !m.is_finite()).count();
         rows.push(json!({"entity":label(w,e),"kind":"SkinnedMesh","joint_count":joints.len(),

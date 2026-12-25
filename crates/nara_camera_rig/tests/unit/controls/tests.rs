@@ -279,10 +279,11 @@ fn lens_optics_mix_focal_length_aperture_and_focus_with_projection() {
     assert_eq!(from.with_lens(invalid).lens, Some(a));
 }
 
+#[cfg(feature = "3d")]
 #[test]
 fn switching_to_a_lensless_shot_restores_the_physical_cameras_dof() {
     use super::{CameraBrain, CameraLens, VirtualCamera};
-    use nara_render_data::DepthOfFieldSettings;
+    use nara_render_data_3d::DepthOfFieldSettings;
 
     let mut app = app();
     let world = app.world_mut().unwrap();
@@ -331,10 +332,11 @@ fn switching_to_a_lensless_shot_restores_the_physical_cameras_dof() {
     assert_eq!(read(&app), dof);
 }
 
+#[cfg(feature = "3d")]
 #[test]
 fn lens_autofocus_uses_inverse_affine_view_depth() {
     use super::{CameraBrain, CameraLens, LensTrack, VirtualCamera};
-    use nara_render_data::DepthOfFieldSettings;
+    use nara_render_data_3d::DepthOfFieldSettings;
 
     let mut app = app();
     let world = app.world_mut().unwrap();
@@ -398,10 +400,12 @@ fn lens_autofocus_uses_inverse_affine_view_depth() {
     );
 }
 
+#[cfg(feature = "3d")]
 #[test]
 fn lens_track_updates_camera_fov_and_thin_lens_settings_before_extraction() {
     use super::{CameraBrain, CameraLens, LensTrack, VirtualCamera};
-    use nara_render_data::{CameraProjection, DepthOfFieldSettings};
+    use nara_render_data::CameraProjection;
+    use nara_render_data_3d::DepthOfFieldSettings;
 
     let mut app = app();
     let world = app.world_mut().unwrap();
@@ -1596,10 +1600,11 @@ fn spring_arm_max_lag_distance_bounds_pivot_separation() {
     assert!(pose.translation.x >= 18.49 && pose.translation.x <= 20.0);
 }
 
+#[cfg(feature = "3d")]
 #[test]
 fn lens_focus_is_translation_invariant_at_large_world_coordinates() {
     use super::LensTrack;
-    use nara_render_data::DepthOfFieldSettings;
+    use nara_render_data_3d::DepthOfFieldSettings;
 
     let focus = |offset: Vec3| {
         let mut app = app();

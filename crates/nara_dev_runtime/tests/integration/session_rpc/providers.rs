@@ -587,7 +587,7 @@ fn why_and_pick_use_mesh_geometry_away_from_the_origin() {
     .unwrap();
     w.spawn((
         Name::new("offset"),
-        nara_render_data::Mesh3d::from_mesh(mesh),
+        nara_render_data_3d::Mesh3d::from_mesh(mesh),
         Transform::from_translation(Vec3::X * 20.),
     ));
     w.spawn((

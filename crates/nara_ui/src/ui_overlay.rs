@@ -380,13 +380,15 @@ pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
             sync_overlays
                 .in_set(UiExtractSet::SyncOverlays)
                 .in_set(SpatialExtractSet::PublishViews)
-                .after(RenderExtractSet::Views),
+                .after(RenderExtractSet::Views)
+                .before(mounted_asset::patch_bundles),
         )?
         .add_systems(
             FrameCleanup,
             sync_overlays
                 .run_if(binding::is_exact_step)
-                .in_set(FrameCleanupSet::Prepare),
+                .in_set(FrameCleanupSet::Prepare)
+                .before(binding::UiBindingSet),
         )
 }
 

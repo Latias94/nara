@@ -57,7 +57,7 @@ pub use document::{UiLanguageProfile, UiLocaleError, UiTextDirection};
 pub use world_hud::{
     FloatingText, ProjectedWorldHud, ProjectedWorldHudItem, WorldBar, WorldHudContent, WorldLabel,
 };
-#[cfg(feature = "runtime")]
+#[cfg(feature = "world-ui")]
 mod world_ui;
 
 #[cfg(all(
@@ -115,6 +115,10 @@ pub fn compile_fretb(source: &str) -> Result<Vec<u8>, fret_data::BlueprintError>
 pub use fret_devtools as devtools;
 #[cfg(all(feature = "wgpu", feature = "audio"))]
 pub use native_ui::UiSounds;
+#[cfg(all(feature = "wgpu", feature = "world-ui"))]
+pub use native_ui::WORLD_UI_PASS;
+#[cfg(feature = "world-ui")]
+pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource};
 #[cfg(feature = "runtime")]
 pub use {
     binding::{
@@ -134,7 +138,6 @@ pub use {
         Ui, UiActionEvent, UiFrameWork, UiId, UiPresentation, UiSafeAreaMode, UiSurfaceMode,
     },
     ui_overlay::{UiExtractSet, UiOverlay, UiOverlayError, UiOverlayStatus},
-    world_ui::{WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource},
 };
 #[cfg(feature = "fret-assets")]
 pub use {
@@ -147,7 +150,6 @@ pub use {
     input_route::UiNavigationRepeatSettings,
     native_ui::{
         SCREEN_UI_PASS, UiCueEvent, UiInputSeat, UiInputSeats, UiPointerState, UiSeatFocusState,
-        WORLD_UI_PASS,
     },
     surface::WorldUiPresentation,
 };

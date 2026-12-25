@@ -14,8 +14,8 @@ use nara_scene::spatial::{
 };
 
 use super::{Candidate, MeshPicker, Pickable3d, RayPickHit3d, bvh::QueryBvhs};
-use nara_render_data::StandardMaterial;
-use nara_render_data::{Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+use nara_render_data_3d::StandardMaterial;
+use nara_render_data_3d::{Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
 
 use crate::picking3d::{RayPick3d, RayPickQuery3d};
 

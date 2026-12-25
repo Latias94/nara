@@ -22,6 +22,7 @@ impl GpuDeviceErrors for DeviceErrors {
     fn on_device_lost(&self, _: &Arc<dyn Fn() + Send + Sync>) {}
 }
 
+#[cfg(feature = "world-ui")]
 #[test]
 fn asset_backed_panels_mount_when_resident_and_own_independent_documents() {
     use std::time::Duration;

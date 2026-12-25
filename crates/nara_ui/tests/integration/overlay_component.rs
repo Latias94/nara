@@ -446,6 +446,7 @@ struct ProjectedScore {
     score: i32,
 }
 
+#[cfg(feature = "world-ui")]
 #[test]
 fn fixed_step_retires_world_mount_bindings_and_diagnostics() {
     use nara_core::{Mat4, Vec2};

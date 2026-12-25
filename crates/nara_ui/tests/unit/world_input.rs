@@ -1589,7 +1589,7 @@ export component Hud() {
 fn layer_change_keeps_the_displayed_button_until_its_window_presents() {
     use crate::{
         overlay::{FretOverlay, OverlayKind},
-        world_ui::WorldSurfaceSettings,
+        surface::WorldSurfaceSettings,
     };
     use nara_render_core::gpu::{RenderPass, RenderPresentationHook};
     let mut fixture = Fixture::new();

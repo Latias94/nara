@@ -6,7 +6,9 @@ use nara_ecs::{
     Component, Entity, Query, Res, ResMut, Resource, Without, bevy_ecs::entity::EntityHashSet,
 };
 use nara_render_data::{Camera, CameraBinding, RenderLayers};
-pub use nara_render_data::{CameraOcclusionFade3d, OcclusionFadeViewPolicy, ViewOcclusionFades3d};
+pub use nara_render_data_3d::{
+    CameraOcclusionFade3d, OcclusionFadeViewPolicy, ViewOcclusionFades3d,
+};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 /// Add alongside [CameraOcclusionFade3d] on a PBR camera to keep a subject visible.

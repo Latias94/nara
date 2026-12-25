@@ -1,7 +1,7 @@
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use nara_asset::{AssetSlotRevision, model::MorphDelta3d};
-use nara_render_data::MultiMesh3dInstance;
+use nara_render_data_3d::MultiMesh3dInstance;
 
 use super::{
     Aabb3d, Affine3A, Candidate, Closest, MeshAsset, MorphWeights3d, MultiMesh3d, SkinnedMesh, Vec3,

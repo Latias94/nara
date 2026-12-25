@@ -353,17 +353,32 @@ fn material_timeline_replay_with_no_driver_releases_only_dropped_tracks() {
 #[test]
 fn material_readers_on_mixed_entities_work_in_both_registration_orders() {
     use nara_asset::model::{Material3dAsset, Material3dDescriptor};
-    use nara_render_data::{
-        StandardMaterial, material_animation::register_standard_material_animation,
+    use nara_render_data::material_animation::{MaterialBinding, register_material_animation};
+    use nara_scene::render_assets::StandardMaterial;
+
+    let register_standard = |app: &mut App| {
+        register_material_animation(app, "3d.standard", |world, entity, target| {
+            let Some(base) = world.get::<StandardMaterial>(entity) else {
+                return MaterialBinding::Unhandled;
+            };
+            if matches!(target, Target::ShaderParameter(_)) {
+                return MaterialBinding::Unhandled;
+            }
+            base.0
+                .inline_asset()
+                .map_or(MaterialBinding::Waiting, |asset| {
+                    MaterialBinding::surface(target, asset.descriptor())
+                })
+        })
     };
     for sprite_first in [false, true] {
         let mut app = App::new();
         app.add_plugin(TweenPlugin).unwrap();
         if sprite_first {
             app.add_plugin(SpritePropertyAnimationPlugin).unwrap();
-            register_standard_material_animation(&mut app).unwrap();
+            register_standard(&mut app).unwrap();
         } else {
-            register_standard_material_animation(&mut app).unwrap();
+            register_standard(&mut app).unwrap();
             app.add_plugin(SpritePropertyAnimationPlugin).unwrap();
         }
         let stock = StandardMaterial::from_asset(std::sync::Arc::new(

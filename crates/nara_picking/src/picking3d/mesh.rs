@@ -6,7 +6,7 @@ use nara_asset::{
 };
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
 use nara_ecs::{Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
-use nara_render_data::{CameraPresentationPoses, RenderLayers, SkinnedMesh};
+use nara_render_data::{CameraPresentationPoses, RenderLayers};
 use nara_render_frame::{
     PresentedMeshDraw, PresentedMeshPick3d, PresentedMeshes3d, PresentedRay3d,
 };
@@ -14,9 +14,9 @@ use nara_scene::spatial::{GlobalTransform, InheritedVisibility, MorphWeights3d};
 
 use super::{PresentedSceneView, RayPickHit3d};
 use crate::origin::OriginDomains;
-use nara_render_data::{LodGroup3d, Mesh3d, MultiMesh3d, StandardMaterial};
+use nara_render_data_3d::{LodGroup3d, Mesh3d, MultiMesh3d, SkinnedMesh, StandardMaterial};
 
-pub use nara_render_data::Pickable3d;
+pub use nara_render_data_3d::Pickable3d;
 
 type MeshInstance = (
     Entity,

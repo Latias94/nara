@@ -179,7 +179,7 @@ fn perspective_pick_obeys_off_axis_clip_distance_visibility_and_layers() {
         .unwrap();
         w.spawn((
             Name::new(name),
-            nara_render_data::Mesh3d::from_mesh(mesh),
+            nara_render_data_3d::Mesh3d::from_mesh(mesh),
             Transform::from_translation(Vec3::new(-0.8 * z, 0., z)),
             RenderLayers::layer(layer),
             visibility,
@@ -221,7 +221,7 @@ fn image_camera_resolves_its_normalized_viewport_before_extraction() {
 
 #[test]
 fn sprite_pick_ignores_hidden_entities_and_non_intersecting_snapshot_layers() {
-    use nara_render_data::{Sprite3dPickQuad, Sprite3dPickSnapshot};
+    use nara_render_data_3d::{Sprite3dPickQuad, Sprite3dPickSnapshot};
     let mut app = App::new();
     let world = app.world_mut().unwrap();
     world.spawn((Camera::pbr_3d(), Transform::from_translation(Vec3::Z * 5.)));

@@ -3,7 +3,7 @@ use nara_core::{Mat4, Vec3, ViewportRect};
 use nara_ecs::Entity;
 use nara_render_data::{
     Camera, CameraPresentationPoses, CameraShotOverrides, RenderLayers, RenderQualityTier,
-    ShotOverride, StandardMaterial,
+    ShotOverride,
 };
 
 pub(super) fn install(p: &mut DevRuntimeProviders) {
@@ -68,35 +68,49 @@ fn materials(
     q: &ObserveRequest,
     s: SessionSampleStamp,
 ) -> Result<ObserveResponse, String> {
-    let mut items = vec![];
-    let mut n = 0;
-    for e in entities(w) {
-        let Some(m) = w.get::<StandardMaterial>(e) else {
-            continue;
-        };
-        n += 1;
-        if items.len() >= q.filter.limit.unwrap_or(64) {
-            continue;
+    #[cfg(feature = "scene")]
+    let (items, n) = {
+        use nara_scene::render_assets::StandardMaterial;
+        let mut items = vec![];
+        let mut n = 0;
+        for e in entities(w) {
+            let Some(m) = w.get::<StandardMaterial>(e) else {
+                continue;
+            };
+            n += 1;
+            if items.len() >= q.filter.limit.unwrap_or(64) {
+                continue;
+            }
+            #[cfg(feature = "asset")]
+            let material = nara_asset::AssetResolver::resolve(w, Some(&m.0)).value;
+            #[cfg(not(feature = "asset"))]
+            let material = m.0.inline_asset().map(AsRef::as_ref);
+            let descriptor = material.map(|m| {
+                let d = m.descriptor();
+                json!({
+                    "roughness": d.roughness,
+                    "metallic": d.metallic,
+                    "alpha_mode": format!("{:?}", d.alpha_mode),
+                    "base_color": format!("{:?}", d.base_color)
+                })
+            });
+            items.push(
+                json!({"entity": label(w, e), "descriptor": descriptor, "loaded": material.is_some()}),
+            );
         }
-        #[cfg(feature = "asset")]
-        let material = nara_asset::AssetResolver::resolve(w, Some(&m.0)).value;
-        #[cfg(not(feature = "asset"))]
-        let material = m.0.inline_asset().map(AsRef::as_ref);
-        let descriptor=material.map(|m|{let d=m.descriptor();json!({
-            "roughness":d.roughness,"metallic":d.metallic,"alpha_mode":format!("{:?}",d.alpha_mode),
-            "base_color":format!("{:?}",d.base_color)
-        })});
-        items
-            .push(json!({"entity":label(w,e),"descriptor":descriptor,"loaded":material.is_some()}));
-    }
+        (items, n)
+    };
+    #[cfg(not(feature = "scene"))]
+    let (items, n) = (Vec::<serde_json::Value>::new(), 0usize);
     Ok(response(
         q,
         s,
         n,
         items.len(),
         json!({
-            "materials":items,"material_count":n,
-            "quality_tier":w.get_resource::<RenderQualityTier>().map(|t|format!("{t:?}"))
+            "materials": items,
+            "material_count": n,
+            "quality_tier": w.get_resource::<RenderQualityTier>().map(|t| format!("{t:?}"))
         }),
     ))
 }
@@ -283,13 +297,18 @@ pub(super) fn project(c: &Camera, m: Mat4, v: ViewportRect, p: Vec3) -> Option<(
         ndc.x.abs() <= 1. && ndc.y.abs() <= 1. && (0.0..=1.0).contains(&ndc.z),
     ))
 }
+#[cfg(feature = "scene")]
 fn mesh_bounds(w: &World, e: Entity) -> Option<nara_core::Aabb3d> {
-    let slot = w.get::<nara_render_data::Mesh3d>(e)?;
+    let slot = w.get::<nara_scene::render_assets::Mesh3d>(e)?;
     #[cfg(feature = "asset")]
     let mesh = nara_asset::AssetResolver::resolve(w, Some(&slot.0)).value?;
     #[cfg(not(feature = "asset"))]
     let mesh = slot.0.inline_asset()?;
     Some(mesh.bounds())
+}
+#[cfg(not(feature = "scene"))]
+fn mesh_bounds(_w: &World, _e: Entity) -> Option<nara_core::Aabb3d> {
+    None
 }
 fn why(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveResponse, String> {
     let (camera, c) = cameras_in(w, q.filter.camera_name.as_deref())

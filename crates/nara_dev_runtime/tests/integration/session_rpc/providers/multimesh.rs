@@ -1,7 +1,7 @@
 use super::*;
 use PatchOutcomeStatus as Status;
 use nara_core::{Affine3A, Mat4, Vec4};
-use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
 use nara_scene::{
     LiveEntityAddress, SceneAsset, SceneManager, ScenePlugin, instantiate_scene_asset_sync,
 };

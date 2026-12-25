@@ -182,8 +182,8 @@ fn observe(
         let mut item =
             json!({"entity":label(w,e),"entity_uuid":uuid,"name":name,"scene_instance":scene});
         if q.view == ObserveView::Entities {
-            #[cfg(feature = "render-data")]
-            if let Some(multi) = w.get::<nara_render_data::MultiMesh3d>(e) {
+            #[cfg(feature = "render-data-3d")]
+            if let Some(multi) = w.get::<nara_render_data_3d::MultiMesh3d>(e) {
                 let live = w
                     .get_resource::<SceneManager>()
                     .and_then(|manager| manager.address_of(w, e));

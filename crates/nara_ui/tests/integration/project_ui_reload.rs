@@ -433,6 +433,7 @@ fn app_kit_button_publishes_click_with_optional_playback() -> Result<(), Box<dyn
     Ok(())
 }
 
+#[cfg(feature = "world-ui")]
 #[test]
 fn world_panel_selects_its_only_public_template_and_rejects_an_internal_row()
 -> Result<(), Box<dyn Error>> {

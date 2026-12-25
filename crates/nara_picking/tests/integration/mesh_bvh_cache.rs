@@ -7,7 +7,7 @@ use nara_picking::{
     Pickable3d, RayPick3d, RayPickQuery3d, clear_mesh_bvh_cache, mesh_bvh_cache_stats,
     prepare_mesh_bvh, set_mesh_bvh_cache_budget_bytes,
 };
-use nara_render_data::{Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+use nara_render_data_3d::{Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 // A dedicated binary isolates global cache assertions from other picking tests. Also serialize

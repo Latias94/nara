@@ -30,6 +30,13 @@ impl Plugin for UiPlugin {
                 message: error.to_string(),
             }
         })?;
+        #[cfg(feature = "world-ui")]
+        nara_render_data_3d::register_render_data_3d_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: UI_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })?;
         app.register_asset_loader(FretAtlasAssetLoader)?
             .register_asset_loader(FretShaderAssetLoader)?
             .register_asset_loader(crate::FontFaceLoader)?
@@ -37,6 +44,7 @@ impl Plugin for UiPlugin {
             .add_message::<UiActionEvent>()?
             .add_message::<crate::binding::UiProjectionRejection>()?;
         crate::mounted_asset::install(app)?;
+        #[cfg(feature = "world-ui")]
         crate::world_ui::install(app)?;
         crate::world_hud::install(app)?;
         crate::ui_overlay::install(app)?;
@@ -56,7 +64,15 @@ impl Plugin for UiPlugin {
                 plugin: UI_PLUGIN_ID,
                 message: error.to_string(),
             }
-        })
+        })?;
+        #[cfg(feature = "world-ui")]
+        nara_render_data_3d::register_render_data_3d_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: UI_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })?;
+        Ok(())
     }
 
     fn shutdown(&self, context: &mut PluginShutdownContext<'_>) -> Result<(), PluginError> {

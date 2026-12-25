@@ -11,7 +11,7 @@ use nara_window::{CursorIcon, WindowResolution};
 use super::*;
 use crate::UiDocument;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "world-ui"))]
 mod multiview;
 
 #[test]
@@ -655,16 +655,14 @@ fn world_draw_order_respects_visibility_and_camera_layers() {
         (private, true, RenderLayers::layer(3)),
         (hidden, false, RenderLayers::ALL),
     ] {
-        ui.sync_world_surface(
-            id,
-            panel(Mat4::IDENTITY),
-            crate::world_ui::WorldSurfaceSettings {
-                visible,
-                interactive: true,
-                layers: Some(layers),
-                ..Default::default()
-            },
-        );
+        let settings = crate::surface::WorldSurfaceSettings {
+            visible,
+            interactive: true,
+            layers: Some(layers),
+            #[cfg(feature = "world-ui")]
+            billboard: crate::WorldUiBillboard::None,
+        };
+        ui.sync_world_surface(id, panel(Mat4::IDENTITY), settings);
     }
     let mut order = Vec::new();
     for (camera, expected) in [

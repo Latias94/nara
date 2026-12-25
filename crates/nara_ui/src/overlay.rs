@@ -21,10 +21,10 @@ use nara_window::{
     WindowSafeAreaInsets,
 };
 
+#[cfg(feature = "world-ui")]
+use crate::world_ui::{BillboardCamera, billboard_transform};
 use crate::{
-    Ui, UiFrameWork, UiId, UiSafeAreaMode, UiSurfaceMode, WorldUiPresentation,
-    surface::Surface,
-    world_ui::{BillboardCamera, billboard_transform},
+    Ui, UiFrameWork, UiId, UiSafeAreaMode, UiSurfaceMode, WorldUiPresentation, surface::Surface,
 };
 
 mod presentation;
@@ -34,6 +34,7 @@ use resources::{RenderAdmission, RenderResources};
 #[derive(Clone, Copy)]
 pub(crate) enum OverlayKind {
     Screen,
+    #[cfg_attr(not(feature = "world-ui"), allow(dead_code))]
     World,
 }
 
@@ -217,6 +218,7 @@ impl RenderPass for FretOverlay {
         let window = context.frame.presentation_window();
         let stamp = context.frame.presentation_stamp();
         let view = context.active_view().copied();
+        #[cfg(feature = "world-ui")]
         let camera = view.and_then(|view| BillboardCamera::from_mapping(view.mapping_3d()?));
         let mut surfaces = self.surfaces.borrow_mut();
         self.kind
@@ -232,14 +234,20 @@ impl RenderPass for FretOverlay {
                 let key = WorldProjectionKey {
                     mode: surface.mode,
                     view,
+                    #[cfg(feature = "world-ui")]
                     billboard: surface.world.billboard,
+                    #[cfg(feature = "world-ui")]
                     camera,
                     depth: context.view_depth().is_some(),
                 };
                 if let Some(cached) = self.projected.get(&id).filter(|c| c.key == key) {
                     (cached.mode, cached.draw)
                 } else {
+                    #[cfg(feature = "world-ui")]
                     let mut mode = key.mode;
+                    #[cfg(not(feature = "world-ui"))]
+                    let mode = key.mode;
+                    #[cfg(feature = "world-ui")]
                     if key.billboard != crate::WorldUiBillboard::None
                         && mode.world_surface().is_some()
                         && let UiSurfaceMode::WorldSpace3d { transform, .. } = &mut mode
@@ -483,7 +491,9 @@ impl FretOverlay {
 struct WorldProjectionKey {
     mode: UiSurfaceMode,
     view: ExtractedView,
+    #[cfg(feature = "world-ui")]
     billboard: crate::WorldUiBillboard,
+    #[cfg(feature = "world-ui")]
     camera: Option<BillboardCamera>,
     depth: bool,
 }

@@ -5,7 +5,8 @@ use nara_asset::{
 use nara_core::{Ray3d, Vec2, Vec3};
 use nara_ecs::{Entity, Schedule, World, bevy_ecs::system::SystemState};
 use nara_picking::{Pickable3d, RayPick3d, RayPickQuery3d};
-use nara_render_data::{Mesh3d, RenderLayers, Sprite3dPickQuad, Sprite3dPickSnapshot};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{Mesh3d, Sprite3dPickQuad, Sprite3dPickSnapshot};
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 use std::sync::Arc;
 fn quad(entity: Entity) -> Sprite3dPickQuad {

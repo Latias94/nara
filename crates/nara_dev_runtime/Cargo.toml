@@ -12,6 +12,7 @@ default = []
 asset = ["dep:nara_asset"]
 scene = ["asset", "dep:nara_reflect", "dep:nara_scene"]
 render-data = ["dep:nara_render_data"]
+render-data-3d = ["render-data", "dep:nara_render_data_3d"]
 sprite-anim = ["dep:nara_sprite_anim"]
 animation = ["dep:nara_animation"]
 audio = ["dep:nara_audio"]
@@ -19,7 +20,7 @@ ui-inspect = ["dep:nara_ui"]
 physics-2d = ["dep:nara_physics2d", "nara_physics2d/rapier"]
 physics-3d = ["dep:nara_physics3d", "nara_physics3d/rapier"]
 picking-2d = ["dep:nara_picking", "nara_picking/2d"]
-picking-3d = ["dep:nara_picking", "nara_picking/3d"]
+picking-3d = ["render-data-3d", "dep:nara_picking", "nara_picking/3d"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 nara_app.workspace = true
@@ -36,6 +37,7 @@ nara_asset = { workspace = true, default-features = false, features = ["runtime"
 nara_reflect = { workspace = true, default-features = false, optional = true }
 nara_scene = { workspace = true, default-features = false, features = ["serde"], optional = true }
 nara_render_data = { workspace = true, default-features = false, optional = true }
+nara_render_data_3d = { workspace = true, default-features = false, optional = true }
 nara_sprite_anim = { workspace = true, default-features = false, features = ["runtime"], optional = true }
 nara_animation = { workspace = true, default-features = false, features = ["runtime"], optional = true }
 nara_audio = { workspace = true, default-features = false, optional = true }

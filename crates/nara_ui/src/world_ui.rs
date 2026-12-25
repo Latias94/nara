@@ -16,16 +16,14 @@ use nara_ecs::{
 };
 use nara_render_core::Extent2d;
 use nara_render_data::CameraPresentationPoses;
-#[cfg(feature = "wgpu")]
-use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, SpatialExtractSet};
 
 use crate::{
     Ui, UiAssetError, UiDocumentAsset, UiId, UiSurfaceMode, mounted_asset,
-    ui_overlay::sync_overlays,
+    surface::WorldSurfaceSettings, ui_overlay::sync_overlays,
 };
 
-pub use nara_render_data::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
+pub use nara_render_data_3d::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
 
 #[cfg(feature = "wgpu")]
 mod billboard;
@@ -131,31 +129,6 @@ fn discard_mount(mut world: DeferredWorld<'_>, context: HookContext) {
         && let Some(mut discarded) = world.get_resource_mut::<DiscardedMounts>()
     {
         discarded.0.push(id);
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct WorldSurfaceSettings {
-    pub(crate) visible: bool,
-    #[cfg(feature = "wgpu")]
-    pub(crate) interactive: bool,
-    #[cfg(feature = "wgpu")]
-    pub(crate) layers: Option<RenderLayers>,
-    #[cfg(feature = "wgpu")]
-    pub(crate) billboard: WorldUiBillboard,
-}
-
-impl Default for WorldSurfaceSettings {
-    fn default() -> Self {
-        Self {
-            visible: true,
-            #[cfg(feature = "wgpu")]
-            interactive: true,
-            #[cfg(feature = "wgpu")]
-            layers: None,
-            #[cfg(feature = "wgpu")]
-            billboard: WorldUiBillboard::None,
-        }
     }
 }
 
