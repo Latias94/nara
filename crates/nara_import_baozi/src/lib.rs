@@ -26,6 +26,10 @@ mod settings;
 mod vrm;
 
 /// Importer ID written in model source sidecars.
+pub use animation::{
+    CookedPoseDatabase, CookedPoseDatabaseChunk, PoseDatabaseBudget, PoseDatabaseChunkTier,
+    PoseDatabasePlan, cook_pose_database,
+};
 pub use nara_asset::MODEL_IMPORTER as IMPORTER_ID;
 pub use preflight::{
     ModelImportPreflightReport, PreflightDisposition, PreflightFinding, preflight_gltf_bytes,
@@ -62,7 +66,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.v5+baozi-0.3.0"
+        "nara.baozi.v6+baozi-0.3.1"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -88,6 +92,11 @@ impl AssetImporter for BaoziImporter {
 /// Imports model bytes and reports recoverable issues alongside the cooked products.
 /// Warnings are available for the current import only.
 ///
+/// Native `VRMC_materials_mtoon` surfaces are cooked directly to `NMAT` v1 (`ShadingModel3d::MToon`),
+/// VRM character rigs are emitted as `NCHR` v1 (`NpakEntryKind::CharacterRig`), and skinned/character
+/// animations emit compressed `PCLIP` (`NpakEntryKind::SkeletalClip`) products alongside `NPAN` v1
+/// property clips.
+///
 /// The glTF vendor extension `NARA_materials_subsurface` is supported on materials with
 /// `subsurfaceFactor` in `[0, 1]` (default zero), linear RGB `subsurfaceColorFactor` in
 /// `[0, 1]` (default white), a nonnegative `subsurfaceRadius` (default zero), and optional
@@ -102,21 +111,11 @@ pub fn import_with_report(
     let report = outcome.report;
     let format = report.format.id;
     let mut warnings = Vec::new();
+    let vrm_lenient = outcome.vrm_lenient_fallback.is_some();
     if let Some(strict_error) = outcome.vrm_lenient_fallback {
         warnings.push(ModelImportWarning::VrmLenientFallback { strict_error });
     }
-    warnings.extend(
-        report
-            .diagnostics
-            .into_iter()
-            .filter(|diagnostic| {
-                matches!(
-                    diagnostic.severity,
-                    baozi::Severity::Warning | baozi::Severity::Error
-                )
-            })
-            .map(ModelImportWarning::Baozi),
-    );
+    collect_baozi_diagnostics(report.diagnostics, &mut warnings);
     if format == "gltf" {
         gltf_diagnostics::record_ignored_tangents(bytes, &report.scene, &mut warnings);
     }
@@ -138,8 +137,8 @@ pub fn import_with_report(
             },
         ));
     }
-    // Extract typed MToon surface descriptors in converted WGPU UV space before explicit
-    // degradation strips `material.toon` and toon-only texture bindings for PBR cooking.
+    // Extract typed MToon surface descriptors in converted WGPU UV space alongside native MToon
+    // NMAT v1 cooking.
     let mtoon_materials = vrm::extract_mtoon_materials(&prepared.scene, format);
     preflight.apply(&mut prepared.scene, &settings.compatibility)?;
     let rig = rig::inspect(&prepared.scene, &mut warnings);
@@ -168,7 +167,17 @@ pub fn import_with_report(
         &mut products,
         &mut warnings,
     )?;
-    let vrm = vrm::extract_character_metadata(&prepared.scene, &nodes)?;
+    let (vrm, character_rig) = match vrm::encode_character_rig_product(
+        &prepared.scene,
+        &nodes,
+        ctx,
+        vrm_lenient,
+        &mut products,
+        &mut warnings,
+    )? {
+        Some((metadata, rig_ref)) => (Some(metadata), Some(rig_ref)),
+        None => (None, None),
+    };
     let bounds = bounds::ModelBounds::new(
         &prepared.scene,
         &nodes,
@@ -177,18 +186,30 @@ pub fn import_with_report(
         &prepared.authored_joints,
     )?;
     let rest_bounds = bounds.rest;
-    let animations = animation::encode(
+    let (animations, typed_clips) = animation::encode(
         &prepared.scene,
         ctx,
         &nodes,
         &instance_nodes,
         &bounds,
+        vrm_lenient,
         &mut products,
+        &mut warnings,
     )?;
     let clips = animations.iter().map(|animation| animation.clip).collect();
-    let model = ModelAsset::with_animations(nodes, clips)
+    let mut model = ModelAsset::with_animations(nodes, clips)
         .and_then(|model| model.with_primitive_lods(lods))
         .map_err(ImportError::adapter)?;
+    if let Some(rig_ref) = character_rig {
+        model = model
+            .with_character_rig(rig_ref)
+            .map_err(ImportError::adapter)?;
+    }
+    if !typed_clips.is_empty() {
+        model = model
+            .with_typed_clips(typed_clips)
+            .map_err(ImportError::adapter)?;
+    }
     let primary = ImportedProduct::new(
         AssetProductRef::primary(ctx.source_id()),
         NpakEntryKind::Model,
@@ -209,8 +230,26 @@ pub fn import_with_report(
         lod0_triangles,
         rest_bounds,
         vrm,
+        character_rig,
         mtoon_materials,
     })
+}
+
+pub(crate) fn collect_baozi_diagnostics(
+    diagnostics: Vec<baozi::Diagnostic>,
+    warnings: &mut Vec<ModelImportWarning>,
+) {
+    warnings.extend(
+        diagnostics
+            .into_iter()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic.severity,
+                    baozi::Severity::Warning | baozi::Severity::Error
+                )
+            })
+            .map(ModelImportWarning::Baozi),
+    );
 }
 
 fn node_id(ctx: &ImportContext<'_>, name: &str) -> Result<EntityUuid, ImportError> {

@@ -10,15 +10,16 @@ use baozi::{
         AlphaMode, AttributeDomain, BlendMode, ColorChannel, ColorInterpretation, Material,
         MaterialId, MeshId, MipmapFilter, PbrMetallicRoughness, Primitive, Sampler, ShadingModel,
         TexelFilter, TextureAddressMode, TextureBinding, TextureBlendOp,
-        TextureChannelSwizzle as Swizzle, TextureRole,
+        TextureChannelSwizzle as Swizzle, TextureRole, ToonFactors, ToonOutlineWidthMode,
     },
 };
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
     image::{AddressMode, FilterMode, ImageColorSpace, MipmapFilterMode, SamplerDescriptor},
     model::{
-        AlphaMode as NaraAlphaMode, Material3dAsset, Material3dDescriptor, ShadingModel3d,
-        TextureBinding3d, TextureUvSet, UvTransform2d,
+        AlphaMode as NaraAlphaMode, MTOON_RENDER_QUEUE_OFFSET_MAX, MTOON_RENDER_QUEUE_OFFSET_MIN,
+        MToonDescriptor, MToonOutlineWidthMode as NaraMToonOutlineWidthMode, Material3dAsset,
+        Material3dDescriptor, ShadingModel3d, TextureBinding3d, TextureUvSet, UvTransform2d,
     },
 };
 use nara_core::{Color, LinearRgb, Vec2};
@@ -210,6 +211,58 @@ pub(super) fn encode_with_ordinals(
                 Height | Displacement => {
                     descriptor.height_scale = binding.strength;
                     &mut descriptor.height_texture
+                }
+                ShadeColor => {
+                    &mut descriptor
+                        .mtoon
+                        .as_deref_mut()
+                        .ok_or_else(|| {
+                            texture_error("MToon texture role requires an MToon material")
+                        })?
+                        .shade_color_texture
+                }
+                ShadingShift => {
+                    let mtoon = descriptor.mtoon.as_deref_mut().ok_or_else(|| {
+                        texture_error("MToon texture role requires an MToon material")
+                    })?;
+                    mtoon.shading_shift_scale = binding.strength;
+                    &mut mtoon.shading_shift_texture
+                }
+                Matcap => {
+                    &mut descriptor
+                        .mtoon
+                        .as_deref_mut()
+                        .ok_or_else(|| {
+                            texture_error("MToon texture role requires an MToon material")
+                        })?
+                        .matcap_texture
+                }
+                Rim => {
+                    &mut descriptor
+                        .mtoon
+                        .as_deref_mut()
+                        .ok_or_else(|| {
+                            texture_error("MToon texture role requires an MToon material")
+                        })?
+                        .rim_texture
+                }
+                OutlineWidth => {
+                    &mut descriptor
+                        .mtoon
+                        .as_deref_mut()
+                        .ok_or_else(|| {
+                            texture_error("MToon texture role requires an MToon material")
+                        })?
+                        .outline_width_texture
+                }
+                UvAnimationMask => {
+                    &mut descriptor
+                        .mtoon
+                        .as_deref_mut()
+                        .ok_or_else(|| {
+                            texture_error("MToon texture role requires an MToon material")
+                        })?
+                        .uv_animation_mask_texture
                 }
                 _ => return Err(texture_error("unsupported texture role")),
             };
@@ -461,27 +514,32 @@ fn material_descriptor(
         ),
         (material.specular.is_some(), "KHR_materials_specular"),
         (material.iridescence.is_some(), "KHR_materials_iridescence"),
-        (material.toon.is_some(), "VRMC_materials_mtoon"),
     ] {
         if present {
             return Err(MaterialIssue::UnsupportedExtension(extension));
         }
     }
-    let (base_color, metallic, roughness) = match material.shading_model {
-        ShadingModel::PbrMetallicRoughness | ShadingModel::Unlit => {
-            let pbr = material
-                .pbr_metallic_roughness
-                .ok_or(MaterialIssue::Invalid("missing metallic-roughness factors"))?;
-            (pbr.base_color, pbr.metallic, pbr.roughness)
+    let is_mtoon = material.shading_model == ShadingModel::Toon || material.toon.is_some();
+    let (base_color, metallic, roughness) = if is_mtoon {
+        let pbr = material.pbr_metallic_roughness.unwrap_or_default();
+        (pbr.base_color, pbr.metallic, pbr.roughness)
+    } else {
+        match material.shading_model {
+            ShadingModel::PbrMetallicRoughness | ShadingModel::Unlit => {
+                let pbr = material
+                    .pbr_metallic_roughness
+                    .ok_or(MaterialIssue::Invalid("missing metallic-roughness factors"))?;
+                (pbr.base_color, pbr.metallic, pbr.roughness)
+            }
+            ShadingModel::LegacyPhong => {
+                let legacy = material
+                    .legacy
+                    .ok_or(MaterialIssue::Invalid("missing OBJ Phong factors"))?;
+                let [r, g, b] = legacy.diffuse;
+                ([r, g, b, legacy.opacity], 0.0, 1.0)
+            }
+            _ => return Err(MaterialIssue::Invalid("unsupported shading model")),
         }
-        ShadingModel::LegacyPhong => {
-            let legacy = material
-                .legacy
-                .ok_or(MaterialIssue::Invalid("missing OBJ Phong factors"))?;
-            let [r, g, b] = legacy.diffuse;
-            ([r, g, b, legacy.opacity], 0.0, 1.0)
-        }
-        _ => return Err(MaterialIssue::Invalid("unsupported shading model")),
     };
     let alpha_mode = match material.alpha_mode {
         AlphaMode::Opaque => NaraAlphaMode::Opaque,
@@ -498,11 +556,14 @@ fn material_descriptor(
         roughness,
         alpha_mode,
         double_sided: material.double_sided,
-        shading_model: if material.shading_model == ShadingModel::Unlit {
+        shading_model: if is_mtoon {
+            ShadingModel3d::MToon
+        } else if material.shading_model == ShadingModel::Unlit {
             ShadingModel3d::Unlit
         } else {
             ShadingModel3d::Pbr
         },
+        mtoon: is_mtoon.then(|| Box::new(mtoon_descriptor(material.toon.unwrap_or_default()))),
         ..Default::default()
     };
     if let Some(clearcoat) = material.clearcoat {
@@ -530,6 +591,39 @@ fn material_descriptor(
     }
     super::gltf_displacement::apply_subsurface(material, &mut descriptor);
     Ok(descriptor)
+}
+
+fn mtoon_descriptor(toon: ToonFactors) -> MToonDescriptor {
+    let outline_width_mode = match toon.outline_width_mode {
+        ToonOutlineWidthMode::WorldCoordinates => NaraMToonOutlineWidthMode::WorldCoordinates,
+        ToonOutlineWidthMode::ScreenCoordinates => NaraMToonOutlineWidthMode::ScreenCoordinates,
+        _ => NaraMToonOutlineWidthMode::None,
+    };
+    MToonDescriptor {
+        shade_color: toon.shade_color.into(),
+        shading_shift: toon.shading_shift,
+        shading_shift_scale: 1.0,
+        shading_toony: toon.shading_toony,
+        gi_equalization: toon.gi_equalization,
+        matcap_color: toon.matcap_color.into(),
+        parametric_rim_color: toon.rim_color.into(),
+        parametric_rim_fresnel_power: toon.rim_fresnel_power,
+        parametric_rim_lift: toon.rim_lift,
+        rim_lighting_mix: toon.rim_lighting_mix,
+        outline_width_mode,
+        outline_width_factor: toon.outline_width,
+        outline_color: toon.outline_color.into(),
+        outline_lighting_mix: toon.outline_lighting_mix,
+        uv_animation_scroll_x_speed: toon.uv_animation_scroll_x,
+        uv_animation_scroll_y_speed: toon.uv_animation_scroll_y,
+        uv_animation_rotation_speed: toon.uv_animation_rotation,
+        transparent_with_z_write: toon.transparent_with_z_write,
+        render_queue_offset: toon.render_queue_offset.clamp(
+            i32::from(MTOON_RENDER_QUEUE_OFFSET_MIN),
+            i32::from(MTOON_RENDER_QUEUE_OFFSET_MAX),
+        ) as i8,
+        ..MToonDescriptor::default()
+    }
 }
 
 fn emissive(material: &Material, texture_strength: f32) -> Result<LinearRgb, &'static str> {
@@ -573,10 +667,15 @@ pub(crate) fn texture_options(
     {
         return Err("texture strength must be one for this role");
     }
-    let uv_set = match binding.uv_set {
-        0 => TextureUvSet::Uv0,
-        1 => TextureUvSet::Uv1,
-        _ => return Err("only UV sets 0 and 1 are supported"),
+    let uv_set = if binding.role == Matcap {
+        // MatCap samples view-space normals rather than mesh UVs; ignore any authored texCoord.
+        TextureUvSet::Uv0
+    } else {
+        match binding.uv_set {
+            0 => TextureUvSet::Uv0,
+            1 => TextureUvSet::Uv1,
+            _ => return Err("only UV sets 0 and 1 are supported"),
+        }
     };
     let color = match binding.color_interpretation {
         ColorInterpretation::SrgbColor => ImageColorSpace::Srgb,
@@ -660,6 +759,9 @@ fn validate_uv_sets(
             }
             let mut missing = std::collections::BTreeSet::new();
             for binding in &scene[material].bindings {
+                if binding.role == TextureRole::Matcap {
+                    continue;
+                }
                 let set = binding.uv_set;
                 if primitive
                     .texcoord(set)
