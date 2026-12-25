@@ -199,11 +199,12 @@ fn layout() -> Vec<u8> {
         .map(|factory| keys.ensure_item(factory.key()))
         .collect();
     let [one, two] = PANELS.map(|key| keys.ensure_item(key));
+    let pinned = builtins.len();
     let split = DockNode::split(
         Axis::Horizontal,
         [
             (
-                DockNode::central_tabs(builtins.into_iter().chain([one])),
+                DockNode::central_tabs(builtins.into_iter().chain([one])).with_pinned_count(pinned),
                 0.68,
             ),
             (DockNode::tabs([two]), 0.32),

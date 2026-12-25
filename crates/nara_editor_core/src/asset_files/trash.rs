@@ -49,13 +49,77 @@ fn discard(project: &Path, trash: &SafeDir, dir: SafeDir, key: &str) -> io::Resu
     }
     dir.sync_entries()?;
     drop(dir);
-    remove_empty_directory(trash, key, &project.join(".nara/trash").join(key))
+    remove_empty_directory(
+        trash,
+        key,
+        &nara_core::vfs::join_native_path(project, ".nara/trash").join(key),
+    )
+}
+
+fn has_pending_tx_journals(project: &Path) -> io::Result<bool> {
+    let Some(mut tx_dir) = optional(
+        SafeDir::open_root(project)?
+            .open_dir(".nara")
+            .and_then(|d| d.open_dir("tx")),
+    )?
+    else {
+        return Ok(false);
+    };
+    Ok(tx_dir
+        .read_dir()?
+        .iter()
+        .any(|entry| entry.name.to_string_lossy().ends_with(".journal")))
+}
+
+fn file_matches_digest(
+    tx: &AuthoringTransaction,
+    rel_path: &str,
+    expected: [u8; 32],
+) -> Result<bool, TxError> {
+    let Some(mut file) = tx.open_input(rel_path)? else {
+        return Ok(false);
+    };
+    let actual: [u8; 32] = hash_file(&mut file)?.into();
+    Ok(actual == expected)
+}
+
+fn originals_intact_without_pending_tx(
+    project: &Path,
+    src: &str,
+    asset_digest: [u8; 32],
+    sidecar: Option<(&str, [u8; 32])>,
+) -> bool {
+    if !matches!(has_pending_tx_journals(project), Ok(false)) {
+        return false;
+    }
+    let Ok(tx) = AuthoringTransaction::new(project) else {
+        return false;
+    };
+    if !matches!(file_matches_digest(&tx, src, asset_digest), Ok(true)) {
+        return false;
+    }
+    if let Some((sidecar_path, expected)) = sidecar
+        && !matches!(file_matches_digest(&tx, sidecar_path, expected), Ok(true))
+    {
+        return false;
+    }
+    true
 }
 
 pub fn delete_project_asset(
     project: &Path,
     path: &str,
     force: bool,
+) -> Result<TrashedAsset, AssetFileError> {
+    delete_project_asset_with_hooks(project, path, force, &mut |_| Ok(()), &mut || Ok(()))
+}
+
+pub(super) fn delete_project_asset_with_hooks(
+    project: &Path,
+    path: &str,
+    force: bool,
+    pre_commit: &mut asset_ops::TxPreCommitHook<'_>,
+    before_publish: &mut asset_ops::TxBeforePublishHook<'_>,
 ) -> Result<TrashedAsset, AssetFileError> {
     let src = project_path(project, path)?;
     let sidecar = format!("{src}.meta");
@@ -81,12 +145,23 @@ pub fn delete_project_asset(
     };
     let trash = bin(project)?;
     let dir = trash.ensure_durable_dir(&item.key)?;
+    let mut asset_digest = None;
+    let mut meta_digest = None;
+    let mut manifest_published = false;
     let result = (|| -> Result<(), TxError> {
-        tx.expect_digest(&src, Some(backup(&dir, "asset", asset)?));
-        tx.push(TxOp::DeleteFile { rel_path: src });
+        let digest = backup(&dir, "asset", asset)?;
+        asset_digest = Some(digest);
+        tx.expect_digest(&src, Some(digest));
+        tx.push(TxOp::DeleteFile {
+            rel_path: src.clone(),
+        });
         if let Some(file) = meta {
-            tx.expect_digest(&sidecar, Some(backup(&dir, "asset.meta", file)?));
-            tx.push(TxOp::DeleteFile { rel_path: sidecar });
+            let digest = backup(&dir, "asset.meta", file)?;
+            meta_digest = Some(digest);
+            tx.expect_digest(&sidecar, Some(digest));
+            tx.push(TxOp::DeleteFile {
+                rel_path: sidecar.clone(),
+            });
         } else {
             tx.expect_digest(&sidecar, None);
         }
@@ -98,16 +173,34 @@ pub fn delete_project_asset(
         manifest.file().sync_all()?;
         manifest.publish("manifest.ron", false)?;
         dir.sync_entries()?;
-        tx.commit()?;
+        manifest_published = true;
+        tx.commit_with_hooks(pre_commit, before_publish)?;
         Ok(())
     })();
     if let Err(error) = result {
-        // A committed delete or incomplete rollback may leave the trash as the only copy.
-        if !matches!(
-            error,
-            TxError::CommittedCleanup { .. } | TxError::Rollback { .. }
-        ) {
-            discard(project, &trash, dir, &item.key)?;
+        // A committed delete, incomplete rollback, pending journal, or altered original
+        // may leave the trash backup as the only intact copy. Never let cleanup discard
+        // errors swallow the original transaction error.
+        let safe_to_discard = if !manifest_published {
+            true
+        } else {
+            !matches!(
+                error,
+                TxError::CommittedCleanup { .. } | TxError::Rollback { .. }
+            ) && asset_digest.is_some_and(|expected_asset| {
+                let expected_meta = if item.has_meta {
+                    let Some(digest) = meta_digest else {
+                        return false;
+                    };
+                    Some((sidecar.as_str(), digest))
+                } else {
+                    None
+                };
+                originals_intact_without_pending_tx(project, &src, expected_asset, expected_meta)
+            })
+        };
+        if safe_to_discard {
+            let _ = discard(project, &trash, dir, &item.key);
         }
         return Err(error.into());
     }

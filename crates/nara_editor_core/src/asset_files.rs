@@ -286,7 +286,7 @@ pub fn duplicate_project_asset(
             .ok_or_else(|| AssetFileError::Conflict(src_rel_path.into()));
     }
     let meta = import::default_meta(src_rel_path)?;
-    asset_ops::stage_asset_copy(&mut tx, &request)?;
+    asset_ops::stage_asset_copy(&mut tx, &request, &meta)?;
     tx.push(TxOp::WriteFile {
         rel_path: format!("{}.meta", request.dst),
         bytes: meta.as_ron().as_bytes().to_vec(),

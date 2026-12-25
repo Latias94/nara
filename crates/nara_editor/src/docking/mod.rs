@@ -204,7 +204,28 @@ pub fn validate_document_json(json: &[u8]) -> Result<(Dockspace, ItemKeyMap, Doc
         keys.id_of(&ExternalKey::from(key))
             .ok_or_else(|| anyhow::anyhow!("Editor layout is missing required pane '{key}'"))
     })?;
-    let dock = Dockspace::from_layout(layout, workspace_policy())?;
+    let mut dock = Dockspace::from_layout(layout, workspace_policy())?;
+    // fret-host does not expose a runtime tab-pinning HostCommand, so enforce built-in
+    // tab pinning during layout load/migration (while keeping ClosePolicy::Confirm so
+    // shutdown checks succeed) and preserve each group's existing tab order.
+    let builtins: std::collections::HashSet<ItemId> = items.values().copied().collect();
+    let mut visited_tabs = std::collections::HashSet::new();
+    for &item in items.values() {
+        if let Some(location) = dock.item_location(item)
+            && visited_tabs.insert(location.node)
+            && let Some(members) = dock.tabs_members(location.node)
+        {
+            for member in members {
+                if !member.pinned
+                    && member
+                        .item
+                        .is_some_and(|member_item| builtins.contains(&member_item))
+                {
+                    dock.pin_tab(location.node, member.key)?;
+                }
+            }
+        }
+    }
     Ok((dock, keys, items))
 }
 
@@ -404,22 +425,15 @@ mod tests {
             let json = document.to_json().unwrap();
             let (dock, keys, items) = validate_document_json(json.as_bytes()).unwrap();
             let group = dock.item_location(items[&ASSETS]).unwrap().node;
-            assert_eq!(
-                dock.pinned_tab_count(group),
-                if count == 0 { 0 } else { count + 1 }
-            );
+            assert_eq!(dock.pinned_tab_count(group), 3);
             assert_eq!(
                 dock.selected_tab(group),
                 Some(TabKey::Item(items[&CONSOLE]))
             );
-            assert_eq!(
-                dock.can_close_tab(group, TabKey::Item(items[&ANIMATION])),
-                count == 0
-            );
-            assert_eq!(
-                dock.can_close_tab(group, TabKey::Item(items[&CONSOLE])),
-                count < 2
-            );
+            for pane in [ASSETS, CONSOLE, ANIMATION] {
+                assert!(dock.is_tab_pinned(group, TabKey::Item(items[&pane])));
+                assert!(!dock.can_close_tab(group, TabKey::Item(items[&pane])));
+            }
             let saved = dock.save_document(&keys, None).unwrap().to_json().unwrap();
             let (again, keys, _) = validate_document_json(saved.as_bytes()).unwrap();
             assert_eq!(
@@ -427,6 +441,84 @@ mod tests {
                 saved
             );
         }
+    }
+
+    #[test]
+    fn legacy_unpinned_six_pane_layout_migrates_builtins_to_pinned_while_extensions_stay_closable()
+    {
+        use dockspace::{TabKey, persistence::SavedNode, persistence::SavedTab};
+        let (layout, mut keys, _) = default_layout().unwrap();
+        let dock = Dockspace::from_layout(layout, workspace_policy()).unwrap();
+        let mut document = dock.save_document(&keys, None).unwrap();
+        let ext_key = ExternalKey::new("ext/demo/tool/main");
+        for node in &mut document.nodes {
+            if let SavedNode::Tabs {
+                tabs,
+                pinned_count,
+                selected,
+                ..
+            } = node
+            {
+                *pinned_count = 0;
+                if tabs.len() == 3 {
+                    // Place an extension tab in front to ensure built-ins move into the pinned
+                    // prefix in their original relative order while the extension remains unpinned.
+                    tabs.insert(0, SavedTab::Item(ext_key.clone()));
+                    *selected = 2; // CONSOLE
+                }
+            }
+        }
+        // Also strip "pinned_count" from JSON to simulate pre-pinning saved files.
+        let legacy_json = document
+            .to_json()
+            .unwrap()
+            .replace(",\"pinned_count\":0", "")
+            .replace("\"pinned_count\":0,", "");
+        assert!(!legacy_json.contains("pinned_count"));
+        let (migrated, restored_keys, items) =
+            validate_document_json(legacy_json.as_bytes()).unwrap();
+        for (&surface, &item) in &items {
+            let group = migrated.item_location(item).unwrap().node;
+            assert!(
+                migrated.is_tab_pinned(group, TabKey::Item(item)),
+                "built-in {surface:?} should be pinned after migration"
+            );
+            assert!(
+                !migrated.can_close_tab(group, TabKey::Item(item)),
+                "built-in {surface:?} should not be interactively closable"
+            );
+        }
+        let bottom = migrated.item_location(items[&ASSETS]).unwrap().node;
+        assert_eq!(migrated.pinned_tab_count(bottom), 3);
+        assert_eq!(
+            migrated.selected_tab(bottom),
+            Some(TabKey::Item(items[&CONSOLE]))
+        );
+        let members = migrated.tabs_members(bottom).unwrap();
+        let ext_item = restored_keys.id_of(&ext_key).unwrap();
+        let order: Vec<_> = members.iter().filter_map(|m| m.item).collect();
+        assert_eq!(
+            order,
+            vec![items[&ASSETS], items[&CONSOLE], items[&ANIMATION], ext_item]
+        );
+        assert!(!migrated.is_tab_pinned(bottom, TabKey::Item(ext_item)));
+        assert!(migrated.can_close_tab(bottom, TabKey::Item(ext_item)));
+        // Round-trip save and reload preserves all pinned counts.
+        let saved = migrated
+            .save_document(&restored_keys, None)
+            .unwrap()
+            .to_json()
+            .unwrap();
+        let (reloaded, reloaded_keys, _) = validate_document_json(saved.as_bytes()).unwrap();
+        assert_eq!(
+            reloaded
+                .save_document(&reloaded_keys, None)
+                .unwrap()
+                .to_json()
+                .unwrap(),
+            saved
+        );
+        let _ = keys.ensure_item("ext/demo/tool/main");
     }
 
     #[test]
@@ -471,6 +563,10 @@ mod tests {
         let (restored, _, restored_items) = validate_document_json(json.as_bytes()).unwrap();
         assert_eq!(restored.all_items().len(), builtin_factories().len());
         assert!(restored.item_location(restored_items[&INSPECTOR]).is_some());
+        for &item in restored_items.values() {
+            let group = restored.item_location(item).unwrap().node;
+            assert!(restored.is_tab_pinned(group, dockspace::TabKey::Item(item)));
+        }
         assert_eq!(
             restored
                 .item_location(restored_items[&ANIMATION])

@@ -32,6 +32,7 @@ pub struct AssetsPanel {
     page_changed: bool,
     pub(crate) reveal: bool,
     folders: BTreeMap<String, usize>,
+    folders_override: Option<bool>,
     last_scan_revision: u64,
     last_thumbnail_revision: u64,
     last_query: String,
@@ -115,6 +116,7 @@ impl AssetsPanel {
         set_value(store, "nara.assets.tiles", list([]));
         set_value(store, "nara.assets.sorted", list([]));
         set_value(store, "nara.assets.folders", list([]));
+        set_bool(store, "nara.assets.folders_open", false);
         set_str(store, "nara.assets.selected_label", "");
         set_bool(store, "nara.assets.can_open_selected", false);
         set_bool(store, "nara.assets.can_place_selected", false);
@@ -127,6 +129,18 @@ impl AssetsPanel {
 
     pub fn current_folder(&self) -> &str {
         &self.current_folder
+    }
+
+    /// Whether the Assets folder sidebar should be open (explicit user override, else auto when
+    /// at least one subfolder exists alongside the root Assets entry).
+    pub fn folders_open(&self) -> bool {
+        self.folders_override.unwrap_or(!self.folders.is_empty())
+    }
+
+    pub fn toggle_folders(&mut self, store: &mut DataStore) {
+        let next = !self.folders_open();
+        self.folders_override = Some(next);
+        set_bool(store, "nara.assets.folders_open", next);
     }
 
     pub fn set_folder_by_index(&mut self, index: u64) {
@@ -446,6 +460,7 @@ impl AssetsPanel {
             ]));
         }
         set_value(store, "nara.assets.folders", list(folder_rows));
+        set_bool(store, "nara.assets.folders_open", self.folders_open());
 
         self.key_to_path.clear();
         if new_view {
@@ -788,4 +803,88 @@ fn duplicate_names_keep_compound_suffix_and_skip_orphan_sidecars() {
             format!("hero-copy-2.{suffix}")
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn folder_toggle_persists_across_folder_count_transitions_and_resets_on_project_switch() {
+    let (project, mut ws) = crate::workspace::fixture();
+    let mut panel = AssetsPanel::default();
+    let mut store = DataStore::new();
+    AssetsPanel::seed(&mut store);
+
+    // 1. Flat project (1 root folder) defaults closed.
+    panel.sync(&mut store, &ws, true);
+    assert_eq!(
+        crate::panels::get_bool(&store, "nara.assets.folders_open"),
+        Some(false)
+    );
+
+    // 2. User explicitly toggles open.
+    panel.toggle_folders(&mut store);
+    assert_eq!(
+        crate::panels::get_bool(&store, "nara.assets.folders_open"),
+        Some(true)
+    );
+
+    // 3. Adding a second folder must KEEP it open (no XOR inversion).
+    let sub = project.path().join("assets/props");
+    std::fs::create_dir_all(&sub).unwrap();
+    ws.asset_files_changed(None);
+    panel.sync(&mut store, &ws, true);
+    assert_eq!(
+        crate::panels::get_bool(&store, "nara.assets.folders_open"),
+        Some(true)
+    );
+
+    // 4. Deleting back to 1 folder must KEEP user's open choice.
+    std::fs::remove_dir(&sub).unwrap();
+    ws.asset_files_changed(None);
+    panel.sync(&mut store, &ws, true);
+    assert_eq!(
+        crate::panels::get_bool(&store, "nara.assets.folders_open"),
+        Some(true)
+    );
+
+    // 5. Project switch clears override back to auto.
+    panel.reset_project();
+    panel.sync(&mut store, &ws, true);
+    assert_eq!(
+        crate::panels::get_bool(&store, "nara.assets.folders_open"),
+        Some(false)
+    );
+
+    // 6. Reverse direction: multi-folder defaults open -> user closes -> stays closed 2->1->2 -> reset reopens.
+    std::fs::create_dir_all(&sub).unwrap();
+    ws.asset_files_changed(None);
+    panel.sync(&mut store, &ws, true);
+    assert_eq!(
+        crate::panels::get_bool(&store, "nara.assets.folders_open"),
+        Some(true)
+    );
+    panel.toggle_folders(&mut store);
+    assert_eq!(
+        crate::panels::get_bool(&store, "nara.assets.folders_open"),
+        Some(false)
+    );
+    std::fs::remove_dir(&sub).unwrap();
+    ws.asset_files_changed(None);
+    panel.sync(&mut store, &ws, true);
+    assert_eq!(
+        crate::panels::get_bool(&store, "nara.assets.folders_open"),
+        Some(false)
+    );
+    std::fs::create_dir_all(&sub).unwrap();
+    ws.asset_files_changed(None);
+    panel.sync(&mut store, &ws, true);
+    assert_eq!(
+        crate::panels::get_bool(&store, "nara.assets.folders_open"),
+        Some(false)
+    );
+    panel.reset_project();
+    panel.sync(&mut store, &ws, true);
+    assert_eq!(
+        crate::panels::get_bool(&store, "nara.assets.folders_open"),
+        Some(true)
+    );
 }

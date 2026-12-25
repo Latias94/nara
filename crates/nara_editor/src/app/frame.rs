@@ -435,19 +435,23 @@ impl EditorApp {
         set_value(store, "nara.menu.x", UiValue::F64(self.menu_x.into()));
         let commands_changed = self.sync_menus(OVERLAY, store);
         set_bool(store, "nara.palette.open", self.palette_open);
-        let query = get_str(store, "nara.palette.query").unwrap_or("");
-        if commands_changed || self.palette_query != query {
-            self.palette_query.clear();
-            self.palette_query.push_str(query);
-            let groups = palette_groups(
-                &mut self.palette_index,
-                query,
-                self.workspace.as_ref(),
-                MenuInspector::new(&self.inspector_panel, &self.panels),
-                self.viewport.can_cycle_shading_3d(),
-                self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
-            );
-            set_value(store, "nara.palette.groups", groups);
+        if std::mem::take(&mut self.palette_query_reset) {
+            self.reset_palette_store(store);
+        } else {
+            let query = get_str(store, "nara.palette.query").unwrap_or("");
+            if commands_changed || self.palette_query != query {
+                self.palette_query.clear();
+                self.palette_query.push_str(query);
+                let groups = palette_groups(
+                    &mut self.palette_index,
+                    query,
+                    self.workspace.as_ref(),
+                    MenuInspector::new(&self.inspector_panel, &self.panels),
+                    self.viewport.can_cycle_shading_3d(),
+                    self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
+                );
+                set_value(store, "nara.palette.groups", groups);
+            }
         }
 
         if let Some(ws) = &self.workspace {

@@ -225,15 +225,23 @@ pub fn asset_mv_with_hooks(
 pub fn stage_asset_copy(
     tx: &mut AuthoringTransaction,
     req: &AssetCpRequest,
+    meta: &AssetMeta,
 ) -> Result<(), AssetOpError> {
     use nara_asset::{PREFAB_IMPORTER, SCENE_IMPORTER, classify_authoring_filename};
-    if matches!(
-        classify_authoring_filename(&req.src),
-        Some(SuffixClassification::Importer {
-            importer: SCENE_IMPORTER | PREFAB_IMPORTER,
-            ..
-        })
-    ) {
+    if let Some(SuffixClassification::Importer {
+        importer: dst_importer,
+        ..
+    }) = classify_authoring_filename(&req.dst)
+        && dst_importer != meta.importer()
+    {
+        return Err(AssetOpError::Conflict(format!(
+            "destination '{}' requires importer '{dst_importer}', but '{}' uses '{}'",
+            req.dst,
+            req.src,
+            meta.importer()
+        )));
+    }
+    if matches!(meta.importer(), SCENE_IMPORTER | PREFAB_IMPORTER) {
         let mut file = tx
             .open_input(&req.src)?
             .ok_or_else(|| AssetOpError::Conflict(format!("missing {}", req.src)))?;
@@ -250,10 +258,22 @@ pub fn stage_asset_copy(
             ));
         }
         document.id = id;
+        let encode_path = if meta.importer() == PREFAB_IMPORTER
+            && !matches!(
+                classify_authoring_filename(&req.dst),
+                Some(SuffixClassification::Importer {
+                    importer: PREFAB_IMPORTER,
+                    ..
+                })
+            ) {
+            std::path::PathBuf::from(format!("{}.prefab.ron", req.dst))
+        } else {
+            std::path::PathBuf::from(&req.dst)
+        };
         tx.push(TxOp::WriteFile {
             rel_path: req.dst.clone(),
             bytes: document
-                .to_ron_for_path(Path::new(&req.dst), &[])
+                .to_ron_for_path(&encode_path, &[])
                 .map_err(invalid)?
                 .into_bytes(),
             overwrite: req.overwrite,
@@ -287,7 +307,7 @@ pub fn asset_cp_with_hooks(
     if id == meta.id() {
         return Err(AssetOpError::Conflict("generated duplicate UUID".into()));
     }
-    stage_asset_copy(&mut tx, req)?;
+    stage_asset_copy(&mut tx, req, &meta)?;
     tx.push(TxOp::WriteFile {
         rel_path: format!("{}.meta", req.dst),
         bytes: with_id(&meta, id)?.into_bytes(),
@@ -661,5 +681,105 @@ mod tests {
             "0193f100-2222-7000-8000-000000000011"
         );
         assert_eq!(updated.settings_ron(), "(srgb: true)");
+    }
+
+    #[test]
+    fn copy_rotates_custom_suffix_documents_and_rejects_cross_importer_suffixes() {
+        let temp = fixture();
+        let root = temp.path();
+        for (src_name, dst_name, importer, expected_header) in [
+            (
+                "assets/a/custom_scene.custom",
+                "assets/b/custom_scene.custom",
+                nara_asset::SCENE_IMPORTER,
+                "Scene(",
+            ),
+            (
+                "assets/a/custom_prefab.custom",
+                "assets/b/custom_prefab.custom",
+                nara_asset::PREFAB_IMPORTER,
+                "Prefab(",
+            ),
+        ] {
+            let doc = SceneDocument::new(
+                nara_core::DocumentId::try_from_uuid(try_uuid_v7().unwrap()).unwrap(),
+            );
+            let meta = AssetMeta::generated(fresh_id().unwrap(), importer).unwrap();
+            let encode_hint = if importer == nara_asset::PREFAB_IMPORTER {
+                Path::new("hint.prefab.ron")
+            } else {
+                Path::new("hint.scene.ron")
+            };
+            fs::write(
+                root.join(src_name),
+                doc.to_ron_for_path(encode_hint, &[]).unwrap(),
+            )
+            .unwrap();
+            fs::write(root.join(format!("{src_name}.meta")), meta.as_ron()).unwrap();
+
+            let report = asset_cp(
+                root,
+                &AssetCpRequest {
+                    src: src_name.into(),
+                    dst: dst_name.into(),
+                    overwrite: false,
+                    dry_run: false,
+                },
+                &mut hook(),
+            )
+            .unwrap();
+            assert!(report.applied);
+            let copied_text = fs::read_to_string(root.join(dst_name)).unwrap();
+            assert!(
+                copied_text.trim_start().starts_with(expected_header),
+                "expected {expected_header} for {importer}, got: {copied_text}"
+            );
+            let copied = SceneDocument::parse(&copied_text).unwrap();
+            assert_ne!(copied.id, doc.id);
+            let copied_meta =
+                parse(fs::read_to_string(root.join(format!("{dst_name}.meta"))).unwrap()).unwrap();
+            assert_ne!(copied_meta.id(), meta.id());
+            assert_eq!(copied_meta.importer(), importer);
+        }
+
+        // Cross-importer suffix mismatches must be rejected cleanly without writing outputs.
+        let scene_doc = SceneDocument::new(
+            nara_core::DocumentId::try_from_uuid(try_uuid_v7().unwrap()).unwrap(),
+        );
+        let scene_meta =
+            AssetMeta::generated(fresh_id().unwrap(), nara_asset::SCENE_IMPORTER).unwrap();
+        scene_doc
+            .write(root.join("assets/a/only.scene.ron"))
+            .unwrap();
+        fs::write(
+            root.join("assets/a/only.scene.ron.meta"),
+            scene_meta.as_ron(),
+        )
+        .unwrap();
+
+        for (src, dst) in [
+            ("assets/a/only.scene.ron", "assets/b/wrong.prefab.ron"),
+            ("assets/a/custom_scene.custom", "assets/b/wrong2.prefab.ron"),
+            ("assets/a/custom_prefab.custom", "assets/b/wrong3.scene.ron"),
+            ("assets/a/hero.png", "assets/b/wrong4.scene.ron"),
+        ] {
+            let err = asset_cp(
+                root,
+                &AssetCpRequest {
+                    src: src.into(),
+                    dst: dst.into(),
+                    overwrite: false,
+                    dry_run: false,
+                },
+                &mut hook(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, AssetOpError::Conflict(_)),
+                "expected Conflict for {src} -> {dst}, got {err:?}"
+            );
+            assert!(!root.join(dst).exists());
+            assert!(!root.join(format!("{dst}.meta")).exists());
+        }
     }
 }

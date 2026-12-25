@@ -137,6 +137,7 @@ pub struct EditorApp {
     rename_requested: bool,
     console_floating: bool,
     palette_open: bool,
+    palette_query_reset: bool,
     palette_index: nara_editor_core::actions::CommandPaletteIndex,
     dispatching_inspector: SurfaceId,
     pending_prefab_apply: Option<(
@@ -244,6 +245,30 @@ impl EditorApp {
                 .workspace
                 .as_ref()
                 .is_none_or(|ws| ws.post_play_review_open)
+    }
+
+    pub(super) fn set_palette_open(&mut self, open: bool, overlay_store: Option<&mut DataStore>) {
+        self.palette_open = open;
+        self.palette_query.clear();
+        self.palette_query_reset = true;
+        if let Some(store) = overlay_store {
+            self.reset_palette_store(store);
+        }
+    }
+
+    pub(super) fn reset_palette_store(&mut self, store: &mut DataStore) {
+        self.palette_query.clear();
+        set_bool(store, "nara.palette.open", self.palette_open);
+        set_str(store, "nara.palette.query", "");
+        let groups = palette_groups(
+            &mut self.palette_index,
+            "",
+            self.workspace.as_ref(),
+            MenuInspector::new(&self.inspector_panel, &self.panels),
+            self.viewport.can_cycle_shading_3d(),
+            self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
+        );
+        set_value(store, "nara.palette.groups", groups);
     }
 
     pub fn build(
@@ -399,6 +424,7 @@ impl EditorApp {
             rename_requested: false,
             console_floating: false,
             palette_open: false,
+            palette_query_reset: false,
             palette_index: Default::default(),
             dispatching_inspector: INSPECTOR,
             pending_prefab_apply: None,
@@ -984,6 +1010,9 @@ impl HostApp for EditorApp {
         let contains = |item| tabs.members.iter().any(|m| m.item == Some(item));
         let mut commands = Vec::new();
         match action {
+            // HeaderActionId::Pin toggles Inspector selection pinning (fret-host does not
+            // expose a runtime dock tab-pinning HostCommand; built-in dock tab pinning is
+            // enforced on layout load/migration and preserved on save).
             HeaderActionId::Pin if contains(items[&INSPECTOR]) => {
                 let Some(ws) = &self.workspace else { return };
                 if !self.inspector_panel.pinned && ws.session().selection().entities().is_empty() {

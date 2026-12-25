@@ -197,6 +197,7 @@ impl AssetImportDraft {
             overwrite: self.baseline.is_some(),
         });
         tx.commit().map_err(|err| match err {
+            err if err.is_pending_recovery() => AssetFileError::Transaction(err),
             TxError::Conflict(_) => AssetFileError::Conflict(self.path.clone()),
             other => other.into(),
         })?;

@@ -70,7 +70,7 @@ impl EditorApp {
         let mut changed = false;
         match action.command {
             Command::Palette => {
-                self.palette_open = true;
+                self.set_palette_open(true, None);
                 changed = true;
             }
             Command::Save | Command::SaveAll => {

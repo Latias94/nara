@@ -2,12 +2,11 @@
 // ---- 4. Asset Browser Pane ----
 export component AssetsPane() {
     state list_mode: Bool = false
-    state folders_toggled: Bool = false
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         row(skin: BarSkin) {
-            button(key: "assets-toggle-folders", w: $Density.size.row_height, h: $Density.size.row_height, skin: TabChipSkin(active: len(assets_folders) > 1 ? !folders_toggled : folders_toggled), a11y_label: "Toggle folders") {
-                on click => set folders_toggled = !folders_toggled
+            button(key: "assets-toggle-folders", w: $Density.size.row_height, h: $Density.size.row_height, skin: TabChipSkin(active: assets_folders_open), a11y_label: "Toggle folders") {
+                on click => emit assets_toggle_folders()
                 Icon(glyph: $Icons.folder, size: $Density.size.icon_size, color: null, a11y: .decorative)
             }
             button(key: "assets-view", w: $Density.size.row_height, h: $Density.size.row_height, skin: ToolSkin(active: list_mode), a11y_label: list_mode ? "Grid view" : "List view") {
@@ -44,7 +43,7 @@ export component AssetsPane() {
             }
         }
         row(w: .fill, h: 1fr, gap: 1px) {
-            if len(assets_folders) > 1 ? !folders_toggled : folders_toggled {
+            if assets_folders_open {
                 studio::StudioScrollArea(label: "Asset folders", w: clamp(112dp, 18%, 160dp), bg: $Studio.surface.frame, border_end_width: 1px, border_end_color: $Studio.border.subtle, h: .fill) {
                     fill viewport {
                         scroll_view(key: "assets-folders", w: 100%, h: 100%, axis: .y, overscroll: .contain,
@@ -55,27 +54,30 @@ export component AssetsPane() {
                 }
             }
             col(w: 1fr, h: .fill) {
-                row(skin: SubBarSkin, gap: 2dp) {
-                    studio::StudioScrollArea(w: 1fr, h: 28dp, orientation: .Horizontal, label: "Filter assets") {
+                row(skin: SubBarSkin, pad_x: 0dp, gap: 0dp) {
+                    studio::StudioScrollArea(w: .fill, h: .fill, orientation: .Horizontal, label: "Asset actions") {
                         fill viewport {
-                            scroll_view(w: 100%, h: 100%, axis: .x, overscroll: .contain, focusable: false) {
-                                AssetFilters()
+                            scroll_view(key: "assets-subbar", w: 100%, h: 100%, axis: .x, overscroll: .contain, focusable: false, a11y_label: "Asset actions") {
+                                row(w: clamp(100%, .fit, .unbounded), h: .fill, align_y: .center, pad_x: 8dp, gap: 2dp) {
+                                    AssetFilters()
+                                    frame(w: clamp(4dp, 1fr, .unbounded), hit: .none)
+                                    button(skin: ToolSkin(), a11y_label: "Create Scene") {
+                                        on click => emit assets_create("scene")
+                                        text("+ Scene", max_lines: 1, selectable: false)
+                                    }
+                                    button(skin: ToolSkin(), a11y_label: "Create Prefab") {
+                                        on click => emit assets_create("prefab")
+                                        text("+ Prefab", max_lines: 1, selectable: false)
+                                    }
+                                    button(skin: ToolSkin(), a11y_label: "Create Folder") {
+                                        on click => emit assets_create("folder")
+                                        text("+ Folder", max_lines: 1, selectable: false)
+                                    }
+                                    AssetSelectionActions()
+                                }
                             }
                         }
                     }
-                    button(skin: ToolSkin(), a11y_label: "Create Scene") {
-                        on click => emit assets_create("scene")
-                        text("+ Scene", max_lines: 1, selectable: false)
-                    }
-                    button(skin: ToolSkin(), a11y_label: "Create Prefab") {
-                        on click => emit assets_create("prefab")
-                        text("+ Prefab", max_lines: 1, selectable: false)
-                    }
-                    button(skin: ToolSkin(), a11y_label: "Create Folder") {
-                        on click => emit assets_create("folder")
-                        text("+ Folder", max_lines: 1, selectable: false)
-                    }
-                    AssetSelectionActions()
                 }
                 if assets_back || assets_more {
                     row(skin: SubBarSkin) {
@@ -165,7 +167,7 @@ component AssetListPage() {
 }
 
 component AssetGridPage() {
-    flow(w: .fill, h: .fit, wrap: true, pad: 6dp, gap: 8dp) {
+    flow(w: .fill, h: .fit, wrap: true, pad: 100vh < 200dp ? 4dp : 6dp, gap: 8dp) {
         for asset in assets_tiles key asset.id {
             AssetCard(asset: asset)
         }

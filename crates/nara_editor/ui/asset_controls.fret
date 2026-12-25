@@ -69,8 +69,11 @@ component ImportSettings() {
 
 component FlipbookDopeSheet() {
     col(skin: DetailCardSkin) {
-        row(w: .fill, align_y: .center) {
-            text(flipbook_clip, w: 1fr, font_weight: 600, max_lines: 1, truncate: true, selectable: false)
+        row(w: .fill, align_y: .center, gap: 6dp) {
+            button(key: "flipbook-clip", skin: ToolSkin(), w: 1fr, align_x: .start, a11y_label: "Switch flipbook clip") {
+                on click => emit flipbook_edit("clip")
+                text(flipbook_clip, w: 1fr, font_weight: 600, max_lines: 1, truncate: true, selectable: false)
+            }
             if flipbook_dirty { text("Unapplied", color: $Studio.status.warning, selectable: false) }
         }
         row(w: .fill, gap: 8dp, align_y: .center) {
@@ -179,8 +182,8 @@ component AssetActions() {
 component AssetCard(asset: AssetTileItem) {
     button(key: "tile", item_key: asset.id, selected: asset.selected, focusable: true,
         a11y_label: asset.label, draggable: true, drag_kind: assets_drag_kind,
-        drag_handle: asset.id, drag_preview: "self", w: 112dp, h: 100vh < 190dp ? 96dp : 122dp, radius: $Studio.radius.lg,
-        pad: 4dp, gap: 4dp, overflow: .clip, bg: $Studio.surface.section,
+        drag_handle: asset.id, drag_preview: "self", w: 112dp, h: 100vh < 200dp ? 82dp : 122dp, radius: $Studio.radius.lg,
+        pad: 100vh < 200dp ? 3dp : 4dp, gap: 100vh < 200dp ? 2dp : 4dp, overflow: .clip, bg: $Studio.surface.section,
         border: { width: 1px, color: $Studio.border.subtle }) {
         on click => emit assets_select(asset.id)
         when .hover && !.selected { border_color: $Studio.border.strong }
@@ -190,21 +193,21 @@ component AssetCard(asset: AssetTileItem) {
             bg: $Studio.accent.subtle
         }
         when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
-        col(w: .fill, h: .fill, gap: 4dp, hit: .none) {
+        col(w: .fill, h: .fill, gap: 100vh < 200dp ? 2dp : 4dp, hit: .none) {
             row(w: .fill, h: 1fr, align_x: .center, align_y: .center, hit: .none,
                 bg: $Studio.surface.input, radius: $Studio.radius.sm) {
                 if asset.dimensions != "" {
-                    viewport(key: "asset-thumbnail", interactive: false, w: 64dp, h: 100vh < 190dp ? 40dp : 58dp,
+                    viewport(key: "asset-thumbnail", interactive: false, w: 64dp, h: 100vh < 200dp ? 34dp : 58dp,
                         fit: .contain, hit: .none, a11y_label: asset.path)
                 } else {
                     Icon(
                         glyph: asset.icon == "Scene" ? $Icons.scene : (asset.icon == "Prefab" ? $Icons.layers : (asset.icon == "Model" ? $Icons.mesh : (asset.icon == "Image" ? $Icons.texture : (asset.icon == "Audio" ? $Icons.play : (asset.icon == "Material" ? $Icons.material : (asset.icon == "Shader" ? $Icons.terminal : (asset.icon == "UI" ? $Icons.sliders : $Icons.file))))))),
                         color: asset.icon == "Scene" ? $Studio.axis.z.base : (asset.icon == "Prefab" ? $Studio.accent.primary : (asset.icon == "Model" ? $Studio.status.warning : (asset.icon == "Audio" ? $Studio.axis.y.base : (asset.icon == "Material" ? $Studio.axis.x.base : $Studio.text.secondary)))),
-                        size: 26dp, a11y: .decorative,
+                        size: 100vh < 200dp ? 20dp : 26dp, a11y: .decorative,
                     )
                 }
             }
-            col(w: .fill, h: .fit, gap: 2dp, pad_x: 6dp, pad_bottom: 2dp, hit: .none) {
+            col(w: .fill, h: .fit, gap: 2dp, pad_x: 6dp, pad_bottom: 1dp, hit: .none) {
                 text(asset.label, w: .fill, max_lines: 1, truncate: true, font_weight: 500,
                     font_size: $Studio.font.size_sm, color: $Studio.text.primary, selectable: false)
                 text(asset.dimensions == "" ? asset.kind : (asset.kind == "Image" ? f"Image · {asset.dimensions}" : asset.dimensions),

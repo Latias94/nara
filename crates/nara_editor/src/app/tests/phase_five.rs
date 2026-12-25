@@ -217,3 +217,115 @@ fn duplicate_open_document_keeps_both_proposal_sessions() {
         assert!(ws.documents.session(other).is_ok());
     }
 }
+
+#[test]
+fn assets_pane_folder_toggle_scrollable_subbar_compact_cards_and_flipbook_clip_button() {
+    with_workbench_stack(|| {
+        let (project, _) = fixture();
+        let (other_project, _) = fixture();
+        let mut ui = Workbench::new(project.path());
+
+        // 1. Flat project defaults folder tree closed; toggling opens it and survives 1 -> 2 -> 1.
+        let compact_assets = SurfaceFrameInput::new(
+            ui.assets.root,
+            ViewportMetrics::new([960., 156.]),
+            1.,
+            0.,
+        );
+        let sync_and_step = |ui: &mut Workbench, input: SurfaceFrameInput| {
+            let ws = ui.app.workspace.as_ref().unwrap();
+            ui.app
+                .assets_panel
+                .sync_mode(&mut ui.assets.store, ws, true, ui.app.viewport.mode);
+            ui.assets
+                .step_with_app(ASSETS, input, &mut ui.text, &mut ui.app)
+                .unwrap();
+        };
+        sync_and_step(&mut ui, compact_assets);
+        assert!(find_key(&ui.assets, "assets-folders").is_err());
+
+        // Compact 1280x720 AssetCard fits completely above the fold inside assets-scroll viewport.
+        let scroll = find_key(&ui.assets, "assets-scroll").unwrap();
+        let scroll_bounds = ui.assets.tree.bounds(scroll).unwrap();
+        let tiles = nodes(&ui.assets, "tile");
+        assert!(!tiles.is_empty());
+        let first_card = tiles
+            .iter()
+            .map(|&node| ui.assets.tree.bounds(node).unwrap())
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .unwrap();
+        assert_eq!(first_card.height, 82.);
+        assert!(
+            first_card.y >= scroll_bounds.y - 0.5
+                && first_card.y + first_card.height <= scroll_bounds.y + scroll_bounds.height + 0.5,
+            "first AssetCard row clipped vertically at 1280x720: card={first_card:?} scroll={scroll_bounds:?}"
+        );
+
+        // Toggle folders open via mounted button.
+        let toggle = find_key(&ui.assets, "assets-toggle-folders").unwrap();
+        let point = center(&ui.assets, toggle);
+        for event in [press(point), release(point)] {
+            dispatch_pane(
+                &mut ui.app,
+                &mut ui.assets,
+                &mut ui.text,
+                ASSETS,
+                compact_assets,
+                event,
+            );
+        }
+        sync_and_step(&mut ui, compact_assets);
+        assert!(find_key(&ui.assets, "assets-folders").is_ok());
+
+        // Add subfolder -> stays open (no XOR flip).
+        let sub = project.path().join("assets/props");
+        fs::create_dir_all(&sub).unwrap();
+        ui.workspace().asset_files_changed(None);
+        sync_and_step(&mut ui, compact_assets);
+        assert!(find_key(&ui.assets, "assets-folders").is_ok());
+
+        // Delete subfolder back to 1 folder -> keeps user's explicit open choice.
+        fs::remove_dir(&sub).unwrap();
+        ui.workspace().asset_files_changed(None);
+        sync_and_step(&mut ui, compact_assets);
+        assert!(find_key(&ui.assets, "assets-folders").is_ok());
+
+        // Switch project -> resets folder override back to auto (closed on flat project).
+        assert!(ui.app.replace_project(other_project.path()));
+        sync_and_step(&mut ui, compact_assets);
+        assert!(find_key(&ui.assets, "assets-folders").is_err());
+
+        // 2. Narrow Assets split keeps Rename/Trash reachable inside horizontal scroll_view.
+        ui.workspace().selected_asset = Some(VfsPath::new("sector-2.scene.ron").unwrap());
+        let narrow = SurfaceFrameInput::new(
+            ui.assets.root,
+            ViewportMetrics::new([420., 180.]),
+            1.,
+            0.,
+        );
+        sync_and_step(&mut ui, narrow);
+        let subbar = find_key(&ui.assets, "assets-subbar").unwrap();
+        let subbar_bounds = ui.assets.tree.bounds(subbar).unwrap();
+        let rename = find_key(&ui.assets, "asset-rename").unwrap();
+        let delete = find_key(&ui.assets, "asset-delete").unwrap();
+        assert!(ui.assets.tree.bounds(rename).unwrap().width > 30.);
+        assert!(ui.assets.tree.bounds(delete).unwrap().width > 30.);
+        let content_right = {
+            let b = ui.assets.tree.bounds(delete).unwrap();
+            b.x + b.width
+        };
+        assert!(
+            content_right > subbar_bounds.x + subbar_bounds.width,
+            "narrow subbar should overflow horizontally into scroll_view instead of squashing buttons"
+        );
+
+        // 3. FlipbookDopeSheet exposes clickable flipbook-clip button.
+        ui.workspace().select([]);
+        ui.workspace().selected_asset = Some(VfsPath::new("courier.flipbook.ron").unwrap());
+        ui.inspector_frame();
+        let clip_btn = find_key(&ui.inspector, "flipbook-clip").unwrap();
+        let clip_bounds = ui.inspector.tree.bounds(clip_btn).unwrap();
+        assert!(clip_bounds.width > 20. && clip_bounds.height > 14.);
+    })
+    .unwrap();
+}

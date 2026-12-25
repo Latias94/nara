@@ -589,6 +589,31 @@ pub(super) fn palette_groups(
 }
 
 // Project grouped results into qualified names for command-level assertions.
+pub(super) fn first_enabled_palette_command(
+    index: &mut nara_editor_core::actions::CommandPaletteIndex,
+    query: &str,
+    ws: Option<&Workspace>,
+    inspector: MenuInspector<'_>,
+    shading_enabled: bool,
+    spatial: bool,
+) -> Option<u64> {
+    let groups = palette_groups(index, query, ws, inspector, shading_enabled, spatial);
+    groups.as_list()?.iter().find_map(|group| {
+        group
+            .as_object()?
+            .get("items")?
+            .as_list()?
+            .iter()
+            .find_map(|item| {
+                let item = item.as_object()?;
+                if item.get("disabled")?.as_bool() == Some(true) {
+                    return None;
+                }
+                item.get("id")?.as_u64()
+            })
+    })
+}
+
 #[cfg(test)]
 pub(super) fn palette_items(
     index: &mut nara_editor_core::actions::CommandPaletteIndex,

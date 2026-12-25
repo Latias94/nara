@@ -578,3 +578,305 @@ fn locked_scale_link_wakes_only_its_own_inspector() {
     })
     .unwrap();
 }
+
+#[test]
+fn command_palette_resets_query_executes_fast_enter_keeps_typos_and_redraws_only_overlay() {
+    with_workbench_stack(|| {
+        let (project, _) = fixture();
+        let mut ui = Workbench::new(project.path());
+        // Seed a stale query before opening via Ctrl+K / CMD_PALETTE.
+        set_str(&mut ui.overlay.store, "nara.palette.query", "stale query");
+        ui.command(CMD_PALETTE);
+        assert!(ui.app.palette_open);
+        assert_eq!(get_str(&ui.overlay.store, "nara.palette.query"), Some(""));
+        let full_groups = ui
+            .overlay
+            .store
+            .get(ui.overlay.store.find_path("nara.palette.groups").unwrap())
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .len();
+        assert!(
+            full_groups >= 4,
+            "expected grouped palette, got {full_groups}"
+        );
+
+        let overlay_input =
+            SurfaceFrameInput::new(ui.overlay.root, ViewportMetrics::new([800., 600.]), 1., 0.);
+        // Clear dirty flags across all panes before typing in the Command Palette.
+        for pane in [SCENE, HIERARCHY, INSPECTOR, ASSETS, CONSOLE, ANIMATION] {
+            ui.app.panels.take_dirty(pane);
+        }
+        // Focus the search input inside CommandPalette and type a typo.
+        let search = find_key(&ui.overlay, "studio_command_palette_search").unwrap();
+        ui.overlay.tree.set_focus(Some(search));
+        let (_, typing_cmds) = dispatch_with_commands(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay_input,
+            InputEvent::TextCommit("zzzzzz_no_match".into()),
+        );
+        assert_eq!(
+            get_str(&ui.overlay.store, "nara.palette.query"),
+            Some("zzzzzz_no_match")
+        );
+        assert!(
+            typing_cmds
+                .iter()
+                .all(|cmd| matches!(cmd, HostCommand::Redraw(id) if *id == OVERLAY)),
+            "typing in palette must redraw only OVERLAY: {typing_cmds:?}"
+        );
+        for pane in [SCENE, HIERARCHY, INSPECTOR, ASSETS, CONSOLE, ANIMATION] {
+            assert!(
+                !ui.app.panels.take_dirty(pane),
+                "typing in palette must not invalidate sibling pane {pane:?}"
+            );
+        }
+
+        // Pressing Enter on 0 matches keeps the palette open and typo editable.
+        let enter = KeyStroke::logical(KeyCode::Enter, Modifiers::default());
+        ui.frame();
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay_input,
+            InputEvent::KeyDown {
+                stroke: enter.clone(),
+                repeat: false,
+            },
+        );
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay_input,
+            InputEvent::KeyUp {
+                stroke: enter.clone(),
+            },
+        );
+        assert!(
+            ui.app.palette_open,
+            "Enter with 0 matches must not close the palette"
+        );
+        assert_eq!(
+            get_str(&ui.overlay.store, "nara.palette.query"),
+            Some("zzzzzz_no_match")
+        );
+
+        // Fast Enter: replace query with a valid command WITHOUT an intermediate frame sync,
+        // then immediately hit Enter. The first enabled match must execute cleanly.
+        let select_all = KeyStroke::logical(
+            KeyCode::Character("a".into()),
+            ui.overlay.tree.shortcut_platform().primary_modifiers(),
+        );
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay_input,
+            InputEvent::KeyDown {
+                stroke: select_all.clone(),
+                repeat: false,
+            },
+        );
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay_input,
+            InputEvent::KeyUp { stroke: select_all },
+        );
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay_input,
+            InputEvent::TextCommit("View: Remote Scene Tree".into()),
+        );
+        assert_eq!(
+            get_str(&ui.overlay.store, "nara.palette.query"),
+            Some("View: Remote Scene Tree")
+        );
+        // No ui.frame() here on purpose — groups still reflect 0 matches from "zzzzzz_no_match".
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay_input,
+            InputEvent::KeyDown {
+                stroke: enter.clone(),
+                repeat: false,
+            },
+        );
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay_input,
+            InputEvent::KeyUp { stroke: enter },
+        );
+        assert!(
+            !ui.app.palette_open,
+            "fast Enter on match should close palette"
+        );
+        assert_eq!(
+            ui.workspace().outliner_lens,
+            OutlinerLensKind::Remote,
+            "fast Enter should execute the first enabled match before next frame sync"
+        );
+        assert_eq!(
+            get_str(&ui.overlay.store, "nara.palette.query"),
+            Some(""),
+            "closing palette on submit must reset query"
+        );
+
+        // Re-opening via Escape close also clears any typed query and restores full groups.
+        ui.command(CMD_PALETTE);
+        assert!(ui.app.palette_open);
+        set_str(&mut ui.overlay.store, "nara.palette.query", "temp");
+        ui.frame();
+        let esc = KeyStroke::logical(KeyCode::Escape, Modifiers::default());
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay_input,
+            InputEvent::KeyDown {
+                stroke: esc.clone(),
+                repeat: false,
+            },
+        );
+        dispatch_pane(
+            &mut ui.app,
+            &mut ui.overlay,
+            &mut ui.text,
+            OVERLAY,
+            overlay_input,
+            InputEvent::KeyUp { stroke: esc },
+        );
+        ui.frame();
+        assert!(!ui.app.palette_open);
+        assert_eq!(get_str(&ui.overlay.store, "nara.palette.query"), Some(""));
+        assert_eq!(
+            ui.overlay
+                .store
+                .get(ui.overlay.store.find_path("nara.palette.groups").unwrap())
+                .unwrap()
+                .as_list()
+                .unwrap()
+                .len(),
+            full_groups
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn header_fits_1280x720_on_macos_without_overflow_and_uses_compact_commands_label() {
+    with_workbench_stack(|| {
+        let (project, _) = fixture();
+        let mut ui = Workbench::new(project.path());
+        ui.app.sync_chrome(HEADER, &mut ui.header.store);
+        set_bool(&mut ui.header.store, "nara.window.macos", true);
+        set_bool(&mut ui.header.store, "nara.project.trusted", false);
+        set_str(&mut ui.header.store, "nara.play.status_label", "Running");
+        set_str(&mut ui.header.store, "nara.play.steps_label", "Step 42");
+        set_i64(&mut ui.header.store, "nara.live.count", 2);
+
+        let compact = SurfaceFrameInput::new(
+            ui.header.root,
+            ViewportMetrics::new([1280., docking::HEADER_HEIGHT]),
+            1.,
+            0.,
+        );
+        ui.header
+            .step_with_app(HEADER, compact, &mut ui.text, &mut ui.app)
+            .unwrap();
+        let trust = ui
+            .header
+            .tree
+            .bounds(find_key(&ui.header, "trust-btn").unwrap())
+            .unwrap();
+        let play = ui
+            .header
+            .tree
+            .bounds(find_key(&ui.header, "play-btn").unwrap())
+            .unwrap();
+        let keep = ui
+            .header
+            .tree
+            .bounds(find_key(&ui.header, "keep-live-btn").unwrap())
+            .unwrap();
+        let save = ui
+            .header
+            .tree
+            .bounds(find_key(&ui.header, "save-btn").unwrap())
+            .unwrap();
+        let palette = ui
+            .header
+            .tree
+            .bounds(find_key(&ui.header, "palette-open").unwrap())
+            .unwrap();
+        assert!(
+            trust.width > 0. && trust.x + trust.width <= play.x + 1.,
+            "left overflowed play: trust={trust:?} play={play:?}"
+        );
+        assert!(
+            keep.x + keep.width <= save.x + 1.,
+            "center overflowed right: keep={keep:?} save={save:?}"
+        );
+        assert!(
+            palette.x + palette.width <= 1280.1,
+            "palette overflowed 1280: {palette:?}"
+        );
+
+        // Verify compact label ("Commands") at 1280 vs full label ("Search commands") at 1440.
+        let mut texts = Vec::new();
+        let mut stack = vec![find_key(&ui.header, "palette-open").unwrap()];
+        while let Some(node) = stack.pop() {
+            if let Some(t) = ui.header.tree.text_content(node) {
+                texts.push(t.as_str().to_owned());
+            }
+            stack.extend_from_slice(ui.header.tree.children(node));
+        }
+        assert!(
+            texts.iter().any(|t| t == "Commands"),
+            "expected 'Commands' at 1280, got {texts:?}"
+        );
+
+        let wide = SurfaceFrameInput::new(
+            ui.header.root,
+            ViewportMetrics::new([1440., docking::HEADER_HEIGHT]),
+            1.,
+            0.,
+        );
+        ui.header
+            .step_with_app(HEADER, wide, &mut ui.text, &mut ui.app)
+            .unwrap();
+        texts.clear();
+        let mut stack = vec![find_key(&ui.header, "palette-open").unwrap()];
+        while let Some(node) = stack.pop() {
+            if let Some(t) = ui.header.tree.text_content(node) {
+                texts.push(t.as_str().to_owned());
+            }
+            stack.extend_from_slice(ui.header.tree.children(node));
+        }
+        assert!(
+            texts.iter().any(|t| t == "Search commands"),
+            "expected 'Search commands' at 1440, got {texts:?}"
+        );
+    })
+    .unwrap();
+}
