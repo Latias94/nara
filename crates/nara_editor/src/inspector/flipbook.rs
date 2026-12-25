@@ -105,6 +105,14 @@ impl FlipbookInspector {
     }
 
     pub(super) fn edit(&mut self, action: &str, ws: &mut Workspace) {
+        if action == "clip" {
+            self.error.clear();
+            if let Err(error) = self.cycle_clip() {
+                self.error = error.to_string();
+                ws.warn(&self.error);
+            }
+            return;
+        }
         let Some(editor) = &mut self.editor else {
             return;
         };
