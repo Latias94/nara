@@ -192,10 +192,10 @@ fn temporal_passes_require_hdr_and_only_ssr_requires_two_storage_textures() {
                 assert!(!supports_effect(
                     kernel,
                     wgpu::TextureFormat::Rgba8Unorm,
-                    &capabilities
+                    capabilities
                 ));
                 assert_eq!(
-                    supports_effect(kernel, HDR_SCENE_FORMAT, &capabilities),
+                    supports_effect(kernel, HDR_SCENE_FORMAT, capabilities),
                     !matches!(kernel, Kernel::Ssr) || (compute && storage_textures >= 2)
                 );
             }

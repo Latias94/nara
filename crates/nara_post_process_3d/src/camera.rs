@@ -30,7 +30,7 @@ const SSR_STORAGE_TEXTURE_BINDINGS: u32 = 2;
 fn supports_effect(
     kernel: Kernel,
     format: wgpu::TextureFormat,
-    capabilities: &GpuCapabilitiesSummary,
+    capabilities: GpuCapabilitiesSummary,
 ) -> bool {
     format == HDR_SCENE_FORMAT
         && (!matches!(kernel, Kernel::Ssr)
