@@ -89,24 +89,86 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
 
     const MAX_SYMLINK_HOPS: usize = 40;
 
-    let abs = std::path::absolute(path)?;
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot make an empty path absolute",
+        ));
+    }
+
+    // Build an absolute component stream WITHOUT lexically collapsing `..`: on Windows,
+    // `std::path::absolute` delegates to `GetFullPathNameW`, which strips `file\..` and
+    // `link\..` before we can validate that traversed components are directories or links.
     let mut resolved = PathBuf::new();
     let mut pending: VecDeque<OsString> = VecDeque::new();
-    for comp in abs.components() {
-        match comp {
-            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
-            Component::RootDir => resolved.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => pending.push_back(OsString::from("..")),
-            Component::Normal(part) => pending.push_back(part.to_os_string()),
+    let push_tail = |base: &Path, resolved: &mut PathBuf, pending: &mut VecDeque<OsString>| {
+        for comp in base.components() {
+            match comp {
+                Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+                Component::RootDir => resolved.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => pending.push_back(OsString::from("..")),
+                Component::Normal(part) => pending.push_back(part.to_os_string()),
+            }
+        }
+    };
+
+    #[cfg(not(windows))]
+    {
+        let abs = std::path::absolute(path)?;
+        push_tail(&abs, &mut resolved, &mut pending);
+    }
+
+    #[cfg(windows)]
+    {
+        let mut comps = path.components().peekable();
+        match comps.peek().copied() {
+            Some(Component::Prefix(prefix)) => {
+                comps.next();
+                if matches!(comps.peek(), Some(Component::RootDir)) {
+                    comps.next();
+                    resolved.push(prefix.as_os_str());
+                    resolved.push(std::path::MAIN_SEPARATOR_STR);
+                } else {
+                    // Drive-relative path such as `C:dir\..\file`: resolve the drive's cwd
+                    // without passing the tail through `GetFullPathNameW`.
+                    let drive_cwd = std::path::absolute(Path::new(prefix.as_os_str()))?;
+                    push_tail(&drive_cwd, &mut resolved, &mut pending);
+                }
+            }
+            Some(Component::RootDir) => {
+                comps.next();
+                let root = std::path::absolute(Path::new(std::path::MAIN_SEPARATOR_STR))?;
+                push_tail(&root, &mut resolved, &mut pending);
+            }
+            _ => {
+                let cwd = std::env::current_dir()?;
+                push_tail(&cwd, &mut resolved, &mut pending);
+            }
+        }
+        for comp in comps {
+            match comp {
+                Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+                Component::RootDir => resolved.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => pending.push_back(OsString::from("..")),
+                Component::Normal(part) => pending.push_back(part.to_os_string()),
+            }
         }
     }
 
     let mut hops = 0usize;
     let mut missing_depth = 0usize;
+    let mut resolved_is_dir = true;
 
     while let Some(part) = pending.pop_front() {
         if part == "." {
+            if missing_depth == 0 && !resolved_is_dir {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "path traverses through a non-directory",
+                ));
+            }
             continue;
         }
         if part == ".." {
@@ -114,10 +176,17 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
                 resolved.pop();
                 missing_depth -= 1;
             } else {
+                if !resolved_is_dir {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        "path traverses through a non-directory",
+                    ));
+                }
                 if let Ok(canon) = resolved.canonicalize() {
                     resolved = canon;
                 }
                 resolved.pop();
+                resolved_is_dir = true;
             }
             continue;
         }
@@ -125,6 +194,12 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
             resolved.push(part);
             missing_depth += 1;
             continue;
+        }
+        if !resolved_is_dir {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "path traverses through a non-directory",
+            ));
         }
         let candidate = resolved.join(&part);
         match fs::symlink_metadata(&candidate) {
@@ -157,6 +232,7 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
                         new_root.push(std::path::MAIN_SEPARATOR_STR);
                     }
                     resolved = new_root;
+                    resolved_is_dir = true;
                 } else if target_has_root {
                     // Preserve drive/UNC prefix on Windows when a symlink target is root-relative.
                     let mut new_root = PathBuf::new();
@@ -165,13 +241,15 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
                     }
                     new_root.push(std::path::MAIN_SEPARATOR_STR);
                     resolved = new_root;
+                    resolved_is_dir = true;
                 }
                 for name in target_parts.into_iter().rev() {
                     pending.push_front(name);
                 }
             }
-            Ok(_) => {
+            Ok(meta) => {
                 resolved = candidate;
+                resolved_is_dir = meta.is_dir();
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // Deepest existing ancestor is now free of intermediate links; canonicalize it

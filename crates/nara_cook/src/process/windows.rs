@@ -83,42 +83,37 @@ impl Process {
         observation
     }
 
-    pub(super) fn resource_usage(&self) -> (u64, u64) {
+    pub(super) fn resource_usage(&self) -> super::ProcessResourceUsage {
         let Some(job) = self.job.as_ref() else {
-            return (0, 0);
+            return super::ProcessResourceUsage::default();
         };
         let mut extended = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        let peak_mem = unsafe {
-            if QueryInformationJobObject(
+        let peak_memory_bytes = unsafe {
+            (QueryInformationJobObject(
                 job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&raw mut extended).cast(),
                 size_of_val(&extended) as u32,
                 null_mut(),
-            ) != 0
-            {
-                extended.PeakJobMemoryUsed as u64
-            } else {
-                0
-            }
+            ) != 0)
+                .then_some(extended.PeakJobMemoryUsed as u64)
         };
         let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        let cpu_ms = unsafe {
-            if QueryInformationJobObject(
+        let cpu_time_ms = unsafe {
+            (QueryInformationJobObject(
                 job.as_raw_handle(),
                 JobObjectBasicAccountingInformation,
                 (&raw mut accounting).cast(),
                 size_of_val(&accounting) as u32,
                 null_mut(),
-            ) != 0
-            {
+            ) != 0)
                 // TotalUserTime is in 100-nanosecond ticks.
-                (accounting.TotalUserTime.max(0) as u64) / 10_000
-            } else {
-                0
-            }
+                .then_some((accounting.TotalUserTime.max(0) as u64) / 10_000)
         };
-        (peak_mem, cpu_ms)
+        super::ProcessResourceUsage {
+            peak_memory_bytes,
+            cpu_time_ms,
+        }
     }
 }
 

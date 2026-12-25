@@ -1310,3 +1310,125 @@ fn moving_link_conflict_only_rejects_conflicting_links_in_standalone_and_tiled_q
         );
     }
 }
+
+#[test]
+fn moving_link_batch_resolves_swap_cycle_with_spoiler_across_id_permutations() {
+    use nara_nav::{NavLinkAnchor::World, NavTileConfig, TiledNavMesh3d};
+
+    let vertices: Vec<_> = [0., 6.]
+        .into_iter()
+        .flat_map(|x| {
+            [
+                Vec3::new(x, 0., 0.),
+                Vec3::new(x + 3., 0., 0.),
+                Vec3::new(x + 3., 0., 16.),
+                Vec3::new(x, 0., 16.),
+            ]
+        })
+        .collect();
+    let faces = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+    let mesh = NavMesh3dAsset::new(vertices, faces).unwrap();
+    let dock = |z: f32| OffMeshLink3d {
+        start: Vec3::new(2., 0., z),
+        end: Vec3::new(8., 0., z),
+        bidirectional: false,
+        cost_multiplier: 1.,
+        area: NavAreaId(0),
+        tag: 1,
+    };
+
+    // Counterexample: A (1 -> 3), B (2 -> 3), C (3 -> 2).
+    // Test all 6 creation orders so BTreeMap<OffMeshLinkId, _> iterates every ID permutation.
+    let roles = [(1.0_f32, 3.0_f32), (2.0_f32, 3.0_f32), (3.0_f32, 2.0_f32)];
+    let permutations = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    for perm in permutations {
+        // Standalone NavMesh3dQuery
+        {
+            let mut nav = NavMesh3dQuery::new(Arc::new(mesh.clone())).unwrap();
+            let mut role_ids = [None; 3];
+            for role_idx in perm {
+                let id = nav.add_off_mesh_link(dock(roles[role_idx].0), 0.).unwrap();
+                role_ids[role_idx] = Some(id);
+            }
+            let [a, b, c] = role_ids.map(Option::unwrap);
+            for (id, &(_, target_z)) in [a, b, c].into_iter().zip(&roles) {
+                let target = dock(target_z);
+                nav.set_off_mesh_link_anchors(id, World(target.start), World(target.end));
+            }
+            assert!(nav.update_link_anchors(|_, _| None), "nav perm={perm:?}");
+
+            // B (2 -> 3) and C (3 -> 2) must commit as an atomic swap.
+            let at_3 = dock(3.0);
+            let at_2 = dock(2.0);
+            let at_1 = dock(1.0);
+            assert_eq!(
+                nav.find_path(at_3.start, at_3.end, 0.).unwrap().links()[0].id,
+                b,
+                "nav perm={perm:?}: B must occupy dock 3"
+            );
+            assert_eq!(
+                nav.find_path(at_2.start, at_2.end, 0.).unwrap().links()[0].id,
+                c,
+                "nav perm={perm:?}: C must occupy dock 2"
+            );
+            // A (1 -> 3) is the sole rejected link and must not be routable at dock 1.
+            assert_ne!(
+                nav.find_path(at_1.start, at_1.end, 0.).unwrap().links()[0].id,
+                a,
+                "nav perm={perm:?}: conflicting spoiler A must stay unavailable"
+            );
+        }
+
+        // TiledNavMesh3d
+        {
+            let mut grid = TiledNavMesh3d::from_mesh(
+                NavTileConfig {
+                    tile_size: 8.0,
+                    tile_border: 0.0,
+                    origin: Vec2::ZERO,
+                    ..Default::default()
+                },
+                &mesh,
+            )
+            .unwrap();
+            let mut role_ids = [None; 3];
+            for role_idx in perm {
+                let id = grid.add_off_mesh_link(dock(roles[role_idx].0), 0.).unwrap();
+                role_ids[role_idx] = Some(id);
+            }
+            let [a, b, c] = role_ids.map(Option::unwrap);
+            for (id, &(_, target_z)) in [a, b, c].into_iter().zip(&roles) {
+                let target = dock(target_z);
+                grid.set_off_mesh_link_anchors(id, World(target.start), World(target.end));
+            }
+            assert!(grid.update_link_anchors(|_, _| None), "tiled perm={perm:?}");
+
+            let at_3 = dock(3.0);
+            let at_2 = dock(2.0);
+            let at_1 = dock(1.0);
+            assert_eq!(
+                grid.find_path(at_3.start, at_3.end, 0.).unwrap().links()[0].id,
+                b,
+                "tiled perm={perm:?}: B must occupy dock 3"
+            );
+            assert_eq!(
+                grid.find_path(at_2.start, at_2.end, 0.).unwrap().links()[0].id,
+                c,
+                "tiled perm={perm:?}: C must occupy dock 2"
+            );
+            assert_ne!(
+                grid.find_path(at_1.start, at_1.end, 0.).unwrap().links()[0].id,
+                a,
+                "tiled perm={perm:?}: conflicting spoiler A must stay unavailable"
+            );
+        }
+    }
+}

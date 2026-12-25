@@ -1203,7 +1203,7 @@ fn overlapping_partition_scenes_keep_separate_live_and_saved_entities() {
     let world = app.world_mut().unwrap();
     let saved = world.resource::<PartitionChunkLedger>().snapshot();
     let restored = PartitionChunkLedger::from_snapshot(
-        PartitionLedgerSnapshot::decode_bytes(&saved.encode_bytes()).unwrap(),
+        PartitionLedgerSnapshot::decode_bytes(&saved.encode_bytes().unwrap()).unwrap(),
     );
     assert_eq!(restored.snapshot(), saved);
     world.insert_resource(restored);

@@ -119,10 +119,10 @@ fn partition_ledger_binary_roundtrip_and_corruption_guards() {
     );
 
     let snapshot = ledger.snapshot();
-    let encoded = snapshot.encode_bytes();
+    let encoded = snapshot.encode_bytes().unwrap();
     let decoded = PartitionLedgerSnapshot::decode_bytes(&encoded).unwrap();
     assert_eq!(decoded, snapshot);
-    assert_eq!(decoded.encode_bytes(), encoded);
+    assert_eq!(decoded.encode_bytes().unwrap(), encoded);
 
     let restored = PartitionChunkLedger::from_snapshot(decoded);
     assert!(restored.is_despawned(negative_chunk, chest));
@@ -483,7 +483,7 @@ mod streaming_2d {
 
         // Save snapshot -> binary round-trip -> boot fresh App -> verify cross-chunk persistence.
         let snapshot = app.world().resource::<PartitionChunkLedger>().snapshot();
-        let bytes = snapshot.encode_bytes();
+        let bytes = snapshot.encode_bytes().unwrap();
         let decoded = PartitionLedgerSnapshot::decode_bytes(&bytes).unwrap();
         assert_eq!(decoded, snapshot);
 

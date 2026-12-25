@@ -773,18 +773,34 @@ mod tests {
         #[cfg(not(windows))]
         let _ = entry;
 
-        // Symlinked spool files must be rejected by confined opens (Unix & Windows when permitted).
+        // Symlinked spool files must be rejected by confined opens.
+        // Fail immediately on Unix if symlink creation fails; on Windows only skip on explicit
+        // ERROR_PRIVILEGE_NOT_HELD (1314) when unprivileged symlink creation is disabled.
         let outside = tmp.path().join("outside.jsonl");
         fs::write(&outside, b"").unwrap();
         let linked = tmp.path().join("linked.jsonl");
         let created_link = {
             #[cfg(unix)]
             {
-                std::os::unix::fs::symlink(&outside, &linked).is_ok()
+                std::os::unix::fs::symlink(&outside, &linked)
+                    .expect("creating symlink fixture must succeed on Unix");
+                true
             }
             #[cfg(windows)]
             {
-                std::os::windows::fs::symlink_file(&outside, &linked).is_ok()
+                const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+                match std::os::windows::fs::symlink_file(&outside, &linked) {
+                    Ok(()) => true,
+                    Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                        eprintln!(
+                            "skipping Windows file-symlink spool check: ERROR_PRIVILEGE_NOT_HELD (1314): {err}"
+                        );
+                        false
+                    }
+                    Err(err) => {
+                        panic!("unexpected error creating Windows symlink fixture: {err}")
+                    }
+                }
             }
         };
         if created_link {
