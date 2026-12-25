@@ -235,6 +235,36 @@ impl Workspace {
         !self.status.is_playing() && !self.live_deltas.is_empty()
     }
 
+    pub(crate) fn check_local_write(&self, path: &str) -> std::io::Result<()> {
+        if self
+            .ipc
+            .as_ref()
+            .is_some_and(|ipc| ipc.has_active_write_lease(path))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "Cannot write {path} while an external write lease is active. Retry after release or expiry."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_asset_write(&self, relative: &str) -> std::io::Result<()> {
+        self.check_local_write(&format!(
+            "{}/{relative}",
+            self.project.manifest().paths.assets
+        ))
+    }
+
+    pub(crate) fn check_document_write(&self, id: DocumentId) -> std::io::Result<()> {
+        if let Some(path) = self.document_path(id) {
+            self.check_local_write(&path)?;
+        }
+        Ok(())
+    }
+
     fn document_path(&self, id: DocumentId) -> Option<String> {
         let path = self.documents.session(id).ok()?.document().path()?;
         Some(
@@ -261,6 +291,13 @@ impl Workspace {
         let mut state = AuthoringEditorState::default();
         state.generated_inputs_dirty =
             self.status == JobStatus::Schema || self.deferred_schema.is_some();
+        if state.generated_inputs_dirty {
+            state.asset_edit(
+                nara_project::workflow::SCHEMA_CACHE_PATH,
+                nara_editor_ipc::editor_ipc::AuthoringConflictKind::DirtyTab,
+            );
+        }
+        self.record_pending_imports(&mut state);
         for tab in &self.tabs {
             let Ok(session) = self.documents.session(tab.id) else {
                 continue;
@@ -591,6 +628,10 @@ impl Workspace {
             .filter_map(|key| self.live_deltas.get(key).map(|delta| delta.sample.clone()))
             .collect();
         if samples.is_empty() {
+            return false;
+        }
+        if let Err(error) = self.check_document_write(baseline.document_id()) {
+            self.warn(error.to_string());
             return false;
         }
         match baseline.capture_live_batch_in_workspace(

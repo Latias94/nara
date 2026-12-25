@@ -165,20 +165,10 @@ fn particle_mesh_uses_the_imported_product_and_undoes_in_one_step() {
 fn editor_control_arbitrates_real_tabs_drafts_and_redo() {
     use nara_project::dev_session::codegen::{CodegenError, CodegenOptions, run_codegen};
 
-    fn drive<T>(ui: &mut Workbench, client: std::thread::JoinHandle<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while !client.is_finished() {
-            assert!(Instant::now() < deadline);
-            ui.app.poll_background();
-            std::thread::park_timeout(Duration::from_millis(2));
-        }
-        client.join().unwrap()
-    }
     use nara_editor_ipc::editor_ipc::{
         AuthoringConflictKind as Kind, EditorControlClient, EditorControlEnvelope,
         EditorControlRequest as Request, EditorControlResponse as Response,
     };
-    use std::time::{Duration, Instant};
     with_workbench_stack(|| {
         let (project, ws) = fixture();
         drop(ws);
@@ -298,6 +288,97 @@ fn editor_control_arbitrates_real_tabs_drafts_and_redo() {
             request(&mut ui, acquire("second", "src/generated/assets.rs")),
             Response::AuthoringLeaseGranted { .. }
         ));
+    })
+    .unwrap();
+}
+
+fn drive<T>(ui: &mut Workbench, client: std::thread::JoinHandle<T>) -> T {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !client.is_finished() {
+        assert!(Instant::now() < deadline);
+        ui.app.poll_background();
+        std::thread::park_timeout(Duration::from_millis(2));
+    }
+    client.join().unwrap()
+}
+
+#[test]
+fn external_lease_blocks_workbench_save_and_inspector_apply_until_release() {
+    use nara_project::dev_session::codegen::AuthoringLease;
+    with_workbench_stack(|| {
+        let (project, ws) = fixture();
+        drop(ws);
+        let mut ui = Workbench::new(project.path());
+        let runtime = tempfile::tempdir().unwrap();
+        let ws = ui.workspace();
+        ws.bind_control_at(runtime.path());
+        let scene = ws.session().document().path().unwrap().to_owned();
+        let scene_path = scene
+            .strip_prefix(ws.project.directory())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let before = std::fs::read(&scene).unwrap();
+        let image = "courier.png";
+        let meta = ws.project.asset_directory().join(format!("{image}.meta"));
+        let settings = std::fs::read(&meta).unwrap();
+        let root = project.path().to_owned();
+        let endpoint = runtime.path().to_owned();
+        let lease = drive(
+            &mut ui,
+            std::thread::spawn(move || {
+                AuthoringLease::acquire(
+                    &root,
+                    Some(&endpoint),
+                    "cli",
+                    &[
+                        format!("{scene_path}.META").to_uppercase(),
+                        "assets/COURIER.png".into(),
+                    ],
+                )
+                .unwrap()
+                .unwrap()
+            }),
+        );
+        let ws = ui.workspace();
+        let entity = ws.session().document().scene().entities[0].id;
+        ws.select([entity]);
+        ui.inspector_frame();
+        let store = &mut ui.inspector.store;
+        let field = store.find_path("nara.inspector.entity_name").unwrap();
+        let (panel, ws) = ui.app.inspector_context().unwrap();
+        assert!(panel.edit_draft(store, field, Some("leased rename")));
+        assert!(!panel.apply_pending_drafts(store, ws));
+        assert!(panel.has_drafts());
+        assert!(panel.cancel_drafts(store, true));
+        ws.create(Vec2::ZERO, None, None).unwrap();
+        let blocked = ws.save(0);
+        assert!(
+            blocked.failures[0]
+                .to_string()
+                .contains("external write lease")
+        );
+        assert_eq!(std::fs::read(&scene).unwrap(), before);
+        assert!(ws.session().is_dirty());
+        ws.select([]);
+        ws.selected_asset = Some(VfsPath::new(image).unwrap());
+        ui.inspector_frame();
+        let (panel, ws) = ui.app.inspector_context().unwrap();
+        panel.edit_import("filter", ws);
+        assert!(panel.import_pending());
+        panel.edit_import("apply", ws);
+        assert!(panel.import_pending());
+        assert_eq!(std::fs::read(&meta).unwrap(), settings);
+        assert!(ui.feedback().contains("external write lease"));
+        drive(&mut ui, std::thread::spawn(move || drop(lease)));
+        let (panel, ws) = ui.app.inspector_context().unwrap();
+        panel.edit_import("apply", ws);
+        assert!(!panel.import_pending());
+        assert_ne!(std::fs::read(&meta).unwrap(), settings);
+        assert_eq!(ws.save(0).saved_documents.len(), 1);
+        assert_ne!(std::fs::read(&scene).unwrap(), before);
     })
     .unwrap();
 }

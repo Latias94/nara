@@ -1,7 +1,7 @@
 use nara_dev_protocol::editor_ipc::{
     AuthoringConflictWire, EditorControlEnvelope, EditorControlRequest as Request,
-    EditorControlResponse as Response, EditorIpcErrorCode, MAX_AUTHORING_LEASE_TTL_MS,
-    default_host_runtime_dir,
+    EditorControlResponse as Response, EditorIpcErrorCode, MAX_AUTHORING_LEASE_PATHS,
+    MAX_AUTHORING_LEASE_TTL_MS, default_host_runtime_dir,
     transport::{DiscoveredEndpoint, EditorControlClient, EditorIpcError},
 };
 use std::{
@@ -24,7 +24,8 @@ pub enum AuthoringLeaseError {
 
 pub struct AuthoringLease {
     client: EditorControlClient,
-    id: String,
+    ids: Vec<String>,
+    next_request: u64,
     deadline: Instant,
 }
 
@@ -52,47 +53,67 @@ impl AuthoringLease {
             }
             result => result?,
         };
-        let mut client = endpoint.connect()?;
+        // Keep asset/sidecar pairs and case aliases in the same conflict domain, even
+        // when a batch boundary would split them. One representative leases the pair.
         let mut expected = paths.to_vec();
         expected.sort();
-        expected.dedup();
-        let request = Request::AcquireAuthoringLease {
-            client_id: format!("{client_prefix}-{}", nara_core::identity::try_uuid_v7()?),
-            paths: expected.clone(),
-            ttl_ms: MAX_AUTHORING_LEASE_TTL_MS,
+        let mut seen = std::collections::BTreeSet::new();
+        expected.retain(|path| {
+            let key = path.to_lowercase();
+            seen.insert(key.strip_suffix(".meta").unwrap_or(&key).to_owned())
+        });
+        let mut guard = Self {
+            client: endpoint.connect()?,
+            ids: Vec::new(),
+            next_request: 1,
+            deadline: Instant::now() + Duration::from_millis(MAX_AUTHORING_LEASE_TTL_MS),
         };
-        let start = Instant::now();
-        match client
-            .request(EditorControlEnvelope {
-                request_id: 1,
-                request,
-            })?
-            .response
-        {
-            Response::AuthoringLeaseGranted {
-                lease_id,
-                expires_in_ms,
-                paths: mut granted,
-            } => {
-                let guard = Self {
-                    client,
-                    id: lease_id,
-                    deadline: start
-                        + Duration::from_millis(expires_in_ms.min(MAX_AUTHORING_LEASE_TTL_MS)),
-                };
-                granted.sort();
-                if granted != expected || guard.id.is_empty() {
-                    return Err(AuthoringLeaseError::InvalidLease);
+        for chunk in expected.chunks(MAX_AUTHORING_LEASE_PATHS) {
+            let request = Request::AcquireAuthoringLease {
+                client_id: format!("{client_prefix}-{}", nara_core::identity::try_uuid_v7()?),
+                paths: chunk.to_vec(),
+                ttl_ms: MAX_AUTHORING_LEASE_TTL_MS,
+            };
+            let request_id = guard.next_request;
+            guard.next_request += 1;
+            let start = Instant::now();
+            match guard
+                .client
+                .request(EditorControlEnvelope {
+                    request_id,
+                    request,
+                })?
+                .response
+            {
+                Response::AuthoringLeaseGranted {
+                    lease_id,
+                    expires_in_ms,
+                    paths: mut granted,
+                } => {
+                    if lease_id.is_empty() {
+                        return Err(AuthoringLeaseError::InvalidLease);
+                    }
+                    guard.ids.push(lease_id);
+                    guard.deadline = guard.deadline.min(
+                        start
+                            + Duration::from_millis(expires_in_ms.min(MAX_AUTHORING_LEASE_TTL_MS)),
+                    );
+                    granted.sort();
+                    if granted != chunk {
+                        return Err(AuthoringLeaseError::InvalidLease);
+                    }
+                    guard.check()?;
                 }
-                guard.check()?;
-                Ok(Some(guard))
+                Response::AuthoringLeaseDenied { conflicts } => {
+                    return Err(AuthoringLeaseError::Conflict(conflicts));
+                }
+                Response::Error { code, message } => {
+                    return Err(EditorIpcError::new(code, message).into());
+                }
+                _ => return Err(AuthoringLeaseError::InvalidLease),
             }
-            Response::AuthoringLeaseDenied { conflicts } => {
-                Err(AuthoringLeaseError::Conflict(conflicts))
-            }
-            Response::Error { code, message } => Err(EditorIpcError::new(code, message).into()),
-            _ => Err(AuthoringLeaseError::InvalidLease),
         }
+        Ok(Some(guard))
     }
 
     pub fn check(&self) -> Result<(), AuthoringLeaseError> {
@@ -105,14 +126,15 @@ impl AuthoringLease {
 
 impl Drop for AuthoringLease {
     fn drop(&mut self) {
-        let _ = self.client.request_with_timeout(
-            EditorControlEnvelope {
-                request_id: 2,
-                request: Request::ReleaseAuthoringLease {
-                    lease_id: std::mem::take(&mut self.id),
+        for lease_id in self.ids.drain(..) {
+            let _ = self.client.request_with_timeout(
+                EditorControlEnvelope {
+                    request_id: self.next_request,
+                    request: Request::ReleaseAuthoringLease { lease_id },
                 },
-            },
-            Duration::from_secs(2),
-        );
+                Duration::from_secs(2),
+            );
+            self.next_request += 1;
+        }
     }
 }

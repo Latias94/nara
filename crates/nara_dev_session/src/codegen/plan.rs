@@ -1,5 +1,5 @@
 use super::{CodegenError, CodegenProvenance, digest, optional};
-use nara_cook::project::AuthoringSession;
+use nara_cook::{project::AuthoringSession, schema::SCHEMA_CACHE_PATH};
 use nara_core::{fs::SafeDir, vfs::read_stream_bounded};
 use serde_json::Value;
 use std::{collections::BTreeSet, io, path::Path};
@@ -18,14 +18,14 @@ fn canonical_digest(mut value: Value) -> Result<String, CodegenError> {
 }
 
 fn schema_digest(root: &SafeDir) -> Result<String, CodegenError> {
-    if let Some(dir) = optional(root.open_dir(".nara"))? {
-        // The editor's existing Schema producer uses an underscore in the cache name.
-        for name in ["schema-cache.json", "schema_cache.json"] {
-            if let Some(file) = optional(dir.open_file(name))? {
-                let bytes = read_stream_bounded(file, 8 * 1024 * 1024)?;
-                return canonical_digest(serde_json::from_slice(&bytes)?);
-            }
-        }
+    let (folder, name) = SCHEMA_CACHE_PATH
+        .split_once('/')
+        .expect("project schema cache path");
+    if let Some(dir) = optional(root.open_dir(folder))?
+        && let Some(file) = optional(dir.open_file(name))?
+    {
+        let bytes = read_stream_bounded(file, 8 * 1024 * 1024)?;
+        return canonical_digest(serde_json::from_slice(&bytes)?);
     }
     Ok(String::new())
 }
@@ -77,8 +77,8 @@ pub(super) fn build(project: &Path, root: &SafeDir) -> Result<Plan, CodegenError
     if !scan.database.is_empty() {
         assets.push_str(
             r#"
-const fn asset_id(uuid: ::uuid::Uuid) -> ::nara::core::AssetId {
-    match ::nara::core::AssetId::try_from_uuid(uuid) {
+const fn asset_id(bytes: [u8; 16]) -> ::nara::core::AssetId {
+    match ::nara::core::AssetId::try_from_bytes(bytes) {
         Ok(id) => id,
         Err(_) => panic!("nil asset UUID"),
     }
@@ -95,9 +95,14 @@ const fn asset_id(uuid: ::uuid::Uuid) -> ::nara::core::AssetId {
         let id = record.stable_id();
         inventory.push((path, id.to_string(), record.meta().map(|m| m.importer())));
         let name = identifier(path, &mut used);
+        let bytes = id
+            .as_uuid()
+            .as_bytes()
+            .map(|byte| format!("0x{byte:02x}"))
+            .join(", ");
         assets.push_str(&format!(
             "pub const {name}_PATH: &str = {path:?};\n\
-             pub const {name}_ID: ::nara::core::AssetId = asset_id(::uuid::uuid!(\"{id}\"));\n"
+             pub const {name}_ID: ::nara::core::AssetId = asset_id([{bytes}]); // {id}\n"
         ));
     }
     let mut provenance = CodegenProvenance {

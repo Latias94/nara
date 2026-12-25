@@ -50,7 +50,7 @@ impl AuthoringEditorState {
         }
     }
 
-    fn conflicts(&self, path: &str, key: &str, out: &mut Vec<AuthoringConflictWire>) {
+    fn conflicts(&self, path: &str, keys: &[String; 2], out: &mut Vec<AuthoringConflictWire>) {
         let mut add = |kind, document_id, detail| {
             out.push(AuthoringConflictWire {
                 path: path.into(),
@@ -59,64 +59,106 @@ impl AuthoringEditorState {
                 detail,
             })
         };
-        let companion = key
-            .strip_suffix(".meta")
-            .map_or_else(|| format!("{key}.meta"), str::to_owned);
-        for candidate in [key, &companion] {
-            if let Some(edits) = self.asset_edits.get(candidate) {
+        for key in keys {
+            if let Some(edits) = self.asset_edits.get(key) {
                 for &kind in edits {
-                    add(kind, None, format!("Asset inspector for {candidate}"));
+                    add(kind, None, format!("Asset inspector for {key}"));
                 }
             }
-            if let Some(&id) = self.dirty_tabs.get(candidate) {
+            if let Some(&id) = self.dirty_tabs.get(key) {
                 add(
                     Kind::DirtyTab,
                     Some(id),
-                    format!("Unsaved changes in {candidate}"),
+                    format!("Unsaved changes in {key}"),
                 );
             }
-            if let Some((id, fields)) = self.inspector_drafts.get(candidate) {
+            if let Some((id, fields)) = self.inspector_drafts.get(key) {
                 for field in fields {
                     add(Kind::InspectorDraft, Some(*id), field.clone());
                 }
             }
-            if let Some(&(id, depth)) = self.undo_history.get(candidate) {
+            if let Some(&(id, depth)) = self.undo_history.get(key) {
                 add(
                     Kind::UndoHistoryConflict,
                     Some(id),
                     format!("{depth} undo/redo steps"),
                 );
             }
-        }
-        if key.starts_with("src/generated/")
-            && key.ends_with(".rs")
-            && (self.generated_inputs_dirty
-                || !self.dirty_tabs.is_empty()
-                || !self.inspector_drafts.is_empty()
-                || self.generated_source_open.contains(key))
-        {
-            add(
-                Kind::GeneratedSourceOpen,
-                self.dirty_tabs.get(key).copied(),
-                "Generated source is open or its inputs have pending edits".into(),
-            );
+            if key.starts_with("src/generated/")
+                && key.ends_with(".rs")
+                && (self.generated_inputs_dirty
+                    || !self.dirty_tabs.is_empty()
+                    || !self.inspector_drafts.is_empty()
+                    || self.generated_source_open.contains(key))
+            {
+                add(
+                    Kind::GeneratedSourceOpen,
+                    self.dirty_tabs.get(key).copied(),
+                    "Generated source is open or its inputs have pending edits".into(),
+                );
+            }
         }
     }
 }
 
+const MAX_CLIENT_ID_BYTES: usize = 128;
+const MAX_ACTIVE_LEASES: usize = 128;
+const MAX_TOTAL_LEASED_PATHS: usize = 2048;
+
+fn conflict_keys(path: &str) -> [String; 2] {
+    let key = path.to_lowercase();
+    let companion = key
+        .strip_suffix(".meta")
+        .map_or_else(|| format!("{key}.meta"), str::to_owned);
+    [key, companion]
+}
+
 struct Lease {
-    client_id: String,
     paths: BTreeSet<String>,
     expires_at: Instant,
 }
 
 #[derive(Default)]
-pub(super) struct AuthoringLeaseStore(BTreeMap<String, Lease>);
+pub(super) struct AuthoringLeaseStore {
+    leases: BTreeMap<String, Lease>,
+    by_path: BTreeMap<String, String>,
+    deadlines: BTreeSet<(Instant, String)>,
+}
 
 impl AuthoringLeaseStore {
+    fn remove(&mut self, id: &str) -> bool {
+        let Some(lease) = self.leases.remove(id) else {
+            return false;
+        };
+        self.deadlines.remove(&(lease.expires_at, id.to_owned()));
+        for path in lease.paths {
+            self.by_path.remove(&path);
+        }
+        true
+    }
+
     fn evict_expired(&mut self) {
         let now = Instant::now();
-        self.0.retain(|_, lease| lease.expires_at > now);
+        while let Some((deadline, id)) = self.deadlines.first()
+            && *deadline <= now
+        {
+            let id = id.clone();
+            self.remove(&id);
+        }
+    }
+
+    fn overlaps(&self, keys: &[String; 2]) -> bool {
+        keys.iter().any(|key| self.by_path.contains_key(key))
+    }
+
+    pub(super) fn is_empty(&mut self) -> bool {
+        self.evict_expired();
+        self.leases.is_empty()
+    }
+
+    pub(super) fn has_active_write_lease(&mut self, path: &str) -> bool {
+        self.evict_expired();
+        self.overlaps(&conflict_keys(path))
     }
 
     pub(super) fn acquire(
@@ -127,13 +169,14 @@ impl AuthoringLeaseStore {
         ttl_ms: u64,
     ) -> Result<Response, EditorIpcError> {
         if client_id.trim().is_empty()
+            || client_id.len() > MAX_CLIENT_ID_BYTES
             || !(1..=MAX_AUTHORING_LEASE_PATHS).contains(&paths.len())
             || paths.iter().any(|path| VfsPath::new(path).is_err())
         {
             return Err(EditorIpcError::new(
                 EditorIpcErrorCode::InvalidRequest,
                 format!(
-                    "Expected a client ID and 1..={MAX_AUTHORING_LEASE_PATHS} portable project-relative paths"
+                    "Expected a client ID of at most {MAX_CLIENT_ID_BYTES} bytes and 1..={MAX_AUTHORING_LEASE_PATHS} portable project-relative paths"
                 ),
             ));
         }
@@ -143,20 +186,17 @@ impl AuthoringLeaseStore {
         let mut conflicts = Vec::new();
         let mut keys = BTreeSet::new();
         for path in &paths {
-            let key = path.to_lowercase();
-            state.conflicts(path, &key, &mut conflicts);
-            if self
-                .0
-                .values()
-                .any(|lease| lease.client_id != client_id && lease.paths.contains(&key))
-            {
+            let candidates = conflict_keys(path);
+            state.conflicts(path, &candidates, &mut conflicts);
+            if self.overlaps(&candidates) {
                 conflicts.push(AuthoringConflictWire {
                     path: path.clone(),
                     kind: Kind::ActiveWriteLease,
                     document_id: None,
-                    detail: "Another client holds a write lease".into(),
+                    detail: "An active write lease covers this path".into(),
                 });
             }
+            let [key, _] = candidates;
             keys.insert(key);
         }
         if !conflicts.is_empty() {
@@ -171,16 +211,28 @@ impl AuthoringLeaseStore {
             conflicts.dedup();
             return Ok(Response::AuthoringLeaseDenied { conflicts });
         }
+        if self.leases.len() >= MAX_ACTIVE_LEASES
+            || self.by_path.len() + keys.len() > MAX_TOTAL_LEASED_PATHS
+        {
+            return Err(EditorIpcError::new(
+                EditorIpcErrorCode::InvalidRequest,
+                "Authoring write lease capacity reached",
+            ));
+        }
         let expires_in_ms = ttl_ms.clamp(1, MAX_AUTHORING_LEASE_TTL_MS);
         let lease_id = try_uuid_v7()
             .map_err(|e| EditorIpcError::new(EditorIpcErrorCode::Internal, e.to_string()))?
             .to_string();
-        self.0.insert(
+        let expires_at = Instant::now() + Duration::from_millis(expires_in_ms);
+        for key in &keys {
+            self.by_path.insert(key.clone(), lease_id.clone());
+        }
+        self.deadlines.insert((expires_at, lease_id.clone()));
+        self.leases.insert(
             lease_id.clone(),
             Lease {
-                client_id,
                 paths: keys,
-                expires_at: Instant::now() + Duration::from_millis(expires_in_ms),
+                expires_at,
             },
         );
         Ok(Response::AuthoringLeaseGranted {
@@ -192,7 +244,7 @@ impl AuthoringLeaseStore {
     pub(super) fn release(&mut self, lease_id: String) -> Response {
         self.evict_expired();
         Response::AuthoringLeaseReleased {
-            released: self.0.remove(&lease_id).is_some(),
+            released: self.remove(&lease_id),
             lease_id,
         }
     }

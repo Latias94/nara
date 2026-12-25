@@ -179,6 +179,11 @@ impl InspectorPanel {
     }
 
     fn submit(&mut self, store: &mut DataStore, ws: &mut Workspace, keys: Vec<DraftKey>) -> bool {
+        if let Err(error) = ws.check_document_write(ws.active_tab().id) {
+            set_str(store, "nara.inspector.notice", error.to_string());
+            ws.warn(error.to_string());
+            return false;
+        }
         let mut commands = Vec::new();
         for key in &keys {
             let Some(draft) = self.pending_drafts.get(key) else {

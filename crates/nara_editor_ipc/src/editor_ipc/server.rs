@@ -66,14 +66,28 @@ impl EditorControlServer {
     /// Drains available requests without waiting on a socket or on the Play channel. The host
     /// continues polling its own Play session and passes the current session on each editor tick.
     pub fn poll(&mut self, workspace: &mut ProposalWorkspace, play: Option<&mut PlayModeSession>) {
-        self.poll_with_authoring_state(workspace, play, &AuthoringEditorState::default());
+        self.poll_inner(workspace, play, None);
+    }
+
+    /// Check a project-relative path and its companion before a local write.
+    pub fn has_active_write_lease(&mut self, path: &str) -> bool {
+        self.authoring_leases.has_active_write_lease(path)
     }
 
     pub fn poll_with_authoring_state(
         &mut self,
         workspace: &mut ProposalWorkspace,
-        mut play: Option<&mut PlayModeSession>,
+        play: Option<&mut PlayModeSession>,
         authoring_state: &AuthoringEditorState,
+    ) {
+        self.poll_inner(workspace, play, Some(authoring_state))
+    }
+
+    fn poll_inner(
+        &mut self,
+        workspace: &mut ProposalWorkspace,
+        mut play: Option<&mut PlayModeSession>,
+        authoring_state: Option<&AuthoringEditorState>,
     ) {
         self.service.poll(play.as_deref_mut());
         let boot_epoch = self.endpoint().boot_epoch;
@@ -189,16 +203,36 @@ impl EditorControlInbox {
     pub fn poll(
         &self,
         workspace: &mut ProposalWorkspace,
-        mut forward: impl FnMut(EditorPlayRequest),
+        forward: impl FnMut(EditorPlayRequest),
     ) -> bool {
-        self.poll_with_authoring_state(workspace, &mut forward, &AuthoringEditorState::default())
+        self.poll_inner(workspace, forward, None)
+    }
+
+    /// Check a project-relative path and its companion before a local write.
+    pub fn has_active_write_lease(&self, path: &str) -> bool {
+        self.authoring_leases
+            .borrow_mut()
+            .has_active_write_lease(path)
+    }
+
+    pub fn has_active_write_leases(&self) -> bool {
+        !self.authoring_leases.borrow_mut().is_empty()
     }
 
     pub fn poll_with_authoring_state(
         &self,
         workspace: &mut ProposalWorkspace,
-        mut forward: impl FnMut(EditorPlayRequest),
+        forward: impl FnMut(EditorPlayRequest),
         authoring_state: &AuthoringEditorState,
+    ) -> bool {
+        self.poll_inner(workspace, forward, Some(authoring_state))
+    }
+
+    fn poll_inner(
+        &self,
+        workspace: &mut ProposalWorkspace,
+        mut forward: impl FnMut(EditorPlayRequest),
+        authoring_state: Option<&AuthoringEditorState>,
     ) -> bool {
         let mut changed = false;
         for batch in self
@@ -263,7 +297,7 @@ fn dispatch(
     batch: Batch,
     mut forward: impl FnMut(EditorPlayRequest),
     authoring_leases: &mut AuthoringLeaseStore,
-    authoring_state: &AuthoringEditorState,
+    authoring_state: Option<&AuthoringEditorState>,
 ) {
     let _ = workspace.poll_gizmo_lease();
     for (envelope, reply) in batch {
@@ -303,6 +337,13 @@ fn dispatch(
                 paths,
                 ttl_ms,
             } => {
+                let Some(authoring_state) = authoring_state else {
+                    reply.send(EditorIpcError::new(
+                        EditorIpcErrorCode::InvalidRequest,
+                        "Authoring write-lease arbitration requires an editor authoring state snapshot",
+                    ).into_response());
+                    continue;
+                };
                 let response = authoring_leases
                     .acquire(authoring_state, client_id, paths, ttl_ms)
                     .unwrap_or_else(|error| error.into_response());

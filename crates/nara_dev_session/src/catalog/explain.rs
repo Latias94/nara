@@ -40,6 +40,22 @@ const GUIDES: &[Guide] = &[
         GAME,
     ),
     Guide(
+        "nara.assets.rename_detected",
+        "Asset rename detected",
+        "A file at a new path matches the cached bytes of a missing asset.",
+        "Check references to the previous path. Use nara asset mv to move assets with their sidecars.",
+        "nara asset mv --help",
+        TOOLS,
+    ),
+    Guide(
+        "nara.asset.pending_transaction",
+        "Interrupted asset transaction",
+        "A previous authoring transaction still needs recovery.",
+        "Run nara asset recover before retrying the write.",
+        "nara asset recover --help",
+        TOOLS,
+    ),
+    Guide(
         "nara.assets.invalid_sidecar",
         "Invalid metadata",
         "The asset sidecar failed to parse or validate.",
@@ -376,4 +392,15 @@ pub fn explain_code(code: &str) -> Option<ExplainEntry> {
 /// All canonical codes, including the wildcard for compiler-owned Fret diagnostics.
 pub fn all_explain_codes() -> Vec<ExplainEntry> {
     GUIDES.iter().map(|g| g.entry(g.0)).collect()
+}
+
+#[test]
+fn asset_diagnostics_have_exact_remedies() {
+    for (code, remedy) in [
+        ("nara.assets.rename_detected", "nara asset mv"),
+        ("nara.asset.pending_transaction", "nara asset recover"),
+        ("nara.assets.duplicate_asset_id", "UUID"),
+    ] {
+        assert!(explain_code(code).unwrap().fix.contains(remedy));
+    }
 }

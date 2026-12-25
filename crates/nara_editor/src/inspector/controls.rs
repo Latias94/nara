@@ -300,7 +300,10 @@ impl InspectorPanel {
         index: usize,
         edits: &[(&str, &EditMode)],
     ) -> ControlResult {
-        let result = self.apply_control(store, workspace, index, edits);
+        let result = match workspace.check_document_write(workspace.active_tab().id) {
+            Ok(()) => self.apply_control(store, workspace, index, edits),
+            Err(error) => ControlResult::Rejected(error.to_string()),
+        };
         match &result {
             ControlResult::Accepted { .. } => set_str(store, "nara.inspector.notice", ""),
             ControlResult::Rejected(message) => set_str(store, "nara.inspector.notice", message),

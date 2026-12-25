@@ -103,6 +103,13 @@ impl InspectorPanel {
             state.revision = 0;
             return;
         };
+        if action == "apply"
+            && let Err(error) = ws.check_asset_write(draft.path())
+        {
+            state.error = error.to_string();
+            ws.warn(&state.error);
+            return;
+        }
         match action {
             "apply" => match draft.apply() {
                 Ok(()) => {
