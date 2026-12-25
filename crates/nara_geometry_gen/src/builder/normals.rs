@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use nara_asset::model::{MeshAsset, MeshTopology};
+use nara_asset_formats::model::{MeshAsset, MeshTopology};
 use nara_core::Vec3;
 
 use super::spatial::TriangleIndex;
-use super::{Components, MeshBuilder3d, MeshBuilderError, default_aux, orthogonalize};
+use super::{Components, GeometryGenError, MeshBuilder3d, default_aux, orthogonal};
 
 /// Weighting used when averaging the normals in a connected smooth fan.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -29,30 +29,28 @@ impl MeshBuilder3d {
         &mut self,
         weighting: NormalWeighting3d,
         crease_angle: f32,
-    ) -> Result<&mut Self, MeshBuilderError> {
+    ) -> Result<&mut Self, GeometryGenError> {
         if !(0.0..=std::f32::consts::PI).contains(&crease_angle) {
-            return Err(MeshBuilderError::InvalidInput(
+            return Err(GeometryGenError::InvalidParameter(
                 "crease angle must be in [0, pi]",
             ));
         }
         self.validate_faces()?;
-        let position_key = |vertex: usize| {
-            self.vertices[vertex]
+        let position_key = |vertex: u32| {
+            self.vertices[vertex as usize]
                 .position
                 .to_array()
                 .map(|value| if value == 0.0 { 0 } else { value.to_bits() })
         };
         let mut edge_corners = BTreeMap::new();
-        let mut components = Components::new(self.faces.len() * 3);
-        let mut normals = Vec::with_capacity(self.faces.len());
-        for (face_id, face) in self.faces.iter().enumerate() {
-            let [first, second, third] = self.positions(face).map(Vec3::as_dvec3);
+        let mut components = Components::new(self.indices.len());
+        let mut normals = Vec::with_capacity(self.face_groups.len());
+        for (face_id, face) in self.indices.as_chunks::<3>().0.iter().enumerate() {
+            let [first, second, third] =
+                face.map(|i| self.vertices[i as usize].position.as_dvec3());
             normals.push((second - first).cross(third - first));
             for (start, end) in [(0, 1), (1, 2), (2, 0)] {
-                let keys = [
-                    position_key(face.vertices[start]),
-                    position_key(face.vertices[end]),
-                ];
+                let keys = [position_key(face[start]), position_key(face[end])];
                 let corners = [face_id * 3 + start, face_id * 3 + end];
                 if keys[0] < keys[1] {
                     edge_corners
@@ -80,9 +78,9 @@ impl MeshBuilder3d {
                 components.join(first[1], second[1]);
             }
         }
-        let mut sums = vec![Vec3::ZERO.as_dvec3(); self.faces.len() * 3];
-        for (face_id, face) in self.faces.iter().enumerate() {
-            let positions = self.positions(face).map(Vec3::as_dvec3);
+        let mut sums = vec![Vec3::ZERO.as_dvec3(); self.indices.len()];
+        for (face_id, face) in self.indices.as_chunks::<3>().0.iter().enumerate() {
+            let positions = face.map(|i| self.vertices[i as usize].position.as_dvec3());
             let area_normal = normals[face_id];
             for corner in 0..3 {
                 let contribution = match weighting {
@@ -97,70 +95,15 @@ impl MeshBuilder3d {
                 sums[components.root(face_id * 3 + corner)] += contribution;
             }
         }
-        let mut vertices = Vec::new();
-        let mut copies = BTreeMap::new();
-        for (face_id, face) in self.faces.iter_mut().enumerate() {
-            for (corner, source) in face.vertices.iter_mut().enumerate() {
-                let root = components.root(face_id * 3 + corner);
-                *source = *copies.entry((*source, root)).or_insert_with(|| {
-                    let mut vertex = self.vertices[*source];
-                    vertex.normal = sums[root]
-                        .try_normalize()
-                        .unwrap_or_else(|| normals[root / 3].normalize())
-                        .as_vec3();
-                    if let Some(aux) = &mut vertex.aux {
-                        aux.geo_normal = vertex.normal.to_array();
-                    }
-                    let index = vertices.len();
-                    vertices.push(vertex);
-                    index
-                });
-            }
+        let roots = self.split_by_component((0..self.indices.len()).map(|i| components.root(i)))?;
+        for (vertex, root) in self.vertices.iter_mut().zip(roots) {
+            vertex.normal = sums[root]
+                .try_normalize()
+                .unwrap_or_else(|| normals[root / 3].normalize())
+                .as_vec3();
         }
-        self.vertices = vertices;
+        self.sync_geometric_normals();
         Ok(self.generate_tangents())
-    }
-
-    /// Generates an orthogonal UV0 tangent frame, splitting vertices on mirrored UV islands.
-    /// Vertices without a usable UV gradient get a deterministic geometric fallback.
-    pub fn generate_tangents(&mut self) -> &mut Self {
-        let mut orientation = vec![0i8; self.vertices.len()];
-        let mut mirrored = BTreeMap::new();
-        let mut tangents = vec![[Vec3::ZERO.as_dvec3(); 2]; self.vertices.len()];
-        for face in &mut self.faces {
-            let [first, second, third] = face.vertices.map(|index| self.vertices[index]);
-            let uv_ab = second.uv.as_dvec2() - first.uv.as_dvec2();
-            let uv_ac = third.uv.as_dvec2() - first.uv.as_dvec2();
-            let determinant = uv_ab.perp_dot(uv_ac);
-            if determinant == 0.0 {
-                continue;
-            }
-            let sign = if determinant > 0.0 { 1 } else { -1 };
-            let ab = second.position.as_dvec3() - first.position.as_dvec3();
-            let ac = third.position.as_dvec3() - first.position.as_dvec3();
-            let tangent = ((ab * uv_ac.y - ac * uv_ab.y) / determinant).normalize_or_zero();
-            let bitangent = ((ac * uv_ab.x - ab * uv_ac.x) / determinant).normalize_or_zero();
-            for index in &mut face.vertices {
-                if orientation[*index] == 0 {
-                    orientation[*index] = sign;
-                } else if orientation[*index] != sign {
-                    *index = *mirrored.entry(*index).or_insert_with(|| {
-                        let copy = self.vertices.len();
-                        self.vertices.push(self.vertices[*index]);
-                        tangents.push([Vec3::ZERO.as_dvec3(); 2]);
-                        copy
-                    });
-                }
-                tangents[*index][0] += tangent;
-                tangents[*index][1] += bitangent;
-            }
-        }
-        for (vertex, [tangent, bitangent]) in self.vertices.iter_mut().zip(tangents) {
-            let tangent = orthogonalize(vertex.normal, tangent.normalize_or_zero().as_vec3());
-            let negative = vertex.normal.cross(tangent).as_dvec3().dot(bitangent) < 0.0;
-            vertex.tangent = tangent.extend(if negative { -1.0 } else { 1.0 });
-        }
-        self
     }
 
     /// Transfers smooth normals from overlapping proxy volumes in builder coordinates.
@@ -169,7 +112,7 @@ impl MeshBuilder3d {
         &mut self,
         proxies: &[EllipsoidNormalProxy3d],
         blend: f32,
-    ) -> Result<&mut Self, MeshBuilderError> {
+    ) -> Result<&mut Self, GeometryGenError> {
         let blend = checked_blend(blend)?;
         if proxies.is_empty()
             || proxies.iter().any(|proxy| {
@@ -178,7 +121,7 @@ impl MeshBuilder3d {
                     || proxy.radii.min_element() <= 0.0
             })
         {
-            return Err(MeshBuilderError::InvalidInput(
+            return Err(GeometryGenError::InvalidParameter(
                 "invalid ellipsoid normal proxies",
             ));
         }
@@ -207,10 +150,10 @@ impl MeshBuilder3d {
         &mut self,
         proxy: &MeshAsset,
         blend: f32,
-    ) -> Result<&mut Self, MeshBuilderError> {
+    ) -> Result<&mut Self, GeometryGenError> {
         let blend = checked_blend(blend)?;
         if proxy.topology() != MeshTopology::TriangleList {
-            return Err(MeshBuilderError::UnsupportedMesh);
+            return Err(GeometryGenError::UnsupportedMesh);
         }
         if blend == 0.0 {
             self.restore_geometric_normals();
@@ -228,7 +171,7 @@ impl MeshBuilder3d {
             })
             .collect::<Vec<_>>();
         if triangles.is_empty() {
-            return Err(MeshBuilderError::UnsupportedMesh);
+            return Err(GeometryGenError::UnsupportedMesh);
         }
         let spatial =
             TriangleIndex::new(triangles.iter().map(|(positions, _)| *positions).collect());
@@ -251,9 +194,12 @@ impl MeshBuilder3d {
     }
 
     fn restore_geometric_normals(&mut self) {
+        let Some(rows) = &self.aux else {
+            return;
+        };
         let mut changed = false;
-        for vertex in &mut self.vertices {
-            if let Some(aux) = vertex.aux {
+        for (vertex, row) in self.vertices.iter_mut().zip(rows) {
+            if let Some(aux) = row {
                 let normal = Vec3::from_array(aux.geo_normal);
                 changed |= vertex.normal != normal;
                 vertex.normal = normal;
@@ -265,8 +211,11 @@ impl MeshBuilder3d {
     }
 
     fn transfer(&mut self, blend: f32, mut proxy_normal: impl FnMut(Vec3) -> Vec3) {
-        for vertex in &mut self.vertices {
-            let aux = vertex.aux.get_or_insert_with(|| default_aux(vertex.normal));
+        let rows = self
+            .aux
+            .get_or_insert_with(|| vec![None; self.vertices.len()]);
+        for (vertex, row) in self.vertices.iter_mut().zip(rows) {
+            let aux = row.get_or_insert_with(|| default_aux(vertex.normal));
             let geometric = Vec3::from_array(aux.geo_normal).normalize_or(vertex.normal);
             let target = proxy_normal(vertex.position).normalize_or(geometric);
             let dot = geometric.dot(target).clamp(-1.0, 1.0);
@@ -275,7 +224,7 @@ impl MeshBuilder3d {
             } else if dot > 0.9999 {
                 geometric.lerp(target, blend).normalize_or(geometric)
             } else {
-                let along = orthogonalize(geometric, target);
+                let along = orthogonal(geometric, target);
                 let (sin, cos) = (dot.acos() * blend).sin_cos();
                 (geometric * cos + along * sin).normalize_or(geometric)
             };
@@ -285,25 +234,25 @@ impl MeshBuilder3d {
 
     pub(super) fn fill_missing_normals(&mut self) {
         let mut sums = vec![Vec3::ZERO.as_dvec3(); self.vertices.len()];
-        for face in &self.faces {
-            let [first, second, third] = self.positions(face).map(Vec3::as_dvec3);
+        for face in self.indices.as_chunks::<3>().0 {
+            let [first, second, third] =
+                face.map(|i| self.vertices[i as usize].position.as_dvec3());
             let normal = (second - first).cross(third - first);
-            for &index in &face.vertices {
-                sums[index] += normal;
+            for &index in face {
+                sums[index as usize] += normal;
             }
         }
         for (vertex, sum) in self.vertices.iter_mut().zip(sums) {
             vertex.normal = sum.try_normalize().map_or(Vec3::Y, |value| value.as_vec3());
-            vertex.tangent = vertex.normal.any_orthonormal_vector().extend(1.0);
         }
     }
 }
 
-fn checked_blend(blend: f32) -> Result<f32, MeshBuilderError> {
+fn checked_blend(blend: f32) -> Result<f32, GeometryGenError> {
     if blend.is_finite() {
         Ok(blend.clamp(0.0, 1.0))
     } else {
-        Err(MeshBuilderError::InvalidInput(
+        Err(GeometryGenError::InvalidParameter(
             "nonfinite normal transfer blend",
         ))
     }

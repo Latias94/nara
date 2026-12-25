@@ -42,4 +42,5 @@ serde = [
 ]
 
 [dev-dependencies]
+nara_geometry_gen.workspace = true
 nara_scene = { workspace = true, features = ["cook", "runtime"] }

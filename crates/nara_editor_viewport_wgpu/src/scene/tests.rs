@@ -630,7 +630,7 @@ fn model_reload_preserves_instances_and_reports_invalid_sources_without_losing_t
     let path = "assets/fixture.glb";
     let model = AssetProductRef::primary(asset_id(1));
     let write = |size| {
-        let mesh = nara_render_data::geometry::cuboid(size).unwrap();
+        let mesh = nara_geometry_gen::cuboid(size).unwrap();
         fs::write(
             root.join(path),
             export_mesh_to_glb(&mesh, &Default::default()).unwrap(),
@@ -862,7 +862,7 @@ fn external_material_and_texture_overrides_follow_reload_and_retirement() {
     let image = AssetProductRef::primary(asset_id(3));
     write_image(root, "assets/image.png", asset_id(3), PNG);
     let glb = export_mesh_to_glb(
-        &nara_render_data::geometry::cuboid(Vec3::ONE).unwrap(),
+        &nara_geometry_gen::cuboid(Vec3::ONE).unwrap(),
         &Default::default(),
     )
     .unwrap();
@@ -1007,7 +1007,7 @@ fn external_material_and_texture_overrides_follow_reload_and_retirement() {
     // A linked product can also come from a second model which is not instantiated.
     let external = nara_asset::model::named_material_product(asset_id(5), "Material").unwrap();
     let textured = export_mesh_to_glb(
-        &nara_render_data::geometry::cuboid(Vec3::ONE).unwrap(),
+        &nara_geometry_gen::cuboid(Vec3::ONE).unwrap(),
         &nara_asset::model::GlbExportMaterial {
             base_color_texture: Some(nara_asset::model::GlbExportTexture::Rgba8 {
                 width: 1,
@@ -1695,7 +1695,7 @@ fn model_embedded_light_and_camera_respect_enable_cameras_toggle() {
     let node_id = entity_id(421);
     let entity = entity_id(422);
 
-    let mesh = nara_render_data::geometry::cuboid(Vec3::ONE).unwrap();
+    let mesh = nara_geometry_gen::cuboid(Vec3::ONE).unwrap();
     let axes = ModelLocalAxes {
         right: Vec3::X,
         up: Vec3::Y,

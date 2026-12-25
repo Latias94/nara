@@ -1,12 +1,9 @@
 use nara_core::{Affine3A, Mat4, Vec3, camera::rh::proj::directx::perspective_infinite_reverse};
-use nara_render_data::{
-    geometry::sphere,
-    meshlet::{
-        CameraPathKind, CameraPathTelemetry, ClusterCullLaunchCriteria, CullingComparisonSample,
-        HlodLaunchCriteria, LaunchGateDecision, LaunchGateReason, MeshletBounds, MeshletData3d,
-        MeshletFrameInput, MeshletView, evaluate_cluster_cull_launch_gate,
-        evaluate_hlod_launch_gate,
-    },
+use nara_geometry_gen::sphere;
+use nara_render_data::meshlet::{
+    CameraPathKind, CameraPathTelemetry, ClusterCullLaunchCriteria, CullingComparisonSample,
+    HlodLaunchCriteria, LaunchGateDecision, LaunchGateReason, MeshletBounds, MeshletData3d,
+    MeshletFrameInput, MeshletView, evaluate_cluster_cull_launch_gate, evaluate_hlod_launch_gate,
 };
 use nara_scene::spatial::Frustum;
 

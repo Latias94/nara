@@ -294,7 +294,7 @@ fn render_shaded_fixture() {
     )
     .unwrap();
     let size = Vec3::new(2.0, 1.65, 0.8);
-    let mesh = nara_render_data::geometry::cuboid(size).unwrap();
+    let mesh = nara_geometry_gen::cuboid(size).unwrap();
     let bytes = export_mesh_to_glb(
         &mesh,
         &GlbExportMaterial {

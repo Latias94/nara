@@ -150,7 +150,7 @@ fn initial_async_model_load_frames_real_bounds_once() {
     doc.entities.push(row);
     let source = DirAssetSource::new(root.path()).unwrap();
     let load = |size| {
-        let mesh = nara_render_data::geometry::cuboid(Vec3::splat(size)).unwrap();
+        let mesh = nara_geometry_gen::cuboid(Vec3::splat(size)).unwrap();
         std::fs::write(
             dir.join("large.glb"),
             export_mesh_to_glb(&mesh, &Default::default()).unwrap(),

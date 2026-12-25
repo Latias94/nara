@@ -9,7 +9,6 @@ mod hydrology3d;
 mod lighting3d;
 mod material_animation;
 mod mesh2d;
-mod mesh_builder_3d;
 mod meshlet;
 mod multi_mesh_3d;
 mod multi_mesh_history;

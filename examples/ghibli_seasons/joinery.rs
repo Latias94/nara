@@ -7,7 +7,7 @@ use crate::{
     },
     world_layout::*,
 };
-use nara::{asset::model::MeshAuxVertex, prelude::*, render_data::MeshBuilder3d};
+use nara::{asset::model::MeshAuxVertex, prelude::*, render3d::geometry::MeshBuilder3d};
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Default)]

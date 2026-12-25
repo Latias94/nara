@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use nara_asset::model::{MeshAsset, MeshAttributes, MeshAuxVertex};
+use nara_asset_formats::model::{MeshAsset, MeshAttributes, MeshAuxVertex};
+use nara_core::spline::{CatmullRomKind, Spline3d};
 use nara_core::{Affine3A, Vec2, Vec3, Vec4};
-use nara_render_data::geometry::{
-    self, EllipsoidNormalProxy3d, MeshBuilder3d, MeshBuilderError, NormalWeighting3d,
+use nara_geometry_gen::{
+    self as geometry, EllipsoidNormalProxy3d, GeometryGenError, MeshBuilder3d, NormalWeighting3d,
 };
-use nara_scene::spline::{CatmullRomKind, Spline3d};
 
 #[test]
 fn primitives_and_tapered_sweeps_are_closed_with_outward_finite_normals() {
@@ -270,7 +270,7 @@ fn welding_preserves_material_normal_and_uv_seams_and_rejects_collapse() {
     let mut builder = MeshBuilder3d::from_mesh(&narrow).unwrap();
     assert!(matches!(
         builder.weld_vertices(0.01),
-        Err(MeshBuilderError::DegenerateTriangle(0))
+        Err(GeometryGenError::DegenerateTriangle(0))
     ));
     assert_eq!(builder.build().unwrap().positions(), narrow.positions());
 }

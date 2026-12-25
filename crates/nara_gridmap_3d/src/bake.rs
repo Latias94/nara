@@ -22,14 +22,9 @@ pub struct GridChunkMesh3d {
 }
 impl GridChunkMesh3d {
     /// Submesh group IDs index the accompanying slot table.
-    pub fn into_render_mesh(
-        self,
-    ) -> (
-        nara_render_data::geometry::BuiltMesh3d,
-        Vec<GridMaterialSlot>,
-    ) {
+    pub fn into_render_mesh(self) -> (nara_geometry_gen::BuiltMesh3d, Vec<GridMaterialSlot>) {
         (
-            nara_render_data::geometry::BuiltMesh3d {
+            nara_geometry_gen::BuiltMesh3d {
                 mesh: self.mesh,
                 material_groups: (0..self.slots.len() as u32).collect(),
             },

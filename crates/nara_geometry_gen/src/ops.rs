@@ -1,7 +1,7 @@
 //! Transactional mesh edits. Failed projections or deformations preserve the input.
 use crate::{
     Invalid, MeshBuilder3d, Result,
-    builder::{budget, face, unit},
+    builder::{budget, face, gather, unit},
     positive,
 };
 use nara_core::{Vec2, Vec3};
@@ -71,6 +71,9 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
                 }
                 output.push_triangle(base, base + 1, base + 2)?;
             }
+            output.face_groups.clone_from(&mesh.face_groups);
+            output.uv1 = gather(&mesh.uv1, &mesh.indices);
+            output.aux = gather(&mesh.aux, &mesh.indices);
             *mesh = output;
             Ok(())
         }
@@ -103,6 +106,7 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
             // Index each chart independently to avoid unused vertices. Only
             // vertices used on both sides of the seam need a second copy.
             let mut charts = vec![[None; 2]; mesh.vertices.len()];
+            let mut sources = Vec::new();
             let projected = std::mem::take(&mut output.vertices);
             for tri in output.indices.as_chunks_mut::<3>().0 {
                 let mut angles =
@@ -139,9 +143,12 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
                     if angle.is_some() {
                         *slot = Some(*index);
                     }
+                    sources.push(i as u32);
                     output.vertices.push(v);
                 }
             }
+            output.uv1 = gather(&mesh.uv1, &sources);
+            output.aux = gather(&mesh.aux, &sources);
             *mesh = output;
             Ok(())
         }
@@ -166,6 +173,9 @@ pub fn deform_positions(
         .collect();
     let mut output = MeshBuilder3d {
         indices: mesh.indices.clone(),
+        face_groups: mesh.face_groups.clone(),
+        uv1: mesh.uv1.clone(),
+        aux: mesh.aux.clone(),
         ..Default::default()
     };
     output.replace_vertices(vertices)?;

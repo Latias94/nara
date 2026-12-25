@@ -11,12 +11,12 @@ use nara_editor_core::{
     },
     viewport3d::ViewportProjection3D,
 };
+use nara_geometry_gen as geometry;
 use nara_render_3d::{
     GtaoSettings, Mesh3d, MsaaSamples, NotShadowCaster, NotShadowReceiver, Outline3d,
     OutlineSettings3d, ProceduralSky, RenderLayers, RenderQualityTier, ShadowConfig3d, Skybox,
     StandardMaterial,
 };
-use nara_render_data::geometry;
 use nara_scene::spatial::MorphWeights3d;
 use std::sync::Arc;
 

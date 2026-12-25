@@ -14,6 +14,7 @@ nara_asset = { workspace = true, features = ["runtime"], optional = true }
 nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_reflect = { workspace = true, features = ["runtime"], optional = true }
+nara_geometry_gen = { workspace = true, optional = true }
 nara_render_data = { workspace = true, features = ["runtime"], optional = true }
 nara_scene = { workspace = true, features = ["runtime"], optional = true }
 serde = { workspace = true, optional = true }
@@ -28,6 +29,7 @@ runtime = [
     "dep:nara_core",
     "dep:nara_ecs",
     "dep:nara_reflect",
+    "dep:nara_geometry_gen",
     "dep:nara_render_data",
     "dep:nara_scene",
     "dep:thiserror",

@@ -30,7 +30,6 @@ mod components2d;
 mod components3d;
 mod detail_layer;
 mod dirty_revision;
-pub mod geometry;
 mod gi3d;
 mod gpu_particle_playback;
 mod gpu_particles2d;
@@ -180,8 +179,7 @@ pub use visibility::{
 pub use visibility_scene::{VisibilityScene3d, VisibilityScratch3d, VisibilityView3d};
 pub mod prelude {
     pub use crate::{
-        DetailLayer3d, InkCreaseSettings3d, MeshBuilder3d, PainterlySettings3d, Pickable3d,
-        SurfaceMapping3d,
+        DetailLayer3d, InkCreaseSettings3d, PainterlySettings3d, Pickable3d, SurfaceMapping3d,
     };
     pub use nara_asset::AssetSlot;
     pub use nara_asset::model::{AuxVertexStream3d, MeshAuxVertex};
@@ -235,7 +233,6 @@ pub use particles::{
 pub use sprite::SpriteAnchor;
 pub use sprite3d_pick::{Sprite3dPickHit, Sprite3dPickQuad, Sprite3dPickSnapshot};
 mod global_shader_params;
-pub use geometry::MeshBuilder3d;
 pub use global_shader_params::GlobalShaderParams;
 pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
 pub use world3d::{

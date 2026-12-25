@@ -307,7 +307,7 @@ pub enum TreeGenerationError {
     #[error("invalid generated tree mesh: {0}")]
     Mesh(#[from] MeshAssetError),
     #[error(transparent)]
-    MeshBuilder(#[from] nara_render_data::geometry::MeshBuilderError),
+    MeshBuilder(#[from] nara_geometry_gen::GeometryGenError),
     #[error("invalid generated tree material: {0}")]
     Material(#[from] Material3dAssetError),
     #[error("invalid generated tree texture: {0}")]
@@ -745,7 +745,7 @@ impl ProceduralTree3d {
         let (bark2, canopy2) = build_lod(far)?;
         let (trunk, crown) = geometry::build(params, &skeleton, geometry::Detail::SHADOW)?;
         let crown_built = crown.build_with_material_groups()?;
-        let mut proxy = nara_render_data::geometry::MeshBuilder3d::new();
+        let mut proxy = nara_geometry_gen::MeshBuilder3d::new();
         proxy.add_mesh(&trunk, nara_core::Affine3A::IDENTITY, PART_BARK)?;
         proxy.add_mesh_groups(&crown_built.mesh, nara_core::Affine3A::IDENTITY, |slot| {
             crown_built.material_groups[slot]

@@ -368,10 +368,8 @@ fn automatic_bands_select_resident_products_for_independent_views_and_shadows() 
         AssetPlugin, AssetProductRef, AssetServer,
         model::{ModelAsset, ModelNode, ModelPrimitive, ModelPrimitiveLod},
     };
-    use nara_render_data::{
-        geometry::quad,
-        model_scene::{ModelScene3dPlugin, Render3dPrepStats},
-    };
+    use nara_geometry_gen::quad;
+    use nara_render_data::model_scene::{ModelScene3dPlugin, Render3dPrepStats};
     use nara_scene::{components::ModelScene3dSource, spatial::SpatialPlugin};
     use std::time::Duration;
     let mut app = App::new();

@@ -20,7 +20,7 @@ pub enum PreviewError {
         source: anyhow::Error,
     },
     #[error(transparent)]
-    Geometry(#[from] nara_render_data::geometry::MeshBuilderError),
+    Geometry(#[from] nara_geometry_gen::GeometryGenError),
     #[error("Unsupported image preview for {0}. Supported formats: PNG, KTX2.")]
     UnsupportedImage(String),
     #[error(transparent)]

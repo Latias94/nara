@@ -493,7 +493,7 @@ fn transparent_sprite_corner_still_picks_the_colocated_model() {
     let root = dir.path();
     let (mut doc, assets, mut scene) = fixture(root);
     let path = "assets/cube.glb";
-    let mesh = nara_render_data::geometry::cuboid(Vec3::splat(2.)).unwrap();
+    let mesh = nara_geometry_gen::cuboid(Vec3::splat(2.)).unwrap();
     fs::write(
         root.join(path),
         nara_asset::model::export_mesh_to_glb(&mesh, &Default::default()).unwrap(),

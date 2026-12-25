@@ -10,7 +10,7 @@ use crate::{
 use nara::{
     asset::AssetSlot,
     prelude::*,
-    render_data::{MeshBuilder3d, geometry::tapered_tube_along_spline},
+    render3d::geometry::{MeshBuilder3d, tapered_tube_along_spline},
 };
 use std::{
     f32::consts::{PI, TAU},

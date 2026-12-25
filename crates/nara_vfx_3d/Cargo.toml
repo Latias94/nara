@@ -35,6 +35,7 @@ wgpu = [
 ]
 
 [dev-dependencies]
+nara_geometry_gen.workspace = true
 nara_animation = { workspace = true, features = ["runtime", "skeletal-3d"] }
 nara_render_3d = { workspace = true, features = ["shader-reflect"] }
 naga.workspace = true

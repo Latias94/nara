@@ -1,8 +1,18 @@
 //! Indexed CCW triangles. Edges are smooth where vertices are shared.
-use crate::{Invalid, Result};
+mod atlas;
+mod compose;
+mod normals;
+mod primitives;
+mod spatial;
+
+use crate::{GeometryGenError, Invalid, MeshAuxVertex, Result};
 use glam::DVec3;
 use nara_asset_formats::model::{MeshAsset, MeshAttributes};
-use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
+use nara_core::{Mat4, Vec2, Vec3, Vec4};
+
+pub use compose::BuiltMesh3d;
+pub use normals::{EllipsoidNormalProxy3d, NormalWeighting3d};
+pub use primitives::{beveled_box, double_sided_card, ellipsoid};
 
 pub const MAX_VERTICES: usize = 1 << 20;
 pub const MAX_INDICES: usize = 6 * MAX_VERTICES;
@@ -27,10 +37,15 @@ impl From<(Vec3, Vec3, Vec2)> for Vertex3d {
     }
 }
 
+/// Composes procedural and imported static triangles with optional vertex streams.
 #[derive(Debug, Clone, Default)]
 pub struct MeshBuilder3d {
     pub(crate) vertices: Vec<Vertex3d>,
     pub(crate) indices: Vec<u32>,
+    // One entry per triangle. Procedural faces belong to group zero.
+    pub(crate) face_groups: Vec<u32>,
+    pub(crate) uv1: Option<Vec<Option<Vec2>>>,
+    pub(crate) aux: Option<Vec<Option<MeshAuxVertex>>>,
     pub(crate) tangents: Option<Vec<Vec4>>,
     // (representative, duplicate), ordered so a corner merges along U before V.
     pub(crate) seams: Vec<(u32, u32)>,
@@ -93,6 +108,10 @@ impl MeshBuilder3d {
         &self.indices
     }
 
+    pub fn face_groups(&self) -> &[u32] {
+        &self.face_groups
+    }
+
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
         let p = self.vertices.first()?.position;
         Some(self.vertices.iter().fold((p, p), |(lo, hi), v| {
@@ -122,6 +141,12 @@ impl MeshBuilder3d {
             color,
         });
         self.tangents = None;
+        if let Some(rows) = &mut self.uv1 {
+            rows.push(None);
+        }
+        if let Some(rows) = &mut self.aux {
+            rows.push(None);
+        }
         Ok(index as u32)
     }
 
@@ -138,6 +163,7 @@ impl MeshBuilder3d {
             face(self.triangle(tri))?;
         }
         self.indices.extend_from_slice(indices);
+        self.face_groups.resize(self.indices.len() / 3, 0);
         self.tangents = None;
         Ok(())
     }
@@ -173,18 +199,41 @@ impl MeshBuilder3d {
                 }
             }
         }
-        self.extend(grid);
-        Ok(())
+        self.extend(grid)
     }
 
-    fn extend(&mut self, other: Self) {
-        let base = self.vertices.len() as u32;
+    fn extend(&mut self, other: Self) -> Result<()> {
+        let base = self.vertices.len();
+        let added = other.vertices.len();
+        budget(base + added, self.indices.len() + other.indices.len())?;
+        if base == 0 {
+            *self = other;
+            return Ok(());
+        }
+        if added == 0 {
+            return Ok(());
+        }
+        self.vertices.try_reserve(added)?;
+        self.indices.try_reserve(other.indices.len())?;
+        self.face_groups.try_reserve(other.face_groups.len())?;
+        self.seams.try_reserve(other.seams.len())?;
+        append_rows(&mut self.uv1, other.uv1, base, added);
+        append_rows(&mut self.aux, other.aux, base, added);
+        self.tangents = match (self.tangents.take(), other.tangents) {
+            (Some(mut left), Some(right)) => {
+                left.extend(right);
+                Some(left)
+            }
+            _ => None,
+        };
+        let base = base as u32;
         self.seams
             .extend(other.seams.into_iter().map(|(i, j)| (i + base, j + base)));
         self.vertices.extend(other.vertices);
         self.indices
             .extend(other.indices.into_iter().map(|i| i + base));
-        self.tangents = None;
+        self.face_groups.extend(other.face_groups);
+        Ok(())
     }
 
     pub fn append_mesh(&mut self, other: &Self, transform: Mat4) -> Result<()> {
@@ -194,53 +243,90 @@ impl MeshBuilder3d {
         )?;
         let mut part = other.clone();
         part.transform(transform)?;
-        self.extend(part);
-        Ok(())
+        self.extend(part)
     }
 
     pub fn transform(&mut self, m: Mat4) -> Result<()> {
-        let linear = Mat3::from_mat4(m);
-        let det = linear.determinant();
-        if !m.is_finite() || m.row(3) != Vec4::W || !det.is_finite() || det == 0.0 {
+        let wide = m.as_dmat4();
+        let det = wide.determinant();
+        if !m.is_finite() || m.row(3) != Vec4::W || det == 0.0 {
             return Err(Invalid("expected an invertible affine transform"));
         }
-        let normals = linear.inverse().transpose();
+        if m == Mat4::IDENTITY {
+            return Ok(());
+        }
+        let normals = wide.inverse().transpose();
+        let normal = |n: Vec3| {
+            normals
+                .transform_vector3(n.as_dvec3())
+                .normalize()
+                .as_vec3()
+        };
         let mut vertices = self.vertices.clone();
         for v in &mut vertices {
-            v.position = m.transform_point3(v.position);
-            v.normal = unit(normals * v.normal)?;
+            v.position = wide.transform_point3(v.position.as_dvec3()).as_vec3();
+            v.normal = normal(v.normal);
         }
-        self.replace_vertices(vertices)?;
+        self.validate_vertices(&vertices)?;
+        self.vertices = vertices;
         if det < 0. {
             self.reverse_triangles();
+        }
+        if let Some(tangents) = &mut self.tangents {
+            for (t, v) in tangents.iter_mut().zip(&self.vertices) {
+                let direction = wide
+                    .transform_vector3(t.truncate().as_dvec3())
+                    .normalize()
+                    .as_vec3();
+                *t = orthogonal(v.normal, direction).extend(t.w * det.signum() as f32);
+            }
+        }
+        if let Some(rows) = &mut self.aux {
+            for row in rows.iter_mut().flatten() {
+                row.geo_normal = normal(Vec3::from_array(row.geo_normal)).to_array();
+            }
         }
         Ok(())
     }
 
     pub(crate) fn replace_vertices(&mut self, vertices: Vec<Vertex3d>) -> Result<()> {
-        if vertices
-            .iter()
-            .any(|v| !v.position.is_finite() || !v.uv.is_finite())
-        {
-            return Err(Invalid("non-finite vertex"));
-        }
-        for tri in self.indices.as_chunks::<3>().0 {
-            face([0, 1, 2].map(|i| vertices[tri[i] as usize]))?;
-        }
+        self.validate_vertices(&vertices)?;
         self.vertices = vertices;
         self.tangents = None;
         Ok(())
+    }
+
+    fn validate_vertices(&self, vertices: &[Vertex3d]) -> Result<()> {
+        if vertices
+            .iter()
+            .any(|v| !v.position.is_finite() || !v.normal.is_finite() || !v.uv.is_finite())
+        {
+            return Err(Invalid("non-finite vertex"));
+        }
+        validate_triangles(vertices, &self.indices)
+    }
+
+    fn validate_faces(&self) -> Result<()> {
+        if self.indices.is_empty() {
+            return Err(GeometryGenError::UnsupportedMesh);
+        }
+        validate_triangles(&self.vertices, &self.indices)
     }
 
     fn reverse_triangles(&mut self) {
         for tri in self.indices.as_chunks_mut::<3>().0 {
             tri.swap(1, 2);
         }
-        self.tangents = None;
     }
 
     pub fn flip_winding(&mut self) {
         self.reverse_triangles();
+        self.tangents = None;
+        if let Some(rows) = &mut self.aux {
+            for row in rows.iter_mut().flatten() {
+                row.geo_normal = row.geo_normal.map(|x| -x);
+            }
+        }
         for v in &mut self.vertices {
             v.normal = -v.normal;
         }
@@ -257,7 +343,10 @@ impl MeshBuilder3d {
         if vertices.is_empty() {
             return Err(Invalid("no triangles"));
         }
+        self.aux = gather(&self.aux, &self.indices);
+        self.uv1 = gather(&self.uv1, &self.indices);
         self.vertices = vertices;
+        self.sync_geometric_normals();
         self.seams.clear();
         self.indices = (0..self.vertices.len() as u32).collect();
         self.tangents = None;
@@ -282,8 +371,55 @@ impl MeshBuilder3d {
         for (v, n) in self.vertices.iter_mut().zip(sums) {
             v.normal = n.as_vec3();
         }
+        self.sync_geometric_normals();
         self.tangents = None;
         Ok(())
+    }
+
+    // Split each source vertex once per connected fan or chart. Keep seam links
+    // only between copies in the same component, in their original reduction order.
+    fn split_by_component(
+        &mut self,
+        components: impl Iterator<Item = usize>,
+    ) -> Result<Vec<usize>> {
+        let mut copies = std::collections::BTreeMap::new();
+        let mut sources = Vec::new();
+        let mut keys = Vec::new();
+        let mut indices = Vec::with_capacity(self.indices.len());
+        for (&id, key) in self.indices.iter().zip(components) {
+            let index = *copies.entry((id, key)).or_insert_with(|| {
+                sources.push(id);
+                keys.push(key);
+                (sources.len() - 1) as u32
+            });
+            indices.push(index);
+        }
+        budget(sources.len(), indices.len())?;
+        let mut seams = Vec::new();
+        for &(a, b) in &self.seams {
+            for (&(_, key), &first) in copies.range((a, 0)..=(a, usize::MAX)) {
+                if let Some(&second) = copies.get(&(b, key)) {
+                    seams.push((first, second));
+                }
+            }
+        }
+        self.vertices = sources.iter().map(|&i| self.vertices[i as usize]).collect();
+        self.tangents = gather(&self.tangents, &sources);
+        self.aux = gather(&self.aux, &sources);
+        self.uv1 = gather(&self.uv1, &sources);
+        self.indices = indices;
+        self.seams = seams;
+        Ok(keys)
+    }
+
+    fn sync_geometric_normals(&mut self) {
+        if let Some(rows) = &mut self.aux {
+            for (row, v) in rows.iter_mut().zip(&self.vertices) {
+                if let Some(row) = row {
+                    row.geo_normal = v.normal.to_array();
+                }
+            }
+        }
     }
 
     /// Split mirrored charts before averaging derivatives. Collapsed UV charts
@@ -316,7 +452,7 @@ impl MeshBuilder3d {
                 } else {
                     let next = if chart[1 - side].is_some() {
                         budget(sums.len() + 1, self.indices.len())?;
-                        splits.push(self.vertices[*index as usize]);
+                        splits.push(*index as usize);
                         sums.push((DVec3::ZERO, DVec3::ZERO));
                         (sums.len() - 1) as u32
                     } else {
@@ -349,7 +485,15 @@ impl MeshBuilder3d {
         for (i, j) in pairs().rev() {
             sums[j] = sums[i];
         }
-        self.vertices.extend(splits);
+        for i in splits {
+            self.vertices.push(self.vertices[i]);
+            if let Some(rows) = &mut self.uv1 {
+                rows.push(rows[i]);
+            }
+            if let Some(rows) = &mut self.aux {
+                rows.push(rows[i]);
+            }
+        }
         self.indices = indices;
         self.tangents = Some(
             self.vertices
@@ -368,27 +512,118 @@ impl MeshBuilder3d {
         Ok(())
     }
 
-    pub fn build(mut self) -> Result<MeshAsset> {
-        if self.tangents.is_none() {
-            self.recompute_tangents()?;
+    /// Regenerates tangent frames for chained edits. If a split exceeds the vertex
+    /// budget, build reports the error. Use recompute_tangents for immediate errors.
+    pub fn generate_tangents(&mut self) -> &mut Self {
+        if self.recompute_tangents().is_err() {
+            self.tangents = None;
         }
+        self
+    }
+
+    fn attributes(&mut self) -> MeshAttributes {
         let colors = self.vertices.iter().any(|v| v.color.is_some()).then(|| {
             self.vertices
                 .iter()
                 .map(|v| v.color.unwrap_or(Vec4::ONE))
                 .collect()
         });
-        let attributes = MeshAttributes {
+        MeshAttributes {
             normals: Some(self.vertices.iter().map(|v| v.normal).collect()),
             tex_coords_0: Some(self.vertices.iter().map(|v| v.uv).collect()),
-            tangents: self.tangents,
+            tangents: self.tangents.take(),
             colors,
+            tex_coords_1: self
+                .uv1
+                .take()
+                .map(|rows| rows.into_iter().map(Option::unwrap_or_default).collect()),
             ..Default::default()
-        };
+        }
+    }
+
+    pub fn build(mut self) -> Result<MeshAsset> {
+        if self.uv1.is_some()
+            || self.aux.is_some()
+            || self.face_groups.windows(2).any(|w| w[0] != w[1])
+        {
+            return self.build_with_material_groups().map(|built| built.mesh);
+        }
+        if self.tangents.is_none() {
+            self.recompute_tangents()?;
+        }
+        let attributes = self.attributes();
         Ok(MeshAsset::new(
             self.vertices.into_iter().map(|v| v.position).collect(),
             self.indices,
             attributes,
         )?)
     }
+}
+
+fn validate_triangles(vertices: &[Vertex3d], indices: &[u32]) -> Result<()> {
+    for (i, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
+        if face_cross(tri.map(|id| vertices[id as usize])) == DVec3::ZERO {
+            return Err(GeometryGenError::DegenerateTriangle(i));
+        }
+    }
+    Ok(())
+}
+
+fn append_rows<T>(
+    dest: &mut Option<Vec<Option<T>>>,
+    src: Option<Vec<Option<T>>>,
+    base: usize,
+    added: usize,
+) {
+    if let Some(rows) = src {
+        dest.get_or_insert_with(|| (0..base).map(|_| None).collect())
+            .extend(rows);
+    } else if let Some(rows) = dest {
+        rows.resize_with(base + added, || None);
+    }
+}
+
+pub(crate) fn gather<T: Copy>(rows: &Option<Vec<T>>, sources: &[u32]) -> Option<Vec<T>> {
+    rows.as_ref()
+        .map(|rows| sources.iter().map(|&i| rows[i as usize]).collect())
+}
+
+fn default_aux(normal: Vec3) -> MeshAuxVertex {
+    MeshAuxVertex {
+        geo_normal: normal.to_array(),
+        ..MeshAuxVertex::default()
+    }
+}
+
+struct Components(Vec<usize>);
+
+impl Components {
+    fn new(count: usize) -> Self {
+        Self((0..count).collect())
+    }
+
+    fn root(&mut self, mut index: usize) -> usize {
+        while self.0[index] != index {
+            self.0[index] = self.0[self.0[index]];
+            index = self.0[index];
+        }
+        index
+    }
+
+    fn join(&mut self, first: usize, second: usize) {
+        let (first, second) = (self.root(first), self.root(second));
+        self.0[first.max(second)] = first.min(second);
+    }
+}
+
+fn edges(vertices: [u32; 3]) -> impl Iterator<Item = (usize, usize)> {
+    [(0, 1), (1, 2), (2, 0)]
+        .into_iter()
+        .map(move |(start, end)| {
+            if vertices[start] < vertices[end] {
+                (start, end)
+            } else {
+                (end, start)
+            }
+        })
 }

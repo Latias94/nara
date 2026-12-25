@@ -8,6 +8,7 @@ use nara_asset::{
 };
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3, Vec4, camera::rh::view::look_at_mat4};
 use nara_ecs::Entity;
+use nara_geometry_gen::MeshBuilder3d;
 use nara_render_3d::{
     AmbientLight, Camera, CameraProjection, DirectionalLight, FeatureDescriptor, FeatureFlags,
     Mesh3d, MsaaSamples, RenderFeature3d, RenderFeature3dStage, StandardMaterial, ViewMetadata,
@@ -24,7 +25,7 @@ use nara_render_core::{
         post_process::HdrSettings,
     },
 };
-use nara_render_data::{RenderLayers, geometry::MeshBuilder3d};
+use nara_render_data::RenderLayers;
 use nara_render_host::write_rgba8_png;
 use nara_scene::{
     EnvironmentFrame3d, EnvironmentHistory3d, WorldOriginOffset3d, WorldWind3d,

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use nara_core::Vec2;
 
-use super::{Components, MeshBuilder3d, MeshBuilderError, edges};
+use super::{Components, GeometryGenError, MeshBuilder3d, edges};
 
 #[derive(Clone, Copy)]
 struct Chart {
@@ -24,25 +24,25 @@ impl MeshBuilder3d {
         &mut self,
         side: u32,
         padding: u32,
-    ) -> Result<&mut Self, MeshBuilderError> {
+    ) -> Result<&mut Self, GeometryGenError> {
         self.validate_faces()?;
         if !(1..=16_384).contains(&side) || padding > (side - 1) / 2 {
-            return Err(MeshBuilderError::InvalidInput(
+            return Err(GeometryGenError::InvalidParameter(
                 "invalid UV atlas size or padding",
             ));
         }
-        let mut islands = Components::new(self.faces.len());
+        let mut islands = Components::new(self.face_groups.len());
         let mut first_face = BTreeMap::new();
-        for (index, face) in self.faces.iter().enumerate() {
-            for (first, second) in edges(face.vertices) {
-                let edge = (face.group, face.vertices[first], face.vertices[second]);
+        for (index, face) in self.indices.as_chunks::<3>().0.iter().enumerate() {
+            for (first, second) in edges(*face) {
+                let edge = (self.face_groups[index], face[first], face[second]);
                 islands.join(*first_face.entry(edge).or_insert(index), index);
             }
         }
         let mut slots = BTreeMap::new();
         let mut charts = Vec::new();
-        let mut chart_ids = Vec::with_capacity(self.faces.len());
-        for (index, face) in self.faces.iter().enumerate() {
+        let mut chart_ids = Vec::with_capacity(self.face_groups.len());
+        for (index, face) in self.indices.as_chunks::<3>().0.iter().enumerate() {
             let slot = *slots.entry(islands.root(index)).or_insert_with(|| {
                 let slot = charts.len();
                 charts.push(Chart {
@@ -52,43 +52,33 @@ impl MeshBuilder3d {
                 slot
             });
             chart_ids.push(slot);
-            for vertex in face.vertices {
-                let uv = self.vertices[vertex].uv;
+            for &vertex in face {
+                let uv = self.vertices[vertex as usize].uv;
                 charts[slot].min = charts[slot].min.min(uv);
                 charts[slot].max = charts[slot].max.max(uv);
             }
         }
-        let placed = pack(&charts, side, padding).ok_or(MeshBuilderError::InvalidInput(
+        let placed = pack(&charts, side, padding).ok_or(GeometryGenError::InvalidParameter(
             "UV atlas is too small for the chart gutters",
         ))?;
-        let mut copies = BTreeMap::new();
-        let mut next = Vec::new();
-        let mut faces = self.faces.clone();
-        for (face, chart_id) in faces.iter_mut().zip(chart_ids) {
+        let keys = self.split_by_component(chart_ids.into_iter().flat_map(|id| [id; 3]))?;
+        let mut uv1 = Vec::with_capacity(keys.len());
+        for (vertex, chart_id) in self.vertices.iter().zip(keys) {
             let chart = charts[chart_id];
             let (origin, extent) = placed[chart_id];
-            for index in &mut face.vertices {
-                *index = *copies.entry((*index, chart_id)).or_insert_with(|| {
-                    let mut vertex = self.vertices[*index];
-                    let uv = (vertex.uv.as_dvec2() - chart.min.as_dvec2()).to_array();
-                    let source_extent = chart.extent();
-                    vertex.uv1 = Some(Vec2::from_array(std::array::from_fn(|axis| {
-                        let fraction = if source_extent[axis] > 0.0 {
-                            uv[axis] / source_extent[axis]
-                        } else {
-                            0.5
-                        };
-                        ((f64::from(origin[axis] + padding) + fraction * f64::from(extent[axis]))
-                            / f64::from(side)) as f32
-                    })));
-                    let slot = next.len();
-                    next.push(vertex);
-                    slot
-                });
-            }
+            let uv = (vertex.uv.as_dvec2() - chart.min.as_dvec2()).to_array();
+            let source_extent = chart.extent();
+            uv1.push(Some(Vec2::from_array(std::array::from_fn(|axis| {
+                let fraction = if source_extent[axis] > 0.0 {
+                    uv[axis] / source_extent[axis]
+                } else {
+                    0.5
+                };
+                ((f64::from(origin[axis] + padding) + fraction * f64::from(extent[axis]))
+                    / f64::from(side)) as f32
+            }))));
         }
-        self.vertices = next;
-        self.faces = faces;
+        self.uv1 = Some(uv1);
         Ok(self)
     }
 }

@@ -863,7 +863,7 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
         let key = AssetProductRef::primary(id);
-        let mesh = nara_render_data::geometry::cuboid(Vec3::splat(40.)).unwrap();
+        let mesh = nara_geometry_gen::cuboid(Vec3::splat(40.)).unwrap();
         let material = GlbExportMaterial {
             base_color_texture: Some(GlbExportTexture::Rgba8 {
                 width: 1,

@@ -1,7 +1,7 @@
 use nara_asset::model::{AuxVertexStream3d, MeshAuxVertex};
+use nara_geometry_gen::MeshBuilder3d;
 use nara_render_3d::{Material3dOptions, MaterialLayoutTier, MotionVectors3d, ShaderMaterial3d};
 use nara_render_core::gpu::mesh_asset::AuxVertex;
-use nara_render_data::MeshBuilder3d;
 
 use super::*;
 

@@ -39,6 +39,7 @@ uuid = { workspace = true, features = ["v4"] }
 wgpu.workspace = true
 
 [dev-dependencies]
+nara_geometry_gen.workspace = true
 nara_dev_protocol.workspace = true
 nara_ecs.workspace = true
 nara_project = { workspace = true, features = ["replay"] }

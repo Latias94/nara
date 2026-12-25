@@ -8,7 +8,7 @@ use nara_asset::{
 };
 use nara_core::{DeterministicRng, Vec2, Vec3, Vec4};
 
-use nara_render_data::geometry::{EllipsoidNormalProxy3d, MeshBuilder3d};
+use nara_geometry_gen::{EllipsoidNormalProxy3d, MeshBuilder3d};
 
 use super::{CANOPY_ALPHA_CUTOFF, TreeGenerationError, TreeParams, TreeSpecies3d, color_vec};
 

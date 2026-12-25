@@ -1,21 +1,21 @@
 use std::sync::Arc;
 
-use nara_asset::model::MeshAsset;
+use nara_asset_formats::model::MeshAsset;
 use nara_core::{Affine3A, Vec2, Vec3};
 
-use super::{MeshBuilder3d, MeshBuilderError};
-use crate::geometry::{self, MeshBuilder};
+use super::{GeometryGenError, MeshBuilder3d};
+use crate::stock::MeshBuilder;
 
 /// An ellipsoid centered on the origin with analytic normals and a wrapped UV seam.
 pub fn ellipsoid(
     radii: Vec3,
     sectors: u32,
     stacks: u32,
-) -> Result<Arc<MeshAsset>, MeshBuilderError> {
+) -> Result<Arc<MeshAsset>, GeometryGenError> {
     if !radii.is_finite() || radii.min_element() <= 0.0 {
-        return Err(MeshBuilderError::InvalidDimension("ellipsoid radii"));
+        return Err(GeometryGenError::InvalidDimension("ellipsoid radii"));
     }
-    let sphere = geometry::sphere(1.0, sectors, stacks)?;
+    let sphere = crate::sphere(1.0, sectors, stacks)?;
     let mut builder = MeshBuilder3d::new();
     builder.add_mesh(&sphere, Affine3A::from_scale(radii), 0)?;
     builder.build().map(Arc::new)
@@ -23,8 +23,8 @@ pub fn ellipsoid(
 
 /// An XY card with separate front and back normals. Merge multiple transformed cards to form a
 /// cluster, optionally setting its vertex cluster IDs and bend weights with `set_auxiliary`.
-pub fn double_sided_card(size: Vec2) -> Result<Arc<MeshAsset>, MeshBuilderError> {
-    let front = geometry::quad(size)?;
+pub fn double_sided_card(size: Vec2) -> Result<Arc<MeshAsset>, GeometryGenError> {
+    let front = crate::quad(size)?;
     let mut builder = MeshBuilder3d::from_mesh(&front)?;
     builder.add_mesh(&front, Affine3A::from_scale(Vec3::new(1.0, 1.0, -1.0)), 0)?;
     builder.build().map(Arc::new)
@@ -32,9 +32,9 @@ pub fn double_sided_card(size: Vec2) -> Result<Arc<MeshAsset>, MeshBuilderError>
 
 /// A closed box with flat face, edge chamfer, and corner facets. `bevel` is the cutback along
 /// each axis and must be smaller than every half extent. Zero produces an unbeveled box.
-pub fn beveled_box(size: Vec3, bevel: f32) -> Result<Arc<MeshAsset>, MeshBuilderError> {
+pub fn beveled_box(size: Vec3, bevel: f32) -> Result<Arc<MeshAsset>, GeometryGenError> {
     if bevel == 0.0 {
-        return geometry::cuboid(size);
+        return crate::cuboid(size);
     }
     let half = size * 0.5;
     let inset = half - Vec3::splat(bevel);
@@ -44,7 +44,7 @@ pub fn beveled_box(size: Vec3, bevel: f32) -> Result<Arc<MeshAsset>, MeshBuilder
         || inset.min_element() <= 0.0
         || !(inset.cmplt(half)).all()
     {
-        return Err(MeshBuilderError::InvalidDimension("box bevel"));
+        return Err(GeometryGenError::InvalidDimension("box bevel"));
     }
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
     let mut mesh = MeshBuilder::with_capacity(96, 132)?;

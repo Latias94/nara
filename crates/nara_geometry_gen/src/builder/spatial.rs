@@ -1,24 +1,30 @@
 use std::{collections::HashMap, ops::Range};
 
-use nara_core::Vec3;
+use nara_core::{Vec3, Vec4};
 
-use super::{MeshBuilder3d, MeshBuilderError};
+use super::{GeometryGenError, MeshBuilder3d, gather, validate_triangles};
 
 impl MeshBuilder3d {
     /// Welds nearby vertices only when all other streams and incident material groups agree.
     /// The lowest eligible source index wins. A weld that collapses a triangle is rejected
     /// without changing the builder.
-    pub fn weld_vertices(&mut self, tolerance: f32) -> Result<usize, MeshBuilderError> {
+    pub fn weld_vertices(&mut self, tolerance: f32) -> Result<usize, GeometryGenError> {
         if !tolerance.is_finite() || tolerance <= 0.0 {
-            return Err(MeshBuilderError::InvalidInput(
+            return Err(GeometryGenError::InvalidParameter(
                 "weld tolerance must be positive and finite",
             ));
         }
         let tolerance = f64::from(tolerance);
         let mut groups = vec![Vec::new(); self.vertices.len()];
-        for face in &self.faces {
-            for &vertex in &face.vertices {
-                groups[vertex].push(face.group);
+        for (face, &group) in self
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(&self.face_groups)
+        {
+            for &vertex in face {
+                groups[vertex as usize].push(group);
             }
         }
         for group in &mut groups {
@@ -28,11 +34,11 @@ impl MeshBuilder3d {
         let mut bins = HashMap::<[i64; 3], Vec<usize>>::new();
         let mut remap = Vec::with_capacity(self.vertices.len());
         let mut vertices = Vec::new();
-        let mut representatives = Vec::<usize>::new();
+        let mut representatives = Vec::<u32>::new();
         for (index, &vertex) in self.vertices.iter().enumerate() {
             let grid = (vertex.position.as_dvec3() / tolerance).floor();
             if grid.abs().max_element() >= (1i64 << 52) as f64 {
-                return Err(MeshBuilderError::InvalidInput(
+                return Err(GeometryGenError::InvalidParameter(
                     "weld tolerance is too small for mesh coordinates",
                 ));
             }
@@ -46,10 +52,22 @@ impl MeshBuilder3d {
                             .into_iter()
                             .flatten()
                         {
-                            let source = representatives[candidate];
+                            let source = representatives[candidate] as usize;
                             let other = self.vertices[source];
                             if best.is_none_or(|best| candidate < best)
                                 && groups[index] == groups[source]
+                                && self
+                                    .aux
+                                    .as_ref()
+                                    .is_none_or(|rows| rows[index] == rows[source])
+                                && self
+                                    .uv1
+                                    .as_ref()
+                                    .is_none_or(|rows| rows[index] == rows[source])
+                                && self
+                                    .tangents
+                                    .as_ref()
+                                    .is_none_or(|rows| rows[index] == rows[source])
                                 && vertex
                                     == (super::Vertex3d {
                                         position: vertex.position,
@@ -70,26 +88,27 @@ impl MeshBuilder3d {
             remap.push(best.unwrap_or_else(|| {
                 let slot = vertices.len();
                 vertices.push(vertex);
-                representatives.push(index);
+                representatives.push(index as u32);
                 bins.entry([cell_x, cell_y, cell_z]).or_default().push(slot);
                 slot
             }));
         }
         let removed = self.vertices.len() - vertices.len();
         if removed > 0 {
-            let next = Self {
-                vertices,
-                faces: self
-                    .faces
-                    .iter()
-                    .map(|face| super::Face {
-                        vertices: face.vertices.map(|vertex| remap[vertex]),
-                        ..*face
-                    })
-                    .collect(),
-            };
-            next.validate_faces()?;
-            *self = next;
+            let mapped = |i: u32| remap[i as usize] as u32;
+            let indices: Vec<_> = self.indices.iter().copied().map(mapped).collect();
+            validate_triangles(&vertices, &indices)?;
+            self.vertices = vertices;
+            self.indices = indices;
+            self.aux = gather(&self.aux, &representatives);
+            self.uv1 = gather(&self.uv1, &representatives);
+            self.tangents = gather(&self.tangents, &representatives);
+            self.seams = self
+                .seams
+                .iter()
+                .map(|&(a, b)| (mapped(a), mapped(b)))
+                .filter(|(a, b)| a != b)
+                .collect();
         }
         Ok(removed)
     }
@@ -97,20 +116,28 @@ impl MeshBuilder3d {
     /// Bakes local ambient visibility into linear vertex color alpha, leaving RGB untouched.
     /// Uses the strongest nearby occluder in the geometric normal's hemisphere, weighted
     /// by angle and distance. This is a deterministic proximity approximation, not a lightmap.
-    pub fn bake_vertex_ao(&mut self, radius: f32) -> Result<&mut Self, MeshBuilderError> {
+    pub fn bake_vertex_ao(&mut self, radius: f32) -> Result<&mut Self, GeometryGenError> {
         if !radius.is_finite() || radius <= 0.0 {
-            return Err(MeshBuilderError::InvalidInput(
+            return Err(GeometryGenError::InvalidParameter(
                 "AO radius must be positive and finite",
             ));
         }
         self.validate_faces()?;
-        let spatial =
-            TriangleIndex::new(self.faces.iter().map(|face| self.positions(face)).collect());
+        let spatial = TriangleIndex::new(
+            self.indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|face| face.map(|i| self.vertices[i as usize].position))
+                .collect(),
+        );
         let radius = f64::from(radius);
-        for vertex in &mut self.vertices {
+        for (i, vertex) in self.vertices.iter_mut().enumerate() {
             let point = vertex.position;
-            let normal = vertex
+            let normal = self
                 .aux
+                .as_ref()
+                .and_then(|rows| rows[i])
                 .map_or(vertex.normal, |aux| Vec3::from_array(aux.geo_normal))
                 .as_dvec3();
             let mut occlusion = 0.0f64;
@@ -129,7 +156,7 @@ impl MeshBuilder3d {
                     occlusion = occlusion.max(hemisphere * (1.0 - distance / radius).powi(2));
                 }
             });
-            vertex.color.w = (1.0 - occlusion) as f32;
+            vertex.color.get_or_insert(Vec4::ONE).w = (1.0 - occlusion) as f32;
         }
         Ok(self)
     }
