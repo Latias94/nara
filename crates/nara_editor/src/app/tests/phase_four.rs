@@ -21,6 +21,25 @@ fn compact_1280x720_keeps_scroll_lists_open_across_a_splitter_drag() {
                 .unwrap()
                 .contains(mode)
         );
+        // Flat projects collapse the empty folder tree by default (UI subtraction).
+        let ws = ui.app.workspace.as_ref().unwrap();
+        ui.app
+            .assets_panel
+            .sync_mode(&mut ui.assets.store, ws, true, ui.app.viewport.mode);
+        let probe =
+            SurfaceFrameInput::new(ui.assets.root, ViewportMetrics::new([800., 220.]), 1., 0.);
+        ui.assets
+            .step_with_app(ASSETS, probe, &mut ui.text, &mut ui.app)
+            .unwrap();
+        assert!(
+            find_key(&ui.assets, "assets-folders").is_err(),
+            "flat project should collapse the redundant folder sidebar by default"
+        );
+        // Once a subfolder exists, the folder tree expands and survives compact splitter drags.
+        std::fs::create_dir_all(project.path().join("assets/props")).unwrap();
+        let ws = ui.app.workspace.as_mut().unwrap();
+        ws.project.refresh_assets().unwrap();
+        ws.asset_files_changed(None);
         let ws = ui.app.workspace.as_ref().unwrap();
         ui.app
             .hierarchy_panel

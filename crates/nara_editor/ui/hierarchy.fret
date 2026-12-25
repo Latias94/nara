@@ -45,7 +45,7 @@ export component HierarchyPane() {
                 key: "hierarchy-search",
                 skin: SmallInputSkin,
                 value <=> hierarchy_query using .change,
-                placeholder: "Search hierarchy…",
+                placeholder: 100vw < 240dp ? "Search…" : "Search hierarchy…",
                 a11y_label: "Search hierarchy",
             )
             if !remote_active {

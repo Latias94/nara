@@ -604,6 +604,9 @@ impl EditorApp {
                     );
                 }
                 self.viewport.sync_animation(ws, &self.inspector_panel);
+                self.viewport
+                    .sync_flipbook_preview(ws, &self.inspector_panel);
+                self.viewport.tick_3d_flipbooks(input.delta_seconds);
                 self.viewport.tick_fly(input.delta_seconds);
                 let before = self.viewport.stats().rendered_frames;
                 rendered = self.viewport.render_if_needed(
@@ -780,6 +783,7 @@ impl EditorApp {
             || (id == ANIMATION && self.inspector_panel.timeline_playing())
             || id == SCENE
                 && (self.viewport.has_requested_frames()
+                    || self.viewport.has_active_3d_flipbooks()
                     || self.viewport.flying()
                     || self.pending_dialog.is_some()
                     || self.verify.as_ref().is_some_and(|v| !v.finished()))

@@ -20,12 +20,10 @@ export component WorkbenchOverlay() {
         MenuOverlay()
         if active_menu == 100u64 {
             stack(w: .fill, h: .fill, hit: .passthrough) {
-                col(key: "history-panel", anchor: .top_start,
+                col(key: "history-panel", skin: MenuPopupSkin, anchor: .top_start,
                     offset_x: popup_offset(menu_x * 1dp, history_width * 1dp, 100vw),
                     offset_y: header_height * 1dp, w: min(history_width * 1dp, 100vw),
-                    h: min(max(0dp, 100vh - header_height * 1dp), $Density.size.toolbar_height + min(340dp, len(history_rows) * $Density.size.row_height + 2 * $Density.size.popup_padding)),
-                    radius: $Studio.radius.lg, box_shadow: { blur: 16dp, offset_y: 6dp, color: $Studio.shadow.overlay },
-                    bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
+                    h: min(max(0dp, 100vh - header_height * 1dp), $Density.size.toolbar_height + min(340dp, len(history_rows) * $Density.size.row_height + 2 * $Density.size.popup_padding))) {
                     text("Undo history", pad: 8dp, font_weight: 600, color: $Studio.text.primary, font_size: $Studio.font.size_sm, selectable: false)
                     scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain) {
                         HistoryEntries()
@@ -262,12 +260,10 @@ component MenuOverlay() {
         for menu in editor_menus key menu.id {
             if active_menu == menu.id {
                 stack(w: .fill, h: .fill, hit: .passthrough) {
-                    col(key: "menu-panel", anchor: .top_start,
+                    col(key: "menu-panel", skin: MenuPopupSkin, anchor: .top_start,
                         offset_x: popup_offset(menu_x * 1dp, menu_width * 1dp, 100vw),
                         offset_y: header_height * 1dp, w: min(menu_width * 1dp, 100vw),
-                        h: min(len(menu.items) * $Density.size.row_height + 2 * $Density.size.popup_padding + 2px, max(0dp, 100vh - header_height * 1dp)),
-                        radius: $Studio.radius.lg, box_shadow: { blur: 16dp, offset_y: 6dp, color: $Studio.shadow.overlay },
-                        bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
+                        h: min(len(menu.items) * $Density.size.row_height + 2 * $Density.size.popup_padding + 2px, max(0dp, 100vh - header_height * 1dp))) {
                         scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain) {
                             col(w: .fill, h: .fit, pad: $Density.size.popup_padding) {
                                 for entry in menu.items key entry.id {

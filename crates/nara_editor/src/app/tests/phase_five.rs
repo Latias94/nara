@@ -57,10 +57,26 @@ fn mounted_import_rename_and_reference_checked_delete() {
         let settings = ImageImportSettings::from_meta(draft.meta()).unwrap();
         assert_eq!(settings.filter, ImageImportFilter::Linear);
         assert!(settings.mipmaps);
+        let original_id = draft.meta().id();
+        ui.asset_button("asset-duplicate");
+        assert_eq!(
+            ui.workspace().selected_asset.as_ref().map(VfsPath::as_str),
+            Some("phase-five-copy.png")
+        );
+        let copy_id = AssetImportDraft::load(root, "phase-five-copy.png")
+            .unwrap()
+            .meta()
+            .id();
+        assert_ne!(copy_id, original_id);
+        ui.asset_button("asset-delete");
+        ui.asset_button("asset-confirm");
+        assert!(!assets.join("phase-five-copy.png").exists());
+        assert!(!assets.join("phase-five-copy.png.meta").exists());
+        ui.workspace().selected_asset = Some(VfsPath::new("phase-five.png").unwrap());
         ui.asset_button("asset-rename");
         set_str(&mut ui.assets.store, "nara.assets.filename", "renamed.png");
         ui.asset_button("asset-confirm");
-        let id = draft.meta().id();
+        let id = original_id;
         assert_eq!(
             ui.workspace().project.asset_hint(id).unwrap().as_str(),
             "renamed.png"
