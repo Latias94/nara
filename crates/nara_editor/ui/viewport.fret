@@ -13,7 +13,7 @@ export component ScenePane() {
             if prefab_stage_active {
                 row(key: "prefab-stage-strip", skin: SubBarSkin, gap: 6dp, align_y: .center) {
                     text("Prefab Stage", font_weight: 600, font_size: $Studio.font.size_sm, color: $Studio.accent.text, selectable: false)
-                    text(prefab_stage_label, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+                    text(prefab_stage_label, w: 1fr, max_lines: 1, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
                     if prefab_stage_has_base {
                         button(key: "prefab-base", skin: ActionButtonSkin(), a11y_label: "Edit Base Prefab") {
                             on click => emit editor_menu_command(56u64)
@@ -38,7 +38,7 @@ export component ScenePane() {
             if scene_mode == "3D" && scene_game_camera {
                 row(key: "game-camera-parity-strip", skin: SubBarSkin, gap: 6dp, align_y: .center) {
                     text("Game Camera", font_weight: 600, font_size: $Studio.font.size_sm, color: $Studio.accent.text, selectable: false)
-                    text(scene_parity_summary, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+                    text(scene_parity_summary, w: 1fr, max_lines: 1, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
                 }
             }
             if brushing {
@@ -68,7 +68,7 @@ export component ScenePane() {
                         on click => emit editor_toolbar_command(109u64)
                         text("Erase", selectable: false)
                     }
-                    text(tile_hint, w: 1fr, pad_x: 5dp, truncate: true, font_numeric: .tabular, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+                    text(tile_hint, w: 1fr, pad_x: 5dp, max_lines: 1, truncate: true, font_numeric: .tabular, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
                 }
             }
 
@@ -94,7 +94,7 @@ component DocumentTabs() {
         for tab in editor_tabs key tab.id {
             button(skin: TabChipSkin(active: tab.active), a11y_label: tab.title) {
                 on click => emit editor_switch_tab(tab.id)
-                text(tab.dirty ? f"{tab.title} •" : tab.title, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
+                text(tab.dirty ? f"{tab.title} •" : tab.title, w: clamp(0dp, .fit, 180dp), max_lines: 1, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
             }
         }
     }

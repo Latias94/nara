@@ -5,7 +5,7 @@ action flipbook_edit(String) = "nara.flipbook.edit"
 
 component ImportSettings() {
     col(skin: DetailCardSkin) {
-        text(import_path, w: .fill, truncate: true, font_weight: 600, selectable: true)
+        text(import_path, w: .fill, max_lines: 1, truncate: true, font_weight: 600, selectable: true)
         text(import_identity, w: .fill, overflow_wrap: .anywhere, selectable: true,
             font_size: $Studio.font.size_sm, color: $Studio.text.secondary)
         row(w: .fill, align_y: .center) {
@@ -70,7 +70,7 @@ component ImportSettings() {
 component FlipbookDopeSheet() {
     col(skin: DetailCardSkin) {
         row(w: .fill, align_y: .center) {
-            text(flipbook_clip, w: 1fr, font_weight: 600, truncate: true, selectable: false)
+            text(flipbook_clip, w: 1fr, font_weight: 600, max_lines: 1, truncate: true, selectable: false)
             if flipbook_dirty { text("Unapplied", color: $Studio.status.warning, selectable: false) }
         }
         row(w: .fill, gap: 8dp, align_y: .center) {
@@ -78,12 +78,12 @@ component FlipbookDopeSheet() {
                 on click => emit flipbook_edit("mode")
                 text(flipbook_mode, max_lines: 1, selectable: false)
             }
-            text(flipbook_duration, w: 1fr, color: $Studio.text.secondary, selectable: false)
+            text(flipbook_duration, w: 1fr, max_lines: 1, truncate: true, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
         }
         for row_item in flipbook_rows key row_item.id {
             row(key: "flipbook-frame", w: .fill, h: 26dp, pad_x: 8dp, gap: 8dp, align_y: .center, bg: $Studio.surface.input, radius: $Studio.radius.xs) {
                 text(row_item.time, w: 72dp, color: $Studio.accent.text, font_family: $Studio.font.mono, font_numeric: .tabular, max_lines: 1, selectable: false)
-                text(row_item.event == "" ? "—" : row_item.event, w: 1fr, truncate: true, selectable: false)
+                text(row_item.event == "" ? "—" : row_item.event, w: 1fr, max_lines: 1, truncate: true, selectable: false)
             }
         }
         flow(w: .fill, wrap: true, gap: 6dp) {
@@ -108,54 +108,69 @@ component FlipbookDopeSheet() {
     }
 }
 
+component AssetSelectionActions() {
+    if assets_selected_label != "" && asset_operation == "" {
+        row(w: .fit, h: .fill, align_y: .center, gap: 2dp) {
+            Divider()
+            button(key: "asset-uses", skin: ToolSkin(), a11y_label: "Who uses this asset?") {
+                on click => emit editor_menu_command(92u64)
+                text("References", max_lines: 1, selectable: false)
+            }
+            for entry in asset_commands key entry.id {
+                button(skin: ToolSkin(), disabled: entry.disabled, a11y_label: entry.label) {
+                    on click => emit editor_menu_command(entry.id)
+                    text(entry.label, max_lines: 1, selectable: false)
+                }
+            }
+            button(key: "asset-duplicate", skin: ToolSkin(), a11y_label: "Duplicate asset") {
+                on click => emit assets_manage("duplicate")
+                text("Duplicate", max_lines: 1, selectable: false)
+            }
+            button(key: "asset-rename", skin: ToolSkin(), a11y_label: "Rename asset") {
+                on click => emit assets_manage("rename")
+                text("Rename…", max_lines: 1, selectable: false)
+            }
+            button(key: "asset-delete", skin: ToolSkin(), color: $Studio.status.danger, a11y_label: "Delete asset") {
+                on click => emit assets_manage("delete")
+                text("Trash", max_lines: 1, selectable: false)
+            }
+        }
+    }
+}
+
 component AssetActions() {
-    if assets_selected_label != "" {
-        if asset_operation == "rename" {
+    if assets_selected_label != "" && asset_operation != "" {
+        if asset_operation == "rename" && asset_impact != "" {
             row(skin: SubBarSkin) {
-                text(asset_impact, w: 1fr, truncate: true, selectable: false)
+                text(asset_impact, w: 1fr, max_lines: 1, truncate: true, font_numeric: .tabular, selectable: false)
                 button(key: "asset-preview", skin: ActionButtonSkin(), a11y_label: "Preview move") {
                     on click => emit assets_manage("preview")
-                    text("Preview", selectable: false)
+                    text("Preview", max_lines: 1, selectable: false)
                 }
             }
         }
         row(skin: SubBarSkin) {
-            if asset_operation == "" {
-                button(key: "asset-uses", skin: ActionButtonSkin(), a11y_label: "Who uses this asset?") {
-                    on click => emit editor_menu_command(92u64)
-                    text("References", selectable: false)
+            if asset_operation == "rename" {
+                text_input(key: "asset-filename", w: 1fr, skin: SmallInputSkin,
+                    value <=> asset_filename using .change, a11y_label: "New filename") {
+                    on submit => emit assets_manage("confirm")
                 }
-                for entry in asset_commands key entry.id {
-                    button(skin: ActionButtonSkin(), disabled: entry.disabled, a11y_label: entry.label) {
-                        on click => emit editor_menu_command(entry.id)
-                        text(entry.label, max_lines: 1, selectable: false)
+                if asset_impact == "" {
+                    button(key: "asset-preview", skin: ActionButtonSkin(), a11y_label: "Preview move") {
+                        on click => emit assets_manage("preview")
+                        text("Preview", max_lines: 1, selectable: false)
                     }
-                }
-                button(key: "asset-rename", skin: ActionButtonSkin(), a11y_label: "Rename asset") {
-                    on click => emit assets_manage("rename")
-                    text("Rename…", selectable: false)
-                }
-                button(key: "asset-delete", skin: ActionButtonSkin(), a11y_label: "Delete asset") {
-                    on click => emit assets_manage("delete")
-                    text("Trash", selectable: false)
                 }
             } else {
-                if asset_operation == "rename" {
-                    text_input(key: "asset-filename", w: 1fr, skin: SmallInputSkin,
-                        value <=> asset_filename using .change, a11y_label: "New filename") {
-                        on submit => emit assets_manage("confirm")
-                    }
-                } else {
-                    text(f"Move {asset_filename} to trash?", w: 1fr, truncate: true, selectable: false)
-                }
-                button(key: "asset-confirm", skin: ActionButtonSkin(), a11y_label: "Confirm") {
-                    on click => emit assets_manage("confirm")
-                    text(asset_operation == "rename" ? "Rename" : "Trash", max_lines: 1, selectable: false)
-                }
-                button(key: "asset-cancel", skin: ActionButtonSkin(), a11y_label: "Cancel") {
-                    on click => emit assets_manage("cancel")
-                    text("Cancel", selectable: false)
-                }
+                text(f"Move {asset_filename} to trash?", w: 1fr, max_lines: 1, truncate: true, selectable: false)
+            }
+            button(key: "asset-confirm", skin: ActionButtonSkin(accent: asset_operation == "rename", danger: asset_operation != "rename"), a11y_label: "Confirm") {
+                on click => emit assets_manage("confirm")
+                text(asset_operation == "rename" ? "Rename" : "Trash", max_lines: 1, selectable: false)
+            }
+            button(key: "asset-cancel", skin: ActionButtonSkin(), a11y_label: "Cancel") {
+                on click => emit assets_manage("cancel")
+                text("Cancel", max_lines: 1, selectable: false)
             }
         }
     }
@@ -177,7 +192,7 @@ component AssetCard(asset: AssetTileItem) {
         when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
         col(w: .fill, h: .fill, gap: 3dp, hit: .none) {
             row(w: .fill, h: 1fr, align_x: .center, align_y: .center, hit: .none,
-                bg: $Studio.surface.input, radius: $Studio.radius.xs) {
+                bg: $Studio.surface.input, radius: $Studio.radius.sm) {
                 if asset.dimensions != "" {
                     viewport(key: "asset-thumbnail", interactive: false, w: 64dp, h: 100vh < 190dp ? 46dp : 64dp,
                         fit: .contain, hit: .none, a11y_label: asset.path)
@@ -193,7 +208,7 @@ component AssetCard(asset: AssetTileItem) {
                 text(asset.label, w: .fill, max_lines: 1, truncate: true, font_weight: 500,
                     font_size: $Studio.font.size_sm, color: $Studio.text.primary, selectable: false)
                 text(asset.dimensions == "" ? asset.kind : (asset.kind == "Image" ? f"Image · {asset.dimensions}" : asset.dimensions),
-                    w: .fill, max_lines: 1, truncate: true, font_size: $Studio.font.size_2xs,
+                    w: .fill, max_lines: 1, truncate: true, font_size: $Studio.font.size_2xs, font_numeric: .tabular,
                     color: $Studio.text.muted, selectable: false)
             }
         }

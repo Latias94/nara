@@ -104,8 +104,8 @@ export theme nara_dark for StudioTokens {
         indicator = #E4BF7B
     }
     radius {
-        xs = 4dp
-        sm = 4dp
+        xs = 2dp
+        sm = 3dp
         md = 4dp
         lg = 6dp
     }
@@ -204,8 +204,8 @@ export theme nara_play for StudioTokens {
         indicator = #E4BF7B
     }
     radius {
-        xs = 4dp
-        sm = 4dp
+        xs = 2dp
+        sm = 3dp
         md = 4dp
         lg = 6dp
     }

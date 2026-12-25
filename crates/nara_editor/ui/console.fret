@@ -25,7 +25,7 @@ export component ConsolePane() {
                 }
             }
             if console_profiler_active {
-                text("Viewport CPU · 16.67 ms budget", w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: false)
+                text("Viewport CPU · 16.67 ms budget", w: 1fr, max_lines: 1, truncate: true, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
                 button(key: "profiler-pause", skin: TabChipSkin(active: profiler_paused), a11y_label: "Pause or resume sampling") {
                     on click => emit profiler_toggle_pause()
                     text(profiler_paused ? "Resume" : "Pause", max_lines: 1, selectable: false)
@@ -35,38 +35,42 @@ export component ConsolePane() {
                     text("Clear", selectable: false)
                 }
             } else {
-                if let count = console_severity_counts.info {
-                    button(skin: TabChipSkin(active: console_info), a11y_label: "Filter info") {
-                        on click => emit console_toggle("info")
-                        text(f"Info {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
+                scroll_view(w: 1fr, h: .fill, axis: .x, overscroll: .contain, focusable: false) {
+                    row(w: clamp(100%, .fit, .unbounded), h: .fill, align_y: .center, gap: 4dp) {
+                        if let count = console_severity_counts.info {
+                            button(skin: SeverityChipSkin(active: console_info, empty: count.raw == 0), a11y_label: "Filter info") {
+                                on click => emit console_toggle("info")
+                                text(f"Info {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
+                            }
+                        }
+                        if let count = console_severity_counts.warning {
+                            button(skin: SeverityChipSkin(active: console_warning, empty: count.raw == 0, warn: count.raw > 0), a11y_label: "Filter warning") {
+                                on click => emit console_toggle("warning")
+                                text(f"Warn {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
+                            }
+                        }
+                        if let count = console_severity_counts.error {
+                            button(skin: SeverityChipSkin(active: console_error, empty: count.raw == 0, danger: count.raw > 0), a11y_label: "Filter error") {
+                                on click => emit console_toggle("error")
+                                text(f"Error {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
+                            }
+                        }
+                        if let count = console_severity_counts.success {
+                            button(skin: SeverityChipSkin(active: console_success, empty: count.raw == 0), a11y_label: "Filter success") {
+                                on click => emit console_toggle("success")
+                                text(f"OK {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
+                            }
+                        }
+                        text_input(key: "search", skin: SmallInputSkin, w: clamp(96dp, 1fr, .unbounded), placeholder: "Search…", value <=> console_search using .change, a11y_label: "Search console")
+                        button(skin: TabChipSkin(active: console_collapse), a11y_label: "Collapse repeated messages") {
+                            on click => emit console_toggle("collapse")
+                            text("Collapse", max_lines: 1, selectable: false)
+                        }
+                        button(skin: ActionButtonSkin(), a11y_label: "Clear console") {
+                            on click => emit console_clear()
+                            text("Clear", max_lines: 1, selectable: false)
+                        }
                     }
-                }
-                if let count = console_severity_counts.warning {
-                    button(skin: TabChipSkin(active: console_warning), a11y_label: "Filter warning") {
-                        on click => emit console_toggle("warning")
-                        text(f"Warn {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
-                    }
-                }
-                if let count = console_severity_counts.error {
-                    button(skin: TabChipSkin(active: console_error), a11y_label: "Filter error") {
-                        on click => emit console_toggle("error")
-                        text(f"Error {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
-                    }
-                }
-                if let count = console_severity_counts.success {
-                    button(skin: TabChipSkin(active: console_success), a11y_label: "Filter success") {
-                        on click => emit console_toggle("success")
-                        text(f"OK {count.raw}", font_numeric: .tabular, max_lines: 1, selectable: false)
-                    }
-                }
-                text_input(key: "search", skin: SmallInputSkin, placeholder: "Search…", value <=> console_search using .change, a11y_label: "Search console")
-                button(skin: TabChipSkin(active: console_collapse), a11y_label: "Collapse repeated messages") {
-                    on click => emit console_toggle("collapse")
-                    text("Collapse", selectable: false)
-                }
-                button(skin: ActionButtonSkin(), a11y_label: "Clear console") {
-                    on click => emit console_clear()
-                    text("Clear", selectable: false)
                 }
             }
         }
@@ -83,9 +87,9 @@ export component ConsolePane() {
             if console_details {
                 col(w: .fill, h: 44%, pad: 6dp, gap: 4dp, bg: $EditorColors.console_surface, border_top_width: 1px, border_top_color: $EditorColors.console_border) {
                     row(w: .fill, align_y: .center, gap: $Density.size.section_spacing) {
-                        text(console_index, font_numeric: .tabular, selectable: false)
-                        text(console_severity, pad_x: 5dp, radius: $Studio.radius.xs, bg: $Studio.surface.track, color: console_severity == "Error" ? $Studio.status.danger : (console_severity == "Warn" ? $Studio.status.warning : $Studio.accent.text), selectable: false)
-                        text(console_source, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: true)
+                        text(console_index, max_lines: 1, font_numeric: .tabular, selectable: false)
+                        text(console_severity, pad_x: 5dp, radius: $Studio.radius.xs, bg: $Studio.surface.track, color: console_severity == "Error" ? $Studio.status.danger : (console_severity == "Warn" ? $Studio.status.warning : $Studio.accent.text), max_lines: 1, selectable: false)
+                        text(console_source, w: 1fr, max_lines: 1, truncate: true, color: $Studio.text.secondary, selectable: true)
                         button(skin: ActionButtonSkin(), a11y_label: "Copy message") {
                             on click => emit console_copy()
                             text("Copy", selectable: false)
@@ -136,7 +140,7 @@ component ProfilerMetrics() {
                 text(f"P50  {profiler_cpu_p50}", font_numeric: .tabular, selectable: false)
                 text(f"P95  {profiler_cpu_p95}", font_numeric: .tabular, selectable: false)
                 text(f"P99  {profiler_cpu_p99}", font_numeric: .tabular, selectable: false)
-                text(profiler_vram_label, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: false)
+                text(profiler_vram_label, w: 1fr, max_lines: 1, truncate: true, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
             }
             row(key: "profiler-chart", w: .fill, h: 56dp, pad: 4dp, gap: 2dp, radius: $Studio.radius.xs, bg: $Studio.surface.track, a11y_label: "CPU frame times, 16.67 ms budget") {
                 if len(profiler_bars) == 0 {
@@ -150,14 +154,14 @@ component ProfilerMetrics() {
                     }
                 }
             }
-            text(profiler_gpu, color: $Studio.text.secondary, selectable: false)
+            text(profiler_gpu, w: .fill, max_lines: 1, truncate: true, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
             for pass_item in profiler_passes key pass_item.id {
                 row(w: .fill, gap: 8dp) {
-                    text(pass_item.label, w: 1fr, truncate: true, selectable: false)
-                    text(pass_item.time, font_numeric: .tabular, color: $Studio.accent.text, selectable: false)
+                    text(pass_item.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
+                    text(pass_item.time, max_lines: 1, font_numeric: .tabular, color: $Studio.accent.text, selectable: false)
                 }
             }
-            text(profiler_counts_label, w: .fill, truncate: true, color: $Studio.text.secondary,
+            text(profiler_counts_label, w: .fill, max_lines: 1, truncate: true, color: $Studio.text.secondary,
                 font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
         }
     }

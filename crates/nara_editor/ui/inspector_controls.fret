@@ -10,7 +10,7 @@ component FieldSlider(label: String, inout number: Number?, lower: Number, upper
 
 component FieldDecoration(detail: InspectorDecoration) {
     row(key: "extension-decoration", w: .fill, h: 22dp, gap: 6dp, align_y: .center) {
-        text(detail.label, w: 1fr, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, truncate: true, selectable: false)
+        text(detail.label, w: 1fr, max_lines: 1, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, truncate: true, selectable: false)
         if detail.kind == "bar" {
             stack(w: 76dp, h: 6dp, radius: $Studio.radius.xs, bg: $Studio.surface.track) {
                 frame(w: 76dp * detail.ratio, h: 6dp, radius: $Studio.radius.xs, bg: $Studio.accent.primary, anchor: .top_start)
@@ -19,7 +19,7 @@ component FieldDecoration(detail: InspectorDecoration) {
         if detail.kind == "badge" {
             text(detail.text, pad_x: 5dp, radius: $Studio.radius.xs, bg: $Studio.surface.track, color: $Studio.accent.text, font_size: $Studio.font.size_sm, max_lines: 1, selectable: false)
         } else {
-            text(detail.text, font_size: $Studio.font.size_sm, font_numeric: .tabular, truncate: true, selectable: false)
+            text(detail.text, max_lines: 1, font_size: $Studio.font.size_sm, font_numeric: .tabular, truncate: true, selectable: false)
         }
     }
 }
@@ -27,15 +27,15 @@ component FieldDecoration(detail: InspectorDecoration) {
 component EnumSelect(label: String, options: List<String>, inout choice: String?, locked: Bool) wraps headless::Select {
     col(w: 1fr, value <=>? choice, disabled: locked, a11y_label: label, close_on_select: true) {
         row(key: "inspector-enum", skin: SmallInputSkin, align_y: .center, placeholder: "Mixed", disabled: locked, a11y_label: label) as part trigger {
-            text("Mixed", w: 1fr, truncate: true, selectable: false) as part value_label
+            text("Mixed", w: 1fr, max_lines: 1, truncate: true, selectable: false) as part value_label
             Icon(glyph: $Icons.chevron_down, size: 12dp, color: null, a11y: .decorative)
         }
-        col(w: min(220dp, 100vw), skin: ModalCardSkin, pad: 4dp, gap: 0dp) as part content {
+        col(w: min(220dp, 100vw), skin: MenuPopupSkin, pad: 4dp, gap: 0dp) as part content {
             scroll_view(w: .fill, h: clamp(0dp, .fit, 240dp), axis: .y, overscroll: .contain) {
                 col(w: .fill, h: .fit) {
                     for option in options key option {
                         row(key: "enum-option", skin: ListRowSkin(selected: is_provided(choice) && choice == option), item_key: option, a11y_label: option, hit: .opaque) as part option {
-                            text(option, w: 1fr, truncate: true, selectable: false) as part option_label
+                            text(option, w: 1fr, max_lines: 1, truncate: true, selectable: false) as part option_label
                             if is_provided(choice) && choice == option { Icon(glyph: $Icons.check, size: 13dp, color: $Studio.accent.text, a11y: .decorative) }
                         }
                     }
@@ -81,8 +81,8 @@ component ColorEditor(
     event submit()
     col(w: 1fr) {
         row(key: "inspector-swatch", w: 1fr, skin: TabChipSkin(), gap: 6dp, disabled: locked, a11y_label: label) as part trigger {
-            frame(w: 24dp, h: 14dp, radius: 0dp, bg: view.linear ?? #0000, border: { width: 1px, color: $Studio.border.strong })
-            text(mixed ? "Mixed" : view.hex, w: 1fr, font_family: $Studio.font.mono, font_numeric: .tabular, truncate: true, selectable: false)
+            frame(w: 24dp, h: 14dp, radius: $Studio.radius.xs, bg: view.linear ?? #0000, border: { width: 1px, color: $Studio.border.strong })
+            text(mixed ? "Mixed" : view.hex, w: 1fr, max_lines: 1, font_family: $Studio.font.mono, font_numeric: .tabular, truncate: true, selectable: false)
             Icon(glyph: $Icons.chevron_down, size: 12dp, color: null, a11y: .decorative)
         }
         col(skin: ModalCardSkin, w: min(360dp, 100vw), radius: $Studio.radius.lg, pad: 12dp, gap: 8dp) as part content {
@@ -142,7 +142,7 @@ component ComponentOptions() {
         for option in inspector_add_options key option.id {
             button(key: "component-option", skin: ListRowSkin(), a11y_label: f"Add {option.label}") {
                 on click => emit inspector_add_component(option.id)
-                text(option.label, truncate: true, selectable: false)
+                text(option.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
             }
         }
     }

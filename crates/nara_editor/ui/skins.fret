@@ -110,7 +110,88 @@ skin ToolSkin(active: Bool = false) {
     ...TabChipSkin(active: active)
     pad_x: 5dp
     align_x: .center
+    radius: $Studio.radius.sm
     when active { color: $Studio.accent.primary }
+}
+
+skin WindowCloseSkin {
+    ...ToolSkin()
+    when .hover && !.disabled {
+        bg: $Studio.status.danger_tint
+        color: $Studio.status.danger
+    }
+    when .pressed && !.disabled {
+        bg: $Studio.status.danger
+        color: $Studio.text.on_accent
+    }
+}
+
+skin SeverityChipSkin(active: Bool = false, empty: Bool = false, warn: Bool = false, danger: Bool = false) {
+    ...TabChipSkin(active: active && !empty && !warn && !danger)
+    when empty && active {
+        bg: $Studio.surface.section
+        color: $Studio.text.muted
+        border_color: $Studio.border.subtle
+    }
+    when empty && !active {
+        color: $Studio.text.muted
+    }
+    when !empty && warn && active {
+        bg: $Studio.status.warning_tint
+        color: $Studio.status.warning
+        border_color: $Studio.status.warning
+    }
+    when !empty && warn && !active {
+        color: $Studio.status.warning
+    }
+    when !empty && danger && active {
+        bg: $Studio.status.danger_tint
+        color: $Studio.status.danger
+        border_color: $Studio.status.danger
+    }
+    when !empty && danger && !active {
+        color: $Studio.status.danger
+    }
+}
+
+skin HierarchyToggleSkin(active: Bool = false, warn: Bool = false, selected: Bool = false) {
+    ...ToolSkin(active: false)
+    w: $Density.size.row_height
+    h: $Density.size.row_height
+    pad: 0dp
+    color: selected ? $Studio.text.muted : $Studio.text.disabled
+    opacity: active ? 1.0 : (selected ? 0.5 : 0.18)
+    when active && warn {
+        bg: $Studio.status.warning_tint
+        color: $Studio.status.warning
+        border_color: $Studio.status.warning
+    }
+    when active && !warn {
+        bg: $Studio.status.info_tint
+        color: $Studio.status.info
+        border_color: $Studio.status.info
+    }
+    when .hover && !.disabled {
+        opacity: 1.0
+        color: active ? (warn ? $Studio.status.warning : $Studio.status.info) : $Studio.text.primary
+        bg: active ? (warn ? $Studio.status.warning_tint : $Studio.status.info_tint) : $Studio.surface.hover
+    }
+    when .pressed && !.disabled {
+        opacity: 1.0
+        bg: $Studio.surface.pressed
+    }
+    when .focus_visible {
+        opacity: 1.0
+        outline: { width: 2px, offset: -2px, color: $Studio.border.focus }
+    }
+}
+
+skin MenuPopupSkin {
+    bg: $Studio.surface.overlay
+    color: $Studio.text.primary
+    border: { width: 1px, color: $Studio.border.strong }
+    radius: $Studio.radius.lg
+    box_shadow: { blur: 16dp, offset_y: 6dp, color: $Studio.shadow.overlay }
 }
 
 skin CapsuleSkin {
@@ -175,6 +256,6 @@ skin ModalCardSkin {
     bg: $Studio.surface.overlay
     color: $Studio.text.primary
     border: { width: 1px, color: $Studio.border.strong }
-    radius: $Studio.radius.md
+    radius: $Studio.radius.lg
     box_shadow: { blur: 20dp, offset_y: 8dp, color: $Studio.shadow.overlay }
 }

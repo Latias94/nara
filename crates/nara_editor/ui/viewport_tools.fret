@@ -14,7 +14,7 @@ component ToolHint(item: studio::ToolItem) wraps headless::Tooltip {
 }
 
 component ViewportTool(item: studio::ToolItem, active: Bool, ...root: Props<Layout, Paint, A11y>) wraps headless::Button {
-    row(key: "viewport-tool", skin: ToolSkin(active: active), w: 26dp, ...root, item_key: item.id, disabled: item.disabled,
+    row(key: "viewport-tool", skin: ToolSkin(active: active), w: $Density.size.row_height, h: $Density.size.row_height, ...root, item_key: item.id, disabled: item.disabled,
         a11y_label: item.label, a11y_keyshortcuts: item.shortcut) as part trigger {
         on press => emit editor_toolbar_command(item.id)
         NamedIcon(name: item.id == 101u64 ? "nara.select" : (item.id == 102u64 ? "nara.move" :
@@ -24,16 +24,8 @@ component ViewportTool(item: studio::ToolItem, active: Bool, ...root: Props<Layo
     }
 }
 
-component ViewportToolbar() wraps headless::Toolbar {
-    row(skin: BarSkin, pad_x: 6dp, gap: 2dp, orientation: .horizontal, a11y_label: "Viewport tools") {
-        for item in editor_tools key item.id {
-            if item.shortcut != null {
-                ToolHint(item: item) {
-                    ViewportTool(item: item, active: item.id == editor_active_tool) as part item
-                }
-            }
-        }
-        spacer(1fr)
+component ViewportToolbarControls() {
+    row(w: clamp(100%, .fit, .unbounded), h: .fill, align_x: .end, align_y: .center, gap: 2dp) {
         for item in editor_tools key item.id {
             if item.id == 28u64 {
                 button(skin: ToolSkin(active: true), disabled: item.disabled, a11y_label: "Toggle 2D / 3D") {
@@ -58,7 +50,7 @@ component ViewportToolbar() wraps headless::Toolbar {
             button(skin: ToolSkin(), disabled: !scene_can_shade, a11y_label: "Cycle shading mode") {
                 on click => emit editor_toolbar_command(31u64)
                 row(align_y: .center, gap: 3dp, hit: .none) {
-                    text(scene_shading, selectable: false)
+                    text(scene_shading, max_lines: 1, selectable: false)
                     Icon(glyph: $Icons.chevron_down, size: 10dp, color: null, a11y: .decorative)
                 }
             }
@@ -72,27 +64,42 @@ component ViewportToolbar() wraps headless::Toolbar {
                     border: { width: 1px, color: scene_snap ? $Studio.accent.primary : $Studio.border.strong }) {
                     if scene_snap { Icon(glyph: $Icons.check, size: 10dp, color: null, a11y: .decorative) }
                 }
-                text("Snap", selectable: false)
+                text("Snap", max_lines: 1, selectable: false)
             }
         }
         button(key: "snap-grid", skin: ToolSkin(), a11y_label: "Cycle grid step") {
             on click => emit cycle_grid()
-            text(scene_mode == "3D" ? f"{snap_grid_step}m" : f"{snap_grid_step}px", max_lines: 1, selectable: false)
+            text(scene_mode == "3D" ? f"{snap_grid_step}m" : f"{snap_grid_step}px", font_numeric: .tabular, max_lines: 1, selectable: false)
         }
         button(key: "snap-angle", skin: ToolSkin(), a11y_label: "Cycle rotation step") {
             on click => emit cycle_angle()
-            text(snap_angle_deg, max_lines: 1, selectable: false)
+            text(snap_angle_deg, font_numeric: .tabular, max_lines: 1, selectable: false)
         }
         Divider()
         for item in editor_tools key item.id {
             if item.checked != null {
                 ToolHint(item: item) {
-                    button(skin: ToolSkin(active: item.checked == true), w: 26dp, disabled: item.disabled, a11y_label: item.label) {
+                    button(skin: ToolSkin(active: item.checked == true), w: $Density.size.row_height, h: $Density.size.row_height, disabled: item.disabled, a11y_label: item.label) {
                         on click => emit editor_toolbar_command(item.id)
                         NamedIcon(name: item.id == 7u64 ? "nara.grid" : "nara.colliders", size: $Density.size.icon_size, color: null, a11y: .decorative)
                     }
                 }
             }
+        }
+    }
+}
+
+component ViewportToolbar() wraps headless::Toolbar {
+    row(skin: BarSkin, pad_x: 6dp, gap: 2dp, orientation: .horizontal, a11y_label: "Viewport tools") {
+        for item in editor_tools key item.id {
+            if item.shortcut != null {
+                ToolHint(item: item) {
+                    ViewportTool(item: item, active: item.id == editor_active_tool) as part item
+                }
+            }
+        }
+        scroll_view(w: 1fr, h: .fill, axis: .x, overscroll: .contain, focusable: false) {
+            ViewportToolbarControls()
         }
     }
 }
