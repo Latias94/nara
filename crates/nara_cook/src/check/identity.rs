@@ -1,5 +1,6 @@
 //! Advisory identity evidence for read-only checks and automatic sidecar repairs.
 use super::*;
+#[cfg(feature = "delivery")]
 use crate::diagnostics::Applicability;
 use nara_asset::AssetDatabaseError;
 use nara_core::vfs::read_bounded;
