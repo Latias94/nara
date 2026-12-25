@@ -113,11 +113,14 @@ pub(super) fn remove(dir: &Path, n: u64) {
     let Ok(slot) = SafeDir::open_root(&path) else {
         return;
     };
-    let _lease = match slot.open_file(".active") {
+    let lease = match slot.open_file(".active") {
         Ok(file) if file.try_lock().is_ok() => Some(file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         _ => return,
     };
+    // Drop both the `.active` lock handle and directory handle before removing `gen-{n}` so
+    // Windows does not leave the directory delete-pending/non-empty due to open handles.
+    drop(lease);
     drop(slot);
     let _ = fs::remove_dir_all(path);
 }
@@ -144,4 +147,50 @@ pub(super) fn check_image(path: &Path) -> io::Result<()> {
         return Err(io::Error::other("not a Windows executable"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_and_prune_delete_entire_generation_directory_after_lease_drop() {
+        let project = tempfile::tempdir().unwrap();
+        let rebuild_root = root(project.path()).unwrap();
+        let source = project.path().join("dummy-game.bin");
+        fs::write(&source, b"fake binary payload").unwrap();
+
+        let gen1 = stage(&rebuild_root, 1, &source).unwrap();
+        let gen2 = stage(&rebuild_root, 2, &source).unwrap();
+        let gen1_dir = rebuild_root.join("gen-1");
+        let gen2_dir = rebuild_root.join("gen-2");
+        assert!(gen1_dir.is_dir());
+        assert!(gen2_dir.is_dir());
+
+        // Active lease protects `gen-1` from removal.
+        remove(&rebuild_root, 1);
+        assert!(gen1_dir.is_dir());
+        assert!(gen1.path.is_file());
+
+        // Dropping the lease allows `prune(&rebuild_root, 2)` to delete the entire `gen-1`
+        // directory (including `.active`), while leaving active `gen-2` intact.
+        drop(gen1);
+        prune(&rebuild_root, 2);
+        assert!(
+            !gen1_dir.exists(),
+            "gen-1 directory leaked after prune: {}",
+            gen1_dir.display()
+        );
+        assert!(gen2_dir.is_dir());
+        assert!(gen2.path.is_file());
+
+        // Dropping `gen-2` lease allows direct `remove` to delete the entire `gen-2` directory.
+        drop(gen2);
+        remove(&rebuild_root, 2);
+        assert!(
+            !gen2_dir.exists(),
+            "gen-2 directory leaked after remove: {}",
+            gen2_dir.display()
+        );
+    }
 }
