@@ -313,6 +313,104 @@ impl PendingJournal<'_, '_> {
     }
 }
 
+/// Create a journal-owned child exclusively. An open-or-create operation cannot
+/// distinguish a competing creator's directory from one we may remove on rollback.
+pub fn create_authored_directory(parent: &SafeDir, name: &str) -> io::Result<SafeDir> {
+    super::check_name(name)?;
+    #[cfg(unix)]
+    let child = {
+        use rustix::fs::{Mode, mkdirat};
+        mkdirat(&parent.handle, name, Mode::RWXU | Mode::RWXG | Mode::RWXO)?;
+        parent.open_dir(name)?
+    };
+    #[cfg(windows)]
+    let child = {
+        use std::{
+            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            ptr,
+        };
+        use windows_sys::{
+            Wdk::{
+                Foundation::OBJECT_ATTRIBUTES,
+                Storage::FileSystem::{
+                    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+                    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+                },
+            },
+            Win32::{
+                Foundation::{OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING},
+                Storage::FileSystem::{
+                    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                    FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+                },
+                System::IO::IO_STATUS_BLOCK,
+            },
+        };
+        let mut wide: Vec<_> = name.encode_utf16().collect();
+        let len = u16::try_from(wide.len() * size_of::<u16>())
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let leaf = UNICODE_STRING {
+            Length: len,
+            MaximumLength: len,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.handle.as_raw_handle(),
+            ObjectName: &leaf,
+            Attributes: OBJ_DONT_REPARSE,
+            ..OBJECT_ATTRIBUTES::default()
+        };
+        let mut handle = ptr::null_mut();
+        let mut result = IO_STATUS_BLOCK::default();
+        // SAFETY: The validated single component, parent handle and output buffers
+        // remain live for this synchronous, handle-relative create.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                &attributes,
+                &mut result,
+                ptr::null(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            // SAFETY: The conversion takes an NTSTATUS by value.
+            return Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(status) } as i32,
+            ));
+        }
+        // SAFETY: FILE_CREATE succeeded and returned a unique owned directory handle.
+        let handle = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
+        SafeDir { handle, list: true }
+    };
+    parent.sync_entries()?;
+    Ok(child)
+}
+
+/// Identity of the directory actually opened, independent of its path spelling.
+pub fn directory_identity(dir: &SafeDir) -> io::Result<super::FileIdentity> {
+    super::FileIdentity::of(&dir.handle)
+}
+
+/// Stable representation for matching a journal's directory on the same machine.
+pub fn directory_token(dir: &SafeDir) -> io::Result<[u8; 24]> {
+    let (volume, id) = directory_identity(dir)?.0;
+    let mut token = [0; 24];
+    token[..8].copy_from_slice(&volume.to_le_bytes());
+    #[cfg(unix)]
+    token[8..16].copy_from_slice(&id.to_le_bytes());
+    #[cfg(windows)]
+    token[8..].copy_from_slice(&id);
+    Ok(token)
+}
+
 /// Computes the BLAKE3 digest of the remaining bytes of an open file.
 pub fn hash_file(file: &mut File) -> io::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
@@ -589,6 +687,18 @@ mod tests {
         staged.file().write_all(data).unwrap();
         staged.file().sync_all().unwrap();
         staged
+    }
+
+    #[test]
+    fn journal_child_creation_never_claims_an_existing_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = SafeDir::open_root(tmp.path()).unwrap();
+        let made = create_authored_directory(&root, "child").unwrap();
+        assert!(create_authored_directory(&root, "child").is_err());
+        assert_eq!(
+            directory_token(&made).unwrap(),
+            directory_token(&root.open_dir("child").unwrap()).unwrap()
+        );
     }
 
     #[test]

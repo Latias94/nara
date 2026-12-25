@@ -222,7 +222,7 @@ fn external_rename() -> tempfile::TempDir {
     dir
 }
 #[test]
-fn nic1_recovers_exact_sidecar_only_for_unique_content() {
+fn nic1_is_only_advisory_even_for_unique_content() {
     let dir = external_rename();
     let root = dir.path();
     let diagnostics = check_project(root).unwrap();
@@ -230,20 +230,18 @@ fn nic1_recovers_exact_sidecar_only_for_unique_content() {
         .iter()
         .find(|d| d.code == "nara.assets.rename_detected")
         .unwrap_or_else(|| panic!("{diagnostics:?}"));
-    assert_eq!(hint.applicability, Some(Applicability::MachineApplicable));
+    assert_eq!(hint.applicability, Some(Applicability::MaybeIncorrect));
     assert_eq!(hint.asset_id.unwrap().to_string(), ID);
     let plan = plan_safe_fixes(root, &mut || false).unwrap();
-    assert!(
-        matches!(plan.as_slice(),[CheckFixAction::RecoverRenamedSidecar{old_meta,new_meta,..}] if old_meta=="assets/a/x.bin.meta" && new_meta=="assets/b/y.bin.meta")
-    );
+    assert!(plan.is_empty());
     assert!(!root.join(".nara/tx").exists());
-    let result = apply_safe_fixes(root, false, &mut |_| Ok(()), &mut || false).unwrap();
+    let result = apply_safe_fixes(root, false, &mut |_| panic!(), &mut || false).unwrap();
     assert_eq!(result.actions, plan);
-    assert!(!root.join("assets/a/x.bin.meta").exists());
     assert_eq!(
-        fs::read_to_string(root.join("assets/b/y.bin.meta")).unwrap(),
+        fs::read_to_string(root.join("assets/a/x.bin.meta")).unwrap(),
         META
     );
+    assert!(!root.join("assets/b/y.bin.meta").exists());
 }
 #[test]
 fn ambiguous_or_unverified_rename_cannot_be_auto_fixed() {
@@ -325,6 +323,13 @@ fn git_head_outweighs_scan_order_and_path_counts() {
         )
         .unwrap();
     }
+    for suffix in ["", ".meta"] {
+        fs::copy(
+            root.join(format!("assets/z.bin{suffix}")),
+            root.join(format!("assets/c.bin{suffix}")),
+        )
+        .unwrap();
+    }
     fs::write(
         root.join("assets/world.scene.ron"),
         format!(r#"("{ID}", "assets/a.bin", "a.bin", "z.bin")"#),
@@ -333,8 +338,16 @@ fn git_head_outweighs_scan_order_and_path_counts() {
     let diagnostics = check_project(root).unwrap();
     let d = diagnostics
         .iter()
-        .find(|d| d.code == "nara.assets.duplicate_id")
+        .find(|d| d.code == "nara.assets.duplicate_asset_id")
         .unwrap_or_else(|| panic!("{diagnostics:?}"));
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|d| d.code == "nara.assets.duplicate_asset_id")
+            .count(),
+        1
+    );
+    assert!(d.message.contains("assets/c.bin"));
     assert_eq!(d.owner_path.as_deref(), Some("assets/z.bin"), "{d:?}");
     assert_eq!(d.path.as_deref(), Some("assets/a.bin"));
     assert!(d.message.contains("Git HEAD"));
@@ -387,4 +400,133 @@ fn late_sidecar_creation_and_cancellation_leave_the_entire_plan_unapplied() {
     assert!(result.is_err());
     assert_eq!(fs::read_to_string(winner).unwrap(), META);
     assert!(!root.join("assets/a/x.bin.meta").exists());
+}
+
+#[test]
+fn historical_or_partial_cache_never_transfers_an_orphans_uuid() {
+    for partial in [false, true] {
+        let dir = external_rename();
+        let root = dir.path();
+        let old = root.join("assets/a/x.bin");
+        let new = root.join("assets/b/y.bin");
+        fs::rename(&new, &old).unwrap();
+        if partial {
+            fs::write(
+                root.join("assets/second.bin.meta"),
+                META.replace(ID, "0193f100-2222-7000-8000-000000000099"),
+            )
+            .unwrap();
+            fs::write(root.join("assets/second.bin"), b"original").unwrap();
+            fs::remove_file(root.join("assets/second.bin")).unwrap();
+        } else {
+            fs::write(&old, b"newer version").unwrap();
+        }
+        fs::remove_file(&old).unwrap();
+        fs::write(&new, b"original").unwrap();
+        let result = apply_safe_fixes(root, false, &mut |_| panic!(), &mut || false).unwrap();
+        assert!(result.actions.is_empty());
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "nara.assets.rename_detected"
+                    && d.applicability == Some(Applicability::MaybeIncorrect))
+        );
+        assert!(!root.join("assets/b/y.bin.meta").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("assets/a/x.bin.meta")).unwrap(),
+            META
+        );
+    }
+}
+#[test]
+fn orphan_appearing_under_write_lease_aborts_creation() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(root.join("assets/new.bin"), b"data").unwrap();
+    let err = apply_safe_fixes(
+        root,
+        false,
+        &mut |_| {
+            fs::write(root.join("assets/old.bin.meta"), META)?;
+            Ok(())
+        },
+        &mut || false,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("project asset inventory changed before commit"),
+        "{err}"
+    );
+    assert!(!root.join("assets/new.bin.meta").exists());
+    assert!(root.join("assets/old.bin.meta").exists());
+}
+#[test]
+fn configured_asset_root_is_a_complete_path_component() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname='Game'\nversion='0.1.0'\n[paths]\nassets='Content'\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("Content")).unwrap();
+    fs::write(root.join("Content/x.bin"), b"data").unwrap();
+    fs::write(root.join("Content/x.bin.meta"), META).unwrap();
+    let mut req = AssetCpRequest {
+        src: "Content/x.bin".into(),
+        dst: "Content/sub/y.bin".into(),
+        dry_run: false,
+        overwrite: false,
+    };
+    asset_cp(root, &req, &mut |_| Ok(())).unwrap();
+    assert_eq!(fs::read(root.join(&req.dst)).unwrap(), b"data");
+    for dst in ["Content2/y.bin", "assets/y.bin"] {
+        req.dst = dst.into();
+        assert!(asset_cp(root, &req, &mut |_| panic!()).is_err());
+    }
+}
+#[test]
+fn commented_settings_and_meta_share_a_guarded_apply_snapshot() {
+    let dir = project();
+    let root = dir.path();
+    let asset = "assets/x.bin";
+    let sidecar = root.join("assets/x.bin.meta");
+    fs::write(root.join(asset), b"data").unwrap();
+    fs::write(&sidecar, META).unwrap();
+    fs::write(
+        root.join("proposal.meta"),
+        format!(" /* comment */\n{META}"),
+    )
+    .unwrap();
+    fs::write(root.join("settings.ron"), "// comment\n(srgb:true)").unwrap();
+    for settings in [
+        META,
+        "proposal.meta",
+        "settings.ron",
+        " /* outer /* nested */ */ // next\n (srgb: true)",
+    ] {
+        let proposal = prepare_apply_meta(root, asset, Some(settings)).unwrap();
+        assert_eq!(AssetMeta::from_ron(proposal).unwrap().id().to_string(), ID);
+    }
+    for target in [root.join(asset), sidecar.clone()] {
+        let result = asset_apply_settings_with_hooks(
+            root,
+            asset,
+            Some("proposal.meta"),
+            false,
+            true,
+            &mut |_| {
+                fs::write(&target, b"user edit")?;
+                Ok(())
+            },
+            &mut || panic!(),
+        );
+        assert!(
+            matches!(result, Err(AssetOpError::Transaction(TxError::Conflict(_)))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"user edit");
+    }
 }

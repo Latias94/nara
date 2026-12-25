@@ -1,13 +1,13 @@
 //! Safe, persistent source-asset identity operations.
 
-use std::{
-    io::{self, Read as _},
-    path::Path,
-};
+use std::{io, path::Path};
 
 use nara_asset::{AssetId, AssetMeta, AssetSourcePath, RAW_IMPORTER, SuffixClassification};
 use nara_asset_authoring::transaction::{AuthoringTransaction, TxOp};
-pub use nara_asset_authoring::transaction::{TxError, TxPreCommitHook};
+pub use nara_asset_authoring::transaction::{
+    TxBeforePublishHook, TxError, TxPreCommitHook, TxRecoveryReport, recover_pending_transactions,
+    recover_pending_transactions_with_hook,
+};
 use nara_core::{
     identity::try_uuid_v7,
     vfs::{VfsPath, read_bounded},
@@ -76,7 +76,19 @@ pub struct AssetApplyRequest {
     pub overwrite: bool,
 }
 
-fn validate(path: &str) -> Result<(), AssetOpError> {
+fn asset_root(root: &Path) -> Result<String, AssetOpError> {
+    match crate::project::read_manifest_config(root) {
+        Ok(manifest) => Ok(manifest.paths.assets),
+        Err(crate::project::ProjectCheckError::Read { source, .. })
+            if source.kind() == io::ErrorKind::NotFound
+                && !root.join("nara.toml").try_exists()? =>
+        {
+            Ok("assets".into())
+        }
+        Err(e) => Err(AssetOpError::Conflict(e.to_string())),
+    }
+}
+fn validate(assets: &str, path: &str) -> Result<(), AssetOpError> {
     if path
         .split('/')
         .any(|c| c.to_ascii_lowercase().ends_with(".meta"))
@@ -86,13 +98,15 @@ fn validate(path: &str) -> Result<(), AssetOpError> {
             reason: "specify the source asset path, not its .meta sidecar",
         });
     }
-    if !path.starts_with("assets/")
+    if !path
+        .strip_prefix(assets)
+        .is_some_and(|tail| tail.starts_with('/'))
         || VfsPath::new(path).is_err()
         || path.split('/').any(|c| c.starts_with('.'))
     {
         return Err(AssetOpError::InvalidPath {
             path: path.into(),
-            reason: "expected a portable source path under assets/",
+            reason: "expected a portable source path under the configured asset root",
         });
     }
     Ok(())
@@ -144,14 +158,11 @@ fn transfer(
     src: &str,
     dst: &str,
 ) -> Result<(AuthoringTransaction, AssetMeta), AssetOpError> {
-    validate(src)?;
-    validate(dst)?;
-    if src.to_lowercase() == dst.to_lowercase() {
-        return Err(AssetOpError::Conflict(
-            "source and destination coincide".into(),
-        ));
-    }
+    let assets = asset_root(root)?;
+    validate(&assets, src)?;
+    validate(&assets, dst)?;
     let mut tx = AuthoringTransaction::new(root)?;
+    tx.check_distinct_paths(&[src, dst, &format!("{src}.meta"), &format!("{dst}.meta")])?;
     let meta = observe_meta(&mut tx, &format!("{src}.meta"))?
         .ok_or_else(|| AssetOpError::Conflict(format!("missing {src}.meta")))?;
     Ok((tx, meta))
@@ -160,11 +171,12 @@ fn finish(
     tx: AuthoringTransaction,
     dry_run: bool,
     hook: &mut TxPreCommitHook<'_>,
+    before_publish: &mut TxBeforePublishHook<'_>,
 ) -> Result<Vec<String>, TxError> {
     if dry_run {
         tx.preflight(&mut |_| Ok(()))
     } else {
-        Ok(tx.commit_with_hook(hook)?.affected_paths)
+        Ok(tx.commit_with_hooks(hook, before_publish)?.affected_paths)
     }
 }
 
@@ -173,6 +185,14 @@ pub fn asset_mv(
     root: &Path,
     req: &AssetMvRequest,
     hook: &mut TxPreCommitHook<'_>,
+) -> Result<AssetOpReport, AssetOpError> {
+    asset_mv_with_hooks(root, req, hook, &mut || Ok(()))
+}
+pub fn asset_mv_with_hooks(
+    root: &Path,
+    req: &AssetMvRequest,
+    hook: &mut TxPreCommitHook<'_>,
+    before_publish: &mut TxBeforePublishHook<'_>,
 ) -> Result<AssetOpReport, AssetOpError> {
     let (mut tx, meta) = transfer(root, &req.src, &req.dst)?;
     let mut moves = vec![];
@@ -192,7 +212,7 @@ pub fn asset_mv(
         applied: !req.dry_run,
         asset_id: Some(meta.id()),
         preserved_asset_id: Some(meta.id()),
-        affected_paths: finish(tx, req.dry_run, hook)?,
+        affected_paths: finish(tx, req.dry_run, hook, before_publish)?,
         diagnostics: vec![],
         would_move: moves,
         meta_diff: None,
@@ -205,20 +225,22 @@ pub fn asset_cp(
     req: &AssetCpRequest,
     hook: &mut TxPreCommitHook<'_>,
 ) -> Result<AssetOpReport, AssetOpError> {
+    asset_cp_with_hooks(root, req, hook, &mut || Ok(()))
+}
+pub fn asset_cp_with_hooks(
+    root: &Path,
+    req: &AssetCpRequest,
+    hook: &mut TxPreCommitHook<'_>,
+    before_publish: &mut TxBeforePublishHook<'_>,
+) -> Result<AssetOpReport, AssetOpError> {
     let (mut tx, meta) = transfer(root, &req.src, &req.dst)?;
-    let mut bytes = vec![];
-    tx.open_input(&req.src)?
-        .ok_or(io::ErrorKind::NotFound)
-        .map_err(io::Error::from)?
-        .read_to_end(&mut bytes)?;
-    tx.expect_digest(&req.src, Some(blake3::hash(&bytes).into()));
     let id = fresh_id()?;
     if id == meta.id() {
         return Err(AssetOpError::Conflict("generated duplicate UUID".into()));
     }
-    tx.push(TxOp::WriteFile {
-        rel_path: req.dst.clone(),
-        bytes,
+    tx.push(TxOp::CopyFile {
+        from_rel_path: req.src.clone(),
+        to_rel_path: req.dst.clone(),
         overwrite: req.overwrite,
     });
     tx.push(TxOp::WriteFile {
@@ -232,7 +254,7 @@ pub fn asset_cp(
         applied: !req.dry_run,
         asset_id: Some(id),
         preserved_asset_id: None,
-        affected_paths: finish(tx, req.dry_run, hook)?,
+        affected_paths: finish(tx, req.dry_run, hook, before_publish)?,
         diagnostics: vec![],
         would_move: vec![],
         meta_diff: None,
@@ -246,14 +268,25 @@ pub fn prepare_apply_meta(
     asset_path: &str,
     settings_or_meta: Option<&str>,
 ) -> Result<String, AssetOpError> {
-    validate(asset_path)?;
-    let tx = AuthoringTransaction::new(root)?;
-    let existing = tx
-        .open_input(&format!("{asset_path}.meta"))?
-        .map(|mut file| read_bounded(&mut file, 64 * 1024))
-        .transpose()?
-        .map(|bytes| parse(String::from_utf8(bytes).map_err(io::Error::other)?))
-        .transpose()?;
+    validate(&asset_root(root)?, asset_path)?;
+    let mut tx = AuthoringTransaction::new(root)?;
+    let existing = observe_meta(&mut tx, &format!("{asset_path}.meta"))?;
+    proposal(
+        root,
+        asset_path,
+        settings_or_meta,
+        &mut tx,
+        existing.as_ref(),
+    )
+}
+
+fn proposal(
+    root: &Path,
+    asset_path: &str,
+    settings_or_meta: Option<&str>,
+    tx: &mut AuthoringTransaction,
+    existing: Option<&AssetMeta>,
+) -> Result<String, AssetOpError> {
     let Some(raw) = settings_or_meta else {
         if let Some(meta) = existing {
             return Ok(meta.as_ron().into());
@@ -264,17 +297,33 @@ pub fn prepare_apply_meta(
             .map(|meta| meta.as_ron().into())
             .map_err(|e| AssetOpError::InvalidMeta(e.to_string()));
     };
-    let text = load_settings_text(&tx, raw)?;
-    let trimmed = text.trim();
-    if trimmed.starts_with("AssetMeta(") {
-        let _ = parse(trimmed.to_owned())?;
-        return Ok(trimmed.to_owned());
+    if AssetMeta::from_ron(raw).is_ok() {
+        return Ok(raw.to_owned());
     }
-    if !trimmed.starts_with('(') {
-        return Err(AssetOpError::InvalidMeta(
-            "expected AssetMeta(...) or settings (...) RON".into(),
-        ));
-    }
+    let loaded;
+    let trimmed = if let Some(tuple) = settings_tuple(raw) {
+        tuple
+    } else {
+        let normalized = raw.trim().replace('\\', "/");
+        let path = normalized.strip_prefix("./").unwrap_or(&normalized);
+        if path == format!("{asset_path}.meta") {
+            return existing
+                .map(|m| m.as_ron().to_owned())
+                .ok_or_else(|| AssetOpError::InvalidMeta("missing sidecar".into()));
+        }
+        let mut file = tx
+            .open_input(path)?
+            .ok_or_else(|| AssetOpError::InvalidMeta(format!("settings file '{raw}' not found")))?;
+        let bytes = read_bounded(&mut file, 64 * 1024)?;
+        tx.expect_digest(path, Some(blake3::hash(&bytes).into()));
+        loaded = String::from_utf8(bytes).map_err(io::Error::other)?;
+        if AssetMeta::from_ron(&loaded).is_ok() {
+            return Ok(loaded);
+        }
+        settings_tuple(&loaded).ok_or_else(|| {
+            AssetOpError::InvalidMeta("expected AssetMeta(...) or settings (...) RON".into())
+        })?
+    };
     let importer = match &existing {
         Some(meta) => meta.importer().to_owned(),
         None => default_importer(root, asset_path)?,
@@ -282,29 +331,38 @@ pub fn prepare_apply_meta(
     let id = existing.map_or_else(fresh_id, |meta| Ok(meta.id()))?;
     let importer_json = serde_json::to_string(&importer).map_err(io::Error::other)?;
     let meta_ron =
-        format!("AssetMeta(id: \"{id}\", importer: {importer_json}, settings: {trimmed})\n");
+        format!("AssetMeta(id: \"{id}\", importer: {importer_json}, settings: {trimmed}\n)\n");
     let _ = parse(meta_ron.clone())?;
     Ok(meta_ron)
 }
 
-fn load_settings_text(tx: &AuthoringTransaction, raw: &str) -> Result<String, AssetOpError> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("AssetMeta(") || trimmed.starts_with('(') {
-        return Ok(trimmed.to_owned());
-    }
-    let normalized = trimmed.replace('\\', "/");
-    let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
-    let mut file = tx
-        .open_input(normalized)
-        .map_err(|e| match e {
-            TxError::InvalidPath { .. } => {
-                AssetOpError::InvalidMeta(format!("invalid settings source '{raw}'"))
+fn settings_tuple(text: &str) -> Option<&str> {
+    let mut rest = text.trim();
+    // RON permits nested block comments. Only a bare tuple can supply settings.
+    let mut depth = 0usize;
+    loop {
+        rest = rest.trim_start();
+        if let Some(tail) = rest.strip_prefix("/*") {
+            depth += 1;
+            rest = tail;
+        } else if depth > 0 {
+            if let Some(tail) = rest.strip_prefix("*/") {
+                depth -= 1;
+                rest = tail;
+            } else {
+                rest = &rest[rest.chars().next()?.len_utf8()..];
             }
-            other => AssetOpError::Transaction(other),
-        })?
-        .ok_or_else(|| AssetOpError::InvalidMeta(format!("settings file '{raw}' not found")))?;
-    let bytes = read_bounded(&mut file, 64 * 1024)?;
-    String::from_utf8(bytes).map_err(|e| AssetOpError::InvalidMeta(e.to_string()))
+        } else if rest.starts_with("//") {
+            rest = rest.split_once('\n')?.1;
+        } else {
+            break;
+        }
+    }
+    if !rest.starts_with('(') {
+        return None;
+    }
+    nara_asset::parse_authoring_ron::<serde::de::IgnoredAny>(rest).ok()?;
+    Some(rest)
 }
 
 fn default_importer(root: &Path, asset_path: &str) -> Result<String, AssetOpError> {
@@ -312,7 +370,7 @@ fn default_importer(root: &Path, asset_path: &str) -> Result<String, AssetOpErro
         .map_err(|e| AssetOpError::Conflict(e.to_string()))?;
     let source = AssetSourcePath::new(asset_path).map_err(|_| AssetOpError::InvalidPath {
         path: asset_path.into(),
-        reason: "expected a portable source path under assets/",
+        reason: "expected a portable source path under the configured asset root",
     })?;
     match session.importers().classify_for_discovery(&source) {
         Some(SuffixClassification::Importer { importer, .. }) => Ok(importer.into()),
@@ -330,19 +388,68 @@ pub fn asset_apply(
     req: &AssetApplyRequest,
     hook: &mut TxPreCommitHook<'_>,
 ) -> Result<AssetOpReport, AssetOpError> {
-    validate(&req.asset_path)?;
+    asset_apply_with_hooks(root, req, hook, &mut || Ok(()))
+}
+pub fn asset_apply_with_hooks(
+    root: &Path,
+    req: &AssetApplyRequest,
+    hook: &mut TxPreCommitHook<'_>,
+    before_publish: &mut TxBeforePublishHook<'_>,
+) -> Result<AssetOpReport, AssetOpError> {
+    apply(
+        root,
+        &req.asset_path,
+        req.dry_run,
+        req.overwrite,
+        hook,
+        before_publish,
+        |_, _| parse(req.meta_ron.clone()),
+    )
+}
+
+/// Build and publish a proposal against one guarded asset and sidecar snapshot.
+pub fn asset_apply_settings_with_hooks(
+    root: &Path,
+    asset_path: &str,
+    settings_or_meta: Option<&str>,
+    dry_run: bool,
+    overwrite: bool,
+    pre_commit: &mut TxPreCommitHook<'_>,
+    before_publish: &mut TxBeforePublishHook<'_>,
+) -> Result<AssetOpReport, AssetOpError> {
+    apply(
+        root,
+        asset_path,
+        dry_run,
+        overwrite,
+        pre_commit,
+        before_publish,
+        |tx, existing| parse(proposal(root, asset_path, settings_or_meta, tx, existing)?),
+    )
+}
+
+fn apply(
+    root: &Path,
+    asset_path: &str,
+    dry_run: bool,
+    overwrite: bool,
+    hook: &mut TxPreCommitHook<'_>,
+    before_publish: &mut TxBeforePublishHook<'_>,
+    build: impl FnOnce(&mut AuthoringTransaction, Option<&AssetMeta>) -> Result<AssetMeta, AssetOpError>,
+) -> Result<AssetOpReport, AssetOpError> {
+    validate(&asset_root(root)?, asset_path)?;
     let mut tx = AuthoringTransaction::new(root)?;
     let mut source = tx
-        .open_input(&req.asset_path)?
+        .open_input(asset_path)?
         .ok_or_else(|| AssetOpError::Conflict("missing target asset".into()))?;
     tx.expect_digest(
-        &req.asset_path,
+        asset_path,
         Some(nara_core::fs::journal::hash_file(&mut source)?.into()),
     );
-    let path = format!("{}.meta", req.asset_path);
+    let path = format!("{asset_path}.meta");
     let existing = observe_meta(&mut tx, &path)?;
     let preserved_asset_id = existing.as_ref().map(AssetMeta::id);
-    let proposal = parse(req.meta_ron.clone())?;
+    let proposal = build(&mut tx, existing.as_ref())?;
     let id = match preserved_asset_id {
         Some(id) => id,
         None => fresh_id()?,
@@ -351,7 +458,7 @@ pub fn asset_apply(
     tx.push(TxOp::WriteFile {
         rel_path: path.clone(),
         bytes: after.as_bytes().to_vec(),
-        overwrite: existing.is_some() && req.overwrite,
+        overwrite: existing.is_some() && overwrite,
     });
     let diff = MetaDiff {
         path,
@@ -360,11 +467,11 @@ pub fn asset_apply(
     };
     Ok(AssetOpReport {
         action: "asset_apply".into(),
-        dry_run: req.dry_run,
-        applied: !req.dry_run,
+        dry_run,
+        applied: !dry_run,
         asset_id: Some(id),
         preserved_asset_id,
-        affected_paths: finish(tx, req.dry_run, hook)?,
+        affected_paths: finish(tx, dry_run, hook, before_publish)?,
         diagnostics: vec![],
         would_move: vec![],
         meta_diff: Some(diff),

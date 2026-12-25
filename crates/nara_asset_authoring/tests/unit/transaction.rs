@@ -42,6 +42,15 @@ fn snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         for item in fs::read_dir(dir).unwrap() {
             let file = item.unwrap().path();
             if file.is_dir() {
+                let name = file
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace('\\', "/");
+                if name != ".nara" && name != ".nara/tx" {
+                    result.insert(format!("{name}/"), vec![]);
+                }
                 todo.push(file);
             } else {
                 let name = file
@@ -89,6 +98,7 @@ fn crash_at_each_boundary_restores_whole_generation() {
                 expected.insert(format!("assets/b/y{suffix}"), data);
             }
             expected.remove("src/delete");
+            expected.insert("src/new/".into(), vec![]);
             for p in ["src/gen/code", "src/new/code"] {
                 expected.insert(p.into(), b"new".to_vec());
             }
@@ -238,4 +248,203 @@ fn interrupted_cleanup_collects_unreferenced_stages_without_undoing_commit() {
     assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
     assert_eq!(fs::read(tmp.path().join("assets/b/y")).unwrap(), b"asset");
     assert!(!tmp.path().join("src/delete").exists());
+}
+
+fn interrupted_pair(point: TxFaultPoint) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut tx = AuthoringTransaction::new(tmp.path()).unwrap();
+    for path in ["a", "b"] {
+        tx.push(TxOp::WriteFile {
+            rel_path: path.into(),
+            bytes: b"ours".to_vec(),
+            overwrite: false,
+        });
+    }
+    FAULT.set(Some(point));
+    assert!(matches!(tx.commit(), Err(TxError::InjectedFault(_))));
+    tmp
+}
+#[test]
+fn recovery_rejects_user_edits_before_any_undo_or_cleanup() {
+    for (point, path) in [
+        (AfterIntent, "b"),
+        (DuringApplyAt(0), "a"),
+        (DuringApplyAt(0), "b"),
+        (BeforePublish(1), "b"),
+    ] {
+        let tmp = interrupted_pair(point);
+        fs::write(tmp.path().join(path), b"external").unwrap();
+        let expected = snapshot(tmp.path());
+        assert!(matches!(
+            recover_pending_transactions(tmp.path()),
+            Err(TxError::Conflict(_))
+        ));
+        assert_eq!(snapshot(tmp.path()), expected);
+    }
+}
+#[test]
+fn cleanup_only_phases_preserve_edits_without_a_lease() {
+    for (point, forward) in [(BeforeCleanup, 1), (AfterJournalWrite, 0)] {
+        let tmp = interrupted_pair(point);
+        fs::write(tmp.path().join("a"), b"external").unwrap();
+        let report = recover_pending_transactions_with_hook(tmp.path(), &mut |_| panic!()).unwrap();
+        assert_eq!(report.rolled_forward, forward);
+        assert_eq!(report.rolled_back, 1 - forward);
+        assert_eq!(fs::read(tmp.path().join("a")).unwrap(), b"external");
+    }
+}
+#[test]
+fn recovery_lease_covers_all_paths_and_can_veto() {
+    let tmp = interrupted_pair(DuringApplyAt(0));
+    let expected = snapshot(tmp.path());
+    assert!(matches!(
+        recover_pending_transactions_with_hook(tmp.path(), &mut |paths| {
+            assert_eq!(paths, ["a", "b"]);
+            Err(TxError::Hook("busy".into()))
+        }),
+        Err(TxError::Hook(_))
+    ));
+    assert_eq!(snapshot(tmp.path()), expected);
+    assert_eq!(
+        recover_pending_transactions(tmp.path())
+            .unwrap()
+            .rolled_back,
+        1
+    );
+}
+#[test]
+fn publish_veto_rolls_back_nested_dirs_but_preserves_existing_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir(tmp.path().join("empty")).unwrap();
+    let before = snapshot(tmp.path());
+    let mut tx = AuthoringTransaction::new(tmp.path()).unwrap();
+    for path in ["empty/new/sub/a", "empty/new/b"] {
+        tx.push(TxOp::WriteFile {
+            rel_path: path.into(),
+            bytes: vec![1],
+            overwrite: false,
+        });
+    }
+    let mut calls = 0;
+    assert!(matches!(
+        tx.commit_with_hooks(&mut |_| Ok(()), &mut || {
+            calls += 1;
+            if calls == 2 {
+                return Err(TxError::Hook("revoked".into()));
+            }
+            Ok(())
+        }),
+        Err(TxError::Hook(_))
+    ));
+    assert_eq!(snapshot(tmp.path()), before);
+}
+#[test]
+fn hard_link_alias_and_same_bytes_replacement_are_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("a"), b"data").unwrap();
+    fs::hard_link(root.join("a"), root.join("b")).unwrap();
+    let tx = AuthoringTransaction::new(root)
+        .unwrap()
+        .with_op(TxOp::CopyFile {
+            from_rel_path: "a".into(),
+            to_rel_path: "b".into(),
+            overwrite: true,
+        });
+    assert!(matches!(
+        tx.preflight(&mut |_| panic!()),
+        Err(TxError::Conflict(_))
+    ));
+    let tx = AuthoringTransaction::new(root)
+        .unwrap()
+        .with_op(TxOp::DeleteFile {
+            rel_path: "a".into(),
+        });
+    assert!(matches!(
+        tx.commit_with_hooks(&mut |_| Ok(()), &mut || {
+            fs::rename(root.join("a"), root.join("old"))?;
+            fs::write(root.join("a"), b"data")?;
+            Ok(())
+        }),
+        Err(TxError::Conflict(_))
+    ));
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"data");
+}
+#[cfg(unix)]
+#[test]
+fn move_and_rollback_preserve_unix_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, tx) = fixture();
+    let src = tmp.path().join("assets/a/x");
+    let dst = tmp.path().join("assets/b/y");
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o751)).unwrap();
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o640)).unwrap();
+    FAULT.set(Some(DuringApplyAt(1)));
+    tx.commit().unwrap_err();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dst), 0o751);
+    recover_pending_transactions(tmp.path()).unwrap();
+    assert_eq!(mode(&src), 0o751);
+    assert_eq!(mode(&dst), 0o640);
+}
+
+#[test]
+fn hook_cannot_replace_an_overwrite_target_or_edit_an_earlier_publish() {
+    for edit_first in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("b"), b"prior").unwrap();
+        let mut tx = AuthoringTransaction::new(root).unwrap();
+        for path in ["a", "b"] {
+            tx.push(TxOp::WriteFile {
+                rel_path: path.into(),
+                bytes: b"our data".to_vec(),
+                overwrite: true,
+            });
+        }
+        let mut calls = 0;
+        let result = tx.commit_with_hooks(&mut |_| Ok(()), &mut || {
+            calls += 1;
+            if calls == 2 {
+                if edit_first {
+                    fs::write(root.join("a"), b"user edit")?;
+                    return Err(TxError::Hook("abort".into()));
+                }
+                fs::rename(root.join("b"), root.join("old"))?;
+                fs::write(root.join("b"), b"user edit")?;
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(TxError::Conflict(_))), "{result:?}");
+        assert_eq!(
+            fs::read(root.join(if edit_first { "a" } else { "b" })).unwrap(),
+            b"user edit"
+        );
+        if edit_first {
+            assert_eq!(fs::read_dir(root.join(".nara/tx")).unwrap().count(), 2);
+        } else {
+            assert!(!root.join("a").exists());
+        }
+    }
+}
+#[test]
+fn recovery_keeps_replaced_and_nonempty_directories() {
+    for replace in [true, false] {
+        let (tmp, tx) = fixture();
+        let root = tmp.path();
+        FAULT.set(Some(BeforePublish(6)));
+        tx.commit().unwrap_err();
+        let created = root.join("src/new");
+        if replace {
+            fs::rename(&created, root.join("saved")).unwrap();
+            fs::create_dir(&created).unwrap();
+        } else {
+            fs::write(created.join("user"), b"keep").unwrap();
+        }
+        assert_eq!(recover_pending_transactions(root).unwrap().rolled_back, 1);
+        assert!(created.is_dir());
+        if !replace {
+            assert_eq!(fs::read(created.join("user")).unwrap(), b"keep");
+        }
+    }
 }

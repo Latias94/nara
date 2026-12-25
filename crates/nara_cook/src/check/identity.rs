@@ -2,19 +2,25 @@
 use super::*;
 use crate::diagnostics::Applicability;
 use nara_asset::AssetDatabaseError;
-use nara_core::vfs::{VfsPath, read_bounded};
+use nara_core::vfs::read_bounded;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{
     ffi::OsStr,
     time::{Duration, Instant},
 };
 
-pub(super) struct Rename {
-    pub old: AssetSourcePath,
-    pub new: AssetSourcePath,
-    pub id: AssetId,
-    pub digest: [u8; 32],
-    pub meta_digest: [u8; 32],
-    pub safe: bool,
+#[cfg(feature = "delivery")]
+struct Rename {
+    old: AssetSourcePath,
+    new: AssetSourcePath,
+    id: AssetId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    Matched,
+    ConfirmedMismatch,
+    Unknown,
 }
 
 pub(super) fn analyze(
@@ -24,7 +30,7 @@ pub(super) fn analyze(
     importers: &ImporterRegistry,
     diagnostics: &mut Vec<Diagnostic>,
     stop: &mut dyn FnMut() -> bool,
-) -> Result<Vec<Rename>, ProjectCheckError> {
+) -> Result<(), ProjectCheckError> {
     // A process timeout or a cache read may observe a one-shot cancellation first.
     let mut cancelled = false;
     let stop = &mut || {
@@ -32,7 +38,8 @@ pub(super) fn analyze(
         cancelled
     };
     let deadline = Instant::now() + Duration::from_secs(4);
-    for (error, diag) in scan.errors.iter().zip(diagnostics.iter_mut()) {
+    let mut groups = BTreeMap::<AssetId, BTreeSet<&str>>::new();
+    for error in &scan.errors {
         if stop() {
             return Err(crate::source::Cancelled.into());
         }
@@ -42,150 +49,187 @@ pub(super) fn analyze(
             new_path,
         }) = error
         {
-            let id = *stable_id;
-            let first = existing_path.as_str();
-            let second = new_path.as_str();
-            let mut head = |path| head_id(project, path, deadline, stop) == Some(id);
-            let history = [head(first), head(second)];
+            groups
+                .entry(*stable_id)
+                .or_default()
+                .extend([existing_path.as_str(), new_path.as_str()]);
+        }
+    }
+    let mut history = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    diagnostics.retain(|d| d.code != "nara.assets.duplicate_asset_id" || seen.insert(d.asset_id));
+    for diag in diagnostics
+        .iter_mut()
+        .filter(|d| d.code == "nara.assets.duplicate_asset_id")
+    {
+        let Some(id) = diag.asset_id else { continue };
+        let Some(paths) = groups.get(&id) else {
+            continue;
+        };
+        let mut matched = vec![];
+        let mut unknown = false;
+        for &path in paths {
+            let evidence = history.entry(path).or_insert_with(|| {
+                head_id(project, path, id, deadline, stop).unwrap_or(Head::Unknown)
+            });
+            match evidence {
+                Head::Matched => matched.push(path),
+                Head::Unknown => unknown = true,
+                Head::ConfirmedMismatch => {}
+            }
             if stop() {
                 return Err(crate::source::Cancelled.into());
             }
-            let [ids, a, b] =
-                references(project, root, scan, [&id.to_string(), first, second], stop)?;
-            diag.code = "nara.assets.duplicate_id".into();
-            diag.notes.push(format!(
-                "Scene/prefab text references to UUID {id}: {ids}, '{first}': {a}, '{second}': {b}."
-            ));
-            let owner = match history {
-                [true, false] => Some((first, second, "Git HEAD")),
-                [false, true] => Some((second, first, "Git HEAD")),
-                _ if a > b => Some((first, second, "path references only")),
-                _ if b > a => Some((second, first, "path references only")),
-                _ => None,
-            };
-            if let Some((original, copy, evidence)) = owner {
-                diag.path = Some(copy.into());
-                diag.owner_path = Some(original.into());
-                diag.message = format!(
-                    "UUID {id} has likely original owner '{original}' ({evidence}) and duplicate '{copy}'."
-                );
-            } else {
-                diag.owner_path = None;
-                diag.message = format!(
-                    "'{first}' and '{second}' share UUID {id}. The original owner is uncertain."
-                );
+        }
+        let uuid = id.to_string();
+        let needles: Vec<_> = std::iter::once(uuid.as_str())
+            .chain(paths.iter().copied())
+            .collect();
+        let counts = references(project, root, scan, &needles, stop)?;
+        let refs = paths
+            .iter()
+            .zip(&counts[1..])
+            .map(|(path, n)| format!("'{path}': {n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        diag.notes.push(format!(
+            "Scene/prefab text references to UUID {id}: {}, {refs}.",
+            counts[0]
+        ));
+        let owner = match matched.as_slice() {
+            [only] if !unknown => Some((*only, "Git HEAD")),
+            [] => {
+                let max = counts[1..].iter().copied().max().unwrap_or(0);
+                let mut leaders = paths.iter().zip(&counts[1..]).filter(|(_, n)| **n == max);
+                leaders
+                    .next()
+                    .filter(|_| max > 0 && leaders.next().is_none())
+                    .map(|(path, _)| (*path, "path references only"))
             }
-            diag.applicability = Some(Applicability::MaybeIncorrect);
-            diag.help = Some(
-                "Confirm the original and mint a fresh UUID only on the copy. Use nara asset cp for future copies.".into(),
-            );
-            diag.suggested_command = Some("nara asset cp <original> <new-path>".into());
+            _ => None,
+        };
+        let names = paths.iter().copied().collect::<Vec<_>>().join(", ");
+        diag.owner_path = owner.map(|(path, _)| path.into());
+        diag.path = paths
+            .iter()
+            .find(|p| Some(**p) != diag.owner_path.as_deref())
+            .map(|p| p.to_string());
+        diag.message = match owner {
+            Some((original, evidence)) => format!(
+                "Assets {names} share UUID {id}. The likely original is '{original}' ({evidence})."
+            ),
+            None => format!("Assets {names} share UUID {id}. The original owner is uncertain."),
+        };
+        if unknown {
+            diag.notes.push("Git HEAD evidence is incomplete.".into());
         }
     }
     #[cfg(not(feature = "delivery"))]
-    {
-        let _ = importers;
-        Ok(vec![])
-    }
+    let _ = importers;
     #[cfg(feature = "delivery")]
     {
         let pairs = rename_candidates(project, root, scan, importers, stop)?;
         for r in &pairs {
             let message = format!(
-                "'{}' appears to have been externally renamed to '{}'. NIC1 matches the source bytes for UUID {}.",
-                r.old, r.new, r.id
+                "'{}' matches historical NIC1 data for '{}' (UUID {}). The last source version is unknown.",
+                r.new, r.old, r.id
             );
             let mut diag = Diagnostic::warning("nara.assets.rename_detected", "assets", message)
                 .at_path(r.new.to_string());
             diag.asset_id = Some(r.id);
             diag.owner_path = Some(r.old.to_string());
-            diag.applicability = Some(if r.safe {
-                Applicability::MachineApplicable
-            } else {
-                Applicability::MaybeIncorrect
-            });
-            if r.safe {
-                diag.suggested_command = Some("nara check --fix --dry-run".into());
-            } else {
-                diag.notes.push(
-                    "Ambiguous identity. Confirm the matching source before moving its sidecar."
-                        .into(),
-                );
-            }
+            diag.applicability = Some(Applicability::MaybeIncorrect);
             diag.help = Some(format!(
-                "Recover '{}.meta' as '{}.meta' to preserve the UUID. Use nara asset mv for future renames.",
+                "Inspect the source history. If this was a rename, move '{}.meta' to '{}.meta' manually. Use nara asset mv for future renames.",
                 r.old, r.new
             ));
             diagnostics.push(diag);
         }
-        Ok(pairs)
     }
+    Ok(())
 }
 
 fn head_id(
     project: &Path,
     path: &str,
+    id: AssetId,
     deadline: Instant,
     stop: &mut dyn FnMut() -> bool,
-) -> Option<AssetId> {
+) -> Option<Head> {
     use crate::process::{ProcessLimits, exchange_isolated};
     if nara_core::fs::is_link_at(&project.join(".git")).ok()? {
         return None;
     }
     let git = crate::cargo::program_path(OsStr::new("git")).ok()?;
-    let time = deadline
-        .checked_duration_since(Instant::now())?
-        .min(Duration::from_secs(1));
-    let limits = ProcessLimits {
-        memory_bytes: None,
-        cpu_time_secs: None,
-        wall_time: time,
-        max_active_processes: None,
-        read_only_fs: false,
-        max_stdout_bytes: 64 * 1024,
-        max_stderr_bytes: 4096,
+    let mut run = |args: &[&str]| {
+        let time = deadline
+            .checked_duration_since(Instant::now())?
+            .min(Duration::from_secs(1));
+        let limits = ProcessLimits {
+            memory_bytes: None,
+            cpu_time_secs: None,
+            wall_time: time,
+            max_active_processes: None,
+            read_only_fs: false,
+            max_stdout_bytes: 64 * 1024,
+            max_stderr_bytes: 4096,
+        };
+        let args = ["--no-pager", "--no-replace-objects"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        let out = exchange_isolated(
+            project,
+            &git,
+            &args,
+            &[
+                ("GIT_LITERAL_PATHSPECS", OsStr::new("1")),
+                ("GIT_TERMINAL_PROMPT", OsStr::new("0")),
+                ("GIT_OPTIONAL_LOCKS", OsStr::new("0")),
+                ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+                ("GIT_ALLOW_PROTOCOL", OsStr::new("")),
+            ],
+            &[],
+            &limits,
+            &mut *stop,
+        )
+        .ok()?;
+        if out.breach.is_some() || !out.status?.success() {
+            return None;
+        }
+        Some(out.stdout)
     };
-    let out = exchange_isolated(
-        project,
-        &git,
-        &[
-            "--no-pager".into(),
-            "--no-replace-objects".into(),
-            "show".into(),
-            "--no-textconv".into(),
-            "--no-ext-diff".into(),
-            format!("HEAD:{path}.meta").into(),
-        ],
-        &[
-            ("GIT_TERMINAL_PROMPT", OsStr::new("0")),
-            ("GIT_OPTIONAL_LOCKS", OsStr::new("0")),
-            ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
-            ("GIT_ALLOW_PROTOCOL", OsStr::new("")),
-        ],
-        &[],
-        &limits,
-        stop,
-    )
-    .ok()?;
-    if out.breach.is_some() || !out.status?.success() {
-        return None;
+    let meta = format!("{path}.meta");
+    // An empty successful tree lookup confirms absence. A failed show is inconclusive.
+    if run(&["ls-tree", "-z", "--name-only", "HEAD", "--", &meta])?.is_empty() {
+        return Some(Head::ConfirmedMismatch);
     }
-    Some(
-        AssetMeta::from_ron(String::from_utf8(out.stdout).ok()?)
-            .ok()?
-            .id(),
-    )
+    let bytes = run(&[
+        "show",
+        "--no-textconv",
+        "--no-ext-diff",
+        &format!("HEAD:{meta}"),
+    ])?;
+    let found = AssetMeta::from_ron(String::from_utf8(bytes).ok()?)
+        .ok()?
+        .id();
+    Some(if found == id {
+        Head::Matched
+    } else {
+        Head::ConfirmedMismatch
+    })
 }
 
 fn references(
     project: &Path,
     root: &AssetSourcePath,
     scan: &AssetScanReport,
-    needles: [&str; 3],
+    needles: &[&str],
     stop: &mut dyn FnMut() -> bool,
-) -> Result<[usize; 3], ProjectCheckError> {
-    let mut counts = [0; 3];
-    let Ok(directory) = DirAssetSource::new(project) else {
+) -> Result<Vec<usize>, ProjectCheckError> {
+    let mut counts = vec![0; needles.len()];
+    let Ok(tx) = AuthoringTransaction::new(project) else {
         return Ok(counts);
     };
     let missing = scan.errors.iter().filter_map(|e| {
@@ -205,16 +249,18 @@ fn references(
         if stop() {
             return Err(crate::source::Cancelled.into());
         }
-        let Ok(bytes) = VfsPath::new(path.as_str())
-            .and_then(|p| directory.open(&p))
-            .and_then(|mut f| read_bounded(&mut f, 16 * 1024 * 1024))
+        let Some(bytes) = tx
+            .open_input(path.as_str())
+            .ok()
+            .flatten()
+            .and_then(|mut f| read_bounded(&mut f, 16 * 1024 * 1024).ok())
         else {
             continue;
         };
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        for (count, needle) in counts.iter_mut().zip(needles) {
+        for (count, &needle) in counts.iter_mut().zip(needles) {
             *count += text.matches(needle).count();
             if let Some(rel) = needle
                 .strip_prefix(root.as_str())
@@ -239,7 +285,7 @@ fn rename_candidates(
         AssetRecord, ImportContext,
         cook::{RenameEvidence, host_import_target},
     };
-    use std::collections::BTreeMap;
+
     let mut missing = vec![];
     let mut orphans = vec![];
     for error in &scan.errors {
@@ -262,17 +308,7 @@ fn rename_candidates(
     let tx = AuthoringTransaction::new(project).map_err(|e| tx_project_error(project, e))?;
     let directory =
         DirAssetSource::new(project).map_err(|e| tx_project_error(project, e.into()))?;
-    let mut complete = scan.errors.iter().all(|e| {
-        matches!(
-            e,
-            AssetScanError::MissingSidecar { .. }
-                | AssetScanError::OrphanSidecar { .. }
-                | AssetScanError::AmbiguousImporter { .. }
-                | AssetScanError::UnsupportedDiscovery { .. }
-        )
-    });
-    let mut candidates = vec![];
-    let mut owners = BTreeMap::new();
+    let mut candidates = BTreeMap::<String, Vec<_>>::new();
     for path in orphans {
         if stop() {
             return Err(crate::source::Cancelled.into());
@@ -282,7 +318,6 @@ fn rename_candidates(
             .strip_suffix(".meta")
             .and_then(|s| AssetSourcePath::new(s).ok())
         else {
-            complete = false;
             continue;
         };
         let Some(meta) = tx
@@ -293,22 +328,34 @@ fn rename_candidates(
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|s| AssetMeta::from_ron(s).ok())
         else {
-            complete = false;
             continue;
         };
-        *owners.entry(meta.id()).or_insert(0) += 1;
+
         let mut db = ProjectAssetDatabase::default();
         db.insert(AssetRecord::from_meta(old.clone(), meta.clone()))
             .map_err(AssetScanError::from)?;
-        candidates.push((old, meta, db));
+        candidates
+            .entry(meta.importer().to_owned())
+            .or_default()
+            .push((old, meta, db));
     }
     let target = host_import_target();
     let mut pairs = vec![];
-    let mut old_counts = BTreeMap::new();
-    let mut new_counts = BTreeMap::new();
+    // Cap context lookups and diagnostics even for a Cartesian product of identical assets.
+    const MAX_COMPARISONS: usize = 16_384;
+    let mut remaining = MAX_COMPARISONS;
     for new in missing {
         if stop() {
             return Err(crate::source::Cancelled.into());
+        }
+        let importer = importers
+            .importer_for_path(new)
+            .unwrap_or(nara_asset::RAW_IMPORTER);
+        let Some(compatible) = candidates.get(importer) else {
+            continue;
+        };
+        if remaining == 0 {
+            break;
         }
         let Some(bytes) = tx
             .open_input(new.as_str())
@@ -316,42 +363,27 @@ fn rename_candidates(
             .flatten()
             .and_then(|mut f| read_bounded(&mut f, 256 * 1024 * 1024).ok())
         else {
-            complete = false;
             continue;
         };
         let digest = blake3::hash(&bytes);
-        for (old, meta, db) in &candidates {
+        let prefix = RenameEvidence::source_prefix(&bytes);
+        for (old, meta, db) in compatible.iter().take(remaining) {
+            remaining -= 1;
             if stop() {
                 return Err(crate::source::Cancelled.into());
             }
             let source = ProjectAssetSource::new(&directory, db);
             let context = ImportContext::new(meta, &target)
                 .with_project_source(&source, AssetPathScope::under(root.clone()));
-            if !evidence.matches(old, &bytes, digest, &context, importers) {
+            if !evidence.matches_prefix(old, &prefix, digest, &context, importers) {
                 continue;
             }
-            *old_counts.entry(old.clone()).or_insert(0) += 1;
-            *new_counts.entry(new.clone()).or_insert(0) += 1;
-            let id = meta.id();
-            let safe = owners[&id] == 1
-                && scan.database.record_for_stable_id(id).is_none()
-                && old.as_str().to_lowercase() != new.as_str().to_lowercase()
-                && importers
-                    .importer_for_path(new)
-                    .unwrap_or(nara_asset::RAW_IMPORTER)
-                    == meta.importer();
             pairs.push(Rename {
                 old: old.clone(),
                 new: new.clone(),
-                id,
-                digest: digest.into(),
-                meta_digest: blake3::hash(meta.as_ron().as_bytes()).into(),
-                safe,
+                id: meta.id(),
             });
         }
-    }
-    for pair in &mut pairs {
-        pair.safe &= complete && old_counts[&pair.old] == 1 && new_counts[&pair.new] == 1;
     }
     Ok(pairs)
 }

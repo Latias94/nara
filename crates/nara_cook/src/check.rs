@@ -11,7 +11,9 @@ use nara_asset::{
     AssetId, AssetMeta, AssetPathScope, AssetScanError, AssetScanReport, AssetSourcePath,
     ImportError, ImporterRegistry, NpakEntryKind, ProjectAssetDatabase,
 };
-use nara_asset_authoring::transaction::{AuthoringTransaction, TxError, TxOp, TxPreCommitHook};
+use nara_asset_authoring::transaction::{
+    AuthoringTransaction, TxBeforePublishHook, TxError, TxOp, TxPreCommitHook,
+};
 
 use nara_core::vfs::DirAssetSource;
 use nara_manifest::ProjectManifest;
@@ -63,12 +65,22 @@ pub fn apply_safe_fixes(
     hook: &mut TxPreCommitHook<'_>,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<SafeFixReport, ProjectCheckError> {
+    apply_safe_fixes_with_hooks(project_dir, dry_run, hook, &mut || Ok(()), stop)
+}
+
+pub fn apply_safe_fixes_with_hooks(
+    project_dir: &Path,
+    dry_run: bool,
+    hook: &mut TxPreCommitHook<'_>,
+    before_publish: &mut TxBeforePublishHook<'_>,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<SafeFixReport, ProjectCheckError> {
     if stop() {
         return Err(crate::source::Cancelled.into());
     }
     let session = AuthoringSession::open_metadata_only(project_dir)?;
     let scan = session.scan()?;
-    fix_scan(&session, &scan, dry_run, hook, stop)
+    fix_scan(&session, &scan, dry_run, hook, before_publish, stop)
 }
 
 fn fix_scan(
@@ -76,6 +88,7 @@ fn fix_scan(
     scan: &AssetScanReport,
     dry_run: bool,
     hook: &mut TxPreCommitHook<'_>,
+    before_publish: &mut TxBeforePublishHook<'_>,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<SafeFixReport, ProjectCheckError> {
     let project = session.project();
@@ -83,7 +96,7 @@ fn fix_scan(
     let mut tx = AuthoringTransaction::new(project).map_err(map)?;
     let mut actions = vec![];
     let mut diagnostics = scan.errors.iter().map(Diagnostic::from).collect::<Vec<_>>();
-    let renames = identity::analyze(
+    identity::analyze(
         project,
         session.asset_root(),
         scan,
@@ -91,22 +104,18 @@ fn fix_scan(
         &mut diagnostics,
         stop,
     )?;
-    let orphan_count = scan
-        .errors
-        .iter()
-        .filter(|e| matches!(e, AssetScanError::OrphanSidecar { .. }))
-        .count();
+    // Any orphan could belong to a missing source. A historical cache hit cannot
+    // establish ownership, so leave the entire inventory for manual review.
     let consistent = !session.external_importers_skipped()
         && scan.errors.iter().all(|e| {
             matches!(
                 e,
                 AssetScanError::MissingSidecar { .. }
-                    | AssetScanError::OrphanSidecar { .. }
                     | AssetScanError::AmbiguousImporter { .. }
                     | AssetScanError::UnsupportedDiscovery { .. }
             )
         });
-    let all_orphans_matched = orphan_count == renames.iter().filter(|r| r.safe).count();
+
     for error in &scan.errors {
         if stop() {
             return Err(crate::source::Cancelled.into());
@@ -118,50 +127,30 @@ fn fix_scan(
             continue;
         }
         let new_meta = path.meta_path();
-        if let Some(pair) = renames.iter().find(|r| r.new == *path && r.safe) {
-            tx.expect_digest(path.as_str(), Some(pair.digest));
-            tx.expect_digest(pair.old.as_str(), None);
-            let old_meta = pair.old.meta_path();
-            tx.expect_digest(&old_meta, Some(pair.meta_digest));
-            tx.push(TxOp::MoveFile {
-                from_rel_path: old_meta.clone(),
-                to_rel_path: new_meta.clone(),
-                overwrite: false,
-            });
-            actions.push(CheckFixAction::RecoverRenamedSidecar {
-                old_meta,
-                new_meta,
-                asset_id: pair.id,
-            });
-        } else if all_orphans_matched {
-            // An unmatched orphan could belong to this file. Never mask that ambiguity
-            // by assigning another identity. Respect explicit-only discovery policies.
-            let importer = match session.importers().classify_for_discovery(path) {
-                Some(nara_asset::SuffixClassification::Importer { importer, .. }) => importer,
-                None => nara_asset::RAW_IMPORTER,
-                _ => continue,
-            };
-            let mut input = tx
-                .open_input(path.as_str())
-                .map_err(map)?
-                .ok_or_else(|| map(TxError::Conflict(path.to_string())))?;
-            let digest =
-                nara_core::fs::journal::hash_file(&mut input).map_err(|e| map(e.into()))?;
-            tx.expect_digest(path.as_str(), Some(digest.into()));
-            let asset_id = crate::asset_ops::fresh_id().map_err(|e| map(e.into()))?;
-            let meta = AssetMeta::generated(asset_id, importer)
-                .map_err(|e| map(io::Error::other(e).into()))?;
-            tx.push(TxOp::WriteFile {
-                rel_path: new_meta.clone(),
-                bytes: meta.as_ron().as_bytes().to_vec(),
-                overwrite: false,
-            });
-            actions.push(CheckFixAction::CreateSidecar {
-                path: new_meta,
-                asset_id,
-                importer: importer.into(),
-            });
-        }
+        let importer = match session.importers().classify_for_discovery(path) {
+            Some(nara_asset::SuffixClassification::Importer { importer, .. }) => importer,
+            None => nara_asset::RAW_IMPORTER,
+            _ => continue,
+        };
+        let mut input = tx
+            .open_input(path.as_str())
+            .map_err(map)?
+            .ok_or_else(|| map(TxError::Conflict(path.to_string())))?;
+        let digest = nara_core::fs::journal::hash_file(&mut input).map_err(|e| map(e.into()))?;
+        tx.expect_digest(path.as_str(), Some(digest.into()));
+        let asset_id = crate::asset_ops::fresh_id().map_err(|e| map(e.into()))?;
+        let meta = AssetMeta::generated(asset_id, importer)
+            .map_err(|e| map(io::Error::other(e).into()))?;
+        tx.push(TxOp::WriteFile {
+            rel_path: new_meta.clone(),
+            bytes: meta.as_ron().as_bytes().to_vec(),
+            overwrite: false,
+        });
+        actions.push(CheckFixAction::CreateSidecar {
+            path: new_meta,
+            asset_id,
+            importer: importer.into(),
+        });
     }
     if stop() {
         return Err(crate::source::Cancelled.into());
@@ -169,13 +158,25 @@ fn fix_scan(
     let affected_paths = if dry_run {
         tx.preflight(&mut |_| Ok(())).map_err(map)?
     } else {
-        let result = tx.commit_with_hook(&mut |paths| {
-            hook(paths)?;
-            if stop() {
-                return Err(TxError::Io(io::ErrorKind::Interrupted.into()));
-            }
-            Ok(())
-        });
+        let result = tx.commit_with_hooks(
+            &mut |paths| {
+                hook(paths)?;
+                if stop() {
+                    return Err(TxError::Io(io::ErrorKind::Interrupted.into()));
+                }
+                let conflict = || {
+                    TxError::Conflict(
+                        "project asset inventory changed before commit; retry check --fix".into(),
+                    )
+                };
+                let current = session.scan().map_err(|_| conflict())?;
+                if !same_inventory(scan, &current) {
+                    return Err(conflict());
+                }
+                Ok(())
+            },
+            before_publish,
+        );
         if matches!(&result, Err(TxError::Io(e)) if e.kind() == io::ErrorKind::Interrupted) {
             return Err(crate::source::Cancelled.into());
         }
@@ -202,6 +203,17 @@ fn fix_scan(
         affected_paths,
         diagnostics,
     })
+}
+
+fn same_inventory(a: &AssetScanReport, b: &AssetScanReport) -> bool {
+    a.errors
+        .iter()
+        .map(ToString::to_string)
+        .eq(b.errors.iter().map(ToString::to_string))
+        && a.database
+            .records()
+            .map(|r| (r, a.byte_size(r.path())))
+            .eq(b.database.records().map(|r| (r, b.byte_size(r.path()))))
 }
 
 fn tx_project_error(project_dir: &Path, error: TxError) -> ProjectCheckError {
@@ -244,7 +256,7 @@ pub fn check_project_interruptible(
     }
     let scan = if options.fix_sidecars {
         let mut hook = |_: &[String]| Ok(());
-        let fix_report = fix_scan(&session, &before, false, &mut hook, stop)?;
+        let fix_report = fix_scan(&session, &before, false, &mut hook, &mut || Ok(()), stop)?;
         diagnostics.extend(fix_report.actions.iter().map(|action| match action {
             CheckFixAction::CreateSidecar { path, asset_id, .. } => {
                 let mut diagnostic = Diagnostic::new(
