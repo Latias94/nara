@@ -1,4 +1,4 @@
-use std::{io::Write, path::PathBuf};
+use std::path::PathBuf;
 
 use nara_asset::{IMAGE_IMPORTER, RAW_IMPORTER, SuffixClassification, source::content_digest};
 use nara_core::{AssetId, identity::try_uuid_v7};
@@ -73,11 +73,23 @@ fn encode<T: Serialize>(meta: Sidecar<'_, T>) -> Result<AssetMeta, AssetFileErro
     Ok(AssetMeta::from_ron(source)?)
 }
 
+pub(super) fn default_meta(path: &str) -> Result<AssetMeta, AssetFileError> {
+    let importer = match classify_authoring_filename(path) {
+        Some(SuffixClassification::Importer { importer, .. }) => importer,
+        None => RAW_IMPORTER,
+        _ => return Err(AssetFileError::InvalidPath(path.into())),
+    };
+    let id = AssetId::try_from_uuid(try_uuid_v7()?).map_err(io::Error::other)?;
+    AssetMeta::generated(id, importer).map_err(|e| AssetMetaError::Serialize(e).into())
+}
+
 #[derive(Debug)]
 pub struct AssetImportDraft {
     project: PathBuf,
     path: String,
     meta: AssetMeta,
+    asset_path: String,
+    asset_digest: [u8; 32],
     baseline: Option<[u8; 32]>,
     original: Option<ImageSettings>,
     image: Option<ImageSettings>,
@@ -85,26 +97,21 @@ pub struct AssetImportDraft {
 
 impl AssetImportDraft {
     pub fn load(project: &Path, path: &str) -> Result<Self, AssetFileError> {
-        let (folder, name) = split(path)?;
-        let root = root(project)?;
-        let parent = parent(&root, folder)?;
-        let directory = parent.as_ref().unwrap_or(&root);
-        directory.file_entry(name)?;
-        let bytes = sidecar(directory, name)?;
-        let classification = classify_authoring_filename(name);
+        let asset_path = project_path(project, path)?;
+        let tx = AuthoringTransaction::new(project)?;
+        let mut file = tx
+            .open_input(&asset_path)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let asset_digest = nara_core::fs::journal::hash_file(&mut file)?.into();
+        let bytes = tx
+            .open_input(&format!("{asset_path}.meta"))?
+            .map(|file| read_stream_bounded(file, 64 * 1024))
+            .transpose()?;
+        let classification = classify_authoring_filename(path);
         let meta = if let Some(bytes) = &bytes {
             parse_meta(bytes)?
         } else {
-            let importer = match classification {
-                Some(SuffixClassification::Importer { importer, .. }) => importer,
-                None => RAW_IMPORTER,
-                _ => return Err(AssetFileError::InvalidPath(path.into())),
-            };
-            encode(Sidecar {
-                id: AssetId::try_from_uuid(try_uuid_v7()?).map_err(io::Error::other)?,
-                importer,
-                settings: (),
-            })?
+            default_meta(path)?
         };
         let image = if meta.importer() == IMAGE_IMPORTER
             && classification.is_some_and(|rule| rule.suffix() == "png")
@@ -122,6 +129,8 @@ impl AssetImportDraft {
             project: project.to_owned(),
             path: path.into(),
             meta,
+            asset_path,
+            asset_digest,
             baseline: bytes.as_deref().map(content_digest),
             original: image,
             image,
@@ -174,24 +183,26 @@ impl AssetImportDraft {
             })?,
             None => self.meta.clone(),
         };
-        let root = root(&self.project)?;
-        let _lock = lock(&root)?;
-        let (folder, name) = split(&self.path)?;
-        let parent = parent(&root, folder)?;
-        let directory = parent.as_ref().unwrap_or(&root);
-        let bytes = meta.as_ron().as_bytes();
-        let mut staged = directory.stage_file(true)?;
-        staged.file().write_all(bytes)?;
-        staged.file().sync_all()?;
-        directory.file_entry(name)?;
-        if sidecar(directory, name)?.as_deref().map(content_digest) != self.baseline {
+        if project_path(&self.project, &self.path)? != self.asset_path {
             return Err(AssetFileError::Conflict(self.path.clone()));
         }
-        staged.publish(&format!("{name}.meta"), self.baseline.is_some())?;
+        let bytes = meta.as_ron().as_bytes();
+        let mut tx = AuthoringTransaction::new(&self.project)?;
+        let sidecar = format!("{}.meta", self.asset_path);
+        tx.expect_digest(&self.asset_path, Some(self.asset_digest));
+        tx.expect_digest(&sidecar, self.baseline);
+        tx.push(TxOp::WriteFile {
+            rel_path: sidecar,
+            bytes: bytes.to_vec(),
+            overwrite: self.baseline.is_some(),
+        });
+        tx.commit().map_err(|err| match err {
+            TxError::Conflict(_) => AssetFileError::Conflict(self.path.clone()),
+            other => other.into(),
+        })?;
         self.baseline = Some(content_digest(bytes));
         self.meta = meta;
         self.original = self.image;
-        directory.sync_entries()?;
         Ok(())
     }
 }

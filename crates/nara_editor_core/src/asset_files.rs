@@ -2,7 +2,7 @@
 
 mod import;
 mod trash;
-pub use trash::{TrashedAsset, restore_trashed_asset, trashed_assets};
+pub use trash::{TrashedAsset, delete_project_asset, restore_trashed_asset, trashed_assets};
 mod thumbnails;
 
 pub use import::{
@@ -12,17 +12,17 @@ pub use thumbnails::{
     AssetThumbnail, AssetThumbnailCache, AssetThumbnailEntry, AssetThumbnailRequest,
 };
 
-use std::{
-    io::{self, Seek},
-    path::Path,
-    time::Duration,
-};
+use std::{io, path::Path};
 
-use nara_asset::{AssetMeta, AssetMetaError, classify_authoring_filename};
-use nara_core::{
-    fs::{SafeDir, StagedFile},
-    vfs::{VfsPath, lock_file_exclusive_with_timeout, read_stream_bounded},
+use nara_asset::{
+    AssetId, AssetMeta, AssetMetaError, classify_authoring_filename,
+    transaction::{AuthoringTransaction, TxError, TxOp},
 };
+use nara_core::{
+    fs::SafeDir,
+    vfs::{VfsPath, read_stream_bounded},
+};
+use nara_project::workflow::asset_ops::{self, AssetCpRequest, AssetMvRequest};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AssetFileError {
@@ -36,15 +36,16 @@ pub enum AssetFileError {
     InvalidPath(String),
     #[error("Asset or sidecar already exists: {0}")]
     Exists(String),
-    #[error("The sidecar for {0} changed on disk. Revert to reload it before applying changes.")]
+    #[error(
+        "The asset or sidecar for {0} changed on disk. Revert to reload it before applying changes."
+    )]
     Conflict(String),
     #[error("Delete blocked. Referenced by {}", reference_names(.0))]
     Referenced(Vec<AssetReferenceHit>),
-    #[error("Sidecar move failed ({cause}). Could not restore the asset ({rollback}).")]
-    Rollback {
-        cause: io::Error,
-        rollback: io::Error,
-    },
+    #[error(transparent)]
+    Transaction(#[from] TxError),
+    #[error(transparent)]
+    Operation(#[from] asset_ops::AssetOpError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,20 +60,22 @@ fn reference_names(hits: &[AssetReferenceHit]) -> String {
         .join(", ")
 }
 
-fn root(project: &Path) -> io::Result<SafeDir> {
-    SafeDir::open_root(project)?.open_dir("assets")
+fn root(project: &Path) -> Result<SafeDir, AssetFileError> {
+    let project_dir = SafeDir::open_root(project)?;
+    let prefix = asset_ops::asset_root(project)?;
+    parent(&project_dir, &prefix)?.ok_or(AssetFileError::InvalidPath(prefix))
 }
 
-fn lock(root: &SafeDir) -> io::Result<std::fs::File> {
-    let file = root.lock_file(".nara-asset-edit.lock")?;
-    lock_file_exclusive_with_timeout(&file, Duration::from_secs(10), || false)?;
-    Ok(file)
+fn project_path(project: &Path, relative: &str) -> Result<String, AssetFileError> {
+    split(relative)?;
+    Ok(format!("{}/{relative}", asset_ops::asset_root(project)?))
 }
 
 fn split(path: &str) -> Result<(&str, &str), AssetFileError> {
     if VfsPath::new(path).is_err()
-        || path.split('/').any(|part| part.starts_with('.'))
-        || path.to_ascii_lowercase().ends_with(".meta")
+        || path
+            .split('/')
+            .any(|part| part.starts_with('.') || part.to_ascii_lowercase().ends_with(".meta"))
     {
         return Err(AssetFileError::InvalidPath(path.into()));
     }
@@ -175,138 +178,122 @@ pub fn scan_asset_references(
     Ok(hits)
 }
 
-pub fn delete_project_asset(
-    project_root: &Path,
-    asset_rel_path: &str,
-    force: bool,
-) -> Result<TrashedAsset, AssetFileError> {
-    let root = root(project_root)?;
-    let (folder, name) = split(asset_rel_path)?;
-    let _lock = lock(&root)?;
-    let parent = parent(&root, folder)?;
-    let directory = parent.as_ref().unwrap_or(&root);
-    let asset = directory.open_publish_file(name)?;
-    let meta = optional(directory.open_publish_file(&format!("{name}.meta")))?;
-    if !force {
-        let hits = scan_asset_references(project_root, asset_rel_path)?;
-        if !hits.is_empty() {
-            return Err(AssetFileError::Referenced(hits));
-        }
+fn check_destination(
+    tx: &AuthoringTransaction,
+    dst: &str,
+    relative: &str,
+) -> Result<(), AssetFileError> {
+    if tx.open_input(dst)?.is_some() || tx.open_input(&format!("{dst}.meta"))?.is_some() {
+        return Err(AssetFileError::Exists(relative.into()));
     }
-    trash::store(project_root, asset_rel_path, directory, asset, meta)
+    Ok(())
 }
 
-/// Publish a staged copy without clobbering another asset, even across mount points.
-fn copy_to<'a>(
-    source: &mut StagedFile<'_>,
-    target: &'a SafeDir,
-    name: &str,
-) -> io::Result<StagedFile<'a>> {
-    let mut copy = target.stage_file(true)?;
-    source.file().rewind()?;
-    io::copy(source.file(), copy.file())?;
-    copy.file().sync_all()?;
-    copy.publish(name, false)?;
-    Ok(copy)
+struct Transfer {
+    tx: AuthoringTransaction,
+    src: String,
+    dst: String,
+    has_meta: bool,
 }
 
-fn rollback_copies(
-    target: &SafeDir,
-    copy: StagedFile<'_>,
-    sidecar: Option<StagedFile<'_>>,
-    cause: io::Error,
-) -> AssetFileError {
-    // Attempt both removals and the directory flush even if one removal fails.
-    let result = sidecar
-        .map_or(Ok(()), |file| file.remove())
-        .and(copy.remove())
-        .and(target.sync_entries());
-    match result {
-        Ok(()) => cause.into(),
-        Err(rollback) => AssetFileError::Rollback { cause, rollback },
+fn transfer(project: &Path, from: &str, to: &str) -> Result<Transfer, AssetFileError> {
+    let (_, old) = split(from)?;
+    let (_, new) = split(to)?;
+    let extension = |name: &str| Path::new(name).extension().map(|s| s.to_ascii_lowercase());
+    if extension(old) != extension(new)
+        || classify_authoring_filename(old) != classify_authoring_filename(new)
+    {
+        return Err(AssetFileError::InvalidPath(to.into()));
     }
+    let prefix = asset_ops::asset_root(project)?;
+    let src = format!("{prefix}/{from}");
+    let dst = format!("{prefix}/{to}");
+    let src_meta = format!("{src}.meta");
+    let dst_meta = format!("{dst}.meta");
+    let mut tx = AuthoringTransaction::new(project)?;
+    check_destination(&tx, &dst, to)?;
+    let has_meta = tx.open_input(&src_meta)?.is_some();
+    if !has_meta {
+        tx.check_distinct_paths(&[&src, &dst, &src_meta, &dst_meta])?;
+        tx.expect_digest(&src_meta, None);
+        tx.expect_digest(&dst_meta, None);
+    }
+    Ok(Transfer {
+        tx,
+        src,
+        dst,
+        has_meta,
+    })
 }
 
-/// Rename using confined handles. Other folders require a staged copy since SafeDir only
-/// supports atomic publication within one directory. Publish both before removing originals.
 pub fn rename_project_asset(
     project_root: &Path,
     old_rel_path: &str,
     new_rel_path: &str,
 ) -> Result<(), AssetFileError> {
-    rename_with_sync(
-        project_root,
-        old_rel_path,
-        new_rel_path,
-        SafeDir::sync_entries,
-    )
+    let Transfer {
+        mut tx,
+        src,
+        dst,
+        has_meta,
+    } = transfer(project_root, old_rel_path, new_rel_path)?;
+    if has_meta {
+        let request = AssetMvRequest {
+            src,
+            dst,
+            overwrite: false,
+            dry_run: false,
+        };
+        asset_ops::asset_mv_with_hooks(project_root, &request, &mut |_| Ok(()), &mut || Ok(()))?;
+    } else {
+        tx.push(TxOp::MoveFile {
+            from_rel_path: src,
+            to_rel_path: dst,
+            overwrite: false,
+        });
+        tx.commit()?;
+    }
+    Ok(())
 }
 
-fn rename_with_sync(
+/// Duplicate an assets-relative source, preserving importer settings when available.
+pub fn duplicate_project_asset(
     project_root: &Path,
-    old_rel_path: &str,
-    new_rel_path: &str,
-    sync: impl FnOnce(&SafeDir) -> io::Result<()>,
-) -> Result<(), AssetFileError> {
-    let (folder, old) = split(old_rel_path)?;
-    let (target_folder, new) = split(new_rel_path)?;
-    let extension = |name: &str| Path::new(name).extension().map(|s| s.to_ascii_lowercase());
-    if extension(old) != extension(new)
-        || classify_authoring_filename(old) != classify_authoring_filename(new)
-    {
-        return Err(AssetFileError::InvalidPath(new_rel_path.into()));
+    src_rel_path: &str,
+    dst_rel_path: &str,
+) -> Result<AssetId, AssetFileError> {
+    let Transfer {
+        mut tx,
+        src,
+        dst,
+        has_meta,
+    } = transfer(project_root, src_rel_path, dst_rel_path)?;
+    let request = AssetCpRequest {
+        src,
+        dst,
+        overwrite: false,
+        dry_run: false,
+    };
+    if has_meta {
+        let report = asset_ops::asset_cp_with_hooks(
+            project_root,
+            &request,
+            &mut |_| Ok(()),
+            &mut || Ok(()),
+        )?;
+        return report
+            .asset_id
+            .ok_or_else(|| AssetFileError::Conflict(src_rel_path.into()));
     }
-    let root = root(project_root)?;
-    let _lock = lock(&root)?;
-    let source_parent = parent(&root, folder)?;
-    let directory = source_parent.as_ref().unwrap_or(&root);
-    let destination = parent(&root, target_folder)?;
-    let target = destination.as_ref().unwrap_or(&root);
-    let mut asset = directory.open_publish_file(old)?;
-    let mut meta = optional(directory.open_publish_file(&format!("{old}.meta")))?;
-    let new_meta = format!("{new}.meta");
-    if optional(target.file_entry(new))?.is_some()
-        || optional(target.file_entry(&new_meta))?.is_some()
-    {
-        return Err(AssetFileError::Exists(new_rel_path.into()));
-    }
-    if folder != target_folder {
-        let mut copy = copy_to(&mut asset, target, new)?;
-        let copied_meta = meta.as_mut().map(|m| copy_to(m, target, &new_meta));
-        let sidecar = match copied_meta.transpose() {
-            Ok(sidecar) => sidecar,
-            Err(cause) => {
-                return Err(rollback_copies(target, copy, None, cause));
-            }
-        };
-        // Both names must be durable before either original can disappear.
-        if let Err(cause) = sync(target).and_then(|()| asset.remove()) {
-            return Err(rollback_copies(target, copy, sidecar, cause));
-        }
-        if let Some(meta) = meta
-            && let Err(cause) = meta.remove()
-        {
-            if let Err(rollback) =
-                copy_to(&mut copy, directory, old).and_then(|_| directory.sync_entries())
-            {
-                return Err(AssetFileError::Rollback { cause, rollback });
-            }
-            return Err(rollback_copies(target, copy, sidecar, cause));
-        }
-        directory.sync_entries()?;
-        return Ok(());
-    }
-    asset.publish(new, false)?;
-    if let Some(meta) = &mut meta
-        && let Err(cause) = meta.publish(&new_meta, false)
-    {
-        if let Err(rollback) = asset.publish(old, false) {
-            return Err(AssetFileError::Rollback { cause, rollback });
-        }
-        return Err(cause.into());
-    }
-    directory.sync_entries()?;
-    Ok(())
+    let meta = import::default_meta(src_rel_path)?;
+    asset_ops::stage_asset_copy(&mut tx, &request)?;
+    tx.push(TxOp::WriteFile {
+        rel_path: format!("{}.meta", request.dst),
+        bytes: meta.as_ron().as_bytes().to_vec(),
+        overwrite: false,
+    });
+    tx.commit()?;
+    Ok(meta.id())
 }
 
 #[cfg(test)]

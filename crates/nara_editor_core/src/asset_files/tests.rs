@@ -203,22 +203,216 @@ fn recycle_bin_preserves_bytes_identity_and_refuses_overwrites() {
 }
 
 #[test]
-fn failed_destination_sync_precedes_any_source_removal() {
+fn interrupted_move_rolls_back_and_project_open_recovers_the_same_snapshot() {
     let temp = project();
-    let assets = temp.path().join("assets");
-    fs::write(assets.join("sprites/a.png.meta"), b"meta").unwrap();
-    let mut checked = false;
-    let result = rename_with_sync(temp.path(), "sprites/a.png", "b.png", |target| {
-        for suffix in ["", ".meta"] {
-            target.file_entry(&format!("b.png{suffix}"))?;
-            assert!(assets.join(format!("sprites/a.png{suffix}")).exists());
+    let root = temp.path();
+    write_manifest(root, "assets");
+    let mut draft = AssetImportDraft::load(root, "sprites/a.png").unwrap();
+    draft.apply().unwrap();
+    let interrupted = tempfile::tempdir().unwrap();
+    let snapshot = interrupted.path();
+    write_manifest(snapshot, "assets");
+    let request = AssetMvRequest {
+        src: "assets/sprites/a.png".into(),
+        dst: "assets/b.png".into(),
+        overwrite: false,
+        dry_run: false,
+    };
+    let result = asset_ops::asset_mv_with_hooks(root, &request, &mut |_| Ok(()), &mut || {
+        if !root.join(&request.dst).exists() {
+            return Ok(());
         }
-        checked = true;
-        Err(io::Error::other("sync failed"))
+        // Capture a real Committing journal after the destination appears, before retiring the source.
+        for folder in ["assets", "assets/sprites", ".nara/tx"] {
+            let dst = snapshot.join(folder);
+            fs::create_dir_all(&dst)?;
+            for entry in fs::read_dir(root.join(folder))? {
+                let entry = entry?;
+                let target = dst.join(entry.file_name());
+                if entry.file_type()?.is_file() {
+                    fs::copy(entry.path(), target)?;
+                } else if folder == ".nara/tx" {
+                    fs::create_dir(&target)?;
+                    for backup in fs::read_dir(entry.path())? {
+                        let backup = backup?;
+                        fs::copy(backup.path(), target.join(backup.file_name()))?;
+                    }
+                }
+            }
+        }
+        Err(TxError::Hook("interrupted".into()))
     });
-    assert!(checked && result.is_err());
-    for suffix in ["", ".meta"] {
-        assert!(!assets.join(format!("b.png{suffix}")).exists());
-        assert!(assets.join(format!("sprites/a.png{suffix}")).exists());
+    assert!(matches!(
+        result,
+        Err(asset_ops::AssetOpError::Transaction(TxError::Hook(_)))
+    ));
+    assert!(snapshot.join(&request.dst).exists());
+    let recovered = crate::EditorProject::open(snapshot).unwrap();
+    assert_eq!(recovered.tx_recovery.recovered, 1);
+    assert_eq!(recovered.tx_recovery.rolled_back, 1);
+    assert_eq!(
+        crate::EditorProject::open(snapshot).unwrap().tx_recovery,
+        Default::default()
+    );
+    for project in [root, snapshot] {
+        for suffix in ["", ".meta"] {
+            assert!(!project.join(format!("{}{suffix}", request.dst)).exists());
+            assert!(project.join(format!("{}{suffix}", request.src)).exists());
+        }
+        assert_eq!(
+            AssetImportDraft::load(project, "sprites/a.png")
+                .unwrap()
+                .meta(),
+            draft.meta()
+        );
     }
+}
+
+fn write_manifest(root: &Path, prefix: &str) {
+    fs::write(
+        root.join("nara.toml"),
+        format!(
+            "[project]
+name = 'Fixture'
+version = '1.0.0'
+[paths]
+assets = '{prefix}'
+"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn custom_root_supports_binary_duplicate_rename_import_and_trash_without_editor_lock() {
+    let temp = project();
+    let root = temp.path();
+    let assets = root.join("Content");
+    fs::rename(root.join("assets"), &assets).unwrap();
+    write_manifest(root, "Content");
+    let original = "sprites/a.png";
+    let copy = "sprites/b.png";
+    let id = duplicate_project_asset(root, original, copy).unwrap();
+    assert_eq!(id.as_uuid().get_version_num(), 7);
+    assert_eq!(fs::read(assets.join(copy)).unwrap(), [21]);
+    assert_eq!(AssetImportDraft::load(root, copy).unwrap().meta().id(), id);
+    assert!(!assets.join("sprites/a.png.meta").exists());
+    fs::write(assets.join("other.png.meta"), "occupied").unwrap();
+    assert!(rename_project_asset(root, original, "other.png").is_err());
+    assert!(duplicate_project_asset(root, original, "other.png").is_err());
+    fs::remove_file(assets.join("other.png.meta")).unwrap();
+    rename_project_asset(root, original, "other.png").unwrap();
+    assert!(!assets.join("other.png.meta").exists());
+    let mut draft = AssetImportDraft::load(root, "other.png").unwrap();
+    fs::write(assets.join("other.png"), [42]).unwrap();
+    assert!(matches!(draft.apply(), Err(AssetFileError::Conflict(_))));
+    draft.revert().unwrap();
+    draft.image_mut().unwrap().mipmaps = true;
+    draft.apply().unwrap();
+    let next = duplicate_project_asset(root, "other.png", "fresh.png").unwrap();
+    assert_ne!(next, draft.meta().id());
+    assert_eq!(
+        AssetImportDraft::load(root, "fresh.png").unwrap().image(),
+        draft.image()
+    );
+    rename_project_asset(root, "fresh.png", "nested/new.png").unwrap();
+    let item = delete_project_asset(root, "nested/new.png", false).unwrap();
+    restore_trashed_asset(root, &item.key).unwrap();
+    assert_eq!(
+        AssetImportDraft::load(root, "nested/new.png")
+            .unwrap()
+            .meta()
+            .id(),
+        next
+    );
+    assert!(!assets.join(".nara-asset-edit.lock").exists());
+    assert!(root.join(".nara/tx.lock").exists());
+    assert!(!root.join("assets").exists());
+}
+
+#[test]
+fn duplicated_documents_open_together_with_and_without_an_original_sidecar() {
+    use crate::{DocumentWorkspace, EditorProject, EditorRegistry, EditorSession};
+    use nara_scene::authoring::SceneDocument;
+    let temp = project();
+    let root = temp.path();
+    write_manifest(root, "assets");
+    let source = "level.scene.ron";
+    let doc = SceneDocument::new("0193f100-2222-7000-8000-000000000001".parse().unwrap());
+    doc.write(root.join("assets").join(source)).unwrap();
+    let a = duplicate_project_asset(root, source, "first.scene.ron").unwrap();
+    let mut draft = AssetImportDraft::load(root, source).unwrap();
+    draft.apply().unwrap();
+    let b = duplicate_project_asset(root, source, "second.scene.ron").unwrap();
+    assert_ne!(a, b);
+    let mut workspace = DocumentWorkspace::new();
+    let project = EditorProject::open(root).unwrap();
+    for (name, id) in [
+        (source, draft.meta().id()),
+        ("first.scene.ron", a),
+        ("second.scene.ron", b),
+    ] {
+        let path = VfsPath::new(name).unwrap();
+        assert_eq!(project.asset_reference(&path).unwrap().id, id);
+        let document = project.open_document(&path).unwrap();
+        let opened = workspace
+            .open_scene(EditorSession::new(document, EditorRegistry::default()))
+            .unwrap();
+        if name != source {
+            assert_ne!(id, draft.meta().id());
+            assert_ne!(opened, doc.id);
+            assert_eq!(opened.as_uuid().get_version_num(), 7);
+        }
+    }
+    assert!(workspace.session(doc.id).is_ok());
+}
+
+#[test]
+fn busy_wal_preserves_originals_or_the_complete_trash_entry() {
+    let temp = project();
+    let root = temp.path();
+    let path = "sprites/a.png";
+    AssetImportDraft::load(root, path).unwrap().apply().unwrap();
+    let state = SafeDir::open_root(root).unwrap().open_dir(".nara").unwrap();
+    let lock = state.lock_file("tx.lock").unwrap();
+    lock.try_lock().unwrap();
+    assert!(delete_project_asset(root, path, true).is_err());
+    assert!(root.join("assets/sprites/a.png").exists());
+    assert!(root.join("assets/sprites/a.png.meta").exists());
+    assert_eq!(fs::read_dir(root.join(".nara/trash")).unwrap().count(), 0);
+    drop(lock);
+    let item = delete_project_asset(root, path, true).unwrap();
+    let dir = root.join(".nara/trash").join(&item.key);
+    let lock = state.lock_file("tx.lock").unwrap();
+    lock.try_lock().unwrap();
+    assert!(restore_trashed_asset(root, &item.key).is_err());
+    assert!(!root.join("assets/sprites/a.png").exists());
+    assert!(!root.join("assets/sprites/a.png.meta").exists());
+    for name in ["manifest.ron", "asset", "asset.meta"] {
+        assert!(dir.join(name).exists());
+    }
+    drop(lock);
+    restore_trashed_asset(root, &item.key).unwrap();
+    assert!(!dir.exists());
+}
+
+#[test]
+fn restore_without_sidecar_rejects_an_orphan_and_recreates_missing_parents() {
+    let temp = project();
+    let root = temp.path();
+    let item = delete_project_asset(root, "sprites/a.png", false).unwrap();
+    assert!(!item.has_meta);
+    let sidecar = root.join("assets/sprites/a.png.meta");
+    fs::write(&sidecar, "reserved").unwrap();
+    assert!(matches!(
+        restore_trashed_asset(root, &item.key),
+        Err(AssetFileError::Exists(_))
+    ));
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), "reserved");
+    fs::remove_file(&sidecar).unwrap();
+    fs::remove_dir(root.join("assets/sprites")).unwrap();
+    restore_trashed_asset(root, &item.key).unwrap();
+    assert_eq!(fs::read(root.join("assets/sprites/a.png")).unwrap(), [21]);
+    assert!(!sidecar.exists());
+    assert!(trashed_assets(root).unwrap().is_empty());
 }
