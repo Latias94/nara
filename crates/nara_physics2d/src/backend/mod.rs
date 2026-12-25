@@ -31,25 +31,22 @@ pub(crate) enum WorldInner2d {
 
 impl Default for WorldInner2d {
     fn default() -> Self {
-        Self::new(default_compiled_backend())
+        Self::try_new(default_compiled_backend())
+            .expect("default compiled 2D physics backend must be available")
     }
 }
 
 impl WorldInner2d {
-    pub(crate) fn new(backend: PhysicsBackend) -> Self {
+    pub(crate) fn try_new(backend: PhysicsBackend) -> Result<Self, PhysicsError2d> {
         match backend {
             #[cfg(feature = "rapier")]
-            PhysicsBackend::Rapier => Self::Rapier(rapier::RapierWorld2d::default()),
+            PhysicsBackend::Rapier => Ok(Self::Rapier(rapier::RapierWorld2d::default())),
             #[cfg(not(feature = "rapier"))]
-            PhysicsBackend::Rapier => panic!(
-                "PhysicsBackend::Rapier is not compiled into nara_physics2d; enable the `rapier` feature"
-            ),
+            PhysicsBackend::Rapier => Err(PhysicsError2d::BackendUnavailable(backend)),
             #[cfg(feature = "baryx")]
-            PhysicsBackend::Baryx => Self::Baryx(baryx::BaryxWorld2d::new()),
+            PhysicsBackend::Baryx => Ok(Self::Baryx(baryx::BaryxWorld2d::new())),
             #[cfg(not(feature = "baryx"))]
-            PhysicsBackend::Baryx => panic!(
-                "PhysicsBackend::Baryx is not compiled into nara_physics2d; enable the `baryx` feature"
-            ),
+            PhysicsBackend::Baryx => Err(PhysicsError2d::BackendUnavailable(backend)),
         }
     }
 

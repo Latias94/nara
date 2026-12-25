@@ -63,10 +63,7 @@ impl StaticShape2d {
         #[cfg(all(feature = "baryx", not(feature = "rapier")))]
         let baryx = BaryxShape2d::from_collider(shape)?;
         #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-        let convex_points = match shape {
-            Collider2d::ConvexPolygon { points } => Some(Arc::clone(points)),
-            _ => None,
-        };
+        let convex_points = baryx.hull_points.clone();
         Ok(Self {
             source: shape.clone(),
             convex,
@@ -379,6 +376,7 @@ pub fn affine_box_collider(
             native_offsets,
             BaryxShape2d {
                 parts: vec![baryx_2d::Shape2d::Polygon(poly)],
+                hull_points: Some(Arc::from(native_offsets)),
             },
         )
     };

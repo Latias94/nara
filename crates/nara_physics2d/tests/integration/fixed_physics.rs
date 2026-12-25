@@ -484,10 +484,17 @@ fn sensor_readers_observe_every_tick_and_queues_expire_during_catch_up() {
 #[test]
 fn ccd_can_be_enabled_and_removed_on_a_live_projectile() {
     let mut app = physics_app();
-    // Fast dynamic bodies sweep static colliders automatically in Rapier 0.36; use a kinematic
-    // thin obstacle so toggling Ccd2d distinguishes continuous vs discrete stepping.
+    // Use a heavy locked dynamic thin wall so dynamic-vs-dynamic CCD distinguishes continuous
+    // (`Ccd2d`) vs discrete stepping identically across both Rapier and Baryx.
     app.world_mut().unwrap().spawn((
-        RigidBody2d::KinematicPosition,
+        RigidBody2d::Dynamic,
+        GravityScale2d(0.0),
+        nara_physics2d::MassProperties2d::mass(1_000.0),
+        LockedAxes2d {
+            lock_translation_x: true,
+            lock_translation_y: true,
+            lock_rotation: true,
+        },
         Collider2d::Box {
             half_extents: Vec2::new(0.025, 2.0),
         },
@@ -517,24 +524,78 @@ fn ccd_can_be_enabled_and_removed_on_a_live_projectile() {
             .unwrap()
             .translation
             .x;
-        // Baryx continuously sweeps fast dynamic bodies against kinematic walls even without Ccd2d.
-        let baryx_backend = {
-            #[cfg(feature = "baryx")]
-            {
-                app.world().resource::<PhysicsWorld2d>().backend()
-                    == nara_physics2d::PhysicsBackend::Baryx
-            }
-            #[cfg(not(feature = "baryx"))]
-            {
-                false
-            }
-        };
-        if ccd || baryx_backend {
+        if ccd {
             assert!((-1.0..-0.2).contains(&x), "ccd={ccd}, x={x}");
         } else {
             assert!(x > 2.0, "ccd={ccd}, x={x}");
         }
     }
+}
+
+#[test]
+fn kinematic_thin_wall_ccd_prevents_tunneling() {
+    let mut app = physics_app();
+    app.world_mut().unwrap().spawn((
+        RigidBody2d::KinematicPosition,
+        Collider2d::Box {
+            half_extents: Vec2::new(0.025, 2.0),
+        },
+    ));
+    let projectile = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody2d::Dynamic,
+            CIRCLE,
+            GravityScale2d(0.0),
+            Ccd2d,
+            Transform::from_xy(-2.0, 0.0),
+            Velocity2d {
+                linear: Vec2::X * 100.0,
+                angular: 0.0,
+            },
+        ))
+        .id();
+    app.step_fixed(Duration::from_millis(50)).unwrap();
+    let x = app
+        .world()
+        .get::<Transform>(projectile)
+        .unwrap()
+        .translation
+        .x;
+    assert!((-1.0..-0.2).contains(&x), "x={x}");
+}
+
+#[cfg(not(all(feature = "rapier", feature = "baryx")))]
+#[test]
+fn unavailable_backend_returns_typed_error_instead_of_panicking() {
+    use nara_physics2d::{
+        PhysicsBackend, PhysicsError2d,
+        stateless::{CollisionError, StaticCollisionScene},
+    };
+
+    #[cfg(not(feature = "baryx"))]
+    let missing = PhysicsBackend::Baryx;
+    #[cfg(not(feature = "rapier"))]
+    let missing = PhysicsBackend::Rapier;
+
+    assert!(matches!(
+        PhysicsWorld2d::try_with_backend(missing),
+        Err(PhysicsError2d::BackendUnavailable(b)) if b == missing
+    ));
+    assert!(matches!(
+        StaticCollisionScene::with_backend(missing, []),
+        Err(CollisionError::Physics(PhysicsError2d::BackendUnavailable(b))) if b == missing
+    ));
+    let mut app = App::new();
+    let err = app
+        .add_plugin(Physics2dPlugin::with_backend(missing))
+        .err()
+        .expect("missing backend plugin must fail");
+    assert!(
+        err.to_string().contains("not compiled"),
+        "expected setup error for missing backend, got: {err}"
+    );
 }
 
 #[test]

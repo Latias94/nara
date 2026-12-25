@@ -134,6 +134,14 @@ fn pose(out: &mut FixedBytes<'_>, value: PhysicsPose2d) {
 /// (including character motor inputs and outputs) before stepping simulation again.
 pub struct PhysicsCheckpoint2d(Box<PhysicsWorld2d>);
 
+impl PhysicsCheckpoint2d {
+    /// Returns which solver backend produced this checkpoint.
+    #[must_use]
+    pub fn backend(&self) -> PhysicsBackend {
+        self.0.backend()
+    }
+}
+
 impl PhysicsWorld2d {
     pub fn capture_checkpoint(&self) -> PhysicsCheckpoint2d {
         PhysicsCheckpoint2d(Box::new(PhysicsWorld2d {
@@ -141,8 +149,33 @@ impl PhysicsWorld2d {
         }))
     }
 
-    pub fn restore_checkpoint(&mut self, checkpoint: &PhysicsCheckpoint2d) {
+    /// Restores solver state from `checkpoint`, returning [`PhysicsError2d::BackendMismatch`]
+    /// without mutating this world when the checkpoint was captured from a different backend.
+    pub fn try_restore_checkpoint(
+        &mut self,
+        checkpoint: &PhysicsCheckpoint2d,
+    ) -> Result<(), PhysicsError2d> {
+        let world = self.backend();
+        let saved = checkpoint.backend();
+        if world != saved {
+            return Err(PhysicsError2d::BackendMismatch {
+                world,
+                checkpoint: saved,
+            });
+        }
         self.inner = checkpoint.0.inner.checkpoint_copy();
+        Ok(())
+    }
+
+    /// Restores solver state from a checkpoint captured from the same [`PhysicsBackend`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `checkpoint.backend() != self.backend()`. Use [`Self::try_restore_checkpoint`]
+    /// to handle cross-backend mismatches fallibly.
+    pub fn restore_checkpoint(&mut self, checkpoint: &PhysicsCheckpoint2d) {
+        self.try_restore_checkpoint(checkpoint)
+            .expect("PhysicsWorld2d::restore_checkpoint requires a matching PhysicsBackend");
     }
 
     /// Committed body state ordered by durable identity whenever one is present.

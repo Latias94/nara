@@ -16,9 +16,9 @@ use rapier2d::{
 
 #[cfg(feature = "baryx")]
 use crate::backend::baryx::BaryxStaticScene2d;
-use crate::{CharacterMovement, PhysicsBackend, PhysicsPose2d};
+use crate::{CharacterMovement, PhysicsBackend, PhysicsError2d, PhysicsPose2d};
 #[cfg(feature = "rapier")]
-use crate::{PhysicsError2d, query::validate_ray, scene_vector};
+use crate::{query::validate_ray, scene_vector};
 
 #[cfg(feature = "rapier")]
 use super::StaticShapeContact;
@@ -95,17 +95,17 @@ impl StaticCollisionScene {
                 StaticSceneInner2d::Rapier(RapierStaticScene2d::build(colliders)?)
             }
             #[cfg(not(feature = "rapier"))]
-            PhysicsBackend::Rapier => panic!(
-                "PhysicsBackend::Rapier is not compiled into nara_physics2d; enable the `rapier` feature"
-            ),
+            PhysicsBackend::Rapier => {
+                return Err(PhysicsError2d::BackendUnavailable(backend).into());
+            }
             #[cfg(feature = "baryx")]
             PhysicsBackend::Baryx => StaticSceneInner2d::Baryx(BaryxStaticScene2d::build(
                 colliders.iter().map(|(id, c)| (*id, c)),
             )?),
             #[cfg(not(feature = "baryx"))]
-            PhysicsBackend::Baryx => panic!(
-                "PhysicsBackend::Baryx is not compiled into nara_physics2d; enable the `baryx` feature"
-            ),
+            PhysicsBackend::Baryx => {
+                return Err(PhysicsError2d::BackendUnavailable(backend).into());
+            }
         };
         Ok(Self { inner })
     }

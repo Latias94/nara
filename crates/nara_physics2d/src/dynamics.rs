@@ -380,6 +380,11 @@ impl DynamicsInputItem<'_, '_> {
     }
 
     #[cfg(feature = "baryx")]
+    pub(crate) fn dominance_or_default(&self) -> Dominance2d {
+        self.dominance.copied().unwrap_or_default()
+    }
+
+    #[cfg(feature = "baryx")]
     pub(crate) fn damping_or_default(&self) -> Damping2d {
         self.damping.copied().unwrap_or_default()
     }

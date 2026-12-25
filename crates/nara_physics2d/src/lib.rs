@@ -280,7 +280,11 @@ impl Physics2dPlugin {
 }
 
 #[cfg(any(feature = "rapier", feature = "baryx"))]
-fn build_physics2d_plugin(app: &mut App, backend: PhysicsBackend) -> Result<(), PluginError> {
+fn build_physics2d_plugin(
+    app: &mut App,
+    backend: PhysicsBackend,
+    explicit: bool,
+) -> Result<(), PluginError> {
     events::install_messages(app)?;
     app.register_fixed_checkpoint::<PhysicsDisablePolicy2d>()?;
     app.register_fixed_checkpoint::<JointMotor2d>()?;
@@ -292,8 +296,16 @@ fn build_physics2d_plugin(app: &mut App, backend: PhysicsBackend) -> Result<(), 
     #[cfg(feature = "scene-runtime")]
     let hydrate_grids = (hydrate_grids, tilemap::hydrate_scene_tilemap_colliders).chain();
     app.init_resource::<Physics2dConfig>()?;
-    if app.world().get_resource::<PhysicsWorld2d>().is_none() {
-        app.insert_resource(PhysicsWorld2d::with_backend(backend))?;
+    if let Some(existing) = app.world().get_resource::<PhysicsWorld2d>() {
+        if explicit && existing.backend() != backend {
+            return Err(setup_error(format!(
+                "Physics2dPlugin requested backend {backend:?}, but PhysicsWorld2d already uses {:?}",
+                existing.backend()
+            )));
+        }
+    } else {
+        let physics = PhysicsWorld2d::try_with_backend(backend).map_err(setup_error)?;
+        app.insert_resource(physics)?;
     }
     app.init_resource::<simulation::Membership>()?
         .configure_sets(
@@ -366,7 +378,7 @@ impl Plugin for Physics2dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        build_physics2d_plugin(app, backend::default_compiled_backend())
+        build_physics2d_plugin(app, backend::default_compiled_backend(), false)
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
@@ -381,7 +393,7 @@ impl Plugin for Physics2dBackendPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        build_physics2d_plugin(app, self.backend)
+        build_physics2d_plugin(app, self.backend, true)
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
@@ -692,6 +704,17 @@ pub enum PhysicsError2d {
         "ground snap and autostep distances must be finite and nonnegative, with positive step height"
     )]
     InvalidCharacterDistance,
+    #[error("physics backend {0:?} is not compiled into nara_physics2d")]
+    BackendUnavailable(PhysicsBackend),
+    #[error("checkpoint backend {checkpoint:?} does not match world backend {world:?}")]
+    BackendMismatch {
+        world: PhysicsBackend,
+        checkpoint: PhysicsBackend,
+    },
+    #[error("dominance group {0} is not supported by the active 2D physics backend")]
+    UnsupportedDominance(i8),
+    #[error("restitution above 1.0 is not supported by the active 2D physics backend")]
+    UnsupportedRestitution,
 }
 
 pub(crate) fn positive_finite(value: f32) -> bool {

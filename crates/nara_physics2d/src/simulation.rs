@@ -180,12 +180,23 @@ impl PhysicsWorld2d {
         Self::default()
     }
 
+    /// Creates a new physics world backed by `backend`, returning an error when `backend` is not
+    /// compiled into this build.
+    pub fn try_with_backend(backend: PhysicsBackend) -> Result<Self, PhysicsError2d> {
+        Ok(Self {
+            inner: WorldInner2d::try_new(backend)?,
+        })
+    }
+
     /// Creates a new physics world backed by `backend`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `backend` is not compiled into this build. Prefer [`Self::try_with_backend`]
+    /// when selecting a backend dynamically.
     #[must_use]
     pub fn with_backend(backend: PhysicsBackend) -> Self {
-        Self {
-            inner: WorldInner2d::new(backend),
-        }
+        Self::try_with_backend(backend).expect("requested PhysicsBackend is not compiled")
     }
 
     /// Creates a new physics world backed by `baryx-2d`.
