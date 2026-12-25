@@ -343,3 +343,184 @@ fn sprite3d_vulkan_frames_and_selection_border() {
         .count();
     assert!(orange > 100, "only {orange} selection pixels");
 }
+
+#[test]
+fn removed_or_reidentified_flipbooks_unpublish_the_last_good_set() {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (doc, assets, mut scene) = fixture(root);
+        let old = scan(root);
+        let handle = scene
+            .world()
+            .get::<SpriteAnimator>(scene.entity(entity_id(1)).unwrap())
+            .unwrap()
+            .set();
+        if replace {
+            write_sidecar(
+                root,
+                BOOK,
+                asset_id(9),
+                nara_asset::SPRITE_ANIMATION_IMPORTER,
+            );
+        } else {
+            fs::remove_file(root.join(BOOK)).unwrap();
+        }
+        let db = if replace { scan(root) } else { old };
+        let updated =
+            PreviewAssets::load(&doc, &DirAssetSource::new(root).unwrap(), &db, &assets).unwrap();
+        scene.install_document(&doc, Some(&updated)).unwrap();
+        let entity = scene.entity(entity_id(1)).unwrap();
+        assert!(
+            scene
+                .world()
+                .resource::<Assets<SpriteAnimationSet>>()
+                .get(handle)
+                .is_none()
+        );
+        assert!(scene.world().get::<SpriteAnimator>(entity).is_none());
+        assert!(scene.world().get::<SpriteFrameState>(entity).is_none());
+        assert!(!scene.has_active_3d_flipbooks());
+    }
+}
+
+#[test]
+fn aseprite_sibling_overrides_inline_binding_and_animates() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut doc, assets, mut scene) = fixture(root);
+    let path = "assets/hero.aseprite.json";
+    fs::write(
+        root.join(path),
+        r#"{"frames":{
+        "a":{"frame":{"x":0,"y":0,"w":8,"h":8},"duration":25},
+        "b":{"frame":{"x":8,"y":0,"w":8,"h":8},"duration":50}},
+        "meta":{"size":{"w":16,"h":8}}}"#,
+    )
+    .unwrap();
+    write_sidecar(root, path, asset_id(3), nara_asset::ASEPRITE_IMPORTER);
+    doc.entities[0]
+        .set(&SpriteAnimatorSource {
+            set: asset_id(3),
+            clip: "default".into(),
+        })
+        .unwrap();
+    fs::write(root.join(BOOK), "(").unwrap();
+    let updated = PreviewAssets::load(
+        &doc,
+        &DirAssetSource::new(root).unwrap(),
+        &scan(root),
+        &assets,
+    )
+    .unwrap();
+    assert_eq!(updated.diagnostics().count(), 0);
+    scene.install_document(&doc, Some(&updated)).unwrap();
+    assert!(scene.tick_3d_flipbooks(Duration::from_millis(26)).unwrap());
+    assert_eq!(
+        scene
+            .world()
+            .get::<SpriteFrameState>(scene.entity(entity_id(1)).unwrap())
+            .unwrap()
+            .frame_index,
+        1
+    );
+}
+
+#[test]
+fn completed_once_resumes_on_repeating_reload_and_keeps_time_on_frame_edits() {
+    for mode in [PlaybackMode::Loop, PlaybackMode::PingPong] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (doc, assets, mut scene) = fixture(root);
+        let reload = |scene: &mut PreviewScene, mode, order| {
+            let animation = Clip::new(mode, clip(order).frames().iter().cloned()).unwrap();
+            let set = SpriteAnimationSet::new([("walk".into(), animation)]).unwrap();
+            fs::write(root.join(BOOK), set.to_ron().unwrap()).unwrap();
+            let updated = PreviewAssets::load(
+                &doc,
+                &DirAssetSource::new(root).unwrap(),
+                &scan(root),
+                &assets,
+            )
+            .unwrap();
+            scene.install_document(&doc, Some(&updated)).unwrap();
+        };
+        reload(&mut scene, PlaybackMode::Once, [0, 1]);
+        scene.tick_3d_flipbooks(Duration::from_millis(250)).unwrap();
+        assert!(!scene.has_active_3d_flipbooks());
+        reload(&mut scene, mode, [0, 1]);
+        assert!(scene.has_active_3d_flipbooks());
+        scene.tick_3d_flipbooks(Duration::from_millis(60)).unwrap();
+        reload(&mut scene, mode, [1, 0]);
+        assert_eq!(
+            scene
+                .world()
+                .get::<SpriteAnimator>(scene.entity(entity_id(1)).unwrap())
+                .unwrap()
+                .elapsed(),
+            Duration::from_millis(60)
+        );
+    }
+}
+
+#[test]
+fn equal_depth_uses_draw_order_and_transparent_cards_do_not_request_ticks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, assets, mut scene) = fixture(dir.path());
+    let mut second = doc.entities[0].clone();
+    second.id = entity_id(2);
+    let mut sprite = second.typed::<Sprite3dSource>().unwrap().unwrap();
+    sprite.sort_order = 10.0;
+    second.set(&sprite).unwrap();
+    doc.entities.push(second);
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    render_input(&mut scene, false);
+    let (cursor, _) = camera().world_to_panel(Vec3::ZERO).unwrap();
+    assert_eq!(
+        snapshot(&doc, &scene).select(cursor, cursor, false),
+        [entity_id(2)]
+    );
+    doc.entities.pop();
+    sprite.tint.a = 0.;
+    doc.entities[0].set(&sprite).unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    assert!(!scene.has_active_3d_flipbooks());
+}
+
+#[test]
+fn transparent_sprite_corner_still_picks_the_colocated_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut doc, assets, mut scene) = fixture(root);
+    let path = "assets/cube.glb";
+    let mesh = nara_render_data::geometry::cuboid(Vec3::splat(2.)).unwrap();
+    fs::write(
+        root.join(path),
+        nara_asset::model::export_mesh_to_glb(&mesh, &Default::default()).unwrap(),
+    )
+    .unwrap();
+    write_sidecar(root, path, asset_id(3), nara_asset::MODEL_IMPORTER);
+    doc.entities[0]
+        .set(&ModelScene3dSource {
+            model: AssetProductRef::primary(asset_id(3)),
+            material: None,
+            enable_cameras: false,
+            enable_shadows: false,
+            animation_root: None,
+            collider: "none".into(),
+        })
+        .unwrap();
+    let mixed = PreviewAssets::load(
+        &doc,
+        &DirAssetSource::new(root).unwrap(),
+        &scan(root),
+        &assets,
+    )
+    .unwrap();
+    scene.install_document(&doc, Some(&mixed)).unwrap();
+    render_input(&mut scene, false);
+    let picks = snapshot(&doc, &scene);
+    assert_eq!(picks.candidates.len(), 2);
+    let (corner, _) = camera().world_to_panel(Vec3::new(0., 0.8, 0.8)).unwrap();
+    assert_eq!(picks.select(corner, corner, false), [entity_id(1)]);
+}

@@ -1,8 +1,10 @@
 #![cfg(feature = "runtime")]
 use nara_app::App;
 use nara_asset::{
-    AssetAppExt, AssetPlugin, AssetProductRef, NpakEntryKind, RuntimeAssetSource,
+    AssetAppExt, AssetPlugin, AssetProductRef, AssetServer, Assets, NpakEntryKind,
+    RuntimeAssetSource,
     cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak},
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin},
 };
 use nara_core::{AssetId, EntityUuid, Vec2};
 use nara_ecs::Entity;
@@ -63,8 +65,29 @@ fn activate(clip: &str, sibling: bool) -> Result<(App, Entity), SceneError> {
             .unwrap()
             .encode_cooked()
             .unwrap();
+    let pixel = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![10, 20, 30, 255],
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
     let archive = NpakArchive::from_bytes(
         encode_npak(&[
+            NpakInput::new(
+                "0193a100-1111-7000-8000-000000000005".parse().unwrap(),
+                NpakEntryKind::Image,
+                &pixel,
+                NpakCompression::None,
+            ),
+            NpakInput::new(
+                "0193a100-1111-7000-8000-000000000006".parse().unwrap(),
+                NpakEntryKind::Image,
+                &pixel,
+                NpakCompression::None,
+            ),
             NpakInput::new(
                 scene_id,
                 NpakEntryKind::Scene,
@@ -84,6 +107,7 @@ fn activate(clip: &str, sibling: bool) -> Result<(App, Entity), SceneError> {
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
+        ImagePlugin,
         SpatialPlugin,
         ComponentRegistryPlugin,
         ScenePlugin,
@@ -235,4 +259,159 @@ fn missing_resident_clip_rejects_scene_activation() {
         activate("absent", false),
         Err(SceneError::DependencyValidationFailed { .. })
     ));
+}
+
+#[test]
+fn dynamic_sprite_requests_both_uncached_npak_textures() {
+    let (mut app, entity) = activate("walk", false).unwrap();
+    let products = [
+        "0193a100-1111-7000-8000-000000000005",
+        "0193a100-1111-7000-8000-000000000006",
+    ]
+    .map(|id| AssetProductRef::primary(id.parse().unwrap()));
+    let loaded = |app: &App, key| {
+        let handle = app
+            .world()
+            .resource::<AssetServer>()
+            .get_product_handle::<ImageAsset>(key)?;
+        app.world()
+            .resource::<Assets<ImageAsset>>()
+            .get(handle)
+            .map(|image| image.pixels().to_vec())
+    };
+    assert!(products.iter().all(|key| loaded(&app, *key).is_none()));
+    {
+        let mut source = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<Sprite3dSource>(entity)
+            .unwrap();
+        source.image = Some(products[0]);
+        source.normal_map = Some(products[1]);
+    }
+    for _ in 0..50 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        if products.iter().all(|key| loaded(&app, *key).is_some()) {
+            break;
+        }
+    }
+    for key in products {
+        assert_eq!(loaded(&app, key).unwrap(), [10, 20, 30, 255]);
+    }
+}
+
+#[test]
+fn runtime_play_and_procedural_replacements_survive_source_updates_and_removal() {
+    let (mut app, entity) = activate("walk", false).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpriteAnimator>(entity)
+        .unwrap()
+        .play("back");
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let animator = app.world().get::<SpriteAnimator>(entity).unwrap();
+    assert_eq!(animator.clip(), "back");
+    let replacement = SpriteAnimator::new(animator.set(), "walk");
+    let sprite = app.world().get::<Sprite3d>(entity).unwrap().clone();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .insert((replacement, sprite))
+        .remove::<Sprite3dSource>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().get::<Sprite3d>(entity).is_some());
+    assert_eq!(
+        app.world().get::<SpriteAnimator>(entity).unwrap().clip(),
+        "walk"
+    );
+}
+
+#[test]
+fn sibling_handoff_is_immediate_and_never_claims_a_procedural_animator() {
+    let (mut app, entity) = activate("walk", true).unwrap();
+    let sprite = app.world().get::<Sprite3dSource>(entity).unwrap().clone();
+    let sibling = app
+        .world()
+        .get::<SpriteAnimatorSource>(entity)
+        .unwrap()
+        .clone();
+    let handle = app.world().get::<SpriteAnimator>(entity).unwrap().set();
+    let world = app.world_mut().unwrap();
+    let owned = world.spawn(sibling.clone()).id();
+    let procedural = world
+        .spawn((
+            sibling,
+            sprite.clone(),
+            SpriteAnimator::new(handle, "back"),
+            SpriteFrameState::default(),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    for id in [owned, procedural] {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(id)
+            .remove::<SpriteAnimatorSource>()
+            .insert(sprite.clone());
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().get::<SpriteFrameState>(owned).unwrap().region,
+        Some(region(0))
+    );
+    assert_eq!(
+        app.world()
+            .get::<SpriteAnimator>(procedural)
+            .unwrap()
+            .clip(),
+        "back"
+    );
+    app.world_mut()
+        .unwrap()
+        .entity_mut(procedural)
+        .remove::<Sprite3dSource>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().get::<SpriteFrameState>(procedural).is_some());
+    assert!(app.world().get::<SpriteAnimator>(procedural).is_some());
+}
+
+#[test]
+fn inline_release_restores_previous_frame_and_resets_projection() {
+    #[derive(nara_ecs::Component)]
+    struct Projected;
+    for detach in [true, false] {
+        let (mut app, actor) = activate("walk", false).unwrap();
+        let source = app.world().get::<Sprite3dSource>(actor).unwrap().clone();
+        let saved = SpriteFrameState {
+            region: Some(TextureRegion::FULL),
+            ..Default::default()
+        };
+        let world = app.world_mut().unwrap();
+        world.insert_resource(nara_sprite_anim::SpriteProjectionHooks {
+            capture: |_, _| Box::new(|_, _, _| Ok(())),
+            reset: |object| {
+                object.remove::<Projected>();
+            },
+        });
+        let entity = world.spawn((source, saved.clone(), Projected)).id();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_ne!(app.world().get::<SpriteFrameState>(entity), Some(&saved));
+        if detach {
+            app.world_mut()
+                .unwrap()
+                .entity_mut(entity)
+                .remove::<Sprite3dSource>();
+        } else {
+            let mut source = app
+                .world_mut()
+                .unwrap()
+                .get_mut::<Sprite3dSource>(entity)
+                .unwrap();
+            source.flipbook = None;
+            source.flipbook_clip = None;
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().get::<SpriteFrameState>(entity), Some(&saved));
+        assert!(app.world().get::<Projected>(entity).is_none());
+    }
 }

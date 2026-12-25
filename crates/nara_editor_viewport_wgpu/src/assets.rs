@@ -102,6 +102,7 @@ pub struct PreviewAssets {
     pub(super) tilemap_errors: std::collections::BTreeMap<EntityUuid, Arc<PreviewError>>,
     pub(crate) root: Option<PathBuf>,
     pub(crate) flipbooks: HashMap<AssetId, SpriteAnimationSet>,
+    flipbook_paths: HashMap<AssetId, AssetSourcePath>,
     pub(crate) tilesets: HashMap<AssetId, TileSetAsset>,
     pub(crate) images: HashMap<AssetId, ImageAsset>,
     pub(crate) materials: HashMap<AssetId, PreparedMaterial>,
@@ -244,13 +245,16 @@ impl PreviewAssets {
         let mut maps = Vec::new();
         let mut flipbooks = std::collections::BTreeSet::new();
         for row in &document.entities {
-            if let Some(sprite) = typed::<Sprite3dSource>(row)? {
+            let spatial = typed::<Sprite3dSource>(row)?;
+            let animator = typed::<SpriteAnimatorSource>(row)?;
+            if let Some(sprite) = &spatial {
                 image_products.extend(sprite.image);
                 image_products.extend(sprite.normal_map);
-                flipbooks.extend(sprite.flipbook);
             }
-            if let Some(animator) = typed::<SpriteAnimatorSource>(row)? {
-                flipbooks.insert(animator.set);
+            if let Some((set, _)) =
+                nara_sprite_anim::effective_flipbook_binding(animator.as_ref(), spatial.as_ref())
+            {
+                flipbooks.insert(set);
             }
             if let Some(sprite) = typed::<SpriteSource>(row)? {
                 strict.extend(sprite.image);
@@ -274,18 +278,35 @@ impl PreviewAssets {
             }
         }
         for id in flipbooks {
-            match read_flipbook(source, database, id) {
-                Ok(set) => {
-                    assets.flipbooks.insert(id, set);
-                }
+            let record = database.record_for_stable_id(id);
+            let result = record
+                .and_then(|row| Some((row.path(), row.meta()?.importer())))
+                .ok_or(PreviewError::MaterialSource {
+                    id,
+                    importer: nara_asset::SPRITE_ANIMATION_IMPORTER,
+                })
+                .and_then(|(path, importer)| read_flipbook(source, path, importer, id));
+            let set = match result {
+                Ok(set) => Some(set),
                 Err(error) => {
+                    let transient = matches!(&error, PreviewError::ReadMaterial { source, .. } if source.kind() != io::ErrorKind::NotFound);
                     assets
                         .errors
                         .insert(AssetProductRef::primary(id), Arc::new(error));
-                    if same_root && let Some(last) = previous.flipbooks.get(&id) {
-                        assets.flipbooks.insert(id, last.clone());
-                    }
+                    previous
+                        .flipbooks
+                        .get(&id)
+                        .filter(|_| {
+                            transient
+                                && same_root
+                                && previous.flipbook_paths.get(&id) == record.map(AssetRecord::path)
+                        })
+                        .cloned()
                 }
+            };
+            if let (Some(set), Some(row)) = (set, record) {
+                assets.flipbook_paths.insert(id, row.path().clone());
+                assets.flipbooks.insert(id, set);
             }
         }
         for id in strict {
@@ -530,6 +551,7 @@ impl PreviewAssets {
     /// Compares rendered inputs. A source move with identical content does not require a draw.
     pub fn same_content(&self, other: &Self) -> bool {
         self.root == other.root
+            && self.flipbook_paths == other.flipbook_paths
             && self.flipbooks == other.flipbooks
             && self.surfaces.same_content(&other.surfaces)
             && self.models.len() == other.models.len()
@@ -715,21 +737,22 @@ fn material_path<'a>(
         .ok_or(PreviewError::MaterialSource { id, importer })
 }
 
-fn read_flipbook(
+/// Reads a bounded authoring source using the same animation importers as Cook.
+pub fn read_flipbook(
     source: &DirAssetSource,
-    database: &ProjectAssetDatabase,
+    path: &AssetSourcePath,
+    importer: &str,
     id: AssetId,
 ) -> Result<SpriteAnimationSet, PreviewError> {
-    let importer = nara_asset::SPRITE_ANIMATION_IMPORTER;
-    let path = database
-        .record_for_stable_id(id)
-        .filter(|record| {
-            record
-                .meta()
-                .is_some_and(|meta| meta.importer() == importer)
-        })
-        .map(AssetRecord::path)
-        .ok_or(PreviewError::MaterialSource { id, importer })?;
+    if !matches!(
+        importer,
+        nara_asset::SPRITE_ANIMATION_IMPORTER | nara_asset::ASEPRITE_IMPORTER
+    ) {
+        return Err(PreviewError::MaterialSource {
+            id,
+            importer: nara_asset::SPRITE_ANIMATION_IMPORTER,
+        });
+    }
     let read_error = |source| PreviewError::ReadMaterial {
         path: path.to_string(),
         source,
@@ -740,6 +763,11 @@ fn read_flipbook(
         MAX_SPRITE_ANIMATION_SOURCE_BYTES as u64,
         read_error,
     )?;
+    if importer == nara_asset::ASEPRITE_IMPORTER {
+        return nara_cook::import_2d::import_aseprite_json(&bytes)
+            .map(|sheet| sheet.animation)
+            .map_err(|error| read_error(io::Error::other(error)));
+    }
     SpriteAnimationSet::from_ron_bytes(&bytes).map_err(|error| read_error(io::Error::other(error)))
 }
 

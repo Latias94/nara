@@ -71,6 +71,7 @@ impl Default for Sprite3dOccludedSilhouette {
 /// Authored scenes supply this component through [`crate::Sprite3dSource`].
 #[derive(Component, Clone, Debug)]
 #[require(Transform)]
+#[component(on_discard = crate::authored::discard_sprite)]
 pub struct Sprite3d {
     pub image: AssetSlot<ImageAsset>,
     /// Linear tangent-space RGB, sharing the albedo atlas layout.

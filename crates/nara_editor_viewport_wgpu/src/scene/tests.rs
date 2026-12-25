@@ -2563,3 +2563,61 @@ fn shared_sprite_and_sky_png_policy_is_independent_of_entity_ids() {
         }
     }
 }
+
+#[test]
+fn sprite_and_mesh_offer_independent_pick_candidates_and_zero_size_stops_ticks() {
+    use nara_sprite_anim::{Frame, PlaybackMode, TextureRegion};
+    let id = entity_id(11);
+    let mut row = SceneEntity::new(id, "Mixed");
+    row.set(&Sprite3dSource {
+        flipbook: Some(asset_id(1)),
+        flipbook_clip: Some("walk".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let frame = Frame::new(TextureRegion::FULL, Duration::from_millis(20)).unwrap();
+    let clip = Clip::new(PlaybackMode::Loop, [frame.clone(), frame]).unwrap();
+    let mut assets = PreviewAssets::default();
+    assets.flipbooks.insert(
+        asset_id(1),
+        SpriteAnimationSet::new([("walk".into(), clip)]).unwrap(),
+    );
+    let mut scene = PreviewScene::new().unwrap();
+    scene
+        .install_document(&document(vec![row]), Some(&assets))
+        .unwrap();
+    let camera = ViewportCamera3D::new(
+        PanelSize::new(256., 256.).unwrap(),
+        Vec3::Z * 4.,
+        Vec3::ZERO,
+        Default::default(),
+    )
+    .unwrap();
+    let marker = scene.marker(id).unwrap();
+    let pose = scene.world_3d(id).unwrap();
+    let count = |scene: &PreviewScene| scene.pick_candidates(id, marker, pose, camera).count();
+    assert_eq!(count(&scene), 1);
+    let entity = scene.entity(id).unwrap();
+    scene
+        .runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.entity_mut(entity).insert(Mesh3d::product(
+                    nara_asset::AssetProductRef::primary(asset_id(9)),
+                ));
+            })
+        })
+        .unwrap();
+    assert_eq!(count(&scene), 2);
+    assert!(scene.has_active_3d_flipbooks());
+    scene
+        .runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.get_mut::<Sprite3d>(entity).unwrap().size.x = 0.;
+            })
+        })
+        .unwrap();
+    assert!(!scene.has_active_3d_flipbooks());
+    assert_eq!(count(&scene), 1);
+}

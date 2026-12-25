@@ -810,6 +810,11 @@ impl PreviewScene {
                         .copied()
                         .unwrap_or(RenderLayers::DEFAULT)
                         .intersects(layers)
+                    && world
+                        .get::<nara_sprite_3d::Sprite3d>(entity)
+                        .is_some_and(|s| {
+                            s.tint.a > 0.0 && s.size.is_finite() && s.size.min_element() > 0.0
+                        })
                     && world.get::<SpriteAnimator>(entity).is_some_and(|a| {
                         a.is_playing()
                             && sets
@@ -1079,29 +1084,33 @@ impl PreviewScene {
         )
     }
 
-    pub(super) fn pick_candidate(
+    pub(super) fn pick_candidates(
         &self,
         id: EntityUuid,
         marker: SpatialMarker,
         world: Affine3A,
         camera: ViewportCamera3D,
-    ) -> Option<nara_editor_viewport::viewport3d::PickCandidate3D> {
-        if marker.sprite {
-            return nara_editor_viewport::viewport3d::PickCandidate3D::from_sprite_3d_quad(
-                id,
-                self.sprite_quad(id, world, camera)?,
-            );
-        }
-        let bounds =
-            nara_editor_viewport::viewport3d::PickCandidate3D::new(id, marker.bounds, world)?;
-        if let Some(instance) = self
-            .world()
-            .get::<shaded::Instance>(*self.entities.get(&id)?)
-            && !instance.model.triangles.is_empty()
-        {
-            return Some(bounds.with_triangles(instance.model.triangles.clone()));
-        }
-        Some(bounds)
+    ) -> impl Iterator<Item = nara_editor_viewport::viewport3d::PickCandidate3D> + use<> {
+        use nara_editor_viewport::viewport3d::PickCandidate3D;
+        let sprite = marker
+            .sprite
+            .then(|| self.sprite_quad(id, world, camera))
+            .flatten()
+            .and_then(|quad| PickCandidate3D::from_sprite_3d_quad(id, quad));
+        let geometry = self.entities.get(&id).and_then(|&entity| {
+            let instance = self.world().get::<shaded::Instance>(entity);
+            if marker.sprite && instance.is_none() && self.world().get::<Mesh3d>(entity).is_none() {
+                return None;
+            }
+            let bounds = PickCandidate3D::new(id, marker.bounds, world)?;
+            if let Some(instance) = instance
+                && !instance.model.triangles.is_empty()
+            {
+                return Some(bounds.with_triangles(instance.model.triangles.clone()));
+            }
+            Some(bounds)
+        });
+        sprite.into_iter().chain(geometry)
     }
 
     pub fn visible_pose(&self, id: EntityUuid) -> Option<Affine3A> {
