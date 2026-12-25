@@ -8,20 +8,26 @@ description = "Fixed-step ECS physics and stateless collision queries for Nara g
 repository.workspace = true
 
 [dependencies]
-nara_app = { workspace = true, features = ["diagnostics"] }
+nara_app = { workspace = true, features = ["diagnostics"], optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_physics.workspace = true
-nara_reflect = { workspace = true, features = ["runtime"] }
+nara_reflect = { workspace = true, default-features = false }
 nara_render_frame = { workspace = true, optional = true, features = ["runtime", "debug-draw"] }
 nara_scene = { workspace = true, features = ["schema"] }
-rapier2d.workspace = true
-thiserror.workspace = true
+rapier2d = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
 nara_input = { workspace = true, features = ["replay"] }
 
 [features]
-debug-draw = ["dep:nara_render_frame"]
-scene-runtime = ["dep:nara_asset", "nara_scene/runtime"]
+default = ["rapier"]
+rapier = ["dep:rapier2d", "dep:nara_app", "nara_reflect/runtime", "dep:thiserror"]
+debug-draw = ["rapier", "dep:nara_render_frame"]
+scene-runtime = ["rapier", "dep:nara_asset", "nara_scene/runtime"]
+
+[[test]]
+name = "integration"
+required-features = ["rapier"]

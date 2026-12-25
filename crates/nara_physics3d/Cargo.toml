@@ -9,16 +9,16 @@ repository.workspace = true
 
 [dependencies]
 nara_animation = { workspace = true, optional = true, features = ["runtime", "skeletal-3d"] }
-nara_app.workspace = true
-nara_asset = { workspace = true, features = ["runtime"] }
+nara_app = { workspace = true, optional = true }
+nara_asset = { workspace = true, optional = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_physics.workspace = true
-nara_reflect = { workspace = true, features = ["runtime"] }
+nara_reflect = { workspace = true, default-features = false }
 nara_render_frame = { workspace = true, optional = true, features = ["runtime", "debug-draw"] }
 nara_scene = { workspace = true, features = ["schema"] }
-rapier3d.workspace = true
-thiserror.workspace = true
+rapier3d = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
 nara_input = { workspace = true, features = ["replay"] }
@@ -26,7 +26,13 @@ nara_input = { workspace = true, features = ["replay"] }
 nara_scene = { workspace = true, features = ["cooked"] }
 
 [features]
-ragdoll = ["dep:nara_animation"]
-debug-draw = ["dep:nara_render_frame"]
-cooked = ["nara_asset/cooked"]
+default = ["rapier"]
+rapier = ["dep:rapier3d", "dep:nara_app", "dep:nara_asset", "nara_reflect/runtime", "dep:thiserror"]
+ragdoll = ["rapier", "dep:nara_animation"]
+debug-draw = ["rapier", "dep:nara_render_frame"]
+cooked = ["rapier", "nara_asset/cooked"]
 scene-runtime = ["cooked", "nara_scene/runtime"]
+
+[[test]]
+name = "integration"
+required-features = ["rapier"]

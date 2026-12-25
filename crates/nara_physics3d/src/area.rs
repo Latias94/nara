@@ -2,7 +2,9 @@ use nara_core::Vec3;
 use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
 
-use crate::{CollisionLayerMask, PhysicsAreaOverrideMode, Sensor3d, nonnegative_finite};
+#[cfg(feature = "rapier")]
+use crate::nonnegative_finite;
+use crate::{CollisionLayerMask, PhysicsAreaOverrideMode, Sensor3d};
 
 /// Radial acceleration centered at an offset in the area collider's local space.
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
@@ -27,6 +29,7 @@ impl Default for PointGravity3d {
     }
 }
 
+#[cfg(feature = "rapier")]
 impl PointGravity3d {
     fn is_valid(self) -> bool {
         self.center_offset.is_finite()
@@ -61,6 +64,7 @@ impl Default for Buoyancy3d {
     }
 }
 
+#[cfg(feature = "rapier")]
 impl Buoyancy3d {
     fn is_valid(self) -> bool {
         nonnegative_finite(self.fluid_density)
@@ -74,7 +78,7 @@ impl Buoyancy3d {
 ///
 /// Bilateral collision groups and `affected_layers` both apply. Gravity and damping resolve
 /// independently against the body's authored settings. Wind, buoyancy, and fluid drag add
-/// across all overlapping areas. Invalid areas report through [`crate::PhysicsWorld3d::body_error`].
+/// across all overlapping areas. Invalid areas report through `PhysicsWorld3d::body_error`.
 /// Spawning an area supplies [`Sensor3d`]. Also give the entity a collider shape.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
 #[require(Sensor3d)]
@@ -125,6 +129,7 @@ impl Default for PhysicsArea3d {
     }
 }
 
+#[cfg(feature = "rapier")]
 impl PhysicsArea3d {
     pub(super) fn is_valid(self) -> bool {
         self.gravity.is_none_or(Vec3::is_finite)

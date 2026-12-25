@@ -2,7 +2,9 @@ use nara_core::Vec2;
 use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
 
-use crate::{CollisionLayerMask, PhysicsAreaOverrideMode, Sensor2d, nonnegative_finite};
+#[cfg(feature = "rapier")]
+use crate::nonnegative_finite;
+use crate::{CollisionLayerMask, PhysicsAreaOverrideMode, Sensor2d};
 
 /// Radial acceleration centered at an offset in the area collider's local space.
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
@@ -27,6 +29,7 @@ impl Default for PointGravity2d {
     }
 }
 
+#[cfg(feature = "rapier")]
 impl PointGravity2d {
     fn is_valid(self) -> bool {
         self.center_offset.is_finite()
@@ -60,6 +63,7 @@ impl Default for Buoyancy2d {
     }
 }
 
+#[cfg(feature = "rapier")]
 impl Buoyancy2d {
     fn is_valid(self) -> bool {
         nonnegative_finite(self.fluid_density)
@@ -73,7 +77,7 @@ impl Buoyancy2d {
 ///
 /// Bilateral collision groups and `affected_layers` both apply. Gravity and damping resolve
 /// independently against the body's authored settings. Wind, buoyancy, and fluid drag add
-/// across all overlapping areas. Invalid areas report through [`crate::PhysicsWorld2d::body_error`].
+/// across all overlapping areas. Invalid areas report through `PhysicsWorld2d::body_error`.
 /// Spawning an area supplies [`Sensor2d`]; also give the entity a collider shape.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
 #[require(Sensor2d)]
@@ -124,6 +128,7 @@ impl Default for PhysicsArea2d {
     }
 }
 
+#[cfg(feature = "rapier")]
 impl PhysicsArea2d {
     pub(super) fn is_valid(self) -> bool {
         self.gravity.is_none_or(Vec2::is_finite)

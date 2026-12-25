@@ -1,9 +1,10 @@
 use nara_core::Vec3;
-use nara_ecs::{
-    Component,
-    bevy_ecs::{self, query::QueryData},
-};
+use nara_ecs::Component;
+#[cfg(feature = "rapier")]
+use nara_ecs::bevy_ecs::{self, query::QueryData};
+
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
+#[cfg(feature = "rapier")]
 use rapier3d::{
     math::Pose,
     prelude::{
@@ -12,7 +13,9 @@ use rapier3d::{
     },
 };
 
-use crate::{PhysicsError3d, native_vector, nonnegative_finite, positive_finite, scene_vector};
+use crate::positive_finite;
+#[cfg(feature = "rapier")]
+use crate::{PhysicsError3d, native_vector, nonnegative_finite, scene_vector};
 
 /// World-space velocity input for dynamic and velocity-driven kinematic bodies.
 ///
@@ -34,6 +37,7 @@ pub struct Velocity3d {
     pub angular: Vec3,
 }
 
+#[cfg(feature = "rapier")]
 impl Velocity3d {
     pub(super) fn from_native(body: &RigidBody) -> Self {
         Self {
@@ -43,6 +47,7 @@ impl Velocity3d {
     }
 }
 
+#[cfg(feature = "rapier")]
 /// World-space force at the center of mass and torque, applied every fixed step.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(summary_tick)]
@@ -51,6 +56,7 @@ pub struct ExternalForce3d {
     pub torque: Vec3,
 }
 
+#[cfg(feature = "rapier")]
 /// One-step continuous world-space force at the center of mass and torque, summed with
 /// [`ExternalForce3d`] during the next fixed step and zeroed afterward.
 ///
@@ -63,6 +69,7 @@ pub struct StepForce3d {
     pub torque: Vec3,
 }
 
+#[cfg(feature = "rapier")]
 /// One-time world-space impulse at the center of mass and angular impulse.
 ///
 /// Physics zeroes the fields when applied. They remain queued while the body is invalid,
@@ -136,6 +143,7 @@ pub struct LockedAxes3d {
     pub lock_rotation_z: bool,
 }
 
+#[cfg(feature = "rapier")]
 impl LockedAxes3d {
     fn native(self) -> LockedAxes {
         let mut axes = LockedAxes::empty();
@@ -170,6 +178,7 @@ impl LockedAxes3d {
     }
 }
 
+#[cfg(feature = "rapier")]
 /// A persistent world-space force applied at a world-space point, producing force and torque.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(summary_tick)]
@@ -178,6 +187,7 @@ pub struct ExternalForceAtPoint3d {
     pub point: Vec3,
 }
 
+#[cfg(feature = "rapier")]
 /// A queued world-space impulse at a world-space point. Physics clears it once applied.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(summary_tick)]
@@ -220,7 +230,7 @@ impl Default for MassProperties3d {
 
 impl MassProperties3d {
     fn validate_schema(&self) -> Result<(), ComponentCodecError> {
-        self.validate().map_err(|_| {
+        self.is_valid().then_some(()).ok_or_else(|| {
             ComponentCodecError::invalid_field(
                 "mass",
                 "a positive finite mass or density and finite center of mass",
@@ -249,18 +259,19 @@ impl MassProperties3d {
         self
     }
 
-    pub(super) fn validate(self) -> Result<(), PhysicsError3d> {
+    fn is_valid(self) -> bool {
         let (ColliderMass3d::Mass(value) | ColliderMass3d::Density(value)) = self.mass;
-        if !positive_finite(value)
-            || self
-                .center_of_mass
-                .is_some_and(|center| !center.is_finite())
-        {
-            return Err(PhysicsError3d::InvalidMassProperties);
-        }
-        Ok(())
+        positive_finite(value) && self.center_of_mass.is_none_or(Vec3::is_finite)
     }
 
+    #[cfg(feature = "rapier")]
+    pub(super) fn validate(self) -> Result<(), PhysicsError3d> {
+        self.is_valid()
+            .then_some(())
+            .ok_or(PhysicsError3d::InvalidMassProperties)
+    }
+
+    #[cfg(feature = "rapier")]
     pub(super) fn native(
         self,
         shape: &dyn Shape,
@@ -302,6 +313,7 @@ impl MassProperties3d {
 )]
 pub struct Dominance3d(pub i8);
 
+#[cfg(feature = "rapier")]
 #[derive(Default)]
 pub(super) struct ConsumedImpulses {
     pub(super) center: bool,
@@ -309,6 +321,7 @@ pub(super) struct ConsumedImpulses {
     pub(super) step_force: bool,
 }
 
+#[cfg(feature = "rapier")]
 /// Optional sleep control and readback for dynamic bodies.
 ///
 /// Edit `sleeping` to request sleep or wake. Physics publishes actual state after each change.
@@ -320,6 +333,7 @@ pub struct Sleeping3d {
     pub can_sleep: bool,
 }
 
+#[cfg(feature = "rapier")]
 impl Default for Sleeping3d {
     fn default() -> Self {
         Self {
@@ -329,6 +343,7 @@ impl Default for Sleeping3d {
     }
 }
 
+#[cfg(feature = "rapier")]
 impl Sleeping3d {
     pub(super) fn synchronize(self, body: &mut RigidBody, requested_sleep: Option<bool>) {
         let thresholds = if self.can_sleep {
@@ -351,6 +366,7 @@ impl Sleeping3d {
     }
 }
 
+#[cfg(feature = "rapier")]
 #[derive(QueryData)]
 pub(super) struct DynamicsInput {
     velocity: Option<&'static Velocity3d>,
@@ -365,6 +381,7 @@ pub(super) struct DynamicsInput {
     locked_axes: Option<&'static LockedAxes3d>,
 }
 
+#[cfg(feature = "rapier")]
 impl DynamicsInputItem<'_, '_> {
     pub(super) fn validate(&self) -> Result<(), PhysicsError3d> {
         if let Some(velocity) = self.velocity
@@ -518,4 +535,21 @@ impl DynamicsInputItem<'_, '_> {
             step_force: step_force_consumed,
         })
     }
+}
+
+#[test]
+fn mass_schema_rejects_invalid_values_and_centers() {
+    assert!(MassProperties3d::density(1.0).validate_schema().is_ok());
+    assert!(MassProperties3d::density(0.0).validate_schema().is_err());
+    assert!(
+        MassProperties3d::mass(f32::INFINITY)
+            .validate_schema()
+            .is_err()
+    );
+    assert!(
+        MassProperties3d::mass(1.0)
+            .with_center_of_mass(Vec3::NAN)
+            .validate_schema()
+            .is_err()
+    );
 }

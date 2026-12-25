@@ -1,85 +1,111 @@
 //! Fixed-step 2D physics for Nara's ECS. Distances and velocities use scene units and seconds.
-//!
-//! Install [`Physics2dPlugin`] and spawn [`RigidBody2d`] with [`Collider2d`]
-//! or [`CompoundCollider2d`]. Systems before [`Physics2dSet::Step`] can author kinematic
-//! targets and dynamic inputs. Systems after it can read collision messages, queries, scene
-//! transforms, and dynamic velocities from the latest step.
-//! [`Joint2d`] connects simulated bodies. [`Ccd2d`] enables continuous collision detection for
-//! fast dynamic bodies.
-//! Add [`CharacterMotor2d`] and a [`Collider2d`] to drive a root kinematic body. Read the
-//! result in [`CharacterState2d`]. Read fixed messages after [`nara_app::FixedSimSet::PhysicsStep`].
-//! Use [`PhysicsInterpolation`] to smooth local transforms for rendering. Fixed gameplay can read
-//! committed poses through [`PhysicsWorld2d::body_pose`] or author motion in fixed preparation,
-//! after [`Physics2dSet::RestoreTransforms`].
-//!
-//! ```
-//! use std::time::Duration;
-//!
-//! use nara_app::App;
-//! use nara_core::Vec2;
-//! use nara_physics2d::{Collider2d, Physics2dPlugin, RigidBody2d};
-//! use nara_scene::spatial::Transform;
-//!
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let mut app = App::new();
-//! app.add_plugins(Physics2dPlugin)?;
-//! app.world_mut()?.spawn((
-//!     Transform::from_xy(0.0, -0.5),
-//!     Collider2d::rect(Vec2::new(16.0, 1.0)),
-//! ));
-//! let ball = app.world_mut()?.spawn((
-//!     Transform::from_xy(0.0, 3.0),
-//!     RigidBody2d::Dynamic,
-//!     Collider2d::circle(0.5),
-//! )).id();
-//! app.step_fixed(Duration::from_millis(16))?;
-//! assert!(app.world().get::<Transform>(ball).unwrap().translation.y < 3.0);
-//! # Ok(())
-//! # }
-//! ```
+//! Disable the default `rapier` feature to use the component schemas without the solver.
+#![cfg_attr(
+    feature = "rapier",
+    doc = r#"
+Install [`Physics2dPlugin`] and spawn [`RigidBody2d`] with [`Collider2d`]
+or [`CompoundCollider2d`]. Systems before [`Physics2dSet::Step`] can author kinematic
+targets and dynamic inputs. Systems after it can read collision messages, queries, scene
+transforms, and dynamic velocities from the latest step.
+[`Joint2d`] connects simulated bodies. [`Ccd2d`] enables continuous collision detection for
+fast dynamic bodies.
+Add [`CharacterMotor2d`] and a [`Collider2d`] to drive a root kinematic body. Read the
+result in [`CharacterState2d`]. Read fixed messages after [`nara_app::FixedSimSet::PhysicsStep`].
+Use [`PhysicsInterpolation`] to smooth local transforms for rendering. Fixed gameplay can read
+committed poses through [`PhysicsWorld2d::body_pose`] or author motion in fixed preparation,
+after [`Physics2dSet::RestoreTransforms`].
+
+```
+use std::time::Duration;
+
+use nara_app::App;
+use nara_core::Vec2;
+use nara_physics2d::{Collider2d, Physics2dPlugin, RigidBody2d};
+use nara_scene::spatial::Transform;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let mut app = App::new();
+app.add_plugins(Physics2dPlugin)?;
+app.world_mut()?.spawn((
+    Transform::from_xy(0.0, -0.5),
+    Collider2d::rect(Vec2::new(16.0, 1.0)),
+));
+let ball = app.world_mut()?.spawn((
+    Transform::from_xy(0.0, 3.0),
+    RigidBody2d::Dynamic,
+    Collider2d::circle(0.5),
+)).id();
+app.step_fixed(Duration::from_millis(16))?;
+assert!(app.world().get::<Transform>(ball).unwrap().translation.y < 3.0);
+# Ok(())
+# }
+```
+"#
+)]
 
 mod area;
+#[cfg(feature = "rapier")]
 mod character;
+#[cfg(feature = "rapier")]
 mod compound;
 #[cfg(feature = "debug-draw")]
 mod debug_draw;
-#[cfg(test)]
+#[cfg(all(test, feature = "rapier"))]
 mod determinism_tests;
 mod dynamics;
+#[cfg(feature = "rapier")]
 mod events;
+#[cfg(feature = "rapier")]
 mod joint;
+#[cfg(feature = "rapier")]
 mod motor;
+#[cfg(feature = "rapier")]
 mod one_way;
+#[cfg(feature = "rapier")]
 mod platformer;
+#[cfg(feature = "rapier")]
 mod query;
+#[cfg(feature = "rapier")]
 mod shape;
+#[cfg(feature = "rapier")]
 mod simulation;
+#[cfg(feature = "rapier")]
 mod tilemap;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rapier"))]
 mod ergonomics_tests;
 
+#[cfg(feature = "rapier")]
 pub mod stateless;
 
+#[cfg(feature = "rapier")]
 use nara_app::{
     App, CoreStage, FixedSimSet, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId,
 };
 use nara_core::Vec2;
-use nara_ecs::{Component, Entity, IntoScheduleConfigs, SystemSet};
+use nara_ecs::Component;
+#[cfg(feature = "rapier")]
+use nara_ecs::{Entity, IntoScheduleConfigs, SystemSet};
 use nara_reflect::Schema;
+use nara_scene::spatial::Transform;
+#[cfg(feature = "rapier")]
 use nara_scene::spatial::{
     OriginRebaseHandlerSet, SpatialFixedSet, SpatialPropagation, SpatialRestoreSet, SpatialSet,
-    Transform, WorldOriginRebase, propagate_spatial, register_spatial,
+    WorldOriginRebase, propagate_spatial, register_spatial,
 };
+#[cfg(feature = "rapier")]
 use rapier2d::{
     math::{Pose, Vector},
     prelude::{Group, InteractionGroups, InteractionTestMode, SharedShape},
 };
+#[cfg(feature = "rapier")]
 use thiserror::Error;
 
 pub use area::{Buoyancy2d, PhysicsArea2d, PointGravity2d};
+#[cfg(feature = "rapier")]
 pub use character::CharacterMovement;
+#[cfg(feature = "rapier")]
 pub use compound::{
     CompoundBox2d, CompoundCollider2d, CompoundPart2d, GridRect, merge_solid_grid_rects,
 };
@@ -88,40 +114,53 @@ pub use debug_draw::{
     PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin, draw_physics_world_2d, merged_tiles_2d,
 };
 pub use dynamics::{
-    Ccd2d, ColliderMass2d, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
-    ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, LockedAxes2d, MassProperties2d,
+    Ccd2d, ColliderMass2d, Damping2d, Dominance2d, GravityScale2d, LockedAxes2d, MassProperties2d,
     Velocity2d,
 };
+#[cfg(feature = "rapier")]
+pub use dynamics::{
+    ExternalForce2d, ExternalForceAtPoint2d, ExternalImpulse2d, ExternalImpulseAtPoint2d,
+};
+#[cfg(feature = "rapier")]
 pub use events::{
     CollisionEvent2d, ContactEvent2d, ContactForceEvent2d, ImpactEvent2d, PhysicsAreaEvent2d,
     SensorEvent2d,
 };
+#[cfg(feature = "rapier")]
 pub use joint::{Joint2d, JointKind2d, JointMotor2d};
+#[cfg(feature = "rapier")]
 pub use motor::{CharacterMotor2d, CharacterMotorMode2d, CharacterMovement2d, CharacterState2d};
 pub use nara_physics::{
     CharacterPosture, CharacterPush, CollisionGroups2d, CollisionLayerMask, ContactManifold,
     ContactPair, ContactPoint, CoyoteTimer, JumpBuffer, JumpTimers, PhysicsAreaOverrideMode,
     PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial, RigidBodyMode,
 };
-pub use one_way::{OneWayCollider2d, OneWayPassThrough2d};
+#[cfg(feature = "rapier")]
+pub use one_way::OneWayPassThrough2d;
+#[cfg(feature = "rapier")]
 pub use platformer::{
     PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerMovement,
 };
+#[cfg(feature = "rapier")]
 pub use query::{
     PhysicsQueryFilter2d, PointProjection2d, PreparedShape2d, RayHit2d, ShapeHit2d,
     TopDownCharacter,
 };
+#[cfg(feature = "rapier")]
 pub use shape::{Collider2d, resolve_authored_collider, resolve_authored_shape};
+#[cfg(feature = "rapier")]
 pub use simulation::{
     ColliderGeometry2d, ColliderSpec as CommittedCollider2d, CompoundColliderGeometry2d,
     Physics2dConfig, PhysicsCheckpoint2d, PhysicsWorld2d,
 };
+#[cfg(feature = "rapier")]
 pub use tilemap::{
     TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, TileCollision2d, TilemapColliderCheckpoint2d,
     TilemapColliderGrid2d, TilemapColliders2d,
 };
 
 /// Bodies, colliders, controllers, and queries for fixed-step 2D gameplay.
+#[cfg(feature = "rapier")]
 pub mod prelude {
     pub use crate::{
         Buoyancy2d, Ccd2d, CharacterMotor2d, CharacterMotorMode2d, CharacterMovement,
@@ -145,16 +184,21 @@ pub mod prelude {
 }
 
 /// Stable ID for this plugin in Nara plugin groups.
+#[cfg(feature = "rapier")]
 pub const PHYSICS_2D_PLUGIN_ID: PluginId = PluginId::new("nara.physics2d");
+#[cfg(feature = "rapier")]
 pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
     nara_physics::PhysicsProvenance::rapier("rapier2d", rapier2d::VERSION, "dim2");
+#[cfg(feature = "rapier")]
 const _: () = assert!(rapier2d::math::SIMD_WIDTH == 4);
+#[cfg(feature = "rapier")]
 const PHYSICS_2D_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(PHYSICS_2D_PLUGIN_ID, PluginCategory::Runtime)
         .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
 
 /// System sets for preparing and stepping 2D physics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
+#[cfg(feature = "rapier")]
 pub enum Physics2dSet {
     /// Restores authoritative local poses before fixed-step gameplay prepares motion.
     RestoreTransforms,
@@ -171,8 +215,10 @@ pub enum Physics2dSet {
 /// The plugin handles spatial propagation before and after its fixed step. Games that change
 /// transforms in frame schedules can also run [`propagate_spatial`] in `PostUpdate`.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg(feature = "rapier")]
 pub struct Physics2dPlugin;
 
+#[cfg(feature = "rapier")]
 impl Plugin for Physics2dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         &PHYSICS_2D_DECLARATION
@@ -289,6 +335,7 @@ pub fn builtin_physics2d_schemas()
     physics_components!(schemas)
 }
 
+#[cfg(feature = "rapier")]
 fn register_schemas(app: &mut App) -> Result<(), PluginError> {
     #[cfg(not(feature = "scene-runtime"))]
     use nara_reflect::RegisterSchema as _;
@@ -307,6 +354,7 @@ fn register_schemas(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
+#[cfg(feature = "rapier")]
 fn setup_error(error: impl std::fmt::Display) -> PluginError {
     PluginError::SetupFailed {
         plugin: PHYSICS_2D_PLUGIN_ID,
@@ -314,6 +362,7 @@ fn setup_error(error: impl std::fmt::Display) -> PluginError {
     }
 }
 
+#[cfg(feature = "rapier")]
 fn propagate_physics_spatial(spatial: SpatialPropagation) {
     propagate_spatial(spatial);
 }
@@ -322,6 +371,7 @@ fn propagate_physics_spatial(spatial: SpatialPropagation) {
 /// Despawning or removing a pooled physics component always releases its native handles.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[component(summary_tick)]
+#[cfg(feature = "rapier")]
 pub enum PhysicsDisablePolicy2d {
     /// Remove the body and recreate it when enabled. This is also the default when absent.
     #[default]
@@ -333,7 +383,7 @@ pub enum PhysicsDisablePolicy2d {
 
 /// The motion authority of a planar body. Use the same component in scenes and ECS.
 /// Position kinematics read `Transform` as their target. Velocity kinematics and dynamics
-/// write back the solver pose. Use [`Teleport2d`] to reposition a dynamic body explicitly.
+/// write back the solver pose. Use `Teleport2d` to reposition a dynamic body explicitly.
 /// With interpolation enabled, external pose edits also reposition dynamics and reset history.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Schema)]
 #[require(Transform)]
@@ -363,6 +413,7 @@ impl RigidBody2d {
     }
 }
 
+#[cfg(feature = "rapier")]
 fn native_groups(groups: CollisionGroups2d) -> InteractionGroups {
     InteractionGroups::new(
         Group::from_bits_retain(groups.memberships.0),
@@ -382,21 +433,59 @@ fn native_groups(groups: CollisionGroups2d) -> InteractionGroups {
 #[component(summary_tick)]
 pub struct Sensor2d;
 
+/// A collider with a single supporting face direction for rigid bodies and character sweeps.
+/// A body can pass through the back and sides, and land on the front while approaching it.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
+#[schema(
+    id = "nara.OneWayCollider2d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
+#[component(summary_tick)]
+pub struct OneWayCollider2d {
+    /// Local-space outward direction of the supporting face. Physics normalizes this vector.
+    pub normal: Vec2,
+    /// Contact slop in scene units for bodies resting on the supporting face.
+    pub surface_tolerance: f32,
+}
+
+impl Default for OneWayCollider2d {
+    fn default() -> Self {
+        Self::for_pixels_per_meter(1.0)
+    }
+}
+
+impl OneWayCollider2d {
+    /// Uses the default normal and expresses the default 2 cm contact slop in scene units.
+    #[must_use]
+    pub const fn for_pixels_per_meter(pixels_per_meter: f32) -> Self {
+        Self {
+            normal: Vec2::Y,
+            surface_tolerance: 0.02 * pixels_per_meter,
+        }
+    }
+}
+
 /// Use the authored [`Transform`] as an immediate pose once, before the next physics step.
 ///
 /// Insert alongside a transform edit. Physics removes the marker when it accepts the pose.
 /// Dynamic velocity is preserved, and the object can move again during the same step.
 #[derive(Component, Clone, Copy, Debug, Default)]
 #[component(summary_tick)]
+#[cfg(feature = "rapier")]
 pub struct Teleport2d;
 
 /// World-space translation and counterclockwise angle in radians.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg(feature = "rapier")]
 pub struct PhysicsPose2d {
     pub translation: Vec2,
     pub rotation: f32,
 }
 
+#[cfg(feature = "rapier")]
 impl PhysicsPose2d {
     pub const IDENTITY: Self = Self::new(Vec2::ZERO, 0.0);
 
@@ -422,6 +511,7 @@ impl PhysicsPose2d {
 
 /// An invalid simulation input or spatial query.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "rapier")]
 pub enum PhysicsError2d {
     #[error("2D physics cannot write the pose of an entity with active 3D motion authority")]
     ConflictingPoseWriters,
@@ -511,10 +601,12 @@ fn positive_finite(value: f32) -> bool {
     value.is_finite() && value > 0.0
 }
 
+#[cfg(feature = "rapier")]
 fn nonnegative_finite(value: f32) -> bool {
     value.is_finite() && value >= 0.0
 }
 
+#[cfg(feature = "rapier")]
 fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError2d> {
     validate_shape_pose(shape, &Pose::IDENTITY)?;
     if shape.as_segment().is_some() || shape.as_polyline().is_some() {
@@ -531,6 +623,7 @@ fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError2d> {
     }
 }
 
+#[cfg(feature = "rapier")]
 fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError2d> {
     let bounds = shape.compute_aabb(pose);
     let extents = bounds.extents();
@@ -556,10 +649,36 @@ fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsEr
     }
 }
 
+#[cfg(feature = "rapier")]
 fn native_vector(vector: Vec2) -> Vector {
     Vector::new(vector.x, vector.y)
 }
 
+#[cfg(feature = "rapier")]
 fn scene_vector(vector: Vector) -> Vec2 {
     Vec2::new(vector.x, vector.y)
+}
+
+#[test]
+fn builtin_schemas_include_all_physics_components() {
+    let schemas = builtin_physics2d_schemas().unwrap();
+    let ids: Vec<_> = schemas.iter().map(|schema| schema.id().as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "nara.PhysicsArea2d",
+            "nara.OneWayCollider2d",
+            "nara.CollisionGroups2d",
+            "nara.PhysicsMaterial",
+            "nara.Damping2d",
+            "nara.GravityScale2d",
+            "nara.LockedAxes2d",
+            "nara.Ccd2d",
+            "nara.Dominance2d",
+            "nara.MassProperties2d",
+            "nara.Velocity2d",
+            "nara.Sensor2d",
+            "nara.RigidBody2d",
+        ]
+    );
 }

@@ -9,6 +9,7 @@ use rapier3d::{
     prelude::{Collider, ColliderHandle, QueryFilter, QueryPipeline, Ray, SharedShape},
 };
 
+pub use crate::hit::RayHit3d;
 use crate::{
     Collider3d, CollisionGroups3d, PhysicsError3d, PhysicsPose3d, PhysicsWorld3d,
     collider::validate_shape_pose, native_vector, scene_vector, unit_vector,
@@ -52,15 +53,6 @@ impl PhysicsQueryFilter3d {
         }
         filter
     }
-}
-
-/// The nearest collider hit by a ray.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RayHit3d {
-    pub entity: Entity,
-    pub distance: f32,
-    pub point: Vec3,
-    pub normal: Vec3,
 }
 
 /// Closest point on a collider matching a point projection query.

@@ -1,14 +1,17 @@
 use nara_core::Vec2;
-use nara_ecs::{
-    Component,
-    bevy_ecs::{self, query::QueryData},
-};
+use nara_ecs::Component;
+#[cfg(feature = "rapier")]
+use nara_ecs::bevy_ecs::{self, query::QueryData};
+
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
+#[cfg(feature = "rapier")]
 use rapier2d::prelude::{
     LockedAxes, MassProperties, PhysicsWorld, RigidBody, RigidBodyHandle, RigidBodyType, Shape,
 };
 
-use crate::{PhysicsError2d, native_vector, nonnegative_finite, positive_finite, scene_vector};
+use crate::positive_finite;
+#[cfg(feature = "rapier")]
+use crate::{PhysicsError2d, native_vector, nonnegative_finite, scene_vector};
 
 /// Enables full continuous collision detection for a dynamic [`crate::RigidBody2d`].
 ///
@@ -49,6 +52,7 @@ impl Velocity2d {
         }
     }
 
+    #[cfg(feature = "rapier")]
     pub(super) fn from_native(body: &RigidBody) -> Self {
         Self {
             linear: scene_vector(body.linvel()),
@@ -57,6 +61,7 @@ impl Velocity2d {
     }
 }
 
+#[cfg(feature = "rapier")]
 /// Force at a dynamic body's center of mass and torque, applied every fixed step.
 ///
 /// Remove this component or set both fields to zero to stop applying the force and torque.
@@ -69,6 +74,7 @@ pub struct ExternalForce2d {
     pub torque: f32,
 }
 
+#[cfg(feature = "rapier")]
 /// A one-time impulse at a dynamic body's center of mass and an angular impulse.
 ///
 /// Physics zeroes the fields after the fixed step that applies them. The values remain queued
@@ -141,6 +147,7 @@ impl LockedAxes2d {
         lock_rotation: true,
     };
 
+    #[cfg(feature = "rapier")]
     fn native(self) -> LockedAxes {
         let mut axes = LockedAxes::empty();
         axes.set(LockedAxes::TRANSLATION_LOCKED_X, self.lock_translation_x);
@@ -149,6 +156,7 @@ impl LockedAxes2d {
         axes
     }
 
+    #[cfg(feature = "rapier")]
     fn constrain_velocity(self, velocity: &mut Velocity2d) {
         if self.lock_translation_x {
             velocity.linear.x = 0.0;
@@ -162,6 +170,7 @@ impl LockedAxes2d {
     }
 }
 
+#[cfg(feature = "rapier")]
 /// A persistent world-space force applied at a world-space point, producing force and torque.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(summary_tick)]
@@ -170,6 +179,7 @@ pub struct ExternalForceAtPoint2d {
     pub point: Vec2,
 }
 
+#[cfg(feature = "rapier")]
 /// A queued world-space impulse at a world-space point. Physics clears it once applied.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[component(summary_tick)]
@@ -212,7 +222,7 @@ impl Default for MassProperties2d {
 
 impl MassProperties2d {
     fn validate_schema(&self) -> Result<(), ComponentCodecError> {
-        self.validate().map_err(|_| {
+        self.is_valid().then_some(()).ok_or_else(|| {
             ComponentCodecError::invalid_field(
                 "mass",
                 "a positive finite mass or density and finite center of mass",
@@ -241,18 +251,19 @@ impl MassProperties2d {
         self
     }
 
-    pub(super) fn validate(self) -> Result<(), PhysicsError2d> {
+    fn is_valid(self) -> bool {
         let (ColliderMass2d::Mass(value) | ColliderMass2d::Density(value)) = self.mass;
-        if !positive_finite(value)
-            || self
-                .center_of_mass
-                .is_some_and(|center| !center.is_finite())
-        {
-            return Err(PhysicsError2d::InvalidMassProperties);
-        }
-        Ok(())
+        positive_finite(value) && self.center_of_mass.is_none_or(Vec2::is_finite)
     }
 
+    #[cfg(feature = "rapier")]
+    pub(super) fn validate(self) -> Result<(), PhysicsError2d> {
+        self.is_valid()
+            .then_some(())
+            .ok_or(PhysicsError2d::InvalidMassProperties)
+    }
+
+    #[cfg(feature = "rapier")]
     pub(super) fn native(self, shape: &dyn Shape) -> Result<MassProperties, PhysicsError2d> {
         let mut mass = match self.mass {
             ColliderMass2d::Mass(value) => {
@@ -287,12 +298,14 @@ impl MassProperties2d {
 #[component(summary_tick)]
 pub struct Dominance2d(pub i8);
 
+#[cfg(feature = "rapier")]
 #[derive(Default)]
 pub(super) struct ConsumedImpulses {
     pub(super) center: bool,
     pub(super) at_point: bool,
 }
 
+#[cfg(feature = "rapier")]
 #[derive(QueryData)]
 pub(super) struct DynamicsInput {
     velocity: Option<&'static Velocity2d>,
@@ -306,6 +319,7 @@ pub(super) struct DynamicsInput {
     locked_axes: Option<&'static LockedAxes2d>,
 }
 
+#[cfg(feature = "rapier")]
 impl DynamicsInputItem<'_, '_> {
     pub(super) fn validate(&self) -> Result<(), PhysicsError2d> {
         if let Some(velocity) = self.velocity
@@ -443,4 +457,21 @@ impl DynamicsInputItem<'_, '_> {
             at_point: impulse_at_point.is_some(),
         })
     }
+}
+
+#[test]
+fn mass_schema_rejects_invalid_values_and_centers() {
+    assert!(MassProperties2d::density(1.0).validate_schema().is_ok());
+    assert!(MassProperties2d::density(0.0).validate_schema().is_err());
+    assert!(
+        MassProperties2d::mass(f32::INFINITY)
+            .validate_schema()
+            .is_err()
+    );
+    assert!(
+        MassProperties2d::mass(1.0)
+            .with_center_of_mass(Vec2::NAN)
+            .validate_schema()
+            .is_err()
+    );
 }

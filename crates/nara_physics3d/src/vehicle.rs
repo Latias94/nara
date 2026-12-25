@@ -1,10 +1,11 @@
 //! Fixed-step raycast vehicles with a dynamic chassis and visual wheel children.
 //!
-//! Install [`crate::Physics3dPlugin`], add [`RaycastVehicle3d`] and a mass-supplying collider to
+//! Install `Physics3dPlugin`, add [`RaycastVehicle3d`] and a mass-supplying collider to
 //! a scene root, and attach [`VehicleWheel3d`] entities directly to that root with `ChildOf`.
 //! Cooked scene and prefab hierarchies bind the same wheel children to each spawned chassis.
 //! The chassis uses local `+Y` up, `-Z` forward, and `+X` right.
 
+#[cfg(feature = "rapier")]
 mod solver;
 
 use std::f32::consts::FRAC_PI_2;
@@ -19,6 +20,7 @@ use nara_scene::spatial::Transform;
 
 use crate::{CollisionLayerMask, RayHit3d, RigidBody3d, nonnegative_finite, positive_finite};
 
+#[cfg(feature = "rapier")]
 pub(crate) use solver::{
     Support, VehicleInputs, VehicleStep, refresh_vehicle_queries, write_wheel_visuals,
 };
@@ -255,4 +257,22 @@ pub struct VehicleWheelState3d {
     /// Latest suspension ground hit. The runtime entity is scoped to this world.
     #[schema(skip)]
     pub contact: Option<RayHit3d>,
+}
+
+#[test]
+fn removing_a_wheel_clears_its_contact_without_a_physics_world() {
+    let mut world = nara_ecs::World::new();
+    let ground = world.spawn_empty().id();
+    let mut wheel = world.spawn(VehicleWheel3d::default());
+    wheel.get_mut::<VehicleWheelState3d>().unwrap().contact = Some(RayHit3d {
+        entity: ground,
+        distance: 0.5,
+        point: Vec3::ZERO,
+        normal: Vec3::Y,
+    });
+    wheel.remove::<VehicleWheel3d>();
+    assert_eq!(
+        wheel.get::<VehicleWheelState3d>(),
+        Some(&VehicleWheelState3d::default())
+    );
 }
