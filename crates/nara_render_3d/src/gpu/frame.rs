@@ -1,11 +1,11 @@
 use nara_render_core::gpu::GpuAllocationId;
 use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range};
 
+use crate::gpu::bindings::{CachedBindingKey, binding_key};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
 use nara_pbr_shader::{CLOUD_SHADOW_BINDING, WIND_NOISE_BINDING, WIND_SAMPLER_BINDING};
-use nara_render_3d_passes::bindings::{CachedBindingKey, binding_key};
 use nara_render_core::{
     RenderViewId,
     gpu::{

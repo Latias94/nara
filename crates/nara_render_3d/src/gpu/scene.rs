@@ -41,7 +41,7 @@ use super::{
     shadows::CASCADE_COUNT,
 };
 
-pub(super) use nara_render_3d_extract::visibility::ViewVisibility;
+pub(super) use nara_render_data::ViewVisibility;
 
 pub(super) type Matrix = [[f32; 4]; 4];
 

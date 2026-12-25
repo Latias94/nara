@@ -7,6 +7,7 @@ use std::{
     task::Waker,
 };
 
+pub(super) use crate::gpu::bindings::{buffer_entry, depth_texture_entry};
 use crate::shader::builtin::ATMOSPHERIC_SKY;
 use nara_ecs::Entity;
 use nara_pbr_shader::builtin::{
@@ -17,7 +18,6 @@ use nara_pbr_shader::{
     CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
     PsoAlphaMode,
 };
-pub(super) use nara_render_3d_passes::bindings::{buffer_entry, depth_texture_entry};
 use nara_render_core::gpu::mesh_asset::primitive_topology;
 use nara_render_core::gpu::{
     RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
@@ -31,7 +31,7 @@ use super::{
     frame::PbrViewGroupKey,
     ibl::VIEW_LAYOUT_ENTRIES,
     instances::{DrawAppearance, DrawData},
-    material::{SurfaceData, TEXTURE_SLOTS, stock_texture_binding},
+    material::{SurfaceData, stock_material_entries},
     reflections::ProbeBufferLayout,
     scene::ViewData,
 };
@@ -842,24 +842,6 @@ fn geometry_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
         storage_entry::<u32>(4, vertex),
         storage_entry::<DrawAppearance>(7, vertex),
     ]
-}
-
-fn stock_material_entries(tier: MaterialLayoutTier) -> Vec<wgpu::BindGroupLayoutEntry> {
-    (0..(TEXTURE_SLOTS * 2) as u32)
-        .filter(|&binding| stock_texture_binding(tier, binding))
-        .map(|binding| match binding {
-            10 if tier == MaterialLayoutTier::FullPbr => wgpu::BindGroupLayoutEntry {
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Uint,
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                ..texture_layout_entry(binding)
-            },
-            _ if binding.is_multiple_of(2) => texture_layout_entry(binding),
-            _ => sampler_layout_entry(binding),
-        })
-        .collect()
 }
 
 fn create_custom_layout(

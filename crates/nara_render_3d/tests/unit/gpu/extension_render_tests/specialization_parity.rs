@@ -892,7 +892,7 @@ fn capture_scene() -> (World, Entity, Entity, Entity) {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn policy_switch_preserves_published_and_half_captured_probes() {
-    use nara_ibl_3d::{CaptureRequest, IblCache};
+    use crate::gpu::ibl::{CaptureRequest, IblCache};
     let gpu = request_gpu();
     let (mut world, eye, probe_id, lamp) = capture_scene();
     let key = (world.id(), probe_id);

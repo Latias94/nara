@@ -2,10 +2,10 @@ use super::schedule::texture;
 use nara_render_core::gpu::{GpuAllocationId, mesh_asset::MeshKey};
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
+use crate::gpu::bindings::PassBindings;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3, Vec4};
 use nara_ecs::Entity;
-use nara_render_3d_passes::bindings::PassBindings;
 use nara_render_core::{
     ExtractedView, RenderViewId,
     gpu::{

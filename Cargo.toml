@@ -76,10 +76,6 @@ members = [
     "crates/nara_render_settings",
     "crates/nara_render_2d",
     "crates/nara_render_3d",
-    "crates/nara_render_3d_extract",
-    "crates/nara_render_3d_passes",
-    "crates/nara_gpu_driven_3d",
-    "crates/nara_ibl_3d",
     "crates/nara_gi_3d",
     "crates/nara_save",
     "crates/nara_scene",
@@ -151,10 +147,6 @@ nara_reflect = { version = "0.1.0", path = "crates/nara_reflect", default-featur
 nara_reflect_derive = { version = "0.1.0", path = "crates/nara_reflect_derive" }
 nara_render_2d = { version = "0.1.0", path = "crates/nara_render_2d" }
 nara_render_3d = { version = "0.1.0", path = "crates/nara_render_3d", default-features = false }
-nara_render_3d_extract = { version = "0.1.0", path = "crates/nara_render_3d_extract", default-features = false }
-nara_render_3d_passes = { version = "0.1.0", path = "crates/nara_render_3d_passes" }
-nara_gpu_driven_3d = { version = "0.1.0", path = "crates/nara_gpu_driven_3d" }
-nara_ibl_3d = { version = "0.1.0", path = "crates/nara_ibl_3d" }
 nara_gi_3d = { version = "0.1.0", path = "crates/nara_gi_3d" }
 nara_render_core = { version = "0.1.0", path = "crates/nara_render_core" }
 nara_render_host = { version = "0.1.0", path = "crates/nara_render_host" }
