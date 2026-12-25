@@ -637,3 +637,74 @@ fn nmat_v1_mtoon_round_trips_all_factors_and_textures_and_rejects_malformed() {
         })
     ));
 }
+
+#[test]
+fn mesh_uv_texture_bindings_include_mtoon_uv_slots_and_exclude_matcap() {
+    let mut shade_uv1 = texture(16);
+    shade_uv1.uv_set = TextureUvSet::Uv1;
+    let mut matcap_uv1 = texture(18);
+    matcap_uv1.uv_set = TextureUvSet::Uv1;
+
+    // MatCap alone uses view-space sphere mapping, so it must NOT require mesh UV1.
+    let matcap_only = Material3dDescriptor {
+        shading_model: ShadingModel3d::MToon,
+        mtoon: Some(Box::new(MToonDescriptor {
+            matcap_texture: Some(matcap_uv1.clone()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    assert_eq!(matcap_only.required_uv_sets(), (false, false));
+    assert_eq!(matcap_only.mesh_uv_texture_bindings().count(), 0);
+
+    // Shade color texture on UV1 MUST be reported by mesh_uv_texture_bindings and required_uv_sets.
+    let shade_only = Material3dDescriptor {
+        shading_model: ShadingModel3d::MToon,
+        mtoon: Some(Box::new(MToonDescriptor {
+            shade_color_texture: Some(shade_uv1.clone()),
+            matcap_texture: Some(matcap_uv1),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    assert_eq!(shade_only.required_uv_sets(), (false, true));
+    let slots: Vec<_> = shade_only
+        .mesh_uv_texture_bindings()
+        .map(|(slot, binding)| (slot, binding.uv_set))
+        .collect();
+    assert_eq!(slots, vec![("shade color", TextureUvSet::Uv1)]);
+
+    // All 5 MToon mesh-UV slots are included (matcap excluded) alongside base slots.
+    let mut uv0_tex = texture(2);
+    uv0_tex.uv_set = TextureUvSet::Uv0;
+    let combined = Material3dDescriptor {
+        shading_model: ShadingModel3d::MToon,
+        base_color_texture: Some(uv0_tex.clone()),
+        mtoon: Some(Box::new(MToonDescriptor {
+            shade_color_texture: Some(shade_uv1),
+            shading_shift_texture: Some(uv0_tex.clone()),
+            matcap_texture: Some(texture(18)),
+            rim_texture: Some(uv0_tex.clone()),
+            outline_width_texture: Some(uv0_tex.clone()),
+            uv_animation_mask_texture: Some(uv0_tex),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    assert_eq!(combined.required_uv_sets(), (true, true));
+    let names: Vec<_> = combined
+        .mesh_uv_texture_bindings()
+        .map(|(slot, _)| slot)
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "base color",
+            "shade color",
+            "shading shift",
+            "rim",
+            "outline width",
+            "uv animation mask",
+        ]
+    );
+}

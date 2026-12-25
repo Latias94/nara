@@ -10,6 +10,8 @@ fn webgpu_core_weighted_oit() {
         builtin::PBR_NO_CLOUD(),
         builtin::PBR_LEAN(),
         builtin::PBR_LEAN_NO_CLOUD(),
+        builtin::MTOON(),
+        builtin::MTOON_NO_CLOUD(),
     ] {
         let (prefix, source) =
             crate::replay::append_source(stock, "nara_surface_", builtin::oit_material());
@@ -393,4 +395,91 @@ fn webgpu_core_mtoon_binding_budget() {
             .flat_map(f32::to_le_bytes)
             .collect::<Vec<_>>()[..]
     );
+}
+
+#[test]
+fn webgpu_core_mtoon_replay_extensions_compose_within_budget() {
+    const FRAGMENT_TARGET: [u32; 5] = [14, 10, 7, 2, 4];
+
+    // Verify MTOON + oit_material() stays strictly within MToon's fragment target [14, 10, 7, 2, 4].
+    for (name, stock) in [
+        ("MTOON_OIT", builtin::MTOON()),
+        ("MTOON_NO_CLOUD_OIT", builtin::MTOON_NO_CLOUD()),
+    ] {
+        let (prefix, source) =
+            crate::replay::append_source(stock, "nara_surface_", builtin::oit_material());
+        let entries = assert_webgpu_core(name, &source, false);
+        for suffix in ["fs_blend", "fs_blend_lod"] {
+            let id = format!("{name}/{prefix}{suffix}");
+            let (_, counts) = entries
+                .iter()
+                .find(|(entry, _)| entry == &id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            eprintln!("{id} {counts:?}");
+            assert!(
+                counts
+                    .iter()
+                    .zip(FRAGMENT_TARGET)
+                    .all(|(&used, max)| used <= max),
+                "{id}: {counts:?} exceeds MToon fragment target {FRAGMENT_TARGET:?}"
+            );
+        }
+    }
+
+    // Verify MTOON exposes the exact shared pass replay ABI required by transparent, normal,
+    // opaque MRT, and motion mask extensions in nara_render_3d without depending on SurfaceData.
+    const REPLAY_ABI_PROBE: &str = "
+        struct nara_surface_MrtProbe {
+            @location(0) color: vec4f,
+            @location(1) normal: vec4f,
+        };
+        @fragment
+        fn nara_surface_fs_transparent_probe(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+            let g = material_gradients(input);
+            clip_lod(input);
+            return nara_blend_output(input, blended_color(input, front, g));
+        }
+        @fragment
+        fn nara_surface_fs_mrt_probe(input: Varyings, @builtin(front_facing) front: bool) -> nara_surface_MrtProbe {
+            let g = material_gradients(input);
+            let draw = draws[input.draw_index];
+            let surface_index = draw.surface_index;
+            let mapped = material_varyings(input, surface_index, g, front);
+            let surface = material_surface(mapped, input.uv, surface_index, g, front);
+            clip_alpha(surface);
+            let shaded = shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u);
+            return nara_surface_MrtProbe(vec4f(shaded, 1.0), vec4f(surface.world_normal, 1.0));
+        }
+        @fragment
+        fn nara_surface_fs_motion_mask_probe(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec2f {
+            clip_alpha(coverage_surface(input, front));
+            clip_lod(input);
+            return vec2f(0.0);
+        }
+    ";
+    for (name, stock) in [
+        ("MTOON_REPLAY", builtin::MTOON()),
+        ("MTOON_NO_CLOUD_REPLAY", builtin::MTOON_NO_CLOUD()),
+    ] {
+        let (_, source) = crate::replay::append_source(stock, "nara_surface_", REPLAY_ABI_PROBE);
+        let entries = assert_webgpu_core(name, &source, false);
+        for suffix in [
+            "nara_surface_fs_transparent_probe",
+            "nara_surface_fs_mrt_probe",
+            "nara_surface_fs_motion_mask_probe",
+        ] {
+            let id = format!("{name}/{suffix}");
+            let (_, counts) = entries
+                .iter()
+                .find(|(entry, _)| entry == &id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert!(
+                counts
+                    .iter()
+                    .zip(FRAGMENT_TARGET)
+                    .all(|(&used, max)| used <= max),
+                "{id}: {counts:?} exceeds MToon fragment target {FRAGMENT_TARGET:?}"
+            );
+        }
+    }
 }

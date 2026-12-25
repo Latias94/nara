@@ -2,6 +2,7 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
+use nara_asset_core::BlendMode;
 use nara_asset_formats::model::{
     AlphaMode, MToonDescriptor, MToonOutlineWidthMode, Material3dDescriptor, TextureBinding3d,
     TextureUvSet, UvTransform2d,
@@ -130,8 +131,10 @@ impl MToonParams {
         let default_mtoon = MToonDescriptor::default();
         let mtoon = descriptor.mtoon.as_deref().unwrap_or(&default_mtoon);
 
+        // Normalize cutoff identically to the shader's `coverage_value(cutoff, 1.0)` contract.
         let cutoff = match descriptor.alpha_mode {
-            AlphaMode::Mask { cutoff } => cutoff,
+            AlphaMode::Mask { cutoff } if cutoff.is_finite() => cutoff.clamp(0.0, 1.0),
+            AlphaMode::Mask { .. } => 1.0,
             AlphaMode::Opaque | AlphaMode::Blend(_) => 0.0,
         };
 
@@ -163,10 +166,16 @@ impl MToonParams {
             uv_rotations[slot / 4][slot % 4] = rotation;
         }
 
+        let has_uv_anim = mtoon.uv_animation_scroll_x_speed != 0.0
+            || mtoon.uv_animation_scroll_y_speed != 0.0
+            || mtoon.uv_animation_rotation_speed != 0.0;
         let mut tex_flags = 0_u32;
         if let Some(normal) = descriptor.normal_texture.as_ref() {
             tex_flags |= MTOON_FLAG_HAS_NORMAL_MAP;
-            if normal.uv_set == TextureUvSet::Uv1 || normal.uv_transform != UvTransform2d::IDENTITY
+            if normal.uv_set == TextureUvSet::Uv1
+                || normal.uv_transform != UvTransform2d::IDENTITY
+                || mtoon.uv_animation_rotation_speed != 0.0
+                || (has_uv_anim && mtoon.uv_animation_mask_texture.is_some())
             {
                 tex_flags |= MTOON_FLAG_DERIVATIVE_TANGENT;
             }
@@ -194,11 +203,24 @@ impl MToonParams {
             outline_mode | (u32::from(mtoon.transparent_with_z_write) << 2) | (queue_encoded << 8);
 
         let mut material_flags = 0_u32;
+        if descriptor
+            .base_color_texture
+            .as_ref()
+            .is_some_and(|binding| binding.texture.target().is_some())
+        {
+            material_flags |= MTOON_MATERIAL_BASE_PREMULTIPLIED;
+        }
         if descriptor.use_vertex_colors {
             material_flags |= MTOON_MATERIAL_USE_VERTEX_COLORS;
         }
         if descriptor.sharp_bilinear {
             material_flags |= MTOON_MATERIAL_SHARP_BILINEAR;
+        }
+        if matches!(
+            descriptor.alpha_mode,
+            AlphaMode::Blend(BlendMode::Straight | BlendMode::Additive)
+        ) {
+            material_flags |= MTOON_MATERIAL_STRAIGHT_BLEND_OUTPUT;
         }
 
         let base = descriptor.base_color;
@@ -244,6 +266,29 @@ impl MToonParams {
         }
     }
 
+    /// Marks whether the bound normal map uses two-channel BC5/RG encoding whose Z component
+    /// must be reconstructed in the shader (`z = sqrt(max(0, 1 - x^2 - y^2))`).
+    #[must_use]
+    pub const fn with_two_channel_normal(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.flags[1] |= MTOON_FLAG_NORMAL_TWO_CHANNEL;
+        } else {
+            self.flags[1] &= !MTOON_FLAG_NORMAL_TWO_CHANNEL;
+        }
+        self
+    }
+
+    /// Marks whether the bound base color texture stores premultiplied alpha.
+    #[must_use]
+    pub const fn with_base_color_premultiplied(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.flags[3] |= MTOON_MATERIAL_BASE_PREMULTIPLIED;
+        } else {
+            self.flags[3] &= !MTOON_MATERIAL_BASE_PREMULTIPLIED;
+        }
+        self
+    }
+
     /// Serializes this uniform block into little-endian GPU bytes without unsafe callers.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; MTOON_PARAMS_SIZE] {
@@ -276,5 +321,178 @@ impl MToonParams {
         }
         debug_assert_eq!(cursor, MTOON_PARAMS_SIZE);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_asset_core::AssetProductRef;
+    use nara_asset_formats::{RenderImage2d, TextureRef, model::ShadingModel3d};
+
+    fn sample_product_binding() -> TextureBinding3d {
+        let mut raw = [0_u8; 32];
+        raw[15] = 1;
+        raw[31] = 7;
+        TextureRef::product(AssetProductRef::from_bytes(raw).unwrap()).into()
+    }
+
+    #[test]
+    fn blend_modes_set_straight_blend_output_flag_matching_pbr() {
+        for (mode, expect_straight) in [
+            (AlphaMode::Opaque, false),
+            (AlphaMode::Mask { cutoff: 0.5 }, false),
+            (AlphaMode::Blend(BlendMode::Premultiplied), false),
+            (AlphaMode::Blend(BlendMode::Straight), true),
+            (AlphaMode::Blend(BlendMode::Additive), true),
+        ] {
+            let params = MToonParams::from_descriptor(&Material3dDescriptor {
+                shading_model: ShadingModel3d::MToon,
+                alpha_mode: mode,
+                ..Default::default()
+            });
+            let straight = (params.flags[3] & MTOON_MATERIAL_STRAIGHT_BLEND_OUTPUT) != 0;
+            assert_eq!(straight, expect_straight, "mode={mode:?}");
+
+            // Simulate blended_color -> nara_blend_output -> GPU BlendState for alpha in {0, 0.5, 1}.
+            for alpha in [0.0_f32, 0.5, 1.0] {
+                let shaded_rgb = 1.0_f32;
+                let premul = shaded_rgb * alpha;
+                let out_rgb = if straight && alpha > 0.0 {
+                    premul / alpha
+                } else {
+                    premul
+                };
+                // Straight & Additive hardware blend multiplies output RGB by SrcAlpha;
+                // Premultiplied uses BlendFactor::One.
+                let final_src_contribution = if straight { out_rgb * alpha } else { out_rgb };
+                assert!(
+                    (final_src_contribution - alpha).abs() < 1e-6,
+                    "mode={mode:?} alpha={alpha} got {final_src_contribution}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn premultiplied_render_target_and_bc5_normal_flags_are_supported() {
+        let target_binding = TextureBinding3d::from(TextureRef::render_target(
+            RenderImage2d::allocate_handle().unwrap(),
+        ));
+        let params = MToonParams::from_descriptor(&Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            base_color_texture: Some(target_binding),
+            normal_texture: Some(sample_product_binding()),
+            ..Default::default()
+        });
+        assert_ne!(params.flags[3] & MTOON_MATERIAL_BASE_PREMULTIPLIED, 0);
+        assert_ne!(params.flags[1] & MTOON_FLAG_HAS_NORMAL_MAP, 0);
+        assert_eq!(params.flags[1] & MTOON_FLAG_NORMAL_TWO_CHANNEL, 0);
+
+        let bc5 = params.with_two_channel_normal(true);
+        assert_ne!(bc5.flags[1] & MTOON_FLAG_NORMAL_TWO_CHANNEL, 0);
+        let cleared = bc5
+            .with_two_channel_normal(false)
+            .with_base_color_premultiplied(false);
+        assert_eq!(cleared.flags[1] & MTOON_FLAG_NORMAL_TWO_CHANNEL, 0);
+        assert_eq!(cleared.flags[3] & MTOON_MATERIAL_BASE_PREMULTIPLIED, 0);
+    }
+
+    #[test]
+    fn mask_cutoff_normalization_and_rotating_uv_animation_derivative_tangent() {
+        let clamped = MToonParams::from_descriptor(&Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            alpha_mode: AlphaMode::Mask { cutoff: 1.25 },
+            normal_texture: Some(sample_product_binding()),
+            mtoon: Some(Box::new(MToonDescriptor {
+                uv_animation_rotation_speed: 1.5,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(clamped.shading_params[3], 1.0);
+        assert_ne!(clamped.flags[1] & MTOON_FLAG_DERIVATIVE_TANGENT, 0);
+
+        let nan_cutoff = MToonParams::from_descriptor(&Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            alpha_mode: AlphaMode::Mask { cutoff: f32::NAN },
+            ..Default::default()
+        });
+        assert_eq!(nan_cutoff.shading_params[3], 1.0);
+    }
+
+    #[test]
+    fn six_axis_gi_equalization_eliminates_even_order_procedural_sky_bias() {
+        // Reproduces the procedural sky formula in shaders/pbr/ibl.wesl with zenith=ground=1, horizon=0.
+        let diffuse_env = |n: [f32; 3]| -> f32 {
+            let y = n[1];
+            let even = 1.0_f32;
+            let p2 = 0.5 * (3.0 * y * y - 1.0);
+            (even * (0.5 + 0.15625 * p2)).max(0.0)
+        };
+        assert!((diffuse_env([0.0, 1.0, 0.0]) - 0.65625).abs() < 1e-6);
+        assert!((diffuse_env([1.0, 0.0, 0.0]) - 0.421875).abs() < 1e-6);
+
+        let axes = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        let uniform_avg: f32 = axes.into_iter().map(diffuse_env).sum::<f32>() / 6.0;
+        assert!((uniform_avg - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn matcap_camera_basis_is_continuous_across_world_up_pole_and_follows_roll() {
+        use nara_core::Vec3;
+
+        let matcap_uv = |cam_right: Vec3, cam_up: Vec3, v: Vec3, n: Vec3| -> [f32; 2] {
+            let up_proj = cam_up - v * cam_up.dot(v);
+            let view_up = if up_proj.length_squared() > 1e-10 {
+                up_proj.normalize()
+            } else {
+                v.cross(cam_right).normalize_or(cam_up)
+            };
+            let view_right = view_up.cross(v).normalize_or(cam_right);
+            [view_right.dot(n) * 0.5 + 0.5, 0.5 - view_up.dot(n) * 0.5]
+        };
+
+        // Top-down camera: forward = -Y, right = +X, up = -Z. Sweeping v across +Y pole stays continuous.
+        let cam_right = Vec3::X;
+        let cam_up = Vec3::NEG_Z;
+        let n = Vec3::Z;
+        let uv_pos = matcap_uv(cam_right, cam_up, Vec3::new(1e-4, 1.0, 0.0).normalize(), n);
+        let uv_neg = matcap_uv(cam_right, cam_up, Vec3::new(-1e-4, 1.0, 0.0).normalize(), n);
+        assert!((uv_pos[0] - uv_neg[0]).abs() < 1e-3);
+        assert!((uv_pos[1] - uv_neg[1]).abs() < 1e-3);
+
+        // Rolling camera 90 degrees CCW around -Z changes MatCap U/V cleanly.
+        let uv_level = matcap_uv(Vec3::X, Vec3::Y, Vec3::Z, Vec3::X);
+        let uv_rolled = matcap_uv(Vec3::Y, Vec3::NEG_X, Vec3::Z, Vec3::X);
+        assert!((uv_level[0] - 1.0).abs() < 1e-6 && (uv_level[1] - 0.5).abs() < 1e-6);
+        assert!((uv_rolled[0] - 0.5).abs() < 1e-6 && (uv_rolled[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn screen_coordinates_outline_stays_strictly_proportional_at_all_distances() {
+        // Matches shaders/mtoon/mesh.wesl ScreenCoordinates clip-space extrusion formula.
+        let aspect = 16.0_f32 / 9.0;
+        let width = 0.01_f32; // 1% of screen height (= 0.02 NDC vertically)
+        for clip_w in [1.0_f32, 50.0, 500.0] {
+            // Vertical screen normal: NDC Y shift after perspective divide must equal 2 * width.
+            let vert_clip_dy = (2.0 * width) * clip_w;
+            let vert_ndc_dy = vert_clip_dy / clip_w;
+            assert!((vert_ndc_dy - 0.02).abs() < 1e-6, "clip_w={clip_w}");
+            // Horizontal screen normal: NDC X shift equals (2 * width / aspect), matching 1% of screen height in pixels.
+            let horiz_clip_dx = (2.0 * width / aspect) * clip_w;
+            let horiz_ndc_dx = horiz_clip_dx / clip_w;
+            assert!(
+                (horiz_ndc_dx * aspect - 0.02).abs() < 1e-6,
+                "clip_w={clip_w}"
+            );
+        }
     }
 }

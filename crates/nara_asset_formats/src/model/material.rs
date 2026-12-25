@@ -389,6 +389,49 @@ impl Material3dDescriptor {
             ("height", self.height_texture.as_ref()),
         ]
     }
+
+    /// Visits all bound textures that sample mesh UV coordinates (`TEXCOORD_0` / `TEXCOORD_1`),
+    /// covering the 15 base slots plus MToon's 5 mesh-UV maps while excluding view-space MatCap.
+    pub fn mesh_uv_texture_bindings(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &TextureBinding3d)> {
+        let base = self
+            .texture_slots()
+            .into_iter()
+            .filter_map(|(slot, binding)| binding.map(|binding| (slot, binding)));
+        let mtoon = self
+            .mtoon
+            .as_deref()
+            .into_iter()
+            .flat_map(|mtoon| {
+                [
+                    ("shade color", mtoon.shade_color_texture.as_ref()),
+                    ("shading shift", mtoon.shading_shift_texture.as_ref()),
+                    ("rim", mtoon.rim_texture.as_ref()),
+                    ("outline width", mtoon.outline_width_texture.as_ref()),
+                    (
+                        "uv animation mask",
+                        mtoon.uv_animation_mask_texture.as_ref(),
+                    ),
+                ]
+            })
+            .filter_map(|(slot, binding)| binding.map(|binding| (slot, binding)));
+        base.chain(mtoon)
+    }
+
+    /// Reports `(needs_uv0, needs_uv1)` across all mesh-UV texture bindings on this material.
+    #[must_use]
+    pub fn required_uv_sets(&self) -> (bool, bool) {
+        let mut needs_uv0 = false;
+        let mut needs_uv1 = false;
+        for (_, binding) in self.mesh_uv_texture_bindings() {
+            match binding.uv_set {
+                TextureUvSet::Uv0 => needs_uv0 = true,
+                TextureUvSet::Uv1 => needs_uv1 = true,
+            }
+        }
+        (needs_uv0, needs_uv1)
+    }
 }
 
 /// Validated, renderer-independent material parameters and image product references.

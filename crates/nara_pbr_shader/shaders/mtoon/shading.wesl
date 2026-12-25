@@ -18,9 +18,11 @@ import package::pbr::clusters::{cluster_lights, clustered_light_index};
 import package::pbr::fog::apply_fog;
 import package::pbr::fragment::{
     MaterialGradients, TextureCoordinates, coverage_value, facing_normal, geometric_normal,
-    punctual_light_relative, sample_material, sharp_bilinear_uv,
+    sample_material, sharp_bilinear_uv, toward_light_relative,
 };
 import package::pbr::gi::{diffuse_gi, mixed_shadow_visibility};
+import package::pbr::hooks::SurfaceOverrideOutput;
+import package::pbr::light_cookie::light_cookie;
 import package::pbr::reflections::ibl_sampler;
 import package::pbr::shadows::{directional_shadow, local_shadow};
 import package::pbr::vertex::Varyings;
@@ -28,6 +30,10 @@ import package::pbr::view_lighting::{cloud_shadow_visibility, shadow_rotation};
 
 @group(0) @binding(14) var mtoon_screen_indirect_ao: texture_2d<f32>;
 @group(0) @binding(25) var mtoon_sscs_mask: texture_storage_2d<r32float, read>;
+
+fn mtoon_alpha_cutoff() -> f32 {
+    return coverage_value(mtoon.shading_params.w, 1.0);
+}
 
 fn mtoon_contact_visibility(pixel: vec2f) -> f32 {
     let maximum = textureDimensions(mtoon_sscs_mask) - vec2u(1u);
@@ -69,25 +75,47 @@ fn mtoon_static_coordinates(input: Varyings, g: MaterialGradients, slot: u32) ->
     return mtoon_apply_uv_transform(uv, dx, dy, slot, g);
 }
 
+struct MToonUvAnim {
+    phase: f32,
+    dx: f32,
+    dy: f32,
+};
+
+// Always called in uniform fragment control flow so dpdx/dpdy capture mask gradients legally.
+fn mtoon_uv_animation(input: Varyings, g: MaterialGradients) -> MToonUvAnim {
+    let mask_coord = mtoon_static_coordinates(input, g, MTOON_SLOT_UV_ANIM_MASK);
+    let mask_sample = sample_mtoon_map(mtoon_uv_anim_mask_image, mtoon_uv_anim_mask_sampler, mask_coord).b;
+    let mask = select(1.0, mask_sample, (mtoon.flags.y & MTOON_HAS_UV_ANIM_MASK_TEX) != 0u);
+    let enabled = any(mtoon.uv_animation.xyz != vec3f(0.0));
+    let phase = select(0.0, mask * view.globals.wind_motion.z, enabled);
+    return MToonUvAnim(phase, dpdx(phase), dpdy(phase));
+}
+
 fn mtoon_animated_coordinates(
     input: Varyings,
     g: MaterialGradients,
     slot: u32,
-    anim_phase: f32,
+    anim: MToonUvAnim,
 ) -> TextureCoordinates {
     let coord = mtoon_static_coordinates(input, g, slot);
-    if anim_phase == 0.0 {
+    if anim.phase == 0.0 && anim.dx == 0.0 && anim.dy == 0.0 {
         return coord;
     }
-    let angle = mtoon.uv_animation.z * anim_phase;
+    let w = mtoon.uv_animation.z;
+    let angle = w * anim.phase;
     let s = sin(angle);
     let c = cos(angle);
     let centered = coord.uv - vec2f(0.5);
     let rotated = vec2f(c * centered.x + s * centered.y, -s * centered.x + c * centered.y) + vec2f(0.5);
-    let scrolled = rotated + vec2f(mtoon.uv_animation.x, -mtoon.uv_animation.y) * anim_phase;
+    let scroll = vec2f(mtoon.uv_animation.x, -mtoon.uv_animation.y);
+    let scrolled = rotated + scroll * anim.phase;
     let rot_dx = vec2f(c * coord.dx.x + s * coord.dx.y, -s * coord.dx.x + c * coord.dx.y);
     let rot_dy = vec2f(c * coord.dy.x + s * coord.dy.y, -s * coord.dy.x + c * coord.dy.y);
-    return TextureCoordinates(scrolled, rot_dx, rot_dy, coord.lod_bias, coord.lod_scale);
+    // Product + chain rule derivative wrt anim.phase: d(R(w*p)*centered)/dp + scroll.
+    let d_uv_dp = w * vec2f(-s * centered.x + c * centered.y, -c * centered.x - s * centered.y) + scroll;
+    let final_dx = rot_dx + d_uv_dp * anim.dx;
+    let final_dy = rot_dy + d_uv_dp * anim.dy;
+    return TextureCoordinates(scrolled, final_dx, final_dy, coord.lod_bias, coord.lod_scale);
 }
 
 fn sample_mtoon_map(map: texture_2d<f32>, filter_sampler: sampler, coord: TextureCoordinates) -> vec4f {
@@ -98,19 +126,8 @@ fn sample_mtoon_map(map: texture_2d<f32>, filter_sampler: sampler, coord: Textur
     return sample_material(map, filter_sampler, mapped);
 }
 
-fn mtoon_uv_animation_phase(input: Varyings, g: MaterialGradients) -> f32 {
-    let mask_coord = mtoon_static_coordinates(input, g, MTOON_SLOT_UV_ANIM_MASK);
-    let mask_sample = sample_mtoon_map(mtoon_uv_anim_mask_image, mtoon_uv_anim_mask_sampler, mask_coord).b;
-    let mask = select(1.0, mask_sample, (mtoon.flags.y & MTOON_HAS_UV_ANIM_MASK_TEX) != 0u);
-    let speed = mtoon.uv_animation.xyz;
-    if all(speed == vec3f(0.0)) {
-        return 0.0;
-    }
-    return mask * view.globals.wind_motion.z;
-}
-
-fn mtoon_base_color(input: Varyings, g: MaterialGradients, anim_phase: f32) -> vec4f {
-    let coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_BASE, anim_phase);
+fn mtoon_base_color(input: Varyings, g: MaterialGradients, anim: MToonUvAnim) -> vec4f {
+    let coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_BASE, anim);
     var sampled = sample_mtoon_map(base_image, base_sampler, coord);
     if (mtoon.flags.w & BASE_COLOR_PREMULTIPLIED) != 0u {
         var straight = vec3f(0.0);
@@ -130,10 +147,11 @@ fn mtoon_tangent_frame(
     front: bool,
     n: vec3f,
     coord: TextureCoordinates,
+    animated_warp: bool,
 ) -> mat3x3f {
     var tangent = input.tangent.xyz;
     var handedness = input.tangent.w;
-    if handedness == 0.0 || (mtoon.flags.y & MTOON_DERIVATIVE_TANGENT) != 0u {
+    if handedness == 0.0 || animated_warp || (mtoon.flags.y & MTOON_DERIVATIVE_TANGENT) != 0u {
         let du = coord.dx;
         let dv = coord.dy;
         let determinant = du.x * dv.y - du.y * dv.x;
@@ -156,9 +174,9 @@ fn mtoon_mapped_normal(
     g: MaterialGradients,
     front: bool,
     n: vec3f,
-    anim_phase: f32,
+    anim: MToonUvAnim,
 ) -> vec3f {
-    let coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_NORMAL, anim_phase);
+    let coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_NORMAL, anim);
     let raw_normal = sample_mtoon_map(normal_image, normal_sampler, coord).xyz * 2.0 - 1.0;
     if (mtoon.flags.y & MTOON_HAS_NORMAL_MAP) == 0u {
         return n;
@@ -167,55 +185,49 @@ fn mtoon_mapped_normal(
     if (mtoon.flags.y & MTOON_NORMAL_TWO_CHANNEL) != 0u {
         tex_normal.z = sqrt(max(0.0, 1.0 - dot(tex_normal.xy, tex_normal.xy)));
     }
-    let frame = mtoon_tangent_frame(input, g, front, n, coord);
+    let animated_warp = (anim.phase != 0.0 && mtoon.uv_animation.z != 0.0)
+        || anim.dx != 0.0
+        || anim.dy != 0.0;
+    let frame = mtoon_tangent_frame(input, g, front, n, coord, animated_warp);
     let mapped = vec3f(tex_normal.xy * mtoon.emissive_normal.w, tex_normal.z);
     return unit(frame * mapped, n);
 }
 
-struct MToonSurface {
-    base_color: vec4f,
-    shade_color: vec3f,
-    world_normal: vec3f,
-    geometric_normal: vec3f,
-    emissive: vec3f,
-    shading_shift: f32,
-    rim_tex: vec3f,
-    alpha_cutoff: f32,
-};
-
-fn mtoon_sample_surface(input: Varyings, g: MaterialGradients, front: bool) -> MToonSurface {
-    let anim_phase = mtoon_uv_animation_phase(input, g);
+fn mtoon_sample_surface_output(
+    input: Varyings,
+    g: MaterialGradients,
+    front: bool,
+) -> SurfaceOverrideOutput {
+    let anim = mtoon_uv_animation(input, g);
     let geometric = geometric_normal(g);
     let facing = facing_normal(input, front, geometric);
-    let base = mtoon_base_color(input, g, anim_phase);
-    let normal = mtoon_mapped_normal(input, g, front, facing, anim_phase);
-
-    let shade_coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_SHADE, anim_phase);
-    let shade_tex = sample_mtoon_map(mtoon_shade_image, mtoon_shade_sampler, shade_coord).rgb;
-    let vertex_rgb = select(vec3f(1.0), input.color.rgb, (mtoon.flags.w & USE_VERTEX_COLORS) != 0u);
-    let shade = shade_tex * mtoon.shade_color_shift.rgb * input.instance_color.rgb * vertex_rgb;
-
-    let emissive_coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_EMISSIVE, anim_phase);
+    let base = mtoon_base_color(input, g, anim);
+    let normal = mtoon_mapped_normal(input, g, front, facing, anim);
+    let emissive_coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_EMISSIVE, anim);
     let emissive = sample_mtoon_map(mtoon_emissive_image, mtoon_emissive_sampler, emissive_coord).rgb
         * mtoon.emissive_normal.rgb;
+    return SurfaceOverrideOutput(base, normal, 0.0, 1.0, 1.0, emissive, mtoon_alpha_cutoff());
+}
 
-    let shift_coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_SHADING_SHIFT, anim_phase);
-    let shift_tex = sample_mtoon_map(mtoon_shading_shift_image, mtoon_shading_shift_sampler, shift_coord).r;
-    let shift_delta = select(0.0, shift_tex * mtoon.shading_params.y, (mtoon.flags.y & MTOON_HAS_SHADING_SHIFT_TEX) != 0u);
-    let shading_shift = mtoon.shade_color_shift.w + shift_delta;
-
-    let rim_coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_RIM, anim_phase);
-    let rim_tex = sample_mtoon_map(mtoon_rim_image, mtoon_rim_sampler, rim_coord).rgb;
-
-    let cutoff = coverage_value(mtoon.shading_params.w, 1.0);
-    return MToonSurface(base, shade, normal, geometric, emissive, shading_shift, rim_tex, cutoff);
+fn mtoon_camera_basis() -> mat3x3f {
+    let cam_fwd = unit(view.forward.xyz, vec3f(0.0, 0.0, -1.0));
+    let raw_right = vec3f(view.world_to_clip[0].x, view.world_to_clip[1].x, view.world_to_clip[2].x);
+    let raw_up = vec3f(view.world_to_clip[0].y, view.world_to_clip[1].y, view.world_to_clip[2].y);
+    // Projecting out cam_fwd strips TAA jitter and off-axis projection shear from the view basis.
+    let cam_right = unit(raw_right - cam_fwd * dot(raw_right, cam_fwd), vec3f(1.0, 0.0, 0.0));
+    let fallback_up = unit(cross(cam_right, cam_fwd), vec3f(0.0, 1.0, 0.0));
+    let cam_up = unit(raw_up - cam_fwd * dot(raw_up, cam_fwd), fallback_up);
+    return mat3x3f(cam_right, cam_up, cam_fwd);
 }
 
 fn mtoon_matcap_uv(n: vec3f, v: vec3f) -> vec2f {
-    let world_up = vec3f(0.0, 1.0, 0.0);
-    let fallback_up = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(v.z) > 0.9);
-    let view_up = unit(world_up - v * dot(world_up, v), fallback_up);
-    let view_right = unit(cross(view_up, v), vec3f(1.0, 0.0, 0.0));
+    let basis = mtoon_camera_basis();
+    let cam_right = basis[0];
+    let cam_up = basis[1];
+    let up_proj = cam_up - v * dot(cam_up, v);
+    let alt_up = unit(cross(v, cam_right), cam_up);
+    let view_up = unit(up_proj, alt_up);
+    let view_right = unit(cross(view_up, v), cam_right);
     return vec2f(
         dot(view_right, n) * 0.5 + 0.5,
         0.5 - dot(view_up, n) * 0.5,
@@ -228,6 +240,18 @@ fn mtoon_toon_ramp(no_l: f32, shading_shift: f32, toony: f32) -> f32 {
     return smoothstep(center - feather, center + feather, no_l);
 }
 
+// Normal-independent 6-axis spherical average cancels both odd (L1) and even (L2) directional terms.
+fn mtoon_uniform_gi(draw_index: u32, raw_uv: vec4f, world: vec3f, pixel: vec2f) -> vec3f {
+    let draw = draws[draw_index];
+    let sum = diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(1.0, 0.0, 0.0), pixel)
+        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(-1.0, 0.0, 0.0), pixel)
+        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(0.0, 1.0, 0.0), pixel)
+        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(0.0, -1.0, 0.0), pixel)
+        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(0.0, 0.0, 1.0), pixel)
+        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(0.0, 0.0, -1.0), pixel);
+    return view.ambient.rgb + sum * (1.0 / 6.0);
+}
+
 struct MToonLitResult {
     color: vec3f,
     lighting: vec3f,
@@ -235,28 +259,44 @@ struct MToonLitResult {
 
 fn mtoon_shade_lit(
     input: Varyings,
-    surface: MToonSurface,
+    raw_uv: vec4f,
+    surface: SurfaceOverrideOutput,
     g: MaterialGradients,
+    anim: MToonUvAnim,
     v: vec3f,
     screen: vec4f,
     opaque_depth: bool,
 ) -> MToonLitResult {
     let draw = draws[input.draw_index];
     let n = surface.world_normal;
+    let geometric = geometric_normal(g);
     let lit_color = surface.base_color.rgb;
-    let shade_color = surface.shade_color;
+
+    let shade_coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_SHADE, anim);
+    let shade_tex = sample_mtoon_map(mtoon_shade_image, mtoon_shade_sampler, shade_coord).rgb;
+    let vertex_rgb = select(vec3f(1.0), input.color.rgb, (mtoon.flags.w & USE_VERTEX_COLORS) != 0u);
+    let shade_color = shade_tex * mtoon.shade_color_shift.rgb * input.instance_color.rgb * vertex_rgb;
+
+    let shift_coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_SHADING_SHIFT, anim);
+    let shift_tex = sample_mtoon_map(mtoon_shading_shift_image, mtoon_shading_shift_sampler, shift_coord).r;
+    let shift_delta = select(0.0, shift_tex * mtoon.shading_params.y, (mtoon.flags.y & MTOON_HAS_SHADING_SHIFT_TEX) != 0u);
+    let shading_shift = mtoon.shade_color_shift.w + shift_delta;
+
+    let rim_coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_RIM, anim);
+    let rim_tex = sample_mtoon_map(mtoon_rim_image, mtoon_rim_sampler, rim_coord).rgb;
+
     let toony = clamp(mtoon.shading_params.x, 0.0, 1.0);
     let gi_eq = clamp(mtoon.shading_params.z, 0.0, 1.0);
 
-    // GI equalization: blend directional GI with uniform opposing-hemisphere average.
-    let gi_pos = view.ambient.rgb
-        + diffuse_gi(draw, input.uv.xy, input.uv.zw, input.world, n, input.position.xy)
+    // GI equalization: interpolate directional GI toward a normal-independent 6-axis spherical average.
+    let gi_dir = view.ambient.rgb
+        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, input.world, n, input.position.xy)
         + screen.rgb;
-    let gi_neg = view.ambient.rgb
-        + diffuse_gi(draw, input.uv.xy, input.uv.zw, input.world, -n, input.position.xy)
-        + screen.rgb;
-    let gi_uniform = 0.5 * (gi_pos + gi_neg);
-    let gi_equalized = mix(gi_pos, gi_uniform, gi_eq) * screen.a;
+    var gi_uniform = gi_dir;
+    if gi_eq > 0.0 {
+        gi_uniform = mtoon_uniform_gi(input.draw_index, raw_uv, input.world, input.position.xy) + screen.rgb;
+    }
+    let gi_equalized = mix(gi_dir, gi_uniform, gi_eq) * screen.a;
 
     var color = gi_equalized * lit_color;
     var lighting = gi_equalized;
@@ -273,34 +313,35 @@ fn mtoon_shade_lit(
     for (var visit = 0u; visit < light_count; visit += 1u) {
         let index = clustered_light_index(visit, local_range.x);
         let light = lights[index];
-        let incident = punctual_light_relative(light, input.relative);
+        let incident = toward_light_relative(light, input.relative);
         if incident.w == 0.0 {
             continue;
         }
+        let cookie = light_cookie(light, input.relative);
         var shadow = 1.0;
         if receives_shadows {
             let primary = view.counts.z == index + 1u;
             if primary {
                 shadow = directional_shadow(
-                    input.relative, surface.geometric_normal, incident.xyz, rotation, light.shadow_filter.xyz, g,
+                    input.relative, geometric, incident.xyz, rotation, light.shadow_filter.xyz, g,
                 );
                 if opaque_depth {
                     shadow *= mtoon_contact_visibility(input.position.xy);
                 }
             } else if light.shadow_base != 0u {
                 shadow = local_shadow(
-                    light, input.relative, surface.geometric_normal, incident.xyz, rotation, g,
+                    light, input.relative, geometric, incident.xyz, rotation, g,
                 );
             }
-            shadow = min(shadow, mixed_shadow_visibility(draw, input.uv.xy, input.uv.zw, light.shadowmask_key));
+            shadow = min(shadow, mixed_shadow_visibility(draw, raw_uv.xy, raw_uv.zw, light.shadowmask_key));
             @if(VIEW_CLOUD_SHADOW) if light.kind == DIRECTIONAL
                 && all(abs(light.direction_outer.xyz - view.cloud_shadow_direction.xyz) <= vec3f(1e-5)) {
                 shadow *= cloud_visibility;
             }
         }
         let no_l = dot(n, incident.xyz);
-        let ramp = mtoon_toon_ramp(no_l, surface.shading_shift, toony) * shadow;
-        let radiance = light.radiance * (incident.w / PI);
+        let ramp = mtoon_toon_ramp(no_l, shading_shift, toony) * shadow;
+        let radiance = light.radiance * (incident.w / PI) * cookie;
         color += mix(shade_color, lit_color, ramp) * radiance;
         lighting += radiance * ramp;
     }
@@ -314,17 +355,19 @@ fn mtoon_shade_lit(
     let rim_fresnel = pow(rim_base, max(mtoon.rim_color_power.w, 1e-4));
     let parametric_rim = mtoon.rim_color_power.rgb * rim_fresnel;
     let rim_light_weight = mix(vec3f(1.0), lighting, clamp(mtoon.rim_outline_params.y, 0.0, 1.0));
-    let rim = (parametric_rim + matcap) * surface.rim_tex * rim_light_weight;
+    let rim = (parametric_rim + matcap) * rim_tex * rim_light_weight;
 
     return MToonLitResult(color + rim + surface.emissive, lighting);
 }
 
 fn mtoon_shade(
     input: Varyings,
-    surface: MToonSurface,
+    raw_uv: vec4f,
+    surface: SurfaceOverrideOutput,
     g: MaterialGradients,
     opaque_depth: bool,
 ) -> vec3f {
+    let anim = mtoon_uv_animation(input, g);
     let shading = view.reflection_view.z;
     if shading == SHADING_UNLIT {
         return surface.base_color.rgb;
@@ -338,16 +381,18 @@ fn mtoon_shade(
 
     let screen = mtoon_load_screen_indirect_ao(input.position.xy, opaque_depth);
     let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), surface.world_normal);
-    let lit = mtoon_shade_lit(input, surface, g, v, screen, opaque_depth);
+    let lit = mtoon_shade_lit(input, raw_uv, surface, g, anim, v, screen, opaque_depth);
     return apply_fog(lit.color, input.relative);
 }
 
 fn mtoon_shade_outline(
     input: Varyings,
-    surface: MToonSurface,
+    raw_uv: vec4f,
+    surface: SurfaceOverrideOutput,
     g: MaterialGradients,
     opaque_depth: bool,
 ) -> vec3f {
+    let anim = mtoon_uv_animation(input, g);
     let shading = view.reflection_view.z;
     if shading == SHADING_UNLIT {
         return mtoon.outline_color.rgb;
@@ -357,7 +402,7 @@ fn mtoon_shade_outline(
     }
     let screen = mtoon_load_screen_indirect_ao(input.position.xy, opaque_depth);
     let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), surface.world_normal);
-    let lit = mtoon_shade_lit(input, surface, g, v, screen, opaque_depth);
+    let lit = mtoon_shade_lit(input, raw_uv, surface, g, anim, v, screen, opaque_depth);
     let outline_mix = clamp(mtoon.rim_outline_params.z, 0.0, 1.0);
     let shaded_outline = mtoon.outline_color.rgb * mix(vec3f(1.0), lit.color, outline_mix);
     return apply_fog(shaded_outline, input.relative);
