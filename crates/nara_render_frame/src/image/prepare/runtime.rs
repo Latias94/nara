@@ -1,6 +1,7 @@
 use crate::{RenderResourceKind, RenderResourceSnapshot};
 use nara_app::{App, CoreStage, Plugin, PluginError};
-use nara_asset::{AssetStates, Assets};
+use nara_asset::AssetStates;
+use nara_asset_core::Assets;
 use nara_ecs::{Res, ResMut, Resource};
 
 use super::{

@@ -150,7 +150,7 @@ impl Cascades {
         let mut caster_bounds = Vec::new();
         let mut proxy_bounds = Vec::new();
         for (draw, slots) in scene.instances.host_spans() {
-            if !visibility.includes(draw) || !casts_shadow(scene, draw) {
+            if !visibility.sees(draw.entity, draw.layers) || !casts_shadow(scene, draw) {
                 continue;
             }
             if draw.multi.is_some()
@@ -427,7 +427,7 @@ impl Cache {
             if scene.instances.has_shadow_fades(record.view.id)
                 || features[i].contains(&crate::ShadowStability::Dynamic)
                 || scene.instances.host_spans().any(|(draw, slots)| {
-                    if !visibility.includes(draw) || !casts_shadow(scene, draw) {
+                    if !visibility.sees(draw.entity, draw.layers) || !casts_shadow(scene, draw) {
                         return false;
                     }
                     let material = scene.instances.materials.get(draw.material);

@@ -1,4 +1,5 @@
-use nara_asset::{Handle, RenderImage2d};
+use nara_asset_core::Handle;
+use nara_asset_formats::RenderImage2d;
 use nara_core::Extent2d;
 #[cfg(test)]
 use nara_core::ViewportRect;

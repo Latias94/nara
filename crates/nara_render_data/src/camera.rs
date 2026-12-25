@@ -553,3 +553,7 @@ impl CameraPipelines {
 mod hydration;
 #[cfg(feature = "runtime")]
 pub use hydration::*;
+#[cfg(feature = "runtime")]
+mod pbr_views;
+#[cfg(feature = "runtime")]
+pub use pbr_views::*;

@@ -15,8 +15,6 @@ nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false, optional = true }
-nara_render_2d = { workspace = true, optional = true, features = ["camera-scene"] }
-nara_render_3d = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_frame = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_data = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true, features = ["runtime"] }
@@ -24,11 +22,12 @@ nara_window = { workspace = true, optional = true, features = ["runtime"] }
 
 [dev-dependencies]
 nara_asset = { workspace = true, features = ["runtime"] }
+nara_render_2d = { workspace = true, features = ["camera-scene"] }
 
 [features]
 schema-2d = ["dep:nara_core", "dep:nara_ecs", "dep:nara_reflect"]
 schema-3d = ["dep:nara_core", "dep:nara_ecs", "dep:nara_reflect"]
-2d = ["schema-2d", "runtime", "dep:nara_render_2d"]
-3d = ["schema-3d", "runtime", "dep:nara_render_3d", "nara_animation/skeletal-3d"]
+2d = ["schema-2d", "runtime"]
+3d = ["schema-3d", "runtime", "nara_animation/skeletal-3d"]
 physics-3d = ["3d", "dep:nara_physics3d"]
 runtime = ["dep:nara_render_data", "nara_render_data/runtime", "dep:nara_animation", "dep:nara_app", "dep:nara_core", "dep:nara_ecs", "dep:nara_input", "nara_reflect/runtime", "dep:nara_render_frame", "dep:nara_scene", "dep:nara_window"]

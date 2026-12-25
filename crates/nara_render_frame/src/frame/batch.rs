@@ -138,6 +138,14 @@ impl RenderImageTargets {
         self.indices.get(&image).map(|&i| self.images[i].packet)
     }
 
+    pub(crate) fn extents(
+        &self,
+    ) -> impl Iterator<Item = (nara_asset_core::AssetHandleId, Extent2d)> + '_ {
+        self.images
+            .iter()
+            .map(|entry| (entry.packet.image().id(), entry.packet.extent()))
+    }
+
     #[must_use]
     pub fn registration(&self, packet: RenderImagePacket) -> Option<RenderImageRegistration> {
         let entry = &self.images[*self.indices.get(&packet.image())?];

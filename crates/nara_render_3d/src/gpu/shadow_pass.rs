@@ -362,7 +362,7 @@ impl DeviceData {
                 .instances
                 .view_slots(record.view.id, base, true);
             let draw = &record.scene.instances.draws[slots[0]];
-            if !record.batches.visibility.includes(draw)
+            if !record.batches.visibility.sees(draw.entity, draw.layers)
                 || !shadows::casts_shadow(record.scene, draw)
             {
                 continue;

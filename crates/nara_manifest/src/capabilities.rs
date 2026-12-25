@@ -213,7 +213,7 @@ impl TargetCapabilityManifest {
                 bytes.extend(digest);
             }
         }
-        nara_asset::source::content_digest(&bytes)
+        nara_asset_core::source::content_digest(&bytes)
     }
 }
 

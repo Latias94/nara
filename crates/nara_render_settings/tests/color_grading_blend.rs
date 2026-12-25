@@ -1,4 +1,4 @@
-use nara_asset::AssetProductRef;
+use nara_core::source::AssetProductRef;
 use nara_reflect::{ComponentSchemaVersion, ComponentValue, Schema};
 use nara_render_settings::{ColorGradingLut, ColorGradingSettings, LutDomain};
 

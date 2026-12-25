@@ -213,8 +213,8 @@ impl nara_asset::AssetLoader for PostProcessShaderLoader {
     type Asset = PostProcessShaderAsset;
     type Error = PostProcessShaderError;
 
-    fn cooked_kind(&self) -> Option<nara_asset::NpakEntryKind> {
-        Some(nara_asset::NpakEntryKind::PostProcessShader)
+    fn cooked_kind(&self) -> Option<nara_asset_core::NpakEntryKind> {
+        Some(nara_asset_core::NpakEntryKind::PostProcessShader)
     }
 
     fn load(

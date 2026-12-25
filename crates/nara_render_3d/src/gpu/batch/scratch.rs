@@ -124,7 +124,7 @@ impl BatchScratch {
             let mut rejected = 0u8;
             let mut sampled = 0u8;
             let slot_cost = 1 + draw.multi.map_or(0, |m| m.lod_count as usize);
-            if !visibility.includes(draw) {
+            if !visibility.sees(draw.entity, draw.layers) {
                 continue;
             }
             // Off-camera casters still need shadow pipelines. Sample each variant

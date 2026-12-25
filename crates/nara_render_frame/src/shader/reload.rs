@@ -1,4 +1,5 @@
-use nara_asset::{Asset, AssetHandleId, AssetStates, AssetVersion, Assets, Handle, LoadState};
+use nara_asset::AssetStates;
+use nara_asset_core::{Asset, AssetHandleId, AssetVersion, Assets, Handle, LoadState};
 use nara_ecs::World;
 
 /// A shader import or decode failure for a runtime asset handle.

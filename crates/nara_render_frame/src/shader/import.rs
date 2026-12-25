@@ -1,8 +1,11 @@
 use std::{collections::BTreeMap, io, str, sync::LazyLock};
 
-use nara_asset::{
-    AssetImporter, ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
-    POST_PROCESS_SHADER_EXTENSIONS, POST_PROCESS_SHADER_IMPORTER, SHADER_LIB_EXTENSIONS,
+use nara_asset_core::{
+    NpakEntryKind, POST_PROCESS_SHADER_EXTENSIONS, POST_PROCESS_SHADER_IMPORTER,
+    SHADER_LIB_EXTENSIONS,
+};
+use nara_asset_formats::authoring::{
+    AssetImporter, ImportContext, ImportError, ImportedBundle, ImporterRegistry,
 };
 
 use super::{

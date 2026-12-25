@@ -13,6 +13,7 @@ fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4
 }
 "#;
 
+#[cfg(feature = "wgpu")]
 #[test]
 fn stock_opaque_entries_never_kill_fragments() {
     use crate::shader::builtin::*;

@@ -257,7 +257,7 @@ pub struct ProjectPaths {
 }
 
 #[cfg(all(feature = "asset-scan", any(unix, windows)))]
-impl From<&ProjectPaths> for nara_asset::AssetScanOptions {
+impl From<&ProjectPaths> for nara_asset_authoring::AssetScanOptions {
     fn from(paths: &ProjectPaths) -> Self {
         Self {
             ignore_patterns: paths.ignore.clone(),

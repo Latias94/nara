@@ -1,6 +1,6 @@
 use std::fmt::{self, Display, Formatter};
 
-use nara_asset::{AssetHandleId, AssetSlotRevision, AssetVersion, Handle};
+use nara_asset_core::{AssetHandleId, AssetSlotRevision, AssetVersion, Handle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RenderResourceKind(&'static str);
@@ -88,7 +88,7 @@ impl RenderResourceContentHash {
 
 /// Complete backend-neutral identity of one prepared asset value.
 ///
-/// The slot revision binds the snapshot to the exact value stored in [`nara_asset::Assets`], even
+/// The slot revision binds the snapshot to the exact value stored in [`nara_asset_core::Assets`], even
 /// when a direct replacement does not advance loader-owned [`AssetVersion`] metadata.
 ///
 /// The content hash has a distinct type from an import-recipe digest:

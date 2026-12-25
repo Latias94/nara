@@ -1,4 +1,5 @@
-use nara_asset::{AssetProductRef, model::MeshTopology};
+use nara_asset_core::{AssetProductRef, BlendMode};
+use nara_asset_formats::model::MeshTopology;
 use nara_pbr_shader::{
     MaterialLayoutTier,
     pso_manifest::{
@@ -28,7 +29,7 @@ fn custom() -> PsoManifestEntry {
     let source = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
     PsoManifestEntry {
         tier: MaterialLayoutTier::UnlitCustom,
-        alpha: PsoAlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
+        alpha: PsoAlphaMode::Blend(BlendMode::Premultiplied),
         topology: MeshTopology::LineList,
         double_sided: true,
         uses_scene_color: true,

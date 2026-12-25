@@ -1,5 +1,5 @@
 use nara_app::RuntimeGeneration;
-use nara_asset::Handle;
+use nara_asset_core::Handle;
 use nara_window::{Window, WindowId};
 use std::{
     any::Any,

@@ -187,7 +187,7 @@ type HeadlessView = (
 #[derive(SystemParam)]
 pub(crate) struct FlatViews<'w, 's> {
     #[cfg(feature = "2d")]
-    views: Option<Res<'w, nara_render_2d::PreparedFlatViews>>,
+    views: Option<Res<'w, nara_render_frame::PreparedFlatViews>>,
     #[cfg(not(feature = "2d"))]
     cameras: Query<'w, 's, HeadlessView>,
     buffer: Local<

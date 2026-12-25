@@ -87,7 +87,8 @@ impl Plugin for CameraRigPlugin {
         nara_render_data::install_camera_preparation(app)?;
         #[cfg(feature = "3d")]
         {
-            nara_render_3d::install_pbr_view_extraction(app)?;
+            nara_render_frame::CanvasCandidate::install(app)?;
+            nara_render_data::install_pbr_view_extraction(app)?;
             app.init_resource::<crate::ViewOcclusionFades3d>()?
                 .init_resource::<crate::occlusion::ManagedCameras>()?;
         }
@@ -112,13 +113,13 @@ impl Plugin for CameraRigPlugin {
         app.init_resource::<nara_scene::spatial::AudioListenerPoses3d>()?;
         shake::install(app)?;
         #[cfg(feature = "3d")]
-        let pbr = nara_render_3d::PbrViewSet::PrepareOverrides;
+        let pbr = nara_render_frame::PbrViewSet::PrepareOverrides;
         #[cfg(not(feature = "3d"))]
         let pbr = SpatialExtractSet::PbrViews;
         // Feature unification can enable 2D in a PBR-only app without FlatViewPlugin.
         let flat = follow::prepare_flat.in_set(SpatialExtractSet::FlatViews);
         #[cfg(feature = "2d")]
-        let flat = flat.in_set(nara_render_2d::FlatViewSet::PrepareOverrides);
+        let flat = flat.in_set(nara_render_frame::FlatViewSet::PrepareOverrides);
         app.add_systems(CoreStage::First, clear_diagnostics)?
             .add_systems(
                 CoreStage::Extract,
@@ -250,7 +251,7 @@ impl Plugin for CameraRigPlugin {
 #[cfg(feature = "3d")]
 fn publish_pbr_lenses(
     resolved: Res<crate::ResolvedCameraLenses>,
-    mut active: ResMut<nara_render_3d::ActiveCameraLenses>,
+    mut active: ResMut<nara_render_data::ActiveCameraLenses>,
 ) {
     active.0.extend(resolved.iter_dof());
 }
