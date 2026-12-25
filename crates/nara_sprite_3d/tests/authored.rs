@@ -289,11 +289,17 @@ fn dynamic_sprite_requests_both_uncached_npak_textures() {
         source.image = Some(products[0]);
         source.normal_map = Some(products[1]);
     }
-    for _ in 0..50 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
         app.update_with_delta(Duration::ZERO).unwrap();
         if products.iter().all(|key| loaded(&app, *key).is_some()) {
             break;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for dynamic NPAK textures to publish"
+        );
+        std::thread::yield_now();
     }
     for key in products {
         assert_eq!(loaded(&app, key).unwrap(), [10, 20, 30, 255]);
