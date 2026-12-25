@@ -94,11 +94,10 @@ fn grading_identity_dual_top_two_and_unavailable() {
     );
 }
 #[test]
-fn volume_arithmetic_preserves_live_baselines_and_lens() {
+fn volume_scalar_arithmetic_preserves_order_and_signed_zero() {
     assert_eq!(blend_volume_scalar(2., [(0.5, 10.), (0.5, 4.)]), 6.5);
     assert_eq!(blend_volume_scalar(2., [(0.5, 4.), (0.5, 10.)]), 5.);
     assert_eq!(blend_volume_scalar(-0., []).to_bits(), (-0.0f32).to_bits());
-    let mut stats = VolumeDiagnostics::default();
     let region = AtmosphereSettings {
         fog: Some(Default::default()),
         godrays: Some(Default::default()),
@@ -107,40 +106,6 @@ fn volume_arithmetic_preserves_live_baselines_and_lens() {
         ..Default::default()
     };
     assert!(region.validate_schema().is_ok());
-    let half = blend_atmosphere(&Default::default(), &[(0.5, &region)], false, &mut stats);
-    assert_eq!(half.fog.unwrap().settings.density, 0.01);
-    assert_eq!(half.godrays.unwrap().intensity, 0.21);
-    assert_eq!(half.dof.unwrap().max_blur_px, 8.);
-    let base = ResolvedAtmosphere {
-        fog: Some(ResolvedFog {
-            mode: ResolvedFogMode::Linear {
-                start: 2.,
-                end: 12.,
-            },
-            settings: FogVolumeSettings {
-                density: 0.4,
-                ..Default::default()
-            },
-        }),
-        godrays: Some(VolumetricGodrays3d {
-            enabled: false,
-            ..Default::default()
-        }),
-        dof: Some(DepthOfFieldSettings {
-            focus_distance: 12.,
-            max_blur_px: 4.,
-            ..Default::default()
-        }),
-        tilt_shift: None,
-        tilt_shift_weight: 0.0,
-    };
-    let resolved = blend_atmosphere(&base, &[(0.5, &region)], true, &mut stats);
-    assert_eq!(resolved.fog, base.fog);
-    assert_eq!(stats.fog_mode_mismatches, 1);
-    assert_eq!(resolved.godrays, base.godrays);
-    assert_eq!(resolved.dof.unwrap().focus_distance, 12.);
-    assert_eq!(resolved.dof.unwrap().max_blur_px, 10.);
-    assert_eq!(blend_atmosphere(&base, &[], false, &mut stats), base);
     let invalid = AtmosphereSettings {
         fog: Some(FogVolumeSettings {
             color: Color::rgb(-1., 0., 0.),
@@ -576,45 +541,6 @@ fn invalid_lens_never_inserts_or_changes_accepted_gate() {
         assert!(c.is_active(w.get::<CameraBinding>(accepted), None, false));
     }
 }
-#[test]
-fn invalid_atmosphere_groups_leave_residual_for_valid_channels() {
-    let bad = AtmosphereSettings {
-        fog: Some(FogVolumeSettings {
-            density: f32::NAN,
-            ..Default::default()
-        }),
-        godrays: Some(GodrayVolumeSettings {
-            anisotropy: 1.,
-            ..Default::default()
-        }),
-        dof: Some(DofVolumeSettings {
-            focus_distance: -1.,
-            ..Default::default()
-        }),
-        tilt_shift: Some(TiltShiftHook {
-            feather: 1.2,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let valid = AtmosphereSettings {
-        fog: Some(Default::default()),
-        godrays: Some(Default::default()),
-        dof: Some(Default::default()),
-        tilt_shift: Some(Default::default()),
-        ..Default::default()
-    };
-    let blend = |inputs: &[(f32, &AtmosphereSettings)]| {
-        blend_atmosphere(&Default::default(), inputs, false, &mut Default::default())
-    };
-    assert_eq!(blend(&[(1., &bad), (0.5, &valid)]), blend(&[(0.5, &valid)]));
-    let mixed = AtmosphereSettings {
-        fog: valid.fog,
-        ..bad
-    };
-    assert_eq!(blend(&[(1., &mixed)]).fog, blend(&[(1., &valid)]).fog);
-}
-
 #[cfg(feature = "runtime")]
 #[test]
 fn camera_lut_handle_and_product_share_mass_before_ranking() {

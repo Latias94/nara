@@ -1,11 +1,20 @@
-use std::sync::Arc;
+use std::any::TypeId;
+use std::sync::{Arc, OnceLock};
 
 use nara_ecs::{
     Component, Entity,
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
 };
 
-use crate::{GpuParticleEmitter2d, GpuParticleEmitter3d};
+use crate::GpuParticleEmitter2d;
+
+static EMITTER_3D_TYPE_ID: OnceLock<TypeId> = OnceLock::new();
+
+/// Registers the 3D GPU particle emitter component type so [`GpuParticlePlayback`] can detect
+/// 3D attachment across crate boundaries without depending on `nara_render_data_3d`.
+pub fn register_emitter_3d_type<T: 'static>() {
+    let _ = EMITTER_3D_TYPE_ID.set(TypeId::of::<T>());
+}
 
 /// GPU particle playback shared by 2D and 3D emitters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,7 +48,7 @@ pub enum GpuParticleDimension {
 }
 
 impl GpuParticleDimension {
-    pub(crate) fn detach(self, mut world: DeferredWorld<'_>, entity: Entity) {
+    pub fn detach(self, mut world: DeferredWorld<'_>, entity: Entity) {
         if let Some(mut playback) = world.get_mut::<GpuParticlePlayback>(entity) {
             playback.attached[self as usize] = false;
             if playback.attached.contains(&true) {
@@ -51,12 +60,13 @@ impl GpuParticleDimension {
     }
 }
 
-pub(crate) fn sync_attached_emitters(mut world: DeferredWorld<'_>, context: HookContext) {
+pub fn sync_attached_emitters(mut world: DeferredWorld<'_>, context: HookContext) {
     let entity = context.entity;
-    let attached = [
-        world.get::<GpuParticleEmitter2d>(entity).is_some(),
-        world.get::<GpuParticleEmitter3d>(entity).is_some(),
-    ];
+    let has_3d = EMITTER_3D_TYPE_ID
+        .get()
+        .and_then(|&tid| world.components().get_id(tid))
+        .is_some_and(|cid| world.entity(entity).contains_id(cid));
+    let attached = [world.get::<GpuParticleEmitter2d>(entity).is_some(), has_3d];
     if let Some(mut playback) = world.get_mut::<GpuParticlePlayback>(entity) {
         playback.attached = attached;
         if attached.contains(&true) {
@@ -138,40 +148,26 @@ mod tests {
     use nara_ecs::World;
 
     #[test]
-    fn shared_controls_deliver_bursts_independently_and_survive_emitter_removal() {
-        use GpuParticleDimension::{ThreeD, TwoD};
+    fn playback_2d_delivers_bursts_and_resets_when_last_emitter_is_removed() {
+        use GpuParticleDimension::TwoD;
 
         let mut world = World::new();
         let mut initial = GpuParticlePlayback::default();
         initial.burst(2);
-        let entity = world
-            .spawn((
-                GpuParticleEmitter2d::default(),
-                GpuParticleEmitter3d::default(),
-                initial,
-            ))
-            .id();
+        let entity = world.spawn((GpuParticleEmitter2d::default(), initial)).id();
         let mut playback = world.get_mut::<GpuParticlePlayback>(entity).unwrap();
-        let generation = Arc::clone(playback.generation(ThreeD));
-        playback.burst(7);
-        assert_eq!(playback.take_burst(TwoD), 9);
+        let generation = Arc::clone(playback.generation(TwoD));
+        playback.burst(5);
+        assert_eq!(playback.take_burst(TwoD), 7);
         assert_eq!(playback.take_burst(TwoD), 0);
         playback.pause();
-        assert_eq!(playback.take_burst(ThreeD), 0);
+        playback.burst(4);
+        assert_eq!(playback.take_burst(TwoD), 0);
 
         world.entity_mut(entity).remove::<GpuParticleEmitter2d>();
         let mut playback = world.get_mut::<GpuParticlePlayback>(entity).unwrap();
-        assert!(Arc::ptr_eq(playback.generation(ThreeD), &generation));
-        assert_eq!(playback.mode(), GpuParticlePlaybackMode::Paused);
-        playback.play();
-        assert_eq!(playback.take_burst(ThreeD), 9);
-        playback.burst(3);
-
-        world
-            .entity_mut(entity)
-            .insert(GpuParticleEmitter2d::default());
-        let mut playback = world.get_mut::<GpuParticlePlayback>(entity).unwrap();
+        assert!(!Arc::ptr_eq(playback.generation(TwoD), &generation));
+        assert_eq!(playback.mode(), GpuParticlePlaybackMode::Playing);
         assert_eq!(playback.take_burst(TwoD), 0);
-        assert_eq!(playback.take_burst(ThreeD), 3);
     }
 }

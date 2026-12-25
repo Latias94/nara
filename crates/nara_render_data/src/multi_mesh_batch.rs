@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use nara_core::{Affine2, Affine3A, Color, Vec2, Vec4};
+use nara_core::{Affine2, Color, Vec2};
 use nara_scene::spatial::{GlobalTransform, Transform};
 
-use crate::{MultiMesh2dInstance, MultiMesh2dInstancesError, MultiMesh3dInstance};
+use crate::{MultiMesh2dInstance, MultiMesh2dInstancesError};
 
 /// A sparse, scoped write set. Repeated writes to one ordinal compose in call order.
 pub struct MultiMeshBatch<'a, T> {
@@ -13,12 +13,13 @@ pub struct MultiMeshBatch<'a, T> {
 }
 
 pub type MultiMesh2dBatch<'a> = MultiMeshBatch<'a, MultiMesh2dInstance>;
-pub type MultiMesh3dBatch<'a> = MultiMeshBatch<'a, MultiMesh3dInstance>;
 
-pub(crate) struct Staged<T>(BTreeMap<usize, T>);
+#[doc(hidden)]
+pub struct Staged<T>(BTreeMap<usize, T>);
 
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub(crate) enum BatchError {
+pub enum BatchError {
     OutOfRange,
     UnrepresentablePlanarTransform(usize),
 }
@@ -35,17 +36,25 @@ impl From<BatchError> for MultiMesh2dInstancesError {
 }
 
 impl<'a, T: Copy> MultiMeshBatch<'a, T> {
-    pub(crate) fn stage(
-        original: &'a [T],
-        edit: impl FnOnce(&mut Self),
-    ) -> Result<Staged<T>, BatchError> {
-        let mut batch = Self {
+    #[doc(hidden)]
+    pub fn new(original: &'a [T]) -> Self {
+        Self {
             original,
             staged: Staged(BTreeMap::new()),
             error: None,
-        };
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn finish(self) -> Result<Staged<T>, BatchError> {
+        self.error.map_or(Ok(self.staged), Err)
+    }
+
+    #[doc(hidden)]
+    pub fn stage(original: &'a [T], edit: impl FnOnce(&mut Self)) -> Result<Staged<T>, BatchError> {
+        let mut batch = Self::new(original);
         edit(&mut batch);
-        batch.error.map_or(Ok(batch.staged), Err)
+        batch.finish()
     }
 
     /// Edits one record, starting from the latest staged value for that ordinal.
@@ -118,21 +127,9 @@ fn planar_trs(transform: Transform) -> Option<(Vec2, f32, Vec2)> {
     .then_some((translation, rotation, scale))
 }
 
-impl MultiMesh3dBatch<'_> {
-    pub fn set_transform(&mut self, index: usize, transform: Affine3A) {
-        self.update(index, |slot| slot.transform = transform);
-    }
-
-    pub fn set_color(&mut self, index: usize, color: Vec4) {
-        self.update(index, |slot| slot.color = color);
-    }
-}
-
 impl<T> Staged<T> {
-    pub(crate) fn commit<E>(
-        self,
-        apply: impl FnOnce(&[(usize, &[T])]) -> Result<(), E>,
-    ) -> Result<(), E> {
+    #[doc(hidden)]
+    pub fn commit<E>(self, apply: impl FnOnce(&[(usize, &[T])]) -> Result<(), E>) -> Result<(), E> {
         // Pack in ordinal order so adjacent slots share one input slice. Only the
         // history may merge gaps, never the records sent to set_ranges.
         let mut values = Vec::with_capacity(self.0.len());
@@ -159,53 +156,8 @@ impl<T> Staged<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        DirtyRevisionStats, FullFallbackReason, MultiMesh2d, MultiMesh2dInstances,
-        MultiMesh3dInstances,
-    };
+    use crate::{MultiMesh2d, MultiMesh2dInstances};
     use nara_core::Vec3;
-
-    #[test]
-    fn scattered_brush_publishes_one_sparse_record_without_writing_gaps() {
-        let mut expected = vec![MultiMesh3dInstance::default(); 4800];
-        let mut data = MultiMesh3dInstances::new(expected.clone()).unwrap();
-        let before = data.revision();
-        data.edit_batch(|batch| {
-            for i in (0..600).rev() {
-                let index = i * 8;
-                let transform = Affine3A::from_translation(Vec3::splat((i + 1) as f32));
-                let color = Vec4::new(i as f32, -0.0, 0.5, 1.0);
-                batch.set_color(index, Vec4::ZERO);
-                batch.set_transform(index, transform);
-                batch.set_color(index, color);
-                expected[index].transform = transform;
-                expected[index].color = color;
-            }
-        })
-        .unwrap();
-        let spans = data.dirty_spans_since(before);
-        assert_eq!(spans.len(), 256);
-        assert!(spans.iter().map(|s| s.len()).sum::<usize>() < expected.len());
-        assert_eq!(data.geometry_spans_since(before), spans);
-        assert_eq!(
-            data.dirty_stats(),
-            DirtyRevisionStats {
-                sparse_commits: 1,
-                coalesced_intervals: 256,
-                ..Default::default()
-            }
-        );
-        for (actual, expected) in data.as_slice().iter().zip(expected) {
-            assert_eq!(
-                actual.transform.to_cols_array().map(f32::to_bits),
-                expected.transform.to_cols_array().map(f32::to_bits)
-            );
-            assert_eq!(
-                actual.color.to_array().map(f32::to_bits),
-                expected.color.to_array().map(f32::to_bits)
-            );
-        }
-    }
 
     #[test]
     fn planar_edits_merge_neighbors_and_reject_partial_writes() {
@@ -293,47 +245,5 @@ mod tests {
         assert_eq!(data, saved);
         assert_eq!(data.revision(), saved.revision());
         assert_eq!(data.dirty_stats(), saved.dirty_stats());
-    }
-
-    #[test]
-    fn evictions_and_replacements_report_the_invalidated_baseline() {
-        let mut data = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); 4]).unwrap();
-        let original = data.clone();
-        for n in 0..513 {
-            data.set_color_if_changed(1, Vec4::splat((n + 2) as f32))
-                .unwrap();
-        }
-        assert_eq!(original.dirty_stats(), DirtyRevisionStats::default());
-        assert_eq!(data.dirty_range_since(original.revision()), 0..4);
-        assert_eq!(data.dirty_stats().full_fallbacks, 1);
-        assert_eq!(
-            data.dirty_stats().last_fallback_reason,
-            Some(FullFallbackReason::HistoryOverflow)
-        );
-        data.replace_all(vec![MultiMesh3dInstance::default(); 4])
-            .unwrap();
-        assert_eq!(
-            data.dirty_stats().last_fallback_reason,
-            Some(FullFallbackReason::Reset)
-        );
-        data.replace_all(vec![MultiMesh3dInstance::default(); 512])
-            .unwrap();
-        assert_eq!(
-            data.dirty_stats().last_fallback_reason,
-            Some(FullFallbackReason::StructuralResize)
-        );
-        for n in 0..9 {
-            data.edit_batch(|batch| {
-                for index in (0..512).step_by(2) {
-                    batch.set_color(index, Vec4::splat((n + 2) as f32));
-                }
-            })
-            .unwrap();
-        }
-        assert_eq!(data.dirty_stats().full_fallbacks, 4);
-        assert_eq!(
-            data.dirty_stats().last_fallback_reason,
-            Some(FullFallbackReason::IntervalBudgetExceeded)
-        );
     }
 }

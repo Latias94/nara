@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Headless, GPU- and window-free rendering authoring components and codecs for Nara."
+description = "Headless, GPU- and window-free shared and 2D rendering authoring components and codecs for Nara."
 repository.workspace = true
 
 [dependencies]
@@ -30,7 +30,9 @@ authoring = ["dep:ron", "dep:serde", "nara_scene/authoring", "nara_asset/authori
 cooked = ["nara_scene/cooked", "nara_reflect/postcard"]
 runtime = ["dep:nara_app", "nara_reflect/runtime", "nara_scene/runtime", "nara_render_frame/camera-bridge"]
 material-animation = ["runtime", "dep:nara_animation"]
-model-scene = ["runtime", "nara_animation/skeletal-3d", "nara_asset/cooked"]
+# Transient empty bridge until C2-A (nara_render_3d) and Merge Tail (nara_editor, nara_editor_viewport_wgpu)
+# drop nara_render_data/model-scene; remove this line in Merge Tail.
+model-scene = []
 serde = [
     "dep:serde",
     "nara_core/serde",
@@ -42,5 +44,4 @@ serde = [
 ]
 
 [dev-dependencies]
-nara_geometry_gen.workspace = true
 nara_scene = { workspace = true, features = ["cook", "runtime"] }

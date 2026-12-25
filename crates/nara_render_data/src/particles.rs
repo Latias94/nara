@@ -9,7 +9,8 @@ use nara_scene::spatial::Transform;
 use crate::{AlphaMode, TextureRegion};
 
 /// Shared upper bound for an individual GPU particle pool in either dimension.
-pub(crate) const MAX_GPU_POOL_SIZE: u32 = 131_072;
+#[doc(hidden)]
+pub const MAX_GPU_POOL_SIZE: u32 = 131_072;
 
 /// Births admitted this step. Excess whole births expire at the capacity limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -103,7 +104,8 @@ impl EmissionState {
         (self.credit_ns, self.elapsed, self.bursts)
     }
 
-    pub(crate) fn advance_gpu(
+    #[doc(hidden)]
+    pub fn advance_gpu(
         &mut self,
         dt: f64,
         rate: f32,

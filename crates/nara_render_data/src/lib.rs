@@ -1,8 +1,8 @@
-//! Headless, GPU- and window-free rendering and gameplay authoring components.
+//! Headless, GPU- and window-free shared and 2D rendering and gameplay authoring components.
 //!
-//! It stays free of `wgpu`, `winit`, `nara_window`, `nara_render_core`, and native audio/input
-//! device crates. GPU renderers and headless tooling (`nara_project`, `nara_editor_core`) share
-//! exact Rust component identities from this crate.
+//! It stays free of `wgpu`, `winit`, `nara_window`, `nara_render_core`, `nara_render_data_3d`,
+//! and native audio/input device crates. GPU renderers and headless tooling (`nara_project`,
+//! `nara_editor_core`) share exact Rust component identities from this crate.
 
 macro_rules! render_setters {
     ($($method:ident($field:ident: $ty:ty)),+ $(,)?) => {$(
@@ -15,198 +15,53 @@ macro_rules! render_setters {
     )+};
 }
 
-pub mod atmosphere3d;
-mod auto_exposure3d;
 mod volumes;
 pub use volumes::*;
 mod camera;
 pub use camera::*;
 mod camera_presentation;
 mod canvas_group_2d;
-#[cfg(feature = "runtime")]
-pub mod cascade_fit;
-pub mod clusters;
 mod components2d;
-mod components3d;
-mod detail_layer;
-mod dirty_revision;
-mod gi3d;
-mod gpu_particle_playback;
+#[doc(hidden)]
+pub mod dirty_revision;
+pub mod gpu_particle_playback;
 mod gpu_particles2d;
-pub mod gpu_particles3d;
-#[cfg(feature = "runtime")]
-pub mod light_extraction;
-#[cfg(feature = "runtime")]
-pub mod local_shadows;
-pub mod lod_selection;
-pub mod morph_packing;
-pub mod skinning;
-#[cfg(feature = "runtime")]
-pub mod surface_packing;
-pub mod view_geometry;
-
-/// Suppresses decal projection onto the visible opaque or alpha-masked fragments of a mesh.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, nara_ecs::Component, nara_reflect::Schema)]
-#[schema(
-    id = "nara.NotDecalReceiver",
-    version = 1,
-    group = "Rendering",
-    authoring_initial
-)]
-pub struct NotDecalReceiver;
 
 mod bitmap_ascii;
-mod heightfield_sources;
-mod hydrology3d;
 mod layers;
 mod lighting2d;
-mod lighting3d;
-mod lightmap3d;
 mod material;
 pub mod material_animation;
-#[cfg(feature = "runtime")]
-pub mod render_assets3d;
 pub use material_animation::{
     MaterialAnimationTarget, MaterialParameterOverrides, MaterialParameterValue,
 };
 pub mod mesh2d;
-mod mesh3d;
-pub mod meshlet;
-pub mod model_bounds;
-#[cfg(feature = "model-scene")]
-pub mod model_scene;
 mod multi_mesh_2d;
-mod multi_mesh_3d;
-mod multi_mesh_batch;
-mod occlusion_fade;
+#[doc(hidden)]
+pub mod multi_mesh_batch;
 pub mod particles;
-mod post_process3d;
 mod projection3d;
-mod reflection_capture3d;
 mod skeleton2d;
-pub mod software_occluder;
 mod sprite;
-mod sprite3d_pick;
 mod text2d;
 mod tile_animation;
 pub use text2d::*;
 pub use tile_animation::*;
-mod surface_accumulation;
-pub mod visibility;
-pub mod visibility_scene;
-mod volumetric_fog3d;
-pub mod world3d;
-mod world_ui;
+mod global_shader_params;
 
-pub use atmosphere3d::{
-    AtmosphericSky3d, CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, DayNightClock,
-    DayNightCycle3d, DayNightSample, HeroCloudVolume3d,
-};
-pub use auto_exposure3d::AutoExposure3d;
 pub use camera_presentation::{CameraPresentationPoses, InternalViewProducer};
 pub use canvas_group_2d::{
     BackBufferCopy2d, BackBufferSprite2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
     SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
 };
-pub use detail_layer::{DetailLayer3d, SurfaceMapping3d};
+pub use components2d::{ParallaxLayer2d, Pickable2d, Trail2d};
 pub use dirty_revision::{DirtyRevisionStats, FullFallbackReason};
-pub use gi3d::{AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings};
-pub use gi3d::{GiDirtyRegion3d, GiDirtyRegionShape3d, GiEmissiveProxy3d, GiEmissiveProxyShape3d};
+pub use global_shader_params::GlobalShaderParams;
 pub use gpu_particle_playback::{
     GpuParticleDimension, GpuParticlePlayback, GpuParticlePlaybackMode,
 };
 pub use gpu_particles2d::{
     GpuParticleEmitter2d, GpuParticleSpawnShape2d, MAX_GPU_PARTICLES_PER_EMITTER_2D,
-};
-pub use gpu_particles3d::{
-    GpuParticleAtlas3d, GpuParticleEmitter3d, GpuParticleMesh3d, GpuParticleRenderer3d,
-    GpuParticleSpawnShape3d, GpuParticleWorldInteraction3d, VfxBlendMode,
-};
-pub use heightfield_sources::{
-    FoliageField3dSource, FoliageSettings3d, Terrain3dSource, TerrainLayer3d, TerrainMaterialSet3d,
-    TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d,
-};
-pub use hydrology3d::{
-    HydrologyField3d, HydrologySample3d, HydrologyWaterBody3d, River3d, RiverControlPoint3d,
-    WaterPhase3d, WaterSurfaceQuery, freeze_potential,
-};
-pub use lightmap3d::packing as lightmap_packing;
-pub use lightmap3d::{
-    IrradianceProbe3d, IrradianceSh3d, Lightmap3d, Lightmap3dSource, LightmapAtlas3d,
-    LightmapAtlasError, LightmapPageLayout, LightmapUvRect, LightmapUvSet,
-};
-#[cfg(feature = "runtime")]
-pub use mesh3d::resolve_image_product;
-pub use mesh3d::{
-    Mesh3dExt, Mesh3dSpawn, MorphTargetNames3d, MorphWeightByNameError, SkinnedMesh,
-    SkinnedMeshError, Skybox, set_weight_by_name,
-};
-pub use meshlet::{
-    MeshletBounds, MeshletCullResult, MeshletCullingSeam, MeshletData3d, MeshletError,
-    MeshletTable, MeshletView, build_meshlets, cull_meshlets, try_build_meshlets,
-};
-pub use model_bounds::{
-    ModelBounds3d, ModelGroundPolicy, ModelPlacement3d, ModelPlacementError, ModelScalePolicy,
-};
-pub use multi_mesh_2d::{
-    Aabb2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError,
-};
-pub use multi_mesh_3d::{
-    MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError,
-    MultiMeshLod3d,
-};
-pub use multi_mesh_batch::{MultiMesh2dBatch, MultiMesh3dBatch, MultiMeshBatch};
-pub use nara_asset::{AlphaMode, BlendMode, RenderImage2d, TextureRef};
-pub use nara_render_settings::{
-    BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
-    FxaaSettings, HdrSettings, LutDomain, OutlineSettings3d, RenderQualityTier, ScreenFadeSettings,
-    ShadowBias3d, ShadowConfig3d, SharpenSettings, ToneMapping, VignetteSettings,
-};
-pub use nara_scene::render_assets::{Mesh3d, StandardMaterial};
-pub use occlusion_fade::{CameraOcclusionFade3d, OcclusionFadeViewPolicy, ViewOcclusionFades3d};
-pub use post_process3d::{
-    DepthOfFieldSettings, InkCreaseSettings3d, MotionBlurSettings, MotionVectors3d,
-    PainterlySettings3d, SsrSettings, TaaSettings, TemporalJitter3d,
-};
-pub use software_occluder::{SoftwareDepthBuffer, SoftwareOccluder3d, SoftwareOccluderConfig};
-#[cfg(feature = "runtime")]
-pub use visibility::register_visibility_schemas;
-pub use visibility::{
-    InvalidPortal, PortalLink3d, PortalRoom3d, PortalRoomId, PortalScissorRect,
-    PortalVisibilityCamera3d, PortalVisibilityConfig, PortalVisibilityGraph,
-    PortalVisibilityResult,
-};
-pub use visibility_scene::{VisibilityScene3d, VisibilityScratch3d, VisibilityView3d};
-pub mod prelude {
-    pub use crate::{
-        DetailLayer3d, InkCreaseSettings3d, PainterlySettings3d, Pickable3d, SurfaceMapping3d,
-    };
-    pub use nara_asset::AssetSlot;
-    pub use nara_asset::model::{AuxVertexStream3d, MeshAuxVertex};
-}
-pub use projection3d::CameraProjection;
-pub use reflection_capture3d::{
-    ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode,
-};
-pub use skeleton2d::{
-    Bone2d, MeshSkin2d, Skeleton2d, Skeleton2dError, Skeleton2dInspectionReport, Skeleton2dSocket,
-    SkeletonEntity2d, SkinWeight2d, VertexWeightIssue,
-};
-pub use surface_accumulation::{
-    SurfaceAccumulation3d, SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
-    SurfaceAccumulationWarmSource3d,
-};
-pub use volumetric_fog3d::{
-    FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, VolumetricFog3d,
-};
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
-pub struct VfxSimulationSet;
-
-pub use components2d::{ParallaxLayer2d, Pickable2d, Pickable3d, Trail2d};
-pub use components3d::{
-    EnvironmentSettings3d, GtaoSettings, LodGroup3d, LodLevel3d, LodSettings3d,
-    MaterialInstanceData3d, NotShadowCaster, NotShadowReceiver, Outline3d, ProceduralSky,
-    ShadowLodPolicy,
 };
 pub use layers::RenderLayers;
 pub use lighting2d::{
@@ -216,13 +71,19 @@ pub use lighting2d::{
     Lighting2d, LightingRaster2d, LightingSnap2d, LocalLightOptics2d, Msaa2d, OccluderPolygon2d,
     PointLight2d, SelfShadow2d, SpotLight2d, TilemapOccluderSource2d, Unlit2d,
 };
-pub use lighting3d::{
-    AreaLight3d, AreaLightRect3d, CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion,
-    CookiePixels, LightCookie3d,
-};
 pub use material::{Material2dCodecError, Material2dData, Material2dParameter, Material2dProof};
 pub use mesh2d::Mesh2dSource;
+pub use multi_mesh_2d::{
+    Aabb2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError,
+};
+pub use multi_mesh_batch::{MultiMesh2dBatch, MultiMeshBatch};
+pub use nara_asset::{AlphaMode, BlendMode, RenderImage2d, TextureRef};
 pub use nara_core::RenderLayerMask;
+pub use nara_render_settings::{
+    BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
+    FxaaSettings, HdrSettings, LutDomain, RenderQualityTier, ScreenFadeSettings, SharpenSettings,
+    ToneMapping, VignetteSettings,
+};
 pub use nara_sprite_anim::TextureRegion;
 pub use particles::{
     EmissionBatch, EmissionShape2d, EmissionState, LifetimeRamp, MAX_PARTICLES_PER_EMITTER_2D,
@@ -230,16 +91,19 @@ pub use particles::{
     ParticleEmitterConfig, ParticleEmitterError, ParticleRange2d, ParticleSizeRamp2d,
     ParticleSizeStop2d, RampLerp,
 };
-pub use sprite::SpriteAnchor;
-pub use sprite3d_pick::{Sprite3dPickHit, Sprite3dPickQuad, Sprite3dPickSnapshot};
-mod global_shader_params;
-pub use global_shader_params::GlobalShaderParams;
-pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
-pub use world3d::{
-    InteractorShape3d, OceanSpectrumConfig, VolumetricClouds3d, VolumetricGodrays3d, Water3d,
-    WaterExclusion3d, WaterExclusionShape3d, WaterFloater3d, WaterSurfaceSample, WaterWaveModel,
-    WorldInteractor3d, resolve_water_subdivisions,
+pub use projection3d::CameraProjection;
+pub use skeleton2d::{
+    Bone2d, MeshSkin2d, Skeleton2d, Skeleton2dError, Skeleton2dInspectionReport, Skeleton2dSocket,
+    SkeletonEntity2d, SkinWeight2d, VertexWeightIssue,
 };
+pub use sprite::SpriteAnchor;
+
+pub mod prelude {
+    pub use nara_asset::AssetSlot;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
+pub struct VfxSimulationSet;
 
 macro_rules! render_components {
     ($visit:ident) => {
@@ -252,18 +116,9 @@ macro_rules! render_components {
             SpriteMask2d,
             SpriteMaskReceiver2d,
             MultiMesh2d,
-            MultiMesh3d,
-            AreaLight3d,
-            LightCookie3d,
-            ReflectionCapture3d,
-            MaterialInstanceData3d,
             MaterialParameterOverrides,
-            DetailLayer3d,
-            NotShadowCaster,
-            NotShadowReceiver,
             Unlit2d,
             Pickable2d,
-            Pickable3d,
             PointLight2d,
             DirectionalLight2d,
             SpotLight2d,
@@ -286,18 +141,6 @@ macro_rules! render_components {
             Skeleton2d,
             Bone2d,
             MeshSkin2d,
-            LodGroup3d,
-            LodSettings3d,
-            CameraOcclusionFade3d,
-            Outline3d,
-            ProceduralSky,
-            GtaoSettings,
-            SsilSettings,
-            SscsSettings,
-            DdgiVolume3d,
-            GiDirtyRegion3d,
-            GiEmissiveProxy3d,
-            AmbientCubeGrid3d,
             HdrSettings,
             SharpenSettings,
             BloomSettings,
@@ -306,51 +149,16 @@ macro_rules! render_components {
             FxaaSettings,
             ColorGradingSettings,
             AtmosphereSettings,
-            OutlineSettings3d,
-            MotionVectors3d,
-            TemporalJitter3d,
-            DepthOfFieldSettings,
-            MotionBlurSettings,
-            SsrSettings,
-            TaaSettings,
-            PainterlySettings3d,
-            InkCreaseSettings3d,
-            VolumetricFog3d,
-            FogVolume3d,
-            EnvironmentSettings3d,
-            WorldUi3d,
-            AtmosphericSky3d,
-            DayNightCycle3d,
-            AutoExposure3d,
-            GpuParticleEmitter3d,
-            Water3d,
-            River3d,
-            VolumetricClouds3d,
-            CloudWeatherMap3d,
-            HeroCloudVolume3d,
-            VolumetricGodrays3d,
-            WorldInteractor3d,
-            WaterFloater3d,
-            Terrain3dSource,
-            SurfaceAccumulation3d,
-            SurfaceAccumulationOverrides3d,
-            SurfaceAccumulationShelter3d,
-            SurfaceAccumulationWarmSource3d,
-            FoliageField3dSource,
-            Lightmap3dSource,
-            LightmapAtlas3d,
-            IrradianceProbe3d,
         )
     };
 }
 
-/// Optional shadow and decal schemas for tools. Pair with `register_render_visibility_schemas`
+/// Optional 2D shadow schemas for tools. Pair with `register_render_visibility_schemas`
 /// on the runtime side. These extend the fixed built-in catalog only on request.
 pub fn render_visibility_schemas()
 -> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
     use nara_reflect::Schema as _;
     Ok(vec![
-        NotDecalReceiver::type_schema()?,
         LightShadow2d::type_schema()?,
         LightOccluderShape2d::type_schema()?,
     ])
@@ -368,7 +176,6 @@ pub fn register_render_visibility_schemas(
             nara_reflect::SchemaRegistrationError::MissingRegistry,
         )));
     }
-    register_builtin_scene_component::<NotDecalReceiver>(app)?;
     register_builtin_scene_component::<LightShadow2d>(app)?;
     register_builtin_scene_component::<LightOccluderShape2d>(app)?;
     Ok(())
@@ -384,7 +191,7 @@ fn has_visibility_registry(app: &nara_app::App) -> bool {
 pub const RENDER_VISIBILITY_PLUGIN_ID: nara_app::PluginId =
     nara_app::PluginId::new("nara.render.visibility");
 
-/// Opts into shadow and decal schemas. Install reflection or scene loading before startup.
+/// Opts into 2D shadow visibility schemas. Install reflection or scene loading before startup.
 #[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RenderVisibilityPlugin;
@@ -424,7 +231,7 @@ impl RenderVisibilityPlugin {
     }
 }
 
-/// Returns the shared built-in schema catalog for rendering and authored gameplay data.
+/// Returns the shared and 2D built-in schema catalog for rendering and authored gameplay data.
 pub fn builtin_render_data_schemas()
 -> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
     use nara_reflect::Schema as _;
@@ -435,19 +242,17 @@ pub fn builtin_render_data_schemas()
     render_components!(schemas)
 }
 
-/// Registers the built-in schemas with reflection and native scene loading when installed.
+/// Registers the shared and 2D built-in schemas with reflection and native scene loading when installed.
 #[cfg(feature = "runtime")]
 pub fn register_render_data_schemas(
     app: &mut nara_app::App,
 ) -> Result<(), Box<nara_scene::SceneError>> {
-    use nara_scene::{components::SceneAssetLinks, register_builtin_scene_component};
+    use nara_scene::register_builtin_scene_component;
 
     macro_rules! register {
         ($($component:ty,)*) => {{ $(register_builtin_scene_component::<$component>(app)?;)* }};
     }
     render_components!(register);
-    nara_scene::register_scene_dependency_kinds(app, DetailLayer3d::visit_asset_links)
-        .map_err(nara_scene::SceneError::from)?;
     nara_scene::register_scene_dependency_kinds(app, |settings: &ColorGradingSettings, visit| {
         for (field, product) in ["lut", "secondary_lut"]
             .into_iter()
@@ -465,23 +270,13 @@ pub fn register_render_data_schemas(
         }
     })
     .map_err(nara_scene::SceneError::from)?;
-    nara_scene::register_scene_dependency_kinds(app, |map: &CloudWeatherMap3d, visit| {
-        if let Some(image) = map
-            .image
-            .as_ref()
-            .and_then(nara_asset::AssetSlot::product_ref)
-        {
-            visit("image", image, nara_asset::NpakEntryKind::Image);
-        }
-    })
-    .map_err(nara_scene::SceneError::from)?;
     Ok(())
 }
 
 #[cfg(feature = "runtime")]
 pub const RENDER_DATA_PLUGIN_ID: nara_app::PluginId = nara_app::PluginId::new("nara.render.data");
 
-/// Registers the shared built-in schemas with any installed reflection or scene registry.
+/// Registers the shared and 2D built-in schemas with any installed reflection or scene registry.
 #[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RenderDataPlugin;
@@ -507,6 +302,45 @@ impl nara_app::Plugin for RenderDataPlugin {
             plugin: RENDER_DATA_PLUGIN_ID,
             message: error.to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    #[test]
+    fn builtin_render_data_schemas_contain_exact_shared_and_2d_set_with_zero_3d_components() {
+        let schemas = super::builtin_render_data_schemas().unwrap();
+        assert_eq!(schemas.len(), 41);
+        for schema in &schemas {
+            let id = schema.id().as_str();
+            assert!(
+                !id.ends_with("3d")
+                    && !id.contains("3d")
+                    && !matches!(
+                        id,
+                        "nara.NotShadowCaster"
+                            | "nara.NotShadowReceiver"
+                            | "nara.NotDecalReceiver"
+                            | "nara.ProceduralSky"
+                            | "nara.GtaoSettings"
+                            | "nara.SsilSettings"
+                            | "nara.SscsSettings"
+                            | "nara.DepthOfFieldSettings"
+                            | "nara.MotionBlurSettings"
+                            | "nara.SsrSettings"
+                            | "nara.TaaSettings"
+                    ),
+                "unexpected 3D component schema leaked into nara_render_data: {id}"
+            );
+        }
+        let visibility = super::render_visibility_schemas().unwrap();
+        assert_eq!(visibility.len(), 2);
+        assert!(
+            visibility
+                .iter()
+                .all(|schema| !schema.id().as_str().contains("Decal")
+                    && !schema.id().as_str().contains("3d"))
+        );
     }
 }
 
@@ -538,12 +372,6 @@ mod tests {
             super::ScreenFadeSettings::type_schema().unwrap(),
             super::FxaaSettings::type_schema().unwrap(),
             super::ColorGradingSettings::type_schema().unwrap(),
-            super::AutoExposure3d::type_schema().unwrap(),
-            super::TaaSettings::type_schema().unwrap(),
-            super::SsrSettings::type_schema().unwrap(),
-            super::DepthOfFieldSettings::type_schema().unwrap(),
-            super::MotionBlurSettings::type_schema().unwrap(),
-            super::OutlineSettings3d::type_schema().unwrap(),
         ] {
             assert_eq!(schema.version, ComponentSchemaVersion(1));
             assert!(schemas.contains(&schema));

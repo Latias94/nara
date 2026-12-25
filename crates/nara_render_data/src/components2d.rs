@@ -15,27 +15,6 @@ use crate::AlphaMode;
 )]
 pub struct Pickable2d;
 
-/// Includes a visible mesh in ray and pointer picking using its bind-pose geometry.
-/// Submitted views use their recorded geometry. Direct world rays use the authored mesh and
-/// propagated transform. A picked instance reports its [`crate::MultiMesh3d`] host entity.
-#[derive(Component, Schema, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[schema(
-    id = "nara.Pickable3d",
-    version = 1,
-    group = "Rendering",
-    default,
-    authoring_initial
-)]
-pub enum Pickable3d {
-    /// Intersects the local AABB. Rays starting inside report the exit surface.
-    #[default]
-    #[schema(discriminant = 0)]
-    Bounds,
-    /// Intersects indexed triangles from both sides. Geometric normals oppose the ray.
-    #[schema(discriminant = 1)]
-    Triangles,
-}
-
 /// Moves a visual layer by the displayed camera center multiplied by `factor`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Component, Schema)]
 #[schema(

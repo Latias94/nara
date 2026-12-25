@@ -10,7 +10,7 @@ use nara_scene::{
     components::{CameraKind, CameraShadingSource, CameraSource},
     spatial::{GlobalTransform, Transform},
 };
-type CameraIdentity = CameraViewIdentity<Camera>;
+pub type CameraIdentity = CameraViewIdentity<Camera>;
 /// Multisample coverage for a 3D camera's color and depth attachments.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MsaaSamples {
@@ -553,7 +553,3 @@ impl CameraPipelines {
 mod hydration;
 #[cfg(feature = "runtime")]
 pub use hydration::*;
-#[cfg(feature = "runtime")]
-mod pbr_views;
-#[cfg(feature = "runtime")]
-pub use pbr_views::*;

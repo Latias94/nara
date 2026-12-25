@@ -4321,12 +4321,33 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
- "nara_geometry_gen",
  "nara_reflect",
  "nara_render_frame",
  "nara_render_settings",
  "nara_scene",
  "nara_sprite_anim",
+ "ron",
+ "serde",
+ "thiserror 2.0.24",
+ "uuid",
+]
+
+[[package]]
+name = "nara_render_data_3d"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "nara_animation",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_geometry_gen",
+ "nara_reflect",
+ "nara_render_data",
+ "nara_render_frame",
+ "nara_render_settings",
+ "nara_scene",
  "ron",
  "serde",
  "thiserror 2.0.24",

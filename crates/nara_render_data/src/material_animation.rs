@@ -9,9 +9,7 @@ use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, Schema, Schema
 #[cfg(feature = "material-animation")]
 mod runtime;
 #[cfg(feature = "material-animation")]
-pub use runtime::{
-    MaterialBinding, register_material_animation, register_standard_material_animation,
-};
+pub use runtime::{MaterialBinding, register_material_animation};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MaterialAnimationTarget {
