@@ -14,8 +14,8 @@ use nara_render_data::{
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderViewId, ViewDimension, ViewportRect,
     gpu::{
-        GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext, ViewFrameContext3d,
-        WgpuRenderError,
+        GpuCapabilitiesSummary, GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext,
+        ViewFrameContext3d, WgpuRenderError,
     },
 };
 
@@ -25,8 +25,16 @@ use nara_render_core::gpu::post_process::{
     PostProcessViewScope, TEMPORAL_AA_DEMAND,
 };
 
-fn supports_effect(kernel: Kernel, format: wgpu::TextureFormat, storage_compute: bool) -> bool {
-    format == HDR_SCENE_FORMAT && (!matches!(kernel, Kernel::Ssr) || storage_compute)
+const SSR_STORAGE_TEXTURE_BINDINGS: u32 = 2;
+
+fn supports_effect(
+    kernel: Kernel,
+    format: wgpu::TextureFormat,
+    capabilities: &GpuCapabilitiesSummary,
+) -> bool {
+    format == HDR_SCENE_FORMAT
+        && (!matches!(kernel, Kernel::Ssr)
+            || capabilities.supports_compute_storage_textures_count(SSR_STORAGE_TEXTURE_BINDINGS))
 }
 
 struct ViewEffect<S, const N: usize> {
@@ -215,12 +223,7 @@ camera_pass!(
         gpu: &GpuContext,
         _: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        Ok(supports_effect(
-            Kernel::Taa,
-            output.format,
-            gpu.capabilities().supports_compute_storage_textures(),
-        )
-        .then(Vec::new))
+        Ok(supports_effect(Kernel::Taa, output.format, gpu.capabilities()).then(Vec::new))
     }
 );
 
@@ -320,11 +323,7 @@ camera_pass!(
         gpu: &GpuContext,
         _: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        if !supports_effect(
-            Kernel::MotionBlur,
-            output.format,
-            gpu.capabilities().supports_compute_storage_textures(),
-        ) {
+        if !supports_effect(Kernel::MotionBlur, output.format, gpu.capabilities()) {
             return Ok(None);
         }
         let extent = output.size;
@@ -612,11 +611,7 @@ camera_pass!(
         gpu: &GpuContext,
         invocation: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        if !supports_effect(
-            Kernel::Ssr,
-            output.format,
-            gpu.capabilities().supports_compute_storage_textures(),
-        ) {
+        if !supports_effect(Kernel::Ssr, output.format, gpu.capabilities()) {
             return Ok(None);
         }
         Ok(invocation
