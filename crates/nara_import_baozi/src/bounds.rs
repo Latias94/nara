@@ -354,6 +354,7 @@ impl<'a> ModelBounds<'a> {
         Ok(ModelImportAnimation {
             name,
             clip,
+            skeletal_clip: None,
             duration_secs,
             sampled_bounds,
             bounds_drift_ratio,

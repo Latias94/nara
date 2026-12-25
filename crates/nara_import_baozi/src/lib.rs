@@ -26,6 +26,10 @@ mod settings;
 mod vrm;
 
 /// Importer ID written in model source sidecars.
+pub use animation::{
+    CookedPoseDatabase, CookedPoseDatabaseChunk, PoseDatabaseBudget, PoseDatabaseChunkTier,
+    PoseDatabasePlan, cook_pose_database,
+};
 pub use nara_asset::MODEL_IMPORTER as IMPORTER_ID;
 pub use preflight::{
     ModelImportPreflightReport, PreflightDisposition, PreflightFinding, preflight_gltf_bytes,
@@ -62,7 +66,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.v5+baozi-0.3.0"
+        "nara.baozi.v6+baozi-0.3.1"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -102,6 +106,7 @@ pub fn import_with_report(
     let report = outcome.report;
     let format = report.format.id;
     let mut warnings = Vec::new();
+    let vrm_lenient = outcome.vrm_lenient_fallback.is_some();
     if let Some(strict_error) = outcome.vrm_lenient_fallback {
         warnings.push(ModelImportWarning::VrmLenientFallback { strict_error });
     }
@@ -168,7 +173,17 @@ pub fn import_with_report(
         &mut products,
         &mut warnings,
     )?;
-    let vrm = vrm::extract_character_metadata(&prepared.scene, &nodes)?;
+    let (vrm, character_rig) = match vrm::encode_character_rig_product(
+        &prepared.scene,
+        &nodes,
+        ctx,
+        vrm_lenient,
+        &mut products,
+        &mut warnings,
+    )? {
+        Some((metadata, rig_ref)) => (Some(metadata), Some(rig_ref)),
+        None => (None, None),
+    };
     let bounds = bounds::ModelBounds::new(
         &prepared.scene,
         &nodes,
@@ -177,18 +192,29 @@ pub fn import_with_report(
         &prepared.authored_joints,
     )?;
     let rest_bounds = bounds.rest;
-    let animations = animation::encode(
+    let (animations, typed_clips) = animation::encode(
         &prepared.scene,
         ctx,
         &nodes,
         &instance_nodes,
         &bounds,
         &mut products,
+        &mut warnings,
     )?;
     let clips = animations.iter().map(|animation| animation.clip).collect();
-    let model = ModelAsset::with_animations(nodes, clips)
+    let mut model = ModelAsset::with_animations(nodes, clips)
         .and_then(|model| model.with_primitive_lods(lods))
         .map_err(ImportError::adapter)?;
+    if let Some(rig_ref) = character_rig {
+        model = model
+            .with_character_rig(rig_ref)
+            .map_err(ImportError::adapter)?;
+    }
+    if !typed_clips.is_empty() {
+        model = model
+            .with_typed_clips(typed_clips)
+            .map_err(ImportError::adapter)?;
+    }
     let primary = ImportedProduct::new(
         AssetProductRef::primary(ctx.source_id()),
         NpakEntryKind::Model,
@@ -209,6 +235,7 @@ pub fn import_with_report(
         lod0_triangles,
         rest_bounds,
         vrm,
+        character_rig,
         mtoon_materials,
     })
 }

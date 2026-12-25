@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, collections::HashSet, time::Duration};
 
 use baozi::Scene;
 use baozi::formats::gltf::{animation_source_index, unique_animation_name};
@@ -13,13 +13,24 @@ use nara_animation::{
 };
 use nara_asset::{
     ImportContext, ImportError, ImportedProduct, NpakEntryKind,
-    model::{ModelNode, named_animation_product},
+    model::{ModelClipKind, ModelNode, ModelTypedClip, named_animation_product},
 };
 use nara_core::{EntityUuid, Quat, Vec3, Vec4};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 use nara_scene::spatial::{MorphWeights3d, Transform};
+use prepose::BulkTier;
+use prepose_baozi::{
+    ClipDiagnostic, ClipDiagnosticKind, ClipExtractConfig, ExtractedSkeleton, PointerPolicy,
+    SkeletonConfig as PreposeSkeletonConfig, extract_clip as extract_prepose_clip,
+    extract_clips as extract_prepose_clips, extract_skeleton as extract_prepose_skeleton,
+};
+use prepose_cook::{
+    AssetDiagnostic, AssetDiagnosticKind, BonePrecisionPreset, CookConfig, CookDiagnostic,
+    DatabaseBudget, DatabaseConfig, PrecisionOutcome, build_database, cook as cook_skeletal_clip,
+    diagnose_clip, plan_database_budget,
+};
 
-use crate::ModelImportAnimation;
+use crate::{BaoziImportSettings, ModelImportAnimation, ModelImportWarning, geometry, preflight};
 
 #[derive(Debug, thiserror::Error)]
 enum AnimationError {
@@ -47,6 +58,199 @@ enum AnimationError {
     TimestampCollision { field: &'static str, index: usize },
 }
 
+/// Memory budget for planning a streaming `PDB0` pose database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoseDatabaseBudget {
+    pub max_resident_bytes: usize,
+}
+
+/// Planned storage breakdown produced by `prepose_cook::plan_database_budget`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoseDatabasePlan {
+    pub directory_bytes: usize,
+    pub resident_bytes: usize,
+    pub cold_bytes: usize,
+    pub chunk_count: usize,
+}
+
+/// Streaming residency tier assigned to a `PBCK` bulk chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoseDatabaseChunkTier {
+    Medium,
+    Cold,
+}
+
+/// One cooked `PBCK` bulk chunk belonging to a [`CookedPoseDatabase`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookedPoseDatabaseChunk {
+    pub chunk_id: u32,
+    pub tier: PoseDatabaseChunkTier,
+    pub bytes: Vec<u8>,
+}
+
+/// Cooked `PDB0` streaming pose database, hot `PCLIP` anchors, `PBCK` bulk chunks, and diagnostics.
+#[derive(Debug)]
+pub struct CookedPoseDatabase {
+    /// Primary `NpakEntryKind::PoseDatabase` (`PDB0`) product referencing all hot `PCLIP` products.
+    pub database_product: ImportedProduct,
+    /// Resident hot fallback `NpakEntryKind::SkeletalClip` (`PCLIP`) products in clip order.
+    pub hot_clip_products: Vec<ImportedProduct>,
+    /// Streamable `PBCK` bulk transform pages indexed by `chunk_id`.
+    pub chunks: Vec<CookedPoseDatabaseChunk>,
+    /// Budget plan when a [`PoseDatabaseBudget`] was supplied.
+    pub plan: Option<PoseDatabasePlan>,
+    pub hot_total_bytes: usize,
+    pub cold_total_bytes: usize,
+    pub full_standalone_bytes: usize,
+    pub full_resident_max_ratio: f64,
+    pub hot_fallback_max_mm: f64,
+    pub warnings: Vec<ModelImportWarning>,
+}
+
+/// Cooks all animations in a glTF/GLB/VRM model into a `PDB0` (`NpakEntryKind::PoseDatabase`)
+/// streaming database using `prepose-baozi` and `prepose-cook` (`plan_database_budget` +
+/// `build_database`).
+///
+/// The decoded scene is conditioned once into `SceneSpace::WGPU` (`-Z` forward) by
+/// `geometry::prepare` and passed directly to `prepose-baozi` without re-conditioning.
+pub fn cook_pose_database(
+    bytes: &[u8],
+    ctx: &ImportContext<'_>,
+    budget: Option<PoseDatabaseBudget>,
+) -> Result<CookedPoseDatabase, ImportError> {
+    let settings = BaoziImportSettings::read(ctx)?;
+    let (outcome, preflight) = preflight::inspect(bytes, ctx, &settings)?;
+    preflight.check(&settings.compatibility)?;
+    let format = outcome.report.format.id;
+    let mut warnings = Vec::new();
+    if let Some(strict_error) = outcome.vrm_lenient_fallback {
+        warnings.push(ModelImportWarning::VrmLenientFallback { strict_error });
+    }
+    let prepared = geometry::prepare(outcome.report.scene, format, &mut warnings)?;
+    cook_pose_database_from_scene(&prepared.scene, ctx, budget, warnings)
+}
+
+pub(crate) fn cook_pose_database_from_scene(
+    scene: &Scene,
+    ctx: &ImportContext<'_>,
+    budget: Option<PoseDatabaseBudget>,
+    mut warnings: Vec<ModelImportWarning>,
+) -> Result<CookedPoseDatabase, ImportError> {
+    if scene.animations.is_empty() {
+        return Err(ImportError::adapter(
+            "pose database cooking requires at least one animation clip",
+        ));
+    }
+    debug_assert_eq!(scene.space, baozi::SceneSpace::WGPU);
+    let pb_skeleton = extract_prepose_skeleton(scene, &PreposeSkeletonConfig::default())
+        .map_err(ImportError::adapter)?;
+    for lossy in &pb_skeleton.lossy_transforms {
+        warnings.push(ModelImportWarning::AnimationDiagnostic {
+            clip_index: 0,
+            clip_name: None,
+            code: "nara.model.skeletal_lossy_transform",
+            message: format!(
+                "skeletal joint {} ({:?}) required lossy TRS decomposition (max error {:.4e})",
+                lossy.joint, lossy.name, lossy.max_matrix_error
+            ),
+        });
+    }
+    let clip_cfg = skeletal_clip_extract_config();
+    let extracted_clips =
+        extract_prepose_clips(scene, &pb_skeleton, &clip_cfg).map_err(ImportError::adapter)?;
+    let cook_cfg = build_skeletal_cook_config(scene, &pb_skeleton);
+
+    for clip in &extracted_clips {
+        let diag_report = diagnose_clip(&pb_skeleton.raw, &clip.raw);
+        push_asset_diagnostics(
+            clip.clip_index,
+            clip.name.as_deref(),
+            &diag_report.diagnostics,
+            &mut warnings,
+        );
+        push_clip_diagnostics(clip.name.as_deref(), &clip.diagnostics, &mut warnings);
+    }
+
+    let entries: Vec<_> = extracted_clips
+        .iter()
+        .map(|clip| (&pb_skeleton.raw, &clip.raw, &cook_cfg))
+        .collect();
+
+    let (db_config, plan) = if let Some(budget) = budget {
+        let planned = plan_database_budget(
+            &entries,
+            &DatabaseBudget {
+                max_resident_bytes: budget.max_resident_bytes,
+            },
+        )
+        .map_err(ImportError::adapter)?;
+        let summary = PoseDatabasePlan {
+            directory_bytes: planned.directory_bytes,
+            resident_bytes: planned.resident_bytes,
+            cold_bytes: planned.cold_bytes,
+            chunk_count: planned.chunk_count,
+        };
+        (planned.config, Some(summary))
+    } else {
+        (DatabaseConfig::default(), None)
+    };
+
+    let report = build_database(&entries, &db_config).map_err(ImportError::adapter)?;
+    for (clip_index, diags) in report.diagnostics.iter().enumerate() {
+        let clip_name = extracted_clips
+            .get(clip_index)
+            .and_then(|c| c.name.as_deref());
+        push_cook_diagnostics(clip_index, clip_name, diags, &mut warnings);
+    }
+
+    let mut hot_clip_products = Vec::with_capacity(report.hot_clips.len());
+    let mut hot_deps = Vec::with_capacity(report.hot_clips.len());
+    for (idx, hot_bytes) in report.hot_clips.into_iter().enumerate() {
+        let hot_ref = ctx.named_subproduct(&format!("pose_database:hot:{idx}"))?;
+        hot_deps.push(hot_ref);
+        hot_clip_products.push(ImportedProduct::new(
+            hot_ref,
+            NpakEntryKind::SkeletalClip,
+            hot_bytes,
+            Vec::new(),
+        ));
+    }
+
+    let db_ref = ctx.named_subproduct("pose_database:default")?;
+    let database_product = ImportedProduct::new(
+        db_ref,
+        NpakEntryKind::PoseDatabase,
+        report.database_header,
+        hot_deps,
+    );
+
+    let chunks = report
+        .chunks
+        .into_iter()
+        .map(|chunk| CookedPoseDatabaseChunk {
+            chunk_id: chunk.chunk_id,
+            tier: match chunk.tier {
+                BulkTier::Medium => PoseDatabaseChunkTier::Medium,
+                BulkTier::Cold => PoseDatabaseChunkTier::Cold,
+            },
+            bytes: chunk.bytes,
+        })
+        .collect();
+
+    Ok(CookedPoseDatabase {
+        database_product,
+        hot_clip_products,
+        chunks,
+        plan,
+        hot_total_bytes: report.hot_total_bytes,
+        cold_total_bytes: report.cold_total_bytes,
+        full_standalone_bytes: report.full_standalone_bytes,
+        full_resident_max_ratio: report.full_resident_max_ratio,
+        hot_fallback_max_mm: report.hot_fallback_max_mm,
+        warnings,
+    })
+}
+
 pub(super) fn encode(
     scene: &Scene,
     ctx: &ImportContext<'_>,
@@ -54,7 +258,8 @@ pub(super) fn encode(
     instance_nodes: &[usize],
     bounds: &crate::bounds::ModelBounds,
     products: &mut Vec<ImportedProduct>,
-) -> Result<Vec<ModelImportAnimation>, ImportError> {
+    warnings: &mut Vec<ModelImportWarning>,
+) -> Result<(Vec<ModelImportAnimation>, Vec<ModelTypedClip>), ImportError> {
     let mut name_counts = HashMap::new();
     for name in scene
         .animations
@@ -63,44 +268,293 @@ pub(super) fn encode(
     {
         *name_counts.entry(name).or_insert(0_usize) += 1;
     }
-    scene
-        .animations_iter()
-        .map(|(id, clip)| {
-            let animation = encode_clip(clip, nodes, instance_nodes)?;
-            let source_index = animation_source_index(scene, id);
-            let name = if source_index.is_some() {
-                unique_animation_name(scene, id)
-            } else {
-                clip.name
-                    .as_deref()
-                    .filter(|name| name_counts.get(name) == Some(&1))
+
+    let emit_skeletal =
+        !scene.animations.is_empty() && (!scene.skins.is_empty() || scene.vrm.is_some());
+    let skeletal_context = if emit_skeletal {
+        debug_assert_eq!(scene.space, baozi::SceneSpace::WGPU);
+        let pb_skeleton = extract_prepose_skeleton(scene, &PreposeSkeletonConfig::default())
+            .map_err(ImportError::adapter)?;
+        for lossy in &pb_skeleton.lossy_transforms {
+            warnings.push(ModelImportWarning::AnimationDiagnostic {
+                clip_index: 0,
+                clip_name: None,
+                code: "nara.model.skeletal_lossy_transform",
+                message: format!(
+                    "skeletal joint {} ({:?}) required lossy TRS decomposition (max error {:.4e})",
+                    lossy.joint, lossy.name, lossy.max_matrix_error
+                ),
+            });
+        }
+        let cook_cfg = build_skeletal_cook_config(scene, &pb_skeleton);
+        let clip_cfg = skeletal_clip_extract_config();
+        Some((pb_skeleton, cook_cfg, clip_cfg))
+    } else {
+        None
+    };
+
+    let mut animations = Vec::with_capacity(scene.animations.len());
+    let mut typed_clips = Vec::new();
+    for (id, clip) in scene.animations_iter() {
+        let animation = encode_clip(clip, nodes, instance_nodes)?;
+        let source_index = animation_source_index(scene, id);
+        let name = if source_index.is_some() {
+            unique_animation_name(scene, id)
+        } else {
+            clip.name
+                .as_deref()
+                .filter(|name| name_counts.get(name) == Some(&1))
+        };
+        let reference = match name.and_then(|name| named_animation_product(ctx.source_id(), name)) {
+            Some(reference) => reference,
+            None => {
+                let key = source_index.map_or_else(
+                    || format!("animation:index:{}", id.index()),
+                    |index| format!("animation:gltf:{index}"),
+                );
+                ctx.named_subproduct(&key)?
+            }
+        };
+        products.push(ImportedProduct::new(
+            reference,
+            NpakEntryKind::PropertyAnimation,
+            animation.encode_cooked().map_err(ImportError::adapter)?,
+            Vec::new(),
+        ));
+
+        let mut report_entry = bounds.sample(
+            nodes,
+            &animation,
+            clip.name.clone(),
+            reference,
+            clip.duration as f32,
+        )?;
+
+        if let Some((pb_skeleton, cook_cfg, clip_cfg)) = &skeletal_context {
+            let extracted = extract_prepose_clip(scene, pb_skeleton, id.index(), clip_cfg)
+                .map_err(ImportError::adapter)?;
+            let diag_report = diagnose_clip(&pb_skeleton.raw, &extracted.raw);
+            push_asset_diagnostics(
+                id.index(),
+                clip.name.as_deref(),
+                &diag_report.diagnostics,
+                warnings,
+            );
+            push_clip_diagnostics(clip.name.as_deref(), &extracted.diagnostics, warnings);
+
+            let cook_report = cook_skeletal_clip(&pb_skeleton.raw, &extracted.raw, cook_cfg)
+                .map_err(ImportError::adapter)?;
+            if cook_report.precision_outcome != PrecisionOutcome::Certified {
+                warnings.push(ModelImportWarning::AnimationDiagnostic {
+                    clip_index: id.index(),
+                    clip_name: clip.name.clone(),
+                    code: "nara.model.skeletal_clip_precision_exceeded",
+                    message: format!(
+                        "skeletal clip {:?} exceeded quantization budget (max {:.3} mm, p99 {:.3} mm, ratio {:.2}x)",
+                        clip.name,
+                        cook_report.max_bone_error_mm(),
+                        cook_report.p99_bone_error_mm(),
+                        cook_report.max_normalized_error_ratio,
+                    ),
+                });
+            }
+            push_cook_diagnostics(
+                id.index(),
+                clip.name.as_deref(),
+                &cook_report.diagnostics,
+                warnings,
+            );
+
+            let skeletal_key = match name {
+                Some(unique) => format!("skeletal_clip:name:{unique}"),
+                None => source_index.map_or_else(
+                    || format!("skeletal_clip:index:{}", id.index()),
+                    |index| format!("skeletal_clip:gltf:{index}"),
+                ),
             };
-            let reference =
-                match name.and_then(|name| named_animation_product(ctx.source_id(), name)) {
-                    Some(reference) => reference,
-                    None => {
-                        let key = source_index.map_or_else(
-                            || format!("animation:index:{}", id.index()),
-                            |index| format!("animation:gltf:{index}"),
-                        );
-                        ctx.named_subproduct(&key)?
-                    }
-                };
+            let skeletal_ref = ctx.named_subproduct(&skeletal_key)?;
             products.push(ImportedProduct::new(
-                reference,
-                NpakEntryKind::PropertyAnimation,
-                animation.encode_cooked().map_err(ImportError::adapter)?,
+                skeletal_ref,
+                NpakEntryKind::SkeletalClip,
+                cook_report.bytes,
                 Vec::new(),
             ));
-            bounds.sample(
-                nodes,
-                &animation,
-                clip.name.clone(),
-                reference,
-                clip.duration as f32,
-            )
-        })
-        .collect()
+            typed_clips.push(ModelTypedClip {
+                product: skeletal_ref,
+                kind: ModelClipKind::SkeletalClip,
+            });
+            report_entry.skeletal_clip = Some(skeletal_ref);
+        }
+
+        animations.push(report_entry);
+    }
+
+    Ok((animations, typed_clips))
+}
+
+fn skeletal_clip_extract_config() -> ClipExtractConfig {
+    ClipExtractConfig {
+        // Non-skeletal KHR_animation_pointer channels are handled outside PCLIP.
+        pointer_policy: PointerPolicy::Ignore,
+        ..ClipExtractConfig::default()
+    }
+}
+
+fn build_skeletal_cook_config(scene: &Scene, skeleton: &ExtractedSkeleton) -> CookConfig {
+    let mut cook_cfg = CookConfig::default();
+    let mut assigned = HashSet::new();
+    for bone_name in ["hips", "leftFoot", "rightFoot", "leftToes", "rightToes"] {
+        if let Some(joint) = skeleton.humanoid_joint(scene, bone_name)
+            && assigned.insert(joint)
+        {
+            cook_cfg
+                .per_bone_precision
+                .push((joint, BonePrecisionPreset::PrecisionContact));
+        }
+    }
+    if let Some(spring_bone) = scene.vrm.as_ref().and_then(|v| v.spring_bone.as_ref()) {
+        for chain in &spring_bone.springs {
+            for joint in &chain.joints {
+                if let Some(joint_idx) = skeleton.joint_of(joint.node)
+                    && assigned.insert(joint_idx)
+                {
+                    cook_cfg
+                        .per_bone_precision
+                        .push((joint_idx, BonePrecisionPreset::Cosmetic));
+                }
+            }
+        }
+    }
+    cook_cfg
+}
+
+fn push_asset_diagnostics(
+    clip_index: usize,
+    clip_name: Option<&str>,
+    diagnostics: &[AssetDiagnostic],
+    warnings: &mut Vec<ModelImportWarning>,
+) {
+    for diag in diagnostics {
+        let (code, detail) = match diag.kind {
+            AssetDiagnosticKind::HemisphereFlip => (
+                "nara.model.skeletal_hemisphere_flip",
+                format!(
+                    "quaternion hemisphere flip on joint {:?} key {:?}",
+                    diag.joint, diag.key
+                ),
+            ),
+            AssetDiagnosticKind::NegativeScale => (
+                "nara.model.skeletal_negative_scale",
+                format!(
+                    "negative scale on joint {:?} key {:?}",
+                    diag.joint, diag.key
+                ),
+            ),
+            AssetDiagnosticKind::DegenerateBone => (
+                "nara.model.skeletal_degenerate_bone",
+                format!("degenerate bone at joint {:?}", diag.joint),
+            ),
+            AssetDiagnosticKind::StaticTail { frames } => (
+                "nara.model.skeletal_static_tail",
+                format!("static tail of {frames} redundant trailing frames"),
+            ),
+            AssetDiagnosticKind::RootVelocitySpike { speed, median } => (
+                "nara.model.skeletal_root_velocity_spike",
+                format!(
+                    "root velocity spike at key {:?} ({speed:.3} m/s vs median {median:.3} m/s)",
+                    diag.key
+                ),
+            ),
+            AssetDiagnosticKind::NonUnitQuaternion => (
+                "nara.model.skeletal_non_unit_quaternion",
+                format!(
+                    "non-unit quaternion on joint {:?} key {:?}",
+                    diag.joint, diag.key
+                ),
+            ),
+            other => (
+                "nara.model.skeletal_asset_diagnostic",
+                format!("skeletal clip diagnostic {other:?}"),
+            ),
+        };
+        warnings.push(ModelImportWarning::AnimationDiagnostic {
+            clip_index,
+            clip_name: clip_name.map(str::to_owned),
+            code,
+            message: detail,
+        });
+    }
+}
+
+fn push_clip_diagnostics(
+    clip_name: Option<&str>,
+    diagnostics: &[ClipDiagnostic],
+    warnings: &mut Vec<ModelImportWarning>,
+) {
+    for diag in diagnostics {
+        let (code, message) = match &diag.kind {
+            ClipDiagnosticKind::ClockCollisionsCollapsed { channel, removed } => (
+                "nara.model.skeletal_clock_collisions_collapsed",
+                format!("channel {channel} collapsed {removed} colliding keyframe timestamp(s)"),
+            ),
+            ClipDiagnosticKind::IgnoredPointerChannel { channel, path } => (
+                "nara.model.skeletal_ignored_pointer_channel",
+                format!("ignored non-skeletal pointer channel {channel} ({path:?})"),
+            ),
+            // Quaternion renormalization, hemisphere alignment, and Slerp subdivision are
+            // expected routine conditioning steps, not actionable asset warnings.
+            ClipDiagnosticKind::QuaternionRenormalized { .. }
+            | ClipDiagnosticKind::HemisphereAligned { .. }
+            | ClipDiagnosticKind::SlerpSubdivided { .. } => continue,
+            other => (
+                "nara.model.skeletal_extract_diagnostic",
+                format!("skeletal extraction diagnostic {other:?}"),
+            ),
+        };
+        warnings.push(ModelImportWarning::AnimationDiagnostic {
+            clip_index: diag.clip,
+            clip_name: clip_name.map(str::to_owned),
+            code,
+            message,
+        });
+    }
+}
+
+fn push_cook_diagnostics(
+    clip_index: usize,
+    clip_name: Option<&str>,
+    diagnostics: &[CookDiagnostic],
+    warnings: &mut Vec<ModelImportWarning>,
+) {
+    for diag in diagnostics {
+        let (code, message) = match diag {
+            CookDiagnostic::ScaleFloored(joint) => (
+                "nara.model.skeletal_scale_floored",
+                format!("floored near-zero scale on joint {joint} during PCLIP compression"),
+            ),
+            CookDiagnostic::ExtremeTranslation {
+                joint,
+                distance_m,
+                origin,
+            } => (
+                "nara.model.skeletal_extreme_translation",
+                format!(
+                    "rebased extreme translation ({distance_m:.2} m from origin {origin:?}) on joint {joint:?}"
+                ),
+            ),
+            CookDiagnostic::LoopEndRemoved => continue,
+            other => (
+                "nara.model.skeletal_cook_diagnostic",
+                format!("PCLIP cook diagnostic: {other:?}"),
+            ),
+        };
+        warnings.push(ModelImportWarning::AnimationDiagnostic {
+            clip_index,
+            clip_name: clip_name.map(str::to_owned),
+            code,
+            message,
+        });
+    }
 }
 
 fn encode_clip(
@@ -716,5 +1170,374 @@ mod v03_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unbaked Euler rotation"), "{err}");
+    }
+
+    fn glb(json: &[u8], mut bin: Vec<u8>) -> Vec<u8> {
+        let mut json = json.to_vec();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let mut out = b"glTF".to_vec();
+        out.extend(2_u32.to_le_bytes());
+        out.extend(((28 + json.len() + bin.len()) as u32).to_le_bytes());
+        for (kind, chunk) in [(b"JSON", json), (b"BIN\0", bin)] {
+            out.extend((chunk.len() as u32).to_le_bytes());
+            out.extend(kind);
+            out.extend(chunk);
+        }
+        out
+    }
+
+    fn test_meta() -> nara_asset::AssetMeta {
+        nara_asset::AssetMeta::from_ron(
+            r#"(id: "036d94a6-5967-11ed-aebe-0242ac120002", importer: "nara.baozi", settings: ())"#,
+        )
+        .unwrap()
+    }
+
+    /// Builds a skinned + morphed glTF 2.0 GLB whose animated joint moves along glTF `+Z`
+    /// (`[0, 0, 2.0]`, which `ConvertSpace::wgpu()` rotates to WGPU `-Z` `[0, 0, -2.0]`) and
+    /// animates morph target 0 from `0.0 -> 0.75`.
+    fn skinned_morphed_plus_z_glb(two_clips: bool, with_negative_scale: bool) -> Vec<u8> {
+        let mut bin = Vec::new();
+        // View 0: POSITION (36 B)
+        for v in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            bin.extend(v.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 1: NORMAL (36 B)
+        for n in [[0.0_f32, 0.0, 1.0]; 3] {
+            bin.extend(n.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 2: JOINTS_0 (12 B)
+        bin.extend([0_u8, 1, 0, 0].repeat(3));
+        // View 3: WEIGHTS_0 (48 B)
+        for w in [[0.5_f32, 0.5, 0.0, 0.0]; 3] {
+            bin.extend(w.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 4: Morph delta POSITION (36 B)
+        for d in [[0.0_f32, 0.25, 0.0]; 3] {
+            bin.extend(d.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 5: Skin IBMs (2 * 64 = 128 B)
+        for offset in [[0.0_f32, 0.0, 0.0], [0.0, -1.0, 0.0]] {
+            let m = nara_core::Mat4::from_translation(Vec3::from_array(offset));
+            bin.extend(m.to_cols_array().into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 6: times (3 keys: 0.0, 0.5, 1.0 -> 12 B)
+        for t in [0.0_f32, 0.5, 1.0] {
+            bin.extend(t.to_le_bytes());
+        }
+        // View 7: Clip 0 translation along glTF +Z (36 B) -> WGPU [0, 0, -2.0] at t=1.0
+        for p in [[0.0_f32, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 2.0]] {
+            bin.extend(p.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 8: Clip 0 morph weight (12 B): 0.0 -> 0.375 -> 0.75
+        for w in [0.0_f32, 0.375, 0.75] {
+            bin.extend(w.to_le_bytes());
+        }
+        // View 9: Clip 1 translation along glTF +X (36 B) -> WGPU [-1.5, 0, 0] at t=1.0
+        for p in [[0.0_f32, 0.0, 0.0], [0.75, 0.0, 0.0], [1.5, 0.0, 0.0]] {
+            bin.extend(p.into_iter().flat_map(f32::to_le_bytes));
+        }
+        // View 10: Optional negative scale channel (36 B)
+        let s_end = if with_negative_scale { -1.0_f32 } else { 1.0 };
+        for s in [[1.0_f32, 1.0, 1.0], [1.0, 1.0, 1.0], [s_end, 1.0, 1.0]] {
+            bin.extend(s.into_iter().flat_map(f32::to_le_bytes));
+        }
+        assert_eq!(bin.len(), 428);
+
+        let scale_sampler = if with_negative_scale {
+            r#",{"input":6,"output":10}"#
+        } else {
+            ""
+        };
+        let scale_channel = if with_negative_scale {
+            r#",{"sampler":2,"target":{"node":1,"path":"scale"}}"#
+        } else {
+            ""
+        };
+        let clip_1 = if two_clips {
+            r#",{"name":"Strafe","samplers":[{"input":6,"output":9}],"channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]}"#
+        } else {
+            ""
+        };
+        let json = format!(
+            r#"{{
+              "asset":{{"version":"2.0"}},
+              "scene":0,
+              "scenes":[{{"nodes":[0,1]}}],
+              "nodes":[
+                {{"name":"Avatar","mesh":0,"skin":0}},
+                {{"name":"RootJoint","children":[2],"translation":[0,0,0]}},
+                {{"name":"ChildJoint","translation":[0,1,0]}}
+              ],
+              "skins":[{{"name":"Rig","joints":[1,2],"inverseBindMatrices":5}}],
+              "meshes":[{{
+                "name":"Body",
+                "weights":[0.0],
+                "primitives":[{{
+                  "attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}},
+                  "targets":[{{"POSITION":4}}]
+                }}]
+              }}],
+              "animations":[
+                {{
+                  "name":"ForwardStep",
+                  "samplers":[{{"input":6,"output":7}},{{"input":6,"output":8}}{scale_sampler}],
+                  "channels":[
+                    {{"sampler":0,"target":{{"node":1,"path":"translation"}}}},
+                    {{"sampler":1,"target":{{"node":0,"path":"weights"}}}}{scale_channel}
+                  ]
+                }}{clip_1}
+              ],
+              "buffers":[{{"byteLength":428}}],
+              "bufferViews":[
+                {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                {{"buffer":0,"byteOffset":36,"byteLength":36}},
+                {{"buffer":0,"byteOffset":72,"byteLength":12,"byteStride":4}},
+                {{"buffer":0,"byteOffset":84,"byteLength":48}},
+                {{"buffer":0,"byteOffset":132,"byteLength":36}},
+                {{"buffer":0,"byteOffset":168,"byteLength":128}},
+                {{"buffer":0,"byteOffset":296,"byteLength":12}},
+                {{"buffer":0,"byteOffset":308,"byteLength":36}},
+                {{"buffer":0,"byteOffset":344,"byteLength":12}},
+                {{"buffer":0,"byteOffset":356,"byteLength":36}},
+                {{"buffer":0,"byteOffset":392,"byteLength":36}}
+              ],
+              "accessors":[
+                {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
+                {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"}},
+                {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}},
+                {{"bufferView":4,"componentType":5126,"count":3,"type":"VEC3","min":[0,0.25,0],"max":[0,0.25,0]}},
+                {{"bufferView":5,"componentType":5126,"count":2,"type":"MAT4"}},
+                {{"bufferView":6,"componentType":5126,"count":3,"type":"SCALAR","min":[0],"max":[1]}},
+                {{"bufferView":7,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":8,"componentType":5126,"count":3,"type":"SCALAR"}},
+                {{"bufferView":9,"componentType":5126,"count":3,"type":"VEC3"}},
+                {{"bufferView":10,"componentType":5126,"count":3,"type":"VEC3"}}
+              ]
+            }}"#
+        );
+        glb(json.as_bytes(), bin)
+    }
+
+    #[test]
+    fn skinned_gltf_emits_wgpu_minus_z_pclip_and_typed_clips_alongside_npan() {
+        use nara_animation::SkeletalClipAsset;
+        use nara_asset::{AssetSourcePath, model::ModelAsset};
+
+        let bytes = skinned_morphed_plus_z_glb(false, false);
+        let meta = test_meta();
+        let path = AssetSourcePath::new("characters/runner.glb").unwrap();
+        let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+        let report = crate::import_with_report(&bytes, &ctx).unwrap();
+
+        let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+        assert_eq!(model.animation_clips().len(), 1);
+        assert_eq!(model.typed_clips().len(), 1);
+        let typed = model.typed_clips()[0];
+        assert_eq!(typed.kind, ModelClipKind::SkeletalClip);
+        assert_eq!(report.animations[0].skeletal_clip, Some(typed.product));
+        assert!(
+            report
+                .bundle
+                .primary()
+                .dependencies
+                .contains(&typed.product)
+        );
+
+        let product = report.bundle.get(typed.product).unwrap();
+        assert_eq!(product.kind, NpakEntryKind::SkeletalClip);
+
+        // Decode with both prepose::ClipView and nara_animation::SkeletalClipAsset.
+        let view = prepose::ClipView::parse(&product.bytes).unwrap();
+        let asset = SkeletalClipAsset::from_bytes(product.bytes.clone()).unwrap();
+        assert_eq!(asset.joint_count(), 3); // Avatar, RootJoint, ChildJoint in DFS pre-order
+        assert_eq!(asset.scalar_count(), 1); // Morph target 0
+        assert!((asset.duration_secs_f64() - 1.0).abs() < 1e-4);
+
+        // Verify WGPU coordinate space (-Z forward, NOT flipped back to +Z!).
+        // Build the skeleton bind pose in DFS preorder from the cooked ModelAsset nodes.
+        let rest_transforms = [
+            prepose::Transform::IDENTITY,
+            prepose::Transform::IDENTITY,
+            prepose::Transform::new(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+        ];
+        let rest_pose = prepose::LocalPose::from_transforms(&rest_transforms);
+        let mut posed = vec![afterpose::Transform::IDENTITY; asset.joint_count()];
+        let binding = prepose::ClipBinding::Identity {
+            joint_count: asset.joint_count(),
+        };
+        asset
+            .sample_into_afterpose(1.0, binding.as_ref(), Some(rest_pose.as_ref()), &mut posed)
+            .unwrap();
+        assert!(
+            (posed[1].translation - Vec3::new(0.0, 0.0, -2.0)).length() < 1e-2,
+            "expected RootJoint at WGPU -Z (0, 0, -2), got {:?}",
+            posed[1].translation
+        );
+        // Unkeyed ChildJoint retains its rest translation (0, 1, 0) from SkeletonBindPose.
+        assert!(
+            (posed[2].translation - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-4,
+            "expected ChildJoint to preserve bind pose (0, 1, 0), got {:?}",
+            posed[2].translation
+        );
+        let direct = view
+            .sample_joint(asset.sample_time(1.0).unwrap(), 1, Some(rest_transforms[1]))
+            .unwrap();
+        assert!(
+            (direct.translation - Vec3::new(0.0, 0.0, -2.0)).length() < 1e-2,
+            "expected direct ClipView sample at WGPU -Z (0, 0, -2), got {:?}",
+            direct.translation
+        );
+
+        // Verify morph weight scalar track round-tripped into PCLIP Section [6].
+        let morph_w = asset.sample_scalar(1.0, 0).unwrap();
+        assert!(
+            (morph_w - 0.75).abs() < 1e-2,
+            "expected morph weight ~0.75 at t=1.0, got {morph_w}"
+        );
+    }
+
+    #[test]
+    fn diagnose_clip_surfaces_negative_scale_warnings_in_import_report() {
+        use nara_asset::AssetSourcePath;
+
+        let bytes = skinned_morphed_plus_z_glb(false, true);
+        let meta = test_meta();
+        let path = AssetSourcePath::new("characters/mirrored.glb").unwrap();
+        let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+        let report = crate::import_with_report(&bytes, &ctx).unwrap();
+
+        assert!(
+            report.warnings.iter().any(|w| {
+                matches!(
+                    w,
+                    ModelImportWarning::AnimationDiagnostic {
+                        code: "nara.model.skeletal_negative_scale",
+                        ..
+                    }
+                )
+            }),
+            "expected diagnose_clip negative-scale warning in report: {:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn pose_database_cook_and_decode_round_trips_in_wgpu_space() {
+        use nara_animation::{
+            AfterposePoseWriter, BulkChunkAsset, MountedChunkProvider, PoseDatabaseAsset,
+            SkeletalClipAsset,
+        };
+        use nara_asset::AssetSourcePath;
+
+        let bytes = skinned_morphed_plus_z_glb(true, false);
+        let meta = test_meta();
+        let path = AssetSourcePath::new("characters/bank.glb").unwrap();
+        let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+
+        let cooked = cook_pose_database(
+            &bytes,
+            &ctx,
+            Some(PoseDatabaseBudget {
+                max_resident_bytes: 64 * 1024,
+            }),
+        )
+        .unwrap();
+        assert_eq!(cooked.database_product.kind, NpakEntryKind::PoseDatabase);
+        assert!(cooked.database_product.bytes.starts_with(b"PDB0"));
+        assert!(cooked.plan.is_some());
+        assert_eq!(cooked.hot_clip_products.len(), 2);
+        assert_eq!(cooked.database_product.dependencies.len(), 2);
+
+        let db = PoseDatabaseAsset::from_bytes(cooked.database_product.bytes.clone()).unwrap();
+        assert_eq!(db.clip_count(), 2);
+        let hot0 =
+            SkeletalClipAsset::from_bytes(cooked.hot_clip_products[0].bytes.clone()).unwrap();
+        let hot1 =
+            SkeletalClipAsset::from_bytes(cooked.hot_clip_products[1].bytes.clone()).unwrap();
+        let mut provider = MountedChunkProvider::new();
+        for chunk in &cooked.chunks {
+            provider.mount(BulkChunkAsset::from_bytes(chunk.bytes.clone()).unwrap());
+        }
+
+        let rest_transforms = [
+            prepose::Transform::IDENTITY,
+            prepose::Transform::IDENTITY,
+            prepose::Transform::new(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+        ];
+        let rest_pose = prepose::LocalPose::from_transforms(&rest_transforms);
+        let binding = prepose::ClipBinding::Identity {
+            joint_count: hot0.joint_count(),
+        };
+        let mut pose0 = vec![afterpose::Transform::IDENTITY; hot0.joint_count()];
+        let mut writer0 = AfterposePoseWriter(&mut pose0);
+        db.view()
+            .sample_pose_writer(
+                0,
+                hot0.view(),
+                hot0.sample_time(1.0).unwrap(),
+                binding.as_ref(),
+                Some(rest_pose.as_ref()),
+                &provider,
+                &mut writer0,
+            )
+            .unwrap();
+        assert!(
+            (pose0[1].translation - Vec3::new(0.0, 0.0, -2.0)).length() < 2e-2,
+            "expected PDB0 clip 0 RootJoint at WGPU -Z (0, 0, -2), got {:?}",
+            pose0[1].translation
+        );
+
+        let mut pose1 = vec![afterpose::Transform::IDENTITY; hot1.joint_count()];
+        let mut writer1 = AfterposePoseWriter(&mut pose1);
+        db.view()
+            .sample_pose_writer(
+                1,
+                hot1.view(),
+                hot1.sample_time(1.0).unwrap(),
+                binding.as_ref(),
+                Some(rest_pose.as_ref()),
+                &provider,
+                &mut writer1,
+            )
+            .unwrap();
+        assert!(
+            (pose1[1].translation - Vec3::new(-1.5, 0.0, 0.0)).length() < 2e-2,
+            "expected PDB0 clip 1 RootJoint at WGPU -X (-1.5, 0, 0), got {:?}",
+            pose1[1].translation
+        );
+
+        // Also verify hot-anchor fallback with zero mounted bulk chunks still decodes cleanly.
+        let empty_provider = MountedChunkProvider::new();
+        let mut fallback_pose = vec![afterpose::Transform::IDENTITY; hot0.joint_count()];
+        let mut fallback_writer = AfterposePoseWriter(&mut fallback_pose);
+        db.view()
+            .sample_pose_writer(
+                0,
+                hot0.view(),
+                hot0.sample_time(1.0).unwrap(),
+                binding.as_ref(),
+                Some(rest_pose.as_ref()),
+                &empty_provider,
+                &mut fallback_writer,
+            )
+            .unwrap();
+        assert!(
+            (fallback_pose[1].translation - Vec3::new(0.0, 0.0, -2.0)).length() < 5e-2,
+            "expected PDB0 hot fallback RootJoint near WGPU -Z, got {:?}",
+            fallback_pose[1].translation
+        );
+
+        // Also verify default-config cooking without an explicit budget.
+        let unbudgeted = cook_pose_database(&bytes, &ctx, None).unwrap();
+        assert!(unbudgeted.plan.is_none());
+        assert_eq!(
+            PoseDatabaseAsset::from_bytes(unbudgeted.database_product.bytes)
+                .unwrap()
+                .clip_count(),
+            2
+        );
     }
 }

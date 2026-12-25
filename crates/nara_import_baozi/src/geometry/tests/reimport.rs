@@ -229,6 +229,7 @@ fn blender_reexport_preserves_every_named_product_node_and_animation_target() {
     let helmet = named_mesh_product(source, "Helmet", 0).unwrap();
     let rig = named_skeleton_product(source, "Rig").unwrap();
     let run = named_animation_product(source, "Run").unwrap();
+    let run_skeletal = AssetProductRef::named(source, "skeletal_clip:name:Run").unwrap();
     let albedo = AssetProductRef::named(source, "image:srgb:name:albedo.png").unwrap();
     let expected_products = [
         (armor, NpakEntryKind::Material3d),
@@ -240,8 +241,17 @@ fn blender_reexport_preserves_every_named_product_node_and_animation_target() {
         (run, NpakEntryKind::PropertyAnimation),
         (albedo, NpakEntryKind::Image),
     ];
-    assert_eq!(original.subproducts().len(), expected_products.len());
-    assert_eq!(reexported.subproducts().len(), expected_products.len() + 5);
+    // Skinned models also emit one PCLIP (`NpakEntryKind::SkeletalClip`) per animation clip.
+    assert_eq!(original.subproducts().len(), expected_products.len() + 1);
+    assert_eq!(reexported.subproducts().len(), expected_products.len() + 7);
+    assert_eq!(
+        original.get(run_skeletal).unwrap().kind,
+        NpakEntryKind::SkeletalClip
+    );
+    assert_eq!(
+        reexported.get(run_skeletal).unwrap().kind,
+        NpakEntryKind::SkeletalClip
+    );
     for (reference, kind) in expected_products {
         let before = original
             .get(reference)

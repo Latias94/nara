@@ -105,17 +105,6 @@ impl ModelImportPreflightReport {
             if policy.permits(TRANSMISSION) {
                 material.diffuse_transmission = None;
             }
-            if policy.permits(MTOON)
-                && (material.toon.is_some() || material.shading_model == ShadingModel::Toon)
-            {
-                material.toon = None;
-                if material.shading_model == ShadingModel::Toon {
-                    material.shading_model = ShadingModel::PbrMetallicRoughness;
-                    material
-                        .pbr_metallic_roughness
-                        .get_or_insert_with(Default::default);
-                }
-            }
             material
                 .bindings
                 .retain(|binding| match extension_for_role(binding.role) {
@@ -139,7 +128,6 @@ fn extension_for_role(role: TextureRole) -> Option<&'static str> {
         SpecularFactor | SpecularColor => Some(SPECULAR),
         Iridescence | IridescenceThickness => Some(IRIDESCENCE),
         DiffuseTransmission | DiffuseTransmissionColor => Some(TRANSMISSION),
-        ShadeColor | ShadingShift | Matcap | Rim | OutlineWidth | UvAnimationMask => Some(MTOON),
         _ => None,
     }
 }
@@ -309,11 +297,6 @@ pub(crate) fn inspect(
                     TRANSMISSION,
                     "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
                 ),
-                (
-                    m.toon.is_some() || m.shading_model == ShadingModel::Toon,
-                    MTOON,
-                    "MToon shading has no native Nara shader yet; explicitly allow degradation to PBR metallic-roughness (removing MToon factors and toon-only textures) or replace the material",
-                ),
             ] {
                 if present {
                     add(extension, DegradeExplicitly, detail.into());
@@ -332,6 +315,10 @@ pub(crate) fn inspect(
                 (m.transmission.is_some(), "KHR_materials_transmission"),
                 (m.volume.is_some(), "KHR_materials_volume"),
                 (m.anisotropy.is_some(), "KHR_materials_anisotropy"),
+                (
+                    m.toon.is_some() || m.shading_model == ShadingModel::Toon,
+                    MTOON,
+                ),
             ] {
                 if present {
                     add(name, Ready, "supported material extension".into());
@@ -349,7 +336,7 @@ pub(crate) fn inspect(
                 }
                 let role = format!("{:?}", binding.role);
                 let set = binding.uv_set;
-                if primitive.texcoord(set).is_none() {
+                if binding.role != TextureRole::Matcap && primitive.texcoord(set).is_none() {
                     add(
                         &role,
                         Warning,

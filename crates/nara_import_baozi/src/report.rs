@@ -21,7 +21,9 @@ pub struct ModelImportReport {
     pub rest_bounds: Option<Aabb3d>,
     /// Unified VRM 1.0 character metadata (humanoid, SpringBone, constraints, LookAt, expressions).
     pub vrm: Option<crate::VrmCharacterMetadata>,
-    /// Typed `VRMC_materials_mtoon` descriptors extracted before optional PBR fallback degradation.
+    /// Cooked `NCHR` v1 character rig subproduct reference, when emitted.
+    pub character_rig: Option<AssetProductRef>,
+    /// Typed `VRMC_materials_mtoon` descriptors extracted from the converted WGPU scene.
     pub mtoon_materials: Vec<crate::MToonMaterialInfo>,
 }
 
@@ -30,6 +32,8 @@ pub struct ModelImportReport {
 pub struct ModelImportAnimation {
     pub name: Option<String>,
     pub clip: AssetProductRef,
+    /// Compressed `PCLIP` skeletal clip subproduct reference, when emitted for a skinned/character model.
+    pub skeletal_clip: Option<AssetProductRef>,
     pub duration_secs: f32,
     /// Union of the rest pose and sampled TRS and morph key poses.
     pub sampled_bounds: Option<Aabb3d>,
@@ -122,6 +126,18 @@ pub enum ModelImportWarning {
         code: &'static str,
         message: String,
     },
+    /// A skeletal animation pre-cook or quantization diagnostic reported by `prepose-cook`/`prepose-baozi`.
+    AnimationDiagnostic {
+        clip_index: usize,
+        clip_name: Option<String>,
+        code: &'static str,
+        message: String,
+    },
+    /// A character rig extraction diagnostic reported by `afterpose-baozi`.
+    CharacterRigDiagnostic {
+        code: &'static str,
+        message: String,
+    },
     /// A warning forwarded with Baozi's original code, message, and source location.
     Baozi(baozi::Diagnostic),
 }
@@ -154,6 +170,8 @@ impl ModelImportWarning {
             Self::DuplicateGeometry { .. } => "nara.model.duplicate_geometry",
             Self::VrmLenientFallback { .. } => "nara.model.vrm_lenient_fallback",
             Self::PostProcess { code, .. } => code,
+            Self::AnimationDiagnostic { code, .. } => code,
+            Self::CharacterRigDiagnostic { code, .. } => code,
             Self::Baozi(diagnostic) => diagnostic.code,
         }
     }

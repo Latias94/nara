@@ -1,8 +1,19 @@
 use baozi::scene::vrm::{
-    VrmAimAxis, VrmExpressionOverride, VrmLookAtKind, VrmMaterialColorKind, VrmRollAxis,
+    VrmAimAxis, VrmExpressionOverride, VrmLookAtKind, VrmMaterialColorKind, VrmPlane, VrmRollAxis,
     VrmSpecVersion,
 };
-use nara_asset::{AssetMeta, AssetSourcePath, ImportContext};
+use nara_animation::{HumanoidBone, NodeConstraintKind3d, SpringCollider3d};
+use nara_asset::{
+    AssetMeta, AssetSourcePath, ImportContext, NpakEntryKind,
+    image::{ImageAsset, ImageColorSpace},
+    model::{
+        CharacterRigSpecVersion, ExpressionMaterialColorKind, ExpressionOverride, LookAtKind,
+        MToonOutlineWidthMode as NaraMToonOutlineWidthMode, Material3dAsset, ModelAsset,
+        NodeConstraintAimAxis, NodeConstraintKind, NodeConstraintRollAxis, ShadingModel3d,
+        SpringColliderShape, TextureUvSet, decode_character_rig,
+    },
+};
+use nara_core::{LinearRgb, Vec2, Vec3};
 
 use crate::{
     MToonOutlineWidthMode, ModelImportWarning, PreflightDisposition, RigNamingConvention,
@@ -414,26 +425,34 @@ fn vrm_10_extracts_unified_skeleton_extended_colliders_constraints_and_mtoon() {
     let bytes = vrm_10_glb();
     let path = AssetSourcePath::new("avatars/vrm10.vrm").unwrap();
 
-    // Strict compatibility policy surfaces VRMC_materials_mtoon as DegradeExplicitly (not Blocked).
+    // Native MToon 1.0 preflight is Ready (zero degradation required under default Strict policy).
     let strict_meta = meta_with_settings("()");
     let strict_ctx = ImportContext::new(&strict_meta, "pc").with_source_path(&path);
     let preflight = preflight_model_source(&bytes, &strict_ctx).unwrap();
     assert!(
         preflight.findings.iter().any(|f| {
-            f.subject == "VRMC_materials_mtoon"
-                && f.disposition == PreflightDisposition::DegradeExplicitly
+            f.subject == "VRMC_materials_mtoon" && f.disposition == PreflightDisposition::Ready
         }),
-        "expected VRMC_materials_mtoon DegradeExplicitly finding: {preflight:?}"
+        "expected VRMC_materials_mtoon Ready finding: {preflight:?}"
     );
-    assert!(import_with_report(&bytes, &strict_ctx).is_err());
+    for role in [
+        "ShadeColor sRGB",
+        "ShadingShift linear",
+        "Matcap sRGB",
+        "Rim sRGB",
+        "OutlineWidth linear",
+        "UvAnimationMask linear",
+    ] {
+        assert!(
+            preflight
+                .findings
+                .iter()
+                .any(|f| f.disposition == PreflightDisposition::Ready && f.detail.contains(role)),
+            "expected Ready texture finding for {role}: {preflight:?}"
+        );
+    }
 
-    // Allowing explicit MToon degradation cooks valid PBR products while preserving typed MToon
-    // factors/bindings and unified VRM 1.0 character metadata in SceneSpace::WGPU.
-    let mtoon_meta = meta_with_settings(
-        r#"(compatibility: AllowExplicitDegradation(extensions: ["VRMC_materials_mtoon"]))"#,
-    );
-    let mtoon_ctx = ImportContext::new(&mtoon_meta, "pc").with_source_path(&path);
-    let report = import_with_report(&bytes, &mtoon_ctx).unwrap();
+    let report = import_with_report(&bytes, &strict_ctx).unwrap();
 
     assert!(
         !report
@@ -443,13 +462,91 @@ fn vrm_10_extracts_unified_skeleton_extended_colliders_constraints_and_mtoon() {
         "valid VRM 1.0 must stay in Strict mode: {:?}",
         report.warnings
     );
-    assert_eq!(report.preflight.applied_degradations.len(), 1);
-    assert_eq!(
-        report.preflight.applied_degradations[0].subject,
-        "VRMC_materials_mtoon"
+    assert!(
+        report.preflight.applied_degradations.is_empty(),
+        "native MToon must require zero degradations: {:?}",
+        report.preflight.applied_degradations
     );
 
-    // Typed MToon material factors & all 6 MToon texture bindings preserved in WGPU UV space.
+    // Verify cooked NMAT v1 emits native ShadingModel3d::MToon with all 19 factors + 6 textures.
+    let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+    let mat_ref = report.material_slots["material:name:ToonBody"];
+    let mat_product = report.bundle.get(mat_ref).unwrap();
+    assert_eq!(mat_product.kind, NpakEntryKind::Material3d);
+    let mat_asset = Material3dAsset::from_cooked(&mat_product.bytes).unwrap();
+    let desc = mat_asset.descriptor();
+    assert_eq!(desc.shading_model, ShadingModel3d::MToon);
+    let cooked_mtoon = desc
+        .mtoon
+        .as_deref()
+        .expect("expected native MToonDescriptor in cooked NMAT v1");
+    assert_eq!(cooked_mtoon.shade_color, LinearRgb::new(0.6, 0.4, 0.5));
+    assert!((cooked_mtoon.shading_shift - (-0.15)).abs() < 1e-6);
+    assert!((cooked_mtoon.shading_shift_scale - 0.35).abs() < 1e-6);
+    assert!((cooked_mtoon.shading_toony - 0.85).abs() < 1e-6);
+    assert!((cooked_mtoon.gi_equalization - 0.5).abs() < 1e-6);
+    assert_eq!(cooked_mtoon.matcap_color, LinearRgb::new(0.9, 0.8, 0.7));
+    assert_eq!(
+        cooked_mtoon.parametric_rim_color,
+        LinearRgb::new(0.2, 0.4, 0.8)
+    );
+    assert!((cooked_mtoon.parametric_rim_fresnel_power - 4.0).abs() < 1e-6);
+    assert!((cooked_mtoon.parametric_rim_lift - 0.1).abs() < 1e-6);
+    assert!((cooked_mtoon.rim_lighting_mix - 0.6).abs() < 1e-6);
+    assert_eq!(
+        cooked_mtoon.outline_width_mode,
+        NaraMToonOutlineWidthMode::WorldCoordinates
+    );
+    assert!((cooked_mtoon.outline_width_factor - 0.005).abs() < 1e-6);
+    assert_eq!(cooked_mtoon.outline_color, LinearRgb::new(0.1, 0.1, 0.2));
+    assert!((cooked_mtoon.outline_lighting_mix - 0.4).abs() < 1e-6);
+    assert!(!cooked_mtoon.transparent_with_z_write);
+    assert_eq!(cooked_mtoon.render_queue_offset, -2);
+    assert!((cooked_mtoon.uv_animation_scroll_x_speed - 0.25).abs() < 1e-6);
+    assert!((cooked_mtoon.uv_animation_scroll_y_speed - (-0.5)).abs() < 1e-6);
+    assert!((cooked_mtoon.uv_animation_rotation_speed - 1.25).abs() < 1e-6);
+
+    for (binding, expected_space) in [
+        (
+            cooked_mtoon.shade_color_texture.as_ref().unwrap(),
+            ImageColorSpace::Srgb,
+        ),
+        (
+            cooked_mtoon.shading_shift_texture.as_ref().unwrap(),
+            ImageColorSpace::Linear,
+        ),
+        (
+            cooked_mtoon.matcap_texture.as_ref().unwrap(),
+            ImageColorSpace::Srgb,
+        ),
+        (
+            cooked_mtoon.rim_texture.as_ref().unwrap(),
+            ImageColorSpace::Srgb,
+        ),
+        (
+            cooked_mtoon.outline_width_texture.as_ref().unwrap(),
+            ImageColorSpace::Linear,
+        ),
+        (
+            cooked_mtoon.uv_animation_mask_texture.as_ref().unwrap(),
+            ImageColorSpace::Linear,
+        ),
+    ] {
+        let img_ref = binding.texture.product_ref().unwrap();
+        assert!(mat_product.dependencies.contains(&img_ref));
+        let img = ImageAsset::from_cooked(&report.bundle.get(img_ref).unwrap().bytes).unwrap();
+        assert_eq!(img.color_space(), expected_space);
+    }
+    let shift_binding = cooked_mtoon.shading_shift_texture.as_ref().unwrap();
+    assert_eq!(shift_binding.uv_set, TextureUvSet::Uv0);
+    assert!(
+        shift_binding
+            .uv_transform
+            .scale
+            .abs_diff_eq(Vec2::new(2.0, 0.5), 1e-6)
+    );
+
+    // Typed MToon material factors & all 6 MToon texture bindings also preserved on report.
     assert_eq!(report.mtoon_materials.len(), 1);
     let mtoon = &report.mtoon_materials[0];
     assert_eq!(mtoon.name, "ToonBody");
@@ -480,7 +577,90 @@ fn vrm_10_extracts_unified_skeleton_extended_colliders_constraints_and_mtoon() {
     assert!(mtoon.outline_width_texture.is_some());
     assert!(mtoon.uv_animation_mask_texture.is_some());
 
-    // Unified parent < child character skeleton & all VRM 1.0 subsystems.
+    // Verify cooked NCHR v1 CharacterRig product attached on ModelAsset (`HAS_CHARACTER_RIG`).
+    let rig_ref = model
+        .character_rig()
+        .expect("expected ModelAsset::character_rig() to be populated");
+    assert_eq!(report.character_rig, Some(rig_ref));
+    assert!(report.bundle.primary().dependencies.contains(&rig_ref));
+    let rig_product = report.bundle.get(rig_ref).unwrap();
+    assert_eq!(rig_product.kind, NpakEntryKind::CharacterRig);
+    assert!(rig_product.bytes.starts_with(b"NCHR"));
+    let decoded_rig = decode_character_rig(&rig_product.bytes).unwrap();
+    assert_eq!(decoded_rig.spec_version, CharacterRigSpecVersion::Vrm1);
+    assert_eq!(decoded_rig.skeleton.len(), 20);
+    for (idx, bone) in decoded_rig.skeleton.iter().enumerate() {
+        assert_eq!(bone.bone_index as usize, idx);
+        assert!(bone.parent_bone.is_none_or(|p| p < bone.bone_index));
+    }
+    assert_eq!(decoded_rig.humanoid_bones.len(), 15);
+    let nchr_spring = decoded_rig
+        .spring_bone
+        .as_ref()
+        .expect("expected NCHR SpringBone");
+    assert_eq!(nchr_spring.colliders.len(), 3);
+    assert!(matches!(
+        nchr_spring.colliders[0].shape,
+        SpringColliderShape::SphereInside { .. }
+    ));
+    assert!(matches!(
+        nchr_spring.colliders[0].extended_fallback,
+        Some(SpringColliderShape::Sphere { .. })
+    ));
+    assert!(matches!(
+        nchr_spring.colliders[1].shape,
+        SpringColliderShape::CapsuleInside { .. }
+    ));
+    assert!(matches!(
+        nchr_spring.colliders[2].shape,
+        SpringColliderShape::Plane { .. }
+    ));
+    assert_eq!(nchr_spring.springs.len(), 1);
+    assert_eq!(nchr_spring.springs[0].joints.len(), 2);
+    assert!(nchr_spring.springs[0].center_bone.is_some());
+    assert_eq!(decoded_rig.node_constraints.len(), 3);
+    assert!(
+        decoded_rig
+            .node_constraints
+            .iter()
+            .any(|c| matches!(c.kind, NodeConstraintKind::Roll(NodeConstraintRollAxis::Y)))
+    );
+    assert!(decoded_rig.node_constraints.iter().any(|c| matches!(
+        c.kind,
+        NodeConstraintKind::Aim(
+            NodeConstraintAimAxis::PositiveZ | NodeConstraintAimAxis::NegativeZ
+        )
+    )));
+    assert!(
+        decoded_rig
+            .node_constraints
+            .iter()
+            .any(|c| matches!(c.kind, NodeConstraintKind::Rotation))
+    );
+    let nchr_look_at = decoded_rig.look_at.as_ref().expect("expected NCHR LookAt");
+    assert_eq!(nchr_look_at.kind, Some(LookAtKind::Bone));
+    assert_eq!(
+        nchr_look_at
+            .range_map_horizontal_inner
+            .unwrap()
+            .output_scale,
+        Some(10.0)
+    );
+    let nchr_exprs = decoded_rig
+        .expressions
+        .as_ref()
+        .expect("expected NCHR Expressions");
+    let nchr_happy = &nchr_exprs.preset["happy"];
+    assert!(nchr_happy.is_binary);
+    assert_eq!(nchr_happy.override_blink, ExpressionOverride::Block);
+    assert_eq!(nchr_happy.override_look_at, ExpressionOverride::Blend);
+    assert_eq!(
+        nchr_happy.material_color_binds[0].kind,
+        ExpressionMaterialColorKind::ShadeColor
+    );
+    assert!(nchr_exprs.custom.contains_key("wink"));
+
+    // Unified parent < child character skeleton & all VRM 1.0 subsystems on report metadata.
     let vrm = report
         .vrm
         .as_ref()
@@ -571,20 +751,19 @@ fn vrm_0x_stiffness_quirk_falls_back_to_lenient_and_normalizes_to_v1() {
     let bytes = vrm_0x_with_stiffness_typo_glb();
     let vrm_path = AssetSourcePath::new("avatars/legacy.vrm").unwrap();
     let glb_path = AssetSourcePath::new("avatars/legacy.glb").unwrap();
-    let allow_mtoon = meta_with_settings(
-        r#"(compatibility: AllowExplicitDegradation(extensions: ["VRMC_materials_mtoon"]))"#,
-    );
+    let strict_meta = meta_with_settings("()");
 
     // Non-.vrm paths stay strictly validated.
-    let glb_ctx = ImportContext::new(&allow_mtoon, "pc").with_source_path(&glb_path);
+    let glb_ctx = ImportContext::new(&strict_meta, "pc").with_source_path(&glb_path);
     assert!(
         import_with_report(&bytes, &glb_ctx).is_err(),
         "non-.vrm path must remain Strict"
     );
 
     // `.vrm` path recovers from the VRM 0.x `stiffness` typo in Lenient mode while preserving
-    // both the fallback warning and Baozi's original ImportReport::diagnostics.
-    let vrm_ctx = ImportContext::new(&allow_mtoon, "pc").with_source_path(&vrm_path);
+    // both the fallback warning and Baozi's original ImportReport::diagnostics, and emits native
+    // MToon NMAT v1 + NCHR v1 with synthesized `_vrm_tail` leaf.
+    let vrm_ctx = ImportContext::new(&strict_meta, "pc").with_source_path(&vrm_path);
     let report = import_with_report(&bytes, &vrm_ctx).unwrap();
     assert!(
         report.warnings.iter().any(|w| {
@@ -607,6 +786,23 @@ fn vrm_0x_stiffness_quirk_falls_back_to_lenient_and_normalizes_to_v1() {
         "expected preserved NormalizeVrm postprocess diagnostics: {:?}",
         report.warnings
     );
+
+    // Verify native MToon NMAT v1 was emitted directly from normalized VRM 0.x.
+    let mat_ref = report.material_slots["material:name:LegacyMToon"];
+    let mat = Material3dAsset::from_cooked(&report.bundle.get(mat_ref).unwrap().bytes).unwrap();
+    assert_eq!(mat.descriptor().shading_model, ShadingModel3d::MToon);
+    assert!(mat.descriptor().mtoon.is_some());
+
+    // Verify NCHR v1 CharacterRig product round-trips with synthesized `_vrm_tail` leaf.
+    let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+    let rig_ref = model
+        .character_rig()
+        .expect("expected NCHR v1 CharacterRig for normalized VRM 0.x");
+    let decoded_rig = decode_character_rig(&report.bundle.get(rig_ref).unwrap().bytes).unwrap();
+    assert_eq!(decoded_rig.spec_version, CharacterRigSpecVersion::Vrm1);
+    let decoded_spring = decoded_rig.spring_bone.as_ref().unwrap();
+    assert_eq!(decoded_spring.springs.len(), 1);
+    assert_eq!(decoded_spring.springs[0].joints.len(), 2);
 
     // NormalizeVrm upgraded VRM 0.x -> VRM 1.0 and synthesized a 7 cm `_vrm_tail` leaf node.
     let vrm = report
@@ -649,4 +845,276 @@ fn vrm_0x_stiffness_quirk_falls_back_to_lenient_and_normalizes_to_v1() {
     assert!(mtoon.rim_texture.is_some());
     assert!(mtoon.outline_width_texture.is_some());
     assert!(mtoon.uv_animation_mask_texture.is_some());
+}
+
+#[test]
+fn baozi_031_vrm_plane_default_normal_is_plus_z_and_converts_to_wgpu_minus_z() {
+    // baozi 0.3.1 fixed VrmPlane::default().normal from +Y to +Z per VRM 1.0 spec.
+    assert_eq!(VrmPlane::default().normal, [0.0, 0.0, 1.0]);
+
+    // Omit `normal` on the extended plane collider in VRM 1.0 JSON so baozi 0.3.1 applies +Z,
+    // then ConvertSpace::wgpu() rotates +Z -> WGPU -Z ([0, 0, -1]).
+    let original = vrm_10_glb();
+    let (json, bin) = crate::gltf_diagnostics::gltf_parts(&original).unwrap();
+    let patched_json = std::str::from_utf8(json).unwrap().replace(
+        r#""plane": {"offset": [0, -0.5, 0], "normal": [0, 1, 0]}"#,
+        r#""plane": {"offset": [0, -0.5, 0]}"#,
+    );
+    assert_ne!(patched_json, std::str::from_utf8(json).unwrap());
+    let patched = glb(patched_json.as_bytes(), bin.unwrap().to_vec());
+
+    let path = AssetSourcePath::new("avatars/default_plane.vrm").unwrap();
+    let meta = meta_with_settings("()");
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+    let report = import_with_report(&patched, &ctx).unwrap();
+
+    let rig_ref = report.character_rig.unwrap();
+    let rig = decode_character_rig(&report.bundle.get(rig_ref).unwrap().bytes).unwrap();
+    let plane_shape = rig.spring_bone.as_ref().unwrap().colliders[2].shape;
+    let SpringColliderShape::Plane { offset, normal } = plane_shape else {
+        panic!("expected Plane collider, got {plane_shape:?}");
+    };
+    assert!((Vec3::from_array(offset) - Vec3::new(0.0, -0.5, 0.0)).length() < 1e-6);
+    assert!(
+        (Vec3::from_array(normal) - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-6,
+        "expected default VRM plane normal +Z rotated into WGPU -Z, got {normal:?}"
+    );
+}
+
+#[test]
+fn afterpose_baozi_extraction_matches_nara_animation_humanoid_spring_and_constraint_contracts() {
+    // 1. All 55 VRM 1.0 standard humanoid bones map 1:1 across afterpose-baozi and nara_animation
+    //    (including VRM 1.0 ThumbMetacarpal/Proximal/Distal <-> afterpose ThumbProximal/Intermediate/Distal).
+    let mut mapped_nara_bones = std::collections::HashSet::new();
+    for &vrm_name in baozi::scene::vrm::VrmHumanoid::STANDARD_V1_BONES {
+        let ap_bone = afterpose_baozi::vrm_bone_name_to_humanoid(vrm_name)
+            .unwrap_or_else(|| panic!("afterpose-baozi missing VRM 1.0 bone {vrm_name:?}"));
+        let nara_bone = HumanoidBone::from_afterpose(ap_bone);
+        assert_eq!(nara_bone.to_afterpose(), Some(ap_bone));
+        assert!(
+            mapped_nara_bones.insert(nara_bone),
+            "duplicate HumanoidBone mapping for {vrm_name:?}"
+        );
+    }
+    assert_eq!(mapped_nara_bones.len(), 55);
+    assert_eq!(HumanoidBone::Root.to_afterpose(), None);
+
+    // 2. Verify afterpose-baozi extraction on our prepared WGPU VRM 1.0 scene matches both
+    //    decoded NCHR v1 indices and nara_animation's SpringCollider3d / NodeConstraintKind3d contracts.
+    let bytes = vrm_10_glb();
+    let imported = baozi::Importer::default()
+        .read_bytes("avatars/vrm10.vrm", &bytes)
+        .unwrap();
+    let prepared = crate::geometry::prepare(imported.scene, "gltf", &mut Vec::new()).unwrap();
+    let extracted =
+        afterpose_baozi::extract_asset(&prepared.scene, &afterpose_baozi::ExtractConfig::default())
+            .unwrap();
+    assert_eq!(
+        extracted.skeleton.skeleton.coord_system(),
+        afterpose::CoordSystem::RH_Y_UP
+    );
+
+    let path = AssetSourcePath::new("avatars/vrm10.vrm").unwrap();
+    let meta = meta_with_settings("()");
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+    let report = import_with_report(&bytes, &ctx).unwrap();
+    let nchr = decode_character_rig(
+        &report
+            .bundle
+            .get(report.character_rig.unwrap())
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+
+    // Humanoid BoneIds match 1:1 between afterpose-baozi and NCHR v1.
+    for (name, &bone_idx) in &nchr.humanoid_bones {
+        let ap_bone = afterpose_baozi::vrm_bone_name_to_humanoid(name).unwrap();
+        assert_eq!(
+            extracted.humanoid.get(ap_bone),
+            Some(afterpose::BoneId(bone_idx))
+        );
+    }
+
+    // SpringBone colliders (SphereInside, CapsuleInside, Plane) match nara_animation::SpringCollider3d.
+    let spring_rig = extracted
+        .spring_rig
+        .as_ref()
+        .expect("expected afterpose SpringRigConfig");
+    let nchr_colliders = &nchr.spring_bone.as_ref().unwrap().colliders;
+    assert_eq!(spring_rig.colliders().len(), nchr_colliders.len());
+    for (ap_col, nchr_col) in spring_rig.colliders().iter().zip(nchr_colliders) {
+        assert_eq!(ap_col.bone, afterpose::BoneId(nchr_col.bone));
+        let nara_col = match nchr_col.shape {
+            SpringColliderShape::Sphere { offset, radius } => SpringCollider3d::Sphere {
+                offset: Vec3::from_array(offset),
+                radius,
+            },
+            SpringColliderShape::SphereInside { offset, radius } => {
+                SpringCollider3d::InsideSphere {
+                    offset: Vec3::from_array(offset),
+                    radius,
+                }
+            }
+            SpringColliderShape::Capsule {
+                offset,
+                tail,
+                radius,
+            } => SpringCollider3d::Capsule {
+                start: Vec3::from_array(offset),
+                end: Vec3::from_array(tail),
+                radius,
+            },
+            SpringColliderShape::CapsuleInside {
+                offset,
+                tail,
+                radius,
+            } => SpringCollider3d::InsideCapsule {
+                start: Vec3::from_array(offset),
+                end: Vec3::from_array(tail),
+                radius,
+            },
+            SpringColliderShape::Plane { offset, normal } => SpringCollider3d::Plane {
+                offset: Vec3::from_array(offset),
+                normal: Vec3::from_array(normal),
+            },
+        };
+        assert_eq!(ap_col.shape, nara_col.to_afterpose_shape());
+    }
+
+    // NodeConstraints (Roll, Aim, Rotation) match nara_animation::NodeConstraintKind3d and build a valid plan.
+    assert!(extracted.node_constraint_plan.is_some());
+    assert_eq!(
+        extracted.node_constraints.len(),
+        nchr.node_constraints.len()
+    );
+    for (ap_c, nchr_c) in extracted
+        .node_constraints
+        .iter()
+        .zip(&nchr.node_constraints)
+    {
+        assert_eq!(ap_c.destination, afterpose::BoneId(nchr_c.bone));
+        assert_eq!(ap_c.source, afterpose::BoneId(nchr_c.source_bone));
+        assert!((ap_c.weight - nchr_c.weight).abs() < 1e-6);
+        let nara_kind = match nchr_c.kind {
+            NodeConstraintKind::Roll(NodeConstraintRollAxis::X) => {
+                NodeConstraintKind3d::Roll { axis: Vec3::X }
+            }
+            NodeConstraintKind::Roll(NodeConstraintRollAxis::Y) => {
+                NodeConstraintKind3d::Roll { axis: Vec3::Y }
+            }
+            NodeConstraintKind::Roll(NodeConstraintRollAxis::Z) => {
+                NodeConstraintKind3d::Roll { axis: Vec3::Z }
+            }
+            NodeConstraintKind::Aim(NodeConstraintAimAxis::PositiveX) => {
+                NodeConstraintKind3d::Aim { axis: Vec3::X }
+            }
+            NodeConstraintKind::Aim(NodeConstraintAimAxis::NegativeX) => {
+                NodeConstraintKind3d::Aim { axis: Vec3::NEG_X }
+            }
+            NodeConstraintKind::Aim(NodeConstraintAimAxis::PositiveY) => {
+                NodeConstraintKind3d::Aim { axis: Vec3::Y }
+            }
+            NodeConstraintKind::Aim(NodeConstraintAimAxis::NegativeY) => {
+                NodeConstraintKind3d::Aim { axis: Vec3::NEG_Y }
+            }
+            NodeConstraintKind::Aim(NodeConstraintAimAxis::PositiveZ) => {
+                NodeConstraintKind3d::Aim { axis: Vec3::Z }
+            }
+            NodeConstraintKind::Aim(NodeConstraintAimAxis::NegativeZ) => {
+                NodeConstraintKind3d::Aim { axis: Vec3::NEG_Z }
+            }
+            NodeConstraintKind::Rotation => NodeConstraintKind3d::Rotation,
+        };
+        assert_eq!(ap_c.kind, nara_kind.to_afterpose());
+    }
+}
+
+#[test]
+fn animated_vrm_10_emits_native_mtoon_nchr_and_wgpu_pclip_together() {
+    use nara_animation::SkeletalClipAsset;
+    use nara_asset::model::ModelClipKind;
+
+    // Extend the full VRM 1.0 character GLB with an animation moving Hips along glTF +Z
+    // (`[0, 1, 0] -> [0, 1, 1.5]` -> WGPU `[0, 1, -1.5]`), exercising all three Wave 104-D
+    // deliverables (native MToon NMAT + NCHR v1 + PCLIP with humanoid/springBone precision rules)
+    // in a single import.
+    let base = vrm_10_glb();
+    let (json, bin) = crate::gltf_diagnostics::gltf_parts(&base).unwrap();
+    let mut bin = bin.unwrap().to_vec();
+    let times_offset = bin.len();
+    for t in [0.0_f32, 1.0] {
+        bin.extend(t.to_le_bytes());
+    }
+    let trans_offset = bin.len();
+    for p in [[0.0_f32, 1.0, 0.0], [0.0, 1.0, 1.5]] {
+        bin.extend(p.into_iter().flat_map(f32::to_le_bytes));
+    }
+    let total_len = bin.len();
+    let patched_json = std::str::from_utf8(json)
+        .unwrap()
+        .replace(
+            r#""buffers": [{"byteLength": 132}]"#,
+            &format!(r#""buffers": [{{"byteLength": {total_len}}}]"#),
+        )
+        .replace(
+            r#"{"buffer": 0, "byteOffset": 96, "byteLength": 36}"#,
+            &format!(
+                r#"{{"buffer": 0, "byteOffset": 96, "byteLength": 36}},
+            {{"buffer": 0, "byteOffset": {times_offset}, "byteLength": 8}},
+            {{"buffer": 0, "byteOffset": {trans_offset}, "byteLength": 24}}"#
+            ),
+        )
+        .replace(
+            r#"{"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0.1,0], "max": [0,0.1,0]}"#,
+            r#"{"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0.1,0], "max": [0,0.1,0]},
+            {"bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]},
+            {"bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC3"}"#,
+        )
+        .replace(
+            r#""meshes": ["#,
+            r#""animations": [{"name": "StepForward", "samplers": [{"input": 4, "output": 5}], "channels": [{"sampler": 0, "target": {"node": 1, "path": "translation"}}]}], "meshes": ["#,
+        );
+    let bytes = glb(patched_json.as_bytes(), bin);
+
+    let path = AssetSourcePath::new("avatars/animated_vrm10.vrm").unwrap();
+    let meta = meta_with_settings("()");
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+    let report = import_with_report(&bytes, &ctx).unwrap();
+    let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+
+    // 1. Native MToon NMAT v1
+    let mat_ref = report.material_slots["material:name:ToonBody"];
+    let mat = Material3dAsset::from_cooked(&report.bundle.get(mat_ref).unwrap().bytes).unwrap();
+    assert_eq!(mat.descriptor().shading_model, ShadingModel3d::MToon);
+
+    // 2. NCHR v1 CharacterRig (`HAS_CHARACTER_RIG`)
+    let rig_ref = model.character_rig().unwrap();
+    let rig = decode_character_rig(&report.bundle.get(rig_ref).unwrap().bytes).unwrap();
+    let hips_bone = rig.humanoid_bones["hips"] as usize;
+
+    // 3. PCLIP SkeletalClip (`HAS_TYPED_CLIPS`) in WGPU `-Z` space
+    assert_eq!(model.typed_clips().len(), 1);
+    assert_eq!(model.typed_clips()[0].kind, ModelClipKind::SkeletalClip);
+    let pclip_ref = model.typed_clips()[0].product;
+    let pclip =
+        SkeletalClipAsset::from_bytes(report.bundle.get(pclip_ref).unwrap().bytes.clone()).unwrap();
+    assert_eq!(pclip.joint_count(), rig.skeleton.len());
+    let sampled_hips = pclip
+        .view()
+        .sample_joint(
+            pclip.sample_time(1.0).unwrap(),
+            hips_bone,
+            Some(prepose::Transform::new(
+                Vec3::new(0.0, 1.0, 0.0),
+                nara_core::Quat::IDENTITY,
+                Vec3::ONE,
+            )),
+        )
+        .unwrap();
+    assert!(
+        (sampled_hips.translation - Vec3::new(0.0, 1.0, -1.5)).length() < 1e-2,
+        "expected VRM Hips at WGPU (0, 1, -1.5), got {:?}",
+        sampled_hips.translation
+    );
 }
