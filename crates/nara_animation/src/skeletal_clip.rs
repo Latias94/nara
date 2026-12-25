@@ -157,6 +157,19 @@ impl PartialEq for SkeletalClipAsset {
 impl Eq for SkeletalClipAsset {}
 
 impl SkeletalClipAsset {
+    /// Zero-copy validation of a `PCLIP` v0.1 byte slice using default safety limits.
+    pub fn validate_bytes(bytes: &[u8]) -> Result<(), ClipError> {
+        Self::validate_bytes_with_limits(bytes, ValidationLimits::default())
+    }
+
+    /// Zero-copy validation of a `PCLIP` v0.1 byte slice under explicit resource limits.
+    pub fn validate_bytes_with_limits(
+        bytes: &[u8],
+        limits: ValidationLimits,
+    ) -> Result<(), ClipError> {
+        ClipView::parse_with_limits(bytes, limits).map(|_| ())
+    }
+
     /// Parses and validates an owned `PCLIP` v0.1 byte buffer using default safety limits.
     pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, ClipError> {
         Self::from_bytes_with_limits(bytes, ValidationLimits::default())
@@ -528,6 +541,30 @@ impl SkeletalLodFastLane {
         )
     }
 
+    /// Compiles a far-field LOD fast lane directly from a [`crate::CompiledSkinLayout`] (supporting
+    /// both standalone skeletons and unified full-scene layouts where `palette_len() <= bone_count()`).
+    pub fn from_compiled_layout(
+        layout: &crate::CompiledSkinLayout,
+        active_leaves: &[u16],
+        skeleton_hash: u64,
+    ) -> Result<Self, FkError> {
+        let rest_transforms: Vec<prepose::Transform> = layout
+            .afterpose_skeleton()
+            .rest_locals()
+            .iter()
+            .copied()
+            .map(afterpose_to_prepose_transform)
+            .collect();
+        Self::compile(
+            layout.parents_u16(),
+            &rest_transforms,
+            active_leaves,
+            layout.palette_bones_u16(),
+            layout.inverse_bind(),
+            skeleton_hash,
+        )
+    }
+
     /// Active ancestor-closed joint indices evaluated on every LOD tick.
     #[inline]
     #[must_use]
@@ -780,6 +817,19 @@ impl PartialEq for PoseDatabaseAsset {
 impl Eq for PoseDatabaseAsset {}
 
 impl PoseDatabaseAsset {
+    /// Zero-copy validation of a `PDB0` directory byte slice using default limits.
+    pub fn validate_bytes(bytes: &[u8]) -> Result<(), DatabaseError> {
+        Self::validate_bytes_with_limits(bytes, DatabaseLimits::default())
+    }
+
+    /// Zero-copy validation of a `PDB0` directory byte slice under explicit resource limits.
+    pub fn validate_bytes_with_limits(
+        bytes: &[u8],
+        limits: DatabaseLimits,
+    ) -> Result<(), DatabaseError> {
+        DatabaseView::parse_with_limits(bytes, limits).map(|_| ())
+    }
+
     /// Parses and validates an owned `PDB0` directory using default limits.
     pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, DatabaseError> {
         Self::from_bytes_with_limits(bytes, DatabaseLimits::default())
@@ -883,4 +933,132 @@ impl PoseDatabaseAsset {
             &mut writer,
         )
     }
+}
+
+/// Runtime cooked loader for `PCLIP` [`SkeletalClipAsset`] entries (`NpakEntryKind::SkeletalClip`).
+#[cfg(feature = "runtime")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SkeletalClipLoader;
+
+#[cfg(feature = "runtime")]
+impl SkeletalClipLoader {
+    /// Installs the loader when another runtime plugin has not registered one for skeletal clips.
+    pub fn register(app: &mut nara_app::App) -> Result<&mut nara_app::App, nara_app::PluginError> {
+        use nara_asset::{AssetAppExt, AssetServer, Assets};
+        if app
+            .world()
+            .get_resource::<AssetServer>()
+            .is_some_and(|server| server.loader_registry().contains::<SkeletalClipAsset>())
+        {
+            app.init_resource::<Assets<SkeletalClipAsset>>()?;
+            return Ok(app);
+        }
+        app.register_asset_loader(Self)
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl nara_asset::AssetLoader for SkeletalClipLoader {
+    type Asset = SkeletalClipAsset;
+    type Error = SkeletalClipLoaderError;
+
+    fn cooked_kind(&self) -> Option<nara_asset::NpakEntryKind> {
+        Some(nara_asset::NpakEntryKind::SkeletalClip)
+    }
+
+    fn load(
+        &self,
+        bytes: &[u8],
+        context: &mut nara_asset::AssetLoadContext<'_>,
+    ) -> Result<Self::Asset, Self::Error> {
+        match context.mode() {
+            nara_asset::RuntimeAssetMode::Cooked => {
+                Ok(SkeletalClipAsset::from_bytes(bytes.to_vec())?)
+            }
+            nara_asset::RuntimeAssetMode::Source => Err(SkeletalClipLoaderError::SourceUnsupported),
+        }
+    }
+
+    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
+        previous == candidate
+    }
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SkeletalClipLoaderError {
+    #[error("skeletal clips are cooked-only PCLIP payloads and cannot be loaded as raw source")]
+    SourceUnsupported,
+    #[error(transparent)]
+    Clip(#[from] ClipError),
+}
+
+/// Runtime cooked loader for `PDB0` [`PoseDatabaseAsset`] entries (`NpakEntryKind::PoseDatabase`).
+#[cfg(feature = "runtime")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PoseDatabaseLoader;
+
+#[cfg(feature = "runtime")]
+impl PoseDatabaseLoader {
+    /// Installs the loader when another runtime plugin has not registered one for pose databases.
+    pub fn register(app: &mut nara_app::App) -> Result<&mut nara_app::App, nara_app::PluginError> {
+        use nara_asset::{AssetAppExt, AssetServer, Assets};
+        if app
+            .world()
+            .get_resource::<AssetServer>()
+            .is_some_and(|server| server.loader_registry().contains::<PoseDatabaseAsset>())
+        {
+            app.init_resource::<Assets<PoseDatabaseAsset>>()?;
+            return Ok(app);
+        }
+        app.register_asset_loader(Self)
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl nara_asset::AssetLoader for PoseDatabaseLoader {
+    type Asset = PoseDatabaseAsset;
+    type Error = PoseDatabaseLoaderError;
+
+    fn cooked_kind(&self) -> Option<nara_asset::NpakEntryKind> {
+        Some(nara_asset::NpakEntryKind::PoseDatabase)
+    }
+
+    fn load(
+        &self,
+        bytes: &[u8],
+        context: &mut nara_asset::AssetLoadContext<'_>,
+    ) -> Result<Self::Asset, Self::Error> {
+        match context.mode() {
+            nara_asset::RuntimeAssetMode::Cooked => {
+                Ok(PoseDatabaseAsset::from_bytes(bytes.to_vec())?)
+            }
+            nara_asset::RuntimeAssetMode::Source => Err(PoseDatabaseLoaderError::SourceUnsupported),
+        }
+    }
+
+    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
+        previous == candidate
+    }
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PoseDatabaseLoaderError {
+    #[error("pose databases are cooked-only PDB0 payloads and cannot be loaded as raw source")]
+    SourceUnsupported,
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
+}
+
+/// Registers both [`SkeletalClipLoader`] (`NpakEntryKind::SkeletalClip`) and [`PoseDatabaseLoader`]
+/// (`NpakEntryKind::PoseDatabase`) with `app` if not already registered.
+#[cfg(feature = "runtime")]
+pub fn register_skeletal_asset_loaders(
+    app: &mut nara_app::App,
+) -> Result<&mut nara_app::App, nara_app::PluginError> {
+    SkeletalClipLoader::register(app)?;
+    PoseDatabaseLoader::register(app)
 }

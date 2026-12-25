@@ -1043,30 +1043,44 @@ impl<'a, 's> Evaluation<'a, 's> {
         if mask.joints.is_empty() {
             return Ok((weights, scalar_weight));
         }
-        let Some(skin) = self.world.get::<crate::MeshSkin3d>(self.entity) else {
+        let buf = self.world.get::<crate::SkinPoseBuffer3d>(self.entity);
+        let skin = self.world.get::<crate::MeshSkin3d>(self.entity);
+        let scene_entities = buf.and_then(crate::SkinPoseBuffer3d::scene_entities);
+        if skin.is_none() && scene_entities.is_none() {
             return Err(AnimationGraphError::SkeletalSample(
-                "skeletal layer BoneMask requires MeshSkin3d on the player entity".into(),
+                "skeletal layer BoneMask requires MeshSkin3d or SkinPoseBuffer3d scene bindings on the player entity".into(),
             )
             .into());
-        };
-        let layout = self
-            .world
-            .get::<crate::SkinPoseBuffer3d>(self.entity)
+        }
+        let layout = buf
             .map(crate::SkinPoseBuffer3d::layout)
-            .or_else(|| skin.compiled_layout());
-        let joints = skin.joints();
+            .or_else(|| skin.and_then(crate::MeshSkin3d::compiled_layout));
+        let joints = skin.map_or(&[][..], crate::MeshSkin3d::joints);
         for (&authored_uuid, &raw_weight) in &mask.joints {
             let Ok((_, target_entity)) = scene_target(self.world, self.entity, authored_uuid)
             else {
                 continue;
             };
-            if let Some(palette_idx) = joints.iter().position(|&e| e == target_entity) {
-                let dfs_idx = layout
-                    .and_then(|l| l.palette_bones().get(palette_idx).map(|b| b.index()))
-                    .unwrap_or(palette_idx);
-                if let Some(slot_w) = weights.get_mut(dfs_idx) {
-                    *slot_w = slot_w.max(raw_weight.clamp(0.0, 1.0));
-                }
+            let dfs_idx = scene_entities
+                .and_then(|entities| {
+                    entities
+                        .iter()
+                        .position(|&slot| slot == Some(target_entity))
+                })
+                .or_else(|| {
+                    joints
+                        .iter()
+                        .position(|&e| e == target_entity)
+                        .map(|palette_idx| {
+                            layout
+                                .and_then(|l| l.palette_bones().get(palette_idx).map(|b| b.index()))
+                                .unwrap_or(palette_idx)
+                        })
+                });
+            if let Some(dfs_idx) = dfs_idx
+                && let Some(slot_w) = weights.get_mut(dfs_idx)
+            {
+                *slot_w = slot_w.max(raw_weight.clamp(0.0, 1.0));
             }
         }
         Ok((weights, scalar_weight))
@@ -1168,40 +1182,46 @@ impl<'a, 's> Evaluation<'a, 's> {
 
         if !self.skip_pose_eval {
             let joint_count = clip.joint_count();
-            let rest_locals: Vec<afterpose::Transform> = if let Some(buf) =
-                self.world.get::<crate::SkinPoseBuffer3d>(self.entity)
-            {
-                let expected = buf.layout().afterpose_skeleton().len();
-                if joint_count > 0 && joint_count != expected {
-                    return Err(AnimationGraphError::SkeletalSample(format!(
-                            "skeletal clip joint count {joint_count} does not match SkinPoseBuffer3d layout {expected}"
-                        ))
-                        .into());
-                }
-                buf.layout().afterpose_skeleton().rest_locals().to_vec()
-            } else if let Some(skin) = self.world.get::<crate::MeshSkin3d>(self.entity) {
-                if let Some(layout) = skin.compiled_layout() {
-                    let expected = layout.afterpose_skeleton().len();
-                    if joint_count > 0 && joint_count != expected {
-                        return Err(AnimationGraphError::SkeletalSample(format!(
-                                "skeletal clip joint count {joint_count} does not match MeshSkin3d layout {expected}"
+            let layout = self
+                .world
+                .get::<crate::SkinPoseBuffer3d>(self.entity)
+                .map(crate::SkinPoseBuffer3d::layout)
+                .or_else(|| {
+                    self.world
+                        .get::<crate::MeshSkin3d>(self.entity)
+                        .and_then(crate::MeshSkin3d::compiled_layout)
+                });
+            let (rest_locals, binding): (Vec<afterpose::Transform>, prepose::ClipBindingRef<'_>) =
+                if let Some(layout) = layout {
+                    let expected = layout.bone_count();
+                    let binding = if joint_count == 0 {
+                        prepose::ClipBindingRef::Identity { joint_count: 0 }
+                    } else {
+                        layout.resolve_clip_binding(joint_count).ok_or_else(|| {
+                            AnimationGraphError::SkeletalSample(format!(
+                                "skeletal clip joint count {joint_count} does not match compiled DFS layout {expected}"
                             ))
-                            .into());
-                    }
-                    layout.afterpose_skeleton().rest_locals().to_vec()
-                } else {
+                        })?
+                    };
+                    (layout.afterpose_skeleton().rest_locals().to_vec(), binding)
+                } else if let Some(skin) = self.world.get::<crate::MeshSkin3d>(self.entity) {
                     let expected = skin.joints().len();
                     if joint_count > 0 && joint_count != expected {
                         return Err(AnimationGraphError::SkeletalSample(format!(
-                                "skeletal clip joint count {joint_count} does not match MeshSkin3d joint count {expected}"
-                            ))
-                            .into());
+                            "skeletal clip joint count {joint_count} does not match MeshSkin3d joint count {expected}"
+                        ))
+                        .into());
                     }
-                    vec![afterpose::Transform::IDENTITY; joint_count]
-                }
-            } else {
-                vec![afterpose::Transform::IDENTITY; joint_count]
-            };
+                    (
+                        vec![afterpose::Transform::IDENTITY; joint_count],
+                        prepose::ClipBindingRef::Identity { joint_count },
+                    )
+                } else {
+                    (
+                        vec![afterpose::Transform::IDENTITY; joint_count],
+                        prepose::ClipBindingRef::Identity { joint_count },
+                    )
+                };
             let rest_prepose: Vec<prepose::Transform> = rest_locals
                 .iter()
                 .copied()
@@ -1234,7 +1254,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                 crate::SkeletalClipAsset::sample_view_into_afterpose(
                     &view,
                     sample_t,
-                    prepose::ClipBindingRef::Identity { joint_count },
+                    binding,
                     Some(rest_pose.as_ref()),
                     &mut locals,
                 )
@@ -1243,7 +1263,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                     crate::SkeletalClipAsset::sample_view_into_afterpose(
                         &view,
                         prepose::SampleTime::ZERO,
-                        prepose::ClipBindingRef::Identity { joint_count },
+                        binding,
                         Some(rest_pose.as_ref()),
                         &mut ref_locals,
                     )

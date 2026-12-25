@@ -60,6 +60,11 @@ pub use skeletal_clip::{
     nara_to_afterpose_transform, nara_to_prepose_transform, prepose_to_afterpose_transform,
     prepose_to_nara_transform,
 };
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+pub use skeletal_clip::{
+    PoseDatabaseLoader, PoseDatabaseLoaderError, SkeletalClipLoader, SkeletalClipLoaderError,
+    register_skeletal_asset_loaders,
+};
 #[cfg(feature = "skeletal-3d")]
 pub use skin3d::{CompiledSkinLayout, MeshSkin3d, MeshSkinError, SkinPoseBuffer3d};
 

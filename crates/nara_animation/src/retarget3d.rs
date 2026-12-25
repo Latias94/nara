@@ -750,12 +750,14 @@ impl BoundAnimationRetargetMap {
     }
 
     /// Source palette indices required to compute model-space orientations for all active rules.
+    #[cfg(feature = "runtime")]
     #[must_use]
     pub(crate) fn source_required(&self) -> &[bool] {
         &self.src_required
     }
 
     /// Target palette indices required to compute model-space parent orientations for all active rules.
+    #[cfg(feature = "runtime")]
     #[must_use]
     pub(crate) fn target_required(&self) -> &[bool] {
         &self.tgt_required

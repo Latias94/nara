@@ -1,7 +1,6 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+#[cfg(feature = "runtime")]
+use std::collections::BTreeMap;
+use std::{collections::BTreeSet, time::Duration};
 
 #[cfg(any(feature = "authoring", feature = "runtime"))]
 use nara_core::Vec2;
@@ -18,6 +17,7 @@ use super::{AnimCondition, AnimationNode, LayerWeight};
 pub(in crate::graph) struct GraphData<C, S> {
     pub(in crate::graph) parameters: Vec<AnimParameter>,
     pub(in crate::graph) nodes: Vec<NodeEntry<C, S>>,
+    #[cfg(feature = "runtime")]
     pub(in crate::graph) sync_groups: BTreeMap<usize, crate::graph::SyncGroupBinding>,
 }
 
@@ -124,6 +124,7 @@ impl<C, S> GraphData<C, S> {
         let mut data = Self {
             parameters,
             nodes: Vec::new(),
+            #[cfg(feature = "runtime")]
             sync_groups: BTreeMap::new(),
         };
         data.compile_node(root, 1, &clip, &space)?;
@@ -143,6 +144,7 @@ impl<C, S> GraphData<C, S> {
                 .into_iter()
                 .map(|kind| NodeEntry { kind, start: 0 })
                 .collect(),
+            #[cfg(feature = "runtime")]
             sync_groups: BTreeMap::new(),
         };
         data.validate(point_count)?;
@@ -562,6 +564,7 @@ impl<C, S> GraphData<C, S> {
         Ok(GraphData {
             parameters: self.parameters,
             nodes,
+            #[cfg(feature = "runtime")]
             sync_groups: self.sync_groups,
         })
     }

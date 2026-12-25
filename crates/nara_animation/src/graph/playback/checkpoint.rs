@@ -88,6 +88,12 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         if let Some(skin) = w.get::<crate::MeshSkin3d>(e) {
             out.extend(skin.joints().iter().copied());
         }
+        #[cfg(feature = "skeletal-3d")]
+        if let Some(buffer) = w.get::<crate::SkinPoseBuffer3d>(e)
+            && let Some(entities) = buffer.scene_entities()
+        {
+            out.extend(entities.iter().flatten().copied());
+        }
         if let Some(graph) = w.resource::<Assets<AnimationGraph>>().get(self.graph) {
             for entry in &graph.0.nodes {
                 if let Node::Clip(clip) = &entry.kind

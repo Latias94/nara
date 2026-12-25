@@ -273,11 +273,12 @@ fn commit_skeletal_pose(world: &mut World, entity: Entity, locals: &[afterpose::
                 dst[..count].copy_from_slice(&locals[..count]);
             });
         }
-        if let (Some(buffer), Some(skin)) = (
-            world.get::<crate::SkinPoseBuffer3d>(entity).cloned(),
-            world.get::<crate::MeshSkin3d>(entity).cloned(),
-        ) {
-            buffer.sync_selected_ecs_transforms(&skin, world);
+        if let Some(buffer) = world.get::<crate::SkinPoseBuffer3d>(entity).cloned() {
+            if let Some(skin) = world.get::<crate::MeshSkin3d>(entity).cloned() {
+                buffer.sync_selected_ecs_transforms(&skin, world);
+            } else {
+                buffer.sync_scene_entities_only(world);
+            }
         }
         return;
     }

@@ -3959,3 +3959,558 @@ fn p2_pose_rebind_large_world_aim_spring_disable_reset_and_hit_reaction_reparent
         "reparented HitReaction independent root should respond cleanly to impulse"
     );
 }
+
+#[test]
+fn p1_02_unified_full_scene_dfs_model_skin_and_multi_skin_sharing_one_pclip() {
+    use nara_animation::CompiledSkinLayout;
+    use nara_asset::{
+        AssetProductRef,
+        model::{ModelAsset, ModelNode, ModelPrimitive, ModelSkin},
+    };
+    use nara_core::AssetId;
+
+    let src_id: AssetId = "0193a100-2222-7000-8000-000000000001".parse().unwrap();
+    let mesh0 = AssetProductRef::named(src_id, "mesh:0").unwrap();
+    let skel0_ref = AssetProductRef::named(src_id, "skel:0").unwrap();
+    let mesh1 = AssetProductRef::named(src_id, "mesh:1").unwrap();
+    let skel1_ref = AssetProductRef::named(src_id, "skel:1").unwrap();
+
+    // 1) 3-node ModelAsset: [Avatar (non-joint animated root), RootJoint, ChildJoint]
+    //    paired with a 2-joint SkeletonAsset [RootJoint, ChildJoint] and a 3-joint full-scene PCLIP!
+    let avatar_id = EntityUuid::try_random().unwrap();
+    let root_j_id = EntityUuid::try_random().unwrap();
+    let child_j_id = EntityUuid::try_random().unwrap();
+    let model = ModelAsset::new(vec![
+        ModelNode {
+            id: avatar_id,
+            name: "Avatar".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            primitives: vec![ModelPrimitive {
+                mesh: mesh0,
+                material: None,
+            }],
+            skin: Some(ModelSkin {
+                skeleton: skel0_ref,
+                joints: vec![1, 2],
+            }),
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+        ModelNode {
+            id: root_j_id,
+            name: "RootJoint".into(),
+            parent: Some(0),
+            local_transform: Affine3A::from_translation(Vec3::Y),
+            primitives: Vec::new(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+        ModelNode {
+            id: child_j_id,
+            name: "ChildJoint".into(),
+            parent: Some(1),
+            local_transform: Affine3A::from_translation(Vec3::X),
+            primitives: Vec::new(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+    ])
+    .unwrap();
+
+    let inv_root = Affine3A::from_translation(Vec3::Y).inverse();
+    let inv_child =
+        (Affine3A::from_translation(Vec3::Y) * Affine3A::from_translation(Vec3::X)).inverse();
+    let skel = Arc::new(
+        SkeletonAsset::new(vec![
+            SkeletonJoint {
+                name: "RootJoint".into(),
+                parent: None,
+                local_transform: Affine3A::from_translation(Vec3::Y),
+                inverse_bind: inv_root,
+            },
+            SkeletonJoint {
+                name: "ChildJoint".into(),
+                parent: Some(0),
+                local_transform: Affine3A::from_translation(Vec3::X),
+                inverse_bind: inv_child,
+            },
+        ])
+        .unwrap(),
+    );
+
+    let layout = CompiledSkinLayout::try_from_model_skin(&model, 0, &skel).unwrap();
+    assert_eq!(layout.bone_count(), 3);
+    assert_eq!(layout.palette_len(), 2);
+    assert_eq!(layout.dfs_to_palette(afterpose::BoneId(0)), None);
+    assert_eq!(layout.dfs_to_palette(afterpose::BoneId(1)), Some(0));
+    assert_eq!(layout.dfs_to_palette(afterpose::BoneId(2)), Some(1));
+    assert_eq!(layout.palette_to_dfs(0), Some(afterpose::BoneId(1)));
+    assert_eq!(layout.palette_to_dfs(1), Some(afterpose::BoneId(2)));
+
+    // 3-joint PCLIP animating non-joint Avatar (+2 X, +90° Y), RootJoint (+90° Z), ChildJoint (at rest X).
+    let avatar_anim = Transform::from_translation(Vec3::new(2.0, 0.0, 0.0))
+        .with_rotation(Quat::from_rotation_y(FRAC_PI_2));
+    let root_anim =
+        Transform::from_translation(Vec3::Y).with_rotation(Quat::from_rotation_z(FRAC_PI_2));
+    let child_anim = Transform::from_translation(Vec3::X);
+    let frame = vec![
+        prepose::Transform::new(
+            avatar_anim.translation,
+            avatar_anim.orientation(),
+            Vec3::ONE,
+        ),
+        prepose::Transform::new(root_anim.translation, root_anim.orientation(), Vec3::ONE),
+        prepose::Transform::new(child_anim.translation, child_anim.orientation(), Vec3::ONE),
+    ];
+    let pclip_bytes = build_pclip_bytes(&[frame.clone(), frame], 10, false, None, None, &[]);
+    let pclip = SkeletalClipAsset::from_bytes(pclip_bytes).unwrap();
+
+    let mut app = build_app();
+    let clip_handle = add_asset(app.world_mut().unwrap(), pclip.clone()).unwrap();
+    let graph = AnimationGraph::new_skeletal(ClipNode::skeletal(clip_handle).into(), []).unwrap();
+    let graph_handle = add_asset(app.world_mut().unwrap(), graph).unwrap();
+
+    let world = app.world_mut().unwrap();
+    let host = world.spawn(Transform::IDENTITY).id();
+    let e_avatar = world.spawn((Transform::IDENTITY, ChildOf(host))).id();
+    let e_root = world
+        .spawn((Transform::from_translation(Vec3::Y), ChildOf(e_avatar)))
+        .id();
+    let e_child = world
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(e_root)))
+        .id();
+    let socket_ent = world
+        .spawn((
+            Transform::IDENTITY,
+            BoneSocket::new(BoneSocketTarget::Entity(e_child.into())),
+        ))
+        .id();
+
+    let skin = MeshSkin3d::new(skel.clone(), vec![e_root, e_child])
+        .unwrap()
+        .try_with_model_skin(&model, 0)
+        .unwrap();
+    // Selective sync on ChildJoint (palette slot 1) with scene_entities bound: MUST pull full
+    // ancestor closure [Avatar(0), RootJoint(1), ChildJoint(2)] so BoneSocket reflects Avatar's
+    // animated rotation & translation too!
+    let buf = SkinPoseBuffer3d::from_skin(&skin)
+        .unwrap()
+        .with_scene_entities(&[e_avatar, e_root, e_child])
+        .with_ecs_sync_palette_joints([1]);
+    world
+        .entity_mut(host)
+        .insert((skin.clone(), buf, AnimationGraphPlayer::new(graph_handle)));
+
+    app.step_fixed_simulation(STEP).unwrap();
+    assert!(
+        app.world()
+            .get::<AnimationGraphPlayer>(host)
+            .unwrap()
+            .error()
+            .is_none(),
+        "3-joint full-scene PCLIP must evaluate cleanly against 2-joint MeshSkin3d bound via ModelAsset"
+    );
+    app.update_with_delta(STEP).unwrap();
+
+    // Analytical FK:
+    // M_avatar = T(2,0,0) * Ry(90°)
+    // M_root   = M_avatar * T(0,1,0) * Rz(90°)
+    // M_child  = M_root * T(1,0,0)
+    let m_avatar = avatar_anim.affine();
+    let m_root = m_avatar * root_anim.affine();
+    let m_child = m_root * child_anim.affine();
+    let expected_palette = [
+        Mat4::from(m_root * inv_root),
+        Mat4::from(m_child * inv_child),
+    ];
+
+    // Check BoneSocket world position reflects Avatar's animated motion!
+    let socket_pos = app
+        .world()
+        .get::<GlobalTransform>(socket_ent)
+        .unwrap()
+        .translation();
+    assert!(
+        socket_pos.distance(Vec3::from(m_child.translation)) < 1e-4,
+        "BoneSocket on ChildJoint missed analytical full-scene FK: actual={socket_pos:?} expected={:?}",
+        Vec3::from(m_child.translation)
+    );
+
+    // Check write_palette_from_buffer (afterpose flat FK) matches analytical 2-matrix palette!
+    let mut afterpose_palette = Vec::new();
+    let mut buf_copy = app.world().get::<SkinPoseBuffer3d>(host).unwrap().clone();
+    assert!(skin.write_palette_from_buffer(
+        &mut buf_copy,
+        Affine3A::IDENTITY,
+        &mut afterpose_palette
+    ));
+    assert_eq!(afterpose_palette.len(), 2);
+    for (idx, (actual, expected)) in afterpose_palette.iter().zip(&expected_palette).enumerate() {
+        for col in 0..4 {
+            assert!(
+                actual.col(col).abs_diff_eq(expected.col(col), 1e-4),
+                "afterpose flat palette mismatch at slot {idx} col {col}: actual={actual:?} expected={expected:?}"
+            );
+        }
+    }
+
+    // Check write_palette_from_prepose (prepose mapped FK) matches analytical 2-matrix palette!
+    let prepose_locals: Vec<prepose::Transform> = buf_copy
+        .pose()
+        .locals()
+        .iter()
+        .copied()
+        .map(nara_animation::afterpose_to_prepose_transform)
+        .collect();
+    let prepose_pose = prepose::LocalPose::from_transforms(&prepose_locals);
+    let mut model_scratch = Vec::new();
+    let mut prepose_palette = Vec::new();
+    assert!(skin.write_palette_from_prepose(
+        prepose_pose.as_ref(),
+        Affine3A::IDENTITY,
+        Affine3A::IDENTITY,
+        prepose::ScaleInheritance::FullAffine,
+        &mut model_scratch,
+        &mut prepose_palette,
+    ));
+    assert_eq!(prepose_palette.len(), 2);
+    for (idx, (actual, expected)) in prepose_palette.iter().zip(&expected_palette).enumerate() {
+        for col in 0..4 {
+            assert!(
+                actual.col(col).abs_diff_eq(expected.col(col), 1e-4),
+                "prepose mapped palette mismatch at slot {idx} col {col}: actual={actual:?} expected={expected:?}"
+            );
+        }
+    }
+
+    // Check SkeletalLodFastLane::from_compiled_layout handles M < N (2 palette joints, 3 scene bones)!
+    let mut lod = SkeletalLodFastLane::from_compiled_layout(&layout, &[2], 0).unwrap();
+    let mut lod_palette = vec![Mat4::IDENTITY; 2];
+    lod.evaluate_skinning_matrices(
+        &pclip,
+        0.0,
+        prepose::ClipBindingRef::Identity { joint_count: 3 },
+        Affine3A::IDENTITY,
+        Affine3A::IDENTITY,
+        prepose::ScaleInheritance::FullAffine,
+        &mut lod_palette,
+    )
+    .unwrap();
+    for (idx, (actual, expected)) in lod_palette.iter().zip(&expected_palette).enumerate() {
+        for col in 0..4 {
+            assert!(
+                actual.col(col).abs_diff_eq(expected.col(col), 1e-4),
+                "LOD fast-lane palette mismatch at slot {idx} col {col}: actual={actual:?} expected={expected:?}"
+            );
+        }
+    }
+
+    // 2) Two-skin ModelAsset sharing ONE unified 5-node PCLIP and ONE shared SkinPoseBuffer3d!
+    let multi_model = ModelAsset::new(vec![
+        ModelNode {
+            id: EntityUuid::try_random().unwrap(),
+            name: "Avatar".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            primitives: Vec::new(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+        ModelNode {
+            id: EntityUuid::try_random().unwrap(),
+            name: "LeftArm".into(),
+            parent: Some(0),
+            local_transform: Affine3A::from_translation(Vec3::NEG_X),
+            primitives: vec![ModelPrimitive {
+                mesh: mesh0,
+                material: None,
+            }],
+            skin: Some(ModelSkin {
+                skeleton: skel0_ref,
+                joints: vec![1, 2],
+            }),
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+        ModelNode {
+            id: EntityUuid::try_random().unwrap(),
+            name: "LeftHand".into(),
+            parent: Some(1),
+            local_transform: Affine3A::from_translation(Vec3::NEG_X),
+            primitives: Vec::new(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+        ModelNode {
+            id: EntityUuid::try_random().unwrap(),
+            name: "RightArm".into(),
+            parent: Some(0),
+            local_transform: Affine3A::from_translation(Vec3::X),
+            primitives: vec![ModelPrimitive {
+                mesh: mesh1,
+                material: None,
+            }],
+            skin: Some(ModelSkin {
+                skeleton: skel1_ref,
+                joints: vec![3, 4],
+            }),
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+        ModelNode {
+            id: EntityUuid::try_random().unwrap(),
+            name: "RightHand".into(),
+            parent: Some(3),
+            local_transform: Affine3A::from_translation(Vec3::X),
+            primitives: Vec::new(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+    ])
+    .unwrap();
+    let left_skel = Arc::new(
+        SkeletonAsset::new(vec![
+            joint("LeftArm", None, Transform::from_translation(Vec3::NEG_X)),
+            joint(
+                "LeftHand",
+                Some(0),
+                Transform::from_translation(Vec3::NEG_X),
+            ),
+        ])
+        .unwrap(),
+    );
+    let right_skel = Arc::new(
+        SkeletonAsset::new(vec![
+            joint("RightArm", None, Transform::from_translation(Vec3::X)),
+            joint("RightHand", Some(0), Transform::from_translation(Vec3::X)),
+        ])
+        .unwrap(),
+    );
+    let world = app.world_mut().unwrap();
+    let dummies: Vec<Entity> = (0..4)
+        .map(|_| world.spawn(Transform::IDENTITY).id())
+        .collect();
+    let skin_left = MeshSkin3d::new(left_skel, vec![dummies[0], dummies[1]])
+        .unwrap()
+        .try_with_model_skin(&multi_model, 0)
+        .unwrap();
+    let skin_right = MeshSkin3d::new(right_skel, vec![dummies[2], dummies[3]])
+        .unwrap()
+        .try_with_model_skin(&multi_model, 1)
+        .unwrap();
+    assert_eq!(skin_left.compiled_layout().unwrap().bone_count(), 5);
+    assert_eq!(skin_right.compiled_layout().unwrap().bone_count(), 5);
+
+    let five_frame = vec![
+        prepose::Transform::new(Vec3::new(0.0, 3.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+        prepose::Transform::new(Vec3::NEG_X, Quat::from_rotation_z(0.3), Vec3::ONE),
+        prepose::Transform::new(Vec3::NEG_X, Quat::IDENTITY, Vec3::ONE),
+        prepose::Transform::new(Vec3::X, Quat::from_rotation_z(-0.4), Vec3::ONE),
+        prepose::Transform::new(Vec3::X, Quat::IDENTITY, Vec3::ONE),
+    ];
+    let five_clip =
+        SkeletalClipAsset::from_bytes(build_pclip_bytes(&[five_frame], 30, false, None, None, &[]))
+            .unwrap();
+    let mut shared_buf = SkinPoseBuffer3d::from_skin(&skin_left).unwrap();
+    shared_buf
+        .sample_pclip(
+            &five_clip,
+            0.0,
+            prepose::ClipBindingRef::Identity { joint_count: 5 },
+        )
+        .unwrap();
+    let mut left_mats = Vec::new();
+    let mut right_mats = Vec::new();
+    assert!(skin_left.write_palette_from_buffer(
+        &mut shared_buf,
+        Affine3A::IDENTITY,
+        &mut left_mats
+    ));
+    assert!(skin_right.write_palette_from_buffer(
+        &mut shared_buf,
+        Affine3A::IDENTITY,
+        &mut right_mats
+    ));
+    assert_eq!(left_mats.len(), 2);
+    assert_eq!(right_mats.len(), 2);
+    // Both skins inherit Avatar's +3.0 Y translation from the single shared unified PCLIP!
+    assert!((left_mats[0].w_axis.y - 3.0).abs() < 1e-4);
+    assert!((right_mats[0].w_axis.y - 3.0).abs() < 1e-4);
+
+    // 3) Optional ClipBinding::Mapped on CompiledSkinLayout driving a 3-bone scene layout from a 1-track PCLIP!
+    let mapped_binding = prepose::ClipBinding::Mapped {
+        target_joint_count: 3,
+        track_to_joint: vec![2u16].into_boxed_slice(),
+        missing_policy: prepose::MissingJointPolicy::FillRest,
+        coverage_mask: vec![1.0_f32; 3].into_boxed_slice(),
+    };
+    let mapped_layout = Arc::new(
+        CompiledSkinLayout::try_from_model_skin(&model, 0, &skel)
+            .unwrap()
+            .with_clip_binding(mapped_binding)
+            .unwrap(),
+    );
+    let partial_clip = SkeletalClipAsset::from_bytes(build_pclip_bytes(
+        &[vec![prepose::Transform::new(
+            Vec3::new(5.0, 0.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::ONE,
+        )]],
+        30,
+        false,
+        None,
+        None,
+        &[],
+    ))
+    .unwrap();
+    let partial_h = add_asset(app.world_mut().unwrap(), partial_clip).unwrap();
+    let partial_graph =
+        AnimationGraph::new_skeletal(ClipNode::skeletal(partial_h).into(), []).unwrap();
+    let partial_gh = add_asset(app.world_mut().unwrap(), partial_graph).unwrap();
+    let partial_host = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform::IDENTITY,
+            SkinPoseBuffer3d::from_layout(mapped_layout),
+            AnimationGraphPlayer::new(partial_gh),
+        ))
+        .id();
+    app.step_fixed_simulation(STEP).unwrap();
+    assert!(
+        app.world()
+            .get::<AnimationGraphPlayer>(partial_host)
+            .unwrap()
+            .error()
+            .is_none()
+    );
+    let p_buf = app.world().get::<SkinPoseBuffer3d>(partial_host).unwrap();
+    // Unmapped bone 1 retains rest Y=1.0; mapped bone 2 gets x=5.0!
+    assert!((p_buf.pose().local(afterpose::BoneId(1)).translation.y - 1.0).abs() < 1e-4);
+    assert!((p_buf.pose().local(afterpose::BoneId(2)).translation.x - 5.0).abs() < 1e-4);
+}
+
+#[test]
+fn phase2_skeletal_clip_and_pose_database_npak_loaders_and_validate_bytes() {
+    use nara_animation::{PoseDatabaseLoader, SkeletalClipLoader};
+    use nara_asset::{
+        AssetAppExt, AssetLoadError, AssetServer, Assets, NpakEntryKind, RuntimeAssetMode,
+        RuntimeAssetSource,
+        cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak},
+        prepare_asset,
+    };
+    use nara_core::{AssetId, vfs::MemoryAssetSource};
+
+    assert_eq!(NpakEntryKind::SkeletalClip.to_wire(), 30);
+    assert_eq!(NpakEntryKind::PoseDatabase.to_wire(), 31);
+
+    let full_frames: Vec<Vec<prepose::Transform>> = (0..4)
+        .map(|f| {
+            vec![prepose::Transform::new(
+                Vec3::new(f as f32, 0.0, 0.0),
+                Quat::IDENTITY,
+                Vec3::ONE,
+            )]
+        })
+        .collect();
+    let pclip_bytes = build_pclip_bytes(&full_frames, 30, false, Some(0b1001), None, &[]);
+    let hot_clip = SkeletalClipAsset::from_bytes(pclip_bytes.clone()).unwrap();
+    let (pdb0_bytes, _pbck_bytes) = build_pdb0_and_pbck(&hot_clip, &full_frames);
+
+    // Zero-copy validate_bytes succeeds on valid bytes and rejects truncated/corrupted payloads.
+    SkeletalClipAsset::validate_bytes(&pclip_bytes).unwrap();
+    PoseDatabaseAsset::validate_bytes(&pdb0_bytes).unwrap();
+    assert!(SkeletalClipAsset::validate_bytes(&pclip_bytes[..12]).is_err());
+    assert!(PoseDatabaseAsset::validate_bytes(&pdb0_bytes[..12]).is_err());
+
+    let clip_id: AssetId = "0193a100-3333-7000-8000-000000000001".parse().unwrap();
+    let db_id: AssetId = "0193a100-3333-7000-8000-000000000002".parse().unwrap();
+
+    let npak_bytes = encode_npak(&[
+        NpakInput::new(
+            clip_id,
+            NpakEntryKind::SkeletalClip,
+            &pclip_bytes,
+            NpakCompression::Lz4,
+        ),
+        NpakInput::new(
+            db_id,
+            NpakEntryKind::PoseDatabase,
+            &pdb0_bytes,
+            NpakCompression::Lz4,
+        ),
+    ])
+    .unwrap();
+    let archive =
+        RuntimeAssetSource::from_npak_archive(NpakArchive::from_bytes(npak_bytes).unwrap().into());
+
+    // Direct prepare_asset verification for both loaders + wrong-kind rejection.
+    let prepared_clip = prepare_asset(&archive, clip_id, &SkeletalClipLoader).unwrap();
+    assert_eq!(prepared_clip.value().as_bytes(), pclip_bytes.as_slice());
+    let prepared_db = prepare_asset(&archive, db_id, &PoseDatabaseLoader).unwrap();
+    assert_eq!(prepared_db.value().as_bytes(), pdb0_bytes.as_slice());
+
+    let wrong_source = RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        MemoryAssetSource::new(),
+        [(clip_id, NpakEntryKind::Raw), (db_id, NpakEntryKind::Raw)],
+    );
+    assert!(matches!(
+        prepare_asset(&wrong_source, clip_id, &SkeletalClipLoader),
+        Err(AssetLoadError::WrongKind {
+            expected: NpakEntryKind::SkeletalClip,
+            actual: NpakEntryKind::Raw,
+            ..
+        })
+    ));
+    assert!(matches!(
+        prepare_asset(&wrong_source, db_id, &PoseDatabaseLoader),
+        Err(AssetLoadError::WrongKind {
+            expected: NpakEntryKind::PoseDatabase,
+            actual: NpakEntryKind::Raw,
+            ..
+        })
+    ));
+
+    // Full App + AnimationPlugin + AssetServer cooked load verification!
+    let mut app = build_app();
+    app.set_asset_source(archive).unwrap();
+    let (clip_handle, db_handle) = {
+        let mut server = app.world_mut().unwrap().resource_mut::<AssetServer>();
+        (
+            server.load_id::<SkeletalClipAsset>(clip_id).unwrap(),
+            server.load_id::<PoseDatabaseAsset>(db_id).unwrap(),
+        )
+    };
+    app.update_with_delta(STEP).unwrap();
+    let loaded_clip = app
+        .world()
+        .resource::<Assets<SkeletalClipAsset>>()
+        .get(clip_handle)
+        .expect(
+            "SkeletalClipLoader should load cooked NpakEntryKind::SkeletalClip via AssetServer",
+        );
+    assert_eq!(loaded_clip.as_bytes(), pclip_bytes.as_slice());
+    let loaded_db = app
+        .world()
+        .resource::<Assets<PoseDatabaseAsset>>()
+        .get(db_handle)
+        .expect(
+            "PoseDatabaseLoader should load cooked NpakEntryKind::PoseDatabase via AssetServer",
+        );
+    assert_eq!(loaded_db.as_bytes(), pdb0_bytes.as_slice());
+}
