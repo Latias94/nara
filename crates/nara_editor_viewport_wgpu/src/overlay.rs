@@ -205,7 +205,9 @@ impl PreviewScene {
         let candidates = if interactive {
             self.visible_3d()
                 .filter(|(id, _, _)| request.selection.selectable(*id))
-                .filter_map(|(id, marker, world)| self.pick_candidate(id, marker, world))
+                .filter_map(|(id, marker, world)| {
+                    self.pick_candidate(id, marker, world, request.camera)
+                })
                 .collect()
         } else {
             Vec::new()
@@ -348,6 +350,21 @@ impl PreviewScene {
             let bounds = marker.bounds;
             let is_selected = self.selected_3d(id);
             let selected_stroke = OverlayStroke::new(Color::rgb(1.0, 0.58, 0.12), 1.25);
+            if marker.sprite
+                && is_selected
+                && let Some(quad) = self.sprite_quad(id, world, snapshot.camera)
+            {
+                let (c, r, u) = (quad.center, quad.right_half, quad.up_half);
+                let corners = [c - r - u, c + r - u, c + r + u, c - r + u];
+                for i in 0..4 {
+                    frame.primitives.push(OverlayPrimitive3d::Line {
+                        from: corners[i],
+                        to: corners[(i + 1) % 4],
+                        stroke: selected_stroke,
+                        depth: DepthMode3d::DepthTested,
+                    });
+                }
+            }
             if marker.camera {
                 let stroke = if is_selected {
                     selected_stroke

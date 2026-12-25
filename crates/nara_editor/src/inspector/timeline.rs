@@ -10,6 +10,7 @@ pub(super) struct Transport {
     pub(super) playing: bool,
     looping: bool,
     ping_pong: bool,
+    flipbook_mode: Option<nara_sprite_anim::PlaybackMode>,
     returning: bool,
     cancelled: bool,
     binding: Option<EntityUuid>,
@@ -242,6 +243,25 @@ impl InspectorPanel {
         ))
     }
 
+    pub fn flipbook_preview(
+        &self,
+        ws: &Workspace,
+    ) -> Option<(EntityUuid, &nara_sprite_anim::Clip, std::time::Duration)> {
+        if self.transport.cancelled
+            || self.flipbook.selection != ws.selected_asset
+            || ws.session().gesture_active()
+        {
+            return None;
+        }
+        let clip = self.flipbook.editor.as_ref()?.selected_clip()?;
+        // The timeline cursor already reflects the return leg and can sit at the exact end.
+        let time = std::time::Duration::from_secs_f64(self.transport.cursor / 1000.).min(
+            clip.duration()
+                .saturating_sub(std::time::Duration::from_nanos(1)),
+        );
+        Some((self.transport.binding?, clip, time))
+    }
+
     pub(crate) fn timeline_playing(&self) -> bool {
         self.transport.playing
     }
@@ -370,6 +390,36 @@ impl InspectorPanel {
         } else if let Some(editor) = &self.flipbook.editor
             && let Some(clip) = editor.selected_clip_name()
         {
+            let active = ws.session().selection().active();
+            t.binding = ws
+                .selected_asset
+                .as_ref()
+                .and_then(|path| ws.project.asset_reference(path))
+                .and_then(|asset| {
+                    ws.session()
+                        .preview_scene()
+                        .entities
+                        .iter()
+                        .filter_map(|row| {
+                            use nara_scene::components::{Sprite3dSource, SpriteAnimatorSource};
+                            let sprite = row.typed::<Sprite3dSource>().ok().flatten();
+                            let animator = row.typed::<SpriteAnimatorSource>().ok().flatten();
+                            let matches = animator.as_ref().is_some_and(|a| a.set == asset.id)
+                                || sprite
+                                    .as_ref()
+                                    .is_some_and(|s| s.flipbook == Some(asset.id));
+                            matches.then_some((row.id, sprite.is_some()))
+                        })
+                        .max_by_key(|(id, spatial)| (*spatial, Some(*id) == active))
+                        .map(|(id, _)| id)
+                });
+            let mode = editor.selected_clip().map(nara_sprite_anim::Clip::mode);
+            if t.flipbook_mode != mode {
+                t.flipbook_mode = mode;
+                t.looping = mode != Some(nara_sprite_anim::PlaybackMode::Once);
+                t.returning = false;
+            }
+            t.ping_pong = mode == Some(nara_sprite_anim::PlaybackMode::PingPong);
             name = clip.to_owned();
             t.duration = editor.clip_duration_ms(clip).unwrap_or_default() as f64;
             t.cursor = t.cursor.min(t.duration);
@@ -832,6 +882,71 @@ fn property_frame_commands_keep_partial_last_frames_and_short_clips() {
             }
         }
     }
+}
+
+#[test]
+fn flipbook_binds_the_spatial_actor_and_previews_unsaved_playback_modes() {
+    use nara_scene::components::{Sprite3dSource, SpriteAnimatorSource};
+    use nara_sprite_anim::PlaybackMode;
+    let (_tmp, mut ws) = crate::workspace::fixture();
+    let path = VfsPath::new("courier.flipbook.ron").unwrap();
+    let set = ws.project.asset_reference(&path).unwrap().id;
+    ws.selected_asset = Some(path);
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed_timeline(&mut store);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    let (courier, _, _) = panel.flipbook_preview(&ws).unwrap();
+    let actor = ws
+        .session()
+        .preview_scene()
+        .entities
+        .iter()
+        .find(|row| row.typed::<SpriteAnimatorSource>().unwrap().is_none())
+        .unwrap()
+        .id;
+    let mut row = nara_scene::authoring::SceneEntity::new(actor, "Actor");
+    row.set(&Sprite3dSource {
+        flipbook: Some(set),
+        flipbook_clip: Some("idle".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let (component, value) = row.components.into_iter().next().unwrap();
+    assert!(ws.apply(EditorCommand::SetComponent {
+        entities: vec![actor],
+        component,
+        value
+    }));
+    ws.select([courier]);
+    for (mode, looping, ping_pong) in [
+        (PlaybackMode::Once, false, false),
+        (PlaybackMode::PingPong, true, true),
+        (PlaybackMode::Loop, true, false),
+    ] {
+        panel
+            .flipbook
+            .editor
+            .as_mut()
+            .unwrap()
+            .apply(FlipbookCommand::SetPlaybackMode {
+                clip: "idle".into(),
+                mode,
+            })
+            .unwrap();
+        panel.sync_timeline(&mut store, &ws, 0., true);
+        let (target, clip, _) = panel.flipbook_preview(&ws).unwrap();
+        assert_eq!((target, clip.mode()), (actor, mode));
+        assert_eq!(
+            (panel.transport.looping, panel.transport.ping_pong),
+            (looping, ping_pong)
+        );
+    }
+    panel.timeline_command("loop", &mut store, &mut ws);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    assert!(!panel.transport.looping);
+    panel.timeline_command("cancel", &mut store, &mut ws);
+    assert!(panel.flipbook_preview(&ws).is_none());
 }
 
 #[test]

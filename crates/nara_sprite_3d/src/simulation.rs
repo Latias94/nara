@@ -29,6 +29,7 @@ impl Plugin for Sprite3dSimulationPlugin {
         &D
     }
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        crate::authored::install(app)?;
         app.init_resource::<Sprite3dPickSnapshot>()?.add_systems(
             CoreStage::PostUpdate,
             publish.in_set(SpatialConsumerSet::Vfx),
@@ -65,6 +66,25 @@ fn color(value: Color, default: Color) -> Color {
     )
 }
 impl Sprite3d {
+    /// Resolves the same camera-facing card, atlas region and alpha threshold used for rendering.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_quad(
+        &self,
+        entity: Entity,
+        transform: &GlobalTransform,
+        toward_view: Vec3,
+        directions: Option<&Sprite3dDirectionalSet>,
+        frame: Option<&SpriteFrameState>,
+        render_layers: RenderLayers,
+        image: Option<Arc<ImageAsset>>,
+    ) -> Option<Sprite3dPickQuad> {
+        let sprite = self.sanitized();
+        sprite
+            .resolve(transform, toward_view, directions, frame)
+            .quad(entity, &sprite, render_layers, image)
+    }
+
     // Both extraction paths resolve geometry, thresholds and sort order from this copy.
     pub(crate) fn sanitized(&self) -> Self {
         let mut s = self.clone();
@@ -179,7 +199,6 @@ fn publish(
                 let transform = poses.as_ref().map_or(*global, |p| {
                     GlobalTransform::from_affine(p.resolve(entity, global))
                 });
-                let sprite = sprite.sanitized();
                 let image = sprite.image.inline_asset().cloned().or_else(|| {
                     AssetResolver::resolve_from(
                         Some(&sprite.image),
@@ -191,19 +210,15 @@ fn publish(
                     .cloned()
                     .map(Arc::new)
                 });
-                sprite
-                    .resolve(
-                        &transform,
-                        transform.rotation() * Vec3::Z,
-                        directions,
-                        frame,
-                    )
-                    .quad(
-                        entity,
-                        &sprite,
-                        layers.copied().unwrap_or(sprite.render_layers),
-                        image,
-                    )
+                sprite.pick_quad(
+                    entity,
+                    &transform,
+                    transform.rotation() * Vec3::Z,
+                    directions,
+                    frame,
+                    layers.copied().unwrap_or(sprite.render_layers),
+                    image,
+                )
             },
         )
         .collect();

@@ -21,7 +21,10 @@ use nara_render_2d::material::{Material2dAsset, ShaderMaterial2d};
 use nara_render_data::{LightSurface2d, LocalLightOptics2d};
 use nara_scene::authoring::{SceneDocument, SpriteSource};
 use nara_scene::components::{Mesh3d, ModelScene3dSource, SkyboxSource, StandardMaterial};
-use nara_scene::components::{SceneAssetLinks, TilemapSource};
+use nara_scene::components::{
+    SceneAssetLinks, Sprite3dSource, SpriteAnimatorSource, TilemapSource,
+};
+use nara_sprite_anim::{MAX_SPRITE_ANIMATION_SOURCE_BYTES, SpriteAnimationSet};
 
 use super::{
     PreviewError, ViewportImageDecodeError, ViewportKtx2DecodeError, ViewportMaterialError,
@@ -98,6 +101,7 @@ pub struct PreviewAssets {
     pub(super) errors: std::collections::BTreeMap<AssetProductRef, Arc<PreviewError>>,
     pub(super) tilemap_errors: std::collections::BTreeMap<EntityUuid, Arc<PreviewError>>,
     pub(crate) root: Option<PathBuf>,
+    pub(crate) flipbooks: HashMap<AssetId, SpriteAnimationSet>,
     pub(crate) tilesets: HashMap<AssetId, TileSetAsset>,
     pub(crate) images: HashMap<AssetId, ImageAsset>,
     pub(crate) materials: HashMap<AssetId, PreparedMaterial>,
@@ -238,7 +242,16 @@ impl PreviewAssets {
         let mut strict = std::collections::BTreeSet::new();
         let mut skies = std::collections::BTreeSet::new();
         let mut maps = Vec::new();
+        let mut flipbooks = std::collections::BTreeSet::new();
         for row in &document.entities {
+            if let Some(sprite) = typed::<Sprite3dSource>(row)? {
+                image_products.extend(sprite.image);
+                image_products.extend(sprite.normal_map);
+                flipbooks.extend(sprite.flipbook);
+            }
+            if let Some(animator) = typed::<SpriteAnimatorSource>(row)? {
+                flipbooks.insert(animator.set);
+            }
             if let Some(sprite) = typed::<SpriteSource>(row)? {
                 strict.extend(sprite.image);
                 if let Some(key) = sprite.normal_map {
@@ -258,6 +271,21 @@ impl PreviewAssets {
             }
             if let Some(map) = typed::<TilemapSource>(row)? {
                 maps.push((row, map));
+            }
+        }
+        for id in flipbooks {
+            match read_flipbook(source, database, id) {
+                Ok(set) => {
+                    assets.flipbooks.insert(id, set);
+                }
+                Err(error) => {
+                    assets
+                        .errors
+                        .insert(AssetProductRef::primary(id), Arc::new(error));
+                    if same_root && let Some(last) = previous.flipbooks.get(&id) {
+                        assets.flipbooks.insert(id, last.clone());
+                    }
+                }
             }
         }
         for id in strict {
@@ -502,6 +530,7 @@ impl PreviewAssets {
     /// Compares rendered inputs. A source move with identical content does not require a draw.
     pub fn same_content(&self, other: &Self) -> bool {
         self.root == other.root
+            && self.flipbooks == other.flipbooks
             && self.surfaces.same_content(&other.surfaces)
             && self.models.len() == other.models.len()
             && self.models.iter().all(|(key, model)| {
@@ -684,6 +713,34 @@ fn material_path<'a>(
         .filter(|record| matches!(record.source_kind(), AssetSourceKind::Other(kind) if kind == importer))
         .map(AssetRecord::path)
         .ok_or(PreviewError::MaterialSource { id, importer })
+}
+
+fn read_flipbook(
+    source: &DirAssetSource,
+    database: &ProjectAssetDatabase,
+    id: AssetId,
+) -> Result<SpriteAnimationSet, PreviewError> {
+    let importer = nara_asset::SPRITE_ANIMATION_IMPORTER;
+    let path = database
+        .record_for_stable_id(id)
+        .filter(|record| {
+            record
+                .meta()
+                .is_some_and(|meta| meta.importer() == importer)
+        })
+        .map(AssetRecord::path)
+        .ok_or(PreviewError::MaterialSource { id, importer })?;
+    let read_error = |source| PreviewError::ReadMaterial {
+        path: path.to_string(),
+        source,
+    };
+    let bytes = read_bytes(
+        source,
+        path,
+        MAX_SPRITE_ANIMATION_SOURCE_BYTES as u64,
+        read_error,
+    )?;
+    SpriteAnimationSet::from_ron_bytes(&bytes).map_err(|error| read_error(io::Error::other(error)))
 }
 
 fn read_image_record(

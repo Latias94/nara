@@ -28,7 +28,11 @@ mod shader {
 }
 
 #[cfg(feature = "runtime")]
+mod authored;
+#[cfg(feature = "runtime")]
 mod components;
+#[cfg(feature = "runtime")]
+pub use authored::*;
 #[cfg(feature = "runtime")]
 mod geometry;
 #[cfg(feature = "runtime")]
@@ -48,7 +52,7 @@ pub use gpu::{
 pub mod prelude {
     #[cfg(feature = "wgpu")]
     pub use crate::{Sprite3dRenderPlugin, install_sprite_3d_features};
-    pub use crate::{Sprite3dSimulationPlugin, components::*};
+    pub use crate::{Sprite3dSimulationPlugin, authored::*, components::*};
 }
 
 #[cfg(all(test, feature = "runtime"))]

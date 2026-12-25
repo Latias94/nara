@@ -15,7 +15,7 @@ use fret_render::{AlphaMode, ColorTransfer, TextureId};
 use fret_wgpu::{ExternalTextureDesc, TextureSamplerDesc};
 use nara_core::{AssetId, vfs::VfsPath};
 use nara_editor_core::{AssetThumbnail, AssetThumbnailCache, DocumentStamp, EditorProject};
-use nara_scene::components::{SpriteAnimatorSource, SpriteSource};
+use nara_scene::components::{Sprite3dSource, SpriteAnimatorSource, SpriteSource};
 
 use super::{AssetsPanel, Workspace};
 use crate::workspace::jobs::WakeCallback;
@@ -71,12 +71,29 @@ impl Thumbnails {
         let mut atlases = HashMap::new();
         // Flipbooks store UVs. The paired sprite on the same entity owns the atlas.
         for row in &ws.session().preview_scene().entities {
-            if let Ok(Some(animator)) = row.typed::<SpriteAnimatorSource>()
-                && let Ok(Some(sprite)) = row.typed::<SpriteSource>()
-                && let Some(path) = sprite.image.and_then(|id| ws.project.asset_hint(id))
-                && nara_editor_viewport_wgpu::assets::supports_image(path.as_str())
-            {
-                atlases.entry(animator.set).or_insert(path);
+            let animator = row
+                .typed::<SpriteAnimatorSource>()
+                .ok()
+                .flatten()
+                .map(|a| a.set);
+            let mut pair = |set: Option<AssetId>, image: Option<AssetId>| {
+                if let Some(set) = set
+                    && let Some(path) = image.and_then(|id| ws.project.asset_hint(id))
+                    && nara_editor_viewport_wgpu::assets::supports_image(path.as_str())
+                {
+                    atlases.entry(set).or_insert(path);
+                }
+            };
+            if let Ok(Some(sprite)) = row.typed::<SpriteSource>() {
+                pair(animator, sprite.image);
+            }
+            if let Ok(Some(sprite)) = row.typed::<Sprite3dSource>() {
+                let image = sprite
+                    .image
+                    .filter(|key| key.is_primary())
+                    .map(|key| key.source_id());
+                pair(sprite.flipbook, image);
+                pair(animator, image);
             }
         }
         let changed = self.atlases != atlases;

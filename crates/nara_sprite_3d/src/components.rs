@@ -68,8 +68,7 @@ impl Default for Sprite3dOccludedSilhouette {
 }
 
 /// Alpha-tested sprite in world space. Size and pivot describe the untrimmed canvas.
-/// Wave 100D supports runtime and procedural sprites, GPU rendering and picking.
-/// Cooked `.scene.ron` authoring via `Sprite3dSource` is scheduled for Wave 102B.
+/// Authored scenes supply this component through [`crate::Sprite3dSource`].
 #[derive(Component, Clone, Debug)]
 #[require(Transform)]
 pub struct Sprite3d {

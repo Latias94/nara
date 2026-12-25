@@ -80,7 +80,9 @@ pub(super) struct ShadedScene {
     missing_skies: HashMap<EntityUuid, AssetProductRef>,
     proxied: BTreeMap<EntityUuid, String>,
     scratch: HashSet<EntityUuid>,
-    surfaces: Surfaces,
+    pub(super) surfaces: Surfaces,
+    flipbooks: HashMap<AssetId, SpriteAnimationSet>,
+    pub(super) animated: HashMap<EntityUuid, Entity>,
     cube: Mesh3d,
     clay: StandardMaterial,
 }
@@ -177,6 +179,8 @@ impl ShadedScene {
             proxied: BTreeMap::new(),
             scratch: HashSet::new(),
             surfaces: Surfaces::default(),
+            flipbooks: HashMap::new(),
+            animated: HashMap::new(),
             cube: Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE)?),
             clay: StandardMaterial::matte(Color::rgb(0.48, 0.53, 0.61), 0.72),
         };
@@ -204,11 +208,13 @@ impl ShadedScene {
 
     pub fn models_changed(&self, assets: Option<&PreviewAssets>) -> bool {
         let Some(assets) = assets else {
-            return !self.models.is_empty()
+            return !self.flipbooks.is_empty()
+                || !self.models.is_empty()
                 || !self.surfaces.materials.is_empty()
                 || !self.surfaces.images.is_empty();
         };
-        !self.surfaces.same_content(&assets.surfaces)
+        self.flipbooks != assets.flipbooks
+            || !self.surfaces.same_content(&assets.surfaces)
             || self.models.len() != assets.models.len()
             || self.models.iter().any(|(key, old)| {
                 assets
@@ -231,6 +237,22 @@ impl ShadedScene {
         let mut server = world.resource::<AssetServer>().clone();
         let empty = PreviewAssets::default();
         let next = assets.unwrap_or(&empty);
+        for (&id, set) in &next.flipbooks {
+            if self.flipbooks.get(&id) != Some(set) {
+                batch.stage(
+                    server.reserve_product::<SpriteAnimationSet>(AssetProductRef::primary(id))?,
+                    Some(set.clone()),
+                );
+            }
+        }
+        for &id in self.flipbooks.keys() {
+            if !next.flipbooks.contains_key(&id)
+                && let Some(handle) =
+                    server.get_product_handle::<SpriteAnimationSet>(AssetProductRef::primary(id))
+            {
+                batch.stage(handle, None);
+            }
+        }
         let changed = |key: &AssetProductRef| !self.surfaces.unchanged(&next.surfaces, key);
         stage_products(
             &mut server,
@@ -268,6 +290,7 @@ impl ShadedScene {
     }
 
     pub fn adopt_products(&mut self, assets: Option<&PreviewAssets>) {
+        self.flipbooks = assets.map(|a| a.flipbooks.clone()).unwrap_or_default();
         self.models = assets.map(|a| a.models.clone()).unwrap_or_default();
         self.surfaces = assets.map(|a| a.surfaces.clone()).unwrap_or_default();
     }
@@ -283,6 +306,21 @@ impl ShadedScene {
             let Some(marker) = row.bounds.as_mut() else {
                 continue;
             };
+            if let Some(sprite) = &row.sprite_3d {
+                marker.sprite = true;
+                let mirror = Vec2::new(
+                    if sprite.flip_x { -1. } else { 1. },
+                    if sprite.flip_y { -1. } else { 1. },
+                );
+                let center = (sprite.trim_offset * mirror
+                    - sprite.pivot.clamp(Vec2::splat(-0.5), Vec2::splat(0.5)))
+                    * sprite.size;
+                marker.bounds = Aabb3d::from_center_half_extents(
+                    center.extend(0.),
+                    (sprite.size * 0.5).extend(0.),
+                )
+                .ok_or(PreviewError::InvalidExtent)?;
+            }
             let model = row
                 .model
                 .as_ref()
@@ -312,6 +350,9 @@ impl ShadedScene {
                     continue;
                 }
             }
+            if marker.sprite {
+                continue;
+            }
             marker.empty |= marker.collider.is_none()
                 && row.model.is_none()
                 && row.mesh_3d.is_none()
@@ -336,6 +377,7 @@ impl ShadedScene {
 
     pub fn remove(&mut self, id: &EntityUuid) {
         self.markers.remove(id);
+        self.animated.remove(id);
         self.names.remove(id);
         self.cameras.remove(id);
         self.missing_models.remove(id);
@@ -362,6 +404,40 @@ impl ShadedScene {
         }
     }
 
+    fn apply_sprite(&mut self, world: &mut World, entity: Entity, row: &SceneRow) {
+        let mut object = world.entity_mut(entity);
+        let Some(source) = &row.sprite_3d else {
+            object.remove::<(Sprite3d, SpriteAnimator, SpriteFrameState)>();
+            return;
+        };
+        object.insert(Sprite3d::from(source));
+        let binding = row
+            .sprite_animator
+            .as_ref()
+            .map(|a| (a.set, a.clip.as_str()))
+            .or_else(|| Some((source.flipbook?, source.resolved_flipbook_clip()?)));
+        if let Some((id, clip)) = binding
+            && self
+                .flipbooks
+                .get(&id)
+                .is_some_and(|set| set.get(clip).is_some())
+            && let Some(handle) = object
+                .world()
+                .resource::<AssetServer>()
+                .get_product_handle(AssetProductRef::primary(id))
+        {
+            self.animated.insert(row.id, entity);
+            if object
+                .get::<SpriteAnimator>()
+                .is_none_or(|a| a.set() != handle || a.clip() != clip)
+            {
+                object.insert(SpriteAnimator::new(handle, clip));
+            }
+        } else {
+            object.remove::<(SpriteAnimator, SpriteFrameState)>();
+        }
+    }
+
     pub fn apply(
         &mut self,
         world: &mut World,
@@ -372,6 +448,7 @@ impl ShadedScene {
         self.remove(&row.id);
         self.names.insert(row.id, row.name.clone());
         self.sync_camera(row);
+        self.apply_sprite(world, entity, row);
         let mut object = world.entity_mut(entity);
         set_optional(&mut object, row.directional);
         set_optional(&mut object, row.point);
@@ -511,7 +588,7 @@ impl ShadedScene {
             object.insert((shape, mesh, self.clay.clone()));
             self.proxied
                 .insert(row.id, proxy_reason(row, marker).to_owned());
-        } else if model.is_some() || marker.empty {
+        } else if model.is_some() || marker.empty || marker.sprite {
             object.remove::<(Proxy, Mesh3d, StandardMaterial)>();
         } else {
             self.proxied
