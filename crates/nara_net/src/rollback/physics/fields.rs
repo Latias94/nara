@@ -93,14 +93,7 @@ field!(
         o.f32(x);
     }
 );
-field!(
-    nara_core::Quat,
-    v,
-    o,
-    for x in v.to_array() {
-        o.f32(x);
-    }
-);
+field!(nara_core::Quat, v, o, o.quat(v.to_array()));
 impl<T: Field> Field for Option<T> {
     fn write(&self, out: &mut FixedBytes<'_>) {
         out.option(self.as_ref(), |o, v| v.write(o));
@@ -652,3 +645,16 @@ mod spatial {
     });
 }
 field!(u16, v, o, o.u64((*v).into()));
+
+#[test]
+fn quaternion_fields_share_digest_bytes_for_opposite_signs() {
+    use nara_core::Quat;
+    let encode = |q: Quat| {
+        let mut bytes = FixedBytes::new(&|_| None);
+        q.write(&mut bytes);
+        bytes.try_finish().unwrap()
+    };
+    let q = Quat::from_xyzw(-0.6, 0.0, 0.8, -0.0);
+    assert_eq!(encode(q), encode(-q));
+    assert_ne!(encode(q), encode(Quat::IDENTITY));
+}

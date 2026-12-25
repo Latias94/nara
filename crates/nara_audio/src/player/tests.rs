@@ -673,3 +673,45 @@ fn restoring_identical_nan_audio_settings_preserves_the_player_tick() {
     app.restore_fixed_timeline(&saved).unwrap();
     assert_eq!(tick(app.world()), before);
 }
+
+#[test]
+fn changed_playback_seeks_the_same_physical_voice_after_rollback() {
+    let mut app = nara_app::App::new();
+    app.add_plugin(crate::AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = allocate_anonymous_handle().unwrap();
+    world
+        .resource_mut::<Assets<AudioClip>>()
+        .insert(clip, impulse());
+    let entity = world
+        .spawn(
+            AudioPlayer::new(clip)
+                .with_looping(true)
+                .with_virtualization(VoiceVirtualization::Virtualize),
+        )
+        .id();
+    let step = Duration::from_micros(100);
+    app.step_fixed(step).unwrap();
+    let playback = app.world().get::<AudioPlayback>(entity).unwrap();
+    let voice = playback.voice.clone().unwrap();
+    let before = playback.position();
+    let saved = app.capture_fixed_timeline().unwrap();
+    app.step_fixed_simulation(step).unwrap();
+    assert_ne!(
+        app.world().get::<AudioPlayback>(entity).unwrap().position(),
+        before
+    );
+    app.restore_fixed_timeline(&saved).unwrap();
+    let playback = app.world().get::<AudioPlayback>(entity).unwrap();
+    assert_eq!(playback.position(), before);
+    assert!(playback.residency == Residency::Physical);
+    assert!(playback.resync);
+    assert!(voice.ptr_eq(playback.voice.as_ref().unwrap()));
+    app.world_mut()
+        .unwrap()
+        .run_system_once(reconcile_audio_voices)
+        .unwrap();
+    let playback = app.world().get::<AudioPlayback>(entity).unwrap();
+    assert!(!playback.resync);
+    assert!(voice.ptr_eq(playback.voice.as_ref().unwrap()));
+}

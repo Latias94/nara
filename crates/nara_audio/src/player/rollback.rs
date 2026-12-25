@@ -326,7 +326,20 @@ impl Inputs {
                 {
                     let mut value = saved.snapshot();
                     value.resync = true;
-                    row.insert(value);
+                    if let Some(mut live) = row.get_mut::<AudioPlayback>() {
+                        // A seek cannot change the clip or reroute the existing voice.
+                        if let (Some(current), Some(target)) = (&live.transport, &saved.transport)
+                            && current.bus == target.bus
+                            && current.clip.same_content(&target.clip)
+                        {
+                            value.voice = live.voice.take();
+                            value.residency = live.residency;
+                        }
+                        value.sends = live.sends;
+                        *live = value;
+                    } else {
+                        row.insert(value);
+                    }
                 }
                 (None, FixedRestorePhase::Prune) => {
                     row.remove::<AudioPlayback>();
@@ -354,14 +367,7 @@ fn encode_pose(world: &World, e: Entity, out: &mut FixedBytes<'_>) {
     });
     out.option(world.get::<Transform>(e), |out, v| {
         out.floats(v.translation.to_array());
-        let rotation = v.rotation;
-        if !rotation.is_finite() {
-            out.fail(nara_app::FixedDigestError::NonFinite);
-            return;
-        }
-        let [x, y, z, w] = rotation.to_array();
-        let flip = w < 0.0 || w == 0.0 && (x < 0.0 || x == 0.0 && (y < 0.0 || y == 0.0 && z < 0.0));
-        out.floats((if flip { -rotation } else { rotation }).to_array());
+        out.quat(v.rotation.to_array());
         out.floats(v.scale.to_array());
     });
     out.option(world.get::<GlobalTransform>(e), |out, v| {

@@ -950,6 +950,10 @@ mod native {
     fn portable_app_names_select_a_validated_desktop_directory() {
         let config = SaveManagerConfig::<Progress>::for_app("My-Game", "slot1").unwrap();
         assert_eq!(config.namespace(), "my-game");
+        assert!(matches!(
+            DesktopSaveSlot::new(config.clone().with_role("../invalid")),
+            Err(SaveError::InvalidSlot(_))
+        ));
         assert_eq!(config.slot.as_str(), "slot1");
         let store = SaveStore::for_app(config.namespace()).unwrap();
         assert!(

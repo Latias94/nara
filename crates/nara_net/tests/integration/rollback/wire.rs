@@ -314,3 +314,62 @@ fn delayed_inputs_start_after_neutral_prefix_and_confirm_across_window_wrap() {
         }
     }
 }
+
+#[test]
+fn rollback_splits_at_frame_boundaries_and_retries_after_a_budget_error() {
+    use nara_net::transport::{NetTransport, TransportPacket};
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct Link {
+        limit: usize,
+        incoming: VecDeque<TransportPacket>,
+        sent: VecDeque<TransportPacket>,
+    }
+    impl NetTransport for Link {
+        fn max_packet_bytes(&self) -> usize {
+            self.limit
+        }
+        fn send(&mut self, packet: TransportPacket) -> Result<(), NetError> {
+            assert!(packet.bytes.len() <= self.limit);
+            self.sent.push_back(packet);
+            Ok(())
+        }
+        fn recv(&mut self) -> Option<TransportPacket> {
+            self.incoming.pop_front()
+        }
+    }
+    let (mut left, mut right) = (peer(LOCAL), peer(REMOTE));
+    let mut link = Link {
+        limit: 1200,
+        ..Default::default()
+    };
+    left.submit(held(LOCAL, "move")).unwrap();
+    left.poll(&mut link).unwrap();
+    let first = link.sent.pop_front().unwrap();
+    let size = first.bytes.len();
+    left.advance().unwrap();
+    left.submit(held(LOCAL, "move")).unwrap();
+    link.limit = size - 1;
+    assert!(
+        matches!(left.poll(&mut link), Err(NetError::BudgetExceeded { actual, limit, .. })
+        if actual == size && limit == size - 1)
+    );
+    assert!(link.sent.is_empty());
+    link.limit = size;
+    left.poll(&mut link).unwrap();
+    assert_eq!(link.sent.len(), 2);
+    assert_eq!(link.sent[0], first);
+    let mut other = Link {
+        limit: 1200,
+        incoming: link.sent,
+        ..Default::default()
+    };
+    right.poll(&mut other).unwrap();
+    link.incoming = other.sent;
+    link.sent = VecDeque::new();
+    left.poll(&mut link).unwrap();
+    assert_eq!(left.acknowledged_through(), NetTick(2));
+    assert_eq!(link.sent.len(), 1);
+    assert!(link.sent[0].bytes.len() < size);
+}
