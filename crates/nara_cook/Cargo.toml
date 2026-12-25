@@ -86,7 +86,6 @@ nara_asset = { workspace = true, features = ["hot-reload"] }
 nara_audio = { workspace = true, features = ["scene-runtime"] }
 nara_content = { workspace = true, features = ["runtime"] }
 nara_ecs.workspace = true
-nara_physics3d.workspace = true
 nara_reflect = { workspace = true, features = ["runtime"] }
 nara_render_2d = { workspace = true, features = ["runtime"] }
 nara_render_frame = { workspace = true, features = ["runtime"] }

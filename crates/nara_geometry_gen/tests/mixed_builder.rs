@@ -1,7 +1,8 @@
-use nara_asset_formats::model::MeshAuxVertex;
-use nara_core::{Affine3A, Mat4, Vec2, Vec3};
+use nara_asset_formats::model::{MeshAsset, MeshAttributes, MeshAuxVertex};
+use nara_core::{Affine3A, Mat4, Vec2, Vec3, Vec4};
 use nara_geometry_gen::{
-    MeshBuilder3d, NormalWeighting3d, UvProjection, deform_positions, quad, uv_project,
+    MeshBuilder3d, NormalWeighting3d, UvProjection, deform_positions, parametric_grid, quad,
+    uv_project,
 };
 
 fn labeled_quad(group: u32) -> MeshBuilder3d {
@@ -94,4 +95,123 @@ fn mirrored_uv_splits_copy_sparse_rows_and_weld_checks_them() {
         );
         assert_eq!(mesh.aux().unwrap()[i].cluster_id, if i < 6 { 4 } else { 5 });
     }
+}
+
+#[test]
+fn custom_imported_tangents_survive_procedural_append_push_and_weld() {
+    let custom = Vec4::new(0.0, 1.0, 0.0, -1.0);
+    let imported = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        vec![0, 1, 2],
+        MeshAttributes {
+            normals: Some(vec![Vec3::Z; 3]),
+            tex_coords_0: Some(vec![Vec2::ZERO, Vec2::X, Vec2::Y]),
+            tangents: Some(vec![custom; 3]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut builder = MeshBuilder3d::from_mesh(&imported).unwrap();
+    builder
+        .push_grid(1, 1, |x, y| {
+            let uv = Vec2::new(x as f32, y as f32);
+            (uv.extend(2.0), Vec3::Z, uv)
+        })
+        .unwrap();
+    let a = builder
+        .push_vertex(Vec3::new(0.0, 0.0, 4.0), Vec3::Z, Vec2::ZERO, None)
+        .unwrap();
+    let b = builder
+        .push_vertex(Vec3::new(1.0, 0.0, 4.0), Vec3::Z, Vec2::X, None)
+        .unwrap();
+    let c = builder
+        .push_vertex(Vec3::new(0.0, 1.0, 4.0), Vec3::Z, Vec2::Y, None)
+        .unwrap();
+    builder.push_triangle(a, b, c).unwrap();
+    // Welding with an overlapping procedural triangle at z=0 must NOT merge custom-tangent vertices
+    // with newly pushed vertices whose tangent differs or is pending.
+    let d = builder
+        .push_vertex(Vec3::ZERO, Vec3::Z, Vec2::ZERO, None)
+        .unwrap();
+    let e = builder
+        .push_vertex(Vec3::X, Vec3::Z, Vec2::X, None)
+        .unwrap();
+    let f = builder
+        .push_vertex(Vec3::Y, Vec3::Z, Vec2::Y, None)
+        .unwrap();
+    builder.push_triangle(d, e, f).unwrap();
+    assert_eq!(builder.weld_vertices(0.001).unwrap(), 0);
+    let built = builder.build_with_material_groups().unwrap();
+    let tangents = built.mesh.attributes().tangents.as_ref().unwrap();
+    for &t in &tangents[..3] {
+        assert_eq!(t, custom);
+    }
+    for &t in &tangents[3..] {
+        assert!((t.truncate() - Vec3::X).length() < 1e-5);
+        assert_eq!(t.w, 1.0);
+    }
+}
+
+#[test]
+fn welding_duplicate_periodic_meshes_preserves_seam_tangents_idempotently() {
+    let sample = |u: f32, v: f32| {
+        let base = match (u * 4.0).round() as i32 % 4 {
+            0 => Vec3::X,
+            1 => Vec3::Y + Vec3::Z,
+            2 => Vec3::NEG_X,
+            _ => Vec3::NEG_Y + Vec3::Z,
+        };
+        base + Vec3::Z * v
+    };
+    let mut single = parametric_grid(4, 1, true, false, sample).unwrap();
+    single.recompute_tangents().unwrap();
+    let single_mesh = single.clone().build().unwrap();
+    let single_tangents = single_mesh.attributes().tangents.as_ref().unwrap();
+
+    let mut doubled = single.clone();
+    doubled.append_mesh(&single, Mat4::IDENTITY).unwrap();
+    assert!(doubled.weld_vertices(0.001).unwrap() > 0);
+    doubled.recompute_tangents().unwrap();
+    let doubled_mesh = doubled.build().unwrap();
+    let doubled_tangents = doubled_mesh.attributes().tangents.as_ref().unwrap();
+    assert_eq!(doubled_tangents.len(), single_tangents.len());
+    for (a, b) in single_tangents.iter().zip(doubled_tangents) {
+        assert!(
+            a.distance(*b) < 1e-5,
+            "seam tangent drifted: {a:?} vs {b:?}"
+        );
+    }
+}
+
+#[test]
+fn uneven_uv_density_uses_normalized_per_face_tangent_weighting() {
+    let mesh = MeshAsset::new(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        MeshAttributes {
+            normals: Some(vec![Vec3::Z; 4]),
+            tex_coords_0: Some(vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(0.0, 1.0),
+                Vec2::new(-0.01, -1.0),
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let built = MeshBuilder3d::from_mesh(&mesh).unwrap().build().unwrap();
+    let t0 = built.attributes().tangents.as_ref().unwrap()[0];
+    // Face 0 has normalized tangent (1,0,0), face 1 has normalized (1,-1,0)/sqrt(2);
+    // equal per-face normalization yields ~ -22.5 deg instead of being dominated (-44.7 deg) by 1/det.
+    let expected = (Vec3::X + Vec3::new(1.0, -1.0, 0.0).normalize()).normalize();
+    assert!(
+        t0.truncate().distance(expected) < 1e-4,
+        "expected {expected:?}, got {t0:?}"
+    );
 }

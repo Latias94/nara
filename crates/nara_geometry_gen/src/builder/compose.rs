@@ -1,4 +1,4 @@
-use super::{MeshBuilder3d, Vertex3d, budget, default_aux};
+use super::{MeshBuilder3d, Vertex3d, default_aux, index_budget};
 use crate::{GeometryGenError, Result};
 use nara_asset_formats::model::{Indices, MeshAsset, MeshAuxVertex, MeshTopology, SubMeshRange};
 use nara_core::{Affine3A, Vec2, Vec3, Vec4};
@@ -48,7 +48,7 @@ impl MeshBuilder3d {
             .draw_index_ranges()
             .try_fold(0usize, |sum, range| sum.checked_add(range.len()))
             .ok_or(GeometryGenError::IndexLimit)?;
-        budget(
+        index_budget(
             self.vertices.len().saturating_add(count),
             self.indices.len().saturating_add(drawn),
         )?;
@@ -83,11 +83,12 @@ impl MeshBuilder3d {
         if attributes.normals.is_none() {
             part.fill_missing_normals();
         } else {
-            part.tangents = attributes.tangents.clone();
+            part.tangents = attributes
+                .tangents
+                .as_ref()
+                .map(|rows| rows.iter().copied().map(Some).collect());
         }
-        if part.tangents.is_none() {
-            part.recompute_tangents()?;
-        }
+        part.ensure_tangents()?;
         self.merge(part, transform)
     }
 
@@ -152,9 +153,7 @@ impl MeshBuilder3d {
     /// Emits ascending material groups, preserving insertion order within each group.
     pub fn build_with_material_groups(mut self) -> Result<BuiltMesh3d> {
         self.validate_faces()?;
-        if self.tangents.is_none() {
-            self.recompute_tangents()?;
-        }
+        self.ensure_tangents()?;
         let mut material_groups = Vec::new();
         let mut ranges = Vec::new();
         // Most imports are already grouped. Only interleaved parts need a permutation.

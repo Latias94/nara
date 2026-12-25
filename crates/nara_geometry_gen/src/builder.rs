@@ -46,7 +46,7 @@ pub struct MeshBuilder3d {
     pub(crate) face_groups: Vec<u32>,
     pub(crate) uv1: Option<Vec<Option<Vec2>>>,
     pub(crate) aux: Option<Vec<Option<MeshAuxVertex>>>,
-    pub(crate) tangents: Option<Vec<Vec4>>,
+    pub(crate) tangents: Option<Vec<Option<Vec4>>>,
     // (representative, duplicate), ordered so a corner merges along U before V.
     pub(crate) seams: Vec<(u32, u32)>,
 }
@@ -54,6 +54,13 @@ pub struct MeshBuilder3d {
 pub(crate) fn budget(vertices: usize, indices: usize) -> Result<()> {
     if vertices > MAX_VERTICES || indices > MAX_INDICES {
         return Err(Invalid("mesh exceeds vertex or index budget"));
+    }
+    Ok(())
+}
+
+pub(crate) fn index_budget(vertices: usize, indices: usize) -> Result<()> {
+    if u32::try_from(vertices).is_err() || u32::try_from(indices).is_err() {
+        return Err(GeometryGenError::IndexLimit);
     }
     Ok(())
 }
@@ -140,7 +147,9 @@ impl MeshBuilder3d {
             uv,
             color,
         });
-        self.tangents = None;
+        if let Some(rows) = &mut self.tangents {
+            rows.push(None);
+        }
         if let Some(rows) = &mut self.uv1 {
             rows.push(None);
         }
@@ -164,7 +173,11 @@ impl MeshBuilder3d {
         }
         self.indices.extend_from_slice(indices);
         self.face_groups.resize(self.indices.len() / 3, 0);
-        self.tangents = None;
+        if let Some(rows) = &mut self.tangents {
+            for &i in indices {
+                rows[i as usize] = None;
+            }
+        }
         Ok(())
     }
 
@@ -202,10 +215,13 @@ impl MeshBuilder3d {
         self.extend(grid)
     }
 
-    fn extend(&mut self, other: Self) -> Result<()> {
+    fn extend(&mut self, mut other: Self) -> Result<()> {
         let base = self.vertices.len();
         let added = other.vertices.len();
-        budget(base + added, self.indices.len() + other.indices.len())?;
+        index_budget(
+            base.saturating_add(added),
+            self.indices.len().saturating_add(other.indices.len()),
+        )?;
         if base == 0 {
             *self = other;
             return Ok(());
@@ -213,19 +229,24 @@ impl MeshBuilder3d {
         if added == 0 {
             return Ok(());
         }
+        if self.tangents.is_some() && other.tangents.is_none() && !other.indices.is_empty() {
+            other.recompute_tangents()?;
+        } else if self.tangents.is_none() && other.tangents.is_some() && !self.indices.is_empty() {
+            self.recompute_tangents()?;
+        }
+        let base = self.vertices.len();
+        let added = other.vertices.len();
+        index_budget(
+            base.saturating_add(added),
+            self.indices.len().saturating_add(other.indices.len()),
+        )?;
         self.vertices.try_reserve(added)?;
         self.indices.try_reserve(other.indices.len())?;
         self.face_groups.try_reserve(other.face_groups.len())?;
         self.seams.try_reserve(other.seams.len())?;
         append_rows(&mut self.uv1, other.uv1, base, added);
         append_rows(&mut self.aux, other.aux, base, added);
-        self.tangents = match (self.tangents.take(), other.tangents) {
-            (Some(mut left), Some(right)) => {
-                left.extend(right);
-                Some(left)
-            }
-            _ => None,
-        };
+        append_rows(&mut self.tangents, other.tangents, base, added);
         let base = base as u32;
         self.seams
             .extend(other.seams.into_iter().map(|(i, j)| (i + base, j + base)));
@@ -273,12 +294,14 @@ impl MeshBuilder3d {
             self.reverse_triangles();
         }
         if let Some(tangents) = &mut self.tangents {
-            for (t, v) in tangents.iter_mut().zip(&self.vertices) {
-                let direction = wide
-                    .transform_vector3(t.truncate().as_dvec3())
-                    .normalize()
-                    .as_vec3();
-                *t = orthogonal(v.normal, direction).extend(t.w * det.signum() as f32);
+            for (slot, v) in tangents.iter_mut().zip(&self.vertices) {
+                if let Some(t) = slot {
+                    let direction = wide
+                        .transform_vector3(t.truncate().as_dvec3())
+                        .normalize()
+                        .as_vec3();
+                    *t = orthogonal(v.normal, direction).extend(t.w * det.signum() as f32);
+                }
             }
         }
         if let Some(rows) = &mut self.aux {
@@ -333,7 +356,7 @@ impl MeshBuilder3d {
     }
 
     pub fn recompute_flat_normals(&mut self) -> Result<()> {
-        budget(self.indices.len(), self.indices.len())?;
+        index_budget(self.indices.len(), self.indices.len())?;
         let mut vertices = Vec::with_capacity(self.indices.len());
         for tri in self.indices.as_chunks::<3>().0 {
             let corners = self.triangle(tri);
@@ -394,7 +417,7 @@ impl MeshBuilder3d {
             });
             indices.push(index);
         }
-        budget(sources.len(), indices.len())?;
+        index_budget(sources.len(), indices.len())?;
         let mut seams = Vec::new();
         for &(a, b) in &self.seams {
             for (&(_, key), &first) in copies.range((a, 0)..=(a, usize::MAX)) {
@@ -422,10 +445,26 @@ impl MeshBuilder3d {
         }
     }
 
-    /// Split mirrored charts before averaging derivatives. Collapsed UV charts
-    /// use a deterministic perpendicular basis. Failure preserves the mesh.
+    /// Split mirrored charts before averaging normalized per-face derivatives.
+    /// Collapsed UV charts use a deterministic perpendicular basis. Failure preserves the mesh.
     pub fn recompute_tangents(&mut self) -> Result<()> {
+        self.recompute_tangents_inner(None)
+    }
+
+    pub(crate) fn ensure_tangents(&mut self) -> Result<()> {
+        match &self.tangents {
+            None => self.recompute_tangents_inner(None),
+            Some(rows) if rows.iter().all(Option::is_some) => Ok(()),
+            Some(_) => {
+                let preserved = self.tangents.take();
+                self.recompute_tangents_inner(preserved)
+            }
+        }
+    }
+
+    fn recompute_tangents_inner(&mut self, mut preserved: Option<Vec<Option<Vec4>>>) -> Result<()> {
         if self.indices.is_empty() {
+            self.tangents = preserved;
             return Err(Invalid("no triangles"));
         }
         let mut indices = self.indices.clone();
@@ -443,15 +482,18 @@ impl MeshBuilder3d {
                 continue;
             }
             let side = usize::from(det < 0.);
-            let tangent = (e * v.y - f * u.y) / det;
-            let bitangent = (f * u.x - e * v.x) / det;
+            let tangent = ((e * v.y - f * u.y) / det).normalize_or_zero();
+            let bitangent = ((f * u.x - e * v.x) / det).normalize_or_zero();
             for index in tri {
                 let chart = &mut charts[*index as usize];
                 *index = if let Some(existing) = chart[side] {
                     existing
                 } else {
                     let next = if chart[1 - side].is_some() {
-                        budget(sums.len() + 1, self.indices.len())?;
+                        if let Err(err) = index_budget(sums.len() + 1, self.indices.len()) {
+                            self.tangents = preserved;
+                            return Err(err);
+                        }
                         splits.push(*index as usize);
                         sums.push((DVec3::ZERO, DVec3::ZERO));
                         (sums.len() - 1) as u32
@@ -487,6 +529,9 @@ impl MeshBuilder3d {
         }
         for i in splits {
             self.vertices.push(self.vertices[i]);
+            if let Some(rows) = &mut preserved {
+                rows.push(rows[i]);
+            }
             if let Some(rows) = &mut self.uv1 {
                 rows.push(rows[i]);
             }
@@ -495,17 +540,24 @@ impl MeshBuilder3d {
             }
         }
         self.indices = indices;
+        let preserved_rows = preserved.as_deref();
         self.tangents = Some(
             self.vertices
                 .iter()
                 .zip(sums)
-                .map(|(v, (t, b))| {
+                .enumerate()
+                .map(|(index, (v, (t, b)))| {
+                    if let Some(custom) = preserved_rows.and_then(|rows| rows[index]) {
+                        return Some(custom);
+                    }
                     let tangent = orthogonal(v.normal, t.normalize_or_zero().as_vec3());
-                    tangent.extend(if v.normal.cross(tangent).as_dvec3().dot(b) < 0. {
-                        -1.
-                    } else {
-                        1.
-                    })
+                    Some(
+                        tangent.extend(if v.normal.cross(tangent).as_dvec3().dot(b) < 0. {
+                            -1.
+                        } else {
+                            1.
+                        }),
+                    )
                 })
                 .collect(),
         );
@@ -531,7 +583,11 @@ impl MeshBuilder3d {
         MeshAttributes {
             normals: Some(self.vertices.iter().map(|v| v.normal).collect()),
             tex_coords_0: Some(self.vertices.iter().map(|v| v.uv).collect()),
-            tangents: self.tangents.take(),
+            tangents: self.tangents.take().map(|rows| {
+                rows.into_iter()
+                    .map(|t| t.unwrap_or(Vec4::new(1.0, 0.0, 0.0, 1.0)))
+                    .collect()
+            }),
             colors,
             tex_coords_1: self
                 .uv1
@@ -548,9 +604,7 @@ impl MeshBuilder3d {
         {
             return self.build_with_material_groups().map(|built| built.mesh);
         }
-        if self.tangents.is_none() {
-            self.recompute_tangents()?;
-        }
+        self.ensure_tangents()?;
         let attributes = self.attributes();
         Ok(MeshAsset::new(
             self.vertices.into_iter().map(|v| v.position).collect(),

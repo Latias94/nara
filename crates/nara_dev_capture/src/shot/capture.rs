@@ -191,6 +191,7 @@ pub fn run_with_setup(
     out: &Path,
     configure_app: impl FnOnce(&mut App),
 ) -> Result<CaptureReport, CaptureError> {
+    options.validate_request(None, Some(out), false)?;
     let archive_path = options.archive.as_path();
     let protected: Vec<_> = std::iter::once(archive_path)
         .chain(options.compare.as_deref())
@@ -1310,6 +1311,31 @@ mod tests {
                 validate_scene_budget(&mut world).unwrap_err().code(),
                 "nara.shot.scene_budget_exceeded"
             );
+        }
+    }
+
+    #[test]
+    fn public_shot_entry_points_classify_invalid_request_consistently() {
+        let mut settings = crate::shot::wire::CaptureSettings::default();
+        settings.width = 0;
+        let options = Options {
+            archive: std::path::PathBuf::from("missing.npak"),
+            scene: None,
+            settings,
+        };
+        let out = Path::new("out.png");
+        for err in [
+            run(&options, out).unwrap_err(),
+            load_preview(&options)
+                .err()
+                .expect("invalid width must fail"),
+            crate::shot::budget::run(&options)
+                .err()
+                .expect("invalid width must fail"),
+        ] {
+            assert!(matches!(err, CaptureError::InvalidRequest(_)));
+            assert_eq!(err.code(), "nara.shot.invalid_arguments");
+            assert_eq!(err.exit_code(), 2);
         }
     }
 }

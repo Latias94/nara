@@ -137,11 +137,11 @@ def check_core_dependency_boundaries():
         *all_configurations,
     )
     check_dependencies(
-        "nara_physics2d", re.compile(r"^(?:wgpu|winit|spade|(?:rapier|parry)2d.*)$"),
+        "nara_physics2d", re.compile(r"^(?:wgpu|winit|spade|(?:rapier|parry)[23]d.*)$"),
         "--no-default-features", "--target", "all",
     )
     check_dependencies(
-        "nara_physics3d", re.compile(r"^(?:wgpu|winit|(?:rapier|parry)3d.*)$"),
+        "nara_physics3d", re.compile(r"^(?:wgpu|winit|(?:rapier|parry)[23]d.*)$"),
         "--no-default-features", "--target", "all",
     )
     headless_tooling_bans = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
@@ -373,6 +373,12 @@ def check_tooling_boundaries():
                    r"nara_render_3d|nara_window|nara_input|(?:rapier|parry)2d.*)$"),
         "--no-default-features", "--features", "2d", "--target", "all",
         required=("nara_nav", "nara_nav_bake", "nara_physics2d", "nara_render_2d"),
+    )
+    check_dependencies(
+        "nara_cook",
+        re.compile(r"^(?:rapier|parry)[23]d.*$"),
+        "--no-default-features", "--features", "2d", "--target", "all",
+        edges="normal,build,dev",
     )
     check_dependencies(
         "nara_cook", re.compile(r"^(?:wgpu|winit|nara_render_[23]d|nara_window|nara_input)$"),

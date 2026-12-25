@@ -388,7 +388,9 @@ jobs:
           -E 'binary(=integration) & test(/^(atmosphere_music|spatial_schedules|builtin_schema_round_trip)::/)' --no-tests fail
       - name: Test offscreen capture helper without GPU
         if: matrix.suite == 'core'
-        run: cargo nextest run --locked -p nara_shot --no-tests fail
+        run: |
+          cargo nextest run --locked -p nara_shot --no-tests fail
+          cargo nextest run --locked -p nara_dev_capture --no-default-features --features shot --lib --no-tests fail
       - name: Test the 2D-only Cook pipeline
         if: matrix.suite == 'core' && runner.os == 'Linux'
         run: cargo nextest run --locked -p nara_cook --no-default-features --features 2d --test cook_2d --test nav_delivery --no-tests fail

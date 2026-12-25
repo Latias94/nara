@@ -103,11 +103,12 @@ impl MeshBuilder3d {
             self.aux = gather(&self.aux, &representatives);
             self.uv1 = gather(&self.uv1, &representatives);
             self.tangents = gather(&self.tangents, &representatives);
+            let mut seen_seams = std::collections::HashSet::new();
             self.seams = self
                 .seams
                 .iter()
                 .map(|&(a, b)| (mapped(a), mapped(b)))
-                .filter(|(a, b)| a != b)
+                .filter(|&(a, b)| a != b && seen_seams.insert((a, b)))
                 .collect();
         }
         Ok(removed)

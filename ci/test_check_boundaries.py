@@ -716,6 +716,26 @@ class EditorDependencyTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, rf"{re.escape(path)} resolves editor package nara_editor_core"):
                     check_boundaries.check_locked_versions()
 
+    def test_schema_only_physics_crates_reject_both_dimensions_and_f64_solvers(self):
+        def run_with(target_pkg, extra):
+            def fake_packages(selector, package, *features, edges):
+                deps = {package}
+                if package == target_pkg and "--no-default-features" in features:
+                    deps.add(extra)
+                return deps
+
+            with patch.object(check_boundaries, "packages", side_effect=fake_packages):
+                check_boundaries.check_core_dependency_boundaries()
+
+        for pkg, extras in (
+            ("nara_physics2d", ("rapier2d", "rapier2d-f64", "parry2d", "rapier3d", "parry3d-f64", "spade")),
+            ("nara_physics3d", ("rapier3d", "rapier3d-f64", "parry3d", "rapier2d", "parry2d-f64")),
+        ):
+            for forbidden in extras:
+                with self.subTest(package=pkg, forbidden=forbidden):
+                    with self.assertRaisesRegex(SystemExit, rf"{pkg} .* includes forbidden packages: {re.escape(forbidden)}"):
+                        run_with(pkg, forbidden)
+
 
 class BoundaryCliTests(unittest.TestCase):
     def test_skip_webgpu_tests_preserves_every_other_boundary_call(self):
@@ -1284,29 +1304,31 @@ class CoreDependencyTests(unittest.TestCase):
 
     def test_tooling_graphs_reject_gpu_window_and_other_dimension_dependencies(self):
         cases = (
-            ("nara_manifest", ("--all-features", "--target", "all"),
+            ("nara_manifest", ("--all-features", "--target", "all"), "normal,build",
              ("wgpu", "winit", "rapier2d", "rapier3d", "rerecast", "nara_audio")),
-            ("nara_bake_lighting", ("--all-features", "--target", "all"), ("wgpu", "winit")),
-            ("nara_nav_bake", ("--all-features", "--target", "all"), ("wgpu", "winit")),
-            ("nara_cook", ("--all-features", "--target", "all"), ("wgpu", "winit")),
-            ("nara_cook", ("--no-default-features", "--features", "2d", "--target", "all"),
-             ("wgpu", "winit", "nara_physics3d", "rapier3d", "parry3d", "rerecast",
+            ("nara_bake_lighting", ("--all-features", "--target", "all"), "normal,build", ("wgpu", "winit")),
+            ("nara_nav_bake", ("--all-features", "--target", "all"), "normal,build", ("wgpu", "winit")),
+            ("nara_cook", ("--all-features", "--target", "all"), "normal,build", ("wgpu", "winit")),
+            ("nara_cook", ("--no-default-features", "--features", "2d", "--target", "all"), "normal,build",
+             ("wgpu", "winit", "nara_physics3d", "rapier2d", "parry2d", "rapier3d", "parry3d", "rerecast",
               "nara_bake_lighting", "nara_pbr_shader", "nara_render_3d", "nara_window", "nara_input")),
-            ("nara_cook", ("--no-default-features", "--features", "3d", "--target", "all"),
+            ("nara_cook", ("--no-default-features", "--features", "2d", "--target", "all"), "normal,build,dev",
+             ("rapier2d", "parry2d", "rapier3d", "parry3d")),
+            ("nara_cook", ("--no-default-features", "--features", "3d", "--target", "all"), "normal,build",
              ("nara_render_2d", "nara_render_3d", "nara_window", "nara_input")),
         )
-        for owner, options, forbidden in cases:
+        for owner, options, target_edges, forbidden in cases:
             for dependency in forbidden:
-                with self.subTest(owner=owner, options=options, dependency=dependency):
+                with self.subTest(owner=owner, options=options, edges=target_edges, dependency=dependency):
                     def graph(*args, edges):
-                        self.assertEqual(edges, "normal,build")
+                        self.assertIn(edges, ("normal,build", "normal,build,dev"))
                         allowed = {"nara_nav", "nara_nav_bake"}
                         if args[:2] == ("-p", "nara_cook"):
                             if "2d" in args:
                                 allowed.update(("nara_physics2d", "nara_render_2d"))
                             if "3d" in args:
                                 allowed.add("nara_physics3d")
-                        if args == ("-p", owner, *options):
+                        if args == ("-p", owner, *options) and edges == target_edges:
                             return allowed | {dependency}
                         return allowed
 
