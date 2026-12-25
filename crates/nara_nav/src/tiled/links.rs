@@ -136,21 +136,18 @@ impl TiledNavMesh3d {
                 ));
             }
         }
-        let mut moved = BTreeSet::new();
-        for &(id, _, next) in &batch {
-            if self.links.insert(id, next).is_err() {
-                for &key in &moved {
-                    self.links.remove(key);
-                }
-                for (key, old, _) in batch {
-                    self.links.insert(key, old).expect("original indices");
-                }
-                return BTreeSet::new();
+        let (moved, _rejected) = crate::traversal::commit_link_batch(
+            &mut self.links,
+            &batch,
+            |links, id, next| links.insert(id, next),
+            |links, id| {
+                links.remove(id);
+            },
+        );
+        for &(id, old, _) in &batch {
+            if moved.contains(&id) {
+                self.link_changed(old.anchors);
             }
-            moved.insert(id);
-        }
-        for (_, old, _) in batch {
-            self.link_changed(old.anchors);
         }
         moved
     }

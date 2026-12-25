@@ -463,16 +463,26 @@ pub(super) fn route_world_ui(
             .filter(|_| !stale.contains_key(&window));
         let keyboard =
             KeyboardBatch::new(window, seat, world_stamp, seats, &projection.screen.order);
-        keyboard.find_targets(&surfaces, true, keyboard_targets);
-        route.repeat(settings.time.elapsed, *settings.repeat, |owner, event| {
-            if keyboard_targets.first() != Some(&owner) {
-                return false;
-            }
-            if let Some((event, gamepad)) = event {
-                keyboard.dispatch(&mut surfaces, &mut output, &[owner], event, gamepad);
-            }
-            true
-        });
+        let mut target_for_polarity: [Option<Option<UiId>>; 2] = [None, None];
+        route.repeat(
+            settings.time.elapsed,
+            *settings.repeat,
+            |owner, is_gamepad, event| {
+                let slot = usize::from(is_gamepad);
+                let target = *target_for_polarity[slot].get_or_insert_with(|| {
+                    keyboard.find_targets(&surfaces, is_gamepad, keyboard_targets);
+                    keyboard_targets.first().copied()
+                });
+                if target != Some(owner) {
+                    return false;
+                }
+                if let Some((event, gamepad)) = event {
+                    keyboard.dispatch(&mut surfaces, &mut output, &[owner], event, gamepad);
+                    target_for_polarity = [None, None];
+                }
+                true
+            },
+        );
         true
     });
 
