@@ -556,7 +556,7 @@ fn full_transmission_shadow_keeps_distinct_coverage() {
 }
 
 #[test]
-fn mtoon_outline_manifest_entry_expands_mtoon_outline_with_cloud_variants() {
+fn mtoon_outline_manifest_entry_expands_mtoon_outline_with_cloud_and_indirect_variants() {
     let entry = PsoManifestEntry {
         tier: MaterialLayoutTier::MToon,
         alpha: PsoAlphaMode::Opaque,
@@ -574,10 +574,11 @@ fn mtoon_outline_manifest_entry_expands_mtoon_outline_with_cloud_variants() {
     let passes = expand(
         &entry,
         &target,
-        false,
+        true,
         false,
         Some(PsoPrewarmDemand {
             cloud_shadow: true,
+            indirect: true,
             ..Default::default()
         }),
         Default::default(),
@@ -585,12 +586,93 @@ fn mtoon_outline_manifest_entry_expands_mtoon_outline_with_cloud_variants() {
     assert_eq!(passes.len(), 2);
     assert!(passes.iter().any(|p| matches!(
         p,
-        PassPipeline::MToonOutline(key, wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off, true)
-            if !key.double_sided && !key.indirect
+        PassPipeline::MToonOutline(
+            key,
+            wgpu::TextureFormat::Rgba16Float,
+            MsaaSamples::Off,
+            DrawLayer::Opaque,
+            true,
+        ) if !key.double_sided && key.indirect
     )));
     assert!(passes.iter().any(|p| matches!(
         p,
-        PassPipeline::Mesh(_, wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off, DrawLayer::Opaque, spec, _, true)
-            if *spec == super::super::PbrSpecialization::default()
+        PassPipeline::Mesh(
+            key,
+            wgpu::TextureFormat::Rgba16Float,
+            MsaaSamples::Off,
+            DrawLayer::Opaque,
+            spec,
+            _,
+            true,
+        ) if key.indirect && *spec == super::super::PbrSpecialization::default()
+    )));
+}
+
+#[test]
+fn mtoon_blend_manifest_entry_expands_transparent_and_z_write_layers() {
+    let entry = PsoManifestEntry {
+        tier: MaterialLayoutTier::MToon,
+        alpha: PsoAlphaMode::Blend(nara_asset::BlendMode::Straight),
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: Some(stock_shader_digest(MaterialLayoutTier::MToon)),
+        passes: PsoPassMask::MESH | PsoPassMask::MTOON_OUTLINE,
+    };
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    let passes = expand(
+        &entry,
+        &target,
+        true,
+        false,
+        Some(PsoPrewarmDemand {
+            indirect: true,
+            ..Default::default()
+        }),
+        Default::default(),
+    );
+    assert!(passes.iter().any(|p| matches!(
+        p,
+        PassPipeline::Mesh(
+            key,
+            wgpu::TextureFormat::Rgba16Float,
+            MsaaSamples::Off,
+            DrawLayer::Transparent,
+            ..
+        ) if !key.indirect
+    )));
+    assert!(passes.iter().any(|p| matches!(
+        p,
+        PassPipeline::Mesh(
+            key,
+            wgpu::TextureFormat::Rgba16Float,
+            MsaaSamples::Off,
+            DrawLayer::TransparentWithZWrite,
+            ..
+        ) if !key.indirect
+    )));
+    assert!(passes.iter().any(|p| matches!(
+        p,
+        PassPipeline::MToonOutline(
+            key,
+            wgpu::TextureFormat::Rgba16Float,
+            MsaaSamples::Off,
+            DrawLayer::Transparent,
+            false,
+        ) if !key.indirect
+    )));
+    assert!(passes.iter().any(|p| matches!(
+        p,
+        PassPipeline::MToonOutline(
+            key,
+            wgpu::TextureFormat::Rgba16Float,
+            MsaaSamples::Off,
+            DrawLayer::TransparentWithZWrite,
+            false,
+        ) if !key.indirect
     )));
 }

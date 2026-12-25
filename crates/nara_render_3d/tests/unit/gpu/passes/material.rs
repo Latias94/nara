@@ -65,16 +65,19 @@ fn scalar_atlas_budget_counts_unique_pending_gpu_products() {
             let tier = MaterialLayoutTier::FullPbr;
             let binding = (tier, &self.layout);
             let images = scalar_images(4, 37, 1);
-            let first = self.images.material(context, binding, &images, None, 1)?;
+            let first = self
+                .images
+                .material(context, binding, 0, &images, None, 1)?;
             assert_eq!(
-                self.images.material(context, binding, &images, None, 1)?,
+                self.images
+                    .material(context, binding, 0, &images, None, 1)?,
                 first
             );
             assert_eq!(self.images.scalar_stats().reserved_bytes, 64);
             assert_eq!(self.images.scalar_stats().pending_atlases, 1);
             assert!(matches!(
                 self.images
-                    .material(context, binding, &scalar_images(4, 51, 1), None, 1),
+                    .material(context, binding, 1, &scalar_images(4, 51, 1), None, 1),
                 Err(WgpuRenderError::ByteBudget {
                     requested: 64,
                     used: 64,

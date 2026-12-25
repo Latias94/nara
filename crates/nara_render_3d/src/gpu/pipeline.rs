@@ -290,7 +290,13 @@ pub(super) enum PassPipeline {
         bool,
     ),
     Outline(MeshPipeline, MsaaSamples, bool),
-    MToonOutline(MeshPipeline, wgpu::TextureFormat, MsaaSamples, bool),
+    MToonOutline(
+        MeshPipeline,
+        wgpu::TextureFormat,
+        MsaaSamples,
+        DrawLayer,
+        bool,
+    ),
     Shadow(MeshPipeline),
 }
 
@@ -321,7 +327,9 @@ impl PassPipeline {
                 },
                 wgpu::TextureFormat::Rgba16Float,
                 MsaaSamples::Off,
-                if key.alpha.blend().is_some() {
+                if layer == DrawLayer::TransparentWithZWrite {
+                    DrawLayer::TransparentWithZWrite
+                } else if key.alpha.blend().is_some() {
                     DrawLayer::Transparent
                 } else {
                     DrawLayer::SceneColorOpaque
@@ -343,14 +351,14 @@ impl PassPipeline {
                 Self::SurfaceReplay(key, samples, output, false)
             }
             DrawPass::Outline(samples) => Self::Outline(key, samples, occluded),
-            DrawPass::MToonOutline(format, samples) => Self::MToonOutline(
+            DrawPass::MToonOutline(format, samples, outline_layer) => Self::MToonOutline(
                 MeshPipeline {
                     double_sided: false,
-                    indirect: false,
                     ..key
                 },
                 format,
                 samples,
+                outline_layer,
                 false,
             ),
             DrawPass::Shadow => Self::Shadow(key),
@@ -408,6 +416,18 @@ impl PassPipeline {
                 output,
                 cloud,
             )),
+            Self::MToonOutline(key, format, samples, DrawLayer::Opaque, cloud) => {
+                Some(Self::MToonOutline(
+                    MeshPipeline {
+                        indirect: true,
+                        ..key
+                    },
+                    format,
+                    samples,
+                    DrawLayer::Opaque,
+                    cloud,
+                ))
+            }
             Self::Shadow(key) => Some(Self::Shadow(MeshPipeline {
                 indirect: true,
                 ..key

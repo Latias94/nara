@@ -191,7 +191,7 @@ impl PipelineCompiler {
                     write_mask: wgpu::ColorWrites::ALL,
                 }),
             ),
-            PassPipeline::MToonOutline(key, format, _, _) => (
+            PassPipeline::MToonOutline(key, format, _, layer, _) => (
                 view_layout,
                 true,
                 "vs_mesh",
@@ -204,7 +204,7 @@ impl PipelineCompiler {
                     (PsoAlphaMode::Blend(_), true) => "fs_blend_lod",
                 }),
                 key.mtoon_outline_primitive(),
-                true,
+                layer < DrawLayer::Transparent,
                 wgpu::CompareFunction::GreaterEqual,
                 Some(color_target(format, key.alpha.blend())),
             ),
@@ -229,6 +229,7 @@ impl PipelineCompiler {
                 | PassPipeline::Depth(key, ..)
                 | PassPipeline::Motion(key, ..)
                 | PassPipeline::SurfaceReplay(key, ..)
+                | PassPipeline::MToonOutline(key, ..)
                 | PassPipeline::Shadow(key)
                 if key.indirect
         );
@@ -283,7 +284,8 @@ impl PipelineCompiler {
             targets[mrt.count() - 1] = Some(motion::FORMAT.into());
         }
         let target_count = match kind {
-            PassPipeline::Mesh(_, _, _, DrawLayer::Oit, ..) => {
+            PassPipeline::Mesh(_, _, _, DrawLayer::Oit, ..)
+            | PassPipeline::MToonOutline(_, _, _, DrawLayer::Oit, _) => {
                 targets[0] = Some(oit_target(
                     oit::ACCUM_FORMAT,
                     wgpu::BlendFactor::One,
@@ -307,7 +309,7 @@ impl PipelineCompiler {
             | PassPipeline::Motion(_, samples, _)
             | PassPipeline::SurfaceReplay(_, samples, ..)
             | PassPipeline::Outline(_, samples, _)
-            | PassPipeline::MToonOutline(_, _, samples, _) => samples,
+            | PassPipeline::MToonOutline(_, _, samples, ..) => samples,
             PassPipeline::Shadow(..) => MsaaSamples::Off,
         };
         let sky = matches!(kind, PassPipeline::Sky(..));
@@ -485,7 +487,8 @@ impl ReplayShaders {
             PassPipeline::Mesh(..) if pass.mrt() != OpaqueMrt::COLOR => {
                 Some(self.mrt_shader(device, pass, source, self.has_surface_view))
             }
-            PassPipeline::Mesh(_, _, _, DrawLayer::Oit, ..) => {
+            PassPipeline::Mesh(_, _, _, DrawLayer::Oit, ..)
+            | PassPipeline::MToonOutline(_, _, _, DrawLayer::Oit, _) => {
                 Some(self.oit.get_or_insert_with(|| {
                     ReplayShader::append(
                         device,
@@ -495,7 +498,9 @@ impl ReplayShaders {
                     )
                 }))
             }
-            PassPipeline::Mesh(key, ..) if key.alpha.blend().is_some() => {
+            PassPipeline::Mesh(key, ..) | PassPipeline::MToonOutline(key, ..)
+                if key.alpha.blend().is_some() =>
+            {
                 Some(self.transparent.get_or_insert_with(|| {
                     ReplayShader::append(
                         device,

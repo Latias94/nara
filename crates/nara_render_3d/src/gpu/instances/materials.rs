@@ -30,6 +30,7 @@ pub(in crate::gpu) struct MaterialRoute {
     pub(in crate::gpu) pbr: bool,
     pub(in crate::gpu) unlit: bool,
     pub(super) padding: f32,
+    pub(in crate::gpu) screen_outline_width: f32,
 }
 
 impl MaterialRoute {
@@ -42,18 +43,20 @@ impl MaterialRoute {
             && material
                 .base
                 .is_some_and(|asset| asset.descriptor().shading_model == ShadingModel3d::MToon);
-        let mtoon_outline_padding = if is_mtoon {
+        let (mtoon_outline_padding, screen_outline_width) = if is_mtoon {
             material
                 .base
                 .and_then(|asset| asset.descriptor().mtoon.as_deref())
                 .filter(|mtoon| {
-                    mtoon.outline_width_mode == MToonOutlineWidthMode::WorldCoordinates
-                        && mtoon.outline_width_factor.is_finite()
-                        && mtoon.outline_width_factor > 0.0
+                    mtoon.outline_width_factor.is_finite() && mtoon.outline_width_factor > 0.0
                 })
-                .map_or(0.0, |mtoon| mtoon.outline_width_factor)
+                .map_or((0.0, 0.0), |mtoon| match mtoon.outline_width_mode {
+                    MToonOutlineWidthMode::WorldCoordinates => (mtoon.outline_width_factor, 0.0),
+                    MToonOutlineWidthMode::ScreenCoordinates => (0.0, mtoon.outline_width_factor),
+                    MToonOutlineWidthMode::None => (0.0, 0.0),
+                })
         } else {
-            0.0
+            (0.0, 0.0)
         };
         let stock_transmission = last_good.tier == MaterialLayoutTier::FullPbr
             && (material.shader.is_none() || last_good.uses_scene_color)
@@ -71,6 +74,7 @@ impl MaterialRoute {
                 .vertex_bounds_padding
                 .max(last_good.vertex_bounds_padding)
                 .max(mtoon_outline_padding),
+            screen_outline_width,
         }
     }
 }
@@ -244,6 +248,14 @@ impl Material {
 
     pub(in crate::gpu) fn has_mtoon_outline(&self) -> bool {
         self.custom.is_none() && self.mtoon.is_some_and(|mtoon| mtoon.state.has_outline())
+    }
+
+    pub(in crate::gpu) fn has_animated_mtoon_uv(&self) -> bool {
+        self.custom.is_none()
+            && self.mtoon.is_some_and(|mtoon| {
+                let [sx, sy, rot, _] = mtoon.params.uv_animation;
+                sx != 0.0 || sy != 0.0 || rot != 0.0
+            })
     }
 
     pub(in crate::gpu) fn transparent_with_z_write(&self) -> bool {
@@ -437,6 +449,7 @@ impl MaterialTable {
         use super::{caster_geometry, coverage_alpha};
         const BASE_COLOR: u16 = 1;
         const METALLIC_ROUGHNESS: u16 = 1 << 1;
+        const MTOON_UV_ANIM_MASK: u16 = 1 << 7;
         const TRANSMISSION: u16 = 1 << 10;
         const HEIGHT: u16 = 1 << 14;
         changed
@@ -444,9 +457,10 @@ impl MaterialTable {
                 let material = self.get(d.material);
                 let delta = material.image_delta;
                 let transmission = d.route.stock_transmission;
-                // fs_shadow_mask uses parallax-adjusted UVs and attenuates
-                // transmitted coverage by the sampled metallic factor.
+                // fs_shadow_mask uses parallax-adjusted UVs, MToon UV animation masks,
+                // and attenuates transmitted coverage by the sampled metallic factor.
                 (delta & BASE_COLOR != 0
+                    || material.mtoon.is_some() && delta & MTOON_UV_ANIM_MASK != 0
                     || transmission && delta & (TRANSMISSION | METALLIC_ROUGHNESS) != 0
                     || delta & HEIGHT != 0
                         && material

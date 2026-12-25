@@ -172,6 +172,7 @@ impl MaterialRequests {
             }
         };
         if self.concrete.is_some() {
+            let draws_mtoon = crate::gpu::batch::draws_mtoon_outlines(view.shading);
             for batch in view.all() {
                 let flags = (wireframe, cloud, view.view_reflected);
                 if batch.layer == DrawLayer::Opaque {
@@ -179,13 +180,33 @@ impl MaterialRequests {
                 }
                 let pass = color_pass(batch.layer);
                 self.add_stock(scene, batch, pass, flags);
+                if draws_mtoon
+                    && batch.layer >= DrawLayer::TransparentWithZWrite
+                    && crate::gpu::draw::has_mtoon_outline_draw(scene, view.shading, batch)
+                {
+                    let outline_pass = if batch.layer == DrawLayer::Oit {
+                        DrawPass::MToonOutline(
+                            crate::gpu::oit::ACCUM_FORMAT,
+                            crate::MsaaSamples::Off,
+                            DrawLayer::Oit,
+                        )
+                    } else {
+                        DrawPass::MToonOutline(format, samples, batch.layer)
+                    };
+                    self.add_stock(
+                        scene,
+                        batch,
+                        outline_pass,
+                        (false, cloud, view.view_reflected),
+                    );
+                }
             }
-            if !wireframe {
+            if draws_mtoon {
                 for batch in &view.mtoon_outlines {
                     self.add_stock(
                         scene,
                         batch,
-                        DrawPass::MToonOutline(format, samples),
+                        DrawPass::MToonOutline(format, samples, DrawLayer::Opaque),
                         (false, cloud, view.view_reflected),
                     );
                 }

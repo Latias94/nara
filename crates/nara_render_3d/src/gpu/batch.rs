@@ -29,6 +29,13 @@ use super::{
 
 mod scratch;
 pub(super) use scratch::BatchScratch;
+pub(super) fn draws_mtoon_outlines(shading: CameraShading3d) -> bool {
+    !matches!(
+        shading,
+        CameraShading3d::Wireframe | CameraShading3d::AmbientOcclusion
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum DrawLayer {
     Opaque,
@@ -217,6 +224,7 @@ impl ViewDraws {
                     transmission_opaque: 0,
                     transparent_z_write: 0,
                     transparent: 0,
+                    post_oit_transparent: 0,
                     oit: 0,
                     indirect_arguments: 0,
                     uses_scene_color: false,
@@ -297,14 +305,16 @@ impl ViewDraws {
                         inputs,
                         shading,
                         |draw, material| {
-                            let Some(bounds) = &draw.bounds else {
+                            let Some(bounds) = draw.effective_bounds(clip, camera.forward) else {
                                 return true;
                             };
-                            if !cpu.is_visible(draw.entity, bounds) {
+                            if !cpu.is_visible(draw.entity, &bounds) {
                                 return false;
                             }
-                            // Only rigid, single-mesh draws can use bind-pose cluster bounds.
+                            // Only rigid, single-mesh draws without vertex extrusion can use
+                            // bind-pose cluster bounds and backface cones.
                             material.custom.is_some()
+                                || material.has_mtoon_outline()
                                 || draw.lod_group
                                 || draw.multi.is_some()
                                 || cpu.mesh_visible(
@@ -333,17 +343,15 @@ impl ViewDraws {
                     &mut batches.outline_materials,
                 )?;
             }
+            batches.partition_layers(scene);
             batches.mtoon_outlines.clear();
-            if shading != CameraShading3d::Wireframe {
+            if draws_mtoon_outlines(shading) {
                 mtoon_outline_batches(
                     scene,
-                    &frustum,
-                    &batches.batches,
-                    &self.instances,
+                    &batches.batches[..batches.transparent_z_write],
                     &mut batches.mtoon_outlines,
                 )?;
             }
-            batches.partition_layers(scene);
             batches.uses_scene_color = false;
             batches.stock_transmission = false;
             batches.has_pbr = false;
@@ -547,8 +555,11 @@ impl ViewDraws {
                             view.camera.distance(draw.center)
                         },
                         batch.indirect.is_some(),
-                        draw.bounds
-                            .is_none_or(|bounds| view.frustum.intersects_aabb(bounds)),
+                        draw.effective_bounds(
+                            view.camera.mapping.world_to_clip_matrix(),
+                            view.camera.forward,
+                        )
+                        .is_none_or(|bounds| view.frustum.intersects_aabb(bounds)),
                         1,
                     )
                 }));
@@ -572,17 +583,15 @@ impl ViewDraws {
                     &mut view.outline_materials,
                 )?;
             }
+            view.partition_layers(scene);
             view.mtoon_outlines.clear();
-            if view.shading != CameraShading3d::Wireframe {
+            if draws_mtoon_outlines(view.shading) {
                 mtoon_outline_batches(
                     scene,
-                    &view.frustum,
-                    &view.batches,
-                    &self.instances,
+                    &view.batches[..view.transparent_z_write],
                     &mut view.mtoon_outlines,
                 )?;
             }
-            view.partition_layers(scene);
         }
         Ok(())
     }
@@ -663,6 +672,7 @@ pub(super) struct ViewBatches {
     transmission_opaque: usize,
     transparent_z_write: usize,
     transparent: usize,
+    post_oit_transparent: usize,
     oit: usize,
     pub(super) indirect_arguments: u32,
     pub(super) shadows: ShadowPlan,
@@ -769,6 +779,21 @@ impl ViewBatches {
                 + self.batches[self.transparent..]
                     .partition_point(|batch| batch.layer == DrawLayer::Transparent)
         };
+        // Under WeightedBlendedOit, split negative render_queue_offset sorted draws before OIT
+        // so ascending queue order holds strictly across (-9..-1) -> OIT(0) -> (0..+9).
+        self.post_oit_transparent = if self.oit < self.batches.len() {
+            self.transparent
+                + self.batches[self.transparent..self.oit].partition_point(|batch| {
+                    scene
+                        .instances
+                        .materials
+                        .get(scene.instances.draws[batch.draw].material)
+                        .render_queue_offset()
+                        < 0
+                })
+        } else {
+            self.transparent
+        };
         self.indirect_arguments = 0;
         let mut instances = 0;
         for batch in &mut self.batches[..self.scene_color_opaque] {
@@ -862,12 +887,20 @@ impl ViewBatches {
         &self.batches[self.transparent_z_write..self.transparent]
     }
 
+    pub(super) fn pre_oit_transparent(&self) -> &[DrawBatch] {
+        &self.batches[self.transparent..self.post_oit_transparent]
+    }
+
+    pub(super) fn has_pre_oit_transparent(&self) -> bool {
+        self.transparent < self.post_oit_transparent
+    }
+
     pub(super) fn sorted_transparent(&self) -> &[DrawBatch] {
-        &self.batches[self.transparent..self.oit]
+        &self.batches[self.post_oit_transparent..self.oit]
     }
 
     pub(super) fn has_sorted(&self) -> bool {
-        self.transmission_writes_depth() || self.transparent < self.oit
+        self.transmission_writes_depth() || self.post_oit_transparent < self.oit
     }
 
     pub(super) fn oit(&self) -> &[DrawBatch] {
@@ -896,12 +929,10 @@ pub(super) use crate::gpu::gpu_driven::IndirectBatch;
 
 fn mtoon_outline_batches(
     scene: &Scene,
-    frustum: &Frustum,
-    batches: &[DrawBatch],
-    instances: &[u32],
+    opaque_batches: &[DrawBatch],
     outlines: &mut Vec<DrawBatch>,
 ) -> Result<(), &'static str> {
-    for batch in batches {
+    for batch in opaque_batches {
         let draw = &scene.instances.draws[batch.draw];
         let material = scene.instances.materials.get(draw.material);
         if !material.has_mtoon_outline()
@@ -909,40 +940,10 @@ fn mtoon_outline_batches(
         {
             continue;
         }
-        if batch.indirect.is_none() {
-            outlines
-                .try_reserve(1)
-                .map_err(|_| "3D MToon outline batches")?;
-            outlines.push(DrawBatch {
-                draw: batch.draw,
-                instances: batch.instances.clone(),
-                indirect: None,
-                layer: batch.layer,
-            });
-            continue;
-        }
-        let mut start = batch.instances.start;
-        let indices = &instances[start as usize..batch.instances.end as usize];
-        let visible = |index: u32| {
-            scene.instances.draws[index as usize]
-                .bounds
-                .is_none_or(|bounds| frustum.intersects_aabb(bounds))
-        };
-        for run in indices.chunk_by(|&a, &b| visible(a) == visible(b)) {
-            let end = start + run.len() as u32;
-            if visible(run[0]) {
-                outlines
-                    .try_reserve(1)
-                    .map_err(|_| "3D MToon outline batches")?;
-                outlines.push(DrawBatch {
-                    draw: run[0] as usize,
-                    instances: start..end,
-                    indirect: None,
-                    layer: batch.layer,
-                });
-            }
-            start = end;
-        }
+        outlines
+            .try_reserve(1)
+            .map_err(|_| "3D MToon outline batches")?;
+        outlines.push(batch.clone());
     }
     Ok(())
 }

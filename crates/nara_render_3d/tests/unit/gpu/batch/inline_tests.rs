@@ -1043,7 +1043,7 @@ fn dense_multi_lod_bounds_are_view_local_after_sparse_transform_updates() {
         // Primary, reflection and a repeat of the primary with different argument bases.
         for group in [1, 37, 1, 0] {
             packed.clear();
-            append_bounds(&mut packed, &scene, &indices, group).unwrap();
+            append_bounds(&mut packed, &scene, &indices, group, None).unwrap();
             assert_eq!(packed.len(), indices.len());
             for ((row, source), &slot) in packed.iter().zip(cached).zip(&indices) {
                 let draw = &scene.instances.draws[slot as usize];
@@ -1522,8 +1522,8 @@ fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically(
             ),
         ))
         .id();
-    // Regular transparent MToon with explicit render_queue_offset != 0: sorted ascending by offset,
-    // overriding back-to-front distance order (and kept sorted even under WeightedBlendedOit).
+    // Regular transparent MToon with outline enabled must NOT enter opaque mtoon_outlines
+    // (it renders depth-write-free during the transparent/OIT phase instead).
     let sorted_near_neg = world
         .spawn((
             Mesh3d::from_mesh(Arc::clone(&quad)),
@@ -1532,6 +1532,8 @@ fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically(
                 AlphaMode::Blend(BlendMode::Straight),
                 MToonDescriptor {
                     render_queue_offset: -4,
+                    outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                    outline_width_factor: 0.03,
                     ..Default::default()
                 },
             ),
@@ -1557,7 +1559,11 @@ fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically(
             pose(-4.0),
             make_mtoon(
                 AlphaMode::Blend(BlendMode::Straight),
-                MToonDescriptor::default(),
+                MToonDescriptor {
+                    outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                    outline_width_factor: 0.02,
+                    ..Default::default()
+                },
             ),
         ))
         .id();
@@ -1568,7 +1574,7 @@ fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically(
     draws.prepare(&scene, &frame, None, 0.0);
     let view = draws.view(id).unwrap();
 
-    // Only the active outline entity enters mtoon_outlines.
+    // Only the opaque active outline entity enters opaque mtoon_outlines.
     assert_eq!(view.mtoon_outlines.len(), 1);
     assert_eq!(
         scene.instances.draws[view.mtoon_outlines[0].draw].entity,
@@ -1583,13 +1589,20 @@ fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically(
         .collect();
     assert_eq!(zw_entities, vec![zw_front_neg, zw_back_pos]);
 
-    // Explicit non-zero render_queue_offset sorts ascending (-4 before +3) despite distance.
+    // Under WeightedBlendedOit, negative offsets split before OIT and positive offsets after OIT.
+    let pre_oit_entities: Vec<_> = view
+        .pre_oit_transparent()
+        .iter()
+        .map(|b| scene.instances.draws[b.draw].entity)
+        .collect();
+    assert_eq!(pre_oit_entities, vec![sorted_near_neg]);
+
     let sorted_entities: Vec<_> = view
         .sorted_transparent()
         .iter()
         .map(|b| scene.instances.draws[b.draw].entity)
         .collect();
-    assert_eq!(sorted_entities, vec![sorted_near_neg, sorted_far_pos]);
+    assert_eq!(sorted_entities, vec![sorted_far_pos]);
 
     // Zero-offset non-z-write MToon Blend enters OIT under WeightedBlendedOit.
     let oit_entities: Vec<_> = view
@@ -1599,7 +1612,7 @@ fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically(
         .collect();
     assert_eq!(oit_entities, vec![oit_entity]);
 
-    // Concrete prewarm captures MToonOutline and TransparentWithZWrite pipelines.
+    // Concrete prewarm captures opaque, transparent, and OIT MToonOutline + ZWrite pipelines.
     let mut requests = MaterialRequests::default();
     requests.concrete = Some(Default::default());
     requests.capture(
@@ -1618,11 +1631,18 @@ fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically(
         .unwrap()
         .enqueue(&mut WarmCapacity::default(), &mut queue);
     let passes: Vec<_> = queue.begin().drain(..).map(|(_, kind)| kind).collect();
-    assert!(
-        passes
-            .iter()
-            .any(|pass| matches!(pass, PassPipeline::MToonOutline(..)))
-    );
+    assert!(passes.iter().any(|pass| matches!(
+        pass,
+        PassPipeline::MToonOutline(_, _, MsaaSamples::Off, DrawLayer::Opaque, _)
+    )));
+    assert!(passes.iter().any(|pass| matches!(
+        pass,
+        PassPipeline::MToonOutline(_, _, MsaaSamples::Off, DrawLayer::Transparent, _)
+    )));
+    assert!(passes.iter().any(|pass| matches!(
+        pass,
+        PassPipeline::MToonOutline(_, _, MsaaSamples::Off, DrawLayer::Oit, _)
+    )));
     assert!(passes.iter().any(|pass| matches!(
         pass,
         PassPipeline::Mesh(_, _, MsaaSamples::Off, DrawLayer::TransparentWithZWrite, ..)
@@ -1631,4 +1651,255 @@ fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically(
         pass,
         PassPipeline::Mesh(_, _, MsaaSamples::Off, DrawLayer::Oit, ..)
     )));
+}
+
+#[test]
+fn mtoon_outlines_skip_ambient_occlusion_and_preserve_indirect_batches() {
+    use crate::{Material3dAsset, Material3dDescriptor, StandardMaterial};
+    use nara_asset::model::{MToonDescriptor, MToonOutlineWidthMode, ShadingModel3d};
+
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    let id = frame.views()[0].id;
+    let camera_entity = frame.views()[0].camera_entity;
+    let quad = geometry::quad(Vec2::ONE).unwrap();
+    let outlined = world
+        .spawn((
+            Mesh3d::from_mesh(quad),
+            GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 3.0)),
+            StandardMaterial::from_asset(Arc::new(
+                Material3dAsset::new(Material3dDescriptor {
+                    shading_model: ShadingModel3d::MToon,
+                    mtoon: Some(Box::new(MToonDescriptor {
+                        outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                        outline_width_factor: 0.04,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )),
+        ))
+        .id();
+
+    let mut scene = Scene::default();
+    let mut draws = ViewDraws::default();
+    let mut pool = MeshPool::default();
+    let limits = CullLimits::new(
+        &wgpu::Limits::default(),
+        wgpu::DownlevelFlags::COMPUTE_SHADERS
+            | wgpu::DownlevelFlags::INDIRECT_EXECUTION
+            | wgpu::DownlevelFlags::BASE_VERTEX
+            | wgpu::DownlevelFlags::VERTEX_STORAGE,
+        nara_render_core::gpu::DepthPyramid::USAGE,
+    )
+    .expect("default limits support indirect culling");
+
+    // Lit mode with indirect culling: MToonOutline preserves the body's indirect batch metadata.
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    draws.prepare(
+        &scene,
+        &frame,
+        Some(CullAdmission {
+            limits,
+            pool: &mut pool,
+            frame: 1,
+        }),
+        0.0,
+    );
+    let view = draws.view(id).unwrap();
+    assert_eq!(view.opaque().len(), 1);
+    assert!(view.opaque()[0].indirect.is_some());
+    assert_eq!(view.mtoon_outlines.len(), 1);
+    assert_eq!(
+        scene.instances.draws[view.mtoon_outlines[0].draw].entity,
+        outlined
+    );
+    assert_eq!(
+        view.mtoon_outlines[0]
+            .indirect
+            .map(|b| (b.argument, b.instance_base)),
+        view.opaque()[0]
+            .indirect
+            .map(|b| (b.argument, b.instance_base)),
+    );
+
+    // AmbientOcclusion debug view skips artistic MToon outlines cleanly.
+    world
+        .get_mut::<Camera>(camera_entity)
+        .unwrap()
+        .pbr_mut()
+        .unwrap()
+        .shading = CameraShading3d::AmbientOcclusion;
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    draws.prepare(&scene, &frame, None, 0.0);
+    assert!(draws.view(id).unwrap().mtoon_outlines.is_empty());
+}
+
+#[test]
+fn mtoon_screen_coordinates_bounds_expand_conservatively_and_vfx_respects_queue_offset() {
+    use crate::{Material3dAsset, Material3dDescriptor, StandardMaterial};
+    use nara_asset::model::{MToonDescriptor, MToonOutlineWidthMode, ShadingModel3d};
+    use nara_render_3d::gpu::gpu_driven::append_bounds;
+
+    // 1. ScreenCoordinates bounds expand conservatively relative to viewport projection.
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    let view_ref = &frame.views()[0];
+    let camera = ViewGeometry::new(view_ref.mapping_3d().unwrap()).unwrap();
+    let clip = camera.mapping.world_to_clip_matrix();
+    let quad = geometry::quad(Vec2::splat(0.5)).unwrap();
+    world.spawn((
+        Mesh3d::from_mesh(quad),
+        GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 5.0)),
+        StandardMaterial::from_asset(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                shading_model: ShadingModel3d::MToon,
+                mtoon: Some(Box::new(MToonDescriptor {
+                    outline_width_mode: MToonOutlineWidthMode::ScreenCoordinates,
+                    outline_width_factor: 0.05,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .unwrap(),
+        )),
+    ));
+    let mut scene = Scene::default();
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let draw = &scene.instances.draws[0];
+    assert_eq!(draw.route.screen_outline_width, 0.05);
+    let raw = draw.bounds.unwrap();
+    let expanded = draw.effective_bounds(clip, camera.forward).unwrap();
+    assert!(expanded.max().x > raw.max().x + 0.1);
+    assert!(expanded.min().x < raw.min().x - 0.1);
+    let mut gpu_bounds = Vec::new();
+    append_bounds(
+        &mut gpu_bounds,
+        &scene,
+        &[0],
+        0,
+        Some((clip, camera.forward)),
+    )
+    .unwrap();
+    assert_eq!(
+        bytemuck::bytes_of(&gpu_bounds[0]),
+        bytemuck::bytes_of(&crate::gpu::gpu_driven::InstanceBounds::from_aabb(
+            expanded, 0, 0
+        ))
+    );
+
+    // 2. VFX cursor skips negative render_queue_offset, interleaves at 0, and flushes once at > 0.
+    let mut flushed = false;
+    assert_eq!(
+        crate::gpu::raster::transparent_vfx_cursor(-3, 2.0, &mut flushed),
+        None
+    );
+    assert!(!flushed);
+    assert_eq!(
+        crate::gpu::raster::transparent_vfx_cursor(0, 7.5, &mut flushed),
+        Some(7.5)
+    );
+    assert_eq!(
+        crate::gpu::raster::transparent_vfx_cursor(0, 4.0, &mut flushed),
+        Some(4.0)
+    );
+    assert!(!flushed);
+    assert_eq!(
+        crate::gpu::raster::transparent_vfx_cursor(2, 9.0, &mut flushed),
+        Some(f32::NEG_INFINITY)
+    );
+    assert!(flushed);
+    assert_eq!(
+        crate::gpu::raster::transparent_vfx_cursor(5, 1.0, &mut flushed),
+        None
+    );
+}
+
+#[test]
+fn mtoon_uv_animated_mask_flags_dynamic_shadow_and_slot_seven_invalidation() {
+    use crate::{Material3dAsset, Material3dDescriptor, StandardMaterial};
+    use nara_asset::{
+        AssetProductRef, AssetServer, Assets, TextureRef,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+        model::{
+            AlphaMode, MToonDescriptor, ShadingModel3d, TextureBinding3d, TextureUvSet,
+            UvTransform2d,
+        },
+    };
+
+    let mut world = World::new();
+    let product = AssetProductRef::from_bytes([7; 32]).unwrap();
+    let handle = world
+        .get_resource_or_init::<AssetServer>()
+        .reserve_product::<ImageAsset>(product)
+        .unwrap();
+    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+        handle,
+        ImageAsset::new(
+            ImageExtent::new(2, 2),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255; 16],
+        )
+        .unwrap(),
+    );
+    let frame = batch_frame(&mut world);
+
+    let quad = geometry::quad(Vec2::ONE).unwrap();
+    let entity = world
+        .spawn((
+            Mesh3d::from_mesh(quad),
+            GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 3.0)),
+            StandardMaterial::from_asset(Arc::new(
+                Material3dAsset::new(Material3dDescriptor {
+                    shading_model: ShadingModel3d::MToon,
+                    alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+                    mtoon: Some(Box::new(MToonDescriptor {
+                        uv_animation_scroll_x_speed: 0.25,
+                        uv_animation_mask_texture: Some(TextureBinding3d {
+                            texture: TextureRef::product(product),
+                            sampler: SamplerDescriptor::LINEAR_CLAMP,
+                            uv_set: TextureUvSet::Uv0,
+                            uv_transform: UvTransform2d::IDENTITY,
+                        }),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )),
+        ))
+        .id();
+
+    let mut scene = Scene::default();
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let draw = scene
+        .instances
+        .draws
+        .iter()
+        .find(|d| d.entity == entity)
+        .unwrap();
+    assert!(
+        scene
+            .instances
+            .materials
+            .get(draw.material)
+            .has_animated_mtoon_uv()
+    );
+
+    // Replacing slot 7 (uv_animation_mask_texture) must invalidate caster_revision for Mask MToon.
+    let rev_before = scene.instances.caster_revision;
+    world.resource_mut::<Assets<ImageAsset>>().insert(
+        handle,
+        ImageAsset::new(
+            ImageExtent::new(2, 2),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![0; 16],
+        )
+        .unwrap(),
+    );
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    assert!(scene.instances.caster_revision > rev_before);
 }

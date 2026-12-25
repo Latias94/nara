@@ -80,6 +80,7 @@ pub(in crate::gpu) const DEPTH: ViewStepId = ViewStepId::new("depth");
 pub(in crate::gpu) const OPAQUE: ViewStepId = ViewStepId::new("opaque");
 pub(in crate::gpu) const MTOON_OUTLINE: ViewStepId = ViewStepId::new("mtoon_outline");
 pub(in crate::gpu) const TRANSPARENT_Z_WRITE: ViewStepId = ViewStepId::new("transparent_z_write");
+pub(in crate::gpu) const TRANSPARENT_PRE_OIT: ViewStepId = ViewStepId::new("transparent_pre_oit");
 pub(in crate::gpu) const TRANSPARENT: ViewStepId = ViewStepId::new("transparent");
 pub(in crate::gpu) const OIT_ACCUM: ViewStepId = ViewStepId::new("oit_accum");
 pub(in crate::gpu) const OIT_COMPOSITE: ViewStepId = ViewStepId::new("oit_composite");

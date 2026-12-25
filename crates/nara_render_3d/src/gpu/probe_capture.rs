@@ -161,9 +161,9 @@ impl Gpu3dPass {
                 .copied()
                 .filter(|&index| {
                     captures_draw(&self.scene, index, request)
-                        && faces
-                            .iter()
-                            .any(|(_, frustum)| face_sees(&self.scene, index, origin, frustum))
+                        && faces.iter().any(|(camera, frustum)| {
+                            face_sees(&self.scene, index, origin, *camera, frustum)
+                        })
                 })
                 .inspect(|&index| {
                     if self.scene.instances.draws[index].has_lightmap_request() {
@@ -269,10 +269,24 @@ fn captures_draw(scene: &Scene, index: usize, request: CaptureRequest) -> bool {
         })
 }
 
-fn face_sees(scene: &Scene, index: usize, origin: Vec3, frustum: &Frustum) -> bool {
-    scene.instances.draws[index]
-        .bounds
+fn face_sees(
+    scene: &Scene,
+    index: usize,
+    origin: Vec3,
+    camera: ViewGeometry,
+    frustum: &Frustum,
+) -> bool {
+    let draw = &scene.instances.draws[index];
+    draw.bounds
         .and_then(|bounds| bounds.transformed(Affine3A::from_translation(-origin)))
+        .and_then(|bounds| {
+            crate::gpu::instances::screen_outline_bounds(
+                bounds,
+                camera.relative_clip(origin),
+                camera.forward,
+                draw.route.screen_outline_width,
+            )
+        })
         .is_none_or(|bounds| frustum.intersects_aabb(bounds))
 }
 
@@ -329,7 +343,7 @@ impl DeviceData {
                     candidates
                         .iter()
                         .copied()
-                        .filter(|&draw| face_sees(scene, draw, origin, &frustum))
+                        .filter(|&draw| face_sees(scene, draw, origin, camera, &frustum))
                         .map(|draw| {
                             (
                                 draw,

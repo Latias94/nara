@@ -168,17 +168,29 @@ fn scalar_allocation(
     ))
 }
 
+struct MToonUniformEntry {
+    buffer: wgpu::Buffer,
+    hash: blake3::Hash,
+    used: u64,
+}
+
 pub(super) struct ImageBindings {
     views: HashMap<Option<ImageContentHash>, wgpu::TextureView>,
     materials: HashMap<MaterialKey, MaterialBinding>,
     // Solid-color draws share the same fallback textures and sampler layout.
     solid: Option<(MaterialLayoutTier, wgpu::BindGroup)>,
     storage: HashMap<blake3::Hash, (wgpu::Buffer, u64)>,
-    mtoon_uniforms: HashMap<blake3::Hash, (wgpu::Buffer, u64)>,
+    mtoon_uniforms: HashMap<usize, MToonUniformEntry>,
+    mtoon_overflow: Vec<wgpu::Buffer>,
+    mtoon_overflow_used: usize,
     packer: Option<ScalarPacker>,
     packed: HashMap<ScalarImages, PackedScalars>,
     pending: HashMap<ScalarImages, (TargetEncoder, PackedScalars)>,
     scalar_budget: GpuByteBudget,
+    #[cfg(test)]
+    pub(super) mtoon_buffers_created: usize,
+    #[cfg(test)]
+    pub(super) mtoon_bind_groups_created: usize,
 }
 
 /// GPU backing bytes for FullPbr scalar atlases. `reserved_bytes` includes in-flight replacements.
@@ -196,7 +208,7 @@ struct MaterialKey {
     slots: [(Option<ImageContentHash>, SamplerDescriptor); TEXTURE_SLOTS],
     frame_views: [Option<wgpu::TextureView>; TEXTURE_SLOTS],
     packed_view: Option<wgpu::TextureView>,
-    mtoon_params: Option<blake3::Hash>,
+    mtoon_slot: Option<usize>,
 }
 
 struct MaterialBinding {
@@ -220,10 +232,16 @@ impl ImageBindings {
             solid: None,
             storage: HashMap::new(),
             mtoon_uniforms: HashMap::new(),
+            mtoon_overflow: Vec::new(),
+            mtoon_overflow_used: 0,
             packer: None,
             packed: HashMap::new(),
             pending: HashMap::new(),
             scalar_budget: GpuByteBudget::new(SCALAR_ATLAS_BYTES),
+            #[cfg(test)]
+            mtoon_buffers_created: 0,
+            #[cfg(test)]
+            mtoon_bind_groups_created: 0,
         }
     }
 
@@ -235,14 +253,22 @@ impl ImageBindings {
         self.solid = None;
         self.views.clear();
         self.pending.clear();
+        if self.mtoon_overflow_used == 0 && !self.mtoon_overflow.is_empty() {
+            self.mtoon_overflow.clear();
+        }
+        self.mtoon_overflow_used = 0;
         self.packed
             .retain(|_, entry| frame.saturating_sub(entry.used) <= 3);
         self.storage
             .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
         self.mtoon_uniforms
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
-        self.materials.retain(|_, binding| {
+            .retain(|_, entry| frame.saturating_sub(entry.used) <= 3);
+        let mtoon_uniforms = &self.mtoon_uniforms;
+        self.materials.retain(|key, binding| {
             frame.saturating_sub(binding.used) <= 3
+                && key
+                    .mtoon_slot
+                    .is_none_or(|slot| mtoon_uniforms.contains_key(&slot))
                 && binding
                     .packed
                     .as_ref()
@@ -350,34 +376,86 @@ impl ImageBindings {
     }
 
     fn mtoon_uniform(
-        mtoon_uniforms: &mut HashMap<blake3::Hash, (wgpu::Buffer, u64)>,
+        &mut self,
         context: &mut RenderPassContext<'_>,
+        slot: usize,
         params: &MToonParams,
         digest: blake3::Hash,
         frame: u64,
-    ) -> wgpu::Buffer {
-        if let Some((buffer, used)) = mtoon_uniforms.get_mut(&digest) {
-            *used = frame;
-            return buffer.clone();
+    ) -> (wgpu::Buffer, bool) {
+        if let Some(entry) = self.mtoon_uniforms.get_mut(&slot) {
+            entry.used = frame;
+            if entry.hash != digest {
+                context.write_buffer(&entry.buffer, 0, &params.to_bytes());
+                entry.hash = digest;
+            }
+            return (entry.buffer.clone(), true);
+        }
+        // Evict one stale slot before allocating or falling back to per-frame overflow reuse.
+        if self.mtoon_uniforms.len() >= MAX_MATERIAL_BINDINGS
+            && let Some(victim) = self
+                .mtoon_uniforms
+                .iter()
+                .filter(|(_, entry)| entry.used < frame)
+                .min_by_key(|&(key, entry)| (entry.used, *key))
+                .map(|(&key, _)| key)
+        {
+            self.mtoon_uniforms.remove(&victim);
+            self.materials
+                .retain(|key, _| key.mtoon_slot != Some(victim));
         }
         let bytes = params.to_bytes();
-        let buffer = context.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nara_3d_mtoon_params"),
-            size: MTOON_PARAMS_SIZE as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        context.write_buffer(&buffer, 0, &bytes);
-        if mtoon_uniforms.len() < MAX_MATERIAL_BINDINGS {
-            mtoon_uniforms.insert(digest, (buffer.clone(), frame));
+        if self.mtoon_uniforms.len() < MAX_MATERIAL_BINDINGS {
+            let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_3d_mtoon_params"),
+                size: MTOON_PARAMS_SIZE as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            #[cfg(test)]
+            {
+                self.mtoon_buffers_created += 1;
+            }
+            context.write_buffer(&buffer, 0, &bytes);
+            self.mtoon_uniforms.insert(
+                slot,
+                MToonUniformEntry {
+                    buffer: buffer.clone(),
+                    hash: digest,
+                    used: frame,
+                },
+            );
+            return (buffer, true);
         }
-        buffer
+        // Reuse persistent per-frame overflow buffers when > MAX_MATERIAL_BINDINGS MToon
+        // materials are simultaneously active in a single frame.
+        let cursor = self.mtoon_overflow_used;
+        self.mtoon_overflow_used += 1;
+        let buffer = if let Some(existing) = self.mtoon_overflow.get(cursor) {
+            existing.clone()
+        } else {
+            let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_3d_mtoon_params_overflow"),
+                size: MTOON_PARAMS_SIZE as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            #[cfg(test)]
+            {
+                self.mtoon_buffers_created += 1;
+            }
+            self.mtoon_overflow.push(buffer.clone());
+            buffer
+        };
+        context.write_buffer(&buffer, 0, &bytes);
+        (buffer, false)
     }
 
     pub(super) fn material(
         &mut self,
         context: &mut RenderPassContext<'_>,
         (tier, layout): (MaterialLayoutTier, &wgpu::BindGroupLayout),
+        material_slot: usize,
         images: &MaterialImages,
         mtoon: Option<&MToonMaterial>,
         frame: u64,
@@ -396,17 +474,25 @@ impl ImageBindings {
             {
                 return Ok(group.clone());
             }
-            let group = self.resolve_material(context, (tier, layout), images, mtoon, frame)?;
+            let group = self.resolve_material(
+                context,
+                (tier, layout),
+                material_slot,
+                images,
+                mtoon,
+                frame,
+            )?;
             self.solid = Some((tier, group.clone()));
             return Ok(group);
         }
-        self.resolve_material(context, (tier, layout), images, mtoon, frame)
+        self.resolve_material(context, (tier, layout), material_slot, images, mtoon, frame)
     }
 
     fn resolve_material(
         &mut self,
         context: &mut RenderPassContext<'_>,
         (tier, layout): (MaterialLayoutTier, &wgpu::BindGroupLayout),
+        material_slot: usize,
         images: &MaterialImages,
         mtoon: Option<&MToonMaterial>,
         frame: u64,
@@ -516,16 +602,22 @@ impl ImageBindings {
             slots,
             frame_views,
             packed_view: packed.as_ref().map(|entry| entry.view.clone()),
-            mtoon_params: mtoon_entry.map(|(_, hash)| hash),
+            mtoon_slot: (tier == MaterialLayoutTier::MToon).then_some(material_slot),
         };
-        let cached = self.materials.get_mut(&key);
-        if let Some(binding) = &cached
+        let packed_info = packed.as_ref().map(|entry| {
+            (
+                entry.view.clone(),
+                entry.residency.id(),
+                entry.reservation.clone(),
+            )
+        });
+        if let Some(binding) = self.materials.get(&key)
             && binding.used == frame
         {
             return Ok(binding.group.clone());
         }
-        if let Some(entry) = &packed {
-            context.retain_for_submission(entry.reservation.clone());
+        if let Some((_, _, reservation)) = &packed_info {
+            context.retain_for_submission(reservation.clone());
         }
         // Touch the shared images used directly by the draw, including on a bind group hit.
         for index in 0..slot_count {
@@ -540,10 +632,10 @@ impl ImageBindings {
                 )?;
             }
         }
-        let mtoon_buffer = mtoon_entry.map(|(params, hash)| {
-            Self::mtoon_uniform(&mut self.mtoon_uniforms, context, &params, hash, frame)
-        });
-        if let Some(binding) = cached {
+        let mtoon_buffer = mtoon_entry
+            .map(|(params, hash)| self.mtoon_uniform(context, material_slot, &params, hash, frame));
+        let cacheable_mtoon = mtoon_buffer.as_ref().is_none_or(|&(_, resident)| resident);
+        if cacheable_mtoon && let Some(binding) = self.materials.get_mut(&key) {
             binding.used = frame;
             return Ok(binding.group.clone());
         }
@@ -556,10 +648,12 @@ impl ImageBindings {
             .map(|index| {
                 let slot = index / 2;
                 let resource = if index.is_multiple_of(2) {
-                    let view = match (slot, &key.frame_views[slot], &packed) {
+                    let view = match (slot, &key.frame_views[slot], &packed_info) {
                         (_, Some(view), _) => view,
-                        (slot, _, Some(packed)) if slot as u32 * 2 == SCALAR_ATLAS_BINDING => {
-                            &packed.view
+                        (slot, _, Some((packed_view, _, _)))
+                            if slot as u32 * 2 == SCALAR_ATLAS_BINDING =>
+                        {
+                            packed_view
                         }
                         _ => &self.views[&key.slots[slot].0],
                     };
@@ -575,7 +669,7 @@ impl ImageBindings {
                 }
             })
             .collect();
-        if let Some(buffer) = mtoon_buffer.as_ref() {
+        if let Some((buffer, _)) = mtoon_buffer.as_ref() {
             entries.push(wgpu::BindGroupEntry {
                 binding: MTOON_BINDING_PARAMS_UNIFORM,
                 resource: buffer.as_entire_binding(),
@@ -587,15 +681,19 @@ impl ImageBindings {
             layout,
             &entries,
         );
+        #[cfg(test)]
+        if tier == MaterialLayoutTier::MToon {
+            self.mtoon_bind_groups_created += 1;
+        }
         // A pathological stream of different materials cannot grow device residency indefinitely.
-        if self.materials.len() < MAX_MATERIAL_BINDINGS {
+        if cacheable_mtoon && self.materials.len() < MAX_MATERIAL_BINDINGS {
             self.materials.insert(
                 key,
                 MaterialBinding {
                     group: group.clone(),
                     used: frame,
                     residency,
-                    packed: packed.map(|packed| packed.residency.id()),
+                    packed: packed_info.map(|(_, id, _)| id),
                 },
             );
         }

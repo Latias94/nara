@@ -336,6 +336,7 @@ impl SharedPlan {
                     MTOON_OUTLINE
                         | SCENE_COLOR_OPAQUE
                         | TRANSPARENT_Z_WRITE
+                        | TRANSPARENT_PRE_OIT
                         | TRANSPARENT
                         | SHADING_NORMALS
                         | REFLECTANCE
@@ -343,7 +344,11 @@ impl SharedPlan {
             || key == crate::AtmosphereLut::TEXTURE
                 && matches!(
                     step,
-                    TRANSPARENT_Z_WRITE | TRANSPARENT | AFTER_TRANSPARENT | SHADING_NORMALS
+                    TRANSPARENT_Z_WRITE
+                        | TRANSPARENT_PRE_OIT
+                        | TRANSPARENT
+                        | AFTER_TRANSPARENT
+                        | SHADING_NORMALS
                 )
     }
 }

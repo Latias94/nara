@@ -1,4 +1,10 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use nara_asset::{
     BlendMode, TextureRef,
@@ -10,19 +16,30 @@ use nara_asset::{
         ShadingModel3d, TextureBinding3d, TextureUvSet, UvTransform2d,
     },
 };
-use nara_core::{Color, LinearRgb, Mat4, Quat, Vec2, Vec3};
+use nara_core::{Affine3A, Color, LinearRgb, Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    AmbientLight, Camera, CameraProjection, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples,
-    StandardMaterial, TransparencyMode, geometry,
+    AmbientLight, Camera, CameraProjection, DirectionalLight, FeatureDescriptor, FeatureHook,
+    FeatureTextureRead, FeatureTextureWrite, Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, Mesh3d,
+    MsaaSamples, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, StandardMaterial,
+    TransparencyMode, ViewBlackboard, geometry,
 };
+#[cfg(feature = "shader-reflect")]
+use nara_render_3d::{Material3dOptions, MaterialLayoutTier, ShaderMaterial3d};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
-    build_image_render_frame_packet,
-    gpu::{GpuContext, GpuDeviceRequirements, RenderInput, Renderer},
+    RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp,
+    ViewportRect, build_image_render_frame_packet,
+    gpu::{
+        GpuContext, GpuDeviceRequirements, GraphResourceKey, PooledTextureDescriptor, RenderInput,
+        RenderReport, Renderer, WgpuRenderError,
+    },
     graph::PassId,
 };
+use nara_render_data::{
+    MaterialAnimationTarget, MaterialParameterOverrides, MaterialParameterValue,
+};
+use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d};
 use nara_render_host::{OffscreenRunner, write_rgba8_png};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform};
 
@@ -43,6 +60,16 @@ struct MToonFixture {
 
 impl MToonFixture {
     fn new(width: u32, height: u32, projection: CameraProjection, clear: Color) -> Self {
+        Self::with_pass(width, height, projection, clear, Gpu3dPass::default())
+    }
+
+    fn with_pass(
+        width: u32,
+        height: u32,
+        projection: CameraProjection,
+        clear: Color,
+        pass: Gpu3dPass,
+    ) -> Self {
         let gpu = OffscreenRunner::request_gpu(
             Some(wgpu::Backends::VULKAN),
             Some(GpuDeviceRequirements {
@@ -55,10 +82,7 @@ impl MToonFixture {
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()
-            .register_view_pass(
-                nara_render_core::ViewPipelineId::RENDER_3D,
-                Gpu3dPass::default(),
-            )
+            .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
             .unwrap();
         let extent = Extent2d::new(width, height).unwrap();
         let viewport = ViewportRect::from_extent(extent).unwrap();
@@ -95,7 +119,10 @@ impl MToonFixture {
         }
     }
 
-    fn render(&mut self, samples: MsaaSamples) -> (Vec<[u8; 4]>, Vec<PassId>) {
+    fn render_with_report(
+        &mut self,
+        samples: MsaaSamples,
+    ) -> (Vec<[u8; 4]>, RenderReport, RenderFrameTarget) {
         self.world
             .get_mut::<Camera>(self.camera)
             .unwrap()
@@ -110,9 +137,14 @@ impl MToonFixture {
         let target = packet.target();
         let input = RenderInput::capture(&self.world, packet);
         let (output, report) = self.renderer.render_to_image(&self.world, &input).unwrap();
-        let passes = report.pass_ids(target).to_vec();
         let pixels = self.readback.read(&self.gpu, &output);
         self.renderer.check_errors().unwrap();
+        (pixels, report, target)
+    }
+
+    fn render(&mut self, samples: MsaaSamples) -> (Vec<[u8; 4]>, Vec<PassId>) {
+        let (pixels, report, target) = self.render_with_report(samples);
+        let passes = report.pass_ids(target).to_vec();
         (pixels, passes)
     }
 
@@ -659,43 +691,223 @@ fn mtoon_render_queue_offset_overrides_distance_sort_order() {
             .world
             .entity_mut(near_blue)
             .insert(panel(Color::rgba(0.0, 0.0, 1.0, 0.65), -3));
-        let (overridden, _) = fixture.render(MsaaSamples::Off);
+        let (overridden, passes) = fixture.render(MsaaSamples::Off);
+        // No 0-offset OIT draws present -> pre-OIT split pass is skipped cleanly.
+        assert!(!passes.contains(&PassId("3d.transparent_pre_oit")));
         let px = fixture.pixel(&overridden, 32, 32);
         assert!(
             px[0] > px[2].saturating_add(50),
             "{mode:?}: render_queue_offset +3 must render over -3: {px:?}"
         );
     }
+
+    // Under WeightedBlendedOit, test (-3, 0), (0, +3), and (-3, 0, +3) strict ascending order!
+    fixture
+        .world
+        .insert_resource(TransparencyMode::WeightedBlendedOit);
+    let mid_green = fixture
+        .world
+        .spawn((
+            Mesh3d::from_mesh(geometry::quad(Vec2::new(1.5, 1.5)).unwrap()),
+            GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 4.0)),
+            InheritedVisibility::VISIBLE,
+            panel(Color::rgba(0.0, 1.0, 0.0, 0.72), 0),
+        ))
+        .id();
+
+    // Case 1: (-3 near blue, 0 mid green) -> 0-offset OIT green MUST draw ON TOP OF -3 blue!
+    fixture
+        .world
+        .entity_mut(far_red)
+        .insert(InheritedVisibility::HIDDEN);
+    fixture
+        .world
+        .entity_mut(near_blue)
+        .insert(panel(Color::rgba(0.0, 0.0, 1.0, 0.72), -3));
+    let (neg_and_oit, passes) = fixture.render(MsaaSamples::Off);
+    let pre_idx = passes
+        .iter()
+        .position(|&p| p == PassId("3d.transparent_pre_oit"))
+        .expect("pre-OIT pass scheduled when -3 coexists with OIT 0");
+    let oit_idx = passes
+        .iter()
+        .position(|&p| p == PassId("3d.oit_accum"))
+        .expect("OIT accum pass");
+    assert!(pre_idx < oit_idx);
+    let px = fixture.pixel(&neg_and_oit, 32, 32);
+    assert!(
+        px[1] > px[2].saturating_add(50),
+        "OIT (0) green must render over pre-OIT (-3) blue: {px:?}"
+    );
+
+    // Case 2: (0 mid green, +3 far red) -> +3 red MUST draw ON TOP OF 0-offset OIT green,
+    // and pre-OIT pass MUST be skipped when no negative offsets exist!
+    fixture
+        .world
+        .entity_mut(near_blue)
+        .insert(InheritedVisibility::HIDDEN);
+    fixture.world.entity_mut(far_red).insert((
+        InheritedVisibility::VISIBLE,
+        panel(Color::rgba(1.0, 0.0, 0.0, 0.72), 3),
+    ));
+    let (oit_and_pos, passes) = fixture.render(MsaaSamples::Off);
+    assert!(!passes.contains(&PassId("3d.transparent_pre_oit")));
+    let px = fixture.pixel(&oit_and_pos, 32, 32);
+    assert!(
+        px[0] > px[1].saturating_add(50),
+        "post-OIT (+3) red must render over OIT (0) green: {px:?}"
+    );
+
+    // Case 3: (-3 near blue, 0 mid green, +3 far red) -> exact ascending order: -3 < 0 < +3,
+    // so red dominates green which dominates blue!
+    fixture
+        .world
+        .entity_mut(near_blue)
+        .insert(InheritedVisibility::VISIBLE);
+    fixture
+        .world
+        .entity_mut(mid_green)
+        .insert(InheritedVisibility::VISIBLE);
+    let (all_three, passes) = fixture.render(MsaaSamples::Off);
+    let pre_idx = passes
+        .iter()
+        .position(|&p| p == PassId("3d.transparent_pre_oit"))
+        .unwrap();
+    let oit_idx = passes
+        .iter()
+        .position(|&p| p == PassId("3d.oit_composite"))
+        .unwrap();
+    let post_idx = passes
+        .iter()
+        .position(|&p| p == PassId("3d.transparent"))
+        .unwrap();
+    assert!(pre_idx < oit_idx && oit_idx < post_idx);
+    let px = fixture.pixel(&all_three, 32, 32);
+    assert!(
+        px[0] > px[1].saturating_add(35) && px[1] > px[2].saturating_add(15),
+        "expected strict (-3 blue < 0 green < +3 red) compositing under OIT: {px:?}"
+    );
 }
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn mtoon_screen_coordinates_outline_stays_constant_pixel_width_across_distance() {
-    const SIDE: u32 = 128;
     let projection = CameraProjection::Perspective {
         fov_y: std::f32::consts::FRAC_PI_3,
         near: 0.1,
         far: Some(50.0),
     };
-    let mut fixture = MToonFixture::new(SIDE, SIDE, projection, Color::BLACK);
+    const OUTLINE_FACTOR: f32 = 0.03;
+
+    // Verify analytical expected pixel width (~factor * viewport_height) across two distances
+    // AND across two non-square viewport aspect ratios (192x128 landscape vs 128x256 portrait).
+    for (width, height) in [(192_u32, 128_u32), (128_u32, 256_u32)] {
+        let mut fixture = MToonFixture::new(width, height, projection, Color::BLACK);
+        fixture.world.spawn(AmbientLight {
+            color: Color::WHITE,
+            intensity: 1.0,
+        });
+
+        let entity = fixture
+            .world
+            .spawn((
+                Mesh3d::from_mesh(geometry::sphere(0.6, 48, 32).unwrap()),
+                GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 3.0)),
+                InheritedVisibility::VISIBLE,
+                mtoon_material(Material3dDescriptor {
+                    shading_model: ShadingModel3d::MToon,
+                    base_color: Color::rgb(0.2, 0.8, 0.2),
+                    mtoon: Some(Box::new(MToonDescriptor {
+                        outline_width_mode: MToonOutlineWidthMode::ScreenCoordinates,
+                        outline_width_factor: OUTLINE_FACTOR,
+                        outline_color: LinearRgb::new(1.0, 0.0, 0.0),
+                        outline_lighting_mix: 0.0,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }),
+            ))
+            .id();
+
+        let count_outline_px = |pixels: &[[u8; 4]]| -> usize {
+            let row = height / 2;
+            (width / 2..width)
+                .filter(|&x| {
+                    let p = pixels[(row * width + x) as usize];
+                    p[0] > 180 && p[1] < 20 && p[2] < 20
+                })
+                .count()
+        };
+
+        let (near_pixels, _) = fixture.render(MsaaSamples::Off);
+        let near_width = count_outline_px(&near_pixels);
+
+        fixture
+            .world
+            .entity_mut(entity)
+            .insert(GlobalTransform::from_transform(
+                Transform::from_translation(Vec3::NEG_Z * 6.0),
+            ));
+        let (far_pixels, _) = fixture.render(MsaaSamples::Off);
+        let far_width = count_outline_px(&far_pixels);
+
+        // `mesh.wesl` extrudes by `2.0 * width` in NDC height = `width * viewport_height` pixels.
+        let expected = OUTLINE_FACTOR * height as f32;
+        assert!(
+            (near_width as f32 - expected).abs() <= 1.5
+                && (far_width as f32 - expected).abs() <= 1.5
+                && near_width.abs_diff(far_width) <= 1,
+            "{width}x{height}: expected ScreenCoordinates outline ~{expected:.2}px across distance, got near={near_width} far={far_width}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn mtoon_transparent_outline_never_writes_depth_when_z_write_disabled() {
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 2.0,
+        near: 0.1,
+        far: 12.0,
+    };
+    let mut fixture = MToonFixture::new(64, 64, projection, Color::BLACK);
     fixture.world.spawn(AmbientLight {
         color: Color::WHITE,
         intensity: 1.0,
     });
 
-    let entity = fixture
+    // Background bright red transparent quad covering the viewport (z = -5.0).
+    fixture.world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::new(1.8, 1.8)).unwrap()),
+        GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 5.0)),
+        InheritedVisibility::VISIBLE,
+        mtoon_material(Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            base_color: Color::rgba(1.0, 0.0, 0.0, 0.85),
+            alpha_mode: AlphaMode::Blend(BlendMode::Straight),
+            mtoon: Some(Box::new(MToonDescriptor::default())),
+            ..Default::default()
+        }),
+    ));
+
+    // Foreground closed transparent MToon sphere (transparent_with_z_write = false) with outline
+    // enabled and alpha = 0.0 (z = -3.0): MUST NOT write depth or occlude the red quad behind it!
+    let foreground = fixture
         .world
         .spawn((
-            Mesh3d::from_mesh(geometry::sphere(0.6, 48, 32).unwrap()),
+            Mesh3d::from_mesh(geometry::sphere(0.45, 32, 24).unwrap()),
             GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 3.0)),
             InheritedVisibility::VISIBLE,
             mtoon_material(Material3dDescriptor {
                 shading_model: ShadingModel3d::MToon,
-                base_color: Color::rgb(0.2, 0.8, 0.2),
+                base_color: Color::rgba(0.0, 0.0, 1.0, 0.0),
+                alpha_mode: AlphaMode::Blend(BlendMode::Straight),
                 mtoon: Some(Box::new(MToonDescriptor {
-                    outline_width_mode: MToonOutlineWidthMode::ScreenCoordinates,
-                    outline_width_factor: 0.03,
-                    outline_color: LinearRgb::new(1.0, 0.0, 0.0),
+                    transparent_with_z_write: false,
+                    outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                    outline_width_factor: 0.08,
+                    outline_color: LinearRgb::new(0.0, 1.0, 0.0),
                     outline_lighting_mix: 0.0,
                     ..Default::default()
                 })),
@@ -704,30 +916,416 @@ fn mtoon_screen_coordinates_outline_stays_constant_pixel_width_across_distance()
         ))
         .id();
 
-    let count_outline_px = |pixels: &[[u8; 4]]| -> usize {
-        // Count pure-red outline pixels along the horizontal center row to the right of the sphere.
-        (SIDE / 2..SIDE)
-            .filter(|&x| {
-                let p = pixels[((SIDE / 2) * SIDE + x) as usize];
-                p[0] > 180 && p[1] < 20 && p[2] < 20
-            })
-            .count()
-    };
+    for mode in [
+        TransparencyMode::Sorted,
+        TransparencyMode::WeightedBlendedOit,
+    ] {
+        fixture.world.insert_resource(mode);
+        let (pixels, passes) = fixture.render(MsaaSamples::Off);
+        // No opaque/mask outlines exist -> opaque `3d.mtoon_outline` pass MUST NOT run.
+        assert!(!passes.contains(&PassId("3d.mtoon_outline")));
+        // Both center of sphere (32, 32) and outline silhouette (48, 32) MUST show unoccluded red!
+        for (x, y) in [(32, 32), (48, 32)] {
+            let px = fixture.pixel(&pixels, x, y);
+            assert!(
+                px[0] > 180 && px[1] <= 3 && px[2] <= 3,
+                "{mode:?}: alpha=0 transparent MToon outline must not occlude background at ({x},{y}): {px:?}"
+            );
+        }
+    }
 
-    let (near_pixels, _) = fixture.render(MsaaSamples::Off);
-    let near_width = count_outline_px(&near_pixels);
-
+    // With alpha = 0.5, the green translucent outline renders visibly while blending over red.
     fixture
         .world
-        .entity_mut(entity)
-        .insert(GlobalTransform::from_transform(
-            Transform::from_translation(Vec3::NEG_Z * 6.0),
-        ));
-    let (far_pixels, _) = fixture.render(MsaaSamples::Off);
-    let far_width = count_outline_px(&far_pixels);
-
+        .entity_mut(foreground)
+        .insert(mtoon_material(Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            base_color: Color::rgba(0.0, 0.0, 1.0, 0.5),
+            alpha_mode: AlphaMode::Blend(BlendMode::Straight),
+            mtoon: Some(Box::new(MToonDescriptor {
+                transparent_with_z_write: false,
+                outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                outline_width_factor: 0.08,
+                outline_color: LinearRgb::new(0.0, 1.0, 0.0),
+                outline_lighting_mix: 0.0,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }));
+    fixture.world.insert_resource(TransparencyMode::Sorted);
+    let (pixels, _) = fixture.render(MsaaSamples::Off);
+    let rim_px = fixture.pixel(&pixels, 48, 32);
     assert!(
-        near_width >= 2 && far_width >= 2 && near_width.abs_diff(far_width) <= 1,
-        "ScreenCoordinates outline width must remain constant in pixels across distance: near={near_width} far={far_width}"
+        rim_px[0] > 80 && rim_px[1] > 80,
+        "translucent MToon outline should blend green over background red: {rim_px:?}"
     );
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn mtoon_indirect_outline_respects_gpu_culling_and_multimesh_lods() {
+    const SIDE: u32 = 128;
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 4.0,
+        near: 0.1,
+        far: 40.0,
+    };
+    let mut fixture = MToonFixture::new(SIDE, SIDE, projection, Color::BLACK);
+    fixture.world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 1.0,
+    });
+    // Enable GPU-driven indirect culling with a high subpixel threshold so tiny instances cull.
+    let mut gpu_driven = GpuDrivenConfig::new(GpuDrivenMode::Indirect);
+    gpu_driven.min_screen_pixels = 24.0;
+    fixture.world.insert_resource(gpu_driven);
+
+    // LOD0 = large sphere (radius 0.90), LOD1 = small sphere (radius 0.30).
+    let lod0 = geometry::sphere(0.90, 32, 24).unwrap();
+    let lod1 = geometry::sphere(0.30, 24, 16).unwrap();
+
+    // Instance 0 (left, x = -1.0, z = -10.0): beyond LOD1 min_distance=4.0 -> GPU selects LOD1!
+    // Instance 1 (right, x = +1.0, z = -10.0, scale = 0.03): projected < 24px -> GPU culls it!
+    let mut multi = MultiMesh3d::from_mesh(
+        lod0,
+        MultiMesh3dInstances::new(vec![
+            MultiMesh3dInstance {
+                transform: Affine3A::from_translation(Vec3::new(-1.0, 0.0, -10.0)),
+                ..Default::default()
+            },
+            MultiMesh3dInstance {
+                transform: Affine3A::from_scale_rotation_translation(
+                    Vec3::splat(0.03),
+                    Quat::IDENTITY,
+                    Vec3::new(1.0, 0.0, -10.0),
+                ),
+                ..Default::default()
+            },
+        ])
+        .unwrap(),
+    );
+    multi.lods = vec![MultiMeshLod3d {
+        mesh: lod1.into(),
+        min_distance: 4.0,
+        max_screen_fraction: None,
+    }];
+    fixture.world.spawn((
+        multi,
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+        mtoon_material(Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            base_color: Color::rgb(0.1, 0.9, 0.2),
+            mtoon: Some(Box::new(MToonDescriptor {
+                outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                outline_width_factor: 0.12,
+                outline_color: LinearRgb::new(1.0, 0.0, 0.0),
+                outline_lighting_mix: 0.0,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }),
+    ));
+
+    let (pixels, passes) = fixture.render(MsaaSamples::Off);
+    assert!(passes.contains(&PassId("3d.cull_main")));
+    assert!(passes.contains(&PassId("3d.mtoon_outline")));
+
+    let to_px = |wx: f32, wy: f32| -> (u32, u32) {
+        let px = ((wx / 4.0 + 0.5) * SIDE as f32).round() as u32;
+        let py = ((0.5 - wy / 4.0) * SIDE as f32).round() as u32;
+        (px, py)
+    };
+
+    // Left instance drew LOD1 (radius 0.30 + 0.12 outline = 0.42):
+    // - Center (-1.0, 0.0) is green body.
+    let (cx, cy) = to_px(-1.0, 0.0);
+    let center = fixture.pixel(&pixels, cx, cy);
+    assert!(
+        center[1] > 200 && center[0] < 110,
+        "expected green LOD1 body at center: {center:?}"
+    );
+    // - Just outside LOD1 body (-1.0 + 0.36, 0.0) is red LOD1 outline!
+    let (ox, oy) = to_px(-1.0 + 0.36, 0.0);
+    let lod1_outline = fixture.pixel(&pixels, ox, oy);
+    assert!(
+        lod1_outline[0] > 180 && lod1_outline[1] < 40,
+        "expected red indirect LOD1 outline at r=0.36: {lod1_outline:?}"
+    );
+    // - Where mismatched LOD0 outline would appear (-1.0 + 0.95, 0.0) MUST be pure black!
+    let (lx, ly) = to_px(-1.0 + 0.95, 0.0);
+    let lod0_halo = fixture.pixel(&pixels, lx, ly);
+    assert_eq!(
+        lod0_halo,
+        [0, 0, 0, 255],
+        "indirect MToon outline must not draw stale LOD0 outline: {lod0_halo:?}"
+    );
+
+    // Right tiny instance (x = +1.0) was GPU-culled -> ZERO outline pixels at (+1.0, 0.0)!
+    let (rx, ry) = to_px(1.0, 0.0);
+    for dx in -4_i32..=4 {
+        for dy in -4_i32..=4 {
+            let p = fixture.pixel(&pixels, (rx as i32 + dx) as u32, (ry as i32 + dy) as u32);
+            assert_eq!(
+                p,
+                [0, 0, 0, 255],
+                "GPU-culled MToon instance must not emit any outline pixels: {p:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn mtoon_transparent_feature_hook_reads_shared_texture_and_z_write_updates_scene_color() {
+    const CUSTOM_KEY: GraphResourceKey = GraphResourceKey::new("test.mtoon", "shared_mask");
+
+    struct TransparentHookFeature {
+        transparent_reads: Arc<AtomicUsize>,
+    }
+
+    impl RenderFeature3d for TransparentHookFeature {
+        fn descriptor(&self) -> FeatureDescriptor {
+            FeatureDescriptor {
+                shared_writes: &[FeatureTextureWrite {
+                    key: CUSTOM_KEY,
+                    hook: FeatureHook::Compute,
+                }],
+                shared_reads: &[FeatureTextureRead {
+                    key: CUSTOM_KEY,
+                    hook: FeatureHook::Transparent,
+                    optional: false,
+                }],
+                ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+            }
+        }
+
+        fn texture_descriptor(
+            &self,
+            view: &ExtractedView,
+            key: GraphResourceKey,
+        ) -> Option<PooledTextureDescriptor> {
+            (key == CUSTOM_KEY).then(|| {
+                PooledTextureDescriptor::target(
+                    view.viewport.extent(),
+                    wgpu::TextureFormat::Rgba16Float,
+                )
+            })
+        }
+
+        fn prepare_pass_inputs(
+            &mut self,
+            hook: FeatureHook,
+            _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            if hook == FeatureHook::Transparent {
+                board.read(CUSTOM_KEY)?;
+                self.transparent_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut pass = Gpu3dPass::default();
+    pass.register_feature(TransparentHookFeature {
+        transparent_reads: Arc::clone(&reads),
+    });
+
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 2.0,
+        near: 0.1,
+        far: 12.0,
+    };
+    let mut fixture = MToonFixture::with_pass(64, 64, projection, Color::BLACK, pass);
+    fixture.world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 1.0,
+    });
+    fixture
+        .world
+        .insert_resource(TransparencyMode::WeightedBlendedOit);
+
+    // 1. ZWrite-only scene: FeatureHook::Transparent MUST succeed on 3d.transparent_z_write once.
+    fixture.world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::new(1.6, 1.6)).unwrap()),
+        GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 4.0)),
+        InheritedVisibility::VISIBLE,
+        mtoon_material(Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            base_color: Color::rgba(0.0, 0.95, 0.1, 0.9),
+            alpha_mode: AlphaMode::Blend(BlendMode::Straight),
+            mtoon: Some(Box::new(MToonDescriptor {
+                transparent_with_z_write: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }),
+    ));
+
+    let (_, passes) = fixture.render(MsaaSamples::Off);
+    assert!(passes.contains(&PassId("3d.transparent_z_write")));
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
+
+    // 2. Mixed scene with TransparentWithZWrite + refractive stock glass (always enabled)
+    //    and custom transparent scene_color_image sampler (under shader-reflect):
+    //    - FeatureHook::Transparent runs ONCE and reads CUSTOM_KEY cleanly.
+    //    - Transparent consumer MUST see the green TransparentWithZWrite surface (not black)!
+    #[cfg(feature = "shader-reflect")]
+    {
+        let sampler_shader = ShaderMaterial3d::from_wgsl_with_options(
+            r#"
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
+    return textureSampleLevel(scene_color_image, scene_color_sampler, input.screen_uv, 0.0).rgb;
+}
+"#,
+            Material3dOptions {
+                tier: MaterialLayoutTier::UnlitCustom,
+                uses_scene_color: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fixture.world.spawn((
+            Mesh3d::from_mesh(geometry::quad(Vec2::new(1.0, 1.0)).unwrap()),
+            GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 2.5)),
+            InheritedVisibility::VISIBLE,
+            StandardMaterial::from_asset(Arc::new(
+                Material3dAsset::new(Material3dDescriptor {
+                    base_color: Color::rgba(1.0, 1.0, 1.0, 1.0),
+                    alpha_mode: AlphaMode::Blend(BlendMode::Straight),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )),
+            sampler_shader,
+        ));
+
+        for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+            let (pixels, passes) = fixture.render(samples);
+            assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
+            if samples == MsaaSamples::Off {
+                assert!(passes.contains(&PassId("3d.post_z_write_scene_color_copy")));
+            }
+            let px = fixture.pixel(&pixels, 32, 32);
+            assert!(
+                px[1] > 180 && px[0] < 40,
+                "{samples:?}: scene_color_image in transparent pass must include TransparentWithZWrite green: {px:?}"
+            );
+        }
+    }
+    #[cfg(not(feature = "shader-reflect"))]
+    {
+        // Stock transmission glass refracts the scene_color snapshot produced after ZWrite.
+        fixture.world.spawn((
+            Mesh3d::from_mesh(geometry::quad(Vec2::new(1.0, 1.0)).unwrap()),
+            GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 2.5)),
+            InheritedVisibility::VISIBLE,
+            StandardMaterial::from_asset(Arc::new(
+                Material3dAsset::new(Material3dDescriptor {
+                    base_color: Color::WHITE,
+                    roughness: 0.0,
+                    transmission_factor: 1.0,
+                    ior: 1.0,
+                    ..Default::default()
+                })
+                .unwrap(),
+            )),
+        ));
+        for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+            let (pixels, _) = fixture.render(samples);
+            assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
+            let px = fixture.pixel(&pixels, 32, 32);
+            assert!(
+                px[1] > 120 && px[0] < 60,
+                "{samples:?}: stock transmission must see TransparentWithZWrite green: {px:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn mtoon_animated_parameter_overrides_reuse_gpu_buffer_and_bind_group() {
+    let projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 2.0,
+        near: 0.1,
+        far: 12.0,
+    };
+    let mut fixture = MToonFixture::new(64, 64, projection, Color::BLACK);
+    fixture.world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 1.0,
+    });
+
+    let color_override = |color: Color| {
+        let mut overrides = MaterialParameterOverrides::default();
+        overrides
+            .set(
+                MaterialAnimationTarget::BaseColor,
+                MaterialParameterValue::Color(color),
+            )
+            .unwrap();
+        overrides
+    };
+
+    let entity = fixture
+        .world
+        .spawn((
+            Mesh3d::from_mesh(geometry::quad(Vec2::new(1.5, 1.5)).unwrap()),
+            GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 3.0)),
+            InheritedVisibility::VISIBLE,
+            mtoon_material(Material3dDescriptor {
+                shading_model: ShadingModel3d::MToon,
+                base_color: Color::WHITE,
+                mtoon: Some(Box::new(MToonDescriptor::default())),
+                ..Default::default()
+            }),
+            color_override(Color::rgb(1.0, 0.0, 0.0)),
+        ))
+        .id();
+
+    // Warm up frame 0 (initial uniform buffer + bind group creation).
+    let (warm_px, _, _) = fixture.render_with_report(MsaaSamples::Off);
+    let p0 = fixture.pixel(&warm_px, 32, 32);
+    assert!(
+        p0[0] > 200 && p0[1] < 10 && p0[2] < 10,
+        "frame 0 red: {p0:?}"
+    );
+
+    // Animate base_color every frame across frames 1..=4: MUST create 0 new GPU buffers and
+    // 0 new bind groups while updating the rendered output in place!
+    let frames = [
+        (Color::rgb(0.0, 1.0, 0.0), [0_u8, 200, 0]),
+        (Color::rgb(0.0, 0.0, 1.0), [0_u8, 0, 200]),
+        (Color::rgb(1.0, 1.0, 0.0), [200_u8, 200, 0]),
+        (Color::rgb(0.0, 1.0, 1.0), [0_u8, 200, 200]),
+    ];
+    for (step, (color, min_rgb)) in frames.into_iter().enumerate() {
+        fixture
+            .world
+            .entity_mut(entity)
+            .insert(color_override(color));
+        let (pixels, report, _) = fixture.render_with_report(MsaaSamples::Off);
+        assert_eq!(
+            report.work.created_buffer_calls, 0,
+            "animated MToon frame {step} allocated a new GPU buffer"
+        );
+        assert_eq!(
+            report.work.created_other_bind_group_calls, 0,
+            "animated MToon frame {step} allocated a new GPU bind group"
+        );
+        let px = fixture.pixel(&pixels, 32, 32);
+        for c in 0..3 {
+            if min_rgb[c] > 0 {
+                assert!(px[c] >= min_rgb[c], "frame {step} channel {c}: {px:?}");
+            } else {
+                assert!(px[c] <= 10, "frame {step} channel {c}: {px:?}");
+            }
+        }
+    }
 }

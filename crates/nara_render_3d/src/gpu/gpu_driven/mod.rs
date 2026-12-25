@@ -915,10 +915,19 @@ pub(super) fn append_bounds(
     scene: &Scene,
     instances: &[u32],
     lod_group_plus_one: u32,
+    screen_outline_view: Option<(Mat4, Vec3)>,
 ) -> Result<(), WgpuRenderError> {
     let mut remaining = instances;
     while let Some((&slot, tail)) = remaining.split_first() {
-        if let Some(run) = scene.instances.dense_run(slot, remaining) {
+        let screen_outline = screen_outline_view.filter(|_| {
+            scene.instances.draws[slot as usize]
+                .route
+                .screen_outline_width
+                > 0.0
+        });
+        if screen_outline.is_none()
+            && let Some(run) = scene.instances.dense_run(slot, remaining)
+        {
             if lod_group_plus_one == 0 {
                 bounds.extend_from_slice(run);
             } else {
@@ -927,8 +936,13 @@ pub(super) fn append_bounds(
             remaining = &remaining[run.len()..];
         } else {
             let draw = &scene.instances.draws[slot as usize];
-            bounds
-                .push(instance_bounds(draw, slot, lod_group_plus_one).ok_or(missing_cull_data())?);
+            let aabb = if let Some((clip, forward)) = screen_outline {
+                draw.effective_bounds(clip, forward)
+            } else {
+                draw.bounds
+            }
+            .ok_or(missing_cull_data())?;
+            bounds.push(InstanceBounds::from_aabb(aabb, slot, lod_group_plus_one));
             remaining = tail;
         }
     }
@@ -988,7 +1002,19 @@ fn fill_views(
         let bounds_base = id.instance_base;
         let lod_group_plus_one = if lod_count > 1 { id.argument + 1 } else { 0 };
         debug_assert_eq!(scratch.bounds.len(), bounds_base as usize);
-        append_bounds(&mut scratch.bounds, scene, instances, lod_group_plus_one)?;
+        let screen_outline_view = (draw.route.screen_outline_width > 0.0).then(|| {
+            (
+                batches.camera.mapping.world_to_clip_matrix(),
+                batches.camera.forward,
+            )
+        });
+        append_bounds(
+            &mut scratch.bounds,
+            scene,
+            instances,
+            lod_group_plus_one,
+            screen_outline_view,
+        )?;
         let lod_iter = std::iter::once((0u32, &draw.mesh)).chain(
             lod_meshes
                 .into_iter()

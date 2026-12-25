@@ -70,21 +70,56 @@ fn mesh_passes_combine_model_and_camera_winding() {
             }
             for double_sided in [false, true] {
                 let outline = PassPipeline::new(
-                    DrawPass::MToonOutline(TextureFormat::Rgba16Float, MsaaSamples::Off),
+                    DrawPass::MToonOutline(
+                        TextureFormat::Rgba16Float,
+                        MsaaSamples::Off,
+                        DrawLayer::Opaque,
+                    ),
                     MeshPipeline {
                         double_sided,
+                        indirect: true,
                         ..mesh
                     },
                     false,
                     DrawLayer::Opaque,
                 );
-                let PassPipeline::MToonOutline(outline_mesh, ..) = outline else {
+                let PassPipeline::MToonOutline(outline_mesh, _, _, DrawLayer::Opaque, false) =
+                    outline
+                else {
                     unreachable!();
                 };
+                assert!(outline_mesh.indirect);
+                assert!(!outline_mesh.double_sided);
                 let primitive = outline_mesh.mtoon_outline_primitive();
                 assert_eq!(primitive.cull_mode, Some(Face::Front));
                 assert_eq!(primitive.front_face, expected);
             }
+            let z_write_probe = PassPipeline::new(
+                DrawPass::Probe,
+                MeshPipeline {
+                    alpha: PsoAlphaMode::Blend(nara_asset::BlendMode::Straight),
+                    ..mesh
+                },
+                false,
+                DrawLayer::TransparentWithZWrite,
+            );
+            assert!(matches!(
+                z_write_probe,
+                PassPipeline::Mesh(_, _, _, DrawLayer::TransparentWithZWrite, ..)
+            ));
+            let regular_blend_probe = PassPipeline::new(
+                DrawPass::Probe,
+                MeshPipeline {
+                    alpha: PsoAlphaMode::Blend(nara_asset::BlendMode::Straight),
+                    ..mesh
+                },
+                false,
+                DrawLayer::Transparent,
+            );
+            assert!(matches!(
+                regular_blend_probe,
+                PassPipeline::Mesh(_, _, _, DrawLayer::Transparent, ..)
+            ));
         }
     }
 }

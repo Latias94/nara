@@ -82,6 +82,7 @@ impl DeviceData {
                 self.images.material(
                     context,
                     (tier, self.pipelines.material_layout(tier)),
+                    draw.material,
                     &material.images,
                     material.mtoon.as_ref(),
                     frame,
@@ -113,6 +114,7 @@ impl DeviceData {
         }
         Ok(DrawCommand {
             index,
+            batch: 0,
             mesh,
             pipeline: prepared.pipeline,
             textures,
@@ -136,9 +138,9 @@ impl DeviceData {
         self.commands
             .try_reserve(batches.size_hint().1.unwrap_or(0))
             .map_err(|_| WgpuRenderError::Capacity("3D draw commands"))?;
-        for batch in batches {
+        for (batch_index, batch) in batches.enumerate() {
             let indirect = batch.indirect.is_some() && record.indirect.is_some();
-            let command = self.command(
+            let mut command = self.command(
                 context,
                 record.mesh_draw_context(),
                 batch.draw,
@@ -146,10 +148,84 @@ impl DeviceData {
                 scene_color,
                 indirect,
             )?;
+            command.batch = batch_index;
             self.commands.push(command);
         }
         Ok(())
     }
+
+    pub(super) fn prepare_color_commands(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        batches: &[DrawBatch],
+        pass: DrawPass,
+        scene_color: SceneColorViews<'_>,
+        transparent_outlines: Option<DrawPass>,
+    ) -> Result<(), WgpuRenderError> {
+        let Some(outline_pass) = transparent_outlines else {
+            return self.prepare_commands(context, record, batches, pass, scene_color);
+        };
+        let outline_first = matches!(
+            outline_pass,
+            DrawPass::MToonOutline(_, _, DrawLayer::Transparent)
+        );
+        self.commands.clear();
+        self.commands
+            .try_reserve(batches.len())
+            .map_err(|_| WgpuRenderError::Capacity("3D draw commands"))?;
+        let draw_ctx = record.mesh_draw_context();
+        for (batch_index, batch) in batches.iter().enumerate() {
+            let indirect = batch.indirect.is_some() && record.indirect.is_some();
+            let has_outline = has_mtoon_outline_draw(record.scene, record.batches.shading, batch);
+            if has_outline && outline_first {
+                let mut outline = self.command(
+                    context,
+                    draw_ctx,
+                    batch.draw,
+                    outline_pass,
+                    scene_color,
+                    indirect,
+                )?;
+                outline.batch = batch_index;
+                self.commands.push(outline);
+            }
+            let mut body =
+                self.command(context, draw_ctx, batch.draw, pass, scene_color, indirect)?;
+            body.batch = batch_index;
+            self.commands.push(body);
+            if has_outline && !outline_first {
+                let mut outline = self.command(
+                    context,
+                    draw_ctx,
+                    batch.draw,
+                    outline_pass,
+                    scene_color,
+                    indirect,
+                )?;
+                outline.batch = batch_index;
+                self.commands.push(outline);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn has_mtoon_outline_draw(
+    scene: &Scene,
+    shading: crate::CameraShading3d,
+    batch: &DrawBatch,
+) -> bool {
+    if !super::batch::draws_mtoon_outlines(shading) {
+        return false;
+    }
+    let draw = &scene.instances.draws[batch.draw];
+    scene
+        .instances
+        .materials
+        .get(draw.material)
+        .has_mtoon_outline()
+        && draw.mesh.0.topology() == nara_asset::model::MeshTopology::TriangleList
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -162,7 +238,7 @@ pub(super) enum DrawPass {
     Motion(MsaaSamples, bool),
     SurfaceReplay(MsaaSamples, super::reflectance::SurfaceReplay),
     Outline(MsaaSamples),
-    MToonOutline(wgpu::TextureFormat, MsaaSamples),
+    MToonOutline(wgpu::TextureFormat, MsaaSamples, DrawLayer),
     Shadow,
 }
 
@@ -188,6 +264,7 @@ enum CommandMesh {
 
 pub(super) struct DrawCommand {
     index: usize,
+    pub(super) batch: usize,
     mesh: CommandMesh,
     pipeline: wgpu::RenderPipeline,
     textures: Option<wgpu::BindGroup>,
