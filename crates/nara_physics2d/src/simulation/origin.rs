@@ -306,29 +306,63 @@ mod tests {
 
     #[test]
     fn rebase_visits_every_body_in_stable_identity_order() {
-        let mut app = App::new();
-        app.add_plugins((SpatialPlugin, crate::Physics2dPlugin))
-            .unwrap();
-        let mut entities = Vec::new();
-        for i in 0..24 {
-            entities.push(
-                app.world_mut()
-                    .unwrap()
+        use nara_app::FixedBytes;
+        use nara_scene::EntityIdentity;
+
+        let run = |reverse: bool| {
+            let step = Duration::from_millis(16);
+            let mut app = App::new();
+            app.add_plugins((SpatialPlugin, crate::Physics2dPlugin))
+                .unwrap();
+            app.insert_resource(FixedTime::new(step).unwrap()).unwrap();
+            let world = app.world_mut().unwrap();
+            let mut entities = Vec::new();
+            for index in 0..24 {
+                let id = if reverse { 24 - index } else { index + 1 };
+                let uuid = format!("00000000-0000-0000-0000-{id:012}").parse().unwrap();
+                let entity = world
                     .spawn((
+                        EntityIdentity(uuid),
                         crate::RigidBody2d::Dynamic,
                         crate::Collider2d::circle(0.5),
-                        Transform::from_xyz(i as f32 * 2., 0., 0.),
+                        Transform::from_xyz(128. + id as f32 * 2., 0., 0.),
                     ))
-                    .id(),
-            );
-        }
-        app.step_fixed(Duration::from_millis(16)).unwrap();
-        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
-        entities.sort_unstable();
-        assert_eq!(rebase_order(&physics), entities);
-        let original = std::mem::take(&mut physics.bodies);
-        physics.bodies.reserve(128);
-        physics.bodies.extend(original);
-        assert_eq!(rebase_order(&physics), entities);
+                    .id();
+                entities.push(entity);
+            }
+            // The authored UUID suffix is the ordinal, independent of the allocator.
+            if reverse {
+                entities.reverse();
+            }
+            let descending = entities.windows(2).all(|pair| pair[0] > pair[1]);
+            assert!(descending || entities.is_sorted());
+            app.step_fixed(step).unwrap();
+            let world = app.world_mut().unwrap();
+            {
+                let mut physics = world.resource_mut::<PhysicsWorld2d>();
+                assert_eq!(rebase_order(&physics), entities);
+                let original = std::mem::take(&mut physics.bodies);
+                physics.bodies.reserve(128);
+                physics.bodies.extend(original);
+                assert_eq!(rebase_order(&physics), entities);
+            }
+            let mut settings = world.resource_mut::<FloatingOriginSettings3d>();
+            settings.rebase_threshold = 64.;
+            settings.grid_snap = 1.;
+            world.spawn((FloatingOrigin3d, Transform::from_xyz(128., 0., 0.)));
+            app.update_with_delta(step / 4).unwrap();
+            let world = app.world();
+            assert_eq!(world.resource::<WorldOriginOffset3d>().last_delta.x, 128.);
+            let physics = world.resource::<PhysicsWorld2d>();
+            assert_eq!(physics.body_pose(entities[0]).unwrap().translation.x, 2.);
+            let ordinal = |entity| entities.iter().position(|&e| e == entity).map(|i| i as u64);
+            let mut bytes = FixedBytes::new(&ordinal);
+            physics.encode_solver_state(&entities, &mut bytes);
+            (descending, bytes.try_finish().unwrap())
+        };
+        let (order, forward) = run(false);
+        let (opposite, backward) = run(true);
+        assert_ne!(order, opposite);
+        assert_eq!(forward, backward);
     }
 }

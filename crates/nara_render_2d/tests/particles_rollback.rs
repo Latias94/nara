@@ -104,6 +104,101 @@ fn rollback_replays_fractional_emission_random_births_motion_and_deaths() {
 }
 
 #[test]
+fn runtime_emitter_edits_change_the_digest_and_replay_from_saved_settings() {
+    let (mut app, id) = fixture(false, ParticleClock2d::Fixed);
+    let original = app.world().get::<ParticleEmitter2d>(id).unwrap().clone();
+    let initial = digest(&app, id);
+    let saved = app.capture_fixed_timeline().unwrap();
+    app.step_fixed_simulation(STEP).unwrap();
+    let expected = (digest(&app, id), instances(&app, id));
+    app.restore_fixed_timeline(&saved).unwrap();
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<ParticleEmitter2d>(id)
+        .unwrap()
+        .set_rate(0.)
+        .unwrap();
+    let stopped = digest(&app, id);
+    assert_ne!(stopped, initial);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<ParticleEmitter2d>(id)
+        .unwrap()
+        .set_gravity(Vec2::Y)
+        .unwrap();
+    assert_ne!(digest(&app, id), stopped);
+    app.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(app.world().get::<ParticleEmitter2d>(id), Some(&original));
+
+    let world = app.world_mut().unwrap();
+    let (mut emitter, mut pool) = world
+        .query::<(&mut ParticleEmitter2d, &mut ParticleEmitterState2d)>()
+        .get_mut(world, id)
+        .unwrap();
+    let config = ParticleEmitterConfig {
+        max_particles: 1,
+        seed: 42,
+        local_space: true,
+        ..Default::default()
+    };
+    pool.apply_config(&mut emitter, config).unwrap();
+    app.step_fixed_simulation(STEP).unwrap();
+    app.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(digest(&app, id), initial);
+    assert_eq!(app.world().get::<ParticleEmitter2d>(id), Some(&original));
+    app.step_fixed_simulation(STEP).unwrap();
+    assert_eq!((digest(&app, id), instances(&app, id)), expected);
+}
+
+#[test]
+fn switching_to_virtual_then_restoring_resumes_fixed_emission_with_live_texture() {
+    let (mut app, id) = fixture(false, ParticleClock2d::Fixed);
+    let initial = digest(&app, id);
+    let saved = app.capture_fixed_timeline().unwrap();
+    let texture = allocate_anonymous_handle().unwrap();
+    state(&mut app, id).set_texture(Some(texture));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<ParticleEmitter2d>(id)
+        .unwrap()
+        .config
+        .clock = ParticleClock2d::Virtual;
+    assert_ne!(digest(&app, id), initial);
+    app.update_with_delta(STEP).unwrap();
+    app.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(digest(&app, id), initial);
+    assert_eq!(
+        app.world()
+            .get::<ParticleEmitter2d>(id)
+            .unwrap()
+            .config
+            .clock,
+        ParticleClock2d::Fixed
+    );
+    app.step_fixed_simulation(STEP).unwrap();
+    assert_eq!(instances(&app, id).len(), 4);
+    assert_eq!(instances(&app, id)[0].texture, Some(texture));
+}
+
+#[test]
+fn removed_emitter_and_pool_are_restored_together() {
+    let (mut app, id) = fixture(false, ParticleClock2d::Fixed);
+    let initial = digest(&app, id);
+    let expected = instances(&app, id);
+    let saved = app.capture_fixed_timeline().unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(id)
+        .remove::<ParticleEmitter2d>();
+    app.step_fixed_simulation(STEP).unwrap();
+    assert!(app.world().get::<ParticleEmitterState2d>(id).is_none());
+    app.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(digest(&app, id), initial);
+    assert_eq!(instances(&app, id), expected);
+}
+
+#[test]
 fn restore_keeps_live_textures_and_never_resurrects_removed_handles() {
     let (mut app, id) = fixture(false, ParticleClock2d::Fixed);
     let original = allocate_anonymous_handle().unwrap();
