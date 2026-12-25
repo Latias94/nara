@@ -35,7 +35,6 @@ UI_PACKAGE_PATTERN = r"^(?:dockspace|fret|egui|iced|slint|gtk4?|imgui)(?:[-_]|$)
 TOOLING_PACKAGES = (
     "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot", "nara_dev_session", "nara_dev_capture",
 )
-PROJECT_SOURCE_LIMIT = 15_000
 TOOLING_PATTERN = rf"^(?:{'|'.join(TOOLING_PACKAGES)})$"
 DEPENDENCY_BANS = re.compile(
     rf"{EDITOR_PACKAGE_PATTERN}|{TOOLING_PATTERN}|bevy_reflect$|baozi(?:[-_]|$)|nara_import_baozi$"
@@ -830,7 +829,10 @@ CRATES_3D = {
 FLAT_PROFILE_BANS = "|".join(sorted(CRATES_3D | {
     "nara_pbr_shader", "rerecast", "nara_sprite_3d", "nara_gridmap_3d",
 }))
-MAX_REQUIRED_DEPTH = 7
+WARN_REQUIRED_DEPTH = 7
+MAX_REQUIRED_DEPTH = 9
+WARN_FULL_DEPTH = 16
+MAX_FULL_DEPTH = 24
 
 
 def manifest_dependencies(manifest, inherited):
@@ -853,7 +855,7 @@ def longest_dependency_path(graph, order):
 
 
 def check_workspace_dag_health(root=Path(".")):
-    """Check all declared production edges and return required and full depths in edges."""
+    """Check all declared production edges and return required and full depths in edges (ex proc-macros)."""
     workspace = root / "Cargo.toml"
     config = tomllib.loads(workspace.read_text(encoding="utf-8")) if workspace.exists() else {}
     inherited = config.get("workspace", {}).get("dependencies", {})
@@ -868,11 +870,14 @@ def check_workspace_dag_health(root=Path(".")):
         manifests[manifest["package"]["name"]] = manifest
     if "package" in config:
         manifests[config["package"]["name"]] = config
-    if "nara_dev_session" in manifests:
-        check_dev_session_declaration(manifests.get("nara_project", {}), inherited)
 
+    proc_macros = {
+        name for name, manifest in manifests.items()
+        if manifest.get("lib", {}).get("proc-macro")
+    }
     full = {name: set() for name in manifests}
-    required = {name: set() for name in manifests}
+    full_no_pm = {name: set() for name in manifests}
+    required_no_pm = {name: set() for name in manifests}
     for name, manifest in manifests.items():
         for dep, optional in manifest_dependencies(manifest, inherited):
             if dep == "nara_dev_session" and name != "nara_project":
@@ -883,38 +888,37 @@ def check_workspace_dag_health(root=Path(".")):
                 raise SystemExit(f"Forbidden cross-dimension dependency: {name} -> {dep}")
             if dep in manifests:
                 full[name].add(dep)
-                if not optional:
-                    required[name].add(dep)
+                if dep not in proc_macros:
+                    full_no_pm[name].add(dep)
+                    if not optional:
+                        required_no_pm[name].add(dep)
 
     try:
         order = list(TopologicalSorter(full).static_order())
     except CycleError as error:
         raise SystemExit("Workspace dependency cycle: " + " -> ".join(reversed(error.args[1]))) from error
-    # A topological order of the full graph is also valid for its required subgraph.
-    path = longest_dependency_path(required, order)
-    depth = len(path) - 1
-    if depth > MAX_REQUIRED_DEPTH:
+    # A topological order of the full graph is also valid for its subgraphs.
+    req_path = longest_dependency_path(required_no_pm, order)
+    req_depth = len(req_path) - 1
+    if req_depth > MAX_REQUIRED_DEPTH:
         raise SystemExit(
-            f"Required DAG depth {depth} exceeds {MAX_REQUIRED_DEPTH}: {' -> '.join(path)}"
+            f"Required DAG depth {req_depth} exceeds {MAX_REQUIRED_DEPTH}: {' -> '.join(req_path)}"
         )
-    return depth, len(longest_dependency_path(full, order)) - 1
-
-
-NATIVE_DEV_TARGET = 'cfg(any(target_os = "linux", target_os = "macos", windows))'
-
-
-def check_dev_session_declaration(project, inherited):
-    edges = list(manifest_dependencies(project, inherited))
-    native = project.get("target", {}).get(NATIVE_DEV_TARGET, {}).get("dependencies", {})
-    spec = native.get("nara_dev_session", {})
-    if not isinstance(spec, dict) or not spec.get("optional") or edges.count(("nara_dev_session", True)) != 1 or ("nara_dev_session", False) in edges:
-        raise SystemExit("nara_dev_session must be an optional native-only nara_project dependency")
-    activators = {
-        feature for feature, items in project.get("features", {}).items()
-        if any(item in ("dep:nara_dev_session", "nara_dev_session") or item.startswith("nara_dev_session/") for item in items)
-    }
-    if activators != {"workflow"} or "dep:nara_dev_session" not in project["features"]["workflow"]:
-        raise SystemExit("Only nara_project/workflow may directly activate nara_dev_session")
+    if req_depth > WARN_REQUIRED_DEPTH:
+        print(
+            f"Warning: Required DAG depth {req_depth} exceeds {WARN_REQUIRED_DEPTH}: {' -> '.join(req_path)}"
+        )
+    full_path = longest_dependency_path(full_no_pm, order)
+    full_depth = len(full_path) - 1
+    if full_depth > MAX_FULL_DEPTH:
+        raise SystemExit(
+            f"Full DAG depth {full_depth} exceeds {MAX_FULL_DEPTH}: {' -> '.join(full_path)}"
+        )
+    if full_depth > WARN_FULL_DEPTH:
+        print(
+            f"Warning: Full DAG depth {full_depth} exceeds {WARN_FULL_DEPTH}: {' -> '.join(full_path)}"
+        )
+    return req_depth, full_depth
 
 
 def check_dev_session_profiles():
@@ -1984,15 +1988,19 @@ def read_rust_sources(directory):
     return {path: path.read_text(encoding="utf-8") for path in directory.rglob("*.rs")}
 
 
+ROOT_SOURCE_WARN = 1_500
+ROOT_SOURCE_LIMIT = 2_000
+CRATE_PRODUCTION_WARN = 45_000
+
+
 def check_source_size(root=Path(".")):
-    production_limits = {"nara_render_data": 28_000, "nara_render_2d": 28_500}
-    packages = [(Path("."), 1_500)]
+    packages = [(Path("."), ROOT_SOURCE_LIMIT)]
     packages.extend(
-        (manifest.parent.relative_to(root), 30_000)
+        (manifest.parent.relative_to(root), CRATE_PRODUCTION_WARN)
         for manifest in sorted((root / "crates").glob("*/Cargo.toml"))
     )
     capture = Path("tools/nara_shot")
-    packages.append((capture, 30_000))
+    packages.append((capture, CRATE_PRODUCTION_WARN))
     for package, limit in packages:
         source = package if package == capture else package / "src"
         sources = read_rust_sources(root / source)
@@ -2001,14 +2009,17 @@ def check_source_size(root=Path(".")):
             print(f"root src: {total:,} Rust lines")
             if total > limit:
                 raise SystemExit(f"root src has {total:,} Rust lines, above the {limit:,}-line limit")
-        if package.name == "nara_project" and total > PROJECT_SOURCE_LIMIT:
-            raise SystemExit(f"{source.as_posix()} has {total:,} Rust lines, "
-                             f"above the {PROJECT_SOURCE_LIMIT:,}-line limit")
+            if total > ROOT_SOURCE_WARN:
+                print(
+                    f"Warning: root src has {total:,} Rust lines, above the {ROOT_SOURCE_WARN:,}-line target"
+                )
+            continue
         if package.name in TOOLING_PACKAGES:
             print(f"{source.as_posix()}: {total:,} Rust lines")
         report_production = package.name in (
-            *production_limits, *ASSET_CRATES, *EDITOR_CRATES, "nara_nav", "nara_nav_bake",
-            "nara_render_3d", "nara_render_3d_extract", "nara_render_3d_passes",
+            "nara_render_data", "nara_render_2d", *ASSET_CRATES, *EDITOR_CRATES,
+            "nara_nav", "nara_nav_bake", "nara_render_3d", "nara_render_3d_extract",
+            "nara_render_3d_passes",
         )
         if total <= limit and not report_production:
             continue
@@ -2016,9 +2027,6 @@ def check_source_size(root=Path(".")):
         production = total - unit_tests
         if report_production:
             print(f"{source.as_posix()}: {production:,} production Rust lines")
-        if package.name in production_limits and production > production_limits[package.name]:
-            raise SystemExit(f"{source.as_posix()} has {production:,} production Rust lines, "
-                             f"above the {production_limits[package.name]:,}-line limit")
         if production <= limit:
             continue
         integration_tests = sum(

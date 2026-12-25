@@ -127,11 +127,10 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   raw `.wgsl` files under `crates/`, cross-crate `cargo package` `include_*!`/`#[path]` escapes,
   machine-local paths in release docs, missing MIT or Apache licenses, starter WGPU patches, and
   Linux audio graphs that lose ALSA or the full profiles' PipeWire support. Enforced limits are
-  15,000 Rust lines under `crates/nara_project/src`, 1,500 in root `src/`, and 100 in
-  `examples/first_game.rs`.
-- **Measured** thresholds warn above 25 active release documents, 150 lines per ADR, and 30,000 Rust lines
-  per crate. Rust source warnings include estimated production and test lines in `src/` and
-  additional test lines in `tests/`.
+  2,000 Rust lines in root `src/`, 100 in `examples/first_game.rs`, and non-proc-macro DAG depth
+  (required <= 9, full tracked).
+- **Measured** thresholds warn above 25 active release documents, 150 lines per ADR, 1,500 lines in
+  root `src/`, 45,000 production Rust lines per crate, and DAG depth > 7 required / > 16 full.
 
 ## Consequences & Trade-offs
 

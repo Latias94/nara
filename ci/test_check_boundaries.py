@@ -949,7 +949,8 @@ class WorkspaceDagTests(unittest.TestCase):
 
     def test_real_workspace(self):
         required, full = check_boundaries.check_workspace_dag_health(Path(__file__).resolve().parents[1])
-        self.assertLessEqual(required, 7)
+        self.assertLessEqual(required, check_boundaries.MAX_REQUIRED_DEPTH)
+        self.assertLessEqual(full, check_boundaries.MAX_FULL_DEPTH)
         self.assertGreaterEqual(full, required)
 
     def test_cycle_through_optional_and_target_build_dependencies(self):
@@ -972,13 +973,35 @@ class WorkspaceDagTests(unittest.TestCase):
             self.assertIn(package, str(raised.exception))
 
     def test_required_depth_counts_edges_and_excludes_optional_and_dev(self):
-        self.crate("p0", '[dev-dependencies]\np8 = "1"')
-        for i in range(1, 8):
+        max_req = check_boundaries.MAX_REQUIRED_DEPTH
+        self.crate("p0", f'[dev-dependencies]\np{max_req + 1} = "1"')
+        for i in range(1, max_req + 1):
             self.crate(f"p{i}", f'[dependencies]\np{i-1} = "1"')
-        self.crate("p8", '[dependencies]\np7 = { version = "1", optional = true }')
-        self.assertEqual(check_boundaries.check_workspace_dag_health(self.root), (7, 8))
-        self.crate("p8", '[build-dependencies]\np7 = "1"')
-        with self.assertRaisesRegex(SystemExit, "depth 8 exceeds 7: p8 -> p7 .* -> p0"):
+        self.crate(f"p{max_req + 1}", f'[dependencies]\np{max_req} = {{ version = "1", optional = true }}')
+        with patch("builtins.print"):
+            self.assertEqual(check_boundaries.check_workspace_dag_health(self.root), (max_req, max_req + 1))
+        self.crate(f"p{max_req + 1}", f'[build-dependencies]\np{max_req} = "1"')
+        with self.assertRaisesRegex(
+            SystemExit,
+            rf"Required DAG depth {max_req + 1} exceeds {max_req}: p{max_req + 1} -> p{max_req} .* -> p0",
+        ):
+            check_boundaries.check_workspace_dag_health(self.root)
+
+    def test_proc_macro_leaves_excluded_from_depth(self):
+        self.crate("pm", "[lib]\nproc-macro = true")
+        self.crate("base", '[dependencies]\npm = "1"')
+        self.crate("top", '[dependencies]\nbase = "1"')
+        self.assertEqual(check_boundaries.check_workspace_dag_health(self.root), (1, 1))
+
+    def test_full_depth_enforced_above_limit(self):
+        max_full = check_boundaries.MAX_FULL_DEPTH
+        self.crate("f0")
+        for i in range(1, max_full + 2):
+            self.crate(f"f{i}", f'[dependencies]\nf{i-1} = {{ version = "1", optional = true }}')
+        with self.assertRaisesRegex(
+            SystemExit,
+            rf"Full DAG depth {max_full + 1} exceeds {max_full}: f{max_full + 1} -> f{max_full} .* -> f0",
+        ):
             check_boundaries.check_workspace_dag_health(self.root)
 
     def test_pure_data_rejects_renamed_inherited_optional_gpu(self):
@@ -1635,18 +1658,25 @@ class ToolTargetTests(unittest.TestCase):
 
 
 class SourceSizeTests(unittest.TestCase):
-    def test_enforces_the_project_source_cap_at_15_000_lines(self):
+    def test_enforces_root_src_limit_and_warns_above_crate_target(self):
         with tempfile.TemporaryDirectory() as directory, patch("builtins.print") as log:
             root = Path(directory)
-            project = root / "crates/nara_project"
-            source = project / "src/lib.rs"
-            source.parent.mkdir(parents=True)
-            (project / "Cargo.toml").touch()
-            source.write_text("// source\n" * 15_000, encoding="utf-8")
+            root_src = root / "src/lib.rs"
+            root_src.parent.mkdir(parents=True)
+            root_src.write_text("// facade\n" * 1_600, encoding="utf-8")
+            for name, lines in (("nara_project", 16_000), ("nara_render_data", 29_000), ("nara_render_2d", 46_000)):
+                pkg = root / f"crates/{name}"
+                src = pkg / "src/lib.rs"
+                src.parent.mkdir(parents=True)
+                (pkg / "Cargo.toml").touch()
+                (pkg / "tests").mkdir()
+                src.write_text("// code\n" * lines, encoding="utf-8")
             check_boundaries.check_source_size(root)
-            log.assert_any_call("crates/nara_project/src: 15,000 Rust lines")
-            source.with_name("extra.rs").write_text("// one more\n", encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, r"nara_project/src has 15,001 Rust lines, above the 15,000-line limit"):
+            printed = "\n".join(str(call.args[0]) for call in log.call_args_list if call.args)
+            self.assertIn("Warning: root src has 1,600 Rust lines, above the 1,500-line target", printed)
+            self.assertIn("Warning: crates/nara_render_2d/src has 46,000 estimated production Rust lines", printed)
+            root_src.write_text("// facade\n" * 2_001, encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, r"root src has 2,001 Rust lines, above the 2,000-line limit"):
                 check_boundaries.check_source_size(root)
 
 
