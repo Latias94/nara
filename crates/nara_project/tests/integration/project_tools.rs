@@ -167,7 +167,7 @@ fn cached_product_readers_must_be_unique_per_target() {
     fs::write(&cache, descriptor.to_string()).unwrap();
     assert!(matches!(
         ToolDescriptorCache::read(root, "game"),
-        Err(ProjectToolsError::InvalidDescriptor)
+        Err(ToolCacheError::InvalidDescriptor)
     ));
 }
 

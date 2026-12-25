@@ -1,11 +1,13 @@
 //! One persistent JSON-lines worker per trusted project. Only verified descriptors
 //! enter the cache. Cached data is for inspection and grants no execution rights.
 
-mod discovery;
 mod transport;
 
 use super::{ProjectTrust, diagnostics::Diagnostic};
-pub use discovery::{TOOL_DESCRIPTOR_CACHE_PATH, ToolDescribeReport, ToolDescriptorCache};
+pub use nara_cook::tool_cache::{
+    MAX_DESCRIPTOR_ITEMS, MAX_FRAME_BYTES, PROJECT_TOOLS_PROTOCOL_VERSION,
+    TOOL_DESCRIPTOR_CACHE_PATH, ToolCacheError, ToolDescribeReport, ToolDescriptorCache,
+};
 use nara_manifest::TargetCapabilityManifest;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,10 +19,7 @@ use std::{
 };
 use transport::Worker;
 
-pub const PROJECT_TOOLS_PROTOCOL_VERSION: u32 = 1;
 pub const PROJECT_TOOLS_BINARY: &str = "nara_tools";
-pub const MAX_FRAME_BYTES: usize = 256 * 1024;
-pub const MAX_DESCRIPTOR_ITEMS: usize = 1024;
 const MAX_RESULTS: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +53,19 @@ pub enum ProjectToolsError {
 }
 
 type Result<T> = std::result::Result<T, ProjectToolsError>;
+
+impl From<ToolCacheError> for ProjectToolsError {
+    fn from(error: ToolCacheError) -> Self {
+        match error {
+            ToolCacheError::ProtocolMismatch(major) => Self::ProtocolMismatch(major),
+            ToolCacheError::IdentityMismatch => Self::IdentityMismatch,
+            ToolCacheError::InvalidDescriptor => Self::InvalidDescriptor,
+            ToolCacheError::Budget => Self::Budget,
+            ToolCacheError::Io(error) => Self::Io(error),
+            ToolCacheError::Json(error) => Self::Json(error),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -192,7 +204,7 @@ impl ProjectToolSession {
     /// Untrusted discovery is exclusively a confined cache read.
     pub fn describe(&mut self, trust: ProjectTrust) -> Result<ToolDescribeReport> {
         if trust != ProjectTrust::Trusted {
-            return ToolDescriptorCache::read(&self.project, &self.identity);
+            return Ok(ToolDescriptorCache::read(&self.project, &self.identity)?);
         }
         self.start(trust)
     }

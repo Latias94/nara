@@ -33,5 +33,6 @@ pub mod sprite_tools;
 mod tabular;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
+pub mod tool_cache;
 #[cfg(windows)]
 mod windows_command_line;

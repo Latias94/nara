@@ -1,7 +1,3 @@
-use super::{
-    MAX_DESCRIPTOR_ITEMS, MAX_FRAME_BYTES, PROJECT_TOOLS_PROTOCOL_VERSION,
-    ProjectToolsError as Error, Result,
-};
 use nara_core::{
     fs::{SafeDir, single_link},
     vfs::read_stream_bounded,
@@ -13,8 +9,27 @@ use std::{
     path::Path,
 };
 
+pub const PROJECT_TOOLS_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_FRAME_BYTES: usize = 256 * 1024;
+pub const MAX_DESCRIPTOR_ITEMS: usize = 1024;
 const CACHE_FILE: &str = "tool_describe.json";
 pub const TOOL_DESCRIPTOR_CACHE_PATH: &str = ".nara/tool_describe.json";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ToolCacheError {
+    #[error("unsupported project tools protocol major {0}")]
+    ProtocolMismatch(u32),
+    #[error("tool project identity mismatch")]
+    IdentityMismatch,
+    #[error("invalid or incomplete tool descriptor")]
+    InvalidDescriptor,
+    #[error("project tool budget exceeded")]
+    Budget,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolDescribeReport {
@@ -33,12 +48,12 @@ pub struct ToolDescriptorCache {
 }
 
 impl ToolDescriptorCache {
-    fn validate(&self, identity: &str) -> Result<()> {
+    fn validate(&self, identity: &str) -> Result<(), ToolCacheError> {
         if self.protocol_major != PROJECT_TOOLS_PROTOCOL_VERSION {
-            return Err(Error::ProtocolMismatch(self.protocol_major));
+            return Err(ToolCacheError::ProtocolMismatch(self.protocol_major));
         }
         if self.project_identity != identity || identity.trim().is_empty() {
-            return Err(Error::IdentityMismatch);
+            return Err(ToolCacheError::IdentityMismatch);
         }
         let m = &self.manifest;
         let mut items = m.schema_providers.len() + m.tools.len() + m.products.len();
@@ -51,9 +66,9 @@ impl ToolDescriptorCache {
             items += product.supported_targets.len();
         }
         if items > MAX_DESCRIPTOR_ITEMS {
-            return Err(Error::Budget);
+            return Err(ToolCacheError::Budget);
         }
-        m.validate().map_err(|_| Error::InvalidDescriptor)
+        m.validate().map_err(|_| ToolCacheError::InvalidDescriptor)
     }
 
     fn report(self, cached: bool) -> ToolDescribeReport {
@@ -65,7 +80,7 @@ impl ToolDescriptorCache {
         }
     }
 
-    pub fn read(project: &Path, identity: &str) -> Result<ToolDescribeReport> {
+    pub fn read(project: &Path, identity: &str) -> Result<ToolDescribeReport, ToolCacheError> {
         let root = SafeDir::open_root(project)?;
         let file = match root
             .open_dir(".nara")
@@ -83,7 +98,7 @@ impl ToolDescriptorCache {
             Err(error) => return Err(error.into()),
         };
         if !single_link(&file)? {
-            return Err(Error::InvalidDescriptor);
+            return Err(ToolCacheError::InvalidDescriptor);
         }
         let bytes = read_stream_bounded(file, MAX_FRAME_BYTES)?;
         let cached: Self = serde_json::from_slice(&bytes)?;
@@ -91,11 +106,11 @@ impl ToolDescriptorCache {
         Ok(cached.report(true))
     }
 
-    pub(super) fn publish(
+    pub fn publish(
         project: &Path,
         project_identity: String,
         manifest: TargetCapabilityManifest,
-    ) -> Result<ToolDescribeReport> {
+    ) -> Result<ToolDescribeReport, ToolCacheError> {
         let cache = Self {
             project_identity,
             manifest,
@@ -104,7 +119,7 @@ impl ToolDescriptorCache {
         cache.validate(&cache.project_identity)?;
         let bytes = serde_json::to_vec(&cache)?;
         if bytes.len() > MAX_FRAME_BYTES {
-            return Err(Error::Budget);
+            return Err(ToolCacheError::Budget);
         }
         let root = SafeDir::open_root(project)?;
         let directory = root.ensure_dir(".nara")?;
