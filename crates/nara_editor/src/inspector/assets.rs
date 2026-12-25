@@ -24,7 +24,9 @@ impl BoundField {
         let kind = importer.and_then(nara_asset::authoring_importer_primary_kind);
         let expected = match (component, field.as_str()) {
             ("nara.AnimationSource", "clip") => Kind::PropertyAnimation,
-            ("nara.SpriteAnimatorSource", "set") => Kind::SpriteAnimation,
+            ("nara.SpriteAnimatorSource", "set") | ("nara.Sprite3dSource", "flipbook") => {
+                Kind::SpriteAnimation
+            }
             ("nara.SpriteSource", "material") => Kind::Material2d,
             ("nara.ModelScene3dSource", "material") => Kind::Material3d,
             (_, "material") => return matches!(kind, Some(Kind::Material2d | Kind::Material3d)),

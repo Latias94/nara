@@ -20,7 +20,7 @@ nara_render_core = { workspace = true, features = ["wgpu"], optional = true }
 nara_render_data = { workspace = true, features = ["runtime"], optional = true }
 nara_render_shaders = { workspace = true, optional = true }
 nara_scene = { workspace = true, features = ["runtime"], optional = true }
-nara_sprite_anim = { workspace = true, features = ["runtime"], optional = true }
+nara_sprite_anim = { workspace = true, features = ["scene"], optional = true }
 serde = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
@@ -55,6 +55,7 @@ serde = ["dep:serde", "nara_core?/serde", "nara_render_data?/serde", "nara_sprit
 nara_shader_build = { workspace = true, features = ["wesl"], optional = true }
 
 [dev-dependencies]
+nara_scene = { workspace = true, features = ["authoring", "cook", "runtime"] }
 naga.workspace = true
 nara_render_3d = { workspace = true, features = ["shader-reflect"] }
 

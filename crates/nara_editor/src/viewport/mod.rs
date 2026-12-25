@@ -526,6 +526,46 @@ impl EditorViewport {
         self.scene.full_rebuilds()
     }
 
+    pub fn has_active_3d_flipbooks(&self) -> bool {
+        self.mode == ViewportMode::ThreeD && self.scene.has_active_3d_flipbooks()
+    }
+
+    pub fn tick_3d_flipbooks(&mut self, delta_seconds: f32) -> bool {
+        let Ok(delta) = std::time::Duration::try_from_secs_f32(delta_seconds) else {
+            return false;
+        };
+        if self.mode != ViewportMode::ThreeD {
+            return false;
+        }
+        match self.scene.tick_3d_flipbooks(delta) {
+            Ok(changed) => {
+                self.dirty |= changed;
+                changed
+            }
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn sync_flipbook_preview(
+        &mut self,
+        ws: &Workspace,
+        inspector: &crate::inspector::InspectorPanel,
+    ) {
+        if self.last_revision != Some(ws.preview_revision()) {
+            return;
+        }
+        let preview = (self.mode == ViewportMode::ThreeD)
+            .then(|| inspector.flipbook_preview(ws))
+            .flatten();
+        match self.scene.preview_flipbook(preview) {
+            Ok(changed) => self.dirty |= changed,
+            Err(error) => self.last_error = Some(error.to_string()),
+        }
+    }
+
     pub fn sync_animation(&mut self, ws: &Workspace, inspector: &crate::inspector::InspectorPanel) {
         if self.last_revision != Some(ws.preview_revision()) {
             return;

@@ -10,6 +10,7 @@ pub struct PickCandidate3D {
     entity: EntityUuid,
     bounds: Aabb3d,
     world_from_local: Affine3A,
+    sprite_quad: Option<nara_render_data::Sprite3dPickQuad>,
     triangles: Option<Arc<[[Vec3; 3]]>>,
 }
 
@@ -20,8 +21,23 @@ impl PickCandidate3D {
             entity,
             bounds,
             world_from_local: Affine3A::IDENTITY,
+            sprite_quad: None,
             triangles: None,
         }
+    }
+
+    /// Marquee selection uses the bounds of all four corners. Rays test the textured card.
+    #[must_use]
+    pub fn from_sprite_3d_quad(
+        entity: EntityUuid,
+        quad: nara_render_data::Sprite3dPickQuad,
+    ) -> Option<Self> {
+        let (c, r, u) = (quad.center, quad.right_half, quad.up_half);
+        let bounds = Aabb3d::from_points([c - r - u, c + r - u, c + r + u, c - r + u])?;
+        Some(Self {
+            sprite_quad: Some(quad),
+            ..Self::from_world_aabb(entity, bounds)
+        })
     }
 
     /// Builds an oriented box, retaining nonuniform scale, reflection, and parent shear.
@@ -36,6 +52,7 @@ impl PickCandidate3D {
             entity,
             bounds,
             world_from_local,
+            sprite_quad: None,
             triangles: None,
         })
     }
@@ -157,6 +174,12 @@ pub(super) fn pick_wide<'a>(
     let (distance, entity, normal) = candidates
         .into_iter()
         .filter_map(|candidate| {
+            if let Some(quad) = &candidate.sprite_quad {
+                let ray = Ray3d::new(origin.as_vec3(), direction.as_vec3())?;
+                let hit =
+                    quad.intersect_ray(ray, limit.map_or(f32::MAX, |d| (d as f32).min(f32::MAX)))?;
+                return Some((f64::from(hit.distance), candidate.entity, hit.normal));
+            }
             let world = candidate.world_from_local.as_daffine3();
             let local = world.matrix3.inverse();
             let local_origin = local * (origin - world.translation);

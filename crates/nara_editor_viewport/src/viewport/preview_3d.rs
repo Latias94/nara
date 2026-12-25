@@ -225,6 +225,8 @@ macro_rules! preview_3d_table {
 
 const PREVIEW_3D_CAPABILITIES: &[Preview3dCapability] = preview_3d_table! {
     Supported => [
+        nara_scene::components::Sprite3dSource::COMPONENT_ID => "Camera-facing 3D sprites with atlas playback and alpha-tested picking",
+        nara_scene::components::SpriteAnimatorSource::COMPONENT_ID => "Sprite animation clips sampled for 3D sprites",
         Transform::COMPONENT_ID => "3D local transform propagated into preview world space",
         Visibility::COMPONENT_ID => "Hierarchy visibility propagated into the 3D preview",
         MorphWeights3d::COMPONENT_ID => "Morph weights evaluated on instantiated preview meshes",
@@ -358,7 +360,6 @@ pub fn preview_3d_capability(component_id: &str) -> Option<Preview3dCapability> 
 
 const NEUTRAL_OR_2D_BUILTINS: &[&str] = &[
     "SpriteSource",
-    "SpriteAnimatorSource",
     "TilemapSource",
     "TileOrientations",
     "ColliderSource",

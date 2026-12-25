@@ -59,6 +59,11 @@ use nara_scene::{
 };
 
 use crate::{PreviewAssets, PreviewError, PreviewStamp};
+use nara_scene::components::{Sprite3dSource, SpriteAnimatorSource};
+use nara_sprite_3d::Sprite3d;
+use nara_sprite_anim::{
+    Clip, SpriteAnimationPlugin, SpriteAnimationSet, SpriteAnimator, SpriteFrameState,
+};
 
 mod lighting2d;
 mod shaded;
@@ -89,6 +94,7 @@ pub struct PreviewScene {
     target: Handle<RenderImage2d>,
     projection: Option<(ViewportCamera2D, Extent2d)>,
     document: Option<SceneDocument>,
+    flipbook_preview: Option<(Entity, SpriteFrameState)>,
     animation: Option<(PreviewStamp, EntityUuid, PropertyAnimationClip, Duration)>,
     hidden: BTreeSet<EntityUuid>,
     asset_root: Option<PathBuf>,
@@ -131,6 +137,7 @@ impl PreviewScene {
             FlatViewPlugin,
             ImagePreparePlugin,
             SpriteRenderPlugin,
+            SpriteAnimationPlugin,
             Render3dCorePlugin,
         ))?;
         crate::gpu::enable_pass_profiling(&mut app)?;
@@ -155,6 +162,7 @@ impl PreviewScene {
             target,
             projection: None,
             document: None,
+            flipbook_preview: None,
             animation: None,
             hidden: Default::default(),
             asset_root: None,
@@ -780,8 +788,136 @@ impl PreviewScene {
         Ok(true)
     }
 
+    fn visible_animators(&self) -> impl Iterator<Item = Entity> + '_ {
+        let world = self.world();
+        let layers = world
+            .get::<Camera>(self.shaded.camera)
+            .map_or(RenderLayers::DEFAULT, |camera| camera.render_layers);
+        let sets = world.resource::<Assets<SpriteAnimationSet>>();
+        self.shaded
+            .animated
+            .values()
+            .copied()
+            .filter(move |&entity| {
+                self.flipbook_preview
+                    .as_ref()
+                    .is_none_or(|(target, _)| *target != entity)
+                    && world
+                        .get::<InheritedVisibility>(entity)
+                        .is_some_and(|v| v.get())
+                    && world
+                        .get::<RenderLayers>(entity)
+                        .copied()
+                        .unwrap_or(RenderLayers::DEFAULT)
+                        .intersects(layers)
+                    && world.get::<SpriteAnimator>(entity).is_some_and(|a| {
+                        a.is_playing()
+                            && sets
+                                .get(a.set())
+                                .and_then(|set| set.get(a.clip()))
+                                .is_some_and(|clip| clip.frames().len() > 1)
+                    })
+            })
+    }
+
+    pub fn has_active_3d_flipbooks(&self) -> bool {
+        self.projection.is_none() && self.visible_animators().next().is_some()
+    }
+
+    /// A clock tick only invalidates the viewport when it crosses a visible frame boundary.
+    pub fn tick_3d_flipbooks(&mut self, delta: Duration) -> Result<bool, PreviewError> {
+        if delta.is_zero() || self.projection.is_some() {
+            return Ok(false);
+        }
+        let before: Vec<_> = self
+            .visible_animators()
+            .map(|e| (e, self.world().get::<SpriteFrameState>(e).cloned()))
+            .collect();
+        if before.is_empty() {
+            return Ok(false);
+        }
+        self.drive_preview(delta)?;
+        let changed = before
+            .iter()
+            .any(|(e, state)| self.world().get::<SpriteFrameState>(*e) != state.as_ref());
+        if changed {
+            self.pick_scene_revision = self.pick_scene_revision.wrapping_add(1);
+        }
+        Ok(changed)
+    }
+
+    /// Sample the unsaved clip independently of the installed asset and playback clock.
+    pub fn preview_flipbook(
+        &mut self,
+        preview: Option<(EntityUuid, &Clip, Duration)>,
+    ) -> Result<bool, PreviewError> {
+        let next = preview.and_then(|(id, clip, time)| {
+            let entity = *self.entities.get(&id)?;
+            self.world().get::<Sprite3d>(entity)?;
+            let sample = clip.sample(time);
+            Some((
+                entity,
+                SpriteFrameState {
+                    region: Some(sample.region),
+                    layout: clip.frames()[sample.index].layout().cloned(),
+                    frame_index: sample.index as u32,
+                },
+            ))
+        });
+        if next == self.flipbook_preview {
+            return Ok(false);
+        }
+        let previous = self.flipbook_preview.take();
+        if let Some((entity, _)) = previous
+            && next.as_ref().is_none_or(|(e, _)| *e != entity)
+        {
+            self.runtime.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    if let Ok(mut object) = world.get_entity_mut(entity) {
+                        if let Some(mut animator) = object.get_mut::<SpriteAnimator>() {
+                            animator.resume();
+                        } else {
+                            object.remove::<SpriteFrameState>();
+                        }
+                    }
+                })
+            })?;
+            self.runtime.drive(Duration::ZERO)?;
+        }
+        self.flipbook_preview = next;
+        self.apply_flipbook_preview()?;
+        self.pick_scene_revision = self.pick_scene_revision.wrapping_add(1);
+        Ok(true)
+    }
+
+    fn drive_preview(&mut self, delta: Duration) -> Result<(), PreviewError> {
+        self.runtime.drive(delta)?;
+        // Even a zero-duration render drive resamples the resident animation set.
+        self.apply_flipbook_preview()
+    }
+
+    fn apply_flipbook_preview(&mut self) -> Result<(), PreviewError> {
+        let Some((entity, frame)) = &self.flipbook_preview else {
+            return Ok(());
+        };
+        if self.world().get::<Sprite3d>(*entity).is_none() {
+            self.flipbook_preview = None;
+            return Ok(());
+        }
+        self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                let mut object = world.entity_mut(*entity);
+                if let Some(mut animator) = object.get_mut::<SpriteAnimator>() {
+                    animator.pause();
+                }
+                object.insert(frame.clone());
+            })
+        })?;
+        Ok(())
+    }
+
     fn propagate_scene(&mut self) -> Result<(), PreviewError> {
-        self.runtime.drive(Duration::ZERO)?;
+        self.drive_preview(Duration::ZERO)?;
         self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 self.shaded.update_studio(world, &self.entities);
@@ -886,7 +1022,7 @@ impl PreviewScene {
             })?
             .output?;
         self.projection = None;
-        self.runtime.drive(Duration::ZERO)?;
+        self.drive_preview(Duration::ZERO)?;
         self.refresh_parity_3d();
         self.capture(extent)
     }
@@ -901,12 +1037,61 @@ impl PreviewScene {
         self.shaded.markers.get(&id).copied()
     }
 
+    pub(super) fn sprite_quad(
+        &self,
+        id: EntityUuid,
+        pose: Affine3A,
+        camera: ViewportCamera3D,
+    ) -> Option<nara_render_data::Sprite3dPickQuad> {
+        use nara_editor_viewport::viewport3d::ViewportProjection3D;
+        let entity = *self.entities.get(&id)?;
+        let world = self.world();
+        let sprite = world.get::<Sprite3d>(entity)?;
+        let layers = world
+            .get::<RenderLayers>(entity)
+            .copied()
+            .unwrap_or(sprite.render_layers);
+        if !layers.intersects(RenderLayers::DEFAULT) {
+            return None;
+        }
+        let transform = GlobalTransform::from_affine(pose);
+        let toward = match camera.projection() {
+            ViewportProjection3D::Orthographic { .. } => -camera.forward(),
+            ViewportProjection3D::Perspective { .. } => camera.position() - transform.translation(),
+        };
+        let image = match &sprite.image {
+            AssetSlot::Inline(image) => Some(image.clone()),
+            AssetSlot::Product(key) => self.shaded.surfaces.images.get(key).cloned().map(Arc::new),
+            AssetSlot::Handle(handle) => world
+                .resource::<Assets<ImageAsset>>()
+                .get(*handle)
+                .cloned()
+                .map(Arc::new),
+        };
+        sprite.pick_quad(
+            entity,
+            &transform,
+            toward,
+            world.get(entity),
+            world.get(entity),
+            layers,
+            image,
+        )
+    }
+
     pub(super) fn pick_candidate(
         &self,
         id: EntityUuid,
         marker: SpatialMarker,
         world: Affine3A,
+        camera: ViewportCamera3D,
     ) -> Option<nara_editor_viewport::viewport3d::PickCandidate3D> {
+        if marker.sprite {
+            return nara_editor_viewport::viewport3d::PickCandidate3D::from_sprite_3d_quad(
+                id,
+                self.sprite_quad(id, world, camera)?,
+            );
+        }
         let bounds =
             nara_editor_viewport::viewport3d::PickCandidate3D::new(id, marker.bounds, world)?;
         if let Some(instance) = self
@@ -980,7 +1165,7 @@ impl PreviewScene {
                     })
                 })?
                 .output?;
-            self.runtime.drive(Duration::ZERO)?;
+            self.drive_preview(Duration::ZERO)?;
             self.projection = Some((camera, extent));
         }
         self.capture(extent)
@@ -1308,6 +1493,7 @@ pub struct SpatialMarker {
     pub(super) bounds: Aabb3d,
     pub(super) collider: Option<ColliderOverlay3d>,
     light: Option<LightOverlay3d>,
+    pub(super) sprite: bool,
     pub(super) camera: bool,
     pub(super) empty: bool,
     suggests_3d_view: bool,
@@ -1381,6 +1567,7 @@ impl SpatialMarker {
                             .expect("unit bounds")
                     }),
                     collider: None,
+                    sprite: false,
                     camera,
                     empty: false,
                     suggests_3d_view,
@@ -1427,6 +1614,7 @@ impl SpatialMarker {
         Ok(Self {
             bounds,
             collider,
+            sprite: false,
             camera,
             empty: !suggests_3d_view,
             suggests_3d_view,
@@ -1501,6 +1689,8 @@ struct SceneRow {
     map: Option<TilemapSource>,
     orientations: Option<nara_scene::components::TileOrientations>,
     tileset: Option<(Handle<TileSet>, Arc<[TileDefinition]>)>,
+    sprite_3d: Option<Sprite3dSource>,
+    sprite_animator: Option<SpriteAnimatorSource>,
     sprite: Option<SpriteSource>,
     collider: Option<ColliderSource>,
     geometry: Option<nara_scene::components::ColliderGeometrySource>,
@@ -1534,6 +1724,8 @@ impl SceneRow {
             name: entity.name.clone(),
             parent: entity.parent,
             model: typed(entity)?,
+            sprite_3d: typed(entity)?,
+            sprite_animator: typed(entity)?,
             mesh_3d: typed(entity)?,
             material_3d: typed(entity)?,
             camera_owned: camera.is_some(),
@@ -1577,7 +1769,8 @@ impl SceneRow {
 
     fn preview_transform(&self) -> Option<Transform> {
         self.transform.or_else(|| {
-            (self.model.is_some()
+            (self.sprite_3d.is_some()
+                || self.model.is_some()
                 || self.camera_3d.is_some()
                 || self.lighting_2d.camera.is_some()
                 || self.collider.is_some())

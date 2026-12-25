@@ -36,6 +36,7 @@ use nara_render_data::{
 mod fixtures;
 use fixtures::*;
 mod lighting_tier1;
+mod sprite3d;
 mod unified_spatial;
 
 #[test]
