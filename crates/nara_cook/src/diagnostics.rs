@@ -516,6 +516,11 @@ impl From<&AssetScanError> for Diagnostic {
                 .message
                 .push_str(&crate::tabular::missing_sidecar_examples(suffix));
         }
+        if code == "duplicate_asset_id" {
+            diagnostic.applicability = Some(Applicability::MaybeIncorrect);
+            diagnostic.help = Some("Confirm the original and mint a fresh UUID for each copy. Use nara asset cp for future copies.".into());
+            diagnostic.suggested_command = Some("nara asset cp <original> <new-path>".into());
+        }
         diagnostic.path = path;
         diagnostic.asset_id = asset_id;
         diagnostic.owner_path = owner_path;

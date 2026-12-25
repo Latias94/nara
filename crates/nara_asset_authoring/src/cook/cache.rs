@@ -84,6 +84,27 @@ impl RenameEvidence {
         context: &ImportContext<'_>,
         registry: &ImporterRegistry,
     ) -> bool {
+        self.matches_prefix(path, &Self::source_prefix(bytes), digest, context, registry)
+    }
+
+    /// Reuse the length-delimited NIC1 source field across possible former owners.
+    pub fn source_prefix(source: &[u8]) -> blake3::Hasher {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"nara.import-cache.key.v1\0");
+        for bytes in [NIC1_CODEC_VERSION, COOKED_PRODUCT_FORMAT_VERSION, source] {
+            hash_field(&mut hash, bytes);
+        }
+        hash
+    }
+
+    pub fn matches_prefix(
+        &self,
+        path: &AssetSourcePath,
+        prefix: &blake3::Hasher,
+        digest: blake3::Hash,
+        context: &ImportContext<'_>,
+        registry: &ImporterRegistry,
+    ) -> bool {
         let meta = context.meta().as_ron().as_bytes();
         if self.companions.contains(&(
             context.source_id(),
@@ -102,20 +123,12 @@ impl RenameEvidence {
         let Ok(settings) = importer.cache_settings_fingerprint(context) else {
             return false;
         };
-        let key = ImportCacheKey::for_import(
-            bytes,
-            importer.version(),
-            importer.uses_source_path(),
-            settings,
-            context,
-        );
-        self.keys.contains(&key)
-            || self.keys.contains(&ImportCacheKey::new(
-                bytes,
-                meta,
-                importer.version(),
-                context.target(),
-            ))
+        let base =
+            ImportCacheKey::from_prefix(prefix.clone(), meta, importer.version(), context.target());
+        self.keys.contains(&base)
+            || self
+                .keys
+                .contains(&base.contextual(importer.uses_source_path(), settings, context))
     }
 }
 
@@ -143,16 +156,20 @@ pub struct ImportCacheKey(blake3::Hash);
 impl ImportCacheKey {
     #[must_use]
     pub fn new(source: &[u8], meta: &[u8], importer_version: &str, target: &str) -> Self {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"nara.import-cache.key.v1\0");
-        for bytes in [
-            NIC1_CODEC_VERSION,
-            COOKED_PRODUCT_FORMAT_VERSION,
-            source,
+        Self::from_prefix(
+            RenameEvidence::source_prefix(source),
             meta,
-            importer_version.as_bytes(),
-            target.as_bytes(),
-        ] {
+            importer_version,
+            target,
+        )
+    }
+    fn from_prefix(
+        mut hash: blake3::Hasher,
+        meta: &[u8],
+        importer_version: &str,
+        target: &str,
+    ) -> Self {
+        for bytes in [meta, importer_version.as_bytes(), target.as_bytes()] {
             hash_field(&mut hash, bytes);
         }
         Self(hash.finalize())
@@ -171,9 +188,17 @@ impl ImportCacheKey {
             importer_version,
             context.target(),
         );
+        base.contextual(uses_source_path, settings_fingerprint, context)
+    }
+    fn contextual(
+        self,
+        uses_source_path: bool,
+        settings_fingerprint: Option<u64>,
+        context: &ImportContext<'_>,
+    ) -> Self {
         let mut hash = blake3::Hasher::new();
         hash.update(b"nara.import-cache.context-key.v1\0");
-        hash.update(base.0.as_bytes());
+        hash.update(self.0.as_bytes());
         if uses_source_path {
             let path = context.source_path().map_or("", AssetSourcePath::as_str);
             hash_field(&mut hash, path.as_bytes());

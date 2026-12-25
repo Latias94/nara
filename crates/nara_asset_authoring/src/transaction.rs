@@ -1,14 +1,17 @@
 //! Crash-recoverable authoring transactions confined to one project root.
 use nara_core::{
     fs::{
-        CanonicalPath, FileAccess, SafeDir, is_link_at,
-        journal::{hash_file, optional_not_found, remove_empty_directory},
+        CanonicalPath, FileAccess, FileIdentity, SafeDir, is_link_at,
+        journal::{
+            create_authored_directory, directory_identity, directory_token, hash_file,
+            optional_not_found, remove_empty_directory,
+        },
     },
     vfs::{VfsPath, read_bounded},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     fs::File,
     io::{self, Seek as _, Write as _},
     path::Path,
@@ -24,6 +27,11 @@ pub enum TxOp {
     },
     DeleteFile {
         rel_path: String,
+    },
+    CopyFile {
+        from_rel_path: String,
+        to_rel_path: String,
+        overwrite: bool,
     },
     MoveFile {
         from_rel_path: String,
@@ -86,6 +94,8 @@ pub struct TxRecoveryReport {
 
 pub type TxPreCommitHook<'a> = dyn FnMut(&[String]) -> Result<(), TxError> + 'a;
 
+pub type TxBeforePublishHook<'a> = dyn FnMut() -> Result<(), TxError> + 'a;
+
 /// The hook must hold any external editor lease until commit returns. Readers that need
 /// an isolated snapshot must coordinate with the writer. Each individual publish is atomic.
 pub struct AuthoringTransaction {
@@ -102,6 +112,8 @@ const MAX_JOURNAL: usize = 16 * 1024 * 1024;
 struct Journal {
     phase: TxPhase,
     entries: Vec<Entry>,
+    #[serde(default)]
+    created_dirs: Vec<(String, [u8; 24])>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +121,12 @@ struct Entry {
     path: String,
     before: Option<Digest>,
     after: Option<Digest>,
+    #[serde(default)]
+    mode: Option<u32>,
+    #[serde(skip)]
+    publish_mode: Option<u32>,
+    #[serde(skip)]
+    identity: Option<FileIdentity>,
 }
 
 impl AuthoringTransaction {
@@ -152,18 +170,40 @@ impl AuthoringTransaction {
         Ok(())
     }
 
+    /// Reject collisions through alternate file names or aliased parent directories.
+    pub fn check_distinct_paths(&self, paths: &[&str]) -> Result<(), TxError> {
+        let mut targets = Targets::default();
+        for path in paths {
+            targets.reserve(&self.root, path)?;
+        }
+        Ok(())
+    }
+
     fn plan(&self) -> Result<Journal, TxError> {
         let mut entries = Vec::new();
-        let mut paths = BTreeSet::new();
+        let mut paths = Targets::default();
         let mut observe = |path: &str, overwrite: bool| -> Result<_, TxError> {
-            reserve(&mut paths, path)?;
-            let prior = digest(&self.root, path)?;
+            let mut file = paths.reserve(&self.root, path)?;
+            let identity = file.as_ref().map(FileIdentity::of).transpose()?;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                file.as_ref()
+                    .map(|f| f.metadata().map(|m| m.permissions().mode()))
+                    .transpose()?
+            };
+            #[cfg(not(unix))]
+            let mode = None;
+            let prior = file.as_mut().map(hash_file).transpose()?.map(Into::into);
             if !overwrite && prior.is_some() {
                 return Err(TxError::Conflict(format!("'{path}' already exists")));
             }
             Ok(Entry {
                 path: path.into(),
                 before: prior,
+                identity,
+                mode,
+                publish_mode: None,
                 after: None,
             })
         };
@@ -183,7 +223,12 @@ impl AuthoringTransaction {
                     entry.before.ok_or_else(|| changed(rel_path))?;
                     entries.push(entry);
                 }
-                TxOp::MoveFile {
+                TxOp::CopyFile {
+                    from_rel_path,
+                    to_rel_path,
+                    overwrite,
+                }
+                | TxOp::MoveFile {
                     from_rel_path,
                     to_rel_path,
                     overwrite,
@@ -192,7 +237,11 @@ impl AuthoringTransaction {
                     let mut dest = observe(to_rel_path, *overwrite)?;
                     dest.after = Some(source.before.ok_or_else(|| changed(from_rel_path))?);
                     // Publish the new name before retiring the old one.
-                    entries.extend([dest, source]);
+                    dest.publish_mode = source.mode;
+                    entries.push(dest);
+                    if matches!(op, TxOp::MoveFile { .. }) {
+                        entries.push(source);
+                    }
                 }
             }
         }
@@ -200,6 +249,7 @@ impl AuthoringTransaction {
         Ok(Journal {
             phase: TxPhase::Prepared,
             entries,
+            created_dirs: vec![],
         })
     }
 
@@ -219,12 +269,19 @@ impl AuthoringTransaction {
         self.commit_with_hook(&mut |_| Ok(()))
     }
     pub fn commit_with_hook(self, hook: &mut TxPreCommitHook<'_>) -> Result<TxReport, TxError> {
+        self.commit_with_hooks(hook, &mut || Ok(()))
+    }
+    pub fn commit_with_hooks(
+        mut self,
+        pre_commit: &mut TxPreCommitHook<'_>,
+        before_publish: &mut TxBeforePublishHook<'_>,
+    ) -> Result<TxReport, TxError> {
         let mut journal = self.plan()?;
         let affected_paths = journal.paths();
         if affected_paths.is_empty() {
             return Ok(TxReport::default());
         }
-        hook(&affected_paths)?;
+        pre_commit(&affected_paths)?;
         let state = self.root.ensure_durable_dir(".nara")?;
         let _lock = lock(&state)?;
         let mut tx = state.ensure_durable_dir("tx")?;
@@ -254,6 +311,13 @@ impl AuthoringTransaction {
                         stage(&dir, &name, bytes.as_slice(), journal.entries[i].payload()?)?;
                         fault(TxFaultPoint::AfterPayload(i))?;
                     }
+                    TxOp::CopyFile { from_rel_path, .. } => {
+                        let expected = journal.entries[i].payload()?;
+                        self.guards.push((from_rel_path.clone(), Some(expected)));
+                        self.verify_inputs()?;
+                        stage(&dir, &name, open(&self.root, from_rel_path)?, expected)?;
+                        fault(TxFaultPoint::AfterPayload(i))?;
+                    }
                     TxOp::MoveFile { .. } => {
                         stage(
                             &dir,
@@ -276,11 +340,19 @@ impl AuthoringTransaction {
             journal.phase = TxPhase::Committing;
             journal.save(&tx, &id)?;
             fault(TxFaultPoint::AfterIntent)?;
-            for (i, e) in journal.entries.iter().enumerate() {
-                if digest(&self.root, &e.path)? != e.before {
-                    return Err(changed(&e.path));
+            for i in 0..journal.entries.len() {
+                journal.ensure_parents(&self.root, &tx, &id, i)?;
+                let e = &journal.entries[i];
+                e.publish(&self.root, &dir, &id, i, false, &mut || {
+                    self.verify_inputs()?;
+                    before_publish()
+                })?;
+                // Guards on an already published path now refer to our own generation.
+                for (path, expected) in &mut self.guards {
+                    if path == &e.path {
+                        *expected = e.after;
+                    }
                 }
-                e.publish(&self.root, &dir, &id, i, false)?;
                 applied = i + 1;
                 sync_parent(&self.root, &e.path)?;
                 fault(TxFaultPoint::DuringApplyAt(i))?;
@@ -296,10 +368,15 @@ impl AuthoringTransaction {
                 return Err(error);
             }
             journal
-                .restore(&self.root, &dir, &id, applied)
-                .map_err(|source| TxError::Rollback {
-                    operation: error.to_string(),
-                    source: Box::new(source),
+                .undo_set(&self.root, &dir, applied)
+                .and_then(|undo| journal.restore(&self.root, &dir, &id, undo))
+                .and_then(|()| journal.prune_dirs(&self.root, &self.path))
+                .map_err(|source| match source {
+                    TxError::Conflict(_) => source,
+                    _ => TxError::Rollback {
+                        operation: error.to_string(),
+                        source: Box::new(source),
+                    },
                 })?;
             cleanup(&self.path, &tx, &id, dir)?;
             return Err(error);
@@ -323,7 +400,7 @@ fn check_pending(tx: &mut SafeDir) -> Result<(), TxError> {
         .any(|e| e.name.to_string_lossy().ends_with(".journal"))
     {
         return Err(TxError::Conflict(
-            "recover pending authoring transactions first".into(),
+            "pending authoring transaction requires recovery; run 'nara asset recover'".into(),
         ));
     }
     Ok(())
@@ -357,8 +434,45 @@ fn validate(path: &str) -> Result<(), TxError> {
     }
     Ok(())
 }
+#[derive(Default)]
+struct Targets {
+    lexical: BTreeSet<String>,
+    parents: HashMap<FileIdentity, BTreeSet<String>>,
+    files: HashSet<FileIdentity>,
+}
+impl Targets {
+    fn reserve(&mut self, root: &SafeDir, path: &str) -> Result<Option<File>, TxError> {
+        validate(path)?;
+        reserve(&mut self.lexical, path)?;
+        let mut child = None;
+        let mut rest = path;
+        while let Some((part, tail)) = rest.split_once('/') {
+            let dir = child.as_ref().unwrap_or(root);
+            let Some(next) = optional_not_found(dir.open_dir(part))? else {
+                break;
+            };
+            child = Some(next);
+            rest = tail;
+        }
+        let dir = child.as_ref().unwrap_or(root);
+        reserve(
+            self.parents.entry(directory_identity(dir)?).or_default(),
+            rest,
+        )?;
+        if rest.contains('/') {
+            return Ok(None);
+        }
+        let file = optional_not_found(dir.open_file(rest))?;
+        if let Some(f) = &file
+            && !self.files.insert(FileIdentity::of(f)?)
+        {
+            return Err(TxError::Conflict(format!("aliased target '{path}'")));
+        }
+        Ok(file)
+    }
+}
+
 fn reserve(paths: &mut BTreeSet<String>, path: &str) -> Result<(), TxError> {
-    validate(path)?;
     let key = path.to_lowercase();
     let prefix = format!("{key}/");
     if key
@@ -375,30 +489,22 @@ fn reserve(paths: &mut BTreeSet<String>, path: &str) -> Result<(), TxError> {
     Ok(())
 }
 
-fn parent<'a>(
-    root: &SafeDir,
-    path: &'a str,
-    create: bool,
-) -> io::Result<(Option<SafeDir>, &'a str)> {
+fn parent<'a>(root: &SafeDir, path: &'a str) -> io::Result<(Option<SafeDir>, &'a str)> {
     let mut child = None;
     let mut rest = path;
     while let Some((part, tail)) = rest.split_once('/') {
         let dir = child.as_ref().unwrap_or(root);
-        child = Some(if create {
-            dir.ensure_durable_authored_dir(part)?
-        } else {
-            dir.open_dir(part)?
-        });
+        child = Some(dir.open_dir(part)?);
         rest = tail;
     }
     Ok((child, rest))
 }
 fn open(root: &SafeDir, path: &str) -> io::Result<File> {
-    let (dir, name) = parent(root, path, false)?;
+    let (dir, name) = parent(root, path)?;
     dir.as_ref().unwrap_or(root).open_file(name)
 }
 fn sync_parent(root: &SafeDir, path: &str) -> io::Result<()> {
-    parent(root, path, false)?
+    parent(root, path)?
         .0
         .as_ref()
         .unwrap_or(root)
@@ -436,6 +542,32 @@ impl Entry {
     fn payload(&self) -> Result<Digest, TxError> {
         self.after.ok_or_else(|| invalid("missing staged payload"))
     }
+    /// Hash the open file and check its name again after potentially slow input/lease checks.
+    fn check_target(
+        &self,
+        dir: &SafeDir,
+        name: &str,
+        target: &mut File,
+        restore: bool,
+        check: &mut TxBeforePublishHook<'_>,
+    ) -> Result<(), TxError> {
+        let expected = if restore { self.after } else { self.before };
+        let identity = FileIdentity::of(target)?;
+        let entry = dir.file_entry(name)?;
+        if (!restore && Some(identity) != self.identity)
+            || Some(hash_file(target)?.into()) != expected
+        {
+            return Err(changed(&self.path));
+        }
+        check()?;
+        let Some(named) = optional_not_found(dir.open_file(name))? else {
+            return Err(changed(&self.path));
+        };
+        if FileIdentity::of(&named)? != identity || dir.file_entry(name)? != entry {
+            return Err(changed(&self.path));
+        }
+        Ok(())
+    }
     fn publish(
         &self,
         root: &SafeDir,
@@ -443,13 +575,15 @@ impl Entry {
         id: &str,
         i: usize,
         restore: bool,
+        check: &mut TxBeforePublishHook<'_>,
     ) -> Result<(), TxError> {
         let (desired, prefix) = if restore {
             (self.before, "old")
         } else {
             (self.after, "new")
         };
-        let (child, name) = parent(root, &self.path, desired.is_some())?;
+        let current = if restore { self.after } else { self.before };
+        let (child, name) = parent(root, &self.path)?;
         let dest = child.as_ref().unwrap_or(root);
         if let Some(expected) = desired {
             let input = dir.open_file(&format!("{prefix}-{i}"))?;
@@ -457,7 +591,27 @@ impl Entry {
             let mut file = dest.open_file_with(&temp, FileAccess::PublicStage)?;
             let result = copy_verified(input, &mut file, expected).and_then(|()| {
                 fault(TxFaultPoint::BeforePublish(i))?;
-                Ok(dest.publish_staging(&file, &temp, name, restore || self.before.is_some())?)
+                #[cfg(unix)]
+                if let Some(mode) = if restore {
+                    self.mode
+                } else {
+                    self.publish_mode
+                } {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                    file.sync_all()?;
+                }
+                if current.is_some() {
+                    let mut prior = optional_not_found(dest.open_file(name))?
+                        .ok_or_else(|| changed(&self.path))?;
+                    self.check_target(dest, name, &mut prior, restore, check)?;
+                } else {
+                    if optional_not_found(dest.open_file(name))?.is_some() {
+                        return Err(changed(&self.path));
+                    }
+                    check()?;
+                }
+                Ok(dest.publish_staging(&file, &temp, name, current.is_some())?)
             });
             #[cfg(test)]
             if matches!(result, Err(TxError::InjectedFault(_))) {
@@ -468,13 +622,64 @@ impl Entry {
             }
             result
         } else {
-            dest.open_publish_file(name)?.remove()?;
+            let mut target = dest.open_publish_file(name)?;
+            self.check_target(dest, name, target.file(), restore, check)?;
+            target.remove()?;
             Ok(())
         }
     }
 }
 
 impl Journal {
+    fn ensure_parents(
+        &mut self,
+        root: &SafeDir,
+        tx: &SafeDir,
+        id: &str,
+        index: usize,
+    ) -> Result<(), TxError> {
+        let path = &self.entries[index].path;
+        let mut child = None;
+        let mut rest = path.as_str();
+        while let Some((part, tail)) = rest.split_once('/') {
+            let dir = child.as_ref().unwrap_or(root);
+            child = Some(match optional_not_found(dir.open_dir(part))? {
+                Some(existing) => existing,
+                None => {
+                    let created = create_authored_directory(dir, part).map_err(|e| {
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            changed(path)
+                        } else {
+                            e.into()
+                        }
+                    })?;
+                    let prefix = &path[..path.len() - tail.len() - 1];
+                    self.created_dirs
+                        .push((prefix.into(), directory_token(&created)?));
+                    self.save(tx, id)?;
+                    created
+                }
+            });
+            rest = tail;
+        }
+        Ok(())
+    }
+    fn prune_dirs(&self, root: &SafeDir, project: &CanonicalPath) -> Result<(), TxError> {
+        for (path, token) in self.created_dirs.iter().rev() {
+            let Some((child, name)) = optional_not_found(parent(root, path))? else {
+                continue;
+            };
+            let dir = child.as_ref().unwrap_or(root);
+            let Some(mut existing) = optional_not_found(dir.open_dir(name))? else {
+                continue;
+            };
+            if directory_token(&existing)? == *token && existing.read_dir()?.is_empty() {
+                remove_empty_directory(dir, name, &project.join_portable(path))?;
+            }
+        }
+        Ok(())
+    }
+
     fn paths(&self) -> Vec<String> {
         self.entries.iter().map(|e| e.path.clone()).collect()
     }
@@ -504,9 +709,20 @@ impl Journal {
         let journal: Self = ron::de::from_bytes(body).map_err(|e| invalid(&e.to_string()))?;
         let mut paths = BTreeSet::new();
         for e in &journal.entries {
+            validate(&e.path)?;
             reserve(&mut paths, &e.path)?;
             if e.before.is_none() && e.after.is_none() {
                 return Err(invalid("empty mutation"));
+            }
+        }
+        for (path, _) in &journal.created_dirs {
+            validate(path)?;
+            if !journal.entries.iter().any(|e| {
+                e.path
+                    .strip_prefix(path)
+                    .is_some_and(|tail| tail.starts_with('/'))
+            }) {
+                return Err(invalid("unexpected created directory"));
             }
         }
         Ok(journal)
@@ -527,7 +743,7 @@ impl Journal {
     }
     fn clean_stages(&self, root: &SafeDir, id: &str) -> io::Result<()> {
         for (i, e) in self.entries.iter().enumerate() {
-            if let Some((child, _)) = optional_not_found(parent(root, &e.path, false))? {
+            if let Some((child, _)) = optional_not_found(parent(root, &e.path))? {
                 let dir = child.as_ref().unwrap_or(root);
                 remove(dir, &format!(".nara-tx-{id}-{i}"))?;
                 dir.sync_entries()?;
@@ -535,27 +751,36 @@ impl Journal {
         }
         Ok(())
     }
+    fn undo_set(&self, root: &SafeDir, dir: &SafeDir, count: usize) -> Result<Vec<usize>, TxError> {
+        // Verify the entire undo set before touching the first file. Keep immutable
+        // backups until the journal is durably unlinked so rollback can itself restart.
+        let mut undo = Vec::new();
+        for (i, e) in self.entries.iter().take(count).enumerate() {
+            let current = digest(root, &e.path)?;
+            if current == e.before {
+                continue;
+            }
+            if current != e.after {
+                return Err(changed(&e.path));
+            }
+            if e.before.is_some() && digest(dir, &format!("old-{i}"))? != e.before {
+                return Err(invalid("missing or corrupt rollback backup"));
+            }
+            undo.push(i);
+        }
+        Ok(undo)
+    }
     fn restore(
         &self,
         root: &SafeDir,
         dir: &SafeDir,
         id: &str,
-        count: usize,
+        undo: Vec<usize>,
     ) -> Result<(), TxError> {
-        // Verify the entire undo set before touching the first file. Keep immutable
-        // backups until the journal is durably unlinked so rollback can itself restart.
-        let mut changed = Vec::new();
-        for (i, e) in self.entries.iter().take(count).enumerate() {
-            if digest(root, &e.path)? == e.before {
-                continue;
-            }
-            if e.before.is_some() && digest(dir, &format!("old-{i}"))? != e.before {
-                return Err(invalid("missing or corrupt rollback backup"));
-            }
-            changed.push((i, e));
-        }
-        for (i, e) in changed.into_iter().rev() {
-            e.publish(root, dir, id, i, true)?;
+        self.clean_stages(root, id)?;
+        for i in undo.into_iter().rev() {
+            let e = &self.entries[i];
+            e.publish(root, dir, id, i, true, &mut || Ok(()))?;
             sync_parent(root, &e.path)?;
             fault(TxFaultPoint::AfterRestore(i))?;
         }
@@ -595,6 +820,14 @@ fn cleanup(path: &CanonicalPath, tx: &SafeDir, id: &str, mut dir: SafeDir) -> Re
 
 /// Resolve interrupted transactions under the same exclusive lock used by publishers.
 pub fn recover_pending_transactions(project_root: &Path) -> Result<TxRecoveryReport, TxError> {
+    recover_pending_transactions_with_hook(project_root, &mut |_| Ok(()))
+}
+
+/// Acquire the caller's write lease once under tx.lock, before any workspace rollback.
+pub fn recover_pending_transactions_with_hook(
+    project_root: &Path,
+    hook: &mut TxPreCommitHook<'_>,
+) -> Result<TxRecoveryReport, TxError> {
     let project = AuthoringTransaction::new(project_root)?;
     let root = &project.root;
     let mut report = TxRecoveryReport::default();
@@ -606,6 +839,7 @@ pub fn recover_pending_transactions(project_root: &Path) -> Result<TxRecoveryRep
     };
     let _lock = lock(&state)?;
     let mut ids = BTreeSet::new();
+    let mut stages = Vec::new();
     for entry in tx.read_dir()? {
         let Some(name) = entry.name.to_str() else {
             continue;
@@ -614,8 +848,7 @@ pub fn recover_pending_transactions(project_root: &Path) -> Result<TxRecoveryRep
             && suffix.len() == 32
             && suffix.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            remove(&tx, name)?;
-            report.cleaned_orphans += 1;
+            stages.push(name.to_owned());
             continue;
         }
         let Some(id) = name
@@ -630,25 +863,61 @@ pub fn recover_pending_transactions(project_root: &Path) -> Result<TxRecoveryRep
         }
         ids.insert(id.to_owned());
     }
+    let mut pending = vec![];
+    let mut paths = vec![];
     for id in ids {
-        let dir = tx.open_dir(&format!("{id}.backups"))?;
-        if optional_not_found(tx.open_file(&format!("{id}.journal")))?.is_some() {
+        let journal = if optional_not_found(tx.open_file(&format!("{id}.journal")))?.is_some() {
             let journal = Journal::read(&tx, &id)?;
-            journal.clean_stages(root, &id)?;
-            if journal.matches(root, true)? {
-                report.rolled_forward += 1;
-            } else {
-                if journal.phase != TxPhase::Prepared {
-                    journal.restore(root, &dir, &id, journal.entries.len())?;
-                    journal.verify(root, false)?;
-                }
+            let rollback = match journal.phase {
+                TxPhase::Committed | TxPhase::Prepared => false,
+                TxPhase::Committing => !journal.matches(root, true)?,
+            };
+            if rollback {
+                paths.extend(journal.paths());
+            }
+            Some((journal, rollback))
+        } else {
+            None
+        };
+        pending.push((id, journal));
+    }
+    if !paths.is_empty() {
+        hook(&paths)?;
+    }
+    // A conflict in any journal must leave the whole recovery set intact.
+    let mut verified = Vec::new();
+    for (id, journal) in pending {
+        let dir = tx.open_dir(&format!("{id}.backups"))?;
+        let undo = match &journal {
+            Some((journal, true)) => Some(journal.undo_set(root, &dir, journal.entries.len())?),
+            _ => None,
+        };
+        verified.push((id, dir, journal, undo));
+    }
+    for (id, dir, journal, undo) in verified {
+        if let Some((journal, _)) = journal {
+            if let Some(undo) = undo {
+                journal.restore(root, &dir, &id, undo)?;
+                journal.verify(root, false)?;
+                journal.prune_dirs(root, &project.path)?;
                 report.rolled_back += 1;
+            } else {
+                journal.clean_stages(root, &id)?;
+                if journal.phase == TxPhase::Prepared {
+                    report.rolled_back += 1;
+                } else {
+                    report.rolled_forward += 1;
+                }
             }
             report.recovered += 1;
         } else {
             report.cleaned_orphans += 1;
         }
         cleanup(&project.path, &tx, &id, dir)?;
+    }
+    for stage in stages {
+        remove(&tx, &stage)?;
+        report.cleaned_orphans += 1;
     }
     tx.sync_entries()?;
     Ok(report)
