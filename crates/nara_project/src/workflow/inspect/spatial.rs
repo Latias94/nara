@@ -145,8 +145,18 @@ impl<'a> SpatialScene<'a> {
 
     fn unresolved_diagnostics(&self) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
+        let deferred_notes: std::collections::BTreeSet<String> = self
+            .snapshot
+            .unresolved_prefabs
+            .iter()
+            .filter(|issue| matches!(issue, SpatialUnresolvedPrefab::DeferredOverride { .. }))
+            .map(SpatialUnresolvedPrefab::describe)
+            .collect();
         for entity in &self.snapshot.entities {
             for message in &entity.unresolved {
+                if deferred_notes.contains(message) {
+                    continue;
+                }
                 diagnostics.push(self.diagnostic(
                     "nara.spatial.unresolved",
                     DiagnosticSeverity::Error,
@@ -165,11 +175,14 @@ impl<'a> SpatialScene<'a> {
             {
                 let mut diagnostic = self.diagnostic(
                     "nara.spatial.deferred_override",
-                    DiagnosticSeverity::Error,
-                    format!("prefab instance {instance} deferred {address:?} on {target}"),
+                    DiagnosticSeverity::Warning,
+                    format!(
+                        "prefab instance {instance} deferred {address:?} on {target} because schema for {component} is unavailable"
+                    ),
                     Some(*target),
                 );
                 diagnostic.component_id = Some(component.clone());
+                diagnostic.suggested_command = Some("nara inspect schema refresh --trusted".into());
                 diagnostics.push(diagnostic);
             }
         }

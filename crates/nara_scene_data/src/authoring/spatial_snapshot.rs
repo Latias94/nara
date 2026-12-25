@@ -67,7 +67,8 @@ pub enum SpatialUnresolvedPrefab {
 }
 
 impl SpatialUnresolvedPrefab {
-    fn describe(&self) -> String {
+    #[must_use]
+    pub fn describe(&self) -> String {
         match self {
             Self::UnexpandedInstance { asset, .. } => format!("unexpanded prefab {asset}"),
             Self::DeferredOverride {
