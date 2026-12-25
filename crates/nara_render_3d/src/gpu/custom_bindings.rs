@@ -35,7 +35,18 @@ impl DeviceData {
         (snapshot, mips): SceneColorViews<'_>,
         frame: u64,
     ) -> Result<(DrawPipeline, Option<wgpu::BindGroup>), WgpuRenderError> {
-        if draw.route.stock_transmission
+        // Resolve the layout before selecting either shader or bindings. FullPbr requires
+        // a compute-packed scalar array, even for an otherwise empty material.
+        let (tier, custom) = material_layout(
+            material.tier(),
+            material.custom.is_some(),
+            context
+                .gpu_context()
+                .capabilities()
+                .supports_compute_storage_textures(),
+        );
+        if tier == nara_pbr_shader::MaterialLayoutTier::FullPbr
+            && draw.route.stock_transmission
             && matches!(kind, PassPipeline::Mesh(..))
             && let Some(mips) = mips
         {
@@ -57,12 +68,9 @@ impl DeviceData {
             });
             return Ok((prepared, group));
         }
-        let prepared = self.pipelines.draw(
-            kind,
-            draw.entity,
-            (material.tier(), material.custom.is_some()),
-            frame,
-        )?;
+        let prepared = self
+            .pipelines
+            .draw(kind, draw.entity, (tier, custom), frame)?;
         let group = self
             .pipelines
             .selected_resources(draw.entity)
@@ -494,5 +502,31 @@ impl CustomBindings {
                 group
             }
         }
+    }
+}
+
+fn material_layout(
+    tier: nara_pbr_shader::MaterialLayoutTier,
+    custom: bool,
+    storage_compute: bool,
+) -> (nara_pbr_shader::MaterialLayoutTier, bool) {
+    use nara_pbr_shader::MaterialLayoutTier::*;
+    if !storage_compute && tier == FullPbr {
+        (LeanPbr, false)
+    } else {
+        (tier, custom)
+    }
+}
+
+#[test]
+fn downlevel_full_materials_use_the_stock_lean_layout() {
+    use nara_pbr_shader::MaterialLayoutTier::*;
+    for custom in [false, true] {
+        assert_eq!(material_layout(FullPbr, custom, false), (LeanPbr, false));
+        assert_eq!(material_layout(FullPbr, custom, true), (FullPbr, custom));
+        assert_eq!(
+            material_layout(UnlitCustom, custom, false),
+            (UnlitCustom, custom)
+        );
     }
 }

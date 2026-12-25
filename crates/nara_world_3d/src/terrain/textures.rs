@@ -305,7 +305,7 @@ impl TerrainTextureCache {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     let layers = array
-                        .build_layers(edge_limit)
+                        .build_layers(edge_limit, gpu.gpu_context().adapter().get_info().backend)
                         .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
                     entry.insert(CachedArray::Pending(layers))
                 }
@@ -323,7 +323,11 @@ impl TerrainTextureCache {
 }
 
 impl TextureArray {
-    fn build_layers(&self, edge_limit: u32) -> Result<Arc<[ImageAsset]>, ImageAssetCreateError> {
+    fn build_layers(
+        &self,
+        edge_limit: u32,
+        backend: wgpu::Backend,
+    ) -> Result<Arc<[ImageAsset]>, ImageAssetCreateError> {
         let mut extent = ImageExtent::new(1, 1);
         for image in self.layers.iter().flatten() {
             extent.width = extent.width.max(image.extent().width).min(edge_limit);
@@ -339,6 +343,15 @@ impl TextureArray {
                 None => build_layer(source.as_ref(), extent, self.key.slot)?,
             };
             layers.push(layer);
+        }
+        if let Some(first) = layers.first() {
+            let count = nara_render_core::gpu::gl_safe_d2_array_layers(
+                backend,
+                extent.width,
+                extent.height,
+                layers.len() as u32,
+            );
+            layers.resize(count as usize, first.clone());
         }
         Ok(layers.into())
     }
@@ -499,7 +512,13 @@ mod tests {
         for array in &textures.0 {
             assert!(array.key.layers[0].is_some());
         }
-        let packed = textures.0[2].build_layers(1).unwrap();
+        let packed = textures.0[2]
+            .build_layers(1, wgpu::Backend::Vulkan)
+            .unwrap();
+        assert_eq!(packed.len(), 1);
+        let gl = textures.0[2].build_layers(1, wgpu::Backend::Gl).unwrap();
+        assert_eq!(gl.len(), 2);
+        assert_eq!(gl[1].pixels(), packed[0].pixels());
         assert_eq!(packed[0].pixels(), &[48, 144, 208, 255]);
     }
 

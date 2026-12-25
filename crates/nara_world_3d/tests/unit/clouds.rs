@@ -204,3 +204,93 @@ fn cloud_compact_dispatch_covers_odd_edges_and_rotates_four_phases() {
         }
     }
 }
+
+#[test]
+fn retirement_matches_only_the_current_cloud_presentation() {
+    let mut world = World::new();
+    let mut clouds = VolumetricCloudsFeature3d::default();
+    let mapping = ViewMapping3d::new(Mat4::IDENTITY).unwrap();
+    let frames = [0, 1].map(|_| {
+        let camera = world.spawn_empty().id();
+        let frame = crate::gpu::test_frame(&world, [(camera, mapping)]);
+        stage(&mut clouds, &frame, 1);
+        clouds.finish_target(&frame, true);
+        frame
+    });
+    let [a, b] = &frames;
+    clouds.retire_targets(&|target, stamp| {
+        target == a.temporal_target() && stamp != a.presentation_stamp()
+    });
+    assert!(clouds.history.submitted(a.views()[0].id).is_some());
+    clouds.retire_targets(&|target, stamp| {
+        target == a.temporal_target() && stamp == a.presentation_stamp()
+    });
+    assert!(clouds.history.submitted(a.views()[0].id).is_none());
+    assert!(clouds.history.submitted(b.views()[0].id).is_some());
+}
+
+#[test]
+fn exempt_camera_skips_large_world_translation_on_every_axis() {
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+    );
+    let view = &frame.views()[0];
+    let origin = WorldOriginOffset3d {
+        accumulated_offset: [1e10, 128., -1e10],
+        ..Default::default()
+    };
+    let point = Vec3::new(0.125, 2., -0.5);
+    assert_eq!(
+        crate::gpu::camera_origin(&world, view, origin).local_to_world_f64(point),
+        [1e10 + 0.125, 130., -1e10 - 0.5]
+    );
+    world
+        .entity_mut(camera)
+        .insert(nara_scene::spatial::OriginExempt);
+    assert_eq!(
+        crate::gpu::camera_origin(&world, view, origin).local_to_world_f64(point),
+        point.as_dvec3().to_array()
+    );
+}
+
+#[test]
+fn cloud_demand_tracks_device_compute_and_storage_support() {
+    use nara_render_core::gpu::{GpuCapabilitiesSummary, GpuFeatureTier};
+    let mut world = World::new();
+    world.spawn(VolumetricClouds3d {
+        enabled: true,
+        density: 1.,
+        coverage: 1.,
+        ..Default::default()
+    });
+    let camera = world.spawn_empty().id();
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+    );
+    let mut clouds = VolumetricCloudsFeature3d::default();
+    for (compute, storage) in [(true, true), (false, true), (true, false), (true, true)] {
+        clouds.prepare_device(
+            GpuCapabilitiesSummary {
+                tier: if compute {
+                    GpuFeatureTier::FullCompute
+                } else {
+                    GpuFeatureTier::DownlevelNoCompute
+                },
+                compute_shaders: compute,
+                storage_buffers: true,
+                storage_textures: storage,
+                msaa_4x: false,
+                timestamp_queries: false,
+            },
+            wgpu::Backend::Vulkan,
+        );
+        clouds.extract(&world, &[&frame]);
+        let view = &frame.views()[0];
+        assert_eq!(clouds.is_active_for_view(view), compute && storage);
+        assert_eq!(clouds.scratch_texture(view).is_some(), compute && storage);
+    }
+}

@@ -99,6 +99,7 @@ impl GodrayGpu {
 /// Raymarches the active directional shadow cascades and adds light after transparent draws.
 #[derive(Default)]
 pub struct VolumetricGodraysFeature3d {
+    compute_unavailable: bool,
     configs: HashMap<nara_render_core::RenderViewId, VolumetricGodrays3d>,
     prepared: Option<nara_render_core::RenderViewId>,
     atmospheres: VolumeAtmospheres,
@@ -106,6 +107,14 @@ pub struct VolumetricGodraysFeature3d {
 }
 
 impl RenderFeature3d for VolumetricGodraysFeature3d {
+    fn prepare_device(
+        &mut self,
+        capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
+        _backend: wgpu::Backend,
+    ) {
+        self.compute_unavailable = !capabilities.supports_compute_storage_textures();
+    }
+
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::OPAQUE_DEPTH
@@ -147,6 +156,9 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
 
     fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.configs.clear();
+        if self.compute_unavailable {
+            return;
+        }
         self.prepared = None;
         let mut global = None;
         let lights = world.try_query::<(nara_ecs::Entity, &DirectionalLight)>();
@@ -264,7 +276,9 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             f64::from(rays.dust_scale),
             256.0,
         );
-        let vertical_phase = (view.temporal.world_position_f64(VolumeView::origin(view)).y
+        let vertical_phase = (crate::gpu::effective_temporal(view)
+            .world_position_f64(VolumeView::origin(view))
+            .y
             * f64::from(rays.dust_scale))
         .rem_euclid(256.0) as f32;
         let mut uniform = GodrayUniform {

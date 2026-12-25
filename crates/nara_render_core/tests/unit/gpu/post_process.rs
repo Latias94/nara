@@ -260,3 +260,30 @@ fn classic_bloom_checks_metadata_backing_textures_and_aliases() {
         ))
     ));
 }
+
+#[test]
+fn intermediate_settings_distinguish_hdr_and_normalized_outputs() {
+    let viewport = ViewportRect::new(0, 0, 4, 4).unwrap();
+    let hdr = CompositeOptions {
+        final_output: false,
+        finish: CameraFinish::None,
+        format: HDR_SCENE_FORMAT,
+    };
+    let ldr = CompositeOptions {
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        ..hdr
+    };
+    assert!(hdr != ldr);
+    let limit = |options: CompositeOptions| {
+        Settings::new(
+            Default::default(),
+            viewport.extent(),
+            [0.; 4],
+            viewport,
+            options.format,
+        )
+        .rgb_limit
+    };
+    assert_eq!(limit(hdr), HALF_FLOAT_MAX);
+    assert_eq!(limit(ldr), 1.0);
+}

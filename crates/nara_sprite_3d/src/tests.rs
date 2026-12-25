@@ -132,3 +132,26 @@ fn headless_simulation_publishes_and_removes_fallback_quads() {
     app.update_with_delta(std::time::Duration::ZERO).unwrap();
     assert!(app.world().resource::<Sprite3dPickSnapshot>().is_empty());
 }
+
+#[test]
+fn mirrored_single_sided_cards_keep_winding_and_compose_uv_flips() {
+    for mode in [
+        Sprite3dFacingMode::Fixed,
+        Sprite3dFacingMode::Spherical,
+        Sprite3dFacingMode::CylindricalY,
+    ] {
+        for (scale, flips) in [
+            (Vec3::new(-2., 3., 1.), (false, false)),
+            (Vec3::new(2., -3., 1.), (true, true)),
+        ] {
+            let transform = GlobalTransform::from(Transform::from_scale(scale));
+            let mut sprite = sprite().with_flip_x(true).with_facing_mode(mode);
+            sprite.double_sided = false;
+            let card = sprite.resolve(&transform, Vec3::Z, None, None);
+            assert_eq!((card.flip_x, card.flip_y), flips);
+            assert_eq!(card.pose.right, Vec3::X);
+            assert_eq!(card.pose.up, Vec3::Y * 1.5);
+            assert!(card.pose.right.cross(card.pose.up).z > 0.);
+        }
+    }
+}

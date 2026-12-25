@@ -50,11 +50,7 @@ impl Gpu3dPass {
         let attachment_extent = context.target.extent;
         let temporal =
             super::scene::prepare_temporal(camera, context, view, attachment_extent, settings);
-        let jitter_settings = settings.and_then(|settings| {
-            settings
-                .jitter
-                .filter(|jitter| !jitter.taa_only || settings.taa)
-        });
+        let jitter_settings = settings.and_then(super::scene::ViewSettings::effective_jitter);
         if self
             .view_jitters
             .needs_sample(view.id, jitter_settings.is_some())

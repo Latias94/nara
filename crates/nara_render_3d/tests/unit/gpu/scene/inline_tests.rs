@@ -20,26 +20,8 @@ fn orthographic_post_projection_measures_depth_from_the_camera_origin() {
     let world_to_clip = projection * Mat4::from_translation(-origin);
     let camera = ViewGeometry::new(ViewMapping3d::new(world_to_clip).unwrap()).unwrap();
     let settings = ViewSettings {
-        portals: false,
-        samples: MsaaSamples::Off,
-        shading: CameraShading3d::Lit,
-        background: None,
         camera_position: Some(origin),
-        camera_origin_exempt: false,
-        gtao: None,
-        ssil: None,
-        visibility: ViewVisibility::default(),
-        cut: None,
-        lighting_cut: None,
-        jitter: None,
-        motion_vectors: false,
-        taa: false,
-        ssr: false,
-        outline: Default::default(),
-        auto_exposure: None,
-        fog: None,
-        exposure: 0.0,
-        environment: EnvironmentSettings3d::default(),
+        ..view_settings()
     };
     let point = Vec3::new(0.0, 0.0, -7.0);
     let clip = world_to_clip.project_point3(origin + point);
@@ -137,4 +119,96 @@ fn negative_joints_can_blend_into_positive_winding() {
     assert!(scene.instances.draws[0].double_sided);
     assert!(!scene.instances.draws[0].reflected);
     assert_eq!(scene.instances.data[0].skin_count, 2);
+}
+
+fn view_settings() -> ViewSettings {
+    ViewSettings {
+        portals: false,
+        samples: MsaaSamples::Off,
+        shading: CameraShading3d::Lit,
+        background: None,
+        camera_position: None,
+        camera_origin_exempt: false,
+        gtao: None,
+        ssil: None,
+        visibility: ViewVisibility::default(),
+        cut: None,
+        lighting_cut: None,
+        jitter: None,
+        motion_vectors: false,
+        taa: false,
+        ssr: false,
+        outline: Default::default(),
+        auto_exposure: None,
+        fog: None,
+        exposure: 0.0,
+        environment: EnvironmentSettings3d::default(),
+    }
+}
+
+#[test]
+fn jitter_respects_taa_demand_before_visibility_and_upload() {
+    let mut settings = view_settings();
+    assert!(settings.effective_jitter().is_none());
+    for taa_only in [false, true] {
+        settings.jitter = Some(crate::TemporalJitter3d {
+            taa_only,
+            ..Default::default()
+        });
+        for taa in [false, true] {
+            settings.taa = taa;
+            assert_eq!(settings.effective_jitter().is_some(), !taa_only || taa);
+        }
+    }
+}
+
+#[test]
+fn view_fallbacks_only_require_active_attachments() {
+    let full = ViewSupport {
+        msaa_scene: true,
+        msaa_velocity: true,
+        msaa_outline: true,
+        storage_compute: true,
+    };
+    for (support, motion, outline, expected) in [
+        (full, true, true, MsaaSamples::X4),
+        (ViewSupport::default(), false, false, MsaaSamples::Off),
+        (
+            ViewSupport {
+                msaa_velocity: false,
+                ..full
+            },
+            true,
+            false,
+            MsaaSamples::Off,
+        ),
+        (
+            ViewSupport {
+                msaa_outline: false,
+                ..full
+            },
+            false,
+            true,
+            MsaaSamples::Off,
+        ),
+        (
+            ViewSupport {
+                msaa_scene: true,
+                ..Default::default()
+            },
+            false,
+            false,
+            MsaaSamples::X4,
+        ),
+    ] {
+        let mut settings = view_settings();
+        settings.samples = MsaaSamples::X4;
+        settings.motion_vectors = motion;
+        settings.auto_exposure = Some(Default::default());
+        settings.ssr = true;
+        settings.resolve_device_settings(support, outline);
+        assert_eq!(settings.samples, expected);
+        assert_eq!(settings.auto_exposure.is_some(), support.storage_compute);
+        assert_eq!(settings.ssr, support.storage_compute);
+    }
 }

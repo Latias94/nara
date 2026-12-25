@@ -27,6 +27,35 @@ pub(crate) use volume::{
     rebase_previous_raster_clip, volume_descriptor, volume_extent, volume_texture, volume_wind,
 };
 
+// A camera outside the rebased domain already reports absolute coordinates.
+pub(crate) fn effective_temporal(
+    view: &nara_render_3d::RenderFeature3dView<'_>,
+) -> nara_render_core::gpu::ViewTemporalContext {
+    let mut temporal = view.temporal;
+    temporal.world_origin_offset =
+        effective_origin_offset(temporal.world_origin_offset, view.camera_origin_exempt);
+    temporal
+}
+
+fn effective_origin_offset(offset: [f64; 3], exempt: bool) -> [f64; 3] {
+    if exempt { [0.0; 3] } else { offset }
+}
+
+pub(crate) fn camera_origin(
+    world: &nara_ecs::World,
+    view: &nara_render_core::ExtractedView,
+    mut origin: nara_scene::spatial::WorldOriginOffset3d,
+) -> nara_scene::spatial::WorldOriginOffset3d {
+    let camera = world
+        .get::<nara_render_3d::PbrViewInheritance>(view.camera_entity)
+        .map_or(view.camera_entity, |parent| parent.camera);
+    origin.accumulated_offset = effective_origin_offset(
+        origin.accumulated_offset,
+        nara_scene::spatial::is_origin_exempt(world, camera),
+    );
+    origin
+}
+
 pub(crate) fn finite(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
 }

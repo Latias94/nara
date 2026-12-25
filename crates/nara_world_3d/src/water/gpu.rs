@@ -673,7 +673,11 @@ impl WaterGpu {
         let pending = &mut pending[..layers as usize];
         let [pair] = match gpu.prepare_history_group(
             view,
-            [(FOAM_LABEL, foam_descriptor(layers), reset_geometry)],
+            [(
+                FOAM_LABEL,
+                foam_descriptor(layers, Some(gpu.gpu_context().adapter().get_info().backend)),
+                reset_geometry,
+            )],
         ) {
             Ok(pairs) => pairs,
             Err(WgpuRenderError::TargetsBusy) => {
@@ -757,13 +761,18 @@ impl WaterGpu {
     }
 }
 
-pub(super) fn foam_descriptor(layers: u32) -> PooledTextureDescriptor {
+pub(super) fn foam_descriptor(
+    layers: u32,
+    backend: Option<wgpu::Backend>,
+) -> PooledTextureDescriptor {
     let extent = Extent2d {
         width: FOAM_SIZE,
         height: FOAM_SIZE,
     };
     let mut descriptor = PooledTextureDescriptor::target(extent, OCEAN_FORMAT);
-    descriptor.size.depth_or_array_layers = layers;
+    descriptor.size.depth_or_array_layers = backend.map_or(layers, |backend| {
+        nara_render_core::gpu::gl_safe_d2_array_layers(backend, FOAM_SIZE, FOAM_SIZE, layers)
+    });
     descriptor.view_dimension = Some(ARRAY_VIEW);
     descriptor.usage = OCEAN_TEXTURE_USAGE | wgpu::TextureUsages::COPY_SRC;
     descriptor

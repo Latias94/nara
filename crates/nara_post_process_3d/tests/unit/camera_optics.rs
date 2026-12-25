@@ -166,3 +166,21 @@ fn tilt_shift_sanitizes_parameters_and_respects_authored_band() {
         ([-1.2, 1.0, 0.2, 0.35], [0.0, 4.0], 1.0)
     );
 }
+
+#[test]
+fn temporal_passes_require_hdr_and_only_ssr_requires_storage_compute() {
+    use super::{HDR_SCENE_FORMAT, Kernel, supports_effect};
+    for compute in [false, true] {
+        for kernel in [Kernel::Taa, Kernel::MotionBlur, Kernel::Ssr] {
+            assert!(!supports_effect(
+                kernel,
+                wgpu::TextureFormat::Rgba8Unorm,
+                compute
+            ));
+            assert_eq!(
+                supports_effect(kernel, HDR_SCENE_FORMAT, compute),
+                compute || !matches!(kernel, Kernel::Ssr)
+            );
+        }
+    }
+}

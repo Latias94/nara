@@ -107,7 +107,7 @@ impl DeviceData {
             )?;
             let ibl = self
                 .ibl
-                .bindings(context, record.background.and_then(Background::ibl_source))?;
+                .bindings(context, record.scene.camera_environment(record.view.id))?;
             if let Some(Background::Skybox { image, .. }) = record.background {
                 let pipeline = self.pipelines.sky(
                     attachments.color.format,

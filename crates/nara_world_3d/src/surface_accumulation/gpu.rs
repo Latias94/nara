@@ -279,7 +279,12 @@ impl AccumulationGpu {
             size: wgpu::Extent3d {
                 width: 1,
                 height: 1,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: nara_render_core::gpu::gl_safe_d2_array_layers(
+                    gpu.gpu_context().adapter().get_info().backend,
+                    1,
+                    1,
+                    1,
+                ),
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -297,7 +302,11 @@ impl AccumulationGpu {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
             }),
-            empty_height: empty.create_view(&Default::default()),
+            empty_height: empty.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                array_layer_count: Some(1),
+                ..Default::default()
+            }),
             source_buffer: buffer(
                 device,
                 "surface accumulation sources",

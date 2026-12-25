@@ -134,6 +134,7 @@ pub(super) struct CapturedScene {
     pub(super) shadow_filter: crate::ShadowFilterMode,
     pub(super) transparency: crate::TransparencyMode,
     pub(super) world_origin: WorldOriginOffset3d,
+    pub(super) disable_ibl: bool,
     environments: OnceCell<Environments>,
     probes: Vec<Probe>,
     pub(super) irradiance_probes: Vec<IrradianceProbe>,
@@ -164,6 +165,29 @@ impl Deref for Scene {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct ViewSupport {
+    msaa_scene: bool,
+    msaa_velocity: bool,
+    msaa_outline: bool,
+    pub(super) storage_compute: bool,
+}
+
+impl ViewSupport {
+    pub(super) fn new(gpu: &nara_render_core::gpu::GpuContext) -> Self {
+        let caps = gpu.capabilities();
+        Self {
+            msaa_scene: caps.msaa_4x
+                && gpu.linear_scene_format().is_some_and(|color| {
+                    gpu.supports_msaa_4x(&[color, super::pipeline::DEPTH_FORMAT])
+                }),
+            msaa_velocity: gpu.supports_msaa_4x(&[super::motion::FORMAT]),
+            msaa_outline: gpu.supports_msaa_4x(&[super::pipeline::OUTLINE_FORMAT]),
+            storage_compute: caps.supports_compute_storage_textures(),
+        }
+    }
+}
+
 pub(super) struct ViewSettings {
     pub(super) portals: bool,
     pub(super) samples: MsaaSamples,
@@ -185,6 +209,25 @@ pub(super) struct ViewSettings {
     pub(super) fog: Option<Fog3d>,
     exposure: f32,
     environment: EnvironmentSettings3d,
+}
+
+impl ViewSettings {
+    pub(super) fn resolve_device_settings(&mut self, support: ViewSupport, outline: bool) {
+        if !support.msaa_scene
+            || (self.motion_vectors && !support.msaa_velocity)
+            || (outline && !support.msaa_outline)
+        {
+            self.samples = MsaaSamples::Off;
+        }
+        if !support.storage_compute {
+            self.auto_exposure = None;
+            self.ssr = false;
+        }
+    }
+
+    pub(super) fn effective_jitter(&self) -> Option<crate::TemporalJitter3d> {
+        self.jitter.filter(|jitter| !jitter.taa_only || self.taa)
+    }
 }
 
 pub(super) enum Background {
@@ -594,8 +637,10 @@ impl Scene {
             view.map(|(layers, frustum)| (1 << index, layers, frustum))
         });
         if views.clone().next().is_some() {
-            self.reflection_extractor
-                .capture(world, views, &mut self.target.probes);
+            if !self.disable_ibl {
+                self.reflection_extractor
+                    .capture(world, views, &mut self.target.probes);
+            }
             // Capture faces share the same material groups. They have no shadow maps,
             // fog, screen lighting or recursive reflection probes.
             use super::pipeline::PbrSpecialization as Spec;
@@ -629,6 +674,9 @@ impl Scene {
     }
 
     pub(super) fn camera_environment(&self, id: RenderViewId) -> Option<IblSource<'_>> {
+        if self.disable_ibl {
+            return None;
+        }
         self.views
             .get(&id)
             .and_then(|view| view.background.as_ref())

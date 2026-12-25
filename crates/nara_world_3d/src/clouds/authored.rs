@@ -45,7 +45,7 @@ impl Weather {
     }
 
     pub(super) fn uniform(&self, view: &RenderFeature3dView<'_>) -> [f32; 4] {
-        let world = view.temporal.world_xz_f64(VolumeView::origin(view));
+        let world = crate::gpu::effective_temporal(view).world_xz_f64(VolumeView::origin(view));
         let extent = self.identity.extent;
         let tile = (world - self.identity.origin.as_dvec2()) / extent.as_dvec2();
         [
@@ -253,6 +253,7 @@ impl AuthoredClouds {
                 .relative_world_to_clip_matrix()
                 .zip(mapping.camera_world_position())
                 .unwrap_or_else(|| (mapping.world_to_clip_matrix(), Vec3::ZERO));
+            let origin = crate::gpu::camera_origin(world, view, origin);
             let shadow = shadows.get(&view.id).copied();
             self.ranked.clear();
             self.ranked.extend(

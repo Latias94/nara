@@ -250,6 +250,8 @@ struct StagedReflection {
 /// Composites water with the opaque scene's color and single-sample reverse-Z depth snapshots.
 #[derive(Default)]
 pub struct WaterFeature3d {
+    compute_unavailable: bool,
+    backend: Option<wgpu::Backend>,
     extraction: SurfaceExtraction<Water3d>,
     surfaces: Vec<ExtractedWater>,
     foam_pose_path: FoamPosePath,
@@ -307,6 +309,15 @@ impl WaterFeature3d {
 }
 
 impl RenderFeature3d for WaterFeature3d {
+    fn prepare_device(
+        &mut self,
+        capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
+        backend: wgpu::Backend,
+    ) {
+        self.compute_unavailable = !capabilities.supports_compute_storage_textures();
+        self.backend = Some(backend);
+    }
+
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::SCENE_COLOR
@@ -344,7 +355,10 @@ impl RenderFeature3d for WaterFeature3d {
             && water.foam_layers != 0
         {
             graph.history_textures(
-                [(foam::FOAM_LABEL, gpu::foam_descriptor(water.foam_layers))],
+                [(
+                    foam::FOAM_LABEL,
+                    gpu::foam_descriptor(water.foam_layers, self.backend),
+                )],
                 true,
             );
         }
@@ -383,6 +397,11 @@ impl RenderFeature3d for WaterFeature3d {
     }
 
     fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        if self.compute_unavailable {
+            self.visible.clear();
+            self.surfaces.clear();
+            return;
+        }
         self.extraction.capture(world, frames);
         self.surfaces.clear();
         self.surfaces.extend(
@@ -639,7 +658,9 @@ impl RenderFeature3d for WaterFeature3d {
         };
         let origin = view.raster_origin();
         let field = board.submission_field(WorldFieldShared::HYDROLOGY)?;
-        let absolute_origin = view.temporal.world_position_f64(origin).to_array();
+        let absolute_origin = crate::gpu::effective_temporal(view)
+            .world_position_f64(origin)
+            .to_array();
         let (hydrology, hydrology_height) = field
             .as_ref()
             .and_then(|_| board.get::<WorldHydrologyFieldMetadata>())
@@ -1029,7 +1050,7 @@ impl RenderFeature3d for WaterFeature3d {
             };
             let use_foam = targets.writable
                 && (draw.spectrum.is_some() || draw.wake_lifetime > 0.0)
-                && draw.foam.layers[0] < targets.current.texture().depth_or_array_layers();
+                && draw.foam.layers[0] < visible.foam_layers;
             let foam = if use_foam {
                 &targets.current
             } else {

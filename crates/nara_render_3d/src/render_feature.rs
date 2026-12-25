@@ -694,7 +694,7 @@ pub struct RenderFeature3dView<'a> {
     pub raster_relative_world_to_clip: Mat4,
     /// Last committed jittered projection from `temporal.prev_origin`.
     pub prev_raster_relative_world_to_clip: Mat4,
-    /// Linear HDR scene color (`Rgba16Float`), even on targets with post-processing disabled.
+    /// Active color attachment format, including surface outputs and linear scene fallbacks.
     pub color_format: wgpu::TextureFormat,
     /// `Depth32Float`, cleared to zero. Use `Greater` or `GreaterEqual` for reverse-Z tests.
     pub depth_format: wgpu::TextureFormat,
@@ -811,6 +811,14 @@ pub enum ShadowStability {
 /// color with premultiplied alpha and keep draws within the view's viewport.
 /// An error rejects the frame through the renderer's normal error path.
 pub trait RenderFeature3d: Send + Sync + 'static {
+    /// Resolve device-dependent demand before extraction and graph resource declarations.
+    fn prepare_device(
+        &mut self,
+        _capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
+        _backend: wgpu::Backend,
+    ) {
+    }
+
     /// Prepares the requested attachment using its format and camera data.
     fn prepare_surface_output(
         &mut self,

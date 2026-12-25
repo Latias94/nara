@@ -130,7 +130,7 @@ pub struct PostProcessInvocation<'a> {
 ///
 /// Register through [`super::RenderPassRegistry::register_post_process`]. The graph binds the
 /// previous color at read index 0 and a distinct output at write index 0, also exposed as
-/// `RenderPassContext::target`. Both have the world raster's extent and `Rgba16Float` format.
+/// `RenderPassContext::target`. Both have the world raster's extent and linear scene format.
 /// Write premultiplied linear RGBA using full-raster pixel coordinates. For a view-scoped
 /// invocation, the renderer seeds an isolated output unless a full-target overwrite is declared. It composites
 /// only that view's viewport back into the raster. Pixels outside the viewport retain their
@@ -360,6 +360,7 @@ impl SceneComposite {
         };
         let final_output = output.target.view == context.target.view;
         let options = CompositeOptions {
+            format: output.target.format,
             final_output,
             finish,
         };
@@ -431,8 +432,9 @@ enum CompositeKind {
     Output,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CompositeOptions {
+    format: wgpu::TextureFormat,
     final_output: bool,
     finish: CameraFinish,
 }
@@ -459,7 +461,7 @@ struct NativePostProcess {
     device: wgpu::Device,
     shader: wgpu::ShaderModule,
     bloom: BloomPipelines,
-    copies: [Option<FullscreenPipeline>; 2],
+    copies: HashMap<(wgpu::TextureFormat, bool), FullscreenPipeline>,
     composites: HashMap<(wgpu::TextureFormat, CompositeKind, bool), FullscreenPipeline>,
     bindings: PostProcessBindings,
     settings: Option<((Option<RenderViewId>, CompositeOptions), TargetSettings)>,
@@ -474,7 +476,7 @@ impl NativePostProcess {
                 source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_PROCESS.into()),
             }),
             bloom: BloomPipelines::default(),
-            copies: [None, None],
+            copies: HashMap::new(),
             composites: HashMap::new(),
             bindings: PostProcessBindings::new(device),
             settings: None,
@@ -488,17 +490,20 @@ impl NativePostProcess {
         target: RenderTargetView<'_>,
         blend: bool,
     ) {
-        let pipeline = self.copies[usize::from(blend)].get_or_insert_with(|| {
-            FullscreenPipeline::new(
-                &self.device,
-                &self.shader,
-                &self.bindings.layouts.sample,
-                SceneComposite::FORMAT,
-                "nara_post_copy",
-                ["vs_main", "fs_passthrough"],
-                blend.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            )
-        });
+        let pipeline = self
+            .copies
+            .entry((target.format, blend))
+            .or_insert_with(|| {
+                FullscreenPipeline::new(
+                    &self.device,
+                    &self.shader,
+                    &self.bindings.layouts.sample,
+                    target.format,
+                    "nara_post_copy",
+                    ["vs_main", "fs_passthrough"],
+                    blend.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                )
+            });
         let source = self.bindings.texture(context, source.view);
         if let Some(viewport) = context.active_viewport() {
             let mut pass = pipeline.begin(context.encoder, target.view, wgpu::LoadOp::Load);
@@ -713,18 +718,14 @@ impl TargetSettings {
         let clear = canvas.map_or(wgpu::Color::TRANSPARENT, |canvas| {
             premultiplied_clear_color(canvas.bar_color())
         });
-        let format = if options.final_output {
-            target.format
-        } else {
-            SceneComposite::FORMAT
-        };
         if options.finish == CameraFinish::Vignette {
             effects.fade = None;
         }
         if options.finish == CameraFinish::Fade {
             effects.vignette = None;
         }
-        let mut settings = Settings::new(effects, viewport.extent(), rect, viewport, format);
+        let mut settings =
+            Settings::new(effects, viewport.extent(), rect, viewport, options.format);
         settings.linear_canvas = u32::from(
             canvas.is_some_and(|c| c.canvas().sampling() == crate::DisplaySampling::Linear),
         );

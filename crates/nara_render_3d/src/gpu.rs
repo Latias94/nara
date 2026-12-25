@@ -145,6 +145,7 @@ pub struct Gpu3dPass {
     specialization_policy: PbrSpecializationPolicy,
     depth_effect_diagnostics: Vec<DepthEffectDiagnostics>,
     has_hdr_format: bool,
+    view_support: scene::ViewSupport,
     frame: u64,
     wind: crate::wind::ExtractedWind3d,
     wind_noise: Option<crate::wind::WindNoise>,
@@ -343,9 +344,10 @@ impl Gpu3dPass {
         let gpu = self.device_data(context);
         gpu.pipelines.poll_groups(frame);
         if warm_opaque {
-            if entries
-                .iter()
-                .any(|entry| entry.tier == nara_pbr_shader::MaterialLayoutTier::FullPbr)
+            if context.capabilities().supports_compute_storage_textures()
+                && entries
+                    .iter()
+                    .any(|entry| entry.tier == nara_pbr_shader::MaterialLayoutTier::FullPbr)
             {
                 gpu.images.prewarm_scalar_packer(context.device());
             }
