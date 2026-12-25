@@ -92,7 +92,7 @@ fn stage(
         )
         .at_path(output.to_string_lossy())
     };
-    let output = staging_path(&index, output, &staged, depth_targets.is_none())
+    let output = staging_path(&index, project, output, &staged, depth_targets.is_none())
         .map_err(|e| failure("output", e))?;
     if !staged.is_empty() {
         publish(&output, &staged).map_err(|e| failure("write", e))?;
@@ -622,50 +622,59 @@ fn at_asset(asset: IndexedAsset<'_>, message: impl Display) -> InspectError {
 
 fn staging_path(
     index: &Inspection,
+    project_path: &Path,
     output: &Path,
     files: &BTreeMap<String, String>,
     require_new: bool,
 ) -> io::Result<PathBuf> {
+    use nara_core::{
+        fs::{CanonicalPath, SafeDir},
+        vfs::{reject_link_components, reject_link_components_under},
+    };
+
     let name = output.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a new staging directory",
         )
     })?;
-    if require_new {
-        let absolute = std::env::current_dir()?.join(output);
-        for ancestor in absolute.ancestors().skip(1) {
-            let meta = fs::symlink_metadata(ancestor)?;
-            let linked = nara_core::fs::is_link(&meta);
-            if linked || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("unsafe staging ancestor {}", ancestor.display()),
-                ));
-            }
-        }
-    }
-    use nara_core::fs::CanonicalPath;
     let parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let project = CanonicalPath::resolve_existing(index.directory().root())?;
+
+    // Check link traversal beneath the trusted project root without flagging trusted
+    // OS ancestors (e.g. macOS `/var`, `/tmp`, `/etc` or a symlinked workspace mount).
+    let abs_parent = std::path::absolute(parent)?;
+    let abs_project = std::path::absolute(project_path)?;
+    if path_stays_under(&abs_project, &abs_parent) {
+        reject_link_components_under(&abs_project, &abs_parent)?;
+    } else if path_stays_under(project.as_path(), &abs_parent) {
+        reject_link_components_under(project.as_path(), &abs_parent)?;
+    } else {
+        reject_link_components(&abs_parent)?;
+    }
+
+    let _parent_dir = SafeDir::open_canonical_root(parent)?;
     let output = CanonicalPath::resolve_existing(parent)?.join_portable(name);
-    if require_new
-        && (output.try_exists()?
-            || match nara_core::fs::is_link_at(&output) {
-                Ok(link) => link,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e),
-            })
-    {
+    let output_is_link = match nara_core::fs::is_link_at(&output) {
+        Ok(link) => link,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if require_new && (output.try_exists()? || output_is_link) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "migration output already exists",
         ));
     }
-    let project = index.directory().root();
-    let project = CanonicalPath::resolve_existing(project)?;
+    if output_is_link {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output path traverses a link",
+        ));
+    }
     let asset_root =
         CanonicalPath::resolve_existing(&project.join_portable(index.asset_root().as_str()))?;
     let resolved = CanonicalPath::resolve(&output)?;
@@ -698,6 +707,44 @@ fn staging_path(
     ))
 }
 
+fn path_stays_under(base: &Path, target: &Path) -> bool {
+    use std::path::Component;
+
+    let base_norm = nara_core::vfs::strip_verbatim_prefix(base);
+    let target_norm = nara_core::vfs::strip_verbatim_prefix(target);
+    let mut base_components = base_norm.components();
+    let mut target_components = target_norm.components();
+    for expected in &mut base_components {
+        let Some(actual) = target_components.next() else {
+            return false;
+        };
+        #[cfg(windows)]
+        let same = expected
+            .as_os_str()
+            .eq_ignore_ascii_case(actual.as_os_str());
+        #[cfg(not(windows))]
+        let same = expected == actual;
+        if !same {
+            return false;
+        }
+    }
+    let mut depth = 0usize;
+    for component in target_components {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Component::Prefix(_) | Component::RootDir => return false,
+        }
+    }
+    true
+}
+
 fn publish(output: &Path, files: &BTreeMap<String, String>) -> io::Result<()> {
     let parent = output
         .parent()
@@ -713,4 +760,66 @@ fn publish(output: &Path, files: &BTreeMap<String, String>) -> io::Result<()> {
     nara_core::fs::publish_dir_noreplace(directory.path(), output)?;
     let _ = directory.keep();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_dir_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "mklink /J failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&status.stdout),
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn staging_path_allows_trusted_ancestor_link_but_rejects_project_interior_link() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let real_mount = sandbox.path().join("real_mount");
+        let real_project = real_mount.join("proj");
+        fs::create_dir_all(real_project.join("assets")).unwrap();
+        fs::create_dir_all(real_project.join("real_sub")).unwrap();
+        fs::write(
+            real_project.join("nara.toml"),
+            "[project]\nname = 'StagingLinkTest'\nversion = '0.1.0'\n",
+        )
+        .unwrap();
+
+        // Simulate macOS `/var/folders` or a symlinked workspace mount above the project root.
+        let linked_mount = sandbox.path().join("linked_mount");
+        create_dir_link(&real_mount, &linked_mount);
+        let linked_project = linked_mount.join("proj");
+
+        // Clean output beneath the linked project root must succeed.
+        let report =
+            stage_camera_migration(&linked_project, &linked_project.join("converted")).unwrap();
+        assert!(report.files.is_empty());
+
+        // An interior link beneath the project root must still be rejected.
+        create_dir_link(
+            &real_project.join("real_sub"),
+            &real_project.join("bad_link"),
+        );
+        assert!(
+            stage_camera_migration(&linked_project, &linked_project.join("bad_link/converted"))
+                .is_err()
+        );
+        assert!(!real_project.join("real_sub/converted").exists());
+    }
 }

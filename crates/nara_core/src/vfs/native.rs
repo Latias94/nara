@@ -86,9 +86,17 @@ impl AssetSource for DirAssetSource {
             let Some(name) = name.to_str().filter(|name| is_portable_component(name)) else {
                 continue;
             };
-            let kind = entry.file_type()?;
+            let meta = match fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             let child = dir.child(name);
-            if kind.is_dir() || kind.is_file() || (kind.is_symlink() && self.exists(&child)) {
+            if super::is_link(&meta) {
+                if self.exists(&child) {
+                    children.push(child);
+                }
+            } else if meta.is_dir() || meta.is_file() {
                 children.push(child);
             }
         }

@@ -3,12 +3,15 @@
 
 use std::{
     collections::VecDeque,
-    ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
+};
+
+use nara_core::fs::{
+    CanonicalPath, SafeDir, is_link, is_link_at, open_nofollow_options, same_file,
 };
 
 use super::DevSession;
@@ -88,7 +91,8 @@ impl EventSpool {
         let mut state = SpoolState::new(capacity);
         state.file_path = Some(path.clone());
         state.read_only = true;
-        if path.is_file() {
+        if let Some(file) = open_spool_read(&path)? {
+            drop(file);
             let _lock = reader_lock(&path)?;
             reload_from_disk(&mut state, &path)?;
         }
@@ -111,7 +115,8 @@ impl EventSpool {
         state.file_path = Some(path.clone());
         let lock = open_lock_file(&path)?;
         lock.lock()?;
-        if path.is_file() {
+        if let Some(file) = open_spool_read(&path)? {
+            drop(file);
             finish_torn_tail(&path)?;
             reload_from_disk(&mut state, &path)?;
         }
@@ -170,7 +175,7 @@ impl EventSpool {
                 if rewrite_ring_file_atomic(&path, &state.ring, state.external_drops).is_ok() {
                     state.refresh_header(&path);
                 }
-            } else if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path)
+            } else if let Ok(mut file) = open_spool_append(&path, true)
                 && file.write_all(&encoded).is_ok()
                 && file.write_all(b"\n").is_ok()
             {
@@ -198,7 +203,7 @@ impl EventSpool {
                 if rewrite_ring_file_atomic(&path, &state.ring, total).is_ok() {
                     state.refresh_header(&path);
                 }
-            } else if let Ok(mut file) = OpenOptions::new().append(true).create(true).open(&path)
+            } else if let Ok(mut file) = open_spool_append(&path, true)
                 && file.write_all(line.as_bytes()).is_ok()
             {
                 state.file_bytes += line.len() as u64;
@@ -260,15 +265,26 @@ pub fn read_spool_file(path: &Path) -> io::Result<Vec<EventRecord>> {
     read_spool_with_drops(path).map(|(records, _)| records)
 }
 
+/// Maximum line buffer size while scanning persisted JSONL spools (`MAX_EVENT_ENTRY_BYTES + 1`).
+const MAX_SPOOL_LINE_BYTES: usize = MAX_EVENT_ENTRY_BYTES + 1;
+
 /// Recover records and the cumulative upstream loss counter without creating a writer.
 pub fn read_spool_with_drops(path: &Path) -> io::Result<(Vec<EventRecord>, u64)> {
+    let (parent, name) = split_parent_and_name(path)?;
+    let dir = SafeDir::open_canonical_root(parent)?;
+    let file = dir.open_file(name)?;
+    let mut reader = BufReader::new(file);
     let mut drops = 0;
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
     let mut records = Vec::new();
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            break;
+    let mut line_buf = Vec::new();
+    while let Some(within_limit) =
+        read_bounded_line(&mut reader, &mut line_buf, MAX_SPOOL_LINE_BYTES)?
+    {
+        if !within_limit {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -285,30 +301,137 @@ pub fn read_spool_with_drops(path: &Path) -> io::Result<(Vec<EventRecord>, u64)>
     Ok((records, drops))
 }
 
-fn lock_file_path(path: &Path) -> PathBuf {
-    let mut name: OsString = path.as_os_str().to_os_string();
-    name.push(".lock");
-    PathBuf::from(name)
+/// Reads one newline-terminated line into `buf`, never buffering more than `max_bytes`.
+///
+/// Returns `Ok(None)` at EOF, `Ok(Some(true))` when the line fit within `max_bytes`, and
+/// `Ok(Some(false))` when an oversized line was drained and discarded without unbounded allocation.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<Option<bool>> {
+    buf.clear();
+    let mut oversized = false;
+    let mut read_any = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok(read_any.then_some(!oversized));
+        }
+        read_any = true;
+        let newline = available.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(available.len(), |pos| pos + 1);
+        if !oversized {
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if take <= remaining {
+                buf.extend_from_slice(&available[..take]);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(Some(!oversized));
+        }
+    }
+}
+
+fn split_parent_and_name(path: &Path) -> io::Result<(&Path, &str)> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a portable UTF-8 event spool filename",
+            )
+        })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok((parent, name))
+}
+
+fn lock_file_name(name: &str) -> String {
+    format!("{name}.lock")
+}
+
+fn open_spool_read(path: &Path) -> io::Result<Option<File>> {
+    let (parent, name) = split_parent_and_name(path)?;
+    let dir = match SafeDir::open_canonical_root(parent) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match dir.open_file(name) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn open_spool_append(path: &Path, create: bool) -> io::Result<File> {
+    let (parent, name) = split_parent_and_name(path)?;
+    let dir = SafeDir::open_canonical_root(parent)?;
+    let canonical_parent = CanonicalPath::resolve_existing(parent)?;
+    let target = canonical_parent.join_portable(name);
+    match is_link_at(&target) {
+        Ok(true) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to follow link at event spool path",
+            ));
+        }
+        Ok(false) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let file = open_nofollow_options()
+        .read(true)
+        .append(true)
+        .create(create)
+        .open(&target)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "event spool path must be a regular file",
+        ));
+    }
+    let verified = dir.open_file(name)?;
+    if !same_file(&file, &verified)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "event spool path changed during open",
+        ));
+    }
+    Ok(file)
 }
 
 fn open_lock_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_file_path(path))
+    let (parent, name) = split_parent_and_name(path)?;
+    let dir = SafeDir::open_canonical_root(parent)?;
+    dir.lock_file(&lock_file_name(name))
 }
 
 // Appends change length. Every atomic rotation also writes a new high-water mark
 // and upstream loss count in the first line, even when its byte length is unchanged.
 const HEADER_BYTES: u64 = 96;
-fn header(path: &Path) -> io::Result<Vec<u8>> {
+fn spool_metadata_and_header(path: &Path) -> io::Result<(u64, Vec<u8>)> {
+    let (parent, name) = split_parent_and_name(path)?;
+    let dir = SafeDir::open_canonical_root(parent)?;
+    let entry = dir.file_entry(name)?;
     let mut bytes = Vec::new();
-    File::open(path)?
+    dir.open_file(name)?
         .take(HEADER_BYTES)
         .read_to_end(&mut bytes)?;
-    Ok(bytes)
+    Ok((entry.bytes, bytes))
 }
 impl SpoolState {
     fn new(capacity: usize) -> Self {
@@ -326,11 +449,17 @@ impl SpoolState {
         }
     }
     fn changed(&self, path: &Path) -> io::Result<bool> {
-        Ok(path.metadata()?.len() != self.file_bytes || header(path)? != self.header)
+        let (bytes, hdr) = spool_metadata_and_header(path)?;
+        Ok(bytes != self.file_bytes || hdr != self.header)
     }
     fn refresh_header(&mut self, path: &Path) {
-        self.file_bytes = path.metadata().map_or(0, |m| m.len());
-        self.header = header(path).unwrap_or_default();
+        if let Ok((bytes, hdr)) = spool_metadata_and_header(path) {
+            self.file_bytes = bytes;
+            self.header = hdr;
+        } else {
+            self.file_bytes = 0;
+            self.header.clear();
+        }
     }
 }
 
@@ -340,15 +469,26 @@ fn lock_writer(state: &mut SpoolState) -> io::Result<Option<(PathBuf, File)>> {
     };
     let lock = open_lock_file(&path)?;
     lock.lock()?;
-    if path.try_exists()? && state.changed(&path)? {
-        finish_torn_tail(&path)?;
-        reload_from_disk(state, &path)?;
+    match state.changed(&path) {
+        Ok(true) => {
+            finish_torn_tail(&path)?;
+            reload_from_disk(state, &path)?;
+        }
+        Ok(false) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     Ok(Some((path, lock)))
 }
 
 fn reader_lock(path: &Path) -> io::Result<Option<File>> {
-    match File::open(lock_file_path(path)) {
+    let (parent, name) = split_parent_and_name(path)?;
+    let dir = match SafeDir::open_canonical_root(parent) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match dir.open_file(&lock_file_name(name)) {
         Ok(file) => {
             file.lock_shared()?;
             Ok(Some(file))
@@ -368,7 +508,7 @@ fn refresh_reader(state: &mut SpoolState) {
 }
 
 fn finish_torn_tail(path: &Path) -> io::Result<()> {
-    let mut file = OpenOptions::new().read(true).append(true).open(path)?;
+    let mut file = open_spool_append(path, false)?;
     if file.metadata()?.len() > 0 {
         file.seek(SeekFrom::End(-1))?;
         let mut last = [0u8; 1];
@@ -491,46 +631,22 @@ fn rewrite_ring_file_atomic(
     ring: &VecDeque<EventRecord>,
     drops: u64,
 ) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("session-events.jsonl");
-    let tmp_path = parent.join(format!(
-        ".{stem}.tmp.{}.{}",
-        std::process::id(),
-        now_epoch_ms()
-    ));
-    {
-        let mut file = File::create(&tmp_path)?;
-        let last_seq = ring.back().map_or(0, |e| e.seq);
-        writeln!(
-            file,
-            "{}",
-            serde_json::json!({"external_drops":drops,"last_seq":last_seq})
-        )?;
-        for entry in ring {
-            if let Ok(line) = serde_json::to_vec(entry) {
-                file.write_all(&line)?;
-                file.write_all(b"\n")?;
-            }
+    let (parent, name) = split_parent_and_name(path)?;
+    let dir = SafeDir::open_canonical_root(parent)?;
+    let mut bytes = Vec::new();
+    let last_seq = ring.back().map_or(0, |e| e.seq);
+    writeln!(
+        bytes,
+        "{}",
+        serde_json::json!({"external_drops": drops, "last_seq": last_seq})
+    )?;
+    for entry in ring {
+        if let Ok(line) = serde_json::to_vec(entry) {
+            bytes.write_all(&line)?;
+            bytes.write_all(b"\n")?;
         }
-        file.sync_all()?;
     }
-    if let Err(error) = fs::rename(&tmp_path, path) {
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-                if fs::rename(&tmp_path, path).is_ok() {
-                    return Ok(());
-                }
-            }
-        }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(error);
-    }
-    Ok(())
+    dir.write_atomic(name, &bytes, false)
 }
 
 fn now_epoch_ms() -> u64 {
@@ -578,5 +694,112 @@ mod tests {
         c.record_external_drops(2);
         assert_eq!(b.dropped_count(), 12);
         assert_eq!(push(&a).seq, 8);
+    }
+
+    #[test]
+    fn read_spool_skips_oversized_lines_and_recovers_neighboring_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("events.jsonl");
+        let mem = EventSpool::in_memory(8);
+        let first = mem.push(
+            EventChannel::Lifecycle,
+            EventLevel::Info,
+            &EventStamp::default(),
+            None,
+            "before-oversized",
+            None,
+        );
+        let second = mem.push(
+            EventChannel::Lifecycle,
+            EventLevel::Info,
+            &EventStamp::default(),
+            None,
+            "after-oversized",
+            None,
+        );
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&serde_json::to_vec(&first).unwrap());
+        payload.push(b'\n');
+        // Write a 256 KiB single line (16x larger than MAX_EVENT_ENTRY_BYTES) plus an
+        // oversized trailing line without a newline.
+        payload.extend(std::iter::repeat_n(b'X', 256 * 1024));
+        payload.push(b'\n');
+        payload.extend_from_slice(&serde_json::to_vec(&second).unwrap());
+        payload.push(b'\n');
+        payload.extend(std::iter::repeat_n(b'Y', MAX_EVENT_ENTRY_BYTES * 4));
+        fs::write(&path, payload).unwrap();
+
+        let (records, drops) = read_spool_with_drops(&path).unwrap();
+        assert_eq!(drops, 0);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].message, "before-oversized");
+        assert_eq!(records[1].message, "after-oversized");
+    }
+
+    #[test]
+    fn event_spool_rejects_symlink_targets_and_preserves_old_file_when_rotation_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool_path = tmp.path().join("events.jsonl");
+        let spool = EventSpool::with_file(&spool_path, 4).unwrap();
+        let entry = spool.push(
+            EventChannel::Runtime,
+            EventLevel::Info,
+            &EventStamp::default(),
+            None,
+            "initial",
+            None,
+        );
+        drop(spool);
+
+        // On Windows, holding the existing spool file open with share_mode(0) blocks replacement;
+        // atomic rotation must fail WITHOUT deleting the existing spool file.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&spool_path)
+                .unwrap();
+            let err = rewrite_ring_file_atomic(&spool_path, &VecDeque::from([entry.clone()]), 9)
+                .unwrap_err();
+            let _ = err;
+            drop(held);
+            let recovered = read_spool_file(&spool_path).unwrap();
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].message, "initial");
+        }
+        #[cfg(not(windows))]
+        let _ = entry;
+
+        // Symlinked spool files must be rejected by confined opens (Unix & Windows when permitted).
+        let outside = tmp.path().join("outside.jsonl");
+        fs::write(&outside, b"").unwrap();
+        let linked = tmp.path().join("linked.jsonl");
+        let created_link = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &linked).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&outside, &linked).is_ok()
+            }
+        };
+        if created_link {
+            assert_eq!(
+                read_spool_with_drops(&linked).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                EventSpool::read_only_file(&linked, 4).err().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                EventSpool::with_file(&linked, 4).err().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 }
