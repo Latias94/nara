@@ -40,6 +40,7 @@ pub(crate) fn spatial_ancestors()
 #[derive(Clone, Copy)]
 pub(crate) struct HierarchyPosition {
     pub(crate) translation_root: Option<Entity>,
+    pub(crate) root_has_exact_override: bool,
     pub(crate) translation: [f64; 3],
 }
 
@@ -63,7 +64,8 @@ pub(crate) fn composed_pose(
     let exact = ancestors.get(entity).ok().and_then(|(_, _, exact)| exact);
     let mut translation =
         exact.map_or_else(|| local.translation.as_dvec3(), |exact| exact.0.translation);
-    let mut has_override = exact.is_some();
+    let mut descendant_has_override = exact.is_some();
+    let mut root_has_exact_override = exact.is_some();
     let mut root = entity;
     visited.clear();
     visited.insert(entity);
@@ -80,7 +82,10 @@ pub(crate) fn composed_pose(
                 return Err(PhysicsError3d::InvalidPose);
             }
             rotation = transform.orientation() * rotation;
-            has_override |= exact.is_some();
+            if root_has_exact_override {
+                descendant_has_override = true;
+            }
+            root_has_exact_override = exact.is_some();
             translation = exact.map_or_else(
                 || {
                     transform
@@ -91,6 +96,8 @@ pub(crate) fn composed_pose(
                 |exact| exact.0.transform_point3(translation),
             );
             root = entity;
+        } else if exact.is_some() {
+            descendant_has_override = true;
         }
         ancestor = parent.map(ChildOf::parent);
     }
@@ -100,7 +107,8 @@ pub(crate) fn composed_pose(
     Ok((
         rotation,
         HierarchyPosition {
-            translation_root: (!has_override).then_some(root),
+            translation_root: (!descendant_has_override).then_some(root),
+            root_has_exact_override: !descendant_has_override && root_has_exact_override,
             translation: translation.to_array(),
         },
     ))

@@ -243,11 +243,34 @@ impl Physics3dPlugin {
 }
 
 #[cfg(any(feature = "rapier", feature = "baryx"))]
-fn build_physics3d_plugin(app: &mut App, backend: PhysicsBackend) -> Result<(), PluginError> {
+fn build_physics3d_plugin(
+    app: &mut App,
+    explicit_backend: Option<PhysicsBackend>,
+) -> Result<(), PluginError> {
     events::install_messages(app)?;
     install_physics_schedule(app)?;
-    if !app.world().contains_resource::<PhysicsWorld3d>() {
-        app.insert_resource(PhysicsWorld3d::with_backend(backend))?;
+    match explicit_backend {
+        Some(requested) => {
+            if let Some(existing) = app.world().get_resource::<PhysicsWorld3d>() {
+                if existing.backend() != requested {
+                    return Err(setup_error(format!(
+                        "PhysicsWorld3d already exists with backend {:?}, conflicting with explicit {:?} plugin",
+                        existing.backend(),
+                        requested
+                    )));
+                }
+            } else {
+                let world = PhysicsWorld3d::try_with_backend(requested).map_err(setup_error)?;
+                app.insert_resource(world)?;
+            }
+        }
+        None => {
+            if !app.world().contains_resource::<PhysicsWorld3d>() {
+                let world = PhysicsWorld3d::try_with_backend(backend::default_compiled_backend())
+                    .map_err(setup_error)?;
+                app.insert_resource(world)?;
+            }
+        }
     }
     app.init_resource::<ModelColliderProvider>()?
         .add_systems(
@@ -370,7 +393,7 @@ impl Plugin for Physics3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        build_physics3d_plugin(app, backend::default_compiled_backend())
+        build_physics3d_plugin(app, None)
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
@@ -385,7 +408,7 @@ impl Plugin for Physics3dBackendPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        build_physics3d_plugin(app, self.backend)
+        build_physics3d_plugin(app, Some(self.backend))
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
@@ -616,6 +639,19 @@ pub enum PhysicsError3d {
         "ground snap and autostep distances must be finite and nonnegative, with positive step height"
     )]
     InvalidCharacterDistance,
+    #[error("physics backend {0:?} is not compiled into nara_physics3d")]
+    BackendUnavailable(PhysicsBackend),
+    #[error("cannot restore a {checkpoint:?} physics checkpoint into a {world:?} world")]
+    CheckpointBackendMismatch {
+        world: PhysicsBackend,
+        checkpoint: PhysicsBackend,
+    },
+    #[error("failed to encode or restore physics checkpoint state")]
+    CheckpointFailed,
+    #[error("non-zero Dominance3d is not supported by the active physics backend")]
+    UnsupportedDominance,
+    #[error("restitution above 1.0 is not supported by the active physics backend")]
+    UnsupportedRestitution,
 }
 
 fn positive_finite(value: f32) -> bool {

@@ -88,7 +88,18 @@ impl PhysicsWorld3d {
         Self::default()
     }
 
+    /// Creates an empty world backed by `backend`, returning [`PhysicsError3d::BackendUnavailable`]
+    /// if that backend feature is not compiled into `nara_physics3d`.
+    pub fn try_with_backend(backend: PhysicsBackend) -> Result<Self, PhysicsError3d> {
+        Ok(Self {
+            inner: WorldInner3d::try_new(backend)?,
+        })
+    }
+
     /// Creates an empty world backed by `backend`.
+    ///
+    /// Prefer [`Self::try_with_backend`] when selecting a backend dynamically in builds where only
+    /// one backend feature may be enabled.
     #[must_use]
     pub fn with_backend(backend: PhysicsBackend) -> Self {
         Self {

@@ -62,6 +62,11 @@ mod route_probe {
         pub(super) error: OnceCell<String>,
     }
     impl Probe {
+        #[cfg(test)]
+        pub(super) fn backend(&self) -> nara_physics3d::PhysicsBackend {
+            self.scene.backend()
+        }
+
         // Live ray hits expose only the owner. Give each committed part its own
         // query handle so a floor never hides a sibling wall or ceiling.
         pub(super) fn new(
@@ -100,7 +105,8 @@ mod route_probe {
                 }
             }
             Ok(Self {
-                scene: StaticCollisionScene::with_ids(colliders).map_err(|e| e.to_string())?,
+                scene: StaticCollisionScene::with_ids_and_backend(physics.backend(), colliders)
+                    .map_err(|e| e.to_string())?,
                 labels,
                 error: OnceCell::new(),
             })
@@ -253,4 +259,32 @@ fn physics(
         });
     }
     Ok(response(q, s, total, total, data))
+}
+
+#[cfg(all(test, feature = "physics-3d"))]
+mod tests {
+    use super::route_probe::Probe;
+    use nara_core::Vec3;
+    use nara_ecs::World;
+    use nara_physics3d::{Collider3d, PhysicsBackend, PhysicsWorld3d, RigidBody3d};
+    use nara_scene::spatial::Transform;
+
+    #[test]
+    fn route_probe_static_scene_matches_active_physics_world_backend() {
+        for backend in [PhysicsBackend::Rapier, PhysicsBackend::Baryx] {
+            let Ok(physics) = PhysicsWorld3d::try_with_backend(backend) else {
+                continue;
+            };
+            let mut world = World::new();
+            world.spawn((
+                RigidBody3d::Static,
+                Collider3d::Cuboid {
+                    half_extents: Vec3::splat(1.0),
+                },
+                Transform::default(),
+            ));
+            let probe = Probe::new(&world, &physics, &[]).expect("probe should construct");
+            assert_eq!(probe.backend(), backend);
+        }
+    }
 }

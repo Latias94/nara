@@ -470,6 +470,7 @@ impl RapierWorld3d {
                 out.u64(entry.pose.tick);
                 out.option(entry.parented_position.as_ref(), |o, p| {
                     o.option(p.translation_root, |o, root| o.entity(root));
+                    o.flag(p.root_has_exact_override);
                     for x in p.translation {
                         o.f64(x);
                     }
@@ -801,23 +802,63 @@ impl RapierWorld3d {
             let body = &mut self.native.bodies[entry.handle];
             let authored = entry.parented_position.as_mut().map(|position| {
                 let previous = position.rounded();
+                let recomposed =
+                    inputs
+                        .ancestors
+                        .get(entity)
+                        .ok()
+                        .and_then(|(local, parent, _)| {
+                            composed_pose(
+                                entity,
+                                local?,
+                                Some(parent?),
+                                &inputs.ancestors,
+                                &mut inputs.visited,
+                            )
+                            .ok()
+                            .map(|(_, committed)| committed)
+                        });
                 let shift = if let Some(root) = position.translation_root
-                    && let Ok((Some(local), Some(parent), _)) = inputs.ancestors.get(entity)
-                    && let Ok((_, committed)) = composed_pose(
-                        entity,
-                        local,
-                        Some(parent),
-                        &inputs.ancestors,
-                        &mut inputs.visited,
-                    )
+                    && let Some(committed) = recomposed
                     && committed.translation_root == Some(root)
                 {
-                    delta.as_dvec3()
-                        + rebased
-                            .root_translation_rounding(root, event.delta)
-                            .as_dvec3()
+                    position.root_has_exact_override = committed.root_has_exact_override;
+                    if !roots.contains(root) {
+                        Vec3::ZERO.as_dvec3()
+                    } else if committed.root_has_exact_override {
+                        delta.as_dvec3()
+                    } else {
+                        delta.as_dvec3()
+                            + rebased
+                                .root_translation_rounding(root, event.delta)
+                                .as_dvec3()
+                    }
                 } else {
-                    translate_point(entity, previous).as_dvec3() - previous.as_dvec3()
+                    let global_shift =
+                        translate_point(entity, previous).as_dvec3() - previous.as_dvec3();
+                    if global_shift == Vec3::ZERO.as_dvec3() {
+                        global_shift
+                    } else if let Some(committed) = recomposed {
+                        let exact_shift = [
+                            committed.translation[0] - position.translation[0],
+                            committed.translation[1] - position.translation[1],
+                            committed.translation[2] - position.translation[2],
+                        ];
+                        let margin = f64::from(previous.abs().max_element().max(1.0)) * 1.0e-5;
+                        if (exact_shift[0] - global_shift.x).abs() <= margin
+                            && (exact_shift[1] - global_shift.y).abs() <= margin
+                            && (exact_shift[2] - global_shift.z).abs() <= margin
+                        {
+                            Vec3::ZERO.as_dvec3()
+                                + Vec3::X.as_dvec3() * exact_shift[0]
+                                + Vec3::Y.as_dvec3() * exact_shift[1]
+                                + Vec3::Z.as_dvec3() * exact_shift[2]
+                        } else {
+                            global_shift
+                        }
+                    } else {
+                        global_shift
+                    }
                 };
                 for (axis, delta) in position.translation.iter_mut().zip(shift.to_array()) {
                     *axis += delta;

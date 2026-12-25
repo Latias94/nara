@@ -426,6 +426,10 @@ impl DynamicsInputItem<'_, '_> {
         self.gravity_scale.copied().unwrap_or_default().0
     }
     #[cfg(feature = "baryx")]
+    pub(crate) fn dominance_or_default(&self) -> i8 {
+        self.dominance.copied().unwrap_or_default().0
+    }
+    #[cfg(feature = "baryx")]
     pub(crate) fn locked_axes_or_default(&self) -> LockedAxes3d {
         self.locked_axes.copied().unwrap_or_default()
     }

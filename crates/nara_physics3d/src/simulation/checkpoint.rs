@@ -4,7 +4,10 @@ use nara_ecs::Entity;
 use nara_physics::PhysicsBodySample;
 
 use super::{ColliderSpec, PhysicsWorld3d};
-use crate::{MassProperties3d, PhysicsPose3d, Velocity3d, backend::WorldInner3d};
+use crate::{
+    MassProperties3d, PhysicsBackend, PhysicsError3d, PhysicsPose3d, Velocity3d,
+    backend::WorldInner3d,
+};
 
 enum CheckpointInner3d {
     #[cfg(feature = "rapier")]
@@ -18,21 +21,53 @@ enum CheckpointInner3d {
 /// (including character motor inputs and outputs) before stepping simulation again.
 pub struct PhysicsCheckpoint3d(CheckpointInner3d);
 
+impl PhysicsCheckpoint3d {
+    /// Returns which solver backend captured this checkpoint.
+    #[must_use]
+    pub fn backend(&self) -> PhysicsBackend {
+        match &self.0 {
+            #[cfg(feature = "rapier")]
+            CheckpointInner3d::Rapier(_) => PhysicsBackend::Rapier,
+            #[cfg(feature = "baryx")]
+            CheckpointInner3d::Baryx(_) => PhysicsBackend::Baryx,
+        }
+    }
+}
+
 impl PhysicsWorld3d {
-    pub fn capture_checkpoint(&self) -> PhysicsCheckpoint3d {
-        PhysicsCheckpoint3d(match &self.inner {
+    /// Fallibly captures an in-memory solver checkpoint.
+    pub fn try_capture_checkpoint(&self) -> Result<PhysicsCheckpoint3d, PhysicsError3d> {
+        Ok(PhysicsCheckpoint3d(match &self.inner {
             #[cfg(feature = "rapier")]
             WorldInner3d::Rapier(world) => {
                 CheckpointInner3d::Rapier(Box::new(world.checkpoint_copy()))
             }
             #[cfg(feature = "baryx")]
             WorldInner3d::Baryx(world) => {
-                CheckpointInner3d::Baryx(Box::new(world.capture_checkpoint()))
+                CheckpointInner3d::Baryx(Box::new(world.try_capture_checkpoint()?))
             }
-        })
+        }))
     }
 
-    pub fn restore_checkpoint(&mut self, checkpoint: &PhysicsCheckpoint3d) {
+    pub fn capture_checkpoint(&self) -> PhysicsCheckpoint3d {
+        self.try_capture_checkpoint()
+            .expect("failed to capture committed PhysicsCheckpoint3d")
+    }
+
+    /// Restores `checkpoint` into this world only if backends match and the checkpoint verifies
+    /// cleanly. On error, leaves `self` completely unchanged.
+    pub fn try_restore_checkpoint(
+        &mut self,
+        checkpoint: &PhysicsCheckpoint3d,
+    ) -> Result<(), PhysicsError3d> {
+        let world_backend = self.backend();
+        let cp_backend = checkpoint.backend();
+        if world_backend != cp_backend {
+            return Err(PhysicsError3d::CheckpointBackendMismatch {
+                world: world_backend,
+                checkpoint: cp_backend,
+            });
+        }
         match (&mut self.inner, &checkpoint.0) {
             #[cfg(feature = "rapier")]
             (WorldInner3d::Rapier(world), CheckpointInner3d::Rapier(saved)) => {
@@ -40,13 +75,41 @@ impl PhysicsWorld3d {
                 // Bevy's change ticks continue monotonically. Revisit ECS inputs once so pending
                 // edits from the restored boundary are seen even if their old change ticks expired.
                 world.reconcile_ecs = true;
+                Ok(())
             }
             #[cfg(feature = "baryx")]
             (WorldInner3d::Baryx(world), CheckpointInner3d::Baryx(saved)) => {
-                world.restore_checkpoint(saved);
+                world.try_restore_checkpoint(saved)
             }
             #[cfg(all(feature = "rapier", feature = "baryx"))]
-            _ => panic!("cannot restore a PhysicsCheckpoint3d from a different backend"),
+            _ => Err(PhysicsError3d::CheckpointBackendMismatch {
+                world: world_backend,
+                checkpoint: cp_backend,
+            }),
+        }
+    }
+
+    /// Restores `checkpoint`, replacing the active backend atomically when both backends are
+    /// compiled and the checkpoint belongs to the other backend (matching 2D rollback behavior).
+    /// Prefer [`Self::try_restore_checkpoint`] to reject cross-backend restores with a typed error.
+    pub fn restore_checkpoint(&mut self, checkpoint: &PhysicsCheckpoint3d) {
+        if self.backend() == checkpoint.backend() {
+            let _ = self.try_restore_checkpoint(checkpoint);
+            return;
+        }
+        #[cfg(all(feature = "rapier", feature = "baryx"))]
+        match &checkpoint.0 {
+            CheckpointInner3d::Rapier(saved) => {
+                let mut restored = saved.checkpoint_copy();
+                restored.reconcile_ecs = true;
+                self.inner = WorldInner3d::Rapier(restored);
+            }
+            CheckpointInner3d::Baryx(saved) => {
+                let mut staged = crate::backend::baryx::BaryxWorld3d::default();
+                if staged.try_restore_checkpoint(saved).is_ok() {
+                    self.inner = WorldInner3d::Baryx(staged);
+                }
+            }
         }
     }
 
@@ -103,6 +166,38 @@ impl PhysicsWorld3d {
             #[cfg(feature = "baryx")]
             WorldInner3d::Baryx(world) => world.encode_solver_state(entities, out),
         }
+    }
+}
+
+#[cfg(all(test, any(not(feature = "rapier"), not(feature = "baryx"))))]
+mod backend_contract_tests {
+    use super::*;
+    use crate::stateless::{CollisionError, StaticCollisionScene};
+
+    #[cfg(not(feature = "rapier"))]
+    #[test]
+    fn single_backend_baryx_returns_typed_error_for_rapier_requests() {
+        assert_eq!(
+            PhysicsWorld3d::try_with_backend(PhysicsBackend::Rapier).err(),
+            Some(PhysicsError3d::BackendUnavailable(PhysicsBackend::Rapier))
+        );
+        assert_eq!(
+            StaticCollisionScene::with_ids_and_backend(PhysicsBackend::Rapier, []).err(),
+            Some(CollisionError::BackendUnavailable(PhysicsBackend::Rapier))
+        );
+    }
+
+    #[cfg(not(feature = "baryx"))]
+    #[test]
+    fn single_backend_rapier_returns_typed_error_for_baryx_requests() {
+        assert_eq!(
+            PhysicsWorld3d::try_with_backend(PhysicsBackend::Baryx).err(),
+            Some(PhysicsError3d::BackendUnavailable(PhysicsBackend::Baryx))
+        );
+        assert_eq!(
+            StaticCollisionScene::with_ids_and_backend(PhysicsBackend::Baryx, []).err(),
+            Some(CollisionError::BackendUnavailable(PhysicsBackend::Baryx))
+        );
     }
 }
 

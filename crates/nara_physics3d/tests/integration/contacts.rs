@@ -419,7 +419,13 @@ fn falling_speed_scales_solved_impulse() {
         );
         assert!(event.point.y.abs() < 0.05);
         assert_eq!(event.total_normal_impulse, event.max_normal_impulse);
-        assert!(event.tangent_impulse_is_accumulated && event.total_tangent_impulse > 0.0);
+        if app.world().resource::<PhysicsWorld3d>().backend()
+            == nara_physics3d::PhysicsBackend::Baryx
+        {
+            assert!(!event.tangent_impulse_is_accumulated);
+        } else {
+            assert!(event.tangent_impulse_is_accumulated && event.total_tangent_impulse > 0.0);
+        }
         event.total_normal_impulse
     };
     let slow = strike(2.0);
