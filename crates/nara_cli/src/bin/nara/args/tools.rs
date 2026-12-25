@@ -87,6 +87,22 @@ pub(super) fn asset(mut a: Arguments) -> Result<Command, String> {
             Ok(Command::Scaffold(role))
         }
         "sprite-slice" | "sprite-atlas" => sprite(a, action),
+        "recover" => {
+            let mut o = TransactionOptions::default();
+            while let Some(arg) = a.next_project_option()? {
+                match arg.to_str() {
+                    Some("--editor-ipc") if o.editor_ipc.is_none() => {
+                        o.editor_ipc = Some(value_path(&mut a, "--editor-ipc")?)
+                    }
+                    _ => return Err(unknown_option(&arg)),
+                }
+            }
+            Ok(Command::Transaction {
+                project: a.project(),
+                action,
+                options: o,
+            })
+        }
         "mv" | "cp" | "apply" => {
             let mut o = TransactionOptions::default();
             while let Some(arg) = a.next_option()? {

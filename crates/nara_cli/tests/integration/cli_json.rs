@@ -2736,6 +2736,22 @@ fn wave_102a_asset_ops_codegen_and_check_fix_work_end_to_end() {
         serde_json::json!(["assets/extra.bin.meta"])
     );
     assert!(!root.join("assets/extra.bin.meta").exists());
+
+    // 8. `nara asset recover` cleans orphan WAL staging files cleanly.
+    fs::create_dir_all(root.join(".nara/tx")).unwrap();
+    fs::write(
+        root.join(".nara/tx/.nara-tx-0123456789abcdef0123456789abcdef"),
+        b"orphan",
+    )
+    .unwrap();
+    let out = cli(root)
+        .args(["asset", "recover", "--json"])
+        .output()
+        .unwrap();
+    let recovered = payload(&out, true);
+    assert_eq!(recovered["action"], "recover");
+    assert_eq!(recovered["cleaned_orphans"], 1);
+    assert_eq!(recovered["applied"], true);
 }
 
 #[test]

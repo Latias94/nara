@@ -543,10 +543,11 @@ pub(super) fn transaction(
     options: args::TransactionOptions,
 ) -> Outcome {
     use nara_cook::asset_ops::{
-        AssetApplyRequest, AssetCpRequest, AssetMvRequest, AssetOpError, TxError, asset_apply,
-        asset_cp, asset_mv, prepare_apply_meta,
+        AssetCpRequest, AssetMvRequest, AssetOpError, TxError, asset_apply_settings_with_hooks,
+        asset_cp_with_hooks, asset_mv_with_hooks, recover_pending_transactions_with_hook,
     };
     use nara_project::workflow::codegen::{AuthoringLease, AuthoringLeaseError};
+    use std::cell::RefCell;
 
     let base_meta = || {
         let mut data = serde_json::to_value(&options).unwrap_or_else(|_| json!({}));
@@ -566,6 +567,84 @@ pub(super) fn transaction(
                 "Expected an absolute --editor-ipc directory",
             )])
             .failed(FailureKind::Tool));
+    }
+
+    let lease_slot: RefCell<Option<AuthoringLease>> = RefCell::new(None);
+    let lease_error: RefCell<Option<AuthoringLeaseError>> = RefCell::new(None);
+    let mut acquire_hook = |paths: &[String]| -> Result<(), TxError> {
+        match AuthoringLease::acquire(project, options.editor_ipc.as_deref(), "asset-op", paths) {
+            Ok(lease) => {
+                *lease_slot.borrow_mut() = lease;
+                Ok(())
+            }
+            Err(err) => {
+                let message = err.to_string();
+                *lease_error.borrow_mut() = Some(err);
+                Err(TxError::Hook(message))
+            }
+        }
+    };
+    let mut before_publish_hook = || -> Result<(), TxError> {
+        if let Some(lease) = lease_slot.borrow().as_ref()
+            && let Err(err) = lease.check()
+        {
+            let message = err.to_string();
+            *lease_error.borrow_mut() = Some(err);
+            return Err(TxError::Hook(message));
+        }
+        Ok(())
+    };
+
+    if action == "recover" {
+        let recovered = recover_pending_transactions_with_hook(project, &mut acquire_hook);
+        lease_slot.borrow_mut().take();
+        if let Some(err) = lease_error.into_inner() {
+            return match err {
+                AuthoringLeaseError::Conflict(conflicts) => {
+                    let mut data = base_meta();
+                    data["conflicts"] = json!(conflicts);
+                    let diagnostics = conflicts
+                        .iter()
+                        .map(|c| {
+                            Diagnostic::error(
+                                "nara.editor.write_lease_conflict",
+                                "asset",
+                                &c.detail,
+                            )
+                            .at_path(c.path.clone())
+                        })
+                        .collect();
+                    Ok(Report::new(data)
+                        .with(diagnostics)
+                        .failed(FailureKind::Domain))
+                }
+                other => Ok(Report::new(base_meta())
+                    .with(vec![Diagnostic::error(
+                        "nara.editor.lease_failed",
+                        "asset",
+                        other.to_string(),
+                    )])
+                    .failed(FailureKind::Tool)),
+            };
+        }
+        return match recovered {
+            Ok(report) => {
+                let mut data = serde_json::to_value(&report)?;
+                data["project"] = json!(project);
+                data["action"] = "recover".into();
+                data["applied"] = (report.recovered > 0 || report.cleaned_orphans > 0).into();
+                Ok(Report::new(data))
+            }
+            Err(error) => {
+                let (kind, code) = match &error {
+                    TxError::Conflict(_) => (FailureKind::Domain, "nara.asset.conflict"),
+                    _ => (FailureKind::Tool, "nara.asset.recovery_failed"),
+                };
+                Ok(Report::new(base_meta())
+                    .with(vec![Diagnostic::error(code, "asset", error.to_string())])
+                    .failed(kind))
+            }
+        };
     }
 
     let mut norm_paths = Vec::with_capacity(options.paths.len());
@@ -629,24 +708,8 @@ pub(super) fn transaction(
         plan_diagnostics = probed.diagnostics;
     }
 
-    let mut lease_slot: Option<AuthoringLease> = None;
-    let mut lease_error: Option<AuthoringLeaseError> = None;
-    let mut hook = |paths: &[String]| -> Result<(), TxError> {
-        match AuthoringLease::acquire(project, options.editor_ipc.as_deref(), "asset-op", paths) {
-            Ok(lease) => {
-                lease_slot = lease;
-                Ok(())
-            }
-            Err(err) => {
-                let message = err.to_string();
-                lease_error = Some(err);
-                Err(TxError::Hook(message))
-            }
-        }
-    };
-
     let result = match action {
-        "mv" => asset_mv(
+        "mv" => asset_mv_with_hooks(
             project,
             &AssetMvRequest {
                 src: norm_paths[0].clone(),
@@ -654,9 +717,10 @@ pub(super) fn transaction(
                 overwrite: options.overwrite,
                 dry_run: options.dry_run,
             },
-            &mut hook,
+            &mut acquire_hook,
+            &mut before_publish_hook,
         ),
-        "cp" => asset_cp(
+        "cp" => asset_cp_with_hooks(
             project,
             &AssetCpRequest {
                 src: norm_paths[0].clone(),
@@ -664,26 +728,23 @@ pub(super) fn transaction(
                 overwrite: options.overwrite,
                 dry_run: options.dry_run,
             },
-            &mut hook,
+            &mut acquire_hook,
+            &mut before_publish_hook,
         ),
-        "apply" => match prepare_apply_meta(project, &norm_paths[0], options.settings.as_deref()) {
-            Ok(meta_ron) => asset_apply(
-                project,
-                &AssetApplyRequest {
-                    asset_path: norm_paths[0].clone(),
-                    meta_ron,
-                    dry_run: options.dry_run,
-                    overwrite: options.overwrite,
-                },
-                &mut hook,
-            ),
-            Err(err) => Err(err),
-        },
+        "apply" => asset_apply_settings_with_hooks(
+            project,
+            &norm_paths[0],
+            options.settings.as_deref(),
+            options.dry_run,
+            options.overwrite,
+            &mut acquire_hook,
+            &mut before_publish_hook,
+        ),
         _ => unreachable!(),
     };
-    drop(lease_slot);
+    lease_slot.borrow_mut().take();
 
-    if let Some(err) = lease_error {
+    if let Some(err) = lease_error.into_inner() {
         return match err {
             AuthoringLeaseError::Conflict(conflicts) => {
                 let mut data = base_meta();

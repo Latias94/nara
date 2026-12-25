@@ -57,6 +57,7 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
   nara asset sprite-atlas <source_dir> [--padding N] [--extrude N] [--max-size N] [--allow-rotation] [--dry-run] [--overwrite] [--output <path>]
   nara asset <mv|cp> <source> <destination> [--dry-run] [--overwrite] [--editor-ipc <dir>]
   nara asset apply <asset> [--dry-run] [--overwrite] [--settings <ron-or-path>] [--target-height <meters>] [--editor-ipc <dir>]
+  nara asset recover [project] [--editor-ipc <dir>]
   nara asset shader-scaffold <2d|3d|post|ui>"),
 ("mcp", "nara mcp serve [project] [--trusted] [--editor-ipc]"),
 ("migrate", "nara migrate <spatial|camera> [project] --out <new-dir> [--depth-target <uuid>]..."),

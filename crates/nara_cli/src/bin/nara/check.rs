@@ -3,7 +3,7 @@ use nara_cook::asset_ops::TxError;
 use nara_cook::project::AuthoringSession;
 use nara_cook::{
     check::{
-        CheckFixAction, CheckOptions, SafeFixReport, apply_safe_fixes,
+        CheckFixAction, CheckOptions, SafeFixReport, apply_safe_fixes, apply_safe_fixes_with_hooks,
         check_inventory_interruptible, check_project_interruptible,
         check_project_sources_interruptible, is_scene_or_prefab_path,
     },
@@ -51,24 +51,36 @@ pub(super) fn run(root: &Path, options: args::CheckOptions, deny_warnings: bool)
     let mut fixes = vec![];
     let mut safe_fix_report: Option<SafeFixReport> = None;
     if options.fix && !options.dry_run {
-        let mut lease_slot: Option<AuthoringLease> = None;
-        let mut lease_error: Option<AuthoringLeaseError> = None;
+        use std::cell::RefCell;
+        let lease_slot: RefCell<Option<AuthoringLease>> = RefCell::new(None);
+        let lease_error: RefCell<Option<AuthoringLeaseError>> = RefCell::new(None);
         let mut hook = |paths: &[String]| -> Result<(), TxError> {
             match AuthoringLease::acquire(root, None, "check-fix", paths) {
                 Ok(lease) => {
-                    lease_slot = lease;
+                    *lease_slot.borrow_mut() = lease;
                     Ok(())
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    lease_error = Some(err);
+                    *lease_error.borrow_mut() = Some(err);
                     Err(TxError::Hook(msg))
                 }
             }
         };
-        let applied = apply_safe_fixes(root, false, &mut hook, &mut stop);
-        drop(lease_slot);
-        if let Some(err) = lease_error {
+        let mut before_publish = || -> Result<(), TxError> {
+            if let Some(lease) = lease_slot.borrow().as_ref()
+                && let Err(err) = lease.check()
+            {
+                let msg = err.to_string();
+                *lease_error.borrow_mut() = Some(err);
+                return Err(TxError::Hook(msg));
+            }
+            Ok(())
+        };
+        let applied =
+            apply_safe_fixes_with_hooks(root, false, &mut hook, &mut before_publish, &mut stop);
+        lease_slot.borrow_mut().take();
+        if let Some(err) = lease_error.into_inner() {
             return match err {
                 AuthoringLeaseError::Conflict(conflicts) => {
                     let diagnostics = conflicts
