@@ -1,6 +1,5 @@
-use nara_core::{Mat4, Vec2, Vec3, Vec4};
+use nara_core::{Mat4, Vec2, Vec3, Vec4, spline::Spline3d};
 use nara_geometry_gen::*;
-use nara_scene_data::spline::Spline3d;
 use std::{
     collections::BTreeMap,
     f32::consts::{PI, TAU},

@@ -4,8 +4,7 @@ use crate::{
     builder::{budget, grid_budget, unit},
     positive,
 };
-use nara_core::{Quat, Vec2, Vec3};
-use nara_scene_data::spline::Spline3d;
+use nara_core::{Quat, Vec2, Vec3, spline::Spline3d};
 use std::f32::consts::TAU;
 
 #[derive(Clone, Copy)]
