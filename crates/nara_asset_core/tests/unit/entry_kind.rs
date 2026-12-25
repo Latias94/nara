@@ -33,14 +33,17 @@ fn built_in_wire_tags_remain_stable() {
         AudioMix,
         Heightfield,
         NavMesh2d,
+        SkeletalClip,
+        PoseDatabase,
+        CharacterRig,
     ];
-    for (tag, kind) in (1..=29).zip(builtin) {
+    for (tag, kind) in (1..=32).zip(builtin) {
         assert_eq!(kind.to_wire(), tag);
         assert_eq!(kind.checked_to_wire(), Some(tag));
         assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
         assert_eq!(NpakEntryKind::custom_raw(tag), None);
     }
-    for tag in [0, 30, 100, CUSTOM_TAG_BIT - 1] {
+    for tag in [0, 33, 100, CUSTOM_TAG_BIT - 1] {
         assert_eq!(NpakEntryKind::from_wire(tag), None);
         assert_eq!(NpakEntryKind::custom_raw(tag), None);
     }
@@ -56,8 +59,12 @@ fn built_in_wire_tags_remain_stable() {
         (Heightfield, "heightfield"),
         (NavMesh2d, "nav_mesh2d"),
         (NavMesh3d, "nav_mesh3d"),
+        (SkeletalClip, "skeletal_clip"),
+        (PoseDatabase, "pose_database"),
+        (CharacterRig, "character_rig"),
     ] {
         assert_eq!(kind.builtin_name(), Some(name));
+        assert_eq!(kind.to_string(), name);
     }
 }
 

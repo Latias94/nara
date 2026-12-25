@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::{AssetProductRef, NpakEntryKind};
 
 mod attachments;
+mod character_rig;
 #[cfg(feature = "cooked-portable")]
 mod cooked;
 pub mod glb_export;
@@ -23,8 +24,18 @@ pub use crate::AlphaMode;
 pub use attachments::{
     ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind, ModelLocalAxes,
 };
+pub use character_rig::{
+    CHARACTER_RIG_MAGIC, CHARACTER_RIG_VERSION, CharacterExpression, CharacterExpressions,
+    CharacterRigAsset, CharacterRigCodecError, CharacterRigError, CharacterRigSpecVersion,
+    CharacterSkeletonBone, ExpressionMaterialColorBind, ExpressionMaterialColorKind,
+    ExpressionMorphTargetBind, ExpressionOverride, ExpressionTextureTransformBind, LookAtKind,
+    LookAtRangeMap, LookAtRig, MAX_CHARACTER_RIG_BYTES, NodeConstraint, NodeConstraintAimAxis,
+    NodeConstraintKind, NodeConstraintRollAxis, REQUIRED_HUMANOID_BONES, STANDARD_HUMANOID_BONES,
+    SpringBoneRig, SpringChain, SpringCollider, SpringColliderGroup, SpringColliderShape,
+    SpringJoint, decode_character_rig, encode_character_rig,
+};
 #[cfg(feature = "cooked-portable")]
-pub use cooked::CookedModelAssetError;
+pub use cooked::{CookedModelAssetError, HAS_CHARACTER_RIG, HAS_TYPED_CLIPS};
 #[cfg(not(target_family = "wasm"))]
 pub use glb_export::write_glb_file;
 pub use glb_export::{
@@ -32,8 +43,9 @@ pub use glb_export::{
     export_mesh_to_glb, export_scene_to_glb,
 };
 pub use material::{
-    Material3dAsset, Material3dAssetError, Material3dDescriptor, ShadingModel3d, TextureBinding3d,
-    TextureUvSet, UvTransform2d,
+    MTOON_RENDER_QUEUE_OFFSET_MAX, MTOON_RENDER_QUEUE_OFFSET_MIN, MToonDescriptor,
+    MToonOutlineWidthMode, Material3dAsset, Material3dAssetError, Material3dDescriptor,
+    ShadingModel3d, TextureBinding3d, TextureUvSet, UvTransform2d,
 };
 pub use mesh::{
     AuxVertexStream3d, Indices, MeshAsset, MeshAssetError, MeshAttributes, MeshAuxVertex,
@@ -194,12 +206,42 @@ impl ModelNode {
     }
 }
 
+/// Animation product type attached to a [`ModelAsset`] via `HAS_TYPED_CLIPS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ModelClipKind {
+    PropertyAnimation,
+    SkeletalClip,
+    PoseDatabase,
+}
+
+impl ModelClipKind {
+    #[must_use]
+    pub const fn to_entry_kind(self) -> NpakEntryKind {
+        match self {
+            Self::PropertyAnimation => NpakEntryKind::PropertyAnimation,
+            Self::SkeletalClip => NpakEntryKind::SkeletalClip,
+            Self::PoseDatabase => NpakEntryKind::PoseDatabase,
+        }
+    }
+}
+
+/// A typed animation or pose-database product link referenced by a [`ModelAsset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ModelTypedClip {
+    pub product: AssetProductRef,
+    pub kind: ModelClipKind,
+}
+
 /// An ordered forest of model nodes and the logical products they instantiate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelAsset {
     nodes: Vec<ModelNode>,
     lods: BTreeMap<AssetProductRef, Vec<ModelPrimitiveLod>>,
     animation_clips: Vec<AssetProductRef>,
+    character_rig: Option<AssetProductRef>,
+    typed_clips: Vec<ModelTypedClip>,
 }
 
 impl ModelAsset {
@@ -276,9 +318,16 @@ impl ModelAsset {
             lods: BTreeMap::new(),
             nodes,
             animation_clips,
+            character_rig: None,
+            typed_clips: Vec::new(),
         };
+        asset.validate_dependencies()?;
+        Ok(asset)
+    }
+
+    fn validate_dependencies(&self) -> Result<(), ModelAssetError> {
         let mut kinds = HashMap::new();
-        for (reference, kind) in asset.dependencies() {
+        for (reference, kind) in self.dependencies() {
             match kinds.get(&reference).copied() {
                 Some(first) if first != kind => {
                     return Err(ModelAssetError::ConflictingProductKinds {
@@ -287,7 +336,11 @@ impl ModelAsset {
                         second: kind,
                     });
                 }
-                Some(NpakEntryKind::PropertyAnimation) => {
+                Some(
+                    NpakEntryKind::PropertyAnimation
+                    | NpakEntryKind::SkeletalClip
+                    | NpakEntryKind::PoseDatabase,
+                ) => {
                     return Err(ModelAssetError::DuplicateAnimationClip(reference));
                 }
                 Some(_) => (),
@@ -297,7 +350,24 @@ impl ModelAsset {
                 }
             }
         }
-        Ok(asset)
+        Ok(())
+    }
+
+    /// Attaches an optional cooked `NCHR` character rig product to this model.
+    pub fn with_character_rig(mut self, rig: AssetProductRef) -> Result<Self, ModelAssetError> {
+        self.character_rig = Some(rig);
+        self.validate_dependencies()?;
+        Ok(self)
+    }
+
+    /// Attaches typed skeletal/property/pose-database animation products to this model.
+    pub fn with_typed_clips(mut self, clips: Vec<ModelTypedClip>) -> Result<Self, ModelAssetError> {
+        if u32::try_from(clips.len()).is_err() {
+            return Err(ModelAssetError::TooManyAnimationClips(clips.len()));
+        }
+        self.typed_clips = clips;
+        self.validate_dependencies()?;
+        Ok(self)
     }
 
     /// Adds optional meshes without making them blocking scene dependencies.
@@ -361,7 +431,18 @@ impl ModelAsset {
         &self.animation_clips
     }
 
-    /// Visits each link with its expected kind in node and primitive order, then clip order.
+    #[must_use]
+    pub const fn character_rig(&self) -> Option<AssetProductRef> {
+        self.character_rig
+    }
+
+    #[must_use]
+    pub fn typed_clips(&self) -> &[ModelTypedClip] {
+        &self.typed_clips
+    }
+
+    /// Visits each link with its expected kind in node and primitive order, then clip order,
+    /// followed by any optional character rig and typed clips.
     /// A product referenced by multiple primitives or nodes is visited for each occurrence.
     pub fn dependencies(&self) -> impl Iterator<Item = (AssetProductRef, NpakEntryKind)> + '_ {
         let node_links = self.nodes.iter().flat_map(|node| {
@@ -377,12 +458,23 @@ impl ModelAsset {
                     )
                 }))
         });
-        node_links.chain(
-            self.animation_clips
-                .iter()
-                .copied()
-                .map(|reference| (reference, NpakEntryKind::PropertyAnimation)),
-        )
+        node_links
+            .chain(
+                self.animation_clips
+                    .iter()
+                    .copied()
+                    .map(|reference| (reference, NpakEntryKind::PropertyAnimation)),
+            )
+            .chain(
+                self.character_rig
+                    .map(|reference| (reference, NpakEntryKind::CharacterRig)),
+            )
+            .chain(
+                self.typed_clips
+                    .iter()
+                    .copied()
+                    .map(|clip| (clip.product, clip.kind.to_entry_kind())),
+            )
     }
 }
 

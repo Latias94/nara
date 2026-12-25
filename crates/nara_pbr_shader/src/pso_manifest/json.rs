@@ -110,6 +110,7 @@ pub(super) enum TierWire {
     FullPbr,
     LeanPbr,
     UnlitCustom,
+    MToon,
 }
 
 pub(super) mod topology_wire {
