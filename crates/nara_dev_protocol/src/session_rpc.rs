@@ -548,7 +548,7 @@ pub struct PatchFieldEdit {
     pub expected_field_version: Option<u64>,
 }
 
-/// Globally unique live identity for one instance inside a [`MultiMesh3d`] entity.
+/// Globally unique live identity for one instance inside a `MultiMesh3d` entity.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MultiMeshInstanceAddress {
