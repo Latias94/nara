@@ -83,10 +83,45 @@ const fn mesh(
     }
 }
 
+const fn mtoon_features(cloud: bool, outline: bool) -> [(&'static str, bool); 12] {
+    [
+        ("PBR_FULL", false),
+        ("PBR_LIT", true),
+        ("CUSTOM_MATERIAL", true),
+        ("MATERIAL_HOOKS", false),
+        ("PBR_TRANSMISSION", false),
+        ("VIEW_CLOUD_SHADOW", cloud),
+        ("VIEW_WIND_FIELD", false),
+        ("COOK_MATERIAL_ABI", false),
+        ("DIRECT_LIGHT_HOOK", false),
+        ("INDIRECT_LIGHT_HOOK", false),
+        ("CUSTOM_SHADOW_COVERAGE", false),
+        ("MTOON_OUTLINE", outline),
+    ]
+}
+
+const fn mtoon_shader(
+    name: &'static str,
+    features: &'static [(&'static str, bool)],
+) -> BuiltinShader {
+    BuiltinShader {
+        name,
+        entry: "mtoon::mesh",
+        hooks: &[],
+        hook_metadata: HookMetadata::None,
+        features,
+        capabilities: BuiltinCapabilities::Default,
+    }
+}
+
 use HookMetadata::{None, ReservedNames, ReservedNamesAndDefaults};
 
 pub(super) const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("OIT_COMPOSITE", "pbr::oit_composite"),
+    mtoon_shader("MTOON", &mtoon_features(true, false)),
+    mtoon_shader("MTOON_NO_CLOUD", &mtoon_features(false, false)),
+    mtoon_shader("MTOON_OUTLINE", &mtoon_features(true, true)),
+    mtoon_shader("MTOON_OUTLINE_NO_CLOUD", &mtoon_features(false, true)),
     mesh(
         "PBR_LEAN",
         &features(LEAN, STOCK, false, sparse(true, false)),
@@ -304,6 +339,14 @@ pub(super) fn write_view_selector(
         writeln!(file, "({pattern}) => crate::builtin::{}(),", spec.name)?;
         cases.push(format!("(({key}), {:?}),", spec.name));
     }
+    writeln!(
+        file,
+        "(MaterialLayoutTier::MToon, true, _, _, _, _, _) => crate::builtin::MTOON(),"
+    )?;
+    writeln!(
+        file,
+        "(MaterialLayoutTier::MToon, false, _, _, _, _, _) => crate::builtin::MTOON_NO_CLOUD(),"
+    )?;
     writeln!(file, "}} }}")?;
     writeln!(
         file,

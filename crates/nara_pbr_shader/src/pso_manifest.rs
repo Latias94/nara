@@ -6,7 +6,7 @@ use nara_asset_core::{AlphaMode, AssetProductRef, BlendMode};
 use nara_asset_formats::model::MeshTopology;
 
 use super::MaterialLayoutTier;
-use crate::builtin::{PBR, PBR_FALLBACK_UNLIT, PBR_LEAN};
+use crate::builtin::{MTOON, PBR, PBR_FALLBACK_UNLIT, PBR_LEAN};
 
 mod cooked;
 #[cfg(feature = "authoring")]
@@ -62,9 +62,14 @@ impl PsoPassMask {
     pub const SHADOW: Self = Self(1 << 2);
     pub const OUTLINE: Self = Self(1 << 3);
     pub const WIREFRAME: Self = Self(1 << 4);
+    pub const MTOON_OUTLINE: Self = Self(1 << 5);
 
-    const KNOWN: u8 =
-        Self::MESH.0 | Self::DEPTH.0 | Self::SHADOW.0 | Self::OUTLINE.0 | Self::WIREFRAME.0;
+    const KNOWN: u8 = Self::MESH.0
+        | Self::DEPTH.0
+        | Self::SHADOW.0
+        | Self::OUTLINE.0
+        | Self::WIREFRAME.0
+        | Self::MTOON_OUTLINE.0;
 
     fn from_bits(bits: u8) -> Option<Self> {
         (bits != 0 && bits & !Self::KNOWN == 0).then_some(Self(bits))
@@ -204,8 +209,8 @@ pub enum PsoManifestError {
 /// Digest of the built-in WGSL used without a custom material shader for this layout tier.
 #[must_use]
 pub fn stock_shader_digest(tier: MaterialLayoutTier) -> [u8; 32] {
-    static DIGESTS: LazyLock<[[u8; 32]; 3]> = LazyLock::new(|| {
-        [PBR(), PBR_LEAN(), PBR_FALLBACK_UNLIT()]
+    static DIGESTS: LazyLock<[[u8; 32]; 4]> = LazyLock::new(|| {
+        [PBR(), PBR_LEAN(), PBR_FALLBACK_UNLIT(), MTOON()]
             .map(|source| *blake3::hash(source.as_bytes()).as_bytes())
     });
     DIGESTS[tier as usize]
