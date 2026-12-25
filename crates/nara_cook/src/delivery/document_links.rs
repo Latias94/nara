@@ -87,6 +87,7 @@ pub(crate) fn visit_component_links(
         material: row.get(),
         model: row.get(),
         collider: row.get(),
+        sprite_3d: row.get(),
         billboard: row.get(),
         particles: row.get(),
         trail: row.get(),

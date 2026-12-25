@@ -319,6 +319,20 @@ pub(super) fn record_component_links(
                     clip: animation.clip.clone(),
                 });
         }
+        if let Some(sprite) = row.get::<nara_scene::components::Sprite3dSource>()
+            && let Some(set) = sprite.flipbook
+            && let Some(clip) = sprite.resolved_flipbook_clip()
+        {
+            links
+                .sprite_animations
+                .entry(set)
+                .or_default()
+                .push(SpriteAnimationReference {
+                    owner,
+                    entity: row.id(),
+                    clip: clip.to_owned(),
+                });
+        }
     }
     Ok(())
 }

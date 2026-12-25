@@ -23,6 +23,7 @@ mod asset_links;
 mod camera;
 mod physics3d;
 mod render3d;
+mod sprite3d;
 #[cfg(feature = "cook")]
 mod validate;
 pub use crate::spline::{Spline2d, Spline3d};
@@ -31,6 +32,7 @@ pub use asset_links::{Links3d, SceneAssetLinkVisitor, SceneAssetLinks};
 pub use camera::*;
 pub use physics3d::*;
 pub use render3d::*;
+pub use sprite3d::*;
 #[cfg(feature = "cook")]
 pub use validate::validate_builtin_component;
 pub use vfx3d::*;
@@ -849,6 +851,7 @@ macro_rules! builtin_components {
             Mesh3d => native,
             StandardMaterial => native,
             ModelScene3dSource => native,
+            Sprite3dSource => initial,
             Billboard3dSource => initial,
             Decal3dSource => initial,
             ParticleEmitter3dSource => initial,

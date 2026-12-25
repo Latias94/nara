@@ -4,7 +4,8 @@ use nara_reflect::Schema;
 use super::{
     AnimationSource, Billboard3dSource, Collider3dSource, EnvironmentMapSource, Mesh3d,
     ModelScene3dSource, ParticleEmitter3dSource, ReflectionProbe3dSource, SkyboxSource,
-    SpriteAnimatorSource, SpriteSource, StandardMaterial, TilemapSource, Trail3dSource,
+    Sprite3dSource, SpriteAnimatorSource, SpriteSource, StandardMaterial, TilemapSource,
+    Trail3dSource,
 };
 
 /// Receives the field, exact product reference, and expected kind of a dependency.
@@ -51,6 +52,11 @@ asset_links!(ModelScene3dSource, source,
 asset_links!(Collider3dSource, source, mesh: source.mesh => {
     if source.convex_hull_product().is_some() { convex_collision_kind() } else { Mesh }
 });
+asset_links!(Sprite3dSource, source,
+    image: source.image => Image,
+    normal_map: source.normal_map => Image,
+    flipbook: source.flipbook.map(AssetProductRef::primary) => SpriteAnimation,
+);
 asset_links!(Billboard3dSource, source, texture: source.texture => Image);
 asset_links!(ParticleEmitter3dSource, source,
     texture: source.texture => Image,
@@ -68,6 +74,7 @@ pub struct Links3d<'a> {
     pub material: Option<&'a StandardMaterial>,
     pub model: Option<&'a ModelScene3dSource>,
     pub collider: Option<&'a Collider3dSource>,
+    pub sprite_3d: Option<&'a Sprite3dSource>,
     pub billboard: Option<&'a Billboard3dSource>,
     pub particles: Option<&'a ParticleEmitter3dSource>,
     pub trail: Option<&'a Trail3dSource>,
@@ -90,6 +97,7 @@ impl Links3d<'_> {
             material,
             model,
             collider,
+            sprite_3d,
             billboard,
             particles,
             trail

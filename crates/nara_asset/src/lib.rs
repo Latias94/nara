@@ -8,6 +8,8 @@ use nara_asset_authoring::importer;
 #[cfg(all(feature = "authoring", feature = "cooked-portable", any(unix, windows)))]
 pub use nara_asset_authoring::register_raw_importer;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
+pub use nara_asset_authoring::transaction;
+#[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use nara_asset_authoring::{AssetReferenceResolver, ProjectAssetDatabase};
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use nara_asset_authoring::{

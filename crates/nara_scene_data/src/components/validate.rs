@@ -46,6 +46,9 @@ pub fn validate_builtin_component(
             }
             Ok(())
         }
+        super::Sprite3dSource::COMPONENT_ID => {
+            super::Sprite3dSource::decode_component(value)?.validate()
+        }
         TilemapSource::COMPONENT_ID => TilemapSource::decode_component(value)?
             .validate()
             .map_err(|error| ComponentCodecError::Message(error.to_string())),

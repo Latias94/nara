@@ -22,6 +22,7 @@ pub use nara_dev_session::{
 
 use nara_cook::project::read_manifest_config;
 pub use nara_cook::{
+    asset_ops,
     check::{CheckOptions, check_project, check_project_with_options},
     diagnostics,
     process::ProjectTrust,

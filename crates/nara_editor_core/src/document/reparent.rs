@@ -73,6 +73,7 @@ const SPATIAL_COMPONENTS: &[&str] = &[
     "nara.SpotLight2d",
     "nara.SpringArm3d",
     "nara.SpringCollider3d",
+    "nara.Sprite3dSource",
     "nara.SpriteSource",
     "nara.StreamingSource3d",
     "nara.StreamingVolume3d",
