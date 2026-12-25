@@ -150,6 +150,8 @@ pub enum RebuildHandoverStatus {
     LaunchFailedKeptPrevious,
     /// Replay catch-up diverged in `Regression` mode or failed; previous generation kept alive.
     ReplayDivergedKeptPrevious,
+    /// Rebuild failed and the previously active generation also exited before recovery completed.
+    FailedPreviousExited,
     /// Rebuild was cancelled before cutover; previous generation kept alive.
     Cancelled,
 }

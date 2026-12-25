@@ -43,6 +43,10 @@ macro_rules! uuid_identity {
                 }
             }
 
+            pub const fn try_from_bytes(bytes: [u8; 16]) -> Result<Self, $error> {
+                Self::try_from_uuid(Uuid::from_bytes(bytes))
+            }
+
             #[must_use]
             pub const fn as_uuid(self) -> Uuid {
                 self.0
@@ -134,6 +138,11 @@ mod tests {
         let text = "2f0d71c7-14fc-4ed4-b48b-1c61bba8b97f";
         let uuid = Uuid::parse_str(text).unwrap();
         assert_eq!(text.parse::<AssetId>().unwrap().as_uuid(), uuid);
+        assert_eq!(
+            AssetId::try_from_bytes(*uuid.as_bytes()).unwrap().as_uuid(),
+            uuid
+        );
+        assert_eq!(AssetId::try_from_bytes([0; 16]), Err(UuidIdError::Nil));
         assert_eq!(EntityUuid::try_from_uuid(uuid).unwrap().to_string(), text);
         assert_eq!(DocumentId::try_from_uuid(uuid).unwrap().as_uuid(), uuid);
         assert_eq!(AssetId::try_from_uuid(Uuid::nil()), Err(UuidIdError::Nil));
