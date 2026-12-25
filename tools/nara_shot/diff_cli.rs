@@ -6,7 +6,7 @@ use std::{
     process::ExitCode,
 };
 
-use nara_shot::{VisualDiffError, VisualTolerance, assert_png_matches};
+use nara_dev_capture::diff::{VisualDiffError, VisualTolerance, assert_png_matches};
 
 #[derive(Debug)]
 pub struct Options {
@@ -17,10 +17,7 @@ pub struct Options {
 }
 
 pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> {
-    let value = |arg: Option<OsString>, flag: &str| {
-        arg.filter(|s| !s.is_empty() && !s.as_encoded_bytes().starts_with(b"--"))
-            .ok_or_else(|| format!("missing value for {flag}"))
-    };
+    use crate::args::value;
     let actual = value(args.next(), "actual PNG")?.into();
     let golden = value(args.next(), "golden PNG")?.into();
     let mut tolerance = VisualTolerance::strict();
@@ -74,7 +71,6 @@ pub fn run(options: Options, machine: bool) -> Result<ExitCode, VisualDiffError>
         options.tolerance,
         options.out.as_deref(),
     )?;
-    let mut stdout = io::stdout().lock();
     if machine {
         let mut payload = serde_json::to_value(&report).map_err(io::Error::other)?;
         payload["schema_version"] = 1.into();
@@ -91,29 +87,25 @@ pub fn run(options: Options, machine: bool) -> Result<ExitCode, VisualDiffError>
             })
             .collect();
         payload["diagnostics"] = serde_json::to_value(diagnostics).map_err(io::Error::other)?;
-        if !report.passed {
-            payload["failure_kind"] = "domain".into();
-        }
-        serde_json::to_writer(&mut stdout, &payload).map_err(io::Error::other)?;
-        writeln!(stdout)?;
-    } else {
-        writeln!(
-            stdout,
-            "{} {}x{} | SSIM {:.6} MAE {:.6} RMSE {:.6} PSNR {:.2} dB | max delta {} | {} mismatches ({:.3}%)",
-            if report.passed { "PASS" } else { "FAIL" },
-            report.width,
-            report.height,
-            report.ssim,
-            report.mae,
-            report.rmse,
-            report.psnr_db,
-            report.max_channel_delta,
-            report.mismatch_pixels,
-            report.mismatch_ratio * 100.0
-        )?;
-        for reason in &report.failure_reasons {
-            eprintln!("{reason}");
-        }
+        return Ok(crate::write_json(Ok(payload), u8::from(!report.passed)));
+    }
+    let mut stdout = io::stdout().lock();
+    writeln!(
+        stdout,
+        "{} {}x{} | SSIM {:.6} MAE {:.6} RMSE {:.6} PSNR {:.2} dB | max delta {} | {} mismatches ({:.3}%)",
+        if report.passed { "PASS" } else { "FAIL" },
+        report.width,
+        report.height,
+        report.ssim,
+        report.mae,
+        report.rmse,
+        report.psnr_db,
+        report.max_channel_delta,
+        report.mismatch_pixels,
+        report.mismatch_ratio * 100.0
+    )?;
+    for reason in &report.failure_reasons {
+        eprintln!("{reason}");
     }
     Ok(ExitCode::from(u8::from(!report.passed)))
 }

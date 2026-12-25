@@ -1,22 +1,20 @@
-use crate::{
-    args::Options,
-    diagnostic,
+use crate::shot::{
+    Options, diagnostic,
     scene_meshes::MaterialProbePass,
     wire::{
         CaptureDiagnostic, CaptureGiStatus, CaptureLightAtlasDrops, CaptureLightAtlasEvidence,
         CaptureSeverity, VisualProbe,
     },
 };
-use nara::{
-    ecs::{Component, World},
-    render_core::{ExtractedView, ViewDimension, ViewPipelineId},
-    render_data::LightCookie3d,
-    render_wgpu::Renderer,
-    render3d::{
-        CameraShading3d, DdgiVolume3d, Gi3dIssue, Gi3dViewStatus, Gpu3dPass, LightAtlasFallback,
-        Lightmap3d, Lightmap3dSource, SscsSettings,
-    },
+use nara_ecs::{Component, World};
+use nara_gi_3d::{DdgiVolume3d, SscsSettings};
+use nara_render_3d::{
+    CameraShading3d, Gi3dIssue, Gi3dViewStatus, Gpu3dPass, LightAtlasFallback, Lightmap3d,
+    Lightmap3dSource,
 };
+use nara_render_core::gpu::Renderer;
+use nara_render_core::{ExtractedView, ViewDimension, ViewPipelineId};
+use nara_render_data::LightCookie3d;
 
 fn stock_pass<'a>(renderer: &'a mut Renderer, options: &Options) -> Option<&'a Gpu3dPass> {
     let passes = renderer.passes_mut();
@@ -36,7 +34,7 @@ pub(super) fn view_status(
     options: &Options,
     world: &World,
     view: &ExtractedView,
-    shot: Option<&crate::camera::PbrShot>,
+    shot: Option<&crate::shot::camera::PbrShot>,
     index: usize,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Option<CaptureGiStatus> {

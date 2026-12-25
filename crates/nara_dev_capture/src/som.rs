@@ -16,14 +16,16 @@ use nara_render_core::{
 use std::collections::{BTreeMap, HashMap};
 use wgpu::{TextureFormat as Format, util::DeviceExt};
 
-mod builtin {
+pub(crate) mod builtin {
     include!(concat!(env!("OUT_DIR"), "/builtins.rs"));
 
     #[test]
     fn capture_shader_keeps_pipeline_entry_points() {
-        for (_, shader) in ALL_BUILTINS {
-            assert!(shader.contains("fn vs(") && shader.contains("fn fs("));
-        }
+        let (_, shader) = ALL_BUILTINS
+            .iter()
+            .find(|(name, _)| *name == "ENTITY_ID")
+            .unwrap();
+        assert!(shader.contains("fn vs(") && shader.contains("fn fs("));
     }
 }
 

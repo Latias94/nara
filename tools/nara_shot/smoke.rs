@@ -33,11 +33,22 @@ use nara::{
 
 use crate::{
     args::{self, Command},
-    capture,
     wire::{CaptureAovEvidence, CaptureCameraPose, CaptureReport},
 };
 
+use nara_dev_capture::shot as capture;
+
 mod gi;
+
+fn check_adapter(report: &CaptureReport) {
+    let adapter = &report.evidence.as_ref().unwrap().adapter;
+    eprintln!("Capture adapter {} ({})", adapter.name, adapter.backend);
+    if let Ok(backend) = env::var("WGPU_BACKEND")
+        && matches!(backend.as_str(), "vulkan" | "dx12")
+    {
+        assert_eq!(adapter.backend, backend);
+    }
+}
 
 const SCENE_ID: &str = "0193f300-657f-7000-8000-000000000001";
 const MAIN_CAMERA: &str = "0193f300-657f-7000-8000-000000000002";
@@ -60,7 +71,7 @@ fn capture_archive(
     archive: &Path,
     out: &Path,
     settings: &[&str],
-) -> Result<CaptureReport, capture::CaptureError> {
+) -> Result<CaptureReport, Box<capture::CaptureError>> {
     capture_archive_with_setup(archive, out, settings, |_| {})
 }
 
@@ -69,7 +80,7 @@ fn capture_archive_with_setup(
     out: &Path,
     settings: &[&str],
     configure_app: impl FnOnce(&mut nara::app::App),
-) -> Result<CaptureReport, capture::CaptureError> {
+) -> Result<CaptureReport, Box<capture::CaptureError>> {
     let arguments = [
         "--archive".into(),
         archive.as_os_str().to_owned(),
@@ -83,6 +94,8 @@ fn capture_archive_with_setup(
         panic!("expected capture options");
     };
     capture::run_with_setup(&options, &out, configure_app)
+        .inspect(check_adapter)
+        .map_err(Box::new)
 }
 
 // Keep the Vulkan baseline and exercise the same assertions in the DX12 job.
@@ -159,12 +172,10 @@ fn preview_hydrates_cooked_nms2_without_skipping_content() {
     .unwrap() else {
         panic!("expected capture options");
     };
-    let (archive, _) = capture::open_hashed_archive(&archive).unwrap();
-    let scene = capture::select_scene(&archive, None).unwrap();
-    let mut preview = capture::prepare_preview(archive, scene, 1, &options).unwrap();
-    assert!(preview.spawned.skipped_components.is_empty());
-    assert!(preview.spawned.skipped_dependencies.is_empty());
-    let world = preview.app.world_mut().unwrap();
+    let (mut app, spawned) = capture::load_preview(&options).unwrap();
+    assert!(spawned.skipped_components.is_empty());
+    assert!(spawned.skipped_dependencies.is_empty());
+    let world = app.world_mut().unwrap();
     assert_eq!(world.query::<&Mesh2d>().iter(world).count(), 1);
 }
 
@@ -246,7 +257,7 @@ fn preview_rejects_image_products_on_heightfield_sources_before_scene_commit() {
         .unwrap();
         fs::write(&archive, bytes).unwrap();
         let error = capture_archive(&archive, &out, &[]).unwrap_err();
-        let capture::CaptureError::Scene(error) = error else {
+        let capture::CaptureError::Scene(error) = *error else {
             panic!("{error}")
         };
         assert!(
@@ -494,7 +505,7 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
         capture::run(&options, &out),
         Err(capture::CaptureError::EmptyView(
             3,
-            crate::pixels::PixelError::Blank
+            capture::PixelError::Blank
         ))
     ));
     let report = capture::run_with_setup(&options, &out, add_flat_content)
@@ -518,6 +529,7 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
     }
     assert!(json["views"][2].get("gi_status").is_none());
     let report: CaptureReport = serde_json::from_value(json).unwrap();
+    check_adapter(&report);
     let evidence = report.evidence.unwrap();
     assert_eq!(evidence.steps, 3);
     assert_eq!(evidence.fixed_dt_ns, 16_666_667);
@@ -668,7 +680,7 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
         post_only,
         Err(capture::CaptureError::EmptyView(
             1,
-            crate::pixels::PixelError::Blank
+            capture::PixelError::Blank
         ))
     ));
     let wrong_layer = capture::run_with_setup(&flat, &flat_out, |app| {
@@ -682,7 +694,7 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
         wrong_layer,
         Err(capture::CaptureError::EmptyView(
             1,
-            crate::pixels::PixelError::Blank
+            capture::PixelError::Blank
         ))
     ));
     let offscreen = capture::run_with_setup(&flat, &flat_out, |app| {
@@ -696,7 +708,7 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
         offscreen,
         Err(capture::CaptureError::EmptyView(
             1,
-            crate::pixels::PixelError::Blank
+            capture::PixelError::Blank
         ))
     ));
     let flat = capture::run_with_setup(&flat, &flat_out, add_flat_content).unwrap();

@@ -4,12 +4,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::wire::{CaptureComparison, CaptureComparisonBudgets, CapturePixelSummary};
+use crate::shot::wire::{CaptureComparison, CaptureComparisonBudgets, CapturePixelSummary};
 use image::{
     DynamicImage, ImageDecoder, ImageEncoder, Limits, RgbaImage,
     codecs::png::{PngDecoder, PngEncoder},
 };
-use nara::core::{
+use nara_core::{
     identity::try_uuid_v7,
     vfs::{open_regular, sync_parent_directory, write_atomic},
 };
@@ -37,7 +37,7 @@ pub enum PixelError {
 }
 
 pub fn read_reference(path: &Path, width: u32, height: u32) -> Result<RgbaImage, PixelError> {
-    let bytes = nara::core::vfs::open_and_read_bounded(path, MAX_REFERENCE_BYTES)?;
+    let bytes = nara_core::vfs::open_and_read_bounded(path, MAX_REFERENCE_BYTES)?;
     decode_reference(&bytes, width, height)
 }
 
@@ -233,33 +233,7 @@ pub fn convert(pixels: &mut [u8], conversion: ColorConversion) {
         }
         return;
     }
-    let linear = std::array::from_fn::<_, 256, _>(|index| {
-        let encoded = index as f32 / 255.0;
-        if encoded <= 0.04045 {
-            encoded / 12.92
-        } else {
-            ((encoded + 0.055) / 1.055).powf(2.4)
-        }
-    });
-    for [red, green, blue, alpha] in pixels.as_chunks_mut::<4>().0 {
-        if *alpha == 255 {
-            continue;
-        }
-        for channel in [red, green, blue] {
-            if *alpha == 0 {
-                *channel = 0;
-                continue;
-            }
-            let value =
-                (linear[usize::from(*channel)] / (f32::from(*alpha) / 255.0)).clamp(0.0, 1.0);
-            let encoded = if value <= 0.0031308 {
-                value * 12.92
-            } else {
-                1.055 * value.powf(1.0 / 2.4) - 0.055
-            };
-            *channel = (encoded * 255.0).round() as u8;
-        }
-    }
+    nara_render_host::png::unpremultiply_srgb_rgba8(pixels);
 }
 
 pub fn summarize(pixels: &[u8]) -> CapturePixelSummary {

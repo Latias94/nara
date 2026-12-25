@@ -1195,6 +1195,22 @@ where
         .map_err(serde::de::Error::custom)
 }
 
+/// Whether `--require-gi` must fail for the reported views and their shared light atlas.
+pub fn has_gi_degradation(
+    views: &[CaptureViewEvidence],
+    light_atlas: Option<&CaptureLightAtlasEvidence>,
+) -> bool {
+    views.iter().any(|view| {
+        view.gi_status
+            .as_ref()
+            .is_some_and(|status| !status.issues.is_empty())
+    }) || light_atlas.is_some_and(|atlas| {
+        atlas.unresolved_lightmaps.unwrap_or_default() > 0
+            || atlas.dropped.missing_baked_irradiance > 0
+            || atlas.dropped.omit_baked_contribution > 0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1342,6 +1358,29 @@ mod tests {
             );
             assert_eq!(settings.fixed_dt_ns(), 7_500_000);
         }
+    }
+
+    #[test]
+    fn strict_gi_checks_baked_contributions_even_without_per_view_issues() {
+        let mut atlas = CaptureLightAtlasEvidence {
+            lightmap: None,
+            admitted_sources: 1,
+            resident_bytes: 32,
+            dropped: CaptureLightAtlasDrops {
+                unmodulated_light: 1,
+                ..Default::default()
+            },
+            unresolved_lightmaps: None,
+        };
+        assert!(!has_gi_degradation(&[], Some(&atlas)));
+        atlas.unresolved_lightmaps = Some(1);
+        assert!(has_gi_degradation(&[], Some(&atlas)));
+        atlas.unresolved_lightmaps = Some(0);
+        atlas.dropped.missing_baked_irradiance = 1;
+        assert!(has_gi_degradation(&[], Some(&atlas)));
+        atlas.dropped.missing_baked_irradiance = 0;
+        atlas.dropped.omit_baked_contribution = 1;
+        assert!(has_gi_degradation(&[], Some(&atlas)));
     }
 
     #[test]

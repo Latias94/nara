@@ -3,7 +3,7 @@
 use std::process::Command;
 
 use image::{Rgba, RgbaImage};
-use nara_shot::VisualDiffReport;
+use nara_dev_capture::diff::VisualDiffReport;
 
 #[test]
 fn diff_status_and_machine_output_agree() {

@@ -1,15 +1,13 @@
 use std::sync::Arc;
 
-use nara::{
-    asset::model::AlphaMode,
-    core::Mat4,
-    ecs::World,
-    render_core::ExtractedView,
-    render_wgpu::{RenderPassContext, begin_color_pass, wgpu},
-    render3d::{Camera, MsaaSamples},
-};
+use nara_asset::model::AlphaMode;
+use nara_core::Mat4;
+use nara_ecs::World;
+use nara_render_3d::{Camera, MsaaSamples};
+use nara_render_core::ExtractedView;
+use nara_render_core::gpu::{RenderPassContext, begin_color_pass, wgpu};
 
-use crate::{
+use crate::shot::{
     scene_meshes::{self, SceneMesh, SceneMeshes},
     wire::{CaptureSomCoverage, CaptureSomIndexEntry, CaptureSomMapping},
 };
@@ -80,9 +78,9 @@ impl SomCapture {
         ids: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         scene_depth: &wgpu::TextureView,
-    ) -> Result<CaptureSomCoverage, nara::render_wgpu::WgpuRenderError> {
+    ) -> Result<CaptureSomCoverage, nara_render_core::gpu::WgpuRenderError> {
         let Some(mut input) = self.prepared.take() else {
-            return Err(nara::render_wgpu::WgpuRenderError::InvalidTarget(
+            return Err(nara_render_core::gpu::WgpuRenderError::InvalidTarget(
                 "entity ID pass is missing its 3D view",
             ));
         };
@@ -93,7 +91,7 @@ impl SomCapture {
                     .mapping_3d()
                     .map(|mapping| mapping.world_to_clip_matrix())
             })
-            .ok_or(nara::render_wgpu::WgpuRenderError::InvalidTarget(
+            .ok_or(nara_render_core::gpu::WgpuRenderError::InvalidTarget(
                 "entity ID pass requires a 3D projection",
             ))?;
         let mut bytes = Vec::new();
@@ -209,7 +207,7 @@ impl SomCapture {
 fn pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara-shot entity_id"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("entity_id.wesl").into()),
+        source: wgpu::ShaderSource::Wgsl(crate::som::builtin::SHOT_ENTITY_ID.into()),
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("nara-shot entity_id"),
@@ -310,29 +308,26 @@ mod tests {
 
     #[test]
     fn directed_camera_child_is_visible_in_the_entity_id_pass() {
-        use nara::{
-            app::App,
-            camera_rig::{CameraBrain, VirtualCamera},
-            core::Vec3,
-            reflect::ComponentSchemaCatalog,
-            render_core::{ExtractedViews, RenderImage2d, RenderTarget, ViewportRect},
-            render3d::{Mesh3d, geometry},
-            scene::{
-                SceneAsset, SceneManager,
-                authoring::{SceneDocument, SceneEntity},
-                cook::cook_flattened_scene,
-                spatial::{ChildOf, GlobalTransform, Transform},
-                switch_scene_asset_sync,
-            },
+        use nara_app::FixedTime;
+        use nara_camera_rig::{CameraBrain, VirtualCamera};
+        use nara_core::Vec3;
+        use nara_reflect::ComponentSchemaCatalog;
+        use nara_render_3d::{Mesh3d, geometry};
+        use nara_render_core::{ExtractedViews, RenderImage2d, RenderTarget, ViewportRect};
+        use nara_scene::{
+            SceneAsset, SceneManager,
+            authoring::{SceneDocument, SceneEntity},
+            cook::cook_flattened_scene,
+            spatial::{ChildOf, GlobalTransform, Transform},
+            switch_scene_asset_sync,
         };
-        let mut app = App::new();
-        app.add_plugins(nara::DefaultPlugins::offscreen()).unwrap();
+        let mut app = crate::shot::capture::preview_app(&[], FixedTime::DEFAULT_TIMESTEP).unwrap();
         let world = app.world_mut().unwrap();
         let uuid = "0193f300-657f-7000-8000-000000000002".parse().unwrap();
         let mut doc = SceneDocument::new("0193f300-657f-7000-8000-000000000001".parse().unwrap());
         doc.entities.push(SceneEntity::new(uuid, "Camera child"));
         let catalog = ComponentSchemaCatalog::from_components(
-            nara::render_data::builtin_render_data_schemas().unwrap(),
+            nara_render_data::builtin_render_data_schemas().unwrap(),
         )
         .unwrap();
         let asset =
@@ -371,7 +366,7 @@ mod tests {
             .id();
         world
             .entity_mut(camera)
-            .insert(nara::render3d::CameraEntityExclusions3d([excluded].into()));
+            .insert(nara_render_3d::CameraEntityExclusions3d([excluded].into()));
         app.update_with_delta(std::time::Duration::ZERO).unwrap();
         let world = app.world_mut().unwrap();
         let view = world.resource::<ExtractedViews>().as_slice()[0];
@@ -383,7 +378,7 @@ mod tests {
         // Coplanar geometry without a material must remain excluded even after a live edit.
         world
             .entity_mut(camera)
-            .remove::<nara::render3d::CameraEntityExclusions3d>();
+            .remove::<nara_render_3d::CameraEntityExclusions3d>();
         let scene = Arc::new(SceneMeshes::freeze(world));
         assert_eq!(
             scene.visible(&view).map(|m| m.entity).collect::<Vec<_>>(),
@@ -393,7 +388,7 @@ mod tests {
         assert_eq!(missing.checked_meshes, 1);
         assert_eq!(missing.unassigned_meshes, 1);
         assert!(
-            crate::probes::coplanar(&scene, &view)
+            crate::shot::probes::coplanar(&scene, &view)
                 .unwrap()
                 .candidates
                 .is_empty()

@@ -9,10 +9,9 @@ use nara_dev_protocol::visual_verification::{
     Aov, Backend, Budget, CameraOverride, CameraTarget, CaptureAovEncoding, CaptureAovEvidence,
     CaptureCamera, CaptureCameraPose, CaptureCameraSource, CaptureComparison,
     CaptureComparisonBudgets, CaptureOutputPlan, CaptureProjection, CaptureReport, CaptureSettings,
-    CaptureSeverity, CaptureViewEvidence, CaptureViewOutput, VisualProbe, open_regular,
+    CaptureSeverity, CaptureViewEvidence, CaptureViewOutput, VisualProbe, has_gi_degradation,
+    open_regular,
 };
-
-use crate::capture_evidence::has_gi_degradation;
 
 pub(super) fn valid(
     report: &CaptureReport,

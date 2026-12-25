@@ -10,13 +10,19 @@ description = "Non-polluting multi-camera AOV/SoM capture, contact sheets, and v
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 blake3.workspace = true
 bytemuck.workspace = true
+image = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true, features = ["runtime", "skeletal-3d"] }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
+nara_camera_rig = { workspace = true, optional = true, features = ["2d", "3d"] }
 nara_core.workspace = true
 nara_dev_protocol.workspace = true
 nara_ecs = { workspace = true, optional = true }
+nara_gi_3d = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
+nara_post_process = { workspace = true, optional = true }
+nara_post_process_3d = { workspace = true, optional = true }
+nara_reflect = { workspace = true, optional = true }
 nara_render_2d = { workspace = true, optional = true, features = ["wgpu", "sprite-render", "tilemap-source-hydration"] }
 nara_render_3d = { workspace = true, optional = true, features = ["wgpu"] }
 nara_render_core = { workspace = true, optional = true, features = ["wgpu", "image-runtime"] }
@@ -25,14 +31,20 @@ nara_render_frame = { workspace = true, optional = true, features = ["runtime", 
 nara_render_host = { workspace = true, optional = true, features = ["offscreen", "png"] }
 nara_scene = { workspace = true, optional = true, features = ["runtime"] }
 nara_scene_data = { workspace = true, optional = true, features = ["runtime"] }
+nara_sprite_3d = { workspace = true, optional = true, features = ["wgpu"] }
+nara_sprite_anim = { workspace = true, optional = true, features = ["runtime", "scene"] }
 nara_ui = { workspace = true, optional = true, features = ["ui-inspect", "fret-authoring", "wgpu"] }
+nara_vfx_3d = { workspace = true, optional = true, features = ["wgpu"] }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
+nara_world_3d = { workspace = true, optional = true, features = ["render"] }
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 wgpu = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_app.workspace = true
 nara_post_process.workspace = true
+nara_scene = { workspace = true, features = ["cook"] }
 serde_json.workspace = true
 tempfile.workspace = true
 
@@ -41,6 +53,31 @@ nara_shader_build = { workspace = true, features = ["wesl"] }
 
 [features]
 default = ["2d", "3d", "ui"]
+diff = ["dep:image"]
+shot = [
+    "2d",
+    "3d",
+    "ui",
+    "diff",
+    "dep:nara_camera_rig",
+    "dep:nara_gi_3d",
+    "dep:nara_post_process",
+    "dep:nara_post_process_3d",
+    "dep:nara_reflect",
+    "dep:nara_sprite_3d",
+    "dep:nara_sprite_anim",
+    "dep:nara_vfx_3d",
+    "dep:nara_world_3d",
+    "dep:serde_json",
+    "nara_app/diagnostics",
+    "nara_asset/tasks",
+    "nara_asset/cooked",
+    "nara_render_core/gpu-timestamps",
+    "nara_render_host/gpu-timestamps",
+    "nara_render_2d/animation-scene",
+    "nara_render_2d/camera-scene",
+    "nara_render_2d/sprite-source-hydration",
+]
 wgpu-capture = [
     "dep:nara_asset",
     "dep:nara_ecs",
