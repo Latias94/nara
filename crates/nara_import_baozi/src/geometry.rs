@@ -1,11 +1,12 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use baozi::{
     Scene, SceneSpace,
     formats::gltf::{mesh_source_index, node_source_index, skin_source_index},
     postprocess::{
-        ConvertSpace, GenerateNormals, NormalMode, OptimizeMeshes, PassContext, PostProcessPass,
-        Triangulate,
+        BakeEulerRotations, ConvertSpace, GenerateNormals, NormalMode, NormalizeVrm,
+        OptimizeMeshes, PassContext, PostProcessPass, ReorderSkinPalette, SanitizeAnimations,
+        Severity as PostProcessSeverity, Triangulate,
     },
     scene::{AlphaMode, Material, MeshId, MorphMode, NodeId, TopologyKind},
 };
@@ -37,28 +38,134 @@ mod skin;
 #[cfg(test)]
 mod tests;
 
+pub(super) struct PreparedScene {
+    pub(super) scene: Scene,
+    /// Number of logical meshes decoded before `ReorderSkinPalette` splits shared meshes.
+    pub(super) authored_mesh_count: usize,
+    /// Pre-reorder source ordinals preserved for meshes whose `source_index` was cleared
+    /// when `ReorderSkinPalette` split a shared mesh across diverging skin permutations.
+    pub(super) split_mesh_ordinals: HashMap<MeshId, u32>,
+    /// Distinct skin joint nodes present before `ReorderSkinPalette` promoted intermediates.
+    pub(super) authored_joints: HashSet<NodeId>,
+}
+
+impl PreparedScene {
+    pub(super) fn diagnostic_mesh_ordinal(&self, id: MeshId) -> usize {
+        mesh_source_index(&self.scene, id)
+            .or_else(|| self.split_mesh_ordinals.get(&id).copied())
+            .map_or(id.index(), |index| index as usize)
+    }
+}
+
+fn forward_pass_diagnostics(pass: PassContext<'_>, warnings: &mut Vec<ModelImportWarning>) {
+    for diagnostic in pass.into_diagnostics() {
+        if matches!(
+            diagnostic.severity,
+            PostProcessSeverity::Warning | PostProcessSeverity::Error
+        ) {
+            warnings.push(ModelImportWarning::PostProcess {
+                pass: diagnostic.pass,
+                code: diagnostic.code,
+                message: diagnostic.message,
+            });
+        }
+    }
+}
+
 pub(super) fn prepare(
     mut scene: Scene,
     format: &str,
     warnings: &mut Vec<ModelImportWarning>,
-) -> Result<Scene, ImportError> {
-    let mut pass = PassContext::new();
-    Triangulate
-        .run(&mut scene, &mut pass)
-        .map_err(ImportError::adapter)?;
-    if let Some(diagnostic) = pass.diagnostics().first() {
-        return Err(invalid(&diagnostic.message));
+) -> Result<PreparedScene, ImportError> {
+    {
+        let mut pass = PassContext::new();
+        Triangulate
+            .run(&mut scene, &mut pass)
+            .map_err(ImportError::adapter)?;
+        if let Some(diagnostic) = pass.diagnostics().first() {
+            return Err(invalid(&diagnostic.message));
+        }
     }
     if format == "obj" {
         // Baozi batches OBJ triangles and polygons separately. Keep compatible adjacent draws
         // together after both have been lowered to triangle lists.
+        let mut pass = PassContext::new();
         OptimizeMeshes::default()
             .run(&mut scene, &mut pass)
             .map_err(ImportError::adapter)?;
+        forward_pass_diagnostics(pass, warnings);
     }
-    ConvertSpace::wgpu()
-        .run(&mut scene, &mut pass)
-        .map_err(ImportError::adapter)?;
+    // Upgrade VRM 0.x facing and SpringBone leaves before space conversion.
+    {
+        let mut pass = PassContext::new();
+        NormalizeVrm::default()
+            .run(&mut scene, &mut pass)
+            .map_err(ImportError::adapter)?;
+        forward_pass_diagnostics(pass, warnings);
+    }
+    {
+        let mut pass = PassContext::new();
+        ConvertSpace::wgpu()
+            .run(&mut scene, &mut pass)
+            .map_err(ImportError::adapter)?;
+        forward_pass_diagnostics(pass, warnings);
+    }
+    {
+        let mut pass = PassContext::new();
+        SanitizeAnimations::for_character()
+            .with_min_key_interval_sec(1e-9)
+            .run(&mut scene, &mut pass)
+            .map_err(ImportError::adapter)?;
+        forward_pass_diagnostics(pass, warnings);
+    }
+    {
+        let mut pass = PassContext::new();
+        BakeEulerRotations::default()
+            .run(&mut scene, &mut pass)
+            .map_err(ImportError::adapter)?;
+        forward_pass_diagnostics(pass, warnings);
+    }
+
+    let authored_mesh_count = scene.meshes.len();
+    let pre_reorder_mesh_sources: HashMap<MeshId, Option<u32>> = scene
+        .meshes_iter()
+        .map(|(id, _)| (id, mesh_source_index(&scene, id)))
+        .collect();
+    let pre_reorder_instance_meshes: Vec<MeshId> = scene
+        .mesh_instances
+        .iter()
+        .map(|instance| instance.mesh)
+        .collect();
+    let authored_joints: HashSet<NodeId> = scene
+        .skins
+        .iter()
+        .flat_map(|skin| skin.joints.iter().copied())
+        .collect();
+    {
+        let mut pass = PassContext::new();
+        ReorderSkinPalette::default()
+            .run(&mut scene, &mut pass)
+            .map_err(ImportError::adapter)?;
+        forward_pass_diagnostics(pass, warnings);
+    }
+    let mut split_mesh_ordinals = HashMap::new();
+    for (&orig_mesh, &orig_source) in &pre_reorder_mesh_sources {
+        if let Some(ordinal) = orig_source
+            && mesh_source_index(&scene, orig_mesh).is_none()
+        {
+            split_mesh_ordinals.insert(orig_mesh, ordinal);
+        }
+    }
+    for (orig_mesh, instance) in pre_reorder_instance_meshes
+        .into_iter()
+        .zip(&scene.mesh_instances)
+    {
+        if mesh_source_index(&scene, instance.mesh).is_none()
+            && let Some(&Some(ordinal)) = pre_reorder_mesh_sources.get(&orig_mesh)
+        {
+            split_mesh_ordinals.insert(instance.mesh, ordinal);
+        }
+    }
 
     let mode = if format == "gltf" {
         if scene
@@ -99,23 +206,33 @@ pub(super) fn prepare(
         NormalMode::Flat => GeometryRepairKind::SynthesizedFlatNormals,
         _ => GeometryRepairKind::SynthesizedSmoothNormals,
     };
-    GenerateNormals::new(mode)
-        .run(&mut scene, &mut pass)
-        .map_err(ImportError::adapter)?;
+    {
+        let mut pass = PassContext::new();
+        GenerateNormals::new(mode)
+            .run(&mut scene, &mut pass)
+            .map_err(ImportError::adapter)?;
+        forward_pass_diagnostics(pass, warnings);
+    }
     for (id, primitive) in missing_normals {
         if scene[id].primitives[primitive].normals.is_some() {
             warnings.push(ModelImportWarning::GeometryRepair {
                 mesh_ordinal: mesh_source_index(&scene, id)
+                    .or_else(|| split_mesh_ordinals.get(&id).copied())
                     .map_or(id.index(), |index| index as usize),
                 primitive,
                 kind,
             });
         }
     }
-    mesh::prepare_tangents(&mut scene, warnings)?;
+    mesh::prepare_tangents(&mut scene, &split_mesh_ordinals, warnings)?;
     scene.validate().map_err(ImportError::adapter)?;
     debug_assert_eq!(scene.space, SceneSpace::WGPU);
-    Ok(scene)
+    Ok(PreparedScene {
+        scene,
+        authored_mesh_count,
+        split_mesh_ordinals,
+        authored_joints,
+    })
 }
 
 #[derive(Debug)]
@@ -127,7 +244,7 @@ pub(super) struct EncodedGeometry {
 }
 
 pub(super) fn encode(
-    scene: &Scene,
+    prepared: &PreparedScene,
     format: &str,
     ctx: &ImportContext<'_>,
     appearance: &crate::appearance::EncodedAppearance,
@@ -135,6 +252,7 @@ pub(super) fn encode(
     products: &mut Vec<ImportedProduct>,
     warnings: &mut Vec<ModelImportWarning>,
 ) -> Result<EncodedGeometry, ImportError> {
+    let scene = &prepared.scene;
     let (node_identities, mesh_names, skin_names) =
         if format == "gltf" {
             (
@@ -219,7 +337,7 @@ pub(super) fn encode(
                         },
                         Ok,
                     )?;
-                entry.insert(skin::encode(source, reference, &nodes, &mut staged)?)
+                entry.insert(skin::encode(scene, source, reference, &nodes, &mut staged)?)
             }
         };
         // Validating against the shortest palette checks every numeric joint slot for all
@@ -251,7 +369,7 @@ pub(super) fn encode(
         let skin = instance.skin.map(|id| &skins[&id]);
         let mesh = &scene[instance.mesh];
         let source_index = mesh_source_index(scene, instance.mesh);
-        let mesh_index = source_index.map_or(instance.mesh.index(), |source| source as usize);
+        let mesh_index = prepared.diagnostic_mesh_ordinal(instance.mesh);
         let primitives = match meshes.entry((instance.mesh, skin.is_some())) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {

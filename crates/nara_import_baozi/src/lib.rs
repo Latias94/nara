@@ -23,6 +23,7 @@ mod preflight;
 mod report;
 mod rig;
 mod settings;
+mod vrm;
 
 /// Importer ID written in model source sidecars.
 pub use nara_asset::MODEL_IMPORTER as IMPORTER_ID;
@@ -39,8 +40,16 @@ pub use settings::{
     BaoziImportSettings, GeometryOptimizationSettings, ImportCompatibilityPolicy,
     ModelImportSettings,
 };
+pub use vrm::{
+    MToonMaterialInfo, MToonOutlineWidthMode, MToonTextureBinding, VrmCharacterMetadata,
+    VrmColliderGroupMetadata, VrmColliderMetadata, VrmColliderShapeMetadata,
+    VrmConstraintKindMetadata, VrmExpressionMetadata, VrmExpressionsMetadata, VrmLookAtMetadata,
+    VrmLookAtRangeMetadata, VrmMaterialColorBindMetadata, VrmMorphTargetBindMetadata,
+    VrmNodeConstraintMetadata, VrmSkeletonBone, VrmSpringBoneMetadata, VrmSpringChainMetadata,
+    VrmSpringJointMetadata, VrmTextureTransformBindMetadata,
+};
 
-/// Registers STL, OBJ, PLY, glTF, and GLB source discovery and conversion.
+/// Registers STL, OBJ, PLY, glTF, GLB, and VRM source discovery and conversion.
 pub fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
     registry.register(BaoziImporter)
 }
@@ -53,7 +62,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.v4+baozi-0.2.2"
+        "nara.baozi.v5+baozi-0.3.0"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -88,22 +97,32 @@ pub fn import_with_report(
     ctx: &ImportContext<'_>,
 ) -> Result<ModelImportReport, ImportError> {
     let settings = BaoziImportSettings::read(ctx)?;
-    let (mut report, mut preflight) = preflight::inspect(bytes, ctx, &settings)?;
-    preflight.apply(&mut report.scene, &settings.compatibility)?;
+    let (outcome, mut preflight) = preflight::inspect(bytes, ctx, &settings)?;
+    preflight.check(&settings.compatibility)?;
+    let report = outcome.report;
     let format = report.format.id;
-    let mut warnings = report
-        .diagnostics
-        .into_iter()
-        .filter(|diagnostic| diagnostic.severity == baozi::Severity::Warning)
-        .map(ModelImportWarning::Baozi)
-        .collect();
+    let mut warnings = Vec::new();
+    if let Some(strict_error) = outcome.vrm_lenient_fallback {
+        warnings.push(ModelImportWarning::VrmLenientFallback { strict_error });
+    }
+    warnings.extend(
+        report
+            .diagnostics
+            .into_iter()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic.severity,
+                    baozi::Severity::Warning | baozi::Severity::Error
+                )
+            })
+            .map(ModelImportWarning::Baozi),
+    );
     if format == "gltf" {
         gltf_diagnostics::record_ignored_tangents(bytes, &report.scene, &mut warnings);
     }
-    let mut scene = geometry::prepare(report.scene, format, &mut warnings)?;
-    // Count each decoded mesh once, before generating any LODs or skin variants.
-    let lod0_triangles = scene
-        .meshes
+    let mut prepared = geometry::prepare(report.scene, format, &mut warnings)?;
+    // Count each decoded mesh once, before generating any LODs or split skin variants.
+    let lod0_triangles = prepared.scene.meshes[..prepared.authored_mesh_count]
         .iter()
         .flat_map(|mesh| &mesh.primitives)
         .filter(|p| p.topology == baozi::scene::TopologyKind::Triangles)
@@ -119,18 +138,29 @@ pub fn import_with_report(
             },
         ));
     }
-    let rig = rig::inspect(&scene, &mut warnings);
-    appearance::prepare_vertex_color_materials(&mut scene, format);
+    // Extract typed MToon surface descriptors in converted WGPU UV space before explicit
+    // degradation strips `material.toon` and toon-only texture bindings for PBR cooking.
+    let mtoon_materials = vrm::extract_mtoon_materials(&prepared.scene, format);
+    preflight.apply(&mut prepared.scene, &settings.compatibility)?;
+    let rig = rig::inspect(&prepared.scene, &mut warnings);
+    appearance::prepare_vertex_color_materials(&mut prepared.scene, format);
     let mut products = Vec::new();
-    let appearance =
-        appearance::encode(&scene, format, ctx, &settings, &mut products, &mut warnings)?;
+    let appearance = appearance::encode_with_ordinals(
+        &prepared.scene,
+        format,
+        ctx,
+        &settings,
+        &prepared.split_mesh_ordinals,
+        &mut products,
+        &mut warnings,
+    )?;
     let geometry::EncodedGeometry {
         lods,
         nodes,
         instance_nodes,
         mesh_bounds,
     } = geometry::encode(
-        &scene,
+        &prepared,
         format,
         ctx,
         &appearance,
@@ -138,10 +168,23 @@ pub fn import_with_report(
         &mut products,
         &mut warnings,
     )?;
-    let bounds = bounds::ModelBounds::new(&scene, &nodes, &instance_nodes, &mesh_bounds)?;
+    let vrm = vrm::extract_character_metadata(&prepared.scene, &nodes)?;
+    let bounds = bounds::ModelBounds::new(
+        &prepared.scene,
+        &nodes,
+        &instance_nodes,
+        &mesh_bounds,
+        &prepared.authored_joints,
+    )?;
     let rest_bounds = bounds.rest;
-    let animations =
-        animation::encode(&scene, ctx, &nodes, &instance_nodes, &bounds, &mut products)?;
+    let animations = animation::encode(
+        &prepared.scene,
+        ctx,
+        &nodes,
+        &instance_nodes,
+        &bounds,
+        &mut products,
+    )?;
     let clips = animations.iter().map(|animation| animation.clip).collect();
     let model = ModelAsset::with_animations(nodes, clips)
         .and_then(|model| model.with_primitive_lods(lods))
@@ -165,6 +208,8 @@ pub fn import_with_report(
         rig,
         lod0_triangles,
         rest_bounds,
+        vrm,
+        mtoon_materials,
     })
 }
 

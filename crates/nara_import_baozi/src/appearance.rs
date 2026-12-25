@@ -39,11 +39,32 @@ pub(super) struct EncodedAppearance {
     pub texture_slots: BTreeMap<String, AssetProductRef>,
 }
 
+#[cfg(test)]
 pub(super) fn encode(
     scene: &Scene,
     format: &str,
     ctx: &ImportContext<'_>,
     settings: &BaoziImportSettings,
+    products: &mut Vec<ImportedProduct>,
+    warnings: &mut Vec<ModelImportWarning>,
+) -> Result<EncodedAppearance, ImportError> {
+    encode_with_ordinals(
+        scene,
+        format,
+        ctx,
+        settings,
+        &HashMap::new(),
+        products,
+        warnings,
+    )
+}
+
+pub(super) fn encode_with_ordinals(
+    scene: &Scene,
+    format: &str,
+    ctx: &ImportContext<'_>,
+    settings: &BaoziImportSettings,
+    split_mesh_ordinals: &HashMap<MeshId, u32>,
     products: &mut Vec<ImportedProduct>,
     warnings: &mut Vec<ModelImportWarning>,
 ) -> Result<EncodedAppearance, ImportError> {
@@ -320,7 +341,7 @@ pub(super) fn encode(
             }
         }
     }
-    validate_uv_sets(scene, &replaced, warnings)?;
+    validate_uv_sets(scene, &replaced, split_mesh_ordinals, warnings)?;
     warnings.extend(
         settings
             .material_overrides
@@ -526,18 +547,20 @@ pub(crate) fn texture_options(
     binding: &TextureBinding,
 ) -> Result<(ImageColorSpace, TextureUvSet, UvTransform2d), &'static str> {
     use TextureRole::*;
-    let swizzle = match binding.role {
-        BaseColor | Diffuse => Swizzle::RGBA,
-        MetallicRoughness => Swizzle::BLUE_GREEN,
-        Normal | Emissive | ClearcoatNormal | SheenColor | Anisotropy => Swizzle::RGB,
-        Occlusion | Clearcoat | Transmission | Height | Displacement | IridescenceThickness => {
-            Swizzle::RED
-        }
-        ClearcoatRoughness | Thickness => Swizzle::GREEN,
-        SheenRoughness => Swizzle::ALPHA,
+    let swizzle_ok = match binding.role {
+        BaseColor | Diffuse => binding.swizzle == Swizzle::RGBA,
+        MetallicRoughness => binding.swizzle == Swizzle::BLUE_GREEN,
+        Normal | Emissive | ClearcoatNormal | SheenColor | Anisotropy | ShadeColor | Matcap
+        | Rim => binding.swizzle == Swizzle::RGB,
+        Occlusion | Clearcoat | Transmission | Height | Displacement | IridescenceThickness
+        | ShadingShift => binding.swizzle == Swizzle::RED,
+        ClearcoatRoughness | Thickness => binding.swizzle == Swizzle::GREEN,
+        OutlineWidth => matches!(binding.swizzle, Swizzle::GREEN | Swizzle::RED),
+        UvAnimationMask => matches!(binding.swizzle, Swizzle::BLUE | Swizzle::RED),
+        SheenRoughness => binding.swizzle == Swizzle::ALPHA,
         _ => return Err("unsupported role"),
     };
-    if binding.swizzle != swizzle {
+    if !swizzle_ok {
         return Err("unsupported channel mapping");
     }
     if binding.blend_op != TextureBlendOp::Replace {
@@ -545,7 +568,7 @@ pub(crate) fn texture_options(
     }
     if !matches!(
         binding.role,
-        Normal | Occlusion | Emissive | ClearcoatNormal | Height | Displacement
+        Normal | Occlusion | Emissive | ClearcoatNormal | Height | Displacement | ShadingShift
     ) && binding.strength != 1.0
     {
         return Err("texture strength must be one for this role");
@@ -560,7 +583,10 @@ pub(crate) fn texture_options(
         ColorInterpretation::LinearColor | ColorInterpretation::Data => ImageColorSpace::Linear,
         _ => return Err("unsupported texture color interpretation"),
     };
-    let transform = binding.transform;
+    Ok((color, uv_set, uv_transform_from_baozi(binding.transform)))
+}
+
+pub(crate) fn uv_transform_from_baozi(transform: baozi::scene::TextureTransform) -> UvTransform2d {
     let [sx, sy] = transform.scale.to_array().map(f64::from);
     let [px, py] = transform.pivot.to_array().map(f64::from);
     let [ox, oy] = transform.offset.to_array().map(f64::from);
@@ -570,12 +596,11 @@ pub(crate) fn texture_options(
         (ox + (1.0 - cos * sx) * px - sin * sy * py) as f32,
         (oy + sin * sx * px + (1.0 - cos * sy) * py) as f32,
     );
-    let uv_transform = UvTransform2d {
+    UvTransform2d {
         offset,
         scale: Vec2::from_array(transform.scale.to_array()),
         rotation: transform.rotation,
-    };
-    Ok((color, uv_set, uv_transform))
+    }
 }
 
 fn sampler_descriptor(sampler: Option<&Sampler>) -> Result<SamplerDescriptor, &'static str> {
@@ -612,9 +637,15 @@ fn sampler_descriptor(sampler: Option<&Sampler>) -> Result<SamplerDescriptor, &'
 fn validate_uv_sets(
     scene: &Scene,
     replaced: &HashSet<MaterialId>,
+    split_mesh_ordinals: &HashMap<MeshId, u32>,
     warnings: &mut Vec<ModelImportWarning>,
 ) -> Result<(), ImportError> {
+    let mut emitted = HashSet::new();
     for (mesh_index, mesh) in scene.meshes_iter() {
+        let mesh_ordinal = mesh
+            .source_index
+            .or_else(|| split_mesh_ordinals.get(&mesh_index).copied())
+            .map_or(mesh_index.index(), |index| index as usize);
         for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
             if !primitive.material_variants.is_empty() {
                 return Err(ImportError::adapter(MaterialIssue::UnsupportedExtension(
@@ -638,13 +669,13 @@ fn validate_uv_sets(
                 }
             }
             for expected_set in missing {
-                warnings.push(ModelImportWarning::MissingTexcoordAttribute {
-                    mesh_ordinal: mesh
-                        .source_index
-                        .map_or(mesh_index.index(), |index| index as usize),
-                    primitive: primitive_index,
-                    expected_set,
-                });
+                if emitted.insert((mesh_ordinal, primitive_index, expected_set)) {
+                    warnings.push(ModelImportWarning::MissingTexcoordAttribute {
+                        mesh_ordinal,
+                        primitive: primitive_index,
+                        expected_set,
+                    });
+                }
             }
         }
     }

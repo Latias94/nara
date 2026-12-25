@@ -17,7 +17,7 @@ fn meta() -> AssetMeta {
     .unwrap()
 }
 
-fn prepared(path: &str, source: impl AsRef<[u8]>) -> Scene {
+fn prepared(path: &str, source: impl AsRef<[u8]>) -> PreparedScene {
     let import = baozi::Importer::default()
         .read_bytes(path, source.as_ref())
         .unwrap();
@@ -47,7 +47,8 @@ fn import_report(path: &str, bytes: &[u8]) -> ModelImportReport {
     .unwrap()
 }
 
-fn encode_scene(scene: &Scene, format: &str) -> (ModelAsset, Vec<ImportedProduct>) {
+fn encode_scene(prepared: &PreparedScene, format: &str) -> (ModelAsset, Vec<ImportedProduct>) {
+    let scene = &prepared.scene;
     let meta = meta();
     let ctx = ImportContext::new(&meta, "test");
     let mut materials = HashMap::new();
@@ -63,7 +64,7 @@ fn encode_scene(scene: &Scene, format: &str) -> (ModelAsset, Vec<ImportedProduct
     }
     let mut products = Vec::new();
     let EncodedGeometry { nodes, .. } = encode(
-        scene,
+        prepared,
         format,
         &ctx,
         &crate::appearance::EncodedAppearance {
@@ -113,7 +114,7 @@ fn obj_uses_nara_space_and_keeps_uv_seams_and_corner_normals() {
           vt 0 0.25\nvt 0.5 0.25\nvt 0.5 0.75\nvt 0 0.75\nvt 0.75 0.5\n\
           vn 0 0 1\nvn 0 1 0\nf 1/1/1 2/2/1 3/3/1 4/4/1\nf 1/5/2 3/3/2 4/4/2\n",
     );
-    assert_eq!(scene.space, SceneSpace::WGPU);
+    assert_eq!(scene.scene.space, SceneSpace::WGPU);
     let (model, products) = encode_scene(&scene, "obj");
     let primitive = model
         .nodes()
@@ -174,7 +175,7 @@ fn stl_without_space_metadata_keeps_its_authored_axes_and_scale() {
           vertex 0 0 0\nvertex 2 0 0\nvertex 0 3 4\n\
           endloop\nendfacet\nendsolid facet\n",
     );
-    assert_eq!(scene.space, SceneSpace::WGPU);
+    assert_eq!(scene.scene.space, SceneSpace::WGPU);
     let (model, products) = encode_scene(&scene, "stl");
     let primitive = model
         .nodes()
@@ -210,28 +211,46 @@ fn glb_cooks_a_shared_mesh_and_palette_in_converted_model_space() {
         .iter()
         .map(|&row| model.nodes()[row as usize].name.as_str())
         .collect();
-    assert_eq!(names, ["Tip", "Root"]);
+    assert_eq!(names, ["Armature", "Root", "Spacer", "Tip"]);
     let skeleton = SkeletonAsset::from_cooked(product(&products, skin.skeleton)).unwrap();
-    let [tip, root] = skeleton.joints() else {
-        panic!("expected two palette entries")
+    let [armature, root, spacer, tip] = skeleton.joints() else {
+        panic!("expected four parent < child palette entries after ReorderSkinPalette")
     };
-    assert_eq!(tip.parent, Some(1));
+    assert_eq!(armature.parent, None);
     assert_eq!(
-        Vec3::from(tip.local_transform.translation),
-        Vec3::new(-1.0, 0.0, -3.0)
+        Vec3::from(armature.local_transform.translation),
+        Vec3::new(-4.0, 0.0, 0.0)
     );
     assert_eq!(
-        Vec3::from(tip.inverse_bind.translation),
-        Vec3::new(0.0, -2.0, 3.0)
+        Vec3::from(armature.inverse_bind.translation),
+        Vec3::new(-1.0, 0.0, 0.0)
     );
-    assert_eq!(root.parent, None);
+    assert_eq!(root.parent, Some(0));
     assert_eq!(
         Vec3::from(root.local_transform.translation),
-        Vec3::new(-4.0, 2.0, 0.0)
+        Vec3::new(0.0, 2.0, 0.0)
     );
     assert_eq!(
         Vec3::from(root.inverse_bind.translation),
         Vec3::new(-1.0, -2.0, 0.0)
+    );
+    assert_eq!(spacer.parent, Some(1));
+    assert_eq!(
+        Vec3::from(spacer.local_transform.translation),
+        Vec3::new(0.0, 0.0, -3.0)
+    );
+    assert_eq!(
+        Vec3::from(spacer.inverse_bind.translation),
+        Vec3::new(-1.0, -2.0, 3.0)
+    );
+    assert_eq!(tip.parent, Some(2));
+    assert_eq!(
+        Vec3::from(tip.local_transform.translation),
+        Vec3::new(-1.0, 0.0, 0.0)
+    );
+    assert_eq!(
+        Vec3::from(tip.inverse_bind.translation),
+        Vec3::new(0.0, -2.0, 3.0)
     );
 
     let mesh = MeshAsset::from_cooked(product(&products, node.primitives[0].mesh)).unwrap();
@@ -251,7 +270,8 @@ fn glb_cooks_a_shared_mesh_and_palette_in_converted_model_space() {
     let tangents = mesh.attributes().tangents.as_ref().unwrap();
     assert_eq!(tangents[0], Vec3::NEG_X.extend(1.0));
     let weights = &mesh.attributes().skin.as_ref().unwrap()[0];
-    assert_eq!(weights.joints, [0, 1, 0, 0]);
+    // Original Tip(slot 0, weight 0.25) and Root(slot 1, weight 0.75) remap to slots 3 and 1.
+    assert_eq!(weights.joints, [3, 1, 0, 0]);
     assert_eq!(weights.weights, [0.25, 0.75, 0.0, 0.0]);
     mesh.validate_skin(&skeleton).unwrap();
 }
@@ -666,7 +686,7 @@ fn geometry_narrowing_accepts_underflow_and_rejects_non_finite_results() {
 }
 
 #[test]
-fn gltf_animation_reports_times_that_round_to_the_same_nanosecond() {
+fn gltf_animation_sanitizes_sub_nanosecond_keys_while_encoder_guards_clock_collisions() {
     let buffer = [0.0_f32, 0.25e-9, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
         .into_iter()
         .flat_map(f32::to_le_bytes)
@@ -682,10 +702,211 @@ fn gltf_animation_reports_times_that_round_to_the_same_nanosecond() {
       "animations":[{"samplers":[{"input":0,"output":1}],
                      "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]}]
     }"#;
-    let error = import_glb(&glb(json, buffer)).unwrap_err().to_string();
+    // SanitizeAnimations::for_character().with_min_key_interval_sec(1e-9) pre-merges the
+    // sub-nanosecond pair during geometry::prepare so import succeeds cleanly.
+    let bundle = import_glb(&glb(json, buffer)).unwrap();
+    let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
+    let clip_ref = model.animation_clips()[0];
+    let clip =
+        nara_animation::PropertyAnimationClip::from_cooked(&bundle.get(clip_ref).unwrap().bytes)
+            .unwrap();
+    assert_eq!(clip.tracks()[0].keyframes().len(), 1);
+}
+
+#[test]
+fn reorder_skin_palette_splits_shared_mesh_with_distinct_products_and_valid_skeletons() {
+    let mut buffer = Vec::new();
+    // 3 positions (36 B)
+    buffer.extend(
+        [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    // 3 normals (36 B)
+    buffer.extend(
+        [0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    // JOINTS_0 (12 B): vertex 0..3 reference joint slot 0 (weight 0.25) & slot 1 (weight 0.75)
+    buffer.extend([0_u8, 1, 0, 0].repeat(3));
+    // WEIGHTS_0 (48 B)
+    buffer.extend(
+        [0.25_f32, 0.75, 0.0, 0.0]
+            .repeat(3)
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    // Skin 0 IBMs (128 B): [ChildA, RootA] (reversed parent order -> reordered to [RootA, ChildA])
+    for translation in [Vec3::new(0.0, -2.0, 0.0), Vec3::new(0.0, -1.0, 0.0)] {
+        buffer.extend(
+            Mat4::from_translation(translation)
+                .to_cols_array()
+                .into_iter()
+                .flat_map(f32::to_le_bytes),
+        );
+    }
+    // Skin 1 IBMs (128 B): [RootB, ChildB] (already DFS pre-order -> unchanged [0, 1])
+    for translation in [Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, -2.0, 0.0)] {
+        buffer.extend(
+            Mat4::from_translation(translation)
+                .to_cols_array()
+                .into_iter()
+                .flat_map(f32::to_le_bytes),
+        );
+    }
+    assert_eq!(buffer.len(), 388);
+    let json = br#"{
+      "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0,1,2,4]}],
+      "nodes":[
+        {"name":"DrawA","mesh":0,"skin":0},
+        {"name":"DrawB","mesh":0,"skin":1},
+        {"name":"RootA","children":[3],"translation":[0,1,0]},
+        {"name":"ChildA","translation":[0,1,0]},
+        {"name":"RootB","children":[5],"translation":[0,1,0]},
+        {"name":"ChildB","translation":[0,1,0]}
+      ],
+      "buffers":[{"byteLength":388}],
+      "bufferViews":[
+        {"buffer":0,"byteOffset":0,"byteLength":36},
+        {"buffer":0,"byteOffset":36,"byteLength":36},
+        {"buffer":0,"byteOffset":72,"byteLength":12,"byteStride":4},
+        {"buffer":0,"byteOffset":84,"byteLength":48},
+        {"buffer":0,"byteOffset":132,"byteLength":128},
+        {"buffer":0,"byteOffset":260,"byteLength":128}
+      ],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+        {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},
+        {"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"},
+        {"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"},
+        {"bufferView":4,"componentType":5126,"count":2,"type":"MAT4"},
+        {"bufferView":5,"componentType":5126,"count":2,"type":"MAT4"}
+      ],
+      "skins":[
+        {"name":"SkinA","joints":[3,2],"inverseBindMatrices":4},
+        {"name":"SkinB","joints":[4,5],"inverseBindMatrices":5}
+      ],
+      "meshes":[{"name":"SharedBody","primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}}]}]
+    }"#;
+    let report = import_report("assets/shared_split.glb", &glb(json, buffer));
+    // Authored logical mesh is counted once even after ReorderSkinPalette splits it.
+    assert_eq!(report.lod0_triangles, 1);
     assert!(
-        error.contains("translation keyframe 1 rounds to the same nanosecond"),
-        "{error}"
+        !report
+            .warnings
+            .iter()
+            .any(|w| matches!(w, ModelImportWarning::DuplicateGeometry { .. })),
+        "split clones of one authored mesh must not trigger DuplicateGeometry: {:?}",
+        report.warnings
+    );
+
+    let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+    let draw_a = model.nodes().iter().find(|n| n.name == "DrawA").unwrap();
+    let draw_b = model.nodes().iter().find(|n| n.name == "DrawB").unwrap();
+    let mesh_ref_a = draw_a.primitives[0].mesh;
+    let mesh_ref_b = draw_b.primitives[0].mesh;
+    assert_ne!(
+        mesh_ref_a, mesh_ref_b,
+        "diverging skin remaps must produce distinct cooked mesh products"
+    );
+    let mesh_a = MeshAsset::from_cooked(&report.bundle.get(mesh_ref_a).unwrap().bytes).unwrap();
+    let mesh_b = MeshAsset::from_cooked(&report.bundle.get(mesh_ref_b).unwrap().bytes).unwrap();
+    let skel_a = SkeletonAsset::from_cooked(
+        &report
+            .bundle
+            .get(draw_a.skin.as_ref().unwrap().skeleton)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let skel_b = SkeletonAsset::from_cooked(
+        &report
+            .bundle
+            .get(draw_b.skin.as_ref().unwrap().skeleton)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    for (name, skel) in [("SkinA", &skel_a), ("SkinB", &skel_b)] {
+        for (idx, joint) in skel.joints().iter().enumerate() {
+            assert!(
+                joint.parent.is_none_or(|parent| (parent as usize) < idx),
+                "{name} joint {idx} violates parent < child: {joint:?}"
+            );
+        }
+    }
+    // SkinA reversed [ChildA, RootA] -> [RootA, ChildA], swapping vertex joint indices [0, 1] -> [1, 0].
+    assert_eq!(
+        mesh_a.attributes().skin.as_ref().unwrap()[0].joints,
+        [1, 0, 0, 0]
+    );
+    // SkinB kept [RootB, ChildB], preserving vertex joint indices [0, 1].
+    assert_eq!(
+        mesh_b.attributes().skin.as_ref().unwrap()[0].joints,
+        [0, 1, 0, 0]
+    );
+    mesh_a.validate_skin(&skel_a).unwrap();
+    mesh_b.validate_skin(&skel_b).unwrap();
+}
+
+#[test]
+fn skin_encode_folds_non_direct_ancestors_under_preserve_and_external_root() {
+    use baozi::scene::{AuthoredTransform, Node, Skin};
+
+    let mut scene = Scene::default();
+    let mut push_node = |name: &str, parent: Option<NodeId>, translation: [f32; 3]| -> NodeId {
+        let id = NodeId::new(scene.nodes.len() as u32);
+        let mut node = Node::default();
+        node.name = Some(name.into());
+        node.parent = parent;
+        node.transform = AuthoredTransform::Trs {
+            translation: baozi::Vec3::new(translation[0], translation[1], translation[2]),
+            rotation: baozi::Quat::IDENTITY,
+            scale: baozi::Vec3::ONE,
+        };
+        scene.nodes.push(node);
+        id
+    };
+    let ext = push_node("ExternalRoot", None, [10.0, 0.0, 0.0]);
+    let root = push_node("JointRoot", Some(ext), [0.0, 2.0, 0.0]);
+    let spacer = push_node("NonJointSpacer", Some(root), [0.0, 0.0, 3.0]);
+    let tip = push_node("JointTip", Some(spacer), [1.0, 0.0, 0.0]);
+    let mut skin = Skin::default();
+    skin.name = Some("PreserveRig".into());
+    skin.joints = vec![root, tip];
+    skin.inverse_bind_matrices = vec![baozi::Mat4::IDENTITY, baozi::Mat4::IDENTITY];
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "test");
+    let nodes: Vec<ModelNode> = scene
+        .nodes_iter()
+        .map(|(id, node)| ModelNode {
+            id: super::super::node_id(&ctx, &format!("node:{}", id.index())).unwrap(),
+            name: node.name.clone().unwrap_or_default(),
+            parent: node.parent.map(|p| p.0),
+            local_transform: affine(node.transform.to_matrix()).unwrap(),
+            primitives: Vec::new(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        })
+        .collect();
+    let mut products = Vec::new();
+    let reference = ctx.named_subproduct("skeleton:preserve").unwrap();
+    let encoded = skin::encode(&scene, &skin, reference, &nodes, &mut products).unwrap();
+    let [j_root, j_tip] = encoded.asset.joints() else {
+        panic!("expected two joints");
+    };
+    assert_eq!(j_root.parent, None);
+    assert_eq!(
+        Vec3::from(j_root.local_transform.translation),
+        Vec3::new(10.0, 2.0, 0.0)
+    );
+    assert_eq!(j_tip.parent, Some(0));
+    assert_eq!(
+        Vec3::from(j_tip.local_transform.translation),
+        Vec3::new(1.0, 0.0, 3.0)
     );
 }
 
@@ -1056,7 +1277,7 @@ fn mixamo_joint_animation_tracks_world_bounds_and_root_motion() {
     assert_eq!(rig.detected_convention, crate::RigNamingConvention::Mixamo);
     assert_eq!(
         (rig.skeleton_count, rig.joint_count, rig.unbound_skin_nodes),
-        (1, 2, 1)
+        (1, 4, 1)
     );
     assert_eq!(rig.matched_humanoid_bones, ["hips", "spine"]);
     assert_eq!(rig.missing_core_humanoid_bones.len(), 14);

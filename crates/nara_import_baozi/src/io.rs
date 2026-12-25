@@ -13,11 +13,16 @@ use nara_asset::{AssetSourcePath, ImportContext, ImportDependencyIo, ImportError
 
 use super::{BaoziImportSettings, gltf_displacement};
 
+pub(super) struct ReadOutcome {
+    pub(super) report: ImportReport,
+    pub(super) vrm_lenient_fallback: Option<String>,
+}
+
 pub(super) fn read_with_settings(
     bytes: &[u8],
     ctx: &ImportContext<'_>,
     settings: &BaoziImportSettings,
-) -> Result<ImportReport, ImportError> {
+) -> Result<ReadOutcome, ImportError> {
     let source_limit = ImportDependencyIo::MAX_FILE_BYTES;
     if bytes.len() > source_limit {
         return Err(ImportError::SourceTooLarge {
@@ -33,35 +38,12 @@ pub(super) fn read_with_settings(
     let entry = AssetPath::new(path).map_err(ImportError::adapter)?;
     let mut projection = gltf_displacement::project(bytes, settings)
         .map_err(|error| read_error(error.with_asset_path(entry.clone())))?;
-    let json = projection.json.take();
+    let mut json = projection.json.take();
     let input_limit = json
         .as_ref()
         .map_or(source_limit, |json| source_limit.max(json.len()));
-    let importer = Importer::default()
-        .with_mode(ImportMode::Strict)
-        .with_limits(
-            ImportLimits::default()
-                .with_max_file_bytes(input_limit as u64)
-                .with_max_depth(1_024),
-        )
-        .with_option(gltf_displacement::register(
-            GltfOptions::khronos_validator()
-                .with_tangents_without_normals(GltfTangentsWithoutNormals::Ignore),
-        ))
-        .with_option(
-            ObjMaterialOptions::default()
-                .with_diffuse_only_textures(true)
-                .with_last_definition_wins(true)
-                .with_tokenize_mtllib(true)
-                .with_allow_missing_companions(dependencies.is_some())
-                .with_allow_undefined_materials(true),
-        )
-        .with_option(
-            PlyOptions::default()
-                .with_allow_unknown_elements(true)
-                .with_allow_unknown_list_properties(true),
-        );
-    let mut report = if dependencies.is_some() || projection.bin.is_some() {
+    let has_dependencies = dependencies.is_some();
+    let authority = if has_dependencies || projection.bin.is_some() {
         let bin = projection
             .bin
             .take()
@@ -74,34 +56,58 @@ pub(super) fn read_with_settings(
                 })
             })
             .transpose()?;
-        let authority = ProjectIo {
+        Some(ProjectIo {
             entry: entry.clone(),
-            primary: json.map_or_else(|| bytes.into(), SharedBytes::from),
+            primary: json.take().map_or_else(|| bytes.into(), SharedBytes::from),
             bin,
             dependencies,
-        };
-        let report = importer
-            .read_asset(&authority, &entry)
-            .map_err(read_error)?;
-        if report
+        })
+    } else {
+        None
+    };
+    let shared_json = json.map(SharedBytes::from);
+
+    let attempt = |mode: ImportMode| -> Result<ImportReport, baozi::ImportError> {
+        let importer = build_importer(mode, input_limit, has_dependencies);
+        if let Some(authority) = &authority {
+            importer.read_asset(authority, &entry)
+        } else if let Some(shared) = &shared_json {
+            importer.read_shared_bytes(entry.as_str(), shared.clone())
+        } else {
+            importer.read_bytes(entry.as_str(), bytes)
+        }
+    };
+
+    let (mut report, vrm_lenient_fallback) = match attempt(ImportMode::Strict) {
+        Ok(report) => (report, None),
+        Err(strict_error)
+            if is_vrm_path(entry.as_str())
+                && matches!(
+                    strict_error.kind(),
+                    baozi::ImportErrorKind::InvalidData { .. }
+                ) =>
+        {
+            let strict_message = BaoziReadError {
+                source: strict_error,
+            }
+            .to_string();
+            let report = attempt(ImportMode::Lenient).map_err(read_error)?;
+            (report, Some(strict_message))
+        }
+        Err(error) => return Err(read_error(error)),
+    };
+
+    if let Some(authority) = &authority
+        && report
             .missing_assets()
             .chain(report.failed_assets())
             .next()
             .is_some()
-            && let Some(dependencies) = &authority.dependencies
-        {
-            dependencies.invalidate_observations();
-        }
-        report
-    } else if let Some(json) = json {
-        importer
-            .read_shared_bytes(entry.as_str(), json.into())
-            .map_err(read_error)?
-    } else {
-        importer
-            .read_bytes(entry.as_str(), bytes)
-            .map_err(read_error)?
-    };
+        && let Some(dependencies) = &authority.dependencies
+    {
+        dependencies.invalidate_observations();
+    }
+
     if report.format.id == "gltf" {
         projection
             .restore(&mut report.scene)
@@ -127,7 +133,43 @@ pub(super) fn read_with_settings(
             }
         }
     }
-    Ok(report)
+    Ok(ReadOutcome {
+        report,
+        vrm_lenient_fallback,
+    })
+}
+
+fn build_importer(mode: ImportMode, input_limit: usize, has_dependencies: bool) -> Importer {
+    Importer::default()
+        .with_mode(mode)
+        .with_limits(
+            ImportLimits::default()
+                .with_max_file_bytes(input_limit as u64)
+                .with_max_depth(1_024),
+        )
+        .with_option(gltf_displacement::register(
+            GltfOptions::khronos_validator()
+                .with_tangents_without_normals(GltfTangentsWithoutNormals::Ignore),
+        ))
+        .with_option(
+            ObjMaterialOptions::default()
+                .with_diffuse_only_textures(true)
+                .with_last_definition_wins(true)
+                .with_tokenize_mtllib(true)
+                .with_allow_missing_companions(has_dependencies)
+                .with_allow_undefined_materials(true),
+        )
+        .with_option(
+            PlyOptions::default()
+                .with_allow_unknown_elements(true)
+                .with_allow_unknown_list_properties(true),
+        )
+}
+
+fn is_vrm_path(path: &str) -> bool {
+    path.rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vrm"))
 }
 
 fn read_error(error: baozi::ImportError) -> ImportError {
@@ -211,7 +253,7 @@ mod tests {
     }
 
     fn read(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportReport, ImportError> {
-        read_with_settings(bytes, ctx, &BaoziImportSettings::default())
+        read_with_settings(bytes, ctx, &BaoziImportSettings::default()).map(|o| o.report)
     }
 
     #[test]

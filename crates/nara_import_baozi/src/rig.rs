@@ -111,6 +111,25 @@ fn summarize_skins<'a>(
     (matched, missing)
 }
 
+const VRM_CORE_SLOTS: [&str; 16] = [
+    "hips",
+    "spine",
+    "chest",
+    "head",
+    "leftUpperArm",
+    "leftLowerArm",
+    "leftHand",
+    "rightUpperArm",
+    "rightLowerArm",
+    "rightHand",
+    "leftUpperLeg",
+    "leftLowerLeg",
+    "leftFoot",
+    "rightUpperLeg",
+    "rightLowerLeg",
+    "rightFoot",
+];
+
 pub(super) fn inspect(
     scene: &Scene,
     warnings: &mut Vec<ModelImportWarning>,
@@ -129,7 +148,13 @@ pub(super) fn inspect(
         .map(|i| i.node)
         .collect::<HashSet<_>>()
         .len();
-    if scene.skins.is_empty() && unbound_skin_nodes == 0 {
+    let has_vrm_humanoid = scene
+        .vrm
+        .as_ref()
+        .and_then(|vrm| vrm.avatar.as_ref())
+        .and_then(|avatar| avatar.humanoid.as_ref())
+        .is_some();
+    if scene.skins.is_empty() && unbound_skin_nodes == 0 && !has_vrm_humanoid {
         return None;
     }
     let joints: HashSet<_> = scene
@@ -137,36 +162,55 @@ pub(super) fn inspect(
         .iter()
         .flat_map(|skin| skin.joints.iter().copied())
         .collect();
-    let (matched, missing) = summarize_skins(scene.skins.iter().map(|skin| {
-        skin.joints
-            .iter()
-            .filter_map(|joint| scene[*joint].name.as_deref())
-    }));
-    let mut convention = 0;
-    for joint in &joints {
-        let Some(raw) = &scene[*joint].name else {
-            continue;
-        };
-        let name = raw.to_ascii_lowercase();
-        convention = convention.max(if name.contains("mixamorig") {
-            4
-        } else if name.contains("j_bip_")
-            || name.contains("vrm")
-            || raw.starts_with("leftUpper")
-            || raw.starts_with("rightUpper")
-        {
-            3
-        } else if name.contains("unity")
-            || name.starts_with("leftupper")
-            || name.starts_with("rightupper")
-        {
-            2
-        } else if !name.is_empty() {
-            1
-        } else {
-            0
-        });
-    }
+    let (matched, missing, detected_convention) = if has_vrm_humanoid && let Some(vrm) = &scene.vrm
+    {
+        let mut matched = [false; 16];
+        let mut missing = [false; 16];
+        for (i, vrm_name) in VRM_CORE_SLOTS.into_iter().enumerate() {
+            if vrm.human_bone(vrm_name).is_some() {
+                matched[i] = true;
+            } else {
+                missing[i] = true;
+            }
+        }
+        (matched, missing, VrmHumanoid)
+    } else {
+        let (matched, missing) = summarize_skins(scene.skins.iter().map(|skin| {
+            skin.joints
+                .iter()
+                .filter_map(|joint| scene[*joint].name.as_deref())
+        }));
+        let mut convention = 0;
+        for joint in &joints {
+            let Some(raw) = &scene[*joint].name else {
+                continue;
+            };
+            let name = raw.to_ascii_lowercase();
+            convention = convention.max(if name.contains("mixamorig") {
+                4
+            } else if name.contains("j_bip_")
+                || name.contains("vrm")
+                || raw.starts_with("leftUpper")
+                || raw.starts_with("rightUpper")
+            {
+                3
+            } else if name.contains("unity")
+                || name.starts_with("leftupper")
+                || name.starts_with("rightupper")
+            {
+                2
+            } else if !name.is_empty() {
+                1
+            } else {
+                0
+            });
+        }
+        (
+            matched,
+            missing,
+            [Unknown, TripoOrGeneric, UnityHumanoid, VrmHumanoid, Mixamo][convention],
+        )
+    };
     let mut matched_humanoid_bones = Vec::new();
     let mut missing_core_humanoid_bones = Vec::new();
     for (i, slot) in SLOTS.into_iter().enumerate() {
@@ -185,8 +229,7 @@ pub(super) fn inspect(
     Some(ModelRigDiagnostics {
         skeleton_count: scene.skins.len(),
         joint_count: joints.len(),
-        detected_convention: [Unknown, TripoOrGeneric, UnityHumanoid, VrmHumanoid, Mixamo]
-            [convention],
+        detected_convention,
         matched_humanoid_bones,
         missing_core_humanoid_bones,
         unbound_skin_nodes,

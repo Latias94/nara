@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use baozi::scene::Skin;
+use baozi::{Scene, scene::Skin};
 use nara_asset::{
     AssetProductRef, ImportError, ImportedProduct, NpakEntryKind,
     model::{MAX_SKELETON_JOINTS, ModelNode, SkeletonAsset, SkeletonJoint},
@@ -16,6 +16,7 @@ pub(super) struct EncodedSkin {
 }
 
 pub(super) fn encode(
+    scene: &Scene,
     skin: &Skin,
     reference: AssetProductRef,
     nodes: &[ModelNode],
@@ -37,37 +38,52 @@ pub(super) fn encode(
         }
     }
 
+    let palette_parents = skin.joint_parents(scene);
     let identity = Mat4::IDENTITY.as_dmat4();
     let mut collapsed_ancestors = HashMap::new();
     let mut path = Vec::new();
     let mut skeleton = Vec::with_capacity(joints.len());
-    for (&index, &inverse_bind) in joints.iter().zip(&skin.inverse_bind_matrices) {
-        let node = &nodes[index as usize];
-        let mut next = node.parent;
-        let (parent, mut transform) = loop {
-            let Some(ancestor) = next else {
-                break (None, identity);
+    for ((&joint_id, &palette_parent), &inverse_bind) in skin
+        .joints
+        .iter()
+        .zip(&palette_parents)
+        .zip(&skin.inverse_bind_matrices)
+    {
+        let node = &nodes[joint_id.index()];
+        let parent = palette_parent.map(node_index).transpose()?;
+        let expected_parent_node = palette_parent.map(|slot| skin.joints[slot]);
+        let local_transform = if scene[joint_id].parent == expected_parent_node {
+            // Fast path when the scene parent matches the palette parent (e.g. PromoteToJoints).
+            node.local_transform
+        } else {
+            // Preserve fallback or external non-joint root ancestors above the skin root:
+            // fold intermediate static model rows in f64 without inverting any joint pose.
+            let mut next = node.parent;
+            let mut transform = loop {
+                let Some(ancestor) = next else {
+                    break identity;
+                };
+                if palette_slots.contains_key(&ancestor) {
+                    debug_assert_eq!(expected_parent_node.map(|id| id.0), Some(ancestor));
+                    break identity;
+                }
+                if let Some(&cached) = collapsed_ancestors.get(&ancestor) {
+                    break cached;
+                }
+                path.push(ancestor);
+                next = nodes[ancestor as usize].parent;
             };
-            if let Some(&slot) = palette_slots.get(&ancestor) {
-                break (Some(slot), identity);
+            for ancestor in path.drain(..).rev() {
+                transform *= Mat4::from(nodes[ancestor as usize].local_transform).as_dmat4();
+                collapsed_ancestors.insert(ancestor, transform);
             }
-            if let Some(&cached) = collapsed_ancestors.get(&ancestor) {
-                break cached;
+            transform *= Mat4::from(node.local_transform).as_dmat4();
+            let mut columns = [0.0; 16];
+            for (column, value) in columns.iter_mut().zip(transform.to_cols_array()) {
+                *column = narrow(value, "joint rest transform")?;
             }
-            path.push(ancestor);
-            next = nodes[ancestor as usize].parent;
+            Affine3A::from_mat4(Mat4::from_cols_array(&columns))
         };
-        // Fold static model rows between palette entries without inverting any joint pose.
-        for ancestor in path.drain(..).rev() {
-            transform *= Mat4::from(nodes[ancestor as usize].local_transform).as_dmat4();
-            collapsed_ancestors.insert(ancestor, (parent, transform));
-        }
-        transform *= Mat4::from(node.local_transform).as_dmat4();
-        let mut columns = [0.0; 16];
-        for (column, value) in columns.iter_mut().zip(transform.to_cols_array()) {
-            *column = narrow(value, "joint rest transform")?;
-        }
-        let local_transform = Affine3A::from_mat4(Mat4::from_cols_array(&columns));
         skeleton.push(SkeletonJoint {
             name: node.name.clone(),
             parent,

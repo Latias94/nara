@@ -77,10 +77,20 @@ release Cook for the large textures.
 [PBR sample instructions](../../README.md#examples-3d-pbr--verification)
 
 The Khronos `CompareClearcoat` fixture also uses `KHR_materials_ior`, which the Nara adapter
-rejects. Baozi `0.2.2` defaults to `GltfOptions::khronos_validator()` matching Khronos
+rejects. Baozi `0.3.0` defaults to `GltfOptions::khronos_validator()` matching Khronos
 `glTF-Validator 2.0.0-dev.3.10`: the `0.999952434`-length float normals in `ClearCoatTest` fall
 within the Khronos direction tolerance (`0.00674`), while raw JSON node rotations outside `[-1, 1]`
 and quantized U8 skin weights whose encoded components exceed `255` are rejected in strict mode.
+For `.vrm` sources, the adapter retries `ImportMode::Strict` `InvalidData` failures in
+`ImportMode::Lenient` while retaining all `ImportReport::diagnostics` and recording
+`ModelImportWarning::VrmLenientFallback`. `geometry::prepare` chains `NormalizeVrm` before
+`ConvertSpace::wgpu()`, then `SanitizeAnimations::for_character().with_min_key_interval_sec(1e-9)`,
+`BakeEulerRotations`, and `ReorderSkinPalette`. `VRMC_materials_mtoon` is exposed in typed
+`ModelImportReport::mtoon_materials` (covering `ToonFactors` and all six MToon texture roles) and
+supports explicit PBR fallback degradation via `ImportCompatibilityPolicy::AllowExplicitDegradation`.
+Unified `parent < child` VRM 1.0 character metadata (humanoid bones, SpringBone chains with
+extended `sphere/capsule.inside` and `plane` colliders, node constraints, LookAt, and expressions)
+is exposed via `ModelImportReport::vrm`.
 [CompareClearcoat](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/CompareClearcoat)
 [ClearCoatTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/ClearCoatTest)
 
@@ -115,7 +125,7 @@ mesh and primitive ordinal. The report also carries Baozi's warning codes and so
 When a re-export removes a referenced product, Cook identifies the source and the scene or
 asset that references it.
 
-The cache key includes the adapter version `nara.baozi.v1+baozi-0.2.2` and the cooked product format version.
+The cache key includes the adapter version `nara.baozi.v5+baozi-0.3.0` and the cooked product format version.
 The primary model ID comes from its source sidecar. The adapter retains typed Baozi errors with
 their reported path and error code.
 [Baozi source-ordinal change](https://github.com/Latias94/baozi/commit/447bb53f)

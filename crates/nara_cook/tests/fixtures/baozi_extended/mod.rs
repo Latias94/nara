@@ -248,7 +248,7 @@ fn verify(source: &RuntimeAssetSource) {
         );
         assert_eq!(track.keyframes().len(), 50);
     }
-    check_skin(source, packed.value(), ["Tip", "Root"]);
+    check_skin(source, packed.value(), ["Root", "Tip"]);
     check_morph(source, morph.value());
     check_attachments(attachments.value());
     check_materials(source, materials.value());
@@ -270,7 +270,7 @@ fn check_skin(source: &RuntimeAssetSource, model: &ModelAsset, names: [&str; 2])
     assert_eq!(joints, names);
     let mesh = load(source, node.primitives[0].mesh, MeshAssetLoader);
     mesh.value().validate_skin(skeleton.value()).unwrap();
-    if names == ["Tip", "Root"] {
+    if names == ["Root", "Tip"] {
         for (position, skin) in mesh
             .value()
             .positions()
@@ -284,9 +284,9 @@ fn check_skin(source: &RuntimeAssetSource, model: &ModelAsset, names: [&str; 2])
             assert_eq!(
                 weights,
                 if position.y < 0.0 {
-                    [0.0, 1.0]
+                    [1.0, 0.0]
                 } else {
-                    [0.75, 0.25]
+                    [0.25, 0.75]
                 }
             );
         }

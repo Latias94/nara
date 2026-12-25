@@ -4,12 +4,12 @@ use baozi::Scene;
 use baozi::formats::gltf::{animation_source_index, unique_animation_name};
 use baozi::scene::{
     AnimationChannel, AnimationClip, AnimationExtrapolation, AnimationInterpolation,
-    AnimationTarget, AnimationValues, MeshInstanceId, NodeId,
+    AnimationTarget, AnimationValues, EulerOrder, MeshInstanceId, NodeId,
 };
 use nara_animation::{
     Easing, KeyframeValue, MAX_PROPERTY_ANIMATION_KEYFRAMES, MAX_PROPERTY_ANIMATION_TRACKS,
-    PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe, PropertyPlaybackMode,
-    PropertyTrack,
+    PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe, PropertyMarker,
+    PropertyPlaybackMode, PropertyTrack,
 };
 use nara_asset::{
     ImportContext, ImportError, ImportedProduct, NpakEntryKind,
@@ -25,6 +25,10 @@ use crate::ModelImportAnimation;
 enum AnimationError {
     #[error("animation target {0} has no Nara property binding")]
     UnsupportedTarget(&'static str),
+    #[error("animation channel on node {node} still uses unbaked Euler rotation ({order:?})")]
+    UnbakedEulerRotation { node: NodeId, order: EulerOrder },
+    #[error("animation channel still uses unlowered Bezier interpolation")]
+    UnloweredBezier,
     #[error("animation interpolation {0:?} is unsupported")]
     Interpolation(AnimationInterpolation),
     #[error("animation extrapolation {0:?} is unsupported outside the keyed range")]
@@ -108,6 +112,12 @@ fn encode_clip(
     let mut tracks = Vec::new();
     let mut keyframe_count = 0_usize;
     for channel in &clip.channels {
+        if let AnimationTarget::NodeEulerRotation { node, order } = channel.target {
+            return Err(ImportError::adapter(AnimationError::UnbakedEulerRotation {
+                node,
+                order,
+            }));
+        }
         let width = match &channel.values {
             AnimationValues::MorphWeights { target_count, .. } => *target_count,
             _ => 1,
@@ -138,7 +148,18 @@ fn encode_clip(
         let timing = ChannelTiming::new(channel, clip.duration)?;
         append_tracks(channel, &timing, nodes, instance_nodes, &mut tracks)?;
     }
-    PropertyAnimationClip::new(duration, PropertyPlaybackMode::Once, tracks, Vec::new())
+    let mut markers = Vec::with_capacity(clip.markers.len());
+    for marker in &clip.markers {
+        markers.push(PropertyMarker {
+            time: time(marker.time)?,
+            name: marker.name.clone(),
+        });
+    }
+    // PropertyMarker keeps only (Duration, name), so deduplicate after nanosecond quantization
+    // to avoid DuplicateMarker on range/metadata variants or sub-nanosecond collisions.
+    markers.sort();
+    markers.dedup();
+    PropertyAnimationClip::new(duration, PropertyPlaybackMode::Once, tracks, markers)
         .map_err(ImportError::adapter)
 }
 
@@ -217,10 +238,11 @@ fn append_tracks(
                 })?,
             );
         }
-        (NodeEulerRotation { .. }, _) => {
-            return Err(ImportError::adapter(AnimationError::UnsupportedTarget(
-                "Euler rotation",
-            )));
+        (NodeEulerRotation { node, order }, _) => {
+            return Err(ImportError::adapter(AnimationError::UnbakedEulerRotation {
+                node: *node,
+                order: *order,
+            }));
         }
         (Pointer(_), _) => {
             return Err(ImportError::adapter(AnimationError::UnsupportedTarget(
@@ -292,6 +314,9 @@ impl ChannelTiming {
                 (Easing::Linear, false)
             }
             AnimationInterpolation::CubicSpline => (Easing::Linear, true),
+            AnimationInterpolation::Bezier => {
+                return Err(ImportError::adapter(AnimationError::UnloweredBezier));
+            }
             mode => return Err(ImportError::adapter(AnimationError::Interpolation(mode))),
         };
         let times = channel
@@ -449,4 +474,247 @@ fn cubic_rotation_targets_unified_transform_and_keeps_raw_derivatives() {
         tangents.outgoing,
         KeyframeValue::Vec4(Vec4::from_array(outgoing))
     );
+}
+
+#[cfg(test)]
+mod v03_tests {
+    use super::*;
+    use baozi::scene::{AnimationMarker, MetadataValue, Node};
+    use nara_core::Affine3A;
+
+    fn test_node() -> ModelNode {
+        ModelNode {
+            id: "10000000-0000-0000-0000-000000000001".parse().unwrap(),
+            name: "Root".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            primitives: Vec::new(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        }
+    }
+
+    #[test]
+    fn animation_markers_map_and_deduplicate_by_quantized_duration_and_name() {
+        let node = test_node();
+        let channel = AnimationChannel::new(
+            AnimationTarget::NodeTranslation(NodeId::new(0)),
+            AnimationInterpolation::Linear,
+            vec![0.0, 1.0],
+            AnimationValues::Vec3(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        );
+        let mut range_marker = AnimationMarker::new("Footstep", 0.5);
+        range_marker.duration = Some(0.15);
+        range_marker
+            .metadata
+            .insert("foot".into(), MetadataValue::String("left".into()));
+        let mut sub_ns_collision = AnimationMarker::new("Footstep", 0.5 + 0.2e-9);
+        sub_ns_collision
+            .metadata
+            .insert("foot".into(), MetadataValue::String("duplicate".into()));
+
+        let mut raw_clip = AnimationClip::new(1.0, vec![channel]);
+        raw_clip.markers = vec![
+            AnimationMarker::new("Hit", 0.75),
+            range_marker,
+            AnimationMarker::new("StepB", 0.25),
+            AnimationMarker::new("Footstep", 0.5),
+            AnimationMarker::new("StepA", 0.25),
+            sub_ns_collision,
+        ];
+
+        let encoded = encode_clip(&raw_clip, &[node], &[]).unwrap();
+        let cooked = encoded.encode_cooked().unwrap();
+        let decoded = PropertyAnimationClip::from_cooked(&cooked).unwrap();
+        assert_eq!(
+            decoded.markers(),
+            [
+                PropertyMarker {
+                    time: Duration::from_millis(250),
+                    name: "StepA".into(),
+                },
+                PropertyMarker {
+                    time: Duration::from_millis(250),
+                    name: "StepB".into(),
+                },
+                PropertyMarker {
+                    time: Duration::from_millis(500),
+                    name: "Footstep".into(),
+                },
+                PropertyMarker {
+                    time: Duration::from_millis(750),
+                    name: "Hit".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn encode_clip_rejects_residual_euler_bezier_and_sub_nanosecond_collisions() {
+        let node = test_node();
+
+        // 1. Residual unbaked NodeEulerRotation must return an explicit error.
+        let euler_channel = AnimationChannel::new(
+            AnimationTarget::NodeEulerRotation {
+                node: NodeId::new(0),
+                order: EulerOrder::Xyz,
+            },
+            AnimationInterpolation::Linear,
+            vec![0.0, 1.0],
+            AnimationValues::Vec3(vec![
+                [0.0, 0.0, 0.0],
+                [0.0, std::f32::consts::FRAC_PI_2, 0.0],
+            ]),
+        );
+        let euler_err = encode_clip(
+            &AnimationClip::new(1.0, vec![euler_channel]),
+            std::slice::from_ref(&node),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            euler_err.contains("unbaked Euler rotation"),
+            "expected explicit Euler error, got: {euler_err}"
+        );
+
+        // 2. Residual unlowered Bezier interpolation must return an explicit error.
+        let bezier_channel = AnimationChannel::new(
+            AnimationTarget::NodeTranslation(NodeId::new(0)),
+            AnimationInterpolation::Bezier,
+            vec![0.0, 1.0],
+            AnimationValues::Vec3(vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.25, 0.0, 0.0],
+                [0.75, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ]),
+        );
+        let bezier_err = encode_clip(
+            &AnimationClip::new(1.0, vec![bezier_channel]),
+            std::slice::from_ref(&node),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bezier_err.contains("unlowered Bezier"),
+            "expected explicit Bezier error, got: {bezier_err}"
+        );
+
+        // 3. Final Duration quantization still rejects sub-nanosecond collisions directly.
+        let colliding = AnimationChannel::new(
+            AnimationTarget::NodeTranslation(NodeId::new(0)),
+            AnimationInterpolation::Linear,
+            vec![0.0, 0.25e-9],
+            AnimationValues::Vec3(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        );
+        let collision_err = encode_clip(&AnimationClip::new(1.0, vec![colliding]), &[node], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            collision_err.contains("translation keyframe 1 rounds to the same nanosecond"),
+            "expected nanosecond collision error, got: {collision_err}"
+        );
+    }
+
+    #[test]
+    fn geometry_prepare_bakes_euler_and_lowers_bezier_and_surfaces_unbaked_linear_euler() {
+        let mut scene = Scene::default();
+        let mut root_node = Node::default();
+        root_node.name = Some("Root".into());
+        scene.nodes.push(root_node);
+        let root = NodeId::new(0);
+        scene.roots.push(root);
+        let euler = AnimationChannel::new(
+            AnimationTarget::NodeEulerRotation {
+                node: root,
+                order: EulerOrder::Xyz,
+            },
+            AnimationInterpolation::Linear,
+            vec![0.0, 1.0],
+            AnimationValues::Vec3(vec![
+                [0.0, 0.0, 0.0],
+                [0.0, std::f32::consts::FRAC_PI_2, 0.0],
+            ]),
+        );
+        let bezier = AnimationChannel::new(
+            AnimationTarget::NodeTranslation(root),
+            AnimationInterpolation::Bezier,
+            vec![0.0, 1.0],
+            AnimationValues::Vec3(vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.33, 0.0, 0.0],
+                [0.66, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ]),
+        );
+        let mut clip = AnimationClip::new(1.0, vec![euler, bezier]);
+        clip.markers.push(AnimationMarker::new("Apex", 0.5));
+        scene.animations.push(clip);
+
+        let mut warnings = Vec::new();
+        let prepared = crate::geometry::prepare(scene, "fbx", &mut warnings).unwrap();
+        let conditioned = &prepared.scene.animations[0];
+        assert!(
+            conditioned
+                .channels
+                .iter()
+                .all(|ch| !matches!(ch.target, AnimationTarget::NodeEulerRotation { .. })),
+            "Euler channel should be baked into NodeRotation"
+        );
+        assert!(
+            conditioned
+                .channels
+                .iter()
+                .all(|ch| ch.interpolation != AnimationInterpolation::Bezier),
+            "Bezier channel should be lowered to CubicSpline"
+        );
+        let encoded = encode_clip(conditioned, &[test_node()], &[]).unwrap();
+        assert_eq!(encoded.tracks().len(), 2);
+        assert_eq!(encoded.markers().len(), 1);
+        assert_eq!(encoded.markers()[0].name, "Apex");
+
+        // Multi-axis Linear-extrapolated Euler channel outside keyed range stays unbaked by
+        // BakeEulerRotations::default() with a postprocess warning, and encode_clip rejects it.
+        let mut unbaked_scene = Scene::default();
+        let mut unbaked_node = Node::default();
+        unbaked_node.name = Some("Root".into());
+        unbaked_scene.nodes.push(unbaked_node);
+        let unbaked_root = NodeId::new(0);
+        unbaked_scene.roots.push(unbaked_root);
+        let mut linear_extrap_euler = AnimationChannel::new(
+            AnimationTarget::NodeEulerRotation {
+                node: unbaked_root,
+                order: EulerOrder::Xyz,
+            },
+            AnimationInterpolation::Linear,
+            vec![0.25, 0.75],
+            AnimationValues::Vec3(vec![[0.0, 0.0, 0.0], [0.5, 0.5, 0.0]]),
+        );
+        linear_extrap_euler.extrapolation = AnimationExtrapolation::Linear;
+        unbaked_scene
+            .animations
+            .push(AnimationClip::new(1.0, vec![linear_extrap_euler]));
+        let mut unbaked_warnings = Vec::new();
+        let prepared_unbaked =
+            crate::geometry::prepare(unbaked_scene, "fbx", &mut unbaked_warnings).unwrap();
+        assert!(
+            unbaked_warnings.iter().any(|w| matches!(
+                w,
+                crate::ModelImportWarning::PostProcess { pass, .. } if *pass == "bake_euler_rotations"
+            )),
+            "expected BakeEulerRotations warning, got: {unbaked_warnings:?}"
+        );
+        let err = encode_clip(&prepared_unbaked.scene.animations[0], &[test_node()], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unbaked Euler rotation"), "{err}");
+    }
 }

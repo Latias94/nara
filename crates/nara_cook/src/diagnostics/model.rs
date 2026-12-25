@@ -15,6 +15,7 @@ impl From<&ModelImportWarning> for Diagnostic {
                     | Warning::MissingBaseColorTexture { .. }
                     | Warning::DegenerateUvTriangles { .. }
                     | Warning::MissingTexcoordAttribute { .. }
+                    | Warning::VrmLenientFallback { .. }
             ) =>
             {
                 code.to_owned()
@@ -116,6 +117,12 @@ impl From<&ModelImportWarning> for Diagnostic {
                 format!(
                     "mesh {duplicate_mesh_ordinal}, primitive {duplicate_primitive} duplicates mesh {primary_mesh_ordinal}, primitive {primary_primitive} ({geometry_hash})"
                 )
+            }
+            Warning::VrmLenientFallback { strict_error } => {
+                format!("VRM strict import failed ({strict_error}); retried in lenient mode")
+            }
+            Warning::PostProcess { pass, message, .. } => {
+                format!("baozi postprocess [{pass}]: {message}")
             }
             Warning::Baozi(original) => {
                 if let Some(location) = &original.location {

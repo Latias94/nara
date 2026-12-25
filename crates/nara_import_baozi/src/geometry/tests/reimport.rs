@@ -254,15 +254,17 @@ fn blender_reexport_preserves_every_named_product_node_and_animation_target() {
         assert_eq!(before.dependencies, after.dependencies);
     }
 
+    let armature_path = ["Root", "Armature"];
     let hips_path = ["Root", "Armature", "Hips"];
     let spine_path = ["Root", "Armature", "Hips", "Spine"];
+    let armature = named_node_id(source, &armature_path).unwrap();
     let hips = named_node_id(source, &hips_path).unwrap();
     let spine = named_node_id(source, &spine_path).unwrap();
     for (bundle, decoy_nodes) in [(&original, 0), (&reexported, 2)] {
         let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
         let paths: [&[&str]; 7] = [
             &["Root"],
-            &["Root", "Armature"],
+            &armature_path,
             &hips_path,
             &spine_path,
             &["Root", "BodyNode"],
@@ -299,7 +301,7 @@ fn blender_reexport_preserves_every_named_product_node_and_animation_target() {
                 .iter()
                 .map(|&row| model.nodes()[row as usize].id)
                 .collect::<Vec<_>>(),
-            [hips, spine],
+            [armature, hips, spine],
         );
         assert!(model.animation_clips().contains(&run));
         let clip = PropertyAnimationClip::from_cooked(&bundle.get(run).unwrap().bytes).unwrap();
@@ -455,18 +457,20 @@ fn gltf_extra_placements_follow_their_parent_not_the_global_node_count() {
     for reexport in [false, true] {
         let mut scene = prepared("blender.gltf", blender_gltf(reexport));
         let id = scene
+            .scene
             .nodes_iter()
             .find(|(_, node)| node.name.as_deref() == Some("BodyNode"))
             .unwrap()
             .0;
         let helmet = scene
+            .scene
             .meshes_iter()
             .find(|(_, mesh)| mesh.name.as_deref() == Some("Helmet"))
             .unwrap()
             .0;
-        scene.add_mesh_instance(id, helmet).unwrap();
-        scene.add_mesh_instance(id, helmet).unwrap();
-        scene.validate().unwrap();
+        scene.scene.add_mesh_instance(id, helmet).unwrap();
+        scene.scene.add_mesh_instance(id, helmet).unwrap();
+        scene.scene.validate().unwrap();
         let (model, _) = encode_scene(&scene, "gltf");
         assert_eq!(model.nodes()[id.index()].id, parent);
         let placements: Vec<_> = model

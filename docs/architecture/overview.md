@@ -23,7 +23,7 @@ preserves earlier results.
 | Repo | Role |
 | --- | --- |
 | `nara` | Engine, CLI, editor workflow, and both reference games. Rust Edition 2024 with MSRV `1.100.0`. |
-| `baozi` | Authoring-only GLB, glTF, OBJ, PLY, and STL import through `nara_import_baozi`. The crates.io `0.2` dependency resolves to `0.2.2`. |
+| `baozi` | Authoring-only GLB, glTF, VRM, OBJ, PLY, and STL import through `nara_import_baozi`. The crates.io `0.3` dependency resolves to `0.3.0`. |
 | `dockspace` | Crates.io `0.11.1` docking model and session engine integrated directly by `fret-host` in `nara_editor`. |
 | `fret` | Retained game UI (`fret-base`) and native editor host (`fret-host` + `fret-ui-assets`), pinned together at `83620c3a0fbbc0fe6c33d992a1501aedac739091`. |
 

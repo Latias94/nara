@@ -269,11 +269,12 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "baozi"
-version = "0.2.2"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "570ea0c221d765deae51f1fd1b8242ff3fe271dd9e189861d5197bd4e13d158e"
+checksum = "bae0f761e0f001b369818b36dabf3c45218c1c6893bb9c55586de6bb541d047f"
 dependencies = [
  "baozi-core",
+ "baozi-eval",
  "baozi-format-gltf",
  "baozi-format-mesh",
  "baozi-import",
@@ -282,18 +283,27 @@ dependencies = [
 
 [[package]]
 name = "baozi-core"
-version = "0.2.2"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38912270ab3386269bcfe522813b591681108def9ab3c2cf6acde06a7a5470a8"
+checksum = "3f0fb0264ef523dbbf92a22458a2667830a35e314d6364f2285ad918bb78270f"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "baozi-format-gltf"
-version = "0.2.2"
+name = "baozi-eval"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7707d16b8e0da1be9fb700a99818dc8c6e429ffbc89e792546c7d01b4265d6e"
+checksum = "2e85d031f450b9a3333690f98017fa14784d6db45cb6044f1af2cae352a5beac"
+dependencies = [
+ "baozi-core",
+]
+
+[[package]]
+name = "baozi-format-gltf"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c1a964d80b7e5b139b3c706e2df9a41020fc9c807a08ec90e50d04fdfcd7064"
 dependencies = [
  "baozi-core",
  "baozi-import",
@@ -304,9 +314,9 @@ dependencies = [
 
 [[package]]
 name = "baozi-format-mesh"
-version = "0.2.2"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "052ebcdd7ddd581b03558ff1ec45655a69a4b7e0e381e75dbdfb4563456fd392"
+checksum = "c366d347dd4fb6239df6158da4c8c94999134cf15abb8fb2ea911e2989e8abfd"
 dependencies = [
  "baozi-core",
  "baozi-import",
@@ -314,9 +324,9 @@ dependencies = [
 
 [[package]]
 name = "baozi-import"
-version = "0.2.2"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cabf5d95b404838ae6dd6f1c436c68da16b2f01a8b019f5c165ce143c0a82cc"
+checksum = "477d8f86dff98bdb1c86be63086af329b230761586934be895503b2a6057eb5b"
 dependencies = [
  "baozi-core",
  "base64",
@@ -328,9 +338,9 @@ dependencies = [
 
 [[package]]
 name = "baozi-postprocess"
-version = "0.2.2"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe52e2f4adfbfbb8bb1dd4ef9c3ffacf8ebbd8d04502ea189268fe411d353e64"
+checksum = "d7eb3a6935c7d03ec32e6f453d38be71fff17ed381668ea4aa4c1706be8c5fb2"
 dependencies = [
  "baozi-core",
  "bevy_mikktspace",

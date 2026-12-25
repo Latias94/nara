@@ -19,6 +19,10 @@ pub struct ModelImportReport {
     pub lod0_triangles: u64,
     pub rig: Option<crate::ModelRigDiagnostics>,
     pub rest_bounds: Option<Aabb3d>,
+    /// Unified VRM 1.0 character metadata (humanoid, SpringBone, constraints, LookAt, expressions).
+    pub vrm: Option<crate::VrmCharacterMetadata>,
+    /// Typed `VRMC_materials_mtoon` descriptors extracted before optional PBR fallback degradation.
+    pub mtoon_materials: Vec<crate::MToonMaterialInfo>,
 }
 
 /// An authored animation name and the exact cooked clip it produced.
@@ -108,6 +112,16 @@ pub enum ModelImportWarning {
         duplicate_primitive: usize,
         geometry_hash: String,
     },
+    /// A `.vrm` file failed `ImportMode::Strict` validation and was retried in `ImportMode::Lenient`.
+    VrmLenientFallback {
+        strict_error: String,
+    },
+    /// A recoverable warning reported by a Baozi post-processing pass.
+    PostProcess {
+        pass: &'static str,
+        code: &'static str,
+        message: String,
+    },
     /// A warning forwarded with Baozi's original code, message, and source location.
     Baozi(baozi::Diagnostic),
 }
@@ -138,6 +152,8 @@ impl ModelImportWarning {
             Self::DegenerateUvTriangles { .. } => "nara.model.degenerate_uv_triangles",
             Self::MissingTexcoordAttribute { .. } => "nara.model.missing_texcoord_attribute",
             Self::DuplicateGeometry { .. } => "nara.model.duplicate_geometry",
+            Self::VrmLenientFallback { .. } => "nara.model.vrm_lenient_fallback",
+            Self::PostProcess { code, .. } => code,
             Self::Baozi(diagnostic) => diagnostic.code,
         }
     }

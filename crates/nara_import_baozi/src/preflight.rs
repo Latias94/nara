@@ -7,7 +7,7 @@ use crate::{
 use baozi::{
     Scene,
     formats::gltf::{material_source_index, mesh_source_index},
-    scene::{AlphaMode, ImageData, TextureRole},
+    scene::{AlphaMode, ImageData, ShadingModel, TextureRole},
 };
 use nara_asset::{ImportContext, ImportError, image::ImageColorSpace};
 
@@ -105,6 +105,17 @@ impl ModelImportPreflightReport {
             if policy.permits(TRANSMISSION) {
                 material.diffuse_transmission = None;
             }
+            if policy.permits(MTOON)
+                && (material.toon.is_some() || material.shading_model == ShadingModel::Toon)
+            {
+                material.toon = None;
+                if material.shading_model == ShadingModel::Toon {
+                    material.shading_model = ShadingModel::PbrMetallicRoughness;
+                    material
+                        .pbr_metallic_roughness
+                        .get_or_insert_with(Default::default);
+                }
+            }
             material
                 .bindings
                 .retain(|binding| match extension_for_role(binding.role) {
@@ -121,12 +132,14 @@ const SPECULAR: &str = "KHR_materials_specular";
 const IRIDESCENCE: &str = "KHR_materials_iridescence";
 const DISPERSION: &str = "KHR_materials_dispersion";
 const TRANSMISSION: &str = "KHR_materials_diffuse_transmission";
+const MTOON: &str = "VRMC_materials_mtoon";
 fn extension_for_role(role: TextureRole) -> Option<&'static str> {
     use TextureRole::*;
     match role {
         SpecularFactor | SpecularColor => Some(SPECULAR),
         Iridescence | IridescenceThickness => Some(IRIDESCENCE),
         DiffuseTransmission | DiffuseTransmissionColor => Some(TRANSMISSION),
+        ShadeColor | ShadingShift | Matcap | Rim | OutlineWidth | UvAnimationMask => Some(MTOON),
         _ => None,
     }
 }
@@ -136,8 +149,8 @@ pub fn preflight_gltf_bytes(
     bytes: &[u8],
     ctx: &ImportContext<'_>,
 ) -> Result<ModelImportPreflightReport, ImportError> {
-    let (report, checklist) = inspect(bytes, ctx, &BaoziImportSettings::read(ctx)?)?;
-    if report.format.id != "gltf" {
+    let (outcome, checklist) = inspect(bytes, ctx, &BaoziImportSettings::read(ctx)?)?;
+    if outcome.report.format.id != "gltf" {
         return Err(ImportError::adapter("expected glTF or GLB"));
     }
     Ok(checklist)
@@ -155,9 +168,10 @@ pub(crate) fn inspect(
     bytes: &[u8],
     ctx: &ImportContext<'_>,
     settings: &BaoziImportSettings,
-) -> Result<(baozi::ImportReport, ModelImportPreflightReport), ImportError> {
+) -> Result<(io::ReadOutcome, ModelImportPreflightReport), ImportError> {
     use PreflightDisposition::*;
-    let report = io::read_with_settings(bytes, ctx, settings)?;
+    let outcome = io::read_with_settings(bytes, ctx, settings)?;
+    let report = &outcome.report;
     let scene = &report.scene;
     let mut result = ModelImportPreflightReport {
         model: ctx
@@ -166,6 +180,17 @@ pub(crate) fn inspect(
         findings: Vec::new(),
         applied_degradations: Vec::new(),
     };
+    if let Some(strict_error) = &outcome.vrm_lenient_fallback {
+        result.findings.push(PreflightFinding {
+            mesh_index: 0,
+            primitive_index: 0,
+            node_name: String::new(),
+            material_slot: String::new(),
+            subject: "VRM_lenient_fallback".into(),
+            disposition: Warning,
+            detail: format!("VRM strict import failed ({strict_error}); retried in lenient mode"),
+        });
+    }
     let gltf = report.format.id == "gltf";
     let names = name_counts(
         scene
@@ -263,30 +288,43 @@ pub(crate) fn inspect(
                     format!("cutout at {cutoff}, linear alpha coverage"),
                 );
             }
-            for (present, extension) in [
-                (m.specular.is_some(), SPECULAR),
-                (m.iridescence.is_some(), IRIDESCENCE),
-                (m.dispersion.is_some(), DISPERSION),
-                (m.diffuse_transmission.is_some(), TRANSMISSION),
+            for (present, extension, detail) in [
+                (
+                    m.specular.is_some(),
+                    SPECULAR,
+                    "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
+                ),
+                (
+                    m.iridescence.is_some(),
+                    IRIDESCENCE,
+                    "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
+                ),
+                (
+                    m.dispersion.is_some(),
+                    DISPERSION,
+                    "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
+                ),
+                (
+                    m.diffuse_transmission.is_some(),
+                    TRANSMISSION,
+                    "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
+                ),
+                (
+                    m.toon.is_some() || m.shading_model == ShadingModel::Toon,
+                    MTOON,
+                    "MToon shading has no native Nara shader yet; explicitly allow degradation to PBR metallic-roughness (removing MToon factors and toon-only textures) or replace the material",
+                ),
             ] {
                 if present {
-                    add(extension,DegradeExplicitly,"unsupported appearance; explicitly allow removal of this extension and its textures or replace the material".into());
+                    add(extension, DegradeExplicitly, detail.into());
                 }
             }
-            for (present, name) in [
-                (
-                    m.pbr_specular_glossiness.is_some(),
+            if m.pbr_specular_glossiness.is_some() {
+                add(
                     "KHR_materials_pbrSpecularGlossiness",
-                ),
-                (m.toon.is_some(), "VRMC_materials_mtoon"),
-            ] {
-                if present {
-                    add(
-                        name,
-                        Blocked,
-                        "unsupported shading model; replace the material".into(),
-                    );
-                }
+                    Blocked,
+                    "unsupported shading model; replace the material".into(),
+                );
             }
             for (present, name) in [
                 (m.clearcoat.is_some(), "KHR_materials_clearcoat"),
@@ -326,9 +364,12 @@ pub(crate) fn inspect(
                     }
                 };
                 let expected = match binding.role {
-                    TextureRole::BaseColor | TextureRole::Emissive | TextureRole::SheenColor => {
-                        ImageColorSpace::Srgb
-                    }
+                    TextureRole::BaseColor
+                    | TextureRole::Emissive
+                    | TextureRole::SheenColor
+                    | TextureRole::ShadeColor
+                    | TextureRole::Matcap
+                    | TextureRole::Rim => ImageColorSpace::Srgb,
                     _ => ImageColorSpace::Linear,
                 };
                 if space != expected {
@@ -379,7 +420,7 @@ pub(crate) fn inspect(
             }
         }
     }
-    Ok((report, result))
+    Ok((outcome, result))
 }
 
 fn image_check(

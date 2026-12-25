@@ -528,21 +528,21 @@ fn check_rigged_model(source: &RuntimeAssetSource, id: &str) -> GltfProducts {
     let nodes = model.nodes();
     let panel = nodes.iter().find(|node| node.name == "Panel").unwrap();
     let skin = panel.skin.as_ref().unwrap();
-    let [tip_index, root_index] = skin.joints.as_slice() else {
+    let [root_index, tip_index] = skin.joints.as_slice() else {
         panic!("{id} must bind two palette slots");
     };
-    let tip = &nodes[*tip_index as usize];
     let root = &nodes[*root_index as usize];
-    assert_eq!((&*tip.name, &*root.name), ("Tip", "Root"));
+    let tip = &nodes[*tip_index as usize];
+    assert_eq!((&*root.name, &*tip.name), ("Root", "Tip"));
     assert_eq!(tip.parent, Some(*root_index));
     assert_eq!(tip.local_transform.translation.y, fixture::REST_Y);
 
     let skeleton = load(source, skin.skeleton, SkeletonAssetLoader);
-    let [tip_joint, root_joint] = skeleton.value().joints() else {
+    let [root_joint, tip_joint] = skeleton.value().joints() else {
         panic!("{id} must cook two joints");
     };
-    assert_eq!((&tip_joint.name, &root_joint.name), (&tip.name, &root.name));
-    assert_eq!((tip_joint.parent, root_joint.parent), (Some(1), None));
+    assert_eq!((&root_joint.name, &tip_joint.name), (&root.name, &tip.name));
+    assert_eq!((root_joint.parent, tip_joint.parent), (None, Some(0)));
     assert_eq!(tip_joint.inverse_bind.translation.y, -fixture::REST_Y);
     let mesh = mesh.value();
     mesh.validate_skin(skeleton.value()).unwrap();
@@ -567,9 +567,9 @@ fn check_rigged_model(source: &RuntimeAssetSource, id: &str) -> GltfProducts {
         assert_eq!(
             weights,
             if position.y < 0.0 {
-                [0.0, 1.0]
+                [1.0, 0.0]
             } else {
-                [0.75, 0.25]
+                [0.25, 0.75]
             }
         );
     }

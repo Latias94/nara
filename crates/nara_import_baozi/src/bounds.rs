@@ -111,6 +111,7 @@ impl<'a> ModelBounds<'a> {
         nodes: &[ModelNode],
         instance_nodes: &[usize],
         meshes: &HashMap<AssetProductRef, Aabb3d>,
+        authored_joints: &HashSet<baozi::scene::NodeId>,
     ) -> Result<Self, ImportError> {
         // Parents can follow children in glTF. Traverse the validated forest iteratively.
         let mut children = vec![Vec::new(); nodes.len()];
@@ -201,11 +202,17 @@ impl<'a> ModelBounds<'a> {
                 );
             }
         }
-        let joints: HashSet<_> = scene
-            .skins
-            .iter()
-            .flat_map(|s| s.joints.iter().map(|id| id.index()))
-            .collect();
+        // Track top-level authored joints (before ReorderSkinPalette promotes static container
+        // ancestors such as `skin.skeleton`) as well as any VRM hips bone for root motion.
+        let joints: HashSet<_> = if authored_joints.is_empty() {
+            scene
+                .skins
+                .iter()
+                .flat_map(|s| s.joints.iter().map(|id| id.index()))
+                .collect()
+        } else {
+            authored_joints.iter().map(|id| id.index()).collect()
+        };
         let mut has_joint_parent = vec![false; nodes.len()];
         for &i in &order {
             has_joint_parent[i] = nodes[i]
@@ -214,6 +221,9 @@ impl<'a> ModelBounds<'a> {
             if joints.contains(&i) && !has_joint_parent[i] {
                 roots.insert(i);
             }
+        }
+        if let Some(hips) = scene.vrm.as_ref().and_then(|vrm| vrm.human_bone("hips")) {
+            roots.insert(hips.index());
         }
         Ok(Self {
             rest,

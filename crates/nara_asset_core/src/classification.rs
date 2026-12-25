@@ -111,7 +111,7 @@ suffix_table! {
         SCENE_IMPORTER = "nara.scene", SCENE_EXTENSIONS = &["scene.ron"], Direct(Scene), RequireCooked;
         BAKED_SCENE_IMPORTER = "nara.baked-scene", BAKED_SCENE_EXTENSIONS = &["nscn"], Imported(Scene), RequireCooked;
         PREFAB_IMPORTER = "nara.prefab", PREFAB_EXTENSIONS = &["prefab.ron"], Direct(Prefab), RequireCooked;
-        MODEL_IMPORTER = "nara.baozi", MODEL_EXTENSIONS = &["glb", "gltf", "obj", "ply", "stl"], Imported(Model), Inherit;
+        MODEL_IMPORTER = "nara.baozi", MODEL_EXTENSIONS = &["glb", "gltf", "vrm", "obj", "ply", "stl"], Imported(Model), Inherit;
         MATERIAL_2D_IMPORTER = "nara.material-2d", MATERIAL_2D_EXTENSIONS = &["mat2d.ron"], Direct(Material2d), RequireCooked;
         MATERIAL_3D_IMPORTER = "nara.material-3d", MATERIAL_3D_EXTENSIONS = &["mat3d.ron"], Imported(NpakEntryKind::Material3d), RequireCooked;
         TILESET_IMPORTER = "nara.tileset", TILESET_EXTENSIONS = &["tileset.ron"], Direct(TileSet), RequireCooked;

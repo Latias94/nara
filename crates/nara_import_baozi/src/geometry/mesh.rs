@@ -23,6 +23,7 @@ use super::{invalid, narrow};
 
 pub(super) fn prepare_tangents(
     scene: &mut Scene,
+    split_mesh_ordinals: &std::collections::HashMap<baozi::scene::MeshId, u32>,
     warnings: &mut Vec<ModelImportWarning>,
 ) -> Result<(), ImportError> {
     let mut scratch = Scene {
@@ -36,7 +37,11 @@ pub(super) fn prepare_tangents(
         .iter_mut()
         .enumerate()
         .flat_map(|(index, mesh)| {
-            let ordinal = mesh.source_index.map_or(index, |source| source as usize);
+            let mesh_id = baozi::scene::MeshId::new(index as u32);
+            let ordinal = mesh
+                .source_index
+                .or_else(|| split_mesh_ordinals.get(&mesh_id).copied())
+                .map_or(index, |source| source as usize);
             mesh.primitives
                 .iter_mut()
                 .enumerate()

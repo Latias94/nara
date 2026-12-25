@@ -239,11 +239,12 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
     let ctx = ImportContext::new(&meta, "pc");
     let mut products = Vec::new();
     let format = report.format.id;
-    let scene = super::super::geometry::prepare(report.scene, format, &mut Vec::new()).unwrap();
+    let prepared = super::super::geometry::prepare(report.scene, format, &mut Vec::new()).unwrap();
+    let scene = &prepared.scene;
     let EncodedAppearance {
         materials: refs, ..
     } = encode(
-        &scene,
+        scene,
         format,
         &ctx,
         &BaoziImportSettings::default(),
@@ -459,9 +460,10 @@ fn gltf_unnamed_external_uri_image_survives_decoy_prepend_and_rejects_duplicate_
         );
         let mut products = Vec::new();
         let format = report.format.id;
-        let scene = super::super::geometry::prepare(report.scene, format, &mut Vec::new()).unwrap();
+        let prepared =
+            super::super::geometry::prepare(report.scene, format, &mut Vec::new()).unwrap();
         encode(
-            &scene,
+            &prepared.scene,
             format,
             &ctx,
             &BaoziImportSettings::default(),

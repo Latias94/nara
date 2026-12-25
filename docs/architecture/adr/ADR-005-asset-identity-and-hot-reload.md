@@ -34,7 +34,7 @@ the last usable scene when an edit is incomplete or invalid.
   async `request` with plain HTTP `GET` streaming as the mandatory baseline (optional `206` Range
   under the same contract) bounded by explicit JS, WASM decode, output, and GPU staging budgets.
   Desktop and headless builds retain synchronous deterministic parity.
-- Admit `.glb`, `.gltf`, `.obj`, `.ply`, and `.stl` through `nara.baozi`. Repair a misregistered
+- Admit `.glb`, `.gltf`, `.vrm`, `.obj`, `.ply`, and `.stl` through `nara.baozi`. Repair a misregistered
   sidecar while preserving its UUID. Baozi's typed glTF ordinals preserve source-scoped keys across
   selected-scene remaps of nodes, meshes, skins, animations, materials, and images. A shared image
   can yield separate role-specific products. A device's compression capabilities change the upload
