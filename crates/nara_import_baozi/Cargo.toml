@@ -8,18 +8,18 @@ repository.workspace = true
 description = "Headless Baozi asset and character package importer for Nara projects."
 
 [target.'cfg(any(unix, windows))'.dependencies]
-afterpose = { version = "0.3", default-features = false, features = ["deterministic"] }
-afterpose-baozi = { version = "0.3", default-features = false }
-baozi = { version = "0.3.1", default-features = false, features = ["format-gltf", "format-vrm", "format-obj", "format-ply", "format-stl", "postprocess"] }
+afterpose = { workspace = true, features = ["deterministic"] }
+afterpose-baozi.workspace = true
+baozi = { workspace = true, features = ["format-gltf", "format-vrm", "format-obj", "format-ply", "format-stl", "postprocess"] }
 image = { workspace = true, features = ["jpeg"] }
 nara_asset = { workspace = true, features = ["authoring", "cooked", "mip-bake"] }
 nara_core.workspace = true
 nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false }
 nara_animation = { workspace = true, features = ["cooked"] }
 nara_scene = { workspace = true, features = ["cooked"] }
-prepose = { version = "0.3", default-features = false, features = ["std"] }
-prepose-baozi = { version = "0.3", default-features = false }
-prepose-cook = { version = "0.3", default-features = false }
+prepose = { workspace = true, features = ["std"] }
+prepose-baozi.workspace = true
+prepose-cook.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 

@@ -38,6 +38,7 @@ TOOLING_PATTERN = rf"^(?:{'|'.join(TOOLING_PACKAGES)})$"
 DEPENDENCY_BANS = re.compile(
     rf"{EDITOR_PACKAGE_PATTERN}|{TOOLING_PATTERN}|bevy_reflect$|baozi(?:[-_]|$)|nara_import_baozi$"
     r"|fret[-_]host(?:[-_]|$)|dockspace(?:[-_]|$)"
+    r"|prepose[-_](?:cook|baozi)(?:[-_]|$)|afterpose[-_]baozi(?:[-_]|$)"
 )
 DEV_SESSION_PACKAGES = {"nara_dev_runtime"}
 FRET_SOURCE_BANS = r"^fret[-_](?:compiler|syntax)$"

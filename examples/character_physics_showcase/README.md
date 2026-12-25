@@ -36,7 +36,7 @@ tests the scarf against matched no-wind and no-collider controls, then measures 
 velocity inheritance, plinth contact, settling, and teleport reset. The buggy must drive,
 turn and bear load on the ramps. The rover must leave its original route, wait for the
 affected navigation tiles to rebuild, and reach its goal without crossing the barrier.
-The acoustic probe must agree with a Rapier wall ray while the playing voice smoothly
+The acoustic probe must agree with a 3D physics wall ray while the playing voice smoothly
 changes gain and low-pass cutoff in both directions.
 
 The verifier reads back five distinct 1280×720 PBR views in memory using one staging

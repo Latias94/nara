@@ -158,7 +158,14 @@ nara_vfx_3d = { version = "0.1.0", path = "crates/nara_vfx_3d", default-features
 nara_window = { version = "0.1.0", path = "crates/nara_window" }
 nara_world_3d = { version = "0.1.0", path = "crates/nara_world_3d", default-features = false }
 
+afterpose = { version = "0.3", default-features = false }
+afterpose-baozi = { version = "0.3", default-features = false }
 anyhow = "1"
+baozi = { version = "0.3.1", default-features = false }
+baryx-2d = { version = "0.3", default-features = false }
+baryx-3d = { version = "0.3", default-features = false }
+baryx-character = { version = "0.3", default-features = false }
+baryx-vhacd = { version = "0.3", default-features = false }
 bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std"] }
 bevy_platform = { version = "=0.20.1", default-features = false }
 bevy_tasks = { version = "=0.20.1", default-features = false }
@@ -193,6 +200,9 @@ lz4_flex = { version = "=0.14.2", default-features = false, features = ["std", "
 notify = "=9.0.0"
 naga = { version = "=30.0.2", features = ["wgsl-in"] }
 postcard = { version = "1.1.3", default-features = false }
+prepose = { version = "0.3", default-features = false }
+prepose-baozi = { version = "0.3", default-features = false }
+prepose-cook = { version = "0.3", default-features = false }
 raw-window-handle = "0.6"
 ron = "0.12.3"
 rstar = "=0.14.0"

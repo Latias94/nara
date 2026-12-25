@@ -1047,7 +1047,7 @@ impl NavProof {
                 && self.pre_drop_position.x < navigation::BARRIER_UP.x - navigation::BARRIER_HALF.x
                 && !self.pre_drop_path.is_empty()
                 && self.direct.tile_corridor().len() >= 4,
-            "moving agent encounters a Rapier-landed barrier",
+            "moving agent encounters a physics-landed barrier",
         );
         checks.require(
             grid.tile_count() == 12
@@ -1195,7 +1195,7 @@ impl AudioProof {
                 && b.factor > 0.9999
                 && (0.5..0.96).contains(&r.factor)
                 && e.factor < 0.000_1,
-            "Rapier wall ray and smooth occlusion attack and release",
+            "3D physics wall ray and smooth occlusion attack and release",
         );
         checks.require(
             !self.non_monotonic_mix
