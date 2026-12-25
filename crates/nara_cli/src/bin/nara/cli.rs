@@ -142,6 +142,10 @@ fn cli_failure(error: &(dyn Error + 'static)) -> (FailureKind, Vec<Diagnostic>) 
             diagnostics,
         );
     }
+    if let Some(error @ ProjectCheckError::Read { .. }) = error.downcast_ref::<ProjectCheckError>()
+    {
+        return (FailureKind::Tool, vec![Diagnostic::from(error)]);
+    }
     let diagnostics = if let Some(error) = error.downcast_ref::<InspectError>() {
         error.diagnostics().to_vec()
     } else if let Some(error) = error.downcast_ref::<ProjectCheckError>() {
@@ -164,6 +168,10 @@ fn cli_failure(error: &(dyn Error + 'static)) -> (FailureKind, Vec<Diagnostic>) 
                 (FailureKind::Tool, "nara.new.io")
             }
             _ if error.is::<io::Error>()
+                || matches!(
+                    error.downcast_ref::<nara_project::dev_session::replay::ReplayDriveError>(),
+                    Some(nara_project::dev_session::replay::ReplayDriveError::Session(_))
+                )
                 || error.is::<ctrlc::Error>()
                 || error.is::<nara_project::workflow::DevSessionError>() =>
             {

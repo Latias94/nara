@@ -329,16 +329,6 @@ fn parse_command(
         }
         _ => {}
     }
-    if command == "replay"
-        && rest.iter().take_while(|a| *a != "--").any(|a| {
-            matches!(
-                inline_flag(a).or_else(|| a.to_str()),
-                Some("--mode" | "--drive" | "--continue-ticks")
-            )
-        })
-    {
-        return replay::parse_replay(a, super::help::subcommand("verify").unwrap_or_default());
-    }
     let help = super::help::subcommand(command).ok_or_else(|| unknown_command(command))?;
     if command == "verify" && a.peek() == Some("replay") {
         a.next();

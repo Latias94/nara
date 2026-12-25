@@ -2511,7 +2511,9 @@ fn wave_102a_requests_parse_before_dispatch_and_preserve_the_envelope() {
             "1",
         ][..],
         &[
+            "verify",
             "replay",
+            "run",
             "--log=x",
             "--mode=reconstruction",
             "--drive=batch",
@@ -2525,7 +2527,7 @@ fn wave_102a_requests_parse_before_dispatch_and_preserve_the_envelope() {
         &["asset", "apply", "assets/a.png", "assets/b.png"],
         &["session", "rebuild", "--mode", "unsafe"],
         &["verify", "replay", "run", "--log=x", "--drive", "unknown"],
-        &["replay", "run", "--log=x", "--continue-ticks=0"],
+        &["verify", "replay", "run", "--log=x", "--continue-ticks=0"],
     ] {
         run(args, 2);
     }
@@ -2656,6 +2658,45 @@ fn wave_102a_asset_ops_codegen_and_check_fix_work_end_to_end() {
     assert!(root.join("assets/prop.gltf.meta").is_file());
     assert_eq!(model_apply["placement"]["uniform_scale"], 0.5);
 
+    let original = fs::read(root.join("assets/prop.gltf.meta")).unwrap();
+    let out = cli(root)
+        .args([
+            "asset",
+            "apply",
+            "assets/prop.gltf",
+            "--target-height",
+            "4",
+            "--overwrite",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let advisory = payload(&out, true);
+    assert_eq!(advisory["applied"], false);
+    assert_eq!(advisory["sidecar_changed"], false);
+    assert_eq!(advisory["placement_advisory"]["uniform_scale"], 1.0);
+    assert_eq!(
+        original,
+        fs::read(root.join("assets/prop.gltf.meta")).unwrap()
+    );
+    let out = cli(root)
+        .args([
+            "asset",
+            "apply",
+            "assets/c/hero.png",
+            "--target-height",
+            "4",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let invalid = payload(&out, false);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        invalid["diagnostics"][0]["code"],
+        "nara.asset.invalid_target_height"
+    );
+
     // 6. `nara codegen`: 1st run writes 3 files, 2nd run = 0 writes, `--check` passes then catches drift.
     let out = cli(root).args(["codegen", "--json"]).output().unwrap();
     let gen1 = payload(&out, true);
@@ -2695,4 +2736,56 @@ fn wave_102a_asset_ops_codegen_and_check_fix_work_end_to_end() {
         serde_json::json!(["assets/extra.bin.meta"])
     );
     assert!(!root.join("assets/extra.bin.meta").exists());
+}
+
+#[test]
+fn asset_fix_does_not_require_cargo_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root, "");
+    fs::remove_file(root.join("Cargo.toml")).unwrap();
+    fs::write(root.join("assets/new.bin"), b"new asset").unwrap();
+    let out = cli(root)
+        .args(["check", "--assets", "--fix", "--json"])
+        .output()
+        .unwrap();
+    payload(&out, true);
+    assert!(root.join("assets/new.bin.meta").is_file());
+}
+#[test]
+fn resumable_log_is_relative_to_cwd_and_io_is_a_tool_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("game")).unwrap();
+    project(&root.join("game"), "");
+    let run = || {
+        cli(root)
+            .args([
+                "verify",
+                "replay",
+                "run",
+                "game",
+                "--trusted",
+                "--log",
+                "log.json",
+                "--drive",
+                "batch",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let missing = run();
+    assert_eq!(
+        payload(&missing, false)["diagnostics"][0]["code"],
+        "nara.replay.log_read"
+    );
+    assert_eq!(missing.status.code(), Some(3));
+    fs::write(root.join("log.json"), "invalid").unwrap();
+    let malformed = run();
+    assert_eq!(
+        payload(&malformed, false)["diagnostics"][0]["code"],
+        "nara.replay.invalid_log"
+    );
+    assert_eq!(malformed.status.code(), Some(1));
 }

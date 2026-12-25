@@ -3,22 +3,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use nara_core::fs::{CanonicalPath, SafeDir, is_link_at};
 fn plain_dir(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err(io::Error::other("rebuild path is a reparse point"));
-        }
-    }
-    if !meta.is_dir() || meta.is_symlink() || path.canonicalize()? != path {
+    if is_link_at(path)? || CanonicalPath::resolve_existing(path)?.as_path() != path {
         return Err(io::Error::other("unsafe rebuild directory"));
     }
-    Ok(())
+    SafeDir::open_root(path).map(drop)
 }
 pub(super) fn root(project: &Path) -> io::Result<PathBuf> {
-    let mut path = project.canonicalize()?;
+    let mut path = CanonicalPath::resolve_existing(project)?.into_path_buf();
     for component in [".nara", "rebuild"] {
         path.push(component);
         if let Err(e) = fs::create_dir(&path)
@@ -48,7 +41,7 @@ pub(super) fn next(dir: &Path) -> io::Result<u64> {
 }
 fn copy(source: &Path, dest: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(source)?;
-    if !metadata.is_file() {
+    if !metadata.is_file() || is_link_at(source)? {
         return Err(io::Error::other("expected regular build artifact"));
     }
     let mut output = fs::File::create_new(dest)?;
@@ -62,9 +55,22 @@ fn hash(path: &Path) -> io::Result<String> {
     digest.update_reader(fs::File::open(path)?)?;
     Ok(digest.finalize().to_hex().to_string())
 }
+pub(super) struct Generation {
+    pub path: PathBuf,
+    pub digest: String,
+    _lease: fs::File,
+}
+fn verified_copy(source: &Path, temp: &Path) -> io::Result<String> {
+    copy(source, temp)?;
+    let digest = hash(temp)?;
+    if digest != hash(source)? {
+        return Err(io::Error::other("build artifact changed during staging"));
+    }
+    Ok(digest)
+}
 // The generation is exclusively reserved. Publish the executable last, and never
 // overwrite an existing generation even on filesystems where rename replaces files.
-pub(super) fn stage(dir: &Path, n: u64, source: &Path) -> io::Result<(PathBuf, String)> {
+pub(super) fn stage(dir: &Path, n: u64, source: &Path) -> io::Result<Generation> {
     let name = source
         .file_name()
         .ok_or_else(|| io::Error::other("missing executable name"))?;
@@ -73,19 +79,26 @@ pub(super) fn stage(dir: &Path, n: u64, source: &Path) -> io::Result<(PathBuf, S
     fs::create_dir(&slot)?;
     let result = (|| {
         plain_dir(&slot)?;
+        let lease = fs::File::create_new(slot.join(".active"))?;
+        lease.try_lock()?;
         let path = slot.join(name);
         let temp = slot.join(".binary.partial");
-        copy(source, &temp)?;
-        let digest = hash(&temp)?;
-        if digest != hash(source)? {
-            return Err(io::Error::other("build artifact changed during staging"));
-        }
+        let digest = verified_copy(source, &temp)?;
         let pdb = source.with_extension("pdb");
         if pdb != source && pdb.try_exists()? {
-            copy(&pdb, &path.with_extension("pdb"))?;
+            let symbols = slot.join(".symbols.partial");
+            verified_copy(&pdb, &symbols)?;
+            if digest != hash(source)? {
+                return Err(io::Error::other("executable changed during symbol staging"));
+            }
+            fs::rename(symbols, path.with_extension("pdb"))?;
         }
         fs::rename(temp, &path)?;
-        Ok((path, digest))
+        Ok(Generation {
+            path,
+            digest,
+            _lease: lease,
+        })
     })();
     if result.is_err() {
         remove(dir, n)
@@ -94,16 +107,24 @@ pub(super) fn stage(dir: &Path, n: u64, source: &Path) -> io::Result<(PathBuf, S
 }
 pub(super) fn remove(dir: &Path, n: u64) {
     let path = dir.join(format!("gen-{n}"));
-    if plain_dir(dir).is_ok() && plain_dir(&path).is_ok() {
-        let _ = fs::remove_dir_all(path);
+    if plain_dir(dir).is_err() || plain_dir(&path).is_err() {
+        return;
     }
+    let Ok(slot) = SafeDir::open_root(&path) else {
+        return;
+    };
+    let _lease = match slot.open_file(".active") {
+        Ok(file) if file.try_lock().is_ok() => Some(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        _ => return,
+    };
+    drop(slot);
+    let _ = fs::remove_dir_all(path);
 }
 pub(super) fn prune(dir: &Path, previous: u64) {
     if let Ok(entries) = generations(dir) {
-        for (n, _) in entries {
-            if n < previous {
-                remove(dir, n)
-            }
+        for (n, _) in entries.filter(|(n, _)| *n < previous).take(32) {
+            remove(dir, n);
         }
     }
 }

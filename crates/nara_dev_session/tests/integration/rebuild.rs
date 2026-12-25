@@ -17,7 +17,11 @@ fn presentation_modes_keep_their_readiness_contract_on_cutover() {
         launch.launch.initially_paused = false;
         let mut owner =
             CandidateRebuildCoordinator::start(launch, EventSpool::in_memory(32)).unwrap();
-        let outcome = owner.rebuild(request(), |_| Ok(env::current_exe().unwrap()));
+        let outcome = owner.rebuild(
+            request(),
+            &mut || false,
+            |_| Ok(env::current_exe().unwrap()),
+        );
         assert_eq!(
             outcome.report.status,
             Status::Switched,
@@ -34,7 +38,7 @@ fn presentation_modes_keep_their_readiness_contract_on_cutover() {
 fn request() -> CandidateRebuildRequest {
     CandidateRebuildRequest {
         replay: recording().into(),
-        target_tick: 4,
+        target_tick: Some(4),
         ..Default::default()
     }
 }
@@ -47,7 +51,7 @@ fn immutable_generations_survive_compiler_launch_and_regression_failures() {
     let a = stamp(owner.active());
     let path_a = owner.executable().to_owned();
     assert!(path_a.parent().unwrap().ends_with("gen-1"));
-    let failed = owner.rebuild(request(), |ds| {
+    let failed = owner.rebuild(request(), &mut || false, |ds| {
         ds.push(nara_cook::diagnostics::Diagnostic::error(
             "E0001",
             "build",
@@ -63,7 +67,7 @@ fn immutable_generations_survive_compiler_launch_and_regression_failures() {
     let source = root.join(if cfg!(windows) { "game.exe" } else { "game" });
     fs::copy(env::current_exe().unwrap(), &source).unwrap();
     fs::write(source.with_extension("pdb"), b"symbols").unwrap();
-    let b = owner.rebuild(request(), |_| Ok(source.clone()));
+    let b = owner.rebuild(request(), &mut || false, |_| Ok(source.clone()));
     assert_eq!(b.report.status, Status::Switched, "{:?}", b.diagnostics);
     assert_eq!(b.report.generation, 2);
     assert_eq!(
@@ -87,18 +91,30 @@ fn immutable_generations_survive_compiler_launch_and_regression_failures() {
     let epoch_b = stamp(owner.active()).session_epoch;
     assert_ne!(epoch_b, a.session_epoch);
     fs::write(&source, b"broken executable").unwrap();
-    let broken = owner.rebuild(request(), |_| Ok(source.clone()));
+    let broken = owner.rebuild(request(), &mut || false, |_| Ok(source.clone()));
     assert_eq!(broken.report.status, Status::LaunchFailedKeptPrevious);
     assert_eq!(stamp(owner.active()).session_epoch, epoch_b);
     owner.active().step_fixed(1).unwrap();
     assert_eq!(stamp(owner.active()).fixed_tick, 6);
     fs::write(root.join("fail_handshake"), []).unwrap();
-    let early = owner.rebuild(request(), |_| Ok(env::current_exe().unwrap()));
+    let early = owner.rebuild(
+        request(),
+        &mut || false,
+        |_| Ok(env::current_exe().unwrap()),
+    );
     assert_eq!(early.report.status, Status::LaunchFailedKeptPrevious);
+    assert_eq!(
+        early.report.stages.last().unwrap().stage,
+        RebuildStage::HandshakeReady
+    );
     fs::remove_file(root.join("fail_handshake")).unwrap();
     assert_eq!(stamp(owner.active()).session_epoch, epoch_b);
     fs::write(root.join("changed"), []).unwrap();
-    let bad = owner.rebuild(request(), |_| Ok(env::current_exe().unwrap()));
+    let bad = owner.rebuild(
+        request(),
+        &mut || false,
+        |_| Ok(env::current_exe().unwrap()),
+    );
     assert_eq!(bad.report.status, Status::ReplayDivergedKeptPrevious);
     assert!(bad.diagnostics.iter().any(|d| d.message.contains("tick 3")));
     assert_eq!(stamp(owner.active()).session_epoch, epoch_b);
@@ -107,6 +123,7 @@ fn immutable_generations_survive_compiler_launch_and_regression_failures() {
             mode: ReplayExecutionMode::Reconstruction,
             ..request()
         },
+        &mut || false,
         |_| Ok(env::current_exe().unwrap()),
     );
     assert_eq!(c.report.status, Status::Switched, "{:?}", c.diagnostics);
@@ -124,4 +141,49 @@ fn immutable_generations_survive_compiler_launch_and_regression_failures() {
     assert!(page.events.len() >= 32);
     assert!(page.events.iter().any(|e| e.message == "Compile failed"));
     owner.active().stop().unwrap();
+}
+
+#[test]
+fn advanced_session_requires_coverage_before_compile_and_explicit_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut owner =
+        CandidateRebuildCoordinator::start(spec(dir.path()), EventSpool::in_memory(32)).unwrap();
+    owner.active().step_fixed(7).unwrap();
+    let before = stamp(owner.active());
+    for replay in [Default::default(), recording().into()] {
+        let result = owner.rebuild(
+            CandidateRebuildRequest {
+                replay,
+                ..Default::default()
+            },
+            &mut || false,
+            |_| panic!("must not compile"),
+        );
+        assert_eq!(result.report.stages.len(), 1);
+        assert_eq!(result.report.stages[0].stage, RebuildStage::Prepare);
+        assert_eq!(result.report.target_tick, 7);
+        assert_eq!(result.report.resumed_tick, 7);
+        assert!(result.diagnostics[0].message.contains("--target-tick 0"));
+        assert_eq!(stamp(owner.active()).session_epoch, before.session_epoch);
+    }
+    let cancelled = std::cell::Cell::new(false);
+    let result = owner.rebuild(request(), &mut || cancelled.get(), |_| {
+        cancelled.set(true);
+        Ok(env::current_exe().unwrap())
+    });
+    assert_eq!(result.report.status, Status::Cancelled);
+    assert_eq!(stamp(owner.active()).fixed_tick, 7);
+    let reset = owner.rebuild(
+        CandidateRebuildRequest {
+            target_tick: Some(0),
+            ..Default::default()
+        },
+        &mut || false,
+        |_| Ok(env::current_exe().unwrap()),
+    );
+    assert_eq!(reset.report.status, Status::Switched);
+    assert_eq!(stamp(owner.active()).fixed_tick, 1);
+    let path = owner.executable().to_owned();
+    owner.stop_and_cleanup().unwrap();
+    assert!(!path.parent().unwrap().exists());
 }

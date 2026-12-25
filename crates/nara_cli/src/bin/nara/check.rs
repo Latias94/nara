@@ -100,20 +100,23 @@ pub(super) fn run(root: &Path, options: args::CheckOptions, deny_warnings: bool)
             Ok(report) => {
                 fixes.extend(fix_action_diagnostics(&report.actions));
                 safe_fix_report = Some(report);
-                match check_project_interruptible(
-                    root,
-                    CheckOptions {
-                        fix_sidecars: false,
-                    },
-                    &mut stop,
-                ) {
-                    Ok(ds) => fixes.extend(ds),
-                    Err(error) => fixes.push(Diagnostic::from(&error)),
+                if scope == "all" {
+                    match check_project_interruptible(
+                        root,
+                        CheckOptions {
+                            fix_sidecars: false,
+                        },
+                        &mut stop,
+                    ) {
+                        Ok(ds) => fixes.extend(ds),
+                        Err(error) => fixes.push(Diagnostic::from(&error)),
+                    }
                 }
             }
             Err(error) => fixes.push(Diagnostic::from(&error)),
         }
-    } else if scope == "assets" {
+    }
+    if scope == "assets" && (!options.fix || options.dry_run || safe_fix_report.is_some()) {
         match AuthoringSession::open_metadata_only(root) {
             Ok(session) => match session.inspect() {
                 Ok(index) => match check_inventory_interruptible(
@@ -123,7 +126,7 @@ pub(super) fn run(root: &Path, options: args::CheckOptions, deny_warnings: bool)
                     session.importers(),
                     &mut stop,
                 ) {
-                    Ok(ds) => fixes = ds,
+                    Ok(ds) => fixes.extend(ds),
                     Err(error) => fixes.push(Diagnostic::from(&error)),
                 },
                 Err(error) => fixes.extend_from_slice(error.diagnostics()),

@@ -6,7 +6,7 @@ use nara_dev_protocol::{
     rebuild::{ReplayDriveMode, ReplayExecutionMode},
     session_rpc::*,
 };
-use nara_input::replay::{RecordedTick, ReplayLog, digest_hex};
+use nara_input::replay::{RecordedTick, ReplayEmptyFrame, ReplayLog, digest_hex};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -54,60 +54,41 @@ fn invalid(tick: u64, detail: impl ToString) -> ReplayDriveError {
 }
 
 type Event = (String, Option<u64>, Option<u64>, Vec<i64>);
-fn events(entry: &RecordedTick) -> Vec<Event> {
-    entry
-        .sample
-        .iter()
-        .flat_map(|s| &s.events)
-        .map(|e| (e.kind.clone(), e.actor, e.target, e.payload.clone()))
-        .collect()
+fn events(entry: &RecordedTick) -> Option<Vec<Event>> {
+    entry.sample.as_ref()?;
+    Some(
+        entry
+            .sample
+            .iter()
+            .flat_map(|s| &s.events)
+            .map(|e| (e.kind.clone(), e.actor, e.target, e.payload.clone()))
+            .collect(),
+    )
 }
 #[derive(Deserialize)]
 struct Sample {
     digest: [u8; 32],
     events: Vec<Event>,
+    events_match: Option<bool>,
     delta: Duration,
 }
 
-/// The public RecordedTick::load_input projection omits per-seat buffer clears. Retain
-/// them from the same bounded JSON bytes when loading a serialized recording.
 #[derive(Default)]
 pub struct Recording {
     log: ReplayLog,
-    clears: Option<std::collections::BTreeMap<u64, Vec<u32>>>,
 }
 impl Recording {
     pub fn decode(
         bytes: &[u8],
         decode: impl FnOnce(&[u8]) -> std::io::Result<ReplayLog>,
     ) -> std::io::Result<Self> {
-        #[derive(Deserialize)]
-        struct Clears {
-            #[serde(default)]
-            buffer_discards: Vec<u32>,
-        }
-        #[derive(Deserialize)]
-        struct Entry {
-            tick: u64,
-            actions: Clears,
-        }
-        #[derive(Deserialize)]
-        struct Data {
-            ticks: Vec<Entry>,
-        }
         let log = decode(bytes)?;
-        log.validate().map_err(std::io::Error::other)?;
-        let data: Data = serde_json::from_slice(bytes)?;
-        let clears = data
-            .ticks
-            .into_iter()
-            .filter(|e| !e.actions.buffer_discards.is_empty())
-            .map(|e| (e.tick, e.actions.buffer_discards))
-            .collect();
-        Ok(Self {
-            log,
-            clears: Some(clears),
-        })
+        log.validate()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        Ok(Self { log })
+    }
+    pub(crate) fn validate_target(&self, target: u64) -> Result<(), ReplayDriveError> {
+        validate_target(&self.log, target)
     }
     pub fn last_tick(&self) -> u64 {
         self.log.ticks().last().map_or(0, |t| t.tick)
@@ -118,9 +99,10 @@ impl Recording {
         target: u64,
         mode: ReplayExecutionMode,
         drive: ReplayDriveMode,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<ResumableReplayReceipt, ReplayDriveError> {
-        self.catch_up(session, target, mode, drive)?
-            .continue_once(session)
+        self.catch_up(session, target, mode, drive, stop)?
+            .continue_once(session, stop)
     }
     pub(crate) fn catch_up(
         &self,
@@ -128,29 +110,18 @@ impl Recording {
         target: u64,
         mode: ReplayExecutionMode,
         drive: ReplayDriveMode,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<CaughtUp, ReplayDriveError> {
-        catch_up(
-            session,
-            &self.log,
-            self.clears.as_ref(),
-            target,
-            mode,
-            drive,
-        )
+        catch_up(session, &self.log, target, mode, drive, stop)
     }
 }
 impl From<ReplayLog> for Recording {
     fn from(log: ReplayLog) -> Self {
-        Self {
-            log,
-            ..Default::default()
-        }
+        Self { log }
     }
 }
 
 /// Drive a fresh paused session through the target prefix and a neutral continuation.
-/// For inputs with per-seat buffer discards, use [Recording::decode] to retain those
-/// commands, which are private in the in-memory log.
 pub fn drive_resumable_replay(
     session: &mut DevSession,
     log: &ReplayLog,
@@ -158,7 +129,8 @@ pub fn drive_resumable_replay(
     mode: ReplayExecutionMode,
     drive: ReplayDriveMode,
 ) -> Result<ResumableReplayReceipt, ReplayDriveError> {
-    catch_up(session, log, None, target, mode, drive)?.continue_once(session)
+    catch_up(session, log, target, mode, drive, &mut || false)?
+        .continue_once(session, &mut || false)
 }
 
 pub(crate) struct CaughtUp {
@@ -174,25 +146,50 @@ fn check(stamp: SessionSampleStamp, epoch: u64, tick: u64) -> Result<(), ReplayD
     }
     Ok(())
 }
+fn validate_target(log: &ReplayLog, target: u64) -> Result<(), ReplayDriveError> {
+    if target == 0 {
+        return Ok(());
+    }
+    if target > log.ticks().len() as u64
+        || log
+            .ticks()
+            .iter()
+            .take(target as usize)
+            .enumerate()
+            .any(|(i, t)| t.tick != i as u64 + 1)
+    {
+        return Err(invalid(
+            target,
+            "supply --replay covering ticks 1 through target, or explicitly reset with --target-tick 0",
+        ));
+    }
+    log.validate()
+        .map_err(|e| ReplayDriveError::InvalidLog(e.to_string()))
+}
+fn cancellable(stop: &mut dyn FnMut() -> bool) -> impl Fn() -> bool + '_ {
+    let stop = std::cell::RefCell::new(stop);
+    move || stop.borrow_mut()()
+}
 fn catch_up(
     session: &mut DevSession,
     log: &ReplayLog,
-    clears: Option<&std::collections::BTreeMap<u64, Vec<u32>>>,
     target: u64,
     mode: ReplayExecutionMode,
     drive_mode: ReplayDriveMode,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<CaughtUp, ReplayDriveError> {
-    if !log.ticks().is_empty() || target != 0 {
-        log.validate()
-            .map_err(|e| ReplayDriveError::InvalidLog(e.to_string()))?;
-    }
-    if target > log.ticks().len() as u64 || log.ticks().first().is_some_and(|e| e.tick != 1) {
-        return Err(invalid(target, "log must cover ticks 1 through target"));
-    }
-    if target != 0 && clears.is_none() {
-        input::check_projection(log, target)?;
-    }
-    let start = session.observe_state()?.stamp;
+    validate_target(log, target)?;
+    let start = session
+        .observe_cancellable(
+            ObserveRequest {
+                view: ObserveView::Status,
+                filter: Default::default(),
+                fence: None,
+                max_bytes: None,
+            },
+            cancellable(stop),
+        )?
+        .stamp;
     let epoch = start.session_epoch;
     check(start, epoch, 0)?;
     let mut receipt = ResumableReplayReceipt {
@@ -213,8 +210,19 @@ fn catch_up(
             ReplayDriveMode::Batch => MAX_ACTIONS_PER_BATCH,
             ReplayDriveMode::PerTick => 1,
             ReplayDriveMode::HostFrame => {
-                for _ in &first.preceding_empty_frames {
-                    let r = session.run_op(RunOp::HostFrame { inputs: vec![] })?;
+                for frame in &first.preceding_empty_frames {
+                    let r = session.run_op_cancellable(
+                        RunOp::Action {
+                            action_id: "nara.replay.boundary.v1".into(),
+                            args: [(
+                                "paused".into(),
+                                matches!(frame, ReplayEmptyFrame::Paused).into(),
+                            )]
+                            .into_iter()
+                            .collect(),
+                        },
+                        cancellable(stop),
+                    )?;
                     check(r.stamp, epoch, first.tick - 1)?;
                     if r.ticks_executed != 0 {
                         return Err(invalid(first.tick, "empty frame advanced simulation"));
@@ -224,21 +232,21 @@ fn catch_up(
                     .iter()
                     .skip(1)
                     .take_while(|t| t.same_frame_continuation)
-                    .take(MAX_ACTIONS_PER_BATCH - 1)
                     .count()
             }
         };
+        if limit > MAX_ACTIONS_PER_BATCH {
+            return Err(invalid(first.tick, "recorded frame exceeds RPC tick limit"));
+        }
         let mut actions = vec![];
         let mut size = 512;
         for (index, entry) in rest.iter().take(limit).enumerate() {
-            let clears = clears
-                .and_then(|r| r.get(&entry.tick))
-                .map_or(&[][..], Vec::as_slice);
             let call = input::action(
                 entry.tick,
                 index as u32,
                 Some(entry),
-                clears,
+                false,
+                drive_mode == ReplayDriveMode::HostFrame,
                 mode == ReplayExecutionMode::Regression,
             );
             size += serde_json::to_vec(&call)
@@ -246,7 +254,7 @@ fn catch_up(
                 .len()
                 + 1;
             if size > MAX_SESSION_RPC_REQUEST_BYTES {
-                if index == 0 {
+                if index == 0 || drive_mode == ReplayDriveMode::HostFrame {
                     return Err(invalid(entry.tick, "input exceeds RPC budget"));
                 }
                 break;
@@ -254,11 +262,14 @@ fn catch_up(
             actions.push(call);
         }
         let count = actions.len();
-        let r = session.run_op(RunOp::StepFixed {
-            ticks: count as u32,
-            inputs: vec![],
-            actions,
-        })?;
+        let r = session.run_op_cancellable(
+            RunOp::StepFixed {
+                ticks: count as u32,
+                inputs: vec![],
+                actions,
+            },
+            cancellable(stop),
+        )?;
         let n = r.ticks_executed as usize;
         if n == 0 || n > count || r.action_receipts.len() != n {
             return Err(invalid(first.tick, "incomplete batch receipts"));
@@ -272,7 +283,10 @@ fn catch_up(
                 return Err(invalid(tick, "fixed delta changed"));
             }
             let actual = digest_hex(sample.digest);
-            let causal = sample.events != events(entry);
+            let causal = sample.events_match.map_or_else(
+                || events(entry).is_some_and(|expected| sample.events != expected),
+                |matched| !matched,
+            );
             if causal || sample.digest != entry.digest {
                 let detail = if causal {
                     "ordered causal events differ"
@@ -302,16 +316,21 @@ fn catch_up(
             receipt.reached_tick = tick;
             receipt.target_state_digest = actual;
         }
-        if n != count {
+        if n != count && drive_mode != ReplayDriveMode::Batch {
             return Err(invalid(first.tick + n as u64, "short fixed batch"));
         }
         rest = &rest[n..];
     }
-    let digest = observe_digest(session, epoch, target)?;
-    if target != 0 && receipt.target_state_digest != digest {
+    let digest = observe_digest(session, epoch, target, stop)?;
+    if drive_mode != ReplayDriveMode::HostFrame
+        && target != 0
+        && receipt.target_state_digest != digest
+    {
         return Err(invalid(target, "state changed while paused"));
     }
-    receipt.target_state_digest = digest;
+    if target == 0 {
+        receipt.target_state_digest = digest;
+    }
     Ok(CaughtUp { receipt, epoch })
 }
 fn verified_sample(
@@ -332,17 +351,21 @@ fn observe_digest(
     session: &mut DevSession,
     epoch: u64,
     tick: u64,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<String, ReplayDriveError> {
-    let obs = session.observe(ObserveRequest {
-        view: ObserveView::Snapshot,
-        filter: Default::default(),
-        fence: Some(SessionFence {
-            session_epoch: Some(epoch),
-            fixed_tick: Some(tick),
-            ..Default::default()
-        }),
-        max_bytes: Some(MAX_OBSERVE_FOCUSED_BYTES),
-    })?;
+    let obs = session.observe_cancellable(
+        ObserveRequest {
+            view: ObserveView::Snapshot,
+            filter: Default::default(),
+            fence: Some(SessionFence {
+                session_epoch: Some(epoch),
+                fixed_tick: Some(tick),
+                ..Default::default()
+            }),
+            max_bytes: Some(MAX_OBSERVE_FOCUSED_BYTES),
+        },
+        cancellable(stop),
+    )?;
     check(obs.stamp, epoch, tick)?;
     serde_json::from_value(obs.data["state_digest"].clone())
         .map(digest_hex)
@@ -357,9 +380,10 @@ impl CaughtUp {
     pub(crate) fn continue_once(
         mut self,
         session: &mut DevSession,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<ResumableReplayReceipt, ReplayDriveError> {
         let tick = self.receipt.reached_tick + 1;
-        let digest = continue_tick(session, self.epoch, tick)?;
+        let digest = continue_tick(session, self.epoch, tick, true, stop)?;
         self.receipt.continuation_tick = tick;
         self.receipt.final_state_digest = digest;
         self.receipt.t_plus_one_verified = true;
@@ -371,12 +395,17 @@ pub fn continue_tick(
     session: &mut DevSession,
     epoch: u64,
     tick: u64,
+    clear_buffer: bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<String, ReplayDriveError> {
-    let r = session.run_op(RunOp::StepFixed {
-        ticks: 1,
-        inputs: vec![],
-        actions: vec![input::action(tick, 0, None, &[], false)],
-    })?;
+    let r = session.run_op_cancellable(
+        RunOp::StepFixed {
+            ticks: 1,
+            inputs: vec![],
+            actions: vec![input::action(tick, 0, None, clear_buffer, false, false)],
+        },
+        cancellable(stop),
+    )?;
     check(r.stamp, epoch, tick)?;
     if r.ticks_executed != 1 || r.action_receipts.len() != 1 {
         return Err(invalid(tick, "missing continuation receipt"));
@@ -389,7 +418,7 @@ pub fn continue_tick(
         0,
         tick,
     )?;
-    let digest = observe_digest(session, epoch, tick)?;
+    let digest = observe_digest(session, epoch, tick, stop)?;
     if digest != digest_hex(sample.digest) {
         return Err(invalid(tick, "unstable continuation digest"));
     }

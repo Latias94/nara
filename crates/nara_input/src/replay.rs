@@ -91,6 +91,13 @@ pub struct RecordedTick {
     pub preceding_empty_frames: Vec<ReplayEmptyFrame>,
 }
 
+impl RecordedTick {
+    /// Complete resolved input, including per-seat buffered-action discards.
+    pub fn recorded_actions(&self) -> &RecordedActions {
+        &self.actions
+    }
+}
+
 /// The input and observation sequence for one contiguous stretch of fixed simulation.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

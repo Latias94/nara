@@ -230,6 +230,11 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
 }
 
 pub(crate) fn install_systems(app: &mut App) -> GameResult<()> {
+    #[cfg(all(
+        feature = "editor-play",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    replay::register_observer(app)?;
     app.add_message::<PulseFired>()?
         .add_message::<RunRestarted>()?
         .configure_sets(

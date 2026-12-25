@@ -273,6 +273,30 @@ pub(super) fn metadata(
     })
 }
 
+#[cfg(all(
+    feature = "editor-play",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub(crate) fn register_observer(app: &mut App) -> GameResult<()> {
+    use nara::dev_runtime::DevRuntimeProviders;
+    if app.world().contains_resource::<DevRuntimeProviders>() {
+        app.init_resource::<ReplayTrace>()?;
+        app.world_mut()?
+            .resource_mut::<DevRuntimeProviders>()
+            .set_replay_observer(|world| {
+                let obs = observe(world).map_err(|e| e.to_string())?;
+                let events = obs
+                    .sample
+                    .into_iter()
+                    .flat_map(|sample| sample.events)
+                    .map(|e| (e.kind, e.actor, e.target, e.payload))
+                    .collect();
+                Ok((obs.digest, events))
+            });
+    }
+    Ok(())
+}
+
 fn observe(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
     let run = world.resource::<Run>();
     let actors = run.actors;

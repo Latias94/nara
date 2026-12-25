@@ -222,6 +222,7 @@ impl DevRuntimeProviders {
 
     pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<Self>()?;
+        Self::register_frame_observer(app);
         app.add_systems(CoreStage::TaskUpdate, pump_maintenance)?;
         Ok(())
     }

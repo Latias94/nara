@@ -233,6 +233,15 @@ impl RecordedActions {
     }
 
     /// Seats whose buffered gameplay presses are cleared before this tick's new edges.
+    pub fn with_buffer_discards(
+        mut self,
+        seats: impl IntoIterator<Item = InputSeatId>,
+    ) -> Result<Self, RecordedActionsError> {
+        self.buffer_discards = seats.into_iter().take(MAX_SEAT_ACTION_MAPS + 1).collect();
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn buffer_discards(&self) -> &[InputSeatId] {
         &self.buffer_discards
     }
