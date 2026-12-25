@@ -418,21 +418,71 @@ pub(super) fn scaffold(role: &str) -> Outcome {
     Ok(Report::new(json!({"role":role,"source":source})).text(source))
 }
 
-// Replace these dispatch targets when the authoring and generator tracks land.
 pub(super) fn codegen(
     project: &Path,
     check: bool,
     editor_ipc: Option<&Path>,
-    trusted: bool,
+    _trusted: bool,
 ) -> Outcome {
-    let data = json!({"project":project,"check":check,"editor_ipc":editor_ipc,"trusted":trusted,"status":"unavailable","ready":false});
-    Ok(Report::new(data)
-        .with(vec![Diagnostic::error(
-            "nara.codegen.unavailable",
-            "codegen",
-            "Project code generation helper is unavailable in this build.",
-        )])
-        .failed(FailureKind::Tool))
+    use nara_project::workflow::codegen::{CodegenError, CodegenOptions, run_codegen};
+    let options = CodegenOptions {
+        check,
+        editor_ipc_dir: editor_ipc.map(Path::to_path_buf),
+    };
+    match run_codegen(project, &options) {
+        Ok(report) => {
+            let mut diagnostics = Vec::new();
+            let mut out = Report::new(json!({
+                "project": report.project,
+                "check": report.check,
+                "editor_ipc": editor_ipc,
+                "in_sync": report.in_sync,
+                "written_files": report.written_files,
+                "unchanged_files": report.unchanged_files,
+                "coalesced_rebuild_triggers": report.coalesced_rebuild_triggers,
+                "provenance": report.provenance,
+                "files": report.files,
+            }));
+            if check && !report.in_sync {
+                diagnostics.push(Diagnostic::error(
+                    "nara.codegen.out_of_date",
+                    "codegen",
+                    "Generated sources are out of date; run `nara codegen` to update them.",
+                ));
+                out = out.with(diagnostics).failed(FailureKind::Domain);
+            }
+            Ok(out)
+        }
+        Err(CodegenError::EditorConflict(conflicts)) => {
+            let diagnostics = conflicts
+                .iter()
+                .map(|c| {
+                    Diagnostic::error("nara.editor.write_lease_conflict", "codegen", &c.detail)
+                        .at_path(c.path.clone())
+                })
+                .collect();
+            Ok(Report::new(json!({
+                "project": project,
+                "check": check,
+                "editor_ipc": editor_ipc,
+                "in_sync": false,
+                "conflicts": conflicts,
+            }))
+            .with(diagnostics)
+            .failed(FailureKind::Domain))
+        }
+        Err(error) => {
+            let kind = match &error {
+                CodegenError::Project(_) | CodegenError::Inventory(_) => FailureKind::Domain,
+                CodegenError::Io(_)
+                | CodegenError::Json(_)
+                | CodegenError::Editor(_)
+                | CodegenError::InvalidLease => FailureKind::Tool,
+                CodegenError::EditorConflict(_) => FailureKind::Domain,
+            };
+            Ok(Report::error(kind, "nara.codegen.failed", error.to_string()))
+        }
+    }
 }
 pub(super) fn transaction(
     project: &Path,

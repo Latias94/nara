@@ -16,8 +16,8 @@ pub mod verify;
 
 pub use nara_dev_session::{
     DevAudioMode, DevLaunchConfig, DevLaunchMode, DevSafeAreaInsets, DevSession, DevSessionError,
-    DevSessionSpec, DevSessionStop, MAX_STEP_FIXED_TICKS, SessionReadiness, catalog, events, ops,
-    probe,
+    DevSessionSpec, DevSessionStop, MAX_STEP_FIXED_TICKS, SessionReadiness, catalog, codegen,
+    events, ops, probe,
 };
 
 use nara_cook::project::read_manifest_config;
