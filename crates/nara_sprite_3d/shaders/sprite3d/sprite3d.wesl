@@ -32,7 +32,7 @@ struct Instance {
     old_right: vec4f,
     old_up: vec4f,
     region: vec4f,
-    trim_flip: vec4f,
+    trim_flip: vec4f, // zw mirror UVs and tangent normals, leaving vertex winding unchanged
     tint: vec4f,
     outline: vec4f,
     rim: vec4f,

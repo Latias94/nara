@@ -26,7 +26,8 @@ fn scalar_atlas_accounts_for_packed_mips_padding_and_live_replacements() {
     assert_eq!(layout.pages.len(), 1);
     assert_eq!(layout.pages[0].channels, 0b0111);
     assert_eq!(layout.words, 16 + 4 + 1);
-    let (size, cost) = scalar_allocation(&layout, &wgpu::Limits::default()).unwrap();
+    let (size, cost) =
+        scalar_allocation(&layout, &wgpu::Limits::default(), wgpu::Backend::Vulkan).unwrap();
     assert_eq!(
         cost,
         u64::from(size.width * size.height * size.depth_or_array_layers) * 4
@@ -173,4 +174,21 @@ fn stock_material_controls_only_use_reserved_lanes_and_flags() {
         let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(&data));
         assert_eq!(words[23] & 48, flags);
     }
+}
+
+#[test]
+fn gl_scalar_padding_is_charged_and_respects_array_limits() {
+    let images = scalar_images(4, 37, 1);
+    let mut layout = ScalarLayout::new(&images.slots);
+    layout.words = 6 * 4 * 4;
+    let mut limits = wgpu::Limits {
+        max_texture_dimension_2d: 4,
+        ..Default::default()
+    };
+    let (size, bytes) = scalar_allocation(&layout, &limits, wgpu::Backend::Gl).unwrap();
+    assert_eq!(size.depth_or_array_layers, 7);
+    assert_eq!(bytes, 7 * 4 * 4 * 4);
+    limits.max_texture_array_layers = 6;
+    assert!(scalar_allocation(&layout, &limits, wgpu::Backend::Gl).is_err());
+    assert!(scalar_allocation(&layout, &limits, wgpu::Backend::Vulkan).is_ok());
 }

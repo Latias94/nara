@@ -54,14 +54,29 @@ pub(crate) struct Card<'a> {
     pub extent: Vec2,
 }
 
-fn axes(transform: &GlobalTransform, mode: Sprite3dFacingMode, toward: Vec3) -> [Vec3; 2] {
-    let scale = transform.scale();
+// Global affine decomposition assigns reflections to X and loses the original local signs.
+// For upright cards, recover a reflected Y from the up axis, including sheared parents.
+pub(crate) fn card_scale(transform: &GlobalTransform) -> Vec2 {
+    let mut scale = transform.scale().truncate().abs();
+    if transform.affine().matrix3.determinant() < 0.0 {
+        if transform.up().y < 0.0 {
+            scale.y = -scale.y;
+        } else {
+            scale.x = -scale.x;
+        }
+    }
+    scale
+}
+
+fn axes(
+    transform: &GlobalTransform,
+    mode: Sprite3dFacingMode,
+    toward: Vec3,
+    scale: Vec2,
+) -> [Vec3; 2] {
     let pitch = match mode {
         Sprite3dFacingMode::Fixed => {
-            return [
-                transform.right() * scale.x.abs(),
-                transform.up() * scale.y.abs(),
-            ];
+            return [transform.right() * scale.x, transform.up() * scale.y];
         }
         Sprite3dFacingMode::CylindricalY => 0.,
         Sprite3dFacingMode::Spherical => 1.,
@@ -69,6 +84,7 @@ fn axes(transform: &GlobalTransform, mode: Sprite3dFacingMode, toward: Vec3) -> 
             pitch_compensation.clamp(0., 1.)
         }
     };
+    let scale = scale.abs();
     let front = horizontal(toward).unwrap_or(Vec3::Z);
     let angle = toward.y.atan2(Vec2::new(toward.x, toward.z).length()) * pitch;
     let (sin, cos) = angle.sin_cos();
@@ -96,8 +112,9 @@ impl Sprite3d {
             (_, Some(s)) => s.uv_rect,
             (_, None) => active.unwrap_or(self.uv_rect),
         };
-        let flip_x = self.flip_x ^ slice.is_some_and(|s| s.flip_x);
-        let flip_y = self.flip_y;
+        let scale = card_scale(transform);
+        let flip_x = self.flip_x ^ slice.is_some_and(|s| s.flip_x) ^ (scale.x < 0.0);
+        let flip_y = self.flip_y ^ (scale.y < 0.0);
         let pivot = self.pivot.clamp(Vec2::splat(-0.5), Vec2::splat(0.5));
         let (offset, extent) = if let Some(layout) = frame.and_then(|f| f.layout.as_ref()) {
             let center = Vec2::new(
@@ -112,7 +129,7 @@ impl Sprite3d {
             (-pivot * self.size, self.size)
         };
         let offset = offset + self.trim_offset * self.size * mirror(flip_x, flip_y);
-        let [x, y] = axes(transform, self.facing_mode, toward);
+        let [x, y] = axes(transform, self.facing_mode, toward, scale);
         Card {
             // Untrimmed canvas foot stays stable across animation frames.
             foot_y: transform.translation().y

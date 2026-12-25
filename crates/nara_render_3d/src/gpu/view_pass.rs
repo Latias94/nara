@@ -250,6 +250,22 @@ impl Gpu3dPass {
         self.select_capture(index);
         if !reused {
             self.scene.capture(world, frame, outlines, &self.lod_views);
+            self.scene.target.disable_ibl = !self.view_support.storage_compute;
+            use nara_render_core::gpu::post_process::{MOTION_VECTORS_DEMAND, TEMPORAL_AA_DEMAND};
+            // Visibility, raster uploads and temporal metadata must agree before batching.
+            for view in frame.views() {
+                let Some(settings) = self.scene.target.views.get_mut(&view.id) else {
+                    continue;
+                };
+                let velocity_demand = has_consumer(view.id, MOTION_VECTORS_DEMAND);
+                settings.motion_vectors = world
+                    .get::<crate::MotionVectors3d>(view.camera_entity)
+                    .map_or(velocity_demand, |motion| motion.enabled);
+                settings.taa = settings.motion_vectors && has_consumer(view.id, TEMPORAL_AA_DEMAND);
+                settings.ssr = settings.shading == crate::CameraShading3d::Lit
+                    && has_consumer(view.id, Render3dShared::SSR_SURFACE_LABEL);
+                settings.resolve_device_settings(self.view_support, outlines);
+            }
             if self.scene.instances.draws.is_empty()
                 && let Some(gpu) = &mut self.gpu
                 && gpu.instances.release_resident()
@@ -314,7 +330,6 @@ impl Gpu3dPass {
             .iter()
             .filter(|view| view.mapping_3d().is_some())
         {
-            use nara_render_core::gpu::post_process::{MOTION_VECTORS_DEMAND, TEMPORAL_AA_DEMAND};
             if let Some(settings) = self.scene.target.views.get_mut(&view.id) {
                 // Match the scheduler's raster admission after shadow planning. An admitted
                 // OPAQUE_DEPTH feature requests its own resolved depth in that same stage.
@@ -334,13 +349,6 @@ impl Gpu3dPass {
                     settings.fog,
                     revisions,
                 ));
-                let velocity_demand = has_consumer(view.id, MOTION_VECTORS_DEMAND);
-                settings.motion_vectors = world
-                    .get::<crate::MotionVectors3d>(view.camera_entity)
-                    .map_or(velocity_demand, |motion| motion.enabled);
-                settings.taa = settings.motion_vectors && has_consumer(view.id, TEMPORAL_AA_DEMAND);
-                settings.ssr = settings.shading == crate::CameraShading3d::Lit
-                    && has_consumer(view.id, Render3dShared::SSR_SURFACE_LABEL);
             }
             if has_consumer(view.id, Render3dShared::NORMAL_LABEL) {
                 self.normal_views.push(view.id);
@@ -418,6 +426,11 @@ impl RenderViewPass for Gpu3dPass {
 
     fn prepare_device(&mut self, gpu: &GpuContext) {
         self.reset_device_epoch(gpu);
+        self.view_support = super::scene::ViewSupport::new(gpu);
+        let backend = gpu.adapter().get_info().backend;
+        for feature in self.submission_features_mut() {
+            feature.prepare_device(gpu.capabilities(), backend);
+        }
         self.has_hdr_format = !self.depth_effect_diagnostics.is_empty()
             && gpu.linear_scene_format()
                 == Some(nara_render_core::gpu::post_process::HDR_SCENE_FORMAT);

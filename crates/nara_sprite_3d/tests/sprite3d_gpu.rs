@@ -192,6 +192,32 @@ fn pixel(image: &[u8], x: u32, y: u32) -> &[u8] {
 
 #[test]
 #[ignore = "requires a Vulkan adapter"]
+fn reflected_scale_keeps_single_sided_sprites_visible() {
+    let mut scene = Scene::new(MsaaSamples::X4, false, true);
+    let id = scene.sprite;
+    scene.change(|world| world.get_mut::<Sprite3d>(id).unwrap().double_sided = false);
+    let coverage = |pixels: &[u8]| {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[1] > p[0].saturating_add(20))
+            .count()
+    };
+    let base = coverage(&scene.render("standing"));
+    assert!(base > 200);
+    for (name, scale) in [
+        ("mirror-x", Vec3::new(-1., 1., 1.)),
+        ("mirror-y", Vec3::new(1., -1., 1.)),
+    ] {
+        scene.change(|world| world.get_mut::<Transform>(id).unwrap().scale = scale);
+        let mirrored = coverage(&scene.render(name));
+        assert!(mirrored > base / 2, "{name}: {mirrored} of {base}");
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
 fn mirrored_camera_keeps_single_sided_coverage_and_double_sided_normals() {
     let mut scene = Scene::new(MsaaSamples::Off, true, false);
     let (camera, id) = (scene.camera, scene.sprite);

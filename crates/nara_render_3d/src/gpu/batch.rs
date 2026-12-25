@@ -170,7 +170,7 @@ impl ViewDraws {
                 continue;
             };
             let settings = scene.views.get(&view.id);
-            let jitter = settings.and_then(|view| view.jitter);
+            let jitter = settings.and_then(super::scene::ViewSettings::effective_jitter);
             let clip =
                 visibility_clip(camera.mapping.world_to_clip_matrix(), view.viewport, jitter);
             let Some(frustum) = Frustum::from_clip_matrix(clip) else {

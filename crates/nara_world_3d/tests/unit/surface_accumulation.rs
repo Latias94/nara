@@ -468,3 +468,16 @@ fn allocation_snapshots_survive_cache_clear_until_their_allocation_or_world_reti
     producer.extract(&World::new(), &[]);
     assert!(producer.history.snapshots.is_empty());
 }
+
+#[test]
+fn gl_padding_applies_to_coverage_arrays_only() {
+    let extent = Extent2d::new(32, 32).unwrap();
+    for (count, physical) in [(None, 1), (Some(1), 2), (Some(6), 7), (Some(12), 13)] {
+        let descriptor = field_descriptor(extent, count, Some(wgpu::Backend::Gl));
+        assert_eq!(descriptor.size.depth_or_array_layers, physical);
+        assert_eq!(
+            descriptor.view_dimension == Some(wgpu::TextureViewDimension::D2Array),
+            count.is_some()
+        );
+    }
+}

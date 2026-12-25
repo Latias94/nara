@@ -162,7 +162,7 @@ impl VolumeView {
     ) -> Vec2 {
         let origin = view.map_or_else(
             || Vec2::ZERO.as_dvec2(),
-            |view| view.temporal.world_xz_f64(Self::origin(view)),
+            |view| crate::gpu::effective_temporal(view).world_xz_f64(Self::origin(view)),
         );
         let mut offset = origin - local_wind.as_dvec2() * local_elapsed;
         if use_world_wind {
@@ -195,7 +195,7 @@ impl VolumeWind {
     ) -> Self {
         let tile_size = f64::from(wind.noise_scale);
         let uv = phase.tile_uv(
-            view.temporal.world_xz_f64(VolumeView::origin(view)),
+            crate::gpu::effective_temporal(view).world_xz_f64(VolumeView::origin(view)),
             wind.noise_scale,
         );
         // The mean flow already advances the density phase. Bound the local backtrace to a

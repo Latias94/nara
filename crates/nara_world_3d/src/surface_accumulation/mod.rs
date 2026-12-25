@@ -96,6 +96,8 @@ impl From<&Terrain3d> for HeightSource {
 /// when the footprint extends beyond the camera frustum.
 #[derive(Default)]
 pub struct SurfaceAccumulationFeature3d {
+    compute_unavailable: bool,
+    backend: Option<wgpu::Backend>,
     config: ComponentQuery<SurfaceAccumulation3d>,
     history: CoverageHistory,
     surfaces: SurfaceExtraction<Terrain3d, HeightSource>,
@@ -146,6 +148,15 @@ impl CoverageHistory {
 }
 
 impl RenderFeature3d for SurfaceAccumulationFeature3d {
+    fn prepare_device(
+        &mut self,
+        capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
+        backend: wgpu::Backend,
+    ) {
+        self.compute_unavailable = !capabilities.supports_compute_storage_textures();
+        self.backend = Some(backend);
+    }
+
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
             flags: FeatureFlags::COMPUTE_ONLY,
@@ -154,6 +165,10 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        if self.compute_unavailable {
+            self.scopes.clear();
+            return;
+        }
         if self.history.world != Some(world.id()) {
             self.scopes.clear();
         }
@@ -348,7 +363,7 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                 {
                     plan.publish_committed(key)?;
                 } else {
-                    let mut descriptor = field_descriptor(height.extent, None);
+                    let mut descriptor = field_descriptor(height.extent, None, self.backend);
                     descriptor.usage |= wgpu::TextureUsages::COPY_DST;
                     plan.write_texture(key, descriptor)?;
                 }
@@ -358,7 +373,7 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                     Extent2d::new(frame.settings.resolution, frame.settings.resolution).unwrap();
                 plan.write_texture(
                     scope.key(WorldFieldShared::ACCUMULATION),
-                    field_descriptor(extent, Some(frame.metadata.cascade_count)),
+                    field_descriptor(extent, Some(frame.metadata.cascade_count), self.backend),
                 )?;
             }
         }
@@ -427,13 +442,24 @@ fn valid_accumulation(settings: &SurfaceAccumulation3d) -> bool {
     true
 }
 
-fn field_descriptor(extent: Extent2d, layers: Option<u32>) -> PooledTextureDescriptor {
+fn field_descriptor(
+    extent: Extent2d,
+    layers: Option<u32>,
+    backend: Option<wgpu::Backend>,
+) -> PooledTextureDescriptor {
     let mut descriptor = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
     descriptor.usage = wgpu::TextureUsages::TEXTURE_BINDING
         | wgpu::TextureUsages::STORAGE_BINDING
         | wgpu::TextureUsages::COPY_SRC;
     if let Some(layers) = layers {
-        descriptor.size.depth_or_array_layers = layers;
+        descriptor.size.depth_or_array_layers = backend.map_or(layers, |backend| {
+            nara_render_core::gpu::gl_safe_d2_array_layers(
+                backend,
+                extent.width,
+                extent.height,
+                layers,
+            )
+        });
         descriptor.view_dimension = Some(wgpu::TextureViewDimension::D2Array);
     }
     descriptor

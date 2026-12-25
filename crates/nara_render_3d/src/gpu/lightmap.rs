@@ -218,16 +218,14 @@ impl LightmapCache {
             )
         });
         let limits = context.device.limits();
-        let ([width, height, layers], placements) = packing::pack(
+        let (size, placements) = pack_array(
             &requests
                 .iter()
                 .map(|&(_, _, _, size)| size)
                 .collect::<Vec<_>>(),
-            limits.max_texture_dimension_2d,
-            limits.max_texture_array_layers,
-            MAX_LIGHTMAP_ARRAY_BYTES / BYTES_PER_TEXEL,
+            &limits,
+            context.adapter.get_info().backend,
         );
-        let size = array_size(width, height, layers);
         self.regions.clear();
         for ((_, source, image, _), placement) in requests.into_iter().zip(placements) {
             if let Some((layer, [x, y])) = placement {
@@ -420,8 +418,12 @@ impl LightmapCache {
         {
             array
         } else {
-            self.fallback
-                .get_or_insert_with(|| create_array(context, array_size(1, 1, 1)))
+            self.fallback.get_or_insert_with(|| {
+                create_array(
+                    context,
+                    array_size(context.adapter.get_info().backend, 1, 1, 1),
+                )
+            })
         };
         (&array.view, array.allocation.id())
     }
@@ -456,7 +458,11 @@ fn upload_cookie(
                     bytes_per_row: Some(width * BYTES_PER_TEXEL as u32),
                     ..Default::default()
                 },
-                array_size(width, rows, 1),
+                wgpu::Extent3d {
+                    width,
+                    height: rows,
+                    depth_or_array_layers: 1,
+                },
             );
         }
     });
@@ -469,11 +475,40 @@ fn array_bytes(size: wgpu::Extent3d) -> u64 {
         * BYTES_PER_TEXEL
 }
 
-fn array_size(width: u32, height: u32, depth_or_array_layers: u32) -> wgpu::Extent3d {
+fn pack_array(
+    requests: &[packing::Footprint],
+    limits: &wgpu::Limits,
+    backend: wgpu::Backend,
+) -> (wgpu::Extent3d, Vec<packing::Placement>) {
+    let budget = MAX_LIGHTMAP_ARRAY_BYTES / BYTES_PER_TEXEL;
+    let pack = |layers, texels| {
+        let ([width, height, layers], placements) =
+            packing::pack(requests, limits.max_texture_dimension_2d, layers, texels);
+        (array_size(backend, width, height, layers), placements)
+    };
+    let (size, placements) = pack(limits.max_texture_array_layers, budget);
+    if size.depth_or_array_layers > limits.max_texture_array_layers
+        || array_bytes(size) > MAX_LIGHTMAP_ARRAY_BYTES
+    {
+        // Only GL padding can exceed the logical budget. Reserve space for at most one
+        // extra layer, even if repacking changes the shape to a single page.
+        return pack(
+            limits.max_texture_array_layers.saturating_sub(1),
+            budget / 2,
+        );
+    }
+    (size, placements)
+}
+
+fn array_size(backend: wgpu::Backend, width: u32, height: u32, layers: u32) -> wgpu::Extent3d {
     wgpu::Extent3d {
         width,
         height,
-        depth_or_array_layers,
+        depth_or_array_layers: if layers == 0 {
+            0
+        } else {
+            nara_render_core::gpu::gl_safe_d2_array_layers(backend, width, height, layers)
+        },
     }
 }
 
@@ -523,6 +558,29 @@ fn upload_page(
             bytes_per_row: Some(width * 8),
             ..Default::default()
         },
-        array_size(width, height, 1),
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
     );
+}
+
+#[test]
+fn lightmap_gl_arrays_preserve_idle_state_and_logical_placements() {
+    use wgpu::Backend::Gl;
+    assert_eq!(array_size(Gl, 1, 1, 0).depth_or_array_layers, 0);
+    assert_eq!(array_size(Gl, 1, 1, 1).depth_or_array_layers, 2);
+    let footprint = packing::Footprint {
+        extent: nara_asset::image::ImageExtent::new(4, 4),
+        layers: 6,
+    };
+    let (size, placements) = pack_array(&[footprint], &wgpu::Limits::default(), Gl);
+    assert_eq!(size.depth_or_array_layers, 7);
+    assert_eq!(placements, [Some((0, [0; 2]))]);
+    let limits = wgpu::Limits {
+        max_texture_array_layers: 6,
+        ..Default::default()
+    };
+    assert_eq!(pack_array(&[footprint], &limits, Gl).1, [None]);
 }

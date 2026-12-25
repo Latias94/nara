@@ -64,6 +64,7 @@ fn target_encoder(frame: &RenderFramePacket) -> TargetEncoder {
 fn scalar_allocation(
     layout: &ScalarLayout,
     limits: &wgpu::Limits,
+    backend: wgpu::Backend,
 ) -> Result<(wgpu::Extent3d, u64), WgpuRenderError> {
     let ([width, height, depth_or_array_layers], bytes) = layout
         .atlas_size(
@@ -71,11 +72,21 @@ fn scalar_allocation(
             limits.max_texture_array_layers,
         )
         .ok_or(WgpuRenderError::Capacity("3D packed scalar textures"))?;
+    let physical = nara_render_core::gpu::gl_safe_d2_array_layers(
+        backend,
+        width,
+        height,
+        depth_or_array_layers,
+    );
+    let bytes = bytes / u64::from(depth_or_array_layers) * u64::from(physical);
+    if physical > limits.max_texture_array_layers || bytes / 4 > u64::from(u32::MAX) {
+        return Err(WgpuRenderError::Capacity("3D packed scalar textures"));
+    }
     Ok((
         wgpu::Extent3d {
             width,
             height,
-            depth_or_array_layers,
+            depth_or_array_layers: physical,
         },
         bytes,
     ))
@@ -315,6 +326,15 @@ impl ImageBindings {
             )
         });
         let packed = if tier == MaterialLayoutTier::FullPbr {
+            if !context
+                .gpu_context()
+                .capabilities()
+                .supports_compute_storage_textures()
+            {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "FullPbr requires scalar atlas compute",
+                ));
+            }
             let hashes = SCALAR_MAPS.map(|(slot, _)| {
                 images.slots[slot]
                     .image
@@ -327,7 +347,11 @@ impl ImageBindings {
             } else {
                 if !self.pending.contains_key(&hashes) {
                     let layout = ScalarLayout::new(&images.slots);
-                    let (size, bytes) = scalar_allocation(&layout, &context.device.limits())?;
+                    let (size, bytes) = scalar_allocation(
+                        &layout,
+                        &context.device.limits(),
+                        context.adapter.get_info().backend,
+                    )?;
                     let reservation = self.reserve_scalar_bytes(bytes, frame)?;
                     for page in &layout.pages {
                         Self::cache_view(

@@ -194,6 +194,11 @@ pub(crate) fn bake_lut(context: &mut RenderPassContext<'_>) -> wgpu::Buffer {
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
+    // Without compute the renderer binds the black environment. Its zero-initialized
+    // lookup table keeps the same storage layout without dispatching the integrator.
+    if !context.gpu_context().capabilities().supports_compute() {
+        return buffer;
+    }
     let shader = bake_shader(context.device);
     BakePass::new(
         context.device,

@@ -151,14 +151,14 @@ impl Item {
         (scale * size).element_sum()
     }
     fn shadow(&self, toward: Vec3) -> Option<Pose> {
-        let scale = self.transform.scale();
-        let right = Vec3::Y.cross(toward).try_normalize().unwrap_or(Vec3::X) * scale.x;
-        let up = Vec3::Y * scale.y;
+        let scale = crate::geometry::card_scale(&self.transform);
+        let right = Vec3::Y.cross(toward).try_normalize().unwrap_or(Vec3::X) * scale.x.abs();
+        let up = Vec3::Y * scale.y.abs();
         let (x, y, offset, extent) = match self.sprite.shadow_policy {
             Sprite3dShadowPolicy::None => return None,
             Sprite3dShadowPolicy::FollowTransform => (
-                self.transform.right() * scale.x.abs(),
-                self.transform.up() * scale.y.abs(),
+                self.transform.right() * scale.x,
+                self.transform.up() * scale.y,
                 self.offset,
                 self.extent,
             ),

@@ -30,6 +30,13 @@ fn foliage_controls_match_draw_and_cull_uniforms() {
             panic!("expected foliage uniform");
         };
         assert_eq!(*span as usize, size_of::<FoliageUniform>());
+        // The color pass patches this prefix without touching the cached blade grid.
+        assert_eq!(members[0].offset, 0);
+        assert_eq!(members[1].offset as usize, size_of::<ViewUniform>());
+        assert_eq!(
+            std::mem::offset_of!(FoliageUniform, grid_axes),
+            size_of::<ViewUniform>()
+        );
         let tail = &members[members.len() - 6..];
         assert!(
             tail.iter()
