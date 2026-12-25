@@ -71,14 +71,14 @@ struct HistoryInner {
 /// history never keeps a renderer lease or an old instance allocation alive.
 /// At most 512 edits and 2,048 ranges are retained (~44 KiB on 64-bit targets).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct DirtyRevisionHistory(Arc<HistoryInner>);
+pub struct DirtyRevisionHistory(Arc<HistoryInner>);
 
 impl DirtyRevisionHistory {
-    pub(crate) fn dirty_stats(&self) -> DirtyRevisionStats {
+    pub fn dirty_stats(&self) -> DirtyRevisionStats {
         self.0.stats
     }
 
-    pub(crate) fn inherit_stats(&mut self, mut stats: DirtyRevisionStats, resized: bool) {
+    pub fn inherit_stats(&mut self, mut stats: DirtyRevisionStats, resized: bool) {
         stats.invalidate(if resized {
             FullFallbackReason::StructuralResize
         } else {
@@ -87,11 +87,7 @@ impl DirtyRevisionHistory {
         Arc::make_mut(&mut self.0).stats = stats;
     }
 
-    pub(crate) fn record_indices(
-        &mut self,
-        previous: u64,
-        mut indices: impl Iterator<Item = usize>,
-    ) {
+    pub fn record_indices(&mut self, previous: u64, mut indices: impl Iterator<Item = usize>) {
         let Some(first) = indices.next() else {
             return;
         };
@@ -113,7 +109,7 @@ impl DirtyRevisionHistory {
         }
     }
 
-    pub(crate) fn record(&mut self, previous: u64, spans: Vec<Range<usize>>) {
+    pub fn record(&mut self, previous: u64, spans: Vec<Range<usize>>) {
         debug_assert!(!spans.is_empty());
         // Coalesce only the retained copy, after applying the exact write set.
         let spans = coalesce_spans(spans, MAX_STORED_SPANS);
@@ -152,7 +148,7 @@ impl DirtyRevisionHistory {
         Some(self.0.edits.range(first..))
     }
 
-    pub(crate) fn range(&self, revision: u64, current: u64, len: usize) -> Range<usize> {
+    pub fn range(&self, revision: u64, current: u64, len: usize) -> Range<usize> {
         if revision == current {
             return 0..0;
         }
@@ -164,7 +160,7 @@ impl DirtyRevisionHistory {
             .unwrap_or(0..len)
     }
 
-    pub(crate) fn spans(&self, revision: u64, current: u64, len: usize) -> Vec<Range<usize>> {
+    pub fn spans(&self, revision: u64, current: u64, len: usize) -> Vec<Range<usize>> {
         if revision == current || len == 0 {
             return Vec::new();
         }
@@ -228,7 +224,7 @@ fn coalesce_spans(mut spans: Vec<Range<usize>>, max_spans: usize) -> Vec<Range<u
 
 /// Validate even overwritten records. Compare only final values, in ordinal order,
 /// so a batch restoring the original contents needs no revision or COW allocation.
-pub(crate) fn plan_edits<T: PartialEq, E: Copy>(
+pub fn plan_edits<T: PartialEq, E: Copy>(
     records: &[T],
     edits: &[(usize, &[T])],
     out_of_range: E,
@@ -301,7 +297,7 @@ pub(crate) fn plan_edits<T: PartialEq, E: Copy>(
 
 /// Replay in input order, skipping slots whose final value compares equal. Copying
 /// those slots could change signed-zero bits without a corresponding GPU upload.
-pub(crate) fn apply_edits<T: Copy>(
+pub fn apply_edits<T: Copy>(
     records: &mut Arc<[T]>,
     edits: &[(usize, &[T])],
     spans: &[Range<usize>],

@@ -46,22 +46,6 @@ impl MaterialBinding {
     }
 }
 
-/// Registers stock 3D factors independently of the custom shader implementation.
-pub fn register_standard_material_animation(app: &mut App) -> Result<(), PluginError> {
-    register_material_animation(app, "3d.standard", |world, entity, target| {
-        let Some(base) = world.get::<crate::StandardMaterial>(entity) else {
-            return MaterialBinding::Unhandled;
-        };
-        if matches!(target, Target::ShaderParameter(_)) {
-            return MaterialBinding::Unhandled;
-        }
-        crate::render_assets3d::material_descriptor(world, &base.0)
-            .map_or(MaterialBinding::Waiting, |desc| {
-                MaterialBinding::surface(target, desc)
-            })
-    })
-}
-
 type Reader = fn(&World, Entity, &Target) -> MaterialBinding;
 
 #[derive(Default, Resource)]
@@ -89,7 +73,9 @@ pub fn register_material_animation(
                     Target::from_path(path).ok_or_else(|| Error::WrongValue(path.clone()))?;
                 convert(&target, key, None).ok_or_else(|| Error::WrongValue(path.clone()))?;
                 if row.get::<Overrides>().is_none()
-                    && row.get::<crate::StandardMaterial>().is_none()
+                    && row
+                        .get::<nara_scene::render_assets::StandardMaterial>()
+                        .is_none()
                     && row.get::<nara_scene::components::SpriteSource>().is_none()
                     && row.get::<crate::Mesh2dSource>().is_none()
                 {

@@ -13,8 +13,16 @@ pub enum AtmosphereSet {
     Grading,
     Pbr,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
+pub enum AtmosphereFreezeSet {
+    Reset,
+    Capture,
+}
+
 #[derive(Resource, Default)]
 struct Installed;
+
 pub fn install_atmosphere(app: &mut App) -> Result<(), PluginError> {
     if app.world().contains_resource::<Installed>() {
         return Ok(());
@@ -27,9 +35,17 @@ pub fn install_atmosphere(app: &mut App) -> Result<(), PluginError> {
             CoreStage::Extract,
             CameraCanvasSet::Freeze.after(SpatialExtractSet::PublishViews),
         )?
-        .add_systems(CoreStage::Extract, freeze.in_set(CameraCanvasSet::Freeze))?
+        .configure_sets(
+            CoreStage::Extract,
+            (AtmosphereFreezeSet::Reset, AtmosphereFreezeSet::Capture)
+                .chain()
+                .in_set(CameraCanvasSet::Freeze),
+        )?
+        .add_systems(
+            CoreStage::Extract,
+            freeze.in_set(AtmosphereFreezeSet::Reset),
+        )?
         .init_resource::<ViewOverrides<ColorGradingSettings>>()?
-        .init_resource::<ViewOverrides<ResolvedAtmosphere>>()?
         .configure_sets(
             CoreStage::Extract,
             (
@@ -49,6 +65,7 @@ pub fn install_atmosphere(app: &mut App) -> Result<(), PluginError> {
         .init_resource::<Installed>()?;
     Ok(())
 }
+
 fn request_luts(
     settings: Query<&AtmosphereSettings>,
     server: Option<ResMut<AssetServer>>,
@@ -66,6 +83,7 @@ fn request_luts(
         );
     }
 }
+
 #[allow(clippy::too_many_arguments)]
 fn compose(
     merged: Option<Res<MergedCameraViews>>,
@@ -76,7 +94,6 @@ fn compose(
     images: Option<Res<Assets<ImageAsset>>>,
     states: Option<Res<AssetStates>>,
     mut out: ResMut<ViewOverrides<ColorGradingSettings>>,
-    mut pbr: ResMut<ViewOverrides<ResolvedAtmosphere>>,
     mut diagnostics: ResMut<VolumeDiagnostics>,
     mut pending: Local<std::collections::HashSet<nara_asset::AssetProductRef>>,
 ) {
@@ -88,7 +105,6 @@ fn compose(
         return;
     }
     out.begin(frame.generation);
-    pbr.begin(frame.generation);
     if weights.generation() != frame.generation {
         return;
     }
@@ -140,9 +156,9 @@ fn compose(
     diagnostics.unavailable_luts += missing.difference(&pending).count() as u64;
     *pending = missing;
 }
+
 fn freeze(
     mut grading: ResMut<ViewOverrides<ColorGradingSettings>>,
-    mut pbr: ResMut<ViewOverrides<ResolvedAtmosphere>>,
     mut snapshot: ResMut<OverrideSnapshot>,
 ) {
     let Some(generation) = grading.pending_generation() else {
@@ -150,8 +166,6 @@ fn freeze(
     };
     *snapshot = OverrideSnapshot::new(generation);
     snapshot.capture(&grading);
-    snapshot.capture(&pbr);
     // Packet ownership begins here. A failed or abandoned extraction leaves no live candidate.
     grading.discard(generation);
-    pbr.discard(generation);
 }
