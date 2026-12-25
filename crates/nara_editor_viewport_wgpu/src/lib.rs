@@ -17,7 +17,7 @@ mod scene;
 #[cfg(feature = "scene-preview")]
 use nara_editor_core::DocumentStamp;
 #[cfg(feature = "scene-preview")]
-use nara_editor_viewport::viewport::ViewportCamera2D;
+use nara_editor_core::viewport::ViewportCamera2D;
 #[cfg(feature = "scene-preview")]
 use nara_render_core::Extent2d;
 

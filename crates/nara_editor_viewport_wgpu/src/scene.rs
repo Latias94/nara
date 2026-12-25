@@ -16,16 +16,16 @@ use nara_asset::{
 use nara_core::vfs::DirAssetSource;
 use nara_core::{Aabb3d, Affine2, Affine3A, AssetId, Color, EntityUuid, Vec2, Vec3};
 use nara_ecs::{Component, Entity, EntityWorldMut, World};
-use nara_editor_core::{SceneChangeSet, animation_timeline::PropertyAnimationClip};
-use nara_editor_gizmo::{
-    ColliderOverlay3d, LightOverlay3d, OverlayFrame, OverlayPrimitive, OverlayStroke,
-};
-use nara_editor_viewport::viewport::{
+use nara_editor_core::viewport::{
     LocalBounds2D, PickAlphaMask2D, PickCandidate2D, PickClipMask2D, PickEntry2D, PickOrder2D,
     PickTileGrid2D, Preview2dSupportReport, Preview3dParityReport, Preview3dSkippedEntry,
     Preview3dViewMode, ViewportCamera2D,
 };
-use nara_editor_viewport::viewport3d::ViewportCamera3D;
+use nara_editor_core::viewport3d::ViewportCamera3D;
+use nara_editor_core::{SceneChangeSet, animation_timeline::PropertyAnimationClip};
+use nara_editor_gizmo::{
+    ColliderOverlay3d, LightOverlay3d, OverlayFrame, OverlayPrimitive, OverlayStroke,
+};
 use nara_reflect::Schema;
 use nara_render_2d::{
     FlatViewPlugin,
@@ -1048,7 +1048,7 @@ impl PreviewScene {
         pose: Affine3A,
         camera: ViewportCamera3D,
     ) -> Option<nara_render_data::Sprite3dPickQuad> {
-        use nara_editor_viewport::viewport3d::ViewportProjection3D;
+        use nara_editor_core::viewport3d::ViewportProjection3D;
         let entity = *self.entities.get(&id)?;
         let world = self.world();
         let sprite = world.get::<Sprite3d>(entity)?;
@@ -1090,8 +1090,8 @@ impl PreviewScene {
         marker: SpatialMarker,
         world: Affine3A,
         camera: ViewportCamera3D,
-    ) -> impl Iterator<Item = nara_editor_viewport::viewport3d::PickCandidate3D> + use<> {
-        use nara_editor_viewport::viewport3d::PickCandidate3D;
+    ) -> impl Iterator<Item = nara_editor_core::viewport3d::PickCandidate3D> + use<> {
+        use nara_editor_core::viewport3d::PickCandidate3D;
         let sprite = marker
             .sprite
             .then(|| self.sprite_quad(id, world, camera))

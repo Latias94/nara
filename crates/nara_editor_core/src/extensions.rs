@@ -147,9 +147,9 @@ impl ProjectToolStatusSnapshot {
     pub fn read_cache(
         root: &std::path::Path,
         project_name: &str,
-        trust: nara_project::workflow::ProjectTrust,
+        trust: nara_cook::process::ProjectTrust,
     ) -> Self {
-        use nara_project::workflow::{ProjectTrust, project_tools::ToolDescriptorCache};
+        use nara_cook::{process::ProjectTrust, tool_cache::ToolDescriptorCache};
 
         let report = match ToolDescriptorCache::read(root, project_name) {
             Ok(report) => report,

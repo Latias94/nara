@@ -1,11 +1,11 @@
 use super::*;
 use nara_core::Ray3d;
-use nara_editor_gizmo::{CharacterClearanceOverlay3d, ClearanceBlockKind3d, OverlayFrame3d};
-use nara_editor_ipc::spatial_ai::{
+use nara_editor_core::spatial_ai::{
     CapsuleClearanceReport3d, CapsuleProbe3d, ClearanceBlockKind, LocalRaycastHit3d,
     LocalSceneSpatialQuery,
 };
-use nara_editor_viewport::viewport3d::{GizmoDrag3d, GizmoSpace};
+use nara_editor_core::viewport3d::{GizmoDrag3d, GizmoSpace};
+use nara_editor_gizmo::{CharacterClearanceOverlay3d, ClearanceBlockKind3d, OverlayFrame3d};
 use nara_editor_viewport_wgpu::{OverlaySettings3d, ViewportSnapshotRequest};
 
 /// Converts a pure-CPU [`CapsuleClearanceReport3d`] into a renderable 3D debug overlay probe.
@@ -465,7 +465,7 @@ impl EditorViewport {
     pub fn gizmo_3d(
         &self,
         session: &EditorSession,
-    ) -> Option<nara_editor_viewport::viewport3d::Gizmo3d> {
+    ) -> Option<nara_editor_core::viewport3d::Gizmo3d> {
         self.scene.gizmo_3d(
             session.preview_scene(),
             session.selection().active(),

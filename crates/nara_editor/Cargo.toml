@@ -24,9 +24,6 @@ nara_sprite_anim.workspace = true
 nara_core = { workspace = true, features = ["native-fs"] }
 nara_editor_core.workspace = true
 nara_editor_gizmo.workspace = true
-nara_editor_ipc.workspace = true
-nara_editor_play = { workspace = true, features = ["authoring"] }
-nara_editor_viewport = { workspace = true, features = ["authoring"] }
 nara_editor_viewport_wgpu = { workspace = true, features = ["scene-preview"] }
 nara_import_baozi.workspace = true
 nara_project = { workspace = true, features = ["workflow"] }
@@ -42,8 +39,10 @@ uuid = { workspace = true, features = ["v4"] }
 wgpu.workspace = true
 
 [dev-dependencies]
+nara_dev_protocol.workspace = true
 nara_ecs.workspace = true
 nara_project = { workspace = true, features = ["replay"] }
+serde.workspace = true
 
 [features]
 default = ["shader-reflect"]

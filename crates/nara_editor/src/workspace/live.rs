@@ -1,8 +1,8 @@
 use super::*;
-use nara_editor_ipc::editor_ipc::{
+use nara_editor_core::editor_ipc::{
     AuthoringEditorState, EDITOR_IPC_DIR_ENV, EditorControlServer, default_host_runtime_dir,
 };
-use nara_editor_play::play::{
+use nara_editor_core::play::{
     BatchCaptureError, BatchCapturePolicy, LIVE_SAMPLE_CACHE_CAPACITY, LIVE_SAMPLE_CACHE_MAX_BYTES,
     LiveCapabilities, LiveFieldAddress, LiveFieldSample, LiveReply, LiveWriteState,
     PendingLiveChange, PlayBaselineSnapshot, PostPlayReview,
@@ -294,7 +294,7 @@ impl Workspace {
         if state.generated_inputs_dirty {
             state.asset_edit(
                 nara_project::workflow::SCHEMA_CACHE_PATH,
-                nara_editor_ipc::editor_ipc::AuthoringConflictKind::DirtyTab,
+                nara_editor_core::editor_ipc::AuthoringConflictKind::DirtyTab,
             );
         }
         self.record_pending_imports(&mut state);
@@ -743,7 +743,7 @@ fn project_sample(
     initial: &ComponentValue,
     current: &ComponentValue,
 ) -> Vec<(LiveFieldSample, bool)> {
-    use nara_editor_play::play::LiveFieldDiff3Way;
+    use nara_editor_core::play::LiveFieldDiff3Way;
     let changed = |initial: &ComponentValue, sample: &LiveFieldSample, current: &ComponentValue| {
         matches!(
             LiveFieldDiff3Way::compare(initial, sample, current),

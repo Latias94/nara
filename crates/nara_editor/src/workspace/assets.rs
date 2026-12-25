@@ -33,7 +33,7 @@ fn asset_destination(folder: &str, filename: &str) -> String {
 impl Workspace {
     pub(super) fn record_pending_imports(
         &self,
-        state: &mut nara_editor_ipc::editor_ipc::AuthoringEditorState,
+        state: &mut nara_editor_core::editor_ipc::AuthoringEditorState,
     ) {
         for (folder, paths) in self.imports.values() {
             for source in paths.iter() {
@@ -41,7 +41,7 @@ impl Workspace {
                     let path = asset_destination(folder, name);
                     state.asset_edit(
                         &format!("{}/{path}", self.project.manifest().paths.assets),
-                        nara_editor_ipc::editor_ipc::AuthoringConflictKind::DirtyTab,
+                        nara_editor_core::editor_ipc::AuthoringConflictKind::DirtyTab,
                     );
                 }
             }

@@ -25,6 +25,8 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use nara_core::{AssetId, DiagnosticSeverity, DocumentId, EntityUuid, Vec2, vfs::VfsPath};
+use nara_editor_core::play::{PlayControl, PlayState};
+use nara_editor_core::spatial_ai::ProposalWorkspace;
 use nara_editor_core::{
     AssetBrowserModel, AssetKind, CloseRequirements, ConsoleModel, DocumentStamp, EditorCommand,
     EditorError, EditorJobScheduler, EditorProject, EditorRegistry, EditorSession, HierarchyModel,
@@ -32,8 +34,6 @@ use nara_editor_core::{
     ProjectToolStatusSnapshot, SelectionState,
     outliner::{OutlinerLens, OutlinerSnapshot},
 };
-use nara_editor_ipc::spatial_ai::ProposalWorkspace;
-use nara_editor_play::play::{PlayControl, PlayState};
 use nara_project::{EditorPlayMode, workflow::ProjectTrust};
 use nara_reflect::{
     ComponentFieldPath, ComponentSchemaCatalog, ComponentTypeId, ComponentValue, Schema,
@@ -121,7 +121,7 @@ struct DeferredSchema {
 /// Live-observed runtime field override captured during Play for `Baseline -> Live` UI diffing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveFieldDelta {
-    pub(crate) sample: nara_editor_play::play::LiveFieldSample,
+    pub(crate) sample: nara_editor_core::play::LiveFieldSample,
     bytes: usize,
     keep_conflict: Option<DocumentStamp>,
 }
@@ -183,7 +183,7 @@ pub struct Workspace {
     pub post_play_summary: String,
     prefab_stage: Option<PrefabStageStack>,
     live: live::LiveInspector,
-    ipc: Option<nara_editor_ipc::editor_ipc::EditorControlInbox>,
+    ipc: Option<nara_editor_core::editor_ipc::EditorControlInbox>,
     pending: Option<PendingPlayControl>,
     job: Option<ProjectJob>,
     deferred_schema: Option<DeferredSchema>,

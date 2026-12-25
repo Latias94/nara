@@ -3,7 +3,7 @@ use std::{error::Error as _, fs};
 
 use nara_asset::image::ImageImportError;
 use nara_core::vfs::VfsPath;
-use nara_editor_viewport::viewport::{PanelPoint, PanelSize, WorldPoint};
+use nara_editor_core::viewport::{PanelPoint, PanelSize, WorldPoint};
 use nara_render_2d::material::Material2dAssetError;
 use nara_render_data::{LightOccluder2d, PointLight2d};
 use nara_scene::authoring::SceneAssetRecord;
@@ -1686,7 +1686,7 @@ fn model_embedded_light_and_camera_respect_enable_cameras_toggle() {
         ModelAsset, ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind, ModelLocalAxes,
         ModelNode, ModelPrimitive,
     };
-    use nara_editor_viewport::viewport::{Preview3dCameraStatus, Preview3dViewMode};
+    use nara_editor_core::viewport::{Preview3dCameraStatus, Preview3dViewMode};
     use nara_render_3d::CameraProjection;
 
     let model_id = asset_id(420);
@@ -1863,7 +1863,7 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
         image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
         tilemap::{TileAtlasLayout, TileDefinition, TileSetAsset},
     };
-    use nara_editor_viewport::viewport::{Pick2dPolicy, PickEntry2D};
+    use nara_editor_core::viewport::{Pick2dPolicy, PickEntry2D};
     use nara_reflect::PackedU16;
 
     let lower_map_id = entity_id(101);
@@ -2113,7 +2113,7 @@ fn shared_png_refresh_survives_failed_tileset_in_either_id_order() {
 fn invalid_tilemap_validation_does_not_poison_shared_tileset_or_remain_pickable() {
     use crate::assets::encode_test_ktx2;
     use nara_asset::image::ImageExtent;
-    use nara_editor_viewport::viewport::{Pick2dPolicy, PickEntry2D};
+    use nara_editor_core::viewport::{Pick2dPolicy, PickEntry2D};
     use nara_reflect::PackedU16;
 
     let dir = tempfile::tempdir().unwrap();

@@ -47,7 +47,7 @@ pub(crate) struct Journal {
     dir: SafeDir,
     _lock: File,
     pub(super) deadline: Instant,
-    pub(super) locks: Option<nara_editor_animation::document_lock::DocumentLockSet>,
+    pub(super) locks: Option<super::lock::DocumentLockSet>,
     staged: BTreeMap<nara_core::DocumentId, super::disk::StagedDocument>,
 }
 

@@ -12,7 +12,7 @@ use nara_scene::spatial::Transform;
 fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
     use nara_core::Quat;
     use nara_editor_core::EditorCommand;
-    use nara_editor_viewport::viewport3d::GizmoHandle3d;
+    use nara_editor_core::viewport3d::GizmoHandle3d;
     use nara_scene::{authoring::SceneEntity, spatial::Transform};
     let (_copy, mut ws) = crate::workspace::fixture();
     let id = open_spatial_tab(&mut ws);
@@ -93,7 +93,7 @@ fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
                     .find(|g| g.handle == handle)
                     .unwrap()
                     .shape;
-                let nara_editor_viewport::viewport3d::GizmoShape3d::Quad { corners } = shape else {
+                let nara_editor_core::viewport3d::GizmoShape3d::Quad { corners } = shape else {
                     panic!("expected planar handle")
                 };
                 let start = corners[0].midpoint(corners[2]) - gizmo.pivot();
@@ -557,8 +557,8 @@ fn render_shaded_fixture() {
 #[test]
 fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when_enabled() {
     use nara_core::UVec2;
+    use nara_editor_core::spatial_ai::{CapsuleProbe3d, ClearanceBlockKind};
     use nara_editor_gizmo::{DoorwayCalloutOverlay3d, JointOverlay3d};
-    use nara_editor_ipc::spatial_ai::{CapsuleProbe3d, ClearanceBlockKind};
     use nara_scene::{
         authoring::{SceneDocument, SceneEntity},
         components::Collider3dSource,
@@ -665,7 +665,7 @@ fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when
 fn game_camera_blocks_asset_placement_drop_preview_and_picking() {
     use nara_core::vfs::VfsPath;
     use nara_editor_core::EditorCommand;
-    use nara_editor_viewport::{
+    use nara_editor_core::{
         viewport::Preview3dViewMode,
         viewport3d::{PlacementPreview3D, PlacementSurface3D},
     };

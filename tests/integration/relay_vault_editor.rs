@@ -29,9 +29,8 @@ use nara_test_support::nara_cook::{
     delivery::cook_project, process::ProjectTrust, schema::scene_schemas,
 };
 use nara_test_support::nara_editor_core::{
-    EditorCommand, EditorProject, EditorRegistry, EditorSession,
+    EditorCommand, EditorProject, EditorRegistry, EditorSession, play::flatten_snapshot,
 };
-use nara_test_support::nara_editor_play::play::flatten_snapshot;
 use nara_test_support::nara_manifest::EditorPlayMode;
 
 type TestResult<T> = Result<T, Box<dyn Error>>;

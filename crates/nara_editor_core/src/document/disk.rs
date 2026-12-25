@@ -7,11 +7,11 @@ use std::{
 
 use nara_scene::authoring::document_digest;
 
+use super::lock::{
+    self as document_lock, DocumentLockError, DocumentLockSet, document_name, document_parent,
+};
 pub(super) use nara_core::fs::FileIdentity;
 use nara_core::fs::open_nofollow_options as open_options;
-use nara_editor_animation::document_lock::{
-    self, DocumentLockError, DocumentLockSet, document_name, document_parent,
-};
 
 pub(super) const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 

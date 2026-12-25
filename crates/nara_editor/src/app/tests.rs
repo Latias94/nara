@@ -6,7 +6,7 @@ use std::{
 use fret_core::{KeyStroke, PointerButton, PointerId, layout::ViewportMetrics};
 use nara_core::{EntityUuid, Vec2, vfs::VfsPath};
 use nara_editor_core::EditorDocument;
-use nara_editor_viewport::viewport::{TileBrushMode, selected_tilemap};
+use nara_editor_core::viewport::{TileBrushMode, selected_tilemap};
 use nara_scene::spatial::Transform;
 
 use super::*;
@@ -306,7 +306,7 @@ fn game_camera_toolbar_toggle_and_command_palette_round_trip() {
         let mut editor = Workbench::new(project.path());
         assert_eq!(
             editor.app.viewport.view_mode_3d(),
-            nara_editor_viewport::viewport::Preview3dViewMode::Studio
+            nara_editor_core::viewport::Preview3dViewMode::Studio
         );
         assert_eq!(
             get_str(&editor.scene.store, "nara.scene.view_mode"),
@@ -336,7 +336,7 @@ fn game_camera_toolbar_toggle_and_command_palette_round_trip() {
         editor.click("game-camera-toggle");
         assert_eq!(
             editor.app.viewport.view_mode_3d(),
-            nara_editor_viewport::viewport::Preview3dViewMode::GameCamera
+            nara_editor_core::viewport::Preview3dViewMode::GameCamera
         );
         assert_eq!(
             get_str(&editor.scene.store, "nara.scene.view_mode"),
@@ -348,7 +348,7 @@ fn game_camera_toolbar_toggle_and_command_palette_round_trip() {
         editor.command(CMD_GAME_CAMERA);
         assert_eq!(
             editor.app.viewport.view_mode_3d(),
-            nara_editor_viewport::viewport::Preview3dViewMode::Studio
+            nara_editor_core::viewport::Preview3dViewMode::Studio
         );
         assert_eq!(
             get_str(&editor.scene.store, "nara.scene.view_mode"),
@@ -691,7 +691,7 @@ fn capture_tile_brush(
     let ws = app.workspace.as_mut().unwrap();
     let document = ws.active_tab().id;
     app.viewport.brush.mode = TileBrushMode::Paint;
-    let mut stroke = nara_editor_viewport::viewport::TileStroke::begin(
+    let mut stroke = nara_editor_core::viewport::TileStroke::begin(
         &mut ws.documents,
         document,
         app.viewport.brush,

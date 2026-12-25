@@ -6,7 +6,7 @@ use nara_editor::{
     workspace::Workspace,
 };
 use nara_editor_core::{EditorSession, ToolMode};
-use nara_editor_viewport::{
+use nara_editor_core::{
     viewport::{PanelSize, WorldPoint, selected_tilemap},
     viewport3d::{ViewportCamera3D, ViewportProjection3D},
 };
@@ -406,7 +406,7 @@ fn tile_brush_captures_primary_and_secondary_and_rolls_back_focus_loss() {
 }
 
 use fret_core::InputResponse;
-use nara_editor_viewport::viewport::ViewportCamera2D;
+use nara_editor_core::viewport::ViewportCamera2D;
 fn present(viewport: &mut EditorViewport, ws: &Workspace, origin: Vec2) {
     let layout = ViewportLayout {
         origin,
@@ -906,7 +906,7 @@ fn orbit_fly_and_projection_and_gizmo_space_respect_capture() {
         assert!(pane.viewport.toggle_space());
         assert_eq!(
             pane.viewport.gizmo_3d(ws.session()).unwrap().space(),
-            nara_editor_viewport::viewport3d::GizmoSpace::Local
+            nara_editor_core::viewport3d::GizmoSpace::Local
         );
         assert!(pane.viewport.toggle_projection());
         assert!(matches!(
