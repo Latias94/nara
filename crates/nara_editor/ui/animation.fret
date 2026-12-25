@@ -39,6 +39,10 @@ export component AnimationPane() {
                     fill viewport {
                         scroll_view(w: 100%, h: 100%, axis: .x, overscroll: .contain, a11y_label: "Timeline tools") {
                             row(w: clamp(100%, .fit, .unbounded), h: .fill, align_y: .center, pad_x: 8dp, gap: 4dp) {
+                                TransportButton(command: "cancel", caption: "Stop", label: "End scene preview")
+                                if !anim_ready {
+                                    TransportButton(command: "clip", caption: "Clip", label: "Select next flipbook clip")
+                                }
                                 TransportButton(command: "pan_left", caption: "‹", label: "Pan earlier")
                                 TransportButton(command: "pan_right", caption: "›", label: "Pan later")
                                 if anim_ready {
@@ -56,7 +60,6 @@ export component AnimationPane() {
                                     TransportButton(command: "move", caption: "Move", label: "Move key to time", enabled: timeline_single && anim_editable)
                                     text_input(key: "timeline-value", skin: SmallInputSkin, w: clamp(110dp, 1fr, 200dp), disabled: !anim_editable, placeholder: "Value or x, y, …", value <=> anim_value_input using .change, a11y_label: "Key value, comma separated")
                                     TransportButton(command: "value", caption: "Apply", label: "Apply key value", enabled: timeline_single && anim_editable)
-                                    TransportButton(command: "cancel", caption: "Stop", label: "End scene preview")
                                 }
                                 Divider()
                                 TransportButton(command: "cycle", caption: "Easing", label: "Cycle interpolation", enabled: timeline_cycle)

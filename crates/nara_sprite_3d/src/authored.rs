@@ -9,18 +9,11 @@ use nara_asset::{
 };
 use nara_core::{EntityUuid, Vec2};
 use nara_ecs::{
-    Commands, Component, DetectChanges, Entity, Has, IntoScheduleConfigs, Or, Query, Ref, Res,
-    ResMut, With, World,
+    Commands, Component, DetectChanges, Entity, EntityWorldMut, IntoScheduleConfigs, Or, Query,
+    Ref, Res, ResMut, With, World,
 };
-use nara_scene::{
-    SceneUpdateSet,
-    components::{SceneAssetLinks, SpriteAnimatorSource},
-    spatial::SpatialTaskSet,
-};
-use nara_sprite_anim::{
-    SpriteAnimationSet, SpriteAnimator, SpriteFrameState, TextureRegion,
-    validate_sprite_animation_clip,
-};
+use nara_scene::{SceneUpdateSet, components::SceneAssetLinks, spatial::SpatialTaskSet};
+use nara_sprite_anim::{SpriteAnimationSet, TextureRegion, validate_sprite_animation_clip};
 use std::sync::{Arc, OnceLock};
 
 pub use nara_scene::components::{
@@ -146,12 +139,20 @@ impl From<&Sprite3dSource> for Sprite3d {
     }
 }
 
-#[derive(Component, Clone, Copy, PartialEq)]
+#[derive(Component)]
 struct HydratedSprite3d {
     owns_sprite: bool,
-    owns_animator: bool,
-    owns_frame: bool,
-    sibling: bool,
+    generation: u64,
+}
+
+// Replacing the component through ECS insertion transfers ownership to the caller.
+pub(super) fn discard_sprite(
+    mut world: nara_ecs::bevy_ecs::world::DeferredWorld<'_>,
+    context: nara_ecs::bevy_ecs::lifecycle::HookContext,
+) {
+    if let Some(mut state) = world.get_mut::<HydratedSprite3d>(context.entity) {
+        state.owns_sprite = false;
+    }
 }
 
 type Sources<'w, 's> = Query<
@@ -160,74 +161,71 @@ type Sources<'w, 's> = Query<
     (
         Entity,
         Option<Ref<'static, Sprite3dSource>>,
-        Option<&'static HydratedSprite3d>,
-        Has<Sprite3d>,
-        Has<SpriteAnimatorSource>,
-        Has<SpriteFrameState>,
-        Option<&'static SpriteAnimator>,
+        Option<&'static mut HydratedSprite3d>,
+        Option<&'static mut Sprite3d>,
     ),
     Or<(With<Sprite3dSource>, With<HydratedSprite3d>)>,
 >;
 
 fn hydrate_sprite3d_sources(
     mut commands: Commands,
-    sources: Sources,
+    mut sources: Sources,
     mut server: ResMut<AssetServer>,
     states: Res<AssetStates>,
-    sets: Option<Res<Assets<SpriteAnimationSet>>>,
+    images: Option<Res<Assets<ImageAsset>>>,
 ) {
-    for (entity, source, previous, has_sprite, sibling, has_frame, animator) in &sources {
-        let mut object = commands.entity(entity);
+    let generation = server.runtime_source_generation();
+    for (entity, source, mut previous, sprite) in &mut sources {
         let Some(source) = source else {
-            if let Some(previous) = previous {
-                if previous.owns_sprite {
-                    object.remove::<Sprite3d>();
-                }
-                if previous.owns_animator {
-                    object.remove::<SpriteAnimator>();
-                    if previous.owns_frame {
-                        object.remove::<SpriteFrameState>();
+            commands
+                .entity(entity)
+                .queue_silenced(|mut entity: EntityWorldMut| {
+                    if !entity.contains::<Sprite3dSource>()
+                        && entity
+                            .take::<HydratedSprite3d>()
+                            .is_some_and(|state| state.owns_sprite)
+                    {
+                        entity.remove::<Sprite3d>();
                     }
-                }
-                object.remove::<HydratedSprite3d>();
-            }
+                });
             continue;
         };
-        let owns_sprite = !has_sprite || previous.is_some_and(|p| p.owns_sprite);
-        if owns_sprite && (!has_sprite || source.is_changed()) {
-            object.insert(Sprite3d::from(&*source));
-        }
-        // SpriteAnimation runs next. Release our animator before the sibling creates its own,
-        // and replace a departing sibling's generated animator before its deferred cleanup.
-        let owned = previous.is_some_and(|p| p.owns_animator);
-        let mut owns_animator = false;
-        if !sibling
-            && (animator.is_none() || owned || previous.is_some_and(|p| p.sibling))
-            && let (Some(id), Some(clip)) = (source.flipbook, source.resolved_flipbook_clip())
-            && let Some(sets) = sets.as_deref()
-            && let Ok(handle) =
-                server.get_or_load_product(AssetProductRef::primary(id), Some(sets), Some(&states))
-            && sets.get(handle).is_some_and(|set| set.get(clip).is_some())
-        {
-            owns_animator = true;
-            if !owned || animator.is_none_or(|a| a.set() != handle || a.clip() != clip) {
-                object.insert(SpriteAnimator::new(handle, clip));
+        let owns_sprite = sprite.is_none() || previous.as_ref().is_some_and(|p| p.owns_sprite);
+        if owns_sprite {
+            let remounted = previous
+                .as_ref()
+                .is_some_and(|p| p.generation != generation);
+            for reference in [source.image, source.normal_map].into_iter().flatten() {
+                let _ = nara_asset::AssetResolver::<ImageAsset>::request_from(
+                    &AssetSlot::Product(reference),
+                    &mut server,
+                    Some(&states),
+                    images.as_deref(),
+                    remounted,
+                );
             }
-        } else if owned {
-            object.remove::<SpriteAnimator>();
-            if previous.is_some_and(|p| p.owns_frame) {
-                object.remove::<SpriteFrameState>();
+            if let Some(mut sprite) = sprite {
+                if source.is_changed() {
+                    *sprite = Sprite3d::from(&*source);
+                }
+            } else {
+                commands
+                    .entity(entity)
+                    .insert_if_new(Sprite3d::from(&*source));
             }
         }
-        let next = HydratedSprite3d {
-            owns_sprite,
-            owns_animator,
-            owns_frame: owns_animator
-                && (!has_frame || previous.is_some_and(|p| p.owns_frame || p.sibling)),
-            sibling,
-        };
-        if previous != Some(&next) {
-            object.insert(next);
+        if let Some(state) = previous.as_mut() {
+            if state.owns_sprite != owns_sprite || state.generation != generation {
+                **state = HydratedSprite3d {
+                    owns_sprite,
+                    generation,
+                };
+            }
+        } else {
+            commands.entity(entity).insert(HydratedSprite3d {
+                owns_sprite,
+                generation,
+            });
         }
     }
 }

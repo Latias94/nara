@@ -71,11 +71,11 @@ impl Thumbnails {
         let mut atlases = HashMap::new();
         // Flipbooks store UVs. The paired sprite on the same entity owns the atlas.
         for row in &ws.session().preview_scene().entities {
-            let animator = row
-                .typed::<SpriteAnimatorSource>()
-                .ok()
-                .flatten()
-                .map(|a| a.set);
+            let animator = row.typed::<SpriteAnimatorSource>().ok().flatten();
+            let spatial = row.typed::<Sprite3dSource>().ok().flatten();
+            let binding =
+                nara_sprite_anim::effective_flipbook_binding(animator.as_ref(), spatial.as_ref())
+                    .map(|(set, _)| set);
             let mut pair = |set: Option<AssetId>, image: Option<AssetId>| {
                 if let Some(set) = set
                     && let Some(path) = image.and_then(|id| ws.project.asset_hint(id))
@@ -85,15 +85,14 @@ impl Thumbnails {
                 }
             };
             if let Ok(Some(sprite)) = row.typed::<SpriteSource>() {
-                pair(animator, sprite.image);
+                pair(binding, sprite.image);
             }
-            if let Ok(Some(sprite)) = row.typed::<Sprite3dSource>() {
+            if let Some(sprite) = spatial {
                 let image = sprite
                     .image
                     .filter(|key| key.is_primary())
                     .map(|key| key.source_id());
-                pair(sprite.flipbook, image);
-                pair(animator, image);
+                pair(binding, image);
             }
         }
         let changed = self.atlases != atlases;
@@ -530,4 +529,44 @@ mod recovery_tests {
         state.cancel();
         assert_eq!(state.retries, 0);
     }
+}
+
+#[test]
+fn atlas_pairing_ignores_an_inline_set_shadowed_by_a_sibling() {
+    use nara_editor_core::EditorCommand;
+    let (_copy, mut ws) = crate::workspace::fixture();
+    let id = ws.create(nara_core::Vec2::ZERO, None, None).unwrap();
+    let image = ws
+        .session()
+        .preview_scene()
+        .entities
+        .iter()
+        .find_map(|row| row.typed::<SpriteSource>().ok()??.image)
+        .unwrap();
+    let hidden: AssetId = "0193a100-1111-7000-8000-000000000011".parse().unwrap();
+    let visible: AssetId = "0193a100-1111-7000-8000-000000000012".parse().unwrap();
+    let mut row = nara_scene::authoring::SceneEntity::new(id, "Card");
+    row.set(&Sprite3dSource {
+        image: Some(nara_asset::AssetProductRef::primary(image)),
+        flipbook: Some(hidden),
+        flipbook_clip: Some("idle".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    row.set(&SpriteAnimatorSource {
+        set: visible,
+        clip: "walk".into(),
+    })
+    .unwrap();
+    for (component, value) in row.components {
+        assert!(ws.apply(EditorCommand::SetComponent {
+            entities: vec![id],
+            component,
+            value
+        }));
+    }
+    let mut thumbnails = Thumbnails::default();
+    thumbnails.sync_atlases(&ws);
+    assert!(thumbnails.atlases.contains_key(&visible));
+    assert!(!thumbnails.atlases.contains_key(&hidden));
 }

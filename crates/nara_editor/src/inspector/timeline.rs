@@ -4,6 +4,7 @@ use nara_editor_core::{
     AnimationTimelineCommand as Cmd, FlipbookCommand,
     animation_timeline::{Easing, FrameGrid, KeySelectionEdit, TimelineView, tick},
 };
+use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct Transport {
@@ -23,10 +24,63 @@ pub(super) struct Transport {
     source: Option<nara_core::vfs::VfsPath>,
     duration: f64,
     selected: Option<usize>,
-    frames: Vec<u64>,
+    frames: Vec<Duration>,
+    clip_name: Option<String>,
+    elapsed: Duration,
+    sampled_frame: usize,
+    scan: u64,
+}
+
+impl super::flipbook::FlipbookInspector {
+    pub(super) fn cycle_clip(&mut self) -> anyhow::Result<()> {
+        let Some(editor) = &mut self.editor else {
+            return Ok(());
+        };
+        let next = {
+            let set = editor.animation_set();
+            let mut names = set.clips().map(|(name, _)| name);
+            let current = editor.selected_clip_name();
+            names.find(|name| Some(*name) == current);
+            names
+                .next()
+                .or_else(|| set.clips().next().map(|(name, _)| name))
+                .map(str::to_owned)
+        };
+        if let Some(name) = next {
+            editor.apply(FlipbookCommand::SelectClip(name))?;
+            self.refresh = true;
+        }
+        Ok(())
+    }
 }
 
 impl Transport {
+    fn seek_frame(&mut self, time: Duration) {
+        self.elapsed = time;
+        self.sampled_frame = self
+            .frames
+            .partition_point(|start| *start <= time)
+            .saturating_sub(1);
+        self.cursor = time.as_secs_f64() * 1000.;
+    }
+
+    fn advance_flipbook(&mut self, clip: &nara_sprite_anim::Clip, delta: Duration) {
+        self.elapsed = self.elapsed.saturating_add(delta);
+        if !self.looping && self.elapsed >= clip.period() {
+            self.playing = false;
+            self.elapsed = clip.period().saturating_sub(Duration::from_nanos(1));
+        } else if self.looping && clip.mode() == nara_sprite_anim::PlaybackMode::Once {
+            self.elapsed =
+                Duration::from_nanos((self.elapsed.as_nanos() % clip.duration().as_nanos()) as u64);
+        }
+        self.sample_flipbook(clip);
+    }
+
+    fn sample_flipbook(&mut self, clip: &nara_sprite_anim::Clip) {
+        self.sampled_frame = clip.sample(self.elapsed).index;
+        self.cursor = clip.forward_time(self.elapsed).as_secs_f64() * 1000.;
+    }
+
     fn advance(&mut self, seconds: f32) {
         if !self.playing {
             return;
@@ -77,12 +131,10 @@ impl Transport {
         if self.frames.is_empty() {
             (self.cursor * f64::from(self.grid.fps().unwrap_or(60)) / 1000.).round() as usize
         } else {
-            self.frames
-                .partition_point(|t| *t <= self.cursor as u64)
-                .saturating_sub(1)
+            self.sampled_frame
         }
     }
-    fn flipbook_step(&self, forward: bool) -> u64 {
+    fn flipbook_step(&self, forward: bool) -> Duration {
         let frame = if forward {
             self.frame() + 1
         } else {
@@ -91,7 +143,7 @@ impl Transport {
         self.frames
             .get(frame)
             .copied()
-            .unwrap_or(self.duration as u64)
+            .unwrap_or_else(|| self.frames.last().copied().unwrap_or_default())
     }
     fn publish_clock(&self, store: &mut DataStore) {
         set_bool(store, "nara.timeline.playing", self.playing);
@@ -254,12 +306,7 @@ impl InspectorPanel {
             return None;
         }
         let clip = self.flipbook.editor.as_ref()?.selected_clip()?;
-        // The timeline cursor already reflects the return leg and can sit at the exact end.
-        let time = std::time::Duration::from_secs_f64(self.transport.cursor / 1000.).min(
-            clip.duration()
-                .saturating_sub(std::time::Duration::from_nanos(1)),
-        );
-        Some((self.transport.binding?, clip, time))
+        Some((self.transport.binding?, clip, self.transport.elapsed))
     }
 
     pub(crate) fn timeline_playing(&self) -> bool {
@@ -273,7 +320,17 @@ impl InspectorPanel {
         force: bool,
     ) {
         if self.transport.playing && self.transport.source == ws.selected_asset {
-            self.transport.advance(delta);
+            if let Some(clip) = self
+                .flipbook
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.selected_clip())
+            {
+                self.transport
+                    .advance_flipbook(clip, Duration::try_from_secs_f32(delta).unwrap_or_default());
+            } else {
+                self.transport.advance(delta);
+            }
             if let Some(editor) = &mut self.animation.editor {
                 let _ = editor.apply(Cmd::SetPlayhead(std::time::Duration::from_secs_f64(
                     self.transport.cursor / 1000.,
@@ -387,11 +444,9 @@ impl InspectorPanel {
             if !patch_lanes {
                 lanes.extend(projection.into_iter().map(ProjectedLane::into_value));
             }
-        } else if let Some(editor) = &self.flipbook.editor
-            && let Some(clip) = editor.selected_clip_name()
-        {
+        } else if let Some(editor) = &mut self.flipbook.editor {
             let active = ws.session().selection().active();
-            t.binding = ws
+            let binding = ws
                 .selected_asset
                 .as_ref()
                 .and_then(|path| ws.project.asset_reference(path))
@@ -404,15 +459,38 @@ impl InspectorPanel {
                             use nara_scene::components::{Sprite3dSource, SpriteAnimatorSource};
                             let sprite = row.typed::<Sprite3dSource>().ok().flatten();
                             let animator = row.typed::<SpriteAnimatorSource>().ok().flatten();
-                            let matches = animator.as_ref().is_some_and(|a| a.set == asset.id)
-                                || sprite
-                                    .as_ref()
-                                    .is_some_and(|s| s.flipbook == Some(asset.id));
-                            matches.then_some((row.id, sprite.is_some()))
+                            let (set, clip) = nara_sprite_anim::effective_flipbook_binding(
+                                animator.as_ref(),
+                                sprite.as_ref(),
+                            )?;
+                            (set == asset.id).then(|| (row.id, sprite.is_some(), clip.to_owned()))
                         })
-                        .max_by_key(|(id, spatial)| (*spatial, Some(*id) == active))
-                        .map(|(id, _)| id)
+                        .max_by_key(|(id, spatial, _)| (*spatial, Some(*id) == active))
                 });
+            t.binding = binding.as_ref().map(|b| b.0);
+            let preferred = if t.clip_name.is_none() {
+                binding.map(|b| b.2)
+            } else if t.scan != ws.asset_scan_revision && !editor.is_dirty() {
+                t.clip_name.clone()
+            } else {
+                None
+            };
+            t.scan = ws.asset_scan_revision;
+            if let Some(preferred) = preferred
+                && editor.animation_set().get(&preferred).is_some()
+                && editor.selected_clip_name() != Some(preferred.as_str())
+            {
+                let _ = editor.apply(FlipbookCommand::SelectClip(preferred));
+                self.flipbook.refresh = true;
+            }
+            let Some(clip) = editor.selected_clip_name() else {
+                return;
+            };
+            if t.clip_name.as_deref() != Some(clip) {
+                t.clip_name = Some(clip.to_owned());
+                t.seek_frame(Duration::ZERO);
+                t.flipbook_mode = None;
+            }
             let mode = editor.selected_clip().map(nara_sprite_anim::Clip::mode);
             if t.flipbook_mode != mode {
                 t.flipbook_mode = mode;
@@ -421,25 +499,26 @@ impl InspectorPanel {
             }
             t.ping_pong = mode == Some(nara_sprite_anim::PlaybackMode::PingPong);
             name = clip.to_owned();
-            t.duration = editor.clip_duration_ms(clip).unwrap_or_default() as f64;
-            t.cursor = t.cursor.min(t.duration);
-            t.frames = editor
-                .frame_timings(clip)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|f| f.start_ms)
-                .collect();
+            let animation = editor.selected_clip().expect("selected flipbook clip");
+            t.duration = animation.duration().as_secs_f64() * 1000.;
+            let mut start = Duration::ZERO;
+            for frame in animation.frames() {
+                t.frames.push(start);
+                start += frame.duration();
+            }
+            t.sample_flipbook(animation);
             let mut diamonds = Vec::new();
-            for (i, &ms) in t.frames.iter().enumerate() {
+            for (i, &time) in t.frames.iter().enumerate() {
+                let ms = time.as_secs_f64() * 1000.;
                 let selected = i == t.frame();
                 if selected {
                     t.selected = Some(i);
                     add = true;
                     summary = format!("Step · Frame {i} · {ms} ms");
                 }
-                let x = t.x(ms as f64);
+                let x = t.x(ms);
                 if (0.0..=t.width()).contains(&x) {
-                    diamonds.push(diamond(0, i as u64, x, selected, ms as f64));
+                    diamonds.push(diamond(0, i as u64, x, selected, ms));
                 }
             }
             lanes.push(lane(0, "Sprite frames".into(), true, diamonds));
@@ -542,7 +621,15 @@ impl InspectorPanel {
         }
         match action {
             "play" if !t.playing => {
-                if t.cursor >= t.duration && !t.ping_pong {
+                if let Some(clip) = self
+                    .flipbook
+                    .editor
+                    .as_ref()
+                    .and_then(|editor| editor.selected_clip())
+                    && t.elapsed >= clip.period().saturating_sub(Duration::from_nanos(1))
+                {
+                    t.seek_frame(Duration::ZERO);
+                } else if t.cursor >= t.duration && !t.ping_pong {
                     t.cursor = 0.;
                 }
                 t.playing = t.duration > 0.;
@@ -692,7 +779,10 @@ impl InspectorPanel {
             self.edit_animation(command, payload.as_deref(), store, ws);
         } else if let Some(editor) = &mut self.flipbook.editor {
             let mut seek = match action {
-                "play" => Some(t.cursor.round() as u64),
+                "clip" => {
+                    self.flipbook.cycle_clip()?;
+                    return Ok(());
+                }
                 "prev" | "next" => Some(t.flipbook_step(action == "next")),
                 _ => None,
             };
@@ -701,8 +791,8 @@ impl InspectorPanel {
             {
                 seek = t.frames.get(key.parse::<usize>()?).copied();
             }
-            if let Some(ms) = seek {
-                t.cursor = ms as f64;
+            if let Some(time) = seek {
+                t.seek_frame(time);
                 return Ok(());
             }
             if matches!(action, "add" | "remove") {
@@ -1060,4 +1150,100 @@ fn timeline_selection_survives_solo_zoom_snap_and_history() {
     assert_eq!(panel.animation.editor.as_ref().unwrap().clip(), &original);
     panel.timeline_command("redo", &mut store, &mut ws);
     assert_eq!(panel.animation.editor.as_ref().unwrap().clip(), &moved);
+}
+
+#[test]
+fn effective_clip_opens_first_and_manual_cycle_survives_sync_and_stop() {
+    use nara_scene::components::{Sprite3dSource, SpriteAnimatorSource};
+    let (_tmp, mut ws) = crate::workspace::fixture();
+    let path = VfsPath::new("courier.flipbook.ron").unwrap();
+    let set = ws.project.asset_reference(&path).unwrap().id;
+    let actor = ws.create(nara_core::Vec2::ZERO, None, None).unwrap();
+    let mut row = nara_scene::authoring::SceneEntity::new(actor, "Actor");
+    row.set(&Sprite3dSource {
+        flipbook: Some(set),
+        flipbook_clip: Some("idle".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    row.set(&SpriteAnimatorSource {
+        set,
+        clip: "thrust".into(),
+    })
+    .unwrap();
+    for (component, value) in row.components {
+        assert!(ws.apply(EditorCommand::SetComponent {
+            entities: vec![actor],
+            component,
+            value
+        }));
+    }
+    ws.select([actor]);
+    ws.selected_asset = Some(path);
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed_timeline(&mut store);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    assert_eq!(
+        panel.flipbook.editor.as_ref().unwrap().selected_clip_name(),
+        Some("thrust")
+    );
+    for expected in ["idle", "thrust", "idle"] {
+        panel.timeline_command("clip", &mut store, &mut ws);
+        panel.sync_timeline(&mut store, &ws, 0., true);
+        assert_eq!(
+            panel.flipbook.editor.as_ref().unwrap().selected_clip_name(),
+            Some(expected)
+        );
+        assert_eq!(panel.flipbook_preview(&ws).unwrap().0, actor);
+    }
+    panel.timeline_command("add", &mut store, &mut ws);
+    panel.timeline_command("cancel", &mut store, &mut ws);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    assert!(panel.flipbook_preview(&ws).is_none());
+    assert!(panel.flipbook.dirty());
+}
+
+#[test]
+fn fractional_frame_navigation_and_ping_pong_match_runtime_samples() {
+    use nara_sprite_anim::{Clip, Frame, PlaybackMode, SpriteAnimationSet, TextureRegion};
+    let (_tmp, mut ws) = crate::workspace::fixture();
+    let path = VfsPath::new("courier.flipbook.ron").unwrap();
+    let times = [300_000, 16_666_667, 16_666_667, 500_000].map(Duration::from_nanos);
+    let clip = Clip::new(
+        PlaybackMode::PingPong,
+        times.map(|d| Frame::new(TextureRegion::FULL, d).unwrap()),
+    )
+    .unwrap();
+    let set = SpriteAnimationSet::new([("idle".into(), clip.clone())]).unwrap();
+    std::fs::write(
+        ws.project.asset_directory().join(path.as_str()),
+        set.to_ron().unwrap(),
+    )
+    .unwrap();
+    ws.selected_asset = Some(path);
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed_timeline(&mut store);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    for (action, i) in [
+        ("next", 1),
+        ("next", 2),
+        ("prev", 1),
+        ("0:3", 3),
+        ("0:0", 0),
+    ] {
+        panel.timeline_command(action, &mut store, &mut ws);
+        panel.sync_timeline(&mut store, &ws, 0., true);
+        let (_, _, time) = panel.flipbook_preview(&ws).unwrap();
+        assert_eq!(time, times[..i].iter().sum::<Duration>());
+        assert_eq!(clip.sample(time).index, i);
+    }
+    panel.timeline_command("play", &mut store, &mut ws);
+    for step in [clip.duration(), times[2], times[1]] {
+        panel.transport.advance_flipbook(&clip, step);
+        let (_, _, time) = panel.flipbook_preview(&ws).unwrap();
+        assert_eq!(panel.transport.frame(), clip.sample(time).index);
+    }
+    assert_eq!(panel.transport.frame(), 0);
 }

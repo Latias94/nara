@@ -411,26 +411,24 @@ impl ShadedScene {
             return;
         };
         object.insert(Sprite3d::from(source));
-        let binding = row
-            .sprite_animator
-            .as_ref()
-            .map(|a| (a.set, a.clip.as_str()))
-            .or_else(|| Some((source.flipbook?, source.resolved_flipbook_clip()?)));
+        let binding = nara_sprite_anim::effective_flipbook_binding(
+            row.sprite_animator.as_ref(),
+            Some(source),
+        );
         if let Some((id, clip)) = binding
-            && self
-                .flipbooks
-                .get(&id)
-                .is_some_and(|set| set.get(clip).is_some())
+            && let Some(animation) = self.flipbooks.get(&id).and_then(|set| set.get(clip))
             && let Some(handle) = object
                 .world()
                 .resource::<AssetServer>()
                 .get_product_handle(AssetProductRef::primary(id))
         {
             self.animated.insert(row.id, entity);
-            if object
-                .get::<SpriteAnimator>()
-                .is_none_or(|a| a.set() != handle || a.clip() != clip)
-            {
+            if object.get::<SpriteAnimator>().is_none_or(|a| {
+                a.set() != handle
+                    || a.clip() != clip
+                    || (a.is_completed()
+                        && animation.mode() != nara_sprite_anim::PlaybackMode::Once)
+            }) {
                 object.insert(SpriteAnimator::new(handle, clip));
             }
         } else {

@@ -11,11 +11,14 @@ use nara_ecs::{
 };
 use nara_scene::{
     SceneUpdateSet,
-    components::{SceneAssetLinks, SpriteAnimatorSource},
+    components::{SceneAssetLinks, Sprite3dSource, SpriteAnimatorSource},
     register_scene_dependency_kinds, register_scene_dependency_validator,
 };
 
-use super::{SpriteAnimationSet, SpriteAnimator, validate_sprite_animation_clip};
+use super::{
+    AnimatorOrigin, AnimatorSourceToken, SpriteAnimationSet, SpriteAnimator, SpriteFrameState,
+    validate_sprite_animation_clip,
+};
 
 /// Hydrates authored sprite animators and samples their regions in `TaskUpdate`.
 /// Runs after asset publication, and scene switches.
@@ -59,6 +62,50 @@ struct AnimatorRequest {
     source_generation: u64,
     handle: Option<Handle<SpriteAnimationSet>>,
     applied_clip: Option<String>,
+    token: AnimatorSourceToken,
+    previous_frame: Option<SpriteFrameState>,
+    sibling: bool,
+}
+
+/// A standalone animator overrides the inline 3D binding, including its clip.
+pub fn effective_flipbook_binding<'a>(
+    sibling: Option<&'a SpriteAnimatorSource>,
+    sprite: Option<&'a Sprite3dSource>,
+) -> Option<(AssetId, &'a str)> {
+    if let Some(source) = sibling {
+        return Some((source.set, &source.clip));
+    }
+    let sprite = sprite?;
+    Some((sprite.flipbook?, sprite.resolved_flipbook_clip()?))
+}
+
+/// Release an animator generated for one authored source. The current animator and its token
+/// are checked before any component is removed, so a procedural replacement survives source
+/// removal. A saved frame is restored, a generated frame is removed, and the projection reset
+/// hook always runs for an owned release.
+fn release_source_animator(entity: &mut EntityWorldMut<'_>) {
+    let Some(request) = entity.take::<AnimatorRequest>() else {
+        return;
+    };
+    if !entity
+        .get::<SpriteAnimator>()
+        .is_some_and(|animator| animator.origin() == AnimatorOrigin::Authored(request.token))
+    {
+        return;
+    }
+    entity.remove::<SpriteAnimator>();
+    if let Some(saved) = request.previous_frame {
+        entity.insert(saved);
+    } else {
+        entity.remove::<SpriteFrameState>();
+    }
+    if let Some(reset) = entity
+        .world()
+        .get_resource::<super::SpriteProjectionHooks>()
+        .map(|hooks| hooks.reset)
+    {
+        reset(entity);
+    }
 }
 
 type AnimatorSources<'w, 's> = Query<
@@ -67,10 +114,16 @@ type AnimatorSources<'w, 's> = Query<
     (
         Entity,
         Option<&'static SpriteAnimatorSource>,
+        Option<&'static Sprite3dSource>,
+        Option<&'static SpriteFrameState>,
         Option<&'static mut SpriteAnimator>,
         Option<&'static mut AnimatorRequest>,
     ),
-    Or<(With<SpriteAnimatorSource>, With<AnimatorRequest>)>,
+    Or<(
+        With<SpriteAnimatorSource>,
+        With<Sprite3dSource>,
+        With<AnimatorRequest>,
+    )>,
 >;
 
 fn hydrate_animators(
@@ -81,34 +134,31 @@ fn hydrate_animators(
     assets: Res<Assets<SpriteAnimationSet>>,
 ) {
     let source_generation = server.runtime_source_generation();
-    for (entity, source, mut animator, mut cached) in &mut sources {
-        let Some(source) = source else {
-            commands
-                .entity(entity)
-                .queue_silenced(|mut entity: EntityWorldMut| {
-                    if entity.contains::<SpriteAnimatorSource>() {
-                        return;
-                    }
-                    if entity
-                        .get::<SpriteAnimator>()
-                        .is_some_and(|animator| animator.generated_by_source)
-                    {
-                        entity.remove::<(SpriteAnimator, super::SpriteFrameState)>();
-                        if let Some(reset) = entity
-                            .world()
-                            .get_resource::<super::SpriteProjectionHooks>()
-                            .map(|hooks| hooks.reset)
-                        {
-                            reset(&mut entity);
+    for (entity, sibling, sprite, frame, mut animator, mut cached) in &mut sources {
+        let Some((id, clip)) = effective_flipbook_binding(sibling, sprite) else {
+            if cached.is_some() {
+                commands
+                    .entity(entity)
+                    .queue_silenced(|mut entity: EntityWorldMut| {
+                        if effective_flipbook_binding(entity.get(), entity.get()).is_none() {
+                            release_source_animator(&mut entity);
                         }
-                    }
-                    entity.remove::<AnimatorRequest>();
-                });
+                    });
+            }
             continue;
         };
-
+        let sibling = sibling.is_some();
+        if !sibling
+            && animator.as_ref().is_some_and(|animator| {
+                cached
+                    .as_ref()
+                    .is_none_or(|req| animator.origin() != AnimatorOrigin::Authored(req.token))
+            })
+        {
+            continue;
+        }
         let refresh = cached.as_deref().is_none_or(|request| {
-            request.id != source.set
+            request.id != id
                 || request.source_generation != source_generation
                 || request.handle.is_some_and(|handle| {
                     assets.get(handle).is_none()
@@ -118,17 +168,20 @@ fn hydrate_animators(
         let mut next = None;
         let request = cached.as_deref_mut().unwrap_or_else(|| {
             next.insert(AnimatorRequest {
-                id: source.set,
+                id,
                 source_generation,
                 handle: None,
                 applied_clip: None,
+                token: AnimatorSourceToken::fresh(),
+                previous_frame: None,
+                sibling,
             })
         });
         if refresh {
             // A remount changes where future loads read. Published sets keep their handles.
-            let handle = animation_set_handle(&server, source.set)
+            let handle = animation_set_handle(&server, id)
                 .filter(|&handle| assets.get(handle).is_some())
-                .or_else(|| match server.load_id(source.set) {
+                .or_else(|| match server.load_id(id) {
                     Ok(handle) => Some(handle),
                     Err(AssetError::MissingRuntimeSource) => None,
                     Err(error) => {
@@ -143,32 +196,33 @@ fn hydrate_animators(
                         None
                     }
                 });
-            if request.id != source.set || request.handle != handle {
+            if request.id != id || request.handle != handle {
                 request.applied_clip = None;
             }
-            request.id = source.set;
+            request.id = id;
             request.source_generation = source_generation;
             request.handle = handle;
         }
 
-        let mut generated = None;
+        if request.sibling != sibling {
+            request.sibling = sibling;
+            request.applied_clip = None;
+        }
         if let Some(handle) = request.handle
-            && (request.applied_clip.as_deref() != Some(source.clip.as_str()) || animator.is_none())
+            && (request.applied_clip.as_deref() != Some(clip) || animator.is_none())
             && assets
                 .get(handle)
-                .is_some_and(|set| set.get(&source.clip).is_some())
+                .is_some_and(|set| set.get(clip).is_some())
         {
             if let Some(animator) = animator.as_deref_mut() {
-                animator.apply_source(handle, &source.clip);
+                animator.apply_source(handle, clip);
             } else {
-                let mut animator = SpriteAnimator::new(handle, source.clip.as_str());
-                animator.generated_by_source = true;
-                generated = Some(animator);
+                let mut animator = SpriteAnimator::new(handle, clip);
+                animator.mark_authored(request.token);
+                request.previous_frame = frame.cloned();
+                commands.entity(entity).insert_if_new(animator);
             }
-            request.applied_clip = Some(source.clip.clone());
-        }
-        if let Some(animator) = generated {
-            commands.entity(entity).try_insert_if_new(animator);
+            request.applied_clip = Some(clip.to_owned());
         }
         if let Some(next) = next {
             commands.entity(entity).try_insert(next);

@@ -23,6 +23,8 @@ mod hydration;
 #[cfg(feature = "runtime")]
 mod loader;
 
+#[cfg(feature = "scene")]
+pub use animator::{AnimatorOrigin, AnimatorSourceToken};
 #[cfg(feature = "runtime")]
 pub use animator::{
     SPRITE_ANIMATION_PLUGIN_ID, SampledSpriteFrames, SpriteAnimationClock, SpriteAnimationEvent,
@@ -30,7 +32,7 @@ pub use animator::{
     SpriteFrameSampleSet, SpriteFrameState, SpriteProjectionHooks,
 };
 #[cfg(feature = "scene")]
-pub use hydration::SpriteAnimationHydrationSet;
+pub use hydration::{SpriteAnimationHydrationSet, effective_flipbook_binding};
 #[cfg(feature = "runtime")]
 pub use loader::{SpriteAnimationLoader, SpriteAnimationLoaderError};
 #[cfg(feature = "runtime")]

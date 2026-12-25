@@ -171,14 +171,19 @@ pub(super) fn pick_wide<'a>(
         [v.x, v.y, v.z] = xyz;
         v
     });
-    let (distance, entity, normal) = candidates
+    let (distance, entity, normal, _) = candidates
         .into_iter()
         .filter_map(|candidate| {
             if let Some(quad) = &candidate.sprite_quad {
                 let ray = Ray3d::new(origin.as_vec3(), direction.as_vec3())?;
                 let hit =
                     quad.intersect_ray(ray, limit.map_or(f32::MAX, |d| (d as f32).min(f32::MAX)))?;
-                return Some((f64::from(hit.distance), candidate.entity, hit.normal));
+                return Some((
+                    f64::from(hit.distance),
+                    candidate.entity,
+                    hit.normal,
+                    hit.sort_key,
+                ));
             }
             let world = candidate.world_from_local.as_daffine3();
             let local = world.matrix3.inverse();
@@ -213,9 +218,13 @@ pub(super) fn pick_wide<'a>(
                     .min_by(|a, b| a.0.total_cmp(&b.0))?,
             };
             let normal = (local.transpose() * normal).try_normalize()?.as_vec3();
-            Some((distance, candidate.entity, normal))
+            Some((distance, candidate.entity, normal, 0.0_f32))
         })
-        .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))?;
+        .min_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| b.3.total_cmp(&a.3))
+                .then_with(|| a.1.cmp(&b.1))
+        })?;
     if limit.is_some_and(|max| distance > max) {
         return None;
     }

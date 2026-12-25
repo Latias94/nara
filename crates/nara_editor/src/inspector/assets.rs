@@ -156,6 +156,11 @@ impl InspectorPanel {
             .current_selection(ws.session())
             .and_then(|s| s.rows(ws.session()))
             .ok_or(target::CHANGED)?;
+        if bound.target.key.component.as_str() == "nara.Sprite3dSource"
+            && bound.target.key.path.top_level_field() == Some("flipbook")
+        {
+            return flipbook_command(bound, path, ws, &rows);
+        }
         let Some(path) = path else {
             if !bound.optional() {
                 return Err(format!("{row} requires an asset"));
@@ -293,4 +298,206 @@ impl InspectorPanel {
             }
         }
     }
+}
+
+// Replace each complete record so validation never sees half of a binding. SetComponent
+// decomposes inherited records into field overrides inside the same undo transaction.
+fn flipbook_command(
+    bound: &BoundField,
+    path: Option<&VfsPath>,
+    ws: &Workspace,
+    rows: &[&nara_scene::authoring::SceneEntity],
+) -> Result<Option<EditorCommand>, String> {
+    let mut commands = Vec::new();
+    let binding = if let Some(path) = path {
+        let asset = ws
+            .project
+            .asset_reference(path)
+            .ok_or("Asset is missing from the project index")?;
+        if !bound.accepts(ws, asset.id) {
+            return Err(format!("Incompatible flipbook '{path}'"));
+        }
+        let importer = ws
+            .project
+            .asset_importer(asset.id)
+            .ok_or("Missing animation importer")?;
+        let source = nara_core::vfs::DirAssetSource::new(ws.project.asset_directory())
+            .map_err(|e| e.to_string())?;
+        let relative =
+            nara_asset::AssetSourcePath::new(path.as_str()).map_err(|e| e.to_string())?;
+        let set = nara_editor_viewport_wgpu::assets::read_flipbook(
+            &source, &relative, importer, asset.id,
+        )
+        .map_err(|e| e.to_string())?;
+        let id = asset.id;
+        commands.push(EditorCommand::DeclareAsset(asset));
+        Some((id, set))
+    } else {
+        None
+    };
+    let value = binding.as_ref().map_or(ComponentValue::Null, |(id, _)| {
+        ComponentValue::AssetReference(*id)
+    });
+    // Use the same stale-selection, field shape and capability checks as other asset fields.
+    bound.target.command(ws.session(), &bound.expected, value)?;
+    append_flipbook_edits(commands, rows, binding.as_ref())
+}
+
+fn append_flipbook_edits(
+    mut commands: Vec<EditorCommand>,
+    rows: &[&nara_scene::authoring::SceneEntity],
+    binding: Option<&(AssetId, nara_sprite_anim::SpriteAnimationSet)>,
+) -> Result<Option<EditorCommand>, String> {
+    use nara_scene::components::Sprite3dSource;
+    let component = ComponentTypeId::new(Sprite3dSource::COMPONENT_ID);
+    let declarations = commands.len();
+    for row in rows {
+        let mut sprite = row
+            .typed::<Sprite3dSource>()
+            .map_err(|e| e.to_string())?
+            .ok_or(target::CHANGED)?;
+        let (id, clip) = if let Some((id, set)) = binding {
+            let clip = sprite
+                .resolved_flipbook_clip()
+                .filter(|name| set.get(name).is_some())
+                .or_else(|| set.clips().next().map(|(name, _)| name))
+                .ok_or("Flipbook contains no clips")?;
+            (Some(*id), Some(clip.to_owned()))
+        } else {
+            (None, None)
+        };
+        if sprite.flipbook == id && sprite.flipbook_clip == clip {
+            continue;
+        }
+        sprite.flipbook = id;
+        sprite.flipbook_clip = clip;
+        let mut updated = nara_scene::authoring::SceneEntity::new(row.id, &row.name);
+        updated.set(&sprite).map_err(|e| e.to_string())?;
+        commands.push(EditorCommand::SetComponent {
+            entities: vec![row.id],
+            component: component.clone(),
+            value: updated
+                .components
+                .remove(&component)
+                .ok_or(target::CHANGED)?,
+        });
+    }
+    Ok((commands.len() > declarations).then_some(EditorCommand::Batch(commands)))
+}
+
+#[test]
+fn multi_sprite_flipbook_assignment_repairs_clips_and_clears_in_one_undo() {
+    use nara_scene::components::Sprite3dSource;
+    let (_tmp, mut ws) = crate::workspace::fixture();
+    let path = VfsPath::new("courier.flipbook.ron").unwrap();
+    let set = ws.project.asset_reference(&path).unwrap().id;
+    let ids = [0., 1.].map(|x| ws.create(nara_core::Vec2::splat(x), None, None).unwrap());
+    for (id, clip) in ids.into_iter().zip(["thrust", "absent"]) {
+        let mut row = nara_scene::authoring::SceneEntity::new(id, "Card");
+        row.set(&Sprite3dSource {
+            flipbook: Some(set),
+            flipbook_clip: Some(clip.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let (component, value) = row.components.into_iter().next().unwrap();
+        assert!(ws.apply(EditorCommand::SetComponent {
+            entities: vec![id],
+            component,
+            value
+        }));
+    }
+    ws.select(ids);
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed(&mut store);
+    let mut assign = |ws: &mut Workspace, path: Option<&VfsPath>| {
+        panel.sync(&mut store, ws, false, false);
+        let key = panel
+            .fields
+            .iter()
+            .find(|(_, f)| {
+                f.target.key.component.as_str() == "nara.Sprite3dSource"
+                    && f.target.key.path.top_level_field() == Some("flipbook")
+            })
+            .unwrap()
+            .0
+            .clone();
+        assert!(panel.assign_asset(&key, path, ws));
+    };
+    let check = |ws: &Workspace, clips: [Option<&str>; 2]| {
+        for (id, clip) in ids.into_iter().zip(clips) {
+            let row = ws
+                .session()
+                .preview_scene()
+                .entities
+                .iter()
+                .find(|row| row.id == id)
+                .unwrap();
+            let sprite = row.typed::<Sprite3dSource>().unwrap().unwrap();
+            assert_eq!(sprite.flipbook, clip.map(|_| set));
+            assert_eq!(sprite.flipbook_clip.as_deref(), clip);
+        }
+    };
+    assign(&mut ws, Some(&path));
+    check(&ws, [Some("thrust"), Some("idle")]);
+    assign(&mut ws, None);
+    check(&ws, [None, None]);
+    assert!(ws.undo());
+    check(&ws, [Some("thrust"), Some("idle")]);
+    assert!(ws.undo());
+    check(&ws, [Some("thrust"), Some("absent")]);
+}
+
+#[test]
+fn prefab_flipbook_clear_stores_both_overrides_and_undo_restores_the_binding() {
+    use nara_editor_core::EditorDocument;
+    let (_tmp, ws) = crate::workspace::fixture();
+    use nara_scene::{
+        authoring::{PrefabInstance, SceneDocument, SceneEntity},
+        components::Sprite3dSource,
+    };
+    let prefab_id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let root: EntityUuid = "0193a100-1111-7000-8000-000000000002".parse().unwrap();
+    let mut mount = SceneEntity::new(root, "Mount");
+    mount.prefab = Some(PrefabInstance::new(prefab_id));
+    let mut document = SceneDocument::new("0193a100-1111-7000-8000-000000000003".parse().unwrap());
+    document.entities.push(mount);
+    let mut prefab = SceneDocument::new("0193a100-1111-7000-8000-000000000004".parse().unwrap());
+    let mut card = SceneEntity::new(
+        "0193a100-1111-7000-8000-000000000005".parse().unwrap(),
+        "Card",
+    );
+    card.set(&Sprite3dSource {
+        flipbook: Some("0193a100-1111-7000-8000-000000000006".parse().unwrap()),
+        flipbook_clip: Some("walk".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    prefab.entities.push(card);
+    let mut session = EditorSession::new(
+        EditorDocument::new(document).unwrap(),
+        ws.session().registry().clone(),
+    );
+    session.set_prefabs([(prefab_id, prefab)].into()).unwrap();
+    let command = append_flipbook_edits(Vec::new(), &[&session.preview_scene().entities[0]], None)
+        .unwrap()
+        .unwrap();
+    session.apply(command).unwrap();
+    assert_eq!(session.prefab_overrides(root).len(), 2);
+    let card = session.preview_scene().entities[0]
+        .typed::<Sprite3dSource>()
+        .unwrap()
+        .unwrap();
+    assert_eq!((card.flipbook, card.flipbook_clip), (None, None));
+    session.undo().unwrap();
+    assert!(session.prefab_overrides(root).is_empty());
+    assert_eq!(
+        session.preview_scene().entities[0]
+            .typed::<Sprite3dSource>()
+            .unwrap()
+            .unwrap()
+            .resolved_flipbook_clip(),
+        Some("walk")
+    );
 }

@@ -328,6 +328,30 @@ impl Clip {
         Duration::from_nanos(self.duration_ns)
     }
 
+    /// Duration of a playback cycle, including only the interior frames on the return leg.
+    #[must_use]
+    pub fn period(&self) -> Duration {
+        Duration::new(
+            (self.period_ns / 1_000_000_000) as u64,
+            (self.period_ns % 1_000_000_000) as u32,
+        )
+    }
+
+    /// Maps playback time onto the forward timeline for scrubbing and drawing a playhead.
+    #[must_use]
+    pub fn forward_time(&self, elapsed: Duration) -> Duration {
+        if self.mode == PlaybackMode::Once {
+            return elapsed.min(self.duration());
+        }
+        let mut phase_ns = elapsed.as_nanos() % self.period_ns;
+        if phase_ns >= u128::from(self.duration_ns) {
+            // Mirror the interior frames. Subtract one nanosecond to keep starts inclusive.
+            let last_start = u128::from(self.frame_ends_ns[self.frames.len() - 2]);
+            phase_ns = last_start - 1 - (phase_ns - u128::from(self.duration_ns));
+        }
+        Duration::from_nanos(phase_ns as u64)
+    }
+
     /// Samples caller-owned elapsed time without allocation or frame validation.
     ///
     /// Each frame owns its start boundary and excludes its end. Looping wraps to frame zero at
@@ -336,21 +360,11 @@ impl Clip {
     /// the exact clip end onward, including arbitrarily large times.
     #[must_use]
     pub fn sample(&self, elapsed: Duration) -> FrameSample {
-        let elapsed_ns = elapsed.as_nanos();
-        let duration_ns = u128::from(self.duration_ns);
-        let finished = self.mode == PlaybackMode::Once && elapsed_ns >= duration_ns;
+        let finished = self.mode == PlaybackMode::Once && elapsed >= self.duration();
         let index = if finished {
             self.frames.len() - 1
         } else {
-            let mut phase_ns = match self.mode {
-                PlaybackMode::Loop | PlaybackMode::PingPong => elapsed_ns % self.period_ns,
-                PlaybackMode::Once => elapsed_ns,
-            };
-            if phase_ns >= duration_ns {
-                // Mirror the interior frames. Subtract one nanosecond to keep starts inclusive.
-                let last_start = u128::from(self.frame_ends_ns[self.frames.len() - 2]);
-                phase_ns = last_start - 1 - (phase_ns - duration_ns);
-            }
+            let phase_ns = self.forward_time(elapsed).as_nanos();
             self.frame_ends_ns
                 .partition_point(|end| u128::from(*end) <= phase_ns)
         };

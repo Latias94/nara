@@ -205,8 +205,8 @@ impl PreviewScene {
         let candidates = if interactive {
             self.visible_3d()
                 .filter(|(id, _, _)| request.selection.selectable(*id))
-                .filter_map(|(id, marker, world)| {
-                    self.pick_candidate(id, marker, world, request.camera)
+                .flat_map(|(id, marker, world)| {
+                    self.pick_candidates(id, marker, world, request.camera)
                 })
                 .collect()
         } else {
