@@ -16,7 +16,9 @@ use nara_input::{
     ButtonTransitionPhase, GamepadRumble, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
     InputSet, TouchPhase,
 };
-use nara_render_core::{ViewDimension, gpu::RenderPassRegistry, graph::PassId};
+#[cfg(feature = "world-ui")]
+use nara_render_core::ViewDimension;
+use nara_render_core::{gpu::RenderPassRegistry, graph::PassId};
 use nara_window::{
     Window, WindowId,
     backend::{BackendWindowHandles, WindowPresentationRequirement},
@@ -34,6 +36,7 @@ mod world;
 pub(crate) use world::WorldUiRoutes;
 
 pub const SCREEN_UI_PASS: PassId = PassId("fret.ui.screen");
+#[cfg(feature = "world-ui")]
 pub const WORLD_UI_PASS: PassId = PassId("fret.ui.world");
 
 /// Chooses the game input seat that owns the mounted UI.
@@ -365,6 +368,7 @@ impl Ui {
         passes: &mut RenderPassRegistry,
     ) -> Result<(), nara_render_core::graph::GraphError> {
         passes.register_overlay(SCREEN_UI_PASS, FretOverlay::new(self, OverlayKind::Screen))?;
+        #[cfg(feature = "world-ui")]
         if let Err(error) = passes.register_view_overlay(
             ViewDimension::ThreeD,
             WORLD_UI_PASS,

@@ -32,6 +32,7 @@ nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true }
+nara_render_data_3d = { workspace = true, optional = true }
 nara_render_frame = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
 nara_ui_derive = { workspace = true, optional = true }
@@ -103,3 +104,4 @@ wgpu = [
     "nara_render_core/wgpu",
     "dep:wgpu",
 ]
+world-ui = ["runtime", "dep:nara_render_data_3d", "nara_render_data_3d/runtime"]

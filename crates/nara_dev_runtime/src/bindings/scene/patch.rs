@@ -13,10 +13,10 @@ struct Journal {
     callers: std::collections::BTreeMap<u64, u64>,
     epoch: u64,
 }
-#[cfg(feature = "render-data")]
+#[cfg(feature = "render-data-3d")]
 mod multi;
 struct Entry {
-    #[cfg(feature = "render-data")]
+    #[cfg(feature = "render-data-3d")]
     multi: Option<Box<multi::Receipt>>,
     key: OperationKey,
     public_digest: [u8; 32],
@@ -182,7 +182,7 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
             r.status = Status::DigestMismatch;
             return Err("operation ID already used with another payload".into());
         }
-        #[cfg(feature = "render-data")]
+        #[cfg(feature = "render-data-3d")]
         if let Some(receipt) = &entry.multi {
             r.status = Status::Recorded;
             r.committed_prefix = 1;
@@ -215,7 +215,7 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
             r.status = Status::NotFoundOrExpired;
             return Ok(());
         }
-        #[cfg(feature = "render-data")]
+        #[cfg(feature = "render-data-3d")]
         PatchOp::MultiMeshWrite {
             target,
             fence,
@@ -246,8 +246,8 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
                 Ok(())
             });
         }
-        #[cfg(not(feature = "render-data"))]
-        PatchOp::MultiMeshWrite { .. } => return Err("MultiMesh3d requires render-data".into()),
+        #[cfg(not(feature = "render-data-3d"))]
+        PatchOp::MultiMeshWrite { .. } => return Err("MultiMesh3d requires render-data-3d".into()),
         PatchOp::FieldWrite {
             fence: f,
             expected_revision,
@@ -300,7 +300,7 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
                 r.status = Status::DigestMismatch;
                 return Err("target operation digest mismatch".into());
             }
-            #[cfg(feature = "render-data")]
+            #[cfg(feature = "render-data-3d")]
             if let Some(receipt) = &entry.multi {
                 f.matches(stamp)?;
                 if receipt.reverted {
@@ -342,7 +342,7 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
                     record(
                         w,
                         Entry {
-                            #[cfg(feature = "render-data")]
+                            #[cfg(feature = "render-data-3d")]
                             multi: None,
                             key: revert_key,
                             public_digest,
@@ -411,7 +411,7 @@ fn execute(w: &mut World, op: &PatchOp, r: &mut PatchResponse) -> Result<(), Str
     record(
         w,
         Entry {
-            #[cfg(feature = "render-data")]
+            #[cfg(feature = "render-data-3d")]
             multi: None,
             key,
             public_digest,

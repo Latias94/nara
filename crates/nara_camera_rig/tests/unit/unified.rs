@@ -418,9 +418,11 @@ fn directed_grandchild_and_behind_eye_focus_use_unshaken_pose() {
                 initial_trauma: 1.,
                 ..CameraShake::pbr_3d()
             },
-            nara_render_data::DepthOfFieldSettings::default(),
         ))
         .id();
+    #[cfg(feature = "3d")]
+    w.entity_mut(eye)
+        .insert(nara_render_data_3d::DepthOfFieldSettings::default());
     let relay = w
         .spawn((ChildOf(eye), Transform::from_xyz(1., 0., 0.)))
         .id();
@@ -446,7 +448,15 @@ fn directed_grandchild_and_behind_eye_focus_use_unshaken_pose() {
         Vec3::new(21., 2., 0.)
     );
     assert_eq!(
-        w.get::<nara_render_data::DepthOfFieldSettings>(eye)
+        w.resource::<ResolvedCameraLenses>()
+            .get(eye)
+            .unwrap()
+            .focus_distance,
+        12.
+    );
+    #[cfg(feature = "3d")]
+    assert_eq!(
+        w.get::<nara_render_data_3d::DepthOfFieldSettings>(eye)
             .unwrap()
             .focus_distance,
         12.

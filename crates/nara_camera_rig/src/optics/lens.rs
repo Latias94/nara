@@ -6,8 +6,9 @@ use nara_ecs::{
     SystemResult, World,
     bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponents, query::Allow},
 };
-use nara_render_data::Camera;
-use nara_render_data::{CameraProjection, DepthOfFieldSettings};
+use nara_render_data::{Camera, CameraProjection};
+#[cfg(feature = "3d")]
+use nara_render_data_3d::DepthOfFieldSettings;
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::{CameraBrain, CameraLens, CameraPresentationPoses};
@@ -91,6 +92,7 @@ impl CameraLens {
         }
     }
 
+    #[cfg(feature = "3d")]
     fn dof(self, settings: DepthOfFieldSettings) -> DepthOfFieldSettings {
         let lens = self.sanitized();
         DepthOfFieldSettings {
@@ -122,13 +124,18 @@ pub struct LensTracks<'w, 's> {
     presentation: Option<Res<'w, CameraPresentationPoses>>,
 }
 
+#[cfg(feature = "3d")]
+type LensDof<'w> = Option<&'w mut DepthOfFieldSettings>;
+#[cfg(not(feature = "3d"))]
+type LensDof<'w> = ();
+
 type LensCamera<'w> = (
     Entity,
     &'w Camera,
     &'w GlobalTransform,
     &'w InheritedVisibility,
     Option<&'w CameraBrain>,
-    Option<&'w mut DepthOfFieldSettings>,
+    LensDof<'w>,
     Option<&'w nara_render_data::CameraBinding>,
 );
 
@@ -267,6 +274,7 @@ impl ResolvedCameraLenses {
     }
 
     /// Payload for the PBR atmosphere pass. The consumer owns the blur budget.
+    #[cfg(feature = "3d")]
     pub fn iter_dof(&self) -> impl Iterator<Item = (Entity, DepthOfFieldSettings)> + '_ {
         self.0
             .iter()
@@ -277,17 +285,25 @@ impl ResolvedCameraLenses {
 pub(crate) fn sync_lens_dof(
     tracks: LensTracks,
     mut resolved: Option<nara_ecs::ResMut<ResolvedCameraLenses>>,
-    mut cameras: Query<LensCamera<'static>>,
-    mut baselines: Local<EntityHashMap<DepthOfFieldSettings>>,
-    mut removed: RemovedComponents<DepthOfFieldSettings>,
+    #[cfg(feature = "3d")] mut cameras: Query<LensCamera<'static>>,
+    #[cfg(not(feature = "3d"))] cameras: Query<LensCamera<'static>>,
+    #[cfg(feature = "3d")] mut baselines: Local<EntityHashMap<DepthOfFieldSettings>>,
+    #[cfg(feature = "3d")] mut removed: RemovedComponents<DepthOfFieldSettings>,
 ) {
+    #[cfg(feature = "3d")]
     for entity in removed.read() {
         baselines.remove(&entity);
     }
     if let Some(map) = resolved.as_mut() {
         map.0.clear();
     }
-    for (entity, camera, global, visibility, brain, dof, binding) in &mut cameras {
+    #[cfg(feature = "3d")]
+    let cameras_iter = &mut cameras;
+    #[cfg(not(feature = "3d"))]
+    let cameras_iter = &cameras;
+    for (entity, camera, global, visibility, brain, dof, binding) in cameras_iter {
+        #[cfg(not(feature = "3d"))]
+        let _ = dof;
         if camera.pbr().is_none() || !camera.is_active(binding, Some(visibility), false) {
             continue;
         }
@@ -299,6 +315,7 @@ pub(crate) fn sync_lens_dof(
         if let (Some(map), Some(lens)) = (resolved.as_mut(), lens) {
             map.0.insert(entity, lens);
         }
+        #[cfg(feature = "3d")]
         if let Some(mut dof) = dof {
             if let Some(lens) = lens {
                 baselines.entry(entity).or_insert(*dof);

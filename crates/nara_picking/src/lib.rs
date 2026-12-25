@@ -104,7 +104,7 @@ mod tests {
             InputWindowId, MouseButton,
         };
         use nara_render_2d::sprite::Sprite;
-        use nara_render_data::Mesh3d;
+        use nara_render_data_3d::Mesh3d;
         use nara_render_frame::{
             Color, ExtractedView, ExtractedViews, RenderTarget, RenderViewId, ViewLoadOp,
             ViewMapping2d, ViewMapping3d, ViewportRect, WorldInputMapping2d,

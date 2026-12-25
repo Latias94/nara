@@ -122,7 +122,7 @@ impl Default for RayPick3d {
 /// Direct 3D scene queries for tools and hosts that supply their own rays.
 #[derive(SystemParam)]
 pub struct RayPickQuery3d<'w, 's> {
-    sprites: Option<Res<'w, nara_render_data::Sprite3dPickSnapshot>>,
+    sprites: Option<Res<'w, nara_render_data_3d::Sprite3dPickSnapshot>>,
     meshes: MeshPicker<'w, 's>,
     pointer: WorldPointer<'w, 's>,
     origin: Option<Res<'w, WorldOriginOffset3d>>,

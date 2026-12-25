@@ -3,7 +3,7 @@ use nara_asset::{
     Assets, allocate_anonymous_handle,
     model::{MeshAttributes, MeshMorphTarget},
 };
-use nara_render_data::MultiMesh3dInstances;
+use nara_render_data_3d::MultiMesh3dInstances;
 
 #[test]
 fn preview_reuse_of_address_and_slot_revision_revalidates_geometry_and_target_count() {

@@ -5,7 +5,7 @@ use super::super::{
 use super::*;
 use nara_asset::model::{MeshMorphTarget, MorphDelta3d, VertexSkin};
 use nara_core::{Aabb3d, Mat4};
-use nara_render_data::SkinnedMesh;
+use nara_render_data_3d::SkinnedMesh;
 use nara_scene::spatial::MorphWeights3d;
 
 fn measured(world: &mut World, ray: Ray3d, max: f32) -> (Option<RayPickHit3d>, Counters) {

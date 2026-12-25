@@ -88,7 +88,7 @@ impl Plugin for CameraRigPlugin {
         #[cfg(feature = "3d")]
         {
             nara_render_frame::CanvasCandidate::install(app)?;
-            nara_render_data::install_pbr_view_extraction(app)?;
+            nara_render_data_3d::install_pbr_view_extraction(app)?;
             app.init_resource::<crate::ViewOcclusionFades3d>()?
                 .init_resource::<crate::occlusion::ManagedCameras>()?;
         }
@@ -251,7 +251,7 @@ impl Plugin for CameraRigPlugin {
 #[cfg(feature = "3d")]
 fn publish_pbr_lenses(
     resolved: Res<crate::ResolvedCameraLenses>,
-    mut active: ResMut<nara_render_data::ActiveCameraLenses>,
+    mut active: ResMut<nara_render_data_3d::ActiveCameraLenses>,
 ) {
     active.0.extend(resolved.iter_dof());
 }

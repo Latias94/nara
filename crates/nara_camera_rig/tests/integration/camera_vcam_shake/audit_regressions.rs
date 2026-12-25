@@ -1,6 +1,6 @@
 use nara_app::{FixedMessage, VirtualTime};
 use nara_camera_rig::{CameraFollowTarget, CameraLens, LensTrack, OrbitCamera3d, SpringArm3d};
-use nara_render_data::DepthOfFieldSettings;
+use nara_render_data_3d::DepthOfFieldSettings;
 use nara_scene::spatial::OriginExempt;
 
 use super::{

@@ -22,10 +22,34 @@ use nara_render_core::{
 };
 use nara_window::WindowId;
 
-use crate::{
-    FontFace, UiAssetError, UiDocument,
-    world_ui::{MountedWorldSurface, WorldSurfaceSettings},
-};
+use crate::{FontFace, UiDocument};
+#[cfg(feature = "world-ui")]
+use crate::{UiAssetError, world_ui::MountedWorldSurface};
+
+#[derive(Clone, Copy)]
+pub(crate) struct WorldSurfaceSettings {
+    pub(crate) visible: bool,
+    #[cfg(feature = "wgpu")]
+    pub(crate) interactive: bool,
+    #[cfg(feature = "wgpu")]
+    pub(crate) layers: Option<nara_render_data::RenderLayers>,
+    #[cfg(all(feature = "wgpu", feature = "world-ui"))]
+    pub(crate) billboard: crate::WorldUiBillboard,
+}
+
+impl Default for WorldSurfaceSettings {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            #[cfg(feature = "wgpu")]
+            interactive: true,
+            #[cfg(feature = "wgpu")]
+            layers: None,
+            #[cfg(all(feature = "wgpu", feature = "world-ui"))]
+            billboard: crate::WorldUiBillboard::None,
+        }
+    }
+}
 
 /// Identity of a mounted UI document in an app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -163,6 +187,7 @@ pub struct UiActionEvent {
 #[derive(Default)]
 pub struct Ui {
     pub(crate) surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
+    #[cfg(feature = "world-ui")]
     pub(crate) world_mounts: BTreeMap<Entity, MountedWorldSurface>,
     pub(crate) overlay_mounts: BTreeMap<Entity, UiId>,
     fallback_fonts: Vec<FontFace>,
@@ -239,6 +264,7 @@ impl Ui {
                 safe_area_mode: UiSafeAreaMode::default(),
                 bound_entity: None,
                 binding_generation: 0,
+                #[cfg(feature = "world-ui")]
                 world_entity: None,
                 world: WorldSurfaceSettings::default(),
                 presented: None,
@@ -341,7 +367,10 @@ impl Ui {
         }
     }
 
-    #[cfg(feature = "wgpu")]
+    #[cfg(all(
+        feature = "wgpu",
+        any(feature = "world-ui", all(test, feature = "ui-inspect"))
+    ))]
     pub(crate) fn retire_expired_world_images(&mut self) {
         for surface in self.surfaces.borrow_mut().values_mut() {
             #[cfg(feature = "ui-inspect")]
@@ -358,12 +387,14 @@ impl Ui {
     }
 
     /// Returns the live mount of a synced world panel.
+    #[cfg(feature = "world-ui")]
     pub fn world_ui_id(&self, entity: Entity) -> Option<UiId> {
         let id = self.world_mounts.get(&entity)?.id?;
         self.surfaces.borrow().contains_key(&id).then_some(id)
     }
 
     /// Returns the error from the most recent attempt to instantiate a world panel's asset.
+    #[cfg(feature = "world-ui")]
     pub fn world_ui_mount_error(&self, entity: Entity) -> Option<&UiAssetError> {
         Some(&self.world_mounts.get(&entity)?.error.as_ref()?.1)
     }
@@ -448,6 +479,7 @@ impl Ui {
         true
     }
 
+    #[cfg(feature = "world-ui")]
     pub(crate) fn claim_world_surface(&mut self, id: UiId, entity: Entity) -> Option<UiId> {
         let mut surfaces = self.surfaces.borrow_mut();
         let surface = surfaces.get_mut(&id)?;
@@ -458,6 +490,7 @@ impl Ui {
         Some(id)
     }
 
+    #[cfg(feature = "world-ui")]
     pub(crate) fn unmount_if_unclaimed(&mut self, id: UiId) {
         let unclaimed = self
             .surfaces
@@ -469,6 +502,7 @@ impl Ui {
         }
     }
 
+    #[cfg(any(feature = "world-ui", all(test, feature = "wgpu")))]
     pub(crate) fn sync_world_surface(
         &mut self,
         id: UiId,
@@ -515,6 +549,7 @@ pub(crate) struct Surface {
     pub(crate) safe_area_mode: UiSafeAreaMode,
     bound_entity: Option<Option<Entity>>,
     pub(crate) binding_generation: u64,
+    #[cfg(feature = "world-ui")]
     world_entity: Option<Entity>,
     pub(crate) world: WorldSurfaceSettings,
     pub(crate) presented: Option<UiPresentation>,

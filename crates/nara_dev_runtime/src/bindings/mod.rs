@@ -1,4 +1,9 @@
 use crate::DevRuntimeProviders;
+#[cfg(all(
+    feature = "render-data-3d",
+    not(any(feature = "scene", feature = "animation", feature = "picking-3d"))
+))]
+use nara_render_data_3d as _;
 use std::sync::Arc;
 #[cfg(any(feature = "sprite-anim", feature = "animation"))]
 mod animation;

@@ -1,5 +1,6 @@
 use super::*;
-use nara_render_data::DepthOfFieldSettings;
+#[cfg(feature = "3d")]
+use nara_render_data_3d::DepthOfFieldSettings;
 use nara_scene::spatial::{AudioListener3d, AudioListenerPoses3d};
 
 fn listener_position(world: &World, e: Entity) -> Vec3 {
@@ -117,6 +118,7 @@ fn directed_arm_recovers_once_per_exact_step_and_display_resamples_are_free() {
     assert!((listener_position(app.world(), eye).x - expected).abs() < 1e-5);
 }
 
+#[cfg(feature = "3d")]
 #[test]
 fn post_confiner_focus_uses_the_published_target_and_freezes_the_start_lens() {
     let mut app = app();
@@ -175,6 +177,7 @@ fn post_confiner_focus_uses_the_published_target_and_freezes_the_start_lens() {
     );
 }
 
+#[cfg(feature = "3d")]
 #[test]
 fn snapshot_covers_directed_and_physical_lenses_with_or_without_dof() {
     let mut app = app();

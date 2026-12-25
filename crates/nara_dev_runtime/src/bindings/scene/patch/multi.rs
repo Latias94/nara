@@ -1,5 +1,5 @@
 use super::*;
-use nara_render_data::{MultiMesh3d, MultiMesh3dInstance};
+use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance};
 use nara_scene::SceneInstanceId;
 
 pub(super) struct Receipt {
