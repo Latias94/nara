@@ -2616,7 +2616,6 @@ dependencies = [
  "nara_input",
  "nara_physics3d",
  "nara_reflect",
- "nara_render_3d",
  "nara_render_data",
  "nara_render_frame",
  "nara_scene",
@@ -2840,7 +2839,8 @@ dependencies = [
 name = "nara_manifest"
 version = "0.1.0"
 dependencies = [
- "nara_asset",
+ "nara_asset_authoring",
+ "nara_asset_core",
  "nara_core",
  "nara_reflect",
  "serde",
@@ -2913,7 +2913,8 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "naga",
- "nara_asset",
+ "nara_asset_core",
+ "nara_asset_formats",
  "nara_core",
  "nara_render_frame",
  "nara_render_shaders",
@@ -3200,6 +3201,8 @@ dependencies = [
  "naga",
  "nara_app",
  "nara_asset",
+ "nara_asset_core",
+ "nara_asset_formats",
  "nara_core",
  "nara_ecs",
  "nara_material_derive",
@@ -3237,7 +3240,7 @@ dependencies = [
 name = "nara_render_settings"
 version = "0.1.0"
 dependencies = [
- "nara_asset",
+ "nara_asset_formats",
  "nara_core",
  "nara_ecs",
  "nara_reflect",
