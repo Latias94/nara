@@ -8,7 +8,7 @@ use nara::{
 };
 use nara_cook::preview::{mount_scene_snapshot, snapshot_project_root};
 
-use super::build_app;
+use super::{App, Transform, Turntable, build_app};
 
 pub(super) fn run(snapshot: &Path) -> Result<(), Box<dyn Error>> {
     let project = snapshot_project_root(snapshot)?;
@@ -18,11 +18,7 @@ pub(super) fn run(snapshot: &Path) -> Result<(), Box<dyn Error>> {
         app.run()?;
         return Ok(());
     }
-    run_supervised_play(
-        app,
-        Box::new(DesktopPresentationDriver::default()),
-        Presented,
-    )
+    run_supervised_play(app, Box::new(DesktopPresentationDriver::default()), Presented)
 }
 
 struct Presented;
@@ -34,4 +30,25 @@ impl SupervisedPlayHooks for Presented {
             .latest()
             .is_some_and(|frame| frame.direct_surface)
     }
+}
+
+pub(super) fn register_observer(app: &mut App) -> Result<(), Box<dyn Error>> {
+    use nara::{dev_runtime::DevRuntimeProviders, input::replay::CanonicalDigest};
+    let Some(mut providers) = app.world_mut()?.get_resource_mut::<DevRuntimeProviders>() else { return Ok(()) };
+    providers.set_replay_observer(|world| {
+        let mut digest = CanonicalDigest::new("game.spin.v1");
+        digest.push_u64(world.resource::<nara::app::FixedTime>().tick());
+        let mut query = world.try_query::<(&Transform, &Turntable)>().ok_or("missing spin components")?;
+        let mut poses = Vec::new();
+        for (pose, spin) in query.iter(world) {
+            let mut item = CanonicalDigest::new("game.pose.v1");
+            item.push_vec3(pose.translation).and_then(|_| item.push_quat(pose.rotation))
+                .and_then(|_| item.push_f32(spin.radians_per_second)).map_err(|e| e.to_string())?;
+            poses.push(item.finish());
+        }
+        poses.sort_unstable();
+        for pose in poses { digest.push_bytes(&pose); }
+        Ok((digest.finish(), vec![]))
+    });
+    Ok(())
 }

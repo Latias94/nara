@@ -15,6 +15,9 @@ pub(super) struct ActiveRun {
     actions: Vec<TickActionCall>,
     replay: Vec<replay::StepInput>,
     result: RunResponse,
+    receipt_bytes: usize,
+    paused_boundary: bool,
+    host_frame: bool,
 }
 impl ActiveRun {
     pub(super) fn fixed(&self) -> bool {
@@ -25,6 +28,7 @@ impl ActiveRun {
         op: RunOp,
         stamp: SessionSampleStamp,
     ) -> Result<Self, &'static str> {
+        let mut paused_boundary = false;
         let fixed = Some(RuntimeControl::StepFixedTick);
         let (control, limit, condition, inputs, actions) = match op {
             RunOp::StepFixed {
@@ -42,6 +46,13 @@ impl ActiveRun {
                 (Some(RuntimeControl::StepHostFrame), 1, None, inputs, vec![])
             }
             RunOp::Input { inputs } => (None, 1, None, inputs, vec![]),
+            RunOp::Action { action_id, args } if action_id == "nara.replay.boundary.v1" => {
+                paused_boundary = args
+                    .get("paused")
+                    .and_then(|v| v.as_bool())
+                    .ok_or("invalid display boundary")?;
+                (Some(RuntimeControl::StepHostFrame), 1, None, vec![], vec![])
+            }
             RunOp::Action { action_id, args } => (
                 None,
                 1,
@@ -92,7 +103,14 @@ impl ActiveRun {
                 );
             }
         }
+        let host_frame = replay.first().is_some_and(|s| s.host_frame);
+        if replay.iter().any(|s| s.host_frame != host_frame) {
+            return Err("mixed replay cadence");
+        }
         Ok(Self {
+            receipt_bytes: 0,
+            paused_boundary,
+            host_frame,
             replay,
             sequence,
             control,
@@ -195,7 +213,9 @@ impl ActiveRun {
 impl DevRuntimeHost {
     pub(super) fn interrupt_run(&mut self, rt: &mut impl DevRuntimeDriver) {
         if let Some(r) = self.run.take() {
-            if !r.replay.is_empty() {
+            if r.host_frame {
+                let _ = scoped(rt, replay::HostFrame::finish);
+            } else if !r.replay.is_empty() {
                 let _ = scoped(rt, |w| {
                     w.remove_resource::<nara_input::FixedInputOverride>()
                 });
@@ -212,6 +232,60 @@ impl DevRuntimeHost {
         };
         let seq = run.sequence;
         let stamp = self.stamp(rt.world());
+        if run.paused_boundary {
+            // A paused runner already executes the paused display schedules only.
+            if stamp.frame_index == run.result.stamp.frame_index {
+                self.run = Some(run);
+                return;
+            }
+            run.result.stamp = stamp;
+            return self.respond(seq, Response::Run(run.result));
+        }
+        if run.host_frame {
+            if run.ticket.is_none() {
+                match scoped(rt, |w| {
+                    replay::HostFrame::begin(w, std::mem::take(&mut run.replay))
+                }) {
+                    Ok(Ok(())) => (),
+                    Ok(Err(e)) => return self.respond(seq, error("replay_failed", e)),
+                    Err(e) => return self.respond(seq, *e),
+                }
+                match rt.request_control(RuntimeControl::Resume) {
+                    RuntimeControlRequestResult::Accepted(ticket) => {
+                        run.ticket = Some(ticket);
+                        self.control_gen += 1;
+                        self.run = Some(run);
+                    }
+                    RuntimeControlRequestResult::Rejected(e) => {
+                        let _ = scoped(rt, replay::HostFrame::finish);
+                        self.respond(seq, error("step_rejected", format!("{e:?}")));
+                    }
+                }
+                return;
+            }
+            // drive_elapsed settles the previous paused interval on Resume. Wait
+            // for the active frame and then one paused poll to settle the control.
+            if !stamp.paused
+                || !rt
+                    .world()
+                    .resource::<RuntimeFrameStatus>()
+                    .simulation_paused
+            {
+                self.run = Some(run);
+                return;
+            }
+            let frame = match scoped(rt, replay::HostFrame::finish) {
+                Ok(Some(frame)) => frame,
+                _ => return self.respond(seq, error("replay_failed", "missing host frame")),
+            };
+            if let Some(e) = frame.failure {
+                return self.respond(seq, error("replay_failed", e));
+            }
+            run.result.action_receipts = frame.receipts;
+            run.result.ticks_executed = run.result.action_receipts.len() as u32;
+            run.result.stamp = stamp;
+            return self.respond(seq, Response::Run(run.result));
+        }
         if let Some(ticket) = run.ticket {
             match rt.control_status(ticket) {
                 Some(RuntimeControlStatus::Pending) => {
@@ -224,8 +298,14 @@ impl DevRuntimeHost {
                     if let Some(step) = run.replay.get(index) {
                         match scoped(rt, |w| step.complete(w, index)) {
                             Ok(Ok((receipt, stop))) => {
+                                // Reserve room for one more bounded receipt and the RPC envelope.
+                                run.receipt_bytes += serde_json::to_vec(&receipt)
+                                    .map_or(MAX_SESSION_RPC_RESPONSE_BYTES, |v| v.len() + 1);
                                 run.result.action_receipts.push(receipt);
-                                if stop {
+                                if stop
+                                    || run.receipt_bytes
+                                        >= MAX_SESSION_RPC_RESPONSE_BYTES - 128 * 1024
+                                {
                                     run.limit = run.result.ticks_executed;
                                 }
                             }

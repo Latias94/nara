@@ -98,6 +98,29 @@ fn game_child() {
         .unwrap()
         .unwrap();
     let mut app = game();
+    if Path::new("frame").exists() {
+        frame_systems(&mut app);
+    }
+    if Path::new("buffer").exists() {
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            (|time: Res<FixedTime>,
+              mut buffer: ResMut<nara_input::ActionBuffer>,
+              mut score: ResMut<Score>| {
+                match time.tick() {
+                    1 => buffer.record("leftover", Duration::from_secs(1)),
+                    2 => {
+                        assert!(!buffer.consume("leftover"));
+                        buffer.record("fresh", Duration::from_secs(1));
+                    }
+                    3 if buffer.consume("fresh") => score.0 += 50,
+                    _ => (),
+                }
+            })
+            .after(FixedUpdateSet::Simulate),
+        )
+        .unwrap();
+    }
     app.add_plugin(DevLaunchPlugin::new(Ok(launch), None, |_| true))
         .unwrap();
     app.world_mut()
@@ -105,11 +128,21 @@ fn game_child() {
         .resource_mut::<DevRuntimeProviders>()
         .set_replay_observer(|w| {
             let tick = w.resource::<FixedTime>().tick();
+            if tick == 2 && Path::new("discards").exists() {
+                assert_eq!(
+                    w.resource::<FixedActionState>()
+                        .snapshot()
+                        .buffer_discards(),
+                    &[nara_input::InputSeatId::PRIMARY]
+                );
+            }
             let mut d = digest(w);
             if tick == 3 && Path::new("changed").exists() {
                 d[0] ^= 1;
             }
-            let events = if tick == 2 && !Path::new("missing_event").exists() {
+            let events = if Path::new("large").exists() {
+                vec![("x".repeat(100 * 1024), None, None, vec![])]
+            } else if tick == 2 && !Path::new("missing_event").exists() {
                 vec![("hit".into(), None, None, vec![])]
             } else {
                 vec![]
@@ -202,7 +235,7 @@ fn regression_stops_at_first_bad_tick_and_reconstruction_records_delta() {
     }
 }
 #[test]
-fn discarded_buffer_commands_require_a_lossless_source() {
+fn discarded_buffer_commands_are_published_from_memory() {
     use nara_input::{ActionContext, ActionMapBuilder, InputContextLayer, ModalPolicy};
     let mut app = game();
     let mut builder = ActionMapBuilder::gameplay();
@@ -244,18 +277,102 @@ fn discarded_buffer_commands_require_a_lossless_source() {
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut s = session(dir.path());
-    let err =
-        drive_resumable_replay(&mut s, &log, 2, Mode::Reconstruction, Drive::Batch).unwrap_err();
-    assert!(matches!(err, ReplayDriveError::InvalidStep { tick: 2, .. }));
-    assert_eq!(stamp(&mut s).fixed_tick, 0);
-    let data = serde_json::json!({"ticks":[{"tick":1,"actions":{}},{"tick":2,"actions":{"buffer_discards":clears}}]});
-    let recording =
-        nara_dev_session::replay::Recording::decode(&serde_json::to_vec(&data).unwrap(), |_| {
-            Ok(log)
-        })
-        .unwrap();
-    let receipt = recording
-        .drive(&mut s, 2, Mode::Regression, Drive::Batch)
-        .unwrap();
+    std::fs::write(dir.path().join("discards"), []).unwrap();
+    let receipt = drive_resumable_replay(&mut s, &log, 2, Mode::Regression, Drive::Batch).unwrap();
     assert_eq!(receipt.continuation_tick, 3);
+}
+
+fn frame_systems(app: &mut App) {
+    app.add_systems(CoreStage::PreUpdate, |mut score: ResMut<Score>| {
+        score.0 += 10
+    })
+    .unwrap();
+    app.add_systems(
+        CoreStage::Update,
+        |time: Res<FixedTime>, mut score: ResMut<Score>| {
+            score.0 += 100 + time.steps_this_frame() * 10
+        },
+    )
+    .unwrap();
+    app.add_systems(CoreStage::PostUpdate, |mut score: ResMut<Score>| {
+        score.0 += 1000
+    })
+    .unwrap();
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (|time: Res<FixedTime>, mut score: ResMut<Score>| score.0 += time.steps_this_frame())
+            .in_set(FixedUpdateSet::Simulate),
+    )
+    .unwrap();
+}
+#[test]
+fn host_frames_preserve_pauses_updates_and_tick_boundaries() {
+    let mut app = game();
+    frame_systems(&mut app);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<FixedInputReplay>()
+        .start_recording(baseline);
+    app.update_display_boundary(true).unwrap();
+    app.update_display_boundary(false).unwrap();
+    for steps in [3, 2, 1] {
+        app.update_with_delta(FixedTime::DEFAULT_TIMESTEP * steps)
+            .unwrap();
+    }
+    let log = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<FixedInputReplay>()
+        .finish_recording()
+        .unwrap();
+    assert_eq!(
+        log.ticks()[0].preceding_empty_frames,
+        [ReplayEmptyFrame::Paused, ReplayEmptyFrame::Active]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("frame"), []).unwrap();
+    let mut s = session(dir.path());
+    let r = drive_resumable_replay(&mut s, &log, 6, Mode::Regression, Drive::HostFrame).unwrap();
+    assert_eq!(r.matched_ticks, 6);
+}
+#[test]
+fn digest_only_ignores_observer_events_and_second_continuation_keeps_gameplay_input() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("buffer"), []).unwrap();
+    let mut log = ReplayLog::new();
+    for tick in 1..=2 {
+        let mut d = [0; 32];
+        d[0] = tick as u8;
+        log.push_tick(
+            tick,
+            FixedTime::DEFAULT_TIMESTEP,
+            Default::default(),
+            ReplayObservation::digest_only(d),
+        )
+        .unwrap();
+    }
+    let mut s = session(dir.path());
+    let result = drive_resumable_replay(&mut s, &log, 1, Mode::Regression, Drive::Batch).unwrap();
+    assert_eq!(result.continuation_tick, 2);
+    let epoch = stamp(&mut s).session_epoch;
+    let final_digest =
+        nara_dev_session::replay::continue_tick(&mut s, epoch, 3, false, &mut || false).unwrap();
+    let mut d = [0; 32];
+    d[0] = 53;
+    assert_eq!(final_digest, digest_hex(d));
+    std::fs::remove_file(dir.path().join("buffer")).unwrap();
+    let mut s = session(dir.path());
+    let result = drive_resumable_replay(&mut s, &log, 2, Mode::Regression, Drive::Batch).unwrap();
+    assert_eq!(result.matched_ticks, 2);
+}
+#[test]
+fn reconstruction_resumes_short_batches_with_large_events() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("large"), []).unwrap();
+    let mut s = session(dir.path());
+    let result =
+        drive_resumable_replay(&mut s, &recording(), 6, Mode::Reconstruction, Drive::Batch)
+            .unwrap();
+    assert_eq!(result.diverged_ticks, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(result.continuation_tick, 7);
 }

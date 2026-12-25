@@ -60,6 +60,11 @@ impl Plugin for GamePlugin {
 }
 
 pub(crate) fn install_systems(app: &mut App) -> Result<(), PluginError> {
+    #[cfg(all(
+        feature = "editor-play",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    crate::replay_probe::register_observer(app).map_err(setup_error)?;
     app.add_systems(Startup, setup_sounds.in_set(SpatialSet::StartupSetup))?
         .add_systems(CoreStage::TaskUpdate, resolve_switch.after(SceneUpdateSet))?
         .add_systems(

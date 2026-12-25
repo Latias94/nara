@@ -8,7 +8,7 @@ Exit codes: 0 success, 1 domain failure, 2 usage, 3 trust, resource or tool fail
 pub(super) const COMMANDS: &[(&str,&str)] = &[
 ("new", "nara new <destination> --nara-checkout <path> [--package <name>] [--template 2d|3d]"),
 ("check", "nara check [project] [--all|--assets|--scenes|--shaders|--ui|--schemas] [--fix [--dry-run]] [--max-diagnostics <N>] [--deny-warnings]
-    --fix creates missing sidecars only. Preview changes with --fix --dry-run."),
+    --fix creates missing sidecars safely without masking unmatched orphans. Preview changes with --fix --dry-run."),
 ("build", "nara build [cook] [project] [--trusted]
   nara build export [project] --out <dir> --trusted [--preset <name>] [--target host|web] [--force] [--unlocked]
   nara build bake-lighting [project] [--scene <path|uuid>] [--samples <N>] [--bounces <N>] [--atlas-size <N>] [--output-dir <dir>] [--mode indirect|static|mixed-shadowmask] [--directional] [--include-direct] [--pin-baked] [--dry-run]
@@ -22,7 +22,7 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
   nara verify all [project] --trusted [gameplay and perf options] [--budget]
   nara verify replay compare <expected.json> <actual.json> [replay options]
   nara verify replay run [project] --trusted --log <expected.json> [--wasm <module.wasm> | --bin <name> --features <list> --release] [replay options] [-- <game args>]
-    Native resumable run (also nara replay run) --mode regression|reconstruction --drive batch|per-tick|host-frame --continue-ticks N
+    Native resumable run --mode regression|reconstruction --drive batch|per-tick|host-frame --continue-ticks N
     --tier bit-exact|tolerance  --tolerance name[unit]=eps  --default-tolerance eps  --event-tick-window ticks"),
 ("session", "nara session start [project] --trusted [run options]
   nara session <status|pause|resume|stop> [project]

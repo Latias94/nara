@@ -63,11 +63,15 @@ struct Step {
     tick: u64,
     delta: Option<Duration>,
     held: Vec<(u32, String, String, ValueWire)>,
+    continuous: Vec<(u32, String, String, ValueWire)>,
+    host_frame: bool,
+    clear_buffer: bool,
     edges: Vec<Edge>,
     progress: Vec<(u32, String, String, f32)>,
     discard: Vec<u32>,
     continuation: bool,
-    expected: Option<Value>,
+    strict: bool,
+    expected: Option<Expected>,
 }
 fn key(
     seat: u32,
@@ -80,13 +84,20 @@ fn key(
         nara_input::ActionContext::new(ctx).map_err(|e| e.to_string())?,
     ))
 }
+#[derive(Deserialize)]
+struct Expected {
+    digest: [u8; 32],
+    events: Option<Vec<Value>>,
+    delta: Duration,
+}
 pub(super) struct StepInput {
     tick: u64,
     delta: Option<Duration>,
     input: RecordedActions,
-    discard: Vec<u32>,
-    continuation: bool,
-    expected: Option<Value>,
+    pub(super) host_frame: bool,
+    clear_buffer: bool,
+    strict: bool,
+    expected: Option<Expected>,
 }
 impl StepInput {
     pub(super) fn decode(call: TickActionCall, tick: u64) -> Result<Self, String> {
@@ -95,6 +106,7 @@ impl StepInput {
         if call.action_id != ACTION
             || step.tick != tick
             || step.delta.is_none() != step.continuation
+            || step.clear_buffer && !step.continuation
         {
             return Err("invalid replay sequence".into());
         }
@@ -102,6 +114,11 @@ impl StepInput {
         for (s, i, c, v) in step.held {
             let (s, i, c) = key(s, i, c)?;
             held.push((s, i, c, v.resolve()?))
+        }
+        let mut continuous = Vec::new();
+        for (s, i, c, v) in step.continuous {
+            let (s, i, c) = key(s, i, c)?;
+            continuous.push((s, i, c, v.resolve()?));
         }
         let mut progress = Vec::new();
         for (s, i, c, v) in step.progress {
@@ -126,14 +143,19 @@ impl StepInput {
                 binding: b.map(Binding::resolve).transpose()?,
             });
         }
-        let input =
-            RecordedActions::from_parts(held, edges, progress).map_err(|e| e.to_string())?;
+        let input = RecordedActions::from_parts(held, edges, progress)
+            .and_then(|input| input.with_continuous(continuous))
+            .and_then(|input| {
+                input.with_buffer_discards(step.discard.into_iter().map(InputSeatId::new))
+            })
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             tick,
             delta: step.delta,
             input,
-            discard: step.discard,
-            continuation: step.continuation,
+            host_frame: step.host_frame,
+            clear_buffer: step.clear_buffer,
+            strict: step.strict,
             expected: step.expected,
         })
     }
@@ -156,17 +178,10 @@ impl StepInput {
         }
         let input =
             FixedInputOverride::new(self.tick, self.input.clone()).map_err(|e| e.to_string())?;
-        if let Some(mut buffer) = w.get_resource_mut::<ActionBuffer>() {
-            if self.continuation {
-                buffer.clear()
-            } else if !self.discard.is_empty() {
-                let snapshot = buffer.snapshot();
-                for (seat, id, _) in snapshot.presses() {
-                    if self.discard.contains(&seat.get()) {
-                        buffer.consume_for_seat(seat, id);
-                    }
-                }
-            }
+        if self.clear_buffer
+            && let Some(mut buffer) = w.get_resource_mut::<ActionBuffer>()
+        {
+            buffer.clear();
         }
         w.insert_resource(input);
         Ok(())
@@ -188,6 +203,8 @@ impl StepInput {
             published.edges().iter().cloned(),
             published.progress().iter().cloned(),
         )
+        .and_then(|input| input.with_continuous(published.continuous().iter().cloned()))
+        .and_then(|input| input.with_buffer_discards(published.buffer_discards().iter().copied()))
         .map_err(|e| e.to_string())?;
         if time.tick() != self.tick || canonical != self.input {
             return Err(format!(
@@ -200,11 +217,25 @@ impl StepInput {
             .and_then(|p| p.replay_observer)
             .ok_or("missing observer")?;
         let (digest, events) = observer(w)?;
-        let value = json!({"digest":digest,"events":events,"delta":time.delta()});
-        let stop = self
+        let mut value = json!({"digest":digest,"events":events,"delta":time.delta()});
+        let events_match = self
             .expected
             .as_ref()
-            .is_some_and(|expected| expected != &value);
+            .and_then(|e| e.events.as_ref())
+            .is_none_or(|expected| value["events"].as_array() == Some(expected));
+        let stop = self.strict
+            && self
+                .expected
+                .as_ref()
+                .is_some_and(|e| e.digest != digest || e.delta != time.delta() || !events_match);
+        // A whole host frame is indivisible. For large samples return the exact
+        // ordered comparison instead of sending the event list back over the wire.
+        if self.host_frame
+            || serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > 120 * 1024
+        {
+            value["events"] = json!([]);
+            value["events_match"] = json!(events_match);
+        }
         Ok((
             ActionReceipt {
                 index,
@@ -216,5 +247,87 @@ impl StepInput {
             },
             stop,
         ))
+    }
+}
+
+use nara_app::RuntimeTimeSettings;
+#[derive(nara_ecs::Resource)]
+pub(super) struct HostFrame {
+    steps: Vec<StepInput>,
+    pub receipts: Vec<ActionReceipt>,
+    pub failure: Option<String>,
+    settings: RuntimeTimeSettings,
+    max_steps: u32,
+}
+impl DevRuntimeProviders {
+    pub(crate) fn register_frame_observer(app: &mut nara_app::App) {
+        app.on_fixed_commit(HostFrame::commit);
+    }
+}
+impl HostFrame {
+    pub fn begin(w: &mut World, steps: Vec<StepInput>) -> Result<(), String> {
+        let time = *w.resource::<FixedTime>();
+        let settings = *w.resource::<RuntimeTimeSettings>();
+        let count = steps.len() as u32;
+        if steps.iter().any(|s| s.delta != Some(time.timestep())) || !time.debt().is_zero() {
+            return Err("incompatible recorded frame clock".into());
+        }
+        // The runner supplies wall time. Clamp it to one nanosecond per recorded
+        // step and scale that interval to the fixed timestep for one elapsed frame.
+        let nanos = time.timestep().as_nanos();
+        let mut scale = nanos as f32;
+        if (scale as u128) < nanos {
+            scale = scale.next_up();
+        }
+        let clock = RuntimeTimeSettings::new(true, scale, Duration::from_nanos(count.into()))
+            .map_err(|e| e.to_string())?;
+        let mut fixed = time;
+        fixed
+            .set_max_steps_per_frame(count.max(time.max_steps_per_frame()))
+            .map_err(|e| e.to_string())?;
+        steps[0].install(w)?;
+        w.insert_resource(fixed);
+        w.insert_resource(clock);
+        w.insert_resource(Self {
+            steps,
+            receipts: vec![],
+            failure: None,
+            settings,
+            max_steps: time.max_steps_per_frame(),
+        });
+        Ok(())
+    }
+    fn commit(w: &mut World) {
+        if !w.contains_resource::<Self>() {
+            return;
+        }
+        w.resource_scope(|w, mut frame: nara_ecs::Mut<Self>| {
+            let i = frame.receipts.len();
+            if frame.failure.is_some() {
+                return;
+            }
+            let result = (|| {
+                let step = frame.steps.get(i).ok_or("unexpected extra tick")?;
+                let (receipt, _) = step.complete(w, i)?;
+                frame.receipts.push(receipt);
+                if let Some(next) = frame.steps.get(i + 1) {
+                    next.install(w)?;
+                }
+                Ok::<_, String>(())
+            })();
+            frame.failure = result.err();
+            if frame.failure.is_some() || frame.receipts.len() == frame.steps.len() {
+                w.insert_resource(frame.settings);
+            }
+        });
+    }
+    pub fn finish(w: &mut World) -> Option<Self> {
+        let frame = w.remove_resource::<Self>()?;
+        w.remove_resource::<FixedInputOverride>();
+        w.insert_resource(frame.settings);
+        let _ = w
+            .resource_mut::<FixedTime>()
+            .set_max_steps_per_frame(frame.max_steps);
+        Some(frame)
     }
 }

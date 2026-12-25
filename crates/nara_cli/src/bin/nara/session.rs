@@ -275,7 +275,11 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
                 let code = data["error_code"]
                     .as_str()
                     .unwrap_or("nara.session.rejected");
-                report.failure = Some(FailureKind::Domain);
+                report.failure = Some(if data["tool"] == true {
+                    FailureKind::Tool
+                } else {
+                    FailureKind::Domain
+                });
                 report
                     .diagnostics
                     .push(Diagnostic::error(code, "session", message));
@@ -339,13 +343,29 @@ fn dispatch_request(
 
 // Consume bad files even when bounded reading or decoding fails. Only a parsed nonce
 // can identify a client to reply to. A stale epoch must never execute a command.
+fn publish_json(path: &Path, value: &Value) {
+    let bytes = match serde_json::to_vec(value) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("cannot serialize {}: {e}", path.display());
+            return;
+        }
+    };
+    for attempt in 0..=5 {
+        match nara_core::vfs::write_atomic(path, &bytes) {
+            Ok(()) => return,
+            Err(e) if attempt == 5 => eprintln!("cannot publish {}: {e}", path.display()),
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
 fn handle_request(
     path: &Path,
     epoch: &str,
     owner: &mut CandidateRebuildCoordinator,
     rebuild: impl FnOnce(&mut CandidateRebuildCoordinator, Value) -> Result<Value, String>,
     status: &mut &'static str,
-    publish: impl Fn(&str, &DevSession) -> io::Result<Value>,
+    publish: impl Fn(&str, &DevSession) -> Value,
 ) -> io::Result<Option<Value>> {
     let bytes = open_and_read_bounded(path, CONTROL_LIMIT);
     fs::remove_file(path)?;
@@ -366,7 +386,7 @@ fn handle_request(
             Ok(result) => {
                 if result["status"] == json!(RebuildHandoverStatus::Switched) {
                     *status = "paused";
-                    publish(status, owner.active())?;
+                    publish(status, owner.active());
                 }
                 json!({"result":result})
             }
@@ -376,16 +396,13 @@ fn handle_request(
         let session = owner.active();
         match dispatch_request(session, &data, status) {
             Ok(Some(payload)) => payload,
-            Ok(None) => publish(status, session)?,
-            Err(e) => json!({"error":e.to_string()}),
+            Ok(None) => publish(status, session),
+            Err(e) => json!({"error":e.to_string(),"tool":true}),
         }
     };
     reply["nonce"] = nonce.into();
     reply["session_epoch"] = epoch.into();
-    nara_core::vfs::write_atomic(
-        &path.with_file_name("session-reply.json"),
-        &serde_json::to_vec(&reply)?,
-    )?;
+    publish_json(&path.with_file_name("session-reply.json"), &reply);
     Ok(Some(reply))
 }
 
@@ -417,12 +434,12 @@ fn supervise(
     let data = json!({"session_epoch":epoch,"session":std::process::id(),"status":"starting","attached":true});
     nara_core::vfs::write_atomic(&state, &serde_json::to_vec(&data)?)?;
     drop(guard);
-    let publish = |status: &str, session: &DevSession| -> io::Result<Value> {
+    let publish = |status: &str, session: &DevSession| -> Value {
         let mut data = data.clone();
         data["status"] = status.into();
         data["attached"] = (status != "stopped").into();
         data["readiness"] = json!(session.last_readiness());
-        nara_core::vfs::write_atomic(&state, &serde_json::to_vec(&data)?)?;
+        publish_json(&state, &data);
         spool.push(
             EventChannel::Lifecycle,
             EventLevel::Info,
@@ -431,11 +448,11 @@ fn supervise(
             status,
             None,
         );
-        Ok(data)
+        data
     };
     let mut coordinator = CandidateRebuildCoordinator::start(spec, spool.clone())?;
     let mut status = "running";
-    publish(status, coordinator.active())?;
+    publish(status, coordinator.active());
     let mut last_poll = Instant::now();
     while !stop() {
         let session = coordinator.active();
@@ -458,6 +475,7 @@ fn supervise(
             )?;
             let _ = coordinator.active().drain_events(&spool);
             if status == "stopped" {
+                coordinator.stop_and_cleanup()?;
                 return Ok(Report::new(reply.unwrap_or_default()));
             }
         }
@@ -472,7 +490,9 @@ fn supervise(
         thread::sleep(Duration::from_millis(30));
     }
     coordinator.active().stop()?;
-    Ok(Report::new(publish("stopped", coordinator.active())?))
+    let state = publish("stopped", coordinator.active());
+    coordinator.stop_and_cleanup()?;
+    Ok(Report::new(state))
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -500,14 +520,14 @@ fn rebuild_session(
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    let target_tick = args.target_tick.unwrap_or_else(|| replay.last_tick());
+
     let request = CandidateRebuildRequest {
         replay,
-        target_tick,
+        target_tick: args.target_tick,
         mode: args.mode,
         drive_mode: args.drive,
     };
-    let result = owner.rebuild(request, |ds| {
+    let result = owner.rebuild(request, &mut || stop(), |ds| {
         build_game(
             project,
             initial,
@@ -561,6 +581,15 @@ fn build_game(
     })
 }
 
+fn invalid_log(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::InvalidData
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::FileTooLarge
+            | io::ErrorKind::UnexpectedEof
+    )
+}
 pub(super) fn resumable(
     project: &Path,
     log: &Path,
@@ -575,7 +604,14 @@ pub(super) fn resumable(
             "Replay execution requires --trusted",
         ));
     }
-    let recording = match read_recording(&project.join(log)) {
+    let recording = match read_recording(log) {
+        Err(e) if !invalid_log(&e) => {
+            return Ok(Report::error(
+                FailureKind::Tool,
+                "nara.replay.log_read",
+                e.to_string(),
+            ));
+        }
         Ok(log) => log,
         Err(e) => {
             return Ok(Report::error(
@@ -620,21 +656,31 @@ pub(super) fn resumable(
     session.acquire_mutation_lease("nara-replay")?;
     let count = flags.continue_ticks.unwrap_or(1);
     let target = recording.last_tick();
+    let mut stop = || interrupted.load(Ordering::Relaxed);
     let result = recording.drive(
         &mut session,
         target,
         flags.mode.unwrap_or_default(),
         flags.drive.unwrap_or_default(),
+        &mut stop,
     );
     let mut data = match result {
         Ok(r) => json!(r),
         Err(e) => {
+            let kind = if matches!(
+                e,
+                nara_project::dev_session::replay::ReplayDriveError::Session(_)
+            ) {
+                FailureKind::Tool
+            } else {
+                FailureKind::Domain
+            };
             ds.push(Diagnostic::error(
                 "nara.replay.failed",
                 "replay",
                 e.to_string(),
             ));
-            return Ok(Report::new(json!({})).with(ds));
+            return Ok(Report::new(json!({})).with(ds).failed(kind));
         }
     };
     if count > 1 {
@@ -644,6 +690,8 @@ pub(super) fn resumable(
                 &mut session,
                 epoch,
                 target + u64::from(i),
+                false,
+                &mut stop,
             )?
             .into();
         }
@@ -983,7 +1031,7 @@ mod tests {
             }
             // No manifest in this fixture. The supervisor must report the failed build,
             // preserve the same client epoch, and still service the controls below.
-            let failed=control(project,args::SessionOptions{action:"rebuild".into(),arguments:json!({"mode":"reconstruction","drive":"host_frame","binary":"game","release":true}),..Default::default()}).unwrap();
+            let failed=control(project,args::SessionOptions{action:"rebuild".into(),arguments:json!({"mode":"reconstruction","drive":"host_frame","target_tick":0,"binary":"game","release":true}),..Default::default()}).unwrap();
             assert_eq!(failed.data["status"], "compile_failed_kept_previous");
             assert_eq!(failed.data["stages"][1]["stage"], "compile");
             assert_eq!(failed.data["drive_mode"], "host_frame");

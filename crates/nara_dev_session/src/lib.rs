@@ -118,9 +118,19 @@ pub struct DevSession {
     last_runtime_dropped: u64,
 }
 
+pub struct PendingSession(DevSession);
+impl PendingSession {
+    pub fn wait_ready(mut self, timeout: Duration) -> Result<DevSession, DevSessionError> {
+        self.0.wait_ready(Instant::now(), timeout)?;
+        Ok(self.0)
+    }
+}
 impl DevSession {
     pub fn spawn(spec: DevSessionSpec) -> Result<Self, DevSessionError> {
-        let started = Instant::now();
+        let timeout = spec.startup_timeout;
+        Self::spawn_process(spec)?.wait_ready(timeout)
+    }
+    pub fn spawn_process(spec: DevSessionSpec) -> Result<PendingSession, DevSessionError> {
         if spec.startup_timeout.is_zero() {
             return Err(DevSessionError::InvalidSpec(
                 "startup timeout must be positive".into(),
@@ -157,7 +167,7 @@ impl DevSession {
                 result => result,
             },
         )?;
-        let mut session = Self {
+        let session = Self {
             process: Some(ProcessPump::start(process)?),
             pending_lease: None,
             channel,
@@ -167,8 +177,7 @@ impl DevSession {
             inbox: rpc::Inbox::default(),
             last_runtime_dropped: 0,
         };
-        session.wait_ready(started, spec.startup_timeout)?;
-        Ok(session)
+        Ok(PendingSession(session))
     }
 
     fn wait_ready(&mut self, started: Instant, timeout: Duration) -> Result<(), DevSessionError> {

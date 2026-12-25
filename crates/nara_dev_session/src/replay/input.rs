@@ -1,8 +1,7 @@
 use super::events;
 use nara_dev_protocol::session_rpc::TickActionCall;
 use nara_input::{
-    ActionPhase, ActionState, ActionValue, InputBinding, MouseAxis, MouseButton,
-    replay::{RecordedActions, RecordedTick},
+    ActionPhase, ActionValue, InputBinding, MouseAxis, MouseButton, replay::RecordedTick,
 };
 use serde_json::{Value, json};
 
@@ -27,54 +26,28 @@ fn binding(b: InputBinding) -> Value {
         InputBinding::MouseWheelAxis(a) => json!({"Wheel":a==MouseAxis::Y}),
     }
 }
-pub(super) fn resolved(entry: &RecordedTick) -> RecordedActions {
-    let mut state = ActionState::default();
-    entry.load_input(&mut state);
-    RecordedActions::from_state(&state)
-}
-/// Compare through nara_input's public execution verifier so the in-memory path
-/// cannot silently drop a command hidden by the ActionState projection.
-pub(super) fn check_projection(
-    log: &nara_input::replay::ReplayLog,
-    target: u64,
-) -> Result<(), super::ReplayDriveError> {
-    use nara_input::replay::{
-        HeadlessReplayStep, ReplayObservation, ReplayVerification, run_headless_replay,
-    };
-    let projected = run_headless_replay(log, log.metadata().clone(), |entry| {
-        Ok::<_, std::convert::Infallible>(HeadlessReplayStep {
-            tick: entry.tick,
-            delta: entry.delta,
-            actions: resolved(entry),
-            observation: ReplayObservation {
-                digest: entry.digest,
-                sample: entry.sample.clone(),
-            },
-        })
-    })
-    .map_err(|e| super::ReplayDriveError::InvalidLog(e.to_string()))?;
-    if let Some(diff) = log
-        .compare_execution(&projected, &ReplayVerification::BitExact)
-        .divergence
-        && diff.tick.unwrap_or_default() <= target
-    {
-        return Err(super::invalid(
-            diff.tick.unwrap_or_default(),
-            "input projection is incomplete, load the JSON with Recording::decode to preserve per-seat buffer clears",
-        ));
-    }
-    Ok(())
-}
 pub(super) fn action(
     tick: u64,
     offset: u32,
     entry: Option<&RecordedTick>,
-    discard: &[u32],
+    clear_buffer: bool,
+    host_frame: bool,
     strict: bool,
 ) -> TickActionCall {
-    let actions = entry.map(resolved).unwrap_or_default();
+    let neutral = Default::default();
+    let actions = entry.map_or(&neutral, RecordedTick::recorded_actions);
+    let discard = actions
+        .buffer_discards()
+        .iter()
+        .map(|s| s.get())
+        .collect::<Vec<_>>();
     let held = actions
         .held()
+        .iter()
+        .map(|(s, i, c, v)| (s.get(), i.as_str(), c.as_str(), value(*v)))
+        .collect::<Vec<_>>();
+    let continuous = actions
+        .continuous()
         .iter()
         .map(|(s, i, c, v)| (s.get(), i.as_str(), c.as_str(), value(*v)))
         .collect::<Vec<_>>();
@@ -102,16 +75,18 @@ pub(super) fn action(
             )
         })
         .collect::<Vec<_>>();
-    let expected = entry
-        .filter(|_| strict)
-        .map(|e| json!({"digest":e.digest,"events":events(e),"delta":e.delta}));
+    let expected = entry.map(|e| json!({"digest":e.digest,"events":events(e),"delta":e.delta}));
     let mut args = serde_json::Map::new();
     args.insert("tick".into(), tick.into());
     args.insert("held".into(), json!(held));
+    args.insert("continuous".into(), json!(continuous));
+    args.insert("clear_buffer".into(), clear_buffer.into());
+    args.insert("host_frame".into(), host_frame.into());
     args.insert("edges".into(), json!(edges));
     args.insert("progress".into(), json!(progress));
     args.insert("discard".into(), json!(discard));
     args.insert("continuation".into(), entry.is_none().into());
+    args.insert("strict".into(), strict.into());
     args.insert("expected".into(), json!(expected));
     args.insert("delta".into(), json!(entry.map(|e| e.delta)));
     TickActionCall {

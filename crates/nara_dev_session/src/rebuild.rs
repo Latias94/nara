@@ -19,7 +19,7 @@ use std::{
 #[derive(Default)]
 pub struct CandidateRebuildRequest {
     pub replay: Recording,
-    pub target_tick: u64,
+    pub target_tick: Option<u64>,
     pub mode: ReplayExecutionMode,
     pub drive_mode: ReplayDriveMode,
 }
@@ -34,6 +34,7 @@ pub struct HandoverOutcome {
 
 pub struct CandidateRebuildCoordinator {
     active: DevSession,
+    slot: staging::Generation,
     spec: DevSessionSpec,
     generation: u64,
     tracker: StageLatencyTracker,
@@ -44,17 +45,27 @@ impl CandidateRebuildCoordinator {
     pub fn start(mut spec: DevSessionSpec, spool: EventSpool) -> Result<Self, DevSessionError> {
         let root = staging::root(&spec.working_dir)?;
         let generation = staging::next(&root)?;
-        spec.executable = staging::stage(&root, generation, &spec.executable)?.0;
+        staging::prune(&root, generation);
+        let slot = staging::stage(&root, generation, &spec.executable)?;
+        spec.executable = slot.path.clone();
         let active = (|| -> Result<_, DevSessionError> {
             #[cfg(windows)]
             staging::check_image(&spec.executable)?;
             let mut active = DevSession::spawn(spec.clone())?;
             active.acquire_mutation_lease("nara-cli")?;
             Ok(active)
-        })()
-        .inspect_err(|_| staging::remove(&root, generation))?;
+        })();
+        let active = match active {
+            Ok(a) => a,
+            Err(e) => {
+                drop(slot);
+                staging::remove(&root, generation);
+                return Err(e);
+            }
+        };
         Ok(Self {
             active,
+            slot,
             spec,
             generation,
             tracker: Default::default(),
@@ -71,10 +82,25 @@ impl CandidateRebuildCoordinator {
         &self.spec.executable
     }
 
+    pub fn stop_and_cleanup(self) -> Result<(), DevSessionError> {
+        let Self {
+            mut active,
+            slot,
+            generation,
+            spec,
+            ..
+        } = self;
+        let result = active.stop();
+        drop(active);
+        drop(slot);
+        staging::remove(&staging::root(&spec.working_dir)?, generation);
+        result.map(drop)
+    }
     /// The compiler owns no live process handle. Its diagnostics survive every failure path.
     pub fn rebuild(
         &mut self,
         request: CandidateRebuildRequest,
+        stop: &mut dyn FnMut() -> bool,
         compile: impl FnOnce(&mut Vec<Diagnostic>) -> Result<PathBuf, String>,
     ) -> HandoverOutcome {
         let previous_generation = self.generation;
@@ -89,69 +115,101 @@ impl CandidateRebuildCoordinator {
         let mut candidate_binary_digest = None;
         let mut active_epoch = None;
         let mut staged = None;
+        let mut target_tick = request.target_tick.unwrap_or_default();
+        let mut cancelled = false;
+        let mut stop = || {
+            cancelled |= stop();
+            cancelled
+        };
+        let check = |stop: &mut dyn FnMut() -> bool| {
+            if stop() {
+                Err("rebuild cancelled".to_string())
+            } else {
+                Ok(())
+            }
+        };
         let result = (|| {
             let (dir, stamp, next) =
                 attempt.run(Stage::Prepare, || -> Result<_, DevSessionError> {
+                    if stop() {
+                        return Err(DevSessionError::Cancelled);
+                    }
+                    let stamp = self.active.observe_state()?.stamp;
+                    target_tick = request.target_tick.unwrap_or(stamp.fixed_tick);
+                    request
+                        .replay
+                        .validate_target(target_tick)
+                        .map_err(|e| DevSessionError::InvalidSpec(e.to_string()))?;
                     let dir = staging::root(&self.spec.working_dir)?;
                     let next = staging::next(&dir)?;
-                    Ok((dir, self.active.observe_state()?.stamp, next))
+                    Ok((dir, stamp, next))
                 })?;
             // A scanner can temporarily hold a failed slot open on Windows.
             attempt.generation = attempt.generation.max(next);
             attempt.stamp.session_epoch = Some(stamp.session_epoch);
             attempt.stamp.fixed_tick = Some(stamp.fixed_tick);
-            active_epoch = Some(stamp.session_epoch.to_string());
+            check(&mut stop)?;
             let source = attempt.run(Stage::Compile, || compile(&mut diagnostics))?;
             let n = attempt.generation;
-            let (path, digest) =
-                attempt.run(Stage::StageBinary, || staging::stage(&dir, n, &source))?;
+            check(&mut stop)?;
+            let slot = attempt.run(Stage::StageBinary, || staging::stage(&dir, n, &source))?;
+            let path = slot.path.clone();
             staged = Some(dir.clone());
             candidate_binary = Some(format!(
                 ".nara/rebuild/gen-{n}/{}",
                 path.file_name().unwrap_or_default().to_string_lossy()
             ));
-            candidate_binary_digest = Some(digest);
+            candidate_binary_digest = Some(slot.digest.clone());
             let mut spec = self.spec.clone();
             spec.executable = path.clone();
             spec.launch.initially_paused = true;
-            // DevSession::spawn also waits for the authenticated ready notification.
-            let mut candidate = attempt.run(Stage::LaunchCandidate, || {
+            check(&mut stop)?;
+            let timeout = spec.startup_timeout;
+            let pending = attempt.run(Stage::LaunchCandidate, || {
                 #[cfg(windows)]
                 staging::check_image(&spec.executable)?;
-                DevSession::spawn(spec)
+                DevSession::spawn_process(spec)
             })?;
-            let epoch = attempt.run(Stage::HandshakeReady, || -> Result<_, DevSessionError> {
-                candidate.acquire_mutation_lease("nara-cli")?;
-                let ready = candidate.readiness()?;
-                let start = candidate.observe_state()?.stamp;
-                if !ready.is_ready()
-                    || !start.paused
-                    || start.fixed_tick != 0
-                    || start.session_epoch == stamp.session_epoch
-                {
-                    return Err(DevSessionError::Rejected(
-                        "expected fresh paused candidate at tick zero".into(),
-                    ));
-                }
-                Ok(start.session_epoch)
-            })?;
+            check(&mut stop)?;
+            let (mut candidate, epoch) =
+                attempt.run(Stage::HandshakeReady, || -> Result<_, DevSessionError> {
+                    let mut candidate = pending.wait_ready(timeout)?;
+                    candidate.acquire_mutation_lease("nara-cli")?;
+                    let ready = candidate.readiness()?;
+                    let start = candidate.observe_state()?.stamp;
+                    if !ready.is_ready()
+                        || !start.paused
+                        || start.fixed_tick != 0
+                        || start.session_epoch == stamp.session_epoch
+                    {
+                        return Err(DevSessionError::Rejected(
+                            "expected fresh paused candidate at tick zero".into(),
+                        ));
+                    }
+                    Ok((candidate, start.session_epoch))
+                })?;
+            check(&mut stop)?;
             let caught = attempt.run(Stage::ReplayCatchup, || {
                 request.replay.catch_up(
                     &mut candidate,
-                    request.target_tick,
+                    target_tick,
                     request.mode,
                     request.drive_mode,
+                    &mut stop,
                 )
             })?;
+            check(&mut stop)?;
             let (receipt, mut previous) =
                 attempt.run(Stage::Cutover, || -> Result<_, String> {
                     let receipt = caught
-                        .continue_once(&mut candidate)
+                        .continue_once(&mut candidate, &mut stop)
                         .map_err(|e| e.to_string())?;
                     if let Some(exit) = candidate.poll_exit().map_err(|e| e.to_string())? {
                         return Err(format!("candidate exited {exit}"));
                     }
+                    check(&mut stop)?;
                     let previous = std::mem::replace(&mut self.active, candidate);
+                    self.slot = slot;
                     self.spec.executable = path;
                     self.generation = n;
                     active_epoch = Some(epoch.to_string());
@@ -176,15 +234,33 @@ impl CandidateRebuildCoordinator {
                 if let Some(dir) = staged {
                     staging::remove(&dir, attempt.generation)
                 }
-                let status = match attempt.stages.last().map(|s| s.stage) {
-                    Some(Stage::Compile) => Status::CompileFailedKeptPrevious,
-                    Some(Stage::LaunchCandidate | Stage::HandshakeReady | Stage::StageBinary) => {
-                        Status::LaunchFailedKeptPrevious
+                let live = match self.active.poll_exit() {
+                    Ok(None) => self.active.observe_state().ok().map(|o| o.stamp),
+                    _ => None,
+                };
+                active_epoch = live.map(|stamp| stamp.session_epoch.to_string());
+                attempt.stamp.fixed_tick = live.map(|stamp| stamp.fixed_tick);
+                if let Some(stamp) = live {
+                    attempt
+                        .stamp
+                        .session_epoch
+                        .get_or_insert(stamp.session_epoch);
+                }
+                let status = if live.is_none() {
+                    Status::FailedPreviousExited
+                } else if stop() {
+                    Status::Cancelled
+                } else {
+                    match attempt.stages.last().map(|s| s.stage) {
+                        Some(Stage::Compile) => Status::CompileFailedKeptPrevious,
+                        Some(
+                            Stage::LaunchCandidate | Stage::HandshakeReady | Stage::StageBinary,
+                        ) => Status::LaunchFailedKeptPrevious,
+                        Some(Stage::ReplayCatchup | Stage::Cutover) => {
+                            Status::ReplayDivergedKeptPrevious
+                        }
+                        _ => Status::Cancelled,
                     }
-                    Some(Stage::ReplayCatchup | Stage::Cutover) => {
-                        Status::ReplayDivergedKeptPrevious
-                    }
-                    _ => Status::Cancelled,
                 };
                 diagnostics.push(Diagnostic::error("nara.rebuild.failed", "session", e));
                 (status, None)
@@ -215,7 +291,7 @@ impl CandidateRebuildCoordinator {
                 stages: attempt.stages,
                 replay_mode: request.mode,
                 drive_mode: request.drive_mode,
-                target_tick: request.target_tick,
+                target_tick,
                 resumed_tick: replay.as_ref().map_or_else(
                     || attempt.stamp.fixed_tick.unwrap_or_default(),
                     |r| r.continuation_tick,

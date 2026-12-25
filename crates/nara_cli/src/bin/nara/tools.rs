@@ -474,6 +474,9 @@ pub(super) fn codegen(
         }
         Err(error) => {
             let kind = match &error {
+                CodegenError::Project(nara_cook::project::ProjectCheckError::Read { .. }) => {
+                    FailureKind::Tool
+                }
                 CodegenError::Project(_) | CodegenError::Inventory(_) => FailureKind::Domain,
                 CodegenError::Transaction(
                     TxError::Conflict(_) | TxError::InvalidPath { .. } | TxError::Hook(_),
@@ -602,6 +605,26 @@ pub(super) fn transaction(
             data["probe"] = probed.data;
             return Ok(Report::new(data).with(probed.diagnostics).failed(kind));
         }
+        let placement = &probed.data["plan"]["placement"];
+        if placement.is_null() {
+            return Ok(Report::new(base_meta())
+                .with(vec![Diagnostic::error(
+                    "nara.asset.invalid_target_height",
+                    "asset",
+                    "--target-height requires a model with valid nonzero bounds",
+                )])
+                .failed(FailureKind::Domain));
+        }
+        if options.settings.is_none()
+            && project
+                .join(format!("{}.meta", norm_paths[0]))
+                .try_exists()?
+        {
+            let mut data = base_meta();
+            data["sidecar_changed"] = false.into();
+            data["placement_advisory"] = placement.clone();
+            return Ok(Report::new(data).with(probed.diagnostics));
+        }
         plan_value = probed.data.get("plan").cloned();
         plan_diagnostics = probed.diagnostics;
     }
@@ -710,7 +733,20 @@ pub(super) fn transaction(
             Ok(Report::new(data).with(diagnostics))
         }
         Err(error) => {
+            let mut data = base_meta();
             let (kind, code) = match &error {
+                AssetOpError::Transaction(TxError::CommittedCleanup { id, .. }) => {
+                    data["applied"] = true.into();
+                    data["transaction_id"] = json!(id);
+                    data["needs_recovery"] = true.into();
+                    (FailureKind::Tool, "nara.asset.committed_cleanup_failed")
+                }
+                AssetOpError::Transaction(TxError::Rollback { .. }) => {
+                    data["applied"] = Value::Null;
+                    data["outcome"] = "indeterminate".into();
+                    data["needs_recovery"] = true.into();
+                    (FailureKind::Tool, "nara.asset.rollback_failed")
+                }
                 AssetOpError::InvalidPath { .. }
                 | AssetOpError::Transaction(TxError::InvalidPath { .. }) => {
                     (FailureKind::Usage, "nara.asset.invalid_path")
@@ -723,8 +759,13 @@ pub(super) fn transaction(
                     (FailureKind::Tool, "nara.asset.transaction_failed")
                 }
             };
-            Ok(Report::new(base_meta())
-                .with(vec![Diagnostic::error(code, "asset", error.to_string())])
+            let message = if data["needs_recovery"] == true {
+                format!("{error}. run 'nara asset recover'")
+            } else {
+                error.to_string()
+            };
+            Ok(Report::new(data)
+                .with(vec![Diagnostic::error(code, "asset", message)])
                 .failed(kind))
         }
     }
