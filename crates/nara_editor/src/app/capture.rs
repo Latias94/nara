@@ -54,6 +54,22 @@ pub(super) fn from_host(
     result
 }
 
+pub(super) fn capture_dock(
+    bottom: SurfaceId,
+) -> anyhow::Result<(Dockspace, docking::DockBindings)> {
+    let (layout, _, items) = docking::default_layout()?;
+    let mut dock = Dockspace::from_layout(layout, docking::workspace_policy())?;
+    docking::configure_layout(dock.config_mut());
+    dock.activate_item(items[&bottom])?;
+    Ok((dock, items))
+}
+
+pub(super) fn capture_metrics() -> anyhow::Result<StaticMetrics> {
+    Ok(StaticMetrics::with_min_pane_size(
+        dockspace::LogicalSize::new(96., 68.)?,
+    ))
+}
+
 pub(super) fn compose(
     app: &mut EditorApp,
     panes: &mut EditorSurfaces,
@@ -62,10 +78,7 @@ pub(super) fn compose(
     bottom: SurfaceId,
     size: [u32; 2],
 ) -> anyhow::Result<DrawList> {
-    let (layout, _, items) = docking::default_layout()?;
-    let mut dock = Dockspace::from_layout(layout, docking::workspace_policy())?;
-    docking::configure_layout(dock.config_mut());
-    dock.activate_item(items[&bottom])?;
+    let (dock, items) = capture_dock(bottom)?;
     let mut chrome = DockChromeState::new();
     for item in [items[&CONSOLE], items[&INSPECTOR]] {
         let group = dock
@@ -91,7 +104,7 @@ pub(super) fn compose(
         titles.set_title(item, app.pane_title(id).unwrap_or(title));
         let decoration = docking::tab_decoration(key, id == SCENE && app.scene_dirty());
         let (leading, trailing) = tab_insets(&decoration, theme);
-        // Keep the same title and close-button positions as the live fixed status slot.
+        // Reserve the same dirty indicator slot as the live scene tab.
         let trailing = if id == SCENE { 12. } else { trailing };
         titles.set_decoration_width(item, f64::from(leading + trailing));
         decorations.insert(item, decoration);
@@ -108,7 +121,7 @@ pub(super) fn compose(
         docking::DOCK_SURFACE,
         LogicalRect::new(0., work.y.into(), work.width.into(), work.height.into())?,
         LayoutDirection::Ltr,
-        &StaticMetrics::with_min_pane_size(dockspace::LogicalSize::new(96., 68.)?),
+        &capture_metrics()?,
         &mut TabLabelMeasurer::new(text, &mut titles, resolved(), 1.),
     )?;
     let surfaces = [

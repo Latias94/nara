@@ -35,7 +35,7 @@ fn autosave_deadline_recovery_commands_and_save_leave_the_source_under_user_cont
         assert!(ui.workspace().session().has_autosave_recovery());
         let status = get_str(&ui.status.store, "nara.status.text").unwrap();
         assert!(status.contains("Autosave"));
-        let results = palette_items(
+        let results = palette_groups(
             &mut Default::default(),
             "autosave",
             ui.app.workspace.as_ref(),
@@ -43,7 +43,11 @@ fn autosave_deadline_recovery_commands_and_save_leave_the_source_under_user_cont
             false,
             false,
         );
-        assert_eq!(results.as_list().unwrap().len(), 2);
+        let groups = results.as_list().unwrap();
+        assert_eq!(groups.len(), 1);
+        let file = groups[0].as_object().unwrap();
+        assert_eq!(file["heading"].as_str(), Some("File"));
+        assert_eq!(file["items"].as_list().unwrap().len(), 2);
         ui.command(CMD_RECOVER);
         assert!(ui.workspace().session().is_dirty());
         assert!(ui.document().entities.iter().any(|row| row.id == added));

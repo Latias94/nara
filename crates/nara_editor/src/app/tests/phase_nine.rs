@@ -88,12 +88,25 @@ fn remote_tab_follows_the_play_document_and_selects_sampled_entities() {
         let palette = ui
             .overlay
             .store
-            .get(ui.overlay.store.find_path("nara.palette.rows").unwrap())
+            .get(ui.overlay.store.find_path("nara.palette.groups").unwrap())
             .unwrap()
             .as_list()
             .unwrap();
         assert_eq!(palette.len(), 1);
-        let id = palette[0].as_object().unwrap()["id"].as_u64().unwrap();
+        let group = palette[0].as_object().unwrap();
+        assert_eq!(group["heading"].as_str(), Some("View"));
+        let items = group["items"].as_list().unwrap();
+        assert_eq!(items.len(), 1);
+        let item = items[0].as_object().unwrap();
+        assert_eq!(item["label"].as_str(), Some("Remote Scene Tree"));
+        assert_eq!(item["icon"].as_str(), Some("icon://nara.hierarchy"));
+        assert!(
+            item["keywords"]
+                .as_str()
+                .unwrap()
+                .contains("View: Remote Scene Tree")
+        );
+        let id = item["id"].as_u64().unwrap();
         assert_eq!(id, CMD_TAB_REMOTE);
         ui.command(id);
         assert_eq!(ui.workspace().outliner_lens, OutlinerLensKind::Remote);

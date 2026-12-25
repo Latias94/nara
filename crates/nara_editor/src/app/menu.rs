@@ -88,12 +88,8 @@ impl ActionDescriptor {
             .is_none_or(|p| p.is_spatial() == spatial)
     }
 
-    fn palette_label(&self, label: &str) -> String {
-        if matches!(self.id, CMD_TAB_REMOTE | CMD_GAME_CAMERA) {
-            format!("{}: {label}", self.group)
-        } else {
-            format!("{} · {label}", self.group)
-        }
+    fn palette_keywords(&self) -> String {
+        format!("{}: {} {}", self.group, self.label, self.keywords)
     }
 
     pub(super) fn live_label(
@@ -237,11 +233,14 @@ pub(super) fn register_shortcut_commands(ui: &mut HostedSurface) {
         (CMD_DUPLICATE, "nara.editor.duplicate"),
         (CMD_RENAME, "nara.editor.rename"),
     ] {
-        let label = action(id).expect("editor shortcut command").label;
+        let descriptor = action(id).expect("editor shortcut command");
         let action = ui.store.action_interner_mut().intern(name);
-        ui.tree
-            .commands_mut()
-            .register(fret_core::CommandDescriptor::new(action, label));
+        let mut command = fret_core::CommandDescriptor::new(action, descriptor.label)
+            .with_category(descriptor.group);
+        if let Some(hint) = descriptor.shortcut() {
+            command = command.with_shortcut_hint(hint);
+        }
+        ui.tree.commands_mut().register(command);
     }
 }
 
@@ -473,6 +472,124 @@ pub(super) fn toolbar_items(
     )
 }
 
+fn command_item(
+    id: u64,
+    label: &str,
+    disabled: bool,
+    shortcut: Option<String>,
+    icon: Option<&str>,
+    keywords: String,
+) -> UiValue {
+    obj([
+        ("id", UiValue::U64(id)),
+        ("label", label.into()),
+        ("disabled", UiValue::Bool(disabled)),
+        ("shortcut", shortcut.map_or(UiValue::Null, Into::into)),
+        ("icon", icon.map_or(UiValue::Null, Into::into)),
+        ("keywords", keywords.into()),
+        ("always_visible", UiValue::Bool(false)),
+        ("has_submenu", UiValue::Bool(false)),
+    ])
+}
+
+pub(super) fn palette_groups(
+    index: &mut nara_editor_core::actions::CommandPaletteIndex,
+    query: &str,
+    ws: Option<&Workspace>,
+    inspector: MenuInspector<'_>,
+    shading_enabled: bool,
+    spatial: bool,
+) -> UiValue {
+    // Cache only static search terms. Labels, availability and extensions follow the document.
+    let matches = index.search(
+        0,
+        || {
+            ACTIONS
+                .iter()
+                .map(ActionDescriptor::palette_keywords)
+                .collect()
+        },
+        query,
+    );
+    let query = query.trim().to_lowercase();
+    let contributions = extensions(ws);
+    let mut headings = GROUPS.to_vec();
+    headings.extend(["Panels", "Validate", "Assets", "Tools"]);
+    for item in &contributions {
+        if !headings.contains(&item.menu_path.as_str()) {
+            headings.push(&item.menu_path);
+        }
+    }
+    list(headings.into_iter().enumerate().filter_map(|(i, heading)| {
+        let mut items = Vec::new();
+        for (index, a) in ACTIONS
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.group == heading)
+        {
+            if ws.is_some_and(|ws| {
+                !a.visible(spatial)
+                    || (matches!(a.id, CMD_RECOVER | CMD_DISCARD_RECOVERY)
+                        && !ws.session().has_autosave_recovery())
+            }) {
+                continue;
+            }
+            let label = a.live_label(ws, inspector, spatial);
+            if !matches.contains(&index) && !label.to_lowercase().contains(&query) {
+                continue;
+            }
+            items.push(command_item(
+                a.id,
+                &label,
+                a.disabled(ws, inspector, shading_enabled, spatial),
+                a.shortcut(),
+                a.icon,
+                a.palette_keywords(),
+            ));
+        }
+        for item in contributions
+            .iter()
+            .filter(|item| item.menu_path == heading)
+        {
+            let keywords = format!(
+                "{heading}: {} {} {}",
+                item.label,
+                item.id.as_str(),
+                item.command_id.as_str()
+            );
+            if !keywords.to_lowercase().contains(&query) {
+                continue;
+            }
+            let icon = match heading {
+                "Panels" => Some("icon://nara.grid_view"),
+                "Validate" => Some("icon://fret.check.svg"),
+                "Assets" => Some("icon://nara.assets"),
+                "Tools" => Some("icon://fret.settings.svg"),
+                _ => None,
+            };
+            items.push(command_item(
+                extension_key(item),
+                &item.label,
+                unavailable(ws, item),
+                item.shortcut
+                    .as_deref()
+                    .map(|key| display_shortcut(key, cfg!(target_os = "macos"))),
+                icon,
+                keywords,
+            ));
+        }
+        (!items.is_empty()).then(|| {
+            obj([
+                ("id", UiValue::U64(i as u64 + 1)),
+                ("heading", heading.into()),
+                ("items", list(items)),
+            ])
+        })
+    }))
+}
+
+// Project grouped results into qualified names for command-level assertions.
+#[cfg(test)]
 pub(super) fn palette_items(
     index: &mut nara_editor_core::actions::CommandPaletteIndex,
     query: &str,
@@ -481,64 +598,22 @@ pub(super) fn palette_items(
     shading_enabled: bool,
     spatial: bool,
 ) -> UiValue {
-    // Cache static labels only. Extensions follow the active document's current registry.
-    let matches = index.search(
-        0,
-        || ACTIONS.iter().map(|a| a.palette_label(a.label)).collect(),
-        query,
-    );
-    let builtins = matches
-        .iter()
-        .filter(|&&i| {
-            ws.is_none_or(|ws| {
-                ACTIONS[i].visible(spatial)
-                    && (!matches!(ACTIONS[i].id, CMD_RECOVER | CMD_DISCARD_RECOVERY)
-                        || ws.session().has_autosave_recovery())
-            })
-        })
-        .map(|&i| {
-            let a = &ACTIONS[i];
+    let groups = palette_groups(index, query, ws, inspector, shading_enabled, spatial);
+    list(groups.as_list().unwrap().iter().flat_map(|group| {
+        let group = group.as_object().unwrap();
+        let heading = group["heading"].as_str().unwrap();
+        group["items"].as_list().unwrap().iter().map(move |row| {
+            let row = row.as_object().unwrap();
+            let label = row["label"].as_str().unwrap();
             obj([
-                ("id", UiValue::U64(a.id)),
-                (
-                    "label",
-                    a.palette_label(&a.live_label(ws, inspector, spatial))
-                        .into(),
-                ),
-                (
-                    "disabled",
-                    UiValue::Bool(a.disabled(ws, inspector, shading_enabled, spatial)),
-                ),
-                ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
-                ("icon", UiValue::Null),
-                ("keywords", UiValue::Null),
-                ("always_visible", UiValue::Bool(false)),
-                ("has_submenu", UiValue::Bool(false)),
+                ("id", row["id"].clone()),
+                ("label", format!("{heading}: {label}").into()),
+                ("disabled", row["disabled"].clone()),
             ])
-        });
-    let query = query.trim().to_lowercase();
-    let contributions = extensions(ws);
-    let extra = contributions.iter().filter_map(|item| {
-        let label = format!("{} · {}", item.menu_path, item.label);
-        if !label.to_lowercase().contains(&query) {
-            return None;
-        }
-        Some(obj([
-            ("id", UiValue::U64(extension_key(item))),
-            ("label", label.into()),
-            ("disabled", UiValue::Bool(unavailable(ws, item))),
-            (
-                "shortcut",
-                item.shortcut.as_deref().map_or(UiValue::Null, Into::into),
-            ),
-            ("icon", UiValue::Null),
-            ("keywords", UiValue::Null),
-            ("always_visible", UiValue::Bool(false)),
-            ("has_submenu", UiValue::Bool(false)),
-        ]))
-    });
-    list(builtins.chain(extra))
+        })
+    }))
 }
+
 pub(super) fn tool_to_id(tool: ToolMode) -> u64 {
     match tool {
         ToolMode::Select => TOOL_SELECT,
@@ -617,6 +692,99 @@ mod tests {
     }
 
     #[test]
+    fn overlays_and_bindings_pass_studio_craft_lints() {
+        // Fret compiles the UI fragments as one file. Track their source ranges after
+        // shortcut expansion so diagnostics point back to the affected fragments.
+        let mut ranges = Vec::new();
+        let blueprint = crate::package::compile_package(|files| {
+            let file = |name: &str| {
+                std::str::from_utf8(&files.iter().find(|(path, _)| path == name).unwrap().1)
+                    .unwrap()
+            };
+            let studio = file("registries/fret-ui-studio/fret.toml");
+            let rules: Vec<_> = studio
+                .split_once("[lints]")
+                .unwrap()
+                .1
+                .lines()
+                .filter_map(|line| line.strip_suffix(" = \"deny\""))
+                .collect();
+            assert_eq!(rules.len(), 25);
+            let mut lint_config = String::from("\n[lints]\n");
+            for rule in rules {
+                lint_config.push_str(&format!("{rule} = \"warn\"\n"));
+            }
+            let source = file("nara-editor/src/editor.fret");
+            for (begin, end) in [
+                (
+                    include_str!("../../ui/bindings.fret")
+                        .split_once("keymap {")
+                        .unwrap()
+                        .0,
+                    include_str!("../../ui/skins.fret"),
+                ),
+                (
+                    include_str!("../../ui/overlays.fret"),
+                    include_str!("../../ui/hierarchy.fret"),
+                ),
+            ] {
+                ranges.push(source.find(begin).unwrap()..source.find(end).unwrap());
+            }
+            files
+                .iter_mut()
+                .find(|(path, _)| path == "nara-editor/fret.toml")
+                .unwrap()
+                .1
+                .extend(lint_config.as_bytes());
+            Ok(())
+        })
+        .unwrap();
+        let module = blueprint.compile(fret_base::CONTROL_TAGS).unwrap();
+        let warnings: Vec<_> = module
+            .type_graph()
+            .warnings()
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic
+                    .uri
+                    .as_deref()
+                    .is_none_or(|uri| uri.ends_with("editor.fret"))
+                    && ranges
+                        .iter()
+                        .any(|range| range.contains(&diagnostic.span.start))
+            })
+            .map(|diagnostic| format!("{} {}", diagnostic.location(), diagnostic.message))
+            .collect();
+        assert!(warnings.is_empty(), "{warnings:#?}");
+    }
+
+    #[test]
+    fn palette_matches_synonyms_and_omits_empty_groups() {
+        let mut index = Default::default();
+        for (query, expected) in [
+            ("translate", Some(TOOL_MOVE)),
+            ("VIEW: remote scene tree", Some(CMD_TAB_REMOTE)),
+            ("unknown verb", None),
+        ] {
+            let groups = palette_groups(
+                &mut index,
+                query,
+                None,
+                (&InspectorPanel::default()).into(),
+                false,
+                false,
+            );
+            let groups = groups.as_list().unwrap();
+            assert_eq!(groups.len(), usize::from(expected.is_some()));
+            if let Some(id) = expected {
+                let view = groups[0].as_object().unwrap();
+                assert_eq!(view["heading"].as_str(), Some("View"));
+                assert_eq!(ids(&view["items"]), BTreeSet::from([id]));
+            }
+        }
+    }
+
+    #[test]
     fn extensions_share_a_command_key_across_menu_palette_and_dispatch() {
         use crate::blueprints::{editor_text_cache, load_editor_module, with_workbench_stack};
         use nara_editor_core::{EditorExtensionBundle, EditorExtensionId};
@@ -679,7 +847,7 @@ mod tests {
                 .unwrap();
             assert_eq!(tools.get("label").unwrap().as_str(), Some("Tools"));
             assert_eq!(ids(tools.get("items").unwrap()), BTreeSet::from([key]));
-            let rows = palette_items(
+            let groups = palette_groups(
                 &mut app.palette_index,
                 "drops",
                 ws,
@@ -687,7 +855,20 @@ mod tests {
                 false,
                 false,
             );
-            assert_eq!(ids(&rows), BTreeSet::from([key]));
+            let groups = groups.as_list().unwrap();
+            assert_eq!(groups.len(), 1);
+            let tools = groups[0].as_object().unwrap();
+            assert_eq!(tools["heading"].as_str(), Some("Tools"));
+            assert_eq!(ids(&tools["items"]), BTreeSet::from([key]));
+            let row = tools["items"].as_list().unwrap()[0].as_object().unwrap();
+            assert_eq!(row["label"].as_str(), Some("Validate Drops"));
+            assert_eq!(row["shortcut"].as_str(), Some("Ctrl+D"));
+            assert!(
+                row["keywords"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Tools: Validate Drops")
+            );
             assert!(app.execute_command(key, &mut Vec::new()));
             assert_eq!(receiver.try_recv().unwrap(), "validated");
         })
@@ -733,17 +914,41 @@ mod tests {
             .flat_map(|group| ids(group.as_object().unwrap().get("items").unwrap()))
             .collect();
         assert_eq!(all, menu_ids);
-        assert_eq!(
-            all,
-            ids(&palette_items(
-                &mut Default::default(),
-                "",
-                None,
-                (&InspectorPanel::default()).into(),
-                false,
-                false
-            ))
+        let groups = palette_groups(
+            &mut Default::default(),
+            "",
+            None,
+            (&InspectorPanel::default()).into(),
+            false,
+            false,
         );
+        let groups = groups.as_list().unwrap();
+        assert_eq!(groups.len(), GROUPS.len());
+        let mut icons = DataStore::new();
+        crate::icons::publish(&mut icons).unwrap();
+        let mut commands = BTreeSet::new();
+        for (group, heading) in groups.iter().zip(GROUPS) {
+            let group = group.as_object().unwrap();
+            assert_eq!(group["heading"].as_str(), Some(heading));
+            for item in group["items"].as_list().unwrap() {
+                let item = item.as_object().unwrap();
+                let id = item["id"].as_u64().unwrap();
+                assert!(commands.insert(id));
+                let a = action(id).unwrap();
+                assert_eq!(a.group, heading);
+                assert_eq!(item["label"].as_str(), Some(a.label));
+                assert_eq!(item["shortcut"].as_str(), a.shortcut().as_deref());
+                assert_eq!(item["icon"].as_str(), a.icon);
+                if let Some(path) = a.icon {
+                    assert!(
+                        icons.icon(path.strip_prefix("icon://").unwrap()).is_some(),
+                        "{path}"
+                    );
+                }
+                assert!(item["keywords"].as_str().unwrap().contains(heading));
+            }
+        }
+        assert_eq!(commands, all);
         assert_eq!(
             ids(&toolbar_items(
                 None,

@@ -1,5 +1,105 @@
 use super::*;
 
+// 1920 × 1080 physical pixels at 150% display scaling.
+const COMPACT_SIZE: [u32; 2] = [1280, 720];
+
+#[test]
+fn compact_1280x720_keeps_scroll_lists_open_across_a_splitter_drag() {
+    use docking::DOCK_SURFACE;
+    use dockspace::{Axis, LayoutDirection::Ltr, LogicalPoint, LogicalRect};
+
+    with_workbench_stack(|| {
+        let (project, _) = fixture();
+        let mut ui = Workbench::new(project.path());
+        ui.command(CMD_CREATE_ENTITY);
+        ui.frame();
+        let status = get_str(&ui.status.store, "nara.status.text").unwrap();
+        let mode = ui.app.viewport.mode.label();
+        assert!(status.contains(&format!(" * · {mode} · ")));
+        assert!(
+            !get_str(&ui.status.store, "nara.status.metric")
+                .unwrap()
+                .contains(mode)
+        );
+        let ws = ui.app.workspace.as_ref().unwrap();
+        ui.app
+            .hierarchy_panel
+            .sync(&mut ui.hierarchy.store, ws, true);
+        ui.app
+            .assets_panel
+            .sync_mode(&mut ui.assets.store, ws, true, ui.app.viewport.mode);
+        ui.app.sync_inspector(&mut ui.inspector.store);
+        let (mut dock, items) = capture::capture_dock(ASSETS).unwrap();
+        let metrics = capture::capture_metrics().unwrap();
+        let work = docking::chrome_slots().work_rect(COMPACT_SIZE.map(|n| n as f32));
+        let bounds =
+            LogicalRect::new(0., work.y.into(), work.width.into(), work.height.into()).unwrap();
+        let initial = dock.solve(DOCK_SURFACE, bounds, Ltr, &metrics).unwrap();
+        let split = initial
+            .all_splitters()
+            .find(|s| s.axis == Axis::Horizontal && s.draw_bounds.x() < bounds.width() / 2.)
+            .unwrap();
+        assert!(split.operable);
+        let bar = split.draw_bounds;
+        let y = bar.y() + bar.height() / 2.;
+        let start = LogicalPoint::new(bar.x() + bar.width() / 2., y).unwrap();
+        let target = bounds.width() * 0.55;
+        for phase in 0..3 {
+            if phase == 1 {
+                dock.begin_splitter_resize(DOCK_SURFACE, split.id, start, bounds, Ltr, &metrics)
+                    .unwrap();
+                assert!(
+                    dock.update_resize(LogicalPoint::new(target, y).unwrap(), &metrics)
+                        .unwrap()
+                );
+            } else if phase == 2 {
+                assert!(dock.commit_resize().unwrap());
+                assert!(dock.active_resize_target().is_none());
+            }
+            let layout = dock.solve(DOCK_SURFACE, bounds, Ltr, &metrics).unwrap();
+            let pane = |id| {
+                layout
+                    .all_panes()
+                    .find(|p| p.item == items[&id])
+                    .unwrap()
+                    .layout_bounds
+            };
+            if phase != 0 {
+                assert!(pane(HIERARCHY).width() > bounds.width() / 2.);
+                assert!((pane(SCENE).x() - target).abs() < 5.);
+            }
+            for (id, surface, keys) in [
+                (HIERARCHY, &mut ui.hierarchy, &["hierarchy-scroll"][..]),
+                (INSPECTOR, &mut ui.inspector, &["inspector-scroll"][..]),
+                (
+                    ASSETS,
+                    &mut ui.assets,
+                    &["assets-scroll", "assets-folders"][..],
+                ),
+                (SCENE, &mut ui.scene, &[][..]),
+            ] {
+                let size = [pane(id).width() as f32, pane(id).height() as f32];
+                let input =
+                    SurfaceFrameInput::new(surface.root, ViewportMetrics::new(size), 1., 0.);
+                surface
+                    .step_with_app(id, input, &mut ui.text, &mut ui.app)
+                    .unwrap();
+                for key in keys {
+                    let node = find_key(surface, key).unwrap();
+                    let rect = surface.tree.scroll_viewport_rect(node).unwrap();
+                    assert!(
+                        rect.height > 0. && rect.width > 0.,
+                        "{key} collapsed at phase {phase}: {rect:?}"
+                    );
+                }
+            }
+            let scene = ui.scene.tree.bounds(ui.app.viewport_node).unwrap();
+            assert!(scene.width > 0. && scene.height > 0.);
+        }
+    })
+    .unwrap();
+}
+
 pub(super) fn capture_compact(
     app: &mut EditorApp,
     panes: &mut EditorSurfaces,
@@ -7,7 +107,7 @@ pub(super) fn capture_compact(
     text: &mut TextLayoutCache,
     dir: &Path,
 ) {
-    let size = [1280, 800];
+    let size = COMPACT_SIZE;
     if app.viewport.mode == crate::viewport::ViewportMode::TwoD {
         app.inspector_panel
             .toggle_picker(&mut panes.inspector.store, "nara.SpriteSource::image");
@@ -40,6 +140,28 @@ pub(super) fn capture_compact(
         let list = capture::compose(app, panes, gpu, text, ASSETS, size).unwrap();
         app.write_composite(&list, gpu, text, &dir.join("compact-2d.png"), size)
             .unwrap();
+        // Settle both transitions so the next capture cannot inherit an exiting layer.
+        let settle_palette =
+            |app: &mut EditorApp, overlay: &mut HostedSurface, text: &mut TextLayoutCache, open| {
+                app.palette_open = open;
+                app.sync_overlay(&mut overlay.store);
+                for delta in [0., 0.2] {
+                    let input = SurfaceFrameInput::new(
+                        overlay.root,
+                        ViewportMetrics::new(size.map(|n| n as f32)),
+                        1.,
+                        delta,
+                    );
+                    overlay.step_with_app(OVERLAY, input, text, app).unwrap();
+                }
+            };
+        settle_palette(app, &mut panes.overlay, text, true);
+        let panel = find_key(&panes.overlay, "studio_command_palette_panel").unwrap();
+        assert!(panes.overlay.tree.layers().contains(panel));
+        let list = capture::compose(app, panes, gpu, text, ASSETS, size).unwrap();
+        app.write_composite(&list, gpu, text, &dir.join("palette.png"), size)
+            .unwrap();
+        settle_palette(app, &mut panes.overlay, text, false);
         // Show the popup straddling the Hierarchy / Scene splitter.
         let wide = [1600, 900];
         open_file_menu(app, &mut panes.header, text, wide[0] as f32);

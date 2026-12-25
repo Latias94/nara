@@ -2,7 +2,7 @@
 export component WorkbenchOverlay() {
     stack(w: 100vw, h: 100vh, hit: active_menu != null || palette_open || !project_open || proposal_open || file_dialog_open || close_modal_open || prefab_modal_open || post_play_open ? .passthrough : .none)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
-        studio::CommandPalette(open: palette_open, query <=> palette_query, commands: palette_rows) {
+        studio::CommandPalette(open: palette_open, query <=> palette_query, groups: palette_groups, local_filter: false) {
             on open => emit editor_palette_open()
             on close => emit editor_palette_close()
             on select(key) => emit editor_palette_select(key)
@@ -13,7 +13,7 @@ export component WorkbenchOverlay() {
         }
         if active_menu != null {
             button(key: "dismiss-menu", anchor: .top_start, offset_y: header_height * 1dp,
-                w: .fill, h: max(0dp, 100vh - header_height * 1dp), bg: #0000, a11y_label: "Dismiss menu") {
+                w: .fill, h: max(0dp, 100vh - header_height * 1dp), hit: .opaque, a11y_label: "Dismiss menu") {
                 on click => emit editor_menu_toggle(0u64)
             }
         }
@@ -24,6 +24,7 @@ export component WorkbenchOverlay() {
                     offset_x: popup_offset(menu_x * 1dp, history_width * 1dp, 100vw),
                     offset_y: header_height * 1dp, w: min(history_width * 1dp, 100vw),
                     h: min(max(0dp, 100vh - header_height * 1dp), $Density.size.toolbar_height + min(340dp, len(history_rows) * $Density.size.row_height + 2 * $Density.size.popup_padding)),
+                    radius: $Studio.radius.lg, box_shadow: { blur: 16dp, offset_y: 6dp, color: $Studio.shadow.overlay },
                     bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
                     text("Undo history", pad: 8dp, font_weight: 600, color: $Studio.text.primary, font_size: $Studio.font.size_sm, selectable: false)
                     scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain) {
@@ -40,6 +41,7 @@ export component WorkbenchOverlay() {
                     text("Nara Editor — Project Manager", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
                     text(
                         "Enter a project directory containing nara.toml, or open one of the reference projects.",
+                        w: .fill, overflow_wrap: .anywhere,
                         color: $Studio.text.secondary,
                         selectable: false,
                     )
@@ -113,7 +115,7 @@ export component WorkbenchOverlay() {
             stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
                 col(key: "file-dialog", anchor: .center, skin: ModalCardSkin) {
                     text(file_dialog_title, font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
-                    text(file_dialog_detail, w: .fill, color: $Studio.text.secondary, selectable: false)
+                    text(file_dialog_detail, w: .fill, overflow_wrap: .anywhere, color: $Studio.text.secondary, selectable: false)
                     if file_dialog_has_path {
                         text_input(key: "file-path", skin: SmallInputSkin, value <=> file_dialog_path using .change, a11y_label: "Path")
                     }
@@ -140,7 +142,7 @@ export component WorkbenchOverlay() {
             stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
                 col(key: "close-modal", anchor: .center, skin: ModalCardSkin) {
                     text(close_modal_title, font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
-                    text(close_modal_detail, w: .fill, color: $Studio.text.secondary, selectable: false)
+                    text(close_modal_detail, w: .fill, overflow_wrap: .anywhere, color: $Studio.text.secondary, selectable: false)
                     row(w: .fill, gap: $Studio.space.sm) {
                         spacer(1fr)
                         button(key: "close-cancel", skin: ActionButtonSkin(), a11y_label: "Cancel close") {
@@ -184,7 +186,7 @@ export component WorkbenchOverlay() {
             stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
                 col(key: "prefab-modal", anchor: .center, skin: ModalCardSkin) {
                     text("Apply Override to Shared Prefab", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
-                    text(prefab_modal_detail, color: $Studio.text.secondary, selectable: false)
+                    text(prefab_modal_detail, w: .fill, overflow_wrap: .anywhere, color: $Studio.text.secondary, selectable: false)
                     row(w: .fill, gap: $Studio.space.sm) {
                         spacer(1fr)
                         button(skin: ActionButtonSkin(), a11y_label: "Cancel prefab apply") {
@@ -207,7 +209,7 @@ export component WorkbenchOverlay() {
             stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
                 col(key: "post-play-modal", anchor: .center, skin: ModalCardSkin) {
                     text("Post-Play Live Changes Review", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
-                    text(post_play_summary, color: $Studio.text.secondary, selectable: false)
+                    text(post_play_summary, w: .fill, overflow_wrap: .anywhere, color: $Studio.text.secondary, selectable: false)
                     row(w: .fill, gap: $Studio.space.sm) {
                         spacer(1fr)
                         button(skin: ActionButtonSkin(), a11y_label: "Dismiss live changes") {
@@ -247,7 +249,7 @@ component HistoryEntries() {
                     on click => emit history_jump(entry.steps)
                     row(w: .fill, align_y: .center, hit: .none) {
                         text(entry.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
-                        text(entry.steps > 0 ? f"Redo +{entry.steps}" : f"Undo {entry.steps}", selectable: false)
+                        text(entry.steps > 0 ? f"Redo +{entry.steps}" : f"Undo {entry.steps}", font_numeric: .tabular, selectable: false)
                     }
                 }
             }
@@ -260,19 +262,22 @@ component MenuOverlay() {
         for menu in editor_menus key menu.id {
             if active_menu == menu.id {
                 stack(w: .fill, h: .fill, hit: .passthrough) {
-                    scroll_view(key: "menu-panel", anchor: .top_start,
+                    col(key: "menu-panel", anchor: .top_start,
                         offset_x: popup_offset(menu_x * 1dp, menu_width * 1dp, 100vw),
                         offset_y: header_height * 1dp, w: min(menu_width * 1dp, 100vw),
-                        h: min(len(menu.items) * $Density.size.row_height + 2 * $Density.size.popup_padding + 2px, max(0dp, 100vh - header_height * 1dp)), axis: .y,
+                        h: min(len(menu.items) * $Density.size.row_height + 2 * $Density.size.popup_padding + 2px, max(0dp, 100vh - header_height * 1dp)),
+                        radius: $Studio.radius.lg, box_shadow: { blur: 16dp, offset_y: 6dp, color: $Studio.shadow.overlay },
                         bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
-                        col(w: .fill, h: .fit, pad: $Density.size.popup_padding) {
-                            for entry in menu.items key entry.id {
-                                button(key: "menu-item", skin: ToolSkin(), w: .fill, h: $Density.size.row_height, disabled: entry.disabled, a11y_label: entry.label) {
-                                    on click => emit editor_menu_command(entry.id)
-                                    row(w: .fill, align_y: .center, hit: .none) {
-                                        text(entry.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
-                                        if let hint = entry.shortcut {
-                                            text(hint, font_size: $Studio.font.size_sm, selectable: false)
+                        scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain) {
+                            col(w: .fill, h: .fit, pad: $Density.size.popup_padding) {
+                                for entry in menu.items key entry.id {
+                                    button(key: "menu-item", skin: ToolSkin(), w: .fill, h: $Density.size.row_height, disabled: entry.disabled, a11y_label: entry.label) {
+                                        on click => emit editor_menu_command(entry.id)
+                                        row(w: .fill, align_y: .center, hit: .none) {
+                                            text(entry.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
+                                            if let hint = entry.shortcut {
+                                                text(hint, font_size: $Studio.font.size_sm, selectable: false)
+                                            }
                                         }
                                     }
                                 }

@@ -1091,8 +1091,8 @@ pub fn seed_scene_store(store: &mut DataStore) {
     set_str(store, "nara.palette.query", "");
     set_value(
         store,
-        "nara.palette.rows",
-        palette_items(
+        "nara.palette.groups",
+        palette_groups(
             &mut Default::default(),
             "",
             None,
