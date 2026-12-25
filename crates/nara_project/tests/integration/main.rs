@@ -6,6 +6,8 @@ mod baked_scene_workflow;
 mod baozi_inspection;
 #[cfg(feature = "delivery")]
 mod cook_spatial;
+#[cfg(feature = "workflow")]
+mod dev_session;
 #[cfg(feature = "delivery")]
 mod external_tools;
 #[cfg(feature = "workflow")]

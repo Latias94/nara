@@ -1,3 +1,4 @@
+#![cfg(feature = "workflow")]
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use std::{
@@ -13,8 +14,8 @@ use nara_app::{App, CoreStage};
 use nara_dev_protocol::dev_channel::{DevChannelClient, DevControlEvent, SessionReadiness};
 use nara_dev_runtime::DevRuntimeHost;
 use nara_dev_runtime::{DevLaunchConfig as RuntimeConfig, DevLaunchPlugin, SimulationRunner};
-use nara_dev_session::MAX_STEP_FIXED_TICKS;
-use nara_dev_session::{
+use nara_project::dev_session::MAX_STEP_FIXED_TICKS;
+use nara_project::dev_session::{
     DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec, DevSessionStop,
 };
 

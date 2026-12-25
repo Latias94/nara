@@ -1,4 +1,3 @@
-use super::events;
 use nara_dev_protocol::session_rpc::TickActionCall;
 use nara_input::{
     ActionPhase, ActionValue, InputBinding, MouseAxis, MouseButton, replay::RecordedTick,
@@ -6,6 +5,20 @@ use nara_input::{
 use serde_json::{Value, json};
 
 pub(super) const ACTION: &str = "nara.replay.fixed.v1";
+
+pub(super) type Event = (String, Option<u64>, Option<u64>, Vec<i64>);
+pub(super) fn events(entry: &RecordedTick) -> Option<Vec<Event>> {
+    entry.sample.as_ref()?;
+    Some(
+        entry
+            .sample
+            .iter()
+            .flat_map(|s| &s.events)
+            .map(|e| (e.kind.clone(), e.actor, e.target, e.payload.clone()))
+            .collect(),
+    )
+}
+
 fn value(v: ActionValue) -> Value {
     match v {
         ActionValue::Button(b) => json!({"Button":b}),

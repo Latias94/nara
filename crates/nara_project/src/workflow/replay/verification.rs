@@ -19,11 +19,12 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub use nara_input::replay::{ReplayTolerancePolicy, ReplayVerification};
 
-use super::{
+use super::Recording;
+use crate::play::{BuildEvent, BuildRequest, OutputLine, ProjectTrust, build_interruptible};
+use crate::workflow::{
     CargoPackage,
     diagnostics::{Diagnostic, DiagnosticSeverity, collect_build_diagnostics, diagnostics_ok},
 };
-use crate::play::{BuildEvent, BuildRequest, OutputLine, ProjectTrust, build_interruptible};
 
 use nara_cook::{
     cargo::program_path,
@@ -31,7 +32,7 @@ use nara_cook::{
 };
 
 /// Node.js runner shared by trusted replay execution and baseline recording.
-pub const WASM_REPLAY_RUNNER: &str = include_str!("replay/wasm_replay.cjs");
+pub const WASM_REPLAY_RUNNER: &str = include_str!("wasm_replay.cjs");
 const MAX_REPLAY_WASM_BYTES: u64 = 64 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -200,8 +201,8 @@ pub struct ReplayRunOptions {
     pub wasm: Option<PathBuf>,
 }
 
-pub fn read_recording(path: &Path) -> io::Result<nara_dev_session::replay::Recording> {
-    nara_dev_session::replay::Recording::decode(&read_replay_json(path)?, decode_json)
+pub fn read_recording(path: &Path) -> io::Result<Recording> {
+    Recording::decode(&read_replay_json(path)?, decode_json)
 }
 
 struct Baseline {
@@ -839,5 +840,5 @@ fn open_exchange_input(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/replay_validation.rs"]
+#[path = "../../../tests/unit/replay_validation.rs"]
 mod tests;

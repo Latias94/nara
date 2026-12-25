@@ -2,14 +2,14 @@ use super::replay::{recording, spec, stamp};
 use nara_dev_protocol::rebuild::{
     RebuildHandoverStatus as Status, RebuildStage, ReplayExecutionMode,
 };
-use nara_dev_session::{
+use nara_project::dev_session::{
     events::{EventChannel, EventSpool},
     rebuild::{CandidateRebuildCoordinator, CandidateRebuildRequest},
 };
 use std::{env, fs};
 #[test]
 fn presentation_modes_keep_their_readiness_contract_on_cutover() {
-    use nara_dev_session::DevLaunchMode;
+    use nara_project::dev_session::DevLaunchMode;
     for mode in [DevLaunchMode::Offscreen, DevLaunchMode::Windowed] {
         let dir = tempfile::tempdir().unwrap();
         let mut launch = spec(dir.path());

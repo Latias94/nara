@@ -1,4 +1,3 @@
-#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 use nara_dev_protocol::{
     dev_channel::{
         DevChannelClient, DevControlCommand as Cmd, DevControlEvent as Event, DevControlRequest,
@@ -6,7 +5,7 @@ use nara_dev_protocol::{
     },
     session_rpc::*,
 };
-use nara_dev_session::{
+use nara_project::dev_session::{
     DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec, events::EventSpool,
 };
 use serde_json::json;
@@ -286,7 +285,7 @@ fn supervisor_arguments_validate_batches_and_preserve_operation_identity() {
 fn spawn_guest(tmp: &tempfile::TempDir) -> DevSession {
     DevSession::spawn(DevSessionSpec {
         executable: env::current_exe().unwrap(),
-        args: vec!["--exact".into(), "rpc::rpc_guest".into()],
+        args: vec!["--exact".into(), "dev_session::rpc::rpc_guest".into()],
         working_dir: tmp.path().into(),
         launch: DevLaunchConfig::new(DevLaunchMode::Headless),
         startup_timeout: Duration::from_secs(10),
@@ -309,7 +308,7 @@ fn timed_out_run_retires_the_process_before_returning() {
     ));
     assert!(matches!(
         session.stop().unwrap(),
-        nara_dev_session::DevSessionStop::AlreadyStopped
+        nara_project::dev_session::DevSessionStop::AlreadyStopped
     ));
 }
 
@@ -370,7 +369,7 @@ fn rpc_overflow_replies_without_starving_control() {
 
 #[test]
 fn failed_actions_and_unmet_conditions_retain_the_receipt() {
-    use nara_dev_session::rpc::classify_response;
+    use nara_project::dev_session::rpc::classify_response;
     for (condition, code) in [
         (Some(false), "nara.run.condition_unmet"),
         (None, "nara.run.action_failed"),

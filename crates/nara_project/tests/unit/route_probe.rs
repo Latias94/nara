@@ -1,5 +1,5 @@
 use super::*;
-use nara_dev_session::spatial::route_clearance;
+use crate::dev_session::spatial::route_clearance;
 use nara_physics3d::stateless::rapier::prelude::ColliderBuilder;
 
 #[test]

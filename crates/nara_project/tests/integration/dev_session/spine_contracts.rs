@@ -11,7 +11,7 @@ use nara_cook::{
     process::{IsolatedBreach, ProcessLimits, exchange_isolated},
     project::AuthoringSession,
 };
-use nara_dev_session::{
+use nara_project::dev_session::{
     events::{EventChannel, EventLevel, EventSpool, EventStamp, MAX_EVENT_ENTRY_BYTES},
     ops::{BackgroundOpManager, BackgroundOpState},
 };

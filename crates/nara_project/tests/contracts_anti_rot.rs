@@ -1,7 +1,8 @@
+#![cfg(feature = "workflow")]
 #![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 use nara_asset_core::{self as asset, AssetSourcePath, SuffixClassification};
-use nara_dev_session::catalog::{
+use nara_project::dev_session::catalog::{
     FindQuery, FindTopic, all_explain_codes, explain_code, extract_public_rust_items, query_catalog,
 };
 use serde_json::{Value, json};
@@ -273,8 +274,8 @@ fn capabilities_matrix_matches_classification_ssot() {
     );
 }
 
-// Cargo disables delivery for nara_dev_session. Build the locked authoring graph
-// separately, then link a real external binary to the exact artifacts Cargo reports.
+// Build the locked authoring graph separately from the project workflow tests,
+// then link a real external binary to the exact artifacts Cargo reports.
 // No generated manifest, lockfile update, nightly rustdoc or GPU is needed.
 fn checked(command: &mut Command) -> Vec<u8> {
     let output = command.output().unwrap();
@@ -618,13 +619,15 @@ fn fret_contract_and_cookbook_snippets_validate() {
     // Compare against the producers, including Cook's dynamically prefixed codes.
     let emitters = [
         "nara_cook/src/check.rs",
+        "nara_cook/src/check/identity.rs",
         "nara_cook/src/diagnostics.rs",
         "nara_cook/src/diagnostics/delivery.rs",
         "nara_cook/src/source.rs",
         "nara_cli/src/bin/nara/cli.rs",
         "nara_cli/src/bin/nara/session.rs",
         "nara_cli/src/bin/nara/check.rs",
-        "nara_dev_session/src/probe.rs",
+        "nara_cli/src/bin/nara/tools.rs",
+        "nara_project/src/dev_session/probe.rs",
         "nara_project/src/workflow/mcp/tools.rs",
         "nara_project/src/workflow/verify.rs",
         "nara_project/src/workflow/verify/budget.rs",

@@ -434,10 +434,10 @@ fn validate_run(op: &RunOp) -> Result<(), DevSessionError> {
         RunOp::HostFrame { inputs } | RunOp::Input { inputs } => (1, inputs.len(), 0),
         RunOp::Action { .. } => return Ok(()),
     };
-    if !(1..=crate::MAX_STEP_FIXED_TICKS).contains(&ticks) {
+    if !(1..=super::MAX_STEP_FIXED_TICKS).contains(&ticks) {
         return Err(DevSessionError::InvalidSpec(format!(
             "ticks must be in 1..={}",
-            crate::MAX_STEP_FIXED_TICKS
+            super::MAX_STEP_FIXED_TICKS
         )));
     }
     if inputs > MAX_SYNTHETIC_INPUTS_PER_BATCH || actions > MAX_ACTIONS_PER_BATCH {

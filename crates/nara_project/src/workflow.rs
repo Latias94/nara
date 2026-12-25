@@ -6,7 +6,6 @@ pub mod inspect;
 #[cfg(feature = "replay")]
 pub mod mcp;
 pub mod project_tools;
-#[cfg(feature = "replay")]
 pub mod replay;
 #[cfg(feature = "replay")]
 pub mod shot;
@@ -14,7 +13,7 @@ mod starter;
 #[cfg(feature = "replay")]
 pub mod verify;
 
-pub use nara_dev_session::{
+pub use crate::dev_session::{
     DevAudioMode, DevLaunchConfig, DevLaunchMode, DevSafeAreaInsets, DevSession, DevSessionError,
     DevSessionSpec, DevSessionStop, MAX_STEP_FIXED_TICKS, SessionReadiness, catalog, codegen,
     events, ops, probe,
