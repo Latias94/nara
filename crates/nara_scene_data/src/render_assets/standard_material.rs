@@ -3,8 +3,8 @@ use std::sync::Arc;
 use nara_asset::{
     AlphaMode, AssetProductRef, AssetSlot, Handle,
     model::{
-        Material3dAsset, Material3dAssetError, Material3dDescriptor, ShadingModel3d,
-        TextureBinding3d,
+        MToonDescriptor, Material3dAsset, Material3dAssetError, Material3dDescriptor,
+        ShadingModel3d, TextureBinding3d,
     },
 };
 use nara_core::{Color, LinearRgb, Vec2};
@@ -134,9 +134,26 @@ impl StandardMaterial {
     }
 
     /// Selects the material's lighting model.
+    ///
+    /// Switching away from [`ShadingModel3d::MToon`] clears any attached MToon descriptor.
     #[must_use]
     pub fn shading_model(self, model: ShadingModel3d) -> Self {
-        self.edit_sanitized(|descriptor| descriptor.shading_model = model)
+        self.edit_sanitized(|descriptor| {
+            descriptor.shading_model = model;
+            if model != ShadingModel3d::MToon {
+                descriptor.mtoon = None;
+            }
+        })
+    }
+
+    /// Configures native VRM 1.0 MToon shading and attaches a sanitized [`MToonDescriptor`].
+    #[must_use]
+    pub fn mtoon(self, mtoon: MToonDescriptor) -> Self {
+        let mtoon = sanitized_mtoon(mtoon);
+        self.edit_sanitized(|descriptor| {
+            descriptor.shading_model = ShadingModel3d::MToon;
+            descriptor.mtoon = Some(Box::new(mtoon));
+        })
     }
 
     /// Sets the signed normal scale, replacing nonfinite values with `1.0`.
@@ -317,6 +334,7 @@ impl StandardMaterial {
             } else {
                 ShadingModel3d::Pbr
             };
+            descriptor.mtoon = None;
         })
     }
 
@@ -452,6 +470,33 @@ fn sanitized_texture(texture: Option<TextureBinding3d>) -> Option<TextureBinding
     })
 }
 
+fn sanitized_mtoon(mut mtoon: MToonDescriptor) -> MToonDescriptor {
+    mtoon.shade_color = mtoon.shade_color.map(nonnegative_factor);
+    mtoon.shading_shift = finite_or(mtoon.shading_shift, 0.0);
+    mtoon.shading_shift_scale = finite_or(mtoon.shading_shift_scale, 1.0);
+    mtoon.shading_toony = unit_factor(mtoon.shading_toony, 0.9);
+    mtoon.gi_equalization = unit_factor(mtoon.gi_equalization, 0.9);
+    mtoon.matcap_color = mtoon.matcap_color.map(nonnegative_factor);
+    mtoon.parametric_rim_color = mtoon.parametric_rim_color.map(nonnegative_factor);
+    mtoon.parametric_rim_fresnel_power = nonnegative_factor(mtoon.parametric_rim_fresnel_power);
+    mtoon.parametric_rim_lift = finite_or(mtoon.parametric_rim_lift, 0.0);
+    mtoon.rim_lighting_mix = unit_factor(mtoon.rim_lighting_mix, 1.0);
+    mtoon.outline_width_factor = nonnegative_factor(mtoon.outline_width_factor);
+    mtoon.outline_color = mtoon.outline_color.map(nonnegative_factor);
+    mtoon.outline_lighting_mix = unit_factor(mtoon.outline_lighting_mix, 1.0);
+    mtoon.uv_animation_scroll_x_speed = finite_or(mtoon.uv_animation_scroll_x_speed, 0.0);
+    mtoon.uv_animation_scroll_y_speed = finite_or(mtoon.uv_animation_scroll_y_speed, 0.0);
+    mtoon.uv_animation_rotation_speed = finite_or(mtoon.uv_animation_rotation_speed, 0.0);
+    mtoon.render_queue_offset = mtoon.clamped_render_queue_offset();
+    mtoon.shade_color_texture = sanitized_texture(mtoon.shade_color_texture);
+    mtoon.shading_shift_texture = sanitized_texture(mtoon.shading_shift_texture);
+    mtoon.matcap_texture = sanitized_texture(mtoon.matcap_texture);
+    mtoon.rim_texture = sanitized_texture(mtoon.rim_texture);
+    mtoon.outline_width_texture = sanitized_texture(mtoon.outline_width_texture);
+    mtoon.uv_animation_mask_texture = sanitized_texture(mtoon.uv_animation_mask_texture);
+    mtoon
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +529,64 @@ mod tests {
             };
             assert_eq!(local.descriptor().roughness, 0.37);
             assert_ne!(asset.descriptor().roughness, 0.37);
+        }
+    }
+
+    #[test]
+    fn switching_away_from_mtoon_clears_mtoon_descriptor_cleanly() {
+        let mtoon_material = StandardMaterial::default().mtoon(MToonDescriptor {
+            shading_toony: 0.75,
+            ..Default::default()
+        });
+        let AssetSlot::Inline(mtoon_asset) = &mtoon_material.0 else {
+            panic!()
+        };
+        assert_eq!(
+            mtoon_asset.descriptor().shading_model,
+            ShadingModel3d::MToon
+        );
+        assert_eq!(
+            mtoon_asset
+                .descriptor()
+                .mtoon
+                .as_deref()
+                .map(|mtoon| mtoon.shading_toony),
+            Some(0.75)
+        );
+
+        let kept = mtoon_material.clone().shading_model(ShadingModel3d::MToon);
+        let AssetSlot::Inline(kept_asset) = &kept.0 else {
+            panic!()
+        };
+        assert!(kept_asset.descriptor().mtoon.is_some());
+
+        let unlit = mtoon_material.clone().with_unlit(true).unwrap();
+        let AssetSlot::Inline(unlit_asset) = &unlit.0 else {
+            panic!()
+        };
+        assert_eq!(
+            unlit_asset.descriptor().shading_model,
+            ShadingModel3d::Unlit
+        );
+        assert!(unlit_asset.descriptor().mtoon.is_none());
+        Material3dAsset::new(unlit_asset.descriptor().clone()).unwrap();
+
+        let pbr_via_unlit = mtoon_material.clone().with_unlit(false).unwrap();
+        let AssetSlot::Inline(pbr_asset) = &pbr_via_unlit.0 else {
+            panic!()
+        };
+        assert_eq!(pbr_asset.descriptor().shading_model, ShadingModel3d::Pbr);
+        assert!(pbr_asset.descriptor().mtoon.is_none());
+        Material3dAsset::new(pbr_asset.descriptor().clone()).unwrap();
+
+        for target in [ShadingModel3d::Pbr, ShadingModel3d::Unlit] {
+            let switched = mtoon_material.clone().shading_model(target);
+            let AssetSlot::Inline(switched_asset) = &switched.0 else {
+                panic!()
+            };
+            assert_eq!(switched_asset.descriptor().shading_model, target);
+            assert!(switched_asset.descriptor().mtoon.is_none());
+            Material3dAsset::new(switched_asset.descriptor().clone()).unwrap();
         }
     }
 }

@@ -5,7 +5,7 @@ use nara_asset::{
     cooked::{MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind},
     fret::FretAtlasAsset,
     image::{ImageAsset, ImageColorSpace, ImageFlags, ImageFormat},
-    model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset, TextureUvSet},
+    model::{CharacterRigAsset, Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset},
     tilemap::TileSetAsset,
 };
 use nara_audio::{AudioCodec, cooked_audio_fits_static_limit, validate_cooked_audio};
@@ -408,6 +408,27 @@ impl Cooker {
                 nara_render_data::mesh2d::Mesh2dAsset::from_cooked(&bytes)
                     .map_err(|error| asset.error(error))?;
             }
+            #[cfg(feature = "3d")]
+            NpakEntryKind::SkeletalClip => {
+                nara_animation::SkeletalClipAsset::validate_bytes(&bytes)
+                    .map_err(|error| asset.error(error))?;
+            }
+            #[cfg(not(feature = "3d"))]
+            NpakEntryKind::SkeletalClip => {
+                return Err(asset.error("skeletal clip products require the 3d Cook feature"));
+            }
+            #[cfg(feature = "3d")]
+            NpakEntryKind::PoseDatabase => {
+                nara_animation::PoseDatabaseAsset::validate_bytes(&bytes)
+                    .map_err(|error| asset.error(error))?;
+            }
+            #[cfg(not(feature = "3d"))]
+            NpakEntryKind::PoseDatabase => {
+                return Err(asset.error("pose database products require the 3d Cook feature"));
+            }
+            NpakEntryKind::CharacterRig => {
+                CharacterRigAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            }
         }
         for (target, expected) in linked {
             crate::delivery::check_stop(stop)?;
@@ -438,19 +459,8 @@ impl Cooker {
 }
 
 fn material_uv_sets(material: &Material3dAsset) -> [bool; 2] {
-    let mut sets = [false; 2];
-    for texture in material
-        .descriptor()
-        .texture_slots()
-        .into_iter()
-        .filter_map(|(_, slot)| slot)
-    {
-        match texture.uv_set {
-            TextureUvSet::Uv0 => sets[0] = true,
-            TextureUvSet::Uv1 => sets[1] = true,
-        }
-    }
-    sets
+    let (uv0, uv1) = material.descriptor().required_uv_sets();
+    [uv0, uv1]
 }
 
 fn texture_format(profile: &str, image: &ImageAsset) -> Result<ImageFormat, &'static str> {

@@ -2,6 +2,7 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use nara_animation::{
     KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader, PropertyTrack,
+    SkeletalClipAsset, SkeletalClipLoader, register_skeletal_asset_loaders,
 };
 use nara_app::App;
 use nara_asset::{
@@ -12,7 +13,7 @@ use nara_asset::{
     load_asset_product_sync,
     model::{
         Material3dAsset, Material3dAssetLoader, MeshAsset, MeshAssetLoader, MeshTopology,
-        ModelAsset, ModelAssetLoader, ModelPrimitive, SkeletonAssetLoader,
+        ModelAsset, ModelAssetLoader, ModelClipKind, ModelPrimitive, SkeletonAssetLoader,
         register_model_asset_loaders,
     },
     prepare_asset_product,
@@ -169,6 +170,7 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
     register_model_asset_loaders(&mut app).unwrap();
     app.register_asset_loader(ImageAssetLoader).unwrap();
     app.register_asset_loader(PropertyAnimationLoader).unwrap();
+    register_skeletal_asset_loaders(&mut app).unwrap();
     app.set_asset_source(source.clone()).unwrap();
     let instance = switch_scene_sync(app.world_mut().unwrap(), scene.source_id()).unwrap();
     let authored = ROOT.parse().unwrap();
@@ -318,12 +320,16 @@ fn cook_packs_all_models_and_invalidates_each_companion_independently() {
     let (gltf, obj) = check_models(&source);
 
     fixture::edit_gltf_bin(root, EDITED_LIFT_Y).unwrap();
-    let bin_edit = recook_one(root, &archive, gltf.lift);
+    let bin_edit = recook_changed(root, &archive, &[gltf.lift, gltf.skeletal_lift]);
     let bytes = bin_edit
         .read_product_kind(gltf.lift, NpakEntryKind::PropertyAnimation)
         .unwrap();
     let clip = PropertyAnimationClip::from_cooked(&bytes).unwrap();
     assert_lift(&clip, EDITED_LIFT_Y);
+    let skeletal_bytes = bin_edit
+        .read_product_kind(gltf.skeletal_lift, NpakEntryKind::SkeletalClip)
+        .unwrap();
+    SkeletalClipAsset::validate_bytes(&skeletal_bytes).unwrap();
 
     fixture::edit_obj_mtl(root, EDITED_DIFFUSE).unwrap();
     let mtl_edit = recook_one(root, &bin_edit, obj.material);
@@ -482,6 +488,7 @@ fn update_until(app: &mut App, description: &str, ready: impl FnMut(&App) -> boo
 
 struct GltfProducts {
     lift: AssetProductRef,
+    skeletal_lift: AssetProductRef,
     albedo: AssetProductRef,
 }
 
@@ -577,6 +584,14 @@ fn check_rigged_model(source: &RuntimeAssetSource, id: &str) -> GltfProducts {
     let [lift, turn] = model.animation_clips() else {
         panic!("{id} must cook both TRS clips");
     };
+    let [skeletal_lift, skeletal_turn] = model.typed_clips() else {
+        panic!("{id} must cook both PCLIP skeletal clips");
+    };
+    for clip in [skeletal_lift, skeletal_turn] {
+        assert_eq!(clip.kind, ModelClipKind::SkeletalClip);
+        let cooked = load(source, clip.product, SkeletalClipLoader);
+        assert!(cooked.value().joint_count() >= 2);
+    }
     for reference in [lift, turn] {
         let clip = load(source, *reference, PropertyAnimationLoader);
         let clip = clip.value();
@@ -646,6 +661,7 @@ fn check_rigged_model(source: &RuntimeAssetSource, id: &str) -> GltfProducts {
     }
     GltfProducts {
         lift: *lift,
+        skeletal_lift: skeletal_lift.product,
         albedo,
     }
 }
@@ -744,6 +760,14 @@ fn cook(project: &Path) -> DeliveryReport {
 }
 
 fn recook_one(project: &Path, before: &NpakArchive, changed: AssetProductRef) -> NpakArchive {
+    recook_changed(project, before, &[changed])
+}
+
+fn recook_changed(
+    project: &Path,
+    before: &NpakArchive,
+    expected: &[AssetProductRef],
+) -> NpakArchive {
     let report = cook(project);
     assert_eq!(
         (report.cache_hits, report.cache_misses),
@@ -759,7 +783,9 @@ fn recook_one(project: &Path, before: &NpakArchive, changed: AssetProductRef) ->
             changes.push(reference);
         }
     }
-    assert_eq!(changes, [changed]);
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(changes, expected);
     after
 }
 

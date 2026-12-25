@@ -36,11 +36,16 @@ This preserves finite, nonzero rotations whose squared length would overflow or 
 `f32`.
 [Animation adapter](../../crates/nara_import_baozi/src/animation.rs)
 
-NMDL v1 stores cameras, punctual lights, and node morph weight overrides. NMSH v1 preserves
-dense and sparse morph target deltas and mesh default weights. Morph animation is stored in
-indexed scalar NPAN v1 tracks. NMAT v1 preserves unlit, clearcoat, sheen, and per-slot texture
-transforms. The PBR renderer uses those material parameters and texture mappings. Unsupported
-extensions such as `KHR_materials_transmission` and `KHR_materials_ior` return import errors.
+NMDL v1 stores cameras, punctual lights, node morph weight overrides, optional `NCHR` v1 character
+rig links (`HAS_CHARACTER_RIG`), and typed skeletal/pose-database clip links (`HAS_TYPED_CLIPS`).
+NMSH v1 preserves dense and sparse morph target deltas and mesh default weights. Morph animation is
+stored in indexed scalar NPAN v1 tracks, while skinned and character models also emit compressed
+`PCLIP` skeletal clips (`NpakEntryKind::SkeletalClip`) via `prepose-baozi` and `prepose-cook`
+(and streaming `PDB0` pose databases via `cook_pose_database`). NMAT v1 preserves PBR, unlit,
+clearcoat, sheen, native VRM 1.0 MToon (`ShadingModel3d::MToon` + `MToonDescriptor`), and per-slot
+texture transforms. The 3D renderer uses those material parameters and texture mappings directly.
+Unsupported extensions such as `KHR_materials_transmission` and `KHR_materials_ior` return import
+errors.
 [Geometry conversion](../../crates/nara_import_baozi/src/geometry.rs)
 [Material conversion](../../crates/nara_import_baozi/src/appearance.rs)
 
@@ -77,7 +82,7 @@ release Cook for the large textures.
 [PBR sample instructions](../../README.md#examples-3d-pbr--verification)
 
 The Khronos `CompareClearcoat` fixture also uses `KHR_materials_ior`, which the Nara adapter
-rejects. Baozi `0.3.0` defaults to `GltfOptions::khronos_validator()` matching Khronos
+rejects. Baozi `0.3.1` defaults to `GltfOptions::khronos_validator()` matching Khronos
 `glTF-Validator 2.0.0-dev.3.10`: the `0.999952434`-length float normals in `ClearCoatTest` fall
 within the Khronos direction tolerance (`0.00674`), while raw JSON node rotations outside `[-1, 1]`
 and quantized U8 skin weights whose encoded components exceed `255` are rejected in strict mode.
@@ -85,12 +90,17 @@ For `.vrm` sources, the adapter retries `ImportMode::Strict` `InvalidData` failu
 `ImportMode::Lenient` while retaining all `ImportReport::diagnostics` and recording
 `ModelImportWarning::VrmLenientFallback`. `geometry::prepare` chains `NormalizeVrm` before
 `ConvertSpace::wgpu()`, then `SanitizeAnimations::for_character().with_min_key_interval_sec(1e-9)`,
-`BakeEulerRotations`, and `ReorderSkinPalette`. `VRMC_materials_mtoon` is exposed in typed
-`ModelImportReport::mtoon_materials` (covering `ToonFactors` and all six MToon texture roles) and
-supports explicit PBR fallback degradation via `ImportCompatibilityPolicy::AllowExplicitDegradation`.
-Unified `parent < child` VRM 1.0 character metadata (humanoid bones, SpringBone chains with
-extended `sphere/capsule.inside` and `plane` colliders, node constraints, LookAt, and expressions)
-is exposed via `ModelImportReport::vrm`.
+`BakeEulerRotations`, and `ReorderSkinPalette`. `VRMC_materials_mtoon` is cooked natively to
+`NMAT` v1 (`ShadingModel3d::MToon` with all six MToon texture roles, outline parameters, UV
+animation, and `transparentWithZWrite`/`renderQueueOffsetNumber`) with no PBR fallback degradation,
+while also exposing typed descriptors via `ModelImportReport::mtoon_materials`. Unified
+`parent < child` VRM 1.0 character rigs (humanoid bones, SpringBone chains with extended
+`sphere/capsule.inside` and `plane` colliders, node constraints, LookAt, and expressions) are
+extracted with `afterpose-baozi`, cooked to `NCHR` v1 (`NpakEntryKind::CharacterRig`), and exposed
+via `ModelImportReport::{vrm, character_rig}`. `nara_cook` validates `NCHR` unconditionally and
+validates `PCLIP` (`NpakEntryKind::SkeletalClip`) and `PDB0` (`NpakEntryKind::PoseDatabase`) under
+the `3d` Cook feature, while keeping `prepose-cook`, `prepose-baozi`, and `afterpose-baozi`
+strictly in authoring/import crates outside shipping runtimes.
 [CompareClearcoat](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/CompareClearcoat)
 [ClearCoatTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/ClearCoatTest)
 
@@ -125,7 +135,7 @@ mesh and primitive ordinal. The report also carries Baozi's warning codes and so
 When a re-export removes a referenced product, Cook identifies the source and the scene or
 asset that references it.
 
-The cache key includes the adapter version `nara.baozi.v5+baozi-0.3.0` and the cooked product format version.
+The cache key includes the adapter version `nara.baozi.v6+baozi-0.3.1` and the cooked product format version.
 The primary model ID comes from its source sidecar. The adapter retains typed Baozi errors with
 their reported path and error code.
 [Baozi source-ordinal change](https://github.com/Latias94/baozi/commit/447bb53f)

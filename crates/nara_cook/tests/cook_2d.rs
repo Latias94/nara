@@ -118,3 +118,97 @@ fn warm_schema_cache_cannot_smuggle_builtin_3d_link_components_past_2d_cook() {
         "{error}"
     );
 }
+
+#[test]
+fn cook_2d_rejects_skeletal_and_pose_db_products_but_validates_character_rig() {
+    use std::collections::BTreeMap;
+
+    use nara_asset::{
+        ImportedBundle,
+        model::{CharacterRigAsset, CharacterRigSpecVersion, CharacterSkeletonBone},
+    };
+    use nara_cook::delivery::cook_project_with_importers;
+    use nara_core::EntityUuid;
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let assets = root.join("assets");
+    fs::create_dir(&assets).unwrap();
+
+    let asset_id = "0193a100-1111-7000-8000-000000000009";
+    fs::write(
+        root.join("nara.toml"),
+        format!(
+            "[project]\nname = '2D Character Products'\nversion = '0.1.0'\n[delivery]\nassets = ['{asset_id}']\n"
+        ),
+    )
+    .unwrap();
+    fs::write(assets.join("payload.bin"), b"fixture").unwrap();
+    fs::write(
+        assets.join("payload.bin.meta"),
+        format!(r#"AssetMeta(id: "{asset_id}", importer: "fixture.payload", settings: ())"#),
+    )
+    .unwrap();
+
+    let cook_kind = |version: &str, kind: NpakEntryKind, bytes: Vec<u8>| {
+        let mut importers = default_importers().unwrap();
+        importers
+            .register_path_independent_adapter("fixture.payload", version, move |_, ctx| {
+                Ok(ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    kind,
+                    bytes.clone(),
+                    Vec::new(),
+                ))
+            })
+            .unwrap();
+        cook_project_with_importers(root, ProjectTrust::Untrusted, importers, || false, |_| {})
+    };
+
+    let err = cook_kind("clip", NpakEntryKind::SkeletalClip, b"PCLIP".to_vec()).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("skeletal clip products require the 3d Cook feature"),
+        "{err}"
+    );
+
+    let err = cook_kind("db", NpakEntryKind::PoseDatabase, b"PDB0".to_vec()).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("pose database products require the 3d Cook feature"),
+        "{err}"
+    );
+
+    let valid_rig = CharacterRigAsset {
+        spec_version: CharacterRigSpecVersion::Vrm1,
+        skeleton: vec![CharacterSkeletonBone {
+            bone_index: 0,
+            node_index: 0,
+            entity_id: EntityUuid::try_from_uuid(
+                "0193a100-1111-7000-8000-000000000099".parse().unwrap(),
+            )
+            .unwrap(),
+            name: "hips".into(),
+            parent_bone: None,
+        }],
+        humanoid_bones: BTreeMap::from([("hips".into(), 0)]),
+        spring_bone: None,
+        node_constraints: Vec::new(),
+        look_at: None,
+        expressions: None,
+    }
+    .encode_cooked()
+    .unwrap();
+    let report = cook_kind("rig-ok", NpakEntryKind::CharacterRig, valid_rig).unwrap();
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    CharacterRigAsset::from_cooked(
+        &archive
+            .read_kind(asset_id.parse().unwrap(), NpakEntryKind::CharacterRig)
+            .unwrap(),
+    )
+    .unwrap();
+    drop(archive);
+
+    let err = cook_kind("rig-bad", NpakEntryKind::CharacterRig, b"NCHR\x00".to_vec()).unwrap_err();
+    assert!(err.to_string().contains("payload.bin"), "{err}");
+}
