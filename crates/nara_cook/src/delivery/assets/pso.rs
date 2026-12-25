@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nara_asset::{
     AssetProductRef,
-    model::{Material3dDescriptor, MeshTopology, ShadingModel3d},
+    model::{MToonOutlineWidthMode, Material3dDescriptor, MeshTopology, ShadingModel3d},
 };
 use nara_pbr_shader::{
     CompiledMaterial3d, MAX_PSO_MANIFEST_BYTES, MaterialLayoutTier, PsoAlphaMode, PsoManifest,
@@ -27,6 +27,8 @@ pub(super) struct Surface {
     alpha: PsoAlphaMode,
     double_sided: bool,
     transmission: bool,
+    mtoon: bool,
+    mtoon_outline: bool,
 }
 
 impl Default for Surface {
@@ -35,17 +37,28 @@ impl Default for Surface {
             alpha: PsoAlphaMode::Opaque,
             double_sided: false,
             transmission: false,
+            mtoon: false,
+            mtoon_outline: false,
         }
     }
 }
 
 impl From<&Material3dDescriptor> for Surface {
     fn from(material: &Material3dDescriptor) -> Self {
+        let mtoon = material.shading_model == ShadingModel3d::MToon;
+        let mtoon_outline = mtoon
+            && material.mtoon.as_deref().is_some_and(|mtoon| {
+                !matches!(mtoon.outline_width_mode, MToonOutlineWidthMode::None)
+                    && mtoon.outline_width_factor.is_finite()
+                    && mtoon.outline_width_factor > 0.0
+            });
         Self {
             alpha: material.alpha_mode.into(),
             double_sided: material.double_sided,
             transmission: material.shading_model == ShadingModel3d::Pbr
                 && material.transmission_factor > 0.0,
+            mtoon,
+            mtoon_outline,
         }
     }
 }
@@ -126,6 +139,11 @@ impl PsoProducts {
             uses_scene_color: false,
             digest: stock_shader_digest(stock_tier),
         };
+        let stock_mtoon = Shader {
+            tier: MaterialLayoutTier::MToon,
+            uses_scene_color: false,
+            digest: stock_shader_digest(MaterialLayoutTier::MToon),
+        };
         let variants = draws
             .chain(standalone_meshes)
             .chain(standalone_materials)
@@ -134,7 +152,8 @@ impl PsoProducts {
                     .map(|material| self.materials[&material])
                     .unwrap_or_default();
                 let links = material.and_then(|material| shader_links.get(&material));
-                let default = variant(topology, surface, None, stock);
+                let default_shader = if surface.mtoon { stock_mtoon } else { stock };
+                let default = variant(topology, surface, None, default_shader);
                 let custom = links
                     .into_iter()
                     .flatten()
@@ -181,6 +200,12 @@ fn variant(
         if topology == MeshTopology::TriangleList {
             passes = passes | PsoPassMask::SHADOW;
         }
+    }
+    if shader.tier == MaterialLayoutTier::MToon
+        && surface.mtoon_outline
+        && topology == MeshTopology::TriangleList
+    {
+        passes = passes | PsoPassMask::MTOON_OUTLINE;
     }
     PsoManifestEntry {
         tier: shader.tier,

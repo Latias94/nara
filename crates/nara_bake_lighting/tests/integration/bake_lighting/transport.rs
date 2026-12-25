@@ -569,3 +569,66 @@ fn baked_atlas(root: &Path, bounces: u32, include_direct: bool) -> LightmapAtlas
     ));
     decode_components(&read_output(root, &report)).0
 }
+
+#[test]
+fn mtoon_surfaces_receive_lightmaps_and_bounce_with_unit_diffuse_scale() {
+    use nara_asset::model::{MToonDescriptor, ShadingModel3d};
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    card(root, 8.0, 1.0, false, false);
+    let scene_path = root.join("assets/box.scene.ron");
+    edit_scene(&scene_path, |scene| {
+        scene
+            .entities
+            .retain(|row| [1, 6].map(entity).contains(&row.id));
+        let mut bounce = SceneEntity::new(entity(3), "Bounce card");
+        bounce.set(&Mesh3d::product(primary(3))).unwrap();
+        bounce.set(&StandardMaterial::product(primary(13))).unwrap();
+        scene.entities.push(bounce);
+        let sun = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(6))
+            .unwrap();
+        sun.set(&Visibility::Visible).unwrap();
+        sun.set(
+            &Transform::from_translation(-Vec3::Y)
+                .try_looking_at(Vec3::ZERO, Vec3::Z)
+                .unwrap(),
+        )
+        .unwrap();
+        sun.set(&DirectionalLight {
+            intensity: std::f32::consts::PI,
+            shadows_enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+    });
+
+    // Baseline: dielectric PBR floor (11) and bounce card (13) have diffuse scale = 1.0.
+    material(root, 11, Material3dDescriptor::default());
+    material(root, 13, Material3dDescriptor::default());
+    cook(root);
+    let pbr_bounce = atlas_pixel(&baked_atlas(root, 1, false), 32, 32);
+    assert!(pbr_bounce.min_element() > 0.5, "{pbr_bounce:?}");
+
+    // MToon floor + bounce card with high metallic/transmission must still accept lightmaps
+    // and bounce with diffuse scale = 1.0 (matching dielectric PBR).
+    let mtoon = Material3dDescriptor {
+        shading_model: ShadingModel3d::MToon,
+        metallic: 0.95,
+        transmission_factor: 0.8,
+        mtoon: Some(Box::new(MToonDescriptor::default())),
+        ..Default::default()
+    };
+    material(root, 11, mtoon.clone());
+    material(root, 13, mtoon);
+    cook(root);
+    let mtoon_bounce = atlas_pixel(&baked_atlas(root, 1, false), 32, 32);
+    assert!(
+        (mtoon_bounce - pbr_bounce).abs().max_element() < 1e-3,
+        "MToon bounce {mtoon_bounce:?} diverged from unit-diffuse PBR {pbr_bounce:?}"
+    );
+}

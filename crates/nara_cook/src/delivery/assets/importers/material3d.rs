@@ -1,14 +1,7 @@
 use nara_asset::{
-    AssetProductRef, ImportError, ImporterRegistry, MATERIAL_3D_EXTENSIONS, MATERIAL_3D_IMPORTER,
-    NpakEntryKind, TextureRef,
-    image::SamplerDescriptor,
-    model::{
-        AlphaMode, Material3dAsset, Material3dDescriptor, ShadingModel3d, TextureBinding3d,
-        TextureUvSet, UvTransform2d,
-    },
+    ImportError, ImporterRegistry, MATERIAL_3D_EXTENSIONS, MATERIAL_3D_IMPORTER, NpakEntryKind,
+    model::{Material3dAsset, Material3dDescriptor},
 };
-use nara_core::{Color, LinearRgb, Vec2};
-use serde::{Deserialize, Deserializer};
 
 use super::utf8;
 
@@ -21,7 +14,7 @@ pub(super) fn register(importers: &mut ImporterRegistry) -> Result<(), ImportErr
         64 * 1024,
         NpakEntryKind::Material3d,
         |bytes, _| {
-            let AuthoredMaterial(descriptor) =
+            let descriptor: Material3dDescriptor =
                 nara_asset::parse_authoring_ron(utf8(bytes)?).map_err(ImportError::adapter)?;
             let material = Material3dAsset::new(descriptor).map_err(ImportError::adapter)?;
             Ok((
@@ -35,126 +28,82 @@ pub(super) fn register(importers: &mut ImporterRegistry) -> Result<(), ImportErr
     )
 }
 
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct AuthoredMaterial(#[serde(with = "Descriptor")] Material3dDescriptor);
+#[cfg(test)]
+mod tests {
+    use nara_asset::{
+        AssetMeta, AssetProductRef, ImportContext, ImporterRegistry, NpakEntryKind,
+        model::{MToonOutlineWidthMode, Material3dAsset, ShadingModel3d, TextureUvSet},
+    };
+    use nara_core::{LinearRgb, Vec2};
 
-#[derive(Deserialize)]
-#[serde(
-    remote = "Material3dDescriptor",
-    default = "Material3dDescriptor::default",
-    deny_unknown_fields
-)]
-struct Descriptor {
-    #[serde(with = "ShadingModel")]
-    shading_model: ShadingModel3d,
-    base_color: Color,
-    metallic: f32,
-    roughness: f32,
-    emissive: LinearRgb,
-    normal_scale: f32,
-    occlusion_strength: f32,
-    alpha_mode: AlphaMode,
-    double_sided: bool,
-    clearcoat_factor: f32,
-    clearcoat_roughness: f32,
-    clearcoat_normal_scale: f32,
-    sheen_color: LinearRgb,
-    sheen_roughness: f32,
-    transmission_factor: f32,
-    ior: f32,
-    thickness_factor: f32,
-    attenuation_distance: f32,
-    attenuation_color: LinearRgb,
-    subsurface_factor: f32,
-    subsurface_color: LinearRgb,
-    subsurface_radius: f32,
-    anisotropy_strength: f32,
-    anisotropy_rotation: f32,
-    height_scale: f32,
-    use_vertex_colors: bool,
-    sharp_bilinear: bool,
-    #[serde(deserialize_with = "texture")]
-    base_color_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    metallic_roughness_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    normal_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    occlusion_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    emissive_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    clearcoat_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    clearcoat_roughness_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    clearcoat_normal_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    sheen_color_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    sheen_roughness_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    transmission_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    thickness_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    subsurface_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    anisotropy_texture: Option<TextureBinding3d>,
-    #[serde(deserialize_with = "texture")]
-    height_texture: Option<TextureBinding3d>,
-}
+    use super::*;
 
-#[derive(Deserialize)]
-#[serde(remote = "ShadingModel3d")]
-enum ShadingModel {
-    Pbr,
-    Unlit,
-}
+    fn import_mat3d(ron: &str) -> Result<nara_asset::ImportedBundle, ImportError> {
+        let mut registry = ImporterRegistry::new();
+        register(&mut registry)?;
+        let meta = AssetMeta::from_ron(
+            r#"(id: "0193a100-1111-7000-8000-000000000701", importer: "nara.material-3d", settings: ())"#,
+        )
+        .unwrap();
+        let ctx = ImportContext::new(&meta, "test");
+        registry.import(ron.as_bytes(), &ctx)
+    }
 
-#[derive(Deserialize)]
-#[serde(remote = "TextureBinding3d", deny_unknown_fields)]
-struct Texture {
-    #[serde(deserialize_with = "image_product")]
-    texture: TextureRef,
-    #[serde(default)]
-    sampler: SamplerDescriptor,
-    #[serde(default, with = "UvSet")]
-    uv_set: TextureUvSet,
-    #[serde(default, with = "UvTransform")]
-    uv_transform: UvTransform2d,
-}
+    #[test]
+    fn imports_mtoon_mat3d_ron_with_textures_and_outline() {
+        let shade_id = "0193a100-1111-7000-8000-000000000702";
+        let matcap_id = "0193a100-1111-7000-8000-000000000703";
+        let ron = format!(
+            r#"(
+                shading_model: MToon,
+                mtoon: Some((
+                    shade_color: (r: 0.4, g: 0.3, b: 0.5),
+                    shading_toony: 0.85,
+                    outline_width_mode: WorldCoordinates,
+                    outline_width_factor: 0.015,
+                    transparent_with_z_write: true,
+                    render_queue_offset: -2,
+                    shade_color_texture: Some((
+                        texture: (source: "{shade_id}", product: (kind: "primary")),
+                        uv_set: Uv1,
+                        uv_transform: (offset: (0.1, 0.2), scale: (2.0, 2.0), rotation: 0.25),
+                    )),
+                    matcap_texture: Some((
+                        texture: (source: "{matcap_id}", product: (kind: "primary")),
+                    )),
+                )),
+            )"#
+        );
+        let bundle = import_mat3d(&ron).unwrap();
+        let primary = bundle.primary();
+        assert_eq!(primary.kind, NpakEntryKind::Material3d);
+        let shade_ref = AssetProductRef::primary(shade_id.parse().unwrap());
+        let matcap_ref = AssetProductRef::primary(matcap_id.parse().unwrap());
+        assert_eq!(primary.dependencies, vec![shade_ref, matcap_ref]);
 
-fn image_product<'de, D: Deserializer<'de>>(deserializer: D) -> Result<TextureRef, D::Error> {
-    AssetProductRef::deserialize(deserializer).map(TextureRef::product)
-}
+        let material = Material3dAsset::from_cooked(&primary.bytes).unwrap();
+        let desc = material.descriptor();
+        assert_eq!(desc.shading_model, ShadingModel3d::MToon);
+        let mtoon = desc.mtoon.as_deref().unwrap();
+        assert_eq!(mtoon.shade_color, LinearRgb::new(0.4, 0.3, 0.5));
+        assert_eq!(mtoon.shading_toony, 0.85);
+        assert_eq!(
+            mtoon.outline_width_mode,
+            MToonOutlineWidthMode::WorldCoordinates
+        );
+        assert_eq!(mtoon.outline_width_factor, 0.015);
+        assert!(mtoon.transparent_with_z_write);
+        assert_eq!(mtoon.render_queue_offset, -2);
+        let shade_tex = mtoon.shade_color_texture.as_ref().unwrap();
+        assert_eq!(shade_tex.texture.product_ref(), Some(shade_ref));
+        assert_eq!(shade_tex.uv_set, TextureUvSet::Uv1);
+        assert_eq!(shade_tex.uv_transform.offset, Vec2::new(0.1, 0.2));
+        assert_eq!(desc.required_uv_sets(), (false, true));
+    }
 
-#[derive(Deserialize)]
-#[serde(remote = "TextureUvSet")]
-enum UvSet {
-    Uv0,
-    Uv1,
-}
-
-#[derive(Deserialize)]
-#[serde(
-    remote = "UvTransform2d",
-    default = "UvTransform2d::default",
-    deny_unknown_fields
-)]
-struct UvTransform {
-    offset: Vec2,
-    scale: Vec2,
-    rotation: f32,
-}
-
-fn texture<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<TextureBinding3d>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(transparent)]
-    struct AuthoredTexture(#[serde(with = "Texture")] TextureBinding3d);
-
-    Option::<AuthoredTexture>::deserialize(deserializer).map(|value| value.map(|entry| entry.0))
+    #[test]
+    fn rejects_mtoon_descriptor_on_pbr_and_unknown_fields() {
+        assert!(import_mat3d("(shading_model: Pbr, mtoon: Some(()))").is_err());
+        assert!(import_mat3d("(shading_model: MToon, mtoon: Some((bogus: 1)))").is_err());
+    }
 }

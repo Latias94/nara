@@ -41,6 +41,6 @@ image-import = ["image-runtime", "nara_asset/image-import", "nara_asset_formats/
 material = ["dep:bytemuck", "dep:encase", "dep:glam", "dep:nara_material_derive"]
 shader-reflect = ["dep:naga", "dep:nara_shader_build"]
 shader-wesl = ["shader-reflect", "nara_shader_build/wesl", "dep:nara_render_shaders"]
-authoring = ["dep:serde", "nara_asset_formats/authoring"]
+authoring = ["dep:serde", "nara_asset_formats/project-import"]
 render-prepare = ["image"]
 debug-draw = ["runtime"]

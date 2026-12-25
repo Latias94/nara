@@ -1,15 +1,18 @@
 use std::{fs, path::Path};
 
 use nara_asset::{
-    AssetProductRef, ImportedBundle, ImportedProduct, ImporterRegistry, NpakEntryKind,
+    AlphaMode, AssetProductRef, BlendMode, ImportedBundle, ImportedProduct, ImporterRegistry,
+    NpakEntryKind,
     convex_hull::{
         ConvexHull3d, ConvexHullSetAsset, convex_collision_kind, convex_collision_product,
     },
     cooked::{AssetBuildManifest, NpakArchive, SegmentId},
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
-        Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ModelAsset, ModelNode,
-        ModelPrimitive, TextureBinding3d, TextureUvSet,
+        CharacterRigAsset, CharacterRigSpecVersion, CharacterSkeletonBone, Indices,
+        MToonDescriptor, MToonOutlineWidthMode, Material3dAsset, Material3dDescriptor, MeshAsset,
+        MeshAttributes, MeshTopology, ModelAsset, ModelClipKind, ModelNode, ModelPrimitive,
+        ModelTypedClip, ShadingModel3d, TextureBinding3d, TextureUvSet,
     },
 };
 use nara_cook::{
@@ -18,7 +21,9 @@ use nara_cook::{
     schema::builtin_subsystem_schemas,
 };
 use nara_core::{Affine3A, AssetId, EntityUuid, Vec2, Vec3};
-use nara_pbr_shader::{PsoManifest, PsoPassMask};
+use nara_pbr_shader::{
+    MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoPassMask, stock_shader_digest,
+};
 use nara_reflect::{ComponentSchemaCatalog, Schema};
 use nara_render_data_3d::{
     IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d, LodLevel3d, MultiMesh3d,
@@ -761,4 +766,478 @@ fn cook_includes_proxy_only_mesh_and_rejects_non_mesh_proxy() {
     } if owner == primary(SCENE) && reference == wrong),
         "{error}"
     );
+}
+
+fn mesh_product_with_uvs(
+    reference: AssetProductRef,
+    has_uv0: bool,
+    has_uv1: bool,
+    topology: MeshTopology,
+) -> ImportedProduct {
+    let indices = match topology {
+        MeshTopology::TriangleList => vec![0u32, 1, 2],
+        MeshTopology::LineList => vec![0u32, 1],
+        _ => unreachable!(),
+    };
+    let bytes = MeshAsset::from_streams(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        Indices::U32(indices),
+        MeshAttributes {
+            tex_coords_0: has_uv0.then(|| vec![Vec2::ZERO, Vec2::X, Vec2::Y]),
+            tex_coords_1: has_uv1.then(|| vec![Vec2::ZERO, Vec2::X, Vec2::Y]),
+            ..Default::default()
+        },
+        topology,
+        Vec::new(),
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    ImportedProduct::new(reference, NpakEntryKind::Mesh, bytes, vec![])
+}
+
+#[test]
+fn delivery_generates_mtoon_pso_manifest_and_outline_pass() {
+    let project = project();
+    let root = project.path();
+    let mut importers = default_importers().unwrap();
+    let tri_mesh = primary(GEOMETRY);
+    let line_mesh = named(tri_mesh, "line");
+    let mtoon_outlined = named(tri_mesh, "mtoon-outlined");
+    let mtoon_plain = named(tri_mesh, "mtoon-plain");
+    let mtoon_blend_zwrite = named(tri_mesh, "mtoon-blend-zwrite");
+    add_bundle(
+        root,
+        &mut importers,
+        "mtoon-pso",
+        "1",
+        ImportedBundle::new(
+            mesh_product_with_uvs(tri_mesh, true, false, MeshTopology::TriangleList),
+            vec![
+                mesh_product_with_uvs(line_mesh, true, false, MeshTopology::LineList),
+                material_product(
+                    mtoon_outlined,
+                    Material3dDescriptor {
+                        shading_model: ShadingModel3d::MToon,
+                        mtoon: Some(Box::new(MToonDescriptor {
+                            outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                            outline_width_factor: 0.02,
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                ),
+                material_product(
+                    mtoon_plain,
+                    Material3dDescriptor {
+                        shading_model: ShadingModel3d::MToon,
+                        double_sided: true,
+                        mtoon: Some(Box::new(MToonDescriptor {
+                            outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                            outline_width_factor: 0.0,
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                ),
+                material_product(
+                    mtoon_blend_zwrite,
+                    Material3dDescriptor {
+                        shading_model: ShadingModel3d::MToon,
+                        alpha_mode: AlphaMode::Blend(BlendMode::Straight),
+                        mtoon: Some(Box::new(MToonDescriptor {
+                            transparent_with_z_write: true,
+                            outline_width_mode: MToonOutlineWidthMode::ScreenCoordinates,
+                            outline_width_factor: 0.01,
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                ),
+            ],
+        )
+        .unwrap(),
+    );
+
+    let draw = |id, mesh, material| {
+        let mut entity = SceneEntity::new(entity(id), "MToon Draw");
+        entity.set(&Mesh3d::product(mesh)).unwrap();
+        entity.set(&StandardMaterial::product(material)).unwrap();
+        entity
+    };
+    write_rows(
+        root,
+        [
+            draw(0, tri_mesh, mtoon_outlined),
+            draw(1, tri_mesh, mtoon_plain),
+            draw(2, tri_mesh, mtoon_blend_zwrite),
+            draw(3, line_mesh, mtoon_outlined),
+        ],
+    );
+    let report = cook(root, importers).unwrap();
+    let manifest =
+        PsoManifest::from_cooked(&fs::read(report.pso_manifest_cooked.unwrap()).unwrap()).unwrap();
+    let mtoon_digest = Some(stock_shader_digest(MaterialLayoutTier::MToon));
+    let base_color = PsoPassMask::MESH | PsoPassMask::OUTLINE | PsoPassMask::WIREFRAME;
+
+    let find = |alpha, topology, double_sided| {
+        manifest
+            .entries()
+            .iter()
+            .find(|entry| {
+                entry.tier == MaterialLayoutTier::MToon
+                    && entry.alpha == alpha
+                    && entry.topology == topology
+                    && entry.double_sided == double_sided
+            })
+            .copied()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing MToon PSO ({alpha:?}, {topology:?}, double_sided={double_sided}) in {:?}",
+                    manifest.entries()
+                )
+            })
+    };
+
+    let opaque_outlined = find(PsoAlphaMode::Opaque, MeshTopology::TriangleList, false);
+    assert_eq!(opaque_outlined.shader_digest, mtoon_digest);
+    assert_eq!(opaque_outlined.custom_shader, None);
+    assert_eq!(
+        opaque_outlined.passes,
+        base_color | PsoPassMask::DEPTH | PsoPassMask::SHADOW | PsoPassMask::MTOON_OUTLINE
+    );
+
+    let opaque_plain = find(PsoAlphaMode::Opaque, MeshTopology::TriangleList, true);
+    assert_eq!(opaque_plain.shader_digest, mtoon_digest);
+    assert_eq!(
+        opaque_plain.passes,
+        base_color | PsoPassMask::DEPTH | PsoPassMask::SHADOW
+    );
+    assert!(!opaque_plain.passes.contains(PsoPassMask::MTOON_OUTLINE));
+
+    let blend_zwrite = find(
+        PsoAlphaMode::Blend(BlendMode::Straight),
+        MeshTopology::TriangleList,
+        false,
+    );
+    assert_eq!(blend_zwrite.shader_digest, mtoon_digest);
+    assert_eq!(blend_zwrite.passes, base_color | PsoPassMask::MTOON_OUTLINE);
+    assert!(!blend_zwrite.passes.contains(PsoPassMask::DEPTH));
+    assert!(!blend_zwrite.passes.contains(PsoPassMask::SHADOW));
+
+    let line_outlined = find(PsoAlphaMode::Opaque, MeshTopology::LineList, false);
+    assert_eq!(line_outlined.shader_digest, mtoon_digest);
+    assert_eq!(line_outlined.passes, base_color | PsoPassMask::DEPTH);
+    assert!(!line_outlined.passes.contains(PsoPassMask::MTOON_OUTLINE));
+}
+
+#[test]
+fn mtoon_uv_validation_enforces_mesh_uv_slots_and_exempts_matcap() {
+    let project = project();
+    let root = project.path();
+    let mut importers = default_importers().unwrap();
+    let mesh_uv0_only = primary(GEOMETRY);
+    let mesh_uv0_uv1 = named(mesh_uv0_only, "uv0-uv1");
+    let matcap_only_uv1 = named(mesh_uv0_only, "mtoon-matcap");
+    let shade_uv1 = named(mesh_uv0_only, "mtoon-shade-uv1");
+    let outline_uv1 = named(mesh_uv0_only, "mtoon-outline-uv1");
+    let image = primary(IMAGE);
+    let image_bytes = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255; 4],
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    add_bundle(
+        root,
+        &mut importers,
+        "mtoon-image",
+        "1",
+        ImportedBundle::primary_only(image.source_id(), NpakEntryKind::Image, image_bytes, vec![]),
+    );
+    let binding = |uv_set| TextureBinding3d {
+        texture: image.into(),
+        sampler: SamplerDescriptor::LINEAR_CLAMP,
+        uv_set,
+        uv_transform: Default::default(),
+    };
+    add_bundle(
+        root,
+        &mut importers,
+        "mtoon-uv",
+        "1",
+        ImportedBundle::new(
+            mesh_product_with_uvs(mesh_uv0_only, true, false, MeshTopology::TriangleList),
+            vec![
+                mesh_product_with_uvs(mesh_uv0_uv1, true, true, MeshTopology::TriangleList),
+                material_product(
+                    matcap_only_uv1,
+                    Material3dDescriptor {
+                        shading_model: ShadingModel3d::MToon,
+                        base_color_texture: Some(binding(TextureUvSet::Uv0)),
+                        mtoon: Some(Box::new(MToonDescriptor {
+                            // MatCap samples view-space normals, never mesh UV1.
+                            matcap_texture: Some(binding(TextureUvSet::Uv1)),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                ),
+                material_product(
+                    shade_uv1,
+                    Material3dDescriptor {
+                        shading_model: ShadingModel3d::MToon,
+                        mtoon: Some(Box::new(MToonDescriptor {
+                            shade_color_texture: Some(binding(TextureUvSet::Uv1)),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                ),
+                material_product(
+                    outline_uv1,
+                    Material3dDescriptor {
+                        shading_model: ShadingModel3d::MToon,
+                        mtoon: Some(Box::new(MToonDescriptor {
+                            outline_width_texture: Some(binding(TextureUvSet::Uv1)),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                ),
+            ],
+        )
+        .unwrap(),
+    );
+
+    let check = |mesh, material| {
+        let mut draw = row();
+        draw.set(&Mesh3d::product(mesh)).unwrap();
+        draw.set(&StandardMaterial::product(material)).unwrap();
+        write_scene(root, draw);
+        cook(root, importers.clone())
+    };
+
+    // View-space MatCap does not require TEXCOORD_1 on a UV0-only mesh.
+    check(mesh_uv0_only, matcap_only_uv1).unwrap();
+
+    // Mesh-UV MToon slots enforce TEXCOORD_1 via required_uv_sets().
+    for material in [shade_uv1, outline_uv1] {
+        let error = check(mesh_uv0_only, material).unwrap_err();
+        assert!(
+            matches!(error, DeliveryError::Asset { id, ref message, .. }
+            if id == primary(SCENE).source_id()
+                && message.contains(&format!(
+                    "mesh {mesh_uv0_only} lacks UV set 1 required by material {material}"
+                ))),
+            "{error}"
+        );
+        check(mesh_uv0_uv1, material).unwrap();
+    }
+}
+
+#[test]
+fn cook_validates_skeletal_clip_pose_database_and_character_rig_products() {
+    let valid_rig = CharacterRigAsset {
+        spec_version: CharacterRigSpecVersion::Vrm1,
+        skeleton: vec![CharacterSkeletonBone {
+            bone_index: 0,
+            node_index: 0,
+            entity_id: entity(1),
+            name: "hips".into(),
+            parent_bone: None,
+        }],
+        humanoid_bones: std::collections::BTreeMap::from([("hips".into(), 0)]),
+        spring_bone: None,
+        node_constraints: Vec::new(),
+        look_at: None,
+        expressions: None,
+    }
+    .encode_cooked()
+    .unwrap();
+
+    #[cfg(feature = "baozi-importer")]
+    let (valid_clip, valid_db, db_hot_clip) = {
+        use nara_asset::{AssetMeta, AssetSourcePath, ImportContext};
+
+        let glb = include_bytes!("../fixtures/baozi_extended/RiggedSimple/RiggedSimple.glb");
+        let meta = AssetMeta::from_ron(format!(
+            r#"AssetMeta(id: "{MODEL}", importer: "nara.baozi", settings: ())"#
+        ))
+        .unwrap();
+        let path = AssetSourcePath::new("assets/rigged.glb").unwrap();
+        let ctx = ImportContext::new(&meta, "test").with_source_path(&path);
+        let imported = nara_import_baozi::import_with_report(glb, &ctx).unwrap();
+        let clip_ref = imported
+            .animations
+            .iter()
+            .find_map(|anim| anim.skeletal_clip)
+            .expect("RiggedSimple should emit a PCLIP skeletal clip");
+        let clip_bytes = imported.bundle.get(clip_ref).unwrap().bytes.clone();
+        let pose_db = nara_import_baozi::cook_pose_database(glb, &ctx, None).unwrap();
+        let hot_bytes = pose_db.hot_clip_products[0].bytes.clone();
+        (clip_bytes, pose_db.database_product.bytes, hot_bytes)
+    };
+
+    let project = project();
+    let root = project.path();
+    let model = primary(MODEL);
+    let rig_ref = named(model, "rig");
+    let clip_ref = named(model, "clip");
+    let db_ref = named(model, "pose-db");
+    let hot_clip_ref = named(model, "pose-db-hot-0");
+
+    let build_bundle =
+        |rig_bytes: Vec<u8>, clip_bytes: Option<Vec<u8>>, db_bytes: Option<(Vec<u8>, Vec<u8>)>| {
+            let mut model_asset = ModelAsset::new(vec![node(1, &[])])
+                .unwrap()
+                .with_character_rig(rig_ref)
+                .unwrap();
+            let mut typed = Vec::new();
+            let mut subproducts = vec![ImportedProduct::new(
+                rig_ref,
+                NpakEntryKind::CharacterRig,
+                rig_bytes,
+                vec![],
+            )];
+            if let Some(bytes) = clip_bytes {
+                typed.push(ModelTypedClip {
+                    product: clip_ref,
+                    kind: ModelClipKind::SkeletalClip,
+                });
+                subproducts.push(ImportedProduct::new(
+                    clip_ref,
+                    NpakEntryKind::SkeletalClip,
+                    bytes,
+                    vec![],
+                ));
+            }
+            if let Some((db, hot)) = db_bytes {
+                typed.push(ModelTypedClip {
+                    product: db_ref,
+                    kind: ModelClipKind::PoseDatabase,
+                });
+                subproducts.push(ImportedProduct::new(
+                    db_ref,
+                    NpakEntryKind::PoseDatabase,
+                    db,
+                    vec![hot_clip_ref],
+                ));
+                subproducts.push(ImportedProduct::new(
+                    hot_clip_ref,
+                    NpakEntryKind::SkeletalClip,
+                    hot,
+                    vec![],
+                ));
+            }
+            if !typed.is_empty() {
+                model_asset = model_asset.with_typed_clips(typed).unwrap();
+            }
+            let primary_product = ImportedProduct::new(
+                model,
+                NpakEntryKind::Model,
+                model_asset.encode_cooked().unwrap(),
+                model_asset.dependencies().map(|(r, _)| r).collect(),
+            );
+            ImportedBundle::new(primary_product, subproducts).unwrap()
+        };
+
+    let mut scene_row = row();
+    scene_row.set(&model_source(model, "none")).unwrap();
+    write_scene(root, scene_row);
+
+    // 1. Valid products cook into NPAK and validate cleanly.
+    let mut importers = default_importers().unwrap();
+    #[cfg(feature = "baozi-importer")]
+    let valid_bundle = build_bundle(
+        valid_rig.clone(),
+        Some(valid_clip.clone()),
+        Some((valid_db.clone(), db_hot_clip.clone())),
+    );
+    #[cfg(not(feature = "baozi-importer"))]
+    let valid_bundle = build_bundle(valid_rig.clone(), None, None);
+
+    add_bundle(root, &mut importers, "character", "valid", valid_bundle);
+    let report = cook(root, importers.clone()).unwrap();
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    let decoded_rig = CharacterRigAsset::from_cooked(
+        &archive
+            .read_product_kind(rig_ref, NpakEntryKind::CharacterRig)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decoded_rig.skeleton.len(), 1);
+
+    #[cfg(feature = "baozi-importer")]
+    {
+        let cooked_clip = archive
+            .read_product_kind(clip_ref, NpakEntryKind::SkeletalClip)
+            .unwrap();
+        nara_animation::SkeletalClipAsset::validate_bytes(&cooked_clip).unwrap();
+
+        let cooked_db = archive
+            .read_product_kind(db_ref, NpakEntryKind::PoseDatabase)
+            .unwrap();
+        nara_animation::PoseDatabaseAsset::validate_bytes(&cooked_db).unwrap();
+
+        let cooked_hot = archive
+            .read_product_kind(hot_clip_ref, NpakEntryKind::SkeletalClip)
+            .unwrap();
+        nara_animation::SkeletalClipAsset::validate_bytes(&cooked_hot).unwrap();
+    }
+    drop(archive);
+
+    // 2. Corrupt CharacterRig is rejected before publication.
+    let mut corrupt_importers = default_importers().unwrap();
+    add_bundle(
+        root,
+        &mut corrupt_importers,
+        "character",
+        "bad-rig",
+        build_bundle(b"NCHR\x00\x00".to_vec(), None, None),
+    );
+    let error = cook(root, corrupt_importers).unwrap_err();
+    assert!(
+        matches!(error.root_error(), DeliveryError::Asset { id, .. } if *id == model.source_id()),
+        "expected NCHR validation failure, got {error}"
+    );
+
+    // 3. Corrupt SkeletalClip and PoseDatabase are rejected by zero-copy validation.
+    #[cfg(feature = "baozi-importer")]
+    {
+        let mut bad_clip_importers = default_importers().unwrap();
+        add_bundle(
+            root,
+            &mut bad_clip_importers,
+            "character",
+            "bad-clip",
+            build_bundle(valid_rig.clone(), Some(b"PCLIP_BAD".to_vec()), None),
+        );
+        let error = cook(root, bad_clip_importers).unwrap_err();
+        assert!(
+            matches!(error.root_error(), DeliveryError::Asset { id, .. } if *id == model.source_id()),
+            "expected PCLIP validation failure, got {error}"
+        );
+
+        let mut bad_db_importers = default_importers().unwrap();
+        add_bundle(
+            root,
+            &mut bad_db_importers,
+            "character",
+            "bad-db",
+            build_bundle(
+                valid_rig,
+                Some(valid_clip),
+                Some((b"PDB0_BAD".to_vec(), db_hot_clip)),
+            ),
+        );
+        let error = cook(root, bad_db_importers).unwrap_err();
+        assert!(
+            matches!(error.root_error(), DeliveryError::Asset { id, .. } if *id == model.source_id()),
+            "expected PDB0 validation failure, got {error}"
+        );
+    }
 }

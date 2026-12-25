@@ -337,7 +337,7 @@ impl LightingInput {
                 let material = material
                     .as_deref()
                     .map_or(&material_default, Material3dAsset::descriptor);
-                let binding = if material.shading_model == ShadingModel3d::Pbr
+                let binding = if accepts_lightmap_receiver(material)
                     && row.typed::<LodGroup3d>()?.is_none()
                 {
                     row.typed::<Lightmap3dSource>()?
@@ -524,7 +524,7 @@ impl LightingInput {
         let mirror = frame.world.matrix3.determinant() < 0.0;
         let diffuse = rgb(material.base_color).clamp(Vec3::ZERO, Vec3::ONE)
             * color.truncate()
-            * ((1.0 - material.metallic) * (1.0 - material.transmission_factor));
+            * material_diffuse_scale(material);
         let mut projected = Vec::new();
         let mut edges = HashMap::<[u32; 2], usize>::new();
         let mut charts = Vec::new();
@@ -628,6 +628,21 @@ pub(super) fn static_triangles(mesh: &MeshAsset) -> bool {
     mesh.topology() == MeshTopology::TriangleList
         && mesh.attributes().skin.is_none()
         && mesh.morph_targets().is_empty()
+}
+
+fn accepts_lightmap_receiver(material: &Material3dDescriptor) -> bool {
+    matches!(
+        material.shading_model,
+        ShadingModel3d::Pbr | ShadingModel3d::MToon
+    )
+}
+
+fn material_diffuse_scale(material: &Material3dDescriptor) -> f32 {
+    if material.shading_model == ShadingModel3d::MToon {
+        1.0
+    } else {
+        (1.0 - material.metallic) * (1.0 - material.transmission_factor)
+    }
 }
 
 pub(super) fn receiver_uvs(mesh: &MeshAsset, source: Lightmap3dSource) -> Option<&[Vec2]> {
@@ -761,4 +776,39 @@ pub(super) fn frames(document: &SceneDocument) -> Result<Frames, BakeError> {
         }
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_asset::model::MToonDescriptor;
+
+    use super::*;
+
+    #[test]
+    fn mtoon_materials_accept_lightmaps_and_use_unit_diffuse_scale() {
+        let mtoon = Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            metallic: 0.9,
+            transmission_factor: 0.6,
+            mtoon: Some(Box::new(MToonDescriptor::default())),
+            ..Default::default()
+        };
+        assert!(accepts_lightmap_receiver(&mtoon));
+        assert_eq!(material_diffuse_scale(&mtoon), 1.0);
+
+        let pbr = Material3dDescriptor {
+            shading_model: ShadingModel3d::Pbr,
+            metallic: 0.9,
+            transmission_factor: 0.6,
+            ..Default::default()
+        };
+        assert!(accepts_lightmap_receiver(&pbr));
+        assert!((material_diffuse_scale(&pbr) - 0.04).abs() < 1e-6);
+
+        let unlit = Material3dDescriptor {
+            shading_model: ShadingModel3d::Unlit,
+            ..Default::default()
+        };
+        assert!(!accepts_lightmap_receiver(&unlit));
+    }
 }

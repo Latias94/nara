@@ -59,7 +59,8 @@ fn blender_reimport_keeps_authored_product_links_and_reports_missing_materials()
     write_glb(&panel_path, &reexport, bin_chunk);
     let after = cook(root);
     assert_eq!((after.cache_hits, after.cache_misses), (1, 1));
-    assert_eq!(after.assets, first.assets + 5);
+    // Decoy mesh, skin, NPAN property clip, PCLIP skeletal clip, material, and image.
+    assert_eq!(after.assets, first.assets + 6);
     verify_archive(&after.archive, references);
 
     let good_archive = fs::read(&after.archive).unwrap();

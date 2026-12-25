@@ -306,6 +306,9 @@ fn archive_round_trips_allocated_kinds_and_rejects_reserved_tags() {
         NpakEntryKind::Heightfield,
         NpakEntryKind::NavMesh2d,
         NpakEntryKind::NavMesh3d,
+        NpakEntryKind::SkeletalClip,
+        NpakEntryKind::PoseDatabase,
+        NpakEntryKind::CharacterRig,
         NpakEntryKind::custom("vendor.dialogue.v1").unwrap(),
         NpakEntryKind::Custom(CUSTOM_TAG_BIT | 1),
     ] {
@@ -329,7 +332,7 @@ fn archive_round_trips_allocated_kinds_and_rejects_reserved_tags() {
             &encoded[kind_offset..kind_offset + 8],
             &kind.to_wire().to_le_bytes()
         );
-        for tag in [0u64, 30, 100, CUSTOM_TAG_BIT - 1] {
+        for tag in [0u64, 33, 100, CUSTOM_TAG_BIT - 1] {
             encoded[kind_offset..kind_offset + 8].copy_from_slice(&tag.to_le_bytes());
             assert!(matches!(
                 NpakArchive::from_bytes(encoded.as_slice()),

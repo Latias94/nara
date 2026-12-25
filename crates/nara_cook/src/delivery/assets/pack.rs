@@ -340,6 +340,9 @@ impl Cooker {
                                     | NpakEntryKind::Font
                                     | NpakEntryKind::Mesh
                                     | NpakEntryKind::Skeleton
+                                    | NpakEntryKind::SkeletalClip
+                                    | NpakEntryKind::PoseDatabase
+                                    | NpakEntryKind::CharacterRig
                                     | NpakEntryKind::Raw
                                     | NpakEntryKind::Custom(_)
                             )
@@ -689,5 +692,112 @@ mod tests {
     #[test]
     fn cook_enforces_cumulative_entry_count() {
         check_budget(6, 1, "entry budget");
+    }
+
+    #[test]
+    fn metadata_only_shortcuts_character_products_while_traversing_pose_db_dependencies() {
+        use nara_asset::{ImportedBundle, ImporterRegistry};
+
+        let project = tempfile::tempdir().unwrap();
+        let assets = project.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let db_id: AssetId = "0193f300-657f-7000-8000-000000000201".parse().unwrap();
+        let hot_id: AssetId = "0193f300-657f-7000-8000-000000000202".parse().unwrap();
+        let rig_id: AssetId = "0193f300-657f-7000-8000-000000000203".parse().unwrap();
+        let missing_hot: AssetId = "0193f300-657f-7000-8000-000000000204".parse().unwrap();
+
+        for (name, id, importer) in [
+            ("db.bin", db_id, "fixture.db"),
+            ("hot.bin", hot_id, "fixture.hot"),
+            ("rig.bin", rig_id, "fixture.rig"),
+        ] {
+            fs::write(assets.join(name), b"x").unwrap();
+            fs::write(
+                assets.join(format!("{name}.meta")),
+                format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+            )
+            .unwrap();
+        }
+        fs::write(
+            project.path().join("nara.toml"),
+            "[project]\nname='Test'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+
+        let make_importers = |version: &'static str, db_dep: AssetId| {
+            let mut importers = ImporterRegistry::new();
+            importers
+                .register_path_independent_adapter("fixture.db", version, move |_, ctx| {
+                    Ok(ImportedBundle::primary_only(
+                        ctx.source_id(),
+                        NpakEntryKind::PoseDatabase,
+                        // Deliberately invalid PDB0 bytes prove MetadataOnly skips payload validation.
+                        b"not-a-pdb0".to_vec(),
+                        vec![AssetProductRef::primary(db_dep)],
+                    ))
+                })
+                .unwrap();
+            importers
+                .register_path_independent_adapter("fixture.hot", version, |_, ctx| {
+                    Ok(ImportedBundle::primary_only(
+                        ctx.source_id(),
+                        NpakEntryKind::SkeletalClip,
+                        b"not-a-pclip".to_vec(),
+                        Vec::new(),
+                    ))
+                })
+                .unwrap();
+            importers
+                .register_path_independent_adapter("fixture.rig", version, |_, ctx| {
+                    Ok(ImportedBundle::primary_only(
+                        ctx.source_id(),
+                        NpakEntryKind::CharacterRig,
+                        b"not-an-nchr".to_vec(),
+                        Vec::new(),
+                    ))
+                })
+                .unwrap();
+            importers
+        };
+
+        let session = AuthoringSession::open(project.path()).unwrap();
+        let mut cooker = Cooker::open(
+            &session,
+            None,
+            ProjectTrust::Untrusted.into(),
+            ComponentSchemaCatalog::default(),
+        )
+        .unwrap();
+        cooker.cache = None;
+        cooker.importers = std::sync::Arc::new(make_importers("v1", hot_id));
+        let mut diagnostics = Vec::new();
+        cooker
+            .inspect_products(
+                &[],
+                &[db_id, rig_id],
+                &mut diagnostics,
+                InspectionMode::MetadataOnly,
+                &mut || false,
+            )
+            .unwrap();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        cooker.importers = std::sync::Arc::new(make_importers("v2", missing_hot));
+        let mut missing_diags = Vec::new();
+        cooker
+            .inspect_products(
+                &[],
+                &[db_id],
+                &mut missing_diags,
+                InspectionMode::MetadataOnly,
+                &mut || false,
+            )
+            .unwrap();
+        assert!(
+            missing_diags
+                .iter()
+                .any(|d| d.message.contains(&missing_hot.to_string())),
+            "expected missing hot clip dependency diagnostic, got {missing_diags:?}"
+        );
     }
 }

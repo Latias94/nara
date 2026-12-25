@@ -16,6 +16,8 @@ impl From<&ModelImportWarning> for Diagnostic {
                     | Warning::DegenerateUvTriangles { .. }
                     | Warning::MissingTexcoordAttribute { .. }
                     | Warning::VrmLenientFallback { .. }
+                    | Warning::AnimationDiagnostic { .. }
+                    | Warning::CharacterRigDiagnostic { .. }
             ) =>
             {
                 code.to_owned()
@@ -124,6 +126,19 @@ impl From<&ModelImportWarning> for Diagnostic {
             Warning::PostProcess { pass, message, .. } => {
                 format!("baozi postprocess [{pass}]: {message}")
             }
+            Warning::AnimationDiagnostic {
+                clip_index,
+                clip_name,
+                message,
+                ..
+            } => {
+                if let Some(name) = clip_name.as_deref().filter(|name| !name.is_empty()) {
+                    format!("animation clip {clip_index} ({name:?}): {message}")
+                } else {
+                    format!("animation clip {clip_index}: {message}")
+                }
+            }
+            Warning::CharacterRigDiagnostic { message, .. } => message.clone(),
             Warning::Baozi(original) => {
                 if let Some(location) = &original.location {
                     diagnostic.path = location.path.as_ref().map(ToString::to_string);
@@ -181,5 +196,52 @@ fn missing_texture_diagnostics_use_resolved_material_slots() {
             "material:gltf:3",
             "material:name:Blank"
         ]
+    );
+}
+
+#[test]
+fn animation_and_character_rig_diagnostics_preserve_code_message_and_clip_context() {
+    let named = ModelImportWarning::AnimationDiagnostic {
+        clip_index: 2,
+        clip_name: Some("WalkCycle".into()),
+        code: "nara.model.skeletal_negative_scale",
+        message: "joint 3 has mirrored negative scale".into(),
+    };
+    let named_diag = Diagnostic::from(&named);
+    assert_eq!(named_diag.code, "nara.model.skeletal_negative_scale");
+    assert_eq!(named_diag.severity, DiagnosticSeverity::Warning);
+    assert_eq!(named_diag.stage, "import");
+    assert_eq!(
+        named_diag.message,
+        r#"animation clip 2 ("WalkCycle"): joint 3 has mirrored negative scale"#
+    );
+
+    let unnamed = ModelImportWarning::AnimationDiagnostic {
+        clip_index: 0,
+        clip_name: None,
+        code: "nara.model.skeletal_cook_diagnostic",
+        message: "quantized rotation error exceeded budget".into(),
+    };
+    let unnamed_diag = Diagnostic::from(&unnamed);
+    assert_eq!(unnamed_diag.code, "nara.model.skeletal_cook_diagnostic");
+    assert_eq!(
+        unnamed_diag.message,
+        "animation clip 0: quantized rotation error exceeded budget"
+    );
+
+    let rig = ModelImportWarning::CharacterRigDiagnostic {
+        code: "nara.model.character_rig_unknown_humanoid_bone",
+        message: r#"unknown VRM humanoid bone name "extraTail""#.into(),
+    };
+    let rig_diag = Diagnostic::from(&rig);
+    assert_eq!(
+        rig_diag.code,
+        "nara.model.character_rig_unknown_humanoid_bone"
+    );
+    assert_eq!(rig_diag.severity, DiagnosticSeverity::Warning);
+    assert_eq!(rig_diag.stage, "import");
+    assert_eq!(
+        rig_diag.message,
+        r#"unknown VRM humanoid bone name "extraTail""#
     );
 }
