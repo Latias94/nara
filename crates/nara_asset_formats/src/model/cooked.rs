@@ -7,7 +7,8 @@ use crate::{AssetProductIdentityError, AssetProductRef, cooked::MAX_NPAK_ENTRY_B
 
 use super::{
     MAX_SKELETON_JOINTS, Material3dAssetError, MeshAssetError, ModelAsset, ModelAssetError,
-    ModelNode, ModelPrimitive, ModelSkin, SkeletonAsset, SkeletonAssetError, SkeletonJoint,
+    ModelClipKind, ModelNode, ModelPrimitive, ModelSkin, ModelTypedClip, SkeletonAsset,
+    SkeletonAssetError, SkeletonJoint,
 };
 
 mod attachments;
@@ -16,9 +17,14 @@ mod mesh;
 
 const SKELETON_VERSION: u16 = 1;
 const MODEL_VERSION: u16 = 1;
-// Node counts are bounded to 2^20. The high bit announces a required table after the
+// Node counts are bounded to 2^20. The high bits announce optional trailing tables after the
 // clips so truncating an extended asset can never yield a valid plain model.
 const HAS_LODS: u32 = 1 << 31;
+/// `NMDL` v1 header flag announcing a trailing 32-byte `NCHR` character rig product reference.
+pub const HAS_CHARACTER_RIG: u32 = 1 << 30;
+/// `NMDL` v1 header flag announcing a trailing typed clip table (`PCLIP` / `PDB0` / `NPAN`).
+pub const HAS_TYPED_CLIPS: u32 = 1 << 29;
+const MODEL_FLAGS_MASK: u32 = HAS_LODS | HAS_CHARACTER_RIG | HAS_TYPED_CLIPS;
 const SKELETON_MAGIC: &[u8; 4] = b"NSKL";
 const MODEL_MAGIC: &[u8; 4] = b"NMDL";
 const AFFINE_BYTES: usize = 12 * size_of::<f32>();
@@ -115,7 +121,17 @@ impl ModelAsset {
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedModelAssetError> {
         check_expanded_rows(self.nodes().len())?;
         let mut bytes = header(MODEL_MAGIC, MODEL_VERSION);
-        let flags = if self.lods.is_empty() { 0 } else { HAS_LODS };
+        let flags = (if self.lods.is_empty() { 0 } else { HAS_LODS })
+            | (if self.character_rig.is_some() {
+                HAS_CHARACTER_RIG
+            } else {
+                0
+            })
+            | (if self.typed_clips.is_empty() {
+                0
+            } else {
+                HAS_TYPED_CLIPS
+            });
         bytes.extend_from_slice(&(flags | self.nodes().len() as u32).to_le_bytes());
         for node in self.nodes() {
             reserve(&mut bytes, 16)?;
@@ -184,6 +200,30 @@ impl ModelAsset {
                 }
             }
         }
+        if let Some(rig) = self.character_rig {
+            reserve(&mut bytes, PRODUCT_BYTES)?;
+            bytes.extend_from_slice(&rig.to_bytes());
+        }
+        if !self.typed_clips.is_empty() {
+            check_expanded_rows(self.typed_clips.len())?;
+            let row_bytes = 1 + PRODUCT_BYTES;
+            let section_bytes = self
+                .typed_clips
+                .len()
+                .checked_mul(row_bytes)
+                .and_then(|total| total.checked_add(size_of::<u32>()))
+                .ok_or(CookedModelAssetError::TooLarge)?;
+            reserve(&mut bytes, section_bytes)?;
+            bytes.extend_from_slice(&(self.typed_clips.len() as u32).to_le_bytes());
+            for clip in &self.typed_clips {
+                bytes.push(match clip.kind {
+                    ModelClipKind::PropertyAnimation => 0,
+                    ModelClipKind::SkeletalClip => 1,
+                    ModelClipKind::PoseDatabase => 2,
+                });
+                bytes.extend_from_slice(&clip.product.to_bytes());
+            }
+        }
         Ok(bytes)
     }
 
@@ -191,7 +231,7 @@ impl ModelAsset {
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedModelAssetError> {
         let mut reader = Reader::open_version(bytes, MODEL_MAGIC, MODEL_VERSION)?;
         let tagged = u32::from_le_bytes(reader.array()?);
-        let count = (tagged & !HAS_LODS) as usize;
+        let count = (tagged & !MODEL_FLAGS_MASK) as usize;
         check_expanded_rows(count)?;
         let nodes = reader.variable_rows(
             count,
@@ -262,6 +302,30 @@ impl ModelAsset {
                 })
             })?;
             model = model.with_primitive_lods(manifests)?;
+        }
+        if tagged & HAS_CHARACTER_RIG != 0 {
+            let rig = reader.product()?;
+            model = model.with_character_rig(rig)?;
+        }
+        if tagged & HAS_TYPED_CLIPS != 0 {
+            let count = reader.count()?;
+            check_expanded_rows(count)?;
+            if count == 0 {
+                return Err(InvalidCooked("empty typed clips table"));
+            }
+            let typed_clips = reader.rows(count, 1 + PRODUCT_BYTES, |reader| {
+                let kind = match reader.array()? {
+                    [0] => ModelClipKind::PropertyAnimation,
+                    [1] => ModelClipKind::SkeletalClip,
+                    [2] => ModelClipKind::PoseDatabase,
+                    _ => return Err(InvalidCooked("unknown model clip kind")),
+                };
+                Ok(ModelTypedClip {
+                    product: reader.product()?,
+                    kind,
+                })
+            })?;
+            model = model.with_typed_clips(typed_clips)?;
         }
         reader.finish()?;
         Ok(model)

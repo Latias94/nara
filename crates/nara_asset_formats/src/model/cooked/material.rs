@@ -4,12 +4,12 @@ use crate::{
     AlphaMode, BlendMode, TextureRef,
     image::{AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor},
     model::material::{
-        Material3dAsset, Material3dDescriptor, ShadingModel3d, TextureBinding3d, TextureUvSet,
-        UvTransform2d,
+        MToonDescriptor, MToonOutlineWidthMode, Material3dAsset, Material3dDescriptor,
+        ShadingModel3d, TextureBinding3d, TextureUvSet, UvTransform2d,
     },
 };
 
-use super::{CookedModelAssetError, InvalidCooked, Reader, header, write_floats};
+use super::{CookedModelAssetError, InvalidCooked, Reader, header, reserve, write_floats};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/material_cooked.rs"]
@@ -26,14 +26,16 @@ impl Material3dAsset {
     /// immediately followed by little-endian `f32` factors. Base material values come first,
     /// followed by clearcoat, sheen, transmission, IOR, volume, subsurface, anisotropy, and height.
     /// The vertex-color flag, alpha tag (0 opaque, 1 mask followed by a cutoff `f32`, 2 blend),
-    /// double-sided boolean, and shading model tag (0 PBR, 1 unlit) follow the factors.
+    /// double-sided boolean, and shading model tag (0 PBR, 1 unlit, 2 MToon) follow the factors.
     ///
     /// Fifteen texture options follow in descriptor order. Each starts with a 0/1 presence byte.
     /// A present texture holds a 32-byte product, a UV set tag (0 or 1), three filter tags (min,
     /// mag, mip), two address tags (U, V), an anisotropy clamp byte (1–16), and five `f32` values
     /// for the UV transform (offset XY, scale XY, rotation in radians). Filters are 0 nearest or
     /// 1 linear, and mip 2 samples only the base level. Addresses are 0 clamp, 1 repeat, and
-    /// 2 mirror repeat.
+    /// 2 mirror repeat. When the shading model tag is 2 (MToon), an optional MToon descriptor
+    /// section follows immediately after the fifteen base texture slots, leaving PBR and unlit
+    /// wire bytes bit-identical.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedModelAssetError> {
         let descriptor = self.descriptor();
         let Color { r, g, b, a } = descriptor.base_color;
@@ -95,11 +97,19 @@ impl Material3dAsset {
         bytes.push(match descriptor.shading_model {
             ShadingModel3d::Pbr => 0,
             ShadingModel3d::Unlit => 1,
+            ShadingModel3d::MToon => 2,
         });
         for (_, texture) in descriptor.texture_slots() {
             bytes.push(u8::from(texture.is_some()));
             if let Some(texture) = texture {
                 write_texture(&mut bytes, texture)?;
+            }
+        }
+        if descriptor.shading_model == ShadingModel3d::MToon {
+            reserve(&mut bytes, 1)?;
+            bytes.push(u8::from(descriptor.mtoon.is_some()));
+            if let Some(mtoon) = descriptor.mtoon.as_deref() {
+                write_mtoon(&mut bytes, mtoon)?;
             }
         }
         Ok(bytes)
@@ -154,7 +164,28 @@ impl Material3dAsset {
         let shading_model = match reader.array()? {
             [0] => ShadingModel3d::Pbr,
             [1] => ShadingModel3d::Unlit,
+            [2] => ShadingModel3d::MToon,
             _ => return Err(InvalidCooked("unknown shading model")),
+        };
+        let base_color_texture = reader.optional(read_texture)?;
+        let metallic_roughness_texture = reader.optional(read_texture)?;
+        let normal_texture = reader.optional(read_texture)?;
+        let occlusion_texture = reader.optional(read_texture)?;
+        let emissive_texture = reader.optional(read_texture)?;
+        let clearcoat_texture = reader.optional(read_texture)?;
+        let clearcoat_roughness_texture = reader.optional(read_texture)?;
+        let clearcoat_normal_texture = reader.optional(read_texture)?;
+        let sheen_color_texture = reader.optional(read_texture)?;
+        let sheen_roughness_texture = reader.optional(read_texture)?;
+        let transmission_texture = reader.optional(read_texture)?;
+        let thickness_texture = reader.optional(read_texture)?;
+        let subsurface_texture = reader.optional(read_texture)?;
+        let anisotropy_texture = reader.optional(read_texture)?;
+        let height_texture = reader.optional(read_texture)?;
+        let mtoon = if shading_model == ShadingModel3d::MToon {
+            reader.optional(read_mtoon)?.map(Box::new)
+        } else {
+            None
         };
         let descriptor = Material3dDescriptor {
             shading_model,
@@ -184,25 +215,136 @@ impl Material3dAsset {
             height_scale,
             use_vertex_colors,
             sharp_bilinear,
-            base_color_texture: reader.optional(read_texture)?,
-            metallic_roughness_texture: reader.optional(read_texture)?,
-            normal_texture: reader.optional(read_texture)?,
-            occlusion_texture: reader.optional(read_texture)?,
-            emissive_texture: reader.optional(read_texture)?,
-            clearcoat_texture: reader.optional(read_texture)?,
-            clearcoat_roughness_texture: reader.optional(read_texture)?,
-            clearcoat_normal_texture: reader.optional(read_texture)?,
-            sheen_color_texture: reader.optional(read_texture)?,
-            sheen_roughness_texture: reader.optional(read_texture)?,
-            transmission_texture: reader.optional(read_texture)?,
-            thickness_texture: reader.optional(read_texture)?,
-            subsurface_texture: reader.optional(read_texture)?,
-            anisotropy_texture: reader.optional(read_texture)?,
-            height_texture: reader.optional(read_texture)?,
+            base_color_texture,
+            metallic_roughness_texture,
+            normal_texture,
+            occlusion_texture,
+            emissive_texture,
+            clearcoat_texture,
+            clearcoat_roughness_texture,
+            clearcoat_normal_texture,
+            sheen_color_texture,
+            sheen_roughness_texture,
+            transmission_texture,
+            thickness_texture,
+            subsurface_texture,
+            anisotropy_texture,
+            height_texture,
+            mtoon,
         };
         reader.finish()?;
         Ok(Self::new(descriptor)?)
     }
+}
+
+fn write_mtoon(bytes: &mut Vec<u8>, mtoon: &MToonDescriptor) -> Result<(), CookedModelAssetError> {
+    reserve(bytes, 24 * size_of::<f32>() + 3 + 6)?;
+    write_floats(bytes, mtoon.shade_color.to_array());
+    write_floats(
+        bytes,
+        [
+            mtoon.shading_shift,
+            mtoon.shading_shift_scale,
+            mtoon.shading_toony,
+            mtoon.gi_equalization,
+        ],
+    );
+    write_floats(bytes, mtoon.matcap_color.to_array());
+    write_floats(bytes, mtoon.parametric_rim_color.to_array());
+    write_floats(
+        bytes,
+        [
+            mtoon.parametric_rim_fresnel_power,
+            mtoon.parametric_rim_lift,
+            mtoon.rim_lighting_mix,
+        ],
+    );
+    bytes.push(match mtoon.outline_width_mode {
+        MToonOutlineWidthMode::None => 0,
+        MToonOutlineWidthMode::WorldCoordinates => 1,
+        MToonOutlineWidthMode::ScreenCoordinates => 2,
+    });
+    write_floats(bytes, [mtoon.outline_width_factor]);
+    write_floats(bytes, mtoon.outline_color.to_array());
+    write_floats(
+        bytes,
+        [
+            mtoon.outline_lighting_mix,
+            mtoon.uv_animation_scroll_x_speed,
+            mtoon.uv_animation_scroll_y_speed,
+            mtoon.uv_animation_rotation_speed,
+        ],
+    );
+    bytes.push(u8::from(mtoon.transparent_with_z_write));
+    bytes.push(mtoon.render_queue_offset.to_le_bytes()[0]);
+    for (_, texture) in mtoon.texture_slots() {
+        reserve(bytes, 1)?;
+        bytes.push(u8::from(texture.is_some()));
+        if let Some(texture) = texture {
+            write_texture(bytes, texture)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_mtoon(reader: &mut Reader<'_>) -> Result<MToonDescriptor, CookedModelAssetError> {
+    let shade_color = LinearRgb::from(reader.floats()?);
+    let [
+        shading_shift,
+        shading_shift_scale,
+        shading_toony,
+        gi_equalization,
+    ] = reader.floats()?;
+    let matcap_color = LinearRgb::from(reader.floats()?);
+    let parametric_rim_color = LinearRgb::from(reader.floats()?);
+    let [
+        parametric_rim_fresnel_power,
+        parametric_rim_lift,
+        rim_lighting_mix,
+    ] = reader.floats()?;
+    let outline_width_mode = match reader.array()? {
+        [0] => MToonOutlineWidthMode::None,
+        [1] => MToonOutlineWidthMode::WorldCoordinates,
+        [2] => MToonOutlineWidthMode::ScreenCoordinates,
+        _ => return Err(InvalidCooked("unknown MToon outline width mode")),
+    };
+    let [outline_width_factor] = reader.floats()?;
+    let outline_color = LinearRgb::from(reader.floats()?);
+    let [
+        outline_lighting_mix,
+        uv_animation_scroll_x_speed,
+        uv_animation_scroll_y_speed,
+        uv_animation_rotation_speed,
+    ] = reader.floats()?;
+    let transparent_with_z_write = reader.boolean()?;
+    let render_queue_offset = i8::from_le_bytes(reader.array()?);
+    Ok(MToonDescriptor {
+        shade_color,
+        shading_shift,
+        shading_shift_scale,
+        shading_toony,
+        gi_equalization,
+        matcap_color,
+        parametric_rim_color,
+        parametric_rim_fresnel_power,
+        parametric_rim_lift,
+        rim_lighting_mix,
+        outline_width_mode,
+        outline_width_factor,
+        outline_color,
+        outline_lighting_mix,
+        uv_animation_scroll_x_speed,
+        uv_animation_scroll_y_speed,
+        uv_animation_rotation_speed,
+        transparent_with_z_write,
+        render_queue_offset,
+        shade_color_texture: reader.optional(read_texture)?,
+        shading_shift_texture: reader.optional(read_texture)?,
+        matcap_texture: reader.optional(read_texture)?,
+        rim_texture: reader.optional(read_texture)?,
+        outline_width_texture: reader.optional(read_texture)?,
+        uv_animation_mask_texture: reader.optional(read_texture)?,
+    })
 }
 
 fn write_texture(

@@ -109,8 +109,14 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
                         MaterialLayoutTier::UnlitCustom => [1, 2, slots, slots],
                         MaterialLayoutTier::LeanPbr =>
                             [2, 7, slots + 5 + usize::from(cloud), slots + 2],
-                        MaterialLayoutTier::FullPbr =>
-                            [2 + usize::from(transmission), 7, 13 + usize::from(cloud), 9,],
+                        MaterialLayoutTier::FullPbr => {
+                            [2 + usize::from(transmission), 7, 13 + usize::from(cloud), 9]
+                        }
+                        MaterialLayoutTier::MToon => {
+                            unreachable!(
+                                "MToon binding counts are verified in webgpu_core_mtoon_binding_budget"
+                            )
+                        }
                     },
                     "{tier:?} cloud={cloud} transmission={transmission}"
                 );

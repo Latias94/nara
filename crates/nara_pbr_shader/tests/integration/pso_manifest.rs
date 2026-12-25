@@ -62,9 +62,19 @@ fn construction_sorts_entries_and_unions_passes_for_duplicate_variants() {
 
 #[test]
 fn cooked_round_trips_optional_references_and_digests() {
-    let manifest = PsoManifest::new([custom(), stock()]).unwrap();
+    let mtoon = PsoManifestEntry {
+        tier: MaterialLayoutTier::MToon,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: None,
+        passes: PsoPassMask::MESH | PsoPassMask::MTOON_OUTLINE,
+    };
+    let manifest = PsoManifest::new([mtoon, custom(), stock()]).unwrap();
     let bytes = manifest.encode_cooked();
-    assert_eq!(&bytes[..HEADER_BYTES], b"NPSO\x01\0\0\0\x02\0\0\0");
+    assert_eq!(&bytes[..HEADER_BYTES], b"NPSO\x01\0\0\0\x03\0\0\0");
     assert_eq!(PsoManifest::from_cooked(&bytes).unwrap(), manifest);
     let empty = PsoManifest::default();
     assert_eq!(
@@ -101,13 +111,13 @@ fn cooked_rejects_corrupt_and_noncanonical_records() {
     for (offset, replacement) in [
         (4, 2),
         (8, 3),
-        (HEADER_BYTES, 3),
+        (HEADER_BYTES, 4),
         (HEADER_BYTES + 1, 5),
         (HEADER_BYTES + 2, 3),
         (HEADER_BYTES + 3, 4),
         (HEADER_BYTES + 3, 128),
         (HEADER_BYTES + 4, 0),
-        (HEADER_BYTES + 4, 32),
+        (HEADER_BYTES + 4, 64),
         (HEADER_BYTES + 5, 1),
         (HEADER_BYTES + 5 + 32, 1),
     ] {
