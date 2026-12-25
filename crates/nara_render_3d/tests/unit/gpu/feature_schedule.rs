@@ -373,3 +373,27 @@ fn shadow_prepare_can_read_but_cannot_produce_transient_textures() {
     }];
     assert!(plan(&[descriptor]).is_ok());
 }
+
+#[test]
+fn transparent_hook_reads_and_stock_transparent_steps_resolve_consistently() {
+    let producer = FeatureDescriptor {
+        shared_writes: &[FeatureTextureWrite {
+            key: FIRST,
+            hook: FeatureHook::Compute,
+        }],
+        ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+    };
+    let consumer = FeatureDescriptor {
+        shared_reads: &[FeatureTextureRead {
+            key: FIRST,
+            hook: FeatureHook::Transparent,
+            optional: false,
+        }],
+        ..FeatureDescriptor::new(RenderFeature3dStage::AfterTransparent)
+    };
+    let shared_plan = plan(&[producer, consumer]).expect("transparent shared read plans cleanly");
+    assert!(shared_plan.reads.contains(&(TRANSPARENT, FIRST)));
+    assert!(shared_plan.stock_reads(TRANSPARENT_Z_WRITE, crate::AtmosphereLut::TEXTURE));
+    assert!(shared_plan.stock_reads(TRANSPARENT_PRE_OIT, crate::AtmosphereLut::TEXTURE));
+    assert!(shared_plan.stock_reads(TRANSPARENT, crate::AtmosphereLut::TEXTURE));
+}

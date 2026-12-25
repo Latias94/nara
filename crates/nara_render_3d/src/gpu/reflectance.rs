@@ -21,7 +21,7 @@ pub(super) fn reflectance_replay(tier: nara_pbr_shader::MaterialLayoutTier) -> &
     match tier {
         FullPbr => crate::shader::builtin::reflectance_full(),
         LeanPbr => crate::shader::builtin::reflectance_lean(),
-        UnlitCustom => crate::shader::builtin::reflectance_unlit(),
+        UnlitCustom | MToon => crate::shader::builtin::reflectance_unlit(),
     }
 }
 

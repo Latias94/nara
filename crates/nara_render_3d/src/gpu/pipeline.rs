@@ -11,8 +11,9 @@ pub(super) use crate::gpu::bindings::{buffer_entry, depth_texture_entry};
 use crate::shader::builtin::ATMOSPHERIC_SKY;
 use nara_ecs::Entity;
 use nara_pbr_shader::builtin::{
-    PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_LEAN,
-    PBR_LEAN_NO_CLOUD, PBR_NO_CLOUD, PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD,
+    MTOON, MTOON_NO_CLOUD, MTOON_OUTLINE, MTOON_OUTLINE_NO_CLOUD, PBR, PBR_FALLBACK_FULL,
+    PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_LEAN, PBR_LEAN_NO_CLOUD, PBR_NO_CLOUD,
+    PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD,
 };
 use nara_pbr_shader::{
     CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
@@ -95,6 +96,23 @@ impl MeshPipeline {
             cull_mode: (!self.double_sided
                 && self.topology == wgpu::PrimitiveTopology::TriangleList)
                 .then_some(wgpu::Face::Back),
+            ..Default::default()
+        }
+    }
+
+    /// Inverted-hull culling for native MToon outlines: keeps geometrically back-facing
+    /// triangles for both standard (`Ccw` + `Face::Front`) and reflected (`Cw` + `Face::Front`)
+    /// draws so culling and `@builtin(front_facing)` stay identical across negative-scale mirrors.
+    fn mtoon_outline_primitive(self) -> wgpu::PrimitiveState {
+        wgpu::PrimitiveState {
+            topology: self.topology,
+            front_face: if self.reflected {
+                wgpu::FrontFace::Cw
+            } else {
+                wgpu::FrontFace::Ccw
+            },
+            cull_mode: (self.topology == wgpu::PrimitiveTopology::TriangleList)
+                .then_some(wgpu::Face::Front),
             ..Default::default()
         }
     }
@@ -272,6 +290,13 @@ pub(super) enum PassPipeline {
         bool,
     ),
     Outline(MeshPipeline, MsaaSamples, bool),
+    MToonOutline(
+        MeshPipeline,
+        wgpu::TextureFormat,
+        MsaaSamples,
+        DrawLayer,
+        bool,
+    ),
     Shadow(MeshPipeline),
 }
 
@@ -302,7 +327,9 @@ impl PassPipeline {
                 },
                 wgpu::TextureFormat::Rgba16Float,
                 MsaaSamples::Off,
-                if key.alpha.blend().is_some() {
+                if layer == DrawLayer::TransparentWithZWrite {
+                    DrawLayer::TransparentWithZWrite
+                } else if key.alpha.blend().is_some() {
                     DrawLayer::Transparent
                 } else {
                     DrawLayer::SceneColorOpaque
@@ -324,12 +351,25 @@ impl PassPipeline {
                 Self::SurfaceReplay(key, samples, output, false)
             }
             DrawPass::Outline(samples) => Self::Outline(key, samples, occluded),
+            DrawPass::MToonOutline(format, samples, outline_layer) => Self::MToonOutline(
+                MeshPipeline {
+                    double_sided: false,
+                    ..key
+                },
+                format,
+                samples,
+                outline_layer,
+                false,
+            ),
             DrawPass::Shadow => Self::Shadow(key),
         }
     }
 
     pub(super) fn with_cloud(mut self, cloud: bool) -> Self {
-        if let Self::Mesh(.., enabled) | Self::SurfaceReplay(.., enabled) = &mut self {
+        if let Self::Mesh(.., enabled)
+        | Self::SurfaceReplay(.., enabled)
+        | Self::MToonOutline(.., enabled) = &mut self
+        {
             *enabled = cloud;
         }
         self
@@ -376,6 +416,18 @@ impl PassPipeline {
                 output,
                 cloud,
             )),
+            Self::MToonOutline(key, format, samples, DrawLayer::Opaque, cloud) => {
+                Some(Self::MToonOutline(
+                    MeshPipeline {
+                        indirect: true,
+                        ..key
+                    },
+                    format,
+                    samples,
+                    DrawLayer::Opaque,
+                    cloud,
+                ))
+            }
             Self::Shadow(key) => Some(Self::Shadow(MeshPipeline {
                 indirect: true,
                 ..key
@@ -419,7 +471,10 @@ impl PassPipeline {
     }
 
     fn has_cloud(self) -> bool {
-        matches!(self, Self::Mesh(.., true) | Self::SurfaceReplay(.., true))
+        matches!(
+            self,
+            Self::Mesh(.., true) | Self::SurfaceReplay(.., true) | Self::MToonOutline(.., true)
+        )
     }
 
     pub(super) fn specialized(mut self, spec: PbrSpecialization) -> Self {
@@ -445,6 +500,7 @@ impl PassPipeline {
             MaterialLayoutTier::UnlitCustom => {
                 self.with_cloud(false).specialized(Default::default())
             }
+            MaterialLayoutTier::MToon => self.specialized(Default::default()),
         }
     }
 
@@ -494,7 +550,7 @@ struct StockShaderEntry {
 pub(super) struct Pipelines {
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    stock_shaders: HashMap<(MaterialLayoutTier, bool, bool, bool), StockShaderEntry>,
+    stock_shaders: HashMap<(MaterialLayoutTier, bool, bool, bool, bool), StockShaderEntry>,
     custom_shaders: HashMap<([u8; 32], bool), groups::CustomShaderEntry>,
     pub(super) view_specialization: ResolvedLighting,
     atmospheric_shader: Option<wgpu::ShaderModule>,
@@ -509,6 +565,7 @@ pub(super) struct Pipelines {
     material_full_layout: wgpu::BindGroupLayout,
     material_lean_layout: wgpu::BindGroupLayout,
     material_unlit_layout: wgpu::BindGroupLayout,
+    material_mtoon_layout: wgpu::BindGroupLayout,
     custom_layouts: HashMap<Material3dResourceLayout, (wgpu::BindGroupLayout, u64)>,
     pub(super) shadow_sampler: wgpu::Sampler,
     stats: FramePsoStats,
@@ -549,6 +606,8 @@ impl Pipelines {
             material_layout("nara_3d_material_lean", MaterialLayoutTier::LeanPbr);
         let material_unlit_layout =
             material_layout("nara_3d_material_unlit", MaterialLayoutTier::UnlitCustom);
+        let material_mtoon_layout =
+            material_layout("nara_3d_material_mtoon", MaterialLayoutTier::MToon);
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_3d_shadow_compare"),
             compare: Some(wgpu::CompareFunction::GreaterEqual),
@@ -574,6 +633,7 @@ impl Pipelines {
             material_full_layout,
             material_lean_layout,
             material_unlit_layout,
+            material_mtoon_layout,
             custom_layouts: HashMap::new(),
             shadow_sampler,
             stats: Default::default(),
@@ -641,6 +701,7 @@ impl Pipelines {
             MaterialLayoutTier::FullPbr => &self.material_full_layout,
             MaterialLayoutTier::LeanPbr => &self.material_lean_layout,
             MaterialLayoutTier::UnlitCustom => &self.material_unlit_layout,
+            MaterialLayoutTier::MToon => &self.material_mtoon_layout,
         }
     }
 
@@ -757,12 +818,25 @@ impl Pipelines {
         let tier = material.tier;
         let view = kind.view_key(tier, Default::default(), material.transmission);
         let cloud = view.cloud_shadow;
-        let source = stock_source(tier, material.fallback, material.transmission, cloud);
+        let mtoon_outline = matches!(kind, PassPipeline::MToonOutline(..));
+        let source = stock_source(
+            tier,
+            material.fallback,
+            material.transmission,
+            cloud,
+            mtoon_outline,
+        );
         let compiler = self.pipeline_compiler(tier, batch);
         let view_layout = self.view_layout(view).clone();
         let StockShaderEntry { module, replays } = self
             .stock_shaders
-            .entry((tier, material.fallback, material.transmission, cloud))
+            .entry((
+                tier,
+                material.fallback,
+                material.transmission,
+                cloud,
+                mtoon_outline,
+            ))
             .or_default();
         let (shader, layout, replay) = if material.transmission {
             let shader = tier_shader(&self.device, module, source).clone();
@@ -910,17 +984,22 @@ fn stock_source(
     fallback: bool,
     transmission: bool,
     cloud: bool,
+    mtoon_outline: bool,
 ) -> &'static str {
-    match (tier, fallback, transmission, cloud) {
-        (MaterialLayoutTier::LeanPbr, _, _, true) => PBR_LEAN(),
-        (MaterialLayoutTier::LeanPbr, _, _, false) => PBR_LEAN_NO_CLOUD(),
+    match (tier, fallback, transmission, cloud, mtoon_outline) {
+        (MaterialLayoutTier::MToon, _, _, true, true) => MTOON_OUTLINE(),
+        (MaterialLayoutTier::MToon, _, _, false, true) => MTOON_OUTLINE_NO_CLOUD(),
+        (MaterialLayoutTier::MToon, _, _, true, false) => MTOON(),
+        (MaterialLayoutTier::MToon, _, _, false, false) => MTOON_NO_CLOUD(),
+        (MaterialLayoutTier::LeanPbr, _, _, true, _) => PBR_LEAN(),
+        (MaterialLayoutTier::LeanPbr, _, _, false, _) => PBR_LEAN_NO_CLOUD(),
         (MaterialLayoutTier::UnlitCustom, ..) => PBR_FALLBACK_UNLIT(),
-        (_, _, true, false) => PBR_TRANSMISSION_NO_CLOUD(),
-        (_, _, true, true) => PBR_TRANSMISSION(),
-        (_, true, _, false) => PBR_FALLBACK_FULL_NO_CLOUD(),
-        (_, true, _, true) => PBR_FALLBACK_FULL(),
-        (_, false, _, false) => PBR_NO_CLOUD(),
-        (_, false, _, true) => PBR(),
+        (_, _, true, false, _) => PBR_TRANSMISSION_NO_CLOUD(),
+        (_, _, true, true, _) => PBR_TRANSMISSION(),
+        (_, true, _, false, _) => PBR_FALLBACK_FULL_NO_CLOUD(),
+        (_, true, _, true, _) => PBR_FALLBACK_FULL(),
+        (_, false, _, false, _) => PBR_NO_CLOUD(),
+        (_, false, _, true, _) => PBR(),
     }
 }
 

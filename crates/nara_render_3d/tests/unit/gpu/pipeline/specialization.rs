@@ -94,6 +94,13 @@ fn unlit_and_non_mesh_have_no_mesh_overrides() {
     let unlit = mesh().specialized(spec).for_tier(UnlitCustom);
     assert_eq!(unlit.specialization().0, 0);
     assert!(unlit.fragment_constants(UnlitCustom, &constants).is_empty());
+    let mtoon = mesh().specialized(spec).for_tier(MaterialLayoutTier::MToon);
+    assert_eq!(mtoon.specialization().0, 0);
+    assert!(
+        mtoon
+            .fragment_constants(MaterialLayoutTier::MToon, &constants)
+            .is_empty()
+    );
     let off = MsaaSamples::Off;
     for pass in [
         PassPipeline::Depth(MESH, off, false),
@@ -101,11 +108,15 @@ fn unlit_and_non_mesh_have_no_mesh_overrides() {
         PassPipeline::SurfaceReplay(MESH, off, SurfaceReplay::Normals, false),
         PassPipeline::SurfaceReplay(MESH, off, SurfaceReplay::Reflectance, true),
         PassPipeline::Outline(MESH, off, true),
+        PassPipeline::MToonOutline(MESH, COLOR, off, DrawLayer::Opaque, true),
+        PassPipeline::MToonOutline(MESH, COLOR, off, DrawLayer::TransparentWithZWrite, true),
+        PassPipeline::MToonOutline(MESH, COLOR, off, DrawLayer::Transparent, true),
+        PassPipeline::MToonOutline(MESH, COLOR, off, DrawLayer::Oit, true),
         PassPipeline::Sky(COLOR, off, false),
         PassPipeline::Wireframe(MESH, COLOR, off),
         PassPipeline::Shadow(MESH),
     ] {
-        for tier in [FullPbr, LeanPbr, UnlitCustom] {
+        for tier in [FullPbr, LeanPbr, UnlitCustom, MaterialLayoutTier::MToon] {
             assert!(pass.specialized(spec) == pass);
             assert!(pass.fragment_constants(tier, &constants).is_empty());
         }

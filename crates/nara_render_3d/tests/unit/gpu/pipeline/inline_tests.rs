@@ -68,6 +68,58 @@ fn mesh_passes_combine_model_and_camera_winding() {
                 assert_eq!(primitive.cull_mode, Some(Face::Back));
                 assert_eq!(primitive.front_face, expected);
             }
+            for double_sided in [false, true] {
+                let outline = PassPipeline::new(
+                    DrawPass::MToonOutline(
+                        TextureFormat::Rgba16Float,
+                        MsaaSamples::Off,
+                        DrawLayer::Opaque,
+                    ),
+                    MeshPipeline {
+                        double_sided,
+                        indirect: true,
+                        ..mesh
+                    },
+                    false,
+                    DrawLayer::Opaque,
+                );
+                let PassPipeline::MToonOutline(outline_mesh, _, _, DrawLayer::Opaque, false) =
+                    outline
+                else {
+                    unreachable!();
+                };
+                assert!(outline_mesh.indirect);
+                assert!(!outline_mesh.double_sided);
+                let primitive = outline_mesh.mtoon_outline_primitive();
+                assert_eq!(primitive.cull_mode, Some(Face::Front));
+                assert_eq!(primitive.front_face, expected);
+            }
+            let z_write_probe = PassPipeline::new(
+                DrawPass::Probe,
+                MeshPipeline {
+                    alpha: PsoAlphaMode::Blend(nara_asset::BlendMode::Straight),
+                    ..mesh
+                },
+                false,
+                DrawLayer::TransparentWithZWrite,
+            );
+            assert!(matches!(
+                z_write_probe,
+                PassPipeline::Mesh(_, _, _, DrawLayer::TransparentWithZWrite, ..)
+            ));
+            let regular_blend_probe = PassPipeline::new(
+                DrawPass::Probe,
+                MeshPipeline {
+                    alpha: PsoAlphaMode::Blend(nara_asset::BlendMode::Straight),
+                    ..mesh
+                },
+                false,
+                DrawLayer::Transparent,
+            );
+            assert!(matches!(
+                regular_blend_probe,
+                PassPipeline::Mesh(_, _, _, DrawLayer::Transparent, ..)
+            ));
         }
     }
 }
@@ -218,7 +270,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
         .unwrap();
         let gpu = custom.shader().gpu_source(false);
         let stock = (tier == MaterialLayoutTier::FullPbr).then(PBR_NO_CLOUD);
-        for base in [stock_source(tier, true, false, false), &gpu]
+        for base in [stock_source(tier, true, false, false, false), &gpu]
             .into_iter()
             .chain(stock)
         {
@@ -235,6 +287,61 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
                         .entry_points
                         .iter()
                         .any(|function| function.name == format!("{prefix}{entry}"))
+                );
+            }
+        }
+    }
+    for base in [
+        stock_source(MaterialLayoutTier::MToon, false, false, false, false),
+        stock_source(MaterialLayoutTier::MToon, false, false, true, false),
+    ] {
+        for (prefix_base, extension, entries) in [
+            (
+                "nara_surface_",
+                crate::gpu::reflectance::reflectance_replay(MaterialLayoutTier::MToon),
+                &["fs_opaque", "fs_mask", "fs_opaque_lod", "fs_mask_lod"][..],
+            ),
+            (
+                "nara_surface_",
+                crate::shader::builtin::normal_material(),
+                &[
+                    "fs_normal_opaque",
+                    "fs_normal_mask",
+                    "fs_normal_opaque_lod",
+                    "fs_normal_mask_lod",
+                ][..],
+            ),
+            (
+                "nara_surface_",
+                crate::shader::builtin::transparent_material(),
+                &["fs_blend", "fs_blend_lod"][..],
+            ),
+            (
+                "nara_motion_",
+                crate::shader::builtin::motion_material(),
+                &["fs_opaque", "fs_mask", "fs_opaque_lod", "fs_mask_lod"][..],
+            ),
+            (
+                "nara_motion_",
+                crate::shader::builtin::mrt_both(),
+                &[
+                    "mrt_fs_opaque",
+                    "mrt_fs_mask",
+                    "mrt_fs_opaque_lod",
+                    "mrt_fs_mask_lod",
+                ][..],
+            ),
+        ] {
+            let (prefix, source) = replay::append_source(base, prefix_base, extension);
+            let module = parse_wgsl(&source).unwrap();
+            validate_wgsl(&module, &source).unwrap();
+            for entry in entries {
+                assert!(
+                    module
+                        .entry_points
+                        .iter()
+                        .any(|function| function.name == format!("{prefix}{entry}")),
+                    "missing {prefix}{entry}"
                 );
             }
         }
@@ -395,7 +502,7 @@ fn assert_mesh_overrides(source: &str, tier: MaterialLayoutTier) {
     let expected = match tier {
         MaterialLayoutTier::FullPbr => &names[..],
         MaterialLayoutTier::LeanPbr => &names[1..],
-        MaterialLayoutTier::UnlitCustom => &[],
+        MaterialLayoutTier::UnlitCustom | MaterialLayoutTier::MToon => &[],
     };
     let mut checked = 0;
     for entry in &module.entry_points {
@@ -440,8 +547,9 @@ fn stock_manifest_digests_match_the_runtime_sources() {
         MaterialLayoutTier::FullPbr,
         MaterialLayoutTier::LeanPbr,
         MaterialLayoutTier::UnlitCustom,
+        MaterialLayoutTier::MToon,
     ] {
-        let source = stock_source(tier, false, false, true);
+        let source = stock_source(tier, false, false, true, false);
         assert_eq!(
             nara_pbr_shader::stock_shader_digest(tier),
             *blake3::hash(source.as_bytes()).as_bytes()
@@ -455,15 +563,21 @@ fn mesh_entry_points_use_exact_tier_overrides() {
         MaterialLayoutTier::FullPbr,
         MaterialLayoutTier::LeanPbr,
         MaterialLayoutTier::UnlitCustom,
+        MaterialLayoutTier::MToon,
     ] {
         for cloud in [false, true] {
             for fallback in [false, true] {
-                let source = stock_source(tier, fallback, false, cloud);
+                let source = stock_source(tier, fallback, false, cloud, false);
                 assert_mesh_overrides(source, tier);
                 nara_shader_build::assert_wgsl_float_literals_fit_f32("stock", source);
             }
+            if tier == MaterialLayoutTier::MToon {
+                let outline = stock_source(tier, false, false, cloud, true);
+                assert_mesh_overrides(outline, tier);
+                nara_shader_build::assert_wgsl_float_literals_fit_f32("mtoon_outline", outline);
+            }
             assert_mesh_overrides(
-                stock_source(MaterialLayoutTier::FullPbr, false, true, cloud),
+                stock_source(MaterialLayoutTier::FullPbr, false, true, cloud, false),
                 MaterialLayoutTier::FullPbr,
             );
         }

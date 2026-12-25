@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_animation::MeshSkin3d;
 use nara_asset::{
     Asset, AssetServer, AssetSlotRevision, AssetSnapshots, AssetStates, Assets,
-    model::{Material3dAsset, MeshAsset, MeshTopology},
+    model::{Material3dAsset, MeshAsset, MeshTopology, ShadingModel3d},
 };
 use nara_core::{Aabb3d, Affine3A, Color, Mat4, Vec3, Vec4};
 use nara_ecs::{
@@ -48,7 +48,7 @@ pub(super) use lightmap::DrawLightmap;
 use lightmap::draw_lightmap;
 pub(super) use lightmap::has_lightmaps;
 use materials::MaterialInputs;
-pub(super) use materials::{Material, MaterialRoute, MaterialTable};
+pub(super) use materials::{MToonMaterial, Material, MaterialRoute, MaterialTable};
 pub(super) use multi::MultiDraw;
 use multi::{MultiExtractor, MultiSource};
 
@@ -209,6 +209,50 @@ impl Draw {
     pub(super) fn has_lightmap_request(&self) -> bool {
         self.lightmap.is_some() || self.unresolved_lightmap
     }
+
+    pub(super) fn effective_bounds(&self, clip: Mat4, camera_forward: Vec3) -> Option<Aabb3d> {
+        let bounds = self.bounds?;
+        screen_outline_bounds(
+            bounds,
+            clip,
+            camera_forward,
+            self.route.screen_outline_width,
+        )
+    }
+}
+
+/// Conservatively expands world bounds for MToon `ScreenCoordinates` outline extrusion.
+pub(super) fn screen_outline_bounds(
+    bounds: Aabb3d,
+    clip: Mat4,
+    camera_forward: Vec3,
+    screen_width: f32,
+) -> Option<Aabb3d> {
+    if !(screen_width.is_finite() && screen_width > 0.0) {
+        return Some(bounds);
+    }
+    let cam_fwd = camera_forward.normalize_or(Vec3::NEG_Z);
+    let raw_up = Vec3::new(clip.x_axis.y, clip.y_axis.y, clip.z_axis.y);
+    let proj_up = raw_up - cam_fwd * raw_up.dot(cam_fwd);
+    let view_y_scale = proj_up.length().max(1e-4);
+    let r3 = clip.row(3);
+    let center = bounds.center();
+    let half = bounds.half_extents();
+    let max_w = (r3.x * center.x
+        + r3.y * center.y
+        + r3.z * center.z
+        + r3.w
+        + r3.x.abs() * half.x
+        + r3.y.abs() * half.y
+        + r3.z.abs() * half.z)
+        .max(1e-4);
+    // Match `shaders/mtoon/mesh.wesl`: NDC extrusion is `2.0 * width` vertically and
+    // `2.0 * width / aspect` horizontally (equal world displacement), plus a small safety margin.
+    let padding = (2.0 * screen_width * max_w / view_y_scale) * 1.05;
+    if !padding.is_finite() {
+        return None;
+    }
+    pad_vertex_bounds(bounds, padding)
 }
 
 pub(super) fn pad_vertex_bounds(bounds: Aabb3d, padding: f32) -> Option<Aabb3d> {
@@ -653,8 +697,18 @@ impl InstanceTable {
         (
             Host {
                 material: material.key(),
-                detail_tier: shader
-                    .map_or(MaterialLayoutTier::FullPbr, |shader| shader.options().tier),
+                detail_tier: shader.map_or_else(
+                    || {
+                        if base.as_ref().is_some_and(|asset| {
+                            asset.descriptor().shading_model == ShadingModel3d::MToon
+                        }) {
+                            MaterialLayoutTier::MToon
+                        } else {
+                            MaterialLayoutTier::FullPbr
+                        }
+                    },
+                    |shader| shader.options().tier,
+                ),
                 route,
                 lightmap,
                 unresolved_lightmap,

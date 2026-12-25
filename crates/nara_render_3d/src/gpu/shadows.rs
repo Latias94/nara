@@ -434,7 +434,8 @@ impl Cache {
                     let alpha = coverage_alpha(material.alpha, draw.route.stock_transmission);
                     let dynamic = material.custom.is_some()
                         || (alpha == PsoAlphaMode::Mask
-                            && material.images.targets().next().is_some())
+                            && (material.images.targets().next().is_some()
+                                || material.has_animated_mtoon_uv()))
                         || draw.dithered
                         || draw.mesh.0.attributes().skin.is_some()
                         || !draw.mesh.0.morph_targets().is_empty();

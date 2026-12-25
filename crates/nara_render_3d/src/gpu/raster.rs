@@ -47,8 +47,10 @@ impl DeviceData {
         features: &mut [Box<dyn RenderFeature3d>],
         extensions: &mut ViewMetadata,
     ) -> Result<(), WgpuRenderError> {
+        let has_mtoon_outline = !record.batches.mtoon_outlines.is_empty();
         let post_snapshot = !record.batches.scene_color_opaque().is_empty();
-        let later_color = post_snapshot
+        let later_color = has_mtoon_outline
+            || post_snapshot
             || record.before_transparent
             || record.transparent
             || record.after_transparent;
@@ -214,9 +216,103 @@ impl DeviceData {
             },
             feature_view.map(|view| (features, view, graph, extensions)),
         )?;
+        self.color_bindings = (has_mtoon_outline
+            || post_snapshot
+            || record.transparent
+            || feature_lighting
+            || record.surface_replay)
+            .then_some(bindings);
+        Ok(())
+    }
+
+    pub(super) fn record_mtoon_outline(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: ViewPassResources<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let mut bindings = self
+            .color_bindings
+            .take()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "3D MToon outline pass requires its opaque bindings",
+            ))?;
+        let post_snapshot = !record.batches.scene_color_opaque().is_empty();
+        let later_color = post_snapshot
+            || record.before_transparent
+            || record.transparent
+            || record.after_transparent;
+        let resolves = graph.has_write(texture::RESOLVE_COLOR);
+        let mut attachments =
+            ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true, OpaqueMrt::COLOR)?;
+        attachments.preserve_color = later_color;
+        self.record_color(
+            context,
+            record,
+            attachments,
+            &mut bindings,
+            ColorLayer::MToonOutline,
+            None,
+        )?;
+        self.color_bindings = (post_snapshot
+            || record.transparent
+            || record.batches.shadows.feature_lighting
+            || record.surface_replay)
+            .then_some(bindings);
+        Ok(())
+    }
+
+    pub(super) fn record_transparent_z_write(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: ViewPassResources<'_>,
+        later_transparent: bool,
+    ) -> Result<(), WgpuRenderError> {
+        let mut bindings = self.transparent_bindings(graph)?;
+        let resolves = graph.has_write(texture::RESOLVE_COLOR);
+        let mut attachments =
+            ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true, OpaqueMrt::COLOR)?;
+        attachments.preserve_color = later_transparent || record.after_transparent;
+        self.record_color(
+            context,
+            record,
+            attachments,
+            &mut bindings,
+            ColorLayer::TransparentWithZWrite,
+            None,
+        )?;
         self.color_bindings =
-            (post_snapshot || record.transparent || feature_lighting || record.surface_replay)
+            (later_transparent || record.batches.shadows.feature_lighting || record.surface_replay)
                 .then_some(bindings);
+        Ok(())
+    }
+
+    pub(super) fn record_transparent_pre_oit(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: ViewPassResources<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let mut bindings = self.transparent_bindings(graph)?;
+        let mut attachments =
+            ColorAttachments::new(graph, false, wgpu::LoadOp::Load, false, OpaqueMrt::COLOR)?;
+        attachments.preserve_color = true;
+        let snapshot = opaque_scene_color(graph, record.batches.uses_scene_color)?;
+        self.record_color(
+            context,
+            record,
+            attachments,
+            &mut bindings,
+            ColorLayer::Transparent {
+                batches: record.batches.pre_oit_transparent(),
+                vfx: None,
+                until: f32::NEG_INFINITY,
+                scene_color: (snapshot, None),
+            },
+            None,
+        )?;
+        self.color_bindings = Some(bindings);
         Ok(())
     }
 
@@ -401,25 +497,38 @@ impl DeviceData {
         attachments.surfaces = Default::default();
         attachments.depth_write = false;
         let snapshot = opaque_scene_color(graph, record.batches.uses_scene_color)?;
-        let mut batches = record.batches.sorted();
+        let mut batches = record.batches.sorted_transparent();
         let ordered = &mut scratch.ordered;
         ordered.clear();
-        let sort_depth = |batch: &DrawBatch| {
+        let sort_key = |batch: &DrawBatch| {
             let draw = &record.scene.instances.draws[batch.draw];
-            (record.batches.camera.distance(draw.center), draw.order)
+            let queue = record
+                .scene
+                .instances
+                .materials
+                .get(draw.material)
+                .render_queue_offset();
+            (
+                queue,
+                record.batches.camera.distance(draw.center),
+                draw.order,
+            )
         };
         if writes_depth {
+            let transmission = record.batches.transmission_opaque();
             // Both partitions are still needed for opaque replays. Merge them only for color.
             ordered
-                .try_reserve(batches.len())
+                .try_reserve(transmission.len() + batches.len())
                 .map_err(|_| WgpuRenderError::Capacity("3D transmission order"))?;
+            ordered.extend_from_slice(transmission);
             ordered.extend_from_slice(batches);
             ordered.sort_unstable_by(|first, second| {
-                let (first_depth, first_order) = sort_depth(first);
-                let (second_depth, second_order) = sort_depth(second);
-                second_depth
-                    .total_cmp(&first_depth)
-                    .then(first_order.cmp(&second_order))
+                let (first_queue, first_depth, first_order) = sort_key(first);
+                let (second_queue, second_depth, second_order) = sort_key(second);
+                first_queue
+                    .cmp(&second_queue)
+                    .then_with(|| second_depth.total_cmp(&first_depth))
+                    .then_with(|| first_order.cmp(&second_order))
             });
             batches = ordered;
         }
@@ -513,7 +622,7 @@ impl DeviceData {
                         ColorLayer::Transparent {
                             batches: before,
                             vfx: vfx.as_deref_mut(),
-                            until: sort_depth(&glass[0]).0,
+                            until: sort_key(&glass[0]).1,
                             scene_color: (snapshot, None),
                         },
                         None,
@@ -595,10 +704,20 @@ impl DeviceData {
             ColorLayer::Opaque { .. } => {
                 (record.batches.opaque(), "nara_3d_opaque_sky", (None, None))
             }
+            ColorLayer::MToonOutline => (
+                record.batches.mtoon_outlines.as_slice(),
+                "nara_3d_mtoon_outline",
+                (None, None),
+            ),
             ColorLayer::SceneColorOpaque(scene_color) => (
                 record.batches.scene_color_opaque(),
                 "nara_3d_scene_color_opaque",
                 *scene_color,
+            ),
+            ColorLayer::TransparentWithZWrite => (
+                record.batches.transparent_z_write(),
+                "nara_3d_transparent_z_write",
+                (None, None),
             ),
             ColorLayer::Oit(_) => (record.batches.oit(), "3d.oit_accum", (None, None)),
             ColorLayer::Transparent {
@@ -610,6 +729,12 @@ impl DeviceData {
         let wireframe = record.batches.shading == CameraShading3d::Wireframe;
         let draw_pass = if matches!(layer, ColorLayer::Oit(_)) {
             DrawPass::Oit
+        } else if matches!(layer, ColorLayer::MToonOutline) {
+            DrawPass::MToonOutline(
+                attachments.color.format,
+                record.samples,
+                super::batch::DrawLayer::Opaque,
+            )
         } else if wireframe {
             DrawPass::Wireframe(attachments.color.format, record.samples)
         } else {
@@ -619,7 +744,36 @@ impl DeviceData {
                 attachments.surfaces.mrt(),
             )
         };
-        self.prepare_commands(context, record, batches, draw_pass, scene_color)?;
+        let transparent_outlines = if !super::batch::draws_mtoon_outlines(record.batches.shading) {
+            None
+        } else {
+            match &layer {
+                ColorLayer::TransparentWithZWrite => Some(DrawPass::MToonOutline(
+                    attachments.color.format,
+                    record.samples,
+                    super::batch::DrawLayer::TransparentWithZWrite,
+                )),
+                ColorLayer::Transparent { .. } => Some(DrawPass::MToonOutline(
+                    attachments.color.format,
+                    record.samples,
+                    super::batch::DrawLayer::Transparent,
+                )),
+                ColorLayer::Oit(_) => Some(DrawPass::MToonOutline(
+                    super::oit::ACCUM_FORMAT,
+                    MsaaSamples::Off,
+                    super::batch::DrawLayer::Oit,
+                )),
+                _ => None,
+            }
+        };
+        self.prepare_color_commands(
+            context,
+            record,
+            batches,
+            draw_pass,
+            scene_color,
+            transparent_outlines,
+        )?;
         bindings.prepare(
             context,
             &self.pipelines,
@@ -688,8 +842,15 @@ impl DeviceData {
             pass = attachments.begin(context.encoder, label);
             set_viewport(&mut pass, record.view.viewport);
         }
-        let transparent = matches!(layer, ColorLayer::Transparent { .. } | ColorLayer::Oit(_));
-        if matches!(layer, ColorLayer::Oit(_)) {
+        let transparent = matches!(
+            layer,
+            ColorLayer::TransparentWithZWrite | ColorLayer::Transparent { .. } | ColorLayer::Oit(_)
+        );
+        if matches!(layer, ColorLayer::MToonOutline) {
+            pass.insert_debug_marker("3d.mtoon_outline.draw");
+        } else if matches!(layer, ColorLayer::TransparentWithZWrite) {
+            pass.insert_debug_marker("3d.transparent_z_write.draw");
+        } else if matches!(layer, ColorLayer::Oit(_)) {
             pass.insert_debug_marker("3d.oit_accum.draw");
         } else if transparent {
             pass.insert_debug_marker("3d.transparent.draw");
@@ -698,8 +859,13 @@ impl DeviceData {
         pass.set_bind_group(1, &record.data.geometry, &[]);
         let mut state = crate::gpu::draw::DrawState::default();
         let mut bound_view = None;
-        for (command, batch) in self.commands.iter().zip(batches) {
+        let mut last_batch = None;
+        let mut vfx_flushed = false;
+        for command in &self.commands {
+            let batch = &batches[command.batch];
             let draw = &record.scene.instances.draws[batch.draw];
+            let new_batch = last_batch != Some(command.batch);
+            last_batch = Some(command.batch);
             if !transparent {
                 let masked = record.scene.instances.materials.get(draw.material).alpha
                     == nara_pbr_shader::PsoAlphaMode::Mask;
@@ -712,12 +878,24 @@ impl DeviceData {
                     previous_mask = Some(masked);
                 }
             }
-            if let ColorLayer::Transparent { vfx: Some(vfx), .. } = &mut layer {
-                draws += vfx.draw_before(&mut pass, record.batches.camera.distance(draw.center));
-                // External encoders may change bindings even when they emit no draws.
-                pass.set_bind_group(1, &record.data.geometry, &[]);
-                bound_view = None;
-                state = Default::default();
+            if new_batch && let ColorLayer::Transparent { vfx: Some(vfx), .. } = &mut layer {
+                let queue = record
+                    .scene
+                    .instances
+                    .materials
+                    .get(draw.material)
+                    .render_queue_offset();
+                if let Some(cursor) = transparent_vfx_cursor(
+                    queue,
+                    record.batches.camera.distance(draw.center),
+                    &mut vfx_flushed,
+                ) {
+                    draws += vfx.draw_before(&mut pass, cursor);
+                    // External encoders may change bindings even when they emit no draws.
+                    pass.set_bind_group(1, &record.data.geometry, &[]);
+                    bound_view = None;
+                    state = Default::default();
+                }
             }
             if bound_view != Some(command.view) {
                 pass.set_bind_group(0, bindings.groups.get(command.view)?, &[]);
@@ -725,11 +903,12 @@ impl DeviceData {
             }
             draws += command.draw_batch(&mut state, &mut pass, record, batch, false);
         }
-        if let ColorLayer::Transparent {
-            vfx: Some(vfx),
-            until,
-            ..
-        } = &mut layer
+        if !vfx_flushed
+            && let ColorLayer::Transparent {
+                vfx: Some(vfx),
+                until,
+                ..
+            } = &mut layer
         {
             draws += vfx.draw_before(&mut pass, *until);
         }
@@ -748,6 +927,19 @@ impl DeviceData {
         self.commands.clear();
         context.record_world_instances(batches.iter().map(|batch| batch.instances.len()).sum());
         Ok(())
+    }
+}
+
+pub(super) fn transparent_vfx_cursor(queue: i8, distance: f32, flushed: &mut bool) -> Option<f32> {
+    if queue < 0 {
+        None
+    } else if queue == 0 {
+        Some(distance)
+    } else if !*flushed {
+        *flushed = true;
+        Some(f32::NEG_INFINITY)
+    } else {
+        None
     }
 }
 
@@ -901,7 +1093,9 @@ enum ColorLayer<'a> {
         viewport_clear: Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>,
         sky: Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>,
     },
+    MToonOutline,
     SceneColorOpaque(SceneColorViews<'a>),
+    TransparentWithZWrite,
     Oit(&'a wgpu::TextureView),
     Transparent {
         batches: &'a [DrawBatch],

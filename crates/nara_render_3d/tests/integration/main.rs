@@ -37,6 +37,8 @@ mod transmissive_shadows;
 
 #[cfg(not(target_family = "wasm"))]
 mod material_coverage;
+#[cfg(not(target_family = "wasm"))]
+mod mtoon_render_tests;
 mod presented_meshes;
 mod standard_material;
 mod visibility;

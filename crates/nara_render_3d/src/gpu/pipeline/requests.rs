@@ -25,6 +25,7 @@ struct RequestInput {
 struct RequestShape {
     uses_tier2: bool,
     transmission: bool,
+    transparent_with_z_write: bool,
     mesh: MeshPipeline,
     pass: DrawPass,
     wireframe: bool,
@@ -89,7 +90,7 @@ impl MaterialRequests {
             }
         }
         for sample in &view.materials {
-            if sample.layer < DrawLayer::Transparent {
+            if sample.layer < DrawLayer::TransparentWithZWrite {
                 self.add(
                     scene,
                     sample.index,
@@ -161,13 +162,17 @@ impl MaterialRequests {
                 DrawPass::Wireframe(format, samples)
             } else if layer == DrawLayer::Oit {
                 DrawPass::Oit
-            } else if layer == DrawLayer::Transparent {
+            } else if matches!(
+                layer,
+                DrawLayer::Transparent | DrawLayer::TransparentWithZWrite
+            ) {
                 DrawPass::Scene(format, samples, super::OpaqueMrt::COLOR)
             } else {
                 DrawPass::Scene(format, samples, mrt)
             }
         };
         if self.concrete.is_some() {
+            let draws_mtoon = crate::gpu::batch::draws_mtoon_outlines(view.shading);
             for batch in view.all() {
                 let flags = (wireframe, cloud, view.view_reflected);
                 if batch.layer == DrawLayer::Opaque {
@@ -175,6 +180,36 @@ impl MaterialRequests {
                 }
                 let pass = color_pass(batch.layer);
                 self.add_stock(scene, batch, pass, flags);
+                if draws_mtoon
+                    && batch.layer >= DrawLayer::TransparentWithZWrite
+                    && crate::gpu::draw::has_mtoon_outline_draw(scene, view.shading, batch)
+                {
+                    let outline_pass = if batch.layer == DrawLayer::Oit {
+                        DrawPass::MToonOutline(
+                            crate::gpu::oit::ACCUM_FORMAT,
+                            crate::MsaaSamples::Off,
+                            DrawLayer::Oit,
+                        )
+                    } else {
+                        DrawPass::MToonOutline(format, samples, batch.layer)
+                    };
+                    self.add_stock(
+                        scene,
+                        batch,
+                        outline_pass,
+                        (false, cloud, view.view_reflected),
+                    );
+                }
+            }
+            if draws_mtoon {
+                for batch in &view.mtoon_outlines {
+                    self.add_stock(
+                        scene,
+                        batch,
+                        DrawPass::MToonOutline(format, samples, DrawLayer::Opaque),
+                        (false, cloud, view.view_reflected),
+                    );
+                }
             }
             if outlines {
                 for batch in &view.outlines {
@@ -255,6 +290,7 @@ impl MaterialRequests {
             occluded,
             uses_tier2: material.uses_tier2,
             transmission: draw.route.stock_transmission,
+            transparent_with_z_write: material.transparent_with_z_write(),
         };
         if matches!(pass, DrawPass::Probe) {
             // Capture provenance without splitting a physical pipeline shared with a camera.
@@ -378,9 +414,11 @@ impl RequestShape {
             indirect,
             spec,
             occluded,
+            transparent_with_z_write,
             ..
         } = self;
-        let layer = DrawLayer::new(mesh.alpha, scene_color, wireframe);
+        let layer =
+            DrawLayer::for_material(mesh.alpha, scene_color, transparent_with_z_write, wireframe);
         let mut mesh = mesh;
         if matches!(pass, DrawPass::Shadow) {
             mesh.alpha = shadows::coverage_alpha(mesh.alpha, self.transmission);

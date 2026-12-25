@@ -33,17 +33,20 @@ impl BatchScratch {
         &mut self,
         draw: &Draw,
         clip: nara_core::Mat4,
+        camera_forward: nara_core::Vec3,
         viewport: [f32; 2],
         minimum: f32,
     ) -> bool {
         minimum > 0.0
-            && draw.bounds.is_some_and(|bounds| {
-                #[cfg(test)]
-                {
-                    self.projected_checks += 1;
-                }
-                too_small_projected(bounds, clip, viewport, minimum)
-            })
+            && draw
+                .effective_bounds(clip, camera_forward)
+                .is_some_and(|bounds| {
+                    #[cfg(test)]
+                    {
+                        self.projected_checks += 1;
+                    }
+                    too_small_projected(bounds, clip, viewport, minimum)
+                })
     }
 
     pub(in crate::gpu) fn append_probe(
@@ -60,7 +63,12 @@ impl BatchScratch {
             let material = scene.instances.materials.get(draw.material);
             (
                 index,
-                DrawLayer::new(material.alpha, false, false),
+                DrawLayer::for_material(
+                    material.alpha,
+                    false,
+                    material.transparent_with_z_write(),
+                    false,
+                ),
                 depth,
                 false,
                 true,
@@ -163,7 +171,9 @@ impl BatchScratch {
                     continue;
                 }
                 // Reject CPU consumers before reserving any mesh pool capacity.
-                if cpu_size && self.too_small(draw, clip, viewport_size, min_screen_pixels) {
+                if cpu_size
+                    && self.too_small(draw, clip, camera.forward, viewport_size, min_screen_pixels)
+                {
                     continue;
                 }
                 let already_admitted = admitted & variant != 0;
@@ -217,14 +227,14 @@ impl BatchScratch {
                 };
                 if !cpu_size
                     && !indirect
-                    && self.too_small(draw, clip, viewport_size, min_screen_pixels)
+                    && self.too_small(draw, clip, camera.forward, viewport_size, min_screen_pixels)
                 {
                     continue;
                 }
                 let needs_cpu_frustum =
                     !indirect || draw.no_decal_receiver || (!has_visible_pbr && draw.route.pbr);
                 let in_frustum = if needs_cpu_frustum {
-                    draw.bounds
+                    draw.effective_bounds(clip, camera.forward)
                         .is_none_or(|bounds| frustum.intersects_aabb(bounds))
                 } else {
                     false
@@ -325,7 +335,21 @@ impl BatchScratch {
                     .cmp(&second_layer)
                     .then_with(|| second_visible.cmp(&first_visible))
                     .then_with(|| {
-                        if first_layer >= DrawLayer::TransmissionOpaque {
+                        if first_layer >= DrawLayer::TransparentWithZWrite {
+                            let first_queue = scene
+                                .instances
+                                .materials
+                                .get(scene.instances.draws[first].material)
+                                .render_queue_offset();
+                            let second_queue = scene
+                                .instances
+                                .materials
+                                .get(scene.instances.draws[second].material)
+                                .render_queue_offset();
+                            first_queue
+                                .cmp(&second_queue)
+                                .then_with(|| second_distance.total_cmp(&first_distance))
+                        } else if first_layer >= DrawLayer::TransmissionOpaque {
                             second_distance.total_cmp(&first_distance)
                         } else {
                             first_distance.total_cmp(&second_distance)
@@ -349,8 +373,9 @@ impl BatchScratch {
                     .then(|| BatchKey {
                         mesh: Arc::as_ptr(&draw.mesh.0) as usize,
                         surface: material.surface_binding(),
-                        // One batch binds a single scalar atlas, even for a shared base asset.
-                        detail: material.images.has_detail().then_some(draw.material),
+                        // One batch binds a single scalar atlas or MToon uniform buffer.
+                        detail: (material.images.has_detail() || material.mtoon.is_some())
+                            .then_some(draw.material),
                         host: (indirect && standalone_indirect(scene, draw)).then_some(draw.entity),
                         material: material
                             .custom

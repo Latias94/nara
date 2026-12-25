@@ -75,7 +75,7 @@ impl PsoPrewarmDemand {
     pub(in crate::gpu) fn for_row(mut self, row: &PsoManifestEntry) -> Self {
         use super::MaterialLayoutTier::*;
         match row.tier {
-            UnlitCustom => {
+            UnlitCustom | MToon => {
                 self.specialization = Default::default();
                 self
             }
@@ -639,8 +639,8 @@ fn expand(
                 dithered,
                 ..mesh
             };
-            let layer = DrawLayer::new(mesh.alpha, entry.uses_scene_color, false);
-            let mut add = |pass, key: MeshPipeline, occluded| {
+            let base_layer = DrawLayer::new(mesh.alpha, entry.uses_scene_color, false);
+            let mut add_for_layer = |pass, key: MeshPipeline, occluded, layer| {
                 for &has_aux in choices(demand.map(|d| d.has_aux)) {
                     let key = key.for_view(
                         demand.is_some_and(|view| view.view_reflected)
@@ -653,7 +653,10 @@ fn expand(
                     if let Some(view) = demand {
                         let pipeline = pipeline
                             .with_cloud(
-                                matches!(pipeline, PassPipeline::Mesh(..)) && view.cloud_shadow,
+                                matches!(
+                                    pipeline,
+                                    PassPipeline::Mesh(..) | PassPipeline::MToonOutline(..)
+                                ) && view.cloud_shadow,
                             )
                             .for_tier(entry.tier);
                         // Shadow caster admission uses its own limits and instance stream.
@@ -683,9 +686,14 @@ fn expand(
                 && demand.is_none_or(|view| view.shadows != ShadowDemand::Disabled)
             {
                 let alpha = crate::gpu::shadows::coverage_alpha(mesh.alpha, transmission);
-                add(DrawPass::Shadow, MeshPipeline { alpha, ..mesh }, false);
+                add_for_layer(
+                    DrawPass::Shadow,
+                    MeshPipeline { alpha, ..mesh },
+                    false,
+                    base_layer,
+                );
                 if transmission && entry.custom_shader.is_some() && alpha != mesh.alpha {
-                    add(DrawPass::Shadow, mesh, false);
+                    add_for_layer(DrawPass::Shadow, mesh, false, base_layer);
                 }
             }
             let wireframe =
@@ -693,10 +701,10 @@ fn expand(
             for &samples in &target.sample_counts {
                 if entry.passes.contains(PsoPassMask::DEPTH) && demand.is_none_or(|d| !d.wireframe)
                 {
-                    add(DrawPass::Depth(samples, false), mesh, false);
+                    add_for_layer(DrawPass::Depth(samples, false), mesh, false, base_layer);
                 }
                 if wireframe && mesh.alpha.blend().is_none() {
-                    add(DrawPass::Depth(samples, true), mesh, false);
+                    add_for_layer(DrawPass::Depth(samples, true), mesh, false, base_layer);
                 }
                 if entry.passes.contains(PsoPassMask::OUTLINE) {
                     let modes: &[bool] = match demand.map(|d| d.outline) {
@@ -706,29 +714,73 @@ fn expand(
                         Some(OutlineDemand::None) => &[],
                     };
                     for &occluded in modes {
-                        add(DrawPass::Outline(samples), mesh, occluded);
+                        add_for_layer(DrawPass::Outline(samples), mesh, occluded, base_layer);
                     }
                 }
                 for &format in &target.color_formats {
                     if entry.passes.contains(PsoPassMask::MESH)
                         && demand.is_none_or(|d| !d.wireframe)
                     {
-                        add(
-                            DrawPass::Scene(
-                                format,
-                                samples,
-                                if samples == MsaaSamples::Off && mesh.alpha.blend().is_none() {
-                                    demand.map_or(super::OpaqueMrt::COLOR, |d| d.mrt)
-                                } else {
-                                    super::OpaqueMrt::COLOR
-                                },
-                            ),
-                            mesh,
-                            false,
+                        let scene_pass = DrawPass::Scene(
+                            format,
+                            samples,
+                            if samples == MsaaSamples::Off && mesh.alpha.blend().is_none() {
+                                demand.map_or(super::OpaqueMrt::COLOR, |d| d.mrt)
+                            } else {
+                                super::OpaqueMrt::COLOR
+                            },
                         );
+                        add_for_layer(scene_pass, mesh, false, base_layer);
+                        if entry.tier == super::MaterialLayoutTier::MToon
+                            && mesh.alpha.blend().is_some()
+                        {
+                            // Manifest entries do not yet distinguish Z-write MToon blends;
+                            // warm both Transparent and TransparentWithZWrite conservatively.
+                            add_for_layer(
+                                scene_pass,
+                                mesh,
+                                false,
+                                DrawLayer::TransparentWithZWrite,
+                            );
+                        }
+                    }
+                    if entry.passes.contains(PsoPassMask::MTOON_OUTLINE)
+                        && entry.tier == super::MaterialLayoutTier::MToon
+                        && demand.is_none_or(|d| !d.wireframe)
+                    {
+                        if mesh.alpha.blend().is_some() {
+                            add_for_layer(
+                                DrawPass::MToonOutline(format, samples, DrawLayer::Transparent),
+                                mesh,
+                                false,
+                                DrawLayer::Transparent,
+                            );
+                            add_for_layer(
+                                DrawPass::MToonOutline(
+                                    format,
+                                    samples,
+                                    DrawLayer::TransparentWithZWrite,
+                                ),
+                                mesh,
+                                false,
+                                DrawLayer::TransparentWithZWrite,
+                            );
+                        } else {
+                            add_for_layer(
+                                DrawPass::MToonOutline(format, samples, DrawLayer::Opaque),
+                                mesh,
+                                false,
+                                DrawLayer::Opaque,
+                            );
+                        }
                     }
                     if wireframe {
-                        add(DrawPass::Wireframe(format, samples), mesh, false);
+                        add_for_layer(
+                            DrawPass::Wireframe(format, samples),
+                            mesh,
+                            false,
+                            base_layer,
+                        );
                     }
                 }
             }
@@ -745,7 +797,12 @@ fn expand(
         let cloudy: Vec<_> = variants
             .iter()
             .copied()
-            .filter(|pass| matches!(pass, PassPipeline::Mesh(..)))
+            .filter(|pass| {
+                matches!(
+                    pass,
+                    PassPipeline::Mesh(..) | PassPipeline::MToonOutline(..)
+                )
+            })
             .map(|pass| pass.with_cloud(true))
             .collect();
         variants.extend(cloudy);

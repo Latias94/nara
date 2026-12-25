@@ -196,11 +196,15 @@ impl PassPipeline {
             }
             Self::Mesh(..) if self.mrt().velocity => match tier {
                 MaterialLayoutTier::UnlitCustom => PbrViewPass::UnlitMotion,
-                _ => PbrViewPass::LitMotion,
+                MaterialLayoutTier::FullPbr
+                | MaterialLayoutTier::LeanPbr
+                | MaterialLayoutTier::MToon => PbrViewPass::LitMotion,
             },
             Self::Mesh(..) if transmission => PbrViewPass::Transmission,
-            Self::Mesh(..) | Self::SurfaceReplay(..) => match tier {
-                MaterialLayoutTier::FullPbr | MaterialLayoutTier::LeanPbr => PbrViewPass::Lit,
+            Self::Mesh(..) | Self::SurfaceReplay(..) | Self::MToonOutline(..) => match tier {
+                MaterialLayoutTier::FullPbr
+                | MaterialLayoutTier::LeanPbr
+                | MaterialLayoutTier::MToon => PbrViewPass::Lit,
                 MaterialLayoutTier::UnlitCustom => PbrViewPass::Unlit,
             },
             Self::Motion(..) => PbrViewPass::Motion,
