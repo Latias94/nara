@@ -72,7 +72,7 @@ pub(super) fn declare(
                 0.0
             };
             if (masked || material.custom.is_some())
-                && view.visibility.includes(draw)
+                && view.visibility.sees(draw.entity, draw.layers)
                 && shadows::casts_shadow(scene, draw)
                 && slots
                     .iter()

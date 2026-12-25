@@ -1,4 +1,4 @@
-use nara_asset::TextureRef;
+use nara_asset_formats::TextureRef;
 
 use super::MaterialParameters;
 

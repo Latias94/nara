@@ -8,7 +8,7 @@ description = "GPU-free camera post-processing settings shared by renderers and 
 repository.workspace = true
 
 [dependencies]
-nara_asset = { workspace = true, features = ["reflect"] }
+nara_asset_formats = { workspace = true, features = ["reflect"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false }
@@ -16,7 +16,7 @@ serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [features]
-serde = ["dep:serde", "nara_asset/serde", "nara_core/serde"]
+serde = ["dep:serde", "nara_asset_formats/serde", "nara_core/serde"]
 
 [dev-dependencies]
 serde_json.workspace = true

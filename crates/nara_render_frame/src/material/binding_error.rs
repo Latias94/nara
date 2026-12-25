@@ -1,4 +1,4 @@
-use nara_asset::AssetHandleId;
+use nara_asset_core::AssetHandleId;
 
 use super::MaterialDeclarationError;
 

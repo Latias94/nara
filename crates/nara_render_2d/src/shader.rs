@@ -5,6 +5,6 @@ pub(crate) mod builtin {
     include!(concat!(env!("OUT_DIR"), "/builtins.rs"));
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "wgpu"))]
 #[path = "../tests/unit/shader/tests.rs"]
 mod tests;

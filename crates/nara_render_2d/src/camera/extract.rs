@@ -1,10 +1,10 @@
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_ecs::{
-    Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, SystemParam, SystemSet,
-    bevy_ecs::error::BevyError,
+    Entity, IntoScheduleConfigs, Query, Res, ResMut, SystemParam, bevy_ecs::error::BevyError,
 };
+pub use nara_render_core::view::{FlatViewSet, PreparedFlatViews};
 use nara_render_core::{
-    CanvasCandidate, ExtractedView, RenderImageTargets, RenderViewId, ViewDimension, ViewLoadOp,
+    CanvasCandidate, ExtractedView, RenderImageTargets, ViewDimension, ViewLoadOp,
     runtime_integration::{RenderExtractSet, ViewEntityTransform2d},
     view::{AdditionalViews, CameraViewIdentity, resolve_camera_viewport},
 };
@@ -96,37 +96,6 @@ impl Plugin for FlatViewPlugin {
 #[path = "../../tests/unit/camera/extract.rs"]
 mod tests;
 
-/// The base camera views are ready before controllers publish lens or pose overrides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
-pub enum FlatViewSet {
-    PrepareViews,
-    PrepareOverrides,
-}
-
-/// The eligible orthographic views for the current extraction, before shot overrides.
-#[derive(Default, Resource)]
-pub struct PreparedFlatViews {
-    views: Vec<ExtractedView>,
-    without_parallax: Vec<RenderViewId>,
-    ready: bool,
-}
-
-impl PreparedFlatViews {
-    /// Parallax is enabled by default for manually supplied views.
-    pub fn parallax_enabled(&self, id: RenderViewId) -> bool {
-        !self.without_parallax.contains(&id)
-    }
-
-    /// IDs excluded from parallax in this extraction, for CPU presentation consumers.
-    pub fn views_without_parallax(&self) -> &[RenderViewId] {
-        &self.without_parallax
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &ExtractedView> {
-        self.views.iter()
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 enum CameraExtractionError {
     #[error("camera entity {entity:?} has no available view identity")]
@@ -162,18 +131,15 @@ fn prepare_views(
     mut scene: CameraExtraction,
     mut additional: ResMut<AdditionalViews>,
 ) -> Result<(), BevyError> {
-    scene.views.ready = false;
-    scene.views.without_parallax.clear();
-    scene.views.views.clear();
+    scene.views.reset();
     if scene.canvas.failed() {
         return Ok(());
     }
     if let Err(error) = collect_views(&mut scene) {
-        scene.views.views.clear();
-        scene.views.without_parallax.clear();
+        scene.views.reset();
         return additional.capture(ViewDimension::TwoD, |_| Err(BevyError::error(error)));
     }
-    scene.views.ready = true;
+    scene.views.mark_ready();
     Ok(())
 }
 
@@ -232,10 +198,7 @@ fn collect_views(scene: &mut CameraExtraction) -> Result<(), CameraExtractionErr
         {
             view.load = ViewLoadOp::ClearViewport(color);
         }
-        if !config.parallax {
-            scene.views.without_parallax.push(id);
-        }
-        scene.views.views.push(view);
+        scene.views.push(view, config.parallax);
     }
     Ok(())
 }
@@ -245,7 +208,7 @@ fn extract_views(
     overrides: Res<CameraShotOverrides>,
     mut additional: ResMut<AdditionalViews>,
 ) {
-    if !views.ready {
+    if !views.is_ready() {
         return;
     }
     let Ok(()) = additional.capture(ViewDimension::TwoD, |output| {

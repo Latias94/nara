@@ -70,6 +70,7 @@ impl crate::CanvasCandidate {
         }
         app.init_resource::<RenderImageTargets>()?
             .init_resource::<crate::CanvasCandidate>()?
+            .init_resource::<crate::view_values::ResolvedViewExtents>()?
             .add_systems(
                 CoreStage::Extract,
                 crate::canvas::resolve_canvas

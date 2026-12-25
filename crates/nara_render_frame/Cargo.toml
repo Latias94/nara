@@ -14,7 +14,9 @@ encase = { workspace = true, optional = true }
 glam = { workspace = true, optional = true, features = ["encase-013"] }
 naga = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
-nara_asset.workspace = true
+nara_asset = { workspace = true, optional = true }
+nara_asset_core.workspace = true
+nara_asset_formats.workspace = true
 nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
 nara_material_derive = { workspace = true, optional = true }
@@ -31,14 +33,14 @@ nara_asset = { workspace = true, features = ["cooked", "mip-bake", "tasks"] }
 default = []
 camera-data = ["dep:nara_ecs"]
 camera-bridge = ["camera-data"]
-runtime = ["dep:nara_app", "camera-data", "camera-bridge", "dep:nara_window", "nara_asset/runtime", "nara_window/runtime"]
-serde = ["dep:serde", "nara_asset/serde", "nara_core/serde", "nara_window?/serde"]
+runtime = ["dep:nara_app", "dep:nara_asset", "camera-data", "camera-bridge", "dep:nara_window", "nara_asset/runtime", "nara_window/runtime"]
+serde = ["dep:serde", "nara_asset?/serde", "nara_asset_core/serde", "nara_asset_formats/serde", "nara_core/serde", "nara_window?/serde"]
 image = []
 image-runtime = ["image", "runtime"]
-image-import = ["image-runtime", "nara_asset/image-import"]
+image-import = ["image-runtime", "nara_asset/image-import", "nara_asset_formats/image-import"]
 material = ["dep:bytemuck", "dep:encase", "dep:glam", "dep:nara_material_derive"]
 shader-reflect = ["dep:naga", "dep:nara_shader_build"]
 shader-wesl = ["shader-reflect", "nara_shader_build/wesl", "dep:nara_render_shaders"]
-authoring = ["dep:serde", "nara_asset/authoring"]
+authoring = ["dep:serde", "nara_asset_formats/authoring"]
 render-prepare = ["image"]
 debug-draw = ["runtime"]

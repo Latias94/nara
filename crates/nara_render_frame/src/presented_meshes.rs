@@ -1,7 +1,8 @@
 use crate::presented_targets::PresentedTargets;
 use std::{collections::HashMap, sync::Arc};
 
-use nara_asset::model::{AlphaMode, MeshAsset};
+use nara_asset_core::AlphaMode;
+use nara_asset_formats::model::MeshAsset;
 use nara_core::{Affine3A, RenderLayerMask, Vec2};
 use nara_ecs::{Entity, Resource};
 

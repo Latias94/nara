@@ -113,7 +113,7 @@ pub(super) enum TierWire {
 }
 
 pub(super) mod topology_wire {
-    use nara_asset::model::MeshTopology;
+    use nara_asset_formats::model::MeshTopology;
     use serde::{Deserialize, Deserializer, Serializer, de};
 
     pub(in super::super) fn serialize<S: Serializer>(

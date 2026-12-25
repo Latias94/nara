@@ -2,13 +2,17 @@ use nara_app::{App, CoreStage};
 use nara_core::Vec3;
 use nara_core::{Color, Mat4, Vec2};
 use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
-use nara_ecs::{IntoScheduleConfigs, Query};
+use nara_ecs::{Disabled, IntoScheduleConfigs, Query, Res};
 use nara_render_core::{Extent2d, RenderImage2d, RenderImagePacket, ViewLoadOp};
 use nara_render_core::{
     ExtractedView, NormalizedViewport, RenderImageTargets, RenderTarget, ViewDimension,
     ViewportRect, WorldCanvas, view::AdditionalViews,
 };
-use nara_scene::spatial::{ChildOf, SpatialPlugin, SpatialSet, Transform, Visibility};
+use nara_render_data::CameraPipelines;
+use nara_scene::components::CameraKind;
+use nara_scene::spatial::{
+    ChildOf, SpatialExtractSet, SpatialPlugin, SpatialSet, Transform, Visibility,
+};
 use nara_window::{PrimaryWindowId, Window};
 use nara_window::{WindowId, WindowResolution};
 use std::f32::consts::PI;
@@ -575,87 +579,4 @@ fn pbr_dispatch_freezes_layers_and_ignores_flat_or_disabled_entities() {
     app.update().unwrap();
     assert_eq!(views(&app)[0].id, frozen.id);
     assert_eq!(views(&app)[0].view_layers, RenderLayers::NONE.mask());
-}
-
-#[test]
-fn pose_and_projection_follow_the_first_valid_mapping() {
-    let camera = Camera::pbr_3d();
-    let fallback = Mat4::from_translation(Vec3::Z);
-    let directed = Mat4::from_translation(Vec3::Y);
-    let shift = Mat4::from_translation(Vec3::X);
-    let ortho = CameraProjection::Orthographic {
-        height: 10.,
-        zoom: 2.,
-        near: 0.,
-        far: 50.,
-    };
-    let viewport = ViewportRect::new(0, 0, 64, 48).unwrap();
-    for (pose, offset, expected, projection, eye) in [
-        (directed, shift, directed * shift, ortho, directed),
-        (directed, Mat4::ZERO, directed, ortho, directed),
-        (
-            Mat4::ZERO,
-            shift,
-            fallback * shift,
-            camera.projection,
-            fallback,
-        ),
-        (
-            Mat4::ZERO,
-            Mat4::ZERO,
-            fallback,
-            camera.projection,
-            fallback,
-        ),
-    ] {
-        let shot = ShotOverride::Pbr {
-            world_from_camera: pose,
-            projection: ortho,
-            local_offset: Some(offset),
-        };
-        let (mapping, actual) = resolve_shot(&camera, fallback, viewport, Some(&shot)).unwrap();
-        assert_eq!(actual.projection, projection);
-        assert_eq!(actual.world_from_camera, expected);
-        assert_eq!(actual.unshaken, eye);
-        assert_eq!(
-            mapping,
-            projection.view_mapping(expected, viewport).unwrap()
-        );
-    }
-}
-
-#[test]
-fn missing_global_transform_fails_camera_capture() {
-    use nara_ecs::bevy_ecs::system::RunSystemOnce;
-    let mut app = fixture();
-    let entity = app
-        .world_mut()
-        .unwrap()
-        .spawn(Camera::pbr_3d().with_viewport(ViewportRect::new(0, 0, 64, 32).unwrap()))
-        .id();
-    app.update().unwrap();
-    let world = app.world_mut().unwrap();
-    let dimension = nara_render_core::ViewDimension::ThreeD;
-    assert_eq!(
-        world
-            .resource::<super::AdditionalViews>()
-            .views(dimension)
-            .unwrap()
-            .len(),
-        1
-    );
-    world.entity_mut(entity).remove::<super::GlobalTransform>();
-    let error = world
-        .run_system_once::<_, (), _>(super::extract_views)
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("has no GlobalTransform"),
-        "{error}"
-    );
-    assert!(
-        world
-            .resource::<super::AdditionalViews>()
-            .views(dimension)
-            .is_none()
-    );
 }

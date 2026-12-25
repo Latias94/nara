@@ -185,4 +185,5 @@ where
 }
 
 #[doc(hidden)]
+#[cfg(any(feature = "wgpu", feature = "material"))]
 pub(crate) mod shader;

@@ -24,7 +24,7 @@ pub mod __macro_support {
     pub use super::bindings::{MaterialBindings, MaterialTextureField};
     pub use super::parameters::*;
     pub use encase;
-    pub use nara_asset::TextureRef;
+    pub use nara_asset_formats::TextureRef;
 }
 pub use binding_error::MaterialBindingError;
 pub use bindings::{MaterialBindings, MaterialTextureField};

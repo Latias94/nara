@@ -8,15 +8,18 @@ description = "Project manifest, paths, and schema label configuration for Nara.
 repository.workspace = true
 
 [dependencies]
-nara_asset.workspace = true
+nara_asset_core.workspace = true
 nara_core = { workspace = true, features = ["serde"] }
 nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false }
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 
+[target.'cfg(any(unix, windows))'.dependencies]
+nara_asset_authoring = { workspace = true, optional = true }
+
 [features]
-asset-scan = ["nara_asset/authoring"]
+asset-scan = ["nara_asset_authoring/authoring"]
 
 [dev-dependencies]
 nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false, features = ["postcard"] }

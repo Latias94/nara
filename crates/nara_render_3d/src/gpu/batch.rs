@@ -702,7 +702,7 @@ impl ViewBatches {
             .iter()
             .filter(|draw| {
                 draw.multi.is_some()
-                    && self.visibility.includes(draw)
+                    && self.visibility.sees(draw.entity, draw.layers)
                     && super::shadows::casts_shadow(scene, draw)
                     && self.shadows.intersects(draw, &frusta, 0.0)
             })

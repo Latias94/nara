@@ -1,5 +1,6 @@
 use crate::RenderViewId;
-use nara_asset::{Handle, RenderImage2d};
+use nara_asset_core::Handle;
+use nara_asset_formats::RenderImage2d;
 use nara_core::{Extent2d, Mat3, Vec2, Vec3, ViewportRect, WindowId};
 pub use nara_core::{ViewMapping3d, orthographic_half_extents};
 use nara_ecs::{

@@ -6,7 +6,9 @@ use std::{
 use crate::{
     RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,
 };
-use nara_asset::{AssetSlotRevision, AssetState, AssetStates, AssetVersion, Assets, Handle};
+use nara_asset_core::{
+    AssetSlotRevision, AssetState, AssetStateTable, AssetVersion, Assets, Handle,
+};
 
 use crate::image::{ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat};
 
@@ -94,10 +96,10 @@ impl PreparedImageSnapshot {
     /// A managed catalog is not required. The returned value retains the exact stored pixels;
     /// later slot replacement cannot change an already captured render packet.
     #[must_use]
-    pub fn capture(
+    pub fn capture<E>(
         handle: Handle<ImageAsset>,
         images: &Assets<ImageAsset>,
-        states: &AssetStates,
+        states: &AssetStateTable<E>,
     ) -> Option<Self> {
         let image = images.get(handle)?;
         Some(Self::from_image(
@@ -136,8 +138,8 @@ impl PreparedImageSnapshot {
     }
 }
 
-fn resident_image_version(
-    states: &AssetStates,
+fn resident_image_version<E>(
+    states: &AssetStateTable<E>,
     handle: Handle<ImageAsset>,
 ) -> Option<AssetVersion> {
     states
@@ -184,7 +186,7 @@ impl PreparedImages {
 }
 
 #[must_use]
-pub fn image_resource_key(handle: nara_asset::Handle<ImageAsset>) -> RenderResourceKey {
+pub fn image_resource_key(handle: Handle<ImageAsset>) -> RenderResourceKey {
     RenderResourceKey::for_asset(handle, RenderResourceKind::IMAGE_2D)
 }
 

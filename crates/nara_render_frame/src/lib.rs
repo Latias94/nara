@@ -47,6 +47,8 @@ mod time;
 pub mod view;
 mod view_id;
 #[cfg(feature = "camera-bridge")]
+mod view_types;
+#[cfg(feature = "camera-bridge")]
 pub mod view_values;
 #[cfg(feature = "runtime")]
 pub mod world_pointer;
@@ -86,7 +88,7 @@ pub use frame::{
     build_render_frame_packet, build_render_frame_packet_with_world_canvas, composited_views,
 };
 pub use frozen::{FrozenFeatureFrame, FrozenTargetOutcome, TargetInvalidationReason};
-pub use nara_asset::RenderImage2d;
+pub use nara_asset_formats::RenderImage2d;
 pub use nara_core::{Color, Extent2d, RenderLayerMask, ViewportRect};
 pub use prepare::{
     RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,
@@ -107,12 +109,17 @@ pub use target::{PostProcessMode, RenderFrameTarget, RenderImagePacket, RenderWi
 #[cfg(feature = "runtime")]
 pub use time::CapturedRenderTime;
 #[cfg(feature = "runtime")]
-pub use view::{
-    ExtractedView, ExtractedViews, ViewDimension, ViewLoadOp, ViewMapping, ViewPipelineId,
-};
+pub use view::ExtractedViews;
 pub use view_id::RenderViewId;
 #[cfg(feature = "camera-bridge")]
-pub use view_values::ViewOverrides;
+pub use view_types::{
+    AdditionalViews, ExtractedView, RenderExtractSet, RenderWorldOrigin, ViewDimension, ViewLoadOp,
+    ViewMapping, ViewPipelineId,
+};
+#[cfg(feature = "camera-bridge")]
+pub use view_values::{
+    FlatViewSet, PbrViewSet, PreparedFlatViews, ResolvedViewExtents, ViewOverrides,
+};
 #[cfg(feature = "runtime")]
 pub use world_pointer::{
     PresentedPoint2d, PresentedRay3d, WorldInputMapping2d, WorldPointer, WorldRayHit3d,

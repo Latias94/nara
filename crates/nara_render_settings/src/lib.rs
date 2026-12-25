@@ -1,6 +1,6 @@
 //! GPU-free camera components shared by scene authoring and fullscreen rendering.
 
-use nara_asset::{
+use nara_asset_formats::{
     AssetSlot,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat},
 };
@@ -456,7 +456,7 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn color_grading_preserves_the_product_lut_in_serde() {
-        use nara_asset::AssetProductRef;
+        use nara_core::source::AssetProductRef;
 
         let product =
             AssetProductRef::primary("0193a100-1111-7000-8000-000000000001".parse().unwrap());
@@ -521,7 +521,7 @@ impl ColorGradingSettings {
     }
 
     /// Returns the authored image products in primary, secondary order.
-    pub fn lut_products(&self) -> [Option<nara_asset::AssetProductRef>; 2] {
+    pub fn lut_products(&self) -> [Option<nara_core::source::AssetProductRef>; 2] {
         [&self.lut, &self.secondary_lut].map(|lut| lut.as_ref()?.image().product_ref())
     }
 }

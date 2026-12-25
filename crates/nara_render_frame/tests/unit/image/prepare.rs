@@ -1,4 +1,4 @@
-use nara_asset::{AssetEvents, AssetServer};
+use nara_asset::{AssetEvents, AssetServer, AssetStates};
 
 use super::*;
 

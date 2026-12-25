@@ -169,13 +169,29 @@ pub(crate) fn publish_canvas(world: &mut nara_ecs::World, canvas: Option<WorldCa
 pub(crate) fn resolve_canvas(
     inputs: Option<nara_ecs::Res<crate::view_values::CameraCanvasInputs>>,
     canvas: Option<nara_ecs::Res<WorldCanvas>>,
+    primary_window: Option<nara_ecs::Res<nara_window::PrimaryWindowId>>,
+    windows: nara_ecs::Query<&nara_window::Window>,
     images: nara_ecs::Res<crate::RenderImageTargets>,
     mut status: nara_ecs::ResMut<CanvasCandidate>,
+    mut extents: nara_ecs::ResMut<crate::view_values::ResolvedViewExtents>,
 ) -> Result<(), BevyError> {
     let current = canvas.as_deref().copied();
     let mut target = current.filter(|c| !c.automatic);
     status.canvas = None;
     status.failed = true;
+    extents.primary_window = primary_window.as_deref().map(|resource| resource.0);
+    extents.window_extents.clear();
+    for window in &windows {
+        let extent = (!window.resolution.is_zero_sized()).then_some(Extent2d {
+            width: window.resolution.physical_width,
+            height: window.resolution.physical_height,
+        });
+        extents.window_extents.entry(window.id).or_insert(extent);
+    }
+    extents.image_extents.clear();
+    extents.image_extents.extend(images.extents());
+    extents.canvas_extent = None;
+    extents.canvas_failed = true;
     if inputs.as_deref().is_some_and(|input| input.failed) {
         // Preparation reported a typed error. Neither canvas nor views may advance.
         return Ok(());
@@ -204,5 +220,7 @@ pub(crate) fn resolve_canvas(
     }
     status.canvas = target;
     status.failed = false;
+    extents.canvas_extent = target.map(WorldCanvas::extent);
+    extents.canvas_failed = false;
     Ok(())
 }

@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, str, sync::LazyLock};
 
-use nara_asset::{
-    AssetImporter, ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
-    SHADER_3D_EXTENSIONS, SHADER_3D_IMPORTER,
+use nara_asset_core::{NpakEntryKind, SHADER_3D_EXTENSIONS, SHADER_3D_IMPORTER};
+use nara_asset_formats::authoring::{
+    AssetImporter, ImportContext, ImportError, ImportedBundle, ImporterRegistry,
 };
 use nara_render_frame::shader::{lower_project_wesl_with, wesl_library_fingerprint_with};
 
