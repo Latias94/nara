@@ -2754,6 +2754,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_geometry_gen"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.3",
+ "nara_asset_formats",
+ "nara_core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nara_gi_3d"
 version = "0.1.0"
 dependencies = [
@@ -3060,6 +3070,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
+ "nara_geometry_gen",
  "nara_pbr_shader",
  "nara_post_process",
  "nara_render_core",
@@ -3363,6 +3374,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
+ "nara_geometry_gen",
  "nara_pbr_shader",
  "nara_physics3d",
  "nara_render_3d",

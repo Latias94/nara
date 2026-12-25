@@ -678,7 +678,10 @@ class EditorDependencyTests(unittest.TestCase):
 
         with patch.object(check_boundaries, "packages", side_effect=graph):
             check_boundaries.check_headless_editor_boundaries()
-            for forbidden in ("wgpu", "winit", "fret-base", "egui", "nara_editor_viewport_wgpu", "nara_project"):
+            for forbidden in (
+                "wgpu", "winit", "fret-base", "egui", "nara_editor_viewport_wgpu", "nara_project",
+                "rapier2d", "rapier3d", "parry2d", "parry3d",
+            ):
                 with self.subTest(forbidden=forbidden):
                     normal_deps.add(forbidden)
                     try:

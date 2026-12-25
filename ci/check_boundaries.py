@@ -136,6 +136,14 @@ def check_core_dependency_boundaries():
         "nara_physics", re.compile(r"^(?:wgpu|winit|(?:rapier|parry).*|rerecast)$"),
         *all_configurations,
     )
+    check_dependencies(
+        "nara_physics2d", re.compile(r"^(?:wgpu|winit|spade|(?:rapier|parry)2d.*)$"),
+        "--no-default-features", "--target", "all",
+    )
+    check_dependencies(
+        "nara_physics3d", re.compile(r"^(?:wgpu|winit|(?:rapier|parry)3d.*)$"),
+        "--no-default-features", "--target", "all",
+    )
     headless_tooling_bans = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
     check_dependencies("nara_dev_protocol", headless_tooling_bans, *all_configurations)
     for profile in SHIPPING_PROFILES:
@@ -148,7 +156,7 @@ def check_core_dependency_boundaries():
 
 def check_headless_editor_boundaries():
     headless = re.compile(
-        rf"{EDITOR_PACKAGE_PATTERN}|{UI_PACKAGE_PATTERN}|^(?:wgpu|winit|nara_project)(?:[-_]|$)"
+        rf"{EDITOR_PACKAGE_PATTERN}|{UI_PACKAGE_PATTERN}|^(?:wgpu|winit|nara_project)(?:[-_]|$)|^(?:rapier|parry)[23]d.*$"
     )
     all_configurations = ("--all-features", "--target", "all")
     check_dependencies(
@@ -356,13 +364,13 @@ def check_tooling_boundaries():
         options = ("--no-default-features", "--features", profile, "--target", "all")
         graph = resolved_features("-p", "nara_cook", *options)
         check_dependency_bans("nara_cook", graph, re.compile(
-            r"^(?:nara_render_[23]d|nara_window|nara_input|wgpu|winit)$"), options)
+            r"^(?:nara_render_[23]d|nara_window|nara_input|wgpu|winit|(?:rapier|parry)[23]d.*)$"), options)
         if "runtime" in graph.get("nara_render_frame", ()):
             raise SystemExit(f"nara_cook {profile} enables nara_render_frame/runtime")
     check_dependencies(
         "nara_cook",
         re.compile(rf"{PHYSICS_3D_PACKAGES}|^(?:wgpu|winit|nara_bake_lighting|nara_pbr_shader|"
-                   r"nara_render_3d|nara_window|nara_input)$"),
+                   r"nara_render_3d|nara_window|nara_input|(?:rapier|parry)2d.*)$"),
         "--no-default-features", "--features", "2d", "--target", "all",
         required=("nara_nav", "nara_nav_bake", "nara_physics2d", "nara_render_2d"),
     )
