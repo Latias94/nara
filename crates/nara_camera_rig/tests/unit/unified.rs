@@ -897,10 +897,24 @@ mod audit;
 #[cfg(any(feature = "3d", not(feature = "2d")))]
 #[test]
 fn singular_confined_camera_discards_only_shake_translation() {
+    let (offset, _) = confined_shake(Vec3::new(1., 0., 1.));
+    assert_eq!(offset, Vec3::ZERO);
+}
+
+#[cfg(any(feature = "3d", not(feature = "2d")))]
+#[test]
+fn small_invertible_camera_corrects_shake_to_the_confiner_boundary() {
+    let (offset, eye) = confined_shake(Vec3::splat(0.001));
+    assert_ne!(offset, Vec3::ZERO);
+    assert!((eye.x - 1.).abs() < 1e-5, "{eye:?}");
+}
+
+#[cfg(any(feature = "3d", not(feature = "2d")))]
+fn confined_shake(scale: Vec3) -> (Vec3, Vec3) {
     use nara_render_data::{CameraShotOverrides, ShotOverride};
     let mut app = app();
     let mut pose = Transform::from_xyz(12., 0., 0.);
-    pose.scale.y = 0.;
+    pose.scale = scale;
     let eye = app
         .world_mut()
         .unwrap()
@@ -917,6 +931,7 @@ fn singular_confined_camera_discards_only_shake_translation() {
         .id();
     app.update_with_delta(Duration::from_millis(16)).unwrap();
     let Some(ShotOverride::Pbr {
+        world_from_camera,
         local_offset: Some(shake),
         ..
     }) = app.world().resource::<CameraShotOverrides>().get(eye)
@@ -924,5 +939,8 @@ fn singular_confined_camera_discards_only_shake_translation() {
         panic!("missing PBR shake")
     };
     assert!(shake.is_finite());
-    assert_eq!(shake.w_axis.truncate(), Vec3::ZERO);
+    (
+        shake.w_axis.truncate(),
+        (*world_from_camera * *shake).w_axis.truncate(),
+    )
 }

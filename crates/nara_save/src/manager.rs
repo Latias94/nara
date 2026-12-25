@@ -292,38 +292,42 @@ impl<T: Schema> SaveManager<T> {
         Self::open_in_dir(dir, slot_key, SaveLimits::default())
     }
 
-    /// Opens a new named slot with the platform backend, or returns the already open slot.
+    /// Opens a named slot or reuses it if the namespace and role match.
     /// Each manager is bound to the namespace of its first successful registration.
     pub fn open(
         &mut self,
         config: SaveManagerConfig<T>,
     ) -> Result<&mut ManagedSaveSlot<T>, SaveError> {
-        self.check_namespace(config.namespace())?;
-        match self.slots.entry(config.slot.as_str().to_owned()) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let namespace = Arc::clone(&config.namespace);
-                let slot = ManagedSaveSlot::new(config)?;
-                self.binding.bind(&namespace);
-                Ok(entry.insert(slot))
-            }
-        }
+        self.open_with(config, ManagedSaveSlot::new)
     }
 
-    /// Opens a new named slot backed by an explicit browser backend, or returns the already open slot.
+    /// Opens a browser slot or reuses it if the namespace and role match.
     #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
     pub fn open_with_backend(
         &mut self,
         config: SaveManagerConfig<T>,
         backend: crate::ResilientWebSaveBackend,
     ) -> Result<&mut ManagedSaveSlot<T>, SaveError> {
+        if let Some(role) = backend.role() {
+            config.check_role(role)?;
+        }
+        self.open_with(config, |config| WebSaveSlot::with_backend(config, backend))
+    }
+
+    fn open_with(
+        &mut self,
+        config: SaveManagerConfig<T>,
+        create: impl FnOnce(SaveManagerConfig<T>) -> Result<ManagedSaveSlot<T>, SaveError>,
+    ) -> Result<&mut ManagedSaveSlot<T>, SaveError> {
         self.check_namespace(config.namespace())?;
         match self.slots.entry(config.slot.as_str().to_owned()) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Occupied(entry) => {
+                config.check_role(entry.get().role())?;
+                Ok(entry.into_mut())
+            }
             Entry::Vacant(entry) => {
-                let namespace = Arc::clone(&config.namespace);
-                let slot = WebSaveSlot::with_backend(config, backend)?;
-                self.binding.bind(&namespace);
+                let slot = create(config)?;
+                self.binding.bind(slot.namespace());
                 Ok(entry.insert(slot))
             }
         }
@@ -558,6 +562,17 @@ impl<T> SaveManagerConfig<T> {
 
     pub fn role(&self) -> &str {
         &self.role
+    }
+
+    fn check_role(&self, expected: &str) -> Result<(), SaveError> {
+        if self.role() != expected {
+            return Err(SaveError::WrongSlotRole {
+                slot: self.slot.as_str().to_owned(),
+                expected: expected.to_owned(),
+                actual: self.role().to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Selects the storage role (for example `"game"` or `"settings"`).

@@ -479,6 +479,7 @@ impl Plugin for ParticlePlugin {
             app,
             PARTICLE_PLUGIN_ID,
         )?;
+        app.register_fixed_checkpoint::<ParticleEmitter2d>()?;
         app.register_fixed_checkpoint::<ParticleEmitterState2d>()?;
         app.configure_sets(
             CoreStage::FixedUpdate,

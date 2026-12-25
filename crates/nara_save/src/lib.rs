@@ -328,6 +328,12 @@ pub enum SaveError {
     InvalidAppId(String),
     #[error("save namespace {actual:?} does not match the manager namespace {expected:?}")]
     WrongNamespace { expected: String, actual: String },
+    #[error("save slot {slot:?} requires role {expected:?}, requested {actual:?}")]
+    WrongSlotRole {
+        slot: String,
+        expected: String,
+        actual: String,
+    },
     #[error("save slot {0:?} is already registered")]
     SlotAlreadyRegistered(String),
     #[error("the platform user data directory could not be determined")]
