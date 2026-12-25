@@ -180,6 +180,11 @@ impl RootMotionContext {
         self.root
     }
 
+    #[cfg(feature = "skeletal-3d")]
+    pub(super) fn mode(&self) -> RootMotionMode {
+        self.mode
+    }
+
     pub(super) fn keeps_owner_plane(&self) -> bool {
         self.root_is_owner && self.mode == RootMotionMode::PlanarXZAndYaw
     }

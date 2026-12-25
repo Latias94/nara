@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Keyframe animation clips, blend graphs, skeletal IK, and spring bones for Nara."
 
 [dependencies]
+afterpose = { version = "0.3", default-features = false, features = ["deterministic"], optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset.workspace = true
 nara_core.workspace = true
@@ -15,6 +16,7 @@ nara_ecs = { workspace = true, optional = true }
 nara_reflect.workspace = true
 nara_scene = { workspace = true, optional = true }
 nara_scene_data.workspace = true
+prepose = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 spade = { workspace = true, optional = true }
@@ -28,8 +30,8 @@ uuid = { workspace = true, features = ["v5"] }
 tempfile.workspace = true
 
 [features]
-skeletal-3d = ["dep:nara_ecs", "nara_reflect/postcard", "nara_scene_data/schema"]
+skeletal-3d = ["dep:afterpose", "dep:nara_ecs", "dep:prepose", "nara_reflect/postcard", "nara_scene_data/schema"]
 authoring = ["dep:ron", "dep:serde", "nara_asset/serde", "nara_core/serde", "nara_reflect/serde", "nara_scene_data/authoring"]
 cooked = ["dep:uuid", "nara_scene_data/cooked"]
 cook = ["authoring", "cooked", "dep:spade", "nara_asset/authoring", "nara_scene?/cook"]
-runtime = ["nara_reflect/runtime", "cooked", "dep:nara_ecs", "dep:nara_app", "nara_scene/runtime", "nara_scene_data/runtime", "nara_asset/runtime", "nara_asset/cooked"]
+runtime = ["dep:afterpose", "nara_reflect/runtime", "cooked", "dep:nara_ecs", "dep:nara_app", "nara_scene/runtime", "nara_scene_data/runtime", "nara_asset/runtime", "nara_asset/cooked"]

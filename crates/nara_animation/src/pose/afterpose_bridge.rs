@@ -1,0 +1,2828 @@
+//! Bridge delegating Nara 3D procedural pose constraints and secondary motion to
+//! `afterpose 0.3.0`'s deterministic solvers while preserving Nara's ECS component
+//! contracts, f64 sub-ULP precision, and zero-allocation steady-state spring loop.
+
+use std::collections::BTreeSet;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+use afterpose::{
+    BoneAxis, BoneId, CoordSystem, JointLimit, NoopDebugSink, Pose, Radians, Skeleton,
+    SkeletonBuilder, SolverScratch, Transform as AfterTransform,
+    angular_limit::{AngularVelocityConfig, AngularVelocityState, step_angular_velocity_limit},
+    constraint::{NodeConstraint, NodeConstraintPlan, apply_node_constraints},
+    hit_reaction::{
+        HitImpulse, HitReactionConfig, HitReactionState, apply_hit_impulse, step_hit_reaction,
+    },
+    ik::{
+        ChainIkConfig, ChainIkInitMode, ChainIkJointConfig, LookAtConfig, LookAtState, SoftenCurve,
+        TwoBoneIkParams, apply_end_effector_rotation, apply_fabrik, apply_look_at,
+        apply_two_bone_ik,
+    },
+    spring_bone::{
+        ColliderShape, ExternalForceInput, ExternalSpringCollider, SimSpace, SpringChainConfig,
+        SpringNodeConfig, SpringRigBuilder, SpringRigConfig, SpringRigState, StiffnessModel,
+        SubstepConfig, TargetPoseSource, step_spring_bones,
+    },
+    warping::{
+        OrientationWarpConfig, OrientationWarpInput, solve_orientation_warp, warp_root_transform,
+    },
+};
+use nara_app::{SpatialDiscontinuity, VirtualTime};
+use nara_core::{Affine3A, Mat3, Quat, Vec2, Vec3};
+use nara_ecs::{
+    Entity, Local, QueryState, World,
+    bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader},
+    error::BevyError,
+};
+use nara_scene::WorldWind3d;
+use nara_scene::spatial::{ChildOf, GlobalTransform, Transform};
+
+use super::{
+    PoseConstraintStatus, PoseState, hierarchy_into, hierarchy_path, joint, parent_affine,
+    propagate_pose, set_rotation, socket,
+};
+use crate::skeletal_clip::nara_to_afterpose_transform;
+use crate::{
+    FabrikIk3d, HitReaction3d, IkPole3d, LookAtIk3d, MotionWarp3d, NodeConstraint3d, SpringBone3d,
+    SpringCollider3d, TwoBoneIk3d,
+};
+
+const EPS: f32 = 1e-6;
+
+macro_rules! dvec3 {
+    ($x:expr, $y:expr, $z:expr) => {
+        Vec3::ZERO.as_dvec3().with_x($x).with_y($y).with_z($z)
+    };
+}
+
+macro_rules! dquat_rot_x {
+    ($a:expr) => {{
+        let (s, c) = (($a) * 0.5_f64).sin_cos();
+        let mut q = Quat::IDENTITY.as_dquat();
+        q.x = s;
+        q.w = c;
+        q
+    }};
+}
+
+macro_rules! dquat_rot_y {
+    ($a:expr) => {{
+        let (s, c) = (($a) * 0.5_f64).sin_cos();
+        let mut q = Quat::IDENTITY.as_dquat();
+        q.y = s;
+        q.w = c;
+        q
+    }};
+}
+
+macro_rules! dquat_rot_z {
+    ($a:expr) => {{
+        let (s, c) = (($a) * 0.5_f64).sin_cos();
+        let mut q = Quat::IDENTITY.as_dquat();
+        q.z = s;
+        q.w = c;
+        q
+    }};
+}
+const MAX_CHAIN_HOPS: usize = 1024;
+
+#[inline]
+fn smoothstep_f64(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn perpendicular(axis: Vec3) -> Vec3 {
+    let reference = if axis.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    axis.cross(reference).try_normalize().unwrap_or(Vec3::Z)
+}
+
+#[inline]
+fn maximum_stretch(matrix: Mat3) -> f64 {
+    let a = matrix.as_dmat3();
+    let cols = [a.x_axis, a.y_axis, a.z_axis];
+    // Spectral norm upper bound / power-iteration exact singular value for 3x3.
+    let g = a.transpose() * a;
+    let mut v = cols
+        .into_iter()
+        .max_by(|l, r| l.length_squared().total_cmp(&r.length_squared()))
+        .unwrap_or_else(|| Vec3::X.as_dvec3());
+    let max_col_sq = v.length_squared();
+    if max_col_sq <= 0.0 || !max_col_sq.is_finite() {
+        return 0.0;
+    }
+    // Start in domain space from largest column index.
+    let idx = cols
+        .iter()
+        .enumerate()
+        .max_by(|(_, l), (_, r)| l.length_squared().total_cmp(&r.length_squared()))
+        .map_or(0, |(i, _)| i);
+    v = match idx {
+        0 => Vec3::X.as_dvec3(),
+        1 => Vec3::Y.as_dvec3(),
+        _ => Vec3::Z.as_dvec3(),
+    };
+    for _ in 0..8 {
+        let next = g * v;
+        let len = next.length();
+        if len <= 1e-30 || !len.is_finite() {
+            break;
+        }
+        v = next / len;
+    }
+    (a * v).length()
+}
+
+/// Collects every entity on the strict ancestor chain `(parent, child]`, rejecting sockets
+/// and broken or cyclic hierarchies. Returns entities in parent-to-child order (excluding
+/// `parent`, including `child`).
+fn collect_segment_nodes(
+    world: &World,
+    parent: Entity,
+    child: Entity,
+    reject_sockets: bool,
+) -> Option<Vec<Entity>> {
+    if parent == child {
+        return None;
+    }
+    let mut path = Vec::new();
+    let mut current = child;
+    for _ in 0..MAX_CHAIN_HOPS {
+        if reject_sockets && socket::owns_pose(world, current) {
+            return None;
+        }
+        if let Some(local) = world.get::<Transform>(current) {
+            if !local.rotation.is_finite() || !local.affine().is_finite() {
+                return None;
+            }
+            path.push(current);
+        }
+        let next = world.get::<ChildOf>(current)?.parent();
+        if next == parent {
+            path.reverse();
+            return (!path.is_empty()).then_some(path);
+        }
+        current = next;
+    }
+    None
+}
+
+/// Checks whether a `Transform` has non-uniform scale magnitudes.
+#[inline]
+fn is_anisotropic_scale(scale: Vec3) -> bool {
+    let s = scale.abs();
+    let max_s = s.max_element().max(1.0);
+    (s.x - s.y).abs() > 1e-5 * max_s || (s.y - s.z).abs() > 1e-5 * max_s
+}
+
+/// Computes the exact relative vector `target - origin` in `root`'s parent affine space
+/// using `f64` hierarchy composition to preserve sub-ULP offsets at `1e8`.
+fn target_in_parent_space(
+    world: &World,
+    owner: Entity,
+    root: Entity,
+    target_entity: Option<Entity>,
+    target_world: Vec3,
+    target_offset: Vec3,
+    parent_affine_f64: nara_scene::spatial::DAffine3,
+) -> Option<Vec3> {
+    let _ = owner;
+    let mut path = Vec::new();
+    let origin = socket::precise_point(world, root, Vec3::ZERO, &mut path)?;
+    let target = match target_entity {
+        Some(target) => {
+            world.get::<GlobalTransform>(target)?;
+            socket::precise_point(world, target, target_offset, &mut path)?
+        }
+        None => target_world.as_dvec3().to_array(),
+    };
+    let delta = dvec3!(
+        target[0] - origin[0],
+        target[1] - origin[1],
+        target[2] - origin[2]
+    );
+    if !delta.is_finite() {
+        return None;
+    }
+    let inv = parent_affine_f64.inverse();
+    let local = inv.transform_vector3(delta);
+    local.is_finite().then_some(local.as_vec3())
+}
+
+fn pole_in_parent_space(
+    world: &World,
+    owner: Entity,
+    root: Entity,
+    root_local: Transform,
+    pole: Option<IkPole3d>,
+    parent_affine_f64: nara_scene::spatial::DAffine3,
+) -> Option<Vec3> {
+    let pole = pole?;
+    match pole {
+        IkPole3d::WorldPosition(pos) => {
+            if !pos.is_finite() {
+                return None;
+            }
+            let mut path = Vec::new();
+            let origin = socket::precise_point(world, root, Vec3::ZERO, &mut path)?;
+            let delta = dvec3!(
+                f64::from(pos.x) - origin[0],
+                f64::from(pos.y) - origin[1],
+                f64::from(pos.z) - origin[2]
+            );
+            let dir = parent_affine_f64.inverse().transform_vector3(delta);
+            dir.is_finite().then_some(dir.as_vec3())
+        }
+        IkPole3d::Entity(entity) => {
+            let entity = entity.resolve(world, owner)?;
+            world.get::<GlobalTransform>(entity)?;
+            let mut path = Vec::new();
+            let origin = socket::precise_point(world, root, Vec3::ZERO, &mut path)?;
+            let point = socket::precise_point(world, entity, Vec3::ZERO, &mut path)?;
+            let delta = dvec3!(
+                point[0] - origin[0],
+                point[1] - origin[1],
+                point[2] - origin[2]
+            );
+            let dir = parent_affine_f64.inverse().transform_vector3(delta);
+            dir.is_finite().then_some(dir.as_vec3())
+        }
+        IkPole3d::LocalHint(hint) => {
+            if !hint.is_finite() {
+                return None;
+            }
+            let dir = root_local.orientation() * hint;
+            dir.is_finite().then_some(dir)
+        }
+    }
+}
+
+/// Builds a tiny single-chain `afterpose::Skeleton` and `Pose` rooted at `root`'s parent
+/// frame (with `root`'s local translation zeroed so `root` sits at the local origin).
+fn build_chain_skeleton(
+    world: &World,
+    entities: &[Entity],
+) -> Option<(Skeleton, Pose, Vec<BoneId>)> {
+    let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
+    for (idx, &entity) in entities.iter().enumerate() {
+        let mut local = *world.get::<Transform>(entity)?;
+        if !local.rotation.is_finite() || !local.affine().is_finite() {
+            return None;
+        }
+        if idx == 0 {
+            local.translation = Vec3::ZERO;
+        }
+        let parent = idx.checked_sub(1).map(|p| p as u16);
+        builder.add_bone(parent, nara_to_afterpose_transform(local));
+    }
+    let (skeleton, remap) = builder.build().ok()?;
+    let pose = Pose::from_rest(&skeleton);
+    let ids = (0..entities.len()).map(|i| remap.old_to_new[i]).collect();
+    Some((skeleton, pose, ids))
+}
+
+// ============================================================================
+// Two-Bone IK (delegates to afterpose::ik::apply_two_bone_ik)
+// ============================================================================
+
+pub(super) mod two_bone {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    pub(in crate::pose) struct BendFrame {
+        pub(super) normal: Vec3,
+    }
+
+    pub(in crate::pose) struct ResolvedTwoBone {
+        pub(in crate::pose) root: Entity,
+        pub(in crate::pose) mid: Entity,
+        pub(in crate::pose) tip: Entity,
+        pub(in crate::pose) target: Vec3,
+        pub(in crate::pose) target_entity: Option<Entity>,
+        pub(in crate::pose) target_offset: Vec3,
+        pub(in crate::pose) pole: Option<IkPole3d>,
+        pub(in crate::pose) weight: f32,
+        pub(in crate::pose) max_stretch: f32,
+        pub(in crate::pose) min_stretch: f32,
+        pub(in crate::pose) align_tip_rotation: Option<Quat>,
+    }
+
+    impl ResolvedTwoBone {
+        pub(in crate::pose) fn resolve(
+            world: &World,
+            owner: Entity,
+            solver: TwoBoneIk3d,
+        ) -> Result<Self, PoseConstraintStatus> {
+            let root = solver
+                .root
+                .resolve(world, owner)
+                .ok_or(PoseConstraintStatus::MissingJoint)?;
+            let mid = solver
+                .mid
+                .resolve(world, owner)
+                .ok_or(PoseConstraintStatus::MissingJoint)?;
+            let tip = solver
+                .tip
+                .resolve(world, owner)
+                .ok_or(PoseConstraintStatus::MissingJoint)?;
+            let target_entity = match solver.target_entity {
+                Some(entity) => Some(
+                    entity
+                        .resolve(world, owner)
+                        .ok_or(PoseConstraintStatus::UnresolvedTarget)?,
+                ),
+                None => None,
+            };
+            Ok(Self {
+                root,
+                mid,
+                tip,
+                target: solver.target,
+                target_entity,
+                target_offset: solver.target_offset,
+                pole: solver.pole,
+                weight: solver.weight,
+                max_stretch: solver.max_stretch,
+                min_stretch: solver.min_stretch,
+                align_tip_rotation: solver.align_tip_rotation,
+            })
+        }
+    }
+
+    pub(in crate::pose) fn validate_chain(
+        world: &World,
+        solver: &ResolvedTwoBone,
+    ) -> Option<(usize, Vec<Entity>)> {
+        if solver.root == solver.mid || solver.mid == solver.tip || solver.root == solver.tip {
+            return None;
+        }
+        let root_path = hierarchy_path(world, solver.root)?;
+        let mid_path = hierarchy_path(world, solver.mid)?;
+        let tip_path = hierarchy_path(world, solver.tip)?;
+        if !mid_path.contains(&solver.root) || !tip_path.contains(&solver.mid) {
+            return None;
+        }
+        if joint(world, solver.root).is_none()
+            || joint(world, solver.mid).is_none()
+            || joint(world, solver.tip).is_none()
+        {
+            return None;
+        }
+        let mut inputs = tip_path;
+        inputs.extend(mid_path);
+        inputs.extend(root_path.iter().copied());
+        Some((root_path.len(), inputs))
+    }
+
+    pub(in crate::pose) fn solve(
+        world: &mut World,
+        state: &mut PoseState,
+        owner: Entity,
+        solver: &ResolvedTwoBone,
+    ) -> Result<(), BevyError> {
+        let Some((root_local, _)) = joint(world, solver.root) else {
+            return Ok(());
+        };
+        let Some((mid_local, _)) = joint(world, solver.mid) else {
+            return Ok(());
+        };
+        let Some((tip_local, tip_global)) = joint(world, solver.tip) else {
+            return Ok(());
+        };
+        let Some(parent) = parent_affine(world, solver.root) else {
+            return Ok(());
+        };
+        if !socket::invertible(parent)
+            || !solver.min_stretch.is_finite()
+            || !solver.max_stretch.is_finite()
+            || !solver.weight.is_finite()
+            || !solver.target_offset.is_finite()
+            || (solver.target_entity.is_none() && !solver.target.is_finite())
+        {
+            return Ok(());
+        }
+        let mut root_path = Vec::new();
+        if !hierarchy_into(world, solver.root, &mut root_path) {
+            return Ok(());
+        }
+        let parent_f64 = socket::affine_in_path(world, &root_path[1..]);
+        if !parent_f64.is_finite() || parent_f64.matrix3.determinant() == 0.0 {
+            return Ok(());
+        }
+        let Some(upper_nodes) = collect_segment_nodes(world, solver.root, solver.mid, false) else {
+            return Ok(());
+        };
+        let Some(lower_nodes) = collect_segment_nodes(world, solver.mid, solver.tip, false) else {
+            return Ok(());
+        };
+        let mut chain_entities = Vec::with_capacity(1 + upper_nodes.len() + lower_nodes.len());
+        chain_entities.push(solver.root);
+        chain_entities.extend(upper_nodes);
+        let mid_idx = chain_entities.len() - 1;
+        chain_entities.extend(lower_nodes);
+        let tip_idx = chain_entities.len() - 1;
+
+        let Some((skeleton, mut pose, ids)) = build_chain_skeleton(world, &chain_entities) else {
+            return Ok(());
+        };
+        let start_bone = ids[0];
+        let mid_bone = ids[mid_idx];
+        let end_bone = ids[tip_idx];
+
+        let Some(raw_target) = target_in_parent_space(
+            world,
+            owner,
+            solver.root,
+            solver.target_entity,
+            solver.target,
+            solver.target_offset,
+            parent_f64,
+        ) else {
+            return Ok(());
+        };
+
+        // Measure segment vectors in parent space (f32 from our origin-shifted pose).
+        pose.refresh_all(&skeleton);
+        let start_pos = Vec3::from(pose.model_lazy(&skeleton, start_bone).translation);
+        let mid_model = pose.model_lazy(&skeleton, mid_bone);
+        let end_model = pose.model_lazy(&skeleton, end_bone);
+        let mid_pos = Vec3::from(mid_model.translation);
+        let end_pos = Vec3::from(end_model.translation);
+        let upper_vec = mid_pos - start_pos;
+        let lower_vec = end_pos - mid_pos;
+        let l1 = upper_vec.length();
+        let l2 = lower_vec.length();
+        if l1 <= EPS || l2 <= EPS || !l1.is_finite() || !l2.is_finite() {
+            return Ok(());
+        }
+
+        let anisotropic = is_anisotropic_scale(root_local.scale);
+        let clamped_target = if anisotropic {
+            // Avoid f32 overflow on extreme targets like 1e30 while allowing scaled_bend
+            // to reach the full anisotropic ellipse optimum.
+            let max_scale = root_local.scale.abs().max_element().max(1.0);
+            let safe_cap = (l1 + l2) * max_scale * 4.0;
+            let dist = raw_target.length();
+            if dist > safe_cap && dist.is_finite() {
+                raw_target.normalize() * safe_cap
+            } else if !dist.is_finite() {
+                let Some(dir) = raw_target.as_dvec3().try_normalize() else {
+                    return Ok(());
+                };
+                dir.as_vec3() * safe_cap
+            } else if dist <= EPS {
+                upper_vec.normalize()
+                    * ((l1 - l2)
+                        .abs()
+                        .max((l1 + l2) * solver.min_stretch.clamp(0.0, 1.0)))
+            } else {
+                raw_target
+            }
+        } else {
+            let outer = l1 + l2;
+            let inner = (l1 - l2).abs();
+            let min_reach = (outer * solver.min_stretch.clamp(0.0, 1.0)).max(inner);
+            let max_reach = (outer * solver.max_stretch.clamp(0.0, 1.0)).max(min_reach);
+            let dist = raw_target.as_dvec3().length();
+            if !dist.is_finite() {
+                return Ok(());
+            }
+            let dir = if dist > 1e-12 {
+                (raw_target.as_dvec3() / dist).as_vec3()
+            } else {
+                upper_vec.normalize()
+            };
+            let clamped = (dist as f32).clamp(min_reach, max_reach);
+            dir * clamped
+        };
+
+        let pole_vec = pole_in_parent_space(
+            world,
+            owner,
+            solver.root,
+            root_local,
+            solver.pole,
+            parent_f64,
+        );
+
+        let target_dir = clamped_target
+            .try_normalize()
+            .unwrap_or_else(|| upper_vec.normalize());
+        let upper_dir = upper_vec.normalize();
+
+        // Determine a continuous bend plane normal in parent space so straightening chains
+        // or collinear poles never jump across frames.
+        let prev_normal = state.bends.get(&owner).map(|frame| frame.normal);
+        let authored_bend = upper_vec.cross(lower_vec);
+        let authored_normal = (authored_bend.length_squared() > 1e-6 * l1 * l1 * l2 * l2)
+            .then(|| authored_bend.normalize());
+
+        let pole_normal = pole_vec
+            .and_then(|pole| {
+                let perp = pole - target_dir * pole.dot(target_dir);
+                (perp.length_squared() > 1e-10).then(|| perp.normalize())
+            })
+            .map(|pole_perp| pole_perp.cross(target_dir).normalize());
+
+        let mut desired_normal = if let Some(pn) = pole_normal {
+            pn
+        } else if let Some(an) = authored_normal {
+            // Keep sign consistent with previous bend if available.
+            if let Some(prev) = prev_normal {
+                if an.dot(prev) < 0.0 { -an } else { an }
+            } else {
+                an
+            }
+        } else if let Some(prev) = prev_normal {
+            let proj = prev - upper_dir * prev.dot(upper_dir);
+            proj.try_normalize()
+                .unwrap_or_else(|| perpendicular(upper_dir))
+        } else if anisotropic {
+            // Sweep toward the largest stretched axis orthogonal to upper_dir.
+            let s = root_local.scale.abs();
+            let preferred_axis = [(s.x, Vec3::X), (s.y, Vec3::Y), (s.z, Vec3::Z)]
+                .into_iter()
+                .filter(|&(_, a)| a.cross(upper_dir).length_squared() > 1e-4)
+                .max_by(|l, r| l.0.total_cmp(&r.0))
+                .map_or_else(|| perpendicular(upper_dir), |(_, a)| a);
+            preferred_axis.cross(upper_dir).normalize()
+        } else {
+            perpendicular(upper_dir)
+        };
+
+        if !desired_normal.is_finite() || desired_normal.length_squared() < 1e-8 {
+            desired_normal = perpendicular(upper_dir);
+        }
+        desired_normal = desired_normal.normalize();
+        state.bends.insert(
+            owner,
+            BendFrame {
+                normal: desired_normal,
+            },
+        );
+
+        // Pull `desired_normal` into `mid`'s local frame for `mid_axis`.
+        let mid_inv = mid_model.matrix3.inverse();
+        let mut mid_axis = (mid_inv * desired_normal)
+            .try_normalize()
+            .unwrap_or(Vec3::Z);
+        if !mid_axis.is_finite() {
+            mid_axis = Vec3::Z;
+        }
+        // Choose `pole_vector` in parent space matching `desired_normal` (cross(pole, target) ~ normal).
+        let effective_pole = pole_vec
+            .filter(|p| {
+                let perp = *p - target_dir * p.dot(target_dir);
+                perp.length_squared() > 1e-10
+            })
+            .unwrap_or_else(|| {
+                let bend_side = target_dir.cross(desired_normal);
+                bend_side
+                    .try_normalize()
+                    .unwrap_or_else(|| perpendicular(target_dir))
+            });
+
+        let weight = solver.weight.clamp(0.0, 1.0);
+        let params = TwoBoneIkParams {
+            start: start_bone,
+            mid: mid_bone,
+            end: end_bone,
+            target: clamped_target,
+            pole_vector: effective_pole,
+            mid_axis,
+            soften: 1.0,
+            twist_angle: Radians::ZERO,
+            weight,
+            soften_curve: SoftenCurve::Rational,
+        };
+
+        let _ = apply_two_bone_ik(&skeleton, &mut pose, &params);
+
+        let new_root_rot = pose.local(start_bone).rotation.normalize();
+        let new_mid_rot = pose.local(mid_bone).rotation.normalize();
+        if !new_root_rot.is_finite() || !new_mid_rot.is_finite() {
+            return Ok(());
+        }
+
+        let mut changed_root = false;
+        state.remember_rotation(solver.root, root_local.rotation, new_root_rot);
+        if root_local.rotation != new_root_rot {
+            set_rotation(world, solver.root, new_root_rot);
+            changed_root = true;
+        }
+        state.remember_rotation(solver.mid, mid_local.rotation, new_mid_rot);
+        if mid_local.rotation != new_mid_rot {
+            set_rotation(world, solver.mid, new_mid_rot);
+            changed_root = true;
+        }
+
+        if let Some(desired_world_rot) = solver.align_tip_rotation
+            && desired_world_rot.is_finite()
+            && desired_world_rot.length_squared() > 0.0
+        {
+            let pre_ik_world_rot = socket::extract_rotation(tip_global).unwrap_or(Quat::IDENTITY);
+            let blended_world_rot = pre_ik_world_rot
+                .normalize()
+                .slerp(desired_world_rot.normalize(), weight);
+            let mut parent_no_trans = parent;
+            parent_no_trans.translation = Vec3::ZERO.into();
+            pose.set_root(parent_no_trans);
+            pose.refresh_all(&skeleton);
+            if apply_end_effector_rotation(&skeleton, &mut pose, end_bone, blended_world_rot, 1.0) {
+                let new_tip_rot = pose.local(end_bone).rotation.normalize();
+                if new_tip_rot.is_finite() {
+                    state.remember_rotation(solver.tip, tip_local.rotation, new_tip_rot);
+                    if tip_local.rotation != new_tip_rot {
+                        set_rotation(world, solver.tip, new_tip_rot);
+                        changed_root = true;
+                    }
+                }
+            }
+        }
+
+        if changed_root {
+            propagate_pose(world, state, solver.root)?;
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// FABRIK Chain IK (delegates to afterpose::ik::apply_fabrik)
+// ============================================================================
+
+pub(super) mod fabrik {
+    use super::*;
+
+    #[derive(Default)]
+    pub(in crate::pose) struct FabrikScratch {
+        pub(super) solver: SolverScratch,
+    }
+
+    pub(in crate::pose) struct ResolvedFabrik {
+        pub(in crate::pose) joints: Vec<Entity>,
+        pub(in crate::pose) target: Vec3,
+        pub(in crate::pose) target_entity: Option<Entity>,
+        pub(in crate::pose) target_offset: Vec3,
+        pub(in crate::pose) pole: Option<IkPole3d>,
+        pub(in crate::pose) pole_entity: Option<Entity>,
+        pub(in crate::pose) swing_limits: Vec<Option<f32>>,
+        pub(in crate::pose) weight: f32,
+        pub(in crate::pose) max_iterations: u32,
+        pub(in crate::pose) epsilon: f32,
+    }
+
+    impl ResolvedFabrik {
+        pub(in crate::pose) fn rotating_joints(&self) -> &[Entity] {
+            &self.joints[..self.joints.len().saturating_sub(1)]
+        }
+
+        pub(in crate::pose) fn prepare(
+            world: &World,
+            owner: Entity,
+            settings: &FabrikIk3d,
+        ) -> Result<(Self, usize, Vec<Entity>), PoseConstraintStatus> {
+            use PoseConstraintStatus::*;
+            if !settings.enabled || settings.weight <= 0.0 {
+                return Err(Disabled);
+            }
+            if !settings.weight.is_finite()
+                || !settings.epsilon.is_finite()
+                || !settings.target_offset.is_finite()
+                || (settings.target_entity.is_none() && !settings.target.is_finite())
+                || settings.joints.len() < 2
+            {
+                return Err(InvalidChain);
+            }
+            let mut joints = Vec::with_capacity(settings.joints.len());
+            let mut seen = BTreeSet::new();
+            for joint_ref in &settings.joints {
+                let entity = joint_ref.resolve(world, owner).ok_or(MissingJoint)?;
+                if !seen.insert(entity) {
+                    return Err(InvalidChain);
+                }
+                if world.get::<Transform>(entity).is_none()
+                    || world.get::<GlobalTransform>(entity).is_none()
+                {
+                    return Err(MissingJoint);
+                }
+                if joint(world, entity).is_none() {
+                    return Err(InvalidChain);
+                }
+                joints.push(entity);
+            }
+            let root_path = hierarchy_path(world, joints[0]).ok_or(InvalidChain)?;
+            let mut inputs = root_path.clone();
+            for pair in joints.windows(2) {
+                let child_path = hierarchy_path(world, pair[1]).ok_or(InvalidChain)?;
+                if !child_path.contains(&pair[0]) {
+                    return Err(InvalidChain);
+                }
+                inputs.extend(child_path);
+            }
+            let target_entity = match settings.target_entity {
+                Some(entity) => Some(entity.resolve(world, owner).ok_or(UnresolvedTarget)?),
+                None => None,
+            };
+            let pole_entity = match settings.pole {
+                Some(IkPole3d::Entity(entity)) => entity.resolve(world, owner),
+                _ => None,
+            };
+            let depth = root_path.len();
+            Ok((
+                Self {
+                    joints,
+                    target: settings.target,
+                    target_entity,
+                    target_offset: settings.target_offset,
+                    pole: settings.pole,
+                    pole_entity,
+                    swing_limits: settings.swing_limits.clone(),
+                    weight: settings.weight,
+                    max_iterations: settings.max_iterations.min(128),
+                    epsilon: settings.epsilon.max(1e-6),
+                },
+                depth,
+                inputs,
+            ))
+        }
+    }
+
+    pub(in crate::pose) fn solve(
+        world: &mut World,
+        state: &mut PoseState,
+        owner: Entity,
+        solver: &ResolvedFabrik,
+    ) -> Result<(), BevyError> {
+        let root = solver.joints[0];
+        let Some((root_local, _)) = joint(world, root) else {
+            return Ok(());
+        };
+        let mut root_path = Vec::new();
+        if !hierarchy_into(world, root, &mut root_path) {
+            return Ok(());
+        }
+        let parent_f64 = socket::affine_in_path(world, &root_path[1..]);
+        if !parent_f64.is_finite() || parent_f64.matrix3.determinant() == 0.0 {
+            return Ok(());
+        }
+
+        // Gather rotating joints + tip, collapsing any intermediate fixed relays into the
+        // following joint's local transform so identity/zero-offset relays never create
+        // zero-length bones in `afterpose::ik::apply_fabrik`. Reject socket-owned nodes.
+        let mut chain_locals = Vec::with_capacity(solver.joints.len());
+        let mut relay_rots = Vec::with_capacity(solver.joints.len());
+        let mut root_clean = root_local;
+        root_clean.translation = Vec3::ZERO;
+        chain_locals.push(root_clean);
+        relay_rots.push(Quat::IDENTITY);
+        for pair in solver.joints.windows(2) {
+            let Some(segment) = collect_segment_nodes(world, pair[0], pair[1], true) else {
+                return Ok(());
+            };
+            let mut relay_affine = Affine3A::IDENTITY;
+            for &node in &segment[..segment.len() - 1] {
+                if let Some(tf) = world.get::<Transform>(node) {
+                    relay_affine *= tf.affine();
+                }
+            }
+            let child_local = *world.get::<Transform>(pair[1]).unwrap();
+            let composed_affine = relay_affine * child_local.affine();
+            let relay_rot = socket::extract_rotation(relay_affine).unwrap_or(Quat::IDENTITY);
+            let combined_local = Transform {
+                translation: Vec3::from(composed_affine.translation),
+                rotation: (relay_rot * child_local.orientation()).normalize(),
+                scale: child_local.scale,
+            };
+            if !combined_local.affine().is_finite() {
+                return Ok(());
+            }
+            chain_locals.push(combined_local);
+            relay_rots.push(relay_rot);
+        }
+
+        let Some(target) = target_in_parent_space(
+            world,
+            owner,
+            root,
+            solver.target_entity,
+            solver.target,
+            solver.target_offset,
+            parent_f64,
+        ) else {
+            return Ok(());
+        };
+
+        let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
+        for (idx, &local) in chain_locals.iter().enumerate() {
+            let parent = idx.checked_sub(1).map(|p| p as u16);
+            builder.add_bone(parent, nara_to_afterpose_transform(local));
+        }
+        let Ok((skeleton, remap)) = builder.build() else {
+            return Ok(());
+        };
+        let mut pose = Pose::from_rest(&skeleton);
+        let ids: Vec<BoneId> = (0..chain_locals.len())
+            .map(|i| remap.old_to_new[i])
+            .collect();
+        let joint_indices: Vec<usize> = (0..ids.len()).collect();
+        let base_locals: Vec<Quat> = ids.iter().map(|&b| pose.local(b).rotation).collect();
+
+        // Build ChainIkJointConfig: rotating joints get weight 1.0 unless locked at 0 limit;
+        // locked joints and tip get weight 0.0 so they never drift by floating-point ULPs.
+        let mut joint_configs = Vec::with_capacity(ids.len());
+        for (i, &bone) in ids.iter().enumerate() {
+            let (weight, limit) = if i + 1 < ids.len() {
+                match solver.swing_limits.get(i).copied().flatten() {
+                    Some(angle) if angle.is_finite() && angle <= 0.0 => (0.0, JointLimit::None),
+                    Some(angle) => {
+                        let angle = if angle.is_finite() {
+                            angle.clamp(0.0, PI)
+                        } else {
+                            PI
+                        };
+                        (
+                            1.0,
+                            JointLimit::Cone {
+                                max_angle: Radians(angle),
+                                local_frame: Quat::IDENTITY,
+                            },
+                        )
+                    }
+                    None => (1.0, JointLimit::None),
+                }
+            } else {
+                (0.0, JointLimit::None)
+            };
+            joint_configs.push(ChainIkJointConfig {
+                bone,
+                limit,
+                weight,
+            });
+        }
+
+        let pole_vec =
+            pole_in_parent_space(world, owner, root, root_local, solver.pole, parent_f64);
+
+        let cfg = ChainIkConfig {
+            joints: joint_configs.into_boxed_slice(),
+            extend_end_bone: None,
+            max_iterations: solver.max_iterations,
+            tolerance: solver.epsilon,
+            max_angular_delta: None,
+            init_mode: ChainIkInitMode::Deterministic,
+        };
+
+        // Pre-seed a tiny bend toward the pole (or an orthogonal axis) when the chain is straight
+        // and the target lies strictly closer than total reach on the same line, so FABRIK
+        // folds cleanly into the pole plane on the first sweep.
+        pose.refresh_all(&skeleton);
+        let tip_bone = *ids.last().unwrap();
+        let initial_tip = Vec3::from(pose.model_lazy(&skeleton, tip_bone).translation);
+        let target_dist = target.length();
+        let chain_len: f32 = ids
+            .windows(2)
+            .map(|w| {
+                Vec3::from(pose.model_lazy(&skeleton, w[1]).translation)
+                    .distance(Vec3::from(pose.model_lazy(&skeleton, w[0]).translation))
+            })
+            .sum();
+
+        let has_locked_root = cfg.joints[0].weight == 0.0
+            || matches!(
+                cfg.joints[0].limit,
+                JointLimit::Cone { max_angle, .. } if max_angle.get() <= 0.0
+            );
+        if !has_locked_root && target_dist < chain_len - 1e-4 && ids.len() >= 3 {
+            let line = initial_tip.try_normalize().unwrap_or(Vec3::X);
+            let max_off_line = ids[1..ids.len() - 1]
+                .iter()
+                .map(|&b| {
+                    let p = Vec3::from(pose.model_lazy(&skeleton, b).translation);
+                    (p - line * p.dot(line)).length()
+                })
+                .fold(0.0_f32, f32::max);
+            if max_off_line < 1e-4 * chain_len {
+                let bend_dir = pole_vec
+                    .and_then(|p| (p - line * p.dot(line)).try_normalize())
+                    .unwrap_or_else(|| perpendicular(line));
+                let axis = line.cross(bend_dir).try_normalize().unwrap_or(Vec3::Z);
+                let nudge = Quat::from_axis_angle(axis, 0.05);
+                pose.set_local_rotation(&skeleton, ids[0], (nudge * base_locals[0]).normalize());
+                pose.refresh_all(&skeleton);
+            }
+        }
+
+        let result = apply_fabrik(&skeleton, &mut pose, &cfg, target, &mut state.fabrik.solver);
+
+        // Anisotropic root scale fallback for 3-joint chains (e.g., scale (1, 4, 1) reaching 3*X):
+        // afterpose::ik::apply_two_bone_ik uses scaled_bend() natively.
+        if result.final_distance > solver.epsilon
+            && solver.joints.len() == 3
+            && is_anisotropic_scale(root_local.scale)
+            && solver.swing_limits.iter().all(|l| l.is_none())
+        {
+            let mut tb_pose = Pose::from_rest(&skeleton);
+            let mid_bone = ids[joint_indices[1]];
+            let upper = Vec3::from(tb_pose.model_lazy(&skeleton, mid_bone).translation);
+            let upper_dir = upper.try_normalize().unwrap_or(Vec3::X);
+            let s = root_local.scale.abs();
+            let pref = pole_vec
+                .and_then(|p| (p - upper_dir * p.dot(upper_dir)).try_normalize())
+                .unwrap_or_else(|| {
+                    [(s.x, Vec3::X), (s.y, Vec3::Y), (s.z, Vec3::Z)]
+                        .into_iter()
+                        .filter(|&(_, a)| a.cross(upper_dir).length_squared() > 1e-4)
+                        .max_by(|l, r| l.0.total_cmp(&r.0))
+                        .map_or_else(|| perpendicular(upper_dir), |(_, a)| a)
+                });
+            let normal = pref.cross(upper_dir).try_normalize().unwrap_or(Vec3::Z);
+            let mid_inv = tb_pose.model_lazy(&skeleton, mid_bone).matrix3.inverse();
+            let mid_axis = (mid_inv * normal).try_normalize().unwrap_or(Vec3::Z);
+            let params = TwoBoneIkParams {
+                start: ids[0],
+                mid: mid_bone,
+                end: tip_bone,
+                target,
+                pole_vector: pref,
+                mid_axis,
+                soften: 1.0,
+                twist_angle: Radians::ZERO,
+                weight: 1.0,
+                soften_curve: SoftenCurve::Rational,
+            };
+            apply_two_bone_ik(&skeleton, &mut tb_pose, &params);
+            tb_pose.refresh_all(&skeleton);
+            let tb_tip = Vec3::from(tb_pose.model_lazy(&skeleton, tip_bone).translation);
+            if tb_tip.distance(target) < result.final_distance {
+                pose.copy_from(&tb_pose);
+            }
+        }
+
+        // Pole plane alignment: rotate the solved chain around the `root -> tip` axis toward
+        // `pole_vec` with smoothstep fade as the pole approaches collinearity.
+        if let Some(pole) = pole_vec
+            && !has_locked_root
+            && matches!(cfg.joints[0].limit, JointLimit::None)
+            && !is_anisotropic_scale(root_local.scale)
+        {
+            pose.refresh_all(&skeleton);
+            let solved_tip = Vec3::from(pose.model_lazy(&skeleton, tip_bone).translation);
+            if let Some(axis) = solved_tip.try_normalize() {
+                let pole_perp = pole - axis * pole.dot(axis);
+                let pole_len = pole.length();
+                if pole_len > 1e-6 {
+                    let sin_pole = (pole_perp.length() / pole_len).clamp(0.0, 1.0);
+                    let fade = smoothstep_f64(f64::from((sin_pole - 1e-4) / (1e-2 - 1e-4))) as f32;
+                    if fade > 0.0
+                        && let Some(target_plane) = pole_perp.try_normalize()
+                    {
+                        // Find the most offset interior joint to measure current bend plane.
+                        let mut current_bend = Vec3::ZERO;
+                        let mut best_sq = 0.0_f32;
+                        for &idx in &joint_indices[1..joint_indices.len() - 1] {
+                            let p = Vec3::from(pose.model_lazy(&skeleton, ids[idx]).translation);
+                            let perp = p - axis * p.dot(axis);
+                            let sq = perp.length_squared();
+                            if sq > best_sq {
+                                best_sq = sq;
+                                current_bend = perp;
+                            }
+                        }
+                        if let Some(cur_plane) = current_bend.try_normalize() {
+                            let sin_a = axis.dot(cur_plane.cross(target_plane));
+                            let cos_a = cur_plane.dot(target_plane).clamp(-1.0, 1.0);
+                            let angle = sin_a.atan2(cos_a) * fade;
+                            if angle.is_finite() && angle.abs() > 1e-7 {
+                                let twist = Quat::from_axis_angle(axis, angle);
+                                let new_root = (twist * pose.local(ids[0]).rotation).normalize();
+                                pose.set_local_rotation(&skeleton, ids[0], new_root);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Blend from base rotations by `solver.weight` and write back to ECS.
+        let weight = solver.weight.clamp(0.0, 1.0);
+        let mut changed = false;
+        for i in 0..solver.joints.len() - 1 {
+            let entity = solver.joints[i];
+            let relay_inv = relay_rots[i].conjugate();
+            let base = (relay_inv * base_locals[i]).normalize();
+            let solved = (relay_inv * pose.local(ids[i]).rotation).normalize();
+            let final_rot = if cfg.joints[i].weight == 0.0 {
+                world.get::<Transform>(entity).map_or(base, |t| t.rotation)
+            } else if weight >= 1.0 {
+                solved
+            } else {
+                base.slerp(solved, weight).normalize()
+            };
+            let current_rot = world.get::<Transform>(entity).map_or(base, |t| t.rotation);
+            if final_rot.is_finite() {
+                state.remember_rotation(entity, current_rot, final_rot);
+                if current_rot != final_rot {
+                    set_rotation(world, entity, final_rot);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            propagate_pose(world, state, root)?;
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Look-At IK (delegates to afterpose::ik::apply_look_at + angular_limit)
+// ============================================================================
+
+pub(super) mod look_at {
+    use super::*;
+
+    pub(in crate::pose) struct ReferencePose {
+        parent: Option<Entity>,
+        orientation: Quat,
+        look_state: LookAtState,
+        vel_state: AngularVelocityState,
+        heading: f64,
+        previous: Option<Quat>,
+    }
+
+    impl ReferencePose {
+        fn new(parent: Option<Entity>, orientation: Quat) -> Self {
+            let mut b = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
+            b.add_bone(None, AfterTransform::from_rotation(orientation));
+            let (sk, _) = b.build().expect("single-bone look-at skeleton");
+            Self {
+                parent,
+                orientation,
+                look_state: LookAtState::default(),
+                vel_state: AngularVelocityState::new(&sk),
+                heading: 0.0,
+                previous: None,
+            }
+        }
+
+        pub(in crate::pose) fn reset_damping(&mut self) {
+            self.look_state.reset();
+            self.vel_state.reset();
+            self.heading = 0.0;
+            self.previous = None;
+        }
+    }
+
+    pub(in crate::pose) fn capture_references(world: &mut World, state: &mut PoseState) {
+        if let Some(component) = world.component_id::<LookAtIk3d>()
+            && let Some(removed) = world.removed_components().get(component)
+        {
+            if state.removed_look_at.missed_messages(removed) != 0 {
+                state.look_at.clear();
+            }
+            for removal in state.removed_look_at.read(removed).cloned() {
+                state.look_at.remove(&Entity::from(removal));
+            }
+        }
+        state.look_at.retain(|&entity, _| {
+            world.get::<LookAtIk3d>(entity).is_some() && world.get::<Transform>(entity).is_some()
+        });
+        for (entity, _, local, parent) in world
+            .query::<(Entity, &LookAtIk3d, &Transform, Option<&ChildOf>)>()
+            .iter(world)
+        {
+            let parent = parent.map(ChildOf::parent);
+            if local.rotation.is_finite()
+                && state
+                    .look_at
+                    .get(&entity)
+                    .is_none_or(|reference| reference.parent != parent)
+            {
+                state
+                    .look_at
+                    .insert(entity, ReferencePose::new(parent, local.orientation()));
+            }
+        }
+    }
+
+    pub(in crate::pose) fn solve(
+        world: &mut World,
+        state: &mut PoseState,
+        entity: Entity,
+        solver: &LookAtIk3d,
+    ) -> Result<(), BevyError> {
+        let Some(reference) = state.look_at.get_mut(&entity) else {
+            return Ok(());
+        };
+        let Some((base, rotation)) = solve_one(world, entity, solver, reference) else {
+            reference.reset_damping();
+            return Ok(());
+        };
+        state.remember_rotation(entity, base, rotation);
+        if base != rotation {
+            set_rotation(world, entity, rotation);
+            propagate_pose(world, state, entity)?;
+        }
+        Ok(())
+    }
+
+    fn solve_one(
+        world: &World,
+        entity: Entity,
+        solver: &LookAtIk3d,
+        reference: &mut ReferencePose,
+    ) -> Option<(Quat, Quat)> {
+        let (local, _) = joint(world, entity)?;
+        let parent = parent_affine(world, entity)?;
+        if !socket::invertible(parent)
+            || !solver.max_yaw_rad.is_finite()
+            || !solver.max_pitch_rad.is_finite()
+            || !solver.weight.is_finite()
+            || !solver.forward_axis.is_finite()
+            || !solver.up_axis.is_finite()
+        {
+            return None;
+        }
+        let mut path = Vec::new();
+        let origin = socket::precise_point(world, entity, Vec3::ZERO, &mut path)?;
+        let target_pt = match solver.target_entity {
+            Some(target) => {
+                let target = target.resolve(world, entity)?;
+                world.get::<GlobalTransform>(target)?;
+                socket::precise_point(world, target, solver.target_offset, &mut path)?
+            }
+            None => solver.target.as_dvec3().to_array(),
+        };
+        let delta_ws = dvec3!(
+            target_pt[0] - origin[0],
+            target_pt[1] - origin[1],
+            target_pt[2] - origin[2]
+        );
+        if !delta_ws.is_finite() || delta_ws.length() < 1e-5 {
+            return None;
+        }
+
+        // Build orthonormal basis in bone-local frame (accounting for non-uniform local scale).
+        let fwd = (solver.forward_axis.as_dvec3() * local.scale.as_dvec3()).try_normalize()?;
+        let up_hint = (solver.up_axis.as_dvec3() * local.scale.as_dvec3()).try_normalize()?;
+        let right = fwd.cross(up_hint);
+        if right.length_squared() < 1e-12 {
+            return None;
+        }
+        let right = right.normalize();
+        let up = right.cross(fwd).normalize();
+        // Basis quaternion mapping canonical (X=right, Y=up, -Z=fwd) -> bone-local frame.
+        let basis_quat = Quat::from_mat3(&Mat3::from_cols(
+            right.as_vec3(),
+            up.as_vec3(),
+            (-fwd).as_vec3(),
+        ))
+        .normalize();
+
+        // Pull target direction into parent space in f64 (eliminating parent scale/shear and
+        // preserving sub-ULP directions at 16_777_216.0).
+        let dir_parent = parent
+            .as_daffine3()
+            .inverse()
+            .transform_vector3(delta_ws)
+            .try_normalize()?;
+
+        // Check zenith/nadir proximity in reference basis to smoothly carry heading across poles.
+        let ref_basis = (reference.orientation * basis_quat).as_dquat().normalize();
+        let dir_ref = ref_basis.conjugate() * dir_parent;
+        let lateral = dir_ref.x;
+        let forward_comp = -dir_ref.z;
+        let horizontal = lateral.hypot(forward_comp);
+        let yaw_limit = f64::from(solver.max_yaw_rad.clamp(0.0, PI));
+        let pitch_limit = f64::from(solver.max_pitch_rad.clamp(0.0, FRAC_PI_2));
+
+        let raw_yaw = lateral.atan2(forward_comp);
+        let clamped_target_yaw = raw_yaw.clamp(-yaw_limit, yaw_limit);
+        let prev_yaw = reference.heading.clamp(-yaw_limit, yaw_limit);
+        let confidence = smoothstep_f64((horizontal - 1e-5) / (1e-3 - 1e-5));
+        let smooth_yaw = prev_yaw + (clamped_target_yaw - prev_yaw) * confidence;
+        let next_heading = if confidence == 1.0 {
+            clamped_target_yaw
+        } else {
+            prev_yaw
+        };
+
+        // Construct the target direction in parent space after pole-heading smoothing so
+        // afterpose::ik::apply_look_at evaluates with exact yaw/pitch clamping & rest-hemisphere slerp.
+        let effective_dir_parent = if confidence < 1.0 {
+            let pitch = dir_ref.y.atan2(horizontal);
+            let (sy, cy) = smooth_yaw.sin_cos();
+            let (sp, cp) = pitch.sin_cos();
+            let smoothed_ref = dvec3!(cp * sy, sp, -cp * cy);
+            (ref_basis * smoothed_ref).as_vec3()
+        } else {
+            dir_parent.as_vec3()
+        };
+
+        // Build 1-bone afterpose skeleton in basis-aligned space (`rest = reference * basis_quat`).
+        let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
+        let rest_aligned = (reference.orientation * basis_quat).normalize();
+        builder.add_bone(None, AfterTransform::from_rotation(rest_aligned));
+        let (skeleton, _) = builder.build().ok()?;
+        let mut pose = Pose::from_rest(&skeleton);
+        let base_aligned = (local.orientation() * basis_quat).normalize();
+        pose.set_local_rotation(&skeleton, BoneId(0), base_aligned);
+
+        let cfg = LookAtConfig {
+            bone: BoneId(0),
+            forward_axis: BoneAxis::NegZ,
+            primary_axis: BoneAxis::PosY,
+            origin_offset: Vec3::ZERO,
+            primary_pos: Radians(yaw_limit as f32),
+            primary_neg: Radians(yaw_limit as f32),
+            secondary_pos: Radians(pitch_limit as f32),
+            secondary_neg: Radians(pitch_limit as f32),
+            damp_threshold: 1.0,
+            transition_duration: 0.0,
+            weight: solver.weight.clamp(0.0, 1.0),
+        };
+
+        // Evaluate afterpose Look-At. Note afterpose's yaw convention uses side = cross(u, f) = -X,
+        // which has the opposite sign from lateral (+X) heading.
+        let mut eval_state = LookAtState {
+            previous_yaw: Radians(-(next_heading as f32)),
+            initialized: reference.previous.is_some(),
+            ..LookAtState::default()
+        };
+        if !apply_look_at(
+            &skeleton,
+            &mut pose,
+            &cfg,
+            &mut eval_state,
+            effective_dir_parent,
+            0.0,
+        ) {
+            return None;
+        }
+        reference.look_state = eval_state;
+
+        let mut solved_aligned = pose.local(BoneId(0)).rotation.normalize();
+
+        // Apply optional angular speed limit using afterpose::angular_limit::step_angular_velocity_limit,
+        // routing around the forbidden rear seam through 0 yaw when yaw limits prevent crossing +/-PI.
+        if let Some(speed) = solver.max_angular_speed_rad_per_sec {
+            if !speed.is_finite() {
+                return None;
+            }
+            let dt = world
+                .get_resource::<VirtualTime>()
+                .map_or(0.0, |time| time.delta.as_secs_f32());
+            let prev_aligned = reference
+                .previous
+                .map_or(base_aligned, |q| (q * basis_quat).normalize());
+
+            // Measure yaw of prev_aligned and solved_aligned in the reference basis.
+            let measure_ypr = |q_aligned: Quat| -> (f64, f64, f64) {
+                let rel = ref_basis.conjugate() * q_aligned.as_dquat().normalize();
+                let aim = rel * Vec3::NEG_Z.as_dvec3();
+                let h = aim.x.hypot(-aim.z);
+                let y = if h < 1e-6 {
+                    next_heading
+                } else {
+                    aim.x.atan2(-aim.z)
+                };
+                let p = aim.y.atan2(h);
+                let no_roll = (dquat_rot_y!(-y) * dquat_rot_x!(p)).normalize();
+                let twist = no_roll.conjugate() * rel;
+                let r = 2.0 * (-twist.z).atan2(twist.w);
+                let pi = std::f64::consts::PI;
+                let r = (r + pi).rem_euclid(std::f64::consts::TAU) - pi;
+                (y, p, r)
+            };
+
+            let (py, pp, pr) = measure_ypr(prev_aligned);
+            let (ty, tp, tr) = measure_ypr(solved_aligned);
+            let dy = ty - py;
+            if yaw_limit < std::f64::consts::PI - 1e-5 && dy.abs() > std::f64::consts::PI - 1e-4 {
+                // Step strictly inside [-yaw_limit, +yaw_limit] instead of crossing the rear seam.
+                let dp = tp - pp;
+                let pi = std::f64::consts::PI;
+                let dr = (tr - pr + pi).rem_euclid(std::f64::consts::TAU) - pi;
+                let travel = dy.hypot(dp) + dr.abs();
+                let limit = f64::from(speed.max(0.0)) * f64::from(dt.max(0.0));
+                if travel > limit {
+                    let frac = limit / travel;
+                    let ny = py + dy * frac;
+                    let np = pp + dp * frac;
+                    let nr = pr + dr * frac;
+                    solved_aligned =
+                        (ref_basis * dquat_rot_y!(-ny) * dquat_rot_x!(np) * dquat_rot_z!(-nr))
+                            .normalize()
+                            .as_quat();
+                }
+                // Keep vel_state synced with the in-range step.
+                pose.set_local_rotation(&skeleton, BoneId(0), solved_aligned);
+                reference.vel_state.reset();
+                let sync_cfg = AngularVelocityConfig {
+                    max_angular_velocity: f32::MAX,
+                    ..Default::default()
+                };
+                step_angular_velocity_limit(
+                    &skeleton,
+                    &mut pose,
+                    &sync_cfg,
+                    &mut reference.vel_state,
+                    0.0,
+                );
+            } else {
+                // Seed vel_state on first frame from `prev_aligned`, then run afterpose limiter.
+                if reference.previous.is_none() {
+                    let mut seed_pose = Pose::from_rest(&skeleton);
+                    seed_pose.set_local_rotation(&skeleton, BoneId(0), prev_aligned);
+                    let seed_cfg = AngularVelocityConfig {
+                        max_angular_velocity: f32::MAX,
+                        ..Default::default()
+                    };
+                    reference.vel_state.reset();
+                    step_angular_velocity_limit(
+                        &skeleton,
+                        &mut seed_pose,
+                        &seed_cfg,
+                        &mut reference.vel_state,
+                        0.0,
+                    );
+                }
+                let vel_cfg = AngularVelocityConfig {
+                    max_angular_velocity: speed.max(0.0),
+                    ..Default::default()
+                };
+                step_angular_velocity_limit(
+                    &skeleton,
+                    &mut pose,
+                    &vel_cfg,
+                    &mut reference.vel_state,
+                    dt.max(0.0),
+                );
+                solved_aligned = pose.local(BoneId(0)).rotation.normalize();
+            }
+        }
+
+        let final_rot = (solved_aligned * basis_quat.conjugate()).normalize();
+        if !final_rot.is_finite() {
+            return None;
+        }
+        reference.previous = Some(final_rot);
+        reference.heading = next_heading;
+        Some((local.rotation, final_rot))
+    }
+}
+
+// ============================================================================
+// VRM 1.0 Node Constraints (delegates to afterpose::constraint)
+// ============================================================================
+
+pub(super) mod node_constraint {
+    use super::*;
+
+    pub(in crate::pose) struct ResolvedNodeConstraint {
+        pub(in crate::pose) source: Entity,
+        pub(in crate::pose) destination: Entity,
+        pub(in crate::pose) kind: crate::NodeConstraintKind3d,
+        pub(in crate::pose) weight: f32,
+    }
+
+    impl ResolvedNodeConstraint {
+        pub(in crate::pose) fn prepare(
+            world: &World,
+            owner: Entity,
+            constraint: NodeConstraint3d,
+        ) -> Result<(Self, usize, Vec<Entity>), PoseConstraintStatus> {
+            use PoseConstraintStatus::*;
+            if !constraint.enabled || constraint.weight <= 0.0 {
+                return Err(Disabled);
+            }
+            if !constraint.weight.is_finite() {
+                return Err(InvalidChain);
+            }
+            let source = constraint
+                .source
+                .resolve(world, owner)
+                .ok_or(UnresolvedTarget)?;
+            let destination = constraint
+                .destination
+                .resolve(world, owner)
+                .ok_or(MissingJoint)?;
+            if source == destination {
+                return Err(InvalidChain);
+            }
+            if world.get::<Transform>(source).is_none()
+                || world.get::<GlobalTransform>(source).is_none()
+                || world.get::<Transform>(destination).is_none()
+                || world.get::<GlobalTransform>(destination).is_none()
+            {
+                return Err(MissingJoint);
+            }
+            let src_path = hierarchy_path(world, source).ok_or(InvalidChain)?;
+            let dst_path = hierarchy_path(world, destination).ok_or(InvalidChain)?;
+            let depth = dst_path.len();
+            let mut inputs = dst_path;
+            inputs.extend(src_path);
+            Ok((
+                Self {
+                    source,
+                    destination,
+                    kind: constraint.kind,
+                    weight: constraint.weight.clamp(0.0, 1.0),
+                },
+                depth,
+                inputs,
+            ))
+        }
+    }
+
+    pub(in crate::pose) fn capture_references(world: &mut World, state: &mut PoseState) {
+        let mut query = world.query::<(Entity, &NodeConstraint3d)>();
+        let entries: Vec<_> = query
+            .iter(world)
+            .map(|(owner, constraint)| (owner, *constraint))
+            .collect();
+        for (owner, constraint) in entries {
+            if state.node_constraint_rests.contains_key(&owner) {
+                continue;
+            }
+            let Some(source) = constraint.source.resolve(world, owner) else {
+                continue;
+            };
+            let Some(destination) = constraint.destination.resolve(world, owner) else {
+                continue;
+            };
+            if let (Some(src), Some(dst)) = (
+                world.get::<Transform>(source),
+                world.get::<Transform>(destination),
+            ) {
+                state
+                    .node_constraint_rests
+                    .insert(owner, (src.orientation(), dst.orientation()));
+            }
+        }
+    }
+
+    pub(in crate::pose) fn solve(
+        world: &mut World,
+        state: &mut PoseState,
+        owner: Entity,
+        constraint: &ResolvedNodeConstraint,
+    ) -> Result<(), BevyError> {
+        let Some((src_local, src_global)) = joint(world, constraint.source) else {
+            return Ok(());
+        };
+        let Some((dst_local, _)) = joint(world, constraint.destination) else {
+            return Ok(());
+        };
+        let Some(dst_parent) = parent_affine(world, constraint.destination) else {
+            return Ok(());
+        };
+        if !socket::invertible(dst_parent) {
+            return Ok(());
+        }
+        let rest_entry = state
+            .node_constraint_rests
+            .entry(owner)
+            .or_insert_with(|| (src_local.orientation(), dst_local.orientation()));
+        let (src_rest_rot, dst_rest_rot) = *rest_entry;
+
+        // Express source and destination in destination's parent frame so Aim works accurately
+        // even across disconnected hierarchies or large coordinates.
+        let dst_parent_inv = dst_parent.inverse();
+        let src_in_dst_parent = dst_parent_inv * src_global;
+        if !src_in_dst_parent.is_finite() {
+            return Ok(());
+        }
+        let src_pos_rel = Vec3::from(src_in_dst_parent.translation);
+
+        let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
+        let src_idx = builder.add_bone(
+            None,
+            AfterTransform::new(src_pos_rel, src_rest_rot, Vec3::ONE),
+        );
+        let dst_idx = builder.add_bone(
+            None,
+            AfterTransform::new(dst_local.translation, dst_rest_rot, dst_local.scale),
+        );
+        let Ok((skeleton, remap)) = builder.build() else {
+            return Ok(());
+        };
+        let src_bone = remap.old_to_new[src_idx as usize];
+        let dst_bone = remap.old_to_new[dst_idx as usize];
+        let Ok(plan) = NodeConstraintPlan::build(
+            &skeleton,
+            &[NodeConstraint {
+                source: src_bone,
+                destination: dst_bone,
+                kind: constraint.kind.to_afterpose(),
+                weight: constraint.weight,
+            }],
+        ) else {
+            return Ok(());
+        };
+        let mut pose = Pose::from_rest(&skeleton);
+        pose.set_local(
+            &skeleton,
+            src_bone,
+            AfterTransform::new(src_pos_rel, src_local.orientation(), Vec3::ONE),
+        );
+        pose.set_local(&skeleton, dst_bone, nara_to_afterpose_transform(dst_local));
+        apply_node_constraints(&skeleton, &mut pose, &plan);
+        let solved = pose.local(dst_bone).rotation.normalize();
+        if solved.is_finite() {
+            state.remember_rotation(constraint.destination, dst_local.rotation, solved);
+            if dst_local.rotation != solved {
+                set_rotation(world, constraint.destination, solved);
+                propagate_pose(world, state, constraint.destination)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Motion Warping (delegates to afterpose::warping)
+// ============================================================================
+
+pub(super) mod motion_warp {
+    use super::*;
+
+    pub(in crate::pose) struct ResolvedMotionWarp {
+        pub(in crate::pose) owner: Entity,
+        pub(in crate::pose) pelvis: Option<Entity>,
+        pub(in crate::pose) spine: Vec<Entity>,
+        pub(in crate::pose) forward_ws: Vec3,
+        pub(in crate::pose) velocity_ws: Vec3,
+        pub(in crate::pose) max_yaw_rad: f32,
+        pub(in crate::pose) orientation_alpha: f32,
+        pub(in crate::pose) warp_root: bool,
+        pub(in crate::pose) root_config: afterpose::warping::MotionWarpConfig,
+        pub(in crate::pose) current_time: f32,
+    }
+
+    impl ResolvedMotionWarp {
+        pub(in crate::pose) fn writes(&self) -> Vec<Entity> {
+            let mut out = Vec::new();
+            if self.warp_root {
+                out.push(self.owner);
+            }
+            if let Some(pelvis) = self.pelvis {
+                out.push(pelvis);
+                out.extend(self.spine.iter().copied());
+            }
+            out
+        }
+
+        pub(in crate::pose) fn prepare(
+            world: &World,
+            owner: Entity,
+            warp: &MotionWarp3d,
+        ) -> Result<(Self, usize, Vec<Entity>), PoseConstraintStatus> {
+            use PoseConstraintStatus::*;
+            if !warp.enabled || (!warp.warp_root && warp.orientation_alpha <= 0.0) {
+                return Err(Disabled);
+            }
+            let mut inputs = Vec::new();
+            let mut depth = usize::MAX;
+            if warp.warp_root {
+                let path = hierarchy_path(world, owner).ok_or(MissingJoint)?;
+                depth = depth.min(path.len());
+                inputs.extend(path);
+            }
+            let mut pelvis = None;
+            let mut spine = Vec::new();
+            if warp.orientation_alpha > 0.0 && warp.pelvis.resolve(world, owner).is_some() {
+                let p = warp.pelvis.resolve(world, owner).ok_or(MissingJoint)?;
+                let p_path = hierarchy_path(world, p).ok_or(InvalidChain)?;
+                depth = depth.min(p_path.len());
+                inputs.extend(p_path);
+                let mut prev = p;
+                for s_ref in &warp.spine {
+                    let s = s_ref.resolve(world, owner).ok_or(MissingJoint)?;
+                    let s_path = hierarchy_path(world, s).ok_or(InvalidChain)?;
+                    if !s_path.contains(&prev) || s == prev {
+                        return Err(InvalidChain);
+                    }
+                    inputs.extend(s_path);
+                    spine.push(s);
+                    prev = s;
+                }
+                pelvis = Some(p);
+            }
+            if !warp.warp_root && pelvis.is_none() {
+                return Err(Disabled);
+            }
+            Ok((
+                Self {
+                    owner,
+                    pelvis,
+                    spine,
+                    forward_ws: warp.forward_ws,
+                    velocity_ws: warp.velocity_ws,
+                    max_yaw_rad: warp.max_yaw_rad,
+                    orientation_alpha: warp.orientation_alpha,
+                    warp_root: warp.warp_root,
+                    root_config: warp.to_afterpose_root_config(),
+                    current_time: warp.current_time,
+                },
+                depth,
+                inputs,
+            ))
+        }
+    }
+
+    pub(in crate::pose) fn solve(
+        world: &mut World,
+        state: &mut PoseState,
+        warp: &ResolvedMotionWarp,
+    ) -> Result<(), BevyError> {
+        // 1. Traversal root warp (translates + yaws root smoothly onto target).
+        if warp.warp_root
+            && let Some((local, _)) = joint(world, warp.owner)
+        {
+            let authored = nara_to_afterpose_transform(local);
+            if let Some(warped) = warp_root_transform(
+                CoordSystem::RH_Y_UP,
+                &warp.root_config,
+                warp.current_time,
+                authored,
+            ) {
+                let mut changed = false;
+                if let Some(mut tf) = world.get_mut::<Transform>(warp.owner) {
+                    if tf.translation != warped.translation {
+                        tf.translation = warped.translation;
+                        changed = true;
+                    }
+                    if tf.rotation != warped.rotation {
+                        state.remember_rotation(warp.owner, local.rotation, warped.rotation);
+                        tf.rotation = warped.rotation;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    propagate_pose(world, state, warp.owner)?;
+                }
+            }
+        }
+
+        // 2. Orientation warp (turns pelvis toward travel velocity, counter-rotates spine).
+        if let Some(pelvis) = warp.pelvis
+            && warp.orientation_alpha > 0.0
+        {
+            let mut chain_entities = vec![pelvis];
+            let mut spine_indices = Vec::with_capacity(warp.spine.len());
+            let mut prev = pelvis;
+            for &s in &warp.spine {
+                let Some(seg) = collect_segment_nodes(world, prev, s, false) else {
+                    return Ok(());
+                };
+                chain_entities.extend(seg);
+                spine_indices.push(chain_entities.len() - 1);
+                prev = s;
+            }
+            let Some(parent) = parent_affine(world, pelvis) else {
+                return Ok(());
+            };
+            let Some((skeleton, mut pose, ids)) = build_chain_skeleton(world, &chain_entities)
+            else {
+                return Ok(());
+            };
+            pose.set_root(parent);
+            pose.refresh_all(&skeleton);
+
+            let spine_bones: Vec<BoneId> = spine_indices.iter().map(|&i| ids[i]).collect();
+            let base_rots: Vec<Quat> = ids.iter().map(|&b| pose.local(b).rotation).collect();
+            let cfg = OrientationWarpConfig {
+                pelvis: ids[0],
+                spine: &spine_bones,
+                max_yaw: Radians::from_radians(warp.max_yaw_rad),
+            };
+            let input = OrientationWarpInput {
+                forward_ws: warp.forward_ws,
+                velocity_ws: warp.velocity_ws,
+                alpha: warp.orientation_alpha,
+            };
+            let applied = solve_orientation_warp(&skeleton, &mut pose, &cfg, &input);
+            if applied.get().abs() > 0.0 {
+                let mut changed = false;
+                for idx in std::iter::once(0).chain(spine_indices.iter().copied()) {
+                    let entity = chain_entities[idx];
+                    let base = base_rots[idx];
+                    let rot = pose.local(ids[idx]).rotation.normalize();
+                    if rot.is_finite() {
+                        state.remember_rotation(entity, base, rot);
+                        if base != rot {
+                            set_rotation(world, entity, rot);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    propagate_pose(world, state, pelvis)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Hit Reaction (delegates to afterpose::hit_reaction)
+// ============================================================================
+
+pub(super) mod hit_reaction {
+    use super::*;
+
+    pub(in crate::pose) struct HitReactionEntry {
+        joints: Vec<Entity>,
+        skeleton: Skeleton,
+        ids: Vec<BoneId>,
+        state: HitReactionState,
+    }
+
+    pub(in crate::pose) fn solve_all(world: &mut World) -> Result<(), BevyError> {
+        let dt = world
+            .get_resource::<VirtualTime>()
+            .map_or(0.0, |t| t.delta.as_secs_f32())
+            .max(0.0);
+
+        let owners: Vec<Entity> = world
+            .query::<(Entity, &HitReaction3d)>()
+            .iter(world)
+            .map(|(e, _)| e)
+            .collect();
+
+        world.resource_scope(|world, mut pose_state: nara_ecs::Mut<PoseState>| {
+            pose_state
+                .hit_reactions
+                .retain(|&owner, _| world.get::<HitReaction3d>(owner).is_some());
+
+            for owner in owners {
+                let Some(component) = world.get::<HitReaction3d>(owner).cloned() else {
+                    continue;
+                };
+                if !component.enabled || component.joints.is_empty() {
+                    if let Some(entry) = pose_state.hit_reactions.get_mut(&owner) {
+                        entry.state.reset();
+                    }
+                    continue;
+                }
+
+                let mut resolved_joints = Vec::with_capacity(component.joints.len());
+                let mut valid = true;
+                for j in &component.joints {
+                    if let Some(e) = j.resolve(world, owner)
+                        && joint(world, e).is_some()
+                    {
+                        resolved_joints.push(e);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid || resolved_joints.is_empty() {
+                    continue;
+                }
+
+                // Drain queued impulses from component.
+                let pending = if !component.pending_impulses.is_empty() {
+                    world
+                        .get_mut::<HitReaction3d>(owner)
+                        .map(|mut c| std::mem::take(&mut c.pending_impulses))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                // Rebuild cached skeleton if joint list changed.
+                let needs_rebuild = pose_state
+                    .hit_reactions
+                    .get(&owner)
+                    .is_none_or(|entry| entry.joints != resolved_joints);
+                if needs_rebuild {
+                    let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
+                    for (idx, &entity) in resolved_joints.iter().enumerate() {
+                        let parent_idx = world
+                            .get::<ChildOf>(entity)
+                            .and_then(|p| {
+                                resolved_joints[..idx].iter().position(|&e| e == p.parent())
+                            })
+                            .map(|p| p as u16);
+                        let local = *world.get::<Transform>(entity).unwrap();
+                        builder.add_bone(parent_idx, nara_to_afterpose_transform(local));
+                    }
+                    let Ok((skeleton, remap)) = builder.build() else {
+                        continue;
+                    };
+                    let ids: Vec<BoneId> = (0..resolved_joints.len())
+                        .map(|i| remap.old_to_new[i])
+                        .collect();
+                    let state = HitReactionState::new(&skeleton);
+                    pose_state.hit_reactions.insert(
+                        owner,
+                        HitReactionEntry {
+                            joints: resolved_joints.clone(),
+                            skeleton,
+                            ids,
+                            state,
+                        },
+                    );
+                }
+
+                let Some(entry) = pose_state.hit_reactions.get_mut(&owner) else {
+                    continue;
+                };
+                if pending.is_empty() && !entry.state.is_active() {
+                    continue;
+                }
+
+                let root_parent =
+                    parent_affine(world, resolved_joints[0]).unwrap_or(Affine3A::IDENTITY);
+                let mut pose = Pose::from_rest(&entry.skeleton);
+                pose.set_root(root_parent);
+                let mut base_rots = Vec::with_capacity(resolved_joints.len());
+                for (&entity, &bone) in resolved_joints.iter().zip(&entry.ids) {
+                    let local = *world.get::<Transform>(entity).unwrap();
+                    base_rots.push(local.rotation);
+                    pose.set_local(&entry.skeleton, bone, nara_to_afterpose_transform(local));
+                }
+                pose.refresh_all(&entry.skeleton);
+
+                let cfg = HitReactionConfig {
+                    ancestor_weights: component.ancestor_weights.clone().into_boxed_slice(),
+                    descendant_weights: component.descendant_weights.clone().into_boxed_slice(),
+                    max_angle: Radians::from_radians(component.max_angle_rad),
+                    halflife: component.halflife,
+                };
+
+                for impulse in pending {
+                    if let Some(target_e) = impulse.bone.resolve(world, owner)
+                        && let Some(pos) = resolved_joints.iter().position(|&e| e == target_e)
+                    {
+                        apply_hit_impulse(
+                            &entry.skeleton,
+                            &mut pose,
+                            &cfg,
+                            &mut entry.state,
+                            HitImpulse {
+                                bone: entry.ids[pos],
+                                angular_velocity_ws: impulse.angular_velocity_ws,
+                            },
+                        );
+                    }
+                }
+
+                if step_hit_reaction(&entry.skeleton, &mut pose, &cfg, &mut entry.state, dt) {
+                    let mut changed = false;
+                    let mut writeback = Vec::with_capacity(resolved_joints.len());
+                    for ((&entity, &bone), base) in
+                        resolved_joints.iter().zip(&entry.ids).zip(base_rots)
+                    {
+                        let solved = pose.local(bone).rotation.normalize();
+                        if solved.is_finite() {
+                            writeback.push((entity, base, solved));
+                        }
+                    }
+                    for (entity, base, solved) in writeback {
+                        pose_state.remember_rotation(entity, base, solved);
+                        if base != solved {
+                            set_rotation(world, entity, solved);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        propagate_pose(world, &mut pose_state, resolved_joints[0])?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+// ============================================================================
+// Spring Bone Secondary Motion (delegates to afterpose::spring_bone)
+// ============================================================================
+
+pub(super) mod spring {
+    use super::*;
+
+    // Exact `Duration::from_secs_f64(1.0 / 120.0).as_secs_f32()` so a single 120 Hz frame
+    // always executes one full substep without falling 1 ULP short of the accumulator step.
+    const FIXED_DT: f32 = 0.008_333_333;
+    const MAX_SUBSTEPS: u32 = 8;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct ColliderWorld {
+        origin: [f64; 3],
+        shape: SpringCollider3d,
+        affine_no_trans: Affine3A,
+        max_stretch: f64,
+        bounds: Bounds,
+    }
+
+    impl ColliderWorld {
+        pub(super) fn from_world(
+            origin: [f64; 3],
+            shape: SpringCollider3d,
+            global: &GlobalTransform,
+        ) -> Option<Self> {
+            let affine = global.affine();
+            if !affine.is_finite() {
+                return None;
+            }
+            let max_stretch = maximum_stretch(affine.matrix3.into());
+            if !max_stretch.is_finite() {
+                return None;
+            }
+            let affine_no_trans = Affine3A {
+                matrix3: affine.matrix3,
+                translation: Vec3::ZERO.into(),
+            };
+            let bounds = match shape {
+                SpringCollider3d::Sphere { offset, radius } => {
+                    if !offset.is_finite() || !radius.is_finite() || radius <= 0.0 {
+                        return None;
+                    }
+                    let c = affine.transform_vector3(offset);
+                    let r = f64::from(radius) * max_stretch;
+                    let pad = r + 1e-5 * f64::from(c.abs().max_element());
+                    Bounds {
+                        min: std::array::from_fn(|i| origin[i] + f64::from(c[i]) - pad),
+                        max: std::array::from_fn(|i| origin[i] + f64::from(c[i]) + pad),
+                    }
+                }
+                SpringCollider3d::Capsule { start, end, radius } => {
+                    if !start.is_finite()
+                        || !end.is_finite()
+                        || !radius.is_finite()
+                        || radius <= 0.0
+                    {
+                        return None;
+                    }
+                    let a = affine.transform_vector3(start);
+                    let b = affine.transform_vector3(end);
+                    let r = f64::from(radius) * max_stretch;
+                    let pad = r + 1e-5 * f64::from(a.abs().max(b.abs()).max_element());
+                    Bounds {
+                        min: std::array::from_fn(|i| origin[i] + f64::from(a[i].min(b[i])) - pad),
+                        max: std::array::from_fn(|i| origin[i] + f64::from(a[i].max(b[i])) + pad),
+                    }
+                }
+                SpringCollider3d::InsideSphere { offset, radius } => {
+                    if !offset.is_finite() || !radius.is_finite() || radius <= 0.0 {
+                        return None;
+                    }
+                    Bounds::INFINITE
+                }
+                SpringCollider3d::InsideCapsule { start, end, radius } => {
+                    if !start.is_finite()
+                        || !end.is_finite()
+                        || !radius.is_finite()
+                        || radius <= 0.0
+                    {
+                        return None;
+                    }
+                    Bounds::INFINITE
+                }
+                SpringCollider3d::Plane { offset, normal } => {
+                    if !offset.is_finite()
+                        || !normal.is_finite()
+                        || normal.length_squared() <= 1e-12
+                    {
+                        return None;
+                    }
+                    Bounds::INFINITE
+                }
+            };
+            Some(Self {
+                origin,
+                shape,
+                affine_no_trans,
+                max_stretch,
+                bounds,
+            })
+        }
+
+        fn to_external(self, anchor: [f64; 3]) -> ExternalSpringCollider {
+            let rel_origin =
+                Vec3::from_array(std::array::from_fn(|i| (self.origin[i] - anchor[i]) as f32));
+            let world_transform = Affine3A {
+                matrix3: self.affine_no_trans.matrix3,
+                translation: rel_origin.into(),
+            };
+            // For sphere/capsule outside shapes, preserve exact maximum_stretch radius under
+            // non-uniform collider parent scales matching afterpose's world-space resolution.
+            let shape = match self.shape {
+                SpringCollider3d::Sphere { offset, radius } => ColliderShape::Sphere {
+                    offset: self.affine_no_trans.transform_vector3(offset),
+                    radius: (f64::from(radius) * self.max_stretch) as f32,
+                    inside: false,
+                },
+                SpringCollider3d::Capsule { start, end, radius } => ColliderShape::Capsule {
+                    head: self.affine_no_trans.transform_vector3(start),
+                    tail: self.affine_no_trans.transform_vector3(end),
+                    radius: (f64::from(radius) * self.max_stretch) as f32,
+                    inside: false,
+                },
+                _ => self.shape.to_afterpose_shape(),
+            };
+            let wt = match self.shape {
+                SpringCollider3d::Sphere { .. } | SpringCollider3d::Capsule { .. } => {
+                    Affine3A::from_translation(rel_origin)
+                }
+                _ => world_transform,
+            };
+            ExternalSpringCollider {
+                shape,
+                world_transform: wt,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Bounds {
+        min: [f64; 3],
+        max: [f64; 3],
+    }
+
+    impl Bounds {
+        const INFINITE: Self = Self {
+            min: [f64::NEG_INFINITY; 3],
+            max: [f64::INFINITY; 3],
+        };
+
+        fn intersects(self, other: Self) -> bool {
+            (0..3).all(|i| self.min[i] <= other.max[i] && other.min[i] <= self.max[i])
+        }
+
+        fn chain(origin: [f64; 3], max_reach: f64, radius: f32) -> Self {
+            let pad = max_reach + f64::from(radius.max(0.0)) + 1e-4;
+            Self {
+                min: std::array::from_fn(|i| origin[i] - pad),
+                max: std::array::from_fn(|i| origin[i] + pad),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Anchor {
+        parent: Option<Entity>,
+        generation: u64,
+        position: [f64; 3],
+    }
+
+    #[derive(Clone, PartialEq)]
+    struct RigSignature {
+        joints: Vec<Entity>,
+        offsets: Vec<[u32; 3]>,
+        stiffness_bits: u32,
+        drag_bits: u32,
+        radius_bits: u32,
+        max_angle_bits: u32,
+        gravity_bits: [u32; 3],
+    }
+
+    pub(super) struct CachedSpring {
+        signature: RigSignature,
+        skeleton: Skeleton,
+        config: SpringRigConfig,
+        state: SpringRigState,
+        pose: Pose,
+        anchor: Option<Anchor>,
+        last_targets: Vec<Vec3>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct History {
+        cached: Option<CachedSpring>,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Frame<'a> {
+        pub(super) dt: f32,
+        pub(super) time: f64,
+        pub(super) wind: Option<WorldWind3d>,
+        pub(super) colliders: &'a [(Entity, ColliderWorld)],
+    }
+
+    #[derive(Default)]
+    pub(super) struct ChainWork {
+        pub(super) joints: Vec<Entity>,
+        pub(super) path: Vec<Entity>,
+        pub(super) offsets: Vec<Vec3>,
+        pub(super) locals: Vec<Transform>,
+        pub(super) targets: Vec<Vec3>,
+        pub(super) colliders: Vec<ExternalSpringCollider>,
+        pub(super) rotations: Vec<Quat>,
+    }
+
+    #[derive(Default)]
+    pub(in crate::pose) struct SpringWork {
+        time: f64,
+        removed: RemovedComponentReader<SpringBone3d>,
+        histories: EntityHashMap<History>,
+        owners: Vec<(Entity, usize)>,
+        colliders: Vec<(Entity, ColliderWorld)>,
+        path: Vec<Entity>,
+        chain: ChainWork,
+    }
+
+    pub(in crate::pose) type SpringOwners = QueryState<(Entity, &'static SpringBone3d)>;
+    pub(in crate::pose) type SpringColliders =
+        QueryState<(Entity, &'static SpringCollider3d, &'static GlobalTransform)>;
+    pub(in crate::pose) type SceneWind = QueryState<(Entity, &'static WorldWind3d)>;
+
+    pub(in crate::pose) fn collect_socket_dependencies(
+        world: &mut World,
+        sockets: &mut BTreeSet<Entity>,
+    ) {
+        let mut path = Vec::new();
+        for (owner, spring) in world.query::<(Entity, &SpringBone3d)>().iter(world) {
+            if !spring.enabled {
+                continue;
+            }
+            if let Some(root) = spring.joints.first().and_then(|j| j.resolve(world, owner))
+                && hierarchy_into(world, root, &mut path)
+            {
+                for &entity in &path {
+                    if socket::owns_pose(world, entity) {
+                        sockets.insert(entity);
+                    }
+                }
+            }
+            for collider_ref in &spring.colliders {
+                if let Some(collider) = collider_ref.resolve(world, owner)
+                    && hierarchy_into(world, collider, &mut path)
+                {
+                    for &entity in &path {
+                        if socket::owns_pose(world, entity) {
+                            sockets.insert(entity);
+                        }
+                    }
+                }
+            }
+        }
+        for (collider, _) in world.query::<(Entity, &SpringCollider3d)>().iter(world) {
+            if hierarchy_into(world, collider, &mut path) {
+                for &entity in &path {
+                    if socket::owns_pose(world, entity) {
+                        sockets.insert(entity);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Samples Nara's `WorldWind3d` at exact f64 world coordinates with periodic spatial phase
+    /// wrapping so springs at `1_000_000_000.0` match springs near the origin.
+    fn sample_world_wind(wind: WorldWind3d, abs_pos: [f64; 3], time: f64) -> Vec3 {
+        let dir2 = wind.direction.try_normalize().unwrap_or(Vec2::X);
+        let dir = Vec3::new(dir2.x, 0.0, dir2.y);
+        let side = Vec3::new(-dir2.y, 0.0, dir2.x);
+        let base_speed = wind.speed.max(0.0);
+
+        let scale = f64::from(wind.noise_scale.max(1e-3));
+        let phase_x = ((abs_pos[0] / scale).rem_euclid(1.0) * std::f64::consts::TAU) as f32;
+        let phase_z = ((abs_pos[2] / scale).rem_euclid(1.0) * std::f64::consts::TAU) as f32;
+        let spatial = (phase_x + phase_z * 1.37).sin();
+
+        let gust_freq = f64::from(wind.gust_frequency.max(0.0));
+        let gust_phase = ((time * gust_freq).rem_euclid(1.0) * std::f64::consts::TAU) as f32;
+        let gust = wind.gust_strength * (0.5 + 0.5 * (gust_phase + spatial).sin());
+
+        let turb = wind.turbulence * (phase_x * 1.7 - phase_z * 2.1 + (time as f32) * 2.3).cos();
+        let speed = (base_speed * (1.0 + gust)).max(0.0);
+        dir * speed + side * (speed * turb)
+    }
+
+    /// Resolves tip position into the exact feasible intersection of the bone cone limit and
+    /// external sphere/capsule/plane contacts when `afterpose`'s `lock_contact` pushes outside
+    /// `max_angle` on a narrow feasible cone arc.
+    fn enforce_cone_and_contact(
+        tip_dir: Vec3,
+        rest_dir: Vec3,
+        max_angle: f32,
+        parent: Affine3A,
+        length: f32,
+        hit_radius: f32,
+        colliders: &[ExternalSpringCollider],
+    ) -> Vec3 {
+        if max_angle >= PI - 1e-4 || colliders.is_empty() {
+            return tip_dir;
+        }
+        let cos_lim = max_angle.cos();
+        if tip_dir.dot(rest_dir) >= cos_lim - 1e-5 {
+            return tip_dir;
+        }
+        // Parameterize the cone rim circle: rest_dir * cos_lim + (u*cos(t) + v*sin(t)) * sin_lim.
+        let sin_lim = max_angle.sin();
+        let u = perpendicular(rest_dir);
+        let v = rest_dir.cross(u).normalize();
+        let min_clearance = |d: Vec3| -> f32 {
+            let p = parent.matrix3 * (d * length);
+            colliders
+                .iter()
+                .map(|c| match c.shape {
+                    ColliderShape::Sphere {
+                        offset,
+                        radius,
+                        inside: false,
+                    } => {
+                        let center = c.world_transform.transform_point3(offset);
+                        p.distance(center) - (radius + hit_radius)
+                    }
+                    ColliderShape::Capsule {
+                        head,
+                        tail,
+                        radius,
+                        inside: false,
+                    } => {
+                        let a = c.world_transform.transform_point3(head);
+                        let b = c.world_transform.transform_point3(tail);
+                        let ab = b - a;
+                        let ab_len_sq = ab.length_squared();
+                        let t = if ab_len_sq > 1e-12 {
+                            ((p - a).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        p.distance(a + ab * t) - (radius + hit_radius)
+                    }
+                    _ => f32::INFINITY,
+                })
+                .fold(f32::INFINITY, f32::min)
+        };
+        let mut best_dir = tip_dir;
+        let mut best_clear = f32::NEG_INFINITY;
+        let mut best_dot = f32::NEG_INFINITY;
+        let mut best_angle = 0.0_f32;
+        const SAMPLES: usize = 64;
+        for i in 0..SAMPLES {
+            let theta = TAU * (i as f32) / (SAMPLES as f32);
+            let d =
+                (rest_dir * cos_lim + (u * theta.cos() + v * theta.sin()) * sin_lim).normalize();
+            let c = min_clearance(d);
+            let align = d.dot(tip_dir);
+            if c >= -1e-6 {
+                if best_clear < -1e-6 || align > best_dot {
+                    best_clear = c;
+                    best_dot = align;
+                    best_dir = d;
+                    best_angle = theta;
+                }
+            } else if best_clear < -1e-6 && c > best_clear {
+                best_clear = c;
+                best_dir = d;
+                best_angle = theta;
+            }
+        }
+        // Local golden/ternary refinement around the best cone-rim sample for narrow feasible arcs.
+        let mut step = TAU / (SAMPLES as f32);
+        let mut center_angle = best_angle;
+        for _ in 0..16 {
+            let mut improved = false;
+            for delta in [-step * 0.5, step * 0.5] {
+                let theta = center_angle + delta;
+                let d = (rest_dir * cos_lim + (u * theta.cos() + v * theta.sin()) * sin_lim)
+                    .normalize();
+                let c = min_clearance(d);
+                let align = d.dot(tip_dir);
+                let better = if best_clear < 0.0 {
+                    c > best_clear
+                } else {
+                    c >= 0.0 && align > best_dot
+                };
+                if better {
+                    best_clear = c;
+                    best_dot = align;
+                    best_dir = d;
+                    center_angle = theta;
+                    improved = true;
+                }
+            }
+            if !improved {
+                step *= 0.5;
+            }
+        }
+        best_dir
+    }
+
+    pub(super) fn simulate(
+        world: &World,
+        owner: Entity,
+        spring: &SpringBone3d,
+        frame: Frame<'_>,
+        history: &mut History,
+        work: &mut ChainWork,
+    ) -> Option<()> {
+        if !spring.enabled
+            || spring.joints.len() < 2
+            || !spring.gravity.is_finite()
+            || ![
+                spring.stiffness,
+                spring.drag,
+                spring.radius,
+                spring.wind_sensitivity,
+                spring.max_angle,
+                spring.teleport_distance,
+            ]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return None;
+        }
+        work.joints.clear();
+        for joint_ref in &spring.joints {
+            work.joints.push(joint_ref.resolve(world, owner)?);
+        }
+        let root = work.joints[0];
+        if !hierarchy_into(world, root, &mut work.path) {
+            return None;
+        }
+
+        let mut parent = socket::affine_in_path(world, &work.path[1..]);
+        let position = socket::affine_in_path(world, &work.path).translation;
+        if !position.is_finite() {
+            return None;
+        }
+        let position = position.to_array();
+        let origin_offset = world
+            .get_resource::<nara_scene::WorldOriginOffset3d>()
+            .copied()
+            .unwrap_or_default()
+            .accumulated_offset;
+        let absolute_position = [
+            position[0] + origin_offset[0],
+            position[1] + origin_offset[1],
+            position[2] + origin_offset[2],
+        ];
+        parent.translation = Vec3::ZERO.as_dvec3();
+        let parent_a = parent.as_affine3a();
+        if !socket::invertible(parent_a) {
+            return None;
+        }
+
+        let link_count = work.joints.len() - 1;
+        work.offsets.clear();
+        work.locals.clear();
+        work.targets.clear();
+
+        // Validate every link (reject socket-owned tips or relays without allocating in steady state).
+        let mut animated_parent = parent_a;
+        let mut max_chain_reach = 0.0_f64;
+        for idx in 0..link_count {
+            let p_ent = work.joints[idx];
+            let c_ent = work.joints[idx + 1];
+            let p_local = *world.get::<Transform>(p_ent)?;
+            if !p_local.rotation.is_finite() || !p_local.affine().is_finite() {
+                return None;
+            }
+            // Walk from child up to parent without allocating.
+            let mut cur = c_ent;
+            let mut hops = 0usize;
+            let mut tip_in_parent = Vec3::ZERO;
+            let mut found = false;
+            // Accumulate transform from `cur` up to `p_ent`.
+            let mut rel_affine = Affine3A::IDENTITY;
+            while hops < MAX_CHAIN_HOPS {
+                if socket::owns_pose(world, cur) {
+                    return None;
+                }
+                if let Some(tf) = world.get::<Transform>(cur) {
+                    if !tf.rotation.is_finite() || !tf.affine().is_finite() {
+                        return None;
+                    }
+                    rel_affine = tf.affine() * rel_affine;
+                }
+                let next = world.get::<ChildOf>(cur)?.parent();
+                if next == p_ent {
+                    tip_in_parent = Vec3::from(rel_affine.translation);
+                    found = true;
+                    break;
+                }
+                cur = next;
+                hops += 1;
+            }
+            if !found || !tip_in_parent.is_finite() || tip_in_parent.length_squared() <= 1e-12 {
+                return None;
+            }
+            let mut local = p_local;
+            if idx == 0 {
+                local.translation = Vec3::ZERO;
+            }
+            let model = animated_parent * local.affine();
+            let target_tip = model.transform_point3(tip_in_parent);
+            if !target_tip.is_finite() {
+                return None;
+            }
+            let seg_len = f64::from(Vec3::from(model.translation).distance(target_tip));
+            max_chain_reach += seg_len;
+            work.locals.push(local);
+            work.offsets.push(tip_in_parent);
+            work.targets.push(target_tip);
+            animated_parent = model;
+        }
+
+        // Check if cached afterpose rig matches current topology & parameters (ZERO alloc on match!).
+        let gravity_bits = spring.gravity.to_array().map(f32::to_bits);
+        let stiffness_bits = spring.stiffness.max(0.0).to_bits();
+        let drag_bits = spring.drag.max(0.0).to_bits();
+        let radius_bits = spring.radius.max(0.0).to_bits();
+        let max_angle_bits = spring.max_angle.clamp(0.0, PI).to_bits();
+
+        let matches_cache = history.cached.as_ref().is_some_and(|c| {
+            c.signature.joints == work.joints
+                && c.signature.stiffness_bits == stiffness_bits
+                && c.signature.drag_bits == drag_bits
+                && c.signature.radius_bits == radius_bits
+                && c.signature.max_angle_bits == max_angle_bits
+                && c.signature.gravity_bits == gravity_bits
+                && c.signature.offsets.len() == work.offsets.len()
+                && c.signature
+                    .offsets
+                    .iter()
+                    .zip(&work.offsets)
+                    .all(|(a, b)| *a == b.to_array().map(f32::to_bits))
+        });
+
+        if !matches_cache {
+            let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
+            for idx in 0..link_count {
+                let p = idx.checked_sub(1).map(|p| p as u16);
+                let rest = if idx == 0 {
+                    nara_to_afterpose_transform(work.locals[0])
+                } else {
+                    AfterTransform::new(
+                        work.offsets[idx - 1],
+                        work.locals[idx].orientation(),
+                        work.locals[idx].scale,
+                    )
+                };
+                builder.add_bone(p, rest);
+            }
+            let (skeleton, _) = builder.build().ok()?;
+            let mut rig_builder = SpringRigBuilder::new(&skeleton);
+            rig_builder.substep = SubstepConfig {
+                fixed_dt: FIXED_DT,
+                max_substeps: MAX_SUBSTEPS,
+                constraint_iterations: 4,
+                interpolate_output: false,
+                max_angular_speed: None,
+            };
+            let step_drag = 1.0 - (-spring.drag.max(0.0) * FIXED_DT).exp();
+            let g_len = spring.gravity.length();
+            let g_dir = if g_len > EPS {
+                spring.gravity / g_len
+            } else {
+                Vec3::NEG_Y
+            };
+            let max_angle = spring.max_angle.clamp(0.0, PI);
+            let limit = if max_angle < PI - 1e-4 {
+                JointLimit::Cone {
+                    max_angle: Radians(max_angle),
+                    local_frame: Quat::IDENTITY,
+                }
+            } else {
+                JointLimit::None
+            };
+            let mut nodes = Vec::with_capacity(link_count);
+            for (idx, &offset) in work.offsets.iter().enumerate().take(link_count) {
+                let mut node =
+                    SpringNodeConfig::new(BoneId(idx as u16), idx.checked_sub(1), offset);
+                node.drag = step_drag;
+                node.force_response = 1.0;
+                // Directional stiffness pulls along each link's rest axis (matching VRM 1.0 and
+                // cantilever multi-link droop without pulling lower links artificially up to y=0).
+                node.stiffness = StiffnessModel::VrmDirectional(spring.stiffness.max(0.0) / 60.0);
+                node.hit_radius = spring.radius.max(0.0);
+                node.gravity_dir = g_dir;
+                node.gravity_accel = g_len;
+                node.limit = if idx == 0 { limit } else { JointLimit::None };
+                nodes.push(node);
+            }
+            let mut chain = SpringChainConfig::new(nodes);
+            chain.sim_space = SimSpace::World;
+            chain.target_pose = TargetPoseSource::AnimatedPose;
+            rig_builder.add_chain(chain);
+            let config = rig_builder.build().ok()?;
+            let state = SpringRigState::new(&config);
+            let pose = Pose::from_rest(&skeleton);
+            let signature = RigSignature {
+                joints: work.joints.clone(),
+                offsets: work
+                    .offsets
+                    .iter()
+                    .map(|o| o.to_array().map(f32::to_bits))
+                    .collect(),
+                stiffness_bits,
+                drag_bits,
+                radius_bits,
+                max_angle_bits,
+                gravity_bits,
+            };
+            history.cached = Some(CachedSpring {
+                signature,
+                skeleton,
+                config,
+                state,
+                pose,
+                anchor: None,
+                last_targets: work.targets.clone(),
+            });
+        }
+
+        let cached = history.cached.as_mut()?;
+
+        // Check teleport / parent change / SpatialDiscontinuity.
+        let anchor = Anchor {
+            parent: world.get::<ChildOf>(root).map(ChildOf::parent),
+            generation: work
+                .path
+                .iter()
+                .filter_map(|&entity| world.get::<SpatialDiscontinuity>(entity))
+                .fold(0, |stamp, marker| stamp.wrapping_add(marker.generation())),
+            position: absolute_position,
+        };
+        let threshold = spring.teleport_distance.max(0.0);
+        let frame_shift = cached.anchor.map_or(Vec3::ZERO, |previous| {
+            let [x, y, z] = previous.position;
+            Vec3::new(
+                (x - absolute_position[0]) as f32,
+                (y - absolute_position[1]) as f32,
+                (z - absolute_position[2]) as f32,
+            )
+        });
+        let teleported = cached.anchor.is_some_and(|previous| {
+            previous.parent != anchor.parent
+                || previous.generation != anchor.generation
+                || frame_shift.length() > threshold
+                || cached.last_targets.len() != work.targets.len()
+                || cached
+                    .last_targets
+                    .iter()
+                    .zip(&work.targets)
+                    .any(|(&prev_t, &cur_t)| (prev_t + frame_shift).distance(cur_t) > threshold)
+        });
+        let first_frame = cached.anchor.is_none();
+        if teleported {
+            cached.state.reset();
+        } else if !first_frame && frame_shift != Vec3::ZERO {
+            // Translate particle history into the new anchor-relative origin preserving world inertia.
+            cached.state.shift_origin(&cached.config, frame_shift);
+        }
+        cached.anchor = Some(anchor);
+        cached.last_targets.clear();
+        cached.last_targets.extend_from_slice(&work.targets);
+
+        // Populate `cached.pose` with animated locals in anchor-relative frame (zero alloc!).
+        cached.pose.set_root(parent_a);
+        for idx in 0..link_count {
+            let local = work.locals[idx];
+            let t = if idx == 0 {
+                Vec3::ZERO
+            } else {
+                work.offsets[idx - 1]
+            };
+            cached.pose.set_local(
+                &cached.skeleton,
+                BoneId(idx as u16),
+                AfterTransform::new(t, local.orientation(), local.scale),
+            );
+        }
+        cached.pose.refresh_all(&cached.skeleton);
+
+        // Broadphase collider filtering (reuses work.colliders buffer, ZERO heap allocation!).
+        work.colliders.clear();
+        if spring.colliders.is_empty() {
+            if !frame.colliders.is_empty() {
+                let reach = Bounds::chain(position, max_chain_reach * 2.0, spring.radius);
+                for &(_, c) in frame.colliders {
+                    if reach.intersects(c.bounds) {
+                        work.colliders.push(c.to_external(position));
+                    }
+                }
+            }
+        } else {
+            for collider_ref in &spring.colliders {
+                if let Some(target_e) = collider_ref.resolve(world, owner)
+                    && let Ok(idx) = frame.colliders.binary_search_by_key(&target_e, |c| c.0)
+                {
+                    work.colliders
+                        .push(frame.colliders[idx].1.to_external(position));
+                }
+            }
+        }
+
+        let constant_wind = if let Some(wind) = frame.wind
+            && spring.wind_sensitivity > 0.0
+        {
+            sample_world_wind(wind, absolute_position, frame.time) * spring.wind_sensitivity
+        } else {
+            Vec3::ZERO
+        };
+
+        let forces = ExternalForceInput {
+            constant_wind,
+            external_colliders: &work.colliders,
+            ..Default::default()
+        };
+        // Seed freshly constructed springs at animated pose before advancing their first frame
+        // so single-substep frames (`dt = 1/120`) immediately integrate gravity and contacts.
+        // On teleports, run only the `dt = 0` reset pass so momentum is discarded cleanly.
+        if first_frame && !teleported {
+            step_spring_bones(
+                &cached.skeleton,
+                &mut cached.pose,
+                &cached.config,
+                &mut cached.state,
+                &forces,
+                0.0,
+                &mut NoopDebugSink,
+            );
+        }
+        let step_dt = if teleported { 0.0 } else { frame.dt.max(0.0) };
+        step_spring_bones(
+            &cached.skeleton,
+            &mut cached.pose,
+            &cached.config,
+            &mut cached.state,
+            &forces,
+            step_dt,
+            &mut NoopDebugSink,
+        );
+
+        // Extract rotations, enforcing per-link cone limits on child links (avoiding afterpose's
+        // pre-parent-update `clamp_limit` snap on `idx > 0`) and refining single-link cone + contact
+        // intersection when needed.
+        work.rotations.clear();
+        let max_angle = spring.max_angle.clamp(0.0, PI);
+        let child_limit = if max_angle < PI - 1e-4 {
+            JointLimit::Cone {
+                max_angle: Radians(max_angle),
+                local_frame: Quat::IDENTITY,
+            }
+        } else {
+            JointLimit::None
+        };
+        for idx in 0..link_count {
+            let mut rot = cached.pose.local(BoneId(idx as u16)).rotation.normalize();
+            if idx > 0 && !child_limit.is_none() {
+                let local = work.locals[idx];
+                let scaled = local.scale * work.offsets[idx];
+                if let Some(rest_dir) = scaled.try_normalize() {
+                    let solved_dir = (local.orientation().conjugate() * rot * rest_dir).normalize();
+                    let clamped = child_limit.clamp_direction(
+                        solved_dir,
+                        rest_dir,
+                        CoordSystem::RH_Y_UP.handedness,
+                    );
+                    if clamped.dot(solved_dir) < 1.0 - 1e-7 {
+                        let arc = Quat::from_rotation_arc(rest_dir, clamped);
+                        rot = (local.orientation() * arc).normalize();
+                    }
+                }
+            }
+            if idx == 0 && link_count == 1 && max_angle < PI - 1e-4 && !work.colliders.is_empty() {
+                let local = work.locals[0];
+                let scaled = local.scale * work.offsets[0];
+                let seg_len = scaled.length();
+                if seg_len > EPS {
+                    let rest_dir = (local.orientation() * scaled) / seg_len;
+                    let solved_dir = (rot * scaled) / seg_len;
+                    let refined = enforce_cone_and_contact(
+                        solved_dir,
+                        rest_dir,
+                        max_angle,
+                        parent_a,
+                        seg_len,
+                        spring.radius.max(0.0),
+                        &work.colliders,
+                    );
+                    if refined.dot(solved_dir) < 1.0 - 1e-7 {
+                        let arc = Quat::from_rotation_arc(rest_dir, refined);
+                        rot = (arc * local.orientation()).normalize();
+                    }
+                }
+            }
+            if !rot.is_finite() {
+                return None;
+            }
+            work.rotations.push(rot);
+        }
+        Some(())
+    }
+
+    pub(in crate::pose) fn solve(
+        world: &mut World,
+        owners_query: &mut SpringOwners,
+        colliders_query: &mut SpringColliders,
+        wind_query: &mut SceneWind,
+        mut work: Local<SpringWork>,
+    ) {
+        let work = &mut *work;
+        // Drop histories for removed SpringBone3d components.
+        if let Some(component) = world.component_id::<SpringBone3d>()
+            && let Some(removed) = world.removed_components().get(component)
+        {
+            if work.removed.missed_messages(removed) != 0 {
+                work.histories.clear();
+            }
+            for entity in work.removed.read(removed).cloned() {
+                work.histories.remove(&Entity::from(entity));
+            }
+        }
+
+        let dt = world
+            .get_resource::<VirtualTime>()
+            .map_or(0.0, |t| t.delta.as_secs_f32())
+            .max(0.0);
+        work.time += f64::from(dt);
+        let sim_time = work.time;
+
+        // Gather WorldWind3d (deterministic lowest Entity if multiple exist).
+        let wind = wind_query
+            .iter(world)
+            .min_by_key(|&(e, _)| e)
+            .map(|(_, w)| *w);
+
+        // Gather active SpringBone3d owners sorted by root depth, then Entity.
+        work.owners.clear();
+        for (owner, spring) in owners_query.iter(world) {
+            if !spring.enabled || spring.joints.len() < 2 {
+                continue;
+            }
+            let depth = spring
+                .joints
+                .first()
+                .and_then(|j| j.resolve(world, owner))
+                .and_then(|root| {
+                    hierarchy_into(world, root, &mut work.path).then_some(work.path.len())
+                })
+                .unwrap_or(usize::MAX);
+            work.owners.push((owner, depth));
+        }
+        work.histories
+            .retain(|&owner, _| world.get::<SpringBone3d>(owner).is_some());
+
+        if work.owners.is_empty() {
+            return;
+        }
+        work.owners
+            .sort_unstable_by_key(|&(owner, depth)| (depth, owner));
+
+        // Gather all world colliders once per frame (sorted by Entity for binary_search).
+        work.colliders.clear();
+        for (entity, &shape, global) in colliders_query.iter(world) {
+            if let Some(origin) = socket::precise_point(world, entity, Vec3::ZERO, &mut work.path)
+                && let Some(c) = ColliderWorld::from_world(origin, shape, global)
+            {
+                work.colliders.push((entity, c));
+            }
+        }
+        work.colliders.sort_unstable_by_key(|&(e, _)| e);
+
+        // Simulate each spring chain and write back rotations (spatial propagation runs
+        // in `SpatialSet::SpatialPropagatePose` right after `SecondaryMotion` with zero alloc).
+        let frame = Frame {
+            dt,
+            time: sim_time,
+            wind,
+            colliders: &work.colliders,
+        };
+
+        for &(owner, _) in &work.owners {
+            let Some(spring) = world.get::<SpringBone3d>(owner) else {
+                continue;
+            };
+            let history = work.histories.entry(owner).or_default();
+            if simulate(world, owner, spring, frame, history, &mut work.chain).is_none() {
+                work.histories.remove(&owner);
+                continue;
+            }
+            {
+                let mut pose_state = world.resource_mut::<PoseState>();
+                for ((&entity, local), &rot) in work
+                    .chain
+                    .joints
+                    .iter()
+                    .zip(work.chain.locals.iter())
+                    .zip(work.chain.rotations.iter())
+                {
+                    let base = local.rotation;
+                    pose_state.springs_changed |= base != rot;
+                    pose_state.remember_rotation(entity, base, rot);
+                }
+            }
+            for (&entity, &rot) in work.chain.joints.iter().zip(work.chain.rotations.iter()) {
+                set_rotation(world, entity, rot);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[path = "../../../../tests/unit/pose/spring_allocations.rs"]
+    mod allocation_tests;
+}

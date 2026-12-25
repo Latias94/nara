@@ -655,7 +655,26 @@ fn write_runtime(
                 writer.byte(1);
                 writer.0.extend(graph.1[*index].to_bytes());
             }
+            #[cfg(feature = "skeletal-3d")]
+            super::loader::ClipLink::Skeletal(handle) => {
+                writer.byte(2);
+                crate::checkpoint::asset(world, *handle, out);
+                if let Some(assets) =
+                    world.get_resource::<nara_asset::Assets<crate::SkeletalClipAsset>>()
+                    && let Some(clip) = assets.get(*handle)
+                {
+                    out.bytes(clip.as_bytes());
+                }
+            }
         })?;
+    }
+    if !graph.0.sync_groups.is_empty() {
+        writer.index(graph.0.sync_groups.len());
+        for (&slot, binding) in &graph.0.sync_groups {
+            writer.index(slot);
+            writer.text(&binding.group);
+            writer.byte(binding.role as u8);
+        }
     }
     Ok(writer.0)
 }

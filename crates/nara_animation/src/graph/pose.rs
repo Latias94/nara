@@ -25,10 +25,20 @@ pub(super) use motion::{Motion, MotionBlend, MotionScratch};
 
 type Fields = HashMap<usize, Sample>;
 
+#[cfg(feature = "skeletal-3d")]
+#[derive(Clone, Debug)]
+pub(super) struct SkeletalPoseOutput {
+    pub(super) locals: Vec<afterpose::Transform>,
+    pub(super) scalars: Vec<f32>,
+    pub(super) rest_locals: Vec<afterpose::Transform>,
+}
+
 pub(super) struct Pose {
     pub(super) fields: Fields,
     pub(super) motion: Option<Motion>,
     pub(super) phase_cycles: f64,
+    #[cfg(feature = "skeletal-3d")]
+    pub(super) skeletal: Option<SkeletalPoseOutput>,
 }
 
 pub(super) struct Sample {
@@ -223,11 +233,17 @@ impl PoseScratch {
             fields: self.fields.pop().unwrap_or_default(),
             motion: None,
             phase_cycles: 0.0,
+            #[cfg(feature = "skeletal-3d")]
+            skeletal: None,
         }
     }
 
     pub(super) fn recycle(&mut self, mut pose: Pose) {
         pose.fields.clear();
+        #[cfg(feature = "skeletal-3d")]
+        {
+            pose.skeletal = None;
+        }
         self.fields.push(pose.fields);
     }
 
@@ -320,8 +336,14 @@ impl PoseScratch {
                 }
             }
         }
+        #[cfg(feature = "skeletal-3d")]
+        let mut skeletal_inputs: Vec<(f64, SkeletalPoseOutput)> = Vec::new();
         for (weight, mut pose) in poses.drain(..) {
             if weight > 0.0 {
+                #[cfg(feature = "skeletal-3d")]
+                if let Some(skeletal) = pose.skeletal.take() {
+                    skeletal_inputs.push((weight, skeletal));
+                }
                 // Each source contributes once per axis. An explicit channel takes precedence
                 // over the same source's whole vector, and other sources fill it by projection.
                 self.projected_samples.clear();
@@ -367,6 +389,10 @@ impl PoseScratch {
             self.recycle(pose);
         }
         let mut pose = self.take();
+        #[cfg(feature = "skeletal-3d")]
+        if !skeletal_inputs.is_empty() {
+            pose.skeletal = Some(blend_skeletal_outputs(&skeletal_inputs));
+        }
         pose.fields.extend(self.mixed.drain().map(|(key, sample)| {
             (
                 key,
@@ -470,6 +496,14 @@ impl Pose {
         mask: Option<&BoneMask>,
         fields: BindingFields<'_>,
     ) -> Result<(), AnimationGraphError> {
+        #[cfg(feature = "skeletal-3d")]
+        if let Some(upper_skeletal) = overlay.skeletal.take() {
+            if let Some(base_skeletal) = &mut self.skeletal {
+                layer_skeletal_output(base_skeletal, &upper_skeletal, mode, weight as f32);
+            } else {
+                self.skeletal = Some(upper_skeletal);
+            }
+        }
         let weight_at = |sample: &Sample| {
             weight * mask.map_or(1.0, |mask| f64::from(mask.weight(sample.authored)))
         };
@@ -722,5 +756,181 @@ pub(super) fn root_channel(
             Err(AnimationGraphError::PartialRootTrack)
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(feature = "skeletal-3d")]
+fn blend_skeletal_outputs(inputs: &[(f64, SkeletalPoseOutput)]) -> SkeletalPoseOutput {
+    if inputs.len() == 1 {
+        return inputs[0].1.clone();
+    }
+    let joint_count = inputs
+        .iter()
+        .map(|(_, pose)| pose.locals.len())
+        .min()
+        .unwrap_or(0);
+    let scalar_count = inputs
+        .iter()
+        .map(|(_, pose)| pose.scalars.len())
+        .max()
+        .unwrap_or(0);
+
+    let mut total_weight = 0.0_f64;
+    for &(w, _) in inputs {
+        if w > 0.0 {
+            total_weight += w;
+        }
+    }
+    let inv_total = if total_weight > 0.0 {
+        1.0 / total_weight
+    } else {
+        0.0
+    };
+
+    let rest_locals = inputs[0].1.rest_locals.clone();
+    let rest_prepose: Vec<prepose::Transform> = if rest_locals.len() == joint_count {
+        rest_locals
+            .iter()
+            .copied()
+            .map(crate::skeletal_clip::afterpose_to_prepose_transform)
+            .collect()
+    } else {
+        vec![prepose::Transform::IDENTITY; joint_count]
+    };
+    let rest_pose = prepose::LocalPose::from_transforms(&rest_prepose);
+
+    let mut local_poses: Vec<(prepose::LocalPose, f32)> = Vec::with_capacity(inputs.len());
+    for (w, pose) in inputs {
+        if *w <= 0.0 {
+            continue;
+        }
+        let converted: Vec<prepose::Transform> = pose.locals[..joint_count]
+            .iter()
+            .copied()
+            .map(crate::skeletal_clip::afterpose_to_prepose_transform)
+            .collect();
+        local_poses.push((
+            prepose::LocalPose::from_transforms(&converted),
+            (*w * inv_total) as f32,
+        ));
+    }
+
+    let layers: Vec<prepose::BlendLayer<'_>> = local_poses
+        .iter()
+        .map(|(pose, weight)| prepose::BlendLayer {
+            pose: pose.as_ref(),
+            weight: *weight,
+            joint_mask: None,
+            coverage_mask: None,
+        })
+        .collect();
+
+    let mut blended_pose = prepose::LocalPose::identity(joint_count, true);
+    if joint_count > 0 && !layers.is_empty() {
+        let mut acc = prepose::PoseAccumulator::new(joint_count, true);
+        let mut acc_mut = acc.as_mut();
+        let mut out_mut = blended_pose.as_mut();
+        let config = prepose::BlendModeConfig {
+            threshold: 1e-6,
+            ..prepose::BlendModeConfig::default()
+        };
+        let _ = prepose::PoseBlender::blend_layers(
+            &layers,
+            rest_pose.as_ref(),
+            &config,
+            &mut acc_mut,
+            &mut out_mut,
+        );
+    }
+
+    let mut locals = Vec::with_capacity(joint_count);
+    let blended_ref = blended_pose.as_ref();
+    for joint in 0..joint_count {
+        let tr = blended_ref.transform(joint);
+        locals.push(crate::skeletal_clip::prepose_to_afterpose_transform(tr));
+    }
+
+    let mut scalars = vec![0.0_f32; scalar_count];
+    for &(w, ref pose) in inputs {
+        if w <= 0.0 {
+            continue;
+        }
+        let nw = (w * inv_total) as f32;
+        for (dst, &src) in scalars.iter_mut().zip(&pose.scalars) {
+            *dst += src * nw;
+        }
+    }
+
+    SkeletalPoseOutput {
+        locals,
+        scalars,
+        rest_locals,
+    }
+}
+
+#[cfg(feature = "skeletal-3d")]
+fn layer_skeletal_output(
+    base: &mut SkeletalPoseOutput,
+    upper: &SkeletalPoseOutput,
+    mode: LayerMode,
+    weight: f32,
+) {
+    let w = weight.clamp(0.0, 1.0);
+    if w <= 0.0 {
+        return;
+    }
+    let count = base.locals.len().min(upper.locals.len());
+    match mode {
+        LayerMode::Override => {
+            for i in 0..count {
+                let a = base.locals[i];
+                let b = upper.locals[i];
+                let rot_b = if a.rotation.dot(b.rotation) < 0.0 {
+                    -b.rotation
+                } else {
+                    b.rotation
+                };
+                base.locals[i] = afterpose::Transform::new(
+                    a.translation.lerp(b.translation, w),
+                    a.rotation.slerp(rot_b, w).normalize(),
+                    a.scale.lerp(b.scale, w),
+                );
+            }
+            if upper.scalars.len() > base.scalars.len() {
+                base.scalars.resize(upper.scalars.len(), 0.0);
+            }
+            for (a, &b) in base.scalars.iter_mut().zip(&upper.scalars) {
+                *a = *a * (1.0 - w) + b * w;
+            }
+        }
+        LayerMode::Additive => {
+            for i in 0..count {
+                let a = base.locals[i];
+                let b = upper.locals[i];
+                let ref_tr = upper
+                    .rest_locals
+                    .get(i)
+                    .copied()
+                    .unwrap_or(afterpose::Transform::IDENTITY);
+                let dt = b.translation - ref_tr.translation;
+                let mut dq = b.rotation * ref_tr.rotation.conjugate();
+                if dq.w < 0.0 {
+                    dq = -dq;
+                }
+                let add_rot = Quat::IDENTITY.slerp(dq.normalize(), w).normalize();
+                let ds = nara_core::Vec3::ONE + (b.scale - ref_tr.scale) * w;
+                base.locals[i] = afterpose::Transform::new(
+                    a.translation + dt * w,
+                    (add_rot * a.rotation).normalize(),
+                    a.scale * ds,
+                );
+            }
+            if upper.scalars.len() > base.scalars.len() {
+                base.scalars.resize(upper.scalars.len(), 0.0);
+            }
+            for (a, &b) in base.scalars.iter_mut().zip(&upper.scalars) {
+                *a += b * w;
+            }
+        }
     }
 }

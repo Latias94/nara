@@ -7,16 +7,42 @@ use nara_asset::{
 };
 
 use super::{
-    AnimParameter, AnimationGraphError, AnimationNode, CookedAnimationGraph,
+    AnimParameter, AnimationGraphError, AnimationNode, CookedAnimationGraph, SyncGroupBinding,
+    SyncGroupRole,
     blend_space::BlendSpace2d,
-    definition::{GraphData, Node},
+    definition::{GraphData, MAX_NAME_BYTES, Node},
 };
 use crate::PropertyAnimationClip;
+
+/// Clip reference accepted by [`AnimationGraph::new_skeletal`], supporting both `NPAN` property
+/// clips and compressed `prepose` `PCLIP` skeletal clips inside the same graph.
+#[cfg(feature = "skeletal-3d")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GraphClipHandle {
+    Property(Handle<PropertyAnimationClip>),
+    Skeletal(Handle<crate::SkeletalClipAsset>),
+}
+
+#[cfg(feature = "skeletal-3d")]
+impl From<Handle<PropertyAnimationClip>> for GraphClipHandle {
+    fn from(handle: Handle<PropertyAnimationClip>) -> Self {
+        Self::Property(handle)
+    }
+}
+
+#[cfg(feature = "skeletal-3d")]
+impl From<Handle<crate::SkeletalClipAsset>> for GraphClipHandle {
+    fn from(handle: Handle<crate::SkeletalClipAsset>) -> Self {
+        Self::Skeletal(handle)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum ClipLink {
     Direct(Handle<PropertyAnimationClip>),
     Dependency(usize),
+    #[cfg(feature = "skeletal-3d")]
+    Skeletal(Handle<crate::SkeletalClipAsset>),
 }
 
 pub(super) type RuntimeGraph = GraphData<ClipLink, BlendSpace2d>;
@@ -47,6 +73,84 @@ impl AnimationGraph {
             |space| space.points.len(),
         )?;
         Ok(Self(Arc::new(graph), Arc::new([])))
+    }
+
+    /// Builds a graph whose clip leaves may reference either `NPAN` [`PropertyAnimationClip`]s
+    /// or compressed `prepose` [`crate::SkeletalClipAsset`]s (`PCLIP`).
+    #[cfg(feature = "skeletal-3d")]
+    pub fn new_skeletal(
+        root: AnimationNode<GraphClipHandle>,
+        parameters: impl IntoIterator<Item = AnimParameter>,
+    ) -> Result<Self, AnimationGraphError> {
+        let graph = GraphData::compile(
+            root,
+            parameters.into_iter().collect(),
+            |handle| match handle {
+                GraphClipHandle::Property(clip) => ClipLink::Direct(clip),
+                GraphClipHandle::Skeletal(clip) => ClipLink::Skeletal(clip),
+            },
+            |points| {
+                BlendSpace2d::new(points).ok_or(AnimationGraphError::InvalidGraph(
+                    "2D samples must be finite, nonempty and distinct",
+                ))
+            },
+            |space| space.points.len(),
+        )?;
+        Ok(Self(Arc::new(graph), Arc::new([])))
+    }
+
+    /// Binds the root blend or clip node (unwrapping outer layers) to a named phase-aligned sync group.
+    pub fn with_root_sync_group(
+        self,
+        group: impl Into<String>,
+        role: SyncGroupRole,
+    ) -> Result<Self, AnimationGraphError> {
+        let slot = self.0.base_slot_public(self.0.root());
+        self.with_node_sync_group(slot, group, role)
+    }
+
+    /// Binds a state's blend or clip node inside the addressed state machine to a named sync group.
+    pub fn with_state_sync_group(
+        self,
+        machine_path: &[&str],
+        state: &str,
+        group: impl Into<String>,
+        role: SyncGroupRole,
+    ) -> Result<Self, AnimationGraphError> {
+        let slot = self
+            .0
+            .state_clock_slot(machine_path.iter().copied(), state)?;
+        self.with_node_sync_group(slot, group, role)
+    }
+
+    /// Binds a compiled postorder node slot (`Blend1D`, `Blend2D`, or `Clip`) to a named sync group.
+    pub fn with_node_sync_group(
+        mut self,
+        slot: usize,
+        group: impl Into<String>,
+        role: SyncGroupRole,
+    ) -> Result<Self, AnimationGraphError> {
+        let group = group.into();
+        if group.is_empty() || group.len() > MAX_NAME_BYTES {
+            return Err(AnimationGraphError::InvalidSyncGroup(
+                "sync group name must be nonempty and bounded",
+            ));
+        }
+        let Some(entry) = self.0.nodes.get(slot) else {
+            return Err(AnimationGraphError::InvalidSyncGroup("invalid node slot"));
+        };
+        if !matches!(
+            entry.kind,
+            Node::Blend1D { .. } | Node::Blend2D { .. } | Node::Clip(_)
+        ) {
+            return Err(AnimationGraphError::InvalidSyncGroup(
+                "sync groups require a clip or blend space node",
+            ));
+        }
+        Arc::make_mut(&mut self.0)
+            .sync_groups
+            .insert(slot, SyncGroupBinding::new(group, role));
+        Ok(self)
     }
 
     /// Decodes a cooked graph. The player requests its exact clip products from the mounted

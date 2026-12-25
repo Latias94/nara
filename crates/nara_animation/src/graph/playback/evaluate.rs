@@ -5,12 +5,16 @@ use nara_asset::{AssetStates, Assets, Handle, LoadState};
 use nara_core::Vec2;
 use nara_ecs::{Entity, World};
 
-use super::{AnimationGraphPlayer, EvalError, NodeState, QueuedEvent, ResolvedGraph, TickScratch};
+use super::{
+    ActiveNotifyWindow, AnimationGraphPlayer, EvalError, NodeState, NotifyWindowKey, QueuedEvent,
+    ResolvedGraph, TickScratch, notify_normalized_time,
+};
 use crate::{
     KeyframeValue, PropertyAnimationClip, PropertyMarker, PropertyPlaybackMode,
     graph::{
-        AnimParam, AnimationEvent, AnimationGraphError, AnimationPlayId, BlendTimeSync, BoneMask,
-        ClipNode, LayerMode,
+        AnimNotifyStateEvent, AnimNotifyStatePhase, AnimNotifyStateWindow, AnimParam,
+        AnimationEvent, AnimationGraphError, AnimationPlayId, BlendTimeSync, BoneMask, ClipNode,
+        LayerMode, SyncGroupBinding, SyncGroupRole, TransitionBlendMode,
         blend_space::weights_1d,
         definition::Weight,
         loader::{ClipLink, RuntimeGraph, RuntimeNode as Node},
@@ -30,7 +34,7 @@ const MARKER_EMISSIONS_PER_TICK: usize = 1024;
 const MARKER_SCANS_PER_TICK: usize = 65_536;
 
 #[derive(Clone, Copy)]
-struct Span {
+pub(super) struct Span {
     start: Duration,
     end: Duration,
 }
@@ -42,7 +46,7 @@ impl Span {
 }
 
 #[derive(Clone, Copy)]
-struct SyncStep {
+pub(super) struct SyncStep {
     before: f64,
     after: f64,
     period: Duration,
@@ -91,8 +95,15 @@ pub(super) struct Evaluation<'a, 's> {
     root: Option<RootMotionContext>,
     marker_threshold: f64,
     clock: SimClock,
+    skip_pose_eval: bool,
+    transition_blend_mode: TransitionBlendMode,
     marker_overlays:
         &'a std::collections::HashMap<Handle<PropertyAnimationClip>, Vec<PropertyMarker>>,
+    notify_windows:
+        &'a std::collections::HashMap<Handle<PropertyAnimationClip>, Vec<AnimNotifyStateWindow>>,
+    #[cfg(feature = "skeletal-3d")]
+    skeletal_notify_windows:
+        &'a std::collections::HashMap<Handle<crate::SkeletalClipAsset>, Vec<AnimNotifyStateWindow>>,
     bindings: &'a Bindings,
     scratch: &'s mut TickScratch,
     marker_budget: MarkerBudget,
@@ -107,6 +118,7 @@ impl<'a, 's> Evaluation<'a, 's> {
         player: &'a AnimationGraphPlayer,
         asset: &'a ResolvedGraph,
         root: Option<RootMotionContext>,
+        skip_pose_eval: bool,
         scratch: &'s mut TickScratch,
     ) -> Self {
         Self {
@@ -121,7 +133,12 @@ impl<'a, 's> Evaluation<'a, 's> {
             root,
             marker_threshold: f64::from(player.marker_threshold),
             clock: player.clock,
+            skip_pose_eval,
+            transition_blend_mode: player.transition_blend_mode,
             marker_overlays: &player.marker_overlays,
+            notify_windows: &player.notify_windows,
+            #[cfg(feature = "skeletal-3d")]
+            skeletal_notify_windows: &player.skeletal_notify_windows,
             bindings: &player.bindings,
             scratch,
             // The bounded queue enforces the emission limit in chronological order.
@@ -132,13 +149,86 @@ impl<'a, 's> Evaluation<'a, 's> {
     }
 
     pub(super) fn evaluate(mut self, delta: Duration) -> Result<Pose, EvalError> {
-        self.visit(
+        let pose = self.visit(
             self.data.root(),
             Span {
                 start: Duration::ZERO,
                 end: delta,
             },
-        )
+        )?;
+        self.flush_unvisited_notify_windows();
+        Ok(pose)
+    }
+
+    pub(super) fn slot_sync_group(&self, slot: usize) -> Option<&SyncGroupBinding> {
+        self.scratch
+            .slot_sync_groups
+            .get(&slot)
+            .or_else(|| self.data.sync_groups.get(&slot))
+    }
+
+    pub(super) fn resolve_sync_group_step(
+        &mut self,
+        binding: &SyncGroupBinding,
+        own_period: Option<Duration>,
+        span: Span,
+    ) -> Option<SyncStep> {
+        let key = (binding.group.clone(), span.start, span.end);
+        if let Some(&existing) = self.scratch.sync_group_steps.get(&key) {
+            return Some(existing);
+        }
+        let entry = self
+            .scratch
+            .sync_groups
+            .entry(binding.group.clone())
+            .or_default();
+        let period = match binding.role {
+            SyncGroupRole::Follower if !entry.leader_period.is_zero() => entry.leader_period,
+            _ => own_period
+                .filter(|period| !period.is_zero())
+                .or((!entry.leader_period.is_zero()).then_some(entry.leader_period))?,
+        };
+        let before = entry.cycles;
+        let delta_cycles = span.len().as_secs_f64() / period.as_secs_f64();
+        let after = before + delta_cycles;
+        entry.cycles = after;
+        entry.phase = after.rem_euclid(1.0);
+        entry.leader_period = period;
+        let step = SyncStep {
+            before,
+            after,
+            period,
+        };
+        self.scratch.sync_group_steps.insert(key, step);
+        Some(step)
+    }
+
+    fn flush_unvisited_notify_windows(&mut self) {
+        let entity = self.entity;
+        let clock = self.clock;
+        let visited = &self.scratch.visited_notify_slots;
+        let mut ended = Vec::new();
+        self.scratch.active_notify_windows.retain(|key, active| {
+            if visited.contains(&(key.slot, active.play_id)) {
+                true
+            } else {
+                ended.push(AnimNotifyStateEvent {
+                    entity,
+                    clock,
+                    play_id: active.play_id,
+                    name: active.name.clone(),
+                    phase: AnimNotifyStatePhase::End,
+                    clip_time: active.last_clip_time,
+                    normalized_time: notify_normalized_time(
+                        active.last_clip_time,
+                        active.start,
+                        active.end,
+                    ),
+                });
+                false
+            }
+        });
+        self.scratch.notify_state_events.extend(ended);
     }
 
     fn visit(&mut self, slot: usize, span: Span) -> Result<Pose, EvalError> {
@@ -215,7 +305,20 @@ impl<'a, 's> Evaluation<'a, 's> {
         span: Span,
     ) -> Result<Pose, EvalError> {
         let mut phase_cycles = 0.0;
-        let sync = if time_sync == BlendTimeSync::Phase {
+        let sync = if let Some(binding) = self.slot_sync_group(slot).cloned() {
+            let own_period = self.weighted_period(&weights)?;
+            if let Some(step) = self.resolve_sync_group_step(&binding, own_period, span) {
+                phase_cycles = step.after - step.before;
+                let state = &mut self.scratch.nodes[slot];
+                match state {
+                    NodeState::Blend2D { cycles, .. } => *cycles = step.after,
+                    _ => *state = NodeState::Blend { cycles: step.after },
+                }
+                Some(step)
+            } else {
+                None
+            }
+        } else if time_sync == BlendTimeSync::Phase {
             if let Some(period) = self.weighted_period(&weights)? {
                 let state = &mut self.scratch.nodes[slot];
                 let before = match state {
@@ -290,10 +393,9 @@ impl<'a, 's> Evaluation<'a, 's> {
         weight: f64,
         sync: Option<SyncStep>,
     ) -> Result<Pose, EvalError> {
-        if let Some(sync) = sync {
-            let Node::Clip(clip) = self.data.nodes[child].kind else {
-                unreachable!("phase synchronization requires direct clips");
-            };
+        if let Some(sync) = sync
+            && let Node::Clip(clip) = self.data.nodes[child].kind
+        {
             self.scratch.influences.push(Influence::Constant(weight));
             let pose = self.sample_clip(child, clip, span, Some(sync));
             self.scratch.influences.pop();
@@ -320,8 +422,12 @@ impl<'a, 's> Evaluation<'a, 's> {
         slot: usize,
         node: ClipNode<ClipLink>,
         span: Span,
-        sync: Option<SyncStep>,
+        mut sync: Option<SyncStep>,
     ) -> Result<Pose, EvalError> {
+        #[cfg(feature = "skeletal-3d")]
+        if let ClipLink::Skeletal(handle) = node.clip {
+            return self.sample_skeletal_clip(slot, node, handle, span, sync);
+        }
         let (handle, clip) = self.clip(node.clip)?;
         let revision = self.assets.slot_revision(handle);
         let (previous, play_id) = match &self.scratch.nodes[slot] {
@@ -338,6 +444,11 @@ impl<'a, 's> Evaluation<'a, 's> {
         };
         let mode = node.mode.unwrap_or(clip.mode());
         let length = cycle_length(clip, mode);
+        if sync.is_none()
+            && let Some(binding) = self.slot_sync_group(slot).cloned()
+        {
+            sync = self.resolve_sync_group_step(&binding, finite_period(length, node.speed), span);
+        }
         let (before, mut after, speed, first) = match sync {
             Some(sync)
                 if finite_period(length, node.speed).is_some_and(|period| !period.is_zero()) =>
@@ -415,7 +526,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                         RootChannel::Translation => tracks.0 = Some(track),
                         RootChannel::Rotation => tracks.1 = Some(track),
                     }
-                } else if !masked {
+                } else if !masked && !self.skip_pose_eval {
                     let binding = self.bindings.bind(
                         &mut self.scratch.pending_bindings,
                         self.world,
@@ -453,8 +564,9 @@ impl<'a, 's> Evaluation<'a, 's> {
                     node.mirror,
                 )
                 .ok_or(AnimationGraphError::NonFiniteSample)?;
-            if let (Some(track), Some((value, reference))) =
-                (root_tracks.0, motion.residual_translation)
+            if !self.skip_pose_eval
+                && let (Some(track), Some((value, reference))) =
+                    (root_tracks.0, motion.residual_translation)
             {
                 let binding = self.bindings.bind(
                     &mut self.scratch.pending_bindings,
@@ -471,8 +583,9 @@ impl<'a, 's> Evaluation<'a, 's> {
                     ),
                 );
             }
-            if let (Some(track), Some((value, reference))) =
-                (root_tracks.1, motion.residual_rotation)
+            if !self.skip_pose_eval
+                && let (Some(track), Some((value, reference))) =
+                    (root_tracks.1, motion.residual_rotation)
             {
                 let binding = self.bindings.bind(
                     &mut self.scratch.pending_bindings,
@@ -497,6 +610,19 @@ impl<'a, 's> Evaluation<'a, 's> {
             elapsed: after,
             revision,
         };
+        if let Some(windows) = self.notify_windows.get(&handle) {
+            self.advance_notify_windows(
+                slot,
+                play_id,
+                windows,
+                clip.duration(),
+                mode,
+                first,
+                before,
+                after,
+                span,
+            );
+        }
         let influences = &self.scratch.influences;
         let maximum: f64 = influences
             .iter()
@@ -565,6 +691,10 @@ impl<'a, 's> Evaluation<'a, 's> {
         let handle = match link {
             ClipLink::Direct(handle) => handle,
             ClipLink::Dependency(index) => self.clips[index],
+            #[cfg(feature = "skeletal-3d")]
+            ClipLink::Skeletal(_) => {
+                unreachable!("skeletal clips are dispatched via sample_skeletal_clip")
+            }
         };
         let clip = self.assets.get(handle);
         let states = self.world.resource::<AssetStates>();
@@ -579,6 +709,369 @@ impl<'a, 's> Evaluation<'a, 's> {
             return Err(AnimationGraphError::FailedClip(handle).into());
         }
         clip.map(|clip| (handle, clip)).ok_or(EvalError::Pending)
+    }
+
+    #[cfg(feature = "skeletal-3d")]
+    pub(super) fn skeletal_clip(
+        &self,
+        handle: Handle<crate::SkeletalClipAsset>,
+    ) -> Result<&'a crate::SkeletalClipAsset, EvalError> {
+        let assets = self
+            .world
+            .get_resource::<Assets<crate::SkeletalClipAsset>>()
+            .ok_or(EvalError::Pending)?;
+        let clip = assets.get(handle);
+        let states = self.world.resource::<AssetStates>();
+        if states
+            .state(handle.id())
+            .is_some_and(|state| matches!(state.load_state(), LoadState::Failed { .. }))
+            && (clip.is_none()
+                || (self.require_healthy_clips
+                    && states.published_slot_revision(handle.id())
+                        == Some(&assets.slot_revision(handle))))
+        {
+            return Err(AnimationGraphError::FailedSkeletalClip(handle).into());
+        }
+        clip.ok_or(EvalError::Pending)
+    }
+
+    #[cfg(feature = "skeletal-3d")]
+    fn sample_skeletal_clip(
+        &mut self,
+        slot: usize,
+        node: ClipNode<ClipLink>,
+        handle: Handle<crate::SkeletalClipAsset>,
+        span: Span,
+        mut sync: Option<SyncStep>,
+    ) -> Result<Pose, EvalError> {
+        let assets = self
+            .world
+            .get_resource::<Assets<crate::SkeletalClipAsset>>()
+            .ok_or(EvalError::Pending)?;
+        let clip = self.skeletal_clip(handle)?;
+        let revision = assets.slot_revision(handle);
+        let (previous, play_id) = match &self.scratch.nodes[slot] {
+            NodeState::SkeletalClip {
+                handle: previous_handle,
+                play_id,
+                elapsed,
+                revision: previous,
+            } if *previous_handle == handle && *previous == revision => (Some(*elapsed), *play_id),
+            _ => (
+                None,
+                AnimationPlayId::allocate(self.clock, &mut self.scratch.last_play_id),
+            ),
+        };
+        let default_mode = if clip.is_looping() {
+            PropertyPlaybackMode::Loop
+        } else {
+            PropertyPlaybackMode::Once
+        };
+        let mode = node.mode.unwrap_or(default_mode);
+        let duration = clip.duration();
+        let length = clock::duration_cycle_length(duration, mode);
+        if sync.is_none()
+            && let Some(binding) = self.slot_sync_group(slot).cloned()
+        {
+            sync = self.resolve_sync_group_step(&binding, finite_period(length, node.speed), span);
+        }
+        let (before, mut after, first) = match sync {
+            Some(sync)
+                if finite_period(length, node.speed).is_some_and(|period| !period.is_zero()) =>
+            {
+                (
+                    seconds(sync.before * length),
+                    seconds(sync.after * length),
+                    previous.is_none() && sync.before == 0.0,
+                )
+            }
+            _ => {
+                let before = previous.unwrap_or_default();
+                let speed = f64::from(node.speed);
+                (
+                    before,
+                    before.saturating_add(seconds(span.len().as_secs_f64() * speed)),
+                    previous.is_none(),
+                )
+            }
+        };
+        let mut before = before;
+        if mode == PropertyPlaybackMode::Once {
+            before = before.min(duration);
+            after = after.min(duration);
+        }
+        let phase = sample_time(after, duration, mode);
+        let mut pose = self.scratch.poses.take();
+
+        // Root motion ALWAYS advances deterministically, even on URO skipped ticks.
+        if let Some(root) = self.root
+            && clip.has_root_motion()
+            && before != after
+        {
+            let rm_delta = clip
+                .sample_root_delta(before.as_secs_f64(), after.as_secs_f64())
+                .map_err(|err| AnimationGraphError::SkeletalSample(err.to_string()))?;
+            let mut translation = rm_delta.translation;
+            let mut rotation = rm_delta.rotation;
+            if !translation.is_finite() || !rotation.is_finite() {
+                return Err(AnimationGraphError::NonFiniteSample.into());
+            }
+            if node.mirror {
+                translation.x = -translation.x;
+                rotation =
+                    nara_core::Quat::from_xyzw(rotation.x, -rotation.y, -rotation.z, rotation.w)
+                        .normalize();
+            }
+            if root.mode() == crate::graph::RootMotionMode::PlanarXZAndYaw {
+                translation.y = 0.0;
+                let twist_y = nara_core::Quat::from_xyzw(0.0, rotation.y, 0.0, rotation.w);
+                rotation = if twist_y.length_squared() > 1e-12 {
+                    twist_y.normalize()
+                } else {
+                    nara_core::Quat::IDENTITY
+                };
+            }
+            let delta = crate::graph::RootMotionDelta {
+                translation,
+                rotation,
+            };
+            let mask_weights = self.scratch.masks.iter().map(|_| 1.0_f64);
+            pose.motion = Some(self.scratch.motions.sample(delta, mask_weights));
+        }
+
+        if !self.skip_pose_eval {
+            let joint_count = clip.joint_count();
+            let rest_locals: Vec<afterpose::Transform> = self
+                .world
+                .get::<crate::SkinPoseBuffer3d>(self.entity)
+                .filter(|buf| buf.layout().afterpose_skeleton().len() == joint_count)
+                .map(|buf| buf.layout().afterpose_skeleton().rest_locals().to_vec())
+                .unwrap_or_else(|| vec![afterpose::Transform::IDENTITY; joint_count]);
+            let rest_prepose: Vec<prepose::Transform> = rest_locals
+                .iter()
+                .copied()
+                .map(crate::skeletal_clip::afterpose_to_prepose_transform)
+                .collect();
+            let rest_pose = prepose::LocalPose::from_transforms(&rest_prepose);
+            let mut locals = rest_locals.clone();
+            if joint_count > 0 {
+                clip.sample_into_afterpose(
+                    phase.as_secs_f64(),
+                    prepose::ClipBindingRef::Identity { joint_count },
+                    Some(rest_pose.as_ref()),
+                    &mut locals,
+                )
+                .map_err(|err| AnimationGraphError::SkeletalSample(err.to_string()))?;
+            }
+            if node.mirror {
+                for tr in &mut locals {
+                    tr.translation.x = -tr.translation.x;
+                    tr.rotation = nara_core::Quat::from_xyzw(
+                        tr.rotation.x,
+                        -tr.rotation.y,
+                        -tr.rotation.z,
+                        tr.rotation.w,
+                    )
+                    .normalize();
+                }
+            }
+            let mut scalars = vec![0.0_f32; clip.scalar_count()];
+            if !scalars.is_empty() {
+                clip.sample_scalars(phase.as_secs_f64(), &mut scalars)
+                    .map_err(|err| AnimationGraphError::SkeletalSample(err.to_string()))?;
+            }
+            pose.skeletal = Some(crate::graph::pose::SkeletalPoseOutput {
+                locals,
+                scalars,
+                rest_locals,
+            });
+        }
+
+        self.scratch.nodes[slot] = NodeState::SkeletalClip {
+            handle,
+            play_id,
+            elapsed: after,
+            revision,
+        };
+        if let Some(windows) = self.skeletal_notify_windows.get(&handle) {
+            self.advance_notify_windows(
+                slot, play_id, windows, duration, mode, first, before, after, span,
+            );
+        }
+        Ok(pose)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_notify_windows(
+        &mut self,
+        slot: usize,
+        play_id: AnimationPlayId,
+        windows: &[AnimNotifyStateWindow],
+        duration: Duration,
+        mode: PropertyPlaybackMode,
+        first: bool,
+        before: Duration,
+        after: Duration,
+        span: Span,
+    ) {
+        self.scratch.visited_notify_slots.insert((slot, play_id));
+        let end_weight: f64 = self
+            .scratch
+            .influences
+            .iter()
+            .map(|influence| influence.at(span.end))
+            .product();
+        let eligible = end_weight > 0.0 && end_weight >= self.marker_threshold;
+        let before_phase = sample_time(before, duration, mode);
+        let after_phase = sample_time(after, duration, mode);
+        let wrapped = mode == PropertyPlaybackMode::Loop
+            && !duration.is_zero()
+            && (after.as_nanos() / duration.as_nanos()) > (before.as_nanos() / duration.as_nanos());
+
+        for (window_index, win) in windows.iter().enumerate() {
+            let key = NotifyWindowKey {
+                slot,
+                play_id_clock: play_id.0 as u8,
+                play_id_seq: play_id.1,
+                window_index,
+            };
+            let was_active = self.scratch.active_notify_windows.contains_key(&key);
+            let in_window = eligible && after_phase >= win.start && after_phase < win.end;
+
+            if was_active {
+                if wrapped {
+                    self.scratch.active_notify_windows.remove(&key);
+                    self.scratch.notify_state_events.push(AnimNotifyStateEvent {
+                        entity: self.entity,
+                        clock: self.clock,
+                        play_id,
+                        name: win.name.clone(),
+                        phase: AnimNotifyStatePhase::End,
+                        clip_time: win.end,
+                        normalized_time: 1.0,
+                    });
+                    if in_window {
+                        self.scratch.active_notify_windows.insert(
+                            key,
+                            ActiveNotifyWindow {
+                                play_id,
+                                name: win.name.clone(),
+                                start: win.start,
+                                end: win.end,
+                                last_clip_time: after_phase,
+                            },
+                        );
+                        self.scratch.notify_state_events.push(AnimNotifyStateEvent {
+                            entity: self.entity,
+                            clock: self.clock,
+                            play_id,
+                            name: win.name.clone(),
+                            phase: AnimNotifyStatePhase::Begin,
+                            clip_time: after_phase,
+                            normalized_time: notify_normalized_time(
+                                after_phase,
+                                win.start,
+                                win.end,
+                            ),
+                        });
+                    } else if eligible && after_phase >= win.end {
+                        self.scratch.notify_state_events.push(AnimNotifyStateEvent {
+                            entity: self.entity,
+                            clock: self.clock,
+                            play_id,
+                            name: win.name.clone(),
+                            phase: AnimNotifyStatePhase::Begin,
+                            clip_time: win.start,
+                            normalized_time: 0.0,
+                        });
+                        self.scratch.notify_state_events.push(AnimNotifyStateEvent {
+                            entity: self.entity,
+                            clock: self.clock,
+                            play_id,
+                            name: win.name.clone(),
+                            phase: AnimNotifyStatePhase::End,
+                            clip_time: win.end,
+                            normalized_time: 1.0,
+                        });
+                    }
+                } else if in_window {
+                    if let Some(entry) = self.scratch.active_notify_windows.get_mut(&key) {
+                        entry.last_clip_time = after_phase;
+                    }
+                    self.scratch.notify_state_events.push(AnimNotifyStateEvent {
+                        entity: self.entity,
+                        clock: self.clock,
+                        play_id,
+                        name: win.name.clone(),
+                        phase: AnimNotifyStatePhase::Tick,
+                        clip_time: after_phase,
+                        normalized_time: notify_normalized_time(after_phase, win.start, win.end),
+                    });
+                } else {
+                    self.scratch.active_notify_windows.remove(&key);
+                    let end_time = if !eligible {
+                        after_phase.min(win.end)
+                    } else {
+                        win.end
+                    };
+                    self.scratch.notify_state_events.push(AnimNotifyStateEvent {
+                        entity: self.entity,
+                        clock: self.clock,
+                        play_id,
+                        name: win.name.clone(),
+                        phase: AnimNotifyStatePhase::End,
+                        clip_time: end_time,
+                        normalized_time: notify_normalized_time(end_time, win.start, win.end),
+                    });
+                }
+            } else if in_window {
+                self.scratch.active_notify_windows.insert(
+                    key,
+                    ActiveNotifyWindow {
+                        play_id,
+                        name: win.name.clone(),
+                        start: win.start,
+                        end: win.end,
+                        last_clip_time: after_phase,
+                    },
+                );
+                self.scratch.notify_state_events.push(AnimNotifyStateEvent {
+                    entity: self.entity,
+                    clock: self.clock,
+                    play_id,
+                    name: win.name.clone(),
+                    phase: AnimNotifyStatePhase::Begin,
+                    clip_time: after_phase,
+                    normalized_time: notify_normalized_time(after_phase, win.start, win.end),
+                });
+            } else if eligible && !first {
+                let jumped = if wrapped {
+                    before_phase < win.start || after_phase >= win.end
+                } else {
+                    before_phase < win.start && after_phase >= win.end
+                };
+                if jumped {
+                    self.scratch.notify_state_events.push(AnimNotifyStateEvent {
+                        entity: self.entity,
+                        clock: self.clock,
+                        play_id,
+                        name: win.name.clone(),
+                        phase: AnimNotifyStatePhase::Begin,
+                        clip_time: win.start,
+                        normalized_time: 0.0,
+                    });
+                    self.scratch.notify_state_events.push(AnimNotifyStateEvent {
+                        entity: self.entity,
+                        clock: self.clock,
+                        play_id,
+                        name: win.name.clone(),
+                        phase: AnimNotifyStatePhase::End,
+                        clip_time: win.end,
+                        normalized_time: 1.0,
+                    });
+                }
+            }
+        }
     }
 
     fn blend_weights(&mut self, slot: usize) -> [(usize, f64); 3] {

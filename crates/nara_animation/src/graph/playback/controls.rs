@@ -19,6 +19,19 @@ impl AnimationGraphPlayer {
             next_request: 0,
             marker_threshold: 0.5,
             marker_overlays: HashMap::new(),
+            notify_windows: HashMap::new(),
+            #[cfg(feature = "skeletal-3d")]
+            skeletal_notify_windows: HashMap::new(),
+            active_notify_windows: BTreeMap::new(),
+            sync_group_bindings: BTreeMap::new(),
+            sync_groups: BTreeMap::new(),
+            update_cadence: AnimationUpdateCadence::EVERY_TICK,
+            uro_tick: 0,
+            uro_skipped_pose_evals: 0,
+            transition_blend_mode: TransitionBlendMode::CrossFade,
+            inertializer: GraphInertializer::new(),
+            #[cfg(feature = "skeletal-3d")]
+            skeletal_scalars: Vec::new(),
             playing: true,
             sampling: false,
             runtime: None,
@@ -51,6 +64,13 @@ impl AnimationGraphPlayer {
         self.candidate = None;
         self.snapshot = Snapshot::new();
         self.dead_blend = None;
+        self.active_notify_windows.clear();
+        self.sync_groups.clear();
+        self.uro_tick = 0;
+        self.uro_skipped_pose_evals = 0;
+        self.inertializer.reset();
+        #[cfg(feature = "skeletal-3d")]
+        self.skeletal_scalars.clear();
         self.playing = true;
         self.sampling = false;
         self.error = None;
@@ -137,7 +157,7 @@ impl AnimationGraphPlayer {
         state: &str,
         duration: Duration,
     ) -> Result<(), AnimationGraphError> {
-        self.request_state(machine_path(machine), state, duration)
+        self.request_state(machine_path(machine), state, duration, None)
     }
 
     /// Requests a cut using literal state names as in [`Self::machine_segments`].
@@ -156,7 +176,189 @@ impl AnimationGraphPlayer {
         state: &str,
         duration: Duration,
     ) -> Result<(), AnimationGraphError> {
-        self.request_state(path.iter().copied(), state, duration)
+        self.request_state(path.iter().copied(), state, duration, None)
+    }
+
+    /// Requests a single-cut `afterpose` inertialized transition to `state` with spring
+    /// half-life `halflife_secs`. Evaluates only the destination state after the cut.
+    pub fn inertialize_state(
+        &mut self,
+        machine: &str,
+        state: &str,
+        halflife_secs: f32,
+    ) -> Result<(), AnimationGraphError> {
+        if !(halflife_secs.is_finite() && halflife_secs > 0.0) {
+            return Err(AnimationGraphError::InvalidInertializeHalflife);
+        }
+        self.request_state(
+            machine_path(machine),
+            state,
+            Duration::ZERO,
+            Some(halflife_secs),
+        )
+    }
+
+    /// Requests a single-cut `afterpose` inertialized transition using literal state names.
+    pub fn inertialize_state_segments(
+        &mut self,
+        path: &[&str],
+        state: &str,
+        halflife_secs: f32,
+    ) -> Result<(), AnimationGraphError> {
+        if !(halflife_secs.is_finite() && halflife_secs > 0.0) {
+            return Err(AnimationGraphError::InvalidInertializeHalflife);
+        }
+        self.request_state(
+            path.iter().copied(),
+            state,
+            Duration::ZERO,
+            Some(halflife_secs),
+        )
+    }
+
+    /// Configures whether state-machine transitions use dual-sample crossfades or single-cut
+    /// `afterpose` spring inertialization.
+    pub fn set_transition_blend_mode(
+        &mut self,
+        mode: TransitionBlendMode,
+    ) -> Result<(), AnimationGraphError> {
+        if let TransitionBlendMode::Inertialize { halflife_secs } = mode
+            && !(halflife_secs.is_finite() && halflife_secs > 0.0)
+        {
+            return Err(AnimationGraphError::InvalidInertializeHalflife);
+        }
+        self.transition_blend_mode = mode;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn transition_blend_mode(&self) -> TransitionBlendMode {
+        self.transition_blend_mode
+    }
+
+    /// Whether an `afterpose` spring inertialization offset is currently decaying.
+    #[must_use]
+    pub fn is_inertializing(&self) -> bool {
+        self.inertializer.is_active()
+    }
+
+    /// Registers rollback-safe Anim Notify State windows (`Begin` / `Tick` / `End`) on a property clip.
+    pub fn set_notify_windows(
+        &mut self,
+        clip: Handle<PropertyAnimationClip>,
+        windows: Vec<AnimNotifyStateWindow>,
+    ) -> Result<(), AnimationGraphError> {
+        validate_notify_windows(&windows)?;
+        if windows.is_empty() {
+            self.notify_windows.remove(&clip);
+        } else {
+            self.notify_windows.insert(clip, windows);
+        }
+        Ok(())
+    }
+
+    /// Registers rollback-safe Anim Notify State windows (`Begin` / `Tick` / `End`) on a `PCLIP` skeletal clip.
+    #[cfg(feature = "skeletal-3d")]
+    pub fn set_skeletal_notify_windows(
+        &mut self,
+        clip: Handle<crate::SkeletalClipAsset>,
+        windows: Vec<AnimNotifyStateWindow>,
+    ) -> Result<(), AnimationGraphError> {
+        validate_notify_windows(&windows)?;
+        if windows.is_empty() {
+            self.skeletal_notify_windows.remove(&clip);
+        } else {
+            self.skeletal_notify_windows.insert(clip, windows);
+        }
+        Ok(())
+    }
+
+    /// Configures Update Rate Optimization (URO) cadence for pose evaluation decimation.
+    pub fn set_update_cadence(&mut self, cadence: AnimationUpdateCadence) {
+        self.update_cadence = AnimationUpdateCadence {
+            eval_interval: cadence.eval_interval.max(1),
+            phase_offset: cadence.phase_offset,
+            offscreen: cadence.offscreen,
+        };
+    }
+
+    #[must_use]
+    pub const fn update_cadence(&self) -> AnimationUpdateCadence {
+        self.update_cadence
+    }
+
+    /// Number of deterministic simulation ticks advanced by this player.
+    #[must_use]
+    pub const fn uro_tick(&self) -> u64 {
+        self.uro_tick
+    }
+
+    /// Number of simulation ticks where pose evaluation/writeback was skipped by URO.
+    #[must_use]
+    pub const fn uro_skipped_pose_evals(&self) -> u64 {
+        self.uro_skipped_pose_evals
+    }
+
+    /// Binds a state's blend space or clip node to a named phase-aligned sync group at runtime.
+    /// `path` selects the state machine (`&[]` for root) followed by the state name as the last segment.
+    pub fn bind_sync_group(
+        &mut self,
+        state_path: &[&str],
+        group: impl Into<String>,
+        role: crate::graph::SyncGroupRole,
+    ) -> Result<(), AnimationGraphError> {
+        let group = group.into();
+        if group.is_empty() || group.len() > MAX_NAME_BYTES {
+            return Err(AnimationGraphError::InvalidSyncGroup(
+                "sync group name must be nonempty and bounded",
+            ));
+        }
+        let mut key = Vec::with_capacity(state_path.len());
+        for &segment in state_path {
+            if segment.is_empty() || segment.len() > MAX_NAME_BYTES {
+                return Err(AnimationGraphError::InvalidSyncGroup(
+                    "sync group state path segment must be nonempty and bounded",
+                ));
+            }
+            key.push(segment.to_owned());
+        }
+        self.sync_group_bindings
+            .insert(key, SyncGroupBinding::new(group, role));
+        Ok(())
+    }
+
+    /// Binds the root blend space or clip node to a named sync group at runtime.
+    pub fn bind_root_sync_group(
+        &mut self,
+        group: impl Into<String>,
+        role: crate::graph::SyncGroupRole,
+    ) -> Result<(), AnimationGraphError> {
+        self.bind_sync_group(&[], group, role)
+    }
+
+    /// Removes a runtime sync-group binding added via [`Self::bind_sync_group`].
+    pub fn clear_sync_group(&mut self, state_path: &[&str]) {
+        let key: Vec<String> = state_path.iter().map(|s| (*s).to_owned()).collect();
+        self.sync_group_bindings.remove(&key);
+    }
+
+    /// Returns the last committed normalized phase in `[0.0, 1.0)` for `group`.
+    #[must_use]
+    pub fn sync_group_phase(&self, group: &str) -> Option<f64> {
+        self.sync_groups.get(group).map(|state| state.phase)
+    }
+
+    /// Returns the accumulated cycle count for `group`.
+    #[must_use]
+    pub fn sync_group_cycles(&self, group: &str) -> Option<f64> {
+        self.sync_groups.get(group).map(|state| state.cycles)
+    }
+
+    /// Latest sampled Section `[6]` scalar / morph weights from active `PCLIP` skeletal clips.
+    #[cfg(feature = "skeletal-3d")]
+    #[must_use]
+    pub fn skeletal_scalars(&self) -> &[f32] {
+        &self.skeletal_scalars
     }
 
     fn request_state<'a>(
@@ -164,6 +366,7 @@ impl AnimationGraphPlayer {
         path: impl Iterator<Item = &'a str>,
         state: &str,
         duration: Duration,
+        inertialize_halflife: Option<f32>,
     ) -> Result<(), AnimationGraphError> {
         let mut machine = Vec::new();
         for segment in path {
@@ -190,6 +393,7 @@ impl AnimationGraphPlayer {
                 id: self.next_request,
                 state: state.to_owned(),
                 duration,
+                inertialize_halflife,
             },
         );
         Ok(())
@@ -291,4 +495,20 @@ impl<'a> AnimationMachine<'a> {
     pub fn states(self) -> impl Iterator<Item = &'a str> {
         self.machine.states.iter().map(|state| state.name.as_str())
     }
+}
+
+fn validate_notify_windows(windows: &[AnimNotifyStateWindow]) -> Result<(), AnimationGraphError> {
+    for window in windows {
+        if window.name.is_empty() || window.name.len() > MAX_NAME_BYTES {
+            return Err(AnimationGraphError::InvalidNotifyWindow(
+                "notify window name must be nonempty and bounded",
+            ));
+        }
+        if window.start >= window.end {
+            return Err(AnimationGraphError::InvalidNotifyWindow(
+                "notify window start must be strictly less than end",
+            ));
+        }
+    }
+    Ok(())
 }

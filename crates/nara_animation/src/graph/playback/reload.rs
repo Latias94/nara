@@ -198,6 +198,12 @@ impl Snapshot {
         self.0.contains_key(&index)
     }
 
+    pub(super) fn field(&self, index: usize) -> Option<(&Value, [f64; 4])> {
+        self.0
+            .get(&index)
+            .map(|entry| (&entry.value, entry.velocity))
+    }
+
     fn previous(
         &self,
         fields: BindingFields<'_>,

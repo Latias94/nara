@@ -4,8 +4,10 @@ use std::{
     time::Duration,
 };
 
+use crate::clip::sample_time;
 use crate::retarget3d::skeleton_bind_pose;
-use crate::{KeyframeValue, PropertyAnimationClip};
+use crate::skeletal_clip::{SkeletalClipAsset, prepose_to_nara_transform};
+use crate::{KeyframeValue, PropertyAnimationClip, PropertyPlaybackMode};
 use nara_asset::model::SkeletonAsset;
 use nara_core::{EntityUuid, Quat};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, Schema};
@@ -13,15 +15,29 @@ use nara_scene::spatial::Transform;
 
 use super::AnimationRetargetError;
 
-/// Binds rotation and translation tracks from an NPAN property clip to a skeleton palette.
+/// Binds rotation and translation tracks from an NPAN property clip or a `prepose` `PCLIP`
+/// compressed skeletal clip to a skeleton palette.
 /// Tracks are absolute poses in the skeleton's parent-joint space. For a model clip whose
 /// tracks use intervening nodes, play it with the scene animation plugin on a live model rig.
 #[derive(Clone, Debug)]
 pub struct SkeletalAnimationClip {
-    clip: PropertyAnimationClip,
+    source: ClipSource,
     pub(super) skeleton: Arc<SkeletonAsset>,
     rest: Vec<Transform>,
-    tracks: BTreeMap<usize, Vec<(usize, JointField)>>,
+}
+
+#[derive(Clone, Debug)]
+enum ClipSource {
+    Property {
+        clip: PropertyAnimationClip,
+        tracks: BTreeMap<usize, Vec<(usize, JointField)>>,
+    },
+    Prepose {
+        clip: SkeletalClipAsset,
+        mode: PropertyPlaybackMode,
+        /// Maps skeleton palette joint index -> PCLIP track index (`None` keeps bind rest).
+        joint_to_track: Vec<Option<usize>>,
+    },
 }
 
 impl SkeletalAnimationClip {
@@ -60,10 +76,56 @@ impl SkeletalAnimationClip {
             tracks.entry(joint).or_default().push((index, field));
         }
         Ok(Self {
-            clip,
+            source: ClipSource::Property { clip, tracks },
             skeleton,
             rest,
-            tracks,
+        })
+    }
+
+    /// Binds a validated `prepose` `PCLIP` compressed skeletal clip to `skeleton` in 1:1 joint
+    /// order (or pass an explicit `track_to_joint` table via [`Self::from_pclip_mapped`]).
+    pub fn from_pclip(
+        clip: SkeletalClipAsset,
+        skeleton: Arc<SkeletonAsset>,
+        mode: PropertyPlaybackMode,
+    ) -> Result<Self, AnimationRetargetError> {
+        let count = clip.joint_count();
+        let mapping: Vec<usize> = (0..count).collect();
+        Self::from_pclip_mapped(clip, skeleton, mode, &mapping)
+    }
+
+    /// Binds a validated `prepose` `PCLIP` clip where track `t` drives palette joint `track_to_joint[t]`.
+    pub fn from_pclip_mapped(
+        clip: SkeletalClipAsset,
+        skeleton: Arc<SkeletonAsset>,
+        mode: PropertyPlaybackMode,
+        track_to_joint: &[usize],
+    ) -> Result<Self, AnimationRetargetError> {
+        let rest = skeleton_bind_pose(&skeleton, "clip source")?;
+        if track_to_joint.len() != clip.joint_count() {
+            return Err(AnimationRetargetError::PreposeClip(format!(
+                "track_to_joint length {} != clip joint count {}",
+                track_to_joint.len(),
+                clip.joint_count()
+            )));
+        }
+        let mut joint_to_track = vec![None; rest.len()];
+        for (track, &joint) in track_to_joint.iter().enumerate() {
+            if joint >= rest.len() {
+                return Err(AnimationRetargetError::ClipJointOutOfBounds(joint));
+            }
+            if joint_to_track[joint].replace(track).is_some() {
+                return Err(AnimationRetargetError::DuplicateClipJoint(joint));
+            }
+        }
+        Ok(Self {
+            source: ClipSource::Prepose {
+                clip,
+                mode,
+                joint_to_track,
+            },
+            skeleton,
+            rest,
         })
     }
 
@@ -72,54 +134,131 @@ impl SkeletalAnimationClip {
         &self.skeleton
     }
 
+    /// Returns the underlying NPAN property clip when backed by `PropertyAnimationClip`.
     #[must_use]
-    pub const fn clip(&self) -> &PropertyAnimationClip {
-        &self.clip
+    pub const fn property_clip(&self) -> Option<&PropertyAnimationClip> {
+        match &self.source {
+            ClipSource::Property { clip, .. } => Some(clip),
+            ClipSource::Prepose { .. } => None,
+        }
     }
 
-    pub(super) fn encode_fixed(&self, out: &mut nara_app::FixedBytes<'_>) {
-        out.encoded_bytes(self.clip.encode_cooked());
-        out.len_prefix(self.skeleton.joints().len());
-        for (joint, bind) in self.skeleton.joints().iter().zip(&self.rest) {
-            out.text(&joint.name);
-            out.option(joint.parent, |out, parent| out.u64(parent.into()));
-            out.floats(joint.local_transform.to_cols_array());
-            out.floats(joint.inverse_bind.to_cols_array());
-            out.floats(bind.translation.to_array());
-            out.floats(bind.rotation.to_array());
-            out.floats(bind.scale.to_array());
+    /// Returns the underlying `prepose` `PCLIP` asset when backed by a compressed skeletal clip.
+    #[must_use]
+    pub const fn skeletal_clip(&self) -> Option<&SkeletalClipAsset> {
+        match &self.source {
+            ClipSource::Prepose { clip, .. } => Some(clip),
+            ClipSource::Property { .. } => None,
         }
-        out.len_prefix(self.tracks.len());
-        for (&joint, tracks) in &self.tracks {
-            out.len_prefix(joint);
-            out.len_prefix(tracks.len());
-            for &(index, field) in tracks {
-                out.len_prefix(index);
-                let axis = match field {
-                    JointField::Translation(axis) => {
-                        out.tag(0);
-                        axis
-                    }
-                    JointField::Rotation(axis) => {
-                        out.tag(1);
-                        axis
-                    }
-                };
-                out.option(axis, |out, axis| out.len_prefix(axis));
+    }
+
+    /// Total authored clip duration.
+    #[must_use]
+    pub fn duration(&self) -> Duration {
+        match &self.source {
+            ClipSource::Property { clip, .. } => clip.duration(),
+            ClipSource::Prepose { clip, .. } => {
+                Duration::try_from_secs_f64(clip.duration_secs_f64().max(0.0))
+                    .unwrap_or(Duration::ZERO)
             }
         }
     }
 
-    /// Samples one joint at a clip-relative time in `0..=clip.duration()`.
+    /// Playback mode used by `AnimationRetargetSource::PlayingClip`.
+    #[must_use]
+    pub fn playback_mode(&self) -> PropertyPlaybackMode {
+        match &self.source {
+            ClipSource::Property { clip, .. } => clip.mode(),
+            ClipSource::Prepose { mode, .. } => *mode,
+        }
+    }
+
+    /// Wraps or clamps `elapsed` according to this clip's playback mode and duration.
+    #[must_use]
+    pub fn sample_time(&self, elapsed: Duration) -> Duration {
+        match &self.source {
+            ClipSource::Property { clip, .. } => clip.sample_time(elapsed),
+            ClipSource::Prepose { mode, .. } => sample_time(elapsed, self.duration(), *mode),
+        }
+    }
+
+    pub(super) fn encode_fixed(&self, out: &mut nara_app::FixedBytes<'_>) {
+        match &self.source {
+            ClipSource::Property { clip, tracks } => {
+                out.tag(0);
+                out.encoded_bytes(clip.encode_cooked());
+                encode_skeleton_and_rest(&self.skeleton, &self.rest, out);
+                out.len_prefix(tracks.len());
+                for (&joint, joint_tracks) in tracks {
+                    out.len_prefix(joint);
+                    out.len_prefix(joint_tracks.len());
+                    for &(index, field) in joint_tracks {
+                        out.len_prefix(index);
+                        let axis = match field {
+                            JointField::Translation(axis) => {
+                                out.tag(0);
+                                axis
+                            }
+                            JointField::Rotation(axis) => {
+                                out.tag(1);
+                                axis
+                            }
+                        };
+                        out.option(axis, |out, axis| out.len_prefix(axis));
+                    }
+                }
+            }
+            ClipSource::Prepose {
+                clip,
+                mode,
+                joint_to_track,
+            } => {
+                out.tag(1);
+                out.bytes(clip.as_bytes());
+                out.tag(*mode as u8);
+                encode_skeleton_and_rest(&self.skeleton, &self.rest, out);
+                out.len_prefix(joint_to_track.len());
+                for &track in joint_to_track {
+                    out.option(track, |out, t| out.len_prefix(t));
+                }
+            }
+        }
+    }
+
+    /// Samples one joint at a clip-relative time in `0..=self.duration()`.
     #[must_use]
     pub fn sample_joint(&self, joint: usize, time: Duration) -> Option<Transform> {
         let mut local = *self.rest.get(joint)?;
-        let time = time.min(self.clip.duration());
-        if let Some(tracks) = self.tracks.get(&joint) {
-            for &(index, field) in tracks {
-                let value = self.clip.tracks()[index].sample(time);
-                if !field.write(&mut local, value.as_ref()) {
-                    return None;
+        let time = time.min(self.duration());
+        match &self.source {
+            ClipSource::Property { clip, tracks } => {
+                if let Some(tracks) = tracks.get(&joint) {
+                    for &(index, field) in tracks {
+                        let value = clip.tracks()[index].sample(time);
+                        if !field.write(&mut local, value.as_ref()) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            ClipSource::Prepose {
+                clip,
+                joint_to_track,
+                ..
+            } => {
+                if let Some(track) = joint_to_track.get(joint).copied().flatten() {
+                    let view = clip.view();
+                    let sample_t =
+                        prepose::sample_time_from_seconds_f64(view.header(), time.as_secs_f64())
+                            .ok()?;
+                    let sampled = view
+                        .sample_joint(
+                            sample_t,
+                            track,
+                            Some(crate::skeletal_clip::nara_to_prepose_transform(local)),
+                        )
+                        .ok()?;
+                    local = prepose_to_nara_transform(sampled);
                 }
             }
         }
@@ -128,6 +267,23 @@ impl SkeletalAnimationClip {
         }
         local.rotation = local.orientation();
         Some(local)
+    }
+}
+
+fn encode_skeleton_and_rest(
+    skeleton: &SkeletonAsset,
+    rest: &[Transform],
+    out: &mut nara_app::FixedBytes<'_>,
+) {
+    out.len_prefix(skeleton.joints().len());
+    for (joint, bind) in skeleton.joints().iter().zip(rest) {
+        out.text(&joint.name);
+        out.option(joint.parent, |out, parent| out.u64(parent.into()));
+        out.floats(joint.local_transform.to_cols_array());
+        out.floats(joint.inverse_bind.to_cols_array());
+        out.floats(bind.translation.to_array());
+        out.floats(bind.rotation.to_array());
+        out.floats(bind.scale.to_array());
     }
 }
 

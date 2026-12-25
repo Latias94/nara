@@ -345,7 +345,7 @@ impl<'a> JobInput<'a> {
                 let clip = world
                     .resource::<Assets<SkeletalAnimationClip>>()
                     .get(clip)?;
-                SourcePose::Clip(clip, clip.clip().sample_time(elapsed))
+                SourcePose::Clip(clip, clip.sample_time(elapsed))
             }
         };
         let target = Rig::resolve(world, rigs, target_entity)?;

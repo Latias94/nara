@@ -10,15 +10,15 @@ impl Evaluation<'_, '_> {
                 Node::Layer { base, .. } => slot = *base,
                 Node::Machine(machine) => {
                     // Sampling still owns the request and commits it with the pose.
-                    let current = if let Some(&(_, target, _)) = self.scratch.navigation.get(&slot)
-                    {
-                        target
-                    } else {
-                        match &self.scratch.nodes[slot] {
-                            NodeState::Machine(state) => state.current,
-                            _ => machine.initial,
-                        }
-                    };
+                    let current =
+                        if let Some(&(_, target, _, _)) = self.scratch.navigation.get(&slot) {
+                            target
+                        } else {
+                            match &self.scratch.nodes[slot] {
+                                NodeState::Machine(state) => state.current,
+                                _ => machine.initial,
+                            }
+                        };
                     slot = machine.states[current].node;
                 }
                 _ => return slot,
@@ -29,13 +29,25 @@ impl Evaluation<'_, '_> {
     pub(super) fn cycle_duration(&mut self, slot: usize) -> Result<Option<Duration>, EvalError> {
         match &self.data.nodes[slot].kind {
             Node::Clip(node) => {
+                #[cfg(feature = "skeletal-3d")]
+                if let crate::graph::loader::ClipLink::Skeletal(handle) = node.clip {
+                    let clip = self.skeletal_clip(handle)?;
+                    let default_mode = if clip.is_looping() {
+                        PropertyPlaybackMode::Loop
+                    } else {
+                        PropertyPlaybackMode::Once
+                    };
+                    let mode = node.mode.unwrap_or(default_mode);
+                    let length = duration_cycle_length(clip.duration(), mode);
+                    return Ok(finite_period(length, node.speed));
+                }
                 let (_, clip) = self.clip(node.clip)?;
                 let length = cycle_length(clip, node.mode.unwrap_or(clip.mode()));
                 Ok(finite_period(length, node.speed))
             }
             Node::Blend1D { time_sync, .. } | Node::Blend2D { time_sync, .. } => {
                 let weights = self.blend_weights(slot);
-                if *time_sync == BlendTimeSync::Phase {
+                if *time_sync == BlendTimeSync::Phase || self.slot_sync_group(slot).is_some() {
                     return self.weighted_period(&weights);
                 }
                 let mut duration = Duration::ZERO;
@@ -75,7 +87,11 @@ impl Evaluation<'_, '_> {
 }
 
 pub(super) fn cycle_length(clip: &PropertyAnimationClip, mode: PropertyPlaybackMode) -> f64 {
-    let duration = clip.duration().as_secs_f64();
+    duration_cycle_length(clip.duration(), mode)
+}
+
+pub(super) fn duration_cycle_length(duration: Duration, mode: PropertyPlaybackMode) -> f64 {
+    let duration = duration.as_secs_f64();
     if mode == PropertyPlaybackMode::PingPong {
         2.0 * duration
     } else {

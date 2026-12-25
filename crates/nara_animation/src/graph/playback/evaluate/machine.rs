@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use super::{Evaluation, Influence, Span};
 use crate::graph::{
-    AnimParam, AnimationGraphError, AnimationStateEventKind, BlendTimeSync, TransitionSource,
+    AnimParam, AnimationGraphError, AnimationStateEventKind, BlendTimeSync, SyncGroupRole,
+    TransitionBlendMode, TransitionSource,
     definition::{Condition, Machine, Transition},
     loader::RuntimeNode as Node,
     playback::{EvalError, Fade, MachineState, NodeState},
@@ -36,26 +37,46 @@ impl<'a> Evaluation<'a, '_> {
         let mut remaining = span;
         let mut allow_immediate =
             !std::mem::replace(&mut self.scratch.visited_machines[slot], true);
-        let mut requested = self
-            .scratch
-            .navigation
-            .remove(&slot)
-            .and_then(|(id, to, duration)| {
+        let mut requested = self.scratch.navigation.remove(&slot).and_then(
+            |(id, to, duration, inertialize_halflife)| {
                 self.scratch.resolved_requests.push(id);
-                (to != state.current).then_some((Duration::ZERO, to, duration, &[][..]))
-            });
+                (to != state.current).then_some((
+                    Duration::ZERO,
+                    to,
+                    duration,
+                    inertialize_halflife,
+                    &[][..],
+                ))
+            },
+        );
         loop {
             let next = match requested.take() {
                 Some(request) => Some(request),
                 None => self
                     .transition(slot, machine, &state, remaining.len(), allow_immediate)?
                     .map(|(delay, rule)| {
-                        (delay, rule.to, rule.crossfade, rule.conditions.as_slice())
+                        (
+                            delay,
+                            rule.to,
+                            rule.crossfade,
+                            None,
+                            rule.conditions.as_slice(),
+                        )
                     }),
             };
-            let Some((delay, to, crossfade, conditions)) = next else {
+            let Some((delay, to, mut crossfade, inertialize_halflife, conditions)) = next else {
                 break;
             };
+            let cut_halflife = inertialize_halflife.or_else(|| match self.transition_blend_mode {
+                TransitionBlendMode::Inertialize { halflife_secs } if !crossfade.is_zero() => {
+                    Some(halflife_secs)
+                }
+                _ => None,
+            });
+            if let Some(halflife) = cut_halflife {
+                self.scratch.inertialize_cut = Some(halflife);
+                crossfade = Duration::ZERO;
+            }
             allow_immediate = false;
             if self.transitions_left == 0 {
                 return Err(AnimationGraphError::TransitionLimit.into());
@@ -189,6 +210,47 @@ impl<'a> Evaluation<'a, '_> {
         let mut inputs = self.scratch.poses.take_inputs();
         let missing_destination =
             (!fade.sources.iter().any(|&(index, _)| index == current)).then_some((current, 0.0));
+        // Pre-advance named sync groups using the highest-priority (explicit Leader or
+        // dominant Auto) crossfade participant so all members lock to the exact same phase
+        // without altering the deterministic crossfade blend order below.
+        let mut group_leaders: std::collections::BTreeMap<
+            String,
+            (u8, f64, usize, crate::graph::SyncGroupBinding),
+        > = std::collections::BTreeMap::new();
+        for (index, from) in fade.sources.iter().copied().chain(missing_destination) {
+            let clock_slot = self.clock_node(machine.states[index].node);
+            if let Some(binding) = self.slot_sync_group(clock_slot).cloned() {
+                let influence = Influence::Crossfade {
+                    span_start: span.start,
+                    elapsed: fade.elapsed,
+                    duration: fade.duration,
+                    from,
+                    to: if index == current { 1.0 } else { 0.0 },
+                };
+                let avg_weight = (influence.at(span.start) + influence.at(fade_end)) * 0.5;
+                let priority = match binding.role {
+                    SyncGroupRole::Leader => 2,
+                    SyncGroupRole::Auto => 1,
+                    SyncGroupRole::Follower => 0,
+                };
+                let replace = match group_leaders.get(&binding.group) {
+                    None => true,
+                    Some(&(prev_prio, prev_w, _, _)) => {
+                        priority > prev_prio || (priority == prev_prio && avg_weight > prev_w)
+                    }
+                };
+                if replace {
+                    group_leaders.insert(
+                        binding.group.clone(),
+                        (priority, avg_weight, clock_slot, binding),
+                    );
+                }
+            }
+        }
+        for (_, (_, _, clock_slot, binding)) in group_leaders {
+            let own_period = self.cycle_duration(clock_slot)?;
+            let _ = self.resolve_sync_group_step(&binding, own_period, shared);
+        }
         for (index, from) in fade.sources.iter().copied().chain(missing_destination) {
             let influence = Influence::Crossfade {
                 span_start: span.start,
@@ -280,7 +342,7 @@ impl<'a> Evaluation<'a, '_> {
                 time_sync: BlendTimeSync::Phase,
                 ..
             }
-        );
+        ) || self.slot_sync_group(state_node).is_some();
         for rule in &machine.transitions {
             let from_current = match rule.from {
                 TransitionSource::Any => rule.to != state.current,

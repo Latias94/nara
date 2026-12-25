@@ -19,6 +19,8 @@ mod chain_pose;
 mod material_animation;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
 mod pose_ik;
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+mod prepose_afterpose;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 mod property_animation_clip;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]

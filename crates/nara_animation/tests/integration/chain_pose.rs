@@ -681,6 +681,9 @@ fn springs_push_out_of_shapes_at_exact_overlap_and_publish_sockets_afterwards() 
                 + match shape {
                     SpringCollider3d::Sphere { .. } => Vec3::ZERO,
                     SpringCollider3d::Capsule { .. } => Vec3::Y * tip.y.clamp(-0.5, 0.5),
+                    SpringCollider3d::InsideSphere { .. }
+                    | SpringCollider3d::InsideCapsule { .. }
+                    | SpringCollider3d::Plane { .. } => unreachable!(),
                 };
             assert!(tip.distance(center) >= 0.39999, "{shape:?}: {tip:?}");
             assert!((tip.length() - 1.0).abs() < 1e-5);
