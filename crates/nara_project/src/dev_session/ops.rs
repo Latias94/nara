@@ -58,6 +58,7 @@ struct StoredReport {
     revision: String,
     total_bytes: usize,
     payload: Vec<u8>,
+    from_op: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,7 +175,7 @@ impl BackgroundOpManager {
                     Err(val) => (false, val),
                 };
                 let revision = manager.next_revision();
-                let report_id = manager.store_report(&payload, &revision);
+                let report_id = manager.store_report_with_origin(&payload, &revision, true);
                 let report_unavailable_reason = report_id
                     .is_none()
                     .then(|| "report exceeded 8 MiB storage limit".to_owned());
@@ -274,6 +275,15 @@ impl BackgroundOpManager {
 
     /// Persists an immutable JSON report snapshot for revision-pinned paginated reads.
     pub fn store_report(&self, value: &Value, revision: impl Into<String>) -> Option<String> {
+        self.store_report_with_origin(value, revision, false)
+    }
+
+    fn store_report_with_origin(
+        &self,
+        value: &Value,
+        revision: impl Into<String>,
+        from_op: bool,
+    ) -> Option<String> {
         let encoded = serde_json::to_vec(value).ok()?;
         if encoded.len() > MAX_SINGLE_REPORT_BYTES {
             return None;
@@ -287,6 +297,7 @@ impl BackgroundOpManager {
                 revision: revision.into(),
                 total_bytes: encoded.len(),
                 payload: encoded,
+                from_op,
             },
         );
         state.report_order.push_back(report_id.clone());
@@ -381,13 +392,17 @@ fn evict_old_reports(state: &mut ManagerState) {
             .values()
             .filter_map(|entry| entry.status.report_id.as_deref())
             .collect();
-        // Never evict the freshly inserted report at the back of the queue.
+        // Evict orphaned reports from already-evicted ops first; otherwise fall back to FIFO
+        // so fresh standalone reports are never starved by retained op history.
         let candidates = state.report_order.len().saturating_sub(1);
         let victim_pos = state
             .report_order
             .iter()
             .take(candidates)
-            .position(|id| !pinned.contains(id.as_str()))
+            .position(|id| {
+                !pinned.contains(id.as_str())
+                    && state.reports.get(id).is_some_and(|report| report.from_op)
+            })
             .unwrap_or(0);
         if let Some(oldest) = state.report_order.remove(victim_pos) {
             state.reports.remove(&oldest);

@@ -3700,27 +3700,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nara_dev_session"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "nara_app",
- "nara_asset_authoring",
- "nara_asset_core",
- "nara_cook",
- "nara_core",
- "nara_dev_protocol",
- "nara_dev_runtime",
- "nara_ecs",
- "nara_input",
- "serde",
- "serde_json",
- "syn 2.0.119",
- "tempfile",
- "thiserror 2.0.24",
-]
-
-[[package]]
 name = "nara_ecs"
 version = "0.1.0"
 dependencies = [
@@ -3757,12 +3736,10 @@ dependencies = [
  "fret-wgpu",
  "nara_asset",
  "nara_core",
+ "nara_dev_protocol",
  "nara_ecs",
  "nara_editor_core",
  "nara_editor_gizmo",
- "nara_editor_ipc",
- "nara_editor_play",
- "nara_editor_viewport",
  "nara_editor_viewport_wgpu",
  "nara_import_baozi",
  "nara_project",
@@ -3774,34 +3751,25 @@ dependencies = [
  "nara_render_host",
  "nara_scene",
  "nara_sprite_anim",
+ "serde",
  "tempfile",
  "uuid",
  "wgpu",
 ]
 
 [[package]]
-name = "nara_editor_animation"
-version = "0.1.0"
-dependencies = [
- "dopesheet",
- "nara_animation",
- "nara_asset",
- "nara_core",
- "nara_sprite_anim",
- "tempfile",
- "thiserror 2.0.24",
-]
-
-[[package]]
 name = "nara_editor_core"
 version = "0.1.0"
 dependencies = [
+ "dopesheet",
+ "libc",
  "nara_animation",
+ "nara_app",
  "nara_asset",
+ "nara_cook",
  "nara_core",
- "nara_editor_animation",
+ "nara_dev_protocol",
  "nara_manifest",
- "nara_project",
  "nara_reflect",
  "nara_render_data",
  "nara_scene",
@@ -3810,6 +3778,7 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.24",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3829,57 +3798,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nara_editor_ipc"
-version = "0.1.0"
-dependencies = [
- "nara_core",
- "nara_dev_protocol",
- "nara_editor_core",
- "nara_editor_play",
- "nara_editor_viewport",
- "nara_project",
- "nara_reflect",
- "nara_scene",
- "ron",
- "serde",
- "tempfile",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "nara_editor_play"
-version = "0.1.0"
-dependencies = [
- "nara_app",
- "nara_asset",
- "nara_core",
- "nara_dev_protocol",
- "nara_editor_core",
- "nara_project",
- "nara_reflect",
- "nara_scene",
- "ron",
- "serde",
- "tempfile",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "nara_editor_viewport"
-version = "0.1.0"
-dependencies = [
- "nara_asset",
- "nara_core",
- "nara_dev_protocol",
- "nara_editor_core",
- "nara_reflect",
- "nara_render_data",
- "nara_scene",
- "tempfile",
- "thiserror 2.0.24",
-]
-
-[[package]]
 name = "nara_editor_viewport_wgpu"
 version = "0.1.0"
 dependencies = [
@@ -3893,7 +3811,6 @@ dependencies = [
  "nara_ecs",
  "nara_editor_core",
  "nara_editor_gizmo",
- "nara_editor_viewport",
  "nara_import_baozi",
  "nara_manifest",
  "nara_physics",
@@ -3946,23 +3863,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nara_gpu_driven_3d"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "naga",
- "nara_asset",
- "nara_core",
- "nara_ecs",
- "nara_pbr_shader",
- "nara_render_core",
- "nara_render_settings",
- "nara_scene",
- "nara_shader_build",
- "wgpu",
-]
-
-[[package]]
 name = "nara_gridmap_3d"
 version = "0.1.0"
 dependencies = [
@@ -3976,25 +3876,6 @@ dependencies = [
  "nara_scene",
  "serde",
  "thiserror 2.0.24",
-]
-
-[[package]]
-name = "nara_ibl_3d"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "bytemuck",
- "naga",
- "nara_asset",
- "nara_core",
- "nara_ecs",
- "nara_pbr_shader",
- "nara_render_core",
- "nara_render_data",
- "nara_render_shaders",
- "nara_shader_build",
- "thiserror 2.0.24",
- "wgpu",
 ]
 
 [[package]]
@@ -4252,11 +4133,13 @@ dependencies = [
  "libc",
  "nara_app",
  "nara_asset",
+ "nara_asset_authoring",
+ "nara_asset_core",
  "nara_bake_lighting",
  "nara_cook",
  "nara_core",
  "nara_dev_protocol",
- "nara_dev_session",
+ "nara_dev_runtime",
  "nara_ecs",
  "nara_import_baozi",
  "nara_input",
@@ -4271,10 +4154,10 @@ dependencies = [
  "nara_scene",
  "serde",
  "serde_json",
+ "syn 2.0.119",
  "tempfile",
  "thiserror 2.0.24",
  "toml",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4356,19 +4239,16 @@ dependencies = [
  "nara_camera_rig",
  "nara_core",
  "nara_ecs",
- "nara_gpu_driven_3d",
- "nara_ibl_3d",
  "nara_input",
  "nara_pbr_shader",
  "nara_physics3d",
  "nara_picking",
  "nara_post_process",
  "nara_post_process_3d",
- "nara_render_3d_extract",
- "nara_render_3d_passes",
  "nara_render_core",
  "nara_render_data",
  "nara_render_host",
+ "nara_render_settings",
  "nara_render_shaders",
  "nara_scene",
  "nara_shader_build",
@@ -4377,53 +4257,6 @@ dependencies = [
  "thiserror 2.0.24",
  "wasm-bindgen",
  "wesl",
- "wgpu",
-]
-
-[[package]]
-name = "nara_render_3d_extract"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "bytemuck",
- "naga",
- "nara_animation",
- "nara_app",
- "nara_asset",
- "nara_core",
- "nara_ecs",
- "nara_gpu_driven_3d",
- "nara_ibl_3d",
- "nara_pbr_shader",
- "nara_render_core",
- "nara_render_data",
- "nara_scene",
- "nara_window",
- "thiserror 2.0.24",
- "wgpu",
-]
-
-[[package]]
-name = "nara_render_3d_passes"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "bytemuck",
- "naga",
- "nara_animation",
- "nara_app",
- "nara_asset",
- "nara_core",
- "nara_ecs",
- "nara_ibl_3d",
- "nara_pbr_shader",
- "nara_render_3d_extract",
- "nara_render_core",
- "nara_render_data",
- "nara_render_host",
- "nara_render_shaders",
- "nara_scene",
- "nara_shader_build",
  "wgpu",
 ]
 
@@ -4667,7 +4500,6 @@ version = "0.1.0"
 dependencies = [
  "nara_cook",
  "nara_editor_core",
- "nara_editor_play",
  "nara_manifest",
  "nara_ui",
 ]

@@ -20,15 +20,14 @@ use serde::{Serialize, de::DeserializeOwned};
 pub use nara_input::replay::{ReplayTolerancePolicy, ReplayVerification};
 
 use super::Recording;
-use crate::play::{BuildEvent, BuildRequest, OutputLine, ProjectTrust, build_interruptible};
 use crate::workflow::{
     CargoPackage,
     diagnostics::{Diagnostic, DiagnosticSeverity, collect_build_diagnostics, diagnostics_ok},
 };
 
 use nara_cook::{
-    cargo::program_path,
-    process::{ToolWaitError, run_tool_with_env},
+    cargo::{BuildEvent, BuildRequest, build_interruptible, program_path},
+    process::{OutputLine, ProjectTrust, ToolWaitError, run_tool_with_env},
 };
 
 /// Node.js runner shared by trusted replay execution and baseline recording.

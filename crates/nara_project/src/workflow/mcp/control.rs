@@ -19,12 +19,13 @@ use super::{
     Session, TOOL_TIMEOUT, Tool, ToolControl, record_outcome, rpc,
     tools::{self, ToolOutput, with_args},
 };
-use crate::{
-    play::{BuildRequest, ProjectTrust, build_interruptible},
-    workflow::{
-        CargoPackage, DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec,
-        events::DEFAULT_EVENT_SPOOL_CAPACITY, ops::BackgroundOpStatus,
-    },
+use crate::workflow::{
+    CargoPackage, DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec,
+    events::DEFAULT_EVENT_SPOOL_CAPACITY, ops::BackgroundOpStatus,
+};
+use nara_cook::{
+    cargo::{BuildRequest, build_interruptible},
+    process::ProjectTrust,
 };
 
 #[derive(Default)]

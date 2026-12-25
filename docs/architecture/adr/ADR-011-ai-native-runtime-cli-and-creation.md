@@ -13,11 +13,11 @@ HD-2D, and 3D games—without leaking development tooling into shipping profiles
 ## Decision
 
 ### 1. Acyclic Dev Crate Split & Shipping Purity
-- Add `nara_dev_session` (native-only optional dependency of `nara_project` under `workflow`,
-  keeping required workspace DAG depth `<= 7`), `nara_dev_runtime` (winit/wgpu-free NDC1 host &
-  subsystem provider traits), `nara_dev_capture` (actual-game & offline AOV/SoM/contact-sheet
-  capture depending on owning renderers, never root `nara`), `nara_texture_gen`, and
-  `nara_geometry_gen` (both pure-CPU crates over `nara_asset_formats`).
+- Keep `nara_project::dev_session` native-only under `workflow` (keeping required workspace DAG
+  depth `<= 7`), alongside `nara_dev_runtime` (winit/wgpu-free NDC1 host & subsystem provider
+  traits), `nara_dev_capture` (actual-game & offline AOV/SoM/contact-sheet capture depending on
+  owning renderers, never root `nara`), `nara_texture_gen`, and `nara_geometry_gen` (both pure-CPU
+  crates over `nara_asset_formats`).
 - Keep `nara_dev_*`, `nara_project`, `nara_editor*`, `nara_asset_authoring`, `nara_ui/ui-inspect`,
   probe workers, contract generators, and authoring JPEG/WebP/HDR/EXR decoders strictly out of
   `headless`, `2d`, `3d`, `full-2d`, `full-3d` (native & Wasm), starters, and shipping reference
@@ -31,7 +31,7 @@ HD-2D, and 3D games—without leaking development tooling into shipping profiles
   default, and `SupervisedOffscreenRunner` over `RenderFramePacket::with_image_target()`, enabling
   full `ScreenOverlay` Fret HUD presentation and synthetic pointer/keyboard/semantic UI input.
 - Split readiness into `simulation_ready`, `content_ready`, and `first_output_ready`. Keep NDC1
-  strictly 1:1 with its supervisor (`nara_dev_session` or `nara_editor`) with one revocable
+  strictly 1:1 with its supervisor (`nara_project::dev_session` or `nara_editor_core`) with one revocable
   exclusive mutation lease and non-blocking paused maintenance pumping.
 
 ### 3. Fearless 12-Verb CLI, Cargo/Clippy Diagnostics & 14-Tool MCP (`< 8 KiB`)

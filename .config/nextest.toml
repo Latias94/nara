@@ -19,7 +19,7 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 
 # Leave headroom for child process startup and handshake deadlines on Windows.
 [[profile.default.overrides]]
-filter = '(package(nara_project) & test(project_tools::)) | (package(nara_project) & test(external_tools::)) | binary_id(=nara_dev_session::subprocess) | binary_id(=nara_cli::integration)'
+filter = '(package(nara_project) & test(project_tools::)) | (package(nara_project) & test(external_tools::)) | binary_id(=nara_project::subprocess) | binary_id(=nara_cli::integration)'
 test-group = "subprocess-tools"
 
 # nextest has no ignored() predicate. Match GPU-only modules or test names in mixed modules.
@@ -36,7 +36,6 @@ filter = '''
   | (binary_id(=nara_editor_viewport_wgpu::integration) & test(=scene::sprite3d::sprite3d_vulkan_frames_and_selection_border))
   | (binary_id(=nara_gi_3d) & test(/^(ddgi::probe_history|ddgi::resources::tests|sscs)::/))
   | binary_id(=nara_gi_3d::gpu)
-  | (binary_id(=nara_ibl_3d) & test(/^cache::tests::(charlie_sheen_|ibl_retries_)/))
   | (binary_id(=nara_post_process) & test(=custom::tests::failed_plans_age_without_recording_and_have_a_hard_capacity))
   | (binary_id(=nara_post_process::integration) & test(/^(renderer::post_process::after_bloom|renderer::post_process::chain|renderer::post_process::view_scope)::/))
   | (binary_id(=nara_post_process::integration) & test(/^renderer::post_process::(camera_components_|hdr_tone_|mip_bloom_|post_process_pixels_|post_process_preserves_|vignette_bounds_|vignette_transition_)/))
@@ -55,10 +54,12 @@ filter = '''
   | (binary_id(=nara_render_2d::integration) & test(/^multimesh_and_canvas_group::(a_disabled_|back_buffer_|canvas_composite_|canvas_opacity_|clip_masks_|downlevel_keeps_|hidden_multimeshes_|multi_mesh_|multimesh_50k_)/))
   | (binary_id(=nara_render_2d::integration) & test(/^multimesh_and_canvas_group::(multimesh_and_|multimesh_disjoint_|multimesh_grid_|multimesh_normals_|nested_canvas_|split_screen_|sprite_mask_|stale_multimesh_)/))
   | (binary_id(=nara_render_2d::integration) & test(/^multimesh_and_canvas_group::(static_multimeshes_|text_and_|throughput_multi_|translucent_render_)/))
-  | (binary_id(=nara_render_3d) & test(/^(gpu::auto_exposure_tests|gpu::clusters::render|gpu::detail_showcase|gpu::extension_render_tests::compute_csm)::/))
+  | (binary_id(=nara_render_3d) & test(/^(gpu::auto_exposure_tests|gpu::bindings::tests|gpu::clusters::render|gpu::detail_showcase|gpu::extension_render_tests::compute_csm)::/))
   | (binary_id(=nara_render_3d) & test(/^(gpu::extension_render_tests::private_audit|gpu::extension_render_tests::private_scale)::/))
-  | (binary_id(=nara_render_3d) & test(/^(gpu::extension_render_tests::scene_color_graph|gpu::extension_render_tests::specialization|gpu::gpu_driven|gpu::ibl_capture_tests)::/))
+  | (binary_id(=nara_render_3d) & test(/^(gpu::extension_render_tests::scene_color_graph|gpu::extension_render_tests::specialization|gpu::gpu_driven::render_tests|gpu::ibl_capture_tests)::/))
   | (binary_id(=nara_render_3d) & test(/^(gpu::ibl_render_tests|gpu::pipeline::groups|gpu::raster::tests|gpu::reflection_tests)::/))
+  | (binary_id(=nara_render_3d) & test(/^gpu::ibl::cache::tests::(charlie_sheen_|ibl_retries_)/))
+  | (binary_id(=nara_render_3d) & test(=gpu::material::tests::scalar_atlas_budget_counts_unique_pending_gpu_products))
   | (binary_id(=nara_render_3d) & test(/^gpu::extension_render_tests::(lod_readback_|target_only_wrapper_)/))
   | (binary_id(=nara_render_3d) & test(/^gpu::extension_render_tests::oit_tests::(oit_graph_|pso_weighted_|weighted_oit_)/))
   | (binary_id(=nara_render_3d) & test(/^gpu::extension_render_tests::pso::(async_prewarm_|exact_prewarm_|expanded_prewarm_|gpu_epoch_|invalid_custom_|invalid_stock_|live_material_|material_shader_|new_live_)/))
@@ -79,8 +80,6 @@ filter = '''
   | (binary_id(=nara_render_3d::integration) & test(=presented_meshes::dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_draws))
   | (binary_id(=nara_render_3d::integration) & test(=procedural_geometry::vulkan_renders_all_procedural_meshes))
   | (binary_id(=nara_render_3d::integration) & test(=standard_material::pbr_sharp_bilinear_preserves_texel_interiors_and_antialiases_boundaries))
-  | (binary_id(=nara_render_3d_passes) & test(/^bindings::tests::/))
-  | (binary_id(=nara_render_3d_passes) & test(=material::tests::scalar_atlas_budget_counts_unique_pending_gpu_products))
   | (binary_id(=nara_render_core) & test(/^(gpu::cache::array::tests::native|gpu::cache::sampler_tests|gpu::frame_buffer|gpu::output|gpu::pass::context)::/))
   | (binary_id(=nara_render_core) & test(/^(gpu::pass::resources::frame_texture_pool_tests|gpu::timing::tests::native)::/))
   | (binary_id(=nara_render_core) & test(/^gpu::cache::image_tests::(abandoned_upload_|bc_mips_|custom_busy_|dynamic_ceiling_|fallback_cache_|fallback_stages_|image_uploads_|pending_uploads_|retain_charges_)/))
@@ -136,7 +135,7 @@ filter = '''
   (binary_id(=nara_cli::integration) & test(/^(workflow_cli::(dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache|locked_export_requires_a_lockfile_and_only_unlocked_creates_it|web_export_rejects_missing_startup_before_publishing)|replay_cli::(trusted_fixture_verifies_and_reports_a_live_tick_three_divergence|trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host))$/))
   | binary_id(=nara_cook::scale_bench)
   | (binary_id(=nara_cook::integration) & test(=baozi_delivery::extended::export_loads_advanced_gltf_products_outside_the_project))
-  | (binary_id(=nara_dev_session::contracts_anti_rot) & test(/^(fret_contract_and_cookbook_snippets_validate|shader_abi_scaffolds_and_beacon_doc_validate_both_inline_and_cook)$/))
+  | (binary_id(=nara_project::contracts_anti_rot) & test(/^(fret_contract_and_cookbook_snippets_validate|shader_abi_scaffolds_and_beacon_doc_validate_both_inline_and_cook)$/))
   | (binary_id(=nara_project::integration) & test(/^generated_play::/))
 '''
 test-group = "heavy-compile"
@@ -150,7 +149,7 @@ default-filter = '''
     (binary_id(=nara_cli::integration) & test(/^(workflow_cli::(dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache|locked_export_requires_a_lockfile_and_only_unlocked_creates_it|web_export_rejects_missing_startup_before_publishing)|replay_cli::(trusted_fixture_verifies_and_reports_a_live_tick_three_divergence|trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host))$/))
     | binary_id(=nara_cook::scale_bench)
     | (binary_id(=nara_cook::integration) & test(=baozi_delivery::extended::export_loads_advanced_gltf_products_outside_the_project))
-    | (binary_id(=nara_dev_session::contracts_anti_rot) & test(/^(fret_contract_and_cookbook_snippets_validate|shader_abi_scaffolds_and_beacon_doc_validate_both_inline_and_cook)$/))
+    | (binary_id(=nara_project::contracts_anti_rot) & test(/^(fret_contract_and_cookbook_snippets_validate|shader_abi_scaffolds_and_beacon_doc_validate_both_inline_and_cook)$/))
     | (binary_id(=nara_project::integration) & test(/^generated_play::/))
   )
 '''
@@ -178,7 +177,6 @@ filter = '''
   | (binary_id(=nara_editor_viewport_wgpu::integration) & test(=scene::sprite3d::sprite3d_vulkan_frames_and_selection_border))
   | (binary_id(=nara_gi_3d) & test(/^(ddgi::probe_history|ddgi::resources::tests|sscs)::/))
   | binary_id(=nara_gi_3d::gpu)
-  | (binary_id(=nara_ibl_3d) & test(/^cache::tests::(charlie_sheen_|ibl_retries_)/))
   | (binary_id(=nara_post_process) & test(=custom::tests::failed_plans_age_without_recording_and_have_a_hard_capacity))
   | (binary_id(=nara_post_process::integration) & test(/^(renderer::post_process::after_bloom|renderer::post_process::chain|renderer::post_process::view_scope)::/))
   | (binary_id(=nara_post_process::integration) & test(/^renderer::post_process::(camera_components_|hdr_tone_|mip_bloom_|post_process_pixels_|post_process_preserves_|vignette_bounds_|vignette_transition_)/))
@@ -197,10 +195,12 @@ filter = '''
   | (binary_id(=nara_render_2d::integration) & test(/^multimesh_and_canvas_group::(a_disabled_|back_buffer_|canvas_composite_|canvas_opacity_|clip_masks_|downlevel_keeps_|hidden_multimeshes_|multi_mesh_|multimesh_50k_)/))
   | (binary_id(=nara_render_2d::integration) & test(/^multimesh_and_canvas_group::(multimesh_and_|multimesh_disjoint_|multimesh_grid_|multimesh_normals_|nested_canvas_|split_screen_|sprite_mask_|stale_multimesh_)/))
   | (binary_id(=nara_render_2d::integration) & test(/^multimesh_and_canvas_group::(static_multimeshes_|text_and_|throughput_multi_|translucent_render_)/))
-  | (binary_id(=nara_render_3d) & test(/^(gpu::auto_exposure_tests|gpu::clusters::render|gpu::detail_showcase|gpu::extension_render_tests::compute_csm)::/))
+  | (binary_id(=nara_render_3d) & test(/^(gpu::auto_exposure_tests|gpu::bindings::tests|gpu::clusters::render|gpu::detail_showcase|gpu::extension_render_tests::compute_csm)::/))
   | (binary_id(=nara_render_3d) & test(/^(gpu::extension_render_tests::private_audit|gpu::extension_render_tests::private_scale)::/))
-  | (binary_id(=nara_render_3d) & test(/^(gpu::extension_render_tests::scene_color_graph|gpu::extension_render_tests::specialization|gpu::gpu_driven|gpu::ibl_capture_tests)::/))
+  | (binary_id(=nara_render_3d) & test(/^(gpu::extension_render_tests::scene_color_graph|gpu::extension_render_tests::specialization|gpu::gpu_driven::render_tests|gpu::ibl_capture_tests)::/))
   | (binary_id(=nara_render_3d) & test(/^(gpu::ibl_render_tests|gpu::pipeline::groups|gpu::raster::tests|gpu::reflection_tests)::/))
+  | (binary_id(=nara_render_3d) & test(/^gpu::ibl::cache::tests::(charlie_sheen_|ibl_retries_)/))
+  | (binary_id(=nara_render_3d) & test(=gpu::material::tests::scalar_atlas_budget_counts_unique_pending_gpu_products))
   | (binary_id(=nara_render_3d) & test(/^gpu::extension_render_tests::(lod_readback_|target_only_wrapper_)/))
   | (binary_id(=nara_render_3d) & test(/^gpu::extension_render_tests::oit_tests::(oit_graph_|pso_weighted_|weighted_oit_)/))
   | (binary_id(=nara_render_3d) & test(/^gpu::extension_render_tests::pso::(async_prewarm_|exact_prewarm_|expanded_prewarm_|gpu_epoch_|invalid_custom_|invalid_stock_|live_material_|material_shader_|new_live_)/))
@@ -221,8 +221,6 @@ filter = '''
   | (binary_id(=nara_render_3d::integration) & test(=presented_meshes::dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_draws))
   | (binary_id(=nara_render_3d::integration) & test(=procedural_geometry::vulkan_renders_all_procedural_meshes))
   | (binary_id(=nara_render_3d::integration) & test(=standard_material::pbr_sharp_bilinear_preserves_texel_interiors_and_antialiases_boundaries))
-  | (binary_id(=nara_render_3d_passes) & test(/^bindings::tests::/))
-  | (binary_id(=nara_render_3d_passes) & test(=material::tests::scalar_atlas_budget_counts_unique_pending_gpu_products))
   | (binary_id(=nara_render_core) & test(/^(gpu::cache::array::tests::native|gpu::cache::sampler_tests|gpu::frame_buffer|gpu::output|gpu::pass::context)::/))
   | (binary_id(=nara_render_core) & test(/^(gpu::pass::resources::frame_texture_pool_tests|gpu::timing::tests::native)::/))
   | (binary_id(=nara_render_core) & test(/^gpu::cache::image_tests::(abandoned_upload_|bc_mips_|custom_busy_|dynamic_ceiling_|fallback_cache_|fallback_stages_|image_uploads_|pending_uploads_|retain_charges_)/))

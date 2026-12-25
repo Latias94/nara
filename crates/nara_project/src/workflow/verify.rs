@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 pub use budget::{BudgetCheck, BudgetOptions, BudgetReport, BudgetSnapshot, BudgetValue};
 pub use perf::{PerfBudgets, PerfReport};
 
-use crate::play::{BuildEvent, OutputLine, ProjectTrust};
+use nara_cook::{
+    cargo::BuildEvent,
+    process::{OutputLine, ProjectTrust},
+};
 
 use super::{
     ProjectCheckError,

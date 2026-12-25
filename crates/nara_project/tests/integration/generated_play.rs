@@ -50,7 +50,7 @@ fn two_d_starter_preview_keeps_the_development_graph_2d() -> Result<(), Box<dyn 
         "rerecast",
         "nara_pbr_shader",
         "nara_bake_lighting",
-        "nara_editor_ipc",
+        "nara_editor_core",
         "nara_project",
     ] {
         assert!(

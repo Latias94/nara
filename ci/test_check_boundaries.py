@@ -662,40 +662,39 @@ class SpriteDependencyTests(unittest.TestCase):
 
 class EditorDependencyTests(unittest.TestCase):
     def test_headless_layers_check_all_edges_and_feature_configurations(self):
-        dependencies = {
-            "nara_editor_animation": {"nara_animation", "nara_sprite_anim", "dopesheet"},
-            "nara_editor_core": {"nara_editor_animation"},
-            "nara_editor_viewport": {"nara_editor_animation", "nara_editor_core"},
-            "nara_editor_play": {"nara_editor_animation", "nara_editor_core"},
-            "nara_editor_ipc": {
-                "nara_editor_animation", "nara_editor_core", "nara_editor_play", "nara_editor_viewport",
-            },
-        }
+        normal_deps = {"nara_animation", "nara_sprite_anim", "dopesheet", "nara_dev_protocol"}
+        no_pm_deps = set(normal_deps)
 
         def graph(selector, package, *features, edges):
             self.assertEqual(selector, "-p")
+            self.assertEqual(package, "nara_editor_core")
+            self.assertIn("--all-features", features)
             self.assertIn("--target", features)
             self.assertIn("all", features)
-            if "--no-default-features" in features:
-                return {package}
+            if edges == "no-proc-macro":
+                return no_pm_deps | {package}
             self.assertEqual(edges, "normal,build,dev")
-            self.assertIn("--all-features", features)
-            return dependencies[package] | {package}
+            return normal_deps | {package}
 
         with patch.object(check_boundaries, "packages", side_effect=graph):
             check_boundaries.check_headless_editor_boundaries()
-            for package in dependencies.keys() - {"nara_editor_animation"}:
-                for forbidden in ("wgpu", "winit", "fret-base", "egui", "nara_editor_viewport_wgpu"):
-                    with self.subTest(package=package, forbidden=forbidden):
-                        dependencies[package].add(forbidden)
-                        try:
-                            with self.assertRaisesRegex(SystemExit, f"{package} .* includes forbidden packages: {forbidden}"):
-                                check_boundaries.check_headless_editor_boundaries()
-                        finally:
-                            dependencies[package].remove(forbidden)
+            for forbidden in ("wgpu", "winit", "fret-base", "egui", "nara_editor_viewport_wgpu", "nara_project"):
+                with self.subTest(forbidden=forbidden):
+                    normal_deps.add(forbidden)
+                    try:
+                        with self.assertRaisesRegex(SystemExit, f"nara_editor_core .* includes forbidden packages: {forbidden}"):
+                            check_boundaries.check_headless_editor_boundaries()
+                    finally:
+                        normal_deps.remove(forbidden)
+            no_pm_deps.add("syn")
+            try:
+                with self.assertRaisesRegex(SystemExit, r"nara_editor_core .* includes forbidden packages: syn"):
+                    check_boundaries.check_headless_editor_boundaries()
+            finally:
+                no_pm_deps.remove("syn")
 
     def test_gpu_viewport_rejects_native_shell_and_ui_dependencies(self):
-        graph = {"nara_editor_core", "nara_editor_viewport", "nara_editor_gizmo", "nara_editor_animation", "wgpu"}
+        graph = {"nara_editor_core", "nara_editor_gizmo", "wgpu"}
         for forbidden in ("nara_editor", "fret-wgpu", "winit", "dockspace"):
             with self.subTest(forbidden=forbidden), patch.object(check_boundaries, "packages", return_value=graph | {forbidden}):
                 with self.assertRaisesRegex(SystemExit, f"nara_editor_viewport_wgpu .* includes forbidden packages: {forbidden}"):
@@ -707,11 +706,11 @@ class EditorDependencyTests(unittest.TestCase):
             def load_with_editor(stream):
                 lock = load(stream)
                 if Path(stream.name) == Path(path):
-                    lock["package"].append({"name": "nara_editor_viewport", "version": "0.1.0"})
+                    lock["package"].append({"name": "nara_editor_core", "version": "0.1.0"})
                 return lock
 
             with self.subTest(path=path), patch.object(check_boundaries.tomllib, "load", side_effect=load_with_editor):
-                with self.assertRaisesRegex(SystemExit, rf"{re.escape(path)} resolves editor package nara_editor_viewport"):
+                with self.assertRaisesRegex(SystemExit, rf"{re.escape(path)} resolves editor package nara_editor_core"):
                     check_boundaries.check_locked_versions()
 
 
@@ -1032,9 +1031,9 @@ class WorkspaceDagTests(unittest.TestCase):
 
     def test_dimension_edges_in_both_directions(self):
         for owner, dep in (
-            ("nara_render_2d", "nara_ibl_3d"),
-            ("nara_render_2d", "nara_render_3d_extract"),
-            ("nara_render_3d_passes", "nara_render_2d"),
+            ("nara_render_2d", "nara_render_3d"),
+            ("nara_render_2d", "nara_post_process_3d"),
+            ("nara_render_3d", "nara_render_2d"),
             ("nara_physics3d", "nara_physics2d"),
         ):
             with self.subTest(owner=owner):
@@ -1087,7 +1086,7 @@ class CoreDependencyTests(unittest.TestCase):
 
     def test_rejects_3d_render_extensions_from_2d_profiles(self):
         for profile in ("2d", "full-2d"):
-            for package in ("nara_post_process_3d", "nara_vfx_3d", "nara_render_3d_extract", "nara_render_3d_passes"):
+            for package in ("nara_post_process_3d", "nara_vfx_3d", "nara_gi_3d", "nara_sprite_3d"):
                 with self.subTest(profile=profile, package=package):
                     def graph(*args, edges):
                         if args == ("-p", "nara", "--no-default-features", "--features", profile, "--target", "all"):
@@ -1137,7 +1136,6 @@ class CoreDependencyTests(unittest.TestCase):
             ("nara_post_process", "nara_render_2d"),
             ("nara_post_process", "nara_render_3d"),
             ("nara_post_process", "nara_post_process_3d"),
-            ("nara_post_process", "nara_ibl_3d"),
             ("nara_post_process", "nara_gi_3d"),
             ("nara_post_process", "nara_vfx_3d"),
             ("nara_post_process", "nara_world_3d"),
@@ -1146,12 +1144,7 @@ class CoreDependencyTests(unittest.TestCase):
             ("nara_render_2d", "nara_post_process"),
             ("nara_render_2d", "nara_ui"),
             ("nara_render_2d", "nara_post_process_3d"),
-            ("nara_render_2d", "nara_render_3d_extract"),
-            ("nara_render_2d", "nara_render_3d_passes"),
-            ("nara_render_3d_extract", "nara_render_3d_passes"),
-            ("nara_render_3d_extract", "nara_render_3d"),
-            ("nara_render_3d_passes", "nara_render_3d"),
-            ("nara_render_3d_passes", "winit"),
+            ("nara_render_2d", "nara_render_3d"),
             ("nara_render_3d", "nara_render_host"),
             ("nara_render_3d", "nara_render_2d"),
             ("nara_render_3d", "nara_vfx_3d"),
@@ -1248,7 +1241,7 @@ class CoreDependencyTests(unittest.TestCase):
     def test_rejects_shipping_dependencies_in_every_profile(self):
         for profile in ("headless", "2d", "3d", "full-2d", "full-3d"):
             for forbidden in (
-                "tempfile", "nara_dev_protocol", "nara_editor_ipc", "nara_manifest",
+                "tempfile", "nara_dev_protocol", "nara_editor_core", "nara_manifest",
                 "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot",
                 "nara_nav_bake", "rerecast",
             ):

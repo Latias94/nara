@@ -219,9 +219,9 @@ fn verify_checks_non_entry_bakes_without_adding_spatial_runs() {
 
 #[test]
 fn delivery_commands_agree_on_stale_transitive_bake_and_its_dependency_chain() {
-    use crate::{
-        play::ProjectTrust,
-        workflow::verify::{VerifyOptions, verify_project},
+    use crate::workflow::{
+        ProjectTrust,
+        verify::{VerifyOptions, verify_project},
     };
     use nara_cook::{check::check_project, delivery::cook_project};
     use nara_scene::{
@@ -311,9 +311,9 @@ fn delivery_commands_agree_on_stale_transitive_bake_and_its_dependency_chain() {
 
 #[test]
 fn inspect_and_verify_report_cook_delivery_resolution_errors() {
-    use crate::{
-        play::ProjectTrust,
-        workflow::verify::{VerifyOptions, VerifySuite, verify_project},
+    use crate::workflow::{
+        ProjectTrust,
+        verify::{VerifyOptions, VerifySuite, verify_project},
     };
     use nara_cook::delivery::cook_project;
     use nara_scene::authoring::SceneDocument;
@@ -669,9 +669,9 @@ fn combined_verify_uses_one_budget_configuration() {
 
 #[test]
 fn baked_delivery_entry_resolves_to_authored_preview_snapshot_and_verification() {
-    use crate::{
-        play::ProjectTrust,
-        workflow::verify::{VerifyOptions, verify_project},
+    use crate::workflow::{
+        ProjectTrust,
+        verify::{VerifyOptions, verify_project},
     };
     use nara_asset::cooked::NpakArchive;
     use nara_cook::{

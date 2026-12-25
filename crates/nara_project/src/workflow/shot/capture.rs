@@ -26,13 +26,16 @@ use nara_dev_protocol::visual_verification::{
 use serde::Serialize;
 
 use super::find_helper;
-use crate::play::{BuildEvent, OutputLine, ProjectTrust};
 use crate::workflow::{
     diagnostics::{
         Diagnostic, DiagnosticSeverity, FailureKind, collect_build_diagnostics, diagnostics_ok,
     },
     inspect::resolve_shot_scene,
     read_manifest_config,
+};
+use nara_cook::{
+    cargo::BuildEvent,
+    process::{OutputLine, ProjectTrust},
 };
 
 const SCHEMA_VERSION: u32 = 1;

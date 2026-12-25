@@ -4,18 +4,19 @@ use std::{
 };
 
 use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
-use nara_cook::delivery::{DeliveryError, cook_project};
+use nara_cook::{
+    cargo::BuildEvent,
+    delivery::{DeliveryError, cook_project},
+    process::ProjectTrust,
+};
 use nara_dev_protocol::visual_verification::CaptureSettings;
 use serde::Deserialize;
 use serde_json::json;
 
 use super::{Tool, ToolControl, ToolOutput, build_event, log_output};
-use crate::{
-    play::{BuildEvent, ProjectTrust},
-    workflow::{
-        diagnostics::collect_build_diagnostics,
-        shot::{self, ArchiveSelection, ShotOptions, capture_project},
-    },
+use crate::workflow::{
+    diagnostics::collect_build_diagnostics,
+    shot::{self, ArchiveSelection, ShotOptions, capture_project},
 };
 
 pub(super) fn bake_lighting(

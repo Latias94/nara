@@ -15,7 +15,7 @@ preserves earlier results.
   `reference-game-3d` (Relay Vault) exercises skinned PBR models, navigation, fixed-step physics,
   spatial audio, Snapshot Play, and standalone export.
 - **Native editor** owns visual authoring and launches Play as a supervised standalone game process.
-  `nara_editor` runs directly on `fret-host` + `dockspace` `0.9.0` + `fret-ui-assets` (`@fret_ui/studio`),
+  `nara_editor` runs directly on `fret-host` + `dockspace` `0.11.1` + `fret-ui-assets` (`@fret_ui/studio`),
   sharing one WGPU device with Nara's live zero-copy viewport with zero sibling checkouts.
 
 ## Four-Repo Ecosystem
@@ -24,7 +24,7 @@ preserves earlier results.
 | --- | --- |
 | `nara` | Engine, CLI, editor workflow, and both reference games. Rust Edition 2024 with MSRV `1.100.0`. |
 | `baozi` | Authoring-only GLB, glTF, OBJ, PLY, and STL import through `nara_import_baozi`. The crates.io `0.2` dependency resolves to `0.2.2`. |
-| `dockspace` | Crates.io `0.9.0` docking model and session engine integrated directly by `fret-host` in `nara_editor`. |
+| `dockspace` | Crates.io `0.11.1` docking model and session engine integrated directly by `fret-host` in `nara_editor`. |
 | `fret` | Retained game UI (`fret-base`) and native editor host (`fret-host` + `fret-ui-assets`), pinned together at `83620c3a0fbbc0fe6c33d992a1501aedac739091`. |
 
 ## Workspace Ownership
@@ -36,12 +36,11 @@ preserves earlier results.
 | Assets | `nara_asset` re-exports the asset API and orchestrates runtime sources, loaders, publication and reload. `nara_asset_core` owns handles, stores, catalogues and suffix rules. `nara_asset_npak` reads archives and manifests with `cooked-portable` or `cooked` and adds native writers with `write`. `nara_asset_formats` owns domain values, optional media codecs, and portable sidecar and importer APIs. `nara_asset_authoring` owns native scans, file watching, project imports, and the cook cache. |
 | Game content and saves | `nara_content` owns localization and typed game tables. `nara_save` stores `NSAV` v1 checkpoints from plain `Schema` values. Both are independent of `nara_scene`. The facade exposes them through `nara::content` and `nara::save`. |
 | Simulation and I/O | `nara_input` owns actions and replay. `nara_net` provides transport-independent replication and fixed-step rollback. `nara_physics2d` and `nara_physics3d` integrate Rapier and share contacts through `nara_physics`. The `ragdoll` feature adds physical skeletons to `nara_physics3d`. `nara_nav` owns 2D and 3D pathfinding, dynamic tiles, and steering. `nara_audio` owns playback, spatial audio, streams, and buses. Its `occlusion-3d` feature samples the committed collision world. `nara_window` owns Winit. |
-| Rendering and UI | `nara_render_shaders` is a zero-dependency crate publishing the shared core and post WESL root via Cargo `links`. `nara_render_frame` owns GPU- and window-free CPU frame, view, target, presentation, material, and debug-draw contracts. `nara_render_settings` shares GPU-free camera post-processing settings between scene authoring and rendering. `nara_render_core` owns the shared WGPU device, graphs, caches, GPU readback, HDR/bloom `SceneComposite`, and leases (excluding `winit` and host presentation). `nara_render_host` owns desktop/WebGPU window presentation, swapchain surfaces, `OffscreenRunner`, and PNG encoding. `nara_post_process` owns shared 2D/3D stock post-process passes (FXAA, color grading, selection outline) and custom fullscreen materials (`PostProcessPlugin`). `nara_gpu_driven_3d` owns GPU-driven 3D Hi-Z frustum/occlusion culling, MultiMesh LOD bucketing, and indirect shadow culling. `nara_ibl_3d` owns 3D environment maps, IBL baking, specular cubemap atlas residency, and reflection probe capture caches. `nara_render_2d` extracts flat views and owns materials, and draw passes. `nara_render_3d_extract` owns 3D camera and resident draw preparation, including material definitions and lightmap resources. `nara_render_3d_passes` owns screen lighting, exposure, selection masks, FullPbr texture packing, OIT compositing, and reflection probe preparation. `nara_render_3d` schedules the passes, records draws, and re-exports their public 3D types. `nara_camera_rig` owns 2D and 3D tracking, virtual cameras, and viewport-scoped controls. Both renderers consume the same Camera, presentation poses and shot overrides from nara_render_data. `nara_picking` owns both dimensions' scene queries and uses CPU snapshots of submitted sprites and meshes from `nara_render_frame`. Both crates exclude GPU and native-window backends. `nara_material_derive` supplies typed material layouts. `nara_ui` connects retained Fret UI to ECS, assets, input, and render targets. `nara_ui_derive` generates typed `UiBindable` bindings. |
+| Rendering and UI | `nara_render_shaders` is a zero-dependency crate publishing the shared core and post WESL root via Cargo `links`. `nara_render_frame` owns GPU- and window-free CPU frame, view, target, presentation, material, and debug-draw contracts. `nara_render_settings` shares GPU-free camera post-processing settings between scene authoring and rendering. `nara_render_core` owns the shared WGPU device, graphs, caches, GPU readback, HDR/bloom `SceneComposite`, and leases (excluding `winit` and host presentation). `nara_render_host` owns desktop/WebGPU window presentation, swapchain surfaces, `OffscreenRunner`, and PNG encoding. `nara_post_process` owns shared 2D/3D stock post-process passes (FXAA, color grading, selection outline) and custom fullscreen materials (`PostProcessPlugin`). `nara_render_2d` extracts flat views and owns materials and draw passes. `nara_render_3d` owns 3D camera/draw extraction, GPU-driven Hi-Z/LOD/shadow culling, IBL baking and specular cubemap caches, screen lighting, exposure, selection masks, FullPbr packing, OIT compositing, reflection probes, and pass recording. `nara_camera_rig` owns 2D and 3D tracking, virtual cameras, and viewport-scoped controls without depending on `nara_render_2d` or `nara_render_3d`. Both renderers consume the same Camera, presentation poses and shot overrides from `nara_render_data` and `nara_render_frame`. `nara_picking` owns both dimensions' scene queries and uses CPU snapshots of submitted sprites and meshes from `nara_render_frame`. Both crates exclude GPU and native-window backends. `nara_material_derive` supplies typed material layouts. `nara_ui` connects retained Fret UI to ECS, assets, input, and render targets. `nara_ui_derive` generates typed `UiBindable` bindings. |
 | 3D world and effects | `nara_world_3d` simulates and renders terrain, foliage, water, and atmosphere. `nara_gi_3d` owns diffuse lighting probes and screen-space contact shadows. `nara_vfx_3d` owns particles, billboards, ribbons, and projected decals. |
-| Game facade | Root `nara` exposes `DefaultPlugins` and `prelude`. Games can explicitly install AtmosphereMusicPlugin with AudioPlugin and CameraRigPlugin. It samples mapped volumes at the designated player or listener in Last and queues state changes for the next bar. The facade has a 1,500-line limit. |
-| Workflow and verification | `nara_manifest` owns `nara.toml`, project paths, and bitmask labels. `nara_cook` owns Schema discovery, source preview, Cook, and Export. `nara_bake_lighting` owns CPU lightmap and irradiance probe baking. `nara_nav_bake` owns navigation geometry and recipe baking. `nara_project` coordinates project creation, inspection, supervised Play, MCP, capture, and replay. `nara_cli` builds the `nara` binary. `nara_shot` builds the `nara-shot` GPU helper from `tools/nara_shot`. `nara_dev_protocol` owns the supervised development channel, Editor Control IPC transport, and verification DTOs. `nara_import_baozi` adapts Baozi. |
-| Editor documents | `nara_editor_core` owns project and scene state, selections, edit transactions, Undo, Inspector drafts, schemas, and extensions. It re-exports headless animation authoring from `nara_editor_animation`. |
-| Editor interactions and automation | `nara_editor_viewport` owns 2D and 3D cameras, picking, gizmo math, and viewport gestures. `nara_editor_play` owns Supervised Play, snapshot preparation, and Live Edit. `nara_editor_ipc` owns Editor Control IPC, Spatial AI queries, and the proposal queue. |
+| Game facade | Root `nara` exposes `DefaultPlugins` and `prelude`. Games can explicitly install AtmosphereMusicPlugin with AudioPlugin and CameraRigPlugin. It samples mapped volumes at the designated player or listener in Last and queues state changes for the next bar. The facade has a 2,000-line limit (1,500-line measured target). |
+| Workflow and verification | `nara_manifest` owns `nara.toml`, project paths, and bitmask labels. `nara_cook` owns Schema discovery, `ToolDescriptorCache`, source preview, Cook, and Export. `nara_bake_lighting` owns CPU lightmap and irradiance probe baking. `nara_nav_bake` owns navigation geometry and recipe baking. `nara_project` coordinates project creation, inspection, `dev_session`, MCP, capture, and unified `workflow::replay`. `nara_cli` builds the `nara` binary. `nara_shot` builds the `nara-shot` GPU helper from `tools/nara_shot`. `nara_dev_protocol` owns the supervised development channel, Editor Control IPC transport, and verification DTOs. `nara_import_baozi` adapts Baozi. |
+| Editor core | `nara_editor_core` is the single headless, UI-framework- and GPU-free editor engine owning project and scene state, `DocumentLock`, selections, edit transactions, Undo, Inspector drafts, Dopesheet animation timelines and flipbook authoring, 2D/3D viewport picking and gizmo gestures, Supervised Play and Live Edit, Editor Control IPC, Spatial AI queries, and the proposal queue. It depends on lean `nara_cook` schemas without pulling `nara_project` or runtime `syn`. |
 | Editor rendering and shell | `nara_editor_viewport_wgpu` owns offscreen rendering, preview scene and asset preparation, GPU telemetry, and readback. `nara_editor_gizmo` draws world-space overlays. `nara_editor` owns the Fret and Dockspace workbench, native input, shared-device recovery, zero-copy texture presentation, and `--verify`. |
 
 ## Sprite animation and atlases
@@ -66,20 +65,16 @@ stays excluded from `headless`. `nara_scene_data` owns the shared prefab target 
 `nara_camera_rig` reads timeline cuts from `nara_animation`. Cook can use Spade to bake animation
 blend spaces, and `nara_animation/runtime` loads them without Spade or RON.
 
-The four headless editor crates stay free of WGPU, Winit, and UI frameworks. The viewport and Play
-crates use the document engine through their `authoring` features. IPC's `server` feature assembles
-the document observer, viewport contracts, and Play bridge. A client can use IPC with default
-features disabled. Proposal acceptance validates staged consumer projections before publishing
-the edit, and a promoted gizmo records acceptance after the document gesture commits.
-The WGPU viewport provides device setup, offscreen rendering, and readback as a standalone
-library. Its `scene-preview` feature adds the authoring preview scene and overlay passes. The
-shell keeps each offscreen output leased while Fret can sample it.
-
-`nara_editor_animation` edits property timelines with Dopesheet and previews animation graphs
-through `nara_animation`. Its default `flipbook` feature adds sprite clip editing through
-`nara_sprite_anim`. On Unix and Windows, scene and animation saves share its advisory
-`DocumentLock` across atomic file replacement. Scene validation stays in `nara_editor_core`.
-See the [integration notes](baozi-and-fret-integration.md) for Baozi and Fret.
+`nara_editor_core` stays free of WGPU, Winit, UI frameworks, `nara_project`, and runtime `syn`.
+It unites documents, Dopesheet animation timelines, flipbook editing, headless 2D/3D viewport
+interactions, Supervised Play, and Editor Control IPC behind one pure-Rust API. Proposal
+acceptance validates staged consumer projections before publishing the edit, and a promoted gizmo
+records acceptance after the document gesture commits. On Unix and Windows, scene and animation
+saves share its advisory `DocumentLock` across atomic file replacement. The WGPU viewport provides
+device setup, offscreen rendering, and readback as a standalone library; its `scene-preview`
+feature adds the authoring preview scene and overlay passes. The shell keeps each offscreen output
+leased while Fret can sample it. See the [integration notes](baozi-and-fret-integration.md) for
+Baozi and Fret.
 
 `headless,physics-2d` and `headless,physics-3d` run fixed-step Rapier without input, windows, or
 rendering. Add `replay` for fixed input recording and playback. `DefaultPlugins` builds its bridges

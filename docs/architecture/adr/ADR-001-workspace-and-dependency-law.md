@@ -16,7 +16,7 @@ separate authoring dependencies and a single WGPU identity per host for shared t
 | --- | --- |
 | `nara` | Own the engine, reference games, and workflows. Use Rust Edition 2024 and MSRV `1.100.0`. |
 | `baozi` | Import GLB, glTF, OBJ, PLY, and STL through the authoring-only `nara_import_baozi`. Use crates.io `baozi = "0.2"`, currently locked to `0.2.2`. |
-| `dockspace` | Use the crates.io `0.9` release (currently `0.9.0`) as the docking session engine integrated directly by `fret-host` in `nara_editor`. |
+| `dockspace` | Use the crates.io `0.11` release (currently `0.11.1`) as the docking session engine integrated directly by `fret-host` in `nara_editor`. |
 | `fret` | Pin every `fret-*` package, including hostless `fret-base` and native `fret-host`, to `83620c3a0fbbc0fe6c33d992a1501aedac739091` from `https://github.com/fret-ui/fret` across the active lockfiles. |
 
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
@@ -30,8 +30,8 @@ components, the unified camera and per-view atmosphere values. It uses the windo
 bindings and depends inward on scene services. `nara_camera_rig` and `nara_picking` own paired 2D
 and 3D features. They use CPU camera and presentation contracts. `nara_physics3d/ragdoll` owns
 physical skeletons, and `nara_audio/occlusion-3d` samples the committed collision world.
-`nara_render_3d` depends on `nara_render_3d_passes` and `nara_render_3d_extract`. Passes may use
-extraction. The renderer's production graph excludes input, Rapier, camera rigs, and picking.
+`nara_render_3d` owns 3D extraction, GPU-driven culling, IBL, and pass recording directly; its
+production graph excludes input, Rapier, camera rigs, and picking.
 
 `nara_core::source` owns `AssetId`, source paths, and product references. `nara_reflect` uses
 those values directly and owns native Schema field access independently of `nara_asset`.
@@ -121,14 +121,14 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   `headless,physics-3d` and `headless,ragdoll,world-3d-sim` preserve the same isolation.
   Both `nara_camera_rig` and `nara_picking` exclude WGPU, Winit, and `nara_pbr_shader` across all features and targets. `nara_render_shaders`, `nara_render_frame`, and `nara_render_data` stay
   GPU- and window-free; `nara_render_core` excludes `winit`, `nara_render_host`, and
-  `nara_post_process`, and `nara_animation` excludes `nara_render_data`. Core, animation, headless viewport,
-  Play, and IPC editor crates exclude WGPU, Winit, and UI frameworks on all targets. Play and viewport use core
-  for authoring. IPC assembles these layers behind its server feature. The WGPU viewport and gizmo exclude UI frameworks. The script rejects retired Rust patterns,
+  `nara_post_process`, and `nara_animation` excludes `nara_render_data`. `nara_editor_core` unites
+  headless documents, animation timelines, viewport math, Play, and IPC while excluding WGPU,
+  Winit, UI frameworks, `nara_project`, and non-proc-macro `syn` across all targets. The WGPU viewport and gizmo exclude UI frameworks. The script rejects retired Rust patterns,
   raw `.wgsl` files under `crates/`, cross-crate `cargo package` `include_*!`/`#[path]` escapes,
   machine-local paths in release docs, missing MIT or Apache licenses, starter WGPU patches, and
   Linux audio graphs that lose ALSA or the full profiles' PipeWire support. Enforced limits are
   2,000 Rust lines in root `src/`, 100 in `examples/first_game.rs`, and non-proc-macro DAG depth
-  (required <= 9, full tracked).
+  (required <= 9, full <= 20).
 - **Measured** thresholds warn above 25 active release documents, 150 lines per ADR, 1,500 lines in
   root `src/`, 45,000 production Rust lines per crate, and DAG depth > 7 required / > 16 full.
 

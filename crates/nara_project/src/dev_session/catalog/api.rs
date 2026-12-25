@@ -274,7 +274,7 @@ const SYMBOLS: &[(&str, &str, &str, &[&str])] = &[
     ),
     (
         "ShaderMaterial3d",
-        "nara_render_3d_extract",
+        "nara_render_3d",
         "render-3d",
         &["from_cooked_parameters"],
     ),

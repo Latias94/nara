@@ -11,14 +11,14 @@ use std::{
     time::Duration,
 };
 
-use nara_cook::process::capture_stdout_with_timeout;
+use nara_cook::process::{ProjectTrust, capture_stdout_with_timeout};
 use nara_core::AssetId;
 use nara_dev_protocol::visual_verification::CaptureAdapter;
 use nara_manifest::{BudgetLimits, ProjectManifest};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{play::ProjectTrust, workflow::shot::find_helper};
+use crate::workflow::shot::find_helper;
 
 pub use evidence::BudgetSnapshot;
 use evidence::{BudgetEvidence, JsonObject};

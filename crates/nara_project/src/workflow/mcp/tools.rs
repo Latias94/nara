@@ -14,28 +14,29 @@ use nara_asset::{
     PROPERTY_ANIMATION_IMPORTER, SPRITE_ANIMATION_IMPORTER, SuffixClassification,
     TIMELINE_IMPORTER, classify_authoring_filename,
 };
-use nara_cook::source::{Inspection, InspectionMode};
+use nara_cook::{
+    cargo::{BuildEvent, BuildRequest},
+    process::{OutputLine, ProjectTrust},
+    source::{Inspection, InspectionMode},
+};
 use nara_manifest::BudgetLimits;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::{McpOptions, ToolControl, editor};
-use crate::{
-    play::{BuildEvent, BuildRequest, OutputLine, ProjectTrust},
-    workflow::{
-        AuthoringSession, CargoPackage, CheckOptions, SCHEMA_BINARY, SCHEMA_CACHE_PATH,
-        catalog::{FindQuery, FindTopic, explain_code, query_catalog},
-        diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, diagnostics_ok},
-        inspect::{
-            InspectError, InspectionContext, SpatialQuerySpec, digest_interruptible,
-            inspect_asset_with_index, inspect_scene_with_context, inspect_schema_example,
-            inspect_schema_list, query_interruptible,
-        },
-        probe::{self, ProbeRequest, ProbeStatus},
-        refresh_schema_interruptible,
-        replay::{self, ReplayRunOptions},
-        verify::{BudgetOptions, PerfBudgets, VerifyOptions, VerifySuite, verify_project},
+use crate::workflow::{
+    AuthoringSession, CargoPackage, CheckOptions, SCHEMA_BINARY, SCHEMA_CACHE_PATH,
+    catalog::{FindQuery, FindTopic, explain_code, query_catalog},
+    diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, diagnostics_ok},
+    inspect::{
+        InspectError, InspectionContext, SpatialQuerySpec, digest_interruptible,
+        inspect_asset_with_index, inspect_scene_with_context, inspect_schema_example,
+        inspect_schema_list, query_interruptible,
     },
+    probe::{self, ProbeRequest, ProbeStatus},
+    refresh_schema_interruptible,
+    replay::{self, ReplayRunOptions},
+    verify::{BudgetOptions, PerfBudgets, VerifyOptions, VerifySuite, verify_project},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

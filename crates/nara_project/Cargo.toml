@@ -49,9 +49,6 @@ tempfile = { workspace = true, optional = true }
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
 
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
-
 [features]
 default = ["baozi-importer"]
 baozi-importer = ["delivery", "nara_bake_lighting/baozi-importer", "nara_cook/baozi-importer"]

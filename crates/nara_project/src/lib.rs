@@ -9,12 +9,6 @@ pub mod capture_evidence;
     feature = "workflow",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
-pub mod play;
-
-#[cfg(all(
-    feature = "workflow",
-    any(target_os = "linux", target_os = "macos", windows)
-))]
 pub mod dev_session;
 
 #[cfg(all(
