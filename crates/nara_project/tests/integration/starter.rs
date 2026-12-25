@@ -751,3 +751,51 @@ fn existing_project_is_never_overwritten() {
     );
     assert!(!temp.path().join("src").exists());
 }
+
+#[test]
+fn starter_3d_static_verify_warns_on_deferred_custom_override_without_failing() {
+    use nara_cook::diagnostics::DiagnosticSeverity;
+
+    let temp = tempfile::tempdir().unwrap();
+    let checkout = temp.path().join("engine");
+    let project = temp.path().join("beacon");
+    local_checkout(&checkout);
+    create_project_with_template(&project, "beacon", &checkout, StarterTemplate::ThreeD).unwrap();
+
+    let report = workflow::inspect::verify_static_spatial(&project, None).unwrap();
+    assert!(
+        report.ok,
+        "fresh 3D starter should pass untrusted static inspection before schema refresh: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|d| d.severity != DiagnosticSeverity::Error),
+        "unexpected error diagnostics: {:?}",
+        report.diagnostics
+    );
+    let deferred = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "nara.spatial.deferred_override")
+        .expect("expected deferred override warning for uncached game.Turntable");
+    assert_eq!(deferred.severity, DiagnosticSeverity::Warning);
+    assert_eq!(
+        deferred.component_id.as_ref().map(|id| id.as_str()),
+        Some("game.Turntable")
+    );
+    assert_eq!(
+        deferred.suggested_command.as_deref(),
+        Some("nara inspect schema refresh --trusted")
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "nara.spatial.unresolved"),
+        "deferred override must not duplicate as nara.spatial.unresolved error: {:?}",
+        report.diagnostics
+    );
+}
