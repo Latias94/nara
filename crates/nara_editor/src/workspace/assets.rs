@@ -22,9 +22,35 @@ fn safe_asset_directory(project: &EditorProject, folder: &str) -> Result<nara_co
     Ok(directory)
 }
 
+fn asset_destination(folder: &str, filename: &str) -> String {
+    if folder.is_empty() {
+        filename.to_owned()
+    } else {
+        format!("{folder}/{filename}")
+    }
+}
+
 impl Workspace {
+    pub(super) fn record_pending_imports(
+        &self,
+        state: &mut nara_editor_ipc::editor_ipc::AuthoringEditorState,
+    ) {
+        for (folder, paths) in self.imports.values() {
+            for source in paths.iter() {
+                if let Some(name) = source.file_name().and_then(|name| name.to_str()) {
+                    let path = asset_destination(folder, name);
+                    state.asset_edit(
+                        &format!("{}/{path}", self.project.manifest().paths.assets),
+                        nara_editor_ipc::editor_ipc::AuthoringConflictKind::DirtyTab,
+                    );
+                }
+            }
+        }
+    }
+
     pub fn create_asset_folder(&mut self, folder: &str) -> Result<()> {
         validate_asset_path(folder)?;
+        self.check_asset_write(folder)?;
         safe_asset_directory(&self.project, folder)?.sync_entries()?;
         self.asset_scan_revision += 1;
         self.refresh_assets();
@@ -38,6 +64,7 @@ impl Workspace {
         anyhow::ensure!(!name.contains('/'), "Asset name must be a single filename");
         let suffix = if prefab { ".prefab.ron" } else { ".scene.ron" };
         let filename = format!("{name}{suffix}");
+        self.check_asset_write(&asset_destination(folder, &filename))?;
         let mut directory = safe_asset_directory(&self.project, folder)?;
         let sidecar = format!("{filename}.meta");
         anyhow::ensure!(
@@ -78,6 +105,7 @@ impl Workspace {
         }
         let mut accepted = Vec::new();
         let mut full = false;
+        let mut conflicts = Vec::new();
         for source in paths {
             if !seen.insert(source) {
                 continue;
@@ -86,8 +114,17 @@ impl Workspace {
                 full = true;
                 break;
             }
+            if let Some(name) = source.file_name().and_then(|name| name.to_str())
+                && let Err(error) = self.check_asset_write(&asset_destination(folder, name))
+            {
+                conflicts.push(error);
+                continue;
+            }
             remaining -= 1;
             accepted.push(source.clone());
+        }
+        for error in conflicts {
+            self.warn(error.to_string());
         }
         if full {
             self.warn(format!(
@@ -200,6 +237,7 @@ impl Workspace {
         let root = self.project.directory();
         let mut conflict = None;
         for item in nara_editor_core::trashed_assets(root)? {
+            self.check_asset_write(&item.path)?;
             match nara_editor_core::restore_trashed_asset(root, &item.key) {
                 Ok(path) => {
                     self.info(format!("Restored {path}"));
@@ -294,11 +332,7 @@ fn import(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .context("Missing UTF-8 filename")?;
-            let relative = if folder.is_empty() {
-                filename.to_owned()
-            } else {
-                format!("{folder}/{filename}")
-            };
+            let relative = asset_destination(folder, filename);
             validate_asset_path(&relative)?;
             anyhow::ensure!(!filename.contains(['/', '\\']), "Unsafe filename");
             anyhow::ensure!(

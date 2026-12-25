@@ -137,6 +137,13 @@ impl FlipbookInspector {
             "save" | "revert" => {
                 self.error.clear();
                 let result = if action == "save" {
+                    if let Err(error) =
+                        InspectorPanel::check_asset_save(ws, self.selection.as_ref())
+                    {
+                        self.error = error.to_string();
+                        ws.warn(&self.error);
+                        return;
+                    }
                     editor.save()
                 } else {
                     editor.try_revert()

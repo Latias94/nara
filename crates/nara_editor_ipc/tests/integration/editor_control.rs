@@ -421,6 +421,15 @@ impl Host {
     }
 
     fn request(&mut self, workspace: &mut ProposalWorkspace, request: Request) -> Response {
+        self.request_with_state(workspace, request, true)
+    }
+
+    fn request_with_state(
+        &mut self,
+        workspace: &mut ProposalWorkspace,
+        request: Request,
+        snapshot: bool,
+    ) -> Response {
         let runtime = self.runtime.path().to_owned();
         let root = self.workspace_root.clone();
         let (send, recv) = mpsc::sync_channel(1);
@@ -435,8 +444,12 @@ impl Host {
         });
         let deadline = Instant::now() + Duration::from_secs(8);
         let reply = loop {
-            self.server
-                .poll_with_authoring_state(workspace, None, &self.state);
+            if snapshot {
+                self.server
+                    .poll_with_authoring_state(workspace, None, &self.state);
+            } else {
+                self.server.poll(workspace, None);
+            }
             if let Ok(reply) = recv.try_recv() {
                 break reply.unwrap();
             }
@@ -1868,6 +1881,7 @@ fn authoring_leases_validate_expire_and_release_over_live_ipc() {
     let (mut ws, _) = workspace();
     for req in [
         acquire(" ", &["x"], 1),
+        acquire(&"a".repeat(129), &["x"], 1),
         acquire("a", &[], 1),
         acquire("a", &vec!["x"; MAX_AUTHORING_LEASE_PATHS + 1], 1),
     ]
@@ -1933,6 +1947,7 @@ fn authoring_leases_validate_expire_and_release_over_live_ipc() {
     while Instant::now() < deadline {
         thread::yield_now();
     }
+    assert!(!host.server.has_active_write_lease("X.META"));
     assert!(matches!(
         host.request(&mut ws, acquire("c", &["x"], 1000)),
         Response::AuthoringLeaseGranted { .. }
@@ -1988,4 +2003,78 @@ fn authoring_reports_all_editor_conflicts_in_path_and_kind_order() {
         host.request(&mut ws, acquire("c", &["free"], 1000)),
         Response::AuthoringLeaseGranted { .. }
     ));
+}
+
+#[test]
+fn legacy_poll_requires_an_authoring_snapshot() {
+    let mut host = Host::new();
+    let (mut ws, _) = workspace();
+    assert!(
+        matches!(host.request_with_state(&mut ws, acquire("cli", &["x"], 1000), false),
+        Response::Error { code: Code::InvalidRequest, message } if message.contains("snapshot"))
+    );
+    assert!(!host.server.has_active_write_lease("x"));
+}
+
+#[test]
+fn companion_leases_are_exclusive_even_for_the_same_client() {
+    let mut host = Host::new();
+    let (mut ws, _) = workspace();
+    let asset = "assets/Hero.png";
+    let sidecar = "ASSETS/hero.PNG.META";
+    for (held, other) in [(asset, sidecar), (sidecar, asset)] {
+        let Response::AuthoringLeaseGranted { lease_id, .. } =
+            host.request(&mut ws, acquire("cli", &[held], 60000))
+        else {
+            panic!()
+        };
+        assert!(host.server.has_active_write_lease(other));
+        for (client, path) in [("cli", held), ("cli", other), ("other", other)] {
+            assert!(
+                matches!(host.request(&mut ws, acquire(client, &[path], 60000)),
+                Response::AuthoringLeaseDenied { conflicts } if conflicts[0].kind == Kind::ActiveWriteLease)
+            );
+        }
+        host.request(&mut ws, Request::ReleaseAuthoringLease { lease_id });
+        assert!(!host.server.has_active_write_lease(other));
+    }
+}
+
+#[test]
+fn lease_store_bounds_grants_and_total_paths_and_restores_capacity() {
+    for (count, size) in [(128, 1), (8, 256)] {
+        let mut host = Host::new();
+        let (mut ws, _) = workspace();
+        let mut ids = Vec::new();
+        for i in 0..count {
+            let request = Request::AcquireAuthoringLease {
+                client_id: "a".repeat(128),
+                paths: (0..size).map(|j| format!("assets/{i}/{j}")).collect(),
+                ttl_ms: MAX_AUTHORING_LEASE_TTL_MS,
+            };
+            let Response::AuthoringLeaseGranted { lease_id, .. } = host.request(&mut ws, request)
+            else {
+                panic!("batch {i}")
+            };
+            ids.push(lease_id);
+        }
+        let extra = || acquire("cli", &["extra"], 1000);
+        assert!(matches!(
+            host.request(&mut ws, extra()),
+            Response::Error {
+                code: Code::InvalidRequest,
+                ..
+            }
+        ));
+        host.request(
+            &mut ws,
+            Request::ReleaseAuthoringLease {
+                lease_id: ids.pop().unwrap(),
+            },
+        );
+        assert!(matches!(
+            host.request(&mut ws, extra()),
+            Response::AuthoringLeaseGranted { .. }
+        ));
+    }
 }

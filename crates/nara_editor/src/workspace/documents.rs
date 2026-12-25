@@ -259,6 +259,8 @@ impl Workspace {
                 .project
                 .asset_hint(edit.prefab_id())
                 .context("Missing prefab source")?;
+            self.check_document_write(scene)?;
+            self.check_asset_write(path.as_str())?;
             self.load_tab(&path)?;
             let plan = self.documents.prepare_prefab_apply(scene, edit)?;
             self.documents.confirm_prefab_apply(plan)?;

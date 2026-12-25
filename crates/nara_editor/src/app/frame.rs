@@ -13,6 +13,31 @@ pub(crate) fn format_vram_metric(
         residency.reserved_bytes / MB
     ))
 }
+// A lease can arrive while the rename or trash confirmation is open.
+fn check_asset_confirmation(panel: &mut AssetsPanel, ws: &mut Workspace, store: &mut DataStore) {
+    let Some(operation @ ("rename" | "delete")) = get_str(store, "nara.assets.operation") else {
+        return;
+    };
+    let Some(path) = &ws.selected_asset else {
+        return;
+    };
+    let result = ws.check_asset_write(path.as_str()).and_then(|()| {
+        if operation == "rename" {
+            let name = get_str(store, "nara.assets.filename").unwrap_or_default();
+            let destination = path
+                .as_str()
+                .rsplit_once('/')
+                .map_or_else(|| name.to_owned(), |(dir, _)| format!("{dir}/{name}"));
+            ws.check_asset_write(&destination)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        panel.manage(store, ws, "cancel");
+        ws.warn(error.to_string());
+    }
+}
+
 impl EditorApp {
     pub(super) fn record_viewport_frame(&mut self, started: Instant) {
         let Some(ws) = &self.workspace else {
@@ -649,6 +674,11 @@ impl EditorApp {
             }
         } else {
             self.refresh_panel_bundle(id, ui, text);
+            if id == ASSETS
+                && let Some(ws) = &mut self.workspace
+            {
+                check_asset_confirmation(&mut self.assets_panel, ws, &mut ui.store);
+            }
             if id == INSPECTOR {
                 self.sync_chrome(id, &mut ui.store);
             } else {
@@ -755,7 +785,61 @@ impl EditorApp {
 
 #[cfg(test)]
 mod tests {
-    use super::format_vram_metric;
+    use super::*;
+
+    #[test]
+    fn asset_confirmation_checks_both_rename_endpoints_and_trash() {
+        use nara_editor_ipc::editor_ipc::{
+            EditorControlClient, EditorControlEnvelope, EditorControlRequest, EditorControlResponse,
+        };
+        let (project, mut ws) = crate::workspace::fixture();
+        let runtime = tempfile::tempdir().unwrap();
+        ws.bind_control_at(runtime.path());
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                EditorControlClient::connect(runtime.path(), project.path())
+                    .unwrap()
+                    .request(EditorControlEnvelope {
+                        request_id: 1,
+                        request: EditorControlRequest::AcquireAuthoringLease {
+                            client_id: "cli".into(),
+                            paths: vec!["assets/courier.png.meta".into()],
+                            ttl_ms: 60000,
+                        },
+                    })
+                    .unwrap()
+                    .response
+            });
+            let start = Instant::now();
+            while !client.is_finished() {
+                assert!(start.elapsed().as_secs() < 10);
+                ws.poll_background(false);
+                std::thread::yield_now();
+            }
+            assert!(matches!(
+                client.join().unwrap(),
+                EditorControlResponse::AuthoringLeaseGranted { .. }
+            ));
+        });
+        let mut panel = AssetsPanel::default();
+        let mut store = DataStore::new();
+        AssetsPanel::seed(&mut store);
+        for (action, source, dest) in [
+            ("rename", "courier.png", "other.png"),
+            ("rename", "power-cell.png", "courier.png"),
+            ("delete", "courier.png", ""),
+        ] {
+            ws.selected_asset = Some(nara_core::vfs::VfsPath::new(source).unwrap());
+            panel.manage(&mut store, &mut ws, action);
+            assert_eq!(get_str(&store, "nara.assets.operation"), Some(action));
+            set_str(&mut store, "nara.assets.filename", dest);
+            check_asset_confirmation(&mut panel, &mut ws, &mut store);
+            assert_eq!(get_str(&store, "nara.assets.operation"), Some(""));
+            panel.manage(&mut store, &mut ws, "confirm");
+            assert!(ws.project.asset_directory().join(source).exists());
+        }
+    }
+
     use nara_render_core::gpu::GpuResidencySnapshot;
 
     #[test]

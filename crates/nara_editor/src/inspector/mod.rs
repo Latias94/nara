@@ -29,7 +29,7 @@ use std::{
 use fret_core::UiValue;
 use fret_data::DataStore;
 use fret_render::Color;
-use nara_core::EntityUuid;
+use nara_core::{EntityUuid, vfs::VfsPath};
 use nara_editor_core::{
     Collider2dShape, ColliderProduct, DocumentStamp, EditorCommand, EditorSession, InspectorModel,
     InspectorValue, PrefabFieldOverride, value_draft,
@@ -462,12 +462,18 @@ impl InspectorPanel {
         }
     }
 
+    fn check_asset_save(ws: &Workspace, path: Option<&VfsPath>) -> anyhow::Result<()> {
+        let path = path.ok_or_else(|| anyhow::anyhow!("Missing asset save destination"))?;
+        Ok(ws.check_asset_write(path.as_str())?)
+    }
+
     pub(crate) fn save_assets(&mut self, ws: &mut Workspace, all: bool) -> anyhow::Result<()> {
         let target = self.undo_target(ws);
         if (all || target == UndoTarget::Animation)
             && let Some(editor) = &mut self.animation.editor
             && editor.is_dirty()
         {
+            Self::check_asset_save(ws, self.animation.selection.as_ref())?;
             self.animation.refresh = true;
             self.animation.error.clear();
             editor.save()?;
@@ -477,6 +483,7 @@ impl InspectorPanel {
             && let Some(editor) = &mut self.flipbook.editor
             && editor.is_dirty()
         {
+            Self::check_asset_save(ws, self.flipbook.selection.as_ref())?;
             self.flipbook.refresh = true;
             self.flipbook.error.clear();
             editor.save()?;

@@ -204,6 +204,13 @@ impl InspectorPanel {
         };
         state.refresh = true;
         state.error.clear();
+        if action == "save"
+            && let Err(error) = Self::check_asset_save(ws, state.selection.as_ref())
+        {
+            state.error = error.to_string();
+            ws.warn(&state.error);
+            return false;
+        }
         if let Err(error) = edit(editor, action, payload, store) {
             state.error = error.to_string();
             ws.warn(&state.error);

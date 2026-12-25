@@ -2,6 +2,10 @@ use super::*;
 
 impl Workspace {
     pub fn refresh_schema(&mut self) {
+        if let Err(error) = self.check_local_write(nara_project::workflow::SCHEMA_CACHE_PATH) {
+            self.warn(error.to_string());
+            return;
+        }
         let wake = self.wake.clone();
         self.start_job(JobKind::Schema, move |scheduler, project, trust| {
             Job::refresh(scheduler, project.to_path_buf(), trust, wake)

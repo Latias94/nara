@@ -1,5 +1,5 @@
 use super::*;
-use nara_editor_core::WorkspaceSaveSummary;
+use nara_editor_core::{WorkspaceSaveError, WorkspaceSaveSummary};
 
 pub(super) fn new_untitled(registry: EditorRegistry) -> Result<EditorSession> {
     let id = DocumentId::try_from_uuid(uuid::Uuid::new_v4())?;
@@ -45,11 +45,53 @@ impl Workspace {
         self.save_selected(drafts, None)
     }
 
+    // Resolve moved documents on a copy so the real save still observes path changes.
+    // Check the entire selection before starting a paired save.
+    fn check_save_leases(&self, active: Option<DocumentId>) -> Result<(), WorkspaceSaveError> {
+        if !self
+            .ipc
+            .as_ref()
+            .is_some_and(|ipc| ipc.has_active_write_leases())
+        {
+            return Ok(());
+        }
+        let mut project = self.project.clone();
+        for tab in &self.tabs {
+            if active.is_some_and(|id| id != tab.id) || !self.documents.session(tab.id)?.is_dirty()
+            {
+                continue;
+            }
+            let Some(asset) = tab.opened_asset else {
+                continue;
+            };
+            self.check_document_write(tab.id)?;
+            let destination = project
+                .document_save_path(asset, tab.id)
+                .map_err(|error| WorkspaceSaveError::Resolve(tab.id, Box::new(error)))?;
+            let relative = destination
+                .strip_prefix(project.directory())
+                .ok()
+                .and_then(Path::to_str)
+                .ok_or_else(|| std::io::Error::other("Invalid project save destination"))?;
+            self.check_local_write(&relative.replace(std::path::MAIN_SEPARATOR, "/"))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn save_selected(
         &mut self,
         drafts: usize,
         active: Option<DocumentId>,
     ) -> WorkspaceSaveSummary {
+        if let Err(error) = self.check_save_leases(active) {
+            let summary = WorkspaceSaveSummary {
+                pending_drafts: drafts,
+                failures: vec![error],
+                ..Default::default()
+            };
+            self.report_save(&summary);
+            return summary;
+        }
         let selected = self.selected_asset_id();
         let summary = self.documents.save_selected(
             &mut self.project,
@@ -112,6 +154,7 @@ impl Workspace {
         if self.active_tab().opened_asset.is_none() {
             return self.save_untitled_as(path, drafts);
         }
+        self.check_asset_write(path.as_str())?;
         let old = self.active_tab().id;
         anyhow::ensure!(
             self.live_document() != Some(old),
@@ -129,6 +172,7 @@ impl Workspace {
     }
 
     pub fn save_untitled_as(&mut self, path: &VfsPath, drafts: usize) -> Result<()> {
+        self.check_asset_write(path.as_str())?;
         let index = self
             .tabs
             .iter()

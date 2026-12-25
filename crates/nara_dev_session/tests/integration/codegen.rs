@@ -72,6 +72,37 @@ fn codegen_typed_constants_are_deterministic_and_idempotent() {
     let generated = root.join("src/generated");
     let assets = fs::read_to_string(generated.join("assets.rs")).unwrap();
     let index = fs::read_to_string(generated.join("mod.rs")).unwrap();
+    assert!(!assets.contains("::uuid"));
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+extern crate self as nara;
+pub mod core {
+    pub struct AssetId(pub [u8; 16]);
+    impl AssetId {
+        pub const fn try_from_bytes(bytes: [u8; 16]) -> Result<Self, ()> { Ok(Self(bytes)) }
+    }
+}
+pub mod generated;
+const _: () = assert!(generated::assets::ASSET_ASSETS_1_A_TXT_ID.0[15] == 1);
+"#,
+    )
+    .unwrap();
+    let compile = std::process::Command::new("rustc")
+        .current_dir(root)
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--emit=metadata",
+            "src/lib.rs",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
     syn::parse_file(&index).unwrap();
     let parsed = syn::parse_file(&assets).unwrap();
     let names: std::collections::BTreeSet<_> = parsed
@@ -177,8 +208,9 @@ fn codegen_contracts_are_canonical_and_never_execute_plugins() {
     assert_eq!(updated.written_files, 2);
     assert_eq!(updated.provenance, drift.provenance);
     fs::create_dir_all(root.join(".nara")).unwrap();
-    let schema = root.join(".nara/schema-cache.json");
-    fs::write(root.join(".nara/schema_cache.json"), br#"{"b":2,"a":1}"#).unwrap();
+    let schema = root.join(nara_cook::schema::SCHEMA_CACHE_PATH);
+    fs::write(root.join(".nara/schema-cache.json"), b"ignored").unwrap();
+    fs::write(&schema, br#"{"b":2,"a":1}"#).unwrap();
     let cached = run_codegen(root, &Default::default()).unwrap();
     assert_ne!(
         cached.provenance.schema_digest,
@@ -222,8 +254,14 @@ fn codegen_watcher_suppresses_only_its_own_writes_in_the_window() {
         for _ in 0..3 {
             assert!(watcher.suppresses(&file.path, &actual, now));
         }
-        assert!(!watcher.suppresses(&file.path, "external", now));
         assert!(!watcher.suppresses(&file.path, &actual, now + Duration::from_secs(11)));
+        for change in [Some("external"), None] {
+            watcher.record_batch(std::slice::from_ref(file), now);
+            assert!(watcher.observe_event(&file.path, Some(&actual), now));
+            assert!(!watcher.observe_event(&file.path, change, now));
+            assert!(!watcher.observe_event(&file.path, Some(&actual), now));
+        }
+        assert!(!watcher.suppresses(&file.path, "external", now));
     }
     let path = root.join("src/generated/mod.rs");
     let mut bytes = fs::read(&path).unwrap();
@@ -291,6 +329,8 @@ fn codegen_live_editor_denial_and_raii_release_on_success_and_failure() {
                             } else {
                                 if attempt == 1 {
                                     fs::write(root.join("src"), b"blocked").unwrap();
+                                } else {
+                                    asset(root, "during-grant.txt", 91);
                                 }
                                 Response::AuthoringLeaseGranted {
                                     lease_id: "grant".into(),
@@ -319,6 +359,22 @@ fn codegen_live_editor_denial_and_raii_release_on_success_and_failure() {
             }
             worker.join().unwrap()
         });
+        if attempt == 2 {
+            let published = result.as_ref().unwrap();
+            let fresh = run_codegen(root, &check()).unwrap();
+            assert!(fresh.in_sync);
+            assert_eq!(published.provenance, fresh.provenance);
+            assert!(
+                fs::read_to_string(root.join("src/generated/assets.rs"))
+                    .unwrap()
+                    .contains("during-grant.txt")
+            );
+            let receipt: CodegenProvenance = serde_json::from_slice(
+                &fs::read(root.join("src/generated/provenance.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(receipt, fresh.provenance);
+        }
         if attempt == 0 {
             assert!(matches!(result, Err(CodegenError::EditorConflict(ref rows))
                     if rows == std::slice::from_ref(&conflict)));
@@ -391,4 +447,71 @@ fn codegen_respects_manifest_inventory_and_never_discovers_sidecars() {
     assert!(!root.join("Content/unclaimed.png.meta").exists());
     fs::write(root.join("Content/visible.bin"), b"changed payload").unwrap();
     assert!(run_codegen(root, &check()).unwrap().in_sync);
+}
+
+#[test]
+fn authoring_lease_releases_every_chunk_on_drop_or_partial_denial() {
+    use nara_dev_session::codegen::{AuthoringLease, AuthoringLeaseError};
+    let dir = project();
+    let runtime = tempfile::tempdir().unwrap();
+    let mut transport = ControlTransport::bind_next(runtime.path(), dir.path()).unwrap();
+    let mut paths: Vec<_> = (0..513)
+        .rev()
+        .map(|i| format!("assets/{i:04}.txt"))
+        .collect();
+    paths.push(paths[0].clone());
+    for deny in [false, true] {
+        let mut granted = Vec::new();
+        let mut released = Vec::new();
+        let mut requested = Vec::new();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let result =
+                    AuthoringLease::acquire(dir.path(), Some(runtime.path()), "test", &paths);
+                if deny {
+                    assert!(matches!(result, Err(AuthoringLeaseError::Conflict(_))));
+                } else {
+                    result.unwrap().unwrap().check().unwrap();
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !worker.is_finished() {
+                assert!(Instant::now() < deadline);
+                for (envelope, reply) in transport.drain() {
+                    let response = match envelope.request {
+                        Request::AcquireAuthoringLease { paths, ttl_ms, .. } => {
+                            assert!((1..=256).contains(&paths.len()));
+                            requested.extend(paths.iter().cloned());
+                            if deny && requested.len() == 513 {
+                                Response::AuthoringLeaseDenied { conflicts: vec![] }
+                            } else {
+                                let lease_id = format!("batch-{}", granted.len());
+                                granted.push(lease_id.clone());
+                                Response::AuthoringLeaseGranted {
+                                    lease_id,
+                                    expires_in_ms: ttl_ms,
+                                    paths,
+                                }
+                            }
+                        }
+                        Request::ReleaseAuthoringLease { lease_id } => {
+                            released.push(lease_id.clone());
+                            Response::AuthoringLeaseReleased {
+                                lease_id,
+                                released: true,
+                            }
+                        }
+                        _ => panic!(),
+                    };
+                    reply.send(response);
+                }
+                thread::yield_now();
+            }
+            worker.join().unwrap();
+        });
+        assert_eq!(requested.len(), 513);
+        assert!(requested.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(granted.len(), if deny { 2 } else { 3 });
+        assert_eq!(released, granted);
+    }
 }
