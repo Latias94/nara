@@ -8,7 +8,7 @@ use nara_render_core::{
     PresentedMeshDraw, PresentedMeshes3d, RenderFramePacket, RenderPresentationStamp, RenderTarget,
     RenderViewId, ViewDraws, gpu::TargetPresentations, runtime_integration::PresentedMeshPick3d,
 };
-use nara_render_data::Pickable3d;
+use nara_render_data_3d::Pickable3d;
 use std::{collections::HashMap, sync::Arc};
 
 type TargetStamp = (RenderTarget, RenderPresentationStamp);

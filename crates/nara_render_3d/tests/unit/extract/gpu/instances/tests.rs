@@ -7,7 +7,7 @@ use nara_asset::{
 };
 use nara_ecs::Schedule;
 use nara_ecs::bevy_ecs::change_detection::{DetectChangesMut, MAX_CHANGE_AGE};
-use nara_render_data::{Lightmap3d, LightmapAtlas3d, MultiMesh3d, MultiMesh3dInstances};
+use nara_render_data_3d::{Lightmap3d, LightmapAtlas3d, MultiMesh3d, MultiMesh3dInstances};
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use super::*;
@@ -738,7 +738,7 @@ fn grove_host_changes_and_dense_slot_swaps_invalidate_cached_ranges() {
     world.entity_mut(owner).insert(teleport);
     let mut multi = world.get_mut::<MultiMesh3d>(owner).unwrap();
     multi.reset_motion_history();
-    multi.lods.push(nara_render_data::MultiMeshLod3d {
+    multi.lods.push(nara_render_data_3d::MultiMeshLod3d {
         mesh: nara_asset::AssetSlot::inline(triangle(MeshAttributes::default())),
         min_distance: 20.,
         max_screen_fraction: None,
@@ -1309,7 +1309,7 @@ fn static_mesh_image_refresh_only_invalidates_shadow_coverage_and_survives_tick_
 
 #[test]
 fn multi_mesh_3d_sparse_and_consecutive_edits_extract_only_dirty_slots() {
-    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
 
     const COUNT: usize = 50_000;
     let mut world = World::new();
@@ -1660,13 +1660,14 @@ fn model_scene_and_baked_draws_share_mask4_visibility_and_shadow_flag_semantics(
         model::{ModelAsset, ModelNode, ModelPrimitive},
     };
     use nara_core::{Affine3A, AssetId};
-    use nara_render_data::{
-        NotShadowCaster, NotShadowReceiver, RenderLayers,
+    use nara_render_data::RenderLayers;
+    use nara_render_data_3d::{
+        NotShadowCaster, NotShadowReceiver,
         model_scene::{ModelScene3d, ModelScene3dPlugin},
     };
     use nara_scene::{components::ModelScene3dSource, spatial::SpatialPlugin};
 
-    use nara_render_data::ViewVisibility;
+    use nara_render_data_3d::ViewVisibility;
 
     let mask1 = RenderLayers::from_bits(1);
     let mask4 = RenderLayers::from_bits(4);

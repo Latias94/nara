@@ -21,8 +21,9 @@ use nara_render_core::{
 };
 use nara_render_data::{
     GlobalShaderParams, GpuParticleDimension, GpuParticlePlayback, GpuParticlePlaybackMode,
-    RenderLayers, gpu_particles3d::GpuParticleSpawnClock,
+    RenderLayers,
 };
+use nara_render_data_3d::gpu_particles3d::GpuParticleSpawnClock;
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::{

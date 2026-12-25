@@ -41,11 +41,11 @@ use super::{
     shadows::CASCADE_COUNT,
 };
 
-pub(super) use nara_render_data::ViewVisibility;
+pub(super) use nara_render_data_3d::ViewVisibility;
 
 pub(super) type Matrix = [[f32; 4]; 4];
 
-pub use nara_render_data::view_geometry::CameraGeometry3d;
+pub use nara_render_data_3d::view_geometry::CameraGeometry3d;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -107,7 +107,7 @@ pub(super) fn scene_viewport(viewport: ViewportRect, extent: Extent2d) -> ([f32;
 
 #[derive(Default)]
 pub(super) struct Scene {
-    pub(super) cpu_visibility: nara_render_data::VisibilityScene3d,
+    pub(super) cpu_visibility: nara_render_data_3d::VisibilityScene3d,
     pub(super) instances: InstanceTable,
     pub(super) target: CapturedScene,
     outline_markers: CachedQuery<(Entity, &'static Outline3d)>,
@@ -196,7 +196,7 @@ pub(super) struct ViewSettings {
     pub(super) camera_position: Option<Vec3>,
     pub(super) camera_origin_exempt: bool,
     pub(super) gtao: Option<GtaoSettings>,
-    pub(super) ssil: Option<nara_render_data::SsilSettings>,
+    pub(super) ssil: Option<nara_render_data_3d::SsilSettings>,
     pub(super) visibility: ViewVisibility,
     pub(super) cut: Option<u64>,
     pub(super) lighting_cut: Option<u64>,
@@ -398,7 +398,7 @@ impl Scene {
             let shading = camera.map_or(CameraShading3d::Lit, |camera| camera.shading);
             let background = Background::capture(world, view.camera_entity);
             let fog = frame
-                .view_override::<nara_render_data::ResolvedAtmosphere>(view.id)
+                .view_override::<nara_render_data_3d::ResolvedAtmosphere>(view.id)
                 .map_or_else(
                     || crate::fog_for_view(world, view.camera_entity),
                     |value| value.fog.map(Into::into),
@@ -437,9 +437,9 @@ impl Scene {
                         .copied()
                         .filter(|settings| shading.uses_gtao() && settings.is_active()),
                     ssil: world
-                        .get::<nara_render_data::SsilSettings>(view.camera_entity)
+                        .get::<nara_render_data_3d::SsilSettings>(view.camera_entity)
                         .copied()
-                        .map(nara_render_data::SsilSettings::sanitized)
+                        .map(nara_render_data_3d::SsilSettings::sanitized)
                         .filter(|settings| shading == CameraShading3d::Lit && settings.is_active()),
                     fog,
                     visibility: ViewVisibility::capture(world, view),

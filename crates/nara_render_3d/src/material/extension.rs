@@ -10,7 +10,7 @@ use nara_render_core::material::{validate_id, validate_name};
 use super::ShaderMaterial3d;
 #[cfg(feature = "shader-reflect")]
 use super::{Material3dOptions, MaterialBindingError, MaterialBindings, MaterialBuildError};
-use nara_render_data::StandardMaterial;
+use nara_render_data_3d::StandardMaterial;
 
 #[cfg(feature = "shader-reflect")]
 const FIRST_TEXTURE_BINDING: u32 = 4;

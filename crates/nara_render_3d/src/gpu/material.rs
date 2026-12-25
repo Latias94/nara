@@ -16,8 +16,8 @@ use nara_render_core::{
         texture_binding, texture_layout_entry,
     },
 };
-pub(super) use nara_render_data::surface_packing::{MaterialImages, SurfaceData};
-use nara_render_data::surface_packing::{SCALAR_COUNT, SCALAR_MAPS, ScalarLayout};
+pub(super) use nara_render_data_3d::surface_packing::{MaterialImages, SurfaceData};
+use nara_render_data_3d::surface_packing::{SCALAR_COUNT, SCALAR_MAPS, ScalarLayout};
 
 use crate::material::{MaterialBindingError, MaterialLayoutTier};
 

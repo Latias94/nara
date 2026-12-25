@@ -20,8 +20,8 @@ mod trail;
 
 pub use curve::{LifetimeCurve, LifetimeCurveError};
 pub use decal::{Decal3d, DecalCoverage3d, DecalMaterial3d};
-pub use nara_render_data::NotDecalReceiver;
-pub use nara_render_data::gpu_particles3d::{
+pub use nara_render_data_3d::NotDecalReceiver;
+pub use nara_render_data_3d::gpu_particles3d::{
     GpuParticleEmitter3d, GpuParticleSpawnShape3d, MAX_GPU_PARTICLES_PER_EMITTER,
 };
 pub use particle::{
@@ -58,7 +58,8 @@ pub struct VfxBudgetStats {
 }
 
 /// How an effect composites its linear color into the scene.
-pub use nara_render_data::{GpuParticlePlayback, GpuParticlePlaybackMode, VfxBlendMode};
+pub use nara_render_data::{GpuParticlePlayback, GpuParticlePlaybackMode};
+pub use nara_render_data_3d::VfxBlendMode;
 
 /// Blend override for particles, billboards, and trails on this entity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component)]
@@ -124,7 +125,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
         (
             advance_particles,
             record_trails,
-            nara_render_data::gpu_particles3d::advance,
+            nara_render_data_3d::gpu_particles3d::advance,
         )
             .in_set(VfxSimulationSet)
             .in_set(SpatialConsumerSet::Vfx),

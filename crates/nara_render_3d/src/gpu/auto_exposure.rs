@@ -4,7 +4,7 @@ use nara_render_core::{
     gpu::{PooledTextureDescriptor, RenderPassContext, ViewTemporalContext, WgpuRenderError},
 };
 
-use nara_render_data::AutoExposure3d;
+use nara_render_data_3d::AutoExposure3d;
 
 const BIN_COUNT: u64 = 64;
 

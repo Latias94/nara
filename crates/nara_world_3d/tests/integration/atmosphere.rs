@@ -10,9 +10,12 @@ use nara_render_core::{
     RenderImageTargets, RenderTarget, ViewOverrides, build_image_render_frame_packet,
 };
 use nara_render_data::{
-    AtmosphereSet, AtmosphereSettings, DepthOfFieldSettings, DofVolumeSettings, FogVolumeSettings,
-    GodrayVolumeSettings, RenderLayers, ResolvedAtmosphere, ResolvedFogMode, TiltShiftHook,
-    ViewVolumeWeights, VolumeDiagnostics, VolumeObserver, VolumeWeight, VolumetricGodrays3d,
+    AtmosphereSet, AtmosphereSettings, DofVolumeSettings, FogVolumeSettings, GodrayVolumeSettings,
+    RenderLayers, TiltShiftHook, ViewVolumeWeights, VolumeDiagnostics, VolumeObserver,
+    VolumeWeight,
+};
+use nara_render_data_3d::{
+    DepthOfFieldSettings, ResolvedAtmosphere, ResolvedFogMode, VolumetricGodrays3d,
 };
 
 use nara_world_3d::VolumetricGodraysFeature3d;

@@ -7,7 +7,7 @@ use nara_ecs::{
     bevy_ecs::query::{Or, With},
     bevy_ecs::system::SystemState,
 };
-use nara_render_data::render_assets3d::image_slot;
+use nara_render_data_3d::render_assets3d::image_slot;
 use nara_scene::{
     components::{
         EnvironmentMapSource, ModelScene3dSource, ReflectionProbe3dSource, SceneAssetLinks,
@@ -112,7 +112,7 @@ type AuthoredChanges = SystemState<(
 pub(super) fn request_mesh_products(
     world: &mut World,
     changes: &mut AuthoredChanges,
-    mut prep: Local<nara_render_data::render_assets3d::RenderAssetRequests3d>,
+    mut prep: Local<nara_render_data_3d::render_assets3d::RenderAssetRequests3d>,
 ) {
     prep.begin(world);
     let (changed, mut meshes, mut materials, mut details, mut batches, mut shaders) =

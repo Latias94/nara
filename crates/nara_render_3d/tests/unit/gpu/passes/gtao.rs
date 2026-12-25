@@ -78,7 +78,7 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
             intensity: 1.2,
         };
         let jitter = ViewJitter3d::sample(
-            Some(nara_render_data::TemporalJitter3d::default()),
+            Some(nara_render_data_3d::TemporalJitter3d::default()),
             1,
             viewport,
         );

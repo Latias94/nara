@@ -18,9 +18,8 @@ fn physical_and_virtual_lenses_keep_optics_while_volume_blends_blur() {
     use nara_render_core::{
         RenderFrameSourceGeneration, RenderImagePacket, build_image_render_frame_packet,
     };
-    use nara_render_data::{
-        AtmosphereSettings, DepthOfFieldSettings, DofVolumeSettings, ResolvedAtmosphere,
-    };
+    use nara_render_data::{AtmosphereSettings, DofVolumeSettings};
+    use nara_render_data_3d::{DepthOfFieldSettings, ResolvedAtmosphere};
 
     let mut app = App::new();
     app.add_plugins(Render3dPlugins).unwrap();
@@ -125,7 +124,8 @@ fn physical_and_virtual_lenses_keep_optics_while_volume_blends_blur() {
 fn directed_camera_rotation_preserves_world_space_celestial_lighting() {
     use nara_core::Quat;
     use nara_render_3d::{DayNightCycle3d, DayNightMoonLight, DayNightSunLight};
-    use nara_render_data::{RenderLayers, ShadowConfig3d, light_extraction::SceneLights};
+    use nara_render_data::RenderLayers;
+    use nara_render_data_3d::{ShadowConfig3d, light_extraction::SceneLights};
 
     for sun in [true, false] {
         let mut app = App::new();

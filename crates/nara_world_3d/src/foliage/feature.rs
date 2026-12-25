@@ -16,7 +16,8 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderViewId, ViewDimension,
     gpu::WgpuRenderError,
 };
-use nara_render_data::{FoliageSettings3d, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::FoliageSettings3d;
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::{

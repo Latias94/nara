@@ -667,7 +667,8 @@ fn webgpu_core_surface_accumulation_layout() {
 #[test]
 fn zero_rise_and_absolute_fallback_height_are_encoded_in_shader_parameters() {
     use nara_core::Vec4;
-    use nara_render_data::{RenderLayers, SurfaceAccumulation3d};
+    use nara_render_data::RenderLayers;
+    use nara_render_data_3d::SurfaceAccumulation3d;
 
     let settings = SurfaceAccumulation3d {
         accumulation_seconds: Vec4::new(0.0, 5.0, 0.0, 10.0),

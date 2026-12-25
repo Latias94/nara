@@ -6,7 +6,7 @@ use nara_ecs::{
     resource_exists,
 };
 use nara_physics3d::{MassProperties3d, PhysicsWorld3d, RigidBody3d, StepForce3d, Velocity3d};
-use nara_render_data::HydrologySample3d;
+use nara_render_data_3d::HydrologySample3d;
 use nara_scene::{
     WorldOriginOffset3d,
     spatial::{GlobalTransform, SpatialFixedSet},

@@ -10,7 +10,7 @@ const MAX_ENV_MAP_DIMENSION: u32 = 8_192;
 const MAX_TEXELS: u64 = 16_777_216;
 const MAX_RADIANCE: f32 = 65_504.0;
 
-pub use nara_render_data::EnvironmentSettings3d;
+pub use nara_render_data_3d::EnvironmentSettings3d;
 
 /// Immutable linear RGB radiance. Attach it to a 3D camera to supply its sky and image-based lighting.
 /// Each channel must be finite and in `0..=65504`, the nonnegative half-float range. An environment

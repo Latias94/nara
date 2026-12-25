@@ -1,5 +1,5 @@
 use super::*;
-use nara_render_data::{CameraOcclusionFade3d, ViewOcclusionFades3d};
+use nara_render_data_3d::{CameraOcclusionFade3d, ViewOcclusionFades3d};
 
 // Only the shared prefix owns material references, pose extraction and LOD identity.
 // A faded view redirects whole host spans to the suffix after morph packing.

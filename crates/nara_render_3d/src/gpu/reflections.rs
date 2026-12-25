@@ -8,7 +8,8 @@ use nara_render_core::{
     MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId,
     gpu::{RenderPassContext, WgpuRenderError},
 };
-use nara_render_data::{ReflectionCapture3d, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::ReflectionCapture3d;
 use nara_scene::{
     components::ReflectionProbe3dSource,
     spatial::{Frustum, GlobalTransform},
@@ -16,7 +17,7 @@ use nara_scene::{
 
 use crate::gpu::ibl::{CacheKey, IblCache, IblSource, RadianceMap, max_slots};
 use nara_ecs::CachedQuery;
-use nara_render_data::{
+use nara_render_data_3d::{
     clusters::{CELLS, ClusterGrid},
     light_extraction::visible,
     resolve_image_product,

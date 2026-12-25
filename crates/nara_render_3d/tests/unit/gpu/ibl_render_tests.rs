@@ -253,11 +253,11 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     wait_for_submission(&gpu, cold.report.submission.clone());
     *recorded.borrow_mut() = Recorded::default();
     // A fade unique to one view must not split its atlas for a non-caster.
-    let mut fades = nara_render_data::ViewOcclusionFades3d::default();
+    let mut fades = nara_render_data_3d::ViewOcclusionFades3d::default();
     fades.set_view_fade(owners[0], glass, 0.5);
     fades.set_view_policy(
         owners[0],
-        nara_render_data::OcclusionFadeViewPolicy {
+        nara_render_data_3d::OcclusionFadeViewPolicy {
             affect_shadows: true,
             ..Default::default()
         },
@@ -268,7 +268,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     assert_eq!(recorded.borrow().atlas_owners, owners);
     assert_eq!(warm.report.work.issued_texture_write_calls, 0);
     drop(warm);
-    world.remove_resource::<nara_render_data::ViewOcclusionFades3d>();
+    world.remove_resource::<nara_render_data_3d::ViewOcclusionFades3d>();
 
     world.get_mut::<PointLight>(light).unwrap().shadows_enabled = false;
     let mut unshadowed = Renderer::new(gpu.clone());

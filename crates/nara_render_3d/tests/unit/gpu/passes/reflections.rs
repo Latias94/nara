@@ -4,7 +4,8 @@ use bytemuck::Zeroable;
 use nara_core::{BoundingSphere, Mat4, Vec3};
 use nara_ecs::{Disabled, Entity, Schedule, World};
 use nara_render_core::ViewportRect;
-use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{ReflectionCapture3d, ReflectionCaptureMode};
 use nara_scene::{
     WorldOriginOffset3d,
     spatial::{

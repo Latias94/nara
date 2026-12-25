@@ -1,6 +1,6 @@
 //! Settings for directional cascades and the local shadow atlas.
 
-pub use nara_render_data::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
+pub use nara_render_data_3d::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
 
 /// Directional shadow filtering for the stock PBR renderer. Insert as a world resource.
 /// Local lights always use their existing PCF settings.

@@ -780,7 +780,7 @@ fn subpixel_draws_do_not_reserve_pool_or_lightmap_capacity() {
         .id();
     world.spawn((
         multi_quads(&[Affine3A::from_scale(Vec3::splat(0.01))]),
-        nara_render_data::Lightmap3dSource {
+        nara_render_data_3d::Lightmap3dSource {
             atlas: Some("00000000-0000-0000-0000-000000000001".parse().unwrap()),
             ..Default::default()
         },

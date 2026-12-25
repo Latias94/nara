@@ -4,9 +4,12 @@ use nara_app::{App, CoreStage, PluginError};
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, World};
 use nara_render_core::{ExtractedViews, RenderViewId, ViewOverrides};
 use nara_render_data::{
-    AtmosphereSet, AtmosphereSettings, Camera, DepthOfFieldSettings, FogVolumeSettings,
-    ResolvedAtmosphere, ResolvedFog, ResolvedFogMode, ViewVolumeWeights, VolumeDiagnostics,
-    VolumeObserver, VolumetricGodrays3d, blend_atmosphere,
+    AtmosphereSet, AtmosphereSettings, Camera, FogVolumeSettings, ViewVolumeWeights,
+    VolumeDiagnostics, VolumeObserver,
+};
+use nara_render_data_3d::{
+    DepthOfFieldSettings, ResolvedAtmosphere, ResolvedFog, ResolvedFogMode, VolumetricGodrays3d,
+    blend_atmosphere,
 };
 use nara_scene::{EntityIdentity, EntityOrderKey, spatial::SpatialExtractSet};
 
@@ -19,6 +22,7 @@ pub struct PbrViewInheritance {
 }
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
+    nara_render_data_3d::install_atmosphere_3d(app)?;
     app.add_systems(
         CoreStage::Extract,
         (

@@ -7,7 +7,7 @@ use nara_render_core::{
     Extent2d, ViewMapping3d,
     gpu::{GpuAllocation, PooledTextureDescriptor, RenderPassContext, ViewHistory},
 };
-use nara_render_data::{cascade_fit::fit_cascade, local_shadows::projection_margin};
+use nara_render_data_3d::{cascade_fit::fit_cascade, local_shadows::projection_margin};
 use std::sync::Arc;
 
 use crate::{RenderFeature3dCascades, ShadowConfig3d, render_feature::ShadowProjection};

@@ -10,10 +10,10 @@ use nara_ecs::{
     RemovedComponents, With, Without, World, bevy_ecs::system::SystemState,
 };
 use nara_render_core::runtime_integration::RenderExtractSet;
-use nara_render_data::model_scene::Render3dPrepStats;
+use nara_render_data_3d::model_scene::Render3dPrepStats;
 use nara_scene::spatial::SpatialExtractSet;
 
-pub use nara_render_data::{LodGroup3d, LodLevel3d, LodSettings3d, ShadowLodPolicy};
+pub use nara_render_data_3d::{LodGroup3d, LodLevel3d, LodSettings3d, ShadowLodPolicy};
 
 /// Resident products for the authored LOD bands. View selection lives in the renderer.
 #[derive(Clone, Default, Component)]
@@ -39,8 +39,8 @@ impl LodState {
     }
 }
 
-pub use nara_render_data::lod_selection::Band;
-pub(crate) use nara_render_data::lod_selection::{Selection, capture_bands, select, transition};
+pub use nara_render_data_3d::lod_selection::Band;
+pub(crate) use nara_render_data_3d::lod_selection::{Selection, capture_bands, select, transition};
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.register_required_components::<LodGroup3d, LodState>(crate::RENDER_3D_CORE_PLUGIN_ID)?;
     app.world_mut()?
@@ -80,7 +80,7 @@ type LodChanges = SystemState<(
 fn hydrate_lod_products(
     world: &mut World,
     changes: &mut LodChanges,
-    mut prep: Local<nara_render_data::render_assets3d::RenderAssetRequests3d>,
+    mut prep: Local<nara_render_data_3d::render_assets3d::RenderAssetRequests3d>,
     mut snapshots: Local<LodSnapshots>,
 ) {
     prep.begin(world);

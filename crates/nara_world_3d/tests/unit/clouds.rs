@@ -2,7 +2,7 @@ use super::*;
 use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
 use nara_core::{Mat4, ViewMapping3d};
 use nara_render_core::gpu::ViewTemporalContext;
-use nara_render_data::{CloudWeatherMap3d, HeroCloudVolume3d};
+use nara_render_data_3d::{CloudWeatherMap3d, HeroCloudVolume3d};
 
 fn temporal(frame: &RenderFramePacket, sequence: u64) -> ViewTemporalContext {
     ViewTemporalContext {

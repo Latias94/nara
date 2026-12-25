@@ -149,7 +149,8 @@ fn scene_lighting_demand_is_available_before_world_feature_extraction() {
     use nara_core::{Mat4, Vec2, Vec3};
     use nara_ecs::World;
     use nara_render_3d::{CameraProjection, FeatureFlags, RenderFeature3d};
-    use nara_render_data::{RenderLayers, VolumetricFog3d};
+    use nara_render_data::RenderLayers;
+    use nara_render_data_3d::VolumetricFog3d;
     use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
     let mut world = World::new();
     let active = world.spawn(RenderLayers::DEFAULT).id();

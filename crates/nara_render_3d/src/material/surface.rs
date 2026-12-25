@@ -1,1 +1,1 @@
-pub(crate) use nara_render_data::surface_packing::pack_surface;
+pub(crate) use nara_render_data_3d::surface_packing::pack_surface;

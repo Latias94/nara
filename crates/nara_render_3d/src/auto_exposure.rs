@@ -1,1 +1,1 @@
-pub use nara_render_data::AutoExposure3d;
+pub use nara_render_data_3d::AutoExposure3d;

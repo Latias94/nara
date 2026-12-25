@@ -9,7 +9,8 @@ use nara_core::{Aabb3d, Affine3A, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, EntityRef, QueryState, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{ProjectedLightMask, RenderFeature3dView};
 use nara_render_core::{RenderFramePacket, RenderViewId};
-use nara_render_data::{CloudWeatherMap3d, HeroCloudVolume3d, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{CloudWeatherMap3d, HeroCloudVolume3d};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, WorldOriginOffset3d};
 
 use crate::gpu::{SurfaceFrustum, VolumeView, camera_position, finite};

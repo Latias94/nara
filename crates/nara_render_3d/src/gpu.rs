@@ -75,7 +75,7 @@ mod reflectance;
 mod reflection_tests;
 mod reflections;
 mod scene;
-pub use nara_render_data::ViewVisibility;
+pub use nara_render_data_3d::ViewVisibility;
 pub use selection::{SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d};
 mod schedule;
 mod shadow_pass;

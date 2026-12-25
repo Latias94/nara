@@ -16,7 +16,7 @@ mod vfx;
 #[cfg(feature = "wgpu")]
 pub use gpu::{Vfx3dRenderPlugin, VfxBudgetDiagnostics, install_vfx_3d};
 #[cfg(feature = "runtime")]
-pub use nara_render_data::{
+pub use nara_render_data_3d::{
     GpuParticleAtlas3d, GpuParticleMesh3d, GpuParticleRenderer3d, GpuParticleWorldInteraction3d,
 };
 #[cfg(feature = "runtime")]

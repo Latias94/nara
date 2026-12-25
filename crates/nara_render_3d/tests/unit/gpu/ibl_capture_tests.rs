@@ -7,7 +7,7 @@ use nara_render_core::{
     gpu::{GpuContext, RenderInput, Renderer},
     graph::PassId,
 };
-use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
+use nara_render_data_3d::{ReflectionCapture3d, ReflectionCaptureMode};
 use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
 
 use crate::gpu::ibl::{FILTERED_CUBE_BYTES, IblCache};

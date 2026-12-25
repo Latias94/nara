@@ -15,7 +15,7 @@ use crate::gpu::{
 };
 
 /// Directional light scattering through drifting atmospheric dust, resolved per view.
-pub use nara_render_data::VolumetricGodrays3d;
+pub use nara_render_data_3d::VolumetricGodrays3d;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -169,7 +169,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 .filter(|v| v.dimension() == ViewDimension::ThreeD)
             {
                 let config = frame
-                    .view_override::<nara_render_data::ResolvedAtmosphere>(view.id)
+                    .view_override::<nara_render_data_3d::ResolvedAtmosphere>(view.id)
                     .map_or_else(
                         || {
                             world

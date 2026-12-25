@@ -3,7 +3,9 @@ use std::sync::Arc;
 use nara_asset::{AssetProductRef, AssetSlot, image::ImageAsset};
 use nara_core::Vec3;
 use nara_ecs::Component;
-use nara_render_data::{Terrain3dSource, TerrainLayer3d, TerrainMaterialSet3d, TerrainSettings3d};
+use nara_render_data_3d::{
+    Terrain3dSource, TerrainLayer3d, TerrainMaterialSet3d, TerrainSettings3d,
+};
 use nara_scene::spatial::Transform;
 
 use crate::Heightfield3dAsset;

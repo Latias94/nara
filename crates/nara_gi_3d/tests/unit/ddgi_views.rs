@@ -152,7 +152,8 @@ fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
 
 #[test]
 fn low_tier_fill_respects_visible_authored_lightmap_bindings() {
-    use nara_render_data::{Lightmap3dSource, RenderLayers};
+    use nara_render_data::RenderLayers;
+    use nara_render_data_3d::Lightmap3dSource;
     let mut world = nara_ecs::World::new();
     let camera = world.spawn_empty().id();
     let receiver = world.spawn(Lightmap3dSource::default()).id();

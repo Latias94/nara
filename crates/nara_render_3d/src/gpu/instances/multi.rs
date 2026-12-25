@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::gpu::gpu_driven::{InstanceBounds, instance_bounds};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
-use nara_render_data::{MultiMesh3d, MultiMeshLod3d};
+use nara_render_data_3d::{MultiMesh3d, MultiMeshLod3d};
 
 use super::{
     CachedQuery, Deformation, DrawRequest, DrawSource, Entity, EntityRef, GlobalTransform,

@@ -3,10 +3,10 @@ use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, Plug
 use nara_asset::model::Material3dDescriptor;
 use nara_ecs::{Entity, World};
 use nara_render_data::{
-    MaterialAnimationTarget as Target, MaterialParameterValue as Value, StandardMaterial,
-    material_animation::ShaderOverrides,
-    material_animation::{MaterialBinding, register_material_animation},
+    MaterialAnimationTarget as Target, MaterialParameterValue as Value,
+    material_animation::{MaterialBinding, ShaderOverrides, register_material_animation},
 };
+use nara_render_data_3d::StandardMaterial;
 
 /// Installs the material property writer independently of the render host.
 #[derive(Clone, Copy, Default, Debug)]
@@ -23,7 +23,7 @@ impl Plugin for Material3dPropertyAnimationPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        nara_render_data::material_animation::register_standard_material_animation(app)?;
+        nara_render_data_3d::material_animation::register_standard_material_animation(app)?;
         register_material_animation(app, "3d.shader", read_material)
     }
 }

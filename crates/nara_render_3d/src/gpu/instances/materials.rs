@@ -7,8 +7,11 @@ use std::{
 use nara_asset::{AssetSlotRevision, image::ImageAsset, model::Material3dAsset};
 use nara_ecs::World;
 use nara_render_data::{
-    DetailLayer3d, MaterialParameterOverrides,
+    MaterialParameterOverrides,
     material_animation::{ShaderOverrides, SurfaceOverrides},
+};
+use nara_render_data_3d::{
+    DetailLayer3d,
     surface_packing::{DetailSnapshot, MaterialImages, SurfaceData, uses_stock_transmission},
 };
 
@@ -245,7 +248,7 @@ impl MaterialTable {
         });
         let material = Some(Material {
             uses_tier2: images.has_detail()
-                || nara_render_data::surface_packing::uses_tier2_layers(descriptor),
+                || nara_render_data_3d::surface_packing::uses_tier2_layers(descriptor),
             alpha: descriptor.alpha_mode.into(),
             double_sided: descriptor.double_sided,
             images,

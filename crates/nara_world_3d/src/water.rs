@@ -28,7 +28,7 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderImage2d, RenderPresentationStamp, RenderTarget,
     gpu::{GpuAllocationId, WgpuRenderError},
 };
-use nara_render_data::world3d::{Gerstner, ocean_time, wave_speed};
+use nara_render_data_3d::world3d::{Gerstner, ocean_time, wave_speed};
 use nara_scene::WorldOriginOffset3d;
 use nara_scene::spatial::wind3d::EnvironmentSnapshot3d;
 
@@ -672,7 +672,7 @@ impl RenderFeature3d for WaterFeature3d {
                         .camera_relative_height_offset(absolute_origin),
                 )
             });
-        let frost = nara_render_data::freeze_potential(self.environment.current(self.elapsed));
+        let frost = nara_render_data_3d::freeze_potential(self.environment.current(self.elapsed));
         let world_normal_to_view = padded_mat3(view_normal_matrix(view));
         let (cloud_shadow_bounds, cloud_shadow_direction) = board
             .get::<nara_render_3d::ProjectedLightMask>()
@@ -1246,7 +1246,7 @@ fn water_visible(
         .map_or(0.0, |config| {
             // Leave room for outward rounding when the displacement is stored in RGBA16F.
             ocean::displacement_limit(config).mul_add(1.001, 0.000_001)
-                * nara_render_data::world3d::CASCADE_COUNT as f32
+                * nara_render_data_3d::world3d::CASCADE_COUNT as f32
         });
     let half = Vec3::new(water.size.x * 0.5, 0.0, water.size.y * 0.5)
         + Vec3::new(

@@ -6,7 +6,7 @@ use nara_render_3d::{
     MeshletCullingSeam, MeshletData3d, PortalLink3d, PortalRoom3d, PortalRoomId,
     PortalVisibilityConfig, RenderLayers, SoftwareOccluder3d, SoftwareOccluderConfig, geometry,
 };
-use nara_render_data::{MeshletView, VisibilityScene3d, VisibilityScratch3d};
+use nara_render_data_3d::{MeshletView, VisibilityScene3d, VisibilityScratch3d};
 use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility, Transform};
 fn view() -> MeshletView {
     let clip = perspective_infinite_reverse(std::f32::consts::FRAC_PI_2, 1., 0.1);

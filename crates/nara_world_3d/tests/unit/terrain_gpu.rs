@@ -27,7 +27,7 @@ use super::{Terrain3d, TerrainFeature3d, TerrainUniform};
 #[test]
 fn rejected_runtime_splat_falls_back_until_the_grid_is_repaired() {
     use nara_core::{Mat4, ViewMapping3d};
-    use nara_render_data::{TerrainMaterialSplat3d, TerrainSplatTexel3d};
+    use nara_render_data_3d::{TerrainMaterialSplat3d, TerrainSplatTexel3d};
 
     let mut terrain = Terrain3d::new(Heightfield3dAsset::flat(3, 3, Vec2::ONE, 1.0).unwrap());
     terrain.settings.material_splat = Some(

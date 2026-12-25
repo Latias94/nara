@@ -5,7 +5,7 @@ use nara_ecs::Component;
 use nara_render_3d::{Gpu3dPass, RenderFeature3dAppExt};
 use nara_render_core::ViewPipelineId;
 
-pub use nara_render_data::{
+pub use nara_render_data_3d::{
     AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, GiDirtyRegion3d, GiDirtyRegionShape3d,
     GiEmissiveProxy3d, GiEmissiveProxyShape3d, SscsSettings, SsilSettings,
 };

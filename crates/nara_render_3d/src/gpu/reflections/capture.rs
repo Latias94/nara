@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::gpu::ibl::{CaptureKey, CaptureRequest, IblCache};
 use nara_core::Vec3;
 use nara_ecs::{Allow, CachedQuery, Disabled, Entity, EntityRef, World};
-use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
+use nara_render_data_3d::{ReflectionCapture3d, ReflectionCaptureMode};
 use nara_scene::{
     WorldOriginOffset3d, components::ReflectionProbe3dSource, spatial::is_origin_exempt,
 };

@@ -33,7 +33,7 @@ use crate::{
 };
 
 use super::{CASCADE_COUNT, Cascades};
-use nara_render_data::view_geometry::rebase_projection;
+use nara_render_data_3d::view_geometry::rebase_projection;
 
 const CASCADE_RESOLUTION: u32 = 128;
 const CASCADE_PROJECTION: CameraProjection = CameraProjection::Orthographic {

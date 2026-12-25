@@ -1,3 +1,3 @@
-pub(crate) use nara_render_data::light_extraction::{
+pub(crate) use nara_render_data_3d::light_extraction::{
     CookieWarnings, LightData, SceneLights, ViewLights, visible,
 };

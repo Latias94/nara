@@ -57,7 +57,7 @@ fn directed_static_cache_updates_without_canonical_changes_and_survives_degenera
 
 #[test]
 fn directed_skin_palette_keeps_host_local_pose_and_rejects_missing_or_nonfinite_joints() {
-    use nara_render_data::skinning::write_presentation_palette;
+    use nara_render_data_3d::skinning::write_presentation_palette;
     let mut world = World::new();
     let joint = world
         .spawn(GlobalTransform::from_transform(Transform::from_xyz(

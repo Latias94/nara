@@ -8,10 +8,10 @@ use nara_ecs::{
     ChildOf, DetectChanges, DetectChangesMut, Entity, Has, Or, Query, Res, ResMut, Resource, With,
     Without, World, bevy_ecs::entity::EntityIndex,
 };
-pub(crate) use nara_render_data::atmosphere3d::{
+pub(crate) use nara_render_data_3d::atmosphere3d::{
     AtmosphereParams, DayNightClock, environment_intensity, scale_atmosphere_radiance, unit,
 };
-pub use nara_render_data::atmosphere3d::{
+pub use nara_render_data_3d::atmosphere3d::{
     AtmosphericSky3d, DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight,
 };
 use nara_scene::components::EnvironmentMapSource;

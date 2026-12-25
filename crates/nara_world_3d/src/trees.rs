@@ -32,9 +32,9 @@ use nara_render_3d::{
     Mesh3d, ShaderMaterial3d, StandardMaterial,
     material::{MaterialBindingError, MaterialBuildError, MaterialParameters},
 };
-use nara_render_data::{LodGroup3d, LodLevel3d, MaterialInstanceData3d};
+use nara_render_data_3d::{LodGroup3d, LodLevel3d, MaterialInstanceData3d};
 #[cfg(feature = "render")]
-use nara_render_data::{MultiMesh3d, MultiMesh3dInstances, MultiMeshLod3d};
+use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstances, MultiMeshLod3d};
 #[cfg(feature = "render")]
 use nara_scene::spatial::Transform;
 #[cfg(feature = "render")]

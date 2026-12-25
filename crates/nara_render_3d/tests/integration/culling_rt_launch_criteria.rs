@@ -11,7 +11,7 @@ use nara_render_core::gpu::{
     RayTracingLaunchCriteria, RayTracingLaunchDecision, RayTracingUseCase,
     RayTracingWorkloadEvidence, TlasInstanceDesc, evaluate_rt_launch_gate, wgpu,
 };
-use nara_render_data::{
+use nara_render_data_3d::{
     VisibilityScene3d, VisibilityScratch3d,
     meshlet::{
         CameraPathKind, CameraPathTelemetry, ClusterCullLaunchCriteria, HlodLaunchCriteria,

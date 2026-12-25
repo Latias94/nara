@@ -21,7 +21,8 @@ use nara_render_core::{
         texture_binding,
     },
 };
-use nara_render_data::{HydrologyWaterBody3d, RenderLayers};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::HydrologyWaterBody3d;
 use nara_scene::spatial::wind3d::EnvironmentSnapshot3d;
 use nara_scene::{
     EnvironmentFrame3d, WorldOriginOffset3d,
@@ -627,7 +628,7 @@ fn hash_environment(
     frame: EnvironmentFrame3d,
     origin: WorldOriginOffset3d,
 ) {
-    let freeze = nara_render_data::freeze_potential(frame);
+    let freeze = nara_render_data_3d::freeze_potential(frame);
     // Canonicalize signed zero across the freezing point.
     (freeze + 0.0).to_bits().hash(hash);
     origin.accumulated_offset.map(f64::to_bits).hash(hash);

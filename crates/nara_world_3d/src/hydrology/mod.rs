@@ -3,7 +3,7 @@ use nara_ecs::{
     bevy_ecs::{archetype::Archetype, entity_disabling::DefaultQueryFilters},
     prelude::{Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, SystemParam},
 };
-use nara_render_data::HydrologyWaterBody3d;
+use nara_render_data_3d::HydrologyWaterBody3d;
 use nara_scene::{
     EnvironmentFrame3d, EnvironmentHistory3d, WindPhase3d, WorldOriginOffset3d, WorldOriginRebase,
     WorldWind3d,

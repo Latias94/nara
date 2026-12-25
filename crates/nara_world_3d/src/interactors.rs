@@ -6,7 +6,7 @@ use nara_scene::{
     spatial::{GlobalTransform, OriginRebaseHandlerSet, SpatialConsumerSet},
 };
 
-pub use nara_render_data::world3d::{
+pub use nara_render_data_3d::world3d::{
     GpuWorldInteractor3d, InteractorShape3d, MAX_WORLD_INTERACTORS, WorldInteractor3d,
     WorldInteractorState3d,
 };

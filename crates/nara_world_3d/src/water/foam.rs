@@ -2,7 +2,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_core::{Affine3A, Mat3, Vec2, Vec3};
 use nara_ecs::{ChildOf, World, bevy_ecs::entity::EntityHashSet};
 use nara_render_3d::RenderFeature3dPrepare;
-use nara_render_data::world3d::horizontal;
+use nara_render_data_3d::world3d::horizontal;
 use nara_scene::{
     WorldOriginOffset3d,
     spatial::{is_origin_exempt, local_affine},

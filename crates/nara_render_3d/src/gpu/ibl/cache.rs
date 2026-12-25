@@ -15,7 +15,7 @@ use nara_render_core::{
         texture_layout_entry,
     },
 };
-use nara_render_data::{
+use nara_render_data_3d::{
     CloudIblSummary3d,
     atmosphere3d::{AtmosphereParams, AtmosphericSky3d, DEFAULT_IBL_SUN_ANGLE},
 };
