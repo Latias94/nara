@@ -28,6 +28,12 @@ pub(crate) struct RebaseInputs<'w, 's> {
     visited: Local<'s, EntityHashSet>,
 }
 
+fn rebase_order(physics: &PhysicsWorld3d) -> Vec<Entity> {
+    let mut entities: Vec<_> = physics.bodies.keys().copied().collect();
+    entities.sort_unstable_by_key(|&entity| (physics.entity_order(entity), entity));
+    entities
+}
+
 pub(crate) fn rebase_physics(
     event: Res<WorldOriginRebaseEvent>,
     rebased: Res<WorldOriginRebasePoses3d>,
@@ -52,7 +58,10 @@ pub(crate) fn rebase_physics(
         }
     };
     let physics = &mut *physics;
-    for (&entity, entry) in &mut physics.bodies {
+    for entity in rebase_order(physics) {
+        let Some(entry) = physics.bodies.get_mut(&entity) else {
+            continue;
+        };
         if roots.contains(entity) {
             entry.pose.translate(delta);
             // The residual is relative to the rounded root, so compensate only
@@ -223,4 +232,34 @@ impl PhysicsHooks for JointContactFilter<'_> {
             });
         (!blocked).then(SolverFlags::default)
     }
+}
+
+#[test]
+fn rebase_visits_every_body_in_stable_identity_order() {
+    use nara_scene::spatial::{SpatialPlugin, Transform};
+    let mut app = nara_app::App::new();
+    app.add_plugins((SpatialPlugin, crate::Physics3dPlugin))
+        .unwrap();
+    let mut entities = Vec::new();
+    for i in 0..24 {
+        entities.push(
+            app.world_mut()
+                .unwrap()
+                .spawn((
+                    crate::RigidBody3d::Dynamic,
+                    crate::Collider3d::sphere(0.5),
+                    Transform::from_xyz(i as f32 * 2., 0., 0.),
+                ))
+                .id(),
+        );
+    }
+    app.step_fixed(std::time::Duration::from_millis(16))
+        .unwrap();
+    let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+    entities.sort_unstable();
+    assert_eq!(rebase_order(&physics), entities);
+    let original = std::mem::take(&mut physics.bodies);
+    physics.bodies.reserve(128);
+    physics.bodies.extend(original);
+    assert_eq!(rebase_order(&physics), entities);
 }

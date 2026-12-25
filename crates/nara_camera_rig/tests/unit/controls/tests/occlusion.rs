@@ -218,3 +218,24 @@ fn rapier_probe_preserves_near_vertical_endpoints_and_stationary_sphere() {
         assert!(hits.contains_key(&expected), "{end:?}");
     }
 }
+
+#[test]
+fn non_finite_fade_parameters_cannot_poison_an_active_fade() {
+    let mut world = nara_ecs::World::new();
+    let camera = world.spawn_empty().id();
+    let wall = world.spawn_empty().id();
+    let view = RenderViewId::try_acquire().unwrap();
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut fades = ViewOcclusionFades3d::default();
+        let mut fade = CameraOcclusionFade3d::default().with_fade_speed(2.0);
+        step_camera_occlusion_fades(&mut fades, camera, &fade, [wall], 0.25);
+        step_camera_occlusion_fades(&mut fades, camera, &fade, [wall], invalid);
+        assert_eq!(fades.resolve_opacity(view, camera, wall), 0.5);
+        fade.fade_speed = invalid;
+        step_camera_occlusion_fades(&mut fades, camera, &fade, [wall], 0.25);
+        assert_eq!(fades.resolve_opacity(view, camera, wall), fade.fade_opacity);
+        fade.fade_opacity = invalid;
+        step_camera_occlusion_fades(&mut fades, camera, &fade, [wall], 0.25);
+        assert_eq!(fades.resolve_opacity(view, camera, wall), 1.0);
+    }
+}

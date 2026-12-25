@@ -17,6 +17,11 @@ pub struct TransportPacket {
 }
 
 pub trait NetTransport {
+    /// Maximum packet payload, excluding transport framing.
+    fn max_packet_bytes(&self) -> usize {
+        crate::NetDecodeLimits::default().max_packet_bytes
+    }
+
     fn send(&mut self, packet: TransportPacket) -> Result<(), NetError>;
     fn recv(&mut self) -> Option<TransportPacket>;
 }

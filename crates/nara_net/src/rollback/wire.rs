@@ -31,7 +31,7 @@ struct Header {
 
 /// Call `submit` or `capture` once per tick, then `advance`. Pump the transport with `poll`
 /// even when simulation stalls. A cumulative input ACK retires only contiguous deliveries.
-/// Each unreliable datagram repeats the oldest outstanding inputs that fit. Confirmed digest
+/// Each poll repeats outstanding inputs in whole frames, oldest first. Confirmed digest
 /// samples use the transport's ordered reliable channel and never include predictions.
 pub struct RollbackDriver {
     id: NetSessionId,
@@ -199,6 +199,14 @@ impl RollbackDriver {
                 earliest = Some(earliest.map_or(tick, |t| t.min(tick)));
             }
         }
+        let limit = transport
+            .max_packet_bytes()
+            .min(NetDecodeLimits::default().max_packet_bytes);
+        let header = postcard::to_stdvec(&self.header(None))?;
+        cap("rollback header", header.len(), limit)?;
+        for frame in self.pending.values() {
+            cap("rollback input packet", header.len() + frame.len(), limit)?;
+        }
         while let Some(at) = self
             .sent_digest
             .0
@@ -213,16 +221,24 @@ impl RollbackDriver {
                 .digest_record(tick)
                 .and_then(|r| r.confirmed)
                 .ok_or(NetError::MissingBaseline(tick))?;
+            let bytes = postcard::to_stdvec(&self.header(Some((tick, digest))))?;
+            cap("rollback checksum", bytes.len(), limit)?;
             transport.send(TransportPacket {
                 channel: NetChannel::ReliableOrdered,
-                bytes: postcard::to_stdvec(&self.header(Some((tick, digest))))?,
+                bytes,
             })?;
             self.sent_digest = tick;
         }
-        let mut bytes = postcard::to_stdvec(&self.header(None))?;
+        let header_len = header.len();
+        let mut bytes = header;
         for frame in self.pending.values() {
-            if bytes.len() + frame.len() > NetDecodeLimits::default().max_packet_bytes {
-                break;
+            if bytes.len() + frame.len() > limit {
+                let next = bytes[..header_len].to_vec();
+                transport.send(TransportPacket {
+                    channel: NetChannel::UnreliableSequenced,
+                    bytes,
+                })?;
+                bytes = next;
             }
             bytes.extend_from_slice(frame);
         }

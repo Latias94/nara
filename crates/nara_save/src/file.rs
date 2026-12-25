@@ -26,13 +26,14 @@ const SLOT_SUFFIX: &str = ".slot.nsav";
 const FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const READ_ATTEMPTS: usize = 3;
 
-/// Stores each slot in `{hash}.slot.nsav`, where `hash` is the BLAKE3 hash of the slot key.
+/// Stores slots under a BLAKE3 hash of the slot key, prefixed by the role for non-game saves.
 /// The separate `{hash}.slot.lock` coordinates writers across processes and remains after deletion.
 /// The directory and its ancestors must stay under the caller's control during access.
 #[derive(Debug, Clone)]
 pub struct FileSaveBackend {
     limits: crate::SaveLimits,
     directory: PathBuf,
+    role: Option<SaveSlotKey>,
     pub(super) app_directory: Option<PathBuf>,
     #[cfg(unix)]
     storage_root: PathBuf,
@@ -126,12 +127,28 @@ impl SaveStore<FileSaveBackend> {
     /// Windows device names are rejected on every platform. On iOS and Android, supply an
     /// app-container path with [`Self::in_dir`].
     pub fn for_app(app_id: &str) -> Result<Self, SaveError> {
+        Self::for_app_role(app_id, "game")
+    }
+
+    /// Uses the original saves directory for game data and a separate subdirectory per role.
+    pub fn for_app_role(app_id: &str, role: &str) -> Result<Self, SaveError> {
+        let role = SaveSlotKey::new(role)?;
         let app_id = normalize_app_id(app_id)?;
         let app_directory = user_data_directory()
             .ok_or(SaveError::UserDataDirectoryUnavailable)?
             .join(app_id);
-        Ok(Self::with_backend(FileSaveBackend {
-            directory: app_directory.join("saves"),
+        Ok(Self::for_app_directory(app_directory, role))
+    }
+
+    fn for_app_directory(app_directory: PathBuf, role: SaveSlotKey) -> Self {
+        let role = (role.as_str() != "game").then_some(role);
+        let mut directory = app_directory.join("saves");
+        if let Some(role) = &role {
+            directory = directory.join("roles").join(role.as_str());
+        }
+        Self::with_backend(FileSaveBackend {
+            directory,
+            role,
             #[cfg(unix)]
             storage_root: storage_root(parent_directory(&app_directory)),
             limits: crate::SaveLimits::default(),
@@ -142,7 +159,7 @@ impl SaveStore<FileSaveBackend> {
             create_pause: None,
             #[cfg(test)]
             read_pause: None,
-        }))
+        })
     }
 
     /// Uses a caller-supplied directory, creating it when the first save is written.
@@ -162,6 +179,7 @@ impl FileSaveBackend {
             directory,
             limits: crate::SaveLimits::default(),
             app_directory: None,
+            role: None,
             #[cfg(all(test, unix))]
             sync_fault: None,
             #[cfg(all(test, unix))]
@@ -172,7 +190,12 @@ impl FileSaveBackend {
     }
 
     pub(super) fn path(&self, key: &SaveSlotKey, suffix: &str) -> PathBuf {
-        let hash = blake3::hash(key.as_str().as_bytes());
+        // Case-only role differences may share a directory on case-insensitive filesystems.
+        let mut hasher = blake3::Hasher::new();
+        if let Some(role) = &self.role {
+            hasher.update(role.as_str().as_bytes()).update(&[0]);
+        }
+        let hash = hasher.update(key.as_str().as_bytes()).finalize();
         self.directory.join(format!("{hash}{suffix}"))
     }
 
@@ -206,12 +229,18 @@ impl FileSaveBackend {
             return open(&self.directory);
         };
         let application = open(path)?;
-        let directory = if create {
-            application.ensure_durable_dir("saves")
-        } else {
-            application.open_dir("saves")
+        let child = |parent: &SafeDir, name: &str| {
+            if create {
+                parent.ensure_durable_dir(name)
+            } else {
+                parent.open_dir(name)
+            }
+            .map_err(|error| path_error(&self.directory, error))
+        };
+        let mut directory = child(&application, "saves")?;
+        if let Some(role) = &self.role {
+            directory = child(&child(&directory, "roles")?, role.as_str())?;
         }
-        .map_err(|error| path_error(&self.directory, error))?;
         verify_opened(path, &application)?;
         Ok(directory)
     }
@@ -322,7 +351,10 @@ impl FileSaveBackend {
 
 impl SaveBackend for FileSaveBackend {
     fn storage_coordinates(&self) -> Option<(&str, &str)> {
-        Some((self.app_directory.as_ref()?.file_name()?.to_str()?, "game"))
+        Some((
+            self.app_directory.as_ref()?.file_name()?.to_str()?,
+            self.role.as_ref().map_or("game", SaveSlotKey::as_str),
+        ))
     }
 
     fn verify_access(&self) -> Result<(), SaveError> {
@@ -698,4 +730,40 @@ fn contended_slot_lock_reports_timeout_and_can_be_reacquired() {
         if path == backend.path(&key, ".slot.lock") && source.kind() == io::ErrorKind::TimedOut));
     drop(holder);
     drop(acquire().unwrap());
+}
+
+#[test]
+fn desktop_roles_isolate_slot_files_and_report_storage_identity() {
+    use crate::memory_tests::Progress;
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("demo");
+    let key = SaveSlotKey::new("main").unwrap();
+    let stores = ["game", "settings", "Settings"].map(|role| {
+        let store = SaveStore::for_app_directory(app.clone(), SaveSlotKey::new(role).unwrap());
+        assert_eq!(store.backend().storage_coordinates(), Some(("demo", role)));
+        let expected = if role == "game" {
+            app.join("saves")
+        } else {
+            app.join("saves/roles").join(role)
+        };
+        assert_eq!(store.backend().directory, expected);
+        store
+    });
+    assert_eq!(
+        stores[0].backend().path(&key, ".slot.nsav"),
+        FileSaveBackend::in_dir(app.join("saves")).path(&key, ".slot.nsav")
+    );
+    for (store, checkpoint) in stores.iter().zip(1..) {
+        store.save("main", &Progress { checkpoint }).unwrap();
+    }
+    for (store, checkpoint) in stores.iter().zip(1..) {
+        assert_eq!(
+            store.load::<Progress>("main").unwrap().checkpoint,
+            checkpoint
+        );
+    }
+    assert!(matches!(
+        SaveStore::for_app_role("demo", "../bad"),
+        Err(SaveError::InvalidSlot(_))
+    ));
 }

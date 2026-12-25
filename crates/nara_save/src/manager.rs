@@ -561,7 +561,7 @@ impl<T> SaveManagerConfig<T> {
     }
 
     /// Selects the storage role (for example `"game"` or `"settings"`).
-    /// On Web this picks the IndexedDB database role and matches a host-installed backend.
+    /// Each role gets a desktop save directory or an IndexedDB database on Web.
     #[must_use]
     pub fn with_role(mut self, role: impl Into<Arc<str>>) -> Self {
         self.role = role.into();

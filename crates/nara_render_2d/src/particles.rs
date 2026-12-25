@@ -3,8 +3,8 @@
 use std::{collections::HashSet, mem, time::Duration};
 
 use nara_app::{
-    App, CoreStage, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
-    VirtualTime,
+    App, CoreStage, FixedBytes, FixedCheckpoint, FixedTime, Plugin, PluginCategory,
+    PluginDeclaration, PluginError, PluginId, VirtualTime,
 };
 use nara_asset::{
     AssetLoadSet, AssetServer, AssetStates, Assets, Handle, LoadState, RuntimeAssetSource,
@@ -13,7 +13,7 @@ use nara_core::{Affine2, Color, Vec2};
 use nara_ecs::schedule::{IntoScheduleConfigs, SystemSet};
 use nara_ecs::{
     Commands, Component, DetectChanges, Entity, Local, Query, Ref, Res, ResMut, SystemParam, With,
-    Without,
+    Without, World,
 };
 use nara_render_core::image::ImageAsset;
 use nara_render_data::{EmissionState, LifetimeRamp, RampLerp};
@@ -82,7 +82,7 @@ impl ParallaxHistory<'_, '_> {
 }
 
 /// Live pool, independent RNG and playback controls of a [`ParticleEmitter2d`].
-#[derive(Debug, Default, Component)]
+#[derive(Debug, Clone, Default, Component)]
 #[component(clone_behavior = Ignore)]
 pub struct ParticleEmitterState2d {
     particles: Vec<Particle>,
@@ -94,6 +94,59 @@ pub struct ParticleEmitterState2d {
     valid: bool,
     texture: Option<Handle<ImageAsset>>,
     resolved_texture: Option<Handle<ImageAsset>>,
+}
+
+impl FixedCheckpoint for ParticleEmitterState2d {
+    const KEY: &'static str = "nara.particles.2d";
+    fn fixed_in_world(&self, world: &World, owner: Entity) -> bool {
+        world
+            .get::<ParticleEmitter2d>(owner)
+            .is_some_and(|e| e.config.clock == ParticleClock2d::Fixed)
+    }
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.pending_burst == saved.pending_burst
+            && self.emission.fixed_state_fields() == saved.emission.fixed_state_fields()
+            && self.random == saved.random
+            && self.paused == saved.paused
+            && self.skip_initial_burst == saved.skip_initial_burst
+            && self.valid == saved.valid
+            && self.particles == saved.particles
+    }
+    fn restore(&mut self, saved: &Self) {
+        let textures = (self.texture, self.resolved_texture);
+        self.clone_from(saved);
+        (self.texture, self.resolved_texture) = textures;
+    }
+    fn restore_missing(&self) -> Option<Self> {
+        let mut state = Self::default();
+        state.restore(self);
+        Some(state)
+    }
+    fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+        let (credit, elapsed, bursts) = self.emission.fixed_state_fields();
+        out.f64(credit);
+        out.f64(elapsed);
+        out.u64(bursts);
+        out.len_prefix(self.pending_burst);
+        out.flag(self.paused);
+        out.flag(self.skip_initial_burst);
+        out.flag(self.valid);
+        out.option(self.random, |out, (seed, state)| {
+            out.u64(seed);
+            out.u64(state);
+        });
+        out.len_prefix(self.particles.len());
+        for p in &self.particles {
+            out.floats(p.position.to_array());
+            out.floats(p.velocity.to_array());
+            out.duration(p.age);
+            out.floats([p.lifetime, p.rotation, p.angular_velocity]);
+            out.option(p.birth, |out, birth| {
+                out.floats(birth.transform.to_cols_array());
+                birth.parallax_anchor.encode(out);
+            });
+        }
+    }
 }
 
 impl ParticleEmitterState2d {
@@ -305,7 +358,7 @@ impl ParticleEmitterState2d {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ParticleBirth {
     transform: Affine2,
     parallax_anchor: ParallaxAnchor2d,
@@ -332,7 +385,7 @@ impl<I: Iterator> Iterator for RenderInstances<I> {
 
 impl<I: Iterator> ExactSizeIterator for RenderInstances<I> {}
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 struct Particle {
     position: Vec2,
     velocity: Vec2,
@@ -426,6 +479,7 @@ impl Plugin for ParticlePlugin {
             app,
             PARTICLE_PLUGIN_ID,
         )?;
+        app.register_fixed_checkpoint::<ParticleEmitterState2d>()?;
         app.configure_sets(
             CoreStage::FixedUpdate,
             ParticleUpdateSet.in_set(SpatialFixedSet::Particles),

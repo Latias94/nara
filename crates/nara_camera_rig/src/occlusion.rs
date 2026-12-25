@@ -53,12 +53,17 @@ pub fn step_camera_occlusion_fades(
         return;
     }
     fades.set_camera_policy(camera, fade.view_policy());
-    let step = if fade.fade_speed > 0.0 {
-        (fade.fade_speed * dt.max(0.0)).min(1.0)
+    let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+    let step = if fade.fade_speed.is_finite() && fade.fade_speed > 0.0 {
+        (fade.fade_speed * dt).min(1.0)
     } else {
         1.0
     };
-    let target = fade.fade_opacity.clamp(0.0, 1.0);
+    let target = if fade.fade_opacity.is_finite() {
+        fade.fade_opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let mut entering: EntityHashSet = hits.into_iter().filter(|&e| e != camera).collect();
     let mut changes = Vec::new();
     if let Some(previous) = fades.camera_fades(camera) {

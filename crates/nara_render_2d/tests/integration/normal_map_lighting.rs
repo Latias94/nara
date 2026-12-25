@@ -1002,3 +1002,41 @@ fn directional_shadow_tail_accumulates_penumbra_along_a_parallel_wall() {
     }
     probe.runtime.finish().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn nine_slice_surface_matches_sprite_normal_map() {
+    use nara_render_2d::sprite::{NineSlice, SpriteScaleMode};
+    use nara_render_data::LightSurface2d;
+
+    let (mut app, image) = fixture();
+    let world = app.world_mut().unwrap();
+    let (color, normal) = sphere_images(world);
+    let sprite = Sprite::from_image(color, Vec2::new(6., 5.))
+        .with_scale_mode(SpriteScaleMode::Sliced(NineSlice::new(1., 1., 1., 1.)));
+    let id = world.spawn(sprite.clone().with_normal_map(normal)).id();
+    spawn_side_light(world);
+    let mut probe = Probe::new(app, image);
+    let reference = probe.frame().0;
+    probe.edit(|world| {
+        world.entity_mut(id).insert((
+            sprite,
+            LightSurface2d {
+                normal_map: Some(normal.into()),
+                ..Default::default()
+            },
+        ));
+    });
+    let surface = probe.frame().0;
+    assert!(red(&surface, 1., 0.) > red(&surface, -1., 0.));
+    assert!(
+        reference
+            .iter()
+            .zip(&surface)
+            .all(|(a, b)| a.abs_diff(*b) <= 1)
+    );
+    if let Some(path) = std::env::var_os("NARA_2D_NORMAL_MAP_CAPTURE") {
+        write_rgba8_png(path, WIDTH, HEIGHT, &surface).unwrap();
+    }
+    probe.runtime.finish().unwrap();
+}

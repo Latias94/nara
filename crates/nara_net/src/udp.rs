@@ -303,7 +303,7 @@ impl PeerLinkState {
         Some(packet)
     }
 
-    fn flush(&mut self, socket: &UdpSocket, now: Instant) -> Result<(), NetError> {
+    fn flush(&mut self, socket: &UdpSocket, now: Instant) -> io::Result<()> {
         let ack = self.reliable_received;
         let ack_bits = self.ack_bits();
         for (&seq, entry) in &mut self.unacked {
@@ -472,11 +472,17 @@ impl UdpPeerTransport {
                 }
             }
         })?;
-        self.link.flush(&self.endpoint.socket, Instant::now())
+        self.link
+            .flush(&self.endpoint.socket, Instant::now())
+            .map_err(Into::into)
     }
 }
 
 impl NetTransport for UdpPeerTransport {
+    fn max_packet_bytes(&self) -> usize {
+        self.link.config.max_payload_bytes
+    }
+
     fn send(&mut self, packet: TransportPacket) -> Result<(), NetError> {
         self.poll()?;
         self.link.send(&self.endpoint.socket, packet)
@@ -542,10 +548,29 @@ impl UdpServerHub {
             }
         })?;
         let now = Instant::now();
-        for link in self.links.values_mut() {
-            link.flush(&self.endpoint.socket, now)?;
+        let socket = &self.endpoint.socket;
+        Self::flush_peers(self.links.values_mut(), |link| link.flush(socket, now))
+    }
+
+    fn flush_peers<'a>(
+        links: impl Iterator<Item = &'a mut PeerLinkState>,
+        mut flush: impl FnMut(&mut PeerLinkState) -> io::Result<()>,
+    ) -> Result<(), NetError> {
+        use io::ErrorKind::*;
+        let mut failure = None;
+        for link in links {
+            // Failed sends leave retransmit timestamps and pending ACKs intact for the next poll.
+            if let Err(error) = flush(link) {
+                match error.kind() {
+                    WouldBlock | Interrupted | TimedOut | NetworkUnreachable | HostUnreachable
+                    | NetworkDown | ConnectionRefused | ConnectionReset | AddrNotAvailable => (),
+                    _ => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), |error| Err(error.into()))
     }
 
     /// Replies are restricted to admitted peers. Unknown addresses cannot consume send buffers.

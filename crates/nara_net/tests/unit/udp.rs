@@ -231,3 +231,43 @@ fn hub_isolates_peers_caps_admission_and_evicts_only_idle_links() {
         hub.recv() == Some((addr_c, packet(UnreliableSequenced, 6)))
     });
 }
+
+#[test]
+fn udp_advertises_its_configured_payload_budget() {
+    for limit in [1200, 512] {
+        let (_, peer) = raw_pair(UdpConfig {
+            max_payload_bytes: limit,
+            ..Default::default()
+        });
+        assert_eq!(peer.max_packet_bytes(), limit);
+    }
+}
+
+#[test]
+fn stalled_peer_keeps_pending_ack_without_starving_healthy_peer() {
+    let mut hub = UdpServerHub::bind(LOCAL, UdpConfig::default()).unwrap();
+    let sockets = [(); 2].map(|_| UdpSocket::bind(LOCAL).unwrap());
+    for socket in &sockets {
+        let addr = socket.local_addr().unwrap();
+        hub.links
+            .insert(addr, PeerLinkState::new(addr, UdpConfig::default()));
+    }
+    let blocked = hub.connected_peers().next().unwrap();
+    for error in [io::ErrorKind::WouldBlock, io::ErrorKind::HostUnreachable] {
+        for link in hub.links.values_mut() {
+            link.ack_due = true;
+        }
+        UdpServerHub::flush_peers(hub.links.values_mut(), |link| {
+            if link.peer == blocked {
+                return Err(error.into());
+            }
+            link.flush(&hub.endpoint.socket, Instant::now())
+        })
+        .unwrap();
+        for link in hub.links.values() {
+            assert_eq!(link.ack_due, link.peer == blocked);
+        }
+        hub.poll().unwrap();
+        assert!(hub.links.values().all(|link| !link.ack_due));
+    }
+}

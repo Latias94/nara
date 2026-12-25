@@ -480,7 +480,18 @@ fn prepare_overrides(
             let shaken = world.transform_point3(local.w_axis.truncate());
             let eye = eyes.resolve(entity, shaken);
             if eye != shaken {
-                local.w_axis = world.inverse().transform_point3(eye).extend(1.);
+                let det = world.matrix3.determinant();
+                let corrected = if det.is_finite() && det.abs() > f32::EPSILON {
+                    world.inverse().transform_point3(eye)
+                } else {
+                    Vec3::ZERO
+                };
+                local.w_axis = if corrected.is_finite() {
+                    corrected
+                } else {
+                    Vec3::ZERO
+                }
+                .extend(1.);
             }
         }
         if projection.is_some() || offset.is_some() || presented.is_some() {

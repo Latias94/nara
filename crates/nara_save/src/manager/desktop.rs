@@ -48,7 +48,7 @@ pub struct DesktopSaveSlot<T, B = FileSaveBackend> {
 
 impl<T: Schema> DesktopSaveSlot<T> {
     pub fn new(config: SaveManagerConfig<T>) -> Result<Self, SaveError> {
-        let store = SaveStore::for_app(config.namespace())?;
+        let store = SaveStore::for_app_role(config.namespace(), config.role())?;
         Ok(Self::with_store(config, store))
     }
 }
