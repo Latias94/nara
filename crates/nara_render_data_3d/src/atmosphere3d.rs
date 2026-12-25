@@ -214,7 +214,7 @@ impl HeroCloudVolume3d {
 )]
 pub struct AtmosphericSky3d {
     /// World-space direction toward the sun, opposite to the local `-Z` emission axis of a
-    /// [`DirectionalLight`](nara_scene::components::DirectionalLight).
+    /// [`DirectionalLight`].
     pub sun_direction: Vec3,
     /// Solar illuminance scale above the atmosphere.
     pub sun_intensity: f32,

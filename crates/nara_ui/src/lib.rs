@@ -113,10 +113,10 @@ pub fn compile_fretb(source: &str) -> Result<Vec<u8>, fret_data::BlueprintError>
 }
 #[cfg(feature = "debug-hud")]
 pub use fret_devtools as devtools;
+#[cfg(feature = "world-ui")]
+pub use nara_render_data_3d::RenderData3dPlugin;
 #[cfg(all(feature = "wgpu", feature = "audio"))]
 pub use native_ui::UiSounds;
-#[cfg(all(feature = "wgpu", feature = "world-ui"))]
-pub use native_ui::WORLD_UI_PASS;
 #[cfg(feature = "world-ui")]
 pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource};
 #[cfg(feature = "runtime")]
@@ -150,6 +150,7 @@ pub use {
     input_route::UiNavigationRepeatSettings,
     native_ui::{
         SCREEN_UI_PASS, UiCueEvent, UiInputSeat, UiInputSeats, UiPointerState, UiSeatFocusState,
+        WORLD_UI_PASS,
     },
     surface::WorldUiPresentation,
 };

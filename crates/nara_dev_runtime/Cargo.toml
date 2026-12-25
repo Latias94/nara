@@ -45,3 +45,6 @@ nara_ui = { workspace = true, default-features = false, features = ["ui-inspect"
 nara_physics2d = { workspace = true, default-features = false, optional = true }
 nara_physics3d = { workspace = true, default-features = false, optional = true }
 nara_picking = { workspace = true, default-features = false, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_asset = { workspace = true, default-features = false }

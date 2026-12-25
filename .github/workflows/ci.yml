@@ -470,7 +470,7 @@ jobs:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: >-
-          cargo nextest run --locked --profile ci-sw-gpu -p nara_ui --features wgpu
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_ui --features wgpu,world-ui
           --run-ignored only --no-tests fail
       - name: Test cooked LOD rendering and picking on software Vulkan
         if: matrix.suite == 'render-integration'

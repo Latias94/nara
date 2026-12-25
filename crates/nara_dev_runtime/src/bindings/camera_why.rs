@@ -68,8 +68,11 @@ fn materials(
     q: &ObserveRequest,
     s: SessionSampleStamp,
 ) -> Result<ObserveResponse, String> {
-    #[cfg(feature = "scene")]
+    #[cfg(any(feature = "scene", feature = "render-data-3d"))]
     let (items, n) = {
+        #[cfg(all(not(feature = "scene"), feature = "render-data-3d"))]
+        use nara_render_data_3d::StandardMaterial;
+        #[cfg(feature = "scene")]
         use nara_scene::render_assets::StandardMaterial;
         let mut items = vec![];
         let mut n = 0;
@@ -100,7 +103,7 @@ fn materials(
         }
         (items, n)
     };
-    #[cfg(not(feature = "scene"))]
+    #[cfg(not(any(feature = "scene", feature = "render-data-3d")))]
     let (items, n) = (Vec::<serde_json::Value>::new(), 0usize);
     Ok(response(
         q,
@@ -297,16 +300,20 @@ pub(super) fn project(c: &Camera, m: Mat4, v: ViewportRect, p: Vec3) -> Option<(
         ndc.x.abs() <= 1. && ndc.y.abs() <= 1. && (0.0..=1.0).contains(&ndc.z),
     ))
 }
-#[cfg(feature = "scene")]
+#[cfg(any(feature = "scene", feature = "render-data-3d"))]
 fn mesh_bounds(w: &World, e: Entity) -> Option<nara_core::Aabb3d> {
-    let slot = w.get::<nara_scene::render_assets::Mesh3d>(e)?;
+    #[cfg(all(not(feature = "scene"), feature = "render-data-3d"))]
+    use nara_render_data_3d::Mesh3d;
+    #[cfg(feature = "scene")]
+    use nara_scene::render_assets::Mesh3d;
+    let slot = w.get::<Mesh3d>(e)?;
     #[cfg(feature = "asset")]
     let mesh = nara_asset::AssetResolver::resolve(w, Some(&slot.0)).value?;
     #[cfg(not(feature = "asset"))]
     let mesh = slot.0.inline_asset()?;
     Some(mesh.bounds())
 }
-#[cfg(not(feature = "scene"))]
+#[cfg(not(any(feature = "scene", feature = "render-data-3d")))]
 fn mesh_bounds(_w: &World, _e: Entity) -> Option<nara_core::Aabb3d> {
     None
 }
@@ -398,4 +405,67 @@ fn why(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveRe
         items.len(),
         json!({"camera":name(w,camera),"pose_source":source,"items":items}),
     ))
+}
+
+#[cfg(all(test, feature = "render-data-3d"))]
+mod tests {
+    use super::*;
+    use nara_core::Affine3A;
+    use nara_render_data_3d::{Mesh3d, StandardMaterial};
+
+    #[test]
+    fn render_data_3d_without_scene_observes_inline_materials_and_mesh_bounds() {
+        let mut world = World::new();
+        let cam = world.spawn(Camera::pbr_3d()).id();
+        let mesh = Mesh3d::from_mesh(
+            nara_asset::model::MeshAsset::new(
+                vec![
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(1.0, -1.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ],
+                vec![0, 1, 2],
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let material = StandardMaterial::matte(nara_core::Color::WHITE, 0.8);
+        let target = world.spawn((mesh, material)).id();
+        let mut poses = CameraPresentationPoses::default();
+        poses.insert_pose(cam, Affine3A::from_translation(Vec3::new(0.0, 0.0, 5.0)));
+        poses.insert_pose(target, Affine3A::IDENTITY);
+        world.insert_resource(poses);
+
+        let stamp = SessionSampleStamp::default();
+        let mat_resp = materials(
+            &world,
+            &ObserveRequest {
+                view: ObserveView::Materials,
+                filter: Default::default(),
+                fence: None,
+                max_bytes: None,
+            },
+            stamp,
+        )
+        .unwrap();
+        assert_eq!(mat_resp.data["material_count"], 1);
+        assert_eq!(mat_resp.data["materials"][0]["loaded"], true);
+
+        let why_resp = why(
+            &world,
+            &ObserveRequest {
+                view: ObserveView::Why,
+                filter: ObserveFilter {
+                    why_targets: vec![label(&world, target)],
+                    ..Default::default()
+                },
+                fence: None,
+                max_bytes: None,
+            },
+            stamp,
+        )
+        .unwrap();
+        assert_eq!(why_resp.data["items"][0]["bounds_source"], "mesh");
+        assert_eq!(why_resp.data["items"][0]["visible"], true);
+    }
 }

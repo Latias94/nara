@@ -69,6 +69,22 @@ pub(crate) fn builtin_scene_catalog() -> Result<&'static ComponentSchemaCatalog,
         .map_err(Clone::clone)
 }
 
+/// Built-in 3D components whose asset-product links are validated only when `schema-3d` is compiled in.
+#[cfg(not(feature = "schema-3d"))]
+const SCHEMA_3D_LINK_VALIDATED_IDS: &[&str] = &[
+    "nara.CloudWeatherMap3d",
+    "nara.DetailLayer3d",
+    "nara.FoliageField3dSource",
+    "nara.GpuParticleEmitter3d",
+    "nara.IrradianceProbe3d",
+    "nara.LightCookie3d",
+    "nara.LightmapAtlas3d",
+    "nara.LodGroup3d",
+    "nara.MultiMesh3d",
+    "nara.Terrain3dSource",
+    "nara.WorldUi3d",
+];
+
 /// Borrows the enabled built-in and project schemas, validating shared component IDs.
 pub fn scene_schema_refs(
     project: &ComponentSchemaCatalog,
@@ -77,6 +93,13 @@ pub fn scene_schema_refs(
     let mut schemas = Vec::with_capacity(builtin.len() + project.components().len());
     schemas.extend(builtin);
     for schema in project.components() {
+        #[cfg(not(feature = "schema-3d"))]
+        if SCHEMA_3D_LINK_VALIDATED_IDS.contains(&schema.id().as_str()) {
+            return Err(ComponentCodecError::Message(format!(
+                "built-in 3D component '{}' requires nara_cook feature 'schema-3d' (or '3d') for asset-link validation",
+                schema.id()
+            )));
+        }
         match builtin.binary_search_by(|internal| internal.id().cmp(schema.id())) {
             Ok(index) => {
                 let internal = &builtin[index];
@@ -279,6 +302,7 @@ fn validate_produced_schema(
         return Err(SchemaCacheError::ProducerFailed(status));
     }
     let catalog = ComponentSchemaCatalog::from_json_bytes(stdout)?;
+    let _ = scene_schema_refs(&catalog)?;
     match read_manifest_config(project_dir) {
         Ok(manifest) if !manifest.bitmasks.is_empty() => {
             manifest.validate_bitmasks(&scene_schemas(&catalog)?)?;
@@ -537,5 +561,38 @@ mod tests {
         fs::write(root.join("nara.toml"), "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[bitmasks.collision_layers]\n31 = 'Valid'\n").unwrap();
         finish_refresh(root, success, replacement.as_bytes(), || false).unwrap();
         assert_eq!(fs::read(cache_path).unwrap(), replacement.as_bytes());
+    }
+
+    #[cfg(all(feature = "schema-2d", not(feature = "schema-3d")))]
+    #[test]
+    fn schema_2d_rejects_builtin_3d_link_validated_components_on_cold_and_warm_cache() {
+        use nara_reflect::{ComponentSchemaVersion, ComponentTypeId};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let schema = ComponentSchema::new(
+            ComponentTypeId::new("nara.CloudWeatherMap3d"),
+            "CloudWeatherMap3d",
+            ComponentSchemaVersion(1),
+        );
+        let catalog = ComponentSchemaCatalog::from_components([schema]).unwrap();
+        let json = catalog.to_json_string().unwrap();
+
+        // Warm cache path: scene_schema_refs must reject built-in 3D link-validated IDs.
+        let warm_err = scene_schema_refs(&catalog).unwrap_err();
+        assert!(warm_err.to_string().contains("schema-3d"), "{warm_err}");
+        assert!(
+            warm_err.to_string().contains("nara.CloudWeatherMap3d"),
+            "{warm_err}"
+        );
+
+        // Cold refresh path: finish_refresh must reject before writing schema_cache.json.
+        let success = ExitStatus::from_raw(0);
+        let cold_err = finish_refresh(root, success, json.as_bytes(), || false).unwrap_err();
+        assert!(
+            matches!(cold_err, SchemaCacheError::Schema(ref e) if e.to_string().contains("schema-3d")),
+            "{cold_err}"
+        );
+        assert!(read_schema_cache(root).unwrap().is_none());
     }
 }

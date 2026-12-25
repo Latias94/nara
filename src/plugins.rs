@@ -33,6 +33,10 @@ impl PluginGroup for MinimalPlugins {
             feature = "render-3d"
         ))]
         let plugins = plugins.add_default::<nara_render_data_3d::RenderData3dPlugin>();
+        #[cfg(all(feature = "runtime-ui", feature = "scene-3d"))]
+        let plugins = plugins
+            .disable::<nara_ui::RenderData3dPlugin>()
+            .add_default::<nara_ui::RenderData3dPlugin>();
         #[cfg(any(feature = "render-wgpu", feature = "runtime-2d"))]
         let plugins = plugins.add_default::<SpatialRenderSchedulePlugin>();
         #[cfg(feature = "runtime-input")]

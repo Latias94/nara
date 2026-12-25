@@ -91,8 +91,8 @@ pub use hydrology3d::{
     WaterPhase3d, WaterSurfaceQuery, freeze_potential,
 };
 pub use lighting3d::{
-    AreaLight3d, AreaLightRect3d, CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion,
-    CookiePixels, LightCookie3d,
+    AreaLight3d, AreaLightRect3d, CameraLightingCut3d, CookieAtlasLayout, CookieAtlasLimits,
+    CookieAtlasRegion, CookiePixels, LightCookie3d,
 };
 pub use lightmap3d::packing as lightmap_packing;
 pub use lightmap3d::{
@@ -155,7 +155,8 @@ pub use world3d::{
 
 pub mod prelude {
     pub use crate::{
-        DetailLayer3d, InkCreaseSettings3d, PainterlySettings3d, Pickable3d, SurfaceMapping3d,
+        CameraLightingCut3d, DetailLayer3d, InkCreaseSettings3d, PainterlySettings3d, Pickable3d,
+        SurfaceMapping3d,
     };
     pub use nara_asset::AssetSlot;
     pub use nara_asset::model::{AuxVertexStream3d, MeshAuxVertex};

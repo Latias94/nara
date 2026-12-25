@@ -66,3 +66,55 @@ fn cooks_sprite_shaders_and_retires_previous_3d_pipeline_manifests() {
             .is_ok()
     );
 }
+
+#[test]
+fn warm_schema_cache_cannot_smuggle_builtin_3d_link_components_past_2d_cook() {
+    use nara_reflect::{
+        ComponentSchema, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
+    };
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let state = root.join(".nara");
+    let assets = root.join("assets");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&assets).unwrap();
+
+    let scene_id = "0193a100-1111-7000-8000-000000000002";
+    fs::write(
+        root.join("nara.toml"),
+        format!(
+            "[project]\nname = '2D Cook Cache'\nversion = '0.1.0'\n[delivery]\nscenes = ['{scene_id}']\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("entry.scene.ron"),
+        format!("(schema_version: 1, id: \"{scene_id}\", entities: [])"),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("entry.scene.ron.meta"),
+        format!(r#"AssetMeta(id: "{scene_id}", importer: "nara.scene", settings: ())"#),
+    )
+    .unwrap();
+
+    let catalog = ComponentSchemaCatalog::from_components([ComponentSchema::new(
+        ComponentTypeId::new("nara.CloudWeatherMap3d"),
+        "CloudWeatherMap3d",
+        ComponentSchemaVersion(1),
+    )])
+    .unwrap();
+    fs::write(
+        state.join("schema_cache.json"),
+        catalog.to_json_string().unwrap(),
+    )
+    .unwrap();
+
+    let error = cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+    assert!(
+        error.to_string().contains("schema-3d")
+            && error.to_string().contains("nara.CloudWeatherMap3d"),
+        "{error}"
+    );
+}

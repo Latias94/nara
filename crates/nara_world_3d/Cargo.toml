@@ -34,7 +34,9 @@ shader-reflect = ["nara_pbr_shader?/shader-reflect", "nara_render_3d?/shader-ref
 
 [dev-dependencies]
 nara_pbr_shader = { workspace = true, features = ["shader-reflect"] }
+nara_reflect = { workspace = true, features = ["runtime"] }
 nara_render_core = { workspace = true, features = ["shader-reflect"] }
+nara_scene = { workspace = true, features = ["cook"] }
 nara_vfx_3d = { workspace = true, features = ["wgpu"] }
 naga.workspace = true
 nara_shader_build = { workspace = true, features = ["wesl"] }

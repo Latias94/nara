@@ -433,9 +433,10 @@ def check_shipping_profile_features(features):
                 pending.extend(features.get(feature, ()))
 
 
-def check_dev_profile(profile, required):
+def check_dev_profile(profile, required, extra_bans=""):
     options = ("--no-default-features", "--features", profile)
-    check_dependencies("nara", DEPENDENCY_BANS, *options, "--target", "all")
+    bans = re.compile(rf"{DEPENDENCY_BANS.pattern}|{extra_bans}") if extra_bans else DEPENDENCY_BANS
+    check_dependencies("nara", bans, *options, "--target", "all")
     # Stock shaders already pull in WESL through build dependencies.
     runtime = resolved_features("-p", "nara", *options, edges="normal")
     missing = sorted(required.keys() - runtime.keys())
@@ -467,7 +468,7 @@ def check_dev_2d():
         "nara_render_core": {"gpu-timestamps", "debug-draw"},
         "nara_window": {"winit"},
         "wesl": set(),
-    })
+    }, extra_bans=r"^nara_render_data_3d$")
 
 
 def check_dev_3d():
@@ -579,6 +580,10 @@ def check_camera_and_picking_boundaries():
         )
     check_dependencies(
         "nara_camera_rig", re.compile(r"^(?:nara_render_data_3d|wgpu|winit|nara_audio|nara_pbr_shader)$"),
+        "--no-default-features", "--features", "2d", "--target", "all",
+    )
+    check_dependencies(
+        "nara_picking", re.compile(r"^(?:nara_render_data_3d|wgpu|winit|nara_pbr_shader)$"),
         "--no-default-features", "--features", "2d", "--target", "all",
     )
     check_dependencies("nara_camera_rig", re.compile(r"^nara_audio$"), "--all-features", "--target", "all")

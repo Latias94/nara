@@ -395,4 +395,94 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn standalone_world_3d_simulation_plugin_loads_cooked_terrain_and_foliage_without_render_3d() {
+        use nara_app::App;
+        use nara_asset::{
+            AssetAppExt, AssetId, AssetPlugin, RuntimeAssetMode, RuntimeAssetSource,
+            source::MemoryAssetSource,
+        };
+        use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog};
+        use nara_scene::{
+            SceneAsset, SceneInstantiateOptions, ScenePlugin,
+            authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
+            cook::cook_flattened_scene,
+            cooked::UnknownComponentPolicy,
+            instantiate_scene_asset_sync,
+            spatial::SpatialPlugin,
+        };
+
+        let mut app = App::new();
+        app.add_plugins((
+            ComponentRegistryPlugin,
+            AssetPlugin,
+            SpatialPlugin,
+            ScenePlugin,
+            crate::World3dSimulationPlugin,
+        ))
+        .unwrap();
+
+        let heightfield_id = "0193f990-1111-7000-8000-000000000101".parse().unwrap();
+        let heightfield_ref = AssetProductRef::primary(heightfield_id);
+        let heightfield_bytes = Heightfield3dAsset::flat(3, 3, Vec2::splat(8.0), 1.0)
+            .unwrap()
+            .encode_cooked()
+            .unwrap();
+        let mut memory = MemoryAssetSource::new();
+        memory
+            .insert(
+                &nara_asset::source::asset_product_path(heightfield_ref),
+                heightfield_bytes,
+            )
+            .unwrap();
+        let source = RuntimeAssetSource::from_memory_products(
+            RuntimeAssetMode::Cooked,
+            memory,
+            [(heightfield_ref, NpakEntryKind::Heightfield)],
+        );
+        app.set_asset_source(source).unwrap();
+        app.update().unwrap();
+
+        let scene_doc_id = "0193f990-1111-7000-8000-000000000102".parse().unwrap();
+        let scene_asset_id: AssetId = "0193f990-1111-7000-8000-000000000102".parse().unwrap();
+        let entity_id = "0193f990-1111-7000-8000-000000000103".parse().unwrap();
+        let mut doc = SceneDocument::new(scene_doc_id);
+        let mut row = SceneEntity::new(entity_id, "Landscape");
+        row.set(&Terrain3dSource {
+            heightfield: Some(heightfield_ref),
+            ..Default::default()
+        })
+        .unwrap();
+        row.set(&FoliageField3dSource {
+            heightfield: Some(heightfield_ref),
+            ..Default::default()
+        })
+        .unwrap();
+        doc.entities.push(row);
+
+        let mut schemas = builtin_component_schemas().unwrap();
+        schemas.extend(nara_render_data_3d::builtin_render_data_3d_schemas().unwrap());
+        let catalog = ComponentSchemaCatalog::from_components(schemas).unwrap();
+        let cooked = cook_flattened_scene(&doc, &catalog).unwrap();
+        let asset = SceneAsset::from_cooked(cooked.bytes).unwrap();
+
+        let outcome = instantiate_scene_asset_sync(
+            app.world_mut().unwrap(),
+            scene_asset_id,
+            &asset,
+            SceneInstantiateOptions {
+                unknown_components: UnknownComponentPolicy::Reject,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let entity = app
+            .world()
+            .resource::<nara_scene::SceneManager>()
+            .entities(outcome.instance)
+            .unwrap()[&entity_id];
+        assert!(app.world().get::<Terrain3dSource>(entity).is_some());
+        assert!(app.world().get::<FoliageField3dSource>(entity).is_some());
+    }
 }

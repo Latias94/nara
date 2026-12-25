@@ -171,7 +171,7 @@ gamepads, and IndexedDB saves.
 | `ragdoll` | 3D physics ragdoll bridge (`Ragdoll3dPlugin`) |
 | `net` / `net-ecs` / `net-rollback` | GPU/window-free wire codec, ECS snapshot/delta replication, and deterministic `RollbackSession` netcode |
 | `save` / `web-save` | Portable `NSAV` v1 persistence (`SaveManager`, `SaveStore`, and browser IndexedDB backend) |
-| `presentation-ui` | Built-in WGPU Fret `.fretb` HUD & `WorldUi3d` presentation |
+| `presentation-ui` | Built-in WGPU Fret `.fretb` HUD & manual world panels (add `scene-3d` / `nara_ui/world-ui` for ECS `WorldUi3d`) |
 | `ui-source` / `ui-authoring` | Source `.fret` parsing, `compile_fretb`, and Cook authoring importers |
 | `shader-wesl` / `shader-authoring` | Development WESL compilation and 2D/3D/post-process WESL source importers |
 | `material-authoring` | Standalone 2D `.2d.wesl`/`.2d.wgsl` material authoring importer |

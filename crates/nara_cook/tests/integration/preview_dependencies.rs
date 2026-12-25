@@ -98,6 +98,36 @@ fn atmosphere_lut_is_a_hard_image_dependency_on_cold_and_warm_cook() {
     }
 }
 
+#[test]
+fn cook_and_preview_require_secondary_lut_image() {
+    let project = Project::new();
+    project.images();
+    let lut = image_product("particles");
+    let kind = project.entry(
+        false,
+        row_with("Grading", |row| {
+            row.set(&ColorGradingSettings {
+                secondary_lut: Some(ColorGradingLut::try_from_image(2, lut).unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        }),
+    );
+    let archive = NpakArchive::open(&project.cook().unwrap().archive).unwrap();
+    let bytes = archive.read_product_kind(product(ENTRY), kind).unwrap();
+    assert_eq!(wire_dependencies(kind, &bytes), (vec![lut], Vec::new()));
+    let preview = project
+        .preview()
+        .backend()
+        .read_product(product(ENTRY), Some(kind))
+        .unwrap();
+    assert!(preview.dependency_edges.iter().any(|edge| {
+        edge.target == lut
+            && edge.expected_kind == Some(NpakEntryKind::Image)
+            && edge.kind == AssetDependencyKind::Hard
+    }));
+}
+
 #[cfg(feature = "schema-3d")]
 #[test]
 fn cook_and_preview_require_weather_map_and_secondary_lut_images() {

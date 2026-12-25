@@ -71,23 +71,6 @@ impl CameraCut3d {
     }
 }
 
-/// Requests a lighting history reset on the next submitted frame for this camera.
-/// Insert a fresh component when lighting changes discontinuously.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Component)]
-pub struct CameraLightingCut3d(u64);
-
-impl Default for CameraLightingCut3d {
-    fn default() -> Self {
-        Self(CameraCut3d::default().revision())
-    }
-}
-
-impl CameraLightingCut3d {
-    pub const fn revision(self) -> u64 {
-        self.0
-    }
-}
-
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[require(Transform, CameraIdentity)]
 #[component(on_remove = CameraIdentity::retire)]

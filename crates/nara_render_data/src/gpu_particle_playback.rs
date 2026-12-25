@@ -1,20 +1,6 @@
-use std::any::TypeId;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use nara_ecs::{
-    Component, Entity,
-    bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
-};
-
-use crate::GpuParticleEmitter2d;
-
-static EMITTER_3D_TYPE_ID: OnceLock<TypeId> = OnceLock::new();
-
-/// Registers the 3D GPU particle emitter component type so [`GpuParticlePlayback`] can detect
-/// 3D attachment across crate boundaries without depending on `nara_render_data_3d`.
-pub fn register_emitter_3d_type<T: 'static>() {
-    let _ = EMITTER_3D_TYPE_ID.set(TypeId::of::<T>());
-}
+use nara_ecs::{Component, Entity, bevy_ecs::world::DeferredWorld};
 
 /// GPU particle playback shared by 2D and 3D emitters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,7 +13,7 @@ pub enum GpuParticlePlaybackMode {
 
 /// Live playback controls and burst requests. The emitter component owns the authored settings.
 #[derive(Debug, Default, Component)]
-#[component(clone_behavior = Ignore, on_insert = sync_attached_emitters)]
+#[component(clone_behavior = Ignore)]
 pub struct GpuParticlePlayback {
     mode: GpuParticlePlaybackMode,
     streams: [Stream; 2],
@@ -48,6 +34,14 @@ pub enum GpuParticleDimension {
 }
 
 impl GpuParticleDimension {
+    /// Marks this dimension's emitter as attached without discarding pre-queued bursts on the
+    /// sibling dimension.
+    pub fn attach(self, mut world: DeferredWorld<'_>, entity: Entity) {
+        if let Some(mut playback) = world.get_mut::<GpuParticlePlayback>(entity) {
+            playback.attached[self as usize] = true;
+        }
+    }
+
     pub fn detach(self, mut world: DeferredWorld<'_>, entity: Entity) {
         if let Some(mut playback) = world.get_mut::<GpuParticlePlayback>(entity) {
             playback.attached[self as usize] = false;
@@ -55,25 +49,6 @@ impl GpuParticleDimension {
                 playback.streams[self as usize] = Stream::default();
             } else {
                 *playback = GpuParticlePlayback::default();
-            }
-        }
-    }
-}
-
-pub fn sync_attached_emitters(mut world: DeferredWorld<'_>, context: HookContext) {
-    let entity = context.entity;
-    let has_3d = EMITTER_3D_TYPE_ID
-        .get()
-        .and_then(|&tid| world.components().get_id(tid))
-        .is_some_and(|cid| world.entity(entity).contains_id(cid));
-    let attached = [world.get::<GpuParticleEmitter2d>(entity).is_some(), has_3d];
-    if let Some(mut playback) = world.get_mut::<GpuParticlePlayback>(entity) {
-        playback.attached = attached;
-        if attached.contains(&true) {
-            for (stream, attached) in playback.streams.iter_mut().zip(attached) {
-                if !attached {
-                    stream.bursts = 0;
-                }
             }
         }
     }
@@ -122,6 +97,8 @@ impl GpuParticlePlayback {
             for (stream, attached) in self.streams.iter_mut().zip(self.attached) {
                 if preparing || attached {
                     stream.bursts = stream.bursts.saturating_add(count);
+                } else {
+                    stream.bursts = 0;
                 }
             }
         }
@@ -134,6 +111,13 @@ impl GpuParticlePlayback {
 
     /// Takes immediate births for one simulation step.
     pub fn take_burst(&mut self, dimension: GpuParticleDimension) -> u32 {
+        if self.attached.contains(&true) {
+            for (stream, attached) in self.streams.iter_mut().zip(self.attached) {
+                if !attached {
+                    stream.bursts = 0;
+                }
+            }
+        }
         if self.is_playing() {
             std::mem::take(&mut self.streams[dimension as usize].bursts)
         } else {
@@ -145,6 +129,7 @@ impl GpuParticlePlayback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GpuParticleEmitter2d;
     use nara_ecs::World;
 
     #[test]

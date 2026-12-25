@@ -7,7 +7,6 @@ use nara_ecs::{
 use nara_reflect::{Schema, SchemaValue};
 use nara_scene::spatial::Transform;
 
-use crate::gpu_particle_playback::sync_attached_emitters;
 use crate::{
     AlphaMode, EmissionBatch, EmissionState, GpuParticleDimension, GpuParticlePlayback,
     TextureRegion,
@@ -39,7 +38,7 @@ pub enum GpuParticleSpawnShape2d {
     authoring_initial
 )]
 #[require(Transform, GpuParticlePlayback)]
-#[component(on_add = sync_attached_emitters, on_remove = detach_playback)]
+#[component(on_add = attach_playback, on_remove = detach_playback)]
 pub struct GpuParticleEmitter2d {
     pub max_particles: u32,
     pub emission_rate: f32,
@@ -77,6 +76,10 @@ pub struct GpuParticleEmitter2d {
     /// Simulate and draw in emitter space, including gravity and particle size.
     /// World-space particles inherit the authored affine transform at birth, independent of view parallax.
     pub local_space: bool,
+}
+
+fn attach_playback(world: DeferredWorld<'_>, context: HookContext) {
+    GpuParticleDimension::TwoD.attach(world, context.entity);
 }
 
 fn detach_playback(world: DeferredWorld<'_>, context: HookContext) {

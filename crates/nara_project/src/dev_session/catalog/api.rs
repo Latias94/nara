@@ -301,11 +301,12 @@ const SYMBOLS: &[(&str, &str, &str, &[&str])] = &[
         "render-wgpu",
         &["new"],
     ),
+    ("Ui", "nara_ui", "runtime-ui", &["document", "surface_mode"]),
     (
-        "Ui",
-        "nara_ui",
-        "runtime-ui",
-        &["document", "surface_mode", "world_ui_id"],
+        "WorldUi3d",
+        "nara_render_data_3d",
+        "scene-3d,runtime-ui",
+        &["from_document"],
     ),
     ("UiBindable", "nara_ui", "runtime-ui", &[]),
     ("UiActionEvent", "nara_ui", "runtime-ui", &[]),
@@ -339,6 +340,11 @@ pub(super) fn items(topic: FindTopic) -> Vec<Value> {
         if name == "DefaultPlugins" {
             item["note"] = json!(
                 "Use headless() for simulation, offscreen() for image targets and new(title) with desktop-winit and render-wgpu for a window."
+            );
+        }
+        if name == "Ui" {
+            item["note"] = json!(
+                "Enable scene-3d (nara_ui/world-ui) alongside runtime-ui for ECS WorldUi3d and Ui::world_ui_id."
             );
         }
         if name == "MultiMesh3d" {

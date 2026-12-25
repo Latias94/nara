@@ -1839,16 +1839,17 @@ class PbrBoundaryTests(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {dep}$"):
                         check_boundaries.check_camera_and_picking_boundaries()
 
-        def graph_2d(*args, edges):
-            if args == ("-p", "nara_camera_rig", "--no-default-features", "--features", "2d", "--target", "all"):
-                return {"nara_camera_rig", "nara_render_data_3d"}
-            if args[1] == "nara":
-                return {"nara_camera_rig", "nara_picking", "nara_input", "nara_render_2d", "nara_render_3d"}
-            return set()
+        for crate in ("nara_camera_rig", "nara_picking"):
+            def graph_2d(*args, edges, target=crate):
+                if args == ("-p", target, "--no-default-features", "--features", "2d", "--target", "all"):
+                    return {target, "nara_render_data_3d"}
+                if args[1] == "nara":
+                    return {"nara_camera_rig", "nara_picking", "nara_input", "nara_render_2d", "nara_render_3d"}
+                return set()
 
-        with patch.object(check_boundaries, "packages", side_effect=graph_2d):
-            with self.assertRaisesRegex(SystemExit, r"includes forbidden packages: nara_render_data_3d$"):
-                check_boundaries.check_camera_and_picking_boundaries()
+            with self.subTest(crate=crate), patch.object(check_boundaries, "packages", side_effect=graph_2d):
+                with self.assertRaisesRegex(SystemExit, r"includes forbidden packages: nara_render_data_3d$"):
+                    check_boundaries.check_camera_and_picking_boundaries()
 
     def test_core_rejects_retired_3d_features_and_pbr_sources(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1932,6 +1933,13 @@ class Dev2dGraphTests(unittest.TestCase):
             text=True,
         )
 
+    def test_dev_2d_rejects_nara_render_data_3d(self):
+        with patch.object(
+            check_boundaries, "packages", return_value=set(self.runtime.keys()) | {"nara_render_data_3d"},
+        ):
+            with self.assertRaisesRegex(SystemExit, r"includes forbidden packages: nara_render_data_3d$"):
+                check_boundaries.check_dev_2d()
+
 
 class Dev3dGraphTests(unittest.TestCase):
     runtime = {
@@ -1967,6 +1975,13 @@ class Dev3dGraphTests(unittest.TestCase):
              "--prefix", "none", "--format", "{p}|{f}", *options],
             text=True,
         )
+
+    def test_dev_2d_rejects_nara_render_data_3d(self):
+        with patch.object(
+            check_boundaries, "packages", return_value=set(self.runtime.keys()) | {"nara_render_data_3d"},
+        ):
+            with self.assertRaisesRegex(SystemExit, r"includes forbidden packages: nara_render_data_3d$"):
+                check_boundaries.check_dev_2d()
 
     def test_rejects_authoring_packages_in_the_dev_graph(self):
         for package in (

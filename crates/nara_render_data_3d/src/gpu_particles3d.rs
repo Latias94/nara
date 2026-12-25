@@ -5,10 +5,7 @@ use nara_ecs::{
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
 };
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
-use nara_render_data::{
-    GpuParticleDimension, GpuParticlePlayback,
-    gpu_particle_playback::{register_emitter_3d_type, sync_attached_emitters},
-};
+use nara_render_data::{GpuParticleDimension, GpuParticlePlayback};
 use nara_scene::spatial::Transform;
 #[cfg(feature = "runtime")]
 use {
@@ -215,8 +212,7 @@ pub struct GpuParticleEmitter3d {
 }
 
 fn attach_emitter_3d(world: DeferredWorld<'_>, context: HookContext) {
-    register_emitter_3d_type::<GpuParticleEmitter3d>();
-    sync_attached_emitters(world, context);
+    GpuParticleDimension::ThreeD.attach(world, context.entity);
 }
 
 fn detach_playback(world: DeferredWorld<'_>, context: HookContext) {
@@ -225,7 +221,6 @@ fn detach_playback(world: DeferredWorld<'_>, context: HookContext) {
 
 impl Default for GpuParticleEmitter3d {
     fn default() -> Self {
-        register_emitter_3d_type::<Self>();
         Self {
             max_particles: 16_384,
             spawn_rate: 1000.0,
@@ -528,5 +523,64 @@ mod tests {
         let mut playback = world.get_mut::<GpuParticlePlayback>(entity).unwrap();
         assert_eq!(playback.take_burst(TwoD), 0);
         assert_eq!(playback.take_burst(ThreeD), 3);
+    }
+
+    #[test]
+    fn struct_literal_3d_emitter_keeps_prequeued_bursts_when_2d_attaches_first() {
+        use GpuParticleDimension::{ThreeD, TwoD};
+        use nara_ecs::World;
+        use nara_render_data::GpuParticleEmitter2d;
+
+        // Construct via explicit struct literal without ever invoking `GpuParticleEmitter3d::default()`.
+        let emitter_3d = GpuParticleEmitter3d {
+            max_particles: 128,
+            spawn_rate: 10.0,
+            initial_burst: 0,
+            one_shot: false,
+            lifetime_range: Vec2::new(0.5, 1.0),
+            spawn_shape: GpuParticleSpawnShape3d::Point,
+            initial_velocity: Vec3::Y,
+            velocity_spread: Vec3::ZERO,
+            gravity: Vec3::ZERO,
+            drag: 0.0,
+            renderer: GpuParticleRenderer3d::Billboard,
+            mesh: None,
+            atlas_texture: None,
+            mesh_scale: Vec3::ONE,
+            angular_velocity_min: Vec3::ZERO,
+            angular_velocity_max: Vec3::ZERO,
+            aerodynamic_drag: 0.0,
+            flutter_lift: 0.0,
+            curl_turbulence_strength: 0.0,
+            curl_turbulence_scale: 1.0,
+            wind_influence: 0.0,
+            world_interaction: GpuParticleWorldInteraction3d {
+                collide_terrain_field: false,
+                float_on_hydrology: false,
+                settle_lifetime_seconds: 0.0,
+                melt_on_warm_surface: false,
+                rest_normal_align: 0.0,
+                flow_drag: 0.0,
+                ice_thickness_threshold: 0.0,
+            },
+            start_size: 1.0,
+            end_size: 1.0,
+            start_color: Color::WHITE,
+            end_color: Color::WHITE,
+            blend: VfxBlendMode::Alpha,
+            collision_camera: None,
+            restitution: 0.0,
+            collision_friction: 0.0,
+            soft_depth: 0.0,
+        };
+        let mut world = World::new();
+        let mut initial = GpuParticlePlayback::default();
+        initial.burst(4);
+        let entity = world
+            .spawn((GpuParticleEmitter2d::default(), emitter_3d, initial))
+            .id();
+        let mut playback = world.get_mut::<GpuParticlePlayback>(entity).unwrap();
+        assert_eq!(playback.take_burst(TwoD), 4);
+        assert_eq!(playback.take_burst(ThreeD), 4);
     }
 }

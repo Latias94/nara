@@ -16,9 +16,7 @@ use nara_input::{
     ButtonTransitionPhase, GamepadRumble, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
     InputSet, TouchPhase,
 };
-#[cfg(feature = "world-ui")]
-use nara_render_core::ViewDimension;
-use nara_render_core::{gpu::RenderPassRegistry, graph::PassId};
+use nara_render_core::{ViewDimension, gpu::RenderPassRegistry, graph::PassId};
 use nara_window::{
     Window, WindowId,
     backend::{BackendWindowHandles, WindowPresentationRequirement},
@@ -36,7 +34,6 @@ mod world;
 pub(crate) use world::WorldUiRoutes;
 
 pub const SCREEN_UI_PASS: PassId = PassId("fret.ui.screen");
-#[cfg(feature = "world-ui")]
 pub const WORLD_UI_PASS: PassId = PassId("fret.ui.world");
 
 /// Chooses the game input seat that owns the mounted UI.
@@ -368,7 +365,6 @@ impl Ui {
         passes: &mut RenderPassRegistry,
     ) -> Result<(), nara_render_core::graph::GraphError> {
         passes.register_overlay(SCREEN_UI_PASS, FretOverlay::new(self, OverlayKind::Screen))?;
-        #[cfg(feature = "world-ui")]
         if let Err(error) = passes.register_view_overlay(
             ViewDimension::ThreeD,
             WORLD_UI_PASS,
@@ -613,5 +609,22 @@ fn screen_continuation(kind: &InputEdgeKind) -> Option<(PointerId, bool)> {
             ..
         } => Some((PointerId::Touch(id), true)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_overlays_registers_world_ui_pass_for_manual_world_panels() {
+        let ui = Ui::default();
+        let mut passes = RenderPassRegistry::default();
+        ui.install_overlays(&mut passes).unwrap();
+        assert!(passes.overlay_ids().any(|id| id == SCREEN_UI_PASS));
+        assert!(
+            passes.remove_view_overlay(WORLD_UI_PASS).is_some(),
+            "WORLD_UI_PASS must remain registered under wgpu even when world-ui is disabled"
+        );
     }
 }

@@ -51,7 +51,7 @@ pub use interactors::{
 };
 pub use nara_asset::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
 pub use nara_render_data_3d::{
-    CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d,
+    CameraLightingCut3d, CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d,
 };
 pub use nara_render_data_3d::{
     DepthOfFieldSettings, FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d,
@@ -120,7 +120,10 @@ pub mod prelude {
         WaterSurfaceSample, WaterSurfaceSample3d, WaterSurfaceSampler3d, WaterWaveModel,
         World3dSimulationPlugin, WorldInteractor3d, WorldInteractorState3d,
     };
-    pub use crate::{CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d};
+    pub use crate::{
+        CameraLightingCut3d, CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d,
+        HeroCloudVolume3d,
+    };
 }
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -156,6 +159,12 @@ impl Plugin for World3dSimulationPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data_3d::register_render_data_3d_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: WORLD_3D_SIMULATION_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })?;
         app.register_asset_loader(Heightfield3dLoader)?;
         authored::install(app)?;
         interactors::install(app)?;
@@ -166,6 +175,15 @@ impl Plugin for World3dSimulationPlugin {
             buoyancy::install(app)?;
         }
         Ok(())
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data_3d::register_render_data_3d_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: WORLD_3D_SIMULATION_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })
     }
 }
 

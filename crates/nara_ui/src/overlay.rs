@@ -34,7 +34,6 @@ use resources::{RenderAdmission, RenderResources};
 #[derive(Clone, Copy)]
 pub(crate) enum OverlayKind {
     Screen,
-    #[cfg_attr(not(feature = "world-ui"), allow(dead_code))]
     World,
 }
 
