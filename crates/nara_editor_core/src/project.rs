@@ -42,6 +42,8 @@ const SMALL_FILE_LIMIT: u64 = 64 * 1024;
 #[derive(Debug, Error)]
 pub enum ProjectError {
     #[error(transparent)]
+    Transaction(#[from] nara_asset::transaction::TxError),
+    #[error(transparent)]
     Io(#[from] io::Error),
     #[error("invalid nara.toml: {0}")]
     Manifest(#[from] ManifestReadError),
@@ -145,6 +147,7 @@ pub enum ModelRequirement {
 #[derive(Clone)]
 pub struct EditorProject {
     publish_gate: nara_core::fs::PublishGate,
+    pub tx_recovery: nara_asset::transaction::TxRecoveryReport,
     pub save_recovery: crate::SaveRecoveryReport,
     products: Option<std::sync::Arc<dyn ModelProducts>>,
     directory: PathBuf,
@@ -177,6 +180,7 @@ struct Settings {
 impl EditorProject {
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, ProjectError> {
         let directory = fs::canonicalize(directory)?;
+        let tx_recovery = nara_asset::transaction::recover_pending_transactions(&directory)?;
         let manifest: ProjectManifest = nara_manifest::read_toml(
             SourceDirectory::open_root(&directory)?.open_file("nara.toml")?,
         )?;
@@ -205,6 +209,7 @@ impl EditorProject {
         )?;
         let mut project = Self {
             publish_gate: Default::default(),
+            tx_recovery,
             save_recovery,
             products: None,
             directory,
@@ -421,6 +426,15 @@ impl EditorProject {
         write_atomic(&sidecar, repaired.as_ron().as_bytes())?;
         self.database = database;
         Ok(true)
+    }
+
+    /// Duplicate a source on this project's asset mount. The browser refreshes after publication.
+    pub fn duplicate_project_asset(
+        &self,
+        src_rel_path: &str,
+        dst_rel_path: &str,
+    ) -> Result<AssetId, crate::AssetFileError> {
+        crate::asset_files::duplicate_project_asset(self.directory(), src_rel_path, dst_rel_path)
     }
 
     pub fn refresh_assets(&mut self) -> Result<(), ProjectError> {

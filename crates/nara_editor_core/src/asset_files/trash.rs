@@ -1,9 +1,13 @@
 use std::{
-    io::Write,
+    fs::File,
+    io::{Seek, Write},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use nara_scene::authoring::document_digest;
+use nara_core::{
+    fs::journal::{hash_file, remove_empty_directory},
+    identity::try_uuid_v7,
+};
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -22,49 +26,91 @@ fn bin(project: &Path) -> io::Result<SafeDir> {
         .ensure_durable_dir("trash")
 }
 
-pub(super) fn store(
+fn backup(dir: &SafeDir, name: &str, mut input: File) -> io::Result<[u8; 32]> {
+    let mut staged = dir.stage_file(false)?;
+    io::copy(&mut input, staged.file())?;
+    staged.file().sync_all()?;
+    staged.file().rewind()?;
+    let digest = hash_file(staged.file())?;
+    staged.publish(name, false)?;
+    Ok(digest.into())
+}
+
+fn discard(project: &Path, trash: &SafeDir, dir: SafeDir, key: &str) -> io::Result<()> {
+    // Unpublish first so an interrupted cleanup never advertises a partial backup.
+    if let Some(file) = optional(dir.open_publish_file("manifest.ron"))? {
+        file.remove()?;
+        dir.sync_entries()?;
+    }
+    for name in ["asset.meta", "asset"] {
+        if let Some(file) = optional(dir.open_publish_file(name))? {
+            file.remove()?;
+        }
+    }
+    dir.sync_entries()?;
+    drop(dir);
+    remove_empty_directory(trash, key, &project.join(".nara/trash").join(key))
+}
+
+pub fn delete_project_asset(
     project: &Path,
     path: &str,
-    source: &SafeDir,
-    mut asset: StagedFile<'_>,
-    mut meta: Option<StagedFile<'_>>,
+    force: bool,
 ) -> Result<TrashedAsset, AssetFileError> {
+    let src = project_path(project, path)?;
+    let sidecar = format!("{src}.meta");
+    let mut tx = AuthoringTransaction::new(project)?;
+    let asset = tx
+        .open_input(&src)?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    let meta = tx.open_input(&sidecar)?;
+    if !force {
+        let hits = scan_asset_references(project, path)?;
+        if !hits.is_empty() {
+            return Err(AssetFileError::Referenced(hits));
+        }
+    }
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_nanos();
-    let digest = document_digest(path.as_bytes());
-    let id = u64::from_le_bytes(*digest.first_chunk().expect("digest prefix"));
     let item = TrashedAsset {
-        key: format!("{timestamp:020}-{id:016x}"),
+        key: format!("{timestamp:020}-{}", try_uuid_v7()?),
         path: path.into(),
         has_meta: meta.is_some(),
     };
     let trash = bin(project)?;
     let dir = trash.ensure_durable_dir(&item.key)?;
-    let mut backup = copy_to(&mut asset, &dir, "asset")?;
-    if let Some(sidecar) = &mut meta {
-        copy_to(sidecar, &dir, "asset.meta")?;
+    let result = (|| -> Result<(), TxError> {
+        tx.expect_digest(&src, Some(backup(&dir, "asset", asset)?));
+        tx.push(TxOp::DeleteFile { rel_path: src });
+        if let Some(file) = meta {
+            tx.expect_digest(&sidecar, Some(backup(&dir, "asset.meta", file)?));
+            tx.push(TxOp::DeleteFile { rel_path: sidecar });
+        } else {
+            tx.expect_digest(&sidecar, None);
+        }
+        dir.sync_entries()?;
+        let mut manifest = dir.stage_file(false)?;
+        manifest
+            .file()
+            .write_all(ron::to_string(&item).map_err(io::Error::other)?.as_bytes())?;
+        manifest.file().sync_all()?;
+        manifest.publish("manifest.ron", false)?;
+        dir.sync_entries()?;
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        // A committed delete or incomplete rollback may leave the trash as the only copy.
+        if !matches!(
+            error,
+            TxError::CommittedCleanup { .. } | TxError::Rollback { .. }
+        ) {
+            discard(project, &trash, dir, &item.key)?;
+        }
+        return Err(error.into());
     }
-    let mut manifest = dir.stage_file(false)?;
-    manifest
-        .file()
-        .write_all(ron::to_string(&item).map_err(io::Error::other)?.as_bytes())?;
-    manifest.file().sync_all()?;
-    manifest.publish("manifest.ron", false)?;
-    dir.sync_entries()?;
-    trash.sync_entries()?;
-    asset.remove()?;
-    if let Some(sidecar) = meta
-        && let Err(cause) = sidecar.remove()
-    {
-        let (_, name) = split(path)?;
-        copy_to(&mut backup, source, name)
-            .map_err(|rollback| AssetFileError::Rollback { cause, rollback })?;
-        manifest.remove()?;
-        return Err(io::Error::other("Could not move the asset sidecar to trash").into());
-    }
-    source.sync_entries()?;
     Ok(item)
 }
 
@@ -100,50 +146,41 @@ pub fn trashed_assets(project: &Path) -> Result<Vec<TrashedAsset>, AssetFileErro
     Ok(entries)
 }
 
+fn read_backup(dir: &SafeDir, name: &str) -> io::Result<Vec<u8>> {
+    let mut file = dir.open_file(name)?;
+    let size = usize::try_from(file.metadata()?.len())
+        .map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge))?;
+    let bytes = nara_core::vfs::read_bounded(&mut file, size)?;
+    if bytes.len() != size {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes)
+}
+
 pub fn restore_trashed_asset(project: &Path, key: &str) -> Result<VfsPath, AssetFileError> {
-    let assets = root(project)?;
-    let _lock = lock(&assets)?;
-    let dir = bin(project)?.open_dir(key)?;
+    let trash = bin(project)?;
+    let dir = trash.open_dir(key)?;
     let item = read(&dir, key)?;
-    let (folder, name) = split(&item.path)?;
+    let dst = project_path(project, &item.path)?;
     let path = VfsPath::new(&item.path)?;
-    let target = folder
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .try_fold(assets, |parent, part| {
-            parent.ensure_durable_authored_dir(part)
-        })?;
-    let meta_name = format!("{name}.meta");
-    if optional(target.file_entry(name))?.is_some()
-        || optional(target.file_entry(&meta_name))?.is_some()
-    {
-        return Err(AssetFileError::Exists(item.path));
+    let mut tx = AuthoringTransaction::new(project)?;
+    check_destination(&tx, &dst, &item.path)?;
+    let sidecar = format!("{dst}.meta");
+    tx.push(TxOp::WriteFile {
+        rel_path: dst,
+        bytes: read_backup(&dir, "asset")?,
+        overwrite: false,
+    });
+    if item.has_meta {
+        tx.push(TxOp::WriteFile {
+            rel_path: sidecar,
+            bytes: read_backup(&dir, "asset.meta")?,
+            overwrite: false,
+        });
+    } else {
+        tx.expect_digest(&sidecar, None);
     }
-    let mut asset = dir.open_publish_file("asset")?;
-    let mut meta = item
-        .has_meta
-        .then(|| dir.open_publish_file("asset.meta"))
-        .transpose()?;
-    let restored = copy_to(&mut asset, &target, name)?;
-    let mut restored_meta = None;
-    let result = (|| -> io::Result<()> {
-        if let Some(file) = &mut meta {
-            restored_meta = Some(copy_to(file, &target, &meta_name)?);
-        }
-        target.sync_entries()?;
-        dir.open_publish_file("manifest.ron")?.remove()
-    })();
-    if let Err(error) = result {
-        if let Some(file) = restored_meta {
-            file.remove()?;
-        }
-        restored.remove()?;
-        return Err(error.into());
-    }
-    dir.sync_entries()?;
-    asset.remove()?;
-    if let Some(meta) = meta {
-        meta.remove()?;
-    }
+    tx.commit()?;
+    discard(project, &trash, dir, key)?;
     Ok(path)
 }

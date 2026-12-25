@@ -12,6 +12,7 @@ use nara_core::{
     identity::try_uuid_v7,
     vfs::{VfsPath, read_bounded},
 };
+use nara_scene::{MAX_SOURCE_DOCUMENT_BYTES, authoring::SceneDocument};
 use serde::Serialize;
 
 #[derive(Debug, thiserror::Error)]
@@ -76,7 +77,8 @@ pub struct AssetApplyRequest {
     pub overwrite: bool,
 }
 
-fn asset_root(root: &Path) -> Result<String, AssetOpError> {
+/// Configured source mount, with the default mount for manifest-free fixtures.
+pub fn asset_root(root: &Path) -> Result<String, AssetOpError> {
     match crate::project::read_manifest_config(root) {
         Ok(manifest) => Ok(manifest.paths.assets),
         Err(crate::project::ProjectCheckError::Read { source, .. })
@@ -219,7 +221,54 @@ pub fn asset_mv_with_hooks(
     })
 }
 
-/// Copy bytes and importer settings with a new UUIDv7, including on replacement.
+/// Stage the source payload only. The caller must add the destination sidecar to this transaction.
+pub fn stage_asset_copy(
+    tx: &mut AuthoringTransaction,
+    req: &AssetCpRequest,
+) -> Result<(), AssetOpError> {
+    use nara_asset::{PREFAB_IMPORTER, SCENE_IMPORTER, classify_authoring_filename};
+    if matches!(
+        classify_authoring_filename(&req.src),
+        Some(SuffixClassification::Importer {
+            importer: SCENE_IMPORTER | PREFAB_IMPORTER,
+            ..
+        })
+    ) {
+        let mut file = tx
+            .open_input(&req.src)?
+            .ok_or_else(|| AssetOpError::Conflict(format!("missing {}", req.src)))?;
+        let bytes = read_bounded(&mut file, MAX_SOURCE_DOCUMENT_BYTES)?;
+        tx.expect_digest(&req.src, Some(blake3::hash(&bytes).into()));
+        let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
+        let source = std::str::from_utf8(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut document = SceneDocument::parse(source).map_err(invalid)?;
+        let id = nara_core::DocumentId::try_from_uuid(try_uuid_v7()?).map_err(io::Error::other)?;
+        if id == document.id {
+            return Err(AssetOpError::Conflict(
+                "generated duplicate document UUID".into(),
+            ));
+        }
+        document.id = id;
+        tx.push(TxOp::WriteFile {
+            rel_path: req.dst.clone(),
+            bytes: document
+                .to_ron_for_path(Path::new(&req.dst), &[])
+                .map_err(invalid)?
+                .into_bytes(),
+            overwrite: req.overwrite,
+        });
+    } else {
+        tx.push(TxOp::CopyFile {
+            from_rel_path: req.src.clone(),
+            to_rel_path: req.dst.clone(),
+            overwrite: req.overwrite,
+        });
+    }
+    Ok(())
+}
+
+/// Copy importer settings with a new UUIDv7 and give authored documents independent identities.
 pub fn asset_cp(
     root: &Path,
     req: &AssetCpRequest,
@@ -238,11 +287,7 @@ pub fn asset_cp_with_hooks(
     if id == meta.id() {
         return Err(AssetOpError::Conflict("generated duplicate UUID".into()));
     }
-    tx.push(TxOp::CopyFile {
-        from_rel_path: req.src.clone(),
-        to_rel_path: req.dst.clone(),
-        overwrite: req.overwrite,
-    });
+    stage_asset_copy(&mut tx, req)?;
     tx.push(TxOp::WriteFile {
         rel_path: format!("{}.meta", req.dst),
         bytes: with_id(&meta, id)?.into_bytes(),
@@ -555,6 +600,49 @@ mod tests {
         );
         assert_eq!(copied.settings_ron(), "(srgb: false)");
     }
+    #[test]
+    fn copy_rotates_scene_and_prefab_ids_and_guards_the_source() {
+        let temp = fixture();
+        let root = temp.path();
+        for (suffix, importer) in [
+            ("scene.ron", nara_asset::SCENE_IMPORTER),
+            ("prefab.ron", nara_asset::PREFAB_IMPORTER),
+        ] {
+            let req = AssetCpRequest {
+                src: format!("assets/a/level.{suffix}"),
+                dst: format!("assets/b/level.{suffix}"),
+                overwrite: false,
+                dry_run: false,
+            };
+            let doc = SceneDocument::new(
+                nara_core::DocumentId::try_from_uuid(try_uuid_v7().unwrap()).unwrap(),
+            );
+            let meta = AssetMeta::generated(fresh_id().unwrap(), importer).unwrap();
+            let src = root.join(&req.src);
+            doc.write(&src).unwrap();
+            fs::write(root.join(format!("{}.meta", req.src)), meta.as_ron()).unwrap();
+            let result = asset_cp(root, &req, &mut |_| {
+                fs::write(&src, "changed")?;
+                Ok(())
+            });
+            assert!(matches!(
+                result,
+                Err(AssetOpError::Transaction(TxError::Conflict(_)))
+            ));
+            assert!(!root.join(&req.dst).exists());
+            assert!(!root.join(format!("{}.meta", req.dst)).exists());
+            doc.write(&src).unwrap();
+            let report = asset_cp(root, &req, &mut hook()).unwrap();
+            let copied = SceneDocument::read(root.join(&req.dst)).unwrap();
+            let copied_meta =
+                parse(fs::read_to_string(root.join(format!("{}.meta", req.dst))).unwrap()).unwrap();
+            assert_ne!(copied_meta.id(), meta.id());
+            assert_eq!(Some(copied_meta.id()), report.asset_id);
+            assert_ne!(copied.id, doc.id);
+            assert_eq!(SceneDocument::read(&src).unwrap(), doc);
+        }
+    }
+
     #[test]
     fn apply_preserves_existing_id() {
         let temp = fixture();

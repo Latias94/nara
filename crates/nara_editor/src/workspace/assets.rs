@@ -58,13 +58,18 @@ impl Workspace {
     }
 
     pub fn create_asset_document(&mut self, folder: &str, name: &str, prefab: bool) -> Result<()> {
-        use std::io::Write as _;
+        use nara_asset::{
+            AssetMeta, PREFAB_IMPORTER, SCENE_IMPORTER,
+            transaction::{AuthoringTransaction, TxOp},
+        };
+        use nara_core::identity::try_uuid_v7;
 
         validate_asset_path(name)?;
         anyhow::ensure!(!name.contains('/'), "Asset name must be a single filename");
         let suffix = if prefab { ".prefab.ron" } else { ".scene.ron" };
         let filename = format!("{name}{suffix}");
-        self.check_asset_write(&asset_destination(folder, &filename))?;
+        let relative = asset_destination(folder, &filename);
+        self.check_asset_write(&relative)?;
         let mut directory = safe_asset_directory(&self.project, folder)?;
         let sidecar = format!("{filename}.meta");
         anyhow::ensure!(
@@ -74,14 +79,29 @@ impl Workspace {
             }),
             "Asset already exists: {filename}"
         );
-        let id = DocumentId::try_from_uuid(uuid::Uuid::new_v4())?;
+        let id = DocumentId::try_from_uuid(try_uuid_v7()?)?;
         let source = nara_scene::authoring::SceneDocument::new(id)
             .to_ron_for_path(Path::new(&filename), &[])?;
-        let mut staged = directory.stage_file(true)?;
-        staged.file().write_all(source.as_bytes())?;
-        staged.file().sync_all()?;
-        staged.publish(&filename, false)?;
-        directory.sync_entries()?;
+        let importer = if prefab {
+            PREFAB_IMPORTER
+        } else {
+            SCENE_IMPORTER
+        };
+        let meta =
+            AssetMeta::generated(nara_core::AssetId::try_from_uuid(try_uuid_v7()?)?, importer)?;
+        let path = format!("{}/{relative}", self.project.manifest().paths.assets);
+        let mut tx = AuthoringTransaction::new(self.project.directory())?;
+        tx.push(TxOp::WriteFile {
+            rel_path: path.clone(),
+            bytes: source.into_bytes(),
+            overwrite: false,
+        });
+        tx.push(TxOp::WriteFile {
+            rel_path: format!("{path}.meta"),
+            bytes: meta.as_ron().as_bytes().to_vec(),
+            overwrite: false,
+        });
+        tx.commit()?;
         let selected = self.selected_asset_id();
         self.project.refresh_assets()?;
         self.update_asset_browser(selected);

@@ -221,6 +221,16 @@ impl Workspace {
             .with_context(|| format!("Could not open project at {}", project_dir.display()))?;
         project.set_model_products(CollisionModels::default());
         let mut console = ConsoleModel::default();
+        let recovery = &project.tx_recovery;
+        if recovery != &Default::default() {
+            console.line(
+                DiagnosticSeverity::Info,
+                format!(
+                    "Asset transactions recovered {} · rolled forward {} · rolled back {} · orphans cleaned {}",
+                    recovery.recovered, recovery.rolled_forward, recovery.rolled_back, recovery.cleaned_orphans,
+                ),
+            );
+        }
         match &project.save_recovery {
             nara_editor_core::SaveRecoveryReport::Clean => {}
             nara_editor_core::SaveRecoveryReport::RolledBack(paths) => console.line(

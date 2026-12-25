@@ -225,6 +225,17 @@ impl AssetsPanel {
             .ok_or_else(|| anyhow::anyhow!("Refresh Assets and select a file"))?;
         let relative = path.as_str();
         let (folder, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+        if action == "duplicate" {
+            self.pending = None;
+            set_str(store, "nara.assets.operation", "");
+            ws.check_asset_write(relative)?;
+            let dst = duplicate_destination(ws.project.asset_directory(), folder, name)?;
+            ws.check_asset_write(dst.as_str())?;
+            ws.project.duplicate_project_asset(relative, dst.as_str())?;
+            ws.info(format!("Duplicated {relative} to {dst}"));
+            ws.asset_files_changed(Some(dst));
+            return Ok(());
+        }
         let target = (path.clone(), asset.id);
         if action == "preview" || action == "rename" {
             let new = if action == "preview" {
@@ -275,10 +286,6 @@ impl AssetsPanel {
         if self.pending.take() != Some(target) || action != "confirm" {
             return Ok(());
         }
-        anyhow::ensure!(
-            ws.project.manifest().paths.assets == "assets",
-            "Expected assets folder"
-        );
         anyhow::ensure!(
             !ws.tabs.iter().any(|tab| tab.opened_asset == Some(asset.id)),
             "Close the open document before changing {relative}"
@@ -534,7 +541,7 @@ impl AssetsPanel {
             tiles.push(obj([
                 ("dimensions", dimensions.into()),
                 ("id", UiValue::U64(key)),
-                ("label", tile_caption(file_label).into()),
+                ("label", file_label.into()),
                 ("name", file_label.into()),
                 ("kind", kind_label.into()),
                 (
@@ -565,6 +572,8 @@ impl AssetsPanel {
                 self.offset + 1,
                 self.offset + tiles.len()
             )
+        } else if matched == 1 {
+            "1 asset".to_owned()
         } else {
             format!("{matched} assets")
         };
@@ -640,19 +649,35 @@ fn discover_folders(workspace: &Workspace) -> BTreeMap<String, usize> {
     folders
 }
 
-fn tile_caption(name: &str) -> String {
-    let mut width = 0;
-    for (index, glyph) in name.char_indices() {
-        width += match glyph {
-            'i' | 'l' | '.' | ' ' | '-' => 4,
-            'a'..='z' | '0'..='9' => 8,
-            _ => 14,
-        };
-        if width > 92 {
-            return format!("{}…", &name[..index]);
-        }
+fn duplicate_destination(
+    root: &std::path::Path,
+    folder: &str,
+    name: &str,
+) -> anyhow::Result<VfsPath> {
+    let mut dir = nara_core::fs::SafeDir::open_root(root)?;
+    for component in folder.split('/').filter(|part| !part.is_empty()) {
+        dir = dir.open_dir(component)?;
     }
-    name.to_owned()
+    let occupied: std::collections::HashSet<_> = dir
+        .read_dir()?
+        .into_iter()
+        .map(|entry| entry.name.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let split = nara_asset::classify_authoring_filename(name).map_or_else(
+        || name.rfind('.').unwrap_or(name.len()),
+        |rule| name.len() - rule.suffix().len() - 1,
+    );
+    let (stem, suffix) = name.split_at(split);
+    let mut candidate = format!("{stem}-copy{suffix}");
+    let mut number = 2;
+    loop {
+        let key = candidate.to_ascii_lowercase();
+        if !occupied.contains(&key) && !occupied.contains(&format!("{key}.meta")) {
+            return Ok(VfsPath::new(join_folder(folder, &candidate))?);
+        }
+        candidate = format!("{stem}-copy-{number}{suffix}");
+        number += 1;
+    }
 }
 
 pub(crate) fn is_animation(path: &VfsPath) -> bool {
@@ -732,6 +757,35 @@ fn list_sort_preserves_grid_order_and_drag_identity() {
         assert_eq!(
             store.get(store.find_path("nara.assets.tiles").unwrap()),
             Some(&rows)
+        );
+    }
+}
+
+#[test]
+fn duplicate_names_keep_compound_suffix_and_skip_orphan_sidecars() {
+    let tmp = tempfile::tempdir().unwrap();
+    for suffix in [
+        "png",
+        "3d.wesl",
+        "mat2d.ron",
+        "SCENE.RON",
+        "prefab.ron",
+        "bin",
+    ] {
+        let name = format!("hero.{suffix}");
+        let first = format!("hero-copy.{suffix}");
+        assert_eq!(
+            duplicate_destination(tmp.path(), "", &name)
+                .unwrap()
+                .as_str(),
+            first
+        );
+        std::fs::write(tmp.path().join(format!("{first}.meta")), []).unwrap();
+        assert_eq!(
+            duplicate_destination(tmp.path(), "", &name)
+                .unwrap()
+                .as_str(),
+            format!("hero-copy-2.{suffix}")
         );
     }
 }
