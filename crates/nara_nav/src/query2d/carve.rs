@@ -92,10 +92,8 @@ pub(super) fn carve(
         return Some(base.clone());
     }
     let origin = base.vertex(0);
-    let mut points: Vec<_> = base
-        .vertices()
-        .iter()
-        .map(|p| p.as_dvec2() - origin)
+    let mut points: Vec<_> = (0..base.vertices().len() as u32)
+        .map(|index| base.vertex(index) - origin)
         .collect();
     let mut faces: Vec<_> = base
         .triangles()
@@ -165,5 +163,95 @@ mod tests {
             }
         }
         assert!((area - 127.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn rebased_precise_mesh_preserves_double_precision_vertices_during_carve() {
+        for (shift, base_quad, obstacle_half) in [
+            // At 16_777_216.0, f32 ULP is 2.0 so [0.25..1.75] collapses in f32 while
+            // `NavMesh2dAsset::precise` retains exact DVec2 geometry.
+            (
+                DVec2::new(16_777_216., 16_777_216.),
+                [
+                    Vec2::new(0.25, 0.25),
+                    Vec2::new(1.75, 0.25),
+                    Vec2::new(1.75, 1.75),
+                    Vec2::new(0.25, 1.75),
+                ],
+                DVec2::splat(0.25),
+            ),
+            // At 1.5e6+, sub-ULP fractional vertices diverge between f32 and precise DVec2.
+            (
+                DVec2::new(1_500_000., -2_000_000.),
+                [
+                    Vec2::new(0.01, 0.02),
+                    Vec2::new(4.01, 0.02),
+                    Vec2::new(4.01, 2.02),
+                    Vec2::new(0.01, 2.02),
+                ],
+                DVec2::new(0.5, 0.25),
+            ),
+        ] {
+            let mut floor =
+                NavMesh2dAsset::new(base_quad.to_vec(), vec![[0, 1, 2], [0, 2, 3]]).unwrap();
+            floor.translate_origin(shift);
+            // Confirm f32 vertices actually lost precision compared to `vertex(i)`.
+            assert_ne!(floor.vertices()[0].as_dvec2(), floor.vertex(0));
+            let floor = Arc::new(floor);
+
+            let min = floor.vertex(0);
+            let max = floor.vertex(2);
+            let center = (min + max) * 0.5;
+            let ring = [
+                DVec2::new(-obstacle_half.x, -obstacle_half.y),
+                DVec2::new(obstacle_half.x, -obstacle_half.y),
+                DVec2::new(obstacle_half.x, obstacle_half.y),
+                DVec2::new(-obstacle_half.x, obstacle_half.y),
+            ]
+            .map(|offset| center + offset);
+
+            let carved = carve(&floor, &[ring.to_vec()]).expect("precise carve must succeed");
+            for i in 0..4u32 {
+                assert_eq!(carved.vertex(i), floor.vertex(i));
+            }
+            let mut area = 0.;
+            for (face, triangle) in carved.triangles().iter().enumerate() {
+                let [a, b, c] = triangle.map(|i| carved.vertex(i));
+                let twice_area = orient(a, b, c);
+                assert!(twice_area > 0., "degenerate or inverted face {face}");
+                area += twice_area * 0.5;
+                for (side, other) in carved.portals(face as u32).iter().enumerate() {
+                    let edge = 3 * face + side;
+                    let [from, to] = carved.edge(edge);
+                    if let Some(other) = *other {
+                        assert_eq!(carved.portals((other / 3) as u32)[other % 3], Some(edge));
+                        assert_eq!(carved.edge(other), [to, from]);
+                    }
+                }
+            }
+            let floor_area = (max.x - min.x) * (max.y - min.y);
+            let hole_area = (2. * obstacle_half.x) * (2. * obstacle_half.y);
+            assert!(
+                (area - (floor_area - hole_area)).abs() < 1e-8,
+                "area={area}, expected={}",
+                floor_area - hole_area
+            );
+
+            // Chaining a second carve onto an already-precise carved mesh preserves precision too.
+            let corner_center = min + DVec2::splat(0.125);
+            let corner_ring = [(-0.05, -0.05), (0.05, -0.05), (0.05, 0.05), (-0.05, 0.05)]
+                .map(|(x, y)| corner_center + DVec2::new(x, y));
+            let carved_twice =
+                carve(&carved, &[corner_ring.to_vec()]).expect("chained precise carve");
+            let second_area: f64 = carved_twice
+                .triangles()
+                .iter()
+                .map(|tri| {
+                    let [a, b, c] = tri.map(|i| carved_twice.vertex(i));
+                    orient(a, b, c) * 0.5
+                })
+                .sum();
+            assert!((second_area - (floor_area - hole_area - 0.01)).abs() < 1e-8);
+        }
     }
 }

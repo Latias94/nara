@@ -89,20 +89,15 @@ impl NavMesh3dQuery {
                 batch.push((id, old, next));
             }
         }
-        // Validate the final layout, including swaps, before publishing any change.
-        let mut moved = BTreeSet::new();
-        for &(id, _, next) in &batch {
-            if links.insert(id, next, asset).is_err() {
-                for &key in &moved {
-                    links.unindex(key, asset);
-                }
-                for (key, old, _) in batch {
-                    links.insert(key, old, asset).expect("original indices");
-                }
-                return BTreeSet::new();
-            }
-            moved.insert(id);
-        }
+        // Commit valid moves (including swaps) while isolating conflicting links.
+        let (moved, _rejected) = crate::traversal::commit_link_batch(
+            links,
+            &batch,
+            |links, id, next| links.insert(id, next, asset),
+            |links, id| {
+                links.unindex(id, asset);
+            },
+        );
         moved
     }
 

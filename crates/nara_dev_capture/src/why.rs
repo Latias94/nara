@@ -206,12 +206,7 @@ impl Lens {
         if d.max_alpha() * tint < threshold {
             return Reason::AlphaCutoutDiscarded;
         }
-        if d.surface.cull
-            && d.geometry.triangles().all(|t| {
-                let p = |i: usize| self.clip.project_point3(t[i].point).truncate();
-                (p(1) - p(0)).perp_dot(p(2) - p(0)) <= 0.
-            })
-        {
+        if d.surface.cull && d.geometry.triangles().all(|t| !self.is_front_facing(t)) {
             return Reason::MaterialCulledOrTransparent;
         }
         let Some(ids) = ids else {
@@ -226,41 +221,97 @@ impl Lens {
             Reason::NotSubmitted
         }
     }
+    fn is_front_facing(&self, tri: [crate::snapshot::Vertex; 3]) -> bool {
+        let clip = tri.map(|v| self.clip * v.point.extend(1.));
+        let (poly, len) = clip_triangle_near(clip);
+        if len < 3 {
+            return false;
+        }
+        let mut ndc = [[0.0_f64; 2]; 4];
+        for (slot, p) in ndc.iter_mut().zip(&poly[..len]) {
+            let w = f64::from(p.w);
+            *slot = [f64::from(p.x) / w, f64::from(p.y) / w];
+        }
+        let mut twice_area = 0.0_f64;
+        for i in 1..len - 1 {
+            let ab = [ndc[i][0] - ndc[0][0], ndc[i][1] - ndc[0][1]];
+            let ac = [ndc[i + 1][0] - ndc[0][0], ndc[i + 1][1] - ndc[0][1]];
+            twice_area += ab[0] * ac[1] - ab[1] * ac[0];
+        }
+        twice_area > 0.0
+    }
     fn overlaps(&self, d: &Draw, ids: &[u32]) -> bool {
         d.geometry.triangles().any(|tri| {
             let clip = tri.map(|v| self.clip * v.point.extend(1.));
-            if clip.iter().any(|p| p.w <= 0.) {
+            let (poly, len) = clip_triangle_near(clip);
+            if len < 3 {
                 return false;
             }
-            let ndc = clip.map(|p| p.truncate() / p.w);
-            let [a, b, c] =
-                ndc.map(|p| (p.truncate() * Vec2::new(0.5, -0.5) + Vec2::splat(0.5)) * self.size);
-            let area = (b - a).perp_dot(c - a);
-            if area == 0. || (d.surface.cull && area > 0.) {
-                return false;
+            let mut ndc = [Vec3::ZERO; 4];
+            for (slot, p) in ndc.iter_mut().zip(&poly[..len]) {
+                *slot = p.truncate() / p.w;
             }
-            let lo = a.min(b).min(c).max(Vec2::ZERO);
-            let hi = a.max(b).max(c).min(self.size).ceil();
-            for y in lo.y as usize..hi.y as usize {
-                for x in lo.x as usize..hi.x as usize {
-                    let id = ids[y * self.size.x as usize + x];
-                    if id == 0 || id == d.id {
-                        continue;
-                    }
-                    let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-                    let u = (b - p).perp_dot(c - p) / area;
-                    let v = (c - p).perp_dot(a - p) / area;
-                    let w = 1. - u - v;
-                    if u.min(v).min(w) > 0.
-                        && (0.0..=1.0).contains(&(u * ndc[0].z + v * ndc[1].z + w * ndc[2].z))
-                    {
-                        return true;
+            (1..len - 1).any(|i| {
+                let tri_ndc = [ndc[0], ndc[i], ndc[i + 1]];
+                let [a, b, c] = tri_ndc
+                    .map(|p| (p.truncate() * Vec2::new(0.5, -0.5) + Vec2::splat(0.5)) * self.size);
+                let area = (b - a).perp_dot(c - a);
+                if area == 0. || (d.surface.cull && area > 0.) {
+                    return false;
+                }
+                let lo = a.min(b).min(c).max(Vec2::ZERO);
+                let hi = a.max(b).max(c).min(self.size).ceil();
+                for y in lo.y as usize..hi.y as usize {
+                    for x in lo.x as usize..hi.x as usize {
+                        let id = ids[y * self.size.x as usize + x];
+                        if id == 0 || id == d.id {
+                            continue;
+                        }
+                        let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                        let u = (b - p).perp_dot(c - p) / area;
+                        let v = (c - p).perp_dot(a - p) / area;
+                        let w = 1. - u - v;
+                        if u.min(v).min(w) > 0.
+                            && (0.0..=1.0)
+                                .contains(&(u * tri_ndc[0].z + v * tri_ndc[1].z + w * tri_ndc[2].z))
+                        {
+                            return true;
+                        }
                     }
                 }
-            }
-            false
+                false
+            })
         })
     }
+}
+
+/// Clips a clip-space triangle against the near plane (`z >= 0 && w > 0`) so
+/// every surviving vertex has positive `w` before perspective division.
+fn clip_triangle_near(tri: [Vec4; 3]) -> ([Vec4; 4], usize) {
+    let mut out = [Vec4::ZERO; 4];
+    let mut len = 0;
+    for i in 0..3 {
+        let a = tri[i];
+        let b = tri[(i + 1) % 3];
+        let a_in = a.z >= 0. && a.w > 0.;
+        let b_in = b.z >= 0. && b.w > 0.;
+        if a_in {
+            out[len] = a;
+            len += 1;
+        }
+        if a_in != b_in {
+            let denom = f64::from(a.z) - f64::from(b.z);
+            if denom != 0. {
+                let t = (f64::from(a.z) / denom).clamp(0., 1.);
+                let hit = a.as_dvec4().lerp(b.as_dvec4(), t).as_vec4();
+                if hit.w > 0. && hit.is_finite() {
+                    out[len] = hit;
+                    len += 1;
+                }
+            }
+        }
+    }
+    (out, len)
 }
 
 impl Draw {

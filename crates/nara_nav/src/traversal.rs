@@ -61,6 +61,60 @@ pub(crate) type Motions<V> = std::collections::BTreeMap<OffMeshLinkId, LinkMotio
 
 pub(crate) type MotionChanges<V> = [(OffMeshLinkId, Option<[V; 2]>)];
 
+/// Commits a batch of already-unindexed link moves while isolating conflicts.
+///
+/// Valid moves (including swaps and chains among moving links) succeed even when
+/// another link in the batch collides with a stationary link, a face degree cap,
+/// or another moving link. Any rejected link is restored to its original `old`
+/// placement; if restoring `old` collides with an earlier tentative move in the
+/// same batch, tentative moves are retried against the restored placement so
+/// unrelated valid moves still commit.
+#[cfg(feature = "3d")]
+pub(crate) fn commit_link_batch<S, L: Copy, E>(
+    state: &mut S,
+    batch: &[(OffMeshLinkId, L, L)],
+    mut insert: impl FnMut(&mut S, OffMeshLinkId, L) -> Result<(), E>,
+    mut remove: impl FnMut(&mut S, OffMeshLinkId),
+) -> (
+    std::collections::BTreeSet<OffMeshLinkId>,
+    Vec<(OffMeshLinkId, E)>,
+) {
+    let mut active: Vec<usize> = (0..batch.len()).collect();
+    let mut rejected = Vec::new();
+    loop {
+        let mut committed = Vec::with_capacity(active.len());
+        let mut next_active = Vec::new();
+        let mut restart = false;
+        for (pos, &index) in active.iter().enumerate() {
+            let (id, old, next) = batch[index];
+            match insert(state, id, next) {
+                Ok(()) => committed.push(index),
+                Err(error) => {
+                    rejected.push((id, error));
+                    if insert(state, id, old).is_err() {
+                        for &done in &committed {
+                            remove(state, batch[done].0);
+                        }
+                        assert!(
+                            insert(state, id, old).is_ok(),
+                            "original placement for off-mesh link {id:?} must re-insert"
+                        );
+                        next_active.extend_from_slice(&committed);
+                        next_active.extend_from_slice(&active[pos + 1..]);
+                        restart = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !restart {
+            let moved = committed.into_iter().map(|index| batch[index].0).collect();
+            return (moved, rejected);
+        }
+        active = next_active;
+    }
+}
+
 macro_rules! motion_api {
     ($query:ty,$vec:ty,$source:ty,$precise:ident,$publish:ident,$basis:expr) => {
         impl $query {
@@ -822,4 +876,112 @@ pub(crate) fn validate(progress: f32, area: NavAreaId) -> Result<(), NavQueryErr
         return Err(NavQueryError::InvalidArea(area));
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "3d"))]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Slot {
+        dock: u32,
+        face: u32,
+    }
+
+    #[derive(Default)]
+    struct MockTable {
+        entries: BTreeMap<OffMeshLinkId, Slot>,
+        max_per_face: usize,
+    }
+
+    impl MockTable {
+        fn new(max_per_face: usize) -> Self {
+            Self {
+                entries: BTreeMap::new(),
+                max_per_face,
+            }
+        }
+
+        fn insert(&mut self, id: OffMeshLinkId, slot: Slot) -> Result<(), NavQueryError> {
+            if self.entries.values().any(|other| other.dock == slot.dock) {
+                return Err(NavQueryError::DuplicateLink);
+            }
+            if self
+                .entries
+                .values()
+                .filter(|other| other.face == slot.face)
+                .count()
+                >= self.max_per_face
+            {
+                return Err(NavQueryError::LinkDegree(slot.face));
+            }
+            self.entries.insert(id, slot);
+            Ok(())
+        }
+
+        fn remove(&mut self, id: OffMeshLinkId) {
+            self.entries.remove(&id);
+        }
+    }
+
+    #[test]
+    fn commit_link_batch_isolates_simple_and_chained_conflicts_while_preserving_swaps() {
+        let a = OffMeshLinkId::allocate().unwrap();
+        let b = OffMeshLinkId::allocate().unwrap();
+        let c = OffMeshLinkId::allocate().unwrap();
+        let stationary = OffMeshLinkId::allocate().unwrap();
+
+        // 1. Atomic swap between two links succeeds without conflict.
+        let mut table = MockTable::new(4);
+        let s1 = Slot { dock: 1, face: 0 };
+        let s2 = Slot { dock: 2, face: 0 };
+        let batch = [(a, s1, s2), (b, s2, s1)];
+        let (moved, rejected) =
+            commit_link_batch(&mut table, &batch, MockTable::insert, MockTable::remove);
+        assert_eq!(moved, BTreeSet::from([a, b]));
+        assert!(rejected.is_empty());
+        assert_eq!(table.entries[&a], s2);
+        assert_eq!(table.entries[&b], s1);
+
+        // 2. Chain conflict: `c` moves cleanly (10 -> 11), `a` tries to take `b`'s old dock (1 -> 3),
+        //    and `b` tries to take `stationary`'s dock (3 -> 4). Only `a` and `b` revert; `c` commits.
+        let mut table = MockTable::new(4);
+        let s4 = Slot { dock: 4, face: 0 };
+        let s3 = Slot { dock: 3, face: 0 };
+        let s10 = Slot { dock: 10, face: 1 };
+        let s11 = Slot { dock: 11, face: 1 };
+        table.insert(stationary, s4).unwrap();
+        let batch = [(c, s10, s11), (a, s1, s3), (b, s3, s4)];
+        let (moved, rejected) =
+            commit_link_batch(&mut table, &batch, MockTable::insert, MockTable::remove);
+        assert_eq!(moved, BTreeSet::from([c]));
+        assert_eq!(
+            rejected,
+            vec![
+                (b, NavQueryError::DuplicateLink),
+                (a, NavQueryError::DuplicateLink),
+            ]
+        );
+        assert_eq!(table.entries[&c], s11);
+        assert_eq!(table.entries[&a], s1);
+        assert_eq!(table.entries[&b], s3);
+        assert_eq!(table.entries[&stationary], s4);
+
+        // 3. Face degree cap rejects only the overflowing move while committing the unrelated move.
+        let mut table = MockTable::new(1);
+        table
+            .insert(stationary, Slot { dock: 99, face: 2 })
+            .unwrap();
+        let batch = [
+            (a, Slot { dock: 1, face: 0 }, Slot { dock: 2, face: 0 }),
+            (b, Slot { dock: 3, face: 1 }, Slot { dock: 4, face: 2 }),
+        ];
+        let (moved, rejected) =
+            commit_link_batch(&mut table, &batch, MockTable::insert, MockTable::remove);
+        assert_eq!(moved, BTreeSet::from([a]));
+        assert_eq!(rejected, vec![(b, NavQueryError::LinkDegree(2))]);
+        assert_eq!(table.entries[&a], Slot { dock: 2, face: 0 });
+        assert_eq!(table.entries[&b], Slot { dock: 3, face: 1 });
+    }
 }

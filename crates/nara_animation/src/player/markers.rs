@@ -80,7 +80,8 @@ pub(crate) fn scan_markers(
     } else {
         (0, 0)
     };
-    let crosses_start = |offset| offset > from || first && offset == 0;
+    let include_zero = first && from == 0;
+    let crosses_start = |offset| offset > from || (include_zero && offset == 0);
     let mut scan = |offset, marker: &PropertyMarker| {
         budget.scans_left -= 1;
         let ControlFlow::Continue(emitted) = visit(offset, marker) else {
