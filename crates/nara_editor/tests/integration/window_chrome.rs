@@ -52,15 +52,78 @@ fn registered_window_chrome_survives_six_pane_workspace_restore() {
             host.dock_tabs_node(docking::CONSOLE)
         );
         let bytes = host.snapshot_workspace().unwrap();
-        let (dock, _, _) = docking::validate_document_json(&bytes).unwrap();
+        let (dock, keys, items) = docking::validate_document_json(&bytes).unwrap();
         assert_eq!(dock.all_items().len(), docking::builtin_factories().len());
         assert_eq!(
             host.dock_tabs_node(docking::ANIMATION),
             host.dock_tabs_node(docking::ASSETS)
         );
-        host.restore_dockspace_document(&bytes, docking::pane_id_for_key)
+        for (&pane, &item) in &items {
+            let node = dock.item_location(item).unwrap().node;
+            let expected = if matches!(
+                pane,
+                docking::ASSETS | docking::CONSOLE | docking::ANIMATION
+            ) {
+                3
+            } else {
+                1
+            };
+            assert_eq!(dock.pinned_tab_count(node), expected);
+            assert!(!dock.can_close_tab(node, dockspace::TabKey::Item(item)));
+        }
+        let validated = dock.save_document(&keys, None).unwrap().to_json().unwrap();
+        host.restore_dockspace_document(validated.as_bytes(), docking::pane_id_for_key)
             .unwrap();
-        assert_eq!(host.snapshot_workspace().unwrap(), bytes);
+        let restored = host.snapshot_workspace().unwrap();
+        assert_eq!(restored, bytes);
+        let (mut dock, mut keys, items) = docking::validate_document_json(&restored).unwrap();
+        let mut dynamic = Vec::new();
+        for (key, anchor) in [
+            ("inspector/locked/current", docking::INSPECTOR),
+            ("ext/sample.loot/weights/one", docking::ASSETS),
+        ] {
+            let item = keys.ensure_item(key);
+            let node = dock.item_location(items[&anchor]).unwrap().node;
+            dock.add_item(item, node, dockspace::DropZone::Center, None)
+                .unwrap();
+            dynamic.push(item);
+        }
+        let mut titles = fret_dockspace::TabTextNodes::new();
+        for (id, key) in keys.iter() {
+            titles.set_title(id, key.as_str());
+        }
+        let style = fret_core::text::TextStyle::default();
+        let style = style.resolve(fret_core::layout::Direction::Ltr, None, 13.);
+        let solved = fret_dockspace::DockChromeState::new()
+            .solve(
+                &dock,
+                docking::DOCK_SURFACE,
+                dockspace::LogicalRect::new(0., 36., 1440., 840.).unwrap(),
+                dockspace::LayoutDirection::Ltr,
+                &fret_dockspace::StaticMetrics::default(),
+                &mut fret_dockspace::TabLabelMeasurer::new(
+                    host.text_cache_mut(),
+                    &mut titles,
+                    style,
+                    1.,
+                ),
+            )
+            .unwrap();
+        for &item in items.values().chain(&dynamic) {
+            let group = dock.item_location(item).unwrap().node;
+            let key = dockspace::TabKey::Item(item);
+            let tab = solved
+                .strip(group)
+                .unwrap()
+                .tabs
+                .iter()
+                .find(|tab| tab.key == key)
+                .unwrap();
+            let closable = dynamic.contains(&item);
+            assert_eq!(tab.pinned, !closable);
+            assert_eq!(dock.can_close_tab(group, key), closable);
+            assert_eq!(tab.close_bounds().is_some(), closable);
+        }
     })
     .unwrap();
 }

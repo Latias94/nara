@@ -158,7 +158,29 @@ pub fn validate_document_json(json: &[u8]) -> Result<(Dockspace, ItemKeyMap, Doc
         && let Some(node) = document.nodes.iter_mut().find(|n| contains(n, "assets"))
     {
         match node {
-            SavedNode::Tabs { tabs, .. } => tabs.push(SavedTab::Item(animation)),
+            SavedNode::Tabs {
+                tabs,
+                selected,
+                pinned_count,
+                ..
+            } => {
+                let pinned = tabs
+                    .get(..*pinned_count)
+                    .context("Invalid pinned tab count")?;
+                if pinned
+                    .iter()
+                    .any(|tab| matches!(tab, SavedTab::Item(item) if item.as_str() == "assets"))
+                {
+                    // Keep the unpinned suffix and its active tab intact.
+                    tabs.insert(*pinned_count, SavedTab::Item(animation));
+                    if *selected >= *pinned_count {
+                        *selected = selected.checked_add(1).context("Invalid tab selection")?;
+                    }
+                    *pinned_count += 1;
+                } else {
+                    tabs.push(SavedTab::Item(animation));
+                }
+            }
             SavedNode::Pane { item } => {
                 *node = SavedNode::Tabs {
                     tabs: vec![SavedTab::Item(item.clone()), SavedTab::Item(animation)],
@@ -256,8 +278,14 @@ pub(crate) fn default_layout() -> Result<(DockLayout, ItemKeyMap, DockBindings)>
     let upper = DockNode::split(
         Axis::Horizontal,
         [
-            (DockNode::tabs([items[&HIERARCHY]]), 0.22),
-            (DockNode::central_tabs([items[&SCENE]]), 0.78),
+            (
+                DockNode::tabs([items[&HIERARCHY]]).with_pinned_count(1),
+                0.22,
+            ),
+            (
+                DockNode::central_tabs([items[&SCENE]]).with_pinned_count(1),
+                0.78,
+            ),
         ],
     )?;
     let workspace = DockNode::split(
@@ -265,7 +293,8 @@ pub(crate) fn default_layout() -> Result<(DockLayout, ItemKeyMap, DockBindings)>
         [
             (upper, 0.72),
             (
-                DockNode::tabs([items[&ASSETS], items[&CONSOLE], items[&ANIMATION]]),
+                DockNode::tabs([items[&ASSETS], items[&CONSOLE], items[&ANIMATION]])
+                    .with_pinned_count(3),
                 0.28,
             ),
         ],
@@ -274,7 +303,10 @@ pub(crate) fn default_layout() -> Result<(DockLayout, ItemKeyMap, DockBindings)>
         Axis::Horizontal,
         [
             (workspace, 0.76),
-            (DockNode::tabs([items[&INSPECTOR]]), 0.24),
+            (
+                DockNode::tabs([items[&INSPECTOR]]).with_pinned_count(1),
+                0.24,
+            ),
         ],
     )?;
     let layout = DockLayout::new([DockSurface::new(
@@ -346,6 +378,55 @@ mod tests {
         near(bottom.y(), center.y() + center.height() + 6.);
         near(right.x(), bottom.x() + bottom.width() + 6.);
         near(right.height(), 828.);
+    }
+
+    #[test]
+    fn upgrading_five_panes_preserves_the_pinned_prefix_and_active_console() {
+        use dockspace::{TabKey, persistence::SavedNode};
+        let (layout, keys, _) = default_layout().unwrap();
+        let dock = Dockspace::from_layout(layout, workspace_policy()).unwrap();
+        for count in 0..=2 {
+            let mut document = dock.save_document(&keys, None).unwrap();
+            for node in &mut document.nodes {
+                if let SavedNode::Tabs {
+                    tabs,
+                    pinned_count,
+                    selected,
+                    ..
+                } = node
+                    && tabs.len() == 3
+                {
+                    tabs.pop();
+                    *pinned_count = count;
+                    *selected = 1;
+                }
+            }
+            let json = document.to_json().unwrap();
+            let (dock, keys, items) = validate_document_json(json.as_bytes()).unwrap();
+            let group = dock.item_location(items[&ASSETS]).unwrap().node;
+            assert_eq!(
+                dock.pinned_tab_count(group),
+                if count == 0 { 0 } else { count + 1 }
+            );
+            assert_eq!(
+                dock.selected_tab(group),
+                Some(TabKey::Item(items[&CONSOLE]))
+            );
+            assert_eq!(
+                dock.can_close_tab(group, TabKey::Item(items[&ANIMATION])),
+                count == 0
+            );
+            assert_eq!(
+                dock.can_close_tab(group, TabKey::Item(items[&CONSOLE])),
+                count < 2
+            );
+            let saved = dock.save_document(&keys, None).unwrap().to_json().unwrap();
+            let (again, keys, _) = validate_document_json(saved.as_bytes()).unwrap();
+            assert_eq!(
+                again.save_document(&keys, None).unwrap().to_json().unwrap(),
+                saved
+            );
+        }
     }
 
     #[test]

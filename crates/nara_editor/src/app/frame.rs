@@ -198,7 +198,12 @@ impl EditorApp {
             let proposals = ws.documents.queued_proposal_count();
             if proposals != 0 {
                 use std::fmt::Write as _;
-                let _ = write!(status, " · {proposals} AI proposal(s) to review");
+                let noun = if proposals == 1 {
+                    "proposal"
+                } else {
+                    "proposals"
+                };
+                let _ = write!(status, " · {proposals} AI {noun} to review");
             }
             let progress = ws.job_progress();
             if let Some(item) = progress
@@ -257,6 +262,11 @@ impl EditorApp {
             };
             let vram_suffix = vram.map_or_else(String::new, |value| format!(" · {value}"));
             let camera = self.viewport.camera_summary();
+            let camera = camera
+                .strip_prefix(self.viewport.mode.label())
+                .unwrap_or(&camera)
+                .trim_start();
+            let camera = camera.strip_prefix("· ").unwrap_or(camera);
             let metric = if let Some(fps) = summary.measured_fps {
                 format!(
                     "{fps:.0} FPS · CPU {:.1} ms · {gpu}{vram_suffix} · {camera} · {entities} entities · F{frames}",
@@ -429,7 +439,7 @@ impl EditorApp {
         if commands_changed || self.palette_query != query {
             self.palette_query.clear();
             self.palette_query.push_str(query);
-            let rows = palette_items(
+            let groups = palette_groups(
                 &mut self.palette_index,
                 query,
                 self.workspace.as_ref(),
@@ -437,7 +447,7 @@ impl EditorApp {
                 self.viewport.can_cycle_shading_3d(),
                 self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
             );
-            set_value(store, "nara.palette.rows", rows);
+            set_value(store, "nara.palette.groups", groups);
         }
 
         if let Some(ws) = &self.workspace {
