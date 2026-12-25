@@ -4496,7 +4496,28 @@ fn phase2_skeletal_clip_and_pose_database_npak_loaders_and_validate_bytes() {
             server.load_id::<PoseDatabaseAsset>(db_id).unwrap(),
         )
     };
-    app.update_with_delta(STEP).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(STEP).unwrap();
+        let clip_ready = app
+            .world()
+            .resource::<Assets<SkeletalClipAsset>>()
+            .get(clip_handle)
+            .is_some();
+        let db_ready = app
+            .world()
+            .resource::<Assets<PoseDatabaseAsset>>()
+            .get(db_handle)
+            .is_some();
+        if clip_ready && db_ready {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for SkeletalClipLoader / PoseDatabaseLoader to finish loading"
+        );
+        std::thread::yield_now();
+    }
     let loaded_clip = app
         .world()
         .resource::<Assets<SkeletalClipAsset>>()
