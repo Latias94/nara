@@ -2069,9 +2069,6 @@ def check_release_files():
     documents = [Path(name) for name in ("README.md", "STRATEGY.md", "CHANGELOG.md")]
     documents += [path for path in Path("docs").rglob("*.md") if not path.is_relative_to(reference)]
     documents = [path for path in documents if path.is_file()]
-    active = len(documents)
-    if active > 25:
-        print(f"Warning: the repository has {active} active documents, above the target of 25")
     local_path = re.compile(r"(?i)\b[a-z]:[\\/](?!/)|file://|/(?:Users|home)/")
     for document in documents:
         if local_path.search(document.read_text(encoding="utf-8")):

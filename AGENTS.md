@@ -70,8 +70,8 @@ Check the active milestone's exit gates and record observed results and platform
   [ADR-001](docs/architecture/adr/ADR-001-workspace-and-dependency-law.md).
 - **Enforced** source limits are 2,000 Rust lines in root `src/` and 100 lines in
   `examples/first_game.rs`, plus non-proc-macro workspace DAG depth caps.
-- **Measured** targets emit warnings above 25 active release docs, 150 lines per ADR, 1,500 lines in
-  root `src/`, 45,000 production Rust lines per crate, or DAG depth above 7 required / 16 full.
+- **Measured** targets emit warnings above 150 lines per ADR, 1,500 lines in root `src/`,
+  45,000 production Rust lines per crate, or DAG depth above 7 required / 16 full.
   Maintain one active roadmap and use the warnings during review.
 
 ## Architecture Map

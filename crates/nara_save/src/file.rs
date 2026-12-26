@@ -1,5 +1,4 @@
 use std::{
-    env,
     fs::{self, File, Metadata},
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -134,7 +133,7 @@ impl SaveStore<FileSaveBackend> {
     pub fn for_app_role(app_id: &str, role: &str) -> Result<Self, SaveError> {
         let role = SaveSlotKey::new(role)?;
         let app_id = normalize_app_id(app_id)?;
-        let app_directory = user_data_directory()
+        let app_directory = nara_core::paths::user_data_dir()
             .ok_or(SaveError::UserDataDirectoryUnavailable)?
             .join(app_id);
         Ok(Self::for_app_directory(app_directory, role))
@@ -576,31 +575,6 @@ fn read_regular_file(
         return Err(corrupt("file size changed during the read"));
     }
     Ok(bytes)
-}
-
-fn user_data_directory() -> Option<PathBuf> {
-    if cfg!(windows) {
-        absolute_env_path("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        absolute_env_path("HOME").map(|home| home.join("Library/Application Support"))
-    } else if cfg!(any(
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )) {
-        absolute_env_path("XDG_DATA_HOME")
-            .or_else(|| absolute_env_path("HOME").map(|home| home.join(".local/share")))
-    } else {
-        None
-    }
-}
-
-fn absolute_env_path(name: &str) -> Option<PathBuf> {
-    env::var_os(name)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
 }
 
 #[cfg(unix)]

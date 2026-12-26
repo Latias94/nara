@@ -35,6 +35,7 @@ pub mod identity;
 mod layers;
 pub mod limits;
 mod linear_rgb;
+pub mod paths;
 pub mod rng;
 pub mod source;
 pub mod spline;
@@ -42,6 +43,7 @@ pub mod time;
 pub mod vfs;
 pub mod viewport;
 pub mod wire;
+pub mod workspace;
 
 pub use affine::{canonical_quat_hemisphere, try_decompose_affine_trs};
 pub use diagnostic::{Diagnostic, DiagnosticSeverity, SourceLoc};
@@ -56,6 +58,7 @@ pub use rng::DeterministicRng;
 pub use source::{AssetId, SourceUniverseId, SourceUniverseIdError};
 pub use time::{Stopwatch, Timer, TimerMode};
 pub use viewport::{Extent2d, ViewMapping3d, ViewportRect, orthographic_half_extents};
+pub use workspace::ProjectWorkspaceLayout;
 
 /// A local player or UI input seat.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
