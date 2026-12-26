@@ -2414,77 +2414,206 @@ pub(super) mod spring {
         dir * speed + side * (speed * turb)
     }
 
-    /// Resolves tip position into the exact feasible intersection of the bone cone limit and
-    /// external sphere/capsule/plane contacts when `afterpose`'s `lock_contact` pushes outside
-    /// `max_angle` on a narrow feasible cone arc.
+    /// Evaluates the minimum signed clearance from `point` (with `hit_radius`) to all colliders.
+    fn min_collider_clearance(
+        point: Vec3,
+        hit_radius: f32,
+        colliders: &[ExternalSpringCollider],
+    ) -> f32 {
+        colliders
+            .iter()
+            .map(|c| match c.shape {
+                ColliderShape::Sphere {
+                    offset,
+                    radius,
+                    inside,
+                } => {
+                    let center = c.world_transform.transform_point3(offset);
+                    if inside {
+                        (radius - hit_radius) - point.distance(center)
+                    } else {
+                        point.distance(center) - (radius + hit_radius)
+                    }
+                }
+                ColliderShape::Capsule {
+                    head,
+                    tail,
+                    radius,
+                    inside,
+                } => {
+                    let a = c.world_transform.transform_point3(head);
+                    let b = c.world_transform.transform_point3(tail);
+                    let ab = b - a;
+                    let ab_len_sq = ab.length_squared();
+                    let t = if ab_len_sq > 1e-12 {
+                        ((point - a).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let dist = point.distance(a + ab * t);
+                    if inside {
+                        (radius - hit_radius) - dist
+                    } else {
+                        dist - (radius + hit_radius)
+                    }
+                }
+                ColliderShape::HalfSpacePlane { offset, normal } => {
+                    let plane_p = c.world_transform.transform_point3(offset);
+                    let n = (c.world_transform.matrix3 * normal).normalize_or_zero();
+                    (point - plane_p).dot(n) - hit_radius
+                }
+                _ => f32::INFINITY,
+            })
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    /// Pushes `point` out of any penetrating external collider once.
+    fn push_point_out_of_colliders(
+        mut point: Vec3,
+        fallback_dir: Vec3,
+        hit_radius: f32,
+        colliders: &[ExternalSpringCollider],
+    ) -> Vec3 {
+        let hit = hit_radius.max(0.0);
+        for c in colliders {
+            match c.shape {
+                ColliderShape::Sphere {
+                    offset,
+                    radius,
+                    inside,
+                } => {
+                    let center = c.world_transform.transform_point3(offset);
+                    let delta = point - center;
+                    let dist = delta.length();
+                    if inside {
+                        let limit = (radius - hit).max(0.0);
+                        if dist > limit && dist > EPS {
+                            point = center + delta * (limit / dist);
+                        }
+                    } else {
+                        let min_dist = radius + hit;
+                        if dist < min_dist {
+                            let normal = if dist > EPS {
+                                delta / dist
+                            } else {
+                                fallback_dir.try_normalize().unwrap_or(Vec3::Y)
+                            };
+                            point = center + normal * min_dist;
+                        }
+                    }
+                }
+                ColliderShape::Capsule {
+                    head,
+                    tail,
+                    radius,
+                    inside,
+                } => {
+                    let a = c.world_transform.transform_point3(head);
+                    let b = c.world_transform.transform_point3(tail);
+                    let ab = b - a;
+                    let ab_len_sq = ab.length_squared();
+                    let t = if ab_len_sq > 1e-12 {
+                        ((point - a).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let closest = a + ab * t;
+                    let delta = point - closest;
+                    let dist = delta.length();
+                    if inside {
+                        let limit = (radius - hit).max(0.0);
+                        if dist > limit && dist > EPS {
+                            point = closest + delta * (limit / dist);
+                        }
+                    } else {
+                        let min_dist = radius + hit;
+                        if dist < min_dist {
+                            let normal = if dist > EPS {
+                                delta / dist
+                            } else {
+                                fallback_dir.try_normalize().unwrap_or(Vec3::Y)
+                            };
+                            point = closest + normal * min_dist;
+                        }
+                    }
+                }
+                ColliderShape::HalfSpacePlane { offset, normal } => {
+                    let plane_p = c.world_transform.transform_point3(offset);
+                    let n = (c.world_transform.matrix3 * normal).normalize_or_zero();
+                    let dist = (point - plane_p).dot(n);
+                    if dist < hit {
+                        point += n * (hit - dist);
+                    }
+                }
+                _ => {}
+            }
+        }
+        point
+    }
+
+    /// Resolves tip direction into the feasible intersection of the bone cone limit and
+    /// external sphere/capsule/plane contacts around the link's actual pivot `joint_pivot`.
     fn enforce_cone_and_contact(
         tip_dir: Vec3,
         rest_dir: Vec3,
         max_angle: f32,
-        parent: Affine3A,
+        joint_pivot: Affine3A,
         length: f32,
         hit_radius: f32,
         colliders: &[ExternalSpringCollider],
     ) -> Vec3 {
-        if max_angle >= PI - 1e-4 || colliders.is_empty() {
-            return tip_dir;
-        }
+        let has_cone = max_angle < PI - 1e-4;
         let cos_lim = max_angle.cos();
-        if tip_dir.dot(rest_dir) >= cos_lim - 1e-5 {
+        let min_clearance = |d: Vec3| -> f32 {
+            if colliders.is_empty() {
+                return f32::INFINITY;
+            }
+            let p = joint_pivot.transform_point3(d * length);
+            min_collider_clearance(p, hit_radius, colliders)
+        };
+
+        let in_cone = !has_cone || tip_dir.dot(rest_dir) >= cos_lim - 1e-5;
+        if in_cone && min_clearance(tip_dir) >= -1e-6 {
             return tip_dir;
         }
+
+        // First, try projecting the endpoint out of penetrating colliders on the length sphere.
+        // If that stays inside the cone (or there is no cone limit), it is the exact interior
+        // contact solution without snapping artificially to the cone rim.
+        let mut candidate = tip_dir;
+        if !colliders.is_empty() && min_clearance(candidate) < -1e-6 {
+            let inv_pivot = joint_pivot.inverse();
+            if inv_pivot.is_finite() {
+                for _ in 0..8 {
+                    let p = joint_pivot.transform_point3(candidate * length);
+                    if min_collider_clearance(p, hit_radius, colliders) >= -1e-6 {
+                        break;
+                    }
+                    let fallback = joint_pivot.transform_vector3(candidate);
+                    let pushed = push_point_out_of_colliders(p, fallback, hit_radius, colliders);
+                    let local_pushed = inv_pivot.transform_point3(pushed);
+                    if let Some(next) = local_pushed.try_normalize() {
+                        candidate = next;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!has_cone || candidate.dot(rest_dir) >= cos_lim - 1e-5)
+            && min_clearance(candidate) >= -1e-6
+        {
+            return candidate;
+        }
+        if !has_cone {
+            return candidate;
+        }
+
         // Parameterize the cone rim circle: rest_dir * cos_lim + (u*cos(t) + v*sin(t)) * sin_lim.
         let sin_lim = max_angle.sin();
         let u = perpendicular(rest_dir);
         let v = rest_dir.cross(u).normalize();
-        let min_clearance = |d: Vec3| -> f32 {
-            let p = parent.transform_point3(d * length);
-            colliders
-                .iter()
-                .map(|c| match c.shape {
-                    ColliderShape::Sphere {
-                        offset,
-                        radius,
-                        inside,
-                    } => {
-                        let center = c.world_transform.transform_point3(offset);
-                        if inside {
-                            (radius - hit_radius) - p.distance(center)
-                        } else {
-                            p.distance(center) - (radius + hit_radius)
-                        }
-                    }
-                    ColliderShape::Capsule {
-                        head,
-                        tail,
-                        radius,
-                        inside,
-                    } => {
-                        let a = c.world_transform.transform_point3(head);
-                        let b = c.world_transform.transform_point3(tail);
-                        let ab = b - a;
-                        let ab_len_sq = ab.length_squared();
-                        let t = if ab_len_sq > 1e-12 {
-                            ((p - a).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let dist = p.distance(a + ab * t);
-                        if inside {
-                            (radius - hit_radius) - dist
-                        } else {
-                            dist - (radius + hit_radius)
-                        }
-                    }
-                    ColliderShape::HalfSpacePlane { offset, normal } => {
-                        let plane_p = c.world_transform.transform_point3(offset);
-                        let n = (c.world_transform.matrix3 * normal).normalize_or_zero();
-                        (p - plane_p).dot(n) - hit_radius
-                    }
-                    _ => f32::INFINITY,
-                })
-                .fold(f32::INFINITY, f32::min)
-        };
         let mut best_dir = tip_dir;
         let mut best_clear = f32::NEG_INFINITY;
         let mut best_dot = f32::NEG_INFINITY;
@@ -2884,87 +3013,50 @@ pub(super) mod spring {
             &mut NoopDebugSink,
         );
 
-        // Extract rotations, enforcing per-link cone limits on child links (avoiding afterpose's
-        // pre-parent-update `clamp_limit` snap on `idx > 0`) and refining single-link cone + contact
-        // intersection when needed.
+        // Extract rotations, enforcing per-link cone limits and collider clearance around each
+        // link's live world pivot so parent cone/contact adjustments never push child links into
+        // colliders.
         work.rotations.clear();
         let max_angle = spring.max_angle.clamp(0.0, PI);
-        let child_limit = if max_angle < PI - 1e-4 {
-            JointLimit::Cone {
-                max_angle: Radians(max_angle),
-                local_frame: Quat::IDENTITY,
-            }
-        } else {
-            JointLimit::None
-        };
+        let hit_radius = spring.radius.max(0.0);
         let mut link_parent = parent_a;
         for idx in 0..link_count {
             let mut rot = cached.pose.local(BoneId(idx as u16)).rotation.normalize();
             let local = work.locals[idx];
-            if idx > 0 && !child_limit.is_none() {
-                let scaled = local.scale * work.offsets[idx];
-                let seg_len = scaled.length();
-                if seg_len > EPS {
-                    let rest_dir = scaled / seg_len;
-                    let solved_dir = (local.orientation().conjugate() * rot * rest_dir).normalize();
-                    let clamped = child_limit.clamp_direction(
-                        solved_dir,
-                        rest_dir,
-                        CoordSystem::RH_Y_UP.handedness,
-                    );
-                    if clamped.dot(solved_dir) < 1.0 - 1e-7 {
-                        let arc = Quat::from_rotation_arc(rest_dir, clamped);
-                        rot = (local.orientation() * arc).normalize();
-                        if !work.colliders.is_empty() {
-                            let rest_p = (local.orientation() * scaled) / seg_len;
-                            let solved_p = (rot * scaled) / seg_len;
-                            let refined = enforce_cone_and_contact(
-                                solved_p,
-                                rest_p,
-                                max_angle,
-                                link_parent,
-                                seg_len,
-                                spring.radius.max(0.0),
-                                &work.colliders,
-                            );
-                            if refined.dot(solved_p) < 1.0 - 1e-7 {
-                                let refine_arc = Quat::from_rotation_arc(rest_p, refined);
-                                rot = (refine_arc * local.orientation()).normalize();
-                            }
-                        }
-                    }
-                }
-            }
-            if idx == 0 && max_angle < PI - 1e-4 && !work.colliders.is_empty() {
-                let scaled = local.scale * work.offsets[0];
-                let seg_len = scaled.length();
-                if seg_len > EPS {
-                    let rest_dir = (local.orientation() * scaled) / seg_len;
-                    let solved_dir = (rot * scaled) / seg_len;
-                    let refined = enforce_cone_and_contact(
-                        solved_dir,
-                        rest_dir,
-                        max_angle,
-                        link_parent,
-                        seg_len,
-                        spring.radius.max(0.0),
-                        &work.colliders,
-                    );
-                    if refined.dot(solved_dir) < 1.0 - 1e-7 {
-                        let arc = Quat::from_rotation_arc(rest_dir, refined);
-                        rot = (arc * local.orientation()).normalize();
-                    }
+            let pivot_translation = if idx == 0 {
+                Vec3::ZERO
+            } else {
+                work.offsets[idx - 1]
+            };
+            let joint_pivot = if idx == 0 {
+                link_parent
+            } else {
+                link_parent * Affine3A::from_translation(pivot_translation)
+            };
+            let scaled = local.scale * work.offsets[idx];
+            let seg_len = scaled.length();
+            if seg_len > EPS && (max_angle < PI - 1e-4 || !work.colliders.is_empty()) {
+                let rest_dir = (local.orientation() * scaled) / seg_len;
+                let solved_dir = (rot * scaled) / seg_len;
+                let refined = enforce_cone_and_contact(
+                    solved_dir,
+                    rest_dir,
+                    max_angle,
+                    joint_pivot,
+                    seg_len,
+                    hit_radius,
+                    &work.colliders,
+                );
+                if refined.dot(solved_dir) < 1.0 - 1e-7 {
+                    let arc = Quat::from_rotation_arc(solved_dir, refined);
+                    rot = (arc * rot).normalize();
                 }
             }
             if !rot.is_finite() {
                 return None;
             }
             let solved_local = Transform {
-                translation: if idx == 0 {
-                    Vec3::ZERO
-                } else {
-                    work.offsets[idx - 1]
-                },
+                translation: pivot_translation,
                 rotation: rot,
                 scale: local.scale,
             };
