@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use nara::{
-    asset::NpakEntryKind,
+    asset::AssetProductRef,
     audio::{AudioError, AudioStreamFormat},
     prelude::{AudioMixer, AudioStream, AudioStreamSettings, RuntimeAssetSource},
 };
@@ -13,10 +13,7 @@ pub(super) fn load_track(
     id: &str,
     format: AudioStreamFormat,
 ) -> crate::GameResult<AudioStream> {
-    let bytes = source
-        .backend()
-        .read_asset(id.parse()?, Some(NpakEntryKind::Audio))?;
-    let stream = AudioStream::from_cooked(bytes)?;
+    let stream = AudioStream::from_asset_source(source, AssetProductRef::primary(id.parse()?))?;
     if stream.format() != format {
         return Err(format!("Relay Vault track {id} must contain {format:?} audio").into());
     }
@@ -43,7 +40,10 @@ pub(super) fn crossfade(
 mod tests {
     use super::*;
     use nara::{
-        asset::cooked::{NpakCompression, NpakInput, encode_npak},
+        asset::{
+            NpakEntryKind,
+            cooked::{NpakCompression, NpakInput, encode_npak},
+        },
         audio::{PlaybackState, cook_audio},
     };
 

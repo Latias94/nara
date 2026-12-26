@@ -185,3 +185,395 @@ fn nimg_v1_rgba16f_round_trips_all_codecs_and_rejects_corrupt_hdr_lanes() {
         ))
     ));
 }
+
+#[test]
+fn inspect_prefix_validates_large_multi_mip_small_under_280b_and_rejects_corrupt_inputs() {
+    // 1. Large 10-mip 512x512 RGBA8 NIMG v1 across Raw, Lz4, Zstd, and Auto.
+    let extent = ImageExtent::new(512, 512);
+    let count = extent.mip_level_count();
+    assert_eq!(count, 10);
+    let mut pixels = Vec::new();
+    for level in 0..count {
+        let ext = extent.mip_extent(level).unwrap();
+        let len = (ext.width * ext.height * 4) as usize;
+        // Make high mips compressible and the smallest level incompressible to exercise mixed storage.
+        if level + 1 == count {
+            pixels.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        } else {
+            pixels.extend((0..len).map(|i| ((i / 64) as u8).wrapping_add(level as u8 * 17)));
+        }
+    }
+    let full = ImageAsset::with_mips(
+        extent,
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        count,
+        pixels,
+    )
+    .unwrap();
+    for compression in [
+        NimgCompression::Raw,
+        NimgCompression::Lz4,
+        NimgCompression::Zstd,
+        NimgCompression::Auto,
+    ] {
+        let encoded = full
+            .encode_cooked_with(NimgEncodeOptions {
+                compression,
+                ..Default::default()
+            })
+            .unwrap();
+        let prefix_len = NIMG_MAX_PREFIX_BYTES.min(encoded.len());
+        let layout =
+            CookedImageLayout::inspect_prefix(&encoded[..prefix_len], encoded.len() as u64)
+                .unwrap();
+        assert_eq!(layout.extent(), extent);
+        assert_eq!(layout.format(), ImageFormat::Rgba8);
+        assert_eq!(layout.color_space(), ImageColorSpace::Srgb);
+        assert_eq!(layout.mip_level_count(), 10);
+        assert_eq!(
+            layout.data_start(),
+            (NIMG_HEADER_BYTES + 10 * NIMG_MIP_ENTRY_BYTES) as u64
+        );
+        assert_eq!(layout.tail_base_mip(64), 3); // 512 -> 256 -> 128 -> 64
+        assert_eq!(layout.tail_base_mip(32), 4);
+
+        let expected_mips: Vec<_> = full.mips().collect();
+        for level in 0..count {
+            let range = layout.mip_file_range(level).unwrap();
+            let stored = &encoded[range.start as usize..range.end as usize];
+            let decoded = layout.decode_mip_slice(level, stored).unwrap();
+            assert_eq!(decoded.as_slice(), expected_mips[level as usize].bytes);
+        }
+        // Wrong slice length and missing mip level are rejected.
+        let r0 = layout.mip_file_range(0).unwrap();
+        assert!(matches!(
+            layout.decode_mip_slice(0, &encoded[r0.start as usize..(r0.end - 1) as usize]),
+            Err(CookedImageError::InvalidMip { level: 0, .. })
+        ));
+        assert!(matches!(
+            layout.decode_mip_slice(10, &[]),
+            Err(CookedImageError::MissingMip { level: 10 })
+        ));
+        // Truncated and trailing product_len are rejected even from prefix alone.
+        assert!(matches!(
+            CookedImageLayout::inspect_prefix(&encoded[..prefix_len], encoded.len() as u64 - 1),
+            Err(CookedImageError::InvalidMip { .. })
+        ));
+        assert!(matches!(
+            CookedImageLayout::inspect_prefix(&encoded[..prefix_len], encoded.len() as u64 + 1),
+            Err(CookedImageError::InvalidHeader("trailing mip data"))
+        ));
+    }
+
+    // 2. Small < 280 B product (1x1 RGBA8 = 24 + 16 + 4 = 44 bytes total).
+    let tiny = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![10, 20, 30, 255],
+    )
+    .unwrap();
+    let tiny_encoded = tiny.encode_cooked().unwrap();
+    assert!(tiny_encoded.len() < NIMG_MAX_PREFIX_BYTES);
+    let tiny_layout =
+        CookedImageLayout::inspect_prefix(&tiny_encoded, tiny_encoded.len() as u64).unwrap();
+    assert_eq!(tiny_layout.mip_level_count(), 1);
+    assert_eq!(tiny_layout.tail_base_mip(64), 0);
+    let r0 = tiny_layout.mip_file_range(0).unwrap();
+    assert_eq!(
+        tiny_layout
+            .decode_mip_slice(0, &tiny_encoded[r0.start as usize..r0.end as usize])
+            .unwrap(),
+        vec![10, 20, 30, 255]
+    );
+
+    // 3. Corrupt header / truncated prefix rejections.
+    assert!(matches!(
+        CookedImageLayout::inspect_prefix(&tiny_encoded[..8], tiny_encoded.len() as u64),
+        Err(CookedImageError::InvalidHeader("truncated header"))
+    ));
+    let mut bad_magic = tiny_encoded.clone();
+    bad_magic[0] = b'X';
+    assert!(matches!(
+        CookedImageLayout::inspect_prefix(&bad_magic, bad_magic.len() as u64),
+        Err(CookedImageError::InvalidHeader("incorrect magic"))
+    ));
+    assert!(matches!(
+        CookedImageLayout::inspect_prefix(
+            &tiny_encoded[..NIMG_HEADER_BYTES],
+            tiny_encoded.len() as u64
+        ),
+        Err(CookedImageError::InvalidHeader("truncated mip directory"))
+    ));
+}
+
+#[test]
+fn plan_mip_base_handles_uncompressed_hdr_bc7_etc2_and_astc6x6_edges() {
+    use crate::image::{MipBasePlan, plan_mip_base};
+
+    // Uncompressed Rgba8 & Rgba16Float always support any requested mip level directly.
+    assert_eq!(
+        plan_mip_base(ImageExtent::new(512, 512), ImageFormat::Rgba8, 10, 3, true),
+        MipBasePlan::NativeBase {
+            base_mip: 3,
+            physical_extent: ImageExtent::new(64, 64),
+        }
+    );
+    assert_eq!(
+        plan_mip_base(
+            ImageExtent::new(257, 131),
+            ImageFormat::Rgba16Float,
+            9,
+            4,
+            false
+        ),
+        MipBasePlan::NativeBase {
+            base_mip: 4,
+            physical_extent: ImageExtent::new(16, 8),
+        }
+    );
+
+    // BC7 pow2 512x512: 64x64 is aligned; 1x1 tail (mip 9) walks finer to 4x4 (mip 7).
+    assert_eq!(
+        plan_mip_base(ImageExtent::new(512, 512), ImageFormat::Bc7, 10, 3, true),
+        MipBasePlan::NativeBase {
+            base_mip: 3,
+            physical_extent: ImageExtent::new(64, 64),
+        }
+    );
+    assert_eq!(
+        plan_mip_base(ImageExtent::new(512, 512), ImageFormat::Bc7, 10, 9, true),
+        MipBasePlan::NativeBase {
+            base_mip: 7,
+            physical_extent: ImageExtent::new(4, 4),
+        }
+    );
+
+    // BC7 narrow 16384x4: mip 1 is 8192x2 (height not multiple of 4) -> walks back to mip 0.
+    assert_eq!(
+        plan_mip_base(ImageExtent::new(16384, 4), ImageFormat::Bc7, 15, 2, true),
+        MipBasePlan::NativeBase {
+            base_mip: 0,
+            physical_extent: ImageExtent::new(16384, 4),
+        }
+    );
+    // BC7 without native GPU support expands to RGBA8 at requested mip.
+    assert_eq!(
+        plan_mip_base(ImageExtent::new(512, 512), ImageFormat::Bc7, 10, 3, false),
+        MipBasePlan::ExpandToRgba8 { base_mip: 3 }
+    );
+
+    // ETC2 NPOT 12x8: mip 2 is 3x2, mip 1 is 6x4 (width not mult of 4), mip 0 is 12x8 (aligned).
+    assert_eq!(
+        plan_mip_base(
+            ImageExtent::new(12, 8),
+            ImageFormat::Etc2Rgb8UnormSrgb,
+            4,
+            2,
+            true
+        ),
+        MipBasePlan::NativeBase {
+            base_mip: 0,
+            physical_extent: ImageExtent::new(12, 8),
+        }
+    );
+
+    // ASTC 6x6 1024x1024: NO mip level is a multiple of 6 on both axes!
+    assert_eq!(
+        plan_mip_base(
+            ImageExtent::new(1024, 1024),
+            ImageFormat::Astc6x6UnormSrgb,
+            11,
+            0,
+            true
+        ),
+        MipBasePlan::PinnedFullRes
+    );
+    assert_eq!(
+        plan_mip_base(
+            ImageExtent::new(1024, 1024),
+            ImageFormat::Astc6x6UnormSrgb,
+            11,
+            4,
+            true
+        ),
+        MipBasePlan::ExpandToRgba8 { base_mip: 4 }
+    );
+    // ASTC 6x6 96x96: mip 4 is 6x6 (valid native multiple of 6).
+    assert_eq!(
+        plan_mip_base(
+            ImageExtent::new(96, 96),
+            ImageFormat::Astc6x6Unorm,
+            7,
+            5,
+            true
+        ),
+        MipBasePlan::NativeBase {
+            base_mip: 4,
+            physical_extent: ImageExtent::new(6, 6),
+        }
+    );
+}
+
+#[test]
+fn streamable_image_descriptor_separates_identical_tails_and_materializes_bit_identically() {
+    use crate::image::{
+        ImageContentHash, ImageMipLoadError, ImageMipProvider, StreamableImageDescriptor,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingProvider {
+        encoded: Vec<u8>,
+        layout: CookedImageLayout,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ImageMipProvider for CountingProvider {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let range = self
+                .layout
+                .mip_file_range(level)
+                .ok_or(ImageMipLoadError::OutOfRange {
+                    level,
+                    count: self.layout.mip_level_count(),
+                })?;
+            self.layout
+                .decode_mip_slice(
+                    level,
+                    &self.encoded[range.start as usize..range.end as usize],
+                )
+                .map_err(|error| ImageMipLoadError::Decode {
+                    level,
+                    message: error.to_string(),
+                })
+        }
+
+        fn stored_mip_bytes(&self, level: u32) -> Option<u64> {
+            self.layout.mip(level).map(|m| u64::from(m.stored_len))
+        }
+    }
+
+    let make_texture = |mip0_fill: u8| {
+        let extent = ImageExtent::new(256, 256);
+        let count = extent.mip_level_count();
+        let mut pixels = Vec::new();
+        for level in 0..count {
+            let ext = extent.mip_extent(level).unwrap();
+            let len = (ext.width * ext.height * 4) as usize;
+            // Identical tail for levels >= 2 (<= 64x64), distinct high-res mip 0!
+            let byte = if level == 0 { mip0_fill } else { 0x5A };
+            pixels.extend(std::iter::repeat_n(byte, len));
+        }
+        ImageAsset::with_mips(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            count,
+            pixels,
+        )
+        .unwrap()
+    };
+
+    let tex_a = make_texture(0x11);
+    let tex_b = make_texture(0xEE);
+    let enc_a = tex_a
+        .encode_cooked_with(NimgEncodeOptions {
+            compression: NimgCompression::Raw,
+            ..Default::default()
+        })
+        .unwrap();
+    let enc_b = tex_b
+        .encode_cooked_with(NimgEncodeOptions {
+            compression: NimgCompression::Raw,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let build_streamable = |encoded: Vec<u8>, source_id: &[u8]| {
+        let layout = CookedImageLayout::inspect_prefix(
+            &encoded[..NIMG_MAX_PREFIX_BYTES.min(encoded.len())],
+            encoded.len() as u64,
+        )
+        .unwrap();
+        let tail_base = layout.tail_base_mip(64);
+        assert_eq!(tail_base, 2);
+        let mut tail_pixels = Vec::new();
+        for level in tail_base..layout.mip_level_count() {
+            let r = layout.mip_file_range(level).unwrap();
+            tail_pixels.extend_from_slice(
+                &layout
+                    .decode_mip_slice(level, &encoded[r.start as usize..r.end as usize])
+                    .unwrap(),
+            );
+        }
+        let stable_id = ImageContentHash::for_streamable(
+            layout.extent(),
+            layout.format(),
+            layout.color_space(),
+            layout.flags(),
+            layout.mip_level_count(),
+            layout.directory_digest(),
+            source_id,
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(CountingProvider {
+            encoded,
+            layout: layout.clone(),
+            calls: Arc::clone(&calls),
+        });
+        let desc = StreamableImageDescriptor::new(
+            layout.extent(),
+            layout.format(),
+            layout.color_space(),
+            layout.flags(),
+            layout.mip_level_count(),
+            tail_base,
+            stable_id,
+            tail_pixels,
+            provider,
+        )
+        .unwrap();
+        (ImageAsset::from_streamable(desc), calls)
+    };
+
+    let (stream_a, calls_a) = build_streamable(enc_a, b"product-a-rev-1");
+    let (stream_b, _) = build_streamable(enc_b, b"product-b-rev-1");
+
+    // Identical 64x64 tails MUST NOT collide in content_hash!
+    assert_eq!(stream_a.pixels(), stream_b.pixels());
+    assert_ne!(stream_a.content_hash(), stream_b.content_hash());
+    assert!(stream_a.is_streamable());
+    assert_eq!(stream_a.extent(), ImageExtent::new(256, 256));
+    assert_eq!(stream_a.tail_base_mip(), 2);
+    assert!(stream_a.try_resident_base_pixels().is_none());
+    assert_eq!(stream_a.resident_mips().len(), 7); // levels 2..9
+
+    // Reading a resident tail mip performs ZERO provider calls.
+    let tail_mip = stream_a.decode_mip(2).unwrap();
+    assert_eq!(calls_a.load(Ordering::Acquire), 0);
+    assert_eq!(tail_mip, tex_a.decode_mip(2).unwrap());
+
+    // Reading mip 0 invokes provider exactly once and matches full decode bit-for-bit.
+    let mip0 = stream_a.decode_mip(0).unwrap();
+    assert_eq!(calls_a.load(Ordering::Acquire), 1);
+    assert_eq!(mip0, tex_a.decode_mip(0).unwrap());
+
+    // materialize_full decodes levels 0..2 via provider and matches tex_a identically.
+    let materialized = stream_a.materialize_full().unwrap();
+    assert!(!materialized.is_streamable());
+    assert_eq!(materialized, tex_a);
+    assert_eq!(calls_a.load(Ordering::Acquire), 3); // 1 earlier + 2 for levels 0,1
+
+    // try_with_flags preserves streamable identity separation.
+    let flagged = stream_a
+        .clone()
+        .try_with_flags(ImageFlags::PREMULTIPLIED_ALPHA)
+        .unwrap();
+    assert!(flagged.is_streamable());
+    assert_ne!(flagged.content_hash(), stream_a.content_hash());
+}

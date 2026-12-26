@@ -1,7 +1,9 @@
+#[cfg(feature = "hot-reload")]
+use super::next_source_revision;
 use super::{
     Arc, AssetError, AssetId, AssetLoadError, AssetPath, AssetProductRef, NpakEntryKind,
-    RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
-    read_kind_error, validate_kind, validate_product_kind,
+    ProductSnapshotResolution, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
+    RuntimeAssetSource, read_kind_error, validate_kind, validate_product_kind,
 };
 #[cfg(feature = "hot-reload")]
 use crate::AssetSourcePath;
@@ -172,6 +174,7 @@ impl RuntimeAssetSource {
             Ok(Self {
                 backend: project.clone(),
                 residency: Arc::default(),
+                source_revision: next_source_revision(),
                 import_project: Some(project),
                 product_overrides: Arc::default(),
             })
@@ -413,6 +416,27 @@ impl RuntimeAssetBackend for ProjectBackend {
 
     fn meta(&self, id: AssetId) -> Option<crate::AssetMeta> {
         self.0.database().record_for_stable_id(id)?.meta().cloned()
+    }
+
+    fn resolve_product_snapshot(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<ProductSnapshotResolution, AssetLoadError> {
+        let database = self.0.database();
+        if let Some(import) = self.imported(reference, &database)? {
+            import.product(reference, expected)?;
+            return Ok(ProductSnapshotResolution::WholeReadRequired);
+        }
+        let id = reference.source_id();
+        if !reference.is_primary() || database.record_for_stable_id(id).is_none() {
+            return Err(AssetLoadError::NotFound { reference });
+        }
+        if let Some(expected) = expected {
+            Self::validate_primary_kind(&database, id, expected, Self::source_kind(&database, id))
+                .map_err(read_kind_error)?;
+        }
+        Ok(ProductSnapshotResolution::WholeReadRequired)
     }
 }
 

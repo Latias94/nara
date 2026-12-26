@@ -180,6 +180,12 @@ impl AudioClip {
         self.0.frames.len()
     }
 
+    /// Total decoded stereo f32 PCM bytes retained by this clip's shared sample buffer.
+    #[must_use]
+    pub fn pcm_byte_len(&self) -> u64 {
+        (self.0.frames.len() as u64).saturating_mul(size_of::<Frame>() as u64)
+    }
+
     /// Returns a copy of the left and right samples at a zero-based frame index.
     #[must_use]
     pub fn sample_frame(&self, index: usize) -> Option<[f32; 2]> {
@@ -359,4 +365,70 @@ impl AssetLoader for AudioClipLoader {
             RuntimeAssetMode::Cooked => AudioClip::from_cooked(bytes),
         }
     }
+}
+
+/// Tracks decoded PCM residency of `Assets<AudioClip>` inside [`nara_core::MemoryLedger`]
+/// (`MemoryDomain::CpuAudioPcm`), deduplicated by underlying `Arc<[Frame]>` allocation identity
+/// so cloned clip handles never double-count.
+#[derive(Default, nara_ecs::Resource)]
+pub struct AudioClipPcmTracker {
+    tracked:
+        std::collections::HashMap<usize, (std::sync::Weak<[Frame]>, nara_core::MemoryReservation)>,
+}
+
+impl AudioClipPcmTracker {
+    /// Reconciles live clip allocations in `clips` against `ledger`.
+    pub fn sync(
+        &mut self,
+        clips: &nara_asset::Assets<AudioClip>,
+        ledger: &nara_core::MemoryLedger,
+    ) {
+        let mut seen = std::collections::HashSet::new();
+        for (_, clip) in clips.iter() {
+            let ptr = std::sync::Arc::as_ptr(&clip.0.frames) as *const Frame as usize;
+            if !seen.insert(ptr) {
+                continue;
+            }
+            let weak = std::sync::Arc::downgrade(&clip.0.frames);
+            let bytes = clip.pcm_byte_len();
+            let same_live = self
+                .tracked
+                .get(&ptr)
+                .is_some_and(|(existing, reservation)| {
+                    existing.ptr_eq(&weak) && reservation.bytes() == bytes
+                });
+            if !same_live {
+                let reservation =
+                    ledger.record_unbounded(nara_core::MemoryDomain::CpuAudioPcm, bytes);
+                self.tracked.insert(ptr, (weak, reservation));
+            }
+        }
+        self.tracked.retain(|ptr, _| seen.contains(ptr));
+    }
+
+    pub fn clear(&mut self) {
+        self.tracked.clear();
+    }
+}
+
+pub(crate) fn sync_audio_clip_memory_ledger(
+    clips: Option<nara_ecs::Res<nara_asset::Assets<AudioClip>>>,
+    ledger: Option<nara_ecs::Res<nara_asset::MemoryLedgerResource>>,
+    mut tracker: nara_ecs::ResMut<AudioClipPcmTracker>,
+) {
+    use nara_ecs::DetectChanges;
+    let (Some(clips), Some(ledger)) = (clips, ledger) else {
+        tracker.clear();
+        return;
+    };
+    if ledger.is_changed() {
+        // Re-bind all reservations if the mounted MemoryLedger resource was replaced.
+        tracker.clear();
+        tracker.sync(&clips, ledger.ledger());
+        return;
+    }
+    if !clips.is_changed() {
+        return;
+    }
+    tracker.sync(&clips, ledger.ledger());
 }

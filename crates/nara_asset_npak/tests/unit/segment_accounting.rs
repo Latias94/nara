@@ -1,5 +1,5 @@
 use super::*;
-use crate::cooked::{NpakCompression, NpakInput, encode_npak};
+use crate::cooked::{AssetSegmentProduct, NpakCompression, NpakInput, encode_npak};
 use std::task::Poll;
 
 #[path = "../support/segmented_assets.rs"]
@@ -10,7 +10,7 @@ use fixtures::{
 };
 
 fn output_bytes(bytes: &[u8]) -> usize {
-    bytes.len() + size_of::<ResidentProduct>()
+    SegmentBudgetConfig::resident_product_bytes(bytes.len() as u64) as usize
 }
 
 #[test]
@@ -339,4 +339,150 @@ fn compressed_segments_reserve_inspected_workspace_and_release_it_on_errors() {
             }
         );
     }
+}
+
+#[test]
+fn shared_product_retains_budget_lease_after_segment_eviction_until_last_consumer_drops() {
+    let boot = pack(key(1), BOOT_BYTES);
+    let bgm_bytes = vec![0x7Au8; 16 * 1024];
+    let other_bytes = vec![0x3Cu8; 8 * 1024];
+    let region_a = encode_npak(&[
+        NpakInput::for_product(
+            key(2),
+            NpakEntryKind::Audio,
+            &bgm_bytes,
+            NpakCompression::None,
+        ),
+        NpakInput::for_product(
+            key(3),
+            NpakEntryKind::Raw,
+            &other_bytes,
+            NpakCompression::None,
+        ),
+    ])
+    .unwrap();
+    let region_b = pack(key(4), &vec![0x55u8; 16 * 1024]);
+    let manifest = AssetBuildManifest::new(
+        descriptor(&boot),
+        vec![
+            AssetSegmentDescriptor {
+                product_count: 2,
+                ..descriptor(&region_a)
+            },
+            descriptor(&region_b),
+        ],
+        [
+            (key(1), product(SegmentId::BOOT)),
+            (
+                key(2),
+                AssetSegmentProduct {
+                    segment: SegmentId(1),
+                    kind: NpakEntryKind::Audio,
+                },
+            ),
+            (key(3), product(SegmentId(1))),
+            (key(4), product(SegmentId(2))),
+        ]
+        .into_iter()
+        .collect(),
+    )
+    .unwrap();
+
+    // Budget fits BOOT + region_a + region_b ONLY if region_a is evicted; keeping BGM alive
+    // must keep BGM's exact quota charged even after region_a is evicted!
+    let bgm_cost = output_bytes(&bgm_bytes);
+    let other_cost = output_bytes(&other_bytes);
+    let boot_cost = output_bytes(BOOT_BYTES);
+    let region_b_cost = output_bytes(&vec![0x55u8; 16 * 1024]);
+    let tight_limit = boot_cost + bgm_cost + region_b_cost - 1;
+    let manual = Manual::default();
+    let archive = SegmentedArchive::new(
+        manifest,
+        manual.clone(),
+        SegmentBudgetConfig {
+            resident_output_bytes: tight_limit.max(boot_cost + bgm_cost + other_cost),
+            ..SegmentBudgetConfig::wasm_constrained()
+        },
+    );
+    let cancel = SegmentCancellation::default();
+
+    let mut req_boot = std::pin::pin!(archive.request_segment(SegmentId::BOOT, &cancel));
+    assert!(poll(req_boot.as_mut()).is_pending());
+    feed(&manual, &boot, SegmentHttpResponse::Full);
+    assert_eq!(poll(req_boot.as_mut()), Poll::Ready(Ok(())));
+
+    let mut req_a = std::pin::pin!(archive.request_segment(SegmentId(1), &cancel));
+    assert!(poll(req_a.as_mut()).is_pending());
+    feed(&manual, &region_a, SegmentHttpResponse::Full);
+    assert_eq!(poll(req_a.as_mut()), Poll::Ready(Ok(())));
+    assert_eq!(
+        archive.budget_used(SegmentMemory::ResidentOutput),
+        boot_cost + bgm_cost + other_cost
+    );
+
+    // An external audio stream holds SharedProductBytes + reopenable reader for BGM (key 2).
+    let shared_bgm = archive
+        .read_product_shared(key(2), Some(NpakEntryKind::Audio))
+        .unwrap()
+        .unwrap();
+    let reopenable = shared_bgm.clone().into_reopenable();
+    assert_eq!(reopenable.byte_len(), bgm_bytes.len() as u64);
+
+    // Evicting region_a frees `other_bytes` immediately, but BGM stays charged until dropped!
+    assert!(archive.evict_segment(SegmentId(1)));
+    assert!(!archive.is_resident(SegmentId(1)));
+    assert_eq!(
+        archive.budget_used(SegmentMemory::ResidentOutput),
+        boot_cost + bgm_cost
+    );
+
+    // While BGM is held, loading region_b must NOT bypass the budget cap.
+    let mut req_b = std::pin::pin!(archive.request_segment(SegmentId(2), &cancel));
+    assert!(poll(req_b.as_mut()).is_pending());
+    feed(&manual, &region_b, SegmentHttpResponse::Full);
+    assert!(matches!(
+        poll(req_b.as_mut()),
+        Poll::Ready(Err(SegmentError::Budget {
+            memory: SegmentMemory::ResidentOutput,
+            ..
+        }))
+    ));
+
+    // Dropping one clone still retains the quota until the final consumer drops.
+    drop(shared_bgm);
+    assert_eq!(
+        archive.budget_used(SegmentMemory::ResidentOutput),
+        boot_cost + bgm_cost
+    );
+    drop(reopenable);
+    assert_eq!(
+        archive.budget_used(SegmentMemory::ResidentOutput),
+        boot_cost
+    );
+
+    // Now region_b fits cleanly.
+    let mut req_b2 = std::pin::pin!(archive.request_segment(SegmentId(2), &cancel));
+    assert!(poll(req_b2.as_mut()).is_pending());
+    feed(&manual, &region_b, SegmentHttpResponse::Full);
+    assert_eq!(poll(req_b2.as_mut()), Poll::Ready(Ok(())));
+    assert_eq!(
+        archive.budget_used(SegmentMemory::ResidentOutput),
+        boot_cost + region_b_cost
+    );
+}
+
+#[test]
+fn segment_budget_presets_preserve_default_and_tier_hierarchy() {
+    let default_cfg = SegmentBudgetConfig::default();
+    let desktop = SegmentBudgetConfig::desktop_default();
+    let wasm_std = SegmentBudgetConfig::wasm_standard();
+    let wasm_low = SegmentBudgetConfig::wasm_constrained();
+    assert_eq!(default_cfg, desktop);
+    assert_eq!(default_cfg.resident_output_bytes, 256 * 1024 * 1024);
+    assert!(desktop.resident_output_bytes > wasm_std.resident_output_bytes);
+    assert!(wasm_std.resident_output_bytes > wasm_low.resident_output_bytes);
+    assert!(desktop.input_decode_bytes > wasm_std.input_decode_bytes);
+    assert!(wasm_std.input_decode_bytes > wasm_low.input_decode_bytes);
+    assert!(wasm_std.gpu_staging_bytes > wasm_low.gpu_staging_bytes);
+    assert_eq!(SegmentBudgetConfig::for_target(), desktop);
 }

@@ -44,8 +44,8 @@ pub use backend::{AudioBackendDiagnostics, AudioContextState};
 #[cfg(feature = "authoring")]
 pub use clip::register_audio_importer;
 pub use clip::{
-    AudioClip, AudioClipError, AudioClipLoader, AudioCodec, NAUD_HEADER_BYTES, cook_audio,
-    cooked_audio_codec, cooked_audio_fits_static_limit, validate_cooked_audio,
+    AudioClip, AudioClipError, AudioClipLoader, AudioClipPcmTracker, AudioCodec, NAUD_HEADER_BYTES,
+    cook_audio, cooked_audio_codec, cooked_audio_fits_static_limit, validate_cooked_audio,
 };
 pub use dsp::{
     BusEffectConfig, DistortionKind, DspParameterError, EqBandKind, FilterMode,

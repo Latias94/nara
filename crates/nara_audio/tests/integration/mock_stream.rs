@@ -683,3 +683,444 @@ fn file_player_defers_probe_and_reports_missing_file_without_starting_a_voice() 
             .is_some()
     );
 }
+
+#[cfg(feature = "cooked")]
+#[test]
+fn npak_audio_stream_performs_zero_whole_entry_reads_and_matches_pcm_across_reopens_and_seeks() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use nara_asset::{
+        AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode,
+        RuntimeAssetPayload, RuntimeAssetSource,
+        cooked::{NpakArchive, NpakCompression, NpakInput, write_npak},
+    };
+    use nara_core::AssetId;
+
+    struct CountingAudioBackend {
+        archive: Arc<NpakArchive>,
+        whole_reads: Arc<AtomicUsize>,
+        slice_opens: Arc<AtomicUsize>,
+        fail_slice_io: Arc<AtomicBool>,
+    }
+
+    impl RuntimeAssetBackend for CountingAudioBackend {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn has_product_kind_index(&self) -> bool {
+            true
+        }
+
+        fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+            self.product_kind(AssetProductRef::primary(id))
+        }
+
+        fn product_kind(
+            &self,
+            reference: AssetProductRef,
+        ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+            Ok(self.archive.entry_product(reference).map(|e| e.kind))
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            self.read_product(AssetProductRef::primary(id), expected)
+                .map(|p| p.bytes)
+        }
+
+        fn read_product(
+            &self,
+            reference: AssetProductRef,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+            self.whole_reads.fetch_add(1, Ordering::AcqRel);
+            let bytes = match expected {
+                Some(kind) => self.archive.read_product_kind(reference, kind),
+                None => self.archive.read_product(reference),
+            }
+            .map_err(|error| match error {
+                nara_asset::cooked::NpakError::NotFound(reference) => {
+                    AssetLoadError::NotFound { reference }
+                }
+                error => error.into(),
+            })?;
+            Ok(RuntimeAssetPayload::new(bytes, RuntimeAssetMode::Cooked))
+        }
+
+        fn open_product_slice(
+            &self,
+            product: AssetProductRef,
+        ) -> std::io::Result<Option<Arc<dyn nara_core::ReopenableBytes>>> {
+            if self.fail_slice_io.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected slice I/O failure",
+                ));
+            }
+            self.slice_opens.fetch_add(1, Ordering::AcqRel);
+            self.archive.open_product_slice(product)
+        }
+
+        fn product_uncompressed_len(
+            &self,
+            product: AssetProductRef,
+        ) -> std::io::Result<Option<u64>> {
+            match self.archive.product_byte_len(product) {
+                Some((len, NpakCompression::None)) => Ok(Some(len)),
+                Some(_) => Ok(None),
+                None => Err(std::io::ErrorKind::NotFound.into()),
+            }
+        }
+    }
+
+    let vorbis_raw = hex_bytes(include_str!("../fixtures/tone.ogg.hex"));
+    let vorbis_cooked = nara_audio::cook_audio(&vorbis_raw).unwrap();
+    let opus_cooked = nara_audio::cook_audio(&opus_bytes()).unwrap();
+
+    let vorbis_id: AssetId = "0193f400-1111-7000-8000-000000000001".parse().unwrap();
+    let opus_id: AssetId = "0193f400-1111-7000-8000-000000000002".parse().unwrap();
+    let compressed_id: AssetId = "0193f400-1111-7000-8000-000000000003".parse().unwrap();
+
+    let dir = std::env::temp_dir().join(format!(
+        "nara-audio-stream-npak-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let npak_path = dir.join("audio.npak");
+    let mut file = std::fs::File::create(&npak_path).unwrap();
+    // Create a compressible NAUD payload by appending zero-padding is invalid Ogg; instead test
+    // compressed fallback with a valid LZ4-compressible Vorbis or Opus (long-tone compresses well).
+    let long_vorbis = hex_bytes(include_str!("../fixtures/long-tone.ogg.hex"));
+    let long_vorbis_cooked = nara_audio::cook_audio(&long_vorbis).unwrap();
+    write_npak(
+        &mut file,
+        &[
+            NpakInput::new(
+                vorbis_id,
+                NpakEntryKind::Audio,
+                &vorbis_cooked,
+                NpakCompression::None,
+            ),
+            NpakInput::new(
+                opus_id,
+                NpakEntryKind::Audio,
+                &opus_cooked,
+                NpakCompression::None,
+            ),
+            NpakInput::new(
+                compressed_id,
+                NpakEntryKind::Audio,
+                &long_vorbis_cooked,
+                NpakCompression::Lz4,
+            ),
+        ],
+    )
+    .unwrap();
+    drop(file);
+
+    let archive = Arc::new(NpakArchive::open(&npak_path).unwrap());
+    let whole_reads = Arc::new(AtomicUsize::new(0));
+    let slice_opens = Arc::new(AtomicUsize::new(0));
+    let fail_slice_io = Arc::new(AtomicBool::new(false));
+    let source = RuntimeAssetSource::new(CountingAudioBackend {
+        archive: Arc::clone(&archive),
+        whole_reads: Arc::clone(&whole_reads),
+        slice_opens: Arc::clone(&slice_opens),
+        fail_slice_io: Arc::clone(&fail_slice_io),
+    });
+
+    // Open both Vorbis and Opus directly from file-backed NPAK with ZERO whole-entry reads!
+    let sliced_vorbis =
+        AudioStream::from_asset_source(&source, AssetProductRef::primary(vorbis_id)).unwrap();
+    let sliced_opus =
+        AudioStream::from_asset_source(&source, AssetProductRef::primary(opus_id)).unwrap();
+    assert_eq!(whole_reads.load(Ordering::Acquire), 0);
+    assert_eq!(slice_opens.load(Ordering::Acquire), 2);
+
+    let cooked_vorbis = AudioStream::from_cooked(vorbis_cooked).unwrap();
+    let cooked_opus = AudioStream::from_cooked(opus_cooked).unwrap();
+    assert_eq!(sliced_vorbis.format(), cooked_vorbis.format());
+    assert_eq!(sliced_vorbis.sample_rate(), cooked_vorbis.sample_rate());
+    assert_eq!(sliced_vorbis.duration(), cooked_vorbis.duration());
+    assert_eq!(sliced_opus.format(), cooked_opus.format());
+    assert_eq!(sliced_opus.sample_rate(), cooked_opus.sample_rate());
+    assert_eq!(sliced_opus.duration(), cooked_opus.duration());
+
+    // Compare rendered playback (including reopening twice, looping, and seeking!) bit-identically.
+    let render_trace = |stream: &AudioStream| {
+        let mut mixer = AudioMixer::mock().unwrap();
+        let mut p1 = mixer
+            .play_stream(stream, &AudioBusId::BGM, looping(4, 65, 120))
+            .unwrap();
+        // Reopen a second simultaneous playback on SFX from the same AudioStream!
+        let mut p2 = mixer
+            .play_stream(
+                stream,
+                &AudioBusId::SFX,
+                looping(0, 0, 145).with_full_loop(),
+            )
+            .unwrap();
+        let mut trace = Vec::new();
+        for step in 0..40 {
+            mixer.advance_mock(millis(5));
+            if step == 15 {
+                p1.seek(millis(90)).unwrap();
+                p2.seek(millis(130)).unwrap();
+            }
+            let meters = mixer.meter_snapshot();
+            trace.push((
+                p1.position(),
+                p2.position(),
+                meters[&AudioBusId::BGM].peak_left.to_bits(),
+                meters[&AudioBusId::BGM].peak_right.to_bits(),
+                meters[&AudioBusId::SFX].peak_left.to_bits(),
+                meters[&AudioBusId::SFX].peak_right.to_bits(),
+            ));
+        }
+        trace
+    };
+    assert_eq!(render_trace(&sliced_opus), render_trace(&cooked_opus));
+    assert_eq!(whole_reads.load(Ordering::Acquire), 0);
+
+    // Real I/O errors during open_product_slice MUST NOT be swallowed into fallback reads!
+    fail_slice_io.store(true, Ordering::Release);
+    let err =
+        AudioStream::from_asset_source(&source, AssetProductRef::primary(vorbis_id)).unwrap_err();
+    assert!(
+        matches!(err, AudioStreamError::Io(io_err) if io_err.kind() == std::io::ErrorKind::BrokenPipe)
+    );
+    assert_eq!(whole_reads.load(Ordering::Acquire), 0);
+    fail_slice_io.store(false, Ordering::Release);
+
+    // Outer-compressed LZ4 NPAK entry cleanly falls back to full read once.
+    if archive
+        .product_byte_len(AssetProductRef::primary(compressed_id))
+        .is_some_and(|(_, c)| c != NpakCompression::None)
+    {
+        let fallback =
+            AudioStream::from_asset_source(&source, AssetProductRef::primary(compressed_id))
+                .unwrap();
+        assert_eq!(fallback.format(), AudioStreamFormat::Vorbis);
+        assert_eq!(whole_reads.load(Ordering::Acquire), 1);
+    }
+
+    drop(sliced_vorbis);
+    drop(sliced_opus);
+    drop(source);
+    drop(archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cooked")]
+#[test]
+fn audio_stream_player_cold_loads_via_segmented_slice_and_releases_backing_on_finish() {
+    use std::sync::{Arc, Mutex};
+
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetProductRef, NpakEntryKind, RuntimeAssetSource,
+        SegmentBudgetConfig, SegmentError, SegmentGet, SegmentHttpResponse, SegmentMemory,
+        SegmentSink, SegmentTransport, SegmentedAssetBackend,
+        cooked::{
+            AssetBuildManifest, AssetSegmentDescriptor, AssetSegmentProduct, NpakCompression,
+            NpakInput, SegmentId, encode_npak,
+        },
+    };
+    use nara_core::AssetId;
+
+    type SegmentStore = Arc<Mutex<Vec<(SegmentId, Vec<u8>)>>>;
+
+    #[derive(Clone, Default)]
+    struct AutoTransport(SegmentStore);
+
+    impl SegmentTransport for AutoTransport {
+        fn get(
+            &self,
+            request: SegmentGet,
+            sink: SegmentSink,
+        ) -> Result<Box<dyn Send + Sync>, SegmentError> {
+            let bytes = self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(id, _)| *id == request.segment)
+                .map(|(_, b)| b.clone())
+                .ok_or(SegmentError::UnknownSegment(request.segment))?;
+            sink.response(SegmentHttpResponse::Full)?;
+            sink.push(&bytes)?;
+            sink.complete(Ok(()));
+            Ok(Box::new(()))
+        }
+    }
+
+    let boot_id: AssetId = "0193f400-2222-7000-8000-000000000001".parse().unwrap();
+    let audio_id: AssetId = "0193f400-2222-7000-8000-000000000002".parse().unwrap();
+    let cooked_vorbis =
+        nara_audio::cook_audio(&hex_bytes(include_str!("../fixtures/tone.ogg.hex"))).unwrap();
+    let boot_pack = encode_npak(&[NpakInput::new(
+        boot_id,
+        NpakEntryKind::Raw,
+        b"boot",
+        NpakCompression::None,
+    )])
+    .unwrap();
+    let audio_pack = encode_npak(&[NpakInput::new(
+        audio_id,
+        NpakEntryKind::Audio,
+        &cooked_vorbis,
+        NpakCompression::None,
+    )])
+    .unwrap();
+    let manifest = AssetBuildManifest::new(
+        AssetSegmentDescriptor {
+            byte_len: boot_pack.len() as u64,
+            digest: blake3::hash(&boot_pack),
+            product_count: 1,
+            dependencies: Vec::new(),
+        },
+        vec![AssetSegmentDescriptor {
+            byte_len: audio_pack.len() as u64,
+            digest: blake3::hash(&audio_pack),
+            product_count: 1,
+            dependencies: Vec::new(),
+        }],
+        [
+            (
+                AssetProductRef::primary(boot_id),
+                AssetSegmentProduct {
+                    segment: SegmentId::BOOT,
+                    kind: NpakEntryKind::Raw,
+                },
+            ),
+            (
+                AssetProductRef::primary(audio_id),
+                AssetSegmentProduct {
+                    segment: SegmentId(1),
+                    kind: NpakEntryKind::Audio,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    )
+    .unwrap();
+
+    let transport = AutoTransport(Arc::new(Mutex::new(vec![
+        (SegmentId::BOOT, boot_pack),
+        (SegmentId(1), audio_pack),
+    ])));
+    let backend =
+        SegmentedAssetBackend::new(manifest, transport, SegmentBudgetConfig::wasm_standard());
+    let expected_audio_cost =
+        SegmentBudgetConfig::resident_product_bytes(cooked_vorbis.len() as u64) as usize;
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AudioPlugin::mock()))
+        .unwrap()
+        .set_asset_source(RuntimeAssetSource::new(backend.clone()))
+        .unwrap();
+
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(AudioStreamPlayer::new(audio_id).with_bus(AudioBusId::BGM))
+        .id();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        app.step_fixed(millis(2)).unwrap();
+        let state = app
+            .world()
+            .get::<AudioStreamPlayback>(entity)
+            .unwrap()
+            .state();
+        if state == PlaybackState::Playing {
+            break;
+        }
+        assert!(Instant::now() < deadline, "stream never entered Playing");
+        std::thread::yield_now();
+    }
+
+    // Evict segment 1 while the stream is playing: SharedProductBytes must retain its exact
+    // budget lease AND playback must continue uninterrupted to Finished!
+    assert!(backend.evict_segment(SegmentId(1)));
+    assert_eq!(
+        backend.budget_used(SegmentMemory::ResidentOutput),
+        expected_audio_cost
+    );
+
+    step_until(&mut app, |app| {
+        app.world()
+            .get::<AudioStreamPlayback>(entity)
+            .unwrap()
+            .state()
+            == PlaybackState::Finished
+    });
+    // Natural end of playback MUST release the heavy stream backing and drop its budget lease!
+    assert_eq!(backend.budget_used(SegmentMemory::ResidentOutput), 0);
+}
+
+#[test]
+fn audio_clip_pcm_memory_ledger_accounts_and_deduplicates_clones() {
+    use nara_asset::{AssetPlugin, Assets, MemoryLedgerResource, add_asset};
+    use nara_audio::AudioClip;
+    use nara_core::{MemoryCeilingProfile, MemoryDomain, MemoryLedger};
+
+    let ledger = MemoryLedger::new(MemoryCeilingProfile::Desktop);
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AudioPlugin::mock())).unwrap();
+    app.insert_resource(MemoryLedgerResource::new(ledger.clone()))
+        .unwrap();
+
+    let clip_a = AudioClip::from_mono_f32(48_000, &vec![0.25_f32; 1_000]).unwrap();
+    let clip_b = AudioClip::from_mono_f32(48_000, &vec![-0.5_f32; 500]).unwrap();
+    let bytes_a = clip_a.pcm_byte_len();
+    let bytes_b = clip_b.pcm_byte_len();
+    assert_eq!(bytes_a, 1_000 * 8);
+    assert_eq!(bytes_b, 500 * 8);
+
+    let (h1, h2, h3) = {
+        let world = app.world_mut().unwrap();
+        let h1 = add_asset(world, clip_a.clone()).unwrap();
+        // Clone sharing the exact same Arc<[Frame]> allocation MUST NOT double-count!
+        let h2 = add_asset(world, clip_a).unwrap();
+        let h3 = add_asset(world, clip_b).unwrap();
+        (h1, h2, h3)
+    };
+    app.update_with_delta(millis(16)).unwrap();
+    assert_eq!(
+        ledger.domain_used(MemoryDomain::CpuAudioPcm),
+        bytes_a + bytes_b
+    );
+
+    // Removing one clone leaves the shared allocation accounted once.
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<AudioClip>>()
+        .remove(h1);
+    app.update_with_delta(millis(16)).unwrap();
+    assert_eq!(
+        ledger.domain_used(MemoryDomain::CpuAudioPcm),
+        bytes_a + bytes_b
+    );
+
+    // Removing the remaining handles releases all PCM bytes cleanly.
+    {
+        let mut clips = app.world_mut().unwrap().resource_mut::<Assets<AudioClip>>();
+        clips.remove(h2);
+        clips.remove(h3);
+    }
+    app.update_with_delta(millis(16)).unwrap();
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuAudioPcm), 0);
+}

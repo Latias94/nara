@@ -1,15 +1,18 @@
 use std::{
     collections::HashMap,
-    fmt,
-    sync::{Arc, Mutex},
+    fmt, io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use nara_core::AssetId;
+use nara_core::{AssetId, PositionalRead, ReopenableBytes, SeekableRead};
 use nara_ecs::Resource;
 
 use crate::{
     AssetDependencyEdge, AssetError, AssetLeaseRegistry, AssetLoadError, AssetPath,
-    AssetProductRef, NpakEntryKind,
+    AssetProductRef, AssetResidencyPolicy, AssetResidencyStats, NpakEntryKind,
 };
 
 #[cfg(feature = "cooked-portable")]
@@ -37,6 +40,7 @@ pub(crate) mod segments;
 pub use segments::{
     SegmentBudgetConfig, SegmentBudgetLease, SegmentCancellation, SegmentError, SegmentGet,
     SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport, SegmentedAssetBackend,
+    SharedProductBytes,
 };
 
 #[cfg(feature = "cooked-portable")]
@@ -117,6 +121,213 @@ impl GpuStagingLease {
             _guard: Box::new(guard),
         }
     }
+}
+
+static NEXT_SOURCE_REVISION: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_source_revision() -> u64 {
+    NEXT_SOURCE_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+pub(super) struct SharedArcBytes(pub(super) Arc<[u8]>);
+
+impl AsRef<[u8]> for SharedArcBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl PositionalRead for SharedArcBytes {
+    fn byte_len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read_exact_at(offset, buf)
+    }
+}
+
+impl ReopenableBytes for SharedArcBytes {
+    fn byte_len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn open_reader(&self) -> io::Result<Box<dyn SeekableRead>> {
+        Ok(Box::new(io::Cursor::new(self.clone())))
+    }
+}
+
+pub(super) fn slice_arc_range(bytes: &[u8], offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    let start = usize::try_from(offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "offset exceeds usize"))?;
+    let end = start
+        .checked_add(len)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "range exceeds product"))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+    out.extend_from_slice(&bytes[start..end]);
+    Ok(out)
+}
+
+/// Single-resolution immutable handle pinned to one resolved backend layer and source revision.
+///
+/// Prefix inspection, tail mip decoding, on-demand `ImageMipProvider` range reads, and reopenable
+/// audio streams all read from this exact pinned backing so concurrent overlay mounts or reloads
+/// can never mix bytes across generations.
+#[derive(Clone)]
+pub struct ProductSnapshot {
+    reference: AssetProductRef,
+    mode: RuntimeAssetMode,
+    kind: Option<NpakEntryKind>,
+    byte_len: u64,
+    source_revision: u64,
+    backing: ProductSnapshotBacking,
+}
+
+#[derive(Clone)]
+enum ProductSnapshotBacking {
+    Pinned {
+        positional: Arc<dyn PositionalRead>,
+        reopenable: Arc<dyn ReopenableBytes>,
+    },
+    Backend(Arc<dyn RuntimeAssetBackend>),
+}
+
+impl ProductSnapshot {
+    #[must_use]
+    pub fn from_positional_and_reopenable(
+        reference: AssetProductRef,
+        mode: RuntimeAssetMode,
+        kind: Option<NpakEntryKind>,
+        source_revision: u64,
+        positional: Arc<dyn PositionalRead>,
+        reopenable: Arc<dyn ReopenableBytes>,
+    ) -> Self {
+        let byte_len = positional.byte_len();
+        Self {
+            reference,
+            mode,
+            kind,
+            byte_len,
+            source_revision,
+            backing: ProductSnapshotBacking::Pinned {
+                positional,
+                reopenable,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn from_shared_bytes(
+        reference: AssetProductRef,
+        mode: RuntimeAssetMode,
+        kind: Option<NpakEntryKind>,
+        source_revision: u64,
+        bytes: Arc<[u8]>,
+    ) -> Self {
+        let byte_len = bytes.len() as u64;
+        let shared = Arc::new(SharedArcBytes(bytes));
+        Self {
+            reference,
+            mode,
+            kind,
+            byte_len,
+            source_revision,
+            backing: ProductSnapshotBacking::Pinned {
+                positional: shared.clone(),
+                reopenable: shared,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn reference(&self) -> AssetProductRef {
+        self.reference
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> RuntimeAssetMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> Option<NpakEntryKind> {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+
+    #[must_use]
+    pub const fn source_revision(&self) -> u64 {
+        self.source_revision
+    }
+
+    /// Reads `[offset, offset + len)` from the pinned snapshot backing.
+    pub fn read_range(&self, offset: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
+        match &self.backing {
+            ProductSnapshotBacking::Pinned { positional, .. } => {
+                let _end = offset
+                    .checked_add(len as u64)
+                    .filter(|&end| end <= self.byte_len)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "range exceeds product snapshot length",
+                        )
+                    })?;
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(len)
+                    .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+                buf.resize(len, 0);
+                if len > 0 {
+                    positional.read_exact_at(offset, &mut buf)?;
+                }
+                Ok(Some(buf))
+            }
+            ProductSnapshotBacking::Backend(backend) => {
+                backend.read_product_range(self.reference, offset, len)
+            }
+        }
+    }
+
+    /// Opens a reopenable stream factory backed by this exact pinned snapshot.
+    pub fn open_slice(&self) -> io::Result<Option<Arc<dyn ReopenableBytes>>> {
+        match &self.backing {
+            ProductSnapshotBacking::Pinned { reopenable, .. } => Ok(Some(Arc::clone(reopenable))),
+            ProductSnapshotBacking::Backend(backend) => backend.open_product_slice(self.reference),
+        }
+    }
+}
+
+impl fmt::Debug for ProductSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProductSnapshot")
+            .field("reference", &self.reference)
+            .field("mode", &self.mode)
+            .field("kind", &self.kind)
+            .field("byte_len", &self.byte_len)
+            .field("source_revision", &self.source_revision)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Outcome of resolving a product for positional/sliced reads on one backend layer.
+pub enum ProductSnapshotResolution {
+    /// Product resolved on this winning layer with a pinned sliceable/range-readable backing.
+    Resolved(ProductSnapshot),
+    /// Product exists on this winning layer, but requires a whole-entry read (e.g. outer
+    /// compression or raw source import). Overlays must NOT fall through to lower layers.
+    WholeReadRequired,
+    /// Backend does not override snapshot resolution; [`RuntimeAssetSource`] probes
+    /// `product_uncompressed_len`, `read_product_range`, and `open_product_slice` directly.
+    Unsupported,
 }
 
 /// A shareable byte source indexed by persistent asset product references.
@@ -278,6 +489,47 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         validate_product_kind(reference, expected, actual)
     }
 
+    /// Reads `[offset, offset + len)` of an uncompressed product without fetching the full entry.
+    /// Returns `Ok(None)` when the entry is outer-compressed or range reads are unsupported.
+    fn read_product_range(
+        &self,
+        _product: AssetProductRef,
+        _offset: u64,
+        _len: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// Opens a reopenable byte-stream factory over an uncompressed product entry.
+    /// Returns `Ok(None)` when the entry is outer-compressed or slicing is unsupported.
+    fn open_product_slice(
+        &self,
+        _product: AssetProductRef,
+    ) -> io::Result<Option<Arc<dyn ReopenableBytes>>> {
+        Ok(None)
+    }
+
+    /// Returns the uncompressed byte length of a product when range/slice reads are supported.
+    /// Returns `Ok(None)` when range/slice reads are unavailable for this product.
+    fn product_uncompressed_len(&self, _product: AssetProductRef) -> io::Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Resolves a single-layer pinned [`ProductSnapshot`] preserving overlay priority, tombstones,
+    /// residency errors, and actual payload mode.
+    fn resolve_product_snapshot(
+        &self,
+        _reference: AssetProductRef,
+        _expected: Option<NpakEntryKind>,
+    ) -> Result<ProductSnapshotResolution, AssetLoadError> {
+        Ok(ProductSnapshotResolution::Unsupported)
+    }
+
+    /// Advances streaming residency accounting and evicts unpinned segments according to `policy`.
+    fn maintain_residency(&self, _policy: AssetResidencyPolicy) -> Option<AssetResidencyStats> {
+        None
+    }
+
     #[cfg(all(feature = "authoring", not(target_family = "wasm")))]
     fn meta(&self, _id: AssetId) -> Option<crate::AssetMeta> {
         None
@@ -289,6 +541,7 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
 pub struct RuntimeAssetSource {
     backend: Arc<dyn RuntimeAssetBackend>,
     residency: Arc<Mutex<ResidencyCache>>,
+    source_revision: u64,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     import_project: Option<Arc<ProjectBackend>>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -310,6 +563,7 @@ impl RuntimeAssetSource {
         Self {
             backend: Arc::new(backend),
             residency: Arc::default(),
+            source_revision: next_source_revision(),
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             import_project: None,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -409,6 +663,72 @@ impl RuntimeAssetSource {
         self.backend.reserve_gpu_staging(bytes)
     }
 
+    /// Reads `[offset, offset + len)` of an uncompressed product without fetching the full entry.
+    pub fn read_product_range(
+        &self,
+        product: AssetProductRef,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.backend.read_product_range(product, offset, len)
+    }
+
+    /// Opens a reopenable stream over an uncompressed product entry.
+    pub fn open_product_slice(
+        &self,
+        product: AssetProductRef,
+    ) -> io::Result<Option<Arc<dyn ReopenableBytes>>> {
+        self.backend.open_product_slice(product)
+    }
+
+    /// Returns the uncompressed byte length of a range-readable product.
+    pub fn product_uncompressed_len(&self, product: AssetProductRef) -> io::Result<Option<u64>> {
+        self.backend.product_uncompressed_len(product)
+    }
+
+    /// Resolves a single-layer pinned [`ProductSnapshot`] for streaming mip/audio reads.
+    ///
+    /// Returns `Ok(None)` when the winning layer requires a full-entry read (e.g. outer-compressed
+    /// NPAK entry or backend without range/slice support).
+    pub fn resolve_product_snapshot(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<Option<ProductSnapshot>, AssetLoadError> {
+        match self.backend.resolve_product_snapshot(reference, expected)? {
+            ProductSnapshotResolution::Resolved(snapshot) => Ok(Some(snapshot)),
+            ProductSnapshotResolution::WholeReadRequired => Ok(None),
+            ProductSnapshotResolution::Unsupported => {
+                if let Some(expected) = expected {
+                    self.backend
+                        .validate_product_kind(reference, expected)
+                        .map_err(read_kind_error)?;
+                }
+                let byte_len = match self.backend.product_uncompressed_len(reference) {
+                    Ok(Some(len)) => len,
+                    Ok(None) => return Ok(None),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(AssetLoadError::NotFound { reference });
+                    }
+                    Err(error) => return Err(io_read_error(reference, error)),
+                };
+                Ok(Some(ProductSnapshot {
+                    reference,
+                    mode: self.backend.mode(),
+                    kind: expected,
+                    byte_len,
+                    source_revision: self.source_revision,
+                    backing: ProductSnapshotBacking::Backend(Arc::clone(&self.backend)),
+                }))
+            }
+        }
+    }
+
+    /// Advances streaming segment residency eviction when backed by a segmented archive.
+    pub fn maintain_residency(&self, policy: AssetResidencyPolicy) -> Option<AssetResidencyStats> {
+        self.backend.maintain_residency(policy)
+    }
+
     #[cfg(feature = "cooked-portable")]
     pub async fn request_product(
         &self,
@@ -503,6 +823,19 @@ fn check_read_kind(
             .map_err(read_kind_error)?;
     }
     Ok(())
+}
+
+fn io_read_error(reference: AssetProductRef, source: io::Error) -> AssetLoadError {
+    if source.kind() == io::ErrorKind::NotFound {
+        AssetLoadError::NotFound { reference }
+    } else if reference.is_primary() {
+        AssetLoadError::Read {
+            id: reference.source_id(),
+            source,
+        }
+    } else {
+        AssetLoadError::ReadProduct { reference, source }
+    }
 }
 
 #[cfg(feature = "cooked-portable")]

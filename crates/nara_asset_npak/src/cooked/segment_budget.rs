@@ -19,6 +19,14 @@ pub struct SegmentBudgetConfig {
 
 impl Default for SegmentBudgetConfig {
     fn default() -> Self {
+        Self::desktop_default()
+    }
+}
+
+impl SegmentBudgetConfig {
+    /// Generous native desktop segment budgets (preserving existing 256 MiB / 512 MiB defaults).
+    #[must_use]
+    pub const fn desktop_default() -> Self {
         Self {
             transfer_bytes: 1024 * 1024,
             input_decode_bytes: 512 * 1024 * 1024,
@@ -26,21 +34,74 @@ impl Default for SegmentBudgetConfig {
             gpu_staging_bytes: 32 * 1024 * 1024,
         }
     }
+
+    /// Standard WebGPU browser segment budgets aligned with the 1 GiB combined / 512 MiB CPU tier.
+    #[must_use]
+    pub const fn wasm_standard() -> Self {
+        Self {
+            transfer_bytes: 1024 * 1024,
+            input_decode_bytes: 96 * 1024 * 1024,
+            resident_output_bytes: 128 * 1024 * 1024,
+            gpu_staging_bytes: 16 * 1024 * 1024,
+        }
+    }
+
+    /// Constrained mobile/Safari browser segment budgets aligned with the 512 MiB combined / 256 MiB CPU tier.
+    #[must_use]
+    pub const fn wasm_constrained() -> Self {
+        Self {
+            transfer_bytes: 512 * 1024,
+            input_decode_bytes: 48 * 1024 * 1024,
+            resident_output_bytes: 64 * 1024 * 1024,
+            gpu_staging_bytes: 8 * 1024 * 1024,
+        }
+    }
+
+    /// Selects [`Self::wasm_standard`] on Wasm targets and [`Self::desktop_default`] on native.
+    #[must_use]
+    pub const fn for_target() -> Self {
+        #[cfg(target_family = "wasm")]
+        {
+            Self::wasm_standard()
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Self::desktop_default()
+        }
+    }
 }
 
+#[cfg(feature = "runtime")]
 #[repr(C)]
-pub(super) struct ResidentProduct<B = Vec<u8>> {
+pub(super) struct ResidentProduct<B = super::segments::SharedProductBytes> {
     pub entry: NpakEntry,
     pub bytes: B,
 }
 
-// The Wasm Vec has three 32-bit words. Both record variants use the same entry and alignment.
-const WEB_PRODUCT_OVERHEAD: u64 = size_of::<ResidentProduct<[u32; 3]>>() as u64;
-#[cfg(target_arch = "wasm32")]
-const _: () = assert!(WEB_PRODUCT_OVERHEAD == size_of::<ResidentProduct>() as u64);
+#[cfg(not(feature = "runtime"))]
+#[repr(C)]
+pub(super) struct ResidentProduct<B = u32> {
+    pub entry: NpakEntry,
+    pub bytes: B,
+}
+
+// On wasm32: ResidentProduct holds NpakEntry + SharedProductBytes (1 Arc ptr = 1 u32), and each
+// SharedProductBytes owns one heap ArcInner<SharedProductBacking> containing 2 Arc refcount words,
+// Box<[u8]> (2 words), and SegmentBudgetLease (3 words: Arc<Budgets> + SegmentMemory + usize).
+const WEB_SHARED_BACKING_OVERHEAD: u64 = (2 + 2 + 3) * 4;
+const WEB_PRODUCT_OVERHEAD: u64 =
+    size_of::<ResidentProduct<u32>>() as u64 + WEB_SHARED_BACKING_OVERHEAD;
+#[cfg(all(target_arch = "wasm32", feature = "runtime"))]
+const _: () = assert!(
+    WEB_PRODUCT_OVERHEAD
+        == (size_of::<ResidentProduct>()
+            + 2 * size_of::<usize>()
+            + size_of::<super::segments::SharedProductBacking>()) as u64
+);
 
 impl SegmentBudgetConfig {
-    /// The residency charge for a Web product, including the resident directory record.
+    /// The residency charge for a Web product, including the resident directory record and shared
+    /// budget-lease control block.
     pub const fn web_resident_product_bytes(decoded_bytes: u64) -> u64 {
         decoded_bytes.saturating_add(WEB_PRODUCT_OVERHEAD)
     }
@@ -50,7 +111,10 @@ impl SegmentBudgetConfig {
         if cfg!(target_arch = "wasm32") {
             Self::web_resident_product_bytes(decoded_bytes)
         } else {
-            decoded_bytes.saturating_add(size_of::<ResidentProduct>() as u64)
+            let overhead = size_of::<ResidentProduct>()
+                + 2 * size_of::<usize>()
+                + size_of::<super::segments::SharedProductBacking>();
+            decoded_bytes.saturating_add(overhead as u64)
         }
     }
 }

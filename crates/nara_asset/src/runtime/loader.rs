@@ -139,6 +139,23 @@ impl AssetLoadContext<'_> {
         self.mode
     }
 
+    /// Resolves a single-layer pinned [`crate::ProductSnapshot`] for streaming/positional loads.
+    ///
+    /// Returns `Ok(None)` when the winning source layer requires a full-entry read.
+    pub fn resolve_product_snapshot(
+        &mut self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<Option<crate::ProductSnapshot>, AssetLoadError> {
+        self.source
+            .resolve_product_snapshot(reference, expected)
+            .inspect_err(|error| {
+                if let AssetLoadError::NotResident { reference } = error {
+                    self.not_resident = Some(*reference);
+                }
+            })
+    }
+
     #[cfg(all(feature = "authoring", not(target_family = "wasm")))]
     #[must_use]
     pub fn meta(&mut self) -> Option<crate::AssetMeta> {
@@ -603,6 +620,14 @@ fn prepare_asset_product_inner<L: AssetLoader>(
     };
     let result = catch_asset_load(reference, || {
         let kind = loader.cooked_kind();
+        #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+        let allow_streaming = context.catalogue.is_none() || source.has_product_override(reference);
+        #[cfg(not(all(feature = "authoring", feature = "hot-reload", any(unix, windows))))]
+        let allow_streaming = true;
+        if allow_streaming && let Some(value) = loader.try_load_streaming(&mut context)? {
+            normalize_edges(&mut context.dependencies);
+            return Ok(value);
+        }
         let payload = context.read_payload(reference, kind)?;
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         if context.catalogue.is_some() && !source.has_product_override(reference) {

@@ -66,3 +66,38 @@ impl AssetResidencyTracker<crate::AssetProductRef> {
         })
     }
 }
+
+/// ECS resource wrapper exposing a shared [`nara_core::MemoryLedger`] across asset, audio, and
+/// renderer subsystems without requiring `nara_core` to depend on `nara_ecs`.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Debug, Default, nara_ecs::Resource)]
+pub struct MemoryLedgerResource(pub nara_core::MemoryLedger);
+
+#[cfg(feature = "runtime")]
+impl MemoryLedgerResource {
+    #[must_use]
+    pub const fn new(ledger: nara_core::MemoryLedger) -> Self {
+        Self(ledger)
+    }
+
+    #[must_use]
+    pub const fn ledger(&self) -> &nara_core::MemoryLedger {
+        &self.0
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl From<nara_core::MemoryLedger> for MemoryLedgerResource {
+    fn from(ledger: nara_core::MemoryLedger) -> Self {
+        Self(ledger)
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl std::ops::Deref for MemoryLedgerResource {
+    type Target = nara_core::MemoryLedger;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}

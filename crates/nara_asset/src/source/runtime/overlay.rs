@@ -1,14 +1,35 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, io, sync::Arc};
 
-use nara_core::AssetId;
+use nara_core::{AssetId, ReopenableBytes};
 
 use super::{
-    AssetLeaseRegistry, GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode,
-    RuntimeAssetPayload, RuntimeAssetSource, check_read_kind, validate_kind, validate_product_kind,
+    AssetLeaseRegistry, GpuStagingLease, ProductSnapshot, ProductSnapshotResolution,
+    RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource, SharedArcBytes,
+    check_read_kind, next_source_revision, slice_arc_range, validate_kind, validate_product_kind,
 };
 use crate::{
-    AssetError, AssetLoadError, AssetPath, AssetProductRef, AssetResidency, NpakEntryKind,
+    AssetError, AssetLoadError, AssetPath, AssetProductRef, AssetResidency, AssetResidencyPolicy,
+    AssetResidencyStats, NpakEntryKind,
 };
+
+fn merge_residency_stats(
+    lhs: Option<AssetResidencyStats>,
+    rhs: Option<AssetResidencyStats>,
+) -> Option<AssetResidencyStats> {
+    match (lhs, rhs) {
+        (Some(a), Some(b)) => Some(AssetResidencyStats {
+            resident_count: a.resident_count.saturating_add(b.resident_count),
+            resident_bytes: a.resident_bytes.saturating_add(b.resident_bytes),
+            peak_resident_bytes: a.peak_resident_bytes.saturating_add(b.peak_resident_bytes),
+            pinned_count: a.pinned_count.saturating_add(b.pinned_count),
+            evicted_count: a.evicted_count.saturating_add(b.evicted_count),
+            evicted_bytes: a.evicted_bytes.saturating_add(b.evicted_bytes),
+        }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
 
 impl RuntimeAssetSource {
     /// Replaces exact products with cooked bytes and preserves this source's mode, paths, and
@@ -20,7 +41,7 @@ impl RuntimeAssetSource {
     ) -> Self {
         let overrides: BTreeMap<_, _> = overrides
             .into_iter()
-            .map(|(reference, kind, bytes)| (reference, (kind, bytes)))
+            .map(|(reference, kind, bytes)| (reference, (kind, Arc::<[u8]>::from(bytes))))
             .collect();
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         let (import_project, product_overrides) = {
@@ -32,9 +53,11 @@ impl RuntimeAssetSource {
             backend: std::sync::Arc::new(ProductOverlay {
                 primary: self,
                 overrides,
+                override_revision: next_source_revision(),
                 fallback,
             }),
             residency: Arc::default(),
+            source_revision: next_source_revision(),
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             import_project,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -45,7 +68,8 @@ impl RuntimeAssetSource {
 
 struct ProductOverlay {
     primary: RuntimeAssetSource,
-    overrides: BTreeMap<AssetProductRef, (NpakEntryKind, Vec<u8>)>,
+    overrides: BTreeMap<AssetProductRef, (NpakEntryKind, Arc<[u8]>)>,
+    override_revision: u64,
     fallback: Option<RuntimeAssetSource>,
 }
 
@@ -279,6 +303,106 @@ impl RuntimeAssetBackend for ProductOverlay {
 
     fn supports_path_lookup(&self) -> bool {
         self.primary.backend().supports_path_lookup()
+    }
+
+    fn read_product_range(
+        &self,
+        product: AssetProductRef,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if let Some((_, bytes)) = self.overrides.get(&product) {
+            return slice_arc_range(bytes, offset, len).map(Some);
+        }
+        match self
+            .primary
+            .backend()
+            .read_product_range(product, offset, len)
+        {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.fallback.as_ref().map_or(Err(error), |fallback| {
+                    fallback.backend().read_product_range(product, offset, len)
+                })
+            }
+            result => result,
+        }
+    }
+
+    fn open_product_slice(
+        &self,
+        product: AssetProductRef,
+    ) -> io::Result<Option<Arc<dyn ReopenableBytes>>> {
+        if let Some((_, bytes)) = self.overrides.get(&product) {
+            return Ok(Some(Arc::new(SharedArcBytes(Arc::clone(bytes)))));
+        }
+        match self.primary.backend().open_product_slice(product) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.fallback.as_ref().map_or(Err(error), |fallback| {
+                    fallback.backend().open_product_slice(product)
+                })
+            }
+            result => result,
+        }
+    }
+
+    fn product_uncompressed_len(&self, product: AssetProductRef) -> io::Result<Option<u64>> {
+        if let Some((_, bytes)) = self.overrides.get(&product) {
+            return Ok(Some(bytes.len() as u64));
+        }
+        match self.primary.backend().product_uncompressed_len(product) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.fallback.as_ref().map_or(Err(error), |fallback| {
+                    fallback.backend().product_uncompressed_len(product)
+                })
+            }
+            result => result,
+        }
+    }
+
+    fn resolve_product_snapshot(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<ProductSnapshotResolution, AssetLoadError> {
+        if let Some((kind, bytes)) = self.overrides.get(&reference) {
+            if reference.is_primary() {
+                check_read_kind(self, reference.source_id(), expected)?;
+            } else if let Some(expected) = expected {
+                self.validate_product_kind(reference, expected)?;
+            }
+            return Ok(ProductSnapshotResolution::Resolved(
+                ProductSnapshot::from_shared_bytes(
+                    reference,
+                    RuntimeAssetMode::Cooked,
+                    Some(*kind),
+                    self.override_revision,
+                    Arc::clone(bytes),
+                ),
+            ));
+        }
+        match self.primary.resolve_product_snapshot(reference, expected) {
+            Ok(Some(snapshot)) => Ok(ProductSnapshotResolution::Resolved(snapshot)),
+            Ok(None) => Ok(ProductSnapshotResolution::WholeReadRequired),
+            Err(AssetLoadError::NotFound { reference: missing }) if missing == reference => {
+                let Some(fallback) = &self.fallback else {
+                    return Err(AssetLoadError::NotFound { reference });
+                };
+                match fallback.resolve_product_snapshot(reference, expected)? {
+                    Some(snapshot) => Ok(ProductSnapshotResolution::Resolved(snapshot)),
+                    None => Ok(ProductSnapshotResolution::WholeReadRequired),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn maintain_residency(&self, policy: AssetResidencyPolicy) -> Option<AssetResidencyStats> {
+        let primary = self.primary.maintain_residency(policy);
+        let fallback = self
+            .fallback
+            .as_ref()
+            .and_then(|fallback| fallback.maintain_residency(policy));
+        merge_residency_stats(primary, fallback)
     }
 
     #[cfg(all(feature = "authoring", not(target_family = "wasm")))]
@@ -527,6 +651,68 @@ mod distribution {
                 }
             }
             Ok(None)
+        }
+
+        fn read_product_range(
+            &self,
+            product: AssetProductRef,
+            offset: u64,
+            len: usize,
+        ) -> io::Result<Option<Vec<u8>>> {
+            for source in self.candidates(product) {
+                match source.backend().read_product_range(product, offset, len) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    result => return result,
+                }
+            }
+            Err(io::ErrorKind::NotFound.into())
+        }
+
+        fn open_product_slice(
+            &self,
+            product: AssetProductRef,
+        ) -> io::Result<Option<Arc<dyn ReopenableBytes>>> {
+            for source in self.candidates(product) {
+                match source.backend().open_product_slice(product) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    result => return result,
+                }
+            }
+            Err(io::ErrorKind::NotFound.into())
+        }
+
+        fn product_uncompressed_len(&self, product: AssetProductRef) -> io::Result<Option<u64>> {
+            for source in self.candidates(product) {
+                match source.backend().product_uncompressed_len(product) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    result => return result,
+                }
+            }
+            Err(io::ErrorKind::NotFound.into())
+        }
+
+        fn resolve_product_snapshot(
+            &self,
+            reference: AssetProductRef,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<ProductSnapshotResolution, AssetLoadError> {
+            for source in self.candidates(reference) {
+                match source.resolve_product_snapshot(reference, expected) {
+                    Err(AssetLoadError::NotFound { reference: key }) if key == reference => {}
+                    Ok(Some(snapshot)) => {
+                        return Ok(ProductSnapshotResolution::Resolved(snapshot));
+                    }
+                    Ok(None) => return Ok(ProductSnapshotResolution::WholeReadRequired),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(AssetLoadError::NotFound { reference })
+        }
+
+        fn maintain_residency(&self, policy: AssetResidencyPolicy) -> Option<AssetResidencyStats> {
+            self.layers().fold(None, |acc, (source, _)| {
+                merge_residency_stats(acc, source.maintain_residency(policy))
+            })
         }
     }
 }

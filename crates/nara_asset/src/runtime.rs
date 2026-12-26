@@ -162,6 +162,18 @@ pub trait AssetLoader: Send + Sync + 'static {
         context: &mut AssetLoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error>;
 
+    /// Optional streaming load hook invoked BEFORE reading the full product payload.
+    ///
+    /// Return `Ok(Some(asset))` to satisfy the load directly via positional/sliced reads (e.g.
+    /// NIMG v1 tail-first mip streaming). Return `Ok(None)` to fall back to the full-payload
+    /// [`Self::load`] path.
+    fn try_load_streaming(
+        &self,
+        _context: &mut AssetLoadContext<'_>,
+    ) -> Result<Option<Self::Asset>, AssetLoadError> {
+        Ok(None)
+    }
+
     /// Reports whether a tracked project import can retain its published value after decoding.
     /// The watcher also requires the same product dependencies and a current, loaded slot.
     /// By default, each decoded reload publishes a new version.

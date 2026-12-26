@@ -1,12 +1,17 @@
+use std::io;
+
+use nara_core::ReopenableBytes;
+
 use super::{
-    GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
-    RuntimeAssetRequest, check_resident_kind,
+    GpuStagingLease, ProductSnapshot, ProductSnapshotResolution, RuntimeAssetBackend,
+    RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetRequest, check_resident_kind,
+    slice_arc_range,
 };
 pub use crate::cooked::{
     SegmentBudgetConfig,
     segments::{
         SegmentBudgetLease, SegmentCancellation, SegmentError, SegmentGet, SegmentHttpResponse,
-        SegmentMemory, SegmentSink, SegmentTransport,
+        SegmentMemory, SegmentSink, SegmentTransport, SharedProductBytes,
     },
 };
 use crate::{
@@ -71,6 +76,21 @@ impl SegmentedAssetBackend {
     /// Ends the streaming frame and evicts unpinned packs above the soft budget.
     pub fn maintain_residency(&self, policy: AssetResidencyPolicy) -> AssetResidencyStats {
         self.0.maintain_residency(policy)
+    }
+
+    /// Reads budget-owned shared bytes for one resident product without copying its payload.
+    pub fn read_product_shared(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<Option<SharedProductBytes>, SegmentError> {
+        self.0.read_product_shared(reference, expected)
+    }
+
+    fn build_revision(&self) -> u64 {
+        let build_id = self.manifest().build_id();
+        let bytes = build_id.as_bytes();
+        u64::from_le_bytes(bytes[..8].try_into().expect("32-byte blake3 digest"))
     }
 
     pub async fn request_segment(
@@ -213,6 +233,85 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
         cancel: &'a SegmentCancellation,
     ) -> RuntimeAssetRequest<'a> {
         Box::pin(self.request_product(reference, cancel))
+    }
+
+    fn read_product_range(
+        &self,
+        product: AssetProductRef,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        match self.0.read_product_shared(product, None) {
+            Ok(Some(shared)) => slice_arc_range(shared.as_slice(), offset, len).map(Some),
+            Ok(None) if !self.manifest().index().contains_key(&product) => {
+                Err(io::ErrorKind::NotFound.into())
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+
+    fn open_product_slice(
+        &self,
+        product: AssetProductRef,
+    ) -> io::Result<Option<Arc<dyn ReopenableBytes>>> {
+        match self.0.read_product_shared(product, None) {
+            Ok(Some(shared)) => Ok(Some(shared.into_reopenable())),
+            Ok(None) if !self.manifest().index().contains_key(&product) => {
+                Err(io::ErrorKind::NotFound.into())
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+
+    fn product_uncompressed_len(&self, product: AssetProductRef) -> io::Result<Option<u64>> {
+        match self.0.read_product_shared(product, None) {
+            Ok(Some(shared)) => Ok(Some(shared.len() as u64)),
+            Ok(None) if !self.manifest().index().contains_key(&product) => {
+                Err(io::ErrorKind::NotFound.into())
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+
+    fn resolve_product_snapshot(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<ProductSnapshotResolution, AssetLoadError> {
+        let Some(entry) = self.manifest().index().get(&reference) else {
+            return Err(AssetLoadError::NotFound { reference });
+        };
+        match self.0.read_product_shared(reference, expected) {
+            Ok(Some(shared)) => Ok(ProductSnapshotResolution::Resolved(
+                ProductSnapshot::from_positional_and_reopenable(
+                    reference,
+                    RuntimeAssetMode::Cooked,
+                    Some(entry.kind),
+                    self.build_revision(),
+                    shared.clone().into_positional(),
+                    shared.into_reopenable(),
+                ),
+            )),
+            Ok(None) => Err(AssetLoadError::NotResident { reference }),
+            Err(SegmentError::WrongKind {
+                reference,
+                expected,
+                actual,
+            }) => Err(crate::cooked::NpakError::WrongKind {
+                reference,
+                expected,
+                actual,
+            }
+            .into()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn maintain_residency(&self, policy: AssetResidencyPolicy) -> Option<AssetResidencyStats> {
+        Some(self.0.maintain_residency(policy))
     }
 }
 

@@ -70,7 +70,8 @@ async fn start_web() -> GameResult<()> {
         save::{install_web_save_backend, prelude::notify_web_save_status},
     };
 
-    let source = RuntimeAssetSource::preload_web_source(SegmentBudgetConfig::default()).await?;
+    let source =
+        RuntimeAssetSource::preload_web_source(SegmentBudgetConfig::wasm_standard()).await?;
     let manifest = nara::render3d::load_web_pso_manifest()
         .await
         .map_err(|error| {
@@ -79,6 +80,7 @@ async fn start_web() -> GameResult<()> {
                 .unwrap_or_else(|| "could not load the web PSO manifest".into())
         })?;
     let mut app = window_app(&source, manifest)?;
+    app.insert_resource(nara::render_core::gpu::RenderMemoryBudget::wasm_standard())?;
     let status = install_web_save_backend(&mut app, PROJECT_ID.parse()?, "campaign").await?;
     if status.fallback_reason().is_some() {
         notify_web_save_status(Some("Save storage is session-only."));

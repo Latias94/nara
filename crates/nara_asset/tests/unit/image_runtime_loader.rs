@@ -227,3 +227,428 @@ fn project_hdr_and_exr_load_in_source_mode() {
     assert!((exr_r - 14.0).abs() < 0.05, "exr_r={exr_r}");
     assert!((exr_a - 0.75).abs() < 0.01, "exr_a={exr_a}");
 }
+
+#[cfg(feature = "cooked-portable")]
+#[test]
+fn tail_first_image_loader_performs_zero_whole_entry_reads_and_separates_identical_tails() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak};
+    use crate::image::{
+        CookedImageLayout, ImageExtent, ImageFormat, NIMG_MAX_PREFIX_BYTES, NimgCompression,
+        NimgEncodeOptions,
+    };
+    use crate::{
+        AssetId, AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetBackend,
+        RuntimeAssetMode, RuntimeAssetPayload,
+    };
+
+    struct CountingArchiveBackend {
+        archive: Arc<NpakArchive>,
+        whole_reads: Arc<AtomicUsize>,
+        range_reads: Arc<Mutex<Vec<(AssetProductRef, u64, usize)>>>,
+    }
+
+    impl RuntimeAssetBackend for CountingArchiveBackend {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn has_product_kind_index(&self) -> bool {
+            true
+        }
+
+        fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+            self.product_kind(AssetProductRef::primary(id))
+        }
+
+        fn product_kind(
+            &self,
+            reference: AssetProductRef,
+        ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+            Ok(self.archive.entry_product(reference).map(|e| e.kind))
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            self.read_product(AssetProductRef::primary(id), expected)
+                .map(|p| p.bytes)
+        }
+
+        fn read_product(
+            &self,
+            reference: AssetProductRef,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+            self.whole_reads.fetch_add(1, Ordering::AcqRel);
+            let bytes = match expected {
+                Some(kind) => self.archive.read_product_kind(reference, kind),
+                None => self.archive.read_product(reference),
+            }
+            .map_err(|error| match error {
+                crate::cooked::NpakError::NotFound(reference) => {
+                    AssetLoadError::NotFound { reference }
+                }
+                error => error.into(),
+            })?;
+            Ok(RuntimeAssetPayload::new(bytes, RuntimeAssetMode::Cooked))
+        }
+
+        fn read_product_range(
+            &self,
+            product: AssetProductRef,
+            offset: u64,
+            len: usize,
+        ) -> std::io::Result<Option<Vec<u8>>> {
+            self.range_reads
+                .lock()
+                .unwrap()
+                .push((product, offset, len));
+            self.archive.read_product_range(product, offset, len)
+        }
+
+        fn open_product_slice(
+            &self,
+            product: AssetProductRef,
+        ) -> std::io::Result<Option<Arc<dyn nara_core::ReopenableBytes>>> {
+            self.archive.open_product_slice(product)
+        }
+
+        fn product_uncompressed_len(
+            &self,
+            product: AssetProductRef,
+        ) -> std::io::Result<Option<u64>> {
+            match self.archive.product_byte_len(product) {
+                Some((len, NpakCompression::None)) => Ok(Some(len)),
+                Some(_) => Ok(None),
+                None => Err(std::io::ErrorKind::NotFound.into()),
+            }
+        }
+    }
+
+    let make_512 = |mip0_seed: u8| {
+        let extent = ImageExtent::new(512, 512);
+        let count = extent.mip_level_count();
+        assert_eq!(count, 10);
+        let mut pixels = Vec::new();
+        for level in 0..count {
+            let ext = extent.mip_extent(level).unwrap();
+            let len = (ext.width * ext.height * 4) as usize;
+            if level < 3 {
+                pixels.extend(
+                    (0..len).map(|i| mip0_seed.wrapping_add(((i / 128) as u8).wrapping_mul(3))),
+                );
+            } else {
+                // Identical <= 64x64 tail across both textures!
+                pixels.extend(std::iter::repeat_n(0x42u8.wrapping_add(level as u8), len));
+            }
+        }
+        ImageAsset::with_mips(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            count,
+            pixels,
+        )
+        .unwrap()
+    };
+
+    let tex_a = make_512(0x10);
+    let tex_b = make_512(0xC0);
+    let tex_small = ImageAsset::new(
+        ImageExtent::new(32, 32),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![0x77; 32 * 32 * 4],
+    )
+    .unwrap();
+
+    let cooked_a = tex_a
+        .encode_cooked_with(NimgEncodeOptions {
+            compression: NimgCompression::Lz4,
+            ..Default::default()
+        })
+        .unwrap();
+    let cooked_b = tex_b
+        .encode_cooked_with(NimgEncodeOptions {
+            compression: NimgCompression::Lz4,
+            ..Default::default()
+        })
+        .unwrap();
+    let cooked_small = tex_small.encode_cooked().unwrap();
+    let cooked_lz4_raw = tex_a
+        .encode_cooked_with(NimgEncodeOptions {
+            compression: NimgCompression::Raw,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let id_a: AssetId = "0193a100-2222-7000-8000-000000000001".parse().unwrap();
+    let id_b: AssetId = "0193a100-2222-7000-8000-000000000002".parse().unwrap();
+    let id_lz4: AssetId = "0193a100-2222-7000-8000-000000000003".parse().unwrap();
+    let id_small: AssetId = "0193a100-2222-7000-8000-000000000004".parse().unwrap();
+
+    let npak = encode_npak(&[
+        NpakInput::new(id_a, NpakEntryKind::Image, &cooked_a, NpakCompression::None),
+        NpakInput::new(id_b, NpakEntryKind::Image, &cooked_b, NpakCompression::None),
+        NpakInput::new(
+            id_lz4,
+            NpakEntryKind::Image,
+            &cooked_lz4_raw,
+            NpakCompression::Lz4,
+        ),
+        NpakInput::new(
+            id_small,
+            NpakEntryKind::Image,
+            &cooked_small,
+            NpakCompression::None,
+        ),
+    ])
+    .unwrap();
+    let archive = Arc::new(NpakArchive::from_bytes(npak).unwrap());
+    let whole_reads = Arc::new(AtomicUsize::new(0));
+    let range_reads = Arc::new(Mutex::new(Vec::new()));
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, ImagePlugin)).unwrap();
+    app.set_asset_source(RuntimeAssetSource::new(CountingArchiveBackend {
+        archive: Arc::clone(&archive),
+        whole_reads: Arc::clone(&whole_reads),
+        range_reads: Arc::clone(&range_reads),
+    }))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+
+    let handle_a = load_asset_sync::<ImageAsset>(world, id_a).unwrap();
+    let handle_b = load_asset_sync::<ImageAsset>(world, id_b).unwrap();
+
+    // Proof 1: ZERO whole-entry reads occurred for either 512x512 multi-mip texture!
+    assert_eq!(whole_reads.load(Ordering::Acquire), 0);
+
+    let layout_a = CookedImageLayout::inspect_prefix(
+        &cooked_a[..NIMG_MAX_PREFIX_BYTES.min(cooked_a.len())],
+        cooked_a.len() as u64,
+    )
+    .unwrap();
+    let mip0_range = layout_a.mip_file_range(0).unwrap();
+    let tail_start = layout_a.mip_file_range(3).unwrap().start;
+    let recorded_a: Vec<_> = range_reads
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|(r, _, _)| *r == AssetProductRef::primary(id_a))
+        .collect();
+    assert_eq!(recorded_a.len(), 2, "expected only prefix + tail reads");
+    assert_eq!(recorded_a[0].1, 0);
+    assert!(recorded_a[0].2 <= NIMG_MAX_PREFIX_BYTES);
+    assert_eq!(recorded_a[1].1, tail_start);
+    assert_eq!(
+        recorded_a[1].1 + recorded_a[1].2 as u64,
+        cooked_a.len() as u64
+    );
+    // First read is only the <= 280 B prefix; second read is strictly the tail (after mip 0..2).
+    assert!(recorded_a[1].1 >= mip0_range.end);
+    let total_initial_bytes: usize = recorded_a.iter().map(|&(_, _, len)| len).sum();
+    assert!(
+        total_initial_bytes < cooked_a.len(),
+        "initial load should read strictly less than the full entry"
+    );
+
+    let loaded_a = world
+        .resource::<Assets<ImageAsset>>()
+        .get(handle_a)
+        .unwrap()
+        .clone();
+    let loaded_b = world
+        .resource::<Assets<ImageAsset>>()
+        .get(handle_b)
+        .unwrap()
+        .clone();
+
+    assert_eq!(loaded_a.extent(), ImageExtent::new(512, 512));
+    assert!(loaded_a.is_streamable());
+    assert_eq!(loaded_a.tail_base_mip(), 3);
+    assert!(loaded_b.is_streamable());
+    // Proof 2: identical 64x64 tails produce DIFFERENT content hashes!
+    assert_eq!(loaded_a.pixels(), loaded_b.pixels());
+    assert_ne!(loaded_a.content_hash(), loaded_b.content_hash());
+
+    // Proof 3: decode_mip(0) fetches ONLY mip 0's exact range and matches from_cooked bit-for-bit!
+    range_reads.lock().unwrap().clear();
+    let decoded_mip0 = loaded_a.decode_mip(0).unwrap();
+    assert_eq!(whole_reads.load(Ordering::Acquire), 0);
+    let mip0_reads = range_reads.lock().unwrap().clone();
+    assert_eq!(
+        mip0_reads,
+        vec![(
+            AssetProductRef::primary(id_a),
+            mip0_range.start,
+            (mip0_range.end - mip0_range.start) as usize,
+        )]
+    );
+    let reference_a = ImageAsset::from_cooked(&cooked_a).unwrap();
+    assert_eq!(decoded_mip0, reference_a.decode_mip(0).unwrap());
+    assert_eq!(loaded_a.materialize_full().unwrap(), reference_a);
+
+    // Proof 4: outer-compressed entry cleanly falls back to whole-entry decode.
+    let handle_lz4 = load_asset_sync::<ImageAsset>(world, id_lz4).unwrap();
+    assert_eq!(whole_reads.load(Ordering::Acquire), 1);
+    let loaded_lz4 = world
+        .resource::<Assets<ImageAsset>>()
+        .get(handle_lz4)
+        .unwrap();
+    assert!(!loaded_lz4.is_streamable());
+    assert_eq!(loaded_lz4, &tex_a);
+
+    // Proof 5: single-mip / small <= 64x64 texture stays non-streamable.
+    let handle_small = load_asset_sync::<ImageAsset>(world, id_small).unwrap();
+    let loaded_small = world
+        .resource::<Assets<ImageAsset>>()
+        .get(handle_small)
+        .unwrap();
+    assert!(!loaded_small.is_streamable());
+    assert_eq!(loaded_small, &tex_small);
+}
+
+#[cfg(feature = "cooked-portable")]
+#[test]
+fn overlay_preserves_tombstones_compressed_priority_and_snapshot_isolation() {
+    use crate::cooked::{
+        NpakCompression, NpakInput, PatchMode, PatchPolicy, TombstoneSet, encode_npak,
+    };
+    use crate::image::{ImageExtent, ImageFormat, NimgCompression, NimgEncodeOptions};
+    use crate::{
+        AssetId, AssetLoadError, AssetProductRef, NpakEntryKind, OverlayAssetBackend,
+        set_runtime_asset_source,
+    };
+
+    let make_256 = |fill: u8| {
+        let extent = ImageExtent::new(256, 256);
+        let count = extent.mip_level_count();
+        let mut pixels = Vec::new();
+        for level in 0..count {
+            let ext = extent.mip_extent(level).unwrap();
+            pixels.extend(std::iter::repeat_n(
+                fill,
+                (ext.width * ext.height * 4) as usize,
+            ));
+        }
+        ImageAsset::with_mips(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            count,
+            pixels,
+        )
+        .unwrap()
+    };
+
+    let id_live: AssetId = "0193a100-3333-7000-8000-000000000001".parse().unwrap();
+    let id_deleted: AssetId = "0193a100-3333-7000-8000-000000000002".parse().unwrap();
+    let tex_v1 = make_256(0x22);
+    let tex_v2 = make_256(0x99);
+    let cooked_v1 = tex_v1
+        .encode_cooked_with(NimgEncodeOptions {
+            compression: NimgCompression::Raw,
+            ..Default::default()
+        })
+        .unwrap();
+    let cooked_v2 = tex_v2
+        .encode_cooked_with(NimgEncodeOptions {
+            compression: NimgCompression::Raw,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let base_npak = encode_npak(&[
+        NpakInput::new(
+            id_live,
+            NpakEntryKind::Image,
+            &cooked_v1,
+            NpakCompression::None,
+        ),
+        NpakInput::new(
+            id_deleted,
+            NpakEntryKind::Image,
+            &cooked_v1,
+            NpakCompression::None,
+        ),
+    ])
+    .unwrap();
+    let patch_npak = encode_npak(&[NpakInput::new(
+        id_live,
+        NpakEntryKind::Image,
+        &cooked_v2,
+        NpakCompression::Lz4,
+    )])
+    .unwrap();
+
+    let base_source = RuntimeAssetSource::from_npak_bytes(base_npak).unwrap();
+    let patch_source = RuntimeAssetSource::from_npak_bytes(patch_npak).unwrap();
+
+    // First load v1 streamably from base_source, then remount a v2 source and prove v1's
+    // pinned ProductSnapshot NEVER mixes mip 0 from v2 into v1!
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, ImagePlugin)).unwrap();
+    app.set_asset_source(base_source.clone()).unwrap();
+    let world = app.world_mut().unwrap();
+    let handle_v1 = load_asset_sync::<ImageAsset>(world, id_live).unwrap();
+    let stream_v1 = world
+        .resource::<Assets<ImageAsset>>()
+        .get(handle_v1)
+        .unwrap()
+        .clone();
+    assert!(stream_v1.is_streamable());
+
+    let mut overlay = OverlayAssetBackend::new(base_source, [7u8; 32]);
+    let mut tombstones = TombstoneSet::default();
+    tombstones.insert(AssetProductRef::primary(id_deleted));
+    overlay.mount_layer(
+        patch_source,
+        PatchPolicy {
+            priority: 10,
+            mode: PatchMode::Overlay,
+        },
+        tombstones,
+    );
+    let overlay_source = RuntimeAssetSource::new(overlay);
+
+    // Tombstoned product must report NotFound on snapshot + load.
+    assert!(matches!(
+        overlay_source.resolve_product_snapshot(
+            AssetProductRef::primary(id_deleted),
+            Some(NpakEntryKind::Image)
+        ),
+        Err(AssetLoadError::NotFound { .. })
+    ));
+    // Higher-priority compressed patch must NOT fall through to base's uncompressed entry!
+    assert!(
+        overlay_source
+            .resolve_product_snapshot(
+                AssetProductRef::primary(id_live),
+                Some(NpakEntryKind::Image)
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    set_runtime_asset_source(world, overlay_source).unwrap();
+    // Pinned v1 snapshot still decodes v1 mip 0 (0x22), never v2 (0x99)!
+    assert_eq!(stream_v1.decode_mip(0).unwrap()[0], 0x22);
+    // Loading fresh from the overlay gets compressed patch v2 (0x99).
+    let reloaded =
+        crate::reload_asset_product_sync::<ImageAsset>(world, AssetProductRef::primary(id_live))
+            .unwrap();
+    let loaded_v2 = world
+        .resource::<Assets<ImageAsset>>()
+        .get(reloaded)
+        .unwrap();
+    assert_eq!(loaded_v2.pixels()[0], 0x99);
+}

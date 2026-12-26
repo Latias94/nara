@@ -68,6 +68,8 @@ pub type AssetStates = nara_asset_core::AssetStateTable<AssetLoadError>;
 pub use nara_asset_core::AssetStates;
 mod residency;
 pub use residency::AssetResidencyTracker;
+#[cfg(feature = "runtime")]
+pub use residency::MemoryLedgerResource;
 pub mod convex_hull;
 pub mod fret;
 pub mod heightfield;
@@ -132,14 +134,14 @@ pub use runtime::{
 };
 #[cfg(feature = "runtime")]
 pub use source::{
-    AssetResidency, GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
-    RuntimeAssetSource,
+    AssetResidency, GpuStagingLease, ProductSnapshot, ProductSnapshotResolution,
+    RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
 };
 #[cfg(all(feature = "runtime", feature = "cooked-portable"))]
 pub use source::{
     RuntimeAssetRequest, SegmentBudgetConfig, SegmentBudgetLease, SegmentCancellation,
     SegmentError, SegmentGet, SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport,
-    SegmentedAssetBackend,
+    SegmentedAssetBackend, SharedProductBytes,
 };
 /// Immutable runtime view over a base release and prioritized distribution patches.
 #[cfg(all(feature = "runtime", feature = "cooked-portable"))]

@@ -23,8 +23,11 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
 }
 
 pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let source = RuntimeAssetSource::preload_web_source(SegmentBudgetConfig::default()).await?;
-    super::web_app_with_source(source)?.run()?;
+    let source =
+        RuntimeAssetSource::preload_web_source(SegmentBudgetConfig::wasm_standard()).await?;
+    let mut app = super::web_app_with_source(source)?;
+    app.insert_resource(nara::render_core::gpu::RenderMemoryBudget::wasm_standard())?;
+    app.run()?;
     Ok(())
 }
 

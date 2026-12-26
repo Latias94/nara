@@ -1,8 +1,8 @@
 use std::{
     fmt,
-    io::{self, Cursor},
+    io::{self, Cursor, Read, Seek},
     ops::Range,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -10,6 +10,10 @@ use kira::{
     PlaySoundError, PlaybackRate, Tween,
     sound::{Sound, SoundData},
 };
+use nara_asset::{
+    AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+};
+use nara_core::{ReopenableBytes, SeekableRead, SubRangeReopenable};
 #[cfg(not(target_family = "wasm"))]
 use std::{
     fs::File,
@@ -101,6 +105,80 @@ impl AudioStream {
         Ok(stream)
     }
 
+    /// Opens a raw seekable Ogg Vorbis or Opus stream from a reopenable byte source.
+    pub fn from_reopenable(reopenable: Arc<dyn ReopenableBytes>) -> Result<Self, AudioStreamError> {
+        Self::new(StreamSource::AssetSlice(reopenable))
+    }
+
+    /// Opens a cooked NAUD v1 Vorbis or Opus product directly from a reopenable byte slice without
+    /// reading the full payload into memory.
+    ///
+    /// Reads only the 24-byte `NAUD v1` header, wraps `[24..byte_len)` in a bounded
+    /// [`SubRangeReopenable`] with logical zero at byte `24`, and validates real Symphonia codec,
+    /// sample rate, channel count, and playable frame count (honoring Opus pre-skip).
+    pub fn from_reopenable_naud(
+        reopenable: Arc<dyn ReopenableBytes>,
+    ) -> Result<Self, AudioStreamError> {
+        let total_len = reopenable.byte_len();
+        if total_len < NAUD_HEADER_BYTES as u64 {
+            return Err(AudioStreamError::Decode(
+                "invalid cooked audio clip (truncated header)".into(),
+            ));
+        }
+        let mut header_bytes = [0u8; NAUD_HEADER_BYTES];
+        {
+            let mut reader = reopenable.open_reader()?;
+            reader.read_exact(&mut header_bytes)?;
+        }
+        let (header, _) = parse_cooked_header(&header_bytes)
+            .map_err(|error| AudioStreamError::Decode(error.to_string()))?;
+        let expected_format = match header.codec {
+            AudioCodec::OggVorbis => AudioStreamFormat::Vorbis,
+            AudioCodec::Opus => AudioStreamFormat::Opus,
+            AudioCodec::PcmWav => {
+                return Err(AudioStreamError::Decode(
+                    "expected cooked Vorbis or Opus".into(),
+                ));
+            }
+        };
+        let payload_len = total_len - NAUD_HEADER_BYTES as u64;
+        let payload_slice: Arc<dyn ReopenableBytes> = Arc::new(SubRangeReopenable::new(
+            reopenable,
+            NAUD_HEADER_BYTES as u64,
+            payload_len,
+        )?);
+        let stream = Self::new(StreamSource::AssetSlice(payload_slice))?;
+        if stream.info.format != expected_format
+            || stream.info.sample_rate != header.sample_rate
+            || stream.info.channels != usize::from(header.channels)
+            || stream.info.frames as u64 != header.frame_count
+        {
+            return Err(AudioStreamError::Decode(
+                "NAUD metadata does not match the stream".into(),
+            ));
+        }
+        Ok(stream)
+    }
+
+    /// Opens a Vorbis or Opus stream from a mounted [`RuntimeAssetSource`], using zero-whole-read
+    /// reopenable slicing whenever the backing product is uncompressed and resident, and falling
+    /// back cleanly to a full resident read only when outer-compressed or unsliced.
+    pub fn from_asset_source(
+        source: &RuntimeAssetSource,
+        product: AssetProductRef,
+    ) -> Result<Self, AudioStreamError> {
+        match open_resident_stream(source, product) {
+            Ok(stream) => Ok(stream),
+            Err(ResidentStreamOpenError::NotResident) => {
+                Err(asset_load_to_stream_error(AssetLoadError::NotResident {
+                    reference: product,
+                }))
+            }
+            Err(ResidentStreamOpenError::Load(error)) => Err(asset_load_to_stream_error(error)),
+            Err(ResidentStreamOpenError::Stream(error)) => Err(error),
+        }
+    }
+
     fn new(source: StreamSource) -> Result<Self, AudioStreamError> {
         let info = StreamDecoder::open(source.open()?)?.info();
         Ok(Self {
@@ -140,6 +218,7 @@ enum StreamSource {
     #[cfg(not(target_family = "wasm"))]
     File(PathBuf),
     Bytes(EncodedBytes),
+    AssetSlice(Arc<dyn ReopenableBytes>),
 }
 
 #[derive(Clone)]
@@ -154,13 +233,112 @@ impl AsRef<[u8]> for EncodedBytes {
     }
 }
 
+/// Adapts one exclusively owned [`SeekableRead`] into Symphonia's `MediaSource` without `unsafe`.
+/// Because `Read` and `Seek` take `&mut self`, `Mutex::get_mut` avoids all atomic lock overhead.
+struct ReopenableMediaSource {
+    inner: Mutex<Box<dyn SeekableRead>>,
+    len: u64,
+}
+
+impl Read for ReopenableMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read(buf)
+    }
+}
+
+impl Seek for ReopenableMediaSource {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .seek(pos)
+    }
+}
+
+impl MediaSource for ReopenableMediaSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.len)
+    }
+}
+
 impl StreamSource {
     fn open(&self) -> io::Result<Box<dyn MediaSource>> {
         match self {
             #[cfg(not(target_family = "wasm"))]
             Self::File(path) => Ok(Box::new(File::open(path)?)),
             Self::Bytes(bytes) => Ok(Box::new(Cursor::new(bytes.clone()))),
+            Self::AssetSlice(slice) => Ok(Box::new(ReopenableMediaSource {
+                len: slice.byte_len(),
+                inner: Mutex::new(slice.open_reader()?),
+            })),
         }
+    }
+}
+
+pub(super) enum ResidentStreamOpenError {
+    NotResident,
+    Load(AssetLoadError),
+    Stream(AudioStreamError),
+}
+
+pub(super) fn open_resident_stream(
+    source: &RuntimeAssetSource,
+    product: AssetProductRef,
+) -> Result<AudioStream, ResidentStreamOpenError> {
+    match source.resolve_product_snapshot(product, Some(NpakEntryKind::Audio)) {
+        Ok(Some(snapshot)) => {
+            let slice = snapshot
+                .open_slice()
+                .map_err(|io_err| ResidentStreamOpenError::Stream(AudioStreamError::Io(io_err)))?;
+            if let Some(reopenable) = slice {
+                return match snapshot.mode() {
+                    RuntimeAssetMode::Cooked => AudioStream::from_reopenable_naud(reopenable),
+                    RuntimeAssetMode::Source => AudioStream::from_reopenable(reopenable),
+                }
+                .map_err(ResidentStreamOpenError::Stream);
+            }
+        }
+        Ok(None) => {}
+        Err(AssetLoadError::NotResident { .. }) => {
+            return Err(ResidentStreamOpenError::NotResident);
+        }
+        Err(error) => return Err(ResidentStreamOpenError::Load(error)),
+    }
+    match source
+        .backend()
+        .read_resident(product, Some(NpakEntryKind::Audio))
+    {
+        Ok(payload) => match payload.mode {
+            RuntimeAssetMode::Cooked => AudioStream::from_cooked(payload.bytes),
+            RuntimeAssetMode::Source => AudioStream::from_bytes(payload.bytes),
+        }
+        .map_err(ResidentStreamOpenError::Stream),
+        Err(AssetLoadError::NotResident { .. }) => Err(ResidentStreamOpenError::NotResident),
+        Err(error) => Err(ResidentStreamOpenError::Load(error)),
+    }
+}
+
+fn asset_load_to_stream_error(error: AssetLoadError) -> AudioStreamError {
+    match error {
+        AssetLoadError::Io(source)
+        | AssetLoadError::Read { source, .. }
+        | AssetLoadError::ReadProduct { source, .. } => AudioStreamError::Io(source),
+        AssetLoadError::NotFound { reference } => AudioStreamError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("asset product '{reference}' not found"),
+        )),
+        AssetLoadError::NotResident { reference } => AudioStreamError::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("asset product '{reference}' is not resident"),
+        )),
+        other => AudioStreamError::Decode(other.to_string()),
     }
 }
 

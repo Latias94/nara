@@ -179,15 +179,34 @@ pub(super) fn export_web(
     output: &Path,
     stop: &mut impl FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
+    export_web_with_budget(
+        pack,
+        scenes,
+        boot_assets,
+        output,
+        SegmentBudgetConfig::wasm_standard(),
+        stop,
+    )
+}
+
+#[cfg(feature = "web-export")]
+pub(super) fn export_web_with_budget(
+    pack: &Pack,
+    scenes: &[AssetId],
+    boot_assets: &[AssetId],
+    output: &Path,
+    budget: SegmentBudgetConfig,
+    stop: &mut impl FnMut() -> bool,
+) -> Result<PublishedPacks, DeliveryError> {
     let grouping = Grouping::boot(pack, scenes, boot_assets).complete(scenes);
-    validate_web_segments(&grouping, SegmentBudgetConfig::default(), |key| {
+    validate_web_segments(&grouping, budget, |key| {
         pack.products[&key].bytes.len() as u64
     })?;
     // The export staging directory is owned by this invocation.
     fs::create_dir(output.join("packs"))?;
     let root = SourceDirectory::open_root(output)?;
     let directory = root.open_dir("packs")?;
-    let packs = publish_packs(grouping, &directory, true, None, stop)?;
+    let packs = publish_packs_with_budget(grouping, &directory, true, Some(budget), None, stop)?;
     let mut manifest = packs.stage_manifest(&root, true)?;
     #[cfg(feature = "3d")]
     let pso = stage_pso(&root, pack, true)?;
@@ -615,6 +634,25 @@ fn publish_packs(
     grouping: Grouping<'_>,
     directory: &SourceDirectory,
     public: bool,
+    pending: Option<&mut PendingPacks<'_>>,
+    stop: &mut impl FnMut() -> bool,
+) -> Result<PublishedPacks, DeliveryError> {
+    publish_packs_with_budget(
+        grouping,
+        directory,
+        public,
+        #[cfg(feature = "web-export")]
+        None,
+        pending,
+        stop,
+    )
+}
+
+fn publish_packs_with_budget(
+    grouping: Grouping<'_>,
+    directory: &SourceDirectory,
+    public: bool,
+    #[cfg(feature = "web-export")] web_budget: Option<SegmentBudgetConfig>,
     mut pending: Option<&mut PendingPacks<'_>>,
     stop: &mut impl FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
@@ -673,7 +711,7 @@ fn publish_packs(
                 file.file(),
                 byte_len,
                 entries.len() as u32,
-                SegmentBudgetConfig::default(),
+                web_budget.unwrap_or_else(SegmentBudgetConfig::wasm_standard),
             )?;
         }
         file.file().rewind()?;

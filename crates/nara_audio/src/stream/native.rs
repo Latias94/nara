@@ -510,6 +510,40 @@ mod tests {
         );
         assert!(handle.pop_error().is_none());
     }
+
+    #[test]
+    fn native_asset_slice_stream_renders_with_zero_callback_allocations() {
+        let cooked = crate::cook_audio(&test_ogg::opus_fixture()).unwrap();
+        let reopenable: Arc<dyn nara_core::ReopenableBytes> =
+            Arc::new(nara_core::PositionalBytes::new(Arc::new(cooked)));
+        let stream = AudioStream::from_reopenable_naud(reopenable).unwrap();
+        let decoder = StreamDecoder::open(stream.source.open().unwrap()).unwrap();
+        let settings = AudioStreamSettings::default().resolve(stream.info).unwrap();
+        let (mut sound, mut handle) = StreamSoundData::<NativeWindow>::new(decoder, settings)
+            .into_stream()
+            .unwrap();
+        let info = MockInfoBuilder::new().build();
+        let mut out = [Frame::ZERO; 128];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_audio = false;
+        while handle.position() < 0.05 {
+            assert!(Instant::now() < deadline, "asset-slice decoder stalled");
+            assert!(handle.pop_error().is_none());
+            let prev_pos = handle.position();
+            CALLBACK_ALLOCATIONS.set(Some(0));
+            sound.process(&mut out, 1.0 / 48_000.0, &info);
+            let allocations = CALLBACK_ALLOCATIONS.replace(None);
+            assert_eq!(allocations, Some(0));
+            if out.iter().any(|frame| frame.left.abs() > 1e-4) {
+                saw_audio = true;
+            }
+            if handle.position() == prev_pos && !sound.finished() {
+                thread::yield_now();
+            }
+        }
+        assert!(saw_audio, "expected decoded PCM from AssetSlice stream");
+        assert!(handle.pop_error().is_none());
+    }
 }
 
 #[cfg(test)]

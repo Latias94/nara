@@ -26,8 +26,8 @@ pub(crate) use runtime::ProjectImportInputs;
 pub(crate) use runtime::ProjectInput;
 #[cfg(feature = "runtime")]
 pub use runtime::{
-    AssetResidency, GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
-    RuntimeAssetSource,
+    AssetResidency, GpuStagingLease, ProductSnapshot, ProductSnapshotResolution,
+    RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
 };
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub(crate) use runtime::{ImportPayload, ProjectImport};
@@ -35,5 +35,5 @@ pub(crate) use runtime::{ImportPayload, ProjectImport};
 pub use runtime::{
     RuntimeAssetRequest, SegmentBudgetConfig, SegmentBudgetLease, SegmentCancellation,
     SegmentError, SegmentGet, SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport,
-    SegmentedAssetBackend,
+    SegmentedAssetBackend, SharedProductBytes,
 };

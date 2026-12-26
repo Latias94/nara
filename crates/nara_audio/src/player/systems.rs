@@ -4,6 +4,7 @@ use super::*;
 /// An existing clip store is retained.
 pub fn setup_audio(world: &mut World, mixer: AudioMixer) {
     world.init_resource::<Assets<AudioClip>>();
+    world.init_resource::<crate::AudioClipPcmTracker>();
     world.init_resource::<AudioDopplerSettings>();
     world.init_resource::<PhysicalVoices>();
     world.init_resource::<AudioVoiceBudget>();

@@ -1,10 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use kira::Tween;
 use nara_app::tasks::{Task, block_on, io_pool};
-use nara_asset::{
-    AssetProductRef, AssetServer, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
-};
+use nara_asset::{AssetLoadError, AssetProductRef, AssetServer, RuntimeAssetSource};
 use nara_core::AssetId;
 use nara_ecs::{
     Changed, Commands, Component, Entity, Query, Res, ResMut,
@@ -18,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    AudioStream, AudioStreamOptions, AudioStreamSettings, StreamDecoder, StreamPlayback,
-    StreamSource, probe_decoder, start_stream,
+    AudioStream, AudioStreamOptions, AudioStreamSettings, ResidentStreamOpenError, StreamDecoder,
+    StreamPlayback, StreamSource, open_resident_stream, probe_decoder, start_stream,
 };
 
 /// Stream selection and controls for a seekable Vorbis or Opus track.
@@ -196,6 +197,9 @@ fn clear_playback(mut world: DeferredWorld<'_>, context: HookContext) {
 pub struct AudioStreamPlayback {
     asset: Option<StreamAsset>,
     source: Option<Arc<StreamSource>>,
+    terminal_source: Option<Weak<StreamSource>>,
+    #[cfg(not(target_family = "wasm"))]
+    terminal_file: Option<std::path::PathBuf>,
     opening: Option<Task<Result<StreamDecoder, AudioError>>>,
     voice: Option<PlayerVoice>,
     request: Option<Request>,
@@ -240,7 +244,27 @@ impl AudioStreamPlayback {
         self.error = None;
     }
 
+    fn release_backing(&mut self, terminal_state: PlaybackState) {
+        if let Some(source) = self.source.take() {
+            #[cfg(not(target_family = "wasm"))]
+            if let StreamSource::File(path) = &*source {
+                self.terminal_file = Some(path.clone());
+            }
+            self.terminal_source = Some(Arc::downgrade(&source));
+        }
+        if let Some(asset) = &mut self.asset
+            && matches!(asset.state, StreamAssetState::Ready(_))
+        {
+            asset.state = match terminal_state {
+                PlaybackState::Failed => StreamAssetState::Failed,
+                PlaybackState::Stopped => StreamAssetState::Stopped,
+                _ => StreamAssetState::Released,
+            };
+        }
+    }
+
     fn fail(&mut self, error: AudioError) {
+        self.release_backing(PlaybackState::Failed);
         self.reset(PlaybackState::Failed);
         self.error = Some(error);
     }
@@ -253,8 +277,16 @@ impl AudioStreamPlayback {
     ) {
         let selected = if let Some(stream) = player.stream.clone() {
             self.asset = None;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.terminal_file = None;
+            }
             Some((stream.source, Some(stream.info)))
         } else if let Some(clip) = player.clip {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.terminal_file = None;
+            }
             let Some(stream) = self.resolve_asset(clip, assets) else {
                 return;
             };
@@ -278,6 +310,11 @@ impl AudioStreamPlayback {
         let Some((selected, expected)) = selected else {
             let had_asset = self.asset.take().is_some();
             let had_source = self.source.take().is_some();
+            self.terminal_source = None;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.terminal_file = None;
+            }
             if self.request == Some(Request::Stop) {
                 self.request = None;
                 self.reset(PlaybackState::Stopped);
@@ -286,19 +323,49 @@ impl AudioStreamPlayback {
             }
             return;
         };
-        let changed = self
-            .source
+        let matches_terminal = self
+            .terminal_source
             .as_ref()
-            .is_none_or(|source| !Arc::ptr_eq(source, &selected));
+            .and_then(Weak::upgrade)
+            .is_some_and(|previous| Arc::ptr_eq(&previous, &selected))
+            || {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    matches!(&*selected, StreamSource::File(path) if self.terminal_file.as_ref() == Some(path))
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    false
+                }
+            };
+        let changed = match &self.source {
+            Some(source) => !Arc::ptr_eq(source, &selected),
+            None => !matches_terminal,
+        };
         if changed {
+            self.terminal_source = None;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.terminal_file = None;
+            }
             self.source = Some(selected.clone());
             self.reset(PlaybackState::Idle);
         }
 
         let request = self.request.take();
         if request == Some(Request::Stop) {
+            if self.source.is_none() {
+                self.source = Some(selected);
+            }
+            self.release_backing(PlaybackState::Stopped);
             self.reset(PlaybackState::Stopped);
         } else if request == Some(Request::Play) || (changed && player.autoplay) {
+            self.terminal_source = None;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.terminal_file = None;
+            }
+            self.source = Some(selected.clone());
             self.reset(PlaybackState::Idle);
             // Mock byte streams remain synchronous so exact headless ticks need no wall clock.
             #[cfg(not(target_family = "wasm"))]
@@ -323,6 +390,7 @@ impl AudioStreamPlayback {
                     self.fail(error);
                 }
             } else {
+                self.release_backing(state);
                 self.reset(state);
             }
         }
@@ -370,7 +438,9 @@ impl AudioStreamPlayback {
             asset.key != key
                 || matches!(
                     asset.state,
-                    StreamAssetState::Failed | StreamAssetState::Stopped
+                    StreamAssetState::Failed
+                        | StreamAssetState::Stopped
+                        | StreamAssetState::Released
                 ) && self.request == Some(Request::Play)
         }) {
             self.asset = Some(StreamAsset {
@@ -378,6 +448,7 @@ impl AudioStreamPlayback {
                 state: StreamAssetState::Loading(StreamRequest::new(source.clone(), clip)),
             });
             self.source = None;
+            self.terminal_source = None;
             self.reset(PlaybackState::WaitingForClip);
         }
         let asset = self.asset.as_mut()?;
@@ -410,6 +481,7 @@ struct StreamAsset {
 enum StreamAssetState {
     Loading(StreamRequest),
     Ready(AudioStream),
+    Released,
     Failed,
     Stopped,
 }
@@ -428,24 +500,29 @@ impl StreamRequest {
         let request_cancel = cancel.clone();
         let task = io_pool().spawn(async move {
             let reference = AssetProductRef::primary(clip);
-            let backend = source.backend();
-            let payload = backend.read_resident(reference, Some(NpakEntryKind::Audio));
+            let first = open_resident_stream(&source, reference);
             #[cfg(feature = "cooked")]
-            let payload = if matches!(payload, Err(nara_asset::AssetLoadError::NotResident { .. }))
-            {
-                source
-                    .request_product(reference, &request_cancel)
-                    .await
-                    .and_then(|()| backend.read_resident(reference, Some(NpakEntryKind::Audio)))
-            } else {
-                payload
+            let opened = match first {
+                Err(ResidentStreamOpenError::NotResident) => {
+                    source
+                        .request_product(reference, &request_cancel)
+                        .await
+                        .map_err(|error| AudioError::ClipLoadFailed(error.to_string()))?;
+                    open_resident_stream(&source, reference)
+                }
+                other => other,
             };
-            let payload = payload.map_err(|error| AudioError::ClipLoadFailed(error.to_string()))?;
-            match payload.mode {
-                RuntimeAssetMode::Cooked => AudioStream::from_cooked(payload.bytes),
-                RuntimeAssetMode::Source => AudioStream::from_bytes(payload.bytes),
-            }
-            .map_err(AudioError::from)
+            #[cfg(not(feature = "cooked"))]
+            let opened = first;
+            opened.map_err(|error| match error {
+                ResidentStreamOpenError::NotResident => AudioError::ClipLoadFailed(
+                    AssetLoadError::NotResident { reference }.to_string(),
+                ),
+                ResidentStreamOpenError::Load(error) => {
+                    AudioError::ClipLoadFailed(error.to_string())
+                }
+                ResidentStreamOpenError::Stream(error) => AudioError::from(error),
+            })
         });
         Self {
             task: Some(task),

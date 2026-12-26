@@ -25,8 +25,10 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(windows)]
+use std::sync::Mutex;
 #[cfg(any(unix, windows))]
-use std::{fs::File, io::BufReader, path::Path, sync::Mutex};
+use std::{fs::File, io::BufReader, path::Path};
 
 use nara_core::{
     AssetId,
@@ -201,10 +203,174 @@ pub struct NpakArchive {
     backing: Backing,
 }
 
+#[derive(Clone)]
 enum Backing {
     Memory(Arc<[u8]>),
-    #[cfg(any(unix, windows))]
-    File(Mutex<File>),
+    #[cfg(unix)]
+    File(Arc<File>),
+    #[cfg(windows)]
+    File(Arc<Mutex<File>>),
+}
+
+impl Backing {
+    /// Unified explicit-offset read used by ALL payload reads (whole-entry, compressed fallback,
+    /// VFS, range reads, and reopenable slices) so concurrent readers can never corrupt a shared
+    /// file cursor on Windows or Unix.
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Memory(bytes) => {
+                let start = usize::try_from(offset).map_err(|_| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "offset exceeds usize")
+                })?;
+                let end = start
+                    .checked_add(buf.len())
+                    .filter(|&end| end <= bytes.len())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "range exceeds NPAK memory backing",
+                        )
+                    })?;
+                buf.copy_from_slice(&bytes[start..end]);
+                Ok(())
+            }
+            #[cfg(unix)]
+            Self::File(file) => {
+                use std::os::unix::fs::FileExt;
+                let mut remaining = buf;
+                let mut cursor = offset;
+                while !remaining.is_empty() {
+                    match file.read_at(remaining, cursor) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "unexpected EOF reading NPAK file",
+                            ));
+                        }
+                        Ok(read) => {
+                            remaining = &mut remaining[read..];
+                            cursor = cursor.checked_add(read as u64).ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "NPAK file offset overflow",
+                                )
+                            })?;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(windows)]
+            Self::File(file) => {
+                use std::os::windows::fs::FileExt;
+                let file = file
+                    .lock()
+                    .map_err(|_| io::Error::other("NPAK file lock poisoned"))?;
+                let mut remaining = buf;
+                let mut cursor = offset;
+                while !remaining.is_empty() {
+                    match file.seek_read(remaining, cursor) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "unexpected EOF reading NPAK file",
+                            ));
+                        }
+                        Ok(read) => {
+                            remaining = &mut remaining[read..];
+                            cursor = cursor.checked_add(read as u64).ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "NPAK file offset overflow",
+                                )
+                            })?;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+struct NpakProductSlice {
+    backing: Backing,
+    base_offset: u64,
+    len: u64,
+}
+
+impl nara_core::PositionalRead for NpakProductSlice {
+    fn byte_len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let _end = offset
+            .checked_add(buf.len() as u64)
+            .filter(|&end| end <= self.len)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "range exceeds NPAK product slice",
+                )
+            })?;
+        let physical = self.base_offset.checked_add(offset).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "NPAK slice offset overflow")
+        })?;
+        self.backing.read_exact_at(physical, buf)
+    }
+}
+
+#[derive(Clone)]
+struct MemoryProductSlice {
+    bytes: Arc<[u8]>,
+    start: usize,
+    len: usize,
+}
+
+impl AsRef<[u8]> for MemoryProductSlice {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[self.start..self.start + self.len]
+    }
+}
+
+impl nara_core::PositionalRead for MemoryProductSlice {
+    fn byte_len(&self) -> u64 {
+        self.len as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let rel_start = usize::try_from(offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "offset exceeds usize"))?;
+        let rel_end = rel_start
+            .checked_add(buf.len())
+            .filter(|&end| end <= self.len)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "range exceeds NPAK memory product slice",
+                )
+            })?;
+        buf.copy_from_slice(&self.as_ref()[rel_start..rel_end]);
+        Ok(())
+    }
+}
+
+impl nara_core::ReopenableBytes for MemoryProductSlice {
+    fn byte_len(&self) -> u64 {
+        self.len as u64
+    }
+
+    fn open_reader(&self) -> io::Result<Box<dyn nara_core::SeekableRead>> {
+        Ok(Box::new(Cursor::new(self.clone())))
+    }
 }
 
 impl fmt::Debug for NpakArchive {
@@ -240,10 +406,14 @@ impl NpakArchive {
         let mut reader = BufReader::new(&mut file);
         let (entries, path_bytes) = read_toc(&mut reader, metadata.len(), None)?;
         let paths = paths::read(&mut reader, path_bytes, &entries, true)?;
+        #[cfg(unix)]
+        let backing = Backing::File(Arc::new(file));
+        #[cfg(windows)]
+        let backing = Backing::File(Arc::new(Mutex::new(file)));
         Ok(Self {
             entries,
             paths,
-            backing: Backing::File(Mutex::new(file)),
+            backing,
         })
     }
 
@@ -340,6 +510,118 @@ impl NpakArchive {
         self.read_entry(entry)
     }
 
+    /// Returns `(uncompressed_len, compression)` for an exact product without reading its payload.
+    #[must_use]
+    pub fn product_byte_len(&self, product: AssetProductRef) -> Option<(u64, NpakCompression)> {
+        self.entry_product(product)
+            .map(|entry| (entry.uncompressed_len, entry.compression))
+    }
+
+    /// Reads an exact sub-range `[offset, offset + len)` of an uncompressed product without
+    /// fetching or decompressing the whole entry.
+    ///
+    /// Returns `Ok(None)` when the product is outer-compressed (`Lz4` or `Zstd`), allowing
+    /// callers to fall back cleanly to a full read. Returns `Err(NotFound)` if absent.
+    pub fn read_product_range(
+        &self,
+        product: AssetProductRef,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some(entry) = self.entry_product(product) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("NPAK does not contain product '{product}'"),
+            ));
+        };
+        if entry.compression != NpakCompression::None {
+            return Ok(None);
+        }
+        let _end = offset
+            .checked_add(len as u64)
+            .filter(|&end| end <= entry.stored_len)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "range exceeds NPAK entry bounds",
+                )
+            })?;
+        let physical = entry.offset.checked_add(offset).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "NPAK entry offset overflow")
+        })?;
+        let mut bytes = Vec::new();
+        resize_bytes(&mut bytes, len)
+            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+        if len > 0 {
+            self.backing.read_exact_at(physical, &mut bytes)?;
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Opens a reopenable byte-stream factory over an uncompressed product entry.
+    ///
+    /// Returns `Ok(None)` when the product is outer-compressed (`Lz4` or `Zstd`).
+    pub fn open_product_slice(
+        &self,
+        product: AssetProductRef,
+    ) -> io::Result<Option<Arc<dyn nara_core::ReopenableBytes>>> {
+        let Some(entry) = self.entry_product(product) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("NPAK does not contain product '{product}'"),
+            ));
+        };
+        if entry.compression != NpakCompression::None {
+            return Ok(None);
+        }
+        match &self.backing {
+            Backing::Memory(bytes) => Ok(Some(Arc::new(MemoryProductSlice {
+                bytes: Arc::clone(bytes),
+                start: entry.offset as usize,
+                len: entry.stored_len as usize,
+            }))),
+            #[cfg(any(unix, windows))]
+            Backing::File(_) => Ok(Some(Arc::new(nara_core::PositionalBytes::new(Arc::new(
+                NpakProductSlice {
+                    backing: self.backing.clone(),
+                    base_offset: entry.offset,
+                    len: entry.stored_len,
+                },
+            ))))),
+        }
+    }
+
+    /// Opens a direct positional reader over an uncompressed product entry.
+    ///
+    /// Returns `Ok(None)` when the product is outer-compressed (`Lz4` or `Zstd`).
+    pub fn open_product_positional(
+        &self,
+        product: AssetProductRef,
+    ) -> io::Result<Option<Arc<dyn nara_core::PositionalRead>>> {
+        let Some(entry) = self.entry_product(product) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("NPAK does not contain product '{product}'"),
+            ));
+        };
+        if entry.compression != NpakCompression::None {
+            return Ok(None);
+        }
+        match &self.backing {
+            Backing::Memory(bytes) => Ok(Some(Arc::new(MemoryProductSlice {
+                bytes: Arc::clone(bytes),
+                start: entry.offset as usize,
+                len: entry.stored_len as usize,
+            }))),
+            #[cfg(any(unix, windows))]
+            Backing::File(_) => Ok(Some(Arc::new(NpakProductSlice {
+                backing: self.backing.clone(),
+                base_offset: entry.offset,
+                len: entry.stored_len,
+            }))),
+        }
+    }
+
     fn read_entry(&self, entry: &NpakEntry) -> Result<Vec<u8>, NpakError> {
         let stored_len = entry.stored_len as usize;
         let encoded = match &self.backing {
@@ -348,14 +630,12 @@ impl NpakArchive {
                 Cow::Borrowed(&bytes[start..start + stored_len])
             }
             #[cfg(any(unix, windows))]
-            Backing::File(file) => {
+            Backing::File(_) => {
                 let mut bytes = Vec::new();
                 resize_bytes(&mut bytes, stored_len)?;
-                let mut file = file
-                    .lock()
-                    .map_err(|_| io::Error::other("NPAK file lock poisoned"))?;
-                file.seek(SeekFrom::Start(entry.offset))?;
-                file.read_exact(&mut bytes)?;
+                if stored_len > 0 {
+                    self.backing.read_exact_at(entry.offset, &mut bytes)?;
+                }
                 Cow::Owned(bytes)
             }
         };
@@ -593,4 +873,225 @@ fn resize_bytes(bytes: &mut Vec<u8>, len: usize) -> Result<(), TryReserveError> 
     bytes.try_reserve_exact(len.saturating_sub(bytes.len()))?;
     bytes.resize(len, 0);
     Ok(())
+}
+
+#[cfg(all(test, feature = "write", any(unix, windows)))]
+mod positional_tests {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::Barrier;
+
+    fn prod(index: u128) -> AssetProductRef {
+        AssetProductRef::primary(format!("{index:032x}").parse().unwrap())
+    }
+
+    fn pattern(seed: u8, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 7)) as u8))
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_mixed_reads_on_single_file_npak_stay_bit_identical() {
+        let dir = std::env::temp_dir().join(format!(
+            "nara-npak-concurrent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mixed.npak");
+
+        let audio_a = pattern(0x11, 256 * 1024);
+        let audio_b = pattern(0x57, 256 * 1024);
+        let mip_tex = pattern(0xA3, 192 * 1024);
+        let raw_whole = pattern(0x3D, 64 * 1024);
+        let lz4_whole: Vec<u8> = (0..64 * 1024).map(|i| ((i / 17) % 23) as u8).collect();
+
+        let mut file = std::fs::File::create(&path).unwrap();
+        write_npak(
+            &mut file,
+            &[
+                NpakInput::for_product(
+                    prod(1),
+                    NpakEntryKind::Audio,
+                    &audio_a,
+                    NpakCompression::None,
+                ),
+                NpakInput::for_product(
+                    prod(2),
+                    NpakEntryKind::Audio,
+                    &audio_b,
+                    NpakCompression::None,
+                ),
+                NpakInput::for_product(
+                    prod(3),
+                    NpakEntryKind::Image,
+                    &mip_tex,
+                    NpakCompression::None,
+                ),
+                NpakInput::for_product(
+                    prod(4),
+                    NpakEntryKind::Raw,
+                    &raw_whole,
+                    NpakCompression::None,
+                ),
+                NpakInput::for_product(
+                    prod(5),
+                    NpakEntryKind::Raw,
+                    &lz4_whole,
+                    NpakCompression::Lz4,
+                ),
+            ],
+        )
+        .unwrap();
+        drop(file);
+
+        let archive = Arc::new(NpakArchive::open(&path).unwrap());
+
+        // Compressed entry must return Ok(None) for range/slice reads while uncompressed returns Some.
+        assert_eq!(
+            archive.product_byte_len(prod(5)),
+            Some((lz4_whole.len() as u64, NpakCompression::Lz4))
+        );
+        assert!(
+            archive
+                .read_product_range(prod(5), 0, 16)
+                .unwrap()
+                .is_none()
+        );
+        assert!(archive.open_product_slice(prod(5)).unwrap().is_none());
+        assert!(archive.open_product_positional(prod(5)).unwrap().is_none());
+        assert_eq!(
+            archive
+                .read_product_range(prod(999), 0, 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            archive
+                .read_product_range(prod(3), mip_tex.len() as u64, 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            archive
+                .read_product_range(prod(3), u64::MAX - 4, 8)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        let slice_a = archive.open_product_slice(prod(1)).unwrap().unwrap();
+        let slice_b = archive.open_product_slice(prod(2)).unwrap().unwrap();
+        let barrier = Arc::new(Barrier::new(5));
+
+        std::thread::scope(|scope| {
+            // Thread 1: audio-style sequential + seek reader on product 1.
+            let b = Arc::clone(&barrier);
+            let s = Arc::clone(&slice_a);
+            let expected = &audio_a;
+            scope.spawn(move || {
+                b.wait();
+                for round in 0..8 {
+                    let mut reader = s.open_reader().unwrap();
+                    let mut out = Vec::with_capacity(expected.len());
+                    let mut chunk = [0u8; 4093];
+                    loop {
+                        let n = reader.read(&mut chunk).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        out.extend_from_slice(&chunk[..n]);
+                    }
+                    assert_eq!(out.as_slice(), expected.as_slice());
+                    // Seek backwards and verify sub-chunk.
+                    let seek_off = (round * 13_107) % (expected.len() - 512);
+                    assert_eq!(
+                        reader.seek(SeekFrom::Start(seek_off as u64)).unwrap(),
+                        seek_off as u64
+                    );
+                    let mut verify = [0u8; 512];
+                    reader.read_exact(&mut verify).unwrap();
+                    assert_eq!(&verify[..], &expected[seek_off..seek_off + 512]);
+                }
+            });
+
+            // Thread 2: concurrent audio-style reader on product 2 (reverse-chunked + End seeks).
+            let b = Arc::clone(&barrier);
+            let s = Arc::clone(&slice_b);
+            let expected = &audio_b;
+            scope.spawn(move || {
+                b.wait();
+                for round in 0..8 {
+                    let mut reader = s.open_reader().unwrap();
+                    let tail_len = 8192 + (round * 137);
+                    let pos = reader.seek(SeekFrom::End(-(tail_len as i64))).unwrap();
+                    assert_eq!(pos, (expected.len() - tail_len) as u64);
+                    let mut tail = vec![0u8; tail_len];
+                    reader.read_exact(&mut tail).unwrap();
+                    assert_eq!(tail.as_slice(), &expected[expected.len() - tail_len..]);
+                    reader.seek(SeekFrom::Start(0)).unwrap();
+                    let mut full = Vec::new();
+                    reader.read_to_end(&mut full).unwrap();
+                    assert_eq!(full.as_slice(), expected.as_slice());
+                }
+            });
+
+            // Thread 3: mip-style range reads on product 3.
+            let b = Arc::clone(&barrier);
+            let a = Arc::clone(&archive);
+            let expected = &mip_tex;
+            scope.spawn(move || {
+                b.wait();
+                for step in 0..128 {
+                    let offset = (step * 1_489) % (expected.len() - 2_048);
+                    let len = 280 + ((step * 313) % 1_700);
+                    let got = a
+                        .read_product_range(prod(3), offset as u64, len)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(got.as_slice(), &expected[offset..offset + len]);
+                }
+            });
+
+            // Thread 4: raw whole-entry reads + VFS read_bytes on product 4.
+            let b = Arc::clone(&barrier);
+            let a = Arc::clone(&archive);
+            let expected = &raw_whole;
+            scope.spawn(move || {
+                b.wait();
+                let vfs_path = asset_product_path(prod(4));
+                for step in 0..32 {
+                    let got = if step % 2 == 0 {
+                        a.read_product(prod(4)).unwrap()
+                    } else {
+                        a.read_bytes(&vfs_path).unwrap()
+                    };
+                    assert_eq!(got.as_slice(), expected.as_slice());
+                }
+            });
+
+            // Thread 5: LZ4 compressed whole-entry reads on product 5.
+            let b = Arc::clone(&barrier);
+            let a = Arc::clone(&archive);
+            let expected = &lz4_whole;
+            scope.spawn(move || {
+                b.wait();
+                for _ in 0..32 {
+                    let got = a.read_product(prod(5)).unwrap();
+                    assert_eq!(got.as_slice(), expected.as_slice());
+                }
+            });
+        });
+
+        drop(slice_a);
+        drop(slice_b);
+        drop(archive);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

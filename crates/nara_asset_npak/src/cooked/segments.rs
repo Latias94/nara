@@ -110,9 +110,134 @@ pub struct SegmentBudgetLease {
     bytes: usize,
 }
 
+impl SegmentBudgetLease {
+    fn split(&mut self, bytes: usize) -> Self {
+        self.bytes = self
+            .bytes
+            .checked_sub(bytes)
+            .expect("split bytes must not exceed segment budget lease");
+        Self {
+            budgets: self.budgets.clone(),
+            memory: self.memory,
+            bytes,
+        }
+    }
+}
+
 impl Drop for SegmentBudgetLease {
     fn drop(&mut self) {
-        self.budgets.used[self.memory as usize].fetch_sub(self.bytes, Ordering::AcqRel);
+        if self.bytes != 0 {
+            self.budgets.used[self.memory as usize].fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+pub(super) struct SharedProductBacking {
+    bytes: Box<[u8]>,
+    _lease: SegmentBudgetLease,
+}
+
+/// Verified product bytes paired with their [`SegmentBudgetLease`].
+///
+/// Cloning shares one immutable backing and keeps its `ResidentOutput` budget accounted for until
+/// the final consumer (including any external audio stream or streamable image mip provider) drops,
+/// even after the originating segment is evicted from the archive cache.
+#[derive(Clone)]
+pub struct SharedProductBytes(Arc<SharedProductBacking>);
+
+impl SharedProductBytes {
+    fn new(bytes: Vec<u8>, lease: SegmentBudgetLease) -> Self {
+        Self(Arc::new(SharedProductBacking {
+            bytes: bytes.into_boxed_slice(),
+            _lease: lease,
+        }))
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0.bytes
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.bytes.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.bytes.is_empty()
+    }
+
+    #[must_use]
+    pub fn reserved_bytes(&self) -> usize {
+        self.0._lease.bytes
+    }
+
+    #[must_use]
+    pub fn into_reopenable(self) -> Arc<dyn nara_core::ReopenableBytes> {
+        Arc::new(self)
+    }
+
+    #[must_use]
+    pub fn into_positional(self) -> Arc<dyn nara_core::PositionalRead> {
+        Arc::new(self)
+    }
+}
+
+impl AsRef<[u8]> for SharedProductBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::Deref for SharedProductBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for SharedProductBytes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedProductBytes")
+            .field("len", &self.len())
+            .field("reserved_bytes", &self.reserved_bytes())
+            .finish()
+    }
+}
+
+impl nara_core::PositionalRead for SharedProductBytes {
+    fn byte_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let start = usize::try_from(offset).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "offset exceeds usize")
+        })?;
+        let end = start
+            .checked_add(buf.len())
+            .filter(|&end| end <= self.len())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "range exceeds shared segment product",
+                )
+            })?;
+        buf.copy_from_slice(&self.as_slice()[start..end]);
+        Ok(())
+    }
+}
+
+impl nara_core::ReopenableBytes for SharedProductBytes {
+    fn byte_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn open_reader(&self) -> std::io::Result<Box<dyn nara_core::SeekableRead>> {
+        Ok(Box::new(std::io::Cursor::new(self.clone())))
     }
 }
 
@@ -477,7 +602,7 @@ impl Drop for Subscription {
 
 struct ResidentSegment {
     products: Box<[ResidentProduct]>,
-    _output: SegmentBudgetLease,
+    total_bytes: usize,
 }
 
 #[derive(Default)]
@@ -500,7 +625,7 @@ impl Storage {
     fn touch(&mut self, id: SegmentId) {
         if let Some(segment) = self.resident.get(&id) {
             self.residency
-                .touch(id, self.frame, segment._output.bytes, id == SegmentId::BOOT);
+                .touch(id, self.frame, segment.total_bytes, id == SegmentId::BOOT);
         }
     }
 }
@@ -566,7 +691,7 @@ impl Inner {
         })
         .map_err(archive_error)?;
         let _scratch = self.budgets.reserve(SegmentMemory::InputDecode, scratch)?;
-        let output = self
+        let mut output = self
             .budgets
             .reserve(SegmentMemory::ResidentOutput, output_bytes)?;
         let mut products = Vec::new();
@@ -577,12 +702,21 @@ impl Inner {
             if cancelled.load(Ordering::Acquire) {
                 return Err(SegmentError::Cancelled);
             }
+            let cost = usize::try_from(SegmentBudgetConfig::resident_product_bytes(
+                entry.uncompressed_len,
+            ))
+            .map_err(|_| SegmentError::Allocation)?;
             let bytes = decode_staged(&flight.bytes, &entry).map_err(archive_error)?;
-            products.push(ResidentProduct { entry, bytes });
+            let product_lease = output.split(cost);
+            products.push(ResidentProduct {
+                entry,
+                bytes: SharedProductBytes::new(bytes, product_lease),
+            });
         }
+        debug_assert_eq!(output.bytes, 0);
         Ok(ResidentSegment {
             products: products.into_boxed_slice(),
-            _output: output,
+            total_bytes: output_bytes,
         })
     }
 }
@@ -835,12 +969,13 @@ impl SegmentedArchive {
         self.0.storage().resident.contains_key(&id)
     }
 
-    /// Copies one verified product and touches its pack for the next residency sweep.
-    pub fn read_product(
+    /// Returns budget-owned shared bytes for one verified product without copying its payload,
+    /// touching its pack for the next residency sweep.
+    pub fn read_product_shared(
         &self,
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
-    ) -> Result<Option<Vec<u8>>, SegmentError> {
+    ) -> Result<Option<SharedProductBytes>, SegmentError> {
         let Some(product) = self.manifest().index().get(&reference) else {
             return Ok(None);
         };
@@ -867,6 +1002,16 @@ impl SegmentedArchive {
             });
         }
         Ok(Some(product.bytes.clone()))
+    }
+
+    /// Copies one verified product and touches its pack for the next residency sweep.
+    pub fn read_product(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<Option<Vec<u8>>, SegmentError> {
+        self.read_product_shared(reference, expected)
+            .map(|shared| shared.map(|bytes| bytes.as_slice().to_vec()))
     }
 }
 

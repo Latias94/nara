@@ -156,6 +156,7 @@ impl Plugin for AudioPlugin {
                 advance_realtime_clock,
                 update_realtime_players.in_set(AudioSpatialSet),
                 update_realtime_streams,
+                crate::clip::sync_audio_clip_memory_ledger,
             )
                 .chain(),
         )?;

@@ -631,13 +631,14 @@ pub fn plan_mip_base(
     // Walk finer from `clamped` toward `0` to find the coarsest block-aligned mip level.
     let mut candidate = clamped;
     loop {
-        if let Some(mip_ext) = extent.mip_extent(candidate) {
-            if mip_ext.width.is_multiple_of(bw) && mip_ext.height.is_multiple_of(bw) {
-                return MipBasePlan::NativeBase {
-                    base_mip: candidate,
-                    physical_extent: mip_ext,
-                };
-            }
+        if let Some(mip_ext) = extent.mip_extent(candidate)
+            && mip_ext.width.is_multiple_of(bw)
+            && mip_ext.height.is_multiple_of(bw)
+        {
+            return MipBasePlan::NativeBase {
+                base_mip: candidate,
+                physical_extent: mip_ext,
+            };
         }
         if candidate == 0 {
             break;
