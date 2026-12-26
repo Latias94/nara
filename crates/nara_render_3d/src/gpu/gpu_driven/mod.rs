@@ -218,28 +218,35 @@ impl TemporalHistory {
 
 #[derive(Default)]
 struct LodHistoryState {
-    published: Option<(HistoryKey, u64)>,
-    pending: Option<(RenderPresentationStamp, HistoryKey, u64)>,
+    published: Option<(HistoryKey, u64, u64)>,
+    pending: Option<(RenderPresentationStamp, HistoryKey, u64, u64)>,
 }
 
 impl LodHistoryState {
-    fn is_valid(&self, key: HistoryKey, layout_signature: u64) -> bool {
-        self.published == Some((key, layout_signature))
+    fn is_valid(&self, key: HistoryKey, layout_signature: u64, buffer_generation: u64) -> bool {
+        self.published == Some((key, layout_signature, buffer_generation))
     }
 
     fn publish(&mut self, stamp: RenderPresentationStamp) {
         self.published = self
             .pending
             .take()
-            .filter(|(recorded, _, _)| *recorded == stamp)
-            .map(|(_, key, layout)| (key, layout));
+            .filter(|(recorded, _, _, _)| *recorded == stamp)
+            .map(|(_, key, layout, buffer_generation)| (key, layout, buffer_generation));
     }
 
     fn discard(&mut self, stamp: RenderPresentationStamp) {
-        if self.pending.is_some_and(|(pending, _, _)| pending == stamp) {
+        if self
+            .pending
+            .is_some_and(|(pending, _, _, _)| pending == stamp)
+        {
             self.pending = None;
         }
         // A submitted-but-unpresented pass may have already mutated the GPU buffer.
+        self.published = None;
+    }
+
+    fn invalidate_buffer(&mut self) {
         self.published = None;
     }
 
@@ -608,10 +615,18 @@ impl GpuDriven {
             slot_stride,
             argument_count,
         )?;
+        let buffer_generation = buffers.lod_history_generation;
+        if history_reset {
+            // Reallocation replaces the GPU buffer with zero-initialized memory immediately,
+            // so even if this frame aborts before submission the previous published history is gone.
+            entry.lod_history.invalidate_buffer();
+        }
         let lod_history_valid = !history_reset
             && !reset_geometry
             && previous_clip.is_some()
-            && entry.lod_history.is_valid(key, layout_signature);
+            && entry
+                .lod_history
+                .is_valid(key, layout_signature, buffer_generation);
         buffers.upload(
             context,
             &self.scratch,
@@ -633,7 +648,7 @@ impl GpuDriven {
         entry.slot_stride = slot_stride;
         entry.argument_count = argument_count;
         entry.history.pending = Some((stamp, History { key, clip, basis }));
-        entry.lod_history.pending = Some((stamp, key, layout_signature));
+        entry.lod_history.pending = Some((stamp, key, layout_signature, buffer_generation));
         if let Some((_, stats)) = &mut entry.recorded {
             stats.hiz_pass1_active = previous_clip.is_some();
         }
@@ -1109,28 +1124,39 @@ fn fill_views(
             });
         let bounds_base = id.instance_base;
         let lod_group_plus_one = if lod_count > 1 { id.argument + 1 } else { 0 };
-        (
-            draw.entity,
-            bounds_base,
-            instances.len(),
-            lod_count,
-            draw.multi.map(|m| m.history),
-            lod_layout_generation,
-            lod_hysteresis.to_bits(),
-            lod_transition_width.to_bits(),
-            transitions.map(|t| t.map(f32::to_bits)),
-        )
-            .hash(&mut layout_hasher);
-        if let Some(&first_slot) = instances.first() {
-            if scene
-                .instances
-                .dense_run(first_slot, instances)
-                .is_some_and(|run| run.len() == instances.len())
-            {
-                (true, first_slot).hash(&mut layout_hasher);
-            } else {
-                false.hash(&mut layout_hasher);
-                instances.hash(&mut layout_hasher);
+        // Hash only batches that actually consume `lod_history` so unrelated non-LOD
+        // hosts moving or updating skinned palettes never reset stationary LOD hysteresis.
+        if lod_count > 1 && (lod_hysteresis > 0.0 || lod_transition_width > 0.0) {
+            (
+                draw.entity,
+                bounds_base,
+                instances.len(),
+                lod_count,
+                draw.multi.map(|m| m.history),
+                lod_layout_generation,
+                lod_hysteresis.to_bits(),
+                lod_transition_width.to_bits(),
+                transitions.map(|t| t.map(f32::to_bits)),
+            )
+                .hash(&mut layout_hasher);
+            if let Some(&first_slot) = instances.first() {
+                let sequential_ordinals = scene
+                    .instances
+                    .dense_run(first_slot, instances)
+                    .is_some_and(|run| run.len() == instances.len())
+                    || instances.iter().enumerate().all(|(ordinal, &slot)| {
+                        scene.instances.draws[slot as usize].instance_ordinal() == Some(ordinal)
+                    });
+                if sequential_ordinals {
+                    true.hash(&mut layout_hasher);
+                } else {
+                    false.hash(&mut layout_hasher);
+                    for &slot in instances {
+                        scene.instances.draws[slot as usize]
+                            .instance_ordinal()
+                            .hash(&mut layout_hasher);
+                    }
+                }
             }
         }
         debug_assert_eq!(scratch.bounds.len(), bounds_base as usize);

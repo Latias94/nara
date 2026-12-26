@@ -102,11 +102,15 @@ fn tree_foliage_alpha(world_pos: vec3f, uv0: vec2f, uv1: vec2f, base_alpha: f32)
     let uv_micro = tree_noise(floor(uv0 * 88.0) + cluster * 29.0);
     let ign = tree_screen_ign(world_pos);
     let micro = mix(uv_micro, ign, far);
-    let cluster_term = mix(cluster, 0.5, far * 0.42);
+    let cluster_weight = 1.0 - far * 0.42;
     let spread = mix(0.22, 0.62, far);
-    let threshold = clamp(cluster_term + (micro - 0.5) * spread, 0.002, 0.998);
+    // Normalize into [0, 1] without endpoint pileup and keep [lo, hi] strictly inside [0, 1]
+    // so fade reaches 0 continuously as coverage -> 0+ and 1 continuously as coverage -> 1-.
+    let threshold = clamp(0.5 + ((cluster - 0.5) * cluster_weight + (micro - 0.5) * spread) / (cluster_weight + spread), 0.0, 1.0);
     let feather = mix(0.08, 0.14, far);
-    let fade = smoothstep(threshold - feather, threshold + feather, coverage);
+    let lo = threshold * (1.0 - feather);
+    let hi = lo + feather;
+    let fade = smoothstep(lo, hi, coverage);
     return shape_alpha * fade;
 }
 

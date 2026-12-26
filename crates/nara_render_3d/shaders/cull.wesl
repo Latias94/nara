@@ -132,6 +132,7 @@ fn meets_transition_hysteresis(
     prev_ge: bool,
     has_prev: bool,
     margin: f32,
+    is_ortho: bool,
 ) -> bool {
     if !has_prev || margin <= 0.0 {
         return meets_transition(distance_to_camera, footprint, transition);
@@ -139,6 +140,11 @@ fn meets_transition_hysteresis(
     let d_thresh = select(transition.x + margin, max(transition.x - margin, 0.0), prev_ge);
     if transition.y >= UNBOUNDED_CUTOFF {
         return distance_to_camera >= d_thresh;
+    }
+    if is_ortho {
+        // Orthographic screen footprint does not vary with distance; apply hysteresis
+        // only to world distance and evaluate the fixed screen-fraction gate directly.
+        return distance_to_camera >= d_thresh && footprint <= transition.y;
     }
     let scale = 1.0 + margin / max(transition.x, 1.0);
     let fp_thresh = select(transition.y / scale, transition.y * scale, prev_ge);
@@ -245,6 +251,8 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
         let width = max(head.lod_transition_width, 0.0);
         let prev_raw = select(LOD_HISTORY_NONE, lod_history[slot], history_valid);
         let has_prev = prev_raw != LOD_HISTORY_NONE;
+        let row3 = row(params.current_clip, 3u);
+        let is_ortho = dot(row3.xyz, row3.xyz) <= 1e-12;
         if width > 0.0 && head.lod_count > 1u {
             var d_eff = distance_to_camera;
             if has_prev {
@@ -252,8 +260,6 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
                 d_eff = clamp(prev_d, max(distance_to_camera - margin, 0.0), distance_to_camera + margin);
             }
             lod_history[slot] = bitcast<u32>(d_eff);
-            let row3 = row(params.current_clip, 3u);
-            let is_ortho = dot(row3.xyz, row3.xyz) <= 1e-12;
             let c1 = effective_cutoff(distance_to_camera, footprint, proj_scale, head.lod1_transition, is_ortho);
             let has_lod2 = head.lod_count > 2u;
             let c2_raw = select(
@@ -265,34 +271,31 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
             let half_w = width * 0.5;
             if c1 >= UNBOUNDED_CUTOFF * 0.5 {
                 lod_bits = 0u;
-            } else if has_lod2 && c2 <= c1 {
-                let left = min(half_w, c1 * 0.5);
-                let start = c1 - left;
-                let end = c1 + half_w;
-                if start < d_eff && d_eff < end {
-                    lod_bits = encode_transition(0u, 2u, (d_eff - start) / (end - start));
-                } else {
-                    lod_bits = select(0u, 2u, d_eff >= c1) << 8u;
-                }
             } else {
-                let has_finite_c2 = has_lod2 && c2 < UNBOUNDED_CUTOFF * 0.5;
                 let left1 = min(half_w, c1 * 0.5);
-                let right1 = select(half_w, min(half_w, (c2 - c1) * 0.5), has_finite_c2);
                 let start1 = c1 - left1;
-                let end1 = c1 + right1;
-                let left2 = select(0.0, min(half_w, (c2 - c1) * 0.5), has_finite_c2);
-                let start2 = c2 - left2;
-                let end2 = c2 + half_w;
-                if start1 < d_eff && d_eff < end1 {
-                    lod_bits = encode_transition(0u, 1u, (d_eff - start1) / (end1 - start1));
-                } else if has_finite_c2 && start2 < d_eff && d_eff < end2 {
-                    lod_bits = encode_transition(1u, 2u, (d_eff - start2) / (end2 - start2));
-                } else if d_eff < c1 {
-                    lod_bits = 0u;
-                } else if has_finite_c2 && d_eff >= c2 {
-                    lod_bits = 2u << 8u;
+                let end1 = c1 + half_w;
+                let t1 = clamp((d_eff - start1) / max(end1 - start1, 1.0e-6), 0.0, 1.0);
+                let has_finite_c2 = has_lod2 && c2 < UNBOUNDED_CUTOFF * 0.5;
+                var t2 = 0.0;
+                if has_finite_c2 {
+                    let left2 = min(half_w, c2 * 0.5);
+                    let start2 = c2 - left2;
+                    let end2 = c2 + half_w;
+                    t2 = min(t1, clamp((d_eff - start2) / max(end2 - start2, 1.0e-6), 0.0, 1.0));
+                }
+                // Project the continuous 3-LOD partition (1 - t1, t1 - t2, t2) onto its
+                // dominant pair so c2 - c1 -> 0+ converges smoothly to the direct 0 -> 2 fade
+                // without a midpoint LOD1 spike while emitting at most two LODs.
+                let w0 = 1.0 - t1;
+                let w1 = t1 - t2;
+                let w2 = t2;
+                if w1 <= w0 && w1 <= w2 {
+                    lod_bits = encode_transition(0u, 2u, w2 / (w0 + w2));
+                } else if w2 <= w0 {
+                    lod_bits = encode_transition(0u, 1u, w1 / (w0 + w1));
                 } else {
-                    lod_bits = 1u << 8u;
+                    lod_bits = encode_transition(1u, 2u, w2 / (w1 + w2));
                 }
             }
         } else {
@@ -306,6 +309,7 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
                     prev_lod >= 1u,
                     has_prev,
                     margin,
+                    is_ortho,
                 )
             {
                 selected_lod = 1u;
@@ -317,6 +321,7 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
                         prev_lod >= 2u,
                         has_prev,
                         margin,
+                        is_ortho,
                     )
                 {
                     selected_lod = 2u;

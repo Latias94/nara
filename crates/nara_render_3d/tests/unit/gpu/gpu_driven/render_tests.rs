@@ -1822,3 +1822,501 @@ fn multi_mesh_gpu_lod_clamps_overlapping_and_equal_cutoffs_and_respects_zero_wid
     );
     assert_eq!(state.lod_history[0], 1);
 }
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn stationary_lod_multimesh_preserves_hysteresis_when_non_lod_multimesh_moves_and_rebuilds() {
+    let mut probe = Probe::new();
+    let image = image_target(64, 64);
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+
+    // Spawn a moving non-LOD MultiMesh host BEFORE the stationary LOD tree host so they share
+    // the same indirect view while the non-LOD host mutates its host transform & replaces instances.
+    let moving_mesh = geometry::quad(Vec2::splat(0.6)).unwrap();
+    let moving_records = |x_offset: f32| {
+        MultiMesh3dInstances::new(vec![
+            MultiMesh3dInstance {
+                transform: Affine3A::from_translation(Vec3::new(-1.5 + x_offset, 0.0, -4.0)),
+                ..Default::default()
+            },
+            MultiMesh3dInstance {
+                transform: Affine3A::from_translation(Vec3::new(-1.5 + x_offset, 0.8, -4.0)),
+                ..Default::default()
+            },
+        ])
+        .unwrap()
+    };
+    let moving_host = world
+        .spawn((
+            MultiMesh3d::from_mesh(Arc::clone(&moving_mesh), moving_records(0.0)),
+            Transform::from_translation(Vec3::ZERO),
+            unlit(RED),
+        ))
+        .id();
+
+    let tree_mesh = geometry::quad(Vec2::splat(1.4)).unwrap();
+    let mut tree = MultiMesh3d::from_mesh(
+        Arc::clone(&tree_mesh),
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(1.2, 0.0, -6.0)),
+            ..Default::default()
+        }])
+        .unwrap(),
+    );
+    tree.lods = vec![
+        MultiMeshLod3d {
+            mesh: Arc::clone(&tree_mesh).into(),
+            min_distance: 6.0,
+            max_screen_fraction: None,
+        },
+        MultiMeshLod3d {
+            mesh: Arc::clone(&tree_mesh).into(),
+            min_distance: 14.0,
+            max_screen_fraction: None,
+        },
+    ];
+    tree.lod_hysteresis = 0.8;
+    tree.lod_transition_width = 2.0;
+    let tree_host = world.spawn((tree, Transform::IDENTITY, unlit(GREEN))).id();
+
+    let view = spawn_view(&mut world, image);
+    propagate_scene(&mut world);
+
+    // Warm up two frames so the stationary tree's filtered distance locks to ~6.1188m.
+    let expected_d = Vec3::new(1.2, 0.0, -6.0).length();
+    for _ in 0..2 {
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+    }
+    let warm = probe.readback_cull_state(view);
+    assert_eq!(warm.lod_history.len(), 3);
+    assert!((f32::from_bits(warm.lod_history[2]) - expected_d).abs() < 1e-3);
+
+    // Move the non-LOD host Transform AND rebuild its instances every frame (same instance count)
+    // while jittering the tree inside its ±0.8 hysteresis deadband.
+    for (step, jitter_z) in [-6.5_f32, -5.5, -6.4, -5.6].into_iter().enumerate() {
+        world
+            .get_mut::<Transform>(moving_host)
+            .unwrap()
+            .translation
+            .x = (step as f32 + 1.0) * 0.25;
+        world
+            .get_mut::<MultiMesh3d>(moving_host)
+            .unwrap()
+            .instances
+            .replace_all(
+                moving_records((step as f32 + 1.0) * 0.1)
+                    .as_slice()
+                    .to_vec(),
+            )
+            .unwrap();
+        world
+            .get_mut::<MultiMesh3d>(tree_host)
+            .unwrap()
+            .instances
+            .set_transform_if_changed(0, Affine3A::from_translation(Vec3::new(1.2, 0.0, jitter_z)))
+            .unwrap();
+        propagate_scene(&mut world);
+
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+        let state = probe.readback_cull_state(view);
+        let held_d = f32::from_bits(state.lod_history[2]);
+        assert!(
+            (held_d - expected_d).abs() < 1e-3,
+            "step {step} (z={jitter_z}): moving non-LOD host must not reset stationary tree hysteresis (expected {expected_d}, got {held_d})"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn lod_history_buffer_realloc_then_abort_frame_never_reads_zeroed_buffer() {
+    #[derive(nara_ecs::Resource, Default)]
+    struct FailAfterOpaque(bool);
+
+    #[derive(Default)]
+    struct AbortInjector(bool);
+
+    impl RenderFeature3d for AbortInjector {
+        fn descriptor(&self) -> FeatureDescriptor {
+            FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+        }
+
+        fn extract(&mut self, world: &World, _: &[&nara_render_core::RenderFramePacket]) {
+            self.0 = world
+                .get_resource::<FailAfterOpaque>()
+                .is_some_and(|flag| flag.0);
+        }
+
+        fn draw(
+            &mut self,
+            _: &mut wgpu::RenderPass<'_>,
+            _: &mut crate::ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            if self.0 {
+                return Err(WgpuRenderError::InvalidTarget("injected abort after cull"));
+            }
+            Ok(())
+        }
+    }
+
+    let mut probe = Probe::new();
+    probe
+        .renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap()
+        .register_feature(AbortInjector::default());
+
+    let image = image_target(64, 64);
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    world.insert_resource(FailAfterOpaque(false));
+
+    let quad = geometry::quad(Vec2::splat(1.2)).unwrap();
+    let mut multi = MultiMesh3d::from_mesh(
+        Arc::clone(&quad),
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(0.0, 0.0, -6.0)),
+            ..Default::default()
+        }])
+        .unwrap(),
+    );
+    multi.lods = vec![
+        MultiMeshLod3d {
+            mesh: Arc::clone(&quad).into(),
+            min_distance: 6.0,
+            max_screen_fraction: None,
+        },
+        MultiMeshLod3d {
+            mesh: Arc::clone(&quad).into(),
+            min_distance: 14.0,
+            max_screen_fraction: None,
+        },
+    ];
+    multi.lod_hysteresis = 0.8;
+    multi.lod_transition_width = 2.0;
+    world.spawn((multi, unlit(GREEN)));
+    let view = spawn_view(&mut world, image);
+    propagate_scene(&mut world);
+
+    // Frame 1 & 2: warm history at d = 6.0 (initial capacity = 64).
+    for _ in 0..2 {
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+    }
+    let warm = probe.readback_cull_state(view);
+    assert!((f32::from_bits(warm.lod_history[0]) - 6.0).abs() < 1e-3);
+
+    // Frame 3: push instance count above 64 so `CullBuffers::fit` reallocates `lod_history` to
+    // a brand-new zero-initialized buffer, then fail after culling to trigger `abort_frame()`.
+    let filler_instances: Vec<_> = (0..70)
+        .map(|i| MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(
+                -2.0 + (i % 10) as f32 * 0.4,
+                -2.0 + (i / 10) as f32 * 0.4,
+                -12.0,
+            )),
+            ..Default::default()
+        })
+        .collect();
+    let filler = world
+        .spawn((
+            MultiMesh3d::from_mesh(
+                Arc::clone(&quad),
+                MultiMesh3dInstances::new(filler_instances).unwrap(),
+            ),
+            unlit(RED),
+        ))
+        .id();
+    world.insert_resource(FailAfterOpaque(true));
+    propagate_scene(&mut world);
+    {
+        probe.frame += 1;
+        let mut views = ExtractedViews::default();
+        views.push(view);
+        let mut builder = RenderFrameBuilder::new(probe.generation, probe.frame, &views);
+        builder.add_image(image);
+        let result = probe
+            .renderer
+            .render_frame(&world, &builder.build().unwrap(), &[]);
+        assert!(result.is_err(), "injected abort must fail frame recording");
+    }
+
+    // Frame 4: restore the original 1-instance layout and signature.
+    // If stale published history survived realloc+abort, `cull.wesl` would read `0.0` from the
+    // zeroed buffer and clamp `d_eff` to `5.2` (fade 0.1) instead of fresh `6.0` (fade 0.5)!
+    world.despawn(filler);
+    world.insert_resource(FailAfterOpaque(false));
+    propagate_scene(&mut world);
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    let restored = probe.readback_cull_state(view);
+    let d_eff = f32::from_bits(restored.lod_history[0]);
+    let fade_out = f32::from_bits(restored.main_slots[0][2]);
+    assert!(
+        (d_eff - 6.0).abs() < 1e-3,
+        "reallocated zeroed lod_history must not be treated as valid after abort_frame (got d_eff={d_eff})"
+    );
+    assert!(
+        (fade_out - 0.5).abs() < 1e-3,
+        "expected fresh midpoint fade 0.5 after realloc+abort, got {fade_out}"
+    );
+}
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn orthographic_hard_cut_lod_hysteresis_transitions_when_screen_fraction_is_constant() {
+    let mut probe = Probe::new();
+    let image = image_target(64, 64);
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+
+    // Under PROJECTION (ortho height = 6.0), a 0.402x0.402 quad has diameter ~0.5685 and constant
+    // screen footprint ~0.09475 <= 0.10 (> 0.10 / 1.1 = 0.0909). Hysteresis must only gate world
+    // distance, not tighten the constant ortho screen fraction threshold.
+    let small_quad = geometry::quad(Vec2::splat(0.402)).unwrap();
+    let mut multi = MultiMesh3d::from_mesh(
+        Arc::clone(&small_quad),
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(0.0, 0.0, -5.0)),
+            ..Default::default()
+        }])
+        .unwrap(),
+    );
+    multi.lods = vec![MultiMeshLod3d {
+        mesh: Arc::clone(&small_quad).into(),
+        min_distance: 10.0,
+        max_screen_fraction: Some(0.10),
+    }];
+    multi.lod_hysteresis = 1.0;
+    multi.lod_transition_width = 0.0;
+    let entity = world.spawn((multi, unlit(GREEN))).id();
+    let view = spawn_view(&mut world, image);
+    propagate_scene(&mut world);
+
+    let set_z = |world: &mut World, z: f32| {
+        world
+            .get_mut::<MultiMesh3d>(entity)
+            .unwrap()
+            .instances
+            .set_transform_if_changed(0, Affine3A::from_translation(Vec3::new(0.0, 0.0, z)))
+            .unwrap();
+    };
+    let read_lods = |probe: &mut Probe| {
+        let state = probe.readback_cull_state(view);
+        (
+            [
+                state.final_args[0].instance_count,
+                state.final_args[1].instance_count,
+            ],
+            state.lod_history[0],
+        )
+    };
+
+    // d = 5.0 -> LOD0.
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    assert_eq!(read_lods(&mut probe), ([1, 0], 0));
+
+    // d = 10.5 (inside [10.0, 11.0)) -> hysteresis holds LOD0.
+    set_z(&mut world, -10.5);
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    assert_eq!(read_lods(&mut probe), ([1, 0], 0));
+
+    // d = 11.5 (>= 10.0 + 1.0, footprint ~0.09475 <= 0.10) -> transitions cleanly to LOD1!
+    set_z(&mut world, -11.5);
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    assert_eq!(
+        read_lods(&mut probe),
+        ([0, 1], 1),
+        "ortho hard-cut hysteresis must transition to LOD1 past min_distance + hysteresis"
+    );
+
+    // d = 9.5 (inside [9.0, 10.0]) -> hysteresis holds LOD1 on return.
+    set_z(&mut world, -9.5);
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    assert_eq!(read_lods(&mut probe), ([0, 1], 1));
+
+    // d = 8.5 (< 10.0 - 1.0) -> transitions cleanly back to LOD0.
+    set_z(&mut world, -8.5);
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    assert_eq!(read_lods(&mut probe), ([1, 0], 0));
+
+    // Oversized ortho quad (footprint ~0.111 > 0.10) must remain LOD0 even far past min_distance.
+    let large_quad = geometry::quad(Vec2::splat(0.47)).unwrap();
+    let mut large = MultiMesh3d::from_mesh(
+        Arc::clone(&large_quad),
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(0.0, 0.0, -30.0)),
+            ..Default::default()
+        }])
+        .unwrap(),
+    );
+    large.lods = vec![MultiMeshLod3d {
+        mesh: Arc::clone(&large_quad).into(),
+        min_distance: 10.0,
+        max_screen_fraction: Some(0.10),
+    }];
+    large.lod_hysteresis = 1.0;
+    large.lod_transition_width = 0.0;
+    world.entity_mut(entity).insert(large);
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    assert_eq!(read_lods(&mut probe), ([1, 0], 0));
+}
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn multi_mesh_gpu_lod_near_coincident_cutoffs_stay_continuous_without_lod1_spike() {
+    let mut probe = Probe::new();
+    let image = image_target(64, 64);
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+
+    // 1.2x1.2 quad has ortho footprint ~0.283 < 0.5, so max_screen_fraction = Some(0.9) / Some(0.5)
+    // is always satisfied and effective cutoffs equal min_distance exactly (c1 = 6.0, c2 = 6.0 + gap).
+    let quad = geometry::quad(Vec2::splat(1.2)).unwrap();
+    let width = 2.0_f32;
+    let make_multi = |gap: f32, z: f32| {
+        let mut multi = MultiMesh3d::from_mesh(
+            Arc::clone(&quad),
+            MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+                transform: Affine3A::from_translation(Vec3::new(0.0, 0.0, z)),
+                ..Default::default()
+            }])
+            .unwrap(),
+        );
+        multi.lods = vec![
+            MultiMeshLod3d {
+                mesh: Arc::clone(&quad).into(),
+                min_distance: 6.0,
+                max_screen_fraction: Some(0.9),
+            },
+            MultiMeshLod3d {
+                mesh: Arc::clone(&quad).into(),
+                min_distance: 6.0 + gap,
+                max_screen_fraction: Some(0.5),
+            },
+        ];
+        multi.lod_hysteresis = 0.0;
+        multi.lod_transition_width = width;
+        multi
+    };
+
+    let entity = world.spawn((make_multi(0.0, -6.0), unlit(BLUE))).id();
+    let view = spawn_view(&mut world, image);
+    propagate_scene(&mut world);
+
+    let decode_weights = |state: &CullReadback| -> [f32; 3] {
+        let counts = [
+            state.final_args[0].instance_count,
+            state.final_args[1].instance_count,
+            state.final_args[2].instance_count,
+        ];
+        let emitted: u32 = counts.iter().sum();
+        assert!(
+            emitted == 1 || emitted == 2,
+            "expected 1 or 2 emitted LODs, got {counts:?}"
+        );
+        let mut weights = [0.0_f32; 3];
+        for lod in 0..3 {
+            if counts[lod] == 1 {
+                let fade = f32::from_bits(state.main_slots[lod][2]);
+                weights[lod] = if fade == 0.0 {
+                    1.0
+                } else if fade > 0.0 {
+                    1.0 - fade
+                } else {
+                    -fade
+                };
+            }
+        }
+        let sum: f32 = weights.iter().sum();
+        assert!(
+            (sum - 1.0).abs() < 1e-3,
+            "complementary LOD weights must sum to 1.0, got {weights:?}"
+        );
+        weights
+    };
+
+    // 1. Sweep gap = c2 - c1 forward from 0.0 to width and back at d = c1 = 6.0.
+    let gaps = [0.0_f32, 1e-4, 1e-3, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, width];
+    let mut forward = Vec::with_capacity(gaps.len());
+    for &gap in &gaps {
+        world.entity_mut(entity).insert(make_multi(gap, -6.0));
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+        let state = probe.readback_cull_state(view);
+        forward.push((gap, decode_weights(&state)));
+    }
+    let mut backward = Vec::with_capacity(gaps.len());
+    for &gap in gaps.iter().rev() {
+        world.entity_mut(entity).insert(make_multi(gap, -6.0));
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+        let state = probe.readback_cull_state(view);
+        backward.push((gap, decode_weights(&state)));
+    }
+    backward.reverse();
+
+    // Forward and reverse sweeps must match exactly.
+    for ((g_f, w_f), (g_b, w_b)) in forward.iter().zip(&backward) {
+        assert_eq!(g_f, g_b);
+        for lod in 0..3 {
+            assert!(
+                (w_f[lod] - w_b[lod]).abs() < 1e-4,
+                "gap={g_f} forward {w_f:?} != backward {w_b:?}"
+            );
+        }
+    }
+
+    // At gap = 0.0: exact 50/50 LOD0 + LOD2.
+    let w0 = forward[0].1;
+    assert!((w0[0] - 0.5).abs() < 1e-3 && w0[1] == 0.0 && (w0[2] - 0.5).abs() < 1e-3);
+
+    // For small positive epsilons (1e-4, 1e-3, 0.01, 0.05, 0.1): zero LOD1 spike at d = c1
+    // and continuous convergence to (0.5, 0.0, 0.5).
+    for &(gap, w) in &forward[1..=5] {
+        assert_eq!(
+            w[1], 0.0,
+            "near-coincident gap={gap} must not spike LOD1 at d=c1: {w:?}"
+        );
+        let expected_w2 = (0.5 - gap * 0.5) / (1.0 - gap * 0.5);
+        assert!(
+            (w[2] - expected_w2).abs() < 2e-3,
+            "gap={gap}: expected continuous LOD2 weight {expected_w2:.4}, got {w:?}"
+        );
+    }
+    // At gap = width: standard 50/50 LOD0 + LOD1 transition at d = c1.
+    let w_full = forward.last().unwrap().1;
+    assert!((w_full[0] - 0.5).abs() < 1e-3 && (w_full[1] - 0.5).abs() < 1e-3 && w_full[2] == 0.0);
+
+    // 2. Across the full transition band [5.0, 7.01] for eps = 1e-4 and 0.01, LOD1 never spikes.
+    for &(eps, max_lod1) in &[(1e-4_f32, 0.002_f32), (0.01_f32, 0.02_f32)] {
+        world.entity_mut(entity).insert(make_multi(eps, -5.0));
+        for step in 0..=20 {
+            let d = 5.0 + step as f32 * 0.1;
+            world
+                .get_mut::<MultiMesh3d>(entity)
+                .unwrap()
+                .instances
+                .set_transform_if_changed(0, Affine3A::from_translation(Vec3::new(0.0, 0.0, -d)))
+                .unwrap();
+            let output = probe.render(&world, [(image, view)]);
+            probe.finish(output);
+            let w = decode_weights(&probe.readback_cull_state(view));
+            assert!(
+                w[1] <= max_lod1,
+                "eps={eps}, d={d}: LOD1 spiked to {:.4} (limit {max_lod1}): {w:?}",
+                w[1]
+            );
+        }
+    }
+}

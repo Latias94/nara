@@ -269,6 +269,7 @@ pub(super) struct CullBuffers {
     pub(super) flags: wgpu::Buffer,
     pub(super) slots: wgpu::Buffer,
     pub(super) lod_history: wgpu::Buffer,
+    pub(super) lod_history_generation: u64,
     bounds_upload: UploadCache,
     templates_upload: UploadCache,
     params_upload: UploadCache,
@@ -355,6 +356,7 @@ impl CullBuffers {
         if let Some(buffers) = slot {
             if capacity.instances != old.instances {
                 (buffers.bounds, buffers.flags, buffers.lod_history) = instance_buffers(&mut make);
+                buffers.lod_history_generation = buffers.lod_history_generation.wrapping_add(1);
                 buffers.bounds_upload.bytes.clear();
             }
             if capacity.slots != old.slots {
@@ -376,6 +378,7 @@ impl CullBuffers {
                 flags,
                 slots,
                 lod_history,
+                lod_history_generation: 1,
                 templates,
                 arguments,
                 params: make(

@@ -112,37 +112,149 @@ fn lod_history_tracks_layout_publish_discard_abort_and_target_isolation() {
         let entry = driven
             .views
             .prepare((target, id), stamp1, |_| true, CullView::default);
-        entry.lod_history.pending = Some((stamp1, key, sig));
-        assert!(!entry.lod_history.is_valid(key, sig));
+        entry.lod_history.pending = Some((stamp1, key, sig, 1));
+        assert!(!entry.lod_history.is_valid(key, sig, 1));
         driven.publish(&cull_frame(target, id, stamp1), (0, 0));
     }
-    assert!(driven.views[&(target_a, id)].lod_history.is_valid(key, 111));
     assert!(
-        !driven.views[&(target_a, id)].lod_history.is_valid(key, 999),
+        driven.views[&(target_a, id)]
+            .lod_history
+            .is_valid(key, 111, 1)
+    );
+    assert!(
+        !driven.views[&(target_a, id)]
+            .lod_history
+            .is_valid(key, 999, 1),
         "layout signature change must invalidate LOD history"
     );
-    assert!(driven.views[&(target_b, id)].lod_history.is_valid(key, 222));
+    assert!(
+        !driven.views[&(target_a, id)]
+            .lod_history
+            .is_valid(key, 111, 2),
+        "buffer generation change must invalidate LOD history"
+    );
+    assert!(
+        driven.views[&(target_b, id)]
+            .lod_history
+            .is_valid(key, 222, 1)
+    );
 
-    // Aborted frame clears pending without invalidating already-published GPU history.
+    // Aborted frame without reallocation clears pending without invalidating already-published GPU history.
     driven
         .views
         .get_mut(&(target_a, id))
         .unwrap()
         .lod_history
-        .pending = Some((stamp2, key, 111));
+        .pending = Some((stamp2, key, 111, 1));
     driven.abort_frame();
-    assert!(driven.views[&(target_a, id)].lod_history.is_valid(key, 111));
+    assert!(
+        driven.views[&(target_a, id)]
+            .lod_history
+            .is_valid(key, 111, 1)
+    );
 
     // Discarded (submitted-but-unpresented) target conservatively resets published history on that target only.
     driven.discard(&cull_frame(target_a, id, stamp2));
-    assert!(!driven.views[&(target_a, id)].lod_history.is_valid(key, 111));
-    assert!(driven.views[&(target_b, id)].lod_history.is_valid(key, 222));
+    assert!(
+        !driven.views[&(target_a, id)]
+            .lod_history
+            .is_valid(key, 111, 1)
+    );
+    assert!(
+        driven.views[&(target_b, id)]
+            .lod_history
+            .is_valid(key, 222, 1)
+    );
 
     // Explicit reset_history and target retirement isolate target_b cleanly.
     driven.reset_history(target_b, id);
-    assert!(!driven.views[&(target_b, id)].lod_history.is_valid(key, 222));
+    assert!(
+        !driven.views[&(target_b, id)]
+            .lod_history
+            .is_valid(key, 222, 1)
+    );
     assert!(driven.retire_target(target_b, Some(stamp1)));
     assert!(!driven.has_view(target_b, id));
+}
+
+#[test]
+fn lod_history_reallocation_then_abort_frame_invalidates_stale_published_state() {
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let extent = Extent2d {
+        width: 7,
+        height: 9,
+    };
+    let key = HistoryKey {
+        source,
+        camera: Entity::PLACEHOLDER,
+        viewport: ViewportRect::from_extent(extent).unwrap(),
+        extent,
+        multisampled: false,
+    };
+    let stamp1 = RenderPresentationStamp {
+        source_generation: source,
+        frame_index: 1,
+        submission_id: None,
+    };
+    let stamp2 = RenderPresentationStamp {
+        frame_index: 2,
+        ..stamp1
+    };
+    let stamp3 = RenderPresentationStamp {
+        frame_index: 3,
+        ..stamp1
+    };
+    let target = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    let id = RenderViewId::try_acquire().unwrap();
+    let mut driven = GpuDriven::default();
+
+    // Frame 1 publishes valid history backed by buffer generation 1.
+    let entry = driven
+        .views
+        .prepare((target, id), stamp1, |_| true, CullView::default);
+    entry.lod_history.pending = Some((stamp1, key, 111, 1));
+    driven.publish(&cull_frame(target, id, stamp1), (0, 0));
+    assert!(
+        driven.views[&(target, id)]
+            .lod_history
+            .is_valid(key, 111, 1)
+    );
+
+    // Frame 2 reallocates `lod_history` (generation 2, zero-initialized GPU buffer),
+    // invalidates published state, and then hits `abort_frame()` before submission.
+    {
+        let entry = driven.views.get_mut(&(target, id)).unwrap();
+        entry.lod_history.invalidate_buffer();
+        entry.lod_history.pending = Some((stamp2, key, 222, 2));
+    }
+    driven.abort_frame();
+
+    // Frame 3 returns to the old instance count and layout signature (111) on buffer gen 2:
+    // the zero-initialized reallocated buffer must NOT be treated as valid history!
+    assert!(
+        !driven.views[&(target, id)]
+            .lod_history
+            .is_valid(key, 111, 2)
+    );
+    assert!(
+        !driven.views[&(target, id)]
+            .lod_history
+            .is_valid(key, 111, 1)
+    );
+
+    // Once frame 3 completes and publishes on buffer generation 2, history becomes valid again.
+    driven
+        .views
+        .get_mut(&(target, id))
+        .unwrap()
+        .lod_history
+        .pending = Some((stamp3, key, 111, 2));
+    driven.publish(&cull_frame(target, id, stamp3), (0, 0));
+    assert!(
+        driven.views[&(target, id)]
+            .lod_history
+            .is_valid(key, 111, 2)
+    );
 }
 
 fn cull_frame(
