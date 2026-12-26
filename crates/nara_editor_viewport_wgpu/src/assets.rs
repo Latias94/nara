@@ -51,12 +51,9 @@ fn classify_preview_image(path: &str) -> Option<PreviewImageKind> {
         Some(SuffixClassification::Importer {
             importer: IMAGE_IMPORTER,
             primary_kind: Some(NpakEntryKind::Image),
-            suffix,
+            suffix: "png" | "jpg" | "jpeg" | "webp",
             ..
-        }) => match suffix {
-            "png" | "jpg" | "jpeg" | "webp" => Some(PreviewImageKind::Raster),
-            _ => None,
-        },
+        }) => Some(PreviewImageKind::Raster),
         Some(SuffixClassification::UnsupportedDiscovery { suffix: "ktx2" }) => {
             Some(PreviewImageKind::Ktx2)
         }

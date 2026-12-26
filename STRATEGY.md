@@ -20,9 +20,15 @@ same project in a lightweight native editor.
 - **Deliver a lean visual workflow.** Build a standalone Fret and Dockspace editor with live 2D
   and 3D viewports, schema-driven authoring, look-dev overrides, and supervised Play with live
   runtime inspection for external Rust projects.
-- **Keep shipping games small and independent.** Exclude editor tooling, authoring parsers, and
-  development protocols from shipping binaries. Use one lean runner for games and compile the same
-  game profiles cleanly to native desktop and WebGPU browsers.
+- **Keep shipping games small and independent, with tiered platform ceilings.** Exclude editor
+  tooling, authoring parsers, and development protocols from shipping binaries. Share one unified
+  core (ECS, deterministic physics, animation, assets, narrative, saves, Fret UI, and a Tier 0
+  WebGPU Core rendering baseline) across desktop and WebGPU browsers, while **never capping desktop
+  hardware to WebGPU limits**: Tier 1 automatically scales desktop GPU device limits, memory pools,
+  thread pools, and visual quality from host capabilities (constraining budgets only on explicit
+  Web/Wasm profiles), and Tier 2 permits opt-in desktop-only extensions (such as bindless shader
+  resources, hardware ray tracing, or native SDKs) that report clear diagnostics during
+  `nara build export --target web`.
 - **Scale ecosystem through modular seams, not core bloat.** Keep the core VM-free and
   dimension-independent. Support third-party plugins, importers, editor extensions, and optional
   scripting languages through compile-time Rust plugins and capability-scoped runtime schema seams
