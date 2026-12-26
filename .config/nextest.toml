@@ -19,7 +19,7 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 
 # Leave headroom for child process startup and handshake deadlines on Windows.
 [[profile.default.overrides]]
-filter = '(package(nara_project) & test(project_tools::)) | (package(nara_project) & test(external_tools::)) | binary_id(=nara_project::subprocess) | binary_id(=nara_cli::integration)'
+filter = '(package(nara_project) & test(project_tools::)) | (package(nara_project) & test(external_tools::)) | binary_id(=nara_project::subprocess) | binary_id(=nara_cli::integration) | (binary_id(=nara_cook::integration) & test(/^asset_identity::/)) | (binary_id(=nara_editor_core) & test(/^play::process::tests::/))'
 test-group = "subprocess-tools"
 
 # nextest has no ignored() predicate. Match GPU-only modules or test names in mixed modules.
@@ -132,11 +132,13 @@ test-group = "desktop"
 # Keep the fast profile's exclusion in sync with the nested Cargo tests here.
 [[profile.default.overrides]]
 filter = '''
-  (binary_id(=nara_cli::integration) & test(/^(workflow_cli::(dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache|locked_export_requires_a_lockfile_and_only_unlocked_creates_it|web_export_rejects_missing_startup_before_publishing)|replay_cli::(trusted_fixture_verifies_and_reports_a_live_tick_three_divergence|trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host))$/))
+  (binary_id(=nara_cli::integration) & test(/^(cli_json::(shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure|trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json)|mcp_cli::cli_and_mcp_dispatch_ui_preview_and_validate_the_request|workflow_cli::(dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache|locked_export_requires_a_lockfile_and_only_unlocked_creates_it|web_export_rejects_missing_startup_before_publishing)|replay_cli::(trusted_fixture_verifies_and_reports_a_live_tick_three_divergence|trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host))$/))
   | binary_id(=nara_cook::scale_bench)
+  | (binary_id(=nara_cook) & test(=delivery::web::wasm::tests::cargo_profile_override_and_web_optimizer_arguments))
   | (binary_id(=nara_cook::integration) & test(=baozi_delivery::extended::export_loads_advanced_gltf_products_outside_the_project))
   | (binary_id(=nara_project::contracts_anti_rot) & test(/^(fret_contract_and_cookbook_snippets_validate|shader_abi_scaffolds_and_beacon_doc_validate_both_inline_and_cook)$/))
   | (binary_id(=nara_project::integration) & test(/^generated_play::/))
+  | (binary_id(=nara_reflect::integration) & test(=derive_ui::schema_derive_reports_contract_errors))
 '''
 test-group = "heavy-compile"
 slow-timeout = { period = "120s", terminate-after = 5 }
@@ -146,11 +148,13 @@ inherits = "default"
 slow-timeout = { period = "20s", terminate-after = 4 }
 default-filter = '''
   not (
-    (binary_id(=nara_cli::integration) & test(/^(workflow_cli::(dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache|locked_export_requires_a_lockfile_and_only_unlocked_creates_it|web_export_rejects_missing_startup_before_publishing)|replay_cli::(trusted_fixture_verifies_and_reports_a_live_tick_three_divergence|trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host))$/))
+    (binary_id(=nara_cli::integration) & test(/^(cli_json::(shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure|trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json)|mcp_cli::cli_and_mcp_dispatch_ui_preview_and_validate_the_request|workflow_cli::(dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache|locked_export_requires_a_lockfile_and_only_unlocked_creates_it|web_export_rejects_missing_startup_before_publishing)|replay_cli::(trusted_fixture_verifies_and_reports_a_live_tick_three_divergence|trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host))$/))
     | binary_id(=nara_cook::scale_bench)
+    | (binary_id(=nara_cook) & test(=delivery::web::wasm::tests::cargo_profile_override_and_web_optimizer_arguments))
     | (binary_id(=nara_cook::integration) & test(=baozi_delivery::extended::export_loads_advanced_gltf_products_outside_the_project))
     | (binary_id(=nara_project::contracts_anti_rot) & test(/^(fret_contract_and_cookbook_snippets_validate|shader_abi_scaffolds_and_beacon_doc_validate_both_inline_and_cook)$/))
     | (binary_id(=nara_project::integration) & test(/^generated_play::/))
+    | (binary_id(=nara_reflect::integration) & test(=derive_ui::schema_derive_reports_contract_errors))
   )
 '''
 

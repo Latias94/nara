@@ -34,7 +34,6 @@ const MAX_RECEIPT_BYTES: u64 = 256 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub(super) struct CookInputs {
     files: BTreeMap<AssetSourcePath, ObservedFile>,
-    #[serde(default)]
     imports: BTreeMap<AssetId, ObservedImport>,
     incomplete: Option<AssetSourcePath>,
 }
@@ -45,7 +44,6 @@ struct ObservedFile {
     id: AssetId,
     sidecar_hash: String,
     content: Option<FileDigest>,
-    #[serde(default)]
     conflicting_observations: bool,
 }
 
@@ -54,7 +52,6 @@ struct ObservedFile {
 struct ObservedImport {
     entry: AssetSourcePath,
     version: String,
-    #[serde(default)]
     target: String,
     // The value indicates whether this import observed the companion's content.
     companions: BTreeMap<AssetSourcePath, bool>,

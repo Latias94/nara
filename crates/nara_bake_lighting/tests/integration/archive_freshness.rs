@@ -52,14 +52,26 @@ fn archive_verification_requires_the_current_cook_abi_and_schema_catalog() {
     let bytes = fs::read(&path).unwrap();
     let current: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(current["version"], 1);
-    let mut legacy = current.clone();
-    legacy["version"] = 0.into();
-    legacy["cook"]
+    for unsupported in [0_u32, 2_u32] {
+        let mut bad_version = current.clone();
+        bad_version["version"] = unsupported.into();
+        fs::write(&path, serde_json::to_vec(&bad_version).unwrap()).unwrap();
+        assert_stale("unsupported Cook freshness receipt version");
+    }
+    let mut missing_compat = current.clone();
+    missing_compat["cook"]
         .as_object_mut()
         .unwrap()
         .remove("compatibility");
-    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    assert_stale("unsupported Cook freshness receipt version");
+    fs::write(&path, serde_json::to_vec(&missing_compat).unwrap()).unwrap();
+    assert_stale("missing its ABI and Schema fingerprint");
+    let mut missing_imports = current.clone();
+    missing_imports["cook"]["inputs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("imports");
+    fs::write(&path, serde_json::to_vec(&missing_imports).unwrap()).unwrap();
+    assert_stale("invalid Cook freshness receipt");
     let mut old_abi = current;
     old_abi["cook"]["compatibility"]["abi"] = "nara.cook.previous".into();
     fs::write(&path, serde_json::to_vec(&old_abi).unwrap()).unwrap();

@@ -229,6 +229,65 @@ fn v1_snapshot_round_trips_and_validates_restored_state() {
     }
 }
 
+#[test]
+fn incompatible_snapshot_versions_and_layouts_are_rejected_without_mutating_slot() {
+    use nara::save::{MemorySaveBackend, SaveOperationId};
+
+    #[derive(Clone, Debug, Schema)]
+    #[schema(crate = "nara_reflect", id = "tideport.Level1Snapshot", version = 2)]
+    struct RetiredV2Snapshot {
+        sim_seconds: f32,
+    }
+
+    #[derive(Clone, Debug, Schema)]
+    #[schema(crate = "nara_reflect", id = "tideport.Level1Snapshot", version = 1)]
+    struct MismatchedV1Snapshot {
+        sim_seconds: f32,
+    }
+
+    let key = SaveSlotKey::new("level1").unwrap();
+
+    let store_v2 = SaveStore::with_backend(MemorySaveBackend::default());
+    let v2_bytes =
+        SaveStore::<MemorySaveBackend>::encode_snapshot(&RetiredV2Snapshot { sim_seconds: 12.0 })
+            .unwrap();
+    nara::tasks::block_on(store_v2.import_async(&key, None, SaveOperationId(1), v2_bytes.clone()))
+        .unwrap();
+    assert!(matches!(
+        save_state::load_level(&store_v2),
+        Err(SaveError::SchemaVersionMismatch {
+            expected: 1,
+            found: 2,
+            ..
+        })
+    ));
+    assert_eq!(
+        nara::tasks::block_on(store_v2.export_async(&key)).unwrap(),
+        Some(v2_bytes)
+    );
+
+    let store_bad_v1 = SaveStore::with_backend(MemorySaveBackend::default());
+    let bad_v1_bytes = SaveStore::<MemorySaveBackend>::encode_snapshot(&MismatchedV1Snapshot {
+        sim_seconds: 12.0,
+    })
+    .unwrap();
+    nara::tasks::block_on(store_bad_v1.import_async(
+        &key,
+        None,
+        SaveOperationId(2),
+        bad_v1_bytes.clone(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        save_state::load_level(&store_bad_v1),
+        Err(SaveError::SchemaHashMismatch { .. })
+    ));
+    assert_eq!(
+        nara::tasks::block_on(store_bad_v1.export_async(&key)).unwrap(),
+        Some(bad_v1_bytes)
+    );
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn loaded_save_rejects_a_concurrent_write() {
