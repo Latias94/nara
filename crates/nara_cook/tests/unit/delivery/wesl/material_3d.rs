@@ -28,7 +28,7 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
     let importers = default_importers().unwrap();
     let version = importers.get(SHADER_3D_IMPORTER).unwrap().version();
     let (library, bases) = version
-        .strip_prefix("nara.material3d.nm3s.v1-r3.abi1.uniformity1.")
+        .strip_prefix("nara.material3d.nm3s.v1.abi1.uniformity1.")
         .unwrap()
         .split_once('.')
         .unwrap();

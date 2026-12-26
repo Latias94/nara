@@ -28,7 +28,7 @@ use nara_scene::{
 };
 
 // Dependency edges are cached independently of the component schema fingerprint.
-pub(crate) const LINK_VERSION: &str = "links2";
+pub(crate) const LINK_VERSION: &str = "links1";
 
 static LINK_REGISTRY: OnceLock<CookedRegistry> = OnceLock::new();
 

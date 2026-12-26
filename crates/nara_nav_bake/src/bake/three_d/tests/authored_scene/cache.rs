@@ -91,10 +91,10 @@ fn legacy_cache_cannot_bypass_scene_or_prefab_migration() {
     };
     let cache = ImportCache::new(&fixture.0).unwrap();
 
-    // Seed a real v1 cache hit using the geometry that legacy transforms left at identity.
+    // Seed a real v0 cache hit using the geometry that legacy transforms left at identity.
     let mut legacy = ImporterRegistry::default();
     legacy
-        .register_adapter(NAV_MESH_3D_IMPORTER, "nara.nav-mesh-3d.nnav.v1", move |_, ctx| {
+        .register_adapter(NAV_MESH_3D_IMPORTER, "nara.nav-mesh-3d.nnav.v0", move |_, ctx| {
             ctx.dependency_io()
                 .unwrap()
                 .read_path("room.scene.ron", 4096)

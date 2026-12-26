@@ -123,16 +123,16 @@ fn previous_sprite_importer_caches_are_rebuilt_once() {
     let current = default_importers().unwrap();
     assert_eq!(
         current.get(SPRITE_ANIMATION_IMPORTER).unwrap().version(),
-        "nara.sprite-animation.nsan.v3"
+        "nara.sprite-animation.nsan.v1"
     );
     assert_eq!(
         current.get(ASEPRITE_IMPORTER).unwrap().version(),
-        "nara.aseprite.nsan-nuia.v4"
+        "nara.aseprite.nsan-nuia.v1"
     );
     let flipbook = current.clone();
     old.register_path_independent_adapter(
         SPRITE_ANIMATION_IMPORTER,
-        "nara.sprite-animation.nsan.v2",
+        "nara.sprite-animation.nsan.v0",
         move |bytes, ctx| {
             flipbook
                 .get(SPRITE_ANIMATION_IMPORTER)
@@ -143,7 +143,7 @@ fn previous_sprite_importer_caches_are_rebuilt_once() {
     .unwrap();
     old.register_adapter(
         ASEPRITE_IMPORTER,
-        "nara.aseprite.nsan-nuia.v3",
+        "nara.aseprite.nsan-nuia.v0",
         move |bytes, ctx| current.get(ASEPRITE_IMPORTER).unwrap().import(bytes, ctx),
     )
     .unwrap();

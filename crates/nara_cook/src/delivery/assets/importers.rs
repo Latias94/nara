@@ -48,7 +48,7 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         &mut importers,
         MATERIAL_2D_IMPORTER,
         MATERIAL_2D_EXTENSIONS,
-        "nara.material-2d.nsmt.v1-r3",
+        "nara.material-2d.nsmt.v1",
         64 * 1024,
         NpakEntryKind::Material2d,
         |bytes, _| {
@@ -107,7 +107,7 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         &mut importers,
         SPRITE_ANIMATION_IMPORTER,
         SPRITE_ANIMATION_EXTENSIONS,
-        "nara.sprite-animation.nsan.v3",
+        "nara.sprite-animation.nsan.v1",
         MAX_SPRITE_ANIMATION_SOURCE_BYTES,
         NpakEntryKind::SpriteAnimation,
         |bytes, _| {

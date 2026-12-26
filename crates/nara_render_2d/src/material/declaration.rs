@@ -220,7 +220,7 @@ impl Material2dDeclaration {
     /// Bind the observed interface to the exact declaration, including coverage policy.
     pub fn proof_digest(&self, interface: [u8; 32]) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
-        hash.update(b"nara.material-2d.proof.v2");
+        hash.update(b"nara.material-2d.proof.v1");
         hash.update(&self.semantic_digest);
         hash.update(&self.binding_digest);
         hash.update(&interface);
