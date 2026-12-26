@@ -4,7 +4,6 @@ use std::{fs, path::Path};
 
 use nara_asset::{
     AssetProductRef, ImportedBundle, NpakEntryKind,
-    cook::register_hdr_image_importer,
     image::{encode_rgb32f_hdr, encode_rgba32f_exr, f16_to_f32},
     model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes},
 };
@@ -101,7 +100,6 @@ fn write_product(root: &Path, label: &str, id: u8, bytes: &[u8]) {
 
 fn cook_with_hdr(root: &Path) {
     let mut importers = default_importers().unwrap();
-    register_hdr_image_importer(&mut importers).unwrap();
     for (label, kind) in [
         ("mesh", NpakEntryKind::Mesh),
         ("material", NpakEntryKind::Material3d),
