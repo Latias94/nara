@@ -26,7 +26,7 @@ mod request_decode;
 pub mod script_host;
 mod transforms;
 
-pub const RUNTIME_BRIDGE_PROTOCOL_VERSION: u32 = 2;
+pub const RUNTIME_BRIDGE_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BULK_TRANSFORMS: u32 = 4_096;
 const MAX_REQUIRED_COMPONENTS: u32 = 64;
 

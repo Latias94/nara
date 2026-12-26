@@ -53,7 +53,7 @@ pub fn explicit_client_runtime_dir(
 }
 
 /// Wire protocol version for Editor Control IPC with unified spatial proposals.
-pub const EDITOR_IPC_PROTOCOL_VERSION: u32 = 2;
+pub const EDITOR_IPC_PROTOCOL_VERSION: u32 = 1;
 /// Maximum encoded frame body size, excluding the length prefix.
 pub const MAX_EDITOR_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum UTF-8 byte length of the live snapshot before escaping it into a reply frame.
@@ -292,7 +292,7 @@ impl SubmitProposalWire {
     /// their supplied order. RON strings are hashed as sent. Both signs of zero hash identically.
     #[must_use]
     pub fn canonical_digest(&self) -> String {
-        let mut payload = ProposalPayload(b"nara.editor-ipc.proposal.v2\0".to_vec());
+        let mut payload = ProposalPayload(b"nara.editor-ipc.proposal.v1\0".to_vec());
         payload
             .0
             .extend_from_slice(self.document_id.as_uuid().as_bytes());
@@ -699,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn transform_proposal_uses_the_v2_wire_tag_and_trs_fields() {
+    fn transform_proposal_uses_the_v1_wire_tag_and_trs_fields() {
         let proposal = proposal();
         let target = entity(1);
         let mut value = serde_json::to_value(&proposal.ops[1]).unwrap();
@@ -853,7 +853,7 @@ mod tests {
         let digest = original.canonical_digest();
         assert_eq!(
             digest,
-            "d8e8846ff2a90dcb24dbef822f69196c55d8ee916a57a9ffdfcf0feda8bcfbc0"
+            "95964bed09cb93ef369462d95b7c7148a43e22489f4f5b1fd2e0dd22c17291fc"
         );
         let mut reordered: SubmitProposalWire =
             serde_json::from_str(&round_trip(&original)).unwrap();

@@ -235,7 +235,7 @@ fn translation_origin_follows_live_ancestry_and_preserves_runtime_guards() {
 
 #[cfg(feature = "postcard")]
 #[test]
-fn translation_v5_appends_parent_after_origin_and_field_version() {
+fn translation_v1_appends_parent_after_origin_and_field_version() {
     use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard};
     let mut fixture = Fixture::new(Default::default());
     let request = LiveBridgeRequest::ReadField {
@@ -247,8 +247,8 @@ fn translation_v5_appends_parent_after_origin_and_field_version() {
     let world = fixture.app.world_mut().unwrap();
     let stamp = fixture.stamp;
     let value = ComponentValue::f64(1.).unwrap();
-    let v3 = encode_postcard(&(1u8, stamp, &value, 0u64)).unwrap();
-    assert!(decode_postcard_prefix::<LiveBridgeResponse>(&v3).is_err());
+    let without_origin = encode_postcard(&(1u8, stamp, &value, 0u64)).unwrap();
+    assert!(decode_postcard_prefix::<LiveBridgeResponse>(&without_origin).is_err());
     for translation_origin in [None, Some([2048., 32., -1.])] {
         if let Some(offset) = translation_origin {
             world.insert_resource(crate::WorldOriginOffset3d {
@@ -259,7 +259,7 @@ fn translation_v5_appends_parent_after_origin_and_field_version() {
         let response =
             execute_live_bridge_postcard(world, stamp, &encode_postcard(&request).unwrap())
                 .unwrap();
-        let mut expected = v3.clone();
+        let mut expected = without_origin.clone();
         expected.extend(encode_postcard(&translation_origin).unwrap());
         assert!(decode_postcard_prefix::<LiveBridgeResponse>(&expected).is_err());
         let spatial_parent = Some(SpatialParent::Root);
@@ -309,7 +309,7 @@ fn discovers_grants_actions_caps_and_the_current_stamp_on_json() {
     let LiveBridgeResponse::Capabilities(capabilities) = decode_json(&reply).unwrap() else {
         panic!("expected capabilities");
     };
-    assert_eq!(LIVE_BRIDGE_PROTOCOL_VERSION, 5);
+    assert_eq!(LIVE_BRIDGE_PROTOCOL_VERSION, 1);
     assert_eq!(capabilities.protocol_version, LIVE_BRIDGE_PROTOCOL_VERSION);
     assert!(capabilities.supports_field_versions);
     assert!(capabilities.supports_atomic_multi_field_write);

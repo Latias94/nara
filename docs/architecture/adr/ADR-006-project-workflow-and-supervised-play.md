@@ -86,7 +86,7 @@ cache so host and WebGPU products use distinct target keys where required.
   Shutdown at the runtime boundary. Step advances one fixed tick while paused. `TOPIC_TELEMETRY`
   (`nara.telemetry`) reports frame timing and ticks periodically and on steps. Both use compact
   binary payloads. `SupervisedPlayHooks` can dispatch `TOPIC_BRIDGE` (`nara.bridge`) and
-  `<plugin.topic>` frames. Runtime grants govern the [live bridge v5](ADR-009-modular-plugins-and-runtime-seams.md#runtime-batch-v2-and-live-bridge-v5).
+  `<plugin.topic>` frames. Runtime grants govern the [live bridge v1](ADR-009-modular-plugins-and-runtime-seams.md#runtime-batch-v1-and-live-bridge-v1).
 - The game exits on disconnect. Process containment enforces Stop if graceful retirement fails.
   Child `stdout` and `stderr` remain independent console streams. Keep `NDC1` strictly 1:1 between
   a supervised Play child and its owning supervisor. External tooling such as `nara mcp serve`

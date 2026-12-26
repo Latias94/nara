@@ -694,9 +694,9 @@ mod tests {
     }
 
     #[test]
-    fn packed_writes_interoperate_with_live_v5_and_batch_v2_row_order() {
-        assert_eq!(RUNTIME_BRIDGE_PROTOCOL_VERSION, 2);
-        assert_eq!(PLAY_BRIDGE_PROTOCOL_VERSION, 5);
+    fn packed_writes_interoperate_with_live_v1_and_batch_v1_row_order() {
+        assert_eq!(RUNTIME_BRIDGE_PROTOCOL_VERSION, 1);
+        assert_eq!(PLAY_BRIDGE_PROTOCOL_VERSION, 1);
         let targets = vec![target(2), target(1)];
         let trs = vec![
             1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0, -2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0, 1.0, 0.0, 0.0,

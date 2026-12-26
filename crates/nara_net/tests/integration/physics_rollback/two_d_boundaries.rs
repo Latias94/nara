@@ -440,7 +440,7 @@ fn an_uninstalled_physics_dimension_contributes_no_digest_bytes() {
     app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
     let runner = RollbackWorldRunner::new(app).unwrap();
     let physics = runner.app().world().resource::<PhysicsWorld2d>();
-    let mut expected = CanonicalDigest::new("nara.net.rollback.v2");
+    let mut expected = CanonicalDigest::new("nara.net.rollback.v1");
     expected.push_u64(0);
     for duration in [Duration::ZERO, Duration::ZERO, FixedTime::DEFAULT_TIMESTEP] {
         expected.push_u64(duration.as_secs());

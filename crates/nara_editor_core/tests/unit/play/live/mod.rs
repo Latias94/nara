@@ -538,8 +538,8 @@ fn capability_discovery_binds_a_distinct_entry_asset_and_never_rebinds() {
     baseline.bind_main_scene(&capabilities);
     assert_eq!(baseline.provenance(sample.field.target.entity), None);
     capabilities.main_scene.as_mut().unwrap().asset = asset;
-    for prior in [2, 3, 4] {
-        capabilities.protocol_version = prior;
+    for unsupported in [0, 2, 3] {
+        capabilities.protocol_version = unsupported;
         baseline.bind_main_scene(&capabilities);
         assert_eq!(baseline.provenance(sample.field.target.entity), None);
     }

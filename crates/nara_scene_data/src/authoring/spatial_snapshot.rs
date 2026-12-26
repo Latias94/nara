@@ -15,7 +15,7 @@ use super::{
 };
 use crate::spatial::{GlobalRenderOrder2d, RenderOrder2d, Transform};
 
-pub const AUTHORING_SPATIAL_SNAPSHOT_VERSION: u32 = 2;
+pub const AUTHORING_SPATIAL_SNAPSHOT_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuthoringSpatialSnapshot {

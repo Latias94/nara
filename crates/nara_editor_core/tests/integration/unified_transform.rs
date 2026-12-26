@@ -77,7 +77,7 @@ fn all_presets_use_one_transform_schema_and_independent_painter_order() {
             EditorCommand::create_preset(id(1), "New entity", preset, center, focus).unwrap();
         assert!(session.apply(command).unwrap());
         let snapshot = session.authoring_snapshot();
-        assert_eq!(snapshot.snapshot_version, 2);
+        assert_eq!(snapshot.snapshot_version, 1);
         let entity = snapshot.entity(id(1)).unwrap();
         let expected = Transform::from_translation(if preset.is_spatial() {
             focus
@@ -272,7 +272,7 @@ fn failed_reparents_roll_back_the_entire_batch_and_publish_no_history() {
 }
 
 #[test]
-fn v2_snapshots_keep_shear_and_invalidate_ancestor_pose_order_and_relation_reads() {
+fn v1_snapshots_keep_shear_and_invalidate_ancestor_pose_order_and_relation_reads() {
     let parent = Transform {
         translation: Vec3::new(3.0, -4.0, 8.0),
         rotation: Quat::from_rotation_y(0.4),
@@ -300,7 +300,7 @@ fn v2_snapshots_keep_shear_and_invalidate_ancestor_pose_order_and_relation_reads
     let alternate_relay = row(4, Some(1), None);
     let mut session = session([root, relay, child, alternate_relay]);
     let original = session.authoring_snapshot();
-    assert_eq!(original.snapshot_version, 2);
+    assert_eq!(original.snapshot_version, 1);
     let expected = parent.affine() * local.affine();
     assert!(Transform::try_from_affine(expected).is_none());
     assert_affine(

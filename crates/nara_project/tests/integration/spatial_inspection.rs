@@ -218,7 +218,7 @@ fn digest_and_query_share_document_revisions_and_prefab_reads() {
         assert_eq!(&row.spatial, expected);
     }
     let digest = serde_json::to_value(&report).unwrap();
-    assert_eq!(digest["snapshot_version"], 2);
+    assert_eq!(digest["snapshot_version"], 1);
     assert_eq!(digest["coord_system"], "right_handed_y_up");
     assert_eq!(digest["unit_scale_meters"], 1.0);
     let collider = report
