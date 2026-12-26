@@ -9,14 +9,57 @@ pub struct TaskPoolPolicy {
     pub io_threads: usize,
 }
 
+impl TaskPoolPolicy {
+    /// Derives platform-tiered worker counts from `available` hardware threads:
+    /// - Native desktop scales `async_compute` (`(available / 2).clamp(2, 16)`) and `io`
+    ///   (`(available / 4).clamp(2, 8)`) proportionally without exceeding `available`.
+    /// - WebAssembly targets keep single-threaded `1 / 1 / 1` pools.
+    #[must_use]
+    pub const fn for_parallelism(available: usize) -> Self {
+        let available = if available == 0 { 1 } else { available };
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = available;
+            Self {
+                compute_threads: 1,
+                async_compute_threads: 1,
+                io_threads: 1,
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let half = available / 2;
+            let async_compute = if half < 2 {
+                2
+            } else if half > 16 {
+                16
+            } else {
+                half
+            };
+            let quarter = available / 4;
+            let io = if quarter < 2 {
+                2
+            } else if quarter > 8 {
+                8
+            } else {
+                quarter
+            };
+            Self {
+                compute_threads: available,
+                async_compute_threads: if async_compute > available {
+                    available
+                } else {
+                    async_compute
+                },
+                io_threads: if io > available { available } else { io },
+            }
+        }
+    }
+}
+
 impl Default for TaskPoolPolicy {
     fn default() -> Self {
-        let available = bevy_tasks::available_parallelism();
-        Self {
-            compute_threads: available,
-            async_compute_threads: available.min(4),
-            io_threads: available.min(2),
-        }
+        Self::for_parallelism(bevy_tasks::available_parallelism())
     }
 }
 
@@ -93,6 +136,42 @@ pub fn configure_task_pools(policy: TaskPoolPolicy) -> TaskPoolInitReport {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_policy_scales_proportionally_without_tiny_caps() {
+        assert_eq!(
+            TaskPoolPolicy::for_parallelism(1),
+            TaskPoolPolicy {
+                compute_threads: 1,
+                async_compute_threads: 1,
+                io_threads: 1,
+            }
+        );
+        assert_eq!(
+            TaskPoolPolicy::for_parallelism(8),
+            TaskPoolPolicy {
+                compute_threads: 8,
+                async_compute_threads: 4,
+                io_threads: 2,
+            }
+        );
+        assert_eq!(
+            TaskPoolPolicy::for_parallelism(32),
+            TaskPoolPolicy {
+                compute_threads: 32,
+                async_compute_threads: 16,
+                io_threads: 8,
+            }
+        );
+        assert_eq!(
+            TaskPoolPolicy::for_parallelism(64),
+            TaskPoolPolicy {
+                compute_threads: 64,
+                async_compute_threads: 16,
+                io_threads: 8,
+            }
+        );
+    }
 
     #[test]
     fn host_configuration_and_repeat_requests_report_actual_workers() {

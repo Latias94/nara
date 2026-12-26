@@ -26,7 +26,11 @@ pub use queue::{CancellationToken, CompletedTask, ScopedTaskQueue, TaskId, TaskP
 /// Returns the process-wide pool for per-frame parallel ECS and compute workloads.
 #[cfg(any(feature = "tasks", not(target_arch = "wasm32")))]
 pub fn compute_pool() -> &'static ComputeTaskPool {
-    ComputeTaskPool::get_or_init(|| build_pool("Nara Compute", bevy_tasks::available_parallelism()))
+    #[cfg(feature = "tasks")]
+    let threads = TaskPoolPolicy::default().compute_threads;
+    #[cfg(not(feature = "tasks"))]
+    let threads = bevy_tasks::available_parallelism();
+    ComputeTaskPool::get_or_init(|| build_pool("Nara Compute", threads))
 }
 
 /// Returns the process-wide pool for work that may span multiple frames.
@@ -36,7 +40,7 @@ pub fn async_compute_pool() -> &'static AsyncComputeTaskPool {
     AsyncComputeTaskPool::get_or_init(|| {
         build_pool(
             "Nara Async Compute",
-            bevy_tasks::available_parallelism().min(4),
+            TaskPoolPolicy::default().async_compute_threads,
         )
     })
 }
@@ -44,7 +48,7 @@ pub fn async_compute_pool() -> &'static AsyncComputeTaskPool {
 /// Returns the process-wide pool for I/O futures.
 #[cfg(feature = "tasks")]
 pub fn io_pool() -> &'static IoTaskPool {
-    IoTaskPool::get_or_init(|| build_pool("Nara I/O", bevy_tasks::available_parallelism().min(2)))
+    IoTaskPool::get_or_init(|| build_pool("Nara I/O", TaskPoolPolicy::default().io_threads))
 }
 
 #[cfg(any(feature = "tasks", not(target_arch = "wasm32")))]

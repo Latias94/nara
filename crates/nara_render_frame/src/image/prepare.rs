@@ -40,8 +40,33 @@ impl PreparedImageResource {
     }
 
     #[must_use]
+    pub const fn flags(&self) -> crate::image::ImageFlags {
+        self.0.flags()
+    }
+
+    #[must_use]
+    pub const fn mip_level_count(&self) -> u32 {
+        self.0.mip_level_count()
+    }
+
+    #[must_use]
     pub const fn content_hash(&self) -> ImageContentHash {
         self.0.content_hash()
+    }
+
+    #[must_use]
+    pub fn is_streamable(&self) -> bool {
+        self.0.is_streamable()
+    }
+
+    #[must_use]
+    pub fn tail_base_mip(&self) -> u32 {
+        self.0.tail_base_mip()
+    }
+
+    #[must_use]
+    pub fn streamable(&self) -> Option<&crate::image::StreamableImageDescriptor> {
+        self.0.streamable()
     }
 
     #[must_use]

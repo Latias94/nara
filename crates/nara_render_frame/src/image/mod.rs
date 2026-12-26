@@ -16,8 +16,9 @@ pub use nara_asset::image::{ImageLoadError, ImageSourceDirectory, load_image};
 #[cfg(feature = "image-import")]
 pub use nara_asset_formats::image::ImageDecodeError;
 pub use nara_asset_formats::image::{
-    ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat,
-    ImagePixels,
+    ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageContentHash, ImageExtent, ImageFlags,
+    ImageFormat, ImageMipLoadError, ImageMipProvider, ImagePixels, MipBasePlan,
+    StreamableImageDescriptor, plan_mip_base,
 };
 #[cfg(all(feature = "image-runtime", feature = "render-prepare"))]
 pub use prepare::runtime::{

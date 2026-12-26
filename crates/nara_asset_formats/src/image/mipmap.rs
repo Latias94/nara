@@ -43,7 +43,12 @@ impl ImageAsset {
         let cutoff = (1..=u8::MAX)
             .find(|&alpha| f32::from(alpha) / 255.0 >= cutoff)
             .unwrap_or(u8::MAX);
-        let mut pixels = Arc::unwrap_or_clone(image.pixels.packed);
+        let mut pixels = match image.storage {
+            super::ImageStorage::Resident(pixels) => Arc::unwrap_or_clone(pixels.packed),
+            super::ImageStorage::Streamable(_) => {
+                return Err(ImageAssetCreateError::InvalidMipSource);
+            }
+        };
         preserve_alpha_coverage(
             image.extent,
             &mut pixels,

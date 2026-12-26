@@ -32,8 +32,9 @@ pub use source_import::{
 
 #[cfg(feature = "cooked-portable")]
 pub use cooked::{
-    CookedImageError, CookedImageHeader, CookedImageMip, NimgCompression, NimgEncodeOptions,
-    NimgPayloadCodec,
+    CookedImageError, CookedImageHeader, CookedImageLayout, CookedImageMip, CookedImageMipEntry,
+    NIMG_HEADER_BYTES, NIMG_MAX_PREFIX_BYTES, NIMG_MIP_ENTRY_BYTES, NimgCompression,
+    NimgEncodeOptions, NimgPayloadCodec,
 };
 #[cfg(any(feature = "image-import", feature = "heightfield-import"))]
 pub use decode::{ImageDecodeError, ImageEncodeError, encode_rgba8_png};
@@ -508,6 +509,32 @@ impl ImageContentHash {
         self.0
     }
 
+    /// Computes a stable identity for a streamable image from its full NIMG header/directory
+    /// metadata and source product identity (never colliding across identical low-res tails and
+    /// never changing when mips promote or demote).
+    #[must_use]
+    pub fn for_streamable(
+        extent: ImageExtent,
+        format: ImageFormat,
+        color: ImageColorSpace,
+        flags: ImageFlags,
+        mip_level_count: u32,
+        directory_digest: [u8; 32],
+        source_identity: &[u8],
+    ) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"nara.image.streamable.v1\0");
+        hasher.update(&extent.width.to_le_bytes());
+        hasher.update(&extent.height.to_le_bytes());
+        hasher.update(&[format.tag(), color.tag()]);
+        hasher.update(&flags.bits().to_le_bytes());
+        hasher.update(&mip_level_count.to_le_bytes());
+        hasher.update(&directory_digest);
+        hasher.update(&(source_identity.len() as u64).to_le_bytes());
+        hasher.update(source_identity);
+        Self(*hasher.finalize().as_bytes())
+    }
+
     fn compute(
         extent: ImageExtent,
         format: ImageFormat,
@@ -526,6 +553,302 @@ impl ImageContentHash {
         hasher.update(pixels);
         Self(*hasher.finalize().as_bytes())
     }
+}
+
+/// Errors returned while decoding on-demand mip levels for a streamable [`ImageAsset`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ImageMipLoadError {
+    #[error("mip level {level} is out of range for image with {count} levels")]
+    OutOfRange { level: u32, count: u32 },
+    #[error("mip I/O error: {0}")]
+    Io(#[source] std::io::Error),
+    #[error("mip {level} decode error: {message}")]
+    Decode { level: u32, message: String },
+    #[error("mip {level} decoded to {actual} bytes, expected {expected}")]
+    LengthMismatch {
+        level: u32,
+        actual: usize,
+        expected: usize,
+    },
+    #[error(transparent)]
+    InvalidImage(#[from] ImageAssetCreateError),
+}
+
+/// On-demand provider supplying decoded bytes for non-resident high-resolution mip levels.
+pub trait ImageMipProvider: Send + Sync + 'static {
+    /// Decodes and returns tightly packed bytes for mip `level` in the image's [`ImageFormat`].
+    fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError>;
+
+    /// Optional compressed/stored byte size of `level` in the backing archive for budget estimates.
+    fn stored_mip_bytes(&self, _level: u32) -> Option<u64> {
+        None
+    }
+}
+
+/// Describes how a GPU texture's physical base mip and format should be created for a target
+/// `requested_base_mip`, handling block-compressed alignment (`BC4/5/7`, `ETC2`, `ASTC 6x6`),
+/// narrow `1x1`/`2x2` tails, and NPOT extents cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MipBasePlan {
+    /// Upload natively starting at `base_mip` with `physical_extent` (block-aligned if needed).
+    NativeBase {
+        base_mip: u32,
+        physical_extent: ImageExtent,
+    },
+    /// Cannot sub-chain natively at the requested mip; keep full resolution (`base_mip = 0`) pinned.
+    PinnedFullRes,
+    /// Expand block-compressed data to `Rgba8` starting at `base_mip`.
+    ExpandToRgba8 { base_mip: u32 },
+}
+
+/// Plans a WebGPU-valid base mip and physical texture extent for `(extent, format, mip_level_count)`.
+#[must_use]
+pub fn plan_mip_base(
+    extent: ImageExtent,
+    format: ImageFormat,
+    mip_level_count: u32,
+    requested_base_mip: u32,
+    supports_native_format: bool,
+) -> MipBasePlan {
+    if mip_level_count == 0 || extent.width == 0 || extent.height == 0 {
+        return MipBasePlan::PinnedFullRes;
+    }
+    let max_level = mip_level_count - 1;
+    let clamped = requested_base_mip.min(max_level);
+    if format.is_uncompressed() {
+        let physical_extent = extent.mip_extent(clamped).unwrap_or(extent);
+        return MipBasePlan::NativeBase {
+            base_mip: clamped,
+            physical_extent,
+        };
+    }
+    if !supports_native_format {
+        return MipBasePlan::ExpandToRgba8 { base_mip: clamped };
+    }
+    let bw = format.block_width();
+    // WebGPU requires compressed 2D texture base dimensions to be multiples of `block_width`.
+    // Walk finer from `clamped` toward `0` to find the coarsest block-aligned mip level.
+    let mut candidate = clamped;
+    loop {
+        if let Some(mip_ext) = extent.mip_extent(candidate) {
+            if mip_ext.width.is_multiple_of(bw) && mip_ext.height.is_multiple_of(bw) {
+                return MipBasePlan::NativeBase {
+                    base_mip: candidate,
+                    physical_extent: mip_ext,
+                };
+            }
+        }
+        if candidate == 0 {
+            break;
+        }
+        candidate -= 1;
+    }
+    // Even mip 0 is not a multiple of `bw` (e.g., NPOT ASTC 6x6); check if mip 0 itself needs
+    // RGBA8 expansion or can stay pinned full-res with rounded physical copy extent.
+    if clamped == 0 {
+        MipBasePlan::PinnedFullRes
+    } else {
+        MipBasePlan::ExpandToRgba8 { base_mip: clamped }
+    }
+}
+
+/// Metadata, always-resident cold tail bytes, and on-demand mip provider for a streamable image.
+pub struct StreamableImageDescriptor {
+    extent: ImageExtent,
+    format: ImageFormat,
+    color_space: ImageColorSpace,
+    flags: ImageFlags,
+    mip_level_count: u32,
+    tail_base_mip: u32,
+    stable_id: ImageContentHash,
+    tail_pixels: ImagePixels,
+    provider: Arc<dyn ImageMipProvider>,
+}
+
+impl StreamableImageDescriptor {
+    /// Constructs and validates a tail-first streamable image descriptor.
+    ///
+    /// `tail_pixels` must hold tightly packed bytes for mip levels `tail_base_mip..mip_level_count`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        extent: ImageExtent,
+        format: ImageFormat,
+        color_space: ImageColorSpace,
+        flags: ImageFlags,
+        mip_level_count: u32,
+        tail_base_mip: u32,
+        stable_id: ImageContentHash,
+        tail_pixels: Vec<u8>,
+        provider: Arc<dyn ImageMipProvider>,
+    ) -> Result<Self, ImageAssetCreateError> {
+        let _full_len = payload_byte_len(extent, format, color_space, mip_level_count)?;
+        validate_image_flags(format, flags)?;
+        if tail_base_mip >= mip_level_count {
+            return Err(ImageAssetCreateError::InvalidMipCount {
+                extent,
+                count: tail_base_mip + 1,
+            });
+        }
+        let mut expected_tail_len = 0usize;
+        let mut tail_base_len = 0usize;
+        for level in tail_base_mip..mip_level_count {
+            let mip_ext = extent.mip_extent(level).expect("validated mip count");
+            let len = mip_byte_len(mip_ext, format)?;
+            if level == tail_base_mip {
+                tail_base_len = len;
+            }
+            expected_tail_len = expected_tail_len
+                .checked_add(len)
+                .ok_or(ImageAssetCreateError::ByteLengthOverflow { extent })?;
+        }
+        if tail_pixels.len() != expected_tail_len {
+            return Err(ImageAssetCreateError::PixelLengthMismatch {
+                extent: extent.mip_extent(tail_base_mip).unwrap_or(extent),
+                expected: expected_tail_len,
+                actual: tail_pixels.len(),
+            });
+        }
+        if format.is_hdr() {
+            validate_hdr_pixels(&tail_pixels)?;
+        }
+        Ok(Self {
+            extent,
+            format,
+            color_space,
+            flags,
+            mip_level_count,
+            tail_base_mip,
+            stable_id,
+            tail_pixels: ImagePixels {
+                packed: Arc::new(tail_pixels),
+                base_len: tail_base_len,
+            },
+            provider,
+        })
+    }
+
+    #[must_use]
+    pub const fn extent(&self) -> ImageExtent {
+        self.extent
+    }
+
+    #[must_use]
+    pub const fn format(&self) -> ImageFormat {
+        self.format
+    }
+
+    #[must_use]
+    pub const fn color_space(&self) -> ImageColorSpace {
+        self.color_space
+    }
+
+    #[must_use]
+    pub const fn flags(&self) -> ImageFlags {
+        self.flags
+    }
+
+    #[must_use]
+    pub const fn mip_level_count(&self) -> u32 {
+        self.mip_level_count
+    }
+
+    #[must_use]
+    pub const fn tail_base_mip(&self) -> u32 {
+        self.tail_base_mip
+    }
+
+    #[must_use]
+    pub const fn stable_id(&self) -> ImageContentHash {
+        self.stable_id
+    }
+
+    #[must_use]
+    pub fn tail_pixels(&self) -> &ImagePixels {
+        &self.tail_pixels
+    }
+
+    #[must_use]
+    pub fn tail_packed_bytes(&self) -> &[u8] {
+        self.tail_pixels.packed.as_slice()
+    }
+
+    #[must_use]
+    pub fn provider(&self) -> &Arc<dyn ImageMipProvider> {
+        &self.provider
+    }
+
+    /// Returns tightly packed bytes for `level` (zero-I/O copy from resident tail when
+    /// `level >= tail_base_mip`, otherwise decodes on demand via `provider`).
+    pub fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+        if level >= self.mip_level_count {
+            return Err(ImageMipLoadError::OutOfRange {
+                level,
+                count: self.mip_level_count,
+            });
+        }
+        if level >= self.tail_base_mip {
+            let mut offset = 0usize;
+            for l in self.tail_base_mip..level {
+                let ext = self.extent.mip_extent(l).expect("validated mip count");
+                offset += mip_byte_len(ext, self.format)?;
+            }
+            let ext = self.extent.mip_extent(level).expect("validated mip count");
+            let len = mip_byte_len(ext, self.format)?;
+            return Ok(self.tail_pixels.packed[offset..offset + len].to_vec());
+        }
+        let ext = self.extent.mip_extent(level).expect("validated mip count");
+        let expected = mip_byte_len(ext, self.format)?;
+        let bytes = self.provider.load_mip(level)?;
+        if bytes.len() != expected {
+            return Err(ImageMipLoadError::LengthMismatch {
+                level,
+                actual: bytes.len(),
+                expected,
+            });
+        }
+        if self.format.is_hdr() {
+            validate_hdr_pixels(&bytes)?;
+        }
+        Ok(bytes)
+    }
+}
+
+impl fmt::Debug for StreamableImageDescriptor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StreamableImageDescriptor")
+            .field("extent", &self.extent)
+            .field("format", &self.format)
+            .field("color_space", &self.color_space)
+            .field("flags", &self.flags)
+            .field("mip_level_count", &self.mip_level_count)
+            .field("tail_base_mip", &self.tail_base_mip)
+            .field("stable_id", &self.stable_id)
+            .field("tail_bytes", &self.tail_pixels.packed.len())
+            .finish()
+    }
+}
+
+impl PartialEq for StreamableImageDescriptor {
+    fn eq(&self, other: &Self) -> bool {
+        self.extent == other.extent
+            && self.format == other.format
+            && self.color_space == other.color_space
+            && self.flags == other.flags
+            && self.mip_level_count == other.mip_level_count
+            && self.tail_base_mip == other.tail_base_mip
+            && self.stable_id == other.stable_id
+            && self.tail_pixels == other.tail_pixels
+    }
+}
+
+impl Eq for StreamableImageDescriptor {}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ImageStorage {
+    Resident(ImagePixels),
+    Streamable(Arc<StreamableImageDescriptor>),
 }
 
 /// Shared immutable bytes for the base mip level.
@@ -557,7 +880,7 @@ pub struct ImageAsset {
     flags: ImageFlags,
     mip_level_count: u32,
     content_hash: ImageContentHash,
-    pixels: ImagePixels,
+    storage: ImageStorage,
 }
 
 impl ImageAsset {
@@ -587,6 +910,28 @@ impl ImageAsset {
             mip_level_count,
             pixels,
         )
+    }
+
+    /// Wraps a validated tail-first [`StreamableImageDescriptor`] without forcing full mip-0 CPU
+    /// decode. Logical `extent()` and `mip_level_count()` reflect the full image while CPU RAM
+    /// retains only `tail_base_mip..mip_level_count`.
+    #[must_use]
+    pub fn from_streamable(descriptor: StreamableImageDescriptor) -> Self {
+        let extent = descriptor.extent;
+        let format = descriptor.format;
+        let color_space = descriptor.color_space;
+        let flags = descriptor.flags;
+        let mip_level_count = descriptor.mip_level_count;
+        let content_hash = descriptor.stable_id;
+        Self {
+            extent,
+            format,
+            color_space,
+            flags,
+            mip_level_count,
+            content_hash,
+            storage: ImageStorage::Streamable(Arc::new(descriptor)),
+        }
     }
 
     fn with_mips_and_flags(
@@ -623,10 +968,10 @@ impl ImageAsset {
                 mip_level_count,
                 &pixels,
             ),
-            pixels: ImagePixels {
+            storage: ImageStorage::Resident(ImagePixels {
                 packed: Arc::new(pixels),
                 base_len: mip_byte_len(extent, format)?,
-            },
+            }),
         })
     }
 
@@ -650,19 +995,72 @@ impl ImageAsset {
         self.flags
     }
 
+    /// Returns `true` when this image holds only a low-res CPU tail and streams higher mips on
+    /// demand from an [`ImageMipProvider`].
+    #[must_use]
+    pub fn is_streamable(&self) -> bool {
+        matches!(self.storage, ImageStorage::Streamable(_))
+    }
+
+    /// First mip level currently resident in CPU memory (`0` for fully resident images).
+    #[must_use]
+    pub fn tail_base_mip(&self) -> u32 {
+        match &self.storage {
+            ImageStorage::Resident(_) => 0,
+            ImageStorage::Streamable(desc) => desc.tail_base_mip,
+        }
+    }
+
+    /// Returns the underlying [`StreamableImageDescriptor`] when this image is streamable.
+    #[must_use]
+    pub fn streamable(&self) -> Option<&StreamableImageDescriptor> {
+        match &self.storage {
+            ImageStorage::Resident(_) => None,
+            ImageStorage::Streamable(desc) => Some(desc),
+        }
+    }
+
     /// Replaces the flags after validating that they are supported by this image format.
     pub fn try_with_flags(mut self, flags: ImageFlags) -> Result<Self, ImageAssetCreateError> {
         validate_image_flags(self.format, flags)?;
         if self.flags != flags {
             self.flags = flags;
-            self.content_hash = ImageContentHash::compute(
-                self.extent,
-                self.format,
-                self.color_space,
-                flags,
-                self.mip_level_count,
-                &self.pixels.packed,
-            );
+            match &mut self.storage {
+                ImageStorage::Resident(pixels) => {
+                    self.content_hash = ImageContentHash::compute(
+                        self.extent,
+                        self.format,
+                        self.color_space,
+                        flags,
+                        self.mip_level_count,
+                        &pixels.packed,
+                    );
+                }
+                ImageStorage::Streamable(desc) => {
+                    let next_hash = ImageContentHash::for_streamable(
+                        self.extent,
+                        self.format,
+                        self.color_space,
+                        flags,
+                        self.mip_level_count,
+                        desc.stable_id.as_bytes(),
+                        b"flags-override",
+                    );
+                    let updated = StreamableImageDescriptor {
+                        extent: desc.extent,
+                        format: desc.format,
+                        color_space: desc.color_space,
+                        flags,
+                        mip_level_count: desc.mip_level_count,
+                        tail_base_mip: desc.tail_base_mip,
+                        stable_id: next_hash,
+                        tail_pixels: desc.tail_pixels.clone(),
+                        provider: Arc::clone(&desc.provider),
+                    };
+                    self.content_hash = next_hash;
+                    *desc = Arc::new(updated);
+                }
+            }
         }
         Ok(self)
     }
@@ -690,26 +1088,109 @@ impl ImageAsset {
         self.mip_level_count
     }
 
-    pub fn mips(&self) -> impl ExactSizeIterator<Item = ImageMip<'_>> {
-        let mut remaining = self.pixels.packed.as_slice();
-        (0..self.mip_level_count).map(move |level| {
+    /// Iterates every mip level currently resident in CPU memory alongside its mip level index
+    /// (`0..mip_level_count` for resident images; `tail_base_mip..mip_level_count` for streamable).
+    pub fn resident_mips(&self) -> impl ExactSizeIterator<Item = (u32, ImageMip<'_>)> {
+        let (start_level, mut remaining) = match &self.storage {
+            ImageStorage::Resident(pixels) => (0u32, pixels.packed.as_slice()),
+            ImageStorage::Streamable(desc) => {
+                (desc.tail_base_mip, desc.tail_pixels.packed.as_slice())
+            }
+        };
+        (start_level..self.mip_level_count).map(move |level| {
             let extent = self.extent.mip_extent(level).expect("validated mip count");
             let len = mip_byte_len(extent, self.format).expect("validated mip length");
             let (bytes, next) = remaining.split_at(len);
             remaining = next;
-            ImageMip { extent, bytes }
+            (level, ImageMip { extent, bytes })
         })
     }
 
-    /// Returns the tightly packed base level. Compressed images retain their encoded blocks.
+    /// Iterates resident mip levels (`0..mip_level_count` for fully resident images, or
+    /// `tail_base_mip..mip_level_count` for streamable images).
+    pub fn mips(&self) -> impl ExactSizeIterator<Item = ImageMip<'_>> {
+        self.resident_mips().map(|(_, mip)| mip)
+    }
+
+    /// Returns the tightly packed mip-0 bytes ONLY when mip 0 is resident in CPU memory.
+    #[must_use]
+    pub fn try_resident_base_pixels(&self) -> Option<&[u8]> {
+        match &self.storage {
+            ImageStorage::Resident(pixels) => Some(pixels.as_slice()),
+            ImageStorage::Streamable(desc) if desc.tail_base_mip == 0 => {
+                Some(desc.tail_pixels.as_slice())
+            }
+            ImageStorage::Streamable(_) => None,
+        }
+    }
+
+    /// Returns the tightly packed resident base level (mip 0 for resident images, or
+    /// `tail_base_mip` for streamable images). Compressed images retain their encoded blocks.
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
-        self.pixels.as_slice()
+        match &self.storage {
+            ImageStorage::Resident(pixels) => pixels.as_slice(),
+            ImageStorage::Streamable(desc) => desc.tail_pixels.as_slice(),
+        }
     }
 
     #[must_use]
     pub fn shared_pixels(&self) -> ImagePixels {
-        self.pixels.clone()
+        match &self.storage {
+            ImageStorage::Resident(pixels) => pixels.clone(),
+            ImageStorage::Streamable(desc) => desc.tail_pixels.clone(),
+        }
+    }
+
+    /// Returns tightly packed bytes for any mip level, decoding on demand when streamable.
+    pub fn decode_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+        if level >= self.mip_level_count {
+            return Err(ImageMipLoadError::OutOfRange {
+                level,
+                count: self.mip_level_count,
+            });
+        }
+        match &self.storage {
+            ImageStorage::Resident(_) => {
+                let (_, mip) = self.resident_mips().find(|(l, _)| *l == level).ok_or(
+                    ImageMipLoadError::OutOfRange {
+                        level,
+                        count: self.mip_level_count,
+                    },
+                )?;
+                Ok(mip.bytes.to_vec())
+            }
+            ImageStorage::Streamable(desc) => desc.load_mip(level),
+        }
+    }
+
+    /// Materializes a complete CPU-resident [`ImageAsset`] (cheap clone if already resident;
+    /// decodes missing high-resolution mips on demand if streamable).
+    pub fn materialize_full(&self) -> Result<Self, ImageMipLoadError> {
+        match &self.storage {
+            ImageStorage::Resident(_) => Ok(self.clone()),
+            ImageStorage::Streamable(desc) => {
+                let total = payload_byte_len(
+                    self.extent,
+                    self.format,
+                    self.color_space,
+                    self.mip_level_count,
+                )?;
+                let mut pixels = Vec::with_capacity(total);
+                for level in 0..desc.tail_base_mip {
+                    pixels.extend_from_slice(&desc.load_mip(level)?);
+                }
+                pixels.extend_from_slice(desc.tail_packed_bytes());
+                Ok(Self::with_mips_and_flags(
+                    self.extent,
+                    self.format,
+                    self.color_space,
+                    self.flags,
+                    self.mip_level_count,
+                    pixels,
+                )?)
+            }
+        }
     }
 
     #[cfg(any(feature = "image-import", feature = "mip-bake"))]
@@ -852,11 +1333,14 @@ impl ImageAsset {
                 format: self.format,
             });
         }
+        let Some(base_pixels) = self.try_resident_base_pixels() else {
+            return Err(ImageAssetCreateError::InvalidMipSource);
+        };
         let data = decode_block_compressed_to_rgba8(
             self.format,
             ImageMip {
                 extent: self.extent,
-                bytes: self.pixels(),
+                bytes: base_pixels,
             },
         )?;
         Self::with_mips_and_flags(

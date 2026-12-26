@@ -32,9 +32,11 @@ pub use diagnostics::*;
 pub mod fs;
 mod geometry;
 pub mod identity;
+pub mod io;
 mod layers;
 pub mod limits;
 mod linear_rgb;
+pub mod memory;
 pub mod paths;
 pub mod rng;
 pub mod source;
@@ -51,9 +53,17 @@ pub use geometry::{Aabb3d, BoundingSphere, Ray3d};
 pub use glam::camera;
 pub use glam::{Affine2, Affine3A, IVec2, IVec3, Mat3, Mat4, Quat, UVec2, UVec3, Vec2, Vec3, Vec4};
 pub use identity::{DocumentId, EntityUuid, UuidIdError};
+pub use io::{
+    BufferedPositionalReader, PositionalBytes, PositionalRead, ReopenableBytes, SeekableRead,
+    SubRangeReader, SubRangeReopenable,
+};
 pub use layers::{CollisionLayerMask, RenderLayerMask};
 pub use limits::{ByteLimit, DepthLimit, ItemLimit, TimeLimit};
 pub use linear_rgb::LinearRgb;
+pub use memory::{
+    MemoryCeilingProfile, MemoryDomain, MemoryDomainClass, MemoryLedger, MemoryLedgerSnapshot,
+    MemoryPressureLevel, MemoryReservation, wasm32_linear_heap_committed_bytes,
+};
 pub use rng::DeterministicRng;
 pub use source::{AssetId, SourceUniverseId, SourceUniverseIdError};
 pub use time::{Stopwatch, Timer, TimerMode};

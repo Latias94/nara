@@ -13,10 +13,14 @@ use super::{
     validate_image_flags,
 };
 
+pub const NIMG_HEADER_BYTES: usize = 24;
+pub const NIMG_MIP_ENTRY_BYTES: usize = 16;
+/// Maximum prefix byte size covering the 24 B header + up to 16 mip directory entries (32K×32K).
+pub const NIMG_MAX_PREFIX_BYTES: usize = NIMG_HEADER_BYTES + 16 * NIMG_MIP_ENTRY_BYTES;
 const MAGIC: &[u8; 4] = b"NIMG";
 const VERSION: u16 = 1;
-const HEADER_BYTES: usize = 24;
-const MIP_ENTRY_BYTES: usize = 16;
+const HEADER_BYTES: usize = NIMG_HEADER_BYTES;
+const MIP_ENTRY_BYTES: usize = NIMG_MIP_ENTRY_BYTES;
 const MAX_NIMG_LZ4_BYTES: usize = MAX_NPAK_LZ4_BYTES;
 const MAX_NIMG_ZSTD_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -45,6 +49,290 @@ pub enum NimgPayloadCodec {
     Raw = 0,
     Lz4 = 1,
     Zstd = 2,
+}
+
+/// One validated directory row inside [`CookedImageLayout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CookedImageMipEntry {
+    pub level: u32,
+    pub extent: ImageExtent,
+    /// Offset relative to the start of the mip data region (`data_start()`).
+    pub offset: u64,
+    pub stored_len: u32,
+    pub uncompressed_len: u32,
+}
+
+impl CookedImageMipEntry {
+    #[must_use]
+    pub const fn is_compressed(self) -> bool {
+        self.stored_len < self.uncompressed_len
+    }
+}
+
+/// Owned, prefix-validated NIMG v1 layout enabling range reads and single-mip streaming without
+/// fetching or decoding the full product payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookedImageLayout {
+    extent: ImageExtent,
+    format: ImageFormat,
+    color_space: ImageColorSpace,
+    flags: ImageFlags,
+    payload_codec: NimgPayloadCodec,
+    data_start: u64,
+    directory_digest: [u8; 32],
+    mips: Vec<CookedImageMipEntry>,
+}
+
+impl CookedImageLayout {
+    /// Parses and validates an NIMG v1 prefix (`>= 24 + 16 * mip_count` bytes) against the exact
+    /// backing `product_len`, supporting both large multi-mip textures and small `< 280 B` images.
+    pub fn inspect_prefix(prefix: &[u8], product_len: u64) -> Result<Self, CookedImageError> {
+        let mut reader = ByteReader::new(prefix);
+        let truncated = |_| CookedImageError::InvalidHeader("truncated header");
+        reader
+            .expect_header(MAGIC, VERSION)
+            .map_err(|error| match error {
+                WireError::InvalidMagic => CookedImageError::InvalidHeader("incorrect magic"),
+                WireError::UnsupportedVersion(version) => {
+                    CookedImageError::UnsupportedVersion(version)
+                }
+                error => truncated(error),
+            })?;
+        let format = parse_image_format(reader.u8().map_err(truncated)?)?;
+        let color_space = parse_color_space(reader.u8().map_err(truncated)?)?;
+        let flags = ImageFlags::from_bits(reader.u16().map_err(truncated)?)
+            .ok_or(CookedImageError::InvalidHeader("unknown image flag bits"))?;
+        let payload_codec = parse_payload_codec(reader.u8().map_err(truncated)?)?;
+        if reader.u8().map_err(truncated)? != 0 {
+            return Err(CookedImageError::InvalidHeader("reserved byte is nonzero"));
+        }
+        let extent = ImageExtent::new(
+            reader.u32().map_err(truncated)?,
+            reader.u32().map_err(truncated)?,
+        );
+        let mip_level_count = reader.u32().map_err(truncated)?;
+        validate_extent(extent)?;
+        validate_image_flags(format, flags)?;
+        let _decoded_len = payload_byte_len(extent, format, color_space, mip_level_count)?;
+        let table_bytes = (mip_level_count as usize)
+            .checked_mul(MIP_ENTRY_BYTES)
+            .ok_or(CookedImageError::InvalidHeader("mip directory overflow"))?;
+        let data_start = (HEADER_BYTES as u64)
+            .checked_add(table_bytes as u64)
+            .ok_or(CookedImageError::InvalidHeader("mip directory overflow"))?;
+        if product_len < data_start {
+            return Err(CookedImageError::InvalidHeader("truncated mip directory"));
+        }
+        let data_len = product_len - data_start;
+        let table = reader
+            .take(table_bytes)
+            .map_err(|_| CookedImageError::InvalidHeader("truncated mip directory"))?;
+        let directory_digest = *blake3::hash(&prefix[..data_start as usize]).as_bytes();
+        let (directory, _) = table.as_chunks::<MIP_ENTRY_BYTES>();
+        let mut mips = Vec::with_capacity(mip_level_count as usize);
+        let mut end = 0u64;
+        for (level, entry) in (0..mip_level_count).zip(directory) {
+            let invalid = |reason| CookedImageError::InvalidMip { level, reason };
+            let (offset, stored_len, uncompressed_len) = read_mip_entry(entry);
+            let mip_extent = extent.mip_extent(level).expect("validated mip count");
+            if uncompressed_len as usize != mip_byte_len(mip_extent, format)? {
+                return Err(invalid("decoded length does not match the mip extent"));
+            }
+            if stored_len == 0 || stored_len > uncompressed_len {
+                return Err(invalid("invalid stored length"));
+            }
+            if payload_codec == NimgPayloadCodec::Raw && stored_len != uncompressed_len {
+                return Err(invalid("raw payload codec requires raw mip bytes"));
+            }
+            if payload_codec == NimgPayloadCodec::Lz4 && stored_len < uncompressed_len {
+                if stored_len as usize > MAX_NIMG_LZ4_BYTES {
+                    return Err(invalid("stored LZ4 length exceeds the block limit"));
+                }
+                if u64::from(uncompressed_len) > u64::from(stored_len) * 255 {
+                    return Err(invalid("decoded length exceeds the LZ4 expansion limit"));
+                }
+            }
+            if offset != end {
+                return Err(invalid("noncontiguous mip data offset"));
+            }
+            end = end
+                .checked_add(u64::from(stored_len))
+                .ok_or_else(|| invalid("mip data offset overflow"))?;
+            if end > data_len {
+                return Err(invalid("truncated mip data"));
+            }
+            mips.push(CookedImageMipEntry {
+                level,
+                extent: mip_extent,
+                offset,
+                stored_len,
+                uncompressed_len,
+            });
+        }
+        if end != data_len {
+            return Err(CookedImageError::InvalidHeader("trailing mip data"));
+        }
+        Ok(Self {
+            extent,
+            format,
+            color_space,
+            flags,
+            payload_codec,
+            data_start,
+            directory_digest,
+            mips,
+        })
+    }
+
+    #[must_use]
+    pub const fn extent(&self) -> ImageExtent {
+        self.extent
+    }
+
+    #[must_use]
+    pub const fn format(&self) -> ImageFormat {
+        self.format
+    }
+
+    #[must_use]
+    pub const fn color_space(&self) -> ImageColorSpace {
+        self.color_space
+    }
+
+    #[must_use]
+    pub const fn flags(&self) -> ImageFlags {
+        self.flags
+    }
+
+    #[must_use]
+    pub const fn payload_codec(&self) -> NimgPayloadCodec {
+        self.payload_codec
+    }
+
+    #[must_use]
+    pub const fn data_start(&self) -> u64 {
+        self.data_start
+    }
+
+    #[must_use]
+    pub const fn directory_digest(&self) -> [u8; 32] {
+        self.directory_digest
+    }
+
+    #[must_use]
+    pub fn mip_level_count(&self) -> u32 {
+        self.mips.len() as u32
+    }
+
+    #[must_use]
+    pub fn mip(&self, level: u32) -> Option<CookedImageMipEntry> {
+        self.mips.get(level as usize).copied()
+    }
+
+    #[must_use]
+    pub fn mips(&self) -> &[CookedImageMipEntry] {
+        &self.mips
+    }
+
+    /// Product-relative byte range (`start..end`) for mip `level`'s stored payload.
+    #[must_use]
+    pub fn mip_file_range(&self, level: u32) -> Option<std::ops::Range<u64>> {
+        let entry = self.mip(level)?;
+        let start = self.data_start.checked_add(entry.offset)?;
+        let end = start.checked_add(u64::from(entry.stored_len))?;
+        Some(start..end)
+    }
+
+    /// Coarsest mip level whose width and height are both `<= tail_max_extent` (or `0` if only 1
+    /// mip exists). Always returns a valid level in `0..mip_level_count()`.
+    #[must_use]
+    pub fn tail_base_mip(&self, tail_max_extent: u32) -> u32 {
+        let count = self.mip_level_count();
+        if count <= 1 {
+            return 0;
+        }
+        for entry in &self.mips {
+            if entry.extent.width <= tail_max_extent && entry.extent.height <= tail_max_extent {
+                return entry.level;
+            }
+        }
+        count - 1
+    }
+
+    /// Decodes one mip level from its exact stored byte slice (obtained via `mip_file_range`).
+    pub fn decode_mip_slice(
+        &self,
+        level: u32,
+        stored_bytes: &[u8],
+    ) -> Result<Vec<u8>, CookedImageError> {
+        let entry = self
+            .mip(level)
+            .ok_or(CookedImageError::MissingMip { level })?;
+        if stored_bytes.len() != entry.stored_len as usize {
+            return Err(CookedImageError::InvalidMip {
+                level,
+                reason: "stored slice length does not match mip directory",
+            });
+        }
+        let mip = CookedImageMip {
+            level: entry.level,
+            extent: entry.extent,
+            offset: entry.offset,
+            stored_len: entry.stored_len,
+            uncompressed_len: entry.uncompressed_len,
+            bytes: stored_bytes,
+        };
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(entry.uncompressed_len as usize)?;
+        if mip.is_compressed() {
+            pixels.resize(entry.uncompressed_len as usize, 0);
+            mip.decode_into(self.payload_codec, &mut pixels)?;
+        } else {
+            pixels.extend_from_slice(stored_bytes);
+        }
+        if self.format.is_hdr() {
+            validate_hdr_pixels(&pixels)?;
+        }
+        Ok(pixels)
+    }
+}
+
+fn parse_image_format(tag: u8) -> Result<ImageFormat, CookedImageError> {
+    match tag {
+        1 => Ok(ImageFormat::Rgba8),
+        2 => Ok(ImageFormat::Bc4),
+        3 => Ok(ImageFormat::Bc5),
+        4 => Ok(ImageFormat::Bc7),
+        5 => Ok(ImageFormat::Etc2Rgb8Unorm),
+        6 => Ok(ImageFormat::Etc2Rgb8UnormSrgb),
+        7 => Ok(ImageFormat::Etc2Rgba8Unorm),
+        8 => Ok(ImageFormat::Etc2Rgba8UnormSrgb),
+        9 => Ok(ImageFormat::Astc4x4Unorm),
+        10 => Ok(ImageFormat::Astc4x4UnormSrgb),
+        11 => Ok(ImageFormat::Astc6x6Unorm),
+        12 => Ok(ImageFormat::Astc6x6UnormSrgb),
+        13 => Ok(ImageFormat::Astc8x8Unorm),
+        14 => Ok(ImageFormat::Astc8x8UnormSrgb),
+        15 => Ok(ImageFormat::Rgba16Float),
+        _ => Err(CookedImageError::InvalidHeader("unknown pixel format")),
+    }
+}
+
+fn parse_color_space(tag: u8) -> Result<ImageColorSpace, CookedImageError> {
+    match tag {
+        1 => Ok(ImageColorSpace::Srgb),
+        2 => Ok(ImageColorSpace::Linear),
+        _ => Err(CookedImageError::InvalidHeader("unknown color space")),
+    }
+}
+
+fn parse_payload_codec(tag: u8) -> Result<NimgPayloadCodec, CookedImageError> {
+    match tag {
+        0 => Ok(NimgPayloadCodec::Raw),
+        1 => Ok(NimgPayloadCodec::Lz4),
+        2 => Ok(NimgPayloadCodec::Zstd),
+        _ => Err(CookedImageError::InvalidHeader("unknown payload codec")),
+    }
 }
 
 /// Validated NIMG v1 metadata borrowing the original directory and mip data.
@@ -238,7 +526,18 @@ impl ImageAsset {
 
         let mut scratch = Vec::new();
         let mut compressed = false;
-        for (level, mip) in self.mips().enumerate() {
+        let full_image: std::borrow::Cow<'_, ImageAsset> = if self.is_streamable() {
+            std::borrow::Cow::Owned(self.materialize_full().map_err(|error| {
+                CookedImageError::Decode {
+                    level: 0,
+                    codec,
+                    message: error.to_string(),
+                }
+            })?)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        };
+        for (level, mip) in full_image.mips().enumerate() {
             let offset = (bytes.len() - data_start) as u64;
             let stored = codec.encode_mip(mip.bytes, &mut scratch)?;
             let stored_len = stored.len() as u32;

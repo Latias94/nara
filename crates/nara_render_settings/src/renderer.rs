@@ -1,4 +1,6 @@
 //! Device-independent render submission settings and their resolved counters.
+use nara_asset_formats::image::ImageContentHash;
+use nara_core::MemoryCeilingProfile;
 use nara_ecs::Resource;
 use std::{
     collections::HashMap,
@@ -205,6 +207,224 @@ impl GpuDrivenConfig {
     }
 }
 
+/// Platform tier governing automatic resource budgets and streaming ceilings.
+///
+/// Stock engine features target WebGPU Core (Tier 0), while Desktop automatically scales up
+/// memory budgets, pool ceilings, and thread counts without inheriting browser limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlatformTier {
+    /// Native desktop workstation/PC defaults.
+    Desktop,
+    /// Standard desktop-browser WebGPU budget (~1 GiB combined CPU + GPU).
+    WasmStandard,
+    /// Constrained mobile/Safari browser WebGPU budget (~512 MiB combined CPU + GPU).
+    WasmConstrained,
+    /// Compact deterministic test profile.
+    MinimalTest,
+}
+
+impl Default for PlatformTier {
+    fn default() -> Self {
+        Self::for_target()
+    }
+}
+
+impl PlatformTier {
+    #[must_use]
+    pub const fn for_target() -> Self {
+        #[cfg(target_family = "wasm")]
+        {
+            Self::WasmStandard
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Self::Desktop
+        }
+    }
+
+    #[must_use]
+    pub const fn memory_ceiling_profile(self) -> MemoryCeilingProfile {
+        match self {
+            Self::Desktop => MemoryCeilingProfile::Desktop,
+            Self::WasmStandard => MemoryCeilingProfile::WasmStandard,
+            Self::WasmConstrained => MemoryCeilingProfile::WasmConstrained,
+            Self::MinimalTest => MemoryCeilingProfile::MinimalTest,
+        }
+    }
+}
+
+/// Configuration for screen-coverage-driven `NIMG v1` mip residency streaming.
+///
+/// Uses integer quarter-mip hysteresis (`hysteresis_quarter_mips`) so [`RenderMemoryBudget`]
+/// retains `Eq` and deterministic comparisons across platforms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MipStreamingConfig {
+    pub enabled: bool,
+    /// Maximum width/height (in texels) kept permanently resident as the cold tail mip chain.
+    pub tail_max_extent: u32,
+    /// Demotion hysteresis band measured in quarter-mips (`2` = `0.5` mip levels).
+    pub hysteresis_quarter_mips: u8,
+    /// Consecutive submissions a coarser demand must persist before demoting a resident mip.
+    pub demote_grace_frames: u32,
+    /// Consecutive unused submissions before an unreferenced texture demotes to its tail.
+    pub unused_evict_frames: u32,
+    /// Maximum mip promote/demote GPU migrations admitted per submission.
+    pub max_mip_transitions_per_frame: u32,
+    /// Temporary GPU headroom reserved while copying between old and new mip allocations.
+    pub migration_headroom_bytes: u64,
+}
+
+impl Default for MipStreamingConfig {
+    fn default() -> Self {
+        Self::desktop()
+    }
+}
+
+impl MipStreamingConfig {
+    #[must_use]
+    pub const fn desktop() -> Self {
+        Self {
+            enabled: true,
+            tail_max_extent: 64,
+            hysteresis_quarter_mips: 2,
+            demote_grace_frames: 30,
+            unused_evict_frames: 120,
+            max_mip_transitions_per_frame: 8,
+            migration_headroom_bytes: 16 * 1024 * 1024,
+        }
+    }
+
+    #[must_use]
+    pub const fn wasm_standard() -> Self {
+        Self {
+            enabled: true,
+            tail_max_extent: 64,
+            hysteresis_quarter_mips: 2,
+            demote_grace_frames: 20,
+            unused_evict_frames: 90,
+            max_mip_transitions_per_frame: 4,
+            migration_headroom_bytes: 8 * 1024 * 1024,
+        }
+    }
+
+    #[must_use]
+    pub const fn wasm_constrained() -> Self {
+        Self {
+            enabled: true,
+            tail_max_extent: 32,
+            hysteresis_quarter_mips: 2,
+            demote_grace_frames: 12,
+            unused_evict_frames: 45,
+            max_mip_transitions_per_frame: 2,
+            migration_headroom_bytes: 4 * 1024 * 1024,
+        }
+    }
+
+    #[must_use]
+    pub const fn minimal_test() -> Self {
+        Self {
+            enabled: true,
+            tail_max_extent: 64,
+            hysteresis_quarter_mips: 2,
+            demote_grace_frames: 4,
+            unused_evict_frames: 16,
+            max_mip_transitions_per_frame: 4,
+            migration_headroom_bytes: 4 * 1024 * 1024,
+        }
+    }
+
+    /// Hysteresis band expressed in floating-point mip levels (`quarter_mips / 4.0`).
+    #[must_use]
+    pub fn hysteresis_mips(self) -> f32 {
+        f32::from(self.hysteresis_quarter_mips) * 0.25
+    }
+}
+
+/// Requested mip residency for one sampled image during a submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageMipDemand {
+    pub hash: ImageContentHash,
+    /// Coarsest acceptable base mip level (`0` = full resolution).
+    pub desired_mip: u32,
+    /// When `true`, forces full-resolution residency (`desired_mip = 0`) ahead of unpinned draws
+    /// (used for `ScalarPacker`, `IBL`, `ColorGradingLut`, `UI`, and `BaseOnly` pixel art).
+    pub pinned: bool,
+    /// Tie-breaking priority (higher values win promotion/retention under budget pressure).
+    pub priority: u32,
+}
+
+impl ImageMipDemand {
+    #[must_use]
+    pub const fn pinned(hash: ImageContentHash) -> Self {
+        Self {
+            hash,
+            desired_mip: 0,
+            pinned: true,
+            priority: u32::MAX,
+        }
+    }
+
+    /// Merges two demands for the same image across views/targets within one submission.
+    #[must_use]
+    pub const fn merge(self, other: Self) -> Self {
+        let pinned = self.pinned || other.pinned;
+        let desired_mip = if pinned {
+            0
+        } else if self.desired_mip <= other.desired_mip {
+            self.desired_mip
+        } else {
+            other.desired_mip
+        };
+        let priority = if self.priority >= other.priority {
+            self.priority
+        } else {
+            other.priority
+        };
+        Self {
+            hash: self.hash,
+            desired_mip,
+            pinned,
+            priority,
+        }
+    }
+}
+
+/// Telemetry counters describing sampled-image mip residency on the GPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MipResidencyStats {
+    /// Bytes currently active in resident sampled image allocations.
+    pub active_bytes: u64,
+    /// Temporary bytes allocated for in-flight pending mip migrations.
+    pub pending_migration_bytes: u64,
+    /// Retired bytes still queued on the GPU until submission completion.
+    pub unretired_bytes: u64,
+    /// Number of resident sampled images in the cache.
+    pub resident_images: usize,
+    /// Cumulative mip promotions committed.
+    pub promotions: u64,
+    /// Cumulative mip demotions committed.
+    pub demotions: u64,
+}
+
+/// Monotonic revision stamped on physical GPU image reallocations (such as mip migrations) so
+/// material, sprite, and terrain bind-group caches invalidate immediately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PhysicalImageRevision(u64);
+
+impl PhysicalImageRevision {
+    pub const ZERO: Self = Self(0);
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
 /// Per-renderer GPU residency and upload budgets, sampled each submission.
 /// An active window surface can raise the idle budget to cover its attachment footprint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Resource)]
@@ -221,31 +441,161 @@ pub struct RenderMemoryBudget {
     /// Static mesh page budget (default 256 MiB). Zero disables pooling for static meshes.
     /// Standalone indirect meshes remain available.
     pub mesh_pool_max_bytes: Option<u64>,
+    /// Sampled image GPU residency budget (`None` uses the platform tier default).
+    pub sampled_image_budget_bytes: Option<u64>,
+    /// Per-frame dynamic upload ring buffer cache budget (`None` uses the platform tier default).
+    pub frame_ring_budget_bytes: Option<u64>,
+    /// Largest single buffer retained inside the frame ring buffer (`None` uses tier default).
+    pub frame_ring_max_single_bytes: Option<u64>,
+    /// Maximum slots retained inside the frame ring buffer (`None` uses tier default).
+    pub frame_ring_max_slots: Option<usize>,
+    /// PBR scalar atlas budget (`None` uses the platform tier default).
+    pub scalar_atlas_budget_bytes: Option<u64>,
+    /// Screen-coverage-driven mip streaming policy.
+    pub mip_streaming: MipStreamingConfig,
 }
 
 impl Default for RenderMemoryBudget {
     fn default() -> Self {
+        Self::desktop()
+    }
+}
+
+impl RenderMemoryBudget {
+    pub const DEFAULT_IDLE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+    pub const DEFAULT_DESKTOP_SAMPLED_IMAGE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+    pub const DEFAULT_DESKTOP_FRAME_RING_BUDGET_BYTES: u64 = 384 * 1024 * 1024;
+    pub const DEFAULT_DESKTOP_FRAME_RING_SINGLE_BYTES: u64 = 32 * 1024 * 1024;
+    pub const DEFAULT_DESKTOP_FRAME_RING_SLOTS: usize = 128;
+    pub const DEFAULT_DESKTOP_SCALAR_ATLAS_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// Desktop defaults: generous residency limits preserving existing desktop behavior.
+    #[must_use]
+    pub const fn desktop() -> Self {
         Self {
             idle_texture_budget_bytes: Self::DEFAULT_IDLE_BUDGET_BYTES,
             max_active_textures: None,
             staging_bytes_per_frame: None,
             max_history_pairs: None,
             mesh_pool_max_bytes: None,
+            sampled_image_budget_bytes: None,
+            frame_ring_budget_bytes: None,
+            frame_ring_max_single_bytes: None,
+            frame_ring_max_slots: None,
+            scalar_atlas_budget_bytes: None,
+            mip_streaming: MipStreamingConfig::desktop(),
         }
     }
-}
 
-impl RenderMemoryBudget {
-    pub const DEFAULT_IDLE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+    /// Standard WebGPU browser budget (~512 MiB GPU tier within 1 GiB combined ceiling).
+    #[must_use]
+    pub const fn wasm_standard() -> Self {
+        const MIB: u64 = 1024 * 1024;
+        Self {
+            idle_texture_budget_bytes: 128 * MIB,
+            max_active_textures: None,
+            staging_bytes_per_frame: Some(8 * 1024 * 1024),
+            max_history_pairs: Some(128),
+            mesh_pool_max_bytes: Some(128 * MIB),
+            sampled_image_budget_bytes: Some(192 * MIB),
+            frame_ring_budget_bytes: Some(96 * MIB),
+            frame_ring_max_single_bytes: Some(16 * MIB),
+            frame_ring_max_slots: Some(64),
+            scalar_atlas_budget_bytes: Some(16 * MIB),
+            mip_streaming: MipStreamingConfig::wasm_standard(),
+        }
+    }
+
+    /// Constrained mobile/Safari browser WebGPU budget (~256 MiB GPU tier within 512 MiB ceiling).
+    #[must_use]
+    pub const fn wasm_constrained() -> Self {
+        const MIB: u64 = 1024 * 1024;
+        Self {
+            idle_texture_budget_bytes: 64 * MIB,
+            max_active_textures: None,
+            staging_bytes_per_frame: Some(4 * 1024 * 1024),
+            max_history_pairs: Some(64),
+            mesh_pool_max_bytes: Some(64 * MIB),
+            sampled_image_budget_bytes: Some(96 * MIB),
+            frame_ring_budget_bytes: Some(48 * MIB),
+            frame_ring_max_single_bytes: Some(8 * MIB),
+            frame_ring_max_slots: Some(48),
+            scalar_atlas_budget_bytes: Some(8 * MIB),
+            mip_streaming: MipStreamingConfig::wasm_constrained(),
+        }
+    }
 
     /// Compact GPU cache limits suited for small offscreen unit and integration tests.
+    #[must_use]
     pub const fn minimal_test() -> Self {
+        const MIB: u64 = 1024 * 1024;
         Self {
-            idle_texture_budget_bytes: 32 * 1024 * 1024,
+            idle_texture_budget_bytes: 32 * MIB,
             max_active_textures: None,
             staging_bytes_per_frame: Some(4 * 1024 * 1024),
             max_history_pairs: Some(16),
-            mesh_pool_max_bytes: Some(16 * 1024 * 1024),
+            mesh_pool_max_bytes: Some(16 * MIB),
+            sampled_image_budget_bytes: Some(32 * MIB),
+            frame_ring_budget_bytes: Some(16 * MIB),
+            frame_ring_max_single_bytes: Some(4 * MIB),
+            frame_ring_max_slots: Some(32),
+            scalar_atlas_budget_bytes: Some(4 * MIB),
+            mip_streaming: MipStreamingConfig::minimal_test(),
+        }
+    }
+
+    #[must_use]
+    pub const fn for_tier(tier: PlatformTier) -> Self {
+        match tier {
+            PlatformTier::Desktop => Self::desktop(),
+            PlatformTier::WasmStandard => Self::wasm_standard(),
+            PlatformTier::WasmConstrained => Self::wasm_constrained(),
+            PlatformTier::MinimalTest => Self::minimal_test(),
+        }
+    }
+
+    #[must_use]
+    pub const fn for_target() -> Self {
+        Self::for_tier(PlatformTier::for_target())
+    }
+
+    #[must_use]
+    pub const fn resolved_sampled_image_budget_bytes(self) -> u64 {
+        match self.sampled_image_budget_bytes {
+            Some(bytes) => bytes,
+            None => Self::DEFAULT_DESKTOP_SAMPLED_IMAGE_BUDGET_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolved_frame_ring_budget_bytes(self) -> u64 {
+        match self.frame_ring_budget_bytes {
+            Some(bytes) => bytes,
+            None => Self::DEFAULT_DESKTOP_FRAME_RING_BUDGET_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolved_frame_ring_max_single_bytes(self) -> u64 {
+        match self.frame_ring_max_single_bytes {
+            Some(bytes) => bytes,
+            None => Self::DEFAULT_DESKTOP_FRAME_RING_SINGLE_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolved_frame_ring_max_slots(self) -> usize {
+        match self.frame_ring_max_slots {
+            Some(slots) => slots,
+            None => Self::DEFAULT_DESKTOP_FRAME_RING_SLOTS,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolved_scalar_atlas_budget_bytes(self) -> u64 {
+        match self.scalar_atlas_budget_bytes {
+            Some(bytes) => bytes,
+            None => Self::DEFAULT_DESKTOP_SCALAR_ATLAS_BUDGET_BYTES,
         }
     }
 
@@ -315,6 +665,57 @@ impl Drop for ReservedBytes {
 mod tests {
     use super::*;
     use crate::RenderQualityTier;
+
+    #[test]
+    fn render_memory_budget_tiers_and_mip_demand_merge() {
+        let desktop = RenderMemoryBudget::desktop();
+        let wasm_std = RenderMemoryBudget::wasm_standard();
+        let wasm_low = RenderMemoryBudget::wasm_constrained();
+        assert!(
+            desktop.resolved_sampled_image_budget_bytes()
+                > wasm_std.resolved_sampled_image_budget_bytes()
+        );
+        assert!(
+            wasm_std.resolved_sampled_image_budget_bytes()
+                > wasm_low.resolved_sampled_image_budget_bytes()
+        );
+        assert_eq!(desktop.mip_streaming.hysteresis_mips(), 0.5);
+
+        let hash = ImageContentHash::for_streamable(
+            nara_asset_formats::image::ImageExtent::new(512, 512),
+            nara_asset_formats::image::ImageFormat::Rgba8,
+            nara_asset_formats::image::ImageColorSpace::Srgb,
+            nara_asset_formats::image::ImageFlags::empty(),
+            10,
+            [7u8; 32],
+            b"asset-a",
+        );
+        let far = ImageMipDemand {
+            hash,
+            desired_mip: 4,
+            pinned: false,
+            priority: 10,
+        };
+        let near = ImageMipDemand {
+            hash,
+            desired_mip: 1,
+            pinned: false,
+            priority: 25,
+        };
+        assert_eq!(
+            far.merge(near),
+            ImageMipDemand {
+                hash,
+                desired_mip: 1,
+                pinned: false,
+                priority: 25,
+            }
+        );
+        let pinned = ImageMipDemand::pinned(hash);
+        let merged = far.merge(pinned);
+        assert!(merged.pinned);
+        assert_eq!(merged.desired_mip, 0);
+    }
 
     #[test]
     fn gpu_driven_config_quality_tiers_and_sanitization() {
