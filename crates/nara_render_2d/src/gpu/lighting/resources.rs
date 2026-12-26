@@ -120,14 +120,25 @@ pub(super) fn raster_view_fits(
 }
 
 impl ShadowGrid {
+    #[cfg(test)]
     pub(in crate::gpu) fn for_view(
         view: &ExtractedView,
         lighting: &LightingSnapshot2d,
     ) -> Option<Self> {
+        Self::for_view_with_limits(view, lighting, None)
+    }
+
+    pub(in crate::gpu) fn for_view_with_limits(
+        view: &ExtractedView,
+        lighting: &LightingSnapshot2d,
+        limits: Option<&wgpu::Limits>,
+    ) -> Option<Self> {
         if !lighting.uses_shadow_field() {
             return None;
         }
-        Self::new(view.mapping_2d()?, view.viewport.extent())
+        let max_axis =
+            crate::lighting::default_max_field_axis(limits.map(|l| l.max_texture_dimension_2d));
+        Self::new_with_max_axis(view.mapping_2d()?, view.viewport.extent(), max_axis)
     }
 
     pub(in crate::gpu) fn descriptors(extent: Extent2d) -> [PooledTextureDescriptor; 3] {

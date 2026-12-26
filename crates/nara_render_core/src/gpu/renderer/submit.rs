@@ -351,14 +351,48 @@ impl Renderer {
         self.resources
             .images
             .set_asset_source(world.get_resource::<RuntimeAssetSource>());
+        if let Some(pressure) = world.get_resource::<RenderMemoryPressure>() {
+            self.resources.images.set_memory_pressure(pressure.0);
+        }
         self.resources.scope_history(world.id());
         self.resources.begin_frame(context.epoch());
+        let mut extracted_demands = Vec::new();
+        self.passes.collect_mip_demands(&mut extracted_demands);
+        for demand in extracted_demands {
+            self.resources.images.submit_mip_demand(demand);
+        }
         self.resources
             .submission_fields
             .begin(world.id(), context.epoch());
         self.passes.begin_overlays();
         self.post_process.begin_frame();
         let mut work = WgpuNativeWorkStats::default();
+        // Stage mip promote/demote GPU copies on a dedicated pre-consumer upload encoder WITHOUT
+        // swapping the live cache entries yet. Only when `queue.submit` succeeds (and at least one
+        // target commits or `commit_empty` is set) do we commit the pending migrations; any
+        // `TargetsBusy`, abort, or device error rolls them back leaving prior textures intact.
+        let mut mip_upload_encoder = self.context.create_command_encoder("nara_mip_migrations");
+        let staged_migrations = self.resources.images.stage_pending_migrations(
+            context,
+            &mut mip_upload_encoder,
+            &mut work,
+            self.resources.frame,
+        );
+        let mip_upload_cmd = match staged_migrations {
+            Ok(0) => None,
+            Ok(_) => Some(mip_upload_encoder.finish()),
+            Err(error) => {
+                self.resources.images.rollback_pending_migrations();
+                self.resources.end_frame(context, owner, None, None);
+                self.passes.abort_frame();
+                if invalidates_gpu_caches(&error) {
+                    self.discard_caches();
+                }
+                drop(active_jobs);
+                drop(views);
+                return Ok((Some(Err(error)), acquired));
+            }
+        };
         let mut targets = Vec::with_capacity(active_jobs.len());
         let mut images: Vec<(RenderImagePacket, WgpuImageOutput)> = Vec::with_capacity(outputs);
         // A frame can commit a subset of destinations. Direct renders propagate retries.
@@ -525,13 +559,16 @@ impl Renderer {
             commands.push(encoder.finish());
         });
         let mut retired_submission = None;
+        let mut committed_migrations = false;
         let rendered = (|| {
             if let Err(error) = self
                 .context
                 .check_signal(&mut self.error_cursor)
                 .and(encoded)
             {
+                drop(mip_upload_cmd);
                 drop(commands);
+                self.resources.images.rollback_pending_migrations();
                 // Retire queued staging writes after dropping the failed commands.
                 if work.issued_buffer_write_calls != 0 || work.issued_texture_write_calls != 0 {
                     retired_submission = context
@@ -541,7 +578,20 @@ impl Renderer {
                 }
                 return Err(error);
             }
+            let should_commit_migrations =
+                mip_upload_cmd.is_some() && (commit_empty || !targets.is_empty());
             let mut retained = std::mem::take(&mut self.resources.retained);
+            if should_commit_migrations {
+                if let Some(cmd) = mip_upload_cmd {
+                    commands.insert(0, cmd);
+                }
+                self.resources
+                    .images
+                    .retain_migration_sources(&mut retained);
+            } else {
+                drop(mip_upload_cmd);
+                self.resources.images.rollback_pending_migrations();
+            }
             if !images.is_empty() {
                 retained.push(Box::new(images.clone()) as Box<dyn Send + Sync>);
             }
@@ -561,6 +611,12 @@ impl Renderer {
                 )?
             };
             self.resources.uploads.finish_mapped(staging_maps);
+            if should_commit_migrations {
+                self.resources
+                    .images
+                    .commit_pending_migrations(Some(&ticket));
+                committed_migrations = true;
+            }
             for target in &targets {
                 if let Some(index) = target.image_output {
                     images[index]
@@ -607,6 +663,9 @@ impl Renderer {
                 needs_fresh_extraction,
             })
         })();
+        if !committed_migrations && self.resources.images.has_pending_migrations() {
+            self.resources.images.rollback_pending_migrations();
+        }
         let report = rendered.as_ref().ok();
         self.resources.end_frame(
             context,

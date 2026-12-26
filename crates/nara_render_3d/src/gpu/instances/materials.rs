@@ -200,7 +200,7 @@ pub(in crate::gpu) struct Material {
     pub(in crate::gpu) custom: Option<ShaderMaterial3d>,
     pub(in crate::gpu) mtoon: Option<MToonMaterial>,
     pub(super) double_sided: bool,
-    pub(super) source: Option<Arc<Material3dAsset>>,
+    pub(in crate::gpu) source: Option<Arc<Material3dAsset>>,
     pub(super) key: MaterialKey,
     image_delta: u16,
     references: usize,

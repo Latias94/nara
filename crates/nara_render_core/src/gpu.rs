@@ -83,8 +83,9 @@ pub use descriptor::{
 pub use device::render_stats_enabled;
 pub use device::{
     GpuCapabilitiesSummary, GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuFeatureTier,
-    GpuMapBuffer, SharedGpuErrorObserver, supports_safe_multi_draw_indirect_count,
-    validate_custom_pipeline,
+    GpuMapBuffer, PlatformLimitProfile, SharedGpuErrorObserver, default_memory_hints_for_tier,
+    resolve_device_limits, resolve_device_limits_from_parts,
+    supports_safe_multi_draw_indirect_count, validate_custom_pipeline,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use device::{GpuEnvConfig, NativeDeviceBundle, request_native_device_raw};
@@ -100,7 +101,10 @@ pub use frame_graph::{
 };
 pub use hiz::{DepthPyramid, HizPipelines};
 pub use msaa::{MsaaPipelines, multisampled_color_descriptor};
-pub use nara_render_settings::GpuDrivenConfig;
+pub use nara_render_settings::{
+    GpuDrivenConfig, ImageMipDemand, MipResidencyStats, MipStreamingConfig, PhysicalImageRevision,
+    PlatformTier,
+};
 pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, RenderPass, RenderPassContext,
@@ -124,7 +128,7 @@ pub use post_process::{
 pub use readback::{FrameReadback, TextureReadback, poll_gpu, readback_rgba8};
 pub use renderer::{
     DesktopSubmission, GpuTimingState, PrewarmBudget, RenderFrameOutput, RenderInput,
-    RenderMemoryBudget, RenderReport, Renderer, SurfaceFrameTarget,
+    RenderMemoryBudget, RenderMemoryPressure, RenderReport, Renderer, SurfaceFrameTarget,
 };
 pub use scene_color_mips::SceneColorMips;
 pub use submission::{SubmissionGraph, SubmissionPassContext, SubmissionPassPlan};

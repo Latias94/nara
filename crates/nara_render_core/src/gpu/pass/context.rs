@@ -275,6 +275,37 @@ impl<'a> RenderPassContext<'a> {
             .view(self.gpu, self.work, image, self.resources.frame)
     }
 
+    /// Returns a sampled view alongside its physical [`GpuAllocationId`] and
+    /// [`crate::gpu::PhysicalImageRevision`] so bind-group caches invalidate immediately after
+    /// any committed mip migration.
+    pub fn sampled_image_with_residency(
+        &mut self,
+        image: &ImageAsset,
+    ) -> Result<
+        (
+            wgpu::TextureView,
+            GpuAllocationId,
+            crate::gpu::PhysicalImageRevision,
+        ),
+        WgpuRenderError,
+    > {
+        self.resources
+            .images
+            .view_with_residency(self.gpu, self.work, image, self.resources.frame)
+    }
+
+    /// Returns a guaranteed full-resolution (`base_mip == 0`) view for fixed consumers
+    /// (`ScalarPacker`, `IBL`, `ColorGradingLut`, `UI`). Always pins the image and returns
+    /// [`WgpuRenderError::TargetsBusy`] rather than exposing a coarse tail mip.
+    pub fn sampled_image_full_res(
+        &mut self,
+        image: &ImageAsset,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        self.resources
+            .images
+            .full_res_view(self.gpu, self.work, image, self.resources.frame)
+    }
+
     /// Returns an immutable `D2Array` view, even for one layer. All layers must share the
     /// same extent, format, color space, and mip count.
     ///
@@ -292,6 +323,27 @@ impl<'a> RenderPassContext<'a> {
             .array_view(self.gpu, self.work, layers, self.resources.frame)
     }
 
+    /// Returns a `D2Array` view alongside its physical [`GpuAllocationId`] and
+    /// [`crate::gpu::PhysicalImageRevision`].
+    pub fn sampled_image_array_with_residency(
+        &mut self,
+        layers: &Arc<[ImageAsset]>,
+    ) -> Result<
+        (
+            wgpu::TextureView,
+            GpuAllocationId,
+            crate::gpu::PhysicalImageRevision,
+        ),
+        WgpuRenderError,
+    > {
+        self.resources.images.array_view_with_residency(
+            self.gpu,
+            self.work,
+            layers,
+            self.resources.frame,
+        )
+    }
+
     #[cfg(feature = "render-prepare")]
     pub fn sampled_prepared_image(
         &mut self,
@@ -300,6 +352,63 @@ impl<'a> RenderPassContext<'a> {
         self.resources
             .images
             .prepared_view(self.gpu, self.work, image, self.resources.frame)
+    }
+
+    #[cfg(feature = "render-prepare")]
+    pub fn sampled_prepared_image_with_residency(
+        &mut self,
+        image: &crate::image::PreparedImageResource,
+    ) -> Result<
+        (
+            wgpu::TextureView,
+            GpuAllocationId,
+            crate::gpu::PhysicalImageRevision,
+        ),
+        WgpuRenderError,
+    > {
+        self.resources.images.prepared_view_with_residency(
+            self.gpu,
+            self.work,
+            image,
+            self.resources.frame,
+        )
+    }
+
+    /// Submits a mip residency demand for a sampled image to be evaluated on the next migration step.
+    pub fn submit_mip_demand(&mut self, demand: crate::gpu::ImageMipDemand) {
+        self.resources.images.submit_mip_demand(demand);
+    }
+
+    /// Submits a continuous quarter-mip residency demand (`floor(lod * 4.0)`).
+    pub fn submit_mip_demand_quarter_mips(
+        &mut self,
+        hash: ImageContentHash,
+        quarter_mips: u32,
+        pinned: bool,
+        priority: u32,
+    ) {
+        self.resources
+            .images
+            .submit_mip_demand_quarter_mips(hash, quarter_mips, pinned, priority);
+    }
+
+    /// Submits a coherent mip residency demand for a `D2Array` image stack.
+    pub fn submit_array_mip_demand(
+        &mut self,
+        layers: &[ImageAsset],
+        desired_mip: u32,
+        pinned: bool,
+        priority: u32,
+    ) {
+        self.resources
+            .images
+            .submit_array_mip_demand(layers, desired_mip, pinned, priority);
+    }
+
+    /// Returns sampled-image mip residency counters on this renderer.
+    #[must_use]
+    pub fn mip_residency_stats(&self) -> crate::gpu::MipResidencyStats {
+        self.resources.images.mip_residency_stats()
     }
 
     pub fn white_image(&mut self) -> Result<wgpu::TextureView, WgpuRenderError> {

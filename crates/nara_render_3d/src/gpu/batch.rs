@@ -1,7 +1,13 @@
-use nara_asset::{BlendMode, Handle};
-use nara_core::Aabb3d;
+use nara_asset::{
+    BlendMode, Handle,
+    image::{ImageContentHash, MipmapFilterMode},
+};
+use nara_core::{Aabb3d, Mat4, Vec3};
 use nara_pbr_shader::PsoAlphaMode;
-use nara_render_core::gpu::mesh_asset::{MeshPool, index_ranges};
+use nara_render_core::gpu::{
+    ImageMipDemand,
+    mesh_asset::{MeshPool, index_ranges},
+};
 use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
@@ -156,6 +162,7 @@ pub(super) struct ViewDraws {
     pub(super) inspected_image_reads: Option<HashSet<Handle<RenderImage2d>>>,
     pub(super) shadow_image_reads_changed: bool,
     pub(super) stock_shadows: bool,
+    pub(super) mip_demands: HashMap<ImageContentHash, ImageMipDemand>,
 }
 
 impl ViewDraws {
@@ -174,6 +181,7 @@ impl ViewDraws {
         self.views.clear();
         self.shared_atlas.take();
         self.instances.clear();
+        self.mip_demands.clear();
         self.inspected_image_reads = None;
         self.shadow_image_reads_changed = false;
         self.capacity_error = self.capture(scene, frame, culling, min_screen_pixels).err();
@@ -357,14 +365,52 @@ impl ViewDraws {
             batches.has_pbr = false;
             batches.has_unlit = false;
             batches.has_visible_pbr = false;
-            for &(index, _, _, _, in_frustum, _) in &self.scratch.visible {
-                let route = scene.instances.draws[index].route;
+            let viewport_size = [
+                view.viewport.physical_width as f32,
+                view.viewport.physical_height as f32,
+            ];
+            let view_clip = camera.mapping.world_to_clip_matrix();
+            for &(index, _, _, indirect, in_frustum, count) in &self.scratch.visible {
+                let draw = &scene.instances.draws[index];
+                let route = draw.route;
                 let transmission = route.stock_transmission && shading == CameraShading3d::Lit;
                 batches.uses_scene_color |= route.scene_color && !transmission;
                 batches.stock_transmission |= transmission;
                 batches.has_unlit |= route.unlit;
                 batches.has_pbr |= route.pbr;
                 batches.has_visible_pbr |= route.pbr && in_frustum;
+                // GPU-driven indirect draws skip CPU frustum tests in `BatchScratch` (`in_frustum`
+                // stays `false`), so check frustum visibility explicitly before emitting mip demands.
+                let mip_visible = in_frustum
+                    || (indirect
+                        && if count > 1 {
+                            scene.instances.dense_bounds(draw).map_or_else(
+                                || {
+                                    draw.effective_bounds(clip, camera.forward)
+                                        .is_none_or(|bounds| frustum.intersects_aabb(bounds))
+                                },
+                                |all| {
+                                    all.iter().any(|bounds| {
+                                        bounds
+                                            .aabb()
+                                            .is_some_and(|aabb| frustum.intersects_aabb(aabb))
+                                    })
+                                },
+                            )
+                        } else {
+                            draw.effective_bounds(clip, camera.forward)
+                                .is_none_or(|bounds| frustum.intersects_aabb(bounds))
+                        });
+                if mip_visible {
+                    record_draw_mip_demands(
+                        draw,
+                        scene.instances.materials.get(draw.material),
+                        view_clip,
+                        camera.forward,
+                        viewport_size,
+                        &mut self.mip_demands,
+                    );
+                }
             }
             self.views
                 .try_reserve(1)
@@ -1098,6 +1144,112 @@ impl FootprintGrid {
         }
         self.rects.push(rect);
         true
+    }
+}
+
+fn projected_screen_extent_px(bounds: Aabb3d, clip: Mat4, viewport: [f32; 2]) -> f32 {
+    let min = bounds.min();
+    let max = bounds.max();
+    let max_vp = viewport[0].max(viewport[1]).max(1.0);
+    let mut ndc_min = [f32::INFINITY; 2];
+    let mut ndc_max = [f32::NEG_INFINITY; 2];
+    for ix in 0..2 {
+        let x = if ix == 0 { min.x } else { max.x };
+        for iy in 0..2 {
+            let y = if iy == 0 { min.y } else { max.y };
+            for iz in 0..2 {
+                let z = if iz == 0 { min.z } else { max.z };
+                let p = clip * Vec3::new(x, y, z).extend(1.0);
+                if !p.w.is_finite() || p.w <= 1e-4 {
+                    // Straddling or behind the near plane: conservatively request full screen.
+                    return max_vp;
+                }
+                let inv_w = p.w.recip();
+                let nx = (p.x * inv_w).clamp(-1.0, 1.0);
+                let ny = (p.y * inv_w).clamp(-1.0, 1.0);
+                ndc_min[0] = ndc_min[0].min(nx);
+                ndc_min[1] = ndc_min[1].min(ny);
+                ndc_max[0] = ndc_max[0].max(nx);
+                ndc_max[1] = ndc_max[1].max(ny);
+            }
+        }
+    }
+    let px_w = ((ndc_max[0] - ndc_min[0]) * 0.5 * viewport[0]).max(0.0);
+    let px_h = ((ndc_max[1] - ndc_min[1]) * 0.5 * viewport[1]).max(0.0);
+    px_w.max(px_h).max(1.0)
+}
+
+fn material_slot_uv_scale(material: &Material, slot_index: usize) -> f32 {
+    let Some(asset) = material.source.as_deref() else {
+        return 1.0;
+    };
+    let d = asset.descriptor();
+    let binding = if d.shading_model == nara_asset::model::ShadingModel3d::MToon {
+        nara_render_data_3d::surface_packing::mtoon_texture_slots(d)
+            .get(slot_index)
+            .copied()
+            .flatten()
+    } else {
+        d.texture_slots().get(slot_index).and_then(|&(_, map)| map)
+    };
+    binding.map_or(1.0, |b| {
+        let max_s = b
+            .uv_transform
+            .scale
+            .x
+            .abs()
+            .max(b.uv_transform.scale.y.abs());
+        if max_s.is_finite() && max_s > 1.0 {
+            max_s
+        } else {
+            1.0
+        }
+    })
+}
+
+fn record_draw_mip_demands(
+    draw: &Draw,
+    material: &Material,
+    clip: Mat4,
+    camera_forward: Vec3,
+    viewport: [f32; 2],
+    demands: &mut HashMap<ImageContentHash, ImageMipDemand>,
+) {
+    let screen_px = draw.effective_bounds(clip, camera_forward).map_or_else(
+        || viewport[0].max(viewport[1]).max(1.0),
+        |bounds| projected_screen_extent_px(bounds, clip, viewport),
+    );
+    let tier = material.tier();
+    let priority = screen_px.clamp(1.0, 65_535.0) as u32;
+    for (slot_index, slot) in material.images.slots.iter().enumerate() {
+        let Some(image) = slot.image.as_ref() else {
+            continue;
+        };
+        let hash = image.content_hash();
+        let is_scalar = tier == crate::material::MaterialLayoutTier::FullPbr
+            && nara_render_data_3d::surface_packing::SCALAR_MAPS
+                .iter()
+                .any(|&(s, _)| s == slot_index);
+        let demand = if is_scalar
+            || slot.sampler.mipmap_filter == MipmapFilterMode::BaseOnly
+            || image.mip_level_count() <= 1
+        {
+            ImageMipDemand::pinned(hash)
+        } else {
+            let uv_scale = material_slot_uv_scale(material, slot_index);
+            let tex_extent = image.extent().width.max(image.extent().height) as f32 * uv_scale;
+            let desired_mip = (tex_extent / screen_px).max(1.0).log2().floor().max(0.0) as u32;
+            ImageMipDemand {
+                hash,
+                desired_mip: desired_mip.min(image.mip_level_count().saturating_sub(1)),
+                pinned: false,
+                priority,
+            }
+        };
+        demands
+            .entry(hash)
+            .and_modify(|existing| *existing = existing.merge(demand))
+            .or_insert(demand);
     }
 }
 

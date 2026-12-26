@@ -212,7 +212,7 @@ pub struct GpuFrameResources {
     pub(super) meshes: Option<GpuMeshCache<MeshKey>>,
     pub(super) mesh_vertices: Vec<Vertex>,
     pub(in crate::gpu) residency_bind_groups: ResidencyBindGroupCache,
-    pub(super) frame: u64,
+    pub(in crate::gpu) frame: u64,
     pub(super) view_frame_context_3d: HashMap<RenderViewId, ViewFrameContext3d>,
     pub(in crate::gpu) textures: TextureCache,
     persistent_textures: TextureCache,
@@ -268,7 +268,7 @@ impl GpuFrameResources {
             in_flight_history: VecDeque::new(),
             view_exposure: HashMap::new(),
         };
-        resources.apply_budget(RenderMemoryBudget::default(), 0);
+        resources.apply_budget(RenderMemoryBudget::for_target(), 0);
         resources
     }
 
@@ -281,8 +281,7 @@ impl GpuFrameResources {
         self.pending_persistent.clear();
         self.retained.clear();
         self.frame = self.frame.saturating_add(1);
-        self.images
-            .retain(|_, used_at| self.frame.saturating_sub(used_at) <= 3);
+        self.images.retain_for_frame(self.frame);
         if let Some(meshes) = &mut self.meshes {
             // A probe-only mesh can be visible in just one face of an amortized cube capture.
             meshes.prune(self.frame, 6);
@@ -309,8 +308,16 @@ impl GpuFrameResources {
     }
 
     pub(in crate::gpu) fn apply_budget(&mut self, budget: RenderMemoryBudget, pixels: u64) {
+        self.uploads.set_budget(
+            budget.resolved_frame_ring_budget_bytes(),
+            budget.resolved_frame_ring_max_single_bytes(),
+            budget.resolved_frame_ring_max_slots(),
+        );
         self.images
             .set_staging_budget(budget.staging_bytes_per_frame);
+        self.images.set_mip_streaming_config(budget.mip_streaming);
+        self.images
+            .set_sampled_image_budget_bytes(budget.resolved_sampled_image_budget_bytes());
         self.textures.set_max_active(budget.max_active_textures);
         let pairs = budget
             .max_history_pairs
@@ -401,6 +408,9 @@ impl GpuFrameResources {
         submission: Option<&GpuSubmission>,
         upload_retirement: Option<&GpuSubmission>,
     ) {
+        if submission.is_none() {
+            self.images.rollback_pending_migrations();
+        }
         self.uploads
             .end_frame(context, owner, submission.or(upload_retirement));
         if submission.is_none() {

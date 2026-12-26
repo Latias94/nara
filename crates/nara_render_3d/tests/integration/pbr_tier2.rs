@@ -829,3 +829,306 @@ fn subsurface_red_mask_and_anisotropy_rgb_drive_distinct_lobes() {
     assert!(brightness(&turned, 32) > brightness(&turned, 13) + 25);
     assert_eq!(brightness(&brushed, 52), brightness(&turned, 52));
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn pbr_tier2_streamable_scalar_packer_pinned_and_base_only_pixel_art() {
+    use nara_asset::image::{
+        ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider, MipmapFilterMode,
+        StreamableImageDescriptor,
+    };
+    use nara_render_core::gpu::{MipStreamingConfig, RenderMemoryBudget};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ColorProvider {
+        levels: Vec<Vec<u8>>,
+        mip0_decodes: Arc<AtomicUsize>,
+    }
+    impl ImageMipProvider for ColorProvider {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            if level == 0 {
+                self.mip0_decodes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.levels
+                .get(level as usize)
+                .cloned()
+                .ok_or(ImageMipLoadError::OutOfRange {
+                    level,
+                    count: self.levels.len() as u32,
+                })
+        }
+    }
+
+    let make_streamable = |tag: &[u8],
+                           color_space: ImageColorSpace,
+                           mip0: [u8; 4],
+                           tail: [u8; 4]|
+     -> (ImageAsset, Arc<AtomicUsize>) {
+        let extent = ImageExtent::new(256, 256);
+        let mip_count = extent.mip_level_count(); // 9 mips
+        let tail_base = 2; // 64x64 tail
+        let mut levels = Vec::with_capacity(mip_count as usize);
+        for level in 0..mip_count {
+            let ext = extent.mip_extent(level).unwrap();
+            let c = if level == 0 { mip0 } else { tail };
+            levels.push(c.repeat(ext.pixel_count() as usize));
+        }
+        let mut tail_pixels = Vec::new();
+        for bytes in &levels[tail_base as usize..] {
+            tail_pixels.extend_from_slice(bytes);
+        }
+        let mip0_decodes = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(ColorProvider {
+            levels,
+            mip0_decodes: Arc::clone(&mip0_decodes),
+        });
+        let stable_id = ImageContentHash::for_streamable(
+            extent,
+            ImageFormat::Rgba8,
+            color_space,
+            ImageFlags::empty(),
+            mip_count,
+            *blake3::hash(tag).as_bytes(),
+            tag,
+        );
+        let desc = StreamableImageDescriptor::new(
+            extent,
+            ImageFormat::Rgba8,
+            color_space,
+            ImageFlags::empty(),
+            mip_count,
+            tail_base,
+            stable_id,
+            tail_pixels,
+            provider,
+        )
+        .unwrap();
+        (ImageAsset::from_streamable(desc), mip0_decodes)
+    };
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .expect("native WGPU adapter");
+    let info = gpu.adapter().get_info();
+    eprintln!(
+        "3D PBR streamable proof on {} ({:?})",
+        info.name, info.backend
+    );
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
+        .unwrap();
+
+    let extent = Extent2d::new(600, 300).unwrap();
+    let readback = ImageReadback::new(&gpu, extent);
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)
+        .unwrap()
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let mut world = World::new();
+    world.insert_resource(RenderMemoryBudget {
+        mip_streaming: MipStreamingConfig::minimal_test(),
+        ..RenderMemoryBudget::desktop()
+    });
+    let camera = world.spawn(Camera::pbr_3d()).id();
+    // Use diffuse ambient lighting without a head-on directional light so clearcoat specular
+    // highlight at N == H does not clip the base albedo readback to white.
+    world.spawn(nara_render_3d::AmbientLight {
+        color: Color::WHITE,
+        intensity: 0.9,
+    });
+
+    let register = |world: &mut World, id: u8, asset: ImageAsset| -> AssetProductRef {
+        let product = AssetProductRef::from_bytes([id; 32]).unwrap();
+        let handle = world
+            .get_resource_or_init::<AssetServer>()
+            .reserve_product::<ImageAsset>(product)
+            .unwrap();
+        world
+            .get_resource_or_init::<Assets<ImageAsset>>()
+            .insert(handle, asset);
+        product
+    };
+
+    // 1. FullPbr scalar map (clearcoat_texture) has white mip 0 and black tail -> MUST be pinned
+    // at full resolution by ScalarPacker so the black tail is never baked into ScalarAtlas!
+    let (scalar_img, scalar_mip0_decodes) = make_streamable(
+        b"pbr-scalar-clearcoat",
+        ImageColorSpace::Linear,
+        [255, 255, 255, 255],
+        [0, 0, 0, 255],
+    );
+    let scalar_hash = scalar_img.content_hash();
+    let scalar_ref = register(&mut world, 91, scalar_img);
+
+    // 2. BaseOnly pixel art albedo (Red mip 0, Yellow tail) -> MUST stay pinned at mip 0!
+    let (pixel_art_img, pixel_art_mip0_decodes) = make_streamable(
+        b"pbr-pixel-art-base-only",
+        ImageColorSpace::Linear,
+        [255, 0, 0, 255],
+        [255, 255, 0, 255],
+    );
+    let pixel_art_hash = pixel_art_img.content_hash();
+    let pixel_art_ref = register(&mut world, 92, pixel_art_img);
+
+    // 3. Regular mipmapped streamable albedo (Green mip 0, Blue tail) -> tail first, then promotes!
+    let (albedo_img, _) = make_streamable(
+        b"pbr-streamable-albedo",
+        ImageColorSpace::Linear,
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+    );
+    let albedo_hash = albedo_img.content_hash();
+    let albedo_ref = register(&mut world, 93, albedo_img);
+
+    let spawn_quad = |world: &mut World, half: Vec2, center: Vec3, desc: Material3dDescriptor| {
+        let positions = [
+            -half,
+            Vec2::new(half.x, -half.y),
+            half,
+            Vec2::new(-half.x, half.y),
+        ];
+        let uv = vec![Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO];
+        let mesh = MeshAsset::new(
+            positions.map(|p| p.extend(0.0)).to_vec(),
+            vec![0, 1, 2, 0, 2, 3],
+            MeshAttributes {
+                normals: Some(vec![Vec3::Z; 4]),
+                tex_coords_0: Some(uv),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        world.spawn((
+            Mesh3d::from_mesh(Arc::new(mesh)),
+            pose(center, 0.0),
+            InheritedVisibility::VISIBLE,
+            material(desc),
+        ));
+    };
+
+    // Left quad: FullPbr (Lit + clearcoat_texture) using streamable scalar map + linear-mipmapped
+    // streamable albedo. At 600x300 ortho width=4 height=2, half=(0.95, 0.95) spans 285x285 px so
+    // a 256x256 texture has hardware LOD <= 0 and screen-coverage demand = mip 0.
+    spawn_quad(
+        &mut world,
+        Vec2::new(0.95, 0.95),
+        Vec3::new(-1.0, 0.0, -3.0),
+        Material3dDescriptor {
+            base_color: Color::WHITE,
+            base_color_texture: Some(TextureBinding3d {
+                texture: albedo_ref.into(),
+                sampler: SamplerDescriptor::LINEAR_CLAMP,
+                uv_set: TextureUvSet::Uv0,
+                uv_transform: UvTransform2d::IDENTITY,
+            }),
+            metallic: 0.0,
+            roughness: 1.0,
+            clearcoat_factor: 1.0,
+            clearcoat_texture: Some(TextureBinding3d {
+                texture: scalar_ref.into(),
+                sampler: SamplerDescriptor::LINEAR_CLAMP,
+                uv_set: TextureUvSet::Uv0,
+                uv_transform: UvTransform2d::IDENTITY,
+            }),
+            ..Default::default()
+        },
+    );
+
+    // Right quad: BaseOnly pixel-art texture (stays pinned at mip 0!).
+    let base_only_sampler = SamplerDescriptor {
+        mipmap_filter: MipmapFilterMode::BaseOnly,
+        ..SamplerDescriptor::NEAREST_CLAMP
+    };
+    spawn_quad(
+        &mut world,
+        Vec2::new(0.95, 0.95),
+        Vec3::new(1.0, 0.0, -3.0),
+        Material3dDescriptor {
+            base_color: Color::WHITE,
+            base_color_texture: Some(TextureBinding3d {
+                texture: pixel_art_ref.into(),
+                sampler: base_only_sampler,
+                uv_set: TextureUvSet::Uv0,
+                uv_transform: UvTransform2d::IDENTITY,
+            }),
+            shading_model: ShadingModel3d::Unlit,
+            ..Default::default()
+        },
+    );
+
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        view_layers: RenderLayers::DEFAULT.mask(),
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        order: 0,
+        viewport,
+        mapping: PROJECTION
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+
+    let render_frame = |renderer: &mut Renderer, frame: u64| {
+        let packet = build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(&world, packet);
+        let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+        let pixels = readback.read(&gpu, &output);
+        renderer.poll_gpu().unwrap();
+        renderer.check_errors().unwrap();
+        (pixels, report.work)
+    };
+
+    // Frame 0: FullPbr scalar map is pinned at mip 0 immediately on first pack;
+    // streamable albedo loads tail first (Blue, 0 blank frames!).
+    let (px0, _) = render_frame(&mut renderer, 0);
+    assert_eq!(
+        renderer.image_resident_base_mip(scalar_hash),
+        Some(0),
+        "FullPbr ScalarPacker must pin scalar maps at full resolution (mip 0)"
+    );
+    assert_eq!(scalar_mip0_decodes.load(Ordering::Relaxed), 1);
+    let left0 = px0[(150 * 600 + 150) as usize];
+    assert!(
+        left0[2] > left0[1].saturating_add(60) && left0[2] > left0[0].saturating_add(60),
+        "cold streamable albedo should render tail Blue without blank white frame, got {left0:?}"
+    );
+
+    // Frame 1: Gpu3dPass::collect_mip_demands promotes both BaseOnly pixel art and close-up albedo
+    // to mip 0; Frame 2 samples the newly committed mip-0 views after BindGroup invalidation!
+    let _ = render_frame(&mut renderer, 1);
+    assert_eq!(renderer.image_resident_base_mip(pixel_art_hash), Some(0));
+    assert_eq!(pixel_art_mip0_decodes.load(Ordering::Relaxed), 1);
+    assert_eq!(renderer.image_resident_base_mip(albedo_hash), Some(0));
+
+    let (px2, _) = render_frame(&mut renderer, 2);
+    let left2 = px2[(150 * 600 + 150) as usize];
+    let right2 = px2[(150 * 600 + 450) as usize];
+    assert!(
+        left2[1] > left2[2].saturating_add(60) && left2[1] > left2[0].saturating_add(60),
+        "promoted albedo must sample mip-0 Green after BindGroup invalidation, got {left2:?}"
+    );
+    assert!(
+        right2[0] > 200 && right2[1] < 20,
+        "BaseOnly pixel art must sample mip-0 Red, got {right2:?}"
+    );
+
+    // Frame 3 (steady state): ZERO new GPU textures created!
+    let (_, work3) = render_frame(&mut renderer, 3);
+    assert_eq!(
+        work3.created_texture_calls, 0,
+        "settled 3D scene must perform 0 steady-state GPU texture allocations"
+    );
+}

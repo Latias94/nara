@@ -10,8 +10,9 @@ use nara_editor_gizmo::{
 use nara_render_2d::gpu::SpriteTilePass;
 use nara_render_core::gpu::{
     DEFAULT_GPU_TIMEOUT, FrameReadback, GpuContext, GpuResidencySnapshot, GpuTimingState,
-    RenderInput, RenderReport, Renderer, TextureCacheStats, WgpuImageOutput, WgpuRenderError,
-    request_native_device_raw,
+    PlatformTier, RenderInput, RenderReport, Renderer, TextureCacheStats, WgpuImageOutput,
+    WgpuRenderError, default_memory_hints_for_tier, request_native_device_raw,
+    resolve_device_limits,
 };
 use nara_render_host::encode_rgba8_png;
 
@@ -45,18 +46,14 @@ pub fn request_viewport_device() -> Result<ViewportDevice, WgpuRenderError> {
         true,
         "Nara Editor Shared Device",
         |adapter| {
-            let mut required_limits = wgpu::Limits::default().using_resolution(adapter.limits());
-            if adapter.get_info().backend == wgpu::Backend::Dx12 {
-                required_limits.max_non_sampler_bindings =
-                    required_limits.max_non_sampler_bindings.min(65_536);
-            }
+            let required_limits = resolve_device_limits(adapter, PlatformTier::Desktop);
             // Both passes target WebGPU core. Wireframe is shader-based, including on software adapters.
             let optional = wgpu::Features::TIMESTAMP_QUERY
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
                 | wgpu::Features::PIPELINE_CACHE;
             (adapter.features() & optional, required_limits)
         },
-        wgpu::MemoryHints::Performance,
+        default_memory_hints_for_tier(PlatformTier::Desktop),
     )?;
 
     Ok(ViewportDevice {

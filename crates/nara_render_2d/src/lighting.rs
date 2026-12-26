@@ -37,10 +37,12 @@ use metadata::{
 };
 #[cfg(any(feature = "wgpu", test))]
 use selection::SelectedLights2d;
-#[cfg(feature = "wgpu")]
-pub(crate) use shadow_grid::MAX_FIELD_AXIS;
 #[cfg(any(feature = "wgpu", test))]
 pub(crate) use shadow_grid::ShadowGrid;
+#[cfg(test)]
+pub(crate) use shadow_grid::{DESKTOP_MAX_FIELD_AXIS, WASM_MAX_FIELD_AXIS};
+#[cfg(feature = "wgpu")]
+pub(crate) use shadow_grid::{MAX_FIELD_AXIS, default_max_field_axis};
 pub use tilemap::TilemapOccluder2d;
 #[cfg(feature = "tilemap-source-hydration")]
 pub(crate) use tilemap::hydrate_tilemap_occluders;

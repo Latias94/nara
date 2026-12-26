@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use nara_render_settings::PlatformTier;
 use nara_window::backend::{WindowPresentationStamp, WindowSurfaceLease};
 
 use super::{
@@ -173,8 +174,159 @@ impl GpuMapBuffer {
     }
 }
 
+/// Tested per-tier upper ceilings applied when promoting [`wgpu::Limits`] from `adapter.limits()`.
+///
+/// Desktop promotes high-headroom texture, array, and buffer ceilings while clamping
+/// `max_non_sampler_bindings` to `<= 65_536` for DX12 descriptor-heap safety. Web/Wasm tiers
+/// remain strictly within WebGPU Core minimums.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlatformLimitProfile {
+    pub max_texture_dimension_2d: u32,
+    pub max_texture_array_layers: u32,
+    pub max_buffer_size: u64,
+    pub max_storage_buffer_binding_size: u64,
+    pub max_non_sampler_bindings: u32,
+}
+
+impl PlatformLimitProfile {
+    /// Safety cap for DX12 non-sampler binding descriptor heaps.
+    pub const DX12_MAX_NON_SAMPLER_BINDINGS: u32 = 65_536;
+
+    /// Tested Desktop ceilings promoted from adapter capabilities.
+    pub const DESKTOP: Self = Self {
+        max_texture_dimension_2d: 16_384,
+        max_texture_array_layers: 2_048,
+        max_buffer_size: 1024 * 1024 * 1024,
+        max_storage_buffer_binding_size: 512 * 1024 * 1024,
+        max_non_sampler_bindings: Self::DX12_MAX_NON_SAMPLER_BINDINGS,
+    };
+
+    /// Strict WebGPU Core ceilings for browser targets.
+    pub const WEBGPU_CORE: Self = Self {
+        max_texture_dimension_2d: 8_192,
+        max_texture_array_layers: 256,
+        max_buffer_size: 256 * 1024 * 1024,
+        max_storage_buffer_binding_size: 128 * 1024 * 1024,
+        max_non_sampler_bindings: Self::DX12_MAX_NON_SAMPLER_BINDINGS,
+    };
+
+    #[must_use]
+    pub const fn for_tier(tier: PlatformTier) -> Self {
+        match tier {
+            PlatformTier::Desktop => Self::DESKTOP,
+            PlatformTier::WasmStandard
+            | PlatformTier::WasmConstrained
+            | PlatformTier::MinimalTest => Self::WEBGPU_CORE,
+        }
+    }
+}
+
+/// Returns the default `wgpu::MemoryHints` for `tier` (`Performance` on Desktop, `MemoryUsage`
+/// on WebGPU/Wasm targets).
+#[must_use]
+pub const fn default_memory_hints_for_tier(tier: PlatformTier) -> wgpu::MemoryHints {
+    match tier {
+        PlatformTier::Desktop | PlatformTier::MinimalTest => wgpu::MemoryHints::Performance,
+        PlatformTier::WasmStandard | PlatformTier::WasmConstrained => {
+            wgpu::MemoryHints::MemoryUsage
+        }
+    }
+}
+
+/// Resolves device limits for `adapter` under `tier`.
+///
+/// - Downlevel / no-compute adapters degrade cleanly to `downlevel_webgl2_defaults()`.
+/// - `PlatformTier::WasmStandard | PlatformTier::WasmConstrained` stay strictly at WebGPU Core.
+/// - `PlatformTier::Desktop` promotes texture/array/buffer limits from `adapter.limits()` up to
+///   [`PlatformLimitProfile::DESKTOP`] while preserving WebGPU Core floors and clamping
+///   `max_non_sampler_bindings <= 65_536`.
+#[must_use]
+pub fn resolve_device_limits(adapter: &wgpu::Adapter, tier: PlatformTier) -> wgpu::Limits {
+    resolve_device_limits_from_parts(
+        &adapter.limits(),
+        adapter.get_downlevel_capabilities().flags,
+        adapter.get_info().backend,
+        tier,
+    )
+}
+
+/// Pure testable core of [`resolve_device_limits`].
+#[must_use]
+pub fn resolve_device_limits_from_parts(
+    adapter_limits: &wgpu::Limits,
+    downlevel_flags: wgpu::DownlevelFlags,
+    backend: wgpu::Backend,
+    tier: PlatformTier,
+) -> wgpu::Limits {
+    let is_downlevel = !downlevel_flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        || adapter_limits.max_compute_invocations_per_workgroup == 0
+        || adapter_limits.max_storage_buffers_per_shader_stage == 0;
+    if is_downlevel {
+        let mut limits = wgpu::Limits::downlevel_webgl2_defaults()
+            .using_resolution(adapter_limits.clone())
+            .using_alignment(adapter_limits.clone());
+        if backend == wgpu::Backend::Dx12 {
+            limits.max_non_sampler_bindings = limits
+                .max_non_sampler_bindings
+                .min(PlatformLimitProfile::DX12_MAX_NON_SAMPLER_BINDINGS);
+        }
+        return limits;
+    }
+
+    if matches!(
+        tier,
+        PlatformTier::WasmStandard | PlatformTier::WasmConstrained
+    ) {
+        return wgpu::Limits::default();
+    }
+
+    let core = wgpu::Limits::default();
+    let profile = PlatformLimitProfile::for_tier(tier);
+    let promote_u32 = |floor: u32, avail: u32, cap: u32| avail.min(cap).max(floor.min(avail));
+    let promote_u64 = |floor: u64, avail: u64, cap: u64| avail.min(cap).max(floor.min(avail));
+
+    let mut limits = core.clone();
+    limits.max_texture_dimension_1d = promote_u32(
+        core.max_texture_dimension_1d,
+        adapter_limits.max_texture_dimension_1d,
+        profile.max_texture_dimension_2d,
+    );
+    limits.max_texture_dimension_2d = promote_u32(
+        core.max_texture_dimension_2d,
+        adapter_limits.max_texture_dimension_2d,
+        profile.max_texture_dimension_2d,
+    );
+    limits.max_texture_array_layers = promote_u32(
+        core.max_texture_array_layers,
+        adapter_limits.max_texture_array_layers,
+        profile.max_texture_array_layers,
+    );
+    limits.max_buffer_size = promote_u64(
+        core.max_buffer_size,
+        adapter_limits.max_buffer_size,
+        profile.max_buffer_size,
+    );
+    limits.max_storage_buffer_binding_size = promote_u64(
+        core.max_storage_buffer_binding_size,
+        adapter_limits.max_storage_buffer_binding_size,
+        profile.max_storage_buffer_binding_size,
+    );
+    let non_sampler_cap = if backend == wgpu::Backend::Dx12 {
+        profile
+            .max_non_sampler_bindings
+            .min(PlatformLimitProfile::DX12_MAX_NON_SAMPLER_BINDINGS)
+    } else {
+        profile.max_non_sampler_bindings
+    };
+    limits.max_non_sampler_bindings = limits
+        .max_non_sampler_bindings
+        .min(non_sampler_cap)
+        .min(adapter_limits.max_non_sampler_bindings);
+    limits
+}
+
 /// Device capabilities requested by a renderer when opening its own device.
-#[derive(Clone, Debug, Default, nara_ecs::Resource)]
+#[derive(Clone, Debug, nara_ecs::Resource)]
 pub struct GpuDeviceRequirements {
     /// Optional ceiling on the effective tier. Never promotes adapter capabilities.
     pub max_feature_tier: Option<GpuFeatureTier>,
@@ -182,11 +334,24 @@ pub struct GpuDeviceRequirements {
     pub required_limits: wgpu::Limits,
     /// Enable immediate data at this byte limit when the selected adapter supports it.
     pub optional_immediate_size: u32,
-    /// Allocator hint passed to `wgpu::DeviceDescriptor`. When left at `Performance` on native,
-    /// `NARA_WGPU_MEMORY_SAVING=1` upgrades it to `MemoryUsage` to shrink suballocation slabs.
+    /// Allocator hint passed to `wgpu::DeviceDescriptor`. Defaults to `Performance` on native
+    /// desktop (`NARA_WGPU_MEMORY_SAVING=1` upgrades to `MemoryUsage`) and `MemoryUsage` on Wasm.
     pub memory_hints: wgpu::MemoryHints,
     /// Optional desktop GPU pipeline cache (`NPLC v1`) loaded when opening the device.
     pub pipeline_cache: Option<PipelineCacheConfig>,
+}
+
+impl Default for GpuDeviceRequirements {
+    fn default() -> Self {
+        Self {
+            max_feature_tier: None,
+            required_features: wgpu::Features::default(),
+            required_limits: wgpu::Limits::default(),
+            optional_immediate_size: 0,
+            memory_hints: default_memory_hints_for_tier(PlatformTier::for_target()),
+            pipeline_cache: None,
+        }
+    }
 }
 
 #[cfg(any(test, target_family = "wasm"))]
@@ -407,19 +572,12 @@ impl GpuContext {
         if env.force_no_compute {
             requirements.max_feature_tier = Some(GpuFeatureTier::DownlevelNoCompute);
         }
-        // Default WebGPU limits would reject a downlevel adapter before extraction.
-        // Keep custom requirements intact so stricter callers still get an error.
-        if requirements.required_limits == wgpu::Limits::default()
-            && (!adapter
-                .get_downlevel_capabilities()
-                .flags
-                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-                || supported_limits.max_compute_invocations_per_workgroup == 0
-                || supported_limits.max_storage_buffers_per_shader_stage == 0)
-        {
-            requirements.required_limits = wgpu::Limits::downlevel_webgl2_defaults()
-                .using_resolution(supported_limits.clone())
-                .using_alignment(supported_limits.clone());
+        // Default WebGPU limits would reject a downlevel adapter or artificially clamp a native
+        // Desktop GPU to WebGPU Core ceilings. Keep custom caller requirements intact so stricter
+        // callers still get an error when unsupported.
+        if requirements.required_limits == wgpu::Limits::default() {
+            requirements.required_limits =
+                resolve_device_limits(&adapter, PlatformTier::for_target());
         }
         #[cfg(not(target_family = "wasm"))]
         {

@@ -1,6 +1,6 @@
 use super::{
-    GpuContext, GpuImageCache, ImageAsset, ImageContentHash, UploadKey, WgpuNativeWorkStats,
-    WgpuRenderError,
+    GpuAllocationId, GpuContext, GpuImageCache, ImageAsset, ImageContentHash,
+    PhysicalImageRevision, PublishedEntry, UploadKey, WgpuNativeWorkStats, WgpuRenderError,
 };
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ pub(super) struct ImageArrayKey {
 }
 
 impl ImageArrayKey {
-    fn new(first: &ImageAsset, layers: &[ImageAsset]) -> Self {
+    pub(super) fn new(first: &ImageAsset, layers: &[ImageAsset]) -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"nara.image.array.v1\0");
         for layer in layers {
@@ -59,11 +59,22 @@ impl GpuImageCache {
         layers: &Arc<[ImageAsset]>,
         frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        self.array_view_with_residency(context, work, layers, frame)
+            .map(|(view, _, _)| view)
+    }
+
+    pub fn array_view_with_residency(
+        &mut self,
+        context: &GpuContext,
+        work: &mut WgpuNativeWorkStats,
+        layers: &Arc<[ImageAsset]>,
+        frame: u64,
+    ) -> Result<(wgpu::TextureView, GpuAllocationId, PhysicalImageRevision), WgpuRenderError> {
         self.check_upload_epoch(context)?;
         let (first, layer_count) = validate_layers(layers, &context.device().limits())?;
         let key = ImageArrayKey::new(first, layers);
-        if let Some(view) = self.arrays.resident(&key, frame) {
-            return Ok(view);
+        if let Some(entry) = self.arrays.resident(&key, frame) {
+            return Ok((entry.view, entry.allocation.id(), entry.revision));
         }
         let extent = first.extent();
         if is_gl_cube_ambiguous_d2_array(extent.width, extent.height, layer_count)
@@ -74,7 +85,26 @@ impl GpuImageCache {
             ));
         }
 
-        self.upload(context, work, UploadKey::Array(key), layers, frame)
+        match self.upload_entry(context, work, UploadKey::Array(key), layers, frame, false)? {
+            PublishedEntry::Array(entry) => Ok((entry.view, entry.allocation.id(), entry.revision)),
+            PublishedEntry::Image(_) => unreachable!("array upload returned image entry"),
+        }
+    }
+
+    /// Current resident base mip level for a cached 2D image array.
+    #[must_use]
+    pub fn array_resident_base_mip(&self, layers: &[ImageAsset]) -> Option<u32> {
+        let first = layers.first()?;
+        let key = ImageArrayKey::new(first, layers);
+        self.arrays.get(&key).map(|entry| entry.resident_base_mip)
+    }
+
+    /// Current monotonic physical revision for a cached 2D image array.
+    #[must_use]
+    pub fn array_physical_revision(&self, layers: &[ImageAsset]) -> Option<PhysicalImageRevision> {
+        let first = layers.first()?;
+        let key = ImageArrayKey::new(first, layers);
+        self.arrays.get(&key).map(|entry| entry.revision)
     }
 }
 

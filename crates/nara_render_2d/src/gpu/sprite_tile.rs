@@ -90,6 +90,7 @@ pub struct SpriteTilePass {
     prepared_ready: bool,
     capture_picks: bool,
     shadow_extent: Option<Extent2d>,
+    mip_demands: Vec<nara_render_core::gpu::ImageMipDemand>,
     diagnostics: MaterialDrawDiagnostics2d,
     pick_epoch: Option<(GpuEpoch, Arc<PickLiveness>)>,
     recorded_picks: HashMap<(RenderTarget, RenderPresentationStamp), PresentedTarget2d>,
@@ -108,6 +109,7 @@ struct TargetCapture {
     draw_owners: DrawOwners,
     view_lighting: Vec<ViewLighting>,
     shadow_extent: Option<Extent2d>,
+    mip_demands: Vec<nara_render_core::gpu::ImageMipDemand>,
 }
 
 impl TargetCapture {
@@ -124,6 +126,7 @@ impl TargetCapture {
         swap(&mut self.draw_owners, &mut pass.draw_owners);
         swap(&mut self.view_lighting, &mut pass.view_lighting);
         swap(&mut self.shadow_extent, &mut pass.shadow_extent);
+        swap(&mut self.mip_demands, &mut pass.mip_demands);
     }
 }
 
@@ -154,6 +157,7 @@ impl SpriteTilePass {
         self.view_lighting.clear();
         self.view_diagnostics.clear();
         self.recorded_picks.clear();
+        self.mip_demands.clear();
     }
 
     fn select_capture(&mut self, target: RenderTarget) {
@@ -262,11 +266,15 @@ impl ViewLighting {
         self.msaa.for_format(scene_format).sample_count()
     }
 
-    fn shadow_grid(&self, view: &ExtractedView) -> Option<ShadowGrid> {
+    fn shadow_grid(
+        &self,
+        view: &ExtractedView,
+        limits: Option<&wgpu::Limits>,
+    ) -> Option<ShadowGrid> {
         if self.lighting_tier() != LightingTier::Tiled {
             return None;
         }
-        ShadowGrid::for_view(view, self.snapshot.as_ref()?)
+        ShadowGrid::for_view_with_limits(view, self.snapshot.as_ref()?, limits)
     }
 
     fn draw_target(&self, scene_format: wgpu::TextureFormat) -> (wgpu::TextureFormat, bool, bool) {

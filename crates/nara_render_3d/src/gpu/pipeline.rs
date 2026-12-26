@@ -21,7 +21,7 @@ use nara_pbr_shader::{
 };
 use nara_render_core::gpu::mesh_asset::primitive_topology;
 use nara_render_core::gpu::{
-    RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
+    PlatformTier, RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
 
 use crate::{MsaaSamples, sky::AtmosphereParams};
@@ -588,8 +588,19 @@ pub(super) struct Pipelines {
     pub(super) creations: Cell<usize>,
 }
 
+pub(super) const fn default_pso_cache_capacities(tier: PlatformTier) -> (usize, usize) {
+    match tier {
+        PlatformTier::Desktop => (1024, 192),
+        PlatformTier::WasmStandard | PlatformTier::WasmConstrained | PlatformTier::MinimalTest => {
+            (256, 48)
+        }
+    }
+}
+
 impl Pipelines {
     pub(super) fn new(device: &wgpu::Device, pipeline_cache: Option<wgpu::PipelineCache>) -> Self {
+        let (main_capacity, depth_capacity) =
+            default_pso_cache_capacities(PlatformTier::for_target());
         let layout = |label, entries: &[_]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(label),
@@ -641,8 +652,8 @@ impl Pipelines {
             reserved: Default::default(),
             starting: false,
             stock_draw_misses: 0,
-            entries: RenderPipelineCache::new(device, 256),
-            depth_entries: RenderPipelineCache::new(device, 48),
+            entries: RenderPipelineCache::new(device, main_capacity),
+            depth_entries: RenderPipelineCache::new(device, depth_capacity),
             promotions: HashMap::new(),
             material_selection: HashMap::new(),
             groups: HashMap::new(),

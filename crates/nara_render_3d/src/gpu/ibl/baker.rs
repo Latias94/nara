@@ -71,7 +71,7 @@ impl Baker {
                 );
             }
             IblSource::Ldr(image) => {
-                let ldr = context.sampled_image(image)?;
+                let ldr = context.sampled_image_full_res(image)?;
                 let wrap = context.image_sampler(SamplerDescriptor {
                     address_mode_u: AddressMode::Repeat,
                     ..SamplerDescriptor::LINEAR_CLAMP

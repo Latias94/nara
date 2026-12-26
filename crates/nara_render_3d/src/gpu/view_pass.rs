@@ -524,11 +524,16 @@ impl RenderViewPass for Gpu3dPass {
         self.extract_probe_lods(world, frames);
         self.scene.instances.begin_extraction();
         self.driven.pool.prune(self.frame.saturating_add(1));
-        self.driven.set_pool_budget(
-            world
-                .get_resource::<RenderMemoryBudget>()
-                .and_then(|b| b.mesh_pool_max_bytes),
-        );
+        let budget = world
+            .get_resource::<RenderMemoryBudget>()
+            .copied()
+            .unwrap_or_else(RenderMemoryBudget::for_target);
+        self.driven.set_pool_budget(budget.mesh_pool_max_bytes);
+        let scalar_budget = budget.resolved_scalar_atlas_budget_bytes();
+        self.scalar_budget_bytes = Some(scalar_budget);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.images.set_scalar_budget_bytes(scalar_budget);
+        }
     }
 
     fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {
@@ -677,6 +682,33 @@ impl RenderViewPass for Gpu3dPass {
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
     ) {
         self.prepare_target(world, frame, has_consumer);
+    }
+
+    fn collect_mip_demands(&self, out: &mut Vec<nara_render_core::gpu::ImageMipDemand>) {
+        fn emit_scene(scene: &CapturedScene, out: &mut Vec<nara_render_core::gpu::ImageMipDemand>) {
+            for view in scene.views.values() {
+                if let Some(Background::Skybox {
+                    image: Some(image), ..
+                }) = &view.background
+                {
+                    out.push(nara_render_core::gpu::ImageMipDemand::pinned(
+                        image.content_hash(),
+                    ));
+                }
+            }
+        }
+        out.extend(self.draws.mip_demands.values().copied());
+        emit_scene(&self.scene.target, out);
+        for (index, capture) in self.target_captures.targets[..self.target_captures.used]
+            .iter()
+            .enumerate()
+        {
+            if self.target_captures.active == Some(index) {
+                continue;
+            }
+            out.extend(capture.draws.mip_demands.values().copied());
+            emit_scene(&capture.scene, out);
+        }
     }
 
     fn frame_image_reads(

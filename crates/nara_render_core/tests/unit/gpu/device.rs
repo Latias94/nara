@@ -341,3 +341,81 @@ fn install_pipeline_cache_rejects_disabled_wrapper_without_populating_slot() {
         "OnceLock must remain empty so persistent_pipeline_cache() and pipeline_cache_path() stay None"
     );
 }
+
+#[test]
+fn platform_limit_profile_promotes_desktop_clamps_dx12_and_preserves_wasm_core() {
+    use nara_render_settings::PlatformTier;
+
+    let high_end = wgpu::Limits {
+        max_texture_dimension_1d: 32_768,
+        max_texture_dimension_2d: 32_768,
+        max_texture_array_layers: 4_096,
+        max_buffer_size: 4 * 1024 * 1024 * 1024,
+        max_storage_buffer_binding_size: 2 * 1024 * 1024 * 1024,
+        max_non_sampler_bindings: 1_000_000,
+        ..wgpu::Limits::default()
+    };
+    let flags = wgpu::DownlevelFlags::COMPUTE_SHADERS;
+
+    // Desktop promotion clamped to tested Desktop ceilings + DX12 safety cap <= 65_536.
+    for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Dx12] {
+        let resolved =
+            resolve_device_limits_from_parts(&high_end, flags, backend, PlatformTier::Desktop);
+        assert_eq!(resolved.max_texture_dimension_2d, 16_384);
+        assert_eq!(resolved.max_texture_array_layers, 2_048);
+        assert_eq!(resolved.max_buffer_size, 1024 * 1024 * 1024);
+        assert_eq!(resolved.max_storage_buffer_binding_size, 512 * 1024 * 1024);
+        assert!(
+            resolved.max_non_sampler_bindings
+                <= PlatformLimitProfile::DX12_MAX_NON_SAMPLER_BINDINGS
+        );
+    }
+
+    // Mid-range adapter promotes only up to what the adapter actually supports.
+    let mid_range = wgpu::Limits {
+        max_texture_dimension_2d: 12_288,
+        max_texture_array_layers: 1_024,
+        max_buffer_size: 512 * 1024 * 1024,
+        max_storage_buffer_binding_size: 256 * 1024 * 1024,
+        max_non_sampler_bindings: 32_768,
+        ..wgpu::Limits::default()
+    };
+    let resolved_mid = resolve_device_limits_from_parts(
+        &mid_range,
+        flags,
+        wgpu::Backend::Dx12,
+        PlatformTier::Desktop,
+    );
+    assert_eq!(resolved_mid.max_texture_dimension_2d, 12_288);
+    assert_eq!(resolved_mid.max_texture_array_layers, 1_024);
+    assert_eq!(resolved_mid.max_buffer_size, 512 * 1024 * 1024);
+    assert_eq!(
+        resolved_mid.max_storage_buffer_binding_size,
+        256 * 1024 * 1024
+    );
+    assert_eq!(resolved_mid.max_non_sampler_bindings, 32_768);
+
+    // Wasm tiers remain strictly WebGPU Core and default to MemoryUsage allocator hints.
+    for tier in [PlatformTier::WasmStandard, PlatformTier::WasmConstrained] {
+        let wasm =
+            resolve_device_limits_from_parts(&high_end, flags, wgpu::Backend::BrowserWebGpu, tier);
+        assert_eq!(wasm, wgpu::Limits::default());
+        assert!(matches!(
+            default_memory_hints_for_tier(tier),
+            wgpu::MemoryHints::MemoryUsage
+        ));
+    }
+    assert!(matches!(
+        default_memory_hints_for_tier(PlatformTier::Desktop),
+        wgpu::MemoryHints::Performance
+    ));
+
+    // Downlevel adapter without compute degrades gracefully without requesting WebGPU Core compute.
+    let downlevel = resolve_device_limits_from_parts(
+        &wgpu::Limits::downlevel_webgl2_defaults(),
+        wgpu::DownlevelFlags::empty(),
+        wgpu::Backend::Gl,
+        PlatformTier::Desktop,
+    );
+    assert_eq!(downlevel.max_compute_invocations_per_workgroup, 0);
+}

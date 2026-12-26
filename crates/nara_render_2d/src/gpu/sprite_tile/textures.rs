@@ -5,9 +5,10 @@ use crate::material::SamplerDescriptor;
 use crate::sprite_render::batching::{NormalMapState, PreparedTexture2d};
 use crate::sprite_render::surface::CapturedSurface2d;
 use nara_render_core::gpu::{
-    RenderPassContext, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
+    GpuAllocationId, PhysicalImageRevision, RenderPassContext, WgpuRenderError,
+    sampler_layout_entry, texture_layout_entry,
 };
-use nara_render_core::image::{ImageColorSpace, PreparedImageResource, PreparedImageSnapshot};
+use nara_render_core::image::{ImageColorSpace, PreparedImageResource};
 
 const RETAIN_IMAGES: usize = 1_024;
 const MAX_CACHED_IMAGES: usize = 16_384;
@@ -15,14 +16,21 @@ const RETAIN_BINDING_FRAMES: u64 = 3;
 
 pub(super) struct SpriteTextureCache {
     pub(super) layout: wgpu::BindGroupLayout,
-    bindings: FrameCache<wgpu::TextureView, ImageBindings, RETAIN_IMAGES, MAX_CACHED_IMAGES>,
+    bindings: FrameCache<
+        (wgpu::TextureView, PhysicalImageRevision),
+        CachedViewBindings,
+        RETAIN_IMAGES,
+        MAX_CACHED_IMAGES,
+    >,
     flat_normal_linear: wgpu::TextureView,
     flat_normal_srgb: wgpu::TextureView,
     black_specular_linear: wgpu::TextureView,
 }
 
-// Physical view identity also distinguishes simultaneous versions of a render target.
-type ImageBindings = HashMap<SamplerDescriptor, wgpu::BindGroup>;
+struct CachedViewBindings {
+    allocation_id: Option<GpuAllocationId>,
+    samplers: HashMap<SamplerDescriptor, wgpu::BindGroup>,
+}
 
 impl SpriteTextureCache {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
@@ -45,18 +53,15 @@ impl SpriteTextureCache {
 
     pub(super) fn prune(&mut self, frame: u64) {
         self.bindings.prune(frame, RETAIN_BINDING_FRAMES);
+        // Immediately drop cached bind groups whose backing sampled texture retired after a
+        // committed mip migration so old GPU views are not retained for extra TTL frames.
+        self.bindings
+            .retain(|_, entry, _| entry.allocation_id.is_none_or(GpuAllocationId::is_live));
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(super) fn len(&self) -> usize {
         self.bindings.len()
-    }
-
-    pub(super) fn view(
-        ctx: &mut RenderPassContext<'_>,
-        snapshot: &PreparedImageSnapshot,
-    ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        ctx.sampled_prepared_image(snapshot.resource())
     }
 
     pub(super) fn flat_normal(&self, color_space: ImageColorSpace) -> &wgpu::TextureView {
@@ -134,28 +139,61 @@ impl SpriteTextureCache {
         sampler: SamplerDescriptor,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let view = match snapshot {
-            Some(snapshot) => ctx.sampled_prepared_image(snapshot)?,
-            None => ctx.white_image()?,
+        let (view, allocation_id, revision) = match snapshot {
+            Some(snapshot) => {
+                let (view, id, rev) = ctx.sampled_prepared_image_with_residency(snapshot)?;
+                (view, Some(id), rev)
+            }
+            None => (ctx.white_image()?, None, PhysicalImageRevision::ZERO),
         };
-        Ok(self.bind_view(ctx, view, sampler, frame))
+        Ok(self.bind_view_with_residency(ctx, view, allocation_id, revision, sampler, frame))
     }
 
     pub(super) fn texture_view(
         ctx: &mut RenderPassContext<'_>,
         texture: &PreparedTexture2d,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        Self::texture_view_with_residency(ctx, texture).map(|(view, _, _)| view)
+    }
+
+    fn texture_view_with_residency(
+        ctx: &mut RenderPassContext<'_>,
+        texture: &PreparedTexture2d,
+    ) -> Result<
+        (
+            wgpu::TextureView,
+            Option<GpuAllocationId>,
+            PhysicalImageRevision,
+        ),
+        WgpuRenderError,
+    > {
         match texture {
             PreparedTexture2d::Image(image) | PreparedTexture2d::Product(_, image) => {
-                Self::view(ctx, image)
+                let (view, id, rev) =
+                    ctx.sampled_prepared_image_with_residency(image.resource())?;
+                Ok((view, Some(id), rev))
             }
-            PreparedTexture2d::Inline(image) => ctx.sampled_prepared_image(image),
+            PreparedTexture2d::Inline(image) => {
+                let (view, id, rev) = ctx.sampled_prepared_image_with_residency(image)?;
+                Ok((view, Some(id), rev))
+            }
             PreparedTexture2d::RenderTarget(target) => {
-                ctx.frame_image(*target)
-                    .cloned()
+                let output =
+                    ctx.frame_image_output(*target)
+                        .ok_or(WgpuRenderError::InvalidTarget(
+                            "2D material image was not produced in the frame",
+                        ))?;
+                let view = output
+                    .native_view()
                     .ok_or(WgpuRenderError::InvalidTarget(
                         "2D material image was not produced in the frame",
-                    ))
+                    ))?
+                    .clone();
+                Ok((
+                    view,
+                    Some(output.allocation_id()),
+                    PhysicalImageRevision::ZERO,
+                ))
             }
         }
     }
@@ -167,11 +205,11 @@ impl SpriteTextureCache {
         sampler: SamplerDescriptor,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let view = match texture {
-            None => ctx.white_image()?,
-            Some(texture) => Self::texture_view(ctx, texture)?,
+        let (view, allocation_id, revision) = match texture {
+            None => (ctx.white_image()?, None, PhysicalImageRevision::ZERO),
+            Some(texture) => Self::texture_view_with_residency(ctx, texture)?,
         };
-        Ok(self.bind_view(ctx, view, sampler, frame))
+        Ok(self.bind_view_with_residency(ctx, view, allocation_id, revision, sampler, frame))
     }
 
     pub(super) fn bind_view(
@@ -181,17 +219,31 @@ impl SpriteTextureCache {
         sampler: SamplerDescriptor,
         frame: u64,
     ) -> wgpu::BindGroup {
-        let mut create = || {
+        self.bind_view_with_residency(ctx, view, None, PhysicalImageRevision::ZERO, sampler, frame)
+    }
+
+    fn bind_view_with_residency(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        view: wgpu::TextureView,
+        allocation_id: Option<GpuAllocationId>,
+        revision: PhysicalImageRevision,
+        sampler: SamplerDescriptor,
+        frame: u64,
+    ) -> wgpu::BindGroup {
+        let key = (view, revision);
+        let layout = &self.layout;
+        let create = |ctx: &mut RenderPassContext<'_>, view: &wgpu::TextureView| {
             let sampler = ctx.image_sampler(sampler);
             nara_render_core::gpu::GpuContext::create_bind_group(
                 ctx.device,
                 &wgpu::BindGroupDescriptor {
                     label: Some("nara.2d.sprite_texture"),
-                    layout: &self.layout,
+                    layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
+                            resource: wgpu::BindingResource::TextureView(view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -201,13 +253,24 @@ impl SpriteTextureCache {
                 },
             )
         };
-        if let Some(bindings) = self.bindings.get_mut(&view, frame) {
-            return bindings.entry(sampler).or_insert_with(create).clone();
+        if let Some(entry) = self.bindings.get_mut(&key, frame) {
+            entry.allocation_id = allocation_id;
+            return entry
+                .samplers
+                .entry(sampler)
+                .or_insert_with(|| create(ctx, &key.0))
+                .clone();
         }
-        let group = create();
+        let group = create(ctx, &key.0);
         if self.bindings.has_room(frame) {
-            self.bindings
-                .insert(view, HashMap::from([(sampler, group.clone())]), frame);
+            self.bindings.insert(
+                key,
+                CachedViewBindings {
+                    allocation_id,
+                    samplers: HashMap::from([(sampler, group.clone())]),
+                },
+                frame,
+            );
         }
         group
     }
