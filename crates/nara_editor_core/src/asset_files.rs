@@ -20,6 +20,7 @@ use nara_asset::{
 };
 use nara_cook::asset_ops::{self, AssetCpRequest, AssetMvRequest};
 use nara_core::{
+    ProjectWorkspaceLayout,
     fs::SafeDir,
     vfs::{VfsPath, read_stream_bounded},
 };
@@ -144,6 +145,15 @@ pub fn scan_asset_references(
     {
         hits.push(AssetReferenceHit {
             path: "nara.toml".into(),
+        });
+    }
+    if let Some(local) =
+        optional(project.open_nested_dir(ProjectWorkspaceLayout::LOCAL_COMPONENTS))?
+        && let Some(file) = optional(local.open_file(ProjectWorkspaceLayout::EDITOR_STATE_FILE))?
+        && references(read_stream_bounded(file, 1024 * 1024)?, false)?
+    {
+        hits.push(AssetReferenceHit {
+            path: ProjectWorkspaceLayout::EDITOR_STATE_REL.into(),
         });
     }
     while let Some((prefix, mut directory)) = pending.pop() {

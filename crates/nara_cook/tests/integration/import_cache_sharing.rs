@@ -605,3 +605,74 @@ fn cook_with_shared_ddc_hits_across_projects_promotes_to_l1_and_respects_modes_a
         (0, 0, 0)
     );
 }
+
+#[test]
+fn pure_l2_hit_cook_triggers_l1_prune_after_promotion() {
+    let shared_root = tempfile::tempdir().unwrap();
+    let ddc_dir = shared_root.path().join("ddc/nic1");
+    let ddc_rw = SharedDdcConfig::read_write(ddc_dir.clone());
+    let ddc_ro = SharedDdcConfig::read_only(ddc_dir);
+
+    let project_a = fixture();
+    let project_b = fixture();
+
+    // Warm L2 from Project A.
+    let (importers_a, _) = counted_importers();
+    let (_, stats_a) = cook_project_with_cache_stats(
+        project_a.path(),
+        ProjectTrust::Untrusted,
+        CookOptions::default().with_shared_ddc(ddc_rw),
+        importers_a,
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(stats_a.l2_writes, 3);
+
+    // Seed an expired bundle in Project B's L1 cache before a pure L2-hit cook.
+    let expired = expired_bundle(project_b.path());
+    assert!(expired.is_file());
+
+    let (importers_b, calls_b) = counted_importers();
+    let (report_b, stats_b) = cook_project_with_cache_stats(
+        project_b.path(),
+        ProjectTrust::Untrusted,
+        CookOptions::default().with_shared_ddc(ddc_ro.clone()),
+        importers_b.clone(),
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!((report_b.cache_hits, report_b.cache_misses), (3, 0));
+    assert_eq!(calls_b.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        (
+            stats_b.l1_hits,
+            stats_b.l2_hits,
+            stats_b.l2_promotions,
+            stats_b.l2_writes
+        ),
+        (0, 3, 3, 0)
+    );
+    // Pure L2-hit promotion into L1 must have triggered L1 `prune_configured()`.
+    assert!(
+        !expired.exists(),
+        "expired L1 bundle should be pruned after L2 promotions"
+    );
+
+    // Follow-up cook hits promoted L1 directly without triggering unnecessary misses.
+    let (report_b2, stats_b2) = cook_project_with_cache_stats(
+        project_b.path(),
+        ProjectTrust::Untrusted,
+        CookOptions::default().with_shared_ddc(ddc_ro),
+        importers_b,
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!((report_b2.cache_hits, report_b2.cache_misses), (3, 0));
+    assert_eq!(
+        (stats_b2.l1_hits, stats_b2.l2_hits, stats_b2.l2_promotions),
+        (3, 0, 0)
+    );
+}

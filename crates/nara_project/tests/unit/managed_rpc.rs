@@ -244,7 +244,7 @@ fn managed<'a>(root: &'a Path, options: &'a McpOptions) -> Session<'a> {
         spool: session.spool.clone(),
         mode,
         executable,
-        artifacts: Arc::new(tempfile::tempdir().unwrap()),
+        artifacts: Arc::new(PlayArtifacts::new_temp().unwrap()),
         paused: false,
     });
     session.lifecycle = Lifecycle::Ready;
@@ -409,4 +409,47 @@ fn pending_run_and_sync_serve_fast_controls_and_never_restore_stopped_games() {
         wait_for("stopped");
         assert!(session.managed.active.is_none());
     }
+}
+
+#[test]
+fn play_artifacts_hold_exclusive_active_lease_until_last_arc_drops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run_dir = tmp.path().join(".nara/run");
+    fs::create_dir_all(&run_dir).unwrap();
+
+    let primary = Arc::new(PlayArtifacts::create_in(&run_dir).unwrap());
+    let dir_path = primary.path().to_path_buf();
+    let lease_path = dir_path.join(".active");
+    assert!(
+        dir_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(
+                |name| name.starts_with(nara_core::ProjectWorkspaceLayout::MCP_PLAY_DIR_PREFIX)
+            )
+    );
+    assert!(lease_path.is_file());
+
+    // Competing exclusive probe (such as `nara clean --run`) must see WouldBlock.
+    let probe = fs::File::open(&lease_path).unwrap();
+    assert!(matches!(
+        probe.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(probe);
+
+    // Simulating `SessionOp::Restart` reuse: cloning the Arc keeps the lease held after the
+    // previous game instance drops.
+    let reused = Arc::clone(&primary);
+    drop(primary);
+    let probe = fs::File::open(&lease_path).unwrap();
+    assert!(matches!(
+        probe.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(probe);
+
+    // Dropping the final Arc releases `.active` before removing the staging directory.
+    drop(reused);
+    assert!(!dir_path.exists());
 }

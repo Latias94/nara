@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use nara_asset::{
     AssetProductRef, AssetSourcePath,
     convex_hull::convex_collision_kind,
-    cook::ImportCacheGcPolicy,
     cooked::NpakEntryKind,
     fret::FretAtlasPage,
     image::ImageExtent,
@@ -476,10 +475,11 @@ impl ProductLinks {
             }
         }
         if let Some(cache) = &cooker.cache {
-            if cooker.cache_misses > 0 {
-                let _ = cache.prune(ImportCacheGcPolicy::default());
+            let stats = cache.stats();
+            if cooker.cache_misses > 0 || stats.l2_promotions > 0 {
+                let _ = cache.prune_configured();
             }
-            if cache.stats().l2_writes > 0 {
+            if stats.l2_writes > 0 {
                 let _ = cache.prune_shared_ddc();
             }
         }

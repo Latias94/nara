@@ -26,6 +26,7 @@ const STARTER_GITATTRIBUTES: &str = "\
 *.rs text eol=lf\n\
 *.toml text eol=lf\n\
 *.ron text eol=lf\n\
+*.meta text eol=lf\n\
 *.wesl text eol=lf\n\
 *.wgsl text eol=lf\n\
 *.fret text eol=lf\n\
@@ -386,7 +387,12 @@ fn write_project(
             let path = nara_core::vfs::join_native_path(destination, name);
             let mut file = File::create_new(&path)?;
             written.push(path);
-            file.write_all(contents)?;
+            if name.ends_with(".meta") {
+                let normalized = normalize_lf_bytes(contents);
+                file.write_all(&normalized)?;
+            } else {
+                file.write_all(contents)?;
+            }
         }
         Ok(())
     })();
@@ -400,6 +406,25 @@ fn write_project(
         let _ = fs::remove_dir(destination);
     }
     result.map_err(create_error)
+}
+
+fn normalize_lf_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' {
+            normalized.push(b'\n');
+            if bytes.get(index + 1) == Some(&b'\n') {
+                index += 2;
+            } else {
+                index += 1;
+            }
+        } else {
+            normalized.push(bytes[index]);
+            index += 1;
+        }
+    }
+    normalized
 }
 
 #[cfg(all(test, windows))]
