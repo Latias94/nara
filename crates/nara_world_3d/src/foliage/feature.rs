@@ -19,8 +19,8 @@ use nara_render_3d::{
     RenderFeature3dView,
 };
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderViewId, ViewDimension,
-    gpu::WgpuRenderError,
+    ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
+    ViewDimension, gpu::WgpuRenderError,
 };
 use nara_render_data::RenderLayers;
 use nara_render_data_3d::{FoliageSettings3d, TerrainMaterialSet3d, TerrainMaterialSplat3d};
@@ -34,7 +34,7 @@ use crate::{
 };
 use gpu::{FoliageGpu, FoliageUniform};
 use interactions::FootprintTrail;
-use trail::{FoliageTrailPreVisibility, FoliageTrailShared};
+use trail::{FoliageTrailPreVisibility, FoliageTrailShared, TrailSampleBinding};
 
 use super::{FoliageField3d, foliage_envelope, view_distance};
 
@@ -171,13 +171,30 @@ impl RenderFeature3d for FoliageFeature3d {
             .prepare_device(capabilities);
     }
 
+    fn begin_frame_extraction(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+    ) {
+        self.trail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_frame_extraction(world, frames, complete);
+    }
+
     fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
-        if !submitted {
-            self.trail
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .discard_target(frame);
-        }
+        self.trail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finish_target(frame, submitted);
+    }
+
+    fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
+        self.trail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retire_targets(retired);
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
@@ -455,12 +472,12 @@ impl RenderFeature3d for FoliageFeature3d {
 
     fn shadow_cascade(
         &mut self,
-        cascade: &RenderFeature3dShadowCasterView<'_>,
+        _cascade: &RenderFeature3dShadowCasterView<'_>,
         pass: &mut wgpu::RenderPass<'_>,
         _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         if !self.draws.is_empty() {
-            self.record_blades(pass, cascade.camera.view.id, true);
+            self.record_blades(pass);
         }
         Ok(())
     }
@@ -493,7 +510,7 @@ impl RenderFeature3d for FoliageFeature3d {
         if let Some(group) = view.scene_lighting_group {
             pass.set_bind_group(3, group, &[]);
         }
-        self.record_blades(pass, view.view.id, false);
+        self.record_blades(pass);
         Ok(())
     }
 
@@ -570,31 +587,49 @@ impl FoliageFeature3d {
         // If the dedicated PreVisibility producer wasn't separately installed on this pass,
         // execute pending trail updates once per submission before CSM/Depth/Color so all
         // passes still sample the exact same generation.
-        let trail_binding = {
-            let mut trail = self.trail.lock().unwrap_or_else(PoisonError::into_inner);
-            trail.record_pending(gpu, Some(view.view.id))?;
-            trail.sample_binding_for_view(gpu.gpu_context(), gpu.pipeline_cache(), view.view.id)
-        };
-
         let Some(mask) = self.views.get(&view.view.id) else {
             return Ok(());
         };
+        let field_trails: Vec<(usize, f32, bool, TrailSampleBinding)> = {
+            let mut trail = self.trail.lock().unwrap_or_else(PoisonError::into_inner);
+            trail.record_pending(gpu, Some(view.view.id))?;
+            let supports_gpu_trail = trail.supports_gpu_trail()
+                && gpu
+                    .gpu_context()
+                    .capabilities()
+                    .supports_compute_storage_textures();
+            let mut entries = Vec::new();
+            for (index, field) in self.fields.iter().enumerate() {
+                if !mask.sees(field.surface.entity, field.layers) {
+                    continue;
+                }
+                let Some(distance) =
+                    effective_distance(&field.surface.component.settings, reflection, cascade)
+                else {
+                    continue;
+                };
+                let binding = trail.sample_binding_for_field(
+                    gpu.gpu_context(),
+                    view.view.id,
+                    field.surface.entity,
+                );
+                let use_live_only =
+                    field.surface.component.settings.trail_enabled && supports_gpu_trail;
+                entries.push((index, distance, use_live_only, binding));
+            }
+            entries
+        };
+
         self.uniforms.clear();
         self.pending.clear();
+        let mut pending_trails: Vec<(bool, TrailSampleBinding)> = Vec::new();
         let device_capacity = FoliageGpu::blade_limit(gpu.device());
         let wind = board
             .get::<nara_render_3d::WindField3d>()
             .expect("view wind field");
         let light_mask = board.get::<nara_render_3d::ProjectedLightMask>().copied();
-        for (index, field) in self.fields.iter().enumerate() {
-            if !mask.sees(field.surface.entity, field.layers) {
-                continue;
-            }
-            let Some(distance) =
-                effective_distance(&field.surface.component.settings, reflection, cascade)
-            else {
-                continue;
-            };
+        for (index, distance, use_live_only, trail_binding) in field_trails {
+            let field = &self.fields[index];
             if let Some(uniform) = FoliageUniform::new(
                 &field.surface,
                 field.clipmap(mask.layers()),
@@ -605,38 +640,74 @@ impl FoliageFeature3d {
             ) {
                 self.uniforms.push(uniform);
                 self.pending.push(index);
+                pending_trails.push((use_live_only, trail_binding));
             }
         }
         if self.uniforms.is_empty() {
             return Ok(());
         }
-        let margin = self
-            .uniforms
-            .iter()
-            .map(FoliageUniform::interactor_margin)
-            .fold(0.0, f32::max);
-        let selection = self.footprints.select(
-            view.view,
-            mask.layers(),
-            shadow.then_some((view.raster_relative_world_to_clip, view.raster_origin())),
-            margin,
-        );
-        for uniform in &mut self.uniforms {
-            uniform.set_interactor_count(selection.rows().len() as u32);
+        let mut margin_live = 0.0_f32;
+        let mut margin_fallback = 0.0_f32;
+        let mut any_live_only = false;
+        let mut any_fallback = false;
+        for (uniform, &(use_live_only, _)) in self.uniforms.iter().zip(&pending_trails) {
+            let margin = uniform.interactor_margin();
+            if use_live_only {
+                any_live_only = true;
+                margin_live = margin_live.max(margin);
+            } else {
+                any_fallback = true;
+                margin_fallback = margin_fallback.max(margin);
+            }
+        }
+        let shadow_proj =
+            shadow.then_some((view.raster_relative_world_to_clip, view.raster_origin()));
+        let live_selection = any_live_only.then(|| {
+            self.footprints
+                .select_live_only(view.view, mask.layers(), shadow_proj, margin_live)
+        });
+        let fallback_selection = any_fallback.then(|| {
+            self.footprints
+                .select(view.view, mask.layers(), shadow_proj, margin_fallback)
+        });
+        let live_count = live_selection
+            .as_ref()
+            .map_or(0, |sel| sel.rows().len() as u32);
+        let fallback_count = fallback_selection
+            .as_ref()
+            .map_or(0, |sel| sel.rows().len() as u32);
+        for (uniform, &(use_live_only, _)) in self.uniforms.iter_mut().zip(&pending_trails) {
+            uniform.set_interactor_count(if use_live_only {
+                live_count
+            } else {
+                fallback_count
+            });
         }
         let uniforms = bytemuck::cast_slice(&self.uniforms);
-        let rows = bytemuck::cast_slice(selection.rows());
-        let offset = uniforms.len();
-        let end = offset + rows.len();
-        let interactor_range = (!rows.is_empty()).then_some(offset as u64..end as u64);
+        let live_rows = live_selection
+            .as_ref()
+            .map_or(&[][..], |sel| bytemuck::cast_slice(sel.rows()));
+        let fallback_rows = fallback_selection
+            .as_ref()
+            .map_or(&[][..], |sel| bytemuck::cast_slice(sel.rows()));
         // Keep each slab's capacity stable as contacts move between frusta.
         self.upload_bytes.clear();
         self.upload_bytes.extend_from_slice(uniforms);
-        self.upload_bytes.extend_from_slice(rows);
-        self.upload_bytes.resize(
-            offset + MAX_WORLD_INTERACTORS * size_of::<GpuWorldInteractor3d>(),
-            0,
-        );
+        let live_offset = self.upload_bytes.len();
+        self.upload_bytes.extend_from_slice(live_rows);
+        let live_range =
+            (!live_rows.is_empty()).then_some(live_offset as u64..self.upload_bytes.len() as u64);
+        let fallback_offset = self.upload_bytes.len();
+        self.upload_bytes.extend_from_slice(fallback_rows);
+        let fallback_range = (!fallback_rows.is_empty())
+            .then_some(fallback_offset as u64..self.upload_bytes.len() as u64);
+        let min_pad = uniforms.len()
+            + usize::from(any_live_only || any_fallback)
+                * MAX_WORLD_INTERACTORS
+                * size_of::<GpuWorldInteractor3d>();
+        if self.upload_bytes.len() < min_pad {
+            self.upload_bytes.resize(min_pad, 0);
+        }
         let upload = gpu.upload_buffer(
             "nara_foliage3d_uniforms",
             wgpu::BufferUsages::COPY_SRC,
@@ -645,27 +716,41 @@ impl FoliageFeature3d {
         let state = self.gpu.get_or_insert_with(|| {
             FoliageGpu::new(gpu.gpu_context(), self.heightfield_buffers.clone())
         });
-        state.prepare_motion(
+        state.prepare_motion_buffers(
             gpu,
             view,
             shadow,
-            wind,
-            &trail_binding,
-            interactor_range.map(|range| (&upload, range)),
+            live_range.map(|range| (&upload, range)),
+            fallback_range.map(|range| (&upload, range)),
         );
-        for (ordinal, (&index, uniform)) in self.pending.iter().zip(&self.uniforms).enumerate() {
+        for (ordinal, ((&index, uniform), (use_live_only, trail_binding))) in self
+            .pending
+            .iter()
+            .zip(&self.uniforms)
+            .zip(&pending_trails)
+            .enumerate()
+        {
             let field = &self.fields[index];
             let splats = &field.surface.component.heightfield;
             let clipmap = field.clipmap(mask.layers());
             let heights = clipmap.map_or(splats, |terrain| &terrain.heightfield);
             let terrain_material = clipmap.map(|terrain| &terrain.material);
             let needs_coverage = uniform.has_non_grass_species();
+            let motion = state.prepare_motion_binding(
+                gpu,
+                view,
+                shadow,
+                wind,
+                *use_live_only,
+                trail_binding,
+            );
             state.prepare_draw(
                 gpu,
                 self.next_slot,
                 [heights, splats],
                 terrain_material,
                 needs_coverage,
+                motion,
                 uniform,
                 (&upload, (ordinal * size_of::<FoliageUniform>()) as u64),
             )?;
@@ -720,7 +805,7 @@ impl FoliageFeature3d {
         Ok(())
     }
 
-    fn record_blades(&self, pass: &mut wgpu::RenderPass<'_>, view: RenderViewId, shadow: bool) {
+    fn record_blades(&self, pass: &mut wgpu::RenderPass<'_>) {
         let Some(state) = &self.gpu else {
             return;
         };
@@ -732,8 +817,6 @@ impl FoliageFeature3d {
         }
         state.draw(
             pass,
-            view,
-            shadow,
             self.draws.clone(),
             self.pipeline.as_ref(),
             self.coverage_pipeline.as_ref(),
