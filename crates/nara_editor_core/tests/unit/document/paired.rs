@@ -492,6 +492,7 @@ fn the_257th_push_cannot_evict_a_paired_undo_boundary() {
     assert_eq!(
         workspace.session(first).unwrap().history.entries[0]
             .pair
+            .as_ref()
             .unwrap()
             .transaction,
         transaction
@@ -1152,4 +1153,507 @@ fn close_document_prunes_sources_before_notifying_closed() {
     assert!(saw_closed.load(Ordering::Acquire));
     assert!(!workspace.sources.contains_key(&asset));
     assert!(workspace.sources.values().all(|&id| id != doc_id));
+}
+
+struct ThreeLayerFixture {
+    workspace: DocumentWorkspace,
+    base_asset: AssetId,
+    enemy_base: DocumentId,
+    boss_variant: DocumentId,
+    chapter_02: DocumentId,
+    other_scene: DocumentId,
+}
+
+impl ThreeLayerFixture {
+    fn new(folder: Option<&Path>) -> Self {
+        use nara_scene::authoring::{RawRon, prefab::PrefabVariant};
+
+        let mut workspace = DocumentWorkspace::new();
+        let base_asset = AssetId::try_from_uuid(id(501).as_uuid()).unwrap();
+        let variant_asset = AssetId::try_from_uuid(id(502).as_uuid()).unwrap();
+
+        let mut base_doc = doc(511);
+        let mut root = SceneEntity::new(id(51), "EnemyBase");
+        root.components.insert(
+            component(),
+            SceneComponent::known(
+                ComponentSchemaVersion::ONE,
+                ComponentValue::map([("slots", slots(&[1, 2]))]),
+            ),
+        );
+        base_doc.entities.push(root);
+        let base_path = folder.map(|f| f.join("enemy_base.prefab.ron"));
+        let enemy_base = workspace
+            .open_prefab(base_asset, session(base_doc, base_path.as_deref()))
+            .unwrap();
+
+        // Boss variant inherits enemy_base and shadows `slots[0] = 50`.
+        let mut boss_doc = doc(512);
+        let mut variant = PrefabVariant::new(base_asset);
+        variant.overrides.insert(
+            "example.Inventory::slots[0]".into(),
+            RawRon::from_ron("50").unwrap(),
+        );
+        boss_doc.variant = Some(variant);
+        let boss_path = folder.map(|f| f.join("boss.prefab.ron"));
+        let mut boss_session = session(boss_doc, boss_path.as_deref());
+        boss_session
+            .set_prefabs(workspace.session(enemy_base).unwrap().prefabs.clone())
+            .unwrap();
+        let boss_variant = workspace.open_prefab(variant_asset, boss_session).unwrap();
+
+        let mut open_scene = |doc_num: u64, mount_id: u64, asset: AssetId, file: &str| {
+            let mut scene = doc(doc_num);
+            let mut mount = SceneEntity::new(id(mount_id), "Mount");
+            mount.prefab = Some(PrefabInstance::new(asset));
+            scene.entities.push(mount);
+            let path = folder.map(|f| f.join(file));
+            workspace
+                .open_scene(session(scene, path.as_deref()))
+                .unwrap()
+        };
+        let chapter_02 = open_scene(513, 52, variant_asset, "chapter_02.scene.ron");
+        let other_scene = open_scene(514, 53, variant_asset, "other.scene.ron");
+
+        Self {
+            workspace,
+            base_asset,
+            enemy_base,
+            boss_variant,
+            chapter_02,
+            other_scene,
+        }
+    }
+}
+
+#[test]
+fn three_document_atomic_apply_clears_shadowed_variant_override_and_undoes_from_any_tab() {
+    let folder = tempfile::tempdir().unwrap();
+    let ThreeLayerFixture {
+        mut workspace,
+        base_asset,
+        enemy_base,
+        boss_variant,
+        chapter_02,
+        other_scene: _,
+    } = ThreeLayerFixture::new(Some(folder.path()));
+
+    // Initial state: base=[1,2], boss=[50,2], chapter_02=[50,2].
+    assert_eq!(projected(&workspace, enemy_base), slots(&[1, 2]));
+    assert_eq!(projected(&workspace, boss_variant), slots(&[50, 2]));
+    assert_eq!(projected(&workspace, chapter_02), slots(&[50, 2]));
+
+    // Chapter overrides `slots[0]` to 99.
+    workspace
+        .apply(chapter_02, set(52, "slots[0]", ComponentValue::U64(99)))
+        .unwrap();
+    assert_eq!(projected(&workspace, chapter_02), slots(&[99, 2]));
+    let edit = workspace
+        .session(chapter_02)
+        .unwrap()
+        .prefab_overrides(id(52))
+        .pop()
+        .unwrap();
+
+    // Test RevertPrefabOverrideToLayer: RootBase restores 1 (by writing an override matching
+    // enemy_base since boss shadows it at 50), while Immediate reverts back to 50.
+    workspace
+        .apply(
+            chapter_02,
+            EditorCommand::RevertPrefabOverrideToLayer {
+                edit: edit.clone(),
+                target: PrefabLayerTarget::RootBase,
+            },
+        )
+        .unwrap();
+    assert_eq!(projected(&workspace, chapter_02), slots(&[1, 2]));
+    workspace.undo(chapter_02).unwrap();
+    assert_eq!(projected(&workspace, chapter_02), slots(&[99, 2]));
+
+    // Apply directly from chapter_02 -> RootBase (enemy_base), atomically clearing the shadowed
+    // override in intermediate boss.prefab.ron (pure variant-only ScenePatch!) AND chapter_02!
+    let plan = workspace
+        .prepare_prefab_apply_to_layer(chapter_02, &edit, PrefabLayerTarget::RootBase)
+        .unwrap();
+    assert_eq!(plan.target.asset, base_asset);
+    assert_eq!(plan.target.source, enemy_base);
+    assert_eq!(plan.target.participants.len(), 3);
+    assert!(plan.target.participants.contains(&enemy_base));
+    assert!(plan.target.participants.contains(&boss_variant));
+    assert!(plan.target.participants.contains(&chapter_02));
+
+    let _tx = workspace.confirm_prefab_apply(plan).unwrap();
+
+    // All three documents now project [99, 2], boss variant's shadowed override was cleared,
+    // and chapter_02's override was cleared!
+    assert_eq!(projected(&workspace, enemy_base), slots(&[99, 2]));
+    assert_eq!(projected(&workspace, boss_variant), slots(&[99, 2]));
+    assert_eq!(projected(&workspace, chapter_02), slots(&[99, 2]));
+    assert!(
+        workspace
+            .session(boss_variant)
+            .unwrap()
+            .document()
+            .scene()
+            .variant
+            .as_ref()
+            .unwrap()
+            .overrides
+            .is_empty()
+    );
+    assert!(
+        workspace
+            .session(chapter_02)
+            .unwrap()
+            .prefab_overrides(id(52))
+            .is_empty()
+    );
+
+    // Single Undo and Redo from ANY of the 3 tabs atomically restores/reapplies all 3!
+    for initiator in [chapter_02, boss_variant, enemy_base] {
+        assert!(workspace.undo(initiator).unwrap());
+        assert_eq!(projected(&workspace, enemy_base), slots(&[1, 2]));
+        assert_eq!(projected(&workspace, boss_variant), slots(&[50, 2]));
+        assert_eq!(projected(&workspace, chapter_02), slots(&[99, 2]));
+        assert!(
+            !workspace
+                .session(boss_variant)
+                .unwrap()
+                .document()
+                .scene()
+                .variant
+                .as_ref()
+                .unwrap()
+                .overrides
+                .is_empty()
+        );
+        assert!(workspace.redo(initiator).unwrap());
+        assert_eq!(projected(&workspace, enemy_base), slots(&[99, 2]));
+        assert_eq!(projected(&workspace, boss_variant), slots(&[99, 2]));
+        assert_eq!(projected(&workspace, chapter_02), slots(&[99, 2]));
+        assert!(
+            workspace
+                .session(boss_variant)
+                .unwrap()
+                .document()
+                .scene()
+                .variant
+                .as_ref()
+                .unwrap()
+                .overrides
+                .is_empty()
+        );
+    }
+
+    // Prefab -> ParentPrefab (prefab-as-consumer lifted restriction!):
+    // Edit boss_variant directly and apply upward into enemy_base atomically!
+    workspace
+        .apply(boss_variant, set(51, "slots[1]", ComponentValue::U64(77)))
+        .unwrap();
+    assert_eq!(projected(&workspace, boss_variant), slots(&[99, 77]));
+    let boss_edit = workspace
+        .session(boss_variant)
+        .unwrap()
+        .prefab_overrides(id(51))
+        .pop()
+        .unwrap();
+    let boss_plan = workspace
+        .prepare_prefab_apply_to_layer(boss_variant, &boss_edit, PrefabLayerTarget::Immediate)
+        .unwrap();
+    workspace.confirm_prefab_apply(boss_plan).unwrap();
+    assert_eq!(projected(&workspace, enemy_base), slots(&[99, 77]));
+    assert_eq!(projected(&workspace, boss_variant), slots(&[99, 77]));
+    assert!(workspace.undo(enemy_base).unwrap());
+    assert_eq!(projected(&workspace, enemy_base), slots(&[99, 2]));
+    assert_eq!(projected(&workspace, boss_variant), slots(&[99, 77]));
+    assert!(workspace.redo(boss_variant).unwrap());
+    assert_eq!(projected(&workspace, enemy_base), slots(&[99, 77]));
+}
+
+#[test]
+fn upward_apply_rejects_unrepresentable_private_entity_reference() {
+    use nara_scene::authoring::prefab::PrefabVariant;
+
+    let ref_comp = ComponentTypeId::new("example.Link");
+    let schema = ComponentSchema::new(ref_comp.clone(), "Link", ComponentSchemaVersion::ONE)
+        .with_capabilities(ComponentCapability::SCENE_AUTHORING)
+        .with_fields([ComponentFieldSchema::optional(
+            ComponentFieldId::new("target"),
+            "Target",
+            "target".parse().unwrap(),
+            ComponentValueShape::optional(ComponentValueShape::EntityRef),
+        )
+        .with_capabilities([
+            ComponentCapability::Scene,
+            ComponentCapability::Inspect,
+            ComponentCapability::Edit,
+            ComponentCapability::EntityRef,
+        ])]);
+    let reg = EditorRegistry::new(
+        [],
+        ComponentSchemaCatalog::from_components([schema]).unwrap(),
+    )
+    .unwrap();
+    let make_session =
+        |scene: SceneDocument| EditorSession::new(EditorDocument::new(scene).unwrap(), reg.clone());
+
+    let mut workspace = DocumentWorkspace::new();
+    let base_asset = AssetId::try_from_uuid(id(601).as_uuid()).unwrap();
+    let var_asset = AssetId::try_from_uuid(id(602).as_uuid()).unwrap();
+
+    let mut base_doc = doc(611);
+    let mut root = SceneEntity::new(id(61), "Base");
+    root.components.insert(
+        ref_comp.clone(),
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::map([("target", ComponentValue::Null)]),
+        ),
+    );
+    base_doc.entities.push(root);
+    let base_id = workspace
+        .open_prefab(base_asset, make_session(base_doc))
+        .unwrap();
+
+    let mut var_doc = doc(612);
+    var_doc.variant = Some(PrefabVariant::new(base_asset));
+    let mut var_session = make_session(var_doc);
+    var_session
+        .set_prefabs(workspace.session(base_id).unwrap().prefabs.clone())
+        .unwrap();
+    let _var_id = workspace.open_prefab(var_asset, var_session).unwrap();
+
+    let mut scene = doc(613);
+    let mut mount = SceneEntity::new(id(62), "Mount");
+    mount.prefab = Some(PrefabInstance::new(var_asset));
+    let private_entity = SceneEntity::new(id(63), "PrivateSceneEntity");
+    scene.entities = vec![mount, private_entity];
+    let scene_id = workspace.open_scene(make_session(scene)).unwrap();
+
+    // Point the prefab mount's `target` to a private scene-only entity, then try to apply upward.
+    workspace
+        .apply(
+            scene_id,
+            EditorCommand::SetField {
+                entities: vec![id(62)],
+                component: ref_comp,
+                path: "target".parse().unwrap(),
+                value: ComponentValue::EntityReference(id(63)),
+            },
+        )
+        .unwrap();
+    let edit = workspace
+        .session(scene_id)
+        .unwrap()
+        .prefab_overrides(id(62))
+        .pop()
+        .unwrap();
+    let Err(err) =
+        workspace.prepare_prefab_apply_to_layer(scene_id, &edit, PrefabLayerTarget::RootBase)
+    else {
+        panic!("expected PrefabReferenceScope error for private entity");
+    };
+    assert!(
+        matches!(err, EditorError::PrefabReferenceScope(found) if found == id(63)),
+        "expected PrefabReferenceScope for private entity, got {err:?}"
+    );
+}
+
+#[test]
+fn overlapping_n_doc_transactions_and_capacity_eviction_block_atomically() {
+    let ThreeLayerFixture {
+        mut workspace,
+        enemy_base,
+        boss_variant,
+        chapter_02,
+        other_scene,
+        ..
+    } = ThreeLayerFixture::new(None);
+
+    // T1(enemy_base, boss_variant, chapter_02)
+    workspace
+        .apply(chapter_02, set(52, "slots[0]", ComponentValue::U64(99)))
+        .unwrap();
+    let edit1 = workspace
+        .session(chapter_02)
+        .unwrap()
+        .prefab_overrides(id(52))
+        .pop()
+        .unwrap();
+    let plan1 = workspace
+        .prepare_prefab_apply_to_layer(chapter_02, &edit1, PrefabLayerTarget::RootBase)
+        .unwrap();
+    let tx1 = workspace.confirm_prefab_apply(plan1).unwrap();
+
+    // T2(boss_variant, other_scene): apply an override from other_scene -> Immediate (boss_variant).
+    workspace
+        .apply(other_scene, set(53, "slots[1]", ComponentValue::U64(44)))
+        .unwrap();
+    let edit2 = workspace
+        .session(other_scene)
+        .unwrap()
+        .prefab_overrides(id(53))
+        .pop()
+        .unwrap();
+    let plan2 = workspace
+        .prepare_prefab_apply_to_layer(other_scene, &edit2, PrefabLayerTarget::Immediate)
+        .unwrap();
+    let _tx2 = workspace.confirm_prefab_apply(plan2).unwrap();
+
+    // Overlapping T1(A,B,C) + T2(B,D): undoing from chapter_02 (C) MUST be blocked because
+    // boss_variant (B) is now at T2's boundary, NOT T1's — leaving all 4 tabs untouched!
+    let revisions_before = workspace.revisions();
+    let blocked = workspace.undo(chapter_02).unwrap_err();
+    assert!(matches!(
+        blocked,
+        EditorError::PairedHistoryBlocked {
+            transaction,
+            blocking_doc,
+            reason: PairedHistoryBlockReason::CursorNotAtBoundary,
+        } if transaction == tx1 && blocking_doc == boss_variant
+    ));
+    assert_eq!(workspace.revisions(), revisions_before);
+
+    // Undoing T2 from other_scene (D) unlocks T1, then undoing T1 from enemy_base (A) succeeds!
+    assert!(workspace.undo(other_scene).unwrap());
+    assert_eq!(projected(&workspace, boss_variant), slots(&[99, 2]));
+    assert!(workspace.undo(enemy_base).unwrap());
+    assert_eq!(projected(&workspace, enemy_base), slots(&[1, 2]));
+    assert_eq!(projected(&workspace, boss_variant), slots(&[50, 2]));
+    assert_eq!(projected(&workspace, chapter_02), slots(&[99, 2]));
+
+    // Redo T1 back and verify capacity eviction on a participant (`chapter_02`) of the 3-doc
+    // transaction is blocked by `WouldDiscardPartnerBoundary`, leaving all 3 tabs untouched!
+    assert!(workspace.redo(chapter_02).unwrap());
+    // chapter_02 currently has 2 entries: [set_slot, T1]. After 254 edits, set_slot is still at 0;
+    // the 255th edit evicts set_slot (putting T1 at index 0), and the 256th edit tries to evict T1!
+    for i in 0..255 {
+        workspace
+            .apply(chapter_02, rename(52, format!("Chapter edit {i}")))
+            .unwrap();
+    }
+    let rev_at_cap = workspace.revisions();
+    let eviction = workspace
+        .apply(chapter_02, rename(52, "Evicting edit"))
+        .unwrap_err();
+    assert!(matches!(
+        eviction,
+        EditorError::PairedHistoryBlocked {
+            transaction,
+            reason: PairedHistoryBlockReason::WouldDiscardPartnerBoundary,
+            ..
+        } if transaction == tx1
+    ));
+    assert_eq!(workspace.revisions(), rev_at_cap);
+}
+
+#[test]
+fn multi_document_save_obligations_and_cas_preflight_enforce_dag_order() {
+    let folder = tempfile::tempdir().unwrap();
+    let ThreeLayerFixture {
+        mut workspace,
+        enemy_base,
+        boss_variant,
+        chapter_02,
+        ..
+    } = ThreeLayerFixture::new(Some(folder.path()));
+
+    workspace
+        .apply(chapter_02, set(52, "slots[0]", ComponentValue::U64(88)))
+        .unwrap();
+    let edit = workspace
+        .session(chapter_02)
+        .unwrap()
+        .prefab_overrides(id(52))
+        .pop()
+        .unwrap();
+    let plan = workspace
+        .prepare_prefab_apply_to_layer(chapter_02, &edit, PrefabLayerTarget::RootBase)
+        .unwrap();
+    workspace.confirm_prefab_apply(plan).unwrap();
+
+    // Save prerequisites MUST enforce enemy_base -> boss_variant -> chapter_02.
+    let chapter_prereqs = workspace.save_prerequisites(chapter_02).unwrap();
+    assert!(chapter_prereqs.contains(&enemy_base), "{chapter_prereqs:?}");
+    assert!(
+        chapter_prereqs.contains(&boss_variant),
+        "{chapter_prereqs:?}"
+    );
+    let boss_prereqs = workspace.save_prerequisites(boss_variant).unwrap();
+    assert_eq!(boss_prereqs, [enemy_base]);
+
+    // Out-of-order save on chapter_02 or boss_variant MUST fail before writing any bytes!
+    let chapter_path = workspace
+        .session(chapter_02)
+        .unwrap()
+        .document()
+        .path()
+        .unwrap()
+        .to_owned();
+    let chapter_disk_before = fs::read(&chapter_path).unwrap();
+    assert!(workspace.save(chapter_02).is_err());
+    assert!(workspace.save(boss_variant).is_err());
+    assert_eq!(fs::read(&chapter_path).unwrap(), chapter_disk_before);
+
+    // CAS preflight failure: externally modify enemy_base on disk; save(enemy_base) rejects
+    // without clobbering disk!
+    let base_path = workspace
+        .session(enemy_base)
+        .unwrap()
+        .document()
+        .path()
+        .unwrap()
+        .to_owned();
+    let mut external_bytes = fs::read(&base_path).unwrap();
+    external_bytes.push(b'\n');
+    fs::write(&base_path, &external_bytes).unwrap();
+    assert!(matches!(
+        workspace.save(enemy_base),
+        Err(EditorError::ExternalModification(path)) if path == base_path
+    ));
+    assert_eq!(fs::read(&base_path).unwrap(), external_bytes);
+
+    // Restore original disk bytes (or reload clean) and save all in topological order!
+    let base_disk_clean = workspace
+        .session(enemy_base)
+        .unwrap()
+        .document()
+        .saved_scene
+        .as_deref()
+        .unwrap()
+        .clone();
+    base_disk_clean
+        .write_with(
+            &base_path,
+            workspace
+                .session(enemy_base)
+                .unwrap()
+                .registry()
+                .catalog()
+                .components(),
+        )
+        .unwrap();
+    let save_plan = workspace.prepare_save_all().unwrap();
+    let base_pos = save_plan
+        .order
+        .iter()
+        .position(|&d| d == enemy_base)
+        .unwrap();
+    let boss_pos = save_plan
+        .order
+        .iter()
+        .position(|&d| d == boss_variant)
+        .unwrap();
+    let chapter_pos = save_plan
+        .order
+        .iter()
+        .position(|&d| d == chapter_02)
+        .unwrap();
+    assert!(base_pos < boss_pos && boss_pos < chapter_pos);
+    for doc_id in save_plan.order {
+        workspace.save(doc_id).unwrap();
+    }
+    assert!(!workspace.session(enemy_base).unwrap().is_dirty());
+    assert!(!workspace.session(boss_variant).unwrap().is_dirty());
+    assert!(!workspace.session(chapter_02).unwrap().is_dirty());
 }

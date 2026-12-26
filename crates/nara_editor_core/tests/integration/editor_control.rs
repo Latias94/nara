@@ -2078,3 +2078,233 @@ fn lease_store_bounds_grants_and_total_paths_and_restores_capacity() {
         ));
     }
 }
+
+#[test]
+fn query_prefab_provenance_ipc_supports_compact_detailed_filter_pagination_and_size_cap() {
+    use nara_dev_protocol::editor_ipc::{PrefabEdgeKindWire, QueryPrefabProvenanceWire};
+    use nara_scene::authoring::{RawRon, prefab::PrefabVariant};
+
+    let base_asset: AssetId = "a1000000-0000-4000-8000-000000000001".parse().unwrap();
+    let variant_asset: AssetId = "a1000000-0000-4000-8000-000000000002".parse().unwrap();
+
+    // Base prefab with root + child entity.
+    let mut base_doc = SceneDocument::new("b1000000-0000-4000-8000-000000000001".parse().unwrap());
+    let mut base_root = SceneEntity::new(entity(10), "BaseRoot");
+    base_root.set(&Transform::IDENTITY).unwrap();
+    base_root.components.insert(component(), properties(None));
+    let mut base_child = SceneEntity::new(entity(11), "BaseChild");
+    base_child.parent = Some(entity(10));
+    base_child.set(&Transform::IDENTITY).unwrap();
+    base_doc.entities = vec![base_root, base_child];
+
+    // Variant prefab overriding `gain = 42`.
+    let mut variant_doc =
+        SceneDocument::new("b1000000-0000-4000-8000-000000000002".parse().unwrap());
+    let mut variant = PrefabVariant::new(base_asset);
+    variant.overrides.insert(
+        "test.Properties.gain".into(),
+        RawRon::from_ron("42").unwrap(),
+    );
+    variant_doc.variant = Some(variant);
+
+    // Scene mounting the variant and overriding `other = 7`.
+    let mut scene_doc = SceneDocument::new("b1000000-0000-4000-8000-000000000003".parse().unwrap());
+    let mut mount = SceneEntity::new(entity(20), "SceneMount");
+    let mut inst = PrefabInstance::new(variant_asset);
+    inst.overrides.insert(
+        "test.Properties.other".into(),
+        RawRon::from_ron("7").unwrap(),
+    );
+    mount.prefab = Some(inst);
+    scene_doc.entities.push(mount);
+
+    let mut ws = ProposalWorkspace::new();
+    let _base_tab = ws
+        .open_prefab(
+            base_asset,
+            EditorSession::new(EditorDocument::new(base_doc).unwrap(), registry()),
+        )
+        .unwrap();
+    let mut var_session = EditorSession::new(EditorDocument::new(variant_doc).unwrap(), registry());
+    var_session
+        .set_prefabs(ws.session(_base_tab).unwrap().prefab_sources().clone())
+        .unwrap();
+    let _var_tab = ws.open_prefab(variant_asset, var_session).unwrap();
+    let scene_tab = ws
+        .open_scene(EditorSession::new(
+            EditorDocument::new(scene_doc).unwrap(),
+            registry(),
+        ))
+        .unwrap();
+
+    let mut host = Host::new();
+
+    // 1. Compact query (`include_field_provenance: false`) returns chains + override counts, no field detail.
+    let Response::PrefabProvenance { reply } = host.request(
+        &mut ws,
+        Request::QueryPrefabProvenance {
+            query: QueryPrefabProvenanceWire {
+                document_id: scene_tab,
+                entity: None,
+                component: None,
+                include_field_provenance: false,
+                cursor: 0,
+                limit: Some(16),
+                max_bytes: None,
+            },
+        },
+    ) else {
+        panic!("expected PrefabProvenance reply");
+    };
+    assert_eq!(reply.document_id, scene_tab);
+    assert!(!reply.truncated);
+    assert_eq!(reply.next_cursor, None);
+    assert_eq!(reply.total_entities, 2);
+    assert_eq!(reply.entities.len(), 2);
+    assert!(
+        reply.prefab_chains.iter().any(|chain| {
+            chain.iter().any(|edge| {
+                edge.from == variant_asset
+                    && edge.to == base_asset
+                    && edge.kind == PrefabEdgeKindWire::Variant
+            })
+        }),
+        "expected variant edge in chains: {:?}",
+        reply.prefab_chains
+    );
+    let mount_entry = reply
+        .entities
+        .iter()
+        .find(|e| e.entity == entity(20))
+        .unwrap();
+    assert!(mount_entry.prefab_chain_id.is_some());
+    assert!(mount_entry.override_count >= 1);
+    assert!(mount_entry.field_provenance.is_empty());
+
+    // 2. Detailed query with component filter returns exact field provenance for `test.Properties`.
+    let Response::PrefabProvenance { reply: detailed } = host.request(
+        &mut ws,
+        Request::QueryPrefabProvenance {
+            query: QueryPrefabProvenanceWire {
+                document_id: scene_tab,
+                entity: Some(entity(20)),
+                component: Some(component().to_string()),
+                include_field_provenance: true,
+                cursor: 0,
+                limit: Some(16),
+                max_bytes: None,
+            },
+        },
+    ) else {
+        panic!("expected detailed PrefabProvenance reply");
+    };
+    assert_eq!(detailed.entities.len(), 1);
+    let detail_entry = &detailed.entities[0];
+    assert!(
+        detail_entry
+            .field_provenance
+            .contains_key(component().as_str())
+    );
+    assert_eq!(detail_entry.field_provenance.len(), 1);
+    assert!(
+        !detail_entry.field_provenance[component().as_str()]
+            .fields
+            .is_empty()
+    );
+
+    // 3. Pagination (`limit: 1`) deterministically walks all 2 entities via `next_cursor`.
+    let Response::PrefabProvenance { reply: page1 } = host.request(
+        &mut ws,
+        Request::QueryPrefabProvenance {
+            query: QueryPrefabProvenanceWire {
+                document_id: scene_tab,
+                entity: None,
+                component: None,
+                include_field_provenance: false,
+                cursor: 0,
+                limit: Some(1),
+                max_bytes: None,
+            },
+        },
+    ) else {
+        panic!("expected page 1");
+    };
+    assert_eq!(page1.entities.len(), 1);
+    assert!(page1.truncated);
+    let cursor = page1.next_cursor.expect("page 1 must provide next_cursor");
+    let Response::PrefabProvenance { reply: page2 } = host.request(
+        &mut ws,
+        Request::QueryPrefabProvenance {
+            query: QueryPrefabProvenanceWire {
+                document_id: scene_tab,
+                entity: None,
+                component: None,
+                include_field_provenance: false,
+                cursor,
+                limit: Some(1),
+                max_bytes: None,
+            },
+        },
+    ) else {
+        panic!("expected page 2");
+    };
+    assert_eq!(page2.entities.len(), 1);
+    assert_ne!(page1.entities[0].entity, page2.entities[0].entity);
+    assert_eq!(page2.next_cursor, None);
+    assert!(!page2.truncated);
+
+    // 4. Invalid `max_bytes` (< 256) returns `InvalidRequest`, and a tight `max_bytes` enforces truncation/cap!
+    let invalid = host.request(
+        &mut ws,
+        Request::QueryPrefabProvenance {
+            query: QueryPrefabProvenanceWire {
+                document_id: scene_tab,
+                entity: None,
+                component: None,
+                include_field_provenance: true,
+                cursor: 0,
+                limit: Some(16),
+                max_bytes: Some(64),
+            },
+        },
+    );
+    assert!(
+        matches!(
+            invalid,
+            Response::Error {
+                code: Code::InvalidRequest,
+                ..
+            }
+        ),
+        "expected InvalidRequest for max_bytes < 256, got {invalid:?}"
+    );
+    let tight = host.request(
+        &mut ws,
+        Request::QueryPrefabProvenance {
+            query: QueryPrefabProvenanceWire {
+                document_id: scene_tab,
+                entity: None,
+                component: None,
+                include_field_provenance: true,
+                cursor: 0,
+                limit: Some(16),
+                max_bytes: Some(300),
+            },
+        },
+    );
+    assert!(
+        matches!(
+            tight,
+            Response::Error {
+                code: Code::PayloadTooLarge,
+                ..
+            } | Response::PrefabProvenance {
+                reply: nara_dev_protocol::editor_ipc::PrefabProvenanceReplyWire {
+                    truncated: true,
+                    ..
+                }
+            }
+        ),
+        "expected PayloadTooLarge or truncated reply for tight max_bytes, got {tight:?}"
+    );
+}

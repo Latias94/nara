@@ -458,3 +458,117 @@ fn constructing_review_does_not_refresh_eviction_order_for_older_samples() {
         Some(&equal)
     );
 }
+
+#[test]
+fn prefab_origins_resolves_variant_root_for_mounted_variant_and_variant_document() {
+    use nara_core::AssetId;
+    use nara_scene::authoring::prefab::PrefabVariant;
+
+    let base_asset: AssetId = "11111111-2222-4333-8444-000000000001".parse().unwrap();
+    let variant_asset: AssetId = "11111111-2222-4333-8444-000000000002".parse().unwrap();
+
+    // Base prefab owns root entity `base_root` with Transform at x = 10.
+    let mut base_doc = SceneDocument::new("22222222-2222-4333-8444-000000000001".parse().unwrap());
+    let base_root = row();
+    let base_root_id = base_root.id;
+    base_doc.entities.push(base_root);
+
+    // Variant prefab has NO `entities` of its own; its root comes from `base_prefab`!
+    let mut variant_doc =
+        SceneDocument::new("22222222-2222-4333-8444-000000000002".parse().unwrap());
+    let mut variant = PrefabVariant::new(base_asset);
+    let mut added_child = SceneEntity::new(
+        "e66193e0-2e80-4a44-934a-08330b93cb99".parse().unwrap(),
+        "AddedWeapon",
+    );
+    added_child.parent = Some(base_root_id);
+    added_child.set(&Transform::from_xy(3.0, 0.0)).unwrap();
+    let added_child_id = added_child.id;
+    variant.added_children.push(added_child);
+    variant_doc.variant = Some(variant);
+
+    let prefabs = BTreeMap::from([
+        (base_asset, base_doc.clone()),
+        (variant_asset, variant_doc.clone()),
+    ]);
+    let reg = registry();
+
+    // 1. Scene mounting the PrefabVariant resolves both mount root and added child origins cleanly!
+    let mut host_scene = scene();
+    let mount_id: EntityUuid = "e66193e0-2e80-4a44-934a-08330b93cb88".parse().unwrap();
+    let mut mount = SceneEntity::new(mount_id, "BossMount");
+    mount.prefab = Some(PrefabInstance::new(variant_asset));
+    host_scene.entities.push(mount);
+
+    let mut authoring = EditorSession::new(
+        EditorDocument::new(host_scene.clone()).unwrap(),
+        reg.clone(),
+    );
+    authoring.set_prefabs(prefabs.clone()).unwrap();
+    let captured_host = flatten_snapshot(&host_scene, &prefabs, reg.catalog())
+        .unwrap()
+        .unwrap();
+    let baseline = PlayBaselineSnapshot::for_instance_with_schemas(
+        captured_host,
+        reg.catalog().clone(),
+        37,
+        LiveSceneInstanceId(2),
+    );
+    let expanded_child = authoring
+        .preview_scene()
+        .entities
+        .iter()
+        .find(|e| e.name == "AddedWeapon")
+        .unwrap()
+        .id;
+
+    let live_root = sample(mount_id, 25.0);
+    let live_child = sample(expanded_child, 9.0);
+    assert_eq!(
+        baseline.diff(&authoring, &live_root).unwrap(),
+        LiveFieldDiff3Way::LiveOnlyChanged
+    );
+    assert_eq!(
+        baseline.diff(&authoring, &live_child).unwrap(),
+        LiveFieldDiff3Way::LiveOnlyChanged
+    );
+    let report = baseline
+        .capture_live_batch(
+            &mut authoring,
+            &[live_root, live_child],
+            BatchCapturePolicy::default(),
+        )
+        .unwrap();
+    assert_eq!(report.captured_count, 2);
+
+    // 2. Variant document opened directly as the authoring root also resolves its prefab origins
+    //    without ProvenanceMismatch!
+    let mut variant_authoring = EditorSession::new(
+        EditorDocument::new(variant_doc.clone()).unwrap(),
+        reg.clone(),
+    );
+    variant_authoring.set_prefabs(prefabs.clone()).unwrap();
+    let captured_variant = flatten_snapshot(&variant_doc, &prefabs, reg.catalog())
+        .unwrap()
+        .unwrap();
+    let variant_baseline = PlayBaselineSnapshot::for_instance_with_schemas(
+        captured_variant,
+        reg.catalog().clone(),
+        37,
+        LiveSceneInstanceId(2),
+    );
+    let variant_root_sample = sample(base_root_id, 18.0);
+    let variant_child_sample = sample(added_child_id, 7.0);
+    assert_eq!(
+        variant_baseline
+            .diff(&variant_authoring, &variant_root_sample)
+            .unwrap(),
+        LiveFieldDiff3Way::LiveOnlyChanged
+    );
+    assert_eq!(
+        variant_baseline
+            .diff(&variant_authoring, &variant_child_sample)
+            .unwrap(),
+        LiveFieldDiff3Way::LiveOnlyChanged
+    );
+}

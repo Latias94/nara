@@ -9,7 +9,7 @@ use crate::{
 struct Replay<'a> {
     sessions: &'a BTreeMap<DocumentId, &'a EditorSession>,
     sources: &'a BTreeMap<AssetId, DocumentId>,
-    pairs: &'a BTreeMap<PairedTransactionId, ApplyTarget>,
+    pairs: &'a BTreeMap<PairedTransactionId, PairedTransaction>,
     libraries: &'a BTreeMap<DocumentId, Library>,
     scenes: BTreeMap<DocumentId, Cow<'a, SceneDocument>>,
     cursors: BTreeMap<DocumentId, usize>,
@@ -88,7 +88,7 @@ impl DocumentWorkspace {
     }
 }
 
-impl ApplyTarget {
+impl PairedTransaction {
     pub(super) fn validate_redo(
         &self,
         scene: &SceneDocument,
@@ -99,28 +99,59 @@ impl ApplyTarget {
             let expanded = projection
                 .expanded()
                 .ok_or(EditorError::PrefabApplyTargetChanged)?;
-            let mount = row_index(scene, self.instance)
-                .and_then(|index| scene.entities[index].prefab.as_ref())
-                .filter(|mount| mount.asset == self.asset)
-                .ok_or(EditorError::PrefabApplyTargetChanged)?;
-            if prefabs::override_source_path(
+            if let Some(variant) = &scene.variant {
+                if variant.base_prefab != self.consumer_asset {
+                    return Err(EditorError::PrefabApplyTargetChanged);
+                }
+                if prefabs::override_source_path(
+                    scene,
+                    expanded,
+                    library,
+                    self.instance,
+                    self.consumer_asset,
+                    &self.path,
+                )? != self.target_source
+                {
+                    return Err(EditorError::PrefabApplyTargetChanged);
+                }
+                if variant.overrides.keys().any(|key| {
+                    PrefabOverridePath::parse(key, registry.catalog())
+                        .is_ok_and(|path| path == self.path)
+                }) {
+                    return Err(EditorError::StalePrefabOverride);
+                }
+            } else {
+                let mount = row_index(scene, self.instance)
+                    .and_then(|index| scene.entities[index].prefab.as_ref())
+                    .filter(|mount| mount.asset == self.consumer_asset)
+                    .ok_or(EditorError::PrefabApplyTargetChanged)?;
+                if prefabs::override_source_path(
+                    scene,
+                    expanded,
+                    library,
+                    self.instance,
+                    self.consumer_asset,
+                    &self.path,
+                )? != self.target_source
+                {
+                    return Err(EditorError::PrefabApplyTargetChanged);
+                }
+                if mount.overrides.keys().any(|key| {
+                    expanded
+                        .parse_override(self.instance, key, registry.catalog())
+                        .is_ok_and(|path| path == self.path)
+                }) {
+                    return Err(EditorError::StalePrefabOverride);
+                }
+            }
+            if prefabs::applied_value_with_catalog(
+                scene,
                 expanded,
-                library,
                 self.instance,
-                self.asset,
                 &self.path,
-            )? != self.target_source
+                registry.catalog(),
+            )? != *self.expected
             {
-                return Err(EditorError::PrefabApplyTargetChanged);
-            }
-            if mount.overrides.keys().any(|key| {
-                expanded
-                    .parse_override(self.instance, key, registry.catalog())
-                    .is_ok_and(|path| path == self.path)
-            }) {
-                return Err(EditorError::StalePrefabOverride);
-            }
-            if prefabs::applied_value(expanded, self.instance, &self.path)? != *self.expected {
                 return Err(EditorError::PrefabApplyChangedValue);
             }
             Ok(())
@@ -187,40 +218,56 @@ impl Replay<'_> {
         let mut pending = vec![id];
         while let Some(&id) = pending.last() {
             let index = self.index(id, forward).expect("reachable history entry");
-            let pair = self.sessions[&id].history.entries[index].pair;
-            if let Some(pair) = pair {
-                let blocked = |reason| EditorError::PairedHistoryBlocked {
-                    transaction: pair.transaction,
-                    blocking_doc: pair.partner,
-                    reason,
-                };
-                let partner = self
-                    .sessions
-                    .get(&pair.partner)
-                    .ok_or_else(|| blocked(PairedHistoryBlockReason::PartnerNotOpen))?;
-                let partner_index = self
-                    .index(pair.partner, forward)
-                    .ok_or_else(|| blocked(PairedHistoryBlockReason::CursorNotAtBoundary))?;
-                if !partner.history.entries[partner_index]
-                    .pair
-                    .is_some_and(|entry| {
-                        entry.transaction == pair.transaction && entry.partner == id
-                    })
-                {
-                    if pending.contains(&pair.partner) {
-                        return Err(blocked(PairedHistoryBlockReason::CursorNotAtBoundary));
+            let link = self.sessions[&id].history.entries[index].pair.clone();
+            if let Some(link) = &link {
+                // Check ALL N participants of this transaction; unwind any partner that has a
+                // newer/overlapping transaction ahead of `link` (e.g., T2(B, D) before T1(A, B, C)).
+                let mut partner_indices = Vec::with_capacity(link.participants.len());
+                let mut unwind_partner = None;
+                for partner_doc in link.partners(id) {
+                    let blocked = |reason| EditorError::PairedHistoryBlocked {
+                        transaction: link.transaction,
+                        blocking_doc: partner_doc,
+                        reason,
+                    };
+                    let partner = self
+                        .sessions
+                        .get(&partner_doc)
+                        .ok_or_else(|| blocked(PairedHistoryBlockReason::PartnerNotOpen))?;
+                    let partner_index = self
+                        .index(partner_doc, forward)
+                        .ok_or_else(|| blocked(PairedHistoryBlockReason::CursorNotAtBoundary))?;
+                    let matches = partner.history.entries[partner_index]
+                        .pair
+                        .as_ref()
+                        .is_some_and(|entry| {
+                            entry.transaction == link.transaction
+                                && entry.participants == link.participants
+                        });
+                    if !matches {
+                        if pending.contains(&partner_doc) {
+                            return Err(blocked(PairedHistoryBlockReason::CursorNotAtBoundary));
+                        }
+                        unwind_partner = Some(partner_doc);
+                        break;
                     }
-                    pending.push(pair.partner);
+                    partner_indices.push((partner_doc, partner_index));
+                }
+                if let Some(partner_doc) = unwind_partner {
+                    pending.push(partner_doc);
                     continue;
                 }
-                self.apply(pair.partner, partner_index, forward);
+                for (partner_doc, partner_index) in partner_indices {
+                    self.apply(partner_doc, partner_index, forward);
+                }
             }
             self.apply(id, index, forward);
             pending.pop();
-            if pair.is_some() || self.sources.values().any(|source| *source == id) {
-                let target = pair
+            if link.is_some() || self.sources.values().any(|source| *source == id) {
+                let target = link
+                    .as_ref()
                     .filter(|_| forward)
-                    .map(|pair| &self.pairs[&pair.transaction]);
+                    .and_then(|link| self.pairs.get(&link.transaction));
                 for &consumer in self.sessions.keys() {
                     let projection = self.project(consumer, true)?;
                     if let Some(target) = target.filter(|target| target.scene == consumer) {

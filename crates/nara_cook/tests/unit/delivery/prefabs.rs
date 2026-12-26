@@ -616,3 +616,133 @@ fn cook_requires_the_prefab_importer_for_instance_sources() {
     ));
     assert_eq!(fs::read(report.archive).unwrap(), archive);
 }
+
+#[test]
+fn cook_nic1_invalidates_scene_when_deep_leaf_mount_under_variant_changes() {
+    use nara_render_data::RenderLayers;
+    use nara_scene::cooked::CookedRegistry;
+
+    const RACK: &str = "0193a100-1111-7000-8000-000000000101";
+    const ENEMY_BASE: &str = "0193a100-1111-7000-8000-000000000102";
+    const BOSS_VARIANT: &str = "0193a100-1111-7000-8000-000000000103";
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let assets = project.join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = 'DeepPrefabCache'\nversion = '0.1.0'\n[delivery]\nscenes = ['{ENTRY}']\n"
+        ),
+    )
+    .unwrap();
+
+    let write_asset = |filename: &str, id: &str, importer: &str, source: &str| {
+        fs::write(assets.join(filename), source).unwrap();
+        fs::write(
+            assets.join(format!("{filename}.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+        )
+        .unwrap();
+    };
+
+    let rack_source = |mask: u32| {
+        format!(
+            r#"Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000201",
+                entities: [(id: "0513a100-1111-7000-8000-000000000202", name: "WeaponRack",
+                    components: {{"nara.RenderLayers": {mask}}})])"#
+        )
+    };
+    let enemy_base_source = |mask: u32| {
+        format!(
+            r#"Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000203",
+                assets: {{"rack": (id: "{RACK}", hint: "weapon_rack.prefab.ron")}},
+                entities: [
+                    (id: "0513a100-1111-7000-8000-000000000204", name: "EnemyBase",
+                        components: {{"nara.RenderLayers": {mask}}}),
+                    (id: "0513a100-1111-7000-8000-000000000205", name: "RackMount",
+                        parent: Some("0513a100-1111-7000-8000-000000000204"), prefab: "@rack"),
+                ])"#
+        )
+    };
+    let boss_variant_source = format!(
+        r#"Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000206",
+            variant: (base_prefab: "{ENEMY_BASE}"))"#
+    );
+    let scene_source = format!(
+        r#"Scene(version: 1, id: "0513a100-1111-7000-8000-000000000207",
+            assets: {{"boss": (id: "{BOSS_VARIANT}", hint: "boss.prefab.ron")}},
+            entities: [
+                (id: "0513a100-1111-7000-8000-000000000208", name: "BossA", prefab: "@boss"),
+                (id: "0513a100-1111-7000-8000-000000000209", name: "BossB", prefab: "@boss"),
+            ])"#
+    );
+
+    write_asset(
+        "weapon_rack.prefab.ron",
+        RACK,
+        "nara.prefab",
+        &rack_source(8),
+    );
+    write_asset(
+        "enemy_base.prefab.ron",
+        ENEMY_BASE,
+        "nara.prefab",
+        &enemy_base_source(4),
+    );
+    write_asset(
+        "boss.prefab.ron",
+        BOSS_VARIANT,
+        "nara.prefab",
+        &boss_variant_source,
+    );
+    write_asset("entry.scene.ron", ENTRY, "nara.scene", &scene_source);
+
+    let read_masks = |archive_path: &std::path::Path| -> Vec<u64> {
+        let archive = NpakArchive::open(archive_path).unwrap();
+        let bytes = archive
+            .read_kind(ENTRY.parse().unwrap(), NpakEntryKind::Scene)
+            .unwrap();
+        let mut registry = CookedRegistry::new();
+        registry
+            .register_builtins()
+            .unwrap()
+            .register::<RenderLayers>()
+            .unwrap();
+        let mut world = nara_ecs::World::new();
+        CookedScene::parse(&bytes)
+            .unwrap()
+            .instantiate(&mut world, &registry)
+            .unwrap();
+        let mut masks: Vec<u64> = world
+            .query::<&RenderLayers>()
+            .iter(&world)
+            .map(|layers| layers.0.bits())
+            .collect();
+        masks.sort_unstable();
+        masks
+    };
+
+    // Cook 1: cold cook produces [4, 4, 8, 8].
+    let first = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    assert_eq!(first.cache_misses, 1);
+    assert_eq!(read_masks(&first.archive), [4, 4, 8, 8]);
+
+    // Cook 2: unchanged inputs MUST hit NIC1 cache cleanly.
+    let second = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    assert_eq!((second.cache_hits, second.cache_misses), (1, 0));
+
+    // Cook 3: editing deep leaf `weapon_rack.prefab.ron` MUST invalidate NIC1 even though
+    // `boss.prefab.ron` was resolved through PrefabResolverCache (two Boss instances!).
+    fs::write(assets.join("weapon_rack.prefab.ron"), rack_source(64)).unwrap();
+    let third = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    assert_eq!((third.cache_hits, third.cache_misses), (0, 1));
+    assert_eq!(read_masks(&third.archive), [4, 4, 64, 64]);
+
+    // Cook 4: editing intermediate `enemy_base.prefab.ron` MUST also invalidate NIC1.
+    fs::write(assets.join("enemy_base.prefab.ron"), enemy_base_source(16)).unwrap();
+    let fourth = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    assert_eq!((fourth.cache_hits, fourth.cache_misses), (0, 1));
+    assert_eq!(read_masks(&fourth.archive), [16, 16, 64, 64]);
+}

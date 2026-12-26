@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{
     BitmaskPatch, ComponentCapability, ComponentCodecError, ComponentFieldPath,
-    ComponentFieldPathError, ComponentFieldSchema, ComponentNumericDomain, ComponentRegistryError,
-    ComponentSchema, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
-    ComponentValue, ComponentValueShape, SetPatch, same_set_members,
+    ComponentFieldPathError, ComponentFieldPathSegment, ComponentFieldSchema,
+    ComponentNumericDomain, ComponentPropertyKey, ComponentRegistryError, ComponentSchema,
+    ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
+    ComponentValueShape, KeyedListPatch, SetPatch, same_set_members,
 };
 use nara_scene::authoring::{SceneComponent, SceneDocument, SceneEntity, prefab::ExpandedScene};
 
@@ -16,6 +17,7 @@ use crate::{EditorCommand, EditorError, EditorSession, value_draft};
 pub enum InspectorPatch {
     Bitmask(BitmaskPatch),
     Set(SetPatch),
+    KeyedList(KeyedListPatch),
     ReplaceArray(ComponentValue),
 }
 
@@ -24,7 +26,9 @@ impl InspectorPatch {
         value_draft::array_text(shape)
             || matches!(
                 shape,
-                ComponentValueShape::Bitmask { .. } | ComponentValueShape::Set { .. }
+                ComponentValueShape::Bitmask { .. }
+                    | ComponentValueShape::Set { .. }
+                    | ComponentValueShape::KeyedList { .. }
             )
     }
 
@@ -34,6 +38,7 @@ impl InspectorPatch {
                 (self, shape),
                 (Self::Bitmask(_), ComponentValueShape::Bitmask { .. })
                     | (Self::Set(_), ComponentValueShape::Set { .. })
+                    | (Self::KeyedList(_), ComponentValueShape::KeyedList { .. })
             )
     }
 
@@ -56,6 +61,11 @@ impl InspectorPatch {
             (Self::Set(patch), ComponentValueShape::Set { .. }, _) => {
                 patch.apply(current, field.shape())
             }
+            (Self::KeyedList(patch), ComponentValueShape::KeyedList { .. }, _) => patch
+                .validate_and_apply(current, field.shape())
+                .map_err(|error| {
+                    ComponentCodecError::invalid_field(field.path().to_string(), error.to_string())
+                }),
             _ => Err(ComponentCodecError::invalid_field(
                 field.path().to_string(),
                 "a value matching the patch shape",
@@ -452,6 +462,56 @@ impl InspectorModel {
 
     pub fn all_components(&self) -> impl Iterator<Item = &InspectorComponent> {
         self.components.iter().chain(&self.partial_components)
+    }
+
+    /// Canonicalizes any `Index` segment targeting a declared `KeyedList` into a stable
+    /// `[key=...]` segment so commits never drift onto the wrong row after list reorders.
+    pub fn canonicalize_field_path(
+        schema: &ComponentSchema,
+        component_value: &ComponentValue,
+        path: &ComponentFieldPath,
+    ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
+        component_value.canonicalize_path_with_schema(path, schema)
+    }
+
+    /// Constructs a schema-canonical `[key=...]` field edit targeting a specific keyed item
+    /// across all currently inspected targets.
+    pub fn edit_keyed_list_item_field(
+        &self,
+        component: &ComponentTypeId,
+        list_path: &ComponentFieldPath,
+        key: ComponentPropertyKey,
+        item_field: &ComponentFieldPath,
+        value: ComponentValue,
+    ) -> Result<EditorCommand, EditorError> {
+        let field = self
+            .components
+            .iter()
+            .find(|entry| &entry.id == component)
+            .and_then(|entry| {
+                entry
+                    .fields
+                    .iter()
+                    .find(|field| field.schema.path() == list_path)
+            })
+            .filter(|field| field.patchable())
+            .ok_or_else(|| EditorError::ReadOnlyField(list_path.clone()))?;
+        if !matches!(field.schema.shape(), ComponentValueShape::KeyedList { .. }) {
+            return Err(ComponentCodecError::invalid_field(
+                list_path.to_string(),
+                "a KeyedList field",
+            )
+            .into());
+        }
+        let mut segments = list_path.segments().to_vec();
+        segments.push(ComponentFieldPathSegment::key(key));
+        segments.extend(item_field.segments().iter().cloned());
+        Ok(EditorCommand::SetField {
+            entities: self.targets.clone(),
+            component: component.clone(),
+            path: ComponentFieldPath::new(segments),
+            value,
+        })
     }
 
     /// Creates one edit for all selected targets, including mixed values.
@@ -868,11 +928,10 @@ impl InspectorTarget<'_> {
         sample: Option<&InspectorFieldSample>,
         schema_access: Option<InspectorAccessReason>,
     ) -> (InspectorTargetState, bool) {
-        let (persistent_value, record_access) =
-            match read_field(record, schema.version(), field.path()) {
-                Ok(stored) => (stored.or_else(|| field.default_value().cloned()), None),
-                Err(reason) => (None, Some(reason)),
-            };
+        let (persistent_value, record_access) = match read_field(record, schema, field.path()) {
+            Ok(stored) => (stored.or_else(|| field.default_value().cloned()), None),
+            Err(reason) => (None, Some(reason)),
+        };
         let persistent_source =
             self.persistent_source(schema.id(), field, persistent_value.as_ref());
         let sample = sample.filter(|sample| !matches!(sample.source, EffectiveValue::AuthoredOnly));
@@ -981,19 +1040,20 @@ fn same_compact_value(
 
 fn read_field(
     record: Option<&SceneComponent>,
-    version: ComponentSchemaVersion,
+    schema: &ComponentSchema,
     path: &ComponentFieldPath,
 ) -> Result<Option<ComponentValue>, InspectorAccessReason> {
     let record = record.ok_or(InspectorAccessReason::MissingComponent)?;
     let value = record
         .value()
-        .filter(|_| record.version() == version)
+        .filter(|_| record.version() == schema.version())
         .ok_or(InspectorAccessReason::IncompatibleType)?;
-    match value.read_path(path) {
+    match value.read_path_with_schema(path, schema) {
         Ok(value) => Ok(Some(value)),
         Err(
             ComponentFieldPathError::MissingField { .. }
-            | ComponentFieldPathError::IndexOutOfBounds { .. },
+            | ComponentFieldPathError::IndexOutOfBounds { .. }
+            | ComponentFieldPathError::KeyNotFound { .. },
         ) => Ok(None),
         Err(_) => Err(InspectorAccessReason::IncompatibleType),
     }

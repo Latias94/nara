@@ -6,6 +6,7 @@ use std::{
 use nara_core::{DocumentId, EntityUuid};
 use nara_scene::authoring::{
     SceneAssetRecord, SceneDocument, SceneDocumentError, SceneEntity, SceneSchemaRebind,
+    prefab::PrefabVariant,
 };
 
 use super::PairedTransactionId;
@@ -15,7 +16,7 @@ use super::{EditorError, EditorRegistry, PairedHistoryBlockReason};
 #[cfg(any(unix, windows))]
 mod rebase;
 
-const HISTORY_LIMIT: usize = 256;
+pub(super) const HISTORY_LIMIT: usize = 256;
 
 #[derive(Clone, Default)]
 pub(super) struct CommandHistory {
@@ -32,7 +33,7 @@ pub(super) struct HistoryEntry {
     label: String,
     #[cfg(any(unix, windows))]
     rebased: Option<Arc<ScenePatch>>,
-    pub(super) pair: Option<HistoryPair>,
+    pub(super) pair: Option<HistoryTransactionLink>,
     revision: u64,
 }
 
@@ -58,10 +59,36 @@ impl HistoryEntry {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct HistoryPair {
+/// N-document atomic transaction membership recorded on every participating tab's history entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HistoryTransactionLink {
     pub(super) transaction: PairedTransactionId,
-    pub(super) partner: DocumentId,
+    /// Sorted, deduplicated list of all participating documents (including the owning document).
+    pub(super) participants: Arc<[DocumentId]>,
+}
+
+impl HistoryTransactionLink {
+    pub(super) fn new(
+        transaction: PairedTransactionId,
+        participants: impl IntoIterator<Item = DocumentId>,
+    ) -> Self {
+        let unique: BTreeSet<DocumentId> = participants.into_iter().collect();
+        Self {
+            transaction,
+            participants: unique.into_iter().collect::<Vec<_>>().into(),
+        }
+    }
+
+    pub(super) fn partners(&self, self_doc: DocumentId) -> impl Iterator<Item = DocumentId> + '_ {
+        self.participants
+            .iter()
+            .copied()
+            .filter(move |&doc| doc != self_doc)
+    }
+
+    pub(super) fn first_partner(&self, self_doc: DocumentId) -> Option<DocumentId> {
+        self.partners(self_doc).next()
+    }
 }
 
 impl CommandHistory {
@@ -96,14 +123,18 @@ impl CommandHistory {
     }
 
     #[cfg(any(unix, windows))]
-    pub(super) fn insert_reload(&mut self, patch: ScenePatch) -> Result<(), EditorError> {
-        if let Some(pair) = self
+    pub(super) fn insert_reload(
+        &mut self,
+        self_doc: DocumentId,
+        patch: ScenePatch,
+    ) -> Result<(), EditorError> {
+        if let Some(link) = self
             .eviction_index()
-            .and_then(|index| self.entries[index].pair)
+            .and_then(|index| self.entries[index].pair.as_ref())
         {
             return Err(EditorError::PairedHistoryBlocked {
-                transaction: pair.transaction,
-                blocking_doc: pair.partner,
+                transaction: link.transaction,
+                blocking_doc: link.first_partner(self_doc).unwrap_or(self_doc),
                 reason: PairedHistoryBlockReason::WouldDiscardPartnerBoundary,
             });
         }
@@ -111,12 +142,14 @@ impl CommandHistory {
         Ok(())
     }
 
-    pub(super) fn push_paired(&mut self, patch: ScenePatch, pair: HistoryPair) {
+    pub(super) fn push_paired(&mut self, patch: ScenePatch, link: HistoryTransactionLink) {
         self.entries.truncate(self.cursor);
-        self.insert(patch, Some(pair));
+        self.insert(patch, Some(link));
     }
 
-    pub(super) fn pairs_discarded_by_push(&self) -> impl Iterator<Item = HistoryPair> + '_ {
+    pub(super) fn pairs_discarded_by_push(
+        &self,
+    ) -> impl Iterator<Item = &HistoryTransactionLink> + '_ {
         self.entries[self.cursor..]
             .iter()
             .chain(
@@ -124,7 +157,7 @@ impl CommandHistory {
                     .first()
                     .filter(|_| self.cursor == HISTORY_LIMIT),
             )
-            .filter_map(|entry| entry.pair)
+            .filter_map(|entry| entry.pair.as_ref())
     }
 
     fn eviction_index(&self) -> Option<usize> {
@@ -146,7 +179,7 @@ impl CommandHistory {
         })
     }
 
-    fn insert(&mut self, patch: ScenePatch, pair: Option<HistoryPair>) {
+    fn insert(&mut self, patch: ScenePatch, pair: Option<HistoryTransactionLink>) {
         if let Some(index) = self.eviction_index() {
             let removed = self.entries.remove(index);
             if index < self.cursor {
@@ -231,6 +264,7 @@ pub(super) struct ScenePatch {
     before: Vec<SceneEntity>,
     after: Vec<SceneEntity>,
     assets: Option<AssetPatch>,
+    variant: Option<Box<VariantPatch>>,
     // Raw values can refer to aliases declared by a different history step.
     #[cfg(any(unix, windows))]
     unchanged_aliases: Option<Arc<AssetBindings>>,
@@ -242,6 +276,12 @@ type AssetBindings = BTreeMap<String, SceneAssetRecord>;
 struct AssetPatch {
     before: AssetBindings,
     after: AssetBindings,
+}
+
+#[derive(Clone)]
+struct VariantPatch {
+    before: Option<PrefabVariant>,
+    after: Option<PrefabVariant>,
 }
 
 /// A uniform stroke stores only changed indices and their previous packed values.
@@ -289,6 +329,36 @@ impl ScenePatch {
             ..Default::default()
         }
     }
+
+    /// Rough byte estimate for bounded history memory accounting.
+    #[allow(dead_code)]
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.entities.len() * std::mem::size_of::<EntityUuid>()
+            + (self.before.len() + self.after.len()) * std::mem::size_of::<SceneEntity>();
+        if let Some(assets) = &self.assets {
+            bytes += (assets.before.len() + assets.after.len()) * 64;
+        }
+        if let Some(variant) = &self.variant {
+            for side in [&variant.before, &variant.after].into_iter().flatten() {
+                bytes += side.added_children.len() * std::mem::size_of::<SceneEntity>()
+                    + side.removed_children.len() * std::mem::size_of::<EntityUuid>()
+                    + side
+                        .overrides
+                        .iter()
+                        .map(|(k, v)| k.len() + v.as_ron().len())
+                        .sum::<usize>()
+                    + side
+                        .override_baselines
+                        .iter()
+                        .map(|(k, v)| k.len() + v.value.as_ref().map_or(0, |r| r.as_ron().len()))
+                        .sum::<usize>()
+                    + side.keyed_list_patches.len() * 128;
+            }
+        }
+        bytes
+    }
+
     fn label(&self) -> String {
         if let Some(tiles) = &self.tiles {
             return if tiles.value == 0 {
@@ -297,6 +367,30 @@ impl ScenePatch {
                 "Paint Tiles"
             }
             .into();
+        }
+        if let Some(variant) = &self.variant
+            && self.before.is_empty()
+            && self.after.is_empty()
+        {
+            return match (&variant.before, &variant.after) {
+                (Some(before), Some(after)) if before.base_prefab != after.base_prefab => {
+                    "Retarget Prefab Variant".into()
+                }
+                (Some(before), Some(after))
+                    if before.added_children != after.added_children
+                        || before.removed_children != after.removed_children =>
+                {
+                    "Edit Variant Structure".into()
+                }
+                (Some(before), Some(after))
+                    if before.overrides != after.overrides
+                        || before.keyed_list_patches != after.keyed_list_patches
+                        || before.override_baselines != after.override_baselines =>
+                {
+                    "Edit Variant Overrides".into()
+                }
+                _ => "Edit Prefab Variant".into(),
+            };
         }
         match (self.before.as_slice(), self.after.as_slice()) {
             ([], []) => "Edit Assets".into(),
@@ -350,6 +444,7 @@ impl ScenePatch {
 
     pub(super) fn local_rows_only(&self) -> bool {
         self.assets.is_none()
+            && self.variant.is_none()
             && self.before.len() == self.after.len()
             && self.before.iter().zip(&self.after).all(|(before, after)| {
                 before.id == after.id
@@ -359,8 +454,8 @@ impl ScenePatch {
             })
     }
 
-    fn is_empty(&self) -> bool {
-        self.entities.is_empty() && self.assets.is_none()
+    pub(super) fn is_empty(&self) -> bool {
+        self.entities.is_empty() && self.assets.is_none() && self.variant.is_none()
     }
 
     pub(super) fn from_rows(rows: impl IntoIterator<Item = (SceneEntity, SceneEntity)>) -> Self {
@@ -395,6 +490,12 @@ impl ScenePatch {
                 after: after.assets.clone(),
             });
         }
+        if before.variant != after.variant {
+            patch.variant = Some(Box::new(VariantPatch {
+                before: before.variant.clone(),
+                after: after.variant.clone(),
+            }));
+        }
         #[cfg(any(unix, windows))]
         patch.capture_aliases(&after.assets);
         patch
@@ -414,6 +515,14 @@ impl ScenePatch {
             .map_or((context, context), |patch| (&patch.before, &patch.after));
         rebind.rebind_rows(&mut self.before, before)?;
         rebind.rebind_rows(&mut self.after, after)?;
+        if let Some(variant) = &mut self.variant {
+            if let Some(before_v) = &mut variant.before {
+                rebind.rebind_rows(&mut before_v.added_children, before)?;
+            }
+            if let Some(after_v) = &mut variant.after {
+                rebind.rebind_rows(&mut after_v.added_children, after)?;
+            }
+        }
         #[cfg(any(unix, windows))]
         if self.unchanged_aliases.is_none() {
             self.capture_aliases(assets);
@@ -430,12 +539,14 @@ impl ScenePatch {
             tiles.apply(&mut scene.entities[index], forward);
             return;
         }
-        let rows = if forward { &self.after } else { &self.before };
-        scene
-            .entities
-            .retain(|row| !self.entities.contains(&row.id));
-        scene.entities.extend(rows.iter().cloned());
-        scene.entities.sort_unstable_by_key(|row| row.id);
+        if !self.entities.is_empty() {
+            let rows = if forward { &self.after } else { &self.before };
+            scene
+                .entities
+                .retain(|row| !self.entities.contains(&row.id));
+            scene.entities.extend(rows.iter().cloned());
+            scene.entities.sort_unstable_by_key(|row| row.id);
+        }
         if let Some(assets) = &self.assets {
             scene.assets = if forward {
                 &assets.after
@@ -443,6 +554,16 @@ impl ScenePatch {
                 &assets.before
             }
             .clone();
+        }
+        if let Some(variant) = &self.variant {
+            scene.variant = if forward {
+                variant.after.clone()
+            } else {
+                variant.before.clone()
+            };
+            if let Some(v) = &mut scene.variant {
+                v.added_children.sort_unstable_by_key(|row| row.id);
+            }
         }
     }
 }
@@ -577,5 +698,46 @@ mod tests {
         }
         assert_eq!(session.document().scene(), &external);
         assert!(!session.is_dirty());
+    }
+
+    #[test]
+    fn variant_only_scene_patch_is_non_empty_and_round_trips_apply() {
+        use nara_core::AssetId;
+        use nara_scene::authoring::{OverrideBaseline, RawKeyedListPatch, RawRon};
+        let base_asset: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        let mut before =
+            SceneDocument::new("97270f99-fd97-483f-a605-a1e7acaea746".parse().unwrap());
+        let mut v_before = PrefabVariant::new(base_asset);
+        v_before
+            .overrides
+            .insert("game.Stats.hp".into(), RawRon::from_ron("250").unwrap());
+        before.variant = Some(v_before);
+
+        let mut after = before.clone();
+        let v_after = after.variant.as_mut().unwrap();
+        v_after.overrides.clear();
+        v_after.override_baselines.insert(
+            "game.Stats.hp".into(),
+            OverrideBaseline {
+                value: Some(RawRon::from_ron("100").unwrap()),
+                removed: false,
+                schema_version: nara_reflect::ComponentSchemaVersion::ONE,
+            },
+        );
+        v_after
+            .keyed_list_patches
+            .insert("game.Rack.slots".into(), RawKeyedListPatch::default());
+
+        let patch = ScenePatch::between(&before, &after);
+        assert!(!patch.is_empty());
+        assert!(!patch.local_rows_only());
+        assert_eq!(patch.label(), "Edit Variant Overrides");
+        assert!(patch.estimated_bytes() > 0);
+
+        let mut doc = before.clone();
+        patch.apply(&mut doc, true);
+        assert_eq!(doc, after);
+        patch.apply(&mut doc, false);
+        assert_eq!(doc, before);
     }
 }

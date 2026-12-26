@@ -5,15 +5,20 @@ mod expansion;
 mod reconcile;
 mod variant;
 pub use reconcile::{
-    PrefabConflictReason, PrefabOverride, PrefabOverrideOutcome, PrefabReconcileReport,
-    PrefabThreeWayConflict, reconcile_prefab_overrides,
+    KeyedListPatchReconcileItem, PrefabConflictReason, PrefabConflictResolution, PrefabOverride,
+    PrefabOverrideOutcome, PrefabReconcileReport, PrefabThreeWayConflict,
+    apply_reconcile_to_instance, apply_reconcile_to_variant, capture_keyed_list_baseline,
+    capture_override_baseline, reconcile_keyed_list_patch, reconcile_prefab_instance,
+    reconcile_prefab_overrides, reconcile_prefab_overrides_with_schemas, reconcile_prefab_variant,
 };
 pub use variant::{
-    MAX_PREFAB_VARIANT_DEPTH, PrefabVariant, PrefabVariantError, resolve_prefab_variant_chain,
+    MAX_PREFAB_VARIANT_DEPTH, PrefabResolverCache, PrefabVariant, PrefabVariantError,
+    resolve_prefab_variant_chain,
 };
 
 pub use address::{
-    PrefabOverrideError, PrefabOverridePath, decode_override_value, encode_override_value,
+    PrefabOverrideError, PrefabOverridePath, decode_keyed_list_patch, decode_override_value,
+    encode_keyed_list_patch, encode_override_value,
 };
 #[cfg(feature = "cook")]
 pub use expansion::{TemplateEntityBinding, TemplateMountBindings};
@@ -28,20 +33,21 @@ use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, ComponentValue};
 use thiserror::Error;
 
 use super::{SceneComponent, SceneDocument, SceneDocumentError, SceneEntity};
-use crate::prefab_identity::child_id;
-pub use crate::prefab_identity::{MAX_EXPANDED_ENTITIES, MAX_PREFAB_DEPTH};
+pub use crate::prefab_identity::{MAX_EXPANDED_ENTITIES, MAX_PREFAB_DEPTH, child_id};
 
 /// Kind of dependency edge inside the unified prefab inheritance and mount graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum PrefabEdgeKind {
     Variant,
     Mount,
 }
 
 /// Directed edge recorded in cycle diagnostics and compact provenance chains.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct PrefabGraphEdge {
     pub from: AssetId,
     pub to: AssetId,
@@ -49,13 +55,13 @@ pub struct PrefabGraphEdge {
 }
 
 /// Compact interned identifier referencing a shared layer chain in [`PrefabProvenanceTable`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct PrefabChainId(pub u32);
 
 /// One layer's contribution to an expanded field value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FieldLayerContribution {
     pub asset: Option<AssetId>,
     pub kind: PrefabEdgeKind,
@@ -64,16 +70,14 @@ pub struct FieldLayerContribution {
 }
 
 /// Per-component provenance stack emitted when [`ExpandOptions::include_field_provenance`] is set.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ComponentProvenance {
     pub fields: BTreeMap<String, Vec<FieldLayerContribution>>,
 }
 
 /// Interned provenance table shared across entities of an [`ExpandedScene`] so snapshots avoid
 /// duplicating ancestor chains per entity.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PrefabProvenanceTable {
     pub chains: Vec<Vec<PrefabGraphEdge>>,
 }
@@ -109,6 +113,33 @@ impl ExpandOptions {
     }
 }
 
+/// Unified resolution result for a prefab target addressed through any combination of
+/// `PrefabVariant` inheritance and nested `PrefabInstance` mounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPrefabTarget {
+    /// Asset that authored this entity row (`None` for root-scene authored entities).
+    pub declaring_asset: Option<AssetId>,
+    /// Document ID of the declaring prefab or root scene.
+    pub document: DocumentId,
+    /// Directed variant/mount edges from the outermost mounted prefab down to the target.
+    pub mount_edges: Vec<PrefabGraphEdge>,
+    /// Entity UUID in the declaring document's local namespace.
+    pub source_uuid: EntityUuid,
+    /// Final expanded entity UUID in the flattened scene.
+    pub expanded_uuid: EntityUuid,
+    /// Ordered enclosing prefab asset scopes from innermost outward to the root scene.
+    pub reference_scope: Vec<AssetId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EntityTargetMeta {
+    pub(super) declaring_asset: Option<AssetId>,
+    pub(super) document: DocumentId,
+    pub(super) source_uuid: EntityUuid,
+    pub(super) chain_id: Option<PrefabChainId>,
+    pub(super) reference_scope: Vec<AssetId>,
+}
+
 type EntityIds = BTreeMap<EntityUuid, EntityUuid>;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -137,17 +168,29 @@ pub struct ExpandedScene {
     /// may still contain raw data scoped to the prefab that authored them.
     pub document: SceneDocument,
     pub provenance: BTreeMap<EntityUuid, PrefabProvenance>,
+    /// Shared interned table of variant/mount chains referenced by [`Self::entity_chains`].
+    pub provenance_table: PrefabProvenanceTable,
+    /// Compact interned chain ID per expanded prefab entity.
+    pub entity_chains: BTreeMap<EntityUuid, PrefabChainId>,
+    /// Number of overrides and keyed list patches applied to each expanded entity across layers.
+    pub override_counts: BTreeMap<EntityUuid, u32>,
+    /// Per-entity, per-component field contribution stacks (empty unless
+    /// [`ExpandOptions::include_field_provenance`] is enabled).
+    pub field_provenance: BTreeMap<EntityUuid, BTreeMap<ComponentTypeId, ComponentProvenance>>,
+    /// Complete transitive set of prefab assets consulted during expansion (both Variant and Mount).
+    pub prefab_dependencies: BTreeSet<AssetId>,
     /// Hints from the scene and every loaded prefab, indexed by durable ID rather than alias.
     /// When hints disagree, the original scene and then the first visited prefab take precedence.
     pub asset_hints: BTreeMap<AssetId, VfsPath>,
     /// Overrides retained in the input but not applied because the component was opaque.
     pub deferred_overrides: Vec<DeferredPrefabOverride>,
     instance_ids: InstanceEntityIds,
+    target_metadata: BTreeMap<EntityUuid, EntityTargetMeta>,
     authored_ids: BTreeSet<EntityUuid>,
 }
 
 impl ExpandedScene {
-    pub(crate) fn mount_chain(
+    pub fn mount_chain(
         &self,
         instance: EntityUuid,
         child_path: &[EntityUuid],
@@ -166,6 +209,54 @@ impl ExpandedScene {
             }
         }
         chain
+    }
+
+    #[must_use]
+    pub fn chain_id(&self, entity: EntityUuid) -> Option<PrefabChainId> {
+        self.entity_chains.get(&entity).copied()
+    }
+
+    #[must_use]
+    pub fn chain(&self, entity: EntityUuid) -> Option<&[PrefabGraphEdge]> {
+        self.provenance_table.get(self.chain_id(entity)?)
+    }
+
+    #[must_use]
+    pub fn override_count(&self, entity: EntityUuid) -> u32 {
+        self.override_counts.get(&entity).copied().unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn entity_field_provenance(
+        &self,
+        entity: EntityUuid,
+    ) -> Option<&BTreeMap<ComponentTypeId, ComponentProvenance>> {
+        self.field_provenance.get(&entity)
+    }
+
+    /// Resolve a prefab target to its unified metadata including declaring asset, mount/variant
+    /// edge chain, source UUID, expanded UUID, and enclosing reference scope.
+    #[must_use]
+    pub fn resolve_prefab_target(
+        &self,
+        instance: EntityUuid,
+        child_path: &[EntityUuid],
+    ) -> Option<ResolvedPrefabTarget> {
+        let target = self.resolve_target(instance, child_path)?;
+        let meta = self.target_metadata.get(&target.id)?;
+        let mount_edges = meta
+            .chain_id
+            .and_then(|id| self.provenance_table.get(id))
+            .map(ToOwned::to_owned)
+            .unwrap_or_default();
+        Some(ResolvedPrefabTarget {
+            declaring_asset: meta.declaring_asset,
+            document: meta.document,
+            mount_edges,
+            source_uuid: meta.source_uuid,
+            expanded_uuid: target.id,
+            reference_scope: meta.reference_scope.clone(),
+        })
     }
 
     /// Resolve an address relative to an instance in the original scene, including its root at
@@ -204,7 +295,7 @@ impl ExpandedScene {
         PrefabOverridePath::parse_target(child_path, tail, schemas, target)
     }
 
-    /// Read the current expanded value of the field an override addresses.
+    /// Read the current expanded value of the field an override addresses (concrete paths).
     pub fn resolve_override(
         &self,
         instance: EntityUuid,
@@ -215,6 +306,34 @@ impl ExpandedScene {
             .ok_or(PrefabOverrideError::MissingTarget)?;
         match target.components.get(path.component()) {
             Some(SceneComponent::Known { value, .. }) => Ok(value.read_path(path.field())?),
+            Some(SceneComponent::Unknown(_)) => Err(PrefabOverrideError::OpaqueComponent(
+                path.component().clone(),
+            )),
+            None => Err(PrefabOverrideError::MissingComponent(
+                path.component().clone(),
+            )),
+        }
+    }
+
+    /// Read the current expanded value of an override, resolving `KeyedList` `[key=...]` segments
+    /// against `schemas`.
+    pub fn resolve_override_with_schema(
+        &self,
+        instance: EntityUuid,
+        path: &PrefabOverridePath,
+        schemas: &ComponentSchemaCatalog,
+    ) -> Result<ComponentValue, PrefabOverrideError> {
+        let target = self
+            .resolve_target(instance, path.child_path())
+            .ok_or(PrefabOverrideError::MissingTarget)?;
+        match target.components.get(path.component()) {
+            Some(SceneComponent::Known { value, .. }) => {
+                if let Some(schema) = address::find_schema(schemas, path.component()) {
+                    Ok(value.read_path_with_schema(path.field(), schema)?)
+                } else {
+                    Ok(value.read_path(path.field())?)
+                }
+            }
             Some(SceneComponent::Unknown(_)) => Err(PrefabOverrideError::OpaqueComponent(
                 path.component().clone(),
             )),
@@ -329,7 +448,51 @@ pub fn expand_prefabs<E: Display>(
     schemas: &ComponentSchemaCatalog,
     load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
 ) -> Result<ExpandedScene, PrefabError> {
-    expand(source, schemas, load, expansion::Mode::Strict)
+    expand_prefabs_with_options(source, schemas, ExpandOptions::default(), load)
+}
+
+/// Strict prefab expansion with explicit [`ExpandOptions`] (e.g., opt-in field provenance).
+pub fn expand_scene_with_options<E: Display>(
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    options: ExpandOptions,
+    load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+) -> Result<ExpandedScene, PrefabError> {
+    expand_prefabs_with_options(source, schemas, options, load)
+}
+
+/// Strict prefab expansion with explicit [`ExpandOptions`].
+pub fn expand_prefabs_with_options<E: Display>(
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    options: ExpandOptions,
+    load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+) -> Result<ExpandedScene, PrefabError> {
+    let mut cache = PrefabResolverCache::new();
+    expand_prefabs_with_cache(source, schemas, options, &mut cache, load, |_| {})
+}
+
+/// Strict prefab expansion reusing a scoped [`PrefabResolverCache`] and notifying `on_dependency`
+/// for every transitive prefab dependency (including on cache hits).
+pub fn expand_prefabs_with_cache<E: Display>(
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    options: ExpandOptions,
+    cache: &mut PrefabResolverCache,
+    load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    on_dependency: impl FnMut(AssetId),
+) -> Result<ExpandedScene, PrefabError> {
+    expansion::expand(
+        source,
+        schemas,
+        expansion::Mode::Strict,
+        options,
+        cache,
+        #[cfg(feature = "cook")]
+        None,
+        load,
+        on_dependency,
+    )
 }
 
 /// Like [`expand_prefabs`], but defer overrides on rows that were loaded as opaque components.
@@ -340,22 +503,40 @@ pub fn expand_prefabs_for_editor<E: Display>(
     schemas: &ComponentSchemaCatalog,
     load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
 ) -> Result<ExpandedScene, PrefabError> {
-    expand(source, schemas, load, expansion::Mode::Editor)
+    expand_prefabs_for_editor_with_options(source, schemas, ExpandOptions::default(), load)
 }
 
-fn expand<E: Display>(
+/// Editor-mode prefab expansion with explicit [`ExpandOptions`] (e.g., opt-in field provenance).
+pub fn expand_prefabs_for_editor_with_options<E: Display>(
     source: &SceneDocument,
     schemas: &ComponentSchemaCatalog,
+    options: ExpandOptions,
     load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
-    mode: expansion::Mode,
+) -> Result<ExpandedScene, PrefabError> {
+    let mut cache = PrefabResolverCache::new();
+    expand_prefabs_for_editor_with_cache(source, schemas, options, &mut cache, load, |_| {})
+}
+
+/// Editor-mode prefab expansion reusing a scoped [`PrefabResolverCache`] and notifying
+/// `on_dependency` for every transitive prefab dependency (including on cache hits).
+pub fn expand_prefabs_for_editor_with_cache<E: Display>(
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    options: ExpandOptions,
+    cache: &mut PrefabResolverCache,
+    load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    on_dependency: impl FnMut(AssetId),
 ) -> Result<ExpandedScene, PrefabError> {
     expansion::expand(
         source,
         schemas,
-        mode,
+        expansion::Mode::Editor,
+        options,
+        cache,
         #[cfg(feature = "cook")]
         None,
-        variant::loader(schemas, load),
+        load,
+        on_dependency,
     )
 }
 
@@ -366,7 +547,16 @@ pub fn expand_template<E: Display>(
     schemas: &ComponentSchemaCatalog,
     load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
 ) -> Result<(EntityUuid, ExpandedScene, TemplateMountBindings), PrefabError> {
-    expand_template_with(prefab, source, schemas, load, expansion::Mode::Strict)
+    let mut cache = PrefabResolverCache::new();
+    expand_template_with_cache(
+        prefab,
+        source,
+        schemas,
+        ExpandOptions::default(),
+        &mut cache,
+        load,
+        |_| {},
+    )
 }
 
 /// Expands the known parts of a template while deferring overrides on opaque components.
@@ -377,39 +567,111 @@ pub fn expand_template_for_editor<E: Display>(
     schemas: &ComponentSchemaCatalog,
     load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
 ) -> Result<(EntityUuid, ExpandedScene, TemplateMountBindings), PrefabError> {
-    expand_template_with(prefab, source, schemas, load, expansion::Mode::Editor)
+    let mut cache = PrefabResolverCache::new();
+    expand_template_with(
+        prefab,
+        source,
+        schemas,
+        ExpandOptions::default(),
+        &mut cache,
+        load,
+        |_| {},
+        expansion::Mode::Editor,
+    )
+}
+
+/// Expands a self-contained prefab template reusing a scoped [`PrefabResolverCache`].
+#[cfg(feature = "cook")]
+pub fn expand_template_with_cache<E: Display>(
+    prefab: AssetId,
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    options: ExpandOptions,
+    cache: &mut PrefabResolverCache,
+    load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    on_dependency: impl FnMut(AssetId),
+) -> Result<(EntityUuid, ExpandedScene, TemplateMountBindings), PrefabError> {
+    expand_template_with(
+        prefab,
+        source,
+        schemas,
+        options,
+        cache,
+        load,
+        on_dependency,
+        expansion::Mode::Strict,
+    )
 }
 
 #[cfg(feature = "cook")]
+#[allow(clippy::too_many_arguments)]
 fn expand_template_with<E: Display>(
     prefab: AssetId,
     source: &SceneDocument,
     schemas: &ComponentSchemaCatalog,
+    options: ExpandOptions,
+    cache: &mut PrefabResolverCache,
     mut load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    mut on_dependency: impl FnMut(AssetId),
     mode: expansion::Mode,
 ) -> Result<(EntityUuid, ExpandedScene, TemplateMountBindings), PrefabError> {
-    let mut resolve = variant::loader(schemas, |asset| {
+    // Ensure stale cached copies of the template being cooked are never reused if its in-memory
+    // `source` changed.
+    cache.invalidate(prefab);
+    let mut wrapped_load = |asset: AssetId| {
         if asset == prefab {
             Ok(source.clone())
         } else {
             load(asset)
         }
-    });
-    let source = resolve(prefab)?;
-    let root = expansion::prefab_root(&source, prefab)?;
-    let mut scene = SceneDocument::new(source.id);
+    };
+    let mut wrapped_dep = |asset: AssetId| {
+        if asset != prefab {
+            on_dependency(asset);
+        }
+    };
+    let resolved = cache.resolve(
+        prefab,
+        schemas,
+        mode,
+        options,
+        &expansion::PrefabGraphStack::default(),
+        &mut wrapped_load,
+        &mut wrapped_dep,
+    )?;
+    let root = resolved.root;
+    let mut scene = SceneDocument::new(resolved.document.id);
     let mut mount = SceneEntity::new(root, "");
     mount.prefab = Some(super::PrefabInstance::new(prefab));
     scene.entities.push(mount);
     let mut bindings = TemplateMountBindings::default();
-    let expanded = expansion::expand(&scene, schemas, mode, Some(&mut bindings), |asset| {
-        if asset == prefab {
-            Ok(std::rc::Rc::clone(&source))
-        } else {
-            resolve(asset)
-        }
-    })?;
+    let mut expanded = expansion::expand(
+        &scene,
+        schemas,
+        mode,
+        options,
+        cache,
+        Some(&mut bindings),
+        wrapped_load,
+        wrapped_dep,
+    )?;
+    expanded.prefab_dependencies.remove(&prefab);
     Ok((root, expanded, bindings))
+}
+
+fn format_cycle_edges(edges: &[PrefabGraphEdge]) -> String {
+    let mut out = String::new();
+    for (index, edge) in edges.iter().enumerate() {
+        let kind = match edge.kind {
+            PrefabEdgeKind::Variant => "variant",
+            PrefabEdgeKind::Mount => "mount",
+        };
+        if index == 0 {
+            out.push_str(&edge.from.to_string());
+        }
+        out.push_str(&format!(" --{kind}--> {}", edge.to));
+    }
+    out
 }
 
 #[derive(Debug, Error)]
@@ -426,6 +688,8 @@ pub enum PrefabError {
     FlattenedPrefab { asset: AssetId },
     #[error("prefab asset cycle: {}", .chain.iter().map(ToString::to_string).collect::<Vec<_>>().join(" -> "))]
     Cycle { chain: Vec<AssetId> },
+    #[error("prefab graph cycle: {}", format_cycle_edges(.edges))]
+    GraphCycle { edges: Vec<PrefabGraphEdge> },
     #[error("prefab asset {asset} exceeds the expansion depth limit of {limit}")]
     DepthLimit { asset: AssetId, limit: usize },
     #[error("prefab expansion exceeds the entity limit of {limit}")]
@@ -461,8 +725,27 @@ pub enum PrefabError {
 }
 
 impl PrefabError {
-    fn invalid_document(document: DocumentId, source: SceneDocumentError) -> Self {
+    pub(super) fn invalid_document(document: DocumentId, source: SceneDocumentError) -> Self {
         Self::InvalidDocument(Box::new(PrefabDocumentError { document, source }))
+    }
+
+    /// Returns the directed [`PrefabGraphEdge`] cycle for both mount-only and mixed cycles.
+    #[must_use]
+    pub fn cycle_edges(&self) -> Option<Vec<PrefabGraphEdge>> {
+        match self {
+            Self::GraphCycle { edges } => Some(edges.clone()),
+            Self::Cycle { chain } => Some(
+                chain
+                    .windows(2)
+                    .map(|pair| PrefabGraphEdge {
+                        from: pair[0],
+                        to: pair[1],
+                        kind: PrefabEdgeKind::Mount,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
     }
 }
 

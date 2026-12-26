@@ -354,6 +354,14 @@ fn dispatch(
                 reply.send(authoring_leases.release(lease_id));
                 continue;
             }
+            EditorControlRequest::QueryPrefabProvenance { query } => {
+                let response = match workspace.query_prefab_provenance(&query) {
+                    Ok(provenance) => EditorControlResponse::PrefabProvenance { reply: provenance },
+                    Err((code, message)) => EditorIpcError::new(code, message).into_response(),
+                };
+                reply.send(response);
+                continue;
+            }
             EditorControlRequest::GetPlayStatus => PlayRead::Status,
             EditorControlRequest::ReadLiveSnapshot {
                 expected_play_epoch,

@@ -16,7 +16,7 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
         Tool::Inspect => (
             "Inspect authored data.",
             "kind",
-            "project scene asset space schema probe plan",
+            "project scene asset space schema probe plan prefab_provenance",
             "target scene prefix query:o spatial_digest:b",
             true,
         ),

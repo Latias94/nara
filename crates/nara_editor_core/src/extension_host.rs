@@ -367,7 +367,9 @@ fn check_grant(
         Delete(entities) | SetComponent { entities, .. } | RemoveComponent { entities, .. } => {
             targets.extend(entities)
         }
-        RevertPrefabOverride(edit) => targets.push(edit.instance),
+        RevertPrefabOverride(edit) | RevertPrefabOverrideToLayer { edit, .. } => {
+            targets.push(edit.instance)
+        }
     }
     if targets[start..]
         .iter()

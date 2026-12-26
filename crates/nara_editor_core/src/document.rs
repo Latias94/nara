@@ -74,9 +74,8 @@ pub use prefab_stage::{
     MAX_PREFAB_STAGE_DEPTH, PrefabStageBreadcrumb, PrefabStageError, PrefabStageStack,
     PrefabVariantSummary,
 };
-pub use prefabs::PrefabFieldOverride;
-pub use prefabs::check_editable_field;
 pub(crate) use prefabs::prefab_references;
+pub use prefabs::{PrefabFieldOverride, PrefabLayerTarget, check_editable_field};
 
 static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -132,6 +131,10 @@ pub enum EditorCommand {
         component: ComponentTypeId,
     },
     RevertPrefabOverride(PrefabFieldOverride),
+    RevertPrefabOverrideToLayer {
+        edit: PrefabFieldOverride,
+        target: PrefabLayerTarget,
+    },
     Batch(Vec<Self>),
 }
 
@@ -448,11 +451,12 @@ impl EditorSession {
         let saved_revision = document.path.is_some().then_some(0);
         #[cfg(not(any(unix, windows)))]
         let saved_revision = None;
-        let projection = if document
-            .scene
-            .entities
-            .iter()
-            .any(|row| row.prefab.is_some())
+        let projection = if document.scene.variant.is_some()
+            || document
+                .scene
+                .entities
+                .iter()
+                .any(|row| row.prefab.is_some())
         {
             SceneProjection::AwaitingPrefabs
         } else {
@@ -521,10 +525,17 @@ impl EditorSession {
         let mut scene = self.document.scene.clone();
         scene.validate()?;
         let mut diagnostics = rebind.rebind_rows(&mut scene.entities, &scene.assets)?;
+        if let Some(variant) = &mut scene.variant {
+            diagnostics.extend(rebind.rebind_rows(&mut variant.added_children, &scene.assets)?);
+        }
         let mut prefabs = self.prefabs.clone();
         for prefab in prefabs.values_mut() {
             prefab.validate()?;
             diagnostics.extend(rebind.rebind_rows(&mut prefab.entities, &prefab.assets)?);
+            if let Some(variant) = &mut prefab.variant {
+                diagnostics
+                    .extend(rebind.rebind_rows(&mut variant.added_children, &prefab.assets)?);
+            }
         }
         let mut history = self.history.clone();
         history.rebind(&rebind, &scene.assets)?;
@@ -913,10 +924,11 @@ impl EditorSession {
             return Ok(false);
         };
         let entry = &self.history.entries[index];
-        if let Some(pair) = entry.pair {
+        if let Some(pair) = &entry.pair {
+            let self_doc = self.document.scene.id;
             return Err(EditorError::PairedHistoryBlocked {
                 transaction: pair.transaction,
-                blocking_doc: pair.partner,
+                blocking_doc: pair.first_partner(self_doc).unwrap_or(self_doc),
                 reason: PairedHistoryBlockReason::PartnerNotOpen,
             });
         }

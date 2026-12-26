@@ -632,11 +632,10 @@ fn paired_redo_after_reload(source_already_satisfied: bool) {
         .components
         .insert(light_component(), light(2, 11));
     let mut expected_scene = external_scene.clone();
-    expected_scene.entities[0]
-        .prefab
-        .as_mut()
-        .unwrap()
-        .overrides
+    let expected_mount = expected_scene.entities[0].prefab.as_mut().unwrap();
+    expected_mount.overrides.retain(|key, _| *key == range_key);
+    expected_mount
+        .override_baselines
         .retain(|key, _| *key == range_key);
     assert_eq!(
         SceneDocument::read_with(source_path, schemas).unwrap(),

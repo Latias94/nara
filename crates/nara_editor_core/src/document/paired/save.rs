@@ -10,7 +10,7 @@ use crate::document::{
 };
 
 type Sessions<'a> = BTreeMap<DocumentId, &'a EditorSession>;
-type Obligations = BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), ApplyTarget>;
+type Obligations = BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), PairedTransaction>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SavePlan {
@@ -440,7 +440,7 @@ impl DocumentWorkspace {
         sessions
     }
 
-    pub(super) fn record_obligation(&mut self, target: &ApplyTarget) {
+    pub(super) fn record_obligation(&mut self, target: &PairedTransaction) {
         self.obligations
             .insert(obligation_key(target), target.clone());
     }
@@ -451,19 +451,33 @@ impl DocumentWorkspace {
             .obligations
             .iter()
             .filter_map(|(key, target)| {
-                let scene = state.sessions[&target.scene];
-                let source = state.sessions[&target.source];
+                let scene = state.sessions.get(&target.scene)?;
                 let (working, saved) = state.libraries(scene);
-                let saved_source = source.document.saved_scene.as_deref()?;
                 let mut restored = working.clone();
-                restored.insert(target.asset, saved_source.clone());
+                // Every upstream participant (target source + modified intermediates) must have a
+                // saved baseline matching the effective intended value before settling.
+                let upstream_assets: Vec<(AssetId, DocumentId)> =
+                    std::iter::once((target.asset, target.source))
+                        .chain(target.intermediate_docs.iter().copied())
+                        .collect();
+                for &(asset, doc_id) in &upstream_assets {
+                    let saved_doc = state
+                        .sessions
+                        .get(&doc_id)?
+                        .document
+                        .saved_scene
+                        .as_deref()?;
+                    restored.insert(asset, saved_doc.clone());
+                }
                 let intended = field_value(scene, &scene.document.scene, &working, target).ok()?;
                 if field_value(scene, &scene.document.scene, &restored, target).ok()? != intended {
                     return None;
                 }
                 if let Some(saved_scene) = &scene.document.saved_scene {
                     let mut candidate = saved.clone();
-                    substitute(&mut candidate, &working, target.asset);
+                    for &(asset, _) in &upstream_assets {
+                        substitute(&mut candidate, &working, asset);
+                    }
                     let before = field_value(scene, saved_scene, &saved, target).ok()?;
                     let after = field_value(scene, saved_scene, &candidate, target).ok()?;
                     if before != after && after != intended {
@@ -514,7 +528,7 @@ impl DocumentWorkspace {
     pub(super) fn reject_save_cycles(
         &self,
         replacements: &[(DocumentId, &EditorSession)],
-        target: &ApplyTarget,
+        target: &PairedTransaction,
     ) -> Result<(), EditorError> {
         let mut obligations = self.obligations.clone();
         obligations.insert(obligation_key(target), target.clone());
@@ -523,8 +537,10 @@ impl DocumentWorkspace {
             sources: &self.sources,
             obligations: &obligations,
         };
-        state.check_cycle(target.source)?;
-        state.check_cycle(target.scene)
+        for &participant in target.participants.iter() {
+            state.check_cycle(participant)?;
+        }
+        Ok(())
     }
 
     /// Prerequisites include ordinary consumers, not only participants in paired Undo.
@@ -622,7 +638,7 @@ impl DocumentWorkspace {
             || self
                 .obligations
                 .values()
-                .any(|target| target.scene == document)
+                .any(|target| target.participants.contains(&document))
         {
             return Err(EditorError::PairedSavePathChanged(document).into());
         }
@@ -681,7 +697,7 @@ impl DocumentWorkspace {
                     .pairs
                     .values()
                     .chain(self.obligations.values())
-                    .any(|target| target.scene == document))
+                    .any(|target| target.participants.contains(&document)))
         {
             return Err(EditorError::PairedSavePathChanged(document));
         }
@@ -712,7 +728,7 @@ impl DocumentWorkspace {
     }
 }
 
-fn obligation_key(target: &ApplyTarget) -> (DocumentId, EntityUuid, PrefabOverridePath) {
+fn obligation_key(target: &PairedTransaction) -> (DocumentId, EntityUuid, PrefabOverridePath) {
     (target.scene, target.instance, target.path.clone())
 }
 
@@ -764,6 +780,15 @@ impl SaveState<'_> {
         let scene = &session.document.scene;
         let assets = dependencies(scene, [&working, &saved]);
         let mut checked = BTreeSet::from([document]);
+        // Unified CAS preflight: include every open participant of any active transaction
+        // obligation involving `document`.
+        for target in self
+            .obligations
+            .values()
+            .filter(|target| target.participants.contains(&document))
+        {
+            checked.extend(target.participants.iter().copied());
+        }
         let changed: Vec<_> = assets
             .iter()
             .filter_map(|asset| {
@@ -780,6 +805,24 @@ impl SaveState<'_> {
                 if !self.consumer_matches(document, scene, &working, &candidate)? {
                     required.insert(id);
                     substitute(&mut candidate, &working, asset);
+                }
+            }
+        }
+        // For multi-level transactions where `document` is an intermediate variant/mount whose
+        // shadowed override was cleared, saving `document` ahead of `target.source` would expose
+        // the old base value on disk.
+        for target in self.obligations.values().filter(|target| {
+            target
+                .intermediate_docs
+                .iter()
+                .any(|&(_, doc_id)| doc_id == document)
+        }) {
+            if let Some(source_tab) = self.sessions.get(&target.source)
+                && source_tab.document.saved_scene.as_deref() != Some(&source_tab.document.scene)
+            {
+                let (w, s) = self.libraries(session);
+                if project(session, scene, &w).ok() != project(session, scene, &s).ok() {
+                    required.insert(target.source);
                 }
             }
         }
@@ -825,16 +868,19 @@ impl SaveState<'_> {
                         continue;
                     }
                 };
-                for target in self
-                    .obligations
-                    .values()
-                    .filter(|target| target.scene == consumer && target.source == document)
-                {
+                for target in self.obligations.values().filter(|target| {
+                    target.scene == consumer
+                        && (target.source == document
+                            || target
+                                .intermediate_docs
+                                .iter()
+                                .any(|&(_, doc_id)| doc_id == document))
+                }) {
                     let before = before
                         .as_ref()
                         .ok()
-                        .and_then(|scene| value(saved_scene, scene, target));
-                    let after = value(saved_scene, &after, target);
+                        .and_then(|scene| value(tab, saved_scene, scene, target));
+                    let after = value(tab, saved_scene, &after, target);
                     if before == after {
                         continue;
                     }
@@ -897,7 +943,7 @@ impl SaveState<'_> {
             .values()
             .filter(|target| target.scene == document)
         {
-            if value(scene, &projected, target) != value(scene, &expected, target) {
+            if value(tab, scene, &projected, target) != value(tab, scene, &expected, target) {
                 return Ok(false);
             }
         }
@@ -1001,24 +1047,38 @@ fn project(
 }
 
 fn value(
+    tab: &EditorSession,
     authored: &SceneDocument,
     projected: &Option<std::sync::Arc<ExpandedScene>>,
-    target: &ApplyTarget,
+    target: &PairedTransaction,
 ) -> Option<ComponentValue> {
-    let mount = authored.entities[row_index(authored, target.instance)?]
-        .prefab
-        .as_ref()?;
-    if mount.asset != target.asset {
-        return None;
+    if let Some(variant) = &authored.variant {
+        if variant.base_prefab != target.consumer_asset {
+            return None;
+        }
+    } else {
+        let mount = authored.entities[row_index(authored, target.instance)?]
+            .prefab
+            .as_ref()?;
+        if mount.asset != target.consumer_asset {
+            return None;
+        }
     }
-    prefabs::applied_value(projected.as_deref()?, target.instance, &target.path).ok()
+    prefabs::applied_value_with_catalog(
+        authored,
+        projected.as_deref()?,
+        target.instance,
+        &target.path,
+        tab.registry.catalog(),
+    )
+    .ok()
 }
 
 fn field_value(
     tab: &EditorSession,
     scene: &SceneDocument,
     library: &Library,
-    target: &ApplyTarget,
+    target: &PairedTransaction,
 ) -> Result<Option<ComponentValue>, EditorError> {
-    Ok(value(scene, &project(tab, scene, library)?, target))
+    Ok(value(tab, scene, &project(tab, scene, library)?, target))
 }

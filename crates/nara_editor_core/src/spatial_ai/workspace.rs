@@ -158,6 +158,17 @@ impl ProposalWorkspace {
         Ok(self.proposals.store().observe(session))
     }
 
+    pub fn query_prefab_provenance(
+        &mut self,
+        query: &nara_dev_protocol::editor_ipc::QueryPrefabProvenanceWire,
+    ) -> Result<
+        nara_dev_protocol::editor_ipc::PrefabProvenanceReplyWire,
+        (nara_dev_protocol::editor_ipc::EditorIpcErrorCode, String),
+    > {
+        let _ = self.documents.poll_gizmo_lease();
+        self.documents.query_prefab_provenance(query)
+    }
+
     pub fn submit_proposal(
         &mut self,
         proposal: SubmitProposalWire,

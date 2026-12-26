@@ -1203,3 +1203,117 @@ fn non_eof_shutdown_returns_without_hanging_on_blocked_stdin() {
     drop(release_tx);
     server.join().unwrap();
 }
+
+#[test]
+fn mcp_inspect_prefab_provenance_routes_through_editor_ipc_and_keeps_tools_list_under_8kib() {
+    use nara_core::{AssetId, DocumentId, EntityUuid};
+    use nara_dev_protocol::editor_ipc::{
+        ComponentProvenanceWire, EditorControlRequest, EditorControlResponse,
+        EntityPrefabProvenanceWire, FieldLayerContributionWire, PrefabEdgeKindWire,
+        PrefabGraphEdgeWire, PrefabProvenanceReplyWire, transport::ControlTransport,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let doc_id: DocumentId = "d1000000-0000-4000-8000-000000000001".parse().unwrap();
+    let entity_id: EntityUuid = "e1000000-0000-4000-8000-000000000001".parse().unwrap();
+    let variant_asset: AssetId = "a1000000-0000-4000-8000-000000000002".parse().unwrap();
+    let base_asset: AssetId = "a1000000-0000-4000-8000-000000000001".parse().unwrap();
+
+    let mut transport = ControlTransport::bind(root, root, 42).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        while !stop_worker.load(Ordering::Acquire) {
+            for (envelope, reply) in transport.drain() {
+                match envelope.request {
+                    EditorControlRequest::QueryPrefabProvenance { query } => {
+                        assert_eq!(query.document_id, doc_id);
+                        assert_eq!(query.entity, Some(entity_id));
+                        assert!(query.include_field_provenance);
+                        let mut fields = BTreeMap::new();
+                        fields.insert(
+                            "slots[key=\"main_hand\"].damage".into(),
+                            vec![FieldLayerContributionWire {
+                                asset: Some(variant_asset),
+                                kind: PrefabEdgeKindWire::Variant,
+                                address: "game.Loadout::slots[key=\"main_hand\"].damage".into(),
+                                overridden: true,
+                            }],
+                        );
+                        let mut field_provenance = BTreeMap::new();
+                        field_provenance
+                            .insert("game.Loadout".into(), ComponentProvenanceWire { fields });
+                        reply.send(EditorControlResponse::PrefabProvenance {
+                            reply: PrefabProvenanceReplyWire {
+                                document_id: doc_id,
+                                prefab_chains: vec![vec![PrefabGraphEdgeWire {
+                                    from: variant_asset,
+                                    to: base_asset,
+                                    kind: PrefabEdgeKindWire::Variant,
+                                }]],
+                                entities: vec![EntityPrefabProvenanceWire {
+                                    entity: entity_id,
+                                    prefab_root: Some(entity_id),
+                                    prefab_asset: Some(variant_asset),
+                                    child_path: Vec::new(),
+                                    prefab_chain_id: Some(0),
+                                    override_count: 1,
+                                    field_provenance,
+                                }],
+                                total_entities: 1,
+                                next_cursor: None,
+                                truncated: false,
+                            },
+                        });
+                    }
+                    other => panic!("unexpected IPC request: {other:?}"),
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: true,
+    };
+    let mut session = Session::new(root, &options, Some(root));
+    session.lifecycle = Lifecycle::Ready;
+
+    // 1. Assert tools/list stays strictly below 8,192 bytes!
+    let (list_bytes, _) = request(&mut session, json!(1), "tools/list", json!({}));
+    assert!(list_bytes < 8192, "tools/list exceeded 8 KiB: {list_bytes}");
+
+    // 2. Call nara_inspect(kind: "prefab_provenance") over live Editor IPC!
+    let (_, value) = call(
+        &mut session,
+        "nara_inspect",
+        json!({
+            "kind": "prefab_provenance",
+            "query": {
+                "document_id": doc_id.to_string(),
+                "entity": entity_id.to_string(),
+                "include_field_provenance": true,
+                "limit": 16
+            }
+        }),
+    );
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["type"], "prefab_provenance", "{value}");
+    let reply = &value["reply"];
+    assert_eq!(reply["document_id"], doc_id.to_string());
+    assert_eq!(reply["total_entities"], 1);
+    assert_eq!(reply["truncated"], false);
+    assert_eq!(reply["prefab_chains"][0][0]["kind"], "variant");
+    assert_eq!(reply["entities"][0]["entity"], entity_id.to_string());
+    assert_eq!(reply["entities"][0]["override_count"], 1);
+    assert_eq!(
+        reply["entities"][0]["field_provenance"]["game.Loadout"]["fields"]["slots[key=\"main_hand\"].damage"]
+            [0]["overridden"],
+        true
+    );
+
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap();
+}

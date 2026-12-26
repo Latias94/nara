@@ -73,7 +73,8 @@ fn collect_row_targets(command: &EditorCommand, targets: &mut BTreeSet<EntityUui
         | EditorCommand::Create(_)
         | EditorCommand::Delete(_)
         | EditorCommand::Reparent { .. }
-        | EditorCommand::RevertPrefabOverride(_) => false,
+        | EditorCommand::RevertPrefabOverride(_)
+        | EditorCommand::RevertPrefabOverrideToLayer { .. } => false,
     }
 }
 
@@ -278,15 +279,31 @@ fn apply_command(
                     _ => next != *current,
                 };
                 if changed {
-                    prefabs::set_field(
-                        scene,
-                        registry,
-                        inherited.as_deref(),
-                        entity,
-                        schema,
-                        &path,
-                        &next,
-                    )?;
+                    if let (Some(expanded), crate::InspectorPatch::KeyedList(keyed_patch)) =
+                        (inherited.as_deref(), &patch)
+                        && scene.variant.is_none()
+                    {
+                        prefabs::store_keyed_list_patch(
+                            scene,
+                            registry,
+                            expanded,
+                            entity,
+                            schema,
+                            &path,
+                            keyed_patch,
+                            &next,
+                        )?;
+                    } else {
+                        prefabs::set_field(
+                            scene,
+                            registry,
+                            inherited.as_deref(),
+                            entity,
+                            schema,
+                            &path,
+                            &next,
+                        )?;
+                    }
                 }
             }
         }
@@ -302,6 +319,10 @@ fn apply_command(
         EditorCommand::RevertPrefabOverride(edit) => {
             projection.initial = None;
             prefabs::revert(scene, &edit, registry, prefabs)?;
+        }
+        EditorCommand::RevertPrefabOverrideToLayer { edit, target } => {
+            projection.initial = None;
+            prefabs::revert_to_layer(scene, &edit, target, registry, prefabs)?;
         }
         EditorCommand::Batch(commands) => {
             for command in commands {

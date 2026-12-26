@@ -22,7 +22,7 @@ use nara_manifest::EditorPlayMode;
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
 use nara_scene::authoring::{
     SceneComponent, SceneDocument, SceneDocumentError,
-    prefab::{PrefabError, expand_prefabs_for_editor},
+    prefab::{PrefabError, expand_prefabs_for_editor, resolve_prefab_variant_chain},
 };
 use tempfile::TempDir;
 use thiserror::Error;
@@ -94,25 +94,34 @@ pub fn flatten_snapshot(
     prefabs: &BTreeMap<AssetId, SceneDocument>,
     catalog: &ComponentSchemaCatalog,
 ) -> Result<Option<SceneDocument>, PlayError> {
-    if !captured
-        .entities
-        .iter()
-        .any(|entity| entity.prefab.is_some())
+    if captured.variant.is_none()
+        && !captured
+            .entities
+            .iter()
+            .any(|entity| entity.prefab.is_some())
     {
         return Ok(Some(captured.clone()));
     }
     let mut source = captured.clone();
     source.resolve_unknown_components(catalog.components())?;
-    let expanded = expand_prefabs_for_editor(&source, catalog, |id| {
-        let mut source = prefabs
+    let load = |id: AssetId| {
+        let mut doc = prefabs
             .get(&id)
             .cloned()
             .ok_or_else(|| format!("prefab {id} was not captured"))?;
-        source
-            .resolve_unknown_components(catalog.components())
+        doc.resolve_unknown_components(catalog.components())
             .map_err(|error| error.to_string())?;
-        Ok::<_, String>(source)
-    })?;
+        Ok::<_, String>(doc)
+    };
+    let expansion_input = if source.variant.is_some() {
+        let synthetic_id =
+            AssetId::try_from_uuid(source.id.as_uuid()).map_err(|_| PlayError::PrefabProvenance)?;
+        resolve_prefab_variant_chain(synthetic_id, &source, catalog, load)
+            .map_err(|err| PlayError::Prefab(PrefabError::Variant(Box::new(err))))?
+    } else {
+        source.clone()
+    };
+    let expanded = expand_prefabs_for_editor(&expansion_input, catalog, load)?;
     if !expanded.deferred_overrides.is_empty()
         || expanded.document.entities.iter().any(|row| {
             expanded.provenance.contains_key(&row.id)

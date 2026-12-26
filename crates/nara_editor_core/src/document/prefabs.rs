@@ -5,14 +5,17 @@ use std::{
 
 use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::{
-    ComponentCapability, ComponentFieldPath, ComponentSchema, ComponentTypeId, ComponentValue,
-    ComponentValueShape, validate_component_value,
+    ComponentCapability, ComponentFieldPath, ComponentFieldPathError, ComponentFieldPathSegment,
+    ComponentSchema, ComponentTypeId, ComponentValue, ComponentValueShape, KeyedListPatch,
+    validate_component_value,
 };
 use nara_scene::authoring::{
-    PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity,
+    OverrideBaseline, PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument,
+    SceneEntity,
     prefab::{
-        ExpandedScene, PrefabOverridePath, decode_override_value, encode_override_value,
-        expand_prefabs_for_editor,
+        ExpandedScene, MAX_PREFAB_VARIANT_DEPTH, PrefabOverridePath, capture_override_baseline,
+        decode_keyed_list_patch, decode_override_value, encode_keyed_list_patch,
+        encode_override_value, expand_prefabs_for_editor, resolve_prefab_variant_chain,
     },
 };
 
@@ -20,6 +23,17 @@ use super::{EditorError, EditorSession, row_index, row_mut};
 use crate::{EditorRegistry, collider};
 
 type Library = BTreeMap<AssetId, SceneDocument>;
+
+/// Target layer in a prefab hierarchy for Apply-to-Source or Revert-to-Layer operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrefabLayerTarget {
+    /// Target the immediate mounted prefab asset or immediate `base_prefab` of a variant.
+    Immediate,
+    /// Target a specific ancestor prefab asset in the mount/variant inheritance chain.
+    Asset(AssetId),
+    /// Target the deepest concrete root base prefab declaring the target entity/component.
+    RootBase,
+}
 
 /// An Inspector action bound to the exact authored override it displayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,12 +60,35 @@ impl PrefabFieldOverride {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct LayerStep {
+    pub(super) asset: AssetId,
+    pub(super) document_id: DocumentId,
+    pub(super) is_variant: bool,
+    pub(super) local_entity: EntityUuid,
+    pub(super) relative_child_path: Vec<EntityUuid>,
+    pub(super) expanded_mount: EntityUuid,
+}
+
+pub(super) struct PreparedMultiLayerApply {
+    pub(super) target_asset: AssetId,
+    pub(super) target_after: SceneDocument,
+    pub(super) intermediate_updates: Vec<(AssetId, DocumentId, SceneDocument)>,
+    pub(super) consumer_after: SceneDocument,
+    pub(super) path: PrefabOverridePath,
+    pub(super) target_source: Vec<(AssetId, DocumentId, EntityUuid)>,
+    pub(super) expected: ComponentValue,
+}
+
 impl EditorSession {
     pub fn prefab_sources(&self) -> &BTreeMap<AssetId, SceneDocument> {
         &self.prefabs
     }
 
     pub fn is_inherited_entity(&self, entity: EntityUuid) -> bool {
+        if let Some(variant) = &self.document.scene.variant {
+            return !variant.added_children.iter().any(|row| row.id == entity);
+        }
         self.projection
             .expanded()
             .and_then(|scene| scene.provenance.get(&entity))
@@ -62,6 +99,45 @@ impl EditorSession {
         let Some(expanded) = self.projection.expanded() else {
             return Vec::new();
         };
+        if let Some(variant) = &self.document.scene.variant {
+            let root = resolved_root_for_variant(&self.document.scene, &self.prefabs);
+            let Some(root) = root else {
+                return Vec::new();
+            };
+            let target_child_path = if entity == root {
+                Vec::new()
+            } else if let Some(origin) = expanded.provenance.get(&entity) {
+                let mut cp = vec![origin.instance];
+                cp.extend(origin.child_path.iter().copied());
+                cp
+            } else {
+                vec![entity]
+            };
+            return variant
+                .overrides
+                .iter()
+                .filter_map(|(address, raw)| {
+                    let path = parse_variant_override_path(
+                        &self.document.scene,
+                        expanded,
+                        root,
+                        address,
+                        self.registry.catalog(),
+                    )
+                    .ok()?;
+                    (path.child_path() == target_child_path.as_slice()).then(|| {
+                        PrefabFieldOverride {
+                            document: self.document.scene.id,
+                            asset: variant.base_prefab,
+                            instance: root,
+                            address: address.clone(),
+                            path,
+                            raw: raw.clone(),
+                        }
+                    })
+                })
+                .collect();
+        }
         let Some(origin) = expanded.provenance.get(&entity) else {
             return Vec::new();
         };
@@ -93,7 +169,7 @@ impl EditorSession {
         !self.gesture_active() && self.editable_override(edit).is_ok()
     }
 
-    fn editable_override(
+    pub(super) fn editable_override(
         &self,
         edit: &PrefabFieldOverride,
     ) -> Result<PrefabOverridePath, EditorError> {
@@ -102,199 +178,647 @@ impl EditorSession {
             .projection
             .expanded()
             .ok_or(EditorError::StalePrefabOverride)?;
-        let path =
-            expanded.parse_override(edit.instance, &edit.address, self.registry.catalog())?;
+        let path = if self.document.scene.variant.is_some() {
+            parse_variant_override_path(
+                &self.document.scene,
+                expanded,
+                edit.instance,
+                &edit.address,
+                self.registry.catalog(),
+            )?
+        } else {
+            expanded.parse_override(edit.instance, &edit.address, self.registry.catalog())?
+        };
         check_editable_field(self.registry.editable(path.component())?, path.field())?;
-        expanded.resolve_override(edit.instance, &path)?;
+        resolve_consumer_value(
+            &self.document.scene,
+            expanded,
+            edit.instance,
+            &path,
+            self.registry.catalog(),
+        )?;
         Ok(path)
     }
 
-    pub(super) fn prepare_override(
+    pub(super) fn prepare_override_to_layer(
         &self,
         edit: &PrefabFieldOverride,
-    ) -> Result<PreparedOverride, EditorError> {
+        layer_target: PrefabLayerTarget,
+    ) -> Result<PreparedMultiLayerApply, EditorError> {
         let path = self.editable_override(edit)?;
         let schema = self.registry.editable(path.component())?;
-        let instance = matching_override(&self.document.scene, edit)?;
-        let id = instance.asset;
-        let original = self
-            .prefabs
-            .get(&id)
-            .ok_or(EditorError::MissingPrefab(id))?;
+        matching_override(&self.document.scene, edit)?;
         let expanded = self
             .projection
             .expanded()
             .ok_or(EditorError::StalePrefabOverride)?;
-        let effective = expanded.resolve_override(edit.instance, &path)?;
+        let catalog = self.registry.catalog();
+
+        let chain = resolve_layer_chain(
+            &self.document.scene,
+            expanded,
+            &self.prefabs,
+            edit.instance,
+            edit.asset,
+            &path,
+        )?;
+        let target_index = match layer_target {
+            PrefabLayerTarget::Immediate => 0,
+            PrefabLayerTarget::RootBase => chain.len().saturating_sub(1),
+            PrefabLayerTarget::Asset(target_asset) => chain
+                .iter()
+                .position(|step| step.asset == target_asset)
+                .ok_or(EditorError::MissingPrefab(target_asset))?,
+        };
+        let target_step = &chain[target_index];
+        let target_asset = target_step.asset;
+        let original = self
+            .prefabs
+            .get(&target_asset)
+            .ok_or(EditorError::MissingPrefab(target_asset))?;
+        let effective = resolve_consumer_value(
+            &self.document.scene,
+            expanded,
+            edit.instance,
+            &path,
+            catalog,
+        )?;
         let mut value = effective.clone();
 
         let mut upstream = original.clone();
-        let root = upstream
-            .entities
-            .iter()
-            .find(|row| row.parent.is_none())
-            .map(|row| row.id)
-            .ok_or(EditorError::MissingPrefab(id))?;
-        let children = path.child_path();
-        let (upstream_entity, nested, nested_path) = if let Some(first) = children.first()
-            && row(&upstream, *first).is_some()
-        {
-            (
-                *first,
-                expanded.resolve_target(edit.instance, &children[..1]),
-                &children[1..],
-            )
-        } else {
-            (root, expanded.resolve_target(edit.instance, &[]), children)
-        };
-        let target =
-            row(&upstream, upstream_entity).ok_or(EditorError::MissingEntity(upstream_entity))?;
-        let nested_instance = target
-            .prefab
-            .as_ref()
-            .zip(nested)
-            .map(|(instance, row)| (instance.asset, row.id));
-        let use_nested_override = target.prefab.is_some()
-            && (!nested_path.is_empty() || !has_local_component(target, path.component()));
 
-        // Known references can be re-authored in their original scope. An unrepresentable
-        // generated descendant must not turn into a reference to one specific scene occurrence.
+        // Find the outermost asset mounted at `target_step.expanded_mount` (may be a variant of
+        // `target_asset`, in which case base entities share UUIDs with `target_asset`).
+        let outermost_mount_asset = chain
+            .iter()
+            .find(|step| step.expanded_mount == target_step.expanded_mount)
+            .map(|step| step.asset)
+            .unwrap_or(target_asset);
+        let upstream_concrete_rows: BTreeSet<EntityUuid> =
+            effective_local_entity_ids(target_asset, &self.prefabs);
+
+        // Reverse-map EntityRefs upward into `target_asset`'s namespace. Reject any reference to a
+        // consumer-private entity or intermediate variant-added entity that cannot be represented
+        // in `target_asset`.
+        let nested_instance_for_remap = if !target_step.is_variant {
+            let target_row = row(&upstream, target_step.local_entity);
+            let nested_expanded =
+                if target_step.relative_child_path.first() == Some(&target_step.local_entity) {
+                    expanded.resolve_target(edit.instance, &path.child_path()[..1])
+                } else {
+                    expanded.resolve_target(edit.instance, &[])
+                };
+            target_row
+                .and_then(|r| r.prefab.as_ref())
+                .zip(nested_expanded)
+                .map(|(inst, row)| (inst.asset, row.id))
+        } else {
+            None
+        };
+
         remap_references(&mut value, &mut |reference| {
-            if let Some(local) = expanded.local_entity_reference_in(edit.instance, id, reference) {
+            if let Some(local) = expanded.local_entity_reference_in(
+                target_step.expanded_mount,
+                target_asset,
+                reference,
+            ) {
                 return Ok(local);
             }
-            if let Some(local) = nested_instance.and_then(|(asset, instance)| {
-                expanded.local_entity_reference_in(instance, asset, reference)
+            if outermost_mount_asset != target_asset
+                && let Some(local) = expanded.local_entity_reference_in(
+                    target_step.expanded_mount,
+                    outermost_mount_asset,
+                    reference,
+                )
+                && upstream_concrete_rows.contains(&local)
+            {
+                return Ok(local);
+            }
+            if let Some(local) = nested_instance_for_remap.and_then(|(asset, inst)| {
+                expanded.local_entity_reference_in(inst, asset, reference)
             }) {
                 return Ok(local);
             }
+            // Reject any generated entity from the consumer's mount (e.g., an entity added by an
+            // intermediate variant) or any entity colliding with an upstream local UUID.
             if expanded
                 .provenance
                 .get(&reference)
                 .is_some_and(|origin| origin.instance == edit.instance)
-                || row(&upstream, reference).is_some()
+                || upstream_concrete_rows.contains(&reference)
+            {
+                return Err(EditorError::PrefabReferenceScope(reference));
+            }
+            // Also reject references to private scene-authored entities (outside the target
+            // prefab's own hierarchy, which was already remapped above) when applying upward.
+            if self
+                .document
+                .scene
+                .entities
+                .iter()
+                .any(|r| r.id == reference)
+                && self.document.scene.variant.is_none()
+            {
+                return Err(EditorError::PrefabReferenceScope(reference));
+            }
+            if self
+                .document
+                .scene
+                .variant
+                .as_ref()
+                .is_some_and(|v| v.added_children.iter().any(|r| r.id == reference))
             {
                 return Err(EditorError::PrefabReferenceScope(reference));
             }
             Ok(reference)
         })?;
-        let shape = path.value_shape(self.registry.catalog())?;
+
+        let shape = path.value_shape(catalog)?;
         copy_asset_aliases(
             &mut upstream,
             &self.document.scene,
             &value,
             shape.as_deref(),
         );
-        if collider::is_collider(schema.id()) {
-            let projection = expand(&upstream, &self.prefabs, &self.registry)?;
-            let target = if use_nested_override {
-                projection
-                    .as_ref()
-                    .and_then(|p| p.resolve_target(upstream_entity, nested_path))
-                    .ok_or(EditorError::StalePrefabOverride)?
-            } else if nested_path.is_empty() {
-                target_row(&upstream, projection.as_deref(), upstream_entity)?
-            } else {
-                return Err(EditorError::InheritedPrefabChild);
-            };
-            let entity = target.id;
-            let source = target
-                .components
-                .get(schema.id())
-                .ok_or(EditorError::StalePrefabOverride)?;
-            let mut next = known(schema.id(), source, schema)?.clone();
-            let instance_value = expanded
-                .resolve_target(edit.instance, children)
-                .and_then(|row| row.components.get(schema.id()))
-                .and_then(SceneComponent::value)
-                .ok_or(EditorError::StalePrefabOverride)?;
-            if collider::mesh_slot(schema.id(), path.field())
-                && !crate::ColliderProduct::for_value(&next)
-                    .zip(crate::ColliderProduct::for_value(instance_value))
-                    .is_some_and(|(required, provided)| required.accepts(provided))
-            {
-                return Err(nara_reflect::ComponentCodecError::invalid_field("mesh", "a product compatible with the prefab shape. Apply the shape and geometry together").into());
-            }
-            for (name, v) in collider::companions(&next, schema.id(), path.field(), &value)? {
-                next.set_path(&ComponentFieldPath::from_fields([name]), v)?;
-            }
-            next.set_path(path.field(), value.clone())?;
-            if collider::discriminator(schema.id(), path.field()) {
-                let geometry = collider::geometry(schema.id(), instance_value);
-                for (name, v) in geometry.as_map().expect("collider record") {
-                    let field = ComponentFieldPath::from_fields([name.as_str()]);
-                    check_editable_field(schema, &field)?;
-                    let shape = schema
-                        .fields()
-                        .iter()
-                        .find(|f| f.path() == &field)
-                        .map(|f| f.shape());
-                    copy_asset_aliases(&mut upstream, &self.document.scene, v, shape);
-                    next.set_path(&field, v.clone())?;
-                }
-            }
-            validate_component_value(schema, &next)?;
-            super::edits::validate_compact_assets(schema, &next)?;
-            collider::validate(schema.id(), &next)?;
-            set_component(
+
+        // Apply the value into `upstream` (handles both concrete prefabs and PrefabVariants!).
+        if upstream.variant.is_some() {
+            apply_value_to_variant(
                 &mut upstream,
                 &self.prefabs,
                 &self.registry,
-                projection.as_ref(),
-                entity,
-                schema.id(),
-                &SceneComponent::known(schema.version(), next),
-            )?;
-        } else if use_nested_override {
-            let projected = expand(&upstream, &self.prefabs, &self.registry)?
-                .ok_or(EditorError::NotPrefabInstance(upstream_entity))?;
-            let nested = PrefabOverridePath::new(
-                nested_path.iter().copied(),
-                path.component().clone(),
-                path.field().clone(),
-            )?;
-            write_override(
-                &mut upstream,
-                upstream_entity,
-                &nested,
-                &projected,
-                &self.registry,
+                &target_step.relative_child_path,
+                schema,
+                path.field(),
                 &value,
+                edit.includes_geometry()
+                    .then(|| {
+                        applied_value_with_catalog(
+                            &self.document.scene,
+                            expanded,
+                            edit.instance,
+                            &path,
+                            catalog,
+                        )
+                        .ok()
+                    })
+                    .flatten()
+                    .as_ref(),
             )?;
         } else {
-            if !nested_path.is_empty() {
-                return Err(EditorError::InheritedPrefabChild);
-            }
-            let target = row_mut(&mut upstream, upstream_entity)?;
-            let records = match &mut target.prefab {
-                Some(instance) if instance.added_components.contains_key(path.component()) => {
-                    &mut instance.added_components
+            let upstream_entity = target_step.local_entity;
+            let nested_path: &[EntityUuid] =
+                if target_step.relative_child_path.first() == Some(&upstream_entity) {
+                    &target_step.relative_child_path[1..]
+                } else {
+                    &target_step.relative_child_path
+                };
+            let target = row(&upstream, upstream_entity)
+                .ok_or(EditorError::MissingEntity(upstream_entity))?;
+            let use_nested_override = target.prefab.is_some()
+                && (!nested_path.is_empty() || !has_local_component(target, path.component()));
+
+            if collider::is_collider(schema.id()) {
+                let projection = expand(&upstream, &self.prefabs, &self.registry)?;
+                let target_row_proj = if use_nested_override {
+                    projection
+                        .as_ref()
+                        .and_then(|p| p.resolve_target(upstream_entity, nested_path))
+                        .ok_or(EditorError::StalePrefabOverride)?
+                } else if nested_path.is_empty() {
+                    target_row(&upstream, projection.as_deref(), upstream_entity)?
+                } else {
+                    return Err(EditorError::InheritedPrefabChild);
+                };
+                let entity = target_row_proj.id;
+                let source = target_row_proj
+                    .components
+                    .get(schema.id())
+                    .ok_or(EditorError::StalePrefabOverride)?;
+                let mut next = known(schema.id(), source, schema)?.clone();
+                let instance_value = resolve_consumer_entity(
+                    &self.document.scene,
+                    expanded,
+                    edit.instance,
+                    path.child_path(),
+                )
+                .and_then(|row| row.components.get(schema.id()))
+                .and_then(SceneComponent::value)
+                .ok_or(EditorError::StalePrefabOverride)?;
+                if collider::mesh_slot(schema.id(), path.field())
+                    && !crate::ColliderProduct::for_value(&next)
+                        .zip(crate::ColliderProduct::for_value(instance_value))
+                        .is_some_and(|(required, provided)| required.accepts(provided))
+                {
+                    return Err(nara_reflect::ComponentCodecError::invalid_field("mesh", "a product compatible with the prefab shape. Apply the shape and geometry together").into());
                 }
-                _ => &mut target.components,
-            };
-            set_record_field(records, schema, upstream_entity, path.field(), &value)?;
+                for (name, v) in collider::companions(&next, schema.id(), path.field(), &value)? {
+                    next.set_path_with_schema(&ComponentFieldPath::from_fields([name]), v, schema)?;
+                }
+                next.set_path_with_schema(path.field(), value.clone(), schema)?;
+                if collider::discriminator(schema.id(), path.field()) {
+                    let geometry = collider::geometry(schema.id(), instance_value);
+                    for (name, v) in geometry.as_map().expect("collider record") {
+                        let field = ComponentFieldPath::from_fields([name.as_str()]);
+                        check_editable_field(schema, &field)?;
+                        let shape = schema
+                            .fields()
+                            .iter()
+                            .find(|f| f.path() == &field)
+                            .map(|f| f.shape());
+                        copy_asset_aliases(&mut upstream, &self.document.scene, v, shape);
+                        next.set_path_with_schema(&field, v.clone(), schema)?;
+                    }
+                }
+                validate_component_value(schema, &next)?;
+                super::edits::validate_compact_assets(schema, &next)?;
+                collider::validate(schema.id(), &next)?;
+                set_component(
+                    &mut upstream,
+                    &self.prefabs,
+                    &self.registry,
+                    projection.as_ref(),
+                    entity,
+                    schema.id(),
+                    &SceneComponent::known(schema.version(), next),
+                )?;
+            } else if use_nested_override {
+                let projected = expand(&upstream, &self.prefabs, &self.registry)?
+                    .ok_or(EditorError::NotPrefabInstance(upstream_entity))?;
+                let nested = PrefabOverridePath::new(
+                    nested_path.iter().copied(),
+                    path.component().clone(),
+                    path.field().clone(),
+                )?;
+                write_override(
+                    &mut upstream,
+                    upstream_entity,
+                    &nested,
+                    &projected,
+                    &self.registry,
+                    &value,
+                )?;
+            } else {
+                if !nested_path.is_empty() {
+                    return Err(EditorError::InheritedPrefabChild);
+                }
+                let target = row_mut(&mut upstream, upstream_entity)?;
+                let records = match &mut target.prefab {
+                    Some(instance) if instance.added_components.contains_key(path.component()) => {
+                        &mut instance.added_components
+                    }
+                    _ => &mut target.components,
+                };
+                set_record_field(records, schema, upstream_entity, path.field(), &value)?;
+            }
         }
 
+        // Clear shadowed overrides in every intermediate layer between `consumer` and `target_step`.
+        let mut intermediate_updates = Vec::new();
+        let mut library = self.prefabs.clone();
+        library.insert(target_asset, upstream.clone());
+        for step in chain[..target_index].iter().rev() {
+            let Some(inter_orig) = self.prefabs.get(&step.asset) else {
+                return Err(EditorError::MissingPrefab(step.asset));
+            };
+            let mut inter_next = inter_orig.clone();
+            let cleared =
+                clear_shadowed_override_in_layer(&mut inter_next, step, &path, &self.registry)?;
+            if cleared {
+                inter_next.validate()?;
+                library.insert(step.asset, inter_next.clone());
+                intermediate_updates.push((step.asset, step.document_id, inter_next));
+            }
+        }
+        intermediate_updates.reverse();
+
+        // Clear the applied override in the consumer document.
         let mut after = self.document.scene.clone();
         clear_applied_overrides(&mut after, edit, &self.registry, expanded)?;
-        let mut library = self.prefabs.clone();
-        library.insert(id, upstream.clone());
         upstream.validate()?;
         let preview = expand(&after, &library, &self.registry)?;
-        if applied_value(
+        let expected = applied_value_with_catalog(
+            &self.document.scene,
+            expanded,
+            edit.instance,
+            &path,
+            catalog,
+        )?;
+        let observed = applied_value_with_catalog(
+            &after,
             preview.as_deref().ok_or(EditorError::StalePrefabOverride)?,
             edit.instance,
             &path,
-        )? != applied_value(expanded, edit.instance, &path)?
-        {
+            catalog,
+        )?;
+        if observed != expected {
             return Err(EditorError::PrefabApplyChangedValue);
         }
-        Ok(PreparedOverride {
-            upstream,
-            scene: after,
+        let target_source = chain
+            .into_iter()
+            .map(|step| (step.asset, step.document_id, step.local_entity))
+            .collect();
+        Ok(PreparedMultiLayerApply {
+            target_asset,
+            target_after: upstream,
+            intermediate_updates,
+            consumer_after: after,
             path,
+            target_source,
+            expected,
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_value_to_variant(
+    doc: &mut SceneDocument,
+    prefabs: &Library,
+    registry: &EditorRegistry,
+    relative_child_path: &[EntityUuid],
+    schema: &ComponentSchema,
+    field: &ComponentFieldPath,
+    value: &ComponentValue,
+    collider_geometry: Option<&ComponentValue>,
+) -> Result<(), EditorError> {
+    let catalog = registry.catalog();
+    let base_expanded = expand(doc, prefabs, registry)?;
+    let variant = doc
+        .variant
+        .as_mut()
+        .ok_or(EditorError::StalePrefabOverride)?;
+    // If targeting an entity added directly inside this variant's `added_children`, edit it directly
+    // when it is not forwarding into a nested mount.
+    if let [first] = relative_child_path
+        && let Some(added) = variant.added_children.iter_mut().find(|r| r.id == *first)
+        && has_local_component(added, schema.id())
+    {
+        let records = match &mut added.prefab {
+            Some(inst) if inst.added_components.contains_key(schema.id()) => {
+                &mut inst.added_components
+            }
+            _ => &mut added.components,
+        };
+        return set_record_field(records, schema, *first, field, value);
+    }
+
+    let override_path = PrefabOverridePath::new(
+        relative_child_path.iter().copied(),
+        schema.id().clone(),
+        field.clone(),
+    )?;
+    let encoded = encode_override_value(&override_path, value, catalog, &doc.assets)?;
+    let canonical = override_path.canonical_key(catalog);
+
+    // Capture baseline from the un-overridden base if not already present.
+    if !variant.override_baselines.contains_key(&canonical)
+        && let Some(base_doc) = prefabs.get(&variant.base_prefab)
+        && let Ok(base_expanded_parent) = expand(base_doc, prefabs, registry)
+    {
+        let parent_view = base_expanded_parent
+            .as_deref()
+            .map(|e| &e.document)
+            .unwrap_or(base_doc);
+        if let Some(parent_row) = find_entity_for_relative_path(parent_view, relative_child_path)
+            && let Ok(baseline) =
+                capture_override_baseline(parent_row, &override_path, catalog, &doc.assets)
+        {
+            variant
+                .override_baselines
+                .insert(canonical.clone(), baseline);
+        }
+    }
+
+    // Remove any existing overlapping override on the exact same or nested field.
+    let to_remove: Vec<String> = variant
+        .overrides
+        .keys()
+        .filter(|addr| {
+            PrefabOverridePath::parse(addr, catalog).is_ok_and(|existing| {
+                existing.child_path() == override_path.child_path()
+                    && existing.component() == override_path.component()
+                    && existing
+                        .field()
+                        .segments()
+                        .starts_with(override_path.field().segments())
+            })
+        })
+        .cloned()
+        .collect();
+    for key in to_remove {
+        variant.overrides.remove(&key);
+    }
+    variant.overrides.insert(canonical, encoded);
+
+    if let Some(geometry) = collider_geometry
+        && let Some(fields) = geometry.as_map()
+    {
+        for (name, v) in fields {
+            let geom_field = ComponentFieldPath::from_fields([name.as_str()]);
+            let geom_path = PrefabOverridePath::new(
+                relative_child_path.iter().copied(),
+                schema.id().clone(),
+                geom_field,
+            )?;
+            let raw = encode_override_value(&geom_path, v, catalog, &doc.assets)?;
+            variant
+                .overrides
+                .insert(geom_path.canonical_key(catalog), raw);
+        }
+    }
+    let _ = base_expanded;
+    Ok(())
+}
+
+fn find_entity_for_relative_path<'a>(
+    doc: &'a SceneDocument,
+    relative_child_path: &[EntityUuid],
+) -> Option<&'a SceneEntity> {
+    match relative_child_path {
+        [] => doc.entities.iter().find(|r| r.parent.is_none()),
+        [id] => doc.entities.iter().find(|r| r.id == *id),
+        _ => None,
+    }
+}
+
+fn clear_shadowed_override_in_layer(
+    doc: &mut SceneDocument,
+    step: &LayerStep,
+    applied_path: &PrefabOverridePath,
+    registry: &EditorRegistry,
+) -> Result<bool, EditorError> {
+    let catalog = registry.catalog();
+    let matches_target = |address: &str, expected_child_path: &[EntityUuid]| {
+        PrefabOverridePath::parse(address, catalog).is_ok_and(|existing| {
+            existing.child_path() == expected_child_path
+                && existing.component() == applied_path.component()
+                && (existing
+                    .field()
+                    .segments()
+                    .starts_with(applied_path.field().segments())
+                    || applied_path
+                        .field()
+                        .segments()
+                        .starts_with(existing.field().segments())
+                        && existing.field() == applied_path.field())
+        })
+    };
+    if let Some(variant) = doc.variant.as_mut() {
+        let before_len = variant.overrides.len();
+        let before_base = variant.override_baselines.len();
+        let removed_keys: Vec<String> = variant
+            .overrides
+            .keys()
+            .filter(|addr| matches_target(addr, &step.relative_child_path))
+            .cloned()
+            .collect();
+        for key in &removed_keys {
+            variant.overrides.remove(key);
+            variant.override_baselines.remove(key);
+        }
+        return Ok(variant.overrides.len() != before_len
+            || variant.override_baselines.len() != before_base);
+    }
+    if let Ok(row) = row_mut(doc, step.local_entity)
+        && let Some(mount) = row.prefab.as_mut()
+    {
+        let sub_path: &[EntityUuid] =
+            if step.relative_child_path.first() == Some(&step.local_entity) {
+                &step.relative_child_path[1..]
+            } else {
+                &step.relative_child_path
+            };
+        let before_len = mount.overrides.len();
+        let before_base = mount.override_baselines.len();
+        let removed_keys: Vec<String> = mount
+            .overrides
+            .keys()
+            .filter(|addr| matches_target(addr, sub_path))
+            .cloned()
+            .collect();
+        for key in &removed_keys {
+            mount.overrides.remove(key);
+            mount.override_baselines.remove(key);
+        }
+        return Ok(
+            mount.overrides.len() != before_len || mount.override_baselines.len() != before_base
+        );
+    }
+    Ok(false)
+}
+
+fn effective_local_entity_ids(asset: AssetId, library: &Library) -> BTreeSet<EntityUuid> {
+    let mut visited = BTreeSet::from([asset]);
+    let mut layers = Vec::new();
+    let mut current = match library.get(&asset) {
+        Some(doc) => doc,
+        None => return BTreeSet::new(),
+    };
+    while let Some(variant) = &current.variant {
+        if layers.len() >= MAX_PREFAB_VARIANT_DEPTH || !visited.insert(variant.base_prefab) {
+            return BTreeSet::new();
+        }
+        layers.push(variant);
+        current = match library.get(&variant.base_prefab) {
+            Some(doc) => doc,
+            None => return BTreeSet::new(),
+        };
+    }
+    let mut ids: BTreeSet<EntityUuid> = current.entities.iter().map(|r| r.id).collect();
+    for variant in layers.into_iter().rev() {
+        for removed in &variant.removed_children {
+            ids.remove(removed);
+        }
+        for added in &variant.added_children {
+            ids.insert(added.id);
+        }
+    }
+    ids
+}
+
+fn resolved_root_for_variant(scene: &SceneDocument, library: &Library) -> Option<EntityUuid> {
+    let mut visited = BTreeSet::new();
+    let mut current = scene;
+    let mut depth = 0;
+    while let Some(variant) = &current.variant {
+        if depth >= MAX_PREFAB_VARIANT_DEPTH || !visited.insert(variant.base_prefab) {
+            return None;
+        }
+        depth += 1;
+        current = library.get(&variant.base_prefab)?;
+    }
+    current
+        .entities
+        .iter()
+        .find(|row| row.parent.is_none())
+        .map(|row| row.id)
+}
+
+fn parse_variant_override_path(
+    _scene: &SceneDocument,
+    expanded: &ExpandedScene,
+    root: EntityUuid,
+    address: &str,
+    catalog: &nara_reflect::ComponentSchemaCatalog,
+) -> Result<PrefabOverridePath, EditorError> {
+    let parsed = PrefabOverridePath::parse(address, catalog)?;
+    if resolve_variant_expanded_entity(expanded, root, parsed.child_path()).is_none() {
+        return Err(EditorError::StalePrefabOverride);
+    }
+    Ok(parsed)
+}
+
+fn resolve_variant_expanded_entity<'a>(
+    expanded: &'a ExpandedScene,
+    root: EntityUuid,
+    child_path: &[EntityUuid],
+) -> Option<&'a SceneEntity> {
+    match child_path {
+        [] => row(&expanded.document, root),
+        [first] => row(&expanded.document, *first),
+        [mount, rest @ ..] => expanded.resolve_target(*mount, rest),
+    }
+}
+
+fn resolve_consumer_entity<'a>(
+    scene: &SceneDocument,
+    expanded: &'a ExpandedScene,
+    instance: EntityUuid,
+    child_path: &[EntityUuid],
+) -> Option<&'a SceneEntity> {
+    if scene.variant.is_some() {
+        resolve_variant_expanded_entity(expanded, instance, child_path)
+    } else {
+        expanded.resolve_target(instance, child_path)
+    }
+}
+
+pub(super) fn resolve_consumer_value(
+    scene: &SceneDocument,
+    expanded: &ExpandedScene,
+    instance: EntityUuid,
+    path: &PrefabOverridePath,
+    catalog: &nara_reflect::ComponentSchemaCatalog,
+) -> Result<ComponentValue, EditorError> {
+    if scene.variant.is_some() {
+        let target = resolve_variant_expanded_entity(expanded, instance, path.child_path())
+            .ok_or(EditorError::StalePrefabOverride)?;
+        let record = target
+            .components
+            .get(path.component())
+            .ok_or(EditorError::StalePrefabOverride)?;
+        let value = record.value().ok_or(EditorError::StalePrefabOverride)?;
+        let schema = catalog
+            .components()
+            .iter()
+            .find(|s| s.id() == path.component());
+        return Ok(if let Some(schema) = schema {
+            value.read_path_with_schema(path.field(), schema)?
+        } else {
+            value.read_path(path.field())?
+        });
+    }
+    Ok(expanded.resolve_override_with_schema(instance, path, catalog)?)
 }
 
 fn target_row<'a>(
@@ -306,70 +830,160 @@ fn target_row<'a>(
 }
 
 /// History replay and save ordering must compare the same values as Apply.
-pub(super) fn applied_value(
+pub(super) fn applied_value_with_catalog(
+    scene: &SceneDocument,
     expanded: &ExpandedScene,
     instance: EntityUuid,
     path: &PrefabOverridePath,
+    catalog: &nara_reflect::ComponentSchemaCatalog,
 ) -> Result<ComponentValue, EditorError> {
     if collider::discriminator(path.component(), path.field()) {
-        let record = expanded
-            .resolve_target(instance, path.child_path())
+        let record = resolve_consumer_entity(scene, expanded, instance, path.child_path())
             .and_then(|r| r.components.get(path.component()))
             .and_then(SceneComponent::value)
             .ok_or(EditorError::StalePrefabOverride)?;
         return Ok(collider::geometry(path.component(), record));
     }
-    Ok(expanded.resolve_override(instance, path)?)
+    resolve_consumer_value(scene, expanded, instance, path, catalog)
 }
 
-pub(super) struct PreparedOverride {
-    pub(super) upstream: SceneDocument,
-    pub(super) scene: SceneDocument,
-    pub(super) path: PrefabOverridePath,
-}
-
-pub(super) fn override_source_path(
-    expanded: &ExpandedScene,
+pub(super) fn resolve_layer_chain(
+    consumer_scene: &SceneDocument,
+    _expanded: &ExpandedScene,
     library: &Library,
     instance: EntityUuid,
     mut asset: AssetId,
     path: &PrefabOverridePath,
-) -> Result<Vec<(AssetId, DocumentId, EntityUuid)>, EditorError> {
-    let children = path.child_path();
-    let mut depth = 0;
-    let mut mount = instance;
-    let mut source_path = Vec::new();
+) -> Result<Vec<LayerStep>, EditorError> {
+    let mut relative_child_path = path.child_path().to_vec();
+    let mut expanded_mount = instance;
+    let mut chain = Vec::new();
+    let mut visited = BTreeSet::new();
+
     loop {
+        if !visited.insert(asset) || chain.len() >= MAX_PREFAB_VARIANT_DEPTH + 16 {
+            return Err(EditorError::PrefabApplyTargetChanged);
+        }
         let document = library
             .get(&asset)
             .ok_or(EditorError::MissingPrefab(asset))?;
-        let root = expanded
-            .local_entity_reference_in(mount, asset, mount)
+
+        if let Some(variant) = &document.variant {
+            // Variant edges do NOT consume `child:` segments unless targeting an entity added
+            // directly in this variant's `added_children`.
+            if let Some(&first) = relative_child_path.first()
+                && let Some(added) = variant.added_children.iter().find(|r| r.id == first)
+            {
+                chain.push(LayerStep {
+                    asset,
+                    document_id: document.id,
+                    is_variant: true,
+                    local_entity: added.id,
+                    relative_child_path: relative_child_path.clone(),
+                    expanded_mount,
+                });
+                if let Some(nested) = &added.prefab
+                    && (relative_child_path.len() > 1
+                        || !has_local_component(added, path.component()))
+                {
+                    let next_mount =
+                        if consumer_scene.variant.is_some() && expanded_mount == instance {
+                            added.id
+                        } else {
+                            nara_scene::authoring::prefab::child_id(expanded_mount, added.id)
+                                .ok_or(EditorError::PrefabApplyTargetChanged)?
+                        };
+                    relative_child_path.remove(0);
+                    expanded_mount = next_mount;
+                    asset = nested.asset;
+                    continue;
+                }
+                if relative_child_path.len() == 1 && has_local_component(added, path.component()) {
+                    return Ok(chain);
+                }
+                return Err(EditorError::PrefabApplyTargetChanged);
+            }
+
+            let variant_root = resolved_root_for_variant(document, library)
+                .ok_or(EditorError::PrefabApplyTargetChanged)?;
+            let local_entity = relative_child_path.first().copied().unwrap_or(variant_root);
+            chain.push(LayerStep {
+                asset,
+                document_id: document.id,
+                is_variant: true,
+                local_entity,
+                relative_child_path: relative_child_path.clone(),
+                expanded_mount,
+            });
+            asset = variant.base_prefab;
+            continue;
+        }
+
+        let root = document
+            .entities
+            .iter()
+            .find(|r| r.parent.is_none())
+            .map(|r| r.id)
             .ok_or(EditorError::PrefabApplyTargetChanged)?;
-        let entity = if let Some(&child) = children.get(depth)
+        let (entity, consumed_segment) = if let Some(&child) = relative_child_path.first()
             && child != root
             && let Some(entity) = row(document, child)
         {
-            depth += 1;
-            mount = expanded
-                .resolve_target(instance, &children[..depth])
-                .ok_or(EditorError::PrefabApplyTargetChanged)?
-                .id;
-            entity
+            (entity, true)
         } else {
-            row(document, root).ok_or(EditorError::MissingEntity(root))?
+            (
+                row(document, root).ok_or(EditorError::MissingEntity(root))?,
+                false,
+            )
         };
-        source_path.push((asset, document.id, entity.id));
+        chain.push(LayerStep {
+            asset,
+            document_id: document.id,
+            is_variant: false,
+            local_entity: entity.id,
+            relative_child_path: relative_child_path.clone(),
+            expanded_mount,
+        });
+        let remaining_after = if consumed_segment {
+            &relative_child_path[1..]
+        } else {
+            &relative_child_path[..]
+        };
         if let Some(nested) = &entity.prefab
-            && (depth < children.len() || !has_local_component(entity, path.component()))
+            && (!remaining_after.is_empty() || !has_local_component(entity, path.component()))
         {
+            if consumed_segment {
+                expanded_mount = if consumer_scene.variant.is_some() && expanded_mount == instance {
+                    entity.id
+                } else {
+                    nara_scene::authoring::prefab::child_id(expanded_mount, entity.id)
+                        .ok_or(EditorError::PrefabApplyTargetChanged)?
+                };
+                relative_child_path.remove(0);
+            }
             asset = nested.asset;
-        } else if depth == children.len() && has_local_component(entity, path.component()) {
-            return Ok(source_path);
+        } else if remaining_after.is_empty() && has_local_component(entity, path.component()) {
+            return Ok(chain);
         } else {
             return Err(EditorError::PrefabApplyTargetChanged);
         }
     }
+}
+
+pub(super) fn override_source_path(
+    consumer_scene: &SceneDocument,
+    expanded: &ExpandedScene,
+    library: &Library,
+    instance: EntityUuid,
+    asset: AssetId,
+    path: &PrefabOverridePath,
+) -> Result<Vec<(AssetId, DocumentId, EntityUuid)>, EditorError> {
+    Ok(
+        resolve_layer_chain(consumer_scene, expanded, library, instance, asset, path)?
+            .into_iter()
+            .map(|step| (step.asset, step.document_id, step.local_entity))
+            .collect(),
+    )
 }
 
 fn has_local_component(entity: &SceneEntity, component: &ComponentTypeId) -> bool {
@@ -393,6 +1007,28 @@ pub(super) fn expand_resolving<'a>(
     registry: &EditorRegistry,
     mut load: impl FnMut(AssetId) -> Option<&'a SceneDocument>,
 ) -> Result<Option<Arc<ExpandedScene>>, EditorError> {
+    if scene.variant.is_some() {
+        let synthetic_id = AssetId::try_from_uuid(scene.id.as_uuid())
+            .map_err(|_| EditorError::StalePrefabOverride)?;
+        let resolved =
+            resolve_prefab_variant_chain(synthetic_id, scene, registry.catalog(), |asset| {
+                load(asset)
+                    .cloned()
+                    .ok_or(EditorError::MissingPrefab(asset))
+            })
+            .map_err(|err| {
+                EditorError::Prefab(nara_scene::authoring::prefab::PrefabError::Variant(
+                    Box::new(err),
+                ))
+            })?;
+        let expanded = expand_prefabs_for_editor(&resolved, registry.catalog(), |asset| {
+            load(asset)
+                .cloned()
+                .ok_or(EditorError::MissingPrefab(asset))
+        })?;
+        super::validate_domains(&expanded.document, registry.catalog())?;
+        return Ok(Some(Arc::new(expanded)));
+    }
     if !scene.entities.iter().any(|row| row.prefab.is_some()) {
         super::validate_domains(scene, registry.catalog())?;
         return Ok(None);
@@ -503,6 +1139,65 @@ fn write_field(
     path: &ComponentFieldPath,
     value: &ComponentValue,
 ) -> Result<(), EditorError> {
+    if let Some(variant) = scene.variant.as_mut() {
+        let expanded = inherited.ok_or(EditorError::MissingEntity(entity))?;
+        let target = row(&expanded.document, entity).ok_or(EditorError::MissingEntity(entity))?;
+        let component = schema.id();
+        let current =
+            target
+                .components
+                .get(component)
+                .ok_or_else(|| EditorError::MissingComponent {
+                    entity,
+                    component: component.clone(),
+                })?;
+        let current = known(component, current, schema)?;
+        let canonical_path = current
+            .canonicalize_path_with_schema(path, schema)
+            .unwrap_or_else(|_| path.clone());
+        if current
+            .read_path_with_schema(&canonical_path, schema)
+            .is_ok_and(|cur| cur == *value)
+        {
+            return Ok(());
+        }
+        let mut changed = current.clone();
+        changed.set_path_with_schema(&canonical_path, value.clone(), schema)?;
+        check_read_only_fields(schema, current, &changed)?;
+        validate_component_value(schema, &changed)?;
+        super::edits::validate_compact_assets(schema, &changed)?;
+
+        let root = expanded
+            .document
+            .entities
+            .iter()
+            .find(|r| r.parent.is_none())
+            .map(|r| r.id)
+            .ok_or(EditorError::MissingEntity(entity))?;
+        let relative = if entity == root {
+            Vec::new()
+        } else if let Some(origin) = expanded.provenance.get(&entity) {
+            let mut cp = vec![origin.instance];
+            cp.extend(origin.child_path.iter().copied());
+            cp
+        } else {
+            vec![entity]
+        };
+        let override_path = PrefabOverridePath::new(relative, component.clone(), canonical_path)?;
+        let catalog = registry.catalog();
+        let key = override_path.canonical_key(catalog);
+        let encoded = encode_override_value(&override_path, value, catalog, &scene.assets)?;
+        let baseline =
+            capture_override_baseline(target, &override_path, catalog, &scene.assets).ok();
+        if !variant.override_baselines.contains_key(&key)
+            && let Some(baseline) = baseline
+        {
+            variant.override_baselines.insert(key.clone(), baseline);
+        }
+        variant.overrides.insert(key, encoded);
+        return Ok(());
+    }
+
     match inherited {
         None => {
             let target = row_mut(scene, entity)?;
@@ -523,20 +1218,113 @@ fn write_field(
                         component: component.clone(),
                     })?;
             let current = known(component, current, schema)?;
+            // Canonicalize any Index targeting a KeyedList into a stable [key=...] path!
+            let canonical_path = current
+                .canonicalize_path_with_schema(path, schema)
+                .unwrap_or_else(|_| path.clone());
             if current
-                .read_path(path)
+                .read_path_with_schema(&canonical_path, schema)
                 .is_ok_and(|current| current == *value)
             {
                 return Ok(());
             }
             let mut changed = current.clone();
-            changed.set_path(path, value.clone())?;
+            changed.set_path_with_schema(&canonical_path, value.clone(), schema)?;
             check_read_only_fields(schema, current, &changed)?;
             validate_component_value(schema, &changed)?;
             super::edits::validate_compact_assets(schema, &changed)?;
-            store_inherited_field(scene, registry, expanded, entity, schema, path, value)
+            store_inherited_field(
+                scene,
+                registry,
+                expanded,
+                entity,
+                schema,
+                &canonical_path,
+                value,
+            )
         }
     }
+}
+
+/// Applies a structured [`KeyedListPatch`] to an inherited prefab entity by storing it sparsely in
+/// `PrefabInstance::keyed_list_patches` (or updating an existing whole-list override if present),
+/// capturing the list's baseline on first edit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn store_keyed_list_patch(
+    scene: &mut SceneDocument,
+    registry: &EditorRegistry,
+    expanded: &ExpandedScene,
+    entity: EntityUuid,
+    schema: &ComponentSchema,
+    list_path: &ComponentFieldPath,
+    patch: &KeyedListPatch,
+    resulting_list: &ComponentValue,
+) -> Result<(), EditorError> {
+    let origin = &expanded.provenance[&entity];
+    let component = schema.id();
+    let catalog = registry.catalog();
+    let override_path = PrefabOverridePath::new(
+        origin.child_path.clone(),
+        component.clone(),
+        list_path.clone(),
+    )?;
+    let key = override_path.canonical_key(catalog);
+
+    // If an explicit whole-list override already exists on this field, keep it consistent instead
+    // of creating an overlapping override + keyed_list_patch pair.
+    if row(scene, origin.instance)
+        .and_then(|r| r.prefab.as_ref())
+        .is_some_and(|inst| inst.overrides.contains_key(&key))
+    {
+        return store_inherited_field(
+            scene,
+            registry,
+            expanded,
+            entity,
+            schema,
+            list_path,
+            resulting_list,
+        );
+    }
+
+    let target = expanded
+        .resolve_target(origin.instance, &origin.child_path)
+        .ok_or(EditorError::MissingEntity(entity))?;
+    let baseline = capture_override_baseline(target, &override_path, catalog, &scene.assets).ok();
+
+    let mut patch_remapped = patch.clone();
+    for ins in &mut patch_remapped.insert {
+        remap_references(&mut ins.value, &mut |reference| {
+            expanded
+                .override_entity_reference(origin.instance, reference)
+                .ok_or(EditorError::PrefabReferenceScope(reference))
+        })?;
+    }
+    for fields in patch_remapped.patch.values_mut() {
+        for val in fields.values_mut() {
+            remap_references(val, &mut |reference| {
+                expanded
+                    .override_entity_reference(origin.instance, reference)
+                    .ok_or(EditorError::PrefabReferenceScope(reference))
+            })?;
+        }
+    }
+
+    let raw_patch = encode_keyed_list_patch(
+        &override_path,
+        &key,
+        &patch_remapped,
+        catalog,
+        &scene.assets,
+    )?;
+    let instance = instance_mut(scene, origin.instance)?;
+    if !instance.override_baselines.contains_key(&key)
+        && let Some(baseline) = baseline
+    {
+        instance.override_baselines.insert(key.clone(), baseline);
+    }
+    instance.keyed_list_patches.insert(key, raw_patch);
+    Ok(())
 }
 
 pub(super) fn set_component(
@@ -662,13 +1450,20 @@ pub(super) fn remove_component(
         {
             instance.removed_components.insert(component.clone());
         }
-        instance.overrides.retain(|address, _| {
-            expanded
-                .parse_override(origin.instance, address, registry.catalog())
-                .map_or(true, |path| {
-                    !path.child_path().is_empty() || path.component() != component
-                })
-        });
+        let removed_addresses: Vec<String> = instance
+            .overrides
+            .keys()
+            .filter(|address| {
+                expanded
+                    .parse_override(origin.instance, address, registry.catalog())
+                    .is_ok_and(|path| path.child_path().is_empty() && path.component() == component)
+            })
+            .cloned()
+            .collect();
+        for addr in removed_addresses {
+            instance.overrides.remove(&addr);
+            instance.override_baselines.remove(&addr);
+        }
     } else {
         row_mut(scene, entity)?.components.remove(component);
     }
@@ -681,15 +1476,117 @@ pub(super) fn revert(
     registry: &EditorRegistry,
     library: &Library,
 ) -> Result<(), EditorError> {
+    revert_to_layer(scene, edit, PrefabLayerTarget::Immediate, registry, library)
+}
+
+pub(super) fn revert_to_layer(
+    scene: &mut SceneDocument,
+    edit: &PrefabFieldOverride,
+    target: PrefabLayerTarget,
+    registry: &EditorRegistry,
+    library: &Library,
+) -> Result<(), EditorError> {
     matching_override(scene, edit)?;
-    if !edit.includes_geometry() {
-        instance_mut(scene, edit.instance)?
-            .overrides
-            .remove(&edit.address);
+    if target == PrefabLayerTarget::Immediate {
+        if !edit.includes_geometry() {
+            if let Some(variant) = scene.variant.as_mut() {
+                variant.overrides.remove(&edit.address);
+                variant.override_baselines.remove(&edit.address);
+            } else {
+                let instance = instance_mut(scene, edit.instance)?;
+                instance.overrides.remove(&edit.address);
+                instance.override_baselines.remove(&edit.address);
+            }
+            return Ok(());
+        }
+        let expanded = expand(scene, library, registry)?.ok_or(EditorError::StalePrefabOverride)?;
+        return clear_applied_overrides(scene, edit, registry, &expanded);
+    }
+
+    // Revert to a deeper layer (`Asset(id)` or `RootBase`): read the effective value at that
+    // target layer, clear the local override if it already matches the immediate parent, or write
+    // an override restoring the target layer's value.
+    let expanded = expand(scene, library, registry)?.ok_or(EditorError::StalePrefabOverride)?;
+    let catalog = registry.catalog();
+    let chain = resolve_layer_chain(
+        scene,
+        &expanded,
+        library,
+        edit.instance,
+        edit.asset,
+        &edit.path,
+    )?;
+    let target_index = match target {
+        PrefabLayerTarget::Immediate => 0,
+        PrefabLayerTarget::RootBase => chain.len().saturating_sub(1),
+        PrefabLayerTarget::Asset(asset) => chain
+            .iter()
+            .position(|step| step.asset == asset)
+            .ok_or(EditorError::MissingPrefab(asset))?,
+    };
+    let target_step = &chain[target_index];
+    let target_doc = library
+        .get(&target_step.asset)
+        .ok_or(EditorError::MissingPrefab(target_step.asset))?;
+    let target_expanded = expand(target_doc, library, registry)?;
+    let target_view = target_expanded
+        .as_deref()
+        .map(|e| &e.document)
+        .unwrap_or(target_doc);
+    let target_entity = if target_step.relative_child_path.is_empty() {
+        target_view.entities.iter().find(|r| r.parent.is_none())
+    } else if target_step.relative_child_path.len() == 1 {
+        row(target_view, target_step.relative_child_path[0])
+    } else if let Some(exp) = target_expanded.as_deref() {
+        exp.resolve_target(
+            target_step.relative_child_path[0],
+            &target_step.relative_child_path[1..],
+        )
+    } else {
+        None
+    }
+    .ok_or(EditorError::StalePrefabOverride)?;
+
+    let schema = registry.editable(edit.path.component())?;
+    let target_record = target_entity
+        .components
+        .get(edit.path.component())
+        .ok_or(EditorError::StalePrefabOverride)?;
+    let target_val = known(edit.path.component(), target_record, schema)?
+        .read_path_with_schema(edit.path.field(), schema)?;
+
+    // First remove the local override to see what the immediate parent provides.
+    clear_applied_overrides(scene, edit, registry, &expanded)?;
+    let without_local =
+        expand(scene, library, registry)?.ok_or(EditorError::StalePrefabOverride)?;
+    let immediate_val =
+        resolve_consumer_value(scene, &without_local, edit.instance, &edit.path, catalog)?;
+    if nara_reflect::same_representation(&immediate_val, &target_val) {
         return Ok(());
     }
-    let expanded = expand(scene, library, registry)?.ok_or(EditorError::StalePrefabOverride)?;
-    clear_applied_overrides(scene, edit, registry, &expanded)
+    // Immediate parent shadows the target layer; write an override matching `target_val`.
+    let encoded = encode_override_value(&edit.path, &target_val, catalog, &scene.assets)?;
+    let canonical = edit.path.canonical_key(catalog);
+    let baseline = encode_override_value(&edit.path, &immediate_val, catalog, &scene.assets)
+        .ok()
+        .map(|raw| OverrideBaseline {
+            value: Some(raw),
+            removed: false,
+            schema_version: schema.version(),
+        });
+    if let Some(variant) = scene.variant.as_mut() {
+        variant.overrides.insert(canonical.clone(), encoded);
+        if let Some(b) = baseline {
+            variant.override_baselines.insert(canonical, b);
+        }
+    } else {
+        let instance = instance_mut(scene, edit.instance)?;
+        instance.overrides.insert(canonical.clone(), encoded);
+        if let Some(b) = baseline {
+            instance.override_baselines.insert(canonical, b);
+        }
+    }
+    Ok(())
 }
 
 fn clear_applied_overrides(
@@ -698,31 +1595,88 @@ fn clear_applied_overrides(
     registry: &EditorRegistry,
     expanded: &ExpandedScene,
 ) -> Result<(), EditorError> {
-    let overrides = &mut instance_mut(scene, edit.instance)?.overrides;
-    overrides.remove(&edit.address);
+    let catalog = registry.catalog();
     let path = edit.path();
-    if edit.includes_geometry() {
-        let geometry = applied_value(expanded, edit.instance, path)?;
-        // Only this occurrence's active shape and companion fields are part of
-        // the transaction. Keep dormant dimensions and unrelated overrides.
-        overrides.retain(|address, _| {
-            !expanded
-                .parse_override(edit.instance, address, registry.catalog())
-                .is_ok_and(|other| {
-                    other.child_path() == path.child_path()
-                        && other.component() == path.component()
-                        && matches!(other.field().segments().first(),Some(nara_reflect::ComponentFieldPathSegment::Field(field)) if field=="mesh" || geometry.get(field).is_some())
+    let geometry = if edit.includes_geometry() {
+        Some(applied_value_with_catalog(
+            scene,
+            expanded,
+            edit.instance,
+            path,
+            catalog,
+        )?)
+    } else {
+        None
+    };
+    if let Some(variant) = scene.variant.as_mut() {
+        variant.overrides.remove(&edit.address);
+        variant.override_baselines.remove(&edit.address);
+        if let Some(geometry) = &geometry {
+            let removed: Vec<String> = variant
+                .overrides
+                .keys()
+                .filter(|address| {
+                    PrefabOverridePath::parse(address, catalog).is_ok_and(|other| {
+                        other.child_path() == path.child_path()
+                            && other.component() == path.component()
+                            && matches!(
+                                other.field().segments().first(),
+                                Some(ComponentFieldPathSegment::Field(field))
+                                    if field == "mesh" || geometry.get(field).is_some()
+                            )
+                    })
                 })
-        });
+                .cloned()
+                .collect();
+            for addr in removed {
+                variant.overrides.remove(&addr);
+                variant.override_baselines.remove(&addr);
+            }
+        }
+        return Ok(());
+    }
+
+    let instance = instance_mut(scene, edit.instance)?;
+    instance.overrides.remove(&edit.address);
+    instance.override_baselines.remove(&edit.address);
+    if let Some(geometry) = &geometry {
+        let instance = instance_mut(scene, edit.instance)?;
+        let removed: Vec<String> = instance
+            .overrides
+            .keys()
+            .filter(|address| {
+                expanded
+                    .parse_override(edit.instance, address, catalog)
+                    .is_ok_and(|other| {
+                        other.child_path() == path.child_path()
+                            && other.component() == path.component()
+                            && matches!(
+                                other.field().segments().first(),
+                                Some(ComponentFieldPathSegment::Field(field))
+                                    if field == "mesh" || geometry.get(field).is_some()
+                            )
+                    })
+            })
+            .cloned()
+            .collect();
+        for addr in removed {
+            instance.overrides.remove(&addr);
+            instance.override_baselines.remove(&addr);
+        }
     }
     Ok(())
 }
 
-fn matching_override<'a>(
-    scene: &'a SceneDocument,
-    edit: &PrefabFieldOverride,
-) -> Result<&'a PrefabInstance, EditorError> {
+fn matching_override(scene: &SceneDocument, edit: &PrefabFieldOverride) -> Result<(), EditorError> {
     if scene.id != edit.document {
+        return Err(EditorError::StalePrefabOverride);
+    }
+    if let Some(variant) = &scene.variant {
+        if variant.base_prefab == edit.asset
+            && variant.overrides.get(&edit.address) == Some(&edit.raw)
+        {
+            return Ok(());
+        }
         return Err(EditorError::StalePrefabOverride);
     }
     row(scene, edit.instance)
@@ -730,6 +1684,7 @@ fn matching_override<'a>(
         .filter(|instance| {
             instance.asset == edit.asset && instance.overrides.get(&edit.address) == Some(&edit.raw)
         })
+        .map(drop)
         .ok_or(EditorError::StalePrefabOverride)
 }
 
@@ -740,7 +1695,7 @@ pub(super) fn projection(
     previous: Option<&Arc<ExpandedScene>>,
     entity: EntityUuid,
 ) -> Result<Option<Arc<ExpandedScene>>, EditorError> {
-    if row(scene, entity).is_some_and(|row| row.prefab.is_none()) {
+    if scene.variant.is_none() && row(scene, entity).is_some_and(|row| row.prefab.is_none()) {
         return Ok(None);
     }
     let expanded = if let Some(previous) = previous {
@@ -748,6 +1703,12 @@ pub(super) fn projection(
     } else {
         expand(scene, prefabs, registry)?
     };
+    if scene.variant.is_some() {
+        return expanded
+            .filter(|expanded| row(&expanded.document, entity).is_some())
+            .map(Some)
+            .ok_or(EditorError::MissingEntity(entity));
+    }
     expanded
         .filter(|expanded| expanded.provenance.contains_key(&entity))
         .map(Some)
@@ -786,7 +1747,7 @@ fn set_record_field(
         })?;
     let current = known(component, record, schema)?;
     let mut replacement = current.clone();
-    replacement.set_path(path, value.clone())?;
+    replacement.set_path_with_schema(path, value.clone(), schema)?;
     check_read_only_fields(schema, current, &replacement)?;
     validate_component_value(schema, &replacement)?;
     super::edits::validate_compact_assets(schema, &replacement)?;
@@ -837,30 +1798,66 @@ fn write_override(
         {
             let key = address.clone();
             let mut replacement = decode_override_value(&parent, raw, catalog, &scene.assets)?;
-            replacement.set_path(
-                &ComponentFieldPath::new(rest.iter().cloned()),
-                value.clone(),
-            )?;
+            let rest_path = ComponentFieldPath::new(rest.iter().cloned());
+            if let Ok(Some(parent_shape)) = parent.value_shape(catalog) {
+                let resolved = replacement
+                    .resolve_path_with_shape(&rest_path, &parent_shape)
+                    .or_else(|err| {
+                        if matches!(err, ComponentFieldPathError::MissingField { .. })
+                            && !rest_path
+                                .segments()
+                                .iter()
+                                .any(|s| matches!(s, ComponentFieldPathSegment::Key(_)))
+                        {
+                            Ok(rest_path.clone())
+                        } else {
+                            Err(err)
+                        }
+                    })?;
+                replacement.set_path(&resolved, value.clone())?;
+            } else {
+                replacement.set_path(&rest_path, value.clone())?;
+            }
             let raw = encode_override_value(&parent, &replacement, catalog, &scene.assets)?;
             instance_mut(scene, instance)?.overrides.insert(key, raw);
             return Ok(());
         }
     }
-    let value = encode_override_value(path, value, catalog, &scene.assets)?;
-    let overrides = &mut instance_mut(scene, instance)?.overrides;
-    overrides.retain(|address, _| {
-        expanded
-            .parse_override(instance, address, catalog)
-            .map_or(true, |existing| {
-                existing.child_path() != path.child_path()
-                    || existing.component() != path.component()
-                    || !existing
-                        .field()
-                        .segments()
-                        .starts_with(path.field().segments())
-            })
-    });
-    overrides.insert(path.canonical_key(catalog), value);
+    let canonical = path.canonical_key(catalog);
+    let baseline = expanded
+        .resolve_target(instance, path.child_path())
+        .and_then(|target| capture_override_baseline(target, path, catalog, &scene.assets).ok());
+    let encoded = encode_override_value(path, value, catalog, &scene.assets)?;
+    let inst = instance_mut(scene, instance)?;
+    let removed: Vec<String> = inst
+        .overrides
+        .keys()
+        .filter(|address| {
+            expanded
+                .parse_override(instance, address, catalog)
+                .is_ok_and(|existing| {
+                    existing.child_path() == path.child_path()
+                        && existing.component() == path.component()
+                        && existing
+                            .field()
+                            .segments()
+                            .starts_with(path.field().segments())
+                })
+        })
+        .cloned()
+        .collect();
+    for addr in removed {
+        if addr != canonical {
+            inst.overrides.remove(&addr);
+            inst.override_baselines.remove(&addr);
+        }
+    }
+    if !inst.override_baselines.contains_key(&canonical)
+        && let Some(baseline) = baseline
+    {
+        inst.override_baselines.insert(canonical.clone(), baseline);
+    }
+    inst.overrides.insert(canonical, encoded);
     Ok(())
 }
 
@@ -943,6 +1940,38 @@ pub(super) fn visit_override_assets(
                     visit(address, reference);
                     true
                 });
+        } else {
+            complete = false;
+        }
+    }
+    let patches = authored_rows(scene)
+        .filter_map(|row| row.prefab.as_ref().map(|p| &p.keyed_list_patches))
+        .chain(scene.variant.iter().map(|v| &v.keyed_list_patches));
+    for (address, raw_patch) in patches.flatten() {
+        if let Ok(path) = PrefabOverridePath::parse(address, catalog)
+            && let Ok((list_shape, decoded)) =
+                decode_keyed_list_patch(&path, address, raw_patch, catalog, &scene.assets)
+        {
+            let item_shape = match &list_shape {
+                ComponentValueShape::KeyedList { item, .. } => Some(item.as_ref()),
+                _ => None,
+            };
+            for ins in &decoded.insert {
+                complete &=
+                    super::edits::walk_asset_references(&ins.value, item_shape, &mut |reference| {
+                        visit(address, reference);
+                        true
+                    });
+            }
+            for fields in decoded.patch.values() {
+                for value in fields.values() {
+                    complete &=
+                        super::edits::walk_asset_references(value, None, &mut |reference| {
+                            visit(address, reference);
+                            true
+                        });
+                }
+            }
         } else {
             complete = false;
         }

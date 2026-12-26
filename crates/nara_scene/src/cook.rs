@@ -13,7 +13,9 @@ use nara_reflect::{
     PostcardReference, Schema,
 };
 use nara_scene_data::authoring::prefab::{
-    TemplateEntityBinding, TemplateMountBindings, expand_template, expand_template_for_editor,
+    ExpandOptions, PrefabResolverCache, TemplateEntityBinding, TemplateMountBindings,
+    expand_prefabs_with_cache, expand_template, expand_template_for_editor,
+    expand_template_with_cache,
 };
 use thiserror::Error;
 
@@ -23,7 +25,7 @@ use crate::{
     Name,
     authoring::{
         SceneDocument, SceneDocumentError, builtin_component_schemas,
-        prefab::{ExpandedScene, PrefabError, expand_prefabs},
+        prefab::{ExpandedScene, PrefabError},
     },
     components::validate_builtin_component,
     cooked::wire,
@@ -113,6 +115,8 @@ impl PrefabCook {
         } else {
             expand_template(prefab, source, &schemas, load)?
         };
+        prefabs.extend(expanded.prefab_dependencies.iter().copied());
+        prefabs.remove(&prefab);
         if inspection {
             for entity in &mut expanded.document.entities {
                 entity
@@ -127,6 +131,43 @@ impl PrefabCook {
             schemas,
             prefab_dependencies: prefabs.into_iter().collect(),
         })
+    }
+
+    pub fn prepare_with_cache<E: Display>(
+        prefab: AssetId,
+        source: &SceneDocument,
+        schemas: &ComponentSchemaCatalog,
+        cache: &mut PrefabResolverCache,
+        load_prefab: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    ) -> Result<Self, CookSceneError> {
+        let schemas = with_builtins(schemas)?;
+        let mut prefabs = BTreeSet::new();
+        let (root, expanded, mount_bindings) = expand_template_with_cache(
+            prefab,
+            source,
+            &schemas,
+            ExpandOptions::default(),
+            cache,
+            load_prefab,
+            |dep| {
+                if dep != prefab {
+                    prefabs.insert(dep);
+                }
+            },
+        )?;
+        prefabs.extend(expanded.prefab_dependencies.iter().copied());
+        prefabs.remove(&prefab);
+        Ok(Self {
+            root,
+            expanded,
+            mount_bindings,
+            schemas,
+            prefab_dependencies: prefabs.into_iter().collect(),
+        })
+    }
+
+    pub fn prefab_dependencies(&self) -> &[AssetId] {
+        &self.prefab_dependencies
     }
 
     pub fn encode(self) -> Result<CookedPrefabOutput, CookSceneError> {
@@ -144,15 +185,33 @@ impl PrefabCook {
 pub fn cook_scene<E: Display>(
     source: &SceneDocument,
     schemas: &ComponentSchemaCatalog,
-    mut load_prefab: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    load_prefab: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+) -> Result<CookedSceneOutput, CookSceneError> {
+    let mut cache = PrefabResolverCache::new();
+    cook_scene_with_cache(source, schemas, &mut cache, load_prefab)
+}
+
+/// Like [`cook_scene`], reusing a scoped [`PrefabResolverCache`] while recording all transitive
+/// prefab dependencies (including on cache hits).
+pub fn cook_scene_with_cache<E: Display>(
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    cache: &mut PrefabResolverCache,
+    load_prefab: impl FnMut(AssetId) -> Result<SceneDocument, E>,
 ) -> Result<CookedSceneOutput, CookSceneError> {
     let schemas = with_builtins(schemas)?;
     let mut prefabs = BTreeSet::new();
-    let expanded = expand_prefabs(source, &schemas, |asset| {
-        let document = load_prefab(asset)?;
-        prefabs.insert(asset);
-        Ok::<_, E>(document)
-    })?;
+    let expanded = expand_prefabs_with_cache(
+        source,
+        &schemas,
+        ExpandOptions::default(),
+        cache,
+        load_prefab,
+        |dep| {
+            prefabs.insert(dep);
+        },
+    )?;
+    prefabs.extend(expanded.prefab_dependencies.iter().copied());
     let mut output = encode_flattened(&expanded.document, &schemas, None)?;
     output.prefab_dependencies = prefabs.into_iter().collect();
     Ok(output)

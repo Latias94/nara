@@ -104,6 +104,12 @@ impl Tool {
             Self::Edit => true,
             Self::Read => args.get("proposal_id").is_some(),
             Self::Patch => args.get("proposal").is_some(),
+            Self::Inspect => {
+                args["kind"] == "prefab_provenance"
+                    && args["query"]
+                        .as_object()
+                        .is_some_and(|query| query.contains_key("document_id"))
+            }
             Self::Observe => {
                 options.editor_ipc
                     || args.as_object().is_some_and(|fields| {
@@ -194,7 +200,7 @@ impl Tool {
         }
         let result = match self {
             Self::Find => with_args(args, find),
-            Self::Inspect => with_args(args, |args| inspect(project, args, control)),
+            Self::Inspect => with_args(args, |args| inspect(project, editor_dir, args, control)),
             Self::Asset => with_args(args, |args| asset(project, args, control)),
             Self::Verify => verify_dispatch(project, args, options.trusted, control),
             Self::Checkpoint => with_args(args, |args| checkpoint(project, args, control)),
@@ -281,7 +287,7 @@ struct InspectArgs {
     target: Option<String>,
     scene: Option<String>,
     prefix: Option<String>,
-    query: Option<SpatialQuerySpec>,
+    query: Option<Value>,
     #[serde(default)]
     spatial_digest: bool,
 }
@@ -296,9 +302,15 @@ enum InspectKind {
     Schema,
     Probe,
     Plan,
+    PrefabProvenance,
 }
 
-fn inspect(project: &Path, args: InspectArgs, control: &ToolControl<'_>) -> ToolOutput {
+fn inspect(
+    project: &Path,
+    editor_dir: Option<&Path>,
+    args: InspectArgs,
+    control: &ToolControl<'_>,
+) -> ToolOutput {
     let mut stop = || control.stop();
     let scene = args.scene.as_deref().or(args.target.as_deref());
     match args.kind {
@@ -331,10 +343,13 @@ fn inspect(project: &Path, args: InspectArgs, control: &ToolControl<'_>) -> Tool
             None => ToolOutput::invalid("Specify a scene or request spatial_digest"),
         },
         InspectKind::Space => match args.query {
-            Some(query) => inspected(
-                query_interruptible(project, scene, &query, &mut stop),
-                |report| &report.diagnostics,
-            ),
+            Some(raw_query) => match serde_json::from_value::<SpatialQuerySpec>(raw_query) {
+                Ok(query) => inspected(
+                    query_interruptible(project, scene, &query, &mut stop),
+                    |report| &report.diagnostics,
+                ),
+                Err(error) => ToolOutput::invalid(error.to_string()),
+            },
             None => ToolOutput::invalid("Specify a spatial query"),
         },
         InspectKind::Schema => match AuthoringSession::open_metadata_only(project) {
@@ -357,6 +372,12 @@ fn inspect(project: &Path, args: InspectArgs, control: &ToolControl<'_>) -> Tool
             None => ToolOutput::invalid("Specify the asset target"),
         },
         InspectKind::Plan => plan(project, scene, control),
+        InspectKind::PrefabProvenance => match args.query {
+            Some(raw_query) => with_args(raw_query, |args| {
+                editor::prefab_provenance(project, editor_dir, args)
+            }),
+            None => ToolOutput::invalid("Specify a prefab_provenance query object"),
+        },
     }
 }
 

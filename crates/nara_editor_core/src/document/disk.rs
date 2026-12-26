@@ -385,7 +385,10 @@ impl EditorSession {
     ) -> Result<CommandHistory, EditorError> {
         let mut history = self.history.clone();
         history.rebase_redo(scene, &self.registry)?;
-        history.insert_reload(ScenePatch::between(&self.document.scene, scene))?;
+        history.insert_reload(
+            self.document.scene.id,
+            ScenePatch::between(&self.document.scene, scene),
+        )?;
         Ok(history)
     }
 

@@ -9,7 +9,7 @@ use std::{
 use nara_dev_protocol::editor_ipc::{
     EditorControlEnvelope, EditorControlRequest, EditorControlResponse, EditorIpcErrorCode as Code,
     MAX_LIVE_SNAPSHOT_BYTES, MAX_PROPOSAL_ID_BYTES, PlayEpochFence, PlaySamplePhaseWire,
-    SubmitProposalWire,
+    QueryPrefabProvenanceWire, SubmitProposalWire,
     transport::{DiscoveredEndpoint, EditorControlClient, EditorIpcError},
 };
 use serde::Deserialize;
@@ -165,6 +165,67 @@ pub(super) fn submit(
             }
         },
     )
+}
+
+pub(super) fn prefab_provenance(
+    project: &Path,
+    editor_ipc_dir: Option<&Path>,
+    args: PrefabProvenanceArgs,
+) -> ToolOutput {
+    let query = QueryPrefabProvenanceWire {
+        document_id: args.document_id,
+        entity: args.entity,
+        component: args.component,
+        include_field_provenance: args.include_field_provenance,
+        cursor: args.cursor,
+        limit: args.limit,
+        max_bytes: args.max_bytes,
+    };
+    if let Err(code) = query.validate_bounds() {
+        return Failure::new(
+            code,
+            "Prefab provenance query limit or max_bytes bounds are invalid",
+        )
+        .into_output();
+    }
+    with_client(
+        project,
+        editor_ipc_dir,
+        args.expected_editor_boot_epoch,
+        args.expected_editor_owner_nonce.as_deref(),
+        |client| {
+            let reply = exchange(
+                client,
+                EditorControlRequest::QueryPrefabProvenance {
+                    query: query.clone(),
+                },
+                None,
+            )?;
+            match reply {
+                EditorControlResponse::PrefabProvenance { .. } => Ok(reply),
+                _ => Err(Failure::new(
+                    Code::InvalidFrame,
+                    "Expected a prefab provenance reply",
+                )),
+            }
+        },
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PrefabProvenanceArgs {
+    document_id: nara_core::DocumentId,
+    entity: Option<nara_core::EntityUuid>,
+    component: Option<String>,
+    #[serde(default)]
+    include_field_provenance: bool,
+    #[serde(default)]
+    cursor: u32,
+    limit: Option<u32>,
+    max_bytes: Option<u32>,
+    expected_editor_boot_epoch: Option<u64>,
+    expected_editor_owner_nonce: Option<String>,
 }
 
 pub(super) fn status(

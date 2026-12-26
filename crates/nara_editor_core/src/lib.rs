@@ -78,9 +78,9 @@ pub use document::{
     DocumentWorkspaceEdit, DocumentWorkspaceObserver, EditorClipboard, EditorCommand,
     EditorDocument, EditorError, EditorGesture, EditorSession, EntityPreset, GizmoLease,
     GizmoLeaseInfo, MAX_PREFAB_STAGE_DEPTH, PairedHistoryBlockReason, PairedTransactionId,
-    PrefabApplyPlan, PrefabFieldOverride, PrefabStageBreadcrumb, PrefabStageError,
-    PrefabStageStack, PrefabVariantSummary, SceneChangeSet, UndoActionStatus, check_editable_field,
-    contains_compact_assets,
+    PrefabApplyPlan, PrefabFieldOverride, PrefabLayerTarget, PrefabStageBreadcrumb,
+    PrefabStageError, PrefabStageStack, PrefabVariantSummary, SceneChangeSet, UndoActionStatus,
+    check_editable_field, contains_compact_assets,
 };
 pub use extensions::{
     CachedToolDescriptorSummary, EditorAssetAction, EditorExtensionBundle, EditorExtensionError,

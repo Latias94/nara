@@ -449,38 +449,122 @@ impl<'a> CaptureComparison<'a> {
     }
 }
 
+/// Resolves a prefab (including `PrefabVariant` inheritance chains whose root lives in
+/// `base_prefab` rather than `document.entities`) into its effective root UUID and local row map.
+fn resolve_prefab_structure<'a>(
+    asset: AssetId,
+    prefabs: &'a BTreeMap<AssetId, SceneDocument>,
+) -> Option<(EntityUuid, BTreeMap<EntityUuid, &'a SceneEntity>)> {
+    use std::collections::BTreeSet;
+    let mut visited = BTreeSet::from([asset]);
+    let mut layers = Vec::new();
+    let mut current = prefabs.get(&asset)?;
+    while let Some(variant) = &current.variant {
+        if layers.len() >= nara_scene::authoring::prefab::MAX_PREFAB_VARIANT_DEPTH
+            || !visited.insert(variant.base_prefab)
+        {
+            return None;
+        }
+        layers.push(variant);
+        current = prefabs.get(&variant.base_prefab)?;
+    }
+    let root = current.entities.iter().find(|row| row.parent.is_none())?.id;
+    let mut rows: BTreeMap<EntityUuid, &'a SceneEntity> =
+        current.entities.iter().map(|row| (row.id, row)).collect();
+    for variant in layers.into_iter().rev() {
+        let mut children = BTreeMap::<EntityUuid, Vec<EntityUuid>>::new();
+        for (&id, row) in &rows {
+            if let Some(parent) = row.parent {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        let mut pending: Vec<EntityUuid> = variant.removed_children.iter().copied().collect();
+        let mut removed = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if id == root {
+                return None;
+            }
+            if removed.insert(id)
+                && let Some(sub) = children.remove(&id)
+            {
+                pending.extend(sub);
+            }
+        }
+        rows.retain(|id, _| !removed.contains(id));
+        for added in &variant.added_children {
+            rows.insert(added.id, added);
+        }
+    }
+    Some((root, rows))
+}
+
 pub(in crate::play) fn prefab_origins(
     source: &SceneDocument,
     prefabs: &BTreeMap<AssetId, SceneDocument>,
     expanded: &ExpandedScene,
 ) -> Option<BTreeMap<EntityUuid, PrefabOrigin>> {
-    let mounts: BTreeMap<_, _> = source
+    let mut mounts: BTreeMap<EntityUuid, AssetId> = source
         .entities
         .iter()
         .filter_map(|row| Some((row.id, row.prefab.as_ref()?.asset)))
         .collect();
+    // If `source` itself is a `PrefabVariant`, resolve its effective root and mounted children from
+    // `base_prefab` + `added_children` - `removed_children`.
+    let mut variant_root_asset = None;
+    if let Some(variant) = &source.variant {
+        let (base_root, base_rows) = resolve_prefab_structure(variant.base_prefab, prefabs)?;
+        variant_root_asset = Some((base_root, variant.base_prefab));
+        let mut children = BTreeMap::<EntityUuid, Vec<EntityUuid>>::new();
+        for (&id, row) in &base_rows {
+            if let Some(parent) = row.parent {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        let mut pending: Vec<EntityUuid> = variant.removed_children.iter().copied().collect();
+        let mut removed = std::collections::BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if id == base_root {
+                return None;
+            }
+            if removed.insert(id)
+                && let Some(sub) = children.remove(&id)
+            {
+                pending.extend(sub);
+            }
+        }
+        for (&id, row) in &base_rows {
+            if !removed.contains(&id)
+                && let Some(mount) = &row.prefab
+            {
+                mounts.insert(id, mount.asset);
+            }
+        }
+        for added in &variant.added_children {
+            if let Some(mount) = &added.prefab {
+                mounts.insert(added.id, mount.asset);
+            }
+        }
+    }
+
     let mut indices = BTreeMap::<AssetId, (EntityUuid, BTreeMap<EntityUuid, &SceneEntity>)>::new();
     expanded
         .provenance
         .iter()
         .map(|(&entity, origin)| {
-            let mut asset = *mounts.get(&origin.instance)?;
+            let mut asset = match mounts.get(&origin.instance).copied() {
+                Some(asset) => asset,
+                None if variant_root_asset.is_some_and(|(root, _)| root == origin.instance) => {
+                    variant_root_asset.unwrap().1
+                }
+                None => return None,
+            };
             let mut path = origin.child_path.iter();
             let mut chain = Vec::new();
             loop {
                 let (root, rows) = match indices.entry(asset) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        let document = prefabs.get(&asset)?;
-                        let root = document
-                            .entities
-                            .iter()
-                            .find(|row| row.parent.is_none())?
-                            .id;
-                        entry.insert((
-                            root,
-                            document.entities.iter().map(|row| (row.id, row)).collect(),
-                        ))
+                        entry.insert(resolve_prefab_structure(asset, prefabs)?)
                     }
                 };
                 let id = path.next().copied().unwrap_or(*root);

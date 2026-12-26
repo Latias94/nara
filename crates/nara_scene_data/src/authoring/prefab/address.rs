@@ -9,13 +9,14 @@ use nara_reflect::{
     ComponentCodecError, ComponentFieldPath, ComponentFieldPathError, ComponentFieldPathParseError,
     ComponentFieldPathSegment, ComponentFieldSchema, ComponentNumericDomain, ComponentSchema,
     ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
-    ComponentValueKind, ComponentValueShape,
+    ComponentValueKind, ComponentValueShape, KeyedListInsert, KeyedListPatch, KeyedListPatchError,
 };
 use thiserror::Error;
 
 use super::{
     super::{
-        CompactValueError, RawRon, SceneAssetRecord, SceneEntity,
+        CompactValueError, RawKeyedListInsert, RawKeyedListPatch, RawRon, SceneAssetRecord,
+        SceneEntity,
         compact::{self, ValueShape},
     },
     MAX_PREFAB_DEPTH,
@@ -191,6 +192,156 @@ impl PrefabOverridePath {
             ValueShape::Dynamic => None,
         })
     }
+
+    /// Returns the unwrapped `KeyedList` shape, its item shape, and nesting depth for patch codecs.
+    pub(super) fn keyed_list_shapes(
+        &self,
+        schemas: &ComponentSchemaCatalog,
+        address: &str,
+    ) -> Result<(ComponentValueShape, ComponentValueShape, usize), PrefabOverrideError> {
+        let value_schema = self.value_schema(schemas)?;
+        let ValueShape::Declared(shape) = value_schema.shape else {
+            return Err(PrefabOverrideError::KeyedListPatch(
+                address.to_owned(),
+                Box::new(KeyedListPatchError::NotKeyedList),
+            ));
+        };
+        let mut current = shape.as_ref();
+        while let ComponentValueShape::Optional { value } = current {
+            current = value;
+        }
+        let ComponentValueShape::KeyedList { item, .. } = current else {
+            return Err(PrefabOverrideError::KeyedListPatch(
+                address.to_owned(),
+                Box::new(KeyedListPatchError::NotKeyedList),
+            ));
+        };
+        Ok((current.clone(), item.as_ref().clone(), value_schema.depth))
+    }
+}
+
+/// Decode one sparse [`RawKeyedListPatch`] using the addressed `KeyedList` schema and aliases.
+pub fn decode_keyed_list_patch(
+    path: &PrefabOverridePath,
+    address: &str,
+    raw: &RawKeyedListPatch,
+    schemas: &ComponentSchemaCatalog,
+    assets: &BTreeMap<String, SceneAssetRecord>,
+) -> Result<(ComponentValueShape, KeyedListPatch), PrefabOverrideError> {
+    let (list_shape, item_shape, depth) = path.keyed_list_shapes(schemas, address)?;
+    let item_value_shape = ValueShape::Declared(Cow::Borrowed(&item_shape));
+    let mut insert = Vec::with_capacity(raw.insert.len());
+    for entry in &raw.insert {
+        let mut value = compact::decode_value(&entry.value, &item_value_shape, depth + 1, assets)?;
+        item_shape.materialize_defaults(&mut value);
+        insert.push(KeyedListInsert {
+            anchor: entry.anchor.clone(),
+            value,
+        });
+    }
+    let mut patch = BTreeMap::new();
+    for (target_key, raw_fields) in &raw.patch {
+        let mut fields = BTreeMap::new();
+        for (raw_field, raw_value) in raw_fields {
+            let field_path: ComponentFieldPath = raw_field.parse()?;
+            if field_path.is_empty() {
+                return Err(PrefabOverrideError::KeyedListPatch(
+                    address.to_owned(),
+                    Box::new(KeyedListPatchError::EmptyPatchFieldPath {
+                        key: target_key.clone(),
+                    }),
+                ));
+            }
+            let field_shape = nested_shape(&item_shape, field_path.segments())
+                .ok_or(PrefabOverrideError::UnknownField)?;
+            let mut value = compact::decode_value(
+                raw_value,
+                &field_shape,
+                depth + 1 + field_path.segments().len(),
+                assets,
+            )?;
+            if let ValueShape::Declared(declared) = &field_shape {
+                declared.materialize_defaults(&mut value);
+            }
+            fields.insert(field_path, value);
+        }
+        patch.insert(target_key.clone(), fields);
+    }
+    Ok((
+        list_shape,
+        KeyedListPatch {
+            remove: raw.remove.clone(),
+            insert,
+            reorder: raw.reorder.clone(),
+            patch,
+        },
+    ))
+}
+
+/// Encode one validated [`KeyedListPatch`] into its compact sparse wire form.
+pub fn encode_keyed_list_patch(
+    path: &PrefabOverridePath,
+    address: &str,
+    patch: &KeyedListPatch,
+    schemas: &ComponentSchemaCatalog,
+    assets: &BTreeMap<String, SceneAssetRecord>,
+) -> Result<RawKeyedListPatch, PrefabOverrideError> {
+    let (_, item_shape, depth) = path.keyed_list_shapes(schemas, address)?;
+    let item_value_shape = ValueShape::Declared(Cow::Borrowed(&item_shape));
+    let mut insert = Vec::with_capacity(patch.insert.len());
+    for entry in &patch.insert {
+        let value = compact::encode_value(&entry.value, &item_value_shape, depth + 1, assets)?;
+        insert.push(RawKeyedListInsert {
+            anchor: entry.anchor.clone(),
+            value,
+        });
+    }
+    let mut raw_patch = BTreeMap::new();
+    for (target_key, fields) in &patch.patch {
+        let mut encoded_fields = BTreeMap::new();
+        for (field_path, value) in fields {
+            if field_path.is_empty() {
+                return Err(PrefabOverrideError::KeyedListPatch(
+                    address.to_owned(),
+                    Box::new(KeyedListPatchError::EmptyPatchFieldPath {
+                        key: target_key.clone(),
+                    }),
+                ));
+            }
+            let field_shape = nested_shape(&item_shape, field_path.segments())
+                .ok_or(PrefabOverrideError::UnknownField)?;
+            let raw_value = compact::encode_value(
+                value,
+                &field_shape,
+                depth + 1 + field_path.segments().len(),
+                assets,
+            )?;
+            encoded_fields.insert(field_path.to_string(), raw_value);
+        }
+        raw_patch.insert(target_key.clone(), encoded_fields);
+    }
+    Ok(RawKeyedListPatch {
+        remove: patch.remove.clone(),
+        insert,
+        reorder: patch.reorder.clone(),
+        patch: raw_patch,
+    })
+}
+
+pub(super) fn paths_overlap(left: &ComponentFieldPath, right: &ComponentFieldPath) -> bool {
+    left.segments().starts_with(right.segments()) || right.segments().starts_with(left.segments())
+}
+
+pub(super) fn format_child_address(child_path: &[EntityUuid], tail: &str) -> String {
+    if child_path.is_empty() {
+        return tail.to_owned();
+    }
+    let mut out = String::from("child:");
+    for child in child_path {
+        let _ = write!(out, "{child}/");
+    }
+    out.push_str(tail);
+    out
 }
 
 struct OverrideValueSchema<'a> {
@@ -269,6 +420,13 @@ pub enum PrefabOverrideError {
     },
     #[error("field overlaps another override at '{0}'")]
     OverlappingField(String),
+    #[error("keyed list patch at '{patch}' overlaps override at '{override_address}'")]
+    OverlappingKeyedListPatch {
+        patch: String,
+        override_address: String,
+    },
+    #[error("keyed list patch '{0}' failed: {1}")]
+    KeyedListPatch(String, #[source] Box<KeyedListPatchError>),
     #[error(transparent)]
     FieldSyntax(#[from] ComponentFieldPathParseError),
     #[error(transparent)]

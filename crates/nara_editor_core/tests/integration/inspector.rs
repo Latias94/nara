@@ -822,3 +822,187 @@ fn degenerate_colliders_are_diagnosed_before_cook() {
     let model = InspectorModel::new(&scene, &[entity(1), entity(2)], &registry);
     assert_eq!(model.cook_diagnostics.len(), 4);
 }
+
+#[test]
+fn keyed_list_inspector_edits_use_canonical_key_path_and_survive_upstream_reorder() {
+    use nara_reflect::{
+        ComponentPropertyKey, ComponentShapeMember, ComponentValueShape, InsertAnchor,
+        KeyedListInsert, KeyedListPatch,
+    };
+
+    let loadout_id = ComponentTypeId::new("test.Loadout");
+    let slot_shape = ComponentValueShape::record_members([
+        ComponentShapeMember::new("slot_id", ComponentValueKind::String)
+            .with_id(ComponentFieldId::new("slot_id")),
+        ComponentShapeMember::new("name", ComponentValueKind::String)
+            .with_id(ComponentFieldId::new("name")),
+        ComponentShapeMember::new("damage", ComponentValueKind::U64)
+            .with_id(ComponentFieldId::new("damage")),
+    ]);
+    let schema = ComponentSchema::new(loadout_id.clone(), "Loadout", ComponentSchemaVersion::ONE)
+        .with_capabilities(ComponentCapability::SCENE_AUTHORING)
+        .with_fields([ComponentFieldSchema::required(
+            ComponentFieldId::new("slots"),
+            "Slots",
+            ComponentFieldPath::from_fields(["slots"]),
+            ComponentValueShape::keyed_list(slot_shape, ComponentFieldId::new("slot_id")),
+        )
+        .with_capabilities(ComponentCapability::SCENE_AUTHORING)]);
+    let registry = EditorRegistry::new([schema], ComponentSchemaCatalog::default()).unwrap();
+
+    let slot = |slot_id: &str, name: &str, damage: u64| {
+        ComponentValue::map([
+            ("slot_id", ComponentValue::String(slot_id.into())),
+            ("name", ComponentValue::String(name.into())),
+            ("damage", ComponentValue::U64(damage)),
+        ])
+    };
+
+    let prefab_id = AssetId::try_from_uuid(entity(701).as_uuid()).unwrap();
+    let mut prefab = document(702);
+    let mut base_row = SceneEntity::new(entity(11), "BaseLoadout");
+    base_row.components.insert(
+        loadout_id.clone(),
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::map([(
+                "slots",
+                ComponentValue::List(vec![
+                    slot("main_hand", "Iron Sword", 10),
+                    slot("off_hand", "Wooden Shield", 2),
+                ]),
+            )]),
+        ),
+    );
+    prefab.entities.push(base_row);
+
+    let mut scene = document(703);
+    let mut mount = SceneEntity::new(entity(1), "Hero");
+    mount.prefab = Some(PrefabInstance::new(prefab_id));
+    scene.entities.push(mount);
+
+    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry);
+    session
+        .set_prefabs([(prefab_id, prefab.clone())].into())
+        .unwrap();
+    session.selection_mut().replace([entity(1)]);
+
+    let model = InspectorModel::for_session(&session);
+    let list_path = ComponentFieldPath::from_fields(["slots"]);
+    let cmd = model
+        .edit_keyed_list_item_field(
+            &loadout_id,
+            &list_path,
+            ComponentPropertyKey::String("main_hand".into()),
+            &ComponentFieldPath::from_fields(["damage"]),
+            ComponentValue::U64(42),
+        )
+        .unwrap();
+    assert!(session.apply(cmd).unwrap());
+
+    // Stored override MUST use canonical `[key="main_hand"]`, NEVER `[0]`.
+    let overrides = &session.document().scene().entities[0]
+        .prefab
+        .as_ref()
+        .unwrap()
+        .overrides;
+    assert!(
+        overrides
+            .keys()
+            .any(|k| k.contains(r#"slots[key="main_hand"].damage"#)),
+        "expected canonical key path in overrides, got: {overrides:?}"
+    );
+    assert!(
+        !overrides.keys().any(|k| k.contains("slots[0]")),
+        "must not store fragile index path: {overrides:?}"
+    );
+
+    // Upstream inserts a new "head" slot at index 0 -> reload prefabs -> main_hand.damage stays 42!
+    let mut updated_prefab = prefab.clone();
+    updated_prefab.entities[0].components.insert(
+        loadout_id.clone(),
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::map([(
+                "slots",
+                ComponentValue::List(vec![
+                    slot("head", "Iron Helm", 0),
+                    slot("main_hand", "Mythril Sword", 10),
+                    slot("off_hand", "Wooden Shield", 2),
+                ]),
+            )]),
+        ),
+    );
+    session
+        .set_prefabs([(prefab_id, updated_prefab)].into())
+        .unwrap();
+    let slots_after = session.preview_scene().entities[0].components[&loadout_id]
+        .value()
+        .unwrap()
+        .get("slots")
+        .unwrap();
+    assert_eq!(
+        slots_after,
+        &ComponentValue::List(vec![
+            slot("head", "Iron Helm", 0),
+            slot("main_hand", "Mythril Sword", 42),
+            slot("off_hand", "Wooden Shield", 2),
+        ])
+    );
+
+    // Missing key edit fails cleanly without mutating the document.
+    let before_missing = session.document().scene().clone();
+    let bad_cmd = model
+        .edit_keyed_list_item_field(
+            &loadout_id,
+            &list_path,
+            ComponentPropertyKey::String("missing_slot".into()),
+            &ComponentFieldPath::from_fields(["damage"]),
+            ComponentValue::U64(99),
+        )
+        .unwrap();
+    assert!(session.apply(bad_cmd).is_err());
+    assert_eq!(session.document().scene(), &before_missing);
+
+    // InspectorPatch::KeyedList inserts a new keyed item on a non-prefab entity cleanly.
+    let mut local_scene = document(704);
+    let mut local_row = SceneEntity::new(entity(2), "LocalHero");
+    local_row.components.insert(
+        loadout_id.clone(),
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::map([(
+                "slots",
+                ComponentValue::List(vec![slot("main_hand", "Dagger", 5)]),
+            )]),
+        ),
+    );
+    local_scene.entities.push(local_row);
+    let mut local_session = EditorSession::new(
+        EditorDocument::new(local_scene).unwrap(),
+        session.registry().clone(),
+    );
+    local_session.selection_mut().replace([entity(2)]);
+    let local_model = InspectorModel::for_session(&local_session);
+    let mut patch = KeyedListPatch::default();
+    patch.insert.push(KeyedListInsert {
+        anchor: InsertAnchor::After(ComponentPropertyKey::String("main_hand".into())),
+        value: slot("ring", "Signet", 1),
+    });
+    let patch_cmd = local_model
+        .patch_field(&loadout_id, &list_path, InspectorPatch::KeyedList(patch))
+        .unwrap();
+    assert!(local_session.apply(patch_cmd).unwrap());
+    let local_slots = local_session.preview_scene().entities[0].components[&loadout_id]
+        .value()
+        .unwrap()
+        .get("slots")
+        .unwrap();
+    assert_eq!(
+        local_slots,
+        &ComponentValue::List(vec![
+            slot("main_hand", "Dagger", 5),
+            slot("ring", "Signet", 1),
+        ])
+    );
+}

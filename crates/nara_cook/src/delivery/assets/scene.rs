@@ -13,7 +13,10 @@ use nara_scene::{
     MAX_SOURCE_DOCUMENT_BYTES,
     authoring::{
         SceneDocument, TilemapSource,
-        prefab::{expand_prefabs, expand_prefabs_for_editor},
+        prefab::{
+            ExpandOptions, PrefabResolverCache, expand_prefabs_for_editor_with_cache,
+            expand_prefabs_with_cache,
+        },
     },
     components::{
         Mesh3d, ModelScene3dSource, SpriteAnimatorSource, StandardMaterial, TileOrientations,
@@ -41,6 +44,8 @@ impl Cooker {
         let scene = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
         let mut interrupted = false;
+        let mut resolver_cache = PrefabResolverCache::new();
+        let mut transitive_deps = Vec::new();
         let load = |id| {
             if (options.stop)() {
                 interrupted = true;
@@ -48,11 +53,26 @@ impl Cooker {
             }
             self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut())
         };
+        let on_dep = |dep| transitive_deps.push(dep);
         let inspection = self.inspection_unknowns.is_some();
         let mut expanded = if inspection {
-            expand_prefabs_for_editor(&scene, &self.catalog, load)
+            expand_prefabs_for_editor_with_cache(
+                &scene,
+                &self.catalog,
+                ExpandOptions::default(),
+                &mut resolver_cache,
+                load,
+                on_dep,
+            )
         } else {
-            expand_prefabs(&scene, &self.catalog, load)
+            expand_prefabs_with_cache(
+                &scene,
+                &self.catalog,
+                ExpandOptions::default(),
+                &mut resolver_cache,
+                load,
+                on_dep,
+            )
         }
         .map_err(|error| {
             if interrupted {
@@ -61,6 +81,16 @@ impl Cooker {
                 asset.prefab_error(error)
             }
         })?;
+        // Ensure every transitive prefab dependency (even on cache hits) contributes to NIC1
+        // cache version hashing and CookInputs freshness tracking.
+        for dep in transitive_deps
+            .into_iter()
+            .chain(expanded.prefab_dependencies.iter().copied())
+        {
+            if !prefab_inputs.contains_key(&dep) {
+                self.read_prefab(dep, &mut prefab_inputs, inputs.as_deref_mut())?;
+            }
+        }
         if inspection {
             for entity in &mut expanded.document.entities {
                 crate::delivery::check_stop(options.stop)?;
@@ -104,7 +134,14 @@ impl Cooker {
         let prepared = if self.inspection_unknowns.is_some() {
             PrefabCook::prepare_for_inspection(asset.id, &prefab, &self.catalog, load)
         } else {
-            PrefabCook::prepare(asset.id, &prefab, &self.catalog, load)
+            let mut resolver_cache = PrefabResolverCache::new();
+            PrefabCook::prepare_with_cache(
+                asset.id,
+                &prefab,
+                &self.catalog,
+                &mut resolver_cache,
+                load,
+            )
         }
         .map_err(|error| {
             if interrupted {
@@ -113,6 +150,11 @@ impl Cooker {
                 asset.cook_error(error)
             }
         })?;
+        for &dep in prepared.prefab_dependencies() {
+            if !prefab_inputs.contains_key(&dep) {
+                self.read_prefab(dep, &mut prefab_inputs, inputs.as_deref_mut())?;
+            }
+        }
         let version = self.document_cache_version("nara.prefab.nprf.v1", prefab_inputs);
         self.cached(
             asset,

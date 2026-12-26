@@ -10,8 +10,11 @@ use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    SceneComponent, SceneDocument, SceneEntity, compact::Schemas, document_digest,
-    prefab::ExpandedScene, preserve_component,
+    SceneComponent, SceneDocument, SceneEntity,
+    compact::Schemas,
+    document_digest,
+    prefab::{ExpandedScene, PrefabChainId, PrefabGraphEdge, PrefabProvenanceTable},
+    preserve_component,
 };
 use crate::spatial::{GlobalRenderOrder2d, RenderOrder2d, Transform};
 
@@ -22,6 +25,10 @@ pub struct AuthoringSpatialSnapshot {
     pub snapshot_version: u32,
     pub document_id: DocumentId,
     pub base_scene_rev: String,
+    /// Compact shared table of variant/mount prefab chains referenced by
+    /// [`SpatialSnapshotEntity::prefab_chain_id`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefab_chains: Vec<Vec<PrefabGraphEdge>>,
     /// Entries in ascending canonical UUID byte order.
     pub entities: Vec<SpatialSnapshotEntity>,
     pub unresolved_prefabs: Vec<SpatialUnresolvedPrefab>,
@@ -36,6 +43,13 @@ pub struct SpatialSnapshotEntity {
     pub prefab_root: Option<EntityUuid>,
     /// The original mount's asset when its identity can be recovered.
     pub prefab_asset: Option<AssetId>,
+    /// Index into [`AuthoringSpatialSnapshot::prefab_chains`] for this entity's inheritance/mount
+    /// chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefab_chain_id: Option<PrefabChainId>,
+    /// Total overrides and keyed list patches applied to this entity across prefab layers.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub override_count: u32,
     #[serde(default, with = "transform_wire")]
     pub local_transform: Option<Transform>,
     /// Full resolved world affine in twelve column-major floats on the wire.
@@ -225,6 +239,7 @@ impl AuthoringSpatialSnapshot {
             }
         }
 
+        let mut provenance_table = PrefabProvenanceTable::default();
         let mut entities = Vec::with_capacity(rows.len());
         for local in rows.values() {
             let row = local.row;
@@ -234,6 +249,19 @@ impl AuthoringSpatialSnapshot {
                 .or_else(|| row.prefab.as_ref().map(|_| row.id));
             let prefab_mounts = row_mount_chain(expanded, row);
             let prefab_asset = prefab_mounts.first().map(|&(_, asset)| asset);
+            let resolved_chain = expanded.and_then(|scene| scene.chain(row.id));
+            let prefab_chain_id = resolved_chain.map(|chain| {
+                // Re-intern in canonical entity UUID order so reversing input entities produces
+                // bit-identical snapshot tables and chain IDs.
+                provenance_table.intern(chain.to_vec())
+            });
+            let override_count = expanded
+                .map(|scene| scene.override_count(row.id))
+                .unwrap_or_else(|| {
+                    row.prefab.as_ref().map_or(0, |mount| {
+                        (mount.overrides.len() + mount.keyed_list_patches.len()) as u32
+                    })
+                });
             let diagnostics = diagnostics_by_entity.remove(&row.id).unwrap_or_default();
             let mut unresolved: Vec<_> = diagnostics
                 .iter()
@@ -320,6 +348,8 @@ impl AuthoringSpatialSnapshot {
                 parent: row.parent,
                 prefab_root,
                 prefab_asset,
+                prefab_chain_id,
+                override_count,
                 local_transform,
                 world_affine,
                 local_render_order_2d,
@@ -335,6 +365,7 @@ impl AuthoringSpatialSnapshot {
                     &entry,
                     origin.map(|origin| &origin.child_path),
                     prefab_mounts,
+                    resolved_chain,
                     components,
                     unexpanded_edits,
                     ancestor_inputs,
@@ -349,18 +380,24 @@ impl AuthoringSpatialSnapshot {
             .iter()
             .map(|entry| entry.entity_rev.as_str())
             .collect();
+        let prefab_chains = provenance_table.chains;
         let base_scene_rev = revision(
             "nara.authoring-spatial-scene",
-            &(document_id, revisions, &unresolved_prefabs),
+            &(document_id, revisions, &prefab_chains, &unresolved_prefabs),
         );
         Self {
             snapshot_version: AUTHORING_SPATIAL_SNAPSHOT_VERSION,
             document_id,
             base_scene_rev,
+            prefab_chains,
             entities,
             unresolved_prefabs,
         }
     }
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 fn row_mount_chain(

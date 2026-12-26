@@ -22,7 +22,7 @@ pub mod transport;
 
 use std::collections::BTreeMap;
 
-use nara_core::{DocumentId, EntityUuid, Quat, Vec3};
+use nara_core::{AssetId, DocumentId, EntityUuid, Quat, Vec3};
 
 /// Environment variable naming the absolute parent directory for Editor Control IPC sockets
 /// and endpoint discovery records.
@@ -85,6 +85,120 @@ pub const MAX_PROPOSAL_ID_BYTES: usize = 128;
 pub const MAX_AUTHORING_LEASE_PATHS: usize = 256;
 /// Maximum TTL (ms) granted to an external authoring write lease.
 pub const MAX_AUTHORING_LEASE_TTL_MS: u64 = 60_000;
+/// Default page size for `QueryPrefabProvenance`.
+pub const DEFAULT_PREFAB_PROVENANCE_LIMIT: u32 = 64;
+/// Maximum page size for `QueryPrefabProvenance`.
+pub const MAX_PREFAB_PROVENANCE_LIMIT: u32 = 256;
+/// Maximum encoded reply bytes for `QueryPrefabProvenance` (kept well below the 4 MiB IPC frame limit).
+pub const MAX_PREFAB_PROVENANCE_BYTES: u32 = MAX_LIVE_SNAPSHOT_BYTES;
+
+/// Edge kind in a prefab inheritance or nested mount chain.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefabEdgeKindWire {
+    Variant,
+    Mount,
+}
+
+/// Directed edge inside a shared prefab provenance chain table.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct PrefabGraphEdgeWire {
+    pub from: AssetId,
+    pub to: AssetId,
+    pub kind: PrefabEdgeKindWire,
+}
+
+/// One layer's contribution to an expanded component field.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FieldLayerContributionWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<AssetId>,
+    pub kind: PrefabEdgeKindWire,
+    pub address: String,
+    pub overridden: bool,
+}
+
+/// Field-level provenance stack for one component on an expanded entity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComponentProvenanceWire {
+    pub fields: BTreeMap<String, Vec<FieldLayerContributionWire>>,
+}
+
+/// Compact or field-level prefab provenance entry for one expanded entity.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EntityPrefabProvenanceWire {
+    pub entity: EntityUuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefab_root: Option<EntityUuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefab_asset: Option<AssetId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_path: Vec<EntityUuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefab_chain_id: Option<u32>,
+    #[serde(default)]
+    pub override_count: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_provenance: BTreeMap<String, ComponentProvenanceWire>,
+}
+
+/// Focused provenance query routed over Editor Control IPC (and headless MCP inspection).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueryPrefabProvenanceWire {
+    pub document_id: DocumentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<EntityUuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default)]
+    pub include_field_provenance: bool,
+    #[serde(default)]
+    pub cursor: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+}
+
+impl QueryPrefabProvenanceWire {
+    pub fn validate_bounds(&self) -> Result<(u32, u32), EditorIpcErrorCode> {
+        let limit = self.limit.unwrap_or(DEFAULT_PREFAB_PROVENANCE_LIMIT);
+        let max_bytes = self.max_bytes.unwrap_or(64 * 1024);
+        if limit == 0 || max_bytes < 256 {
+            return Err(EditorIpcErrorCode::InvalidRequest);
+        }
+        if limit > MAX_PREFAB_PROVENANCE_LIMIT || max_bytes > MAX_PREFAB_PROVENANCE_BYTES {
+            return Err(EditorIpcErrorCode::PayloadTooLarge);
+        }
+        Ok((limit, max_bytes))
+    }
+}
+
+/// Bounded paginated reply for [`EditorControlRequest::QueryPrefabProvenance`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrefabProvenanceReplyWire {
+    pub document_id: DocumentId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefab_chains: Vec<Vec<PrefabGraphEdgeWire>>,
+    pub entities: Vec<EntityPrefabProvenanceWire>,
+    pub total_entities: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<u32>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl PrefabProvenanceReplyWire {
+    /// Exact serialized JSON byte length of this reply payload for strict IPC budget capping.
+    #[must_use]
+    pub fn encoded_json_bytes(&self) -> usize {
+        serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len())
+    }
+}
 
 /// Reason an active editor session blocks an external authoring write lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -539,6 +653,10 @@ pub enum EditorControlRequest {
     ReleaseAuthoringLease {
         lease_id: String,
     },
+    /// Queries compact or field-level prefab provenance for an open document.
+    QueryPrefabProvenance {
+        query: QueryPrefabProvenanceWire,
+    },
 }
 
 /// Top-level control response over Editor Control IPC.
@@ -574,6 +692,9 @@ pub enum EditorControlResponse {
     AuthoringLeaseReleased {
         lease_id: String,
         released: bool,
+    },
+    PrefabProvenance {
+        reply: PrefabProvenanceReplyWire,
     },
     Error {
         code: EditorIpcErrorCode,

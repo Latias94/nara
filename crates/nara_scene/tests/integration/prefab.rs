@@ -1406,3 +1406,358 @@ fn compact_overrides_sort_sets_and_write_sparse_coordinate_defaults() {
         encode_override_value(&tags, &sorted, &catalog, &assets).unwrap()
     );
 }
+
+#[test]
+fn nested_variant_and_mount_keyed_list_lowering_provenance_and_snapshot() {
+    use nara_reflect::{ComponentPropertyKey, InsertAnchor, KeyedListInsert, KeyedListPatch};
+    use nara_scene::authoring::{
+        AuthoringSpatialSnapshot,
+        prefab::{
+            ExpandOptions, PrefabEdgeKind, PrefabGraphEdge, PrefabResolverCache, PrefabVariant,
+            encode_keyed_list_patch, encode_override_value, expand_prefabs_with_cache,
+            expand_prefabs_with_options,
+        },
+    };
+
+    let loadout_id = ComponentTypeId::new("game.Loadout");
+    let slot_record = ComponentValueShape::record_members([
+        ComponentShapeMember::new("slot_id", ComponentValueKind::String)
+            .with_id(ComponentFieldId::new("slot_id")),
+        ComponentShapeMember::new("name", ComponentValueKind::String)
+            .with_id(ComponentFieldId::new("name")),
+        ComponentShapeMember::new("damage", ComponentValueKind::U64)
+            .with_id(ComponentFieldId::new("damage")),
+    ]);
+    let schema = ComponentSchema::new(loadout_id.clone(), "Loadout", ComponentSchemaVersion::ONE)
+        .with_postcard_codec()
+        .with_fields([field(
+            "slots",
+            ComponentValueShape::keyed_list(slot_record, ComponentFieldId::new("slot_id")),
+        )]);
+    let catalog = ComponentSchemaCatalog::from_components([schema]).unwrap();
+    let slot = |slot_id: &str, name: &str, damage: u64| {
+        ComponentValue::map([
+            ("slot_id", ComponentValue::String(slot_id.into())),
+            ("name", ComponentValue::String(name.into())),
+            ("damage", ComponentValue::U64(damage)),
+        ])
+    };
+
+    let weapon_rack_asset = asset_id(901);
+    let enemy_base_asset = asset_id(902);
+    let boss_variant_asset = asset_id(903);
+
+    // 1. Leaf prefab: weapon_rack with KeyedList slots.
+    let mut rack_root = entity(10, None);
+    rack_root.components.insert(
+        loadout_id.clone(),
+        known(ComponentValue::map([(
+            "slots",
+            ComponentValue::List(vec![
+                slot("main_hand", "Iron Sword", 10),
+                slot("off_hand", "Wooden Shield", 2),
+            ]),
+        )])),
+    );
+    let weapon_rack = document([rack_root]);
+
+    // 2. Concrete prefab: enemy_base mounts weapon_rack as child entity(21).
+    let enemy_root = entity(20, None);
+    let mut rack_mount = entity(21, Some(20));
+    rack_mount.prefab = Some(PrefabInstance::new(weapon_rack_asset));
+    let enemy_base = document([enemy_root, rack_mount]);
+
+    // 3. Variant: boss inherits enemy_base, patches weapon_rack's slots with a KeyedListPatch
+    //    (main_hand.damage = 40, insert "relic" after main_hand).
+    let list_override_path = PrefabOverridePath::new(
+        [entity_id(21)],
+        loadout_id.clone(),
+        "slots".parse().unwrap(),
+    )
+    .unwrap();
+    let mut boss_patch = KeyedListPatch::default();
+    boss_patch
+        .patch
+        .entry(ComponentPropertyKey::String("main_hand".into()))
+        .or_default()
+        .insert("damage".parse().unwrap(), ComponentValue::U64(40));
+    boss_patch.insert.push(KeyedListInsert {
+        anchor: InsertAnchor::After(ComponentPropertyKey::String("main_hand".into())),
+        value: slot("relic", "Boss Core", 7),
+    });
+    let mut boss_variant = PrefabVariant::new(enemy_base_asset);
+    boss_variant.keyed_list_patches.insert(
+        list_override_path.canonical_key(&catalog),
+        encode_keyed_list_patch(
+            &list_override_path,
+            "slot_id",
+            &boss_patch,
+            &catalog,
+            &BTreeMap::new(),
+        )
+        .unwrap(),
+    );
+    let mut boss_doc = document([]);
+    boss_doc.variant = Some(boss_variant);
+
+    // 4. Scene: chapter_02 mounts boss at entity(30) and overrides main_hand.damage = 99 via [key=...].
+    let dmg_override_path = PrefabOverridePath::new(
+        [entity_id(21)],
+        loadout_id.clone(),
+        r#"slots[key="main_hand"].damage"#.parse().unwrap(),
+    )
+    .unwrap();
+    let mut scene_mount = entity(30, None);
+    let mut boss_inst = PrefabInstance::new(boss_variant_asset);
+    boss_inst.overrides.insert(
+        dmg_override_path.canonical_key(&catalog),
+        encode_override_value(
+            &dmg_override_path,
+            &ComponentValue::U64(99),
+            &catalog,
+            &BTreeMap::new(),
+        )
+        .unwrap(),
+    );
+    scene_mount.prefab = Some(boss_inst);
+    let chapter_02 = document([scene_mount]);
+
+    let library = BTreeMap::from([
+        (weapon_rack_asset, weapon_rack),
+        (enemy_base_asset, enemy_base),
+        (boss_variant_asset, boss_doc.clone()),
+    ]);
+    let load = |asset: AssetId| library.get(&asset).cloned().ok_or("missing prefab");
+
+    // Default options (Cook fast path): 0 field provenance allocations!
+    let compact =
+        expand_prefabs_with_options(&chapter_02, &catalog, ExpandOptions::default(), load).unwrap();
+    assert!(compact.field_provenance.is_empty());
+
+    // Opt-in field provenance: records full layer stack + chain table + snapshot compact provenance.
+    let mut cache = PrefabResolverCache::new();
+    let mut deps = Vec::new();
+    let detailed = expand_prefabs_with_cache(
+        &chapter_02,
+        &catalog,
+        ExpandOptions::default().with_field_provenance(true),
+        &mut cache,
+        load,
+        |dep| deps.push(dep),
+    )
+    .unwrap();
+    assert!(deps.contains(&boss_variant_asset));
+    assert!(deps.contains(&enemy_base_asset));
+    assert!(deps.contains(&weapon_rack_asset));
+
+    let expanded_rack_id = kid(entity_id(30), 21);
+    let rack_row = row(&detailed, expanded_rack_id);
+    assert_eq!(
+        value(rack_row, "game.Loadout").get("slots").unwrap(),
+        &ComponentValue::List(vec![
+            slot("main_hand", "Iron Sword", 99),
+            slot("relic", "Boss Core", 7),
+            slot("off_hand", "Wooden Shield", 2),
+        ])
+    );
+
+    // Unified ResolvedPrefabTarget & compact provenance checks.
+    let resolved_target = detailed
+        .resolve_prefab_target(entity_id(30), &[entity_id(21)])
+        .unwrap();
+    assert_eq!(resolved_target.expanded_uuid, expanded_rack_id);
+    assert_eq!(resolved_target.source_uuid, entity_id(10));
+    assert_eq!(resolved_target.declaring_asset, Some(weapon_rack_asset));
+    let chain_id = detailed.chain_id(expanded_rack_id).expect("rack chain_id");
+    let chain = detailed.chain(expanded_rack_id).expect("rack chain");
+    assert!(chain.contains(&PrefabGraphEdge {
+        from: boss_variant_asset,
+        to: enemy_base_asset,
+        kind: PrefabEdgeKind::Variant,
+    }));
+    assert!(chain.contains(&PrefabGraphEdge {
+        from: enemy_base_asset,
+        to: weapon_rack_asset,
+        kind: PrefabEdgeKind::Mount,
+    }));
+    assert!(detailed.override_count(expanded_rack_id) >= 1);
+
+    let comp_prov = detailed
+        .entity_field_provenance(expanded_rack_id)
+        .and_then(|map| map.get(&loadout_id))
+        .expect("loadout field provenance");
+    assert!(!comp_prov.fields.is_empty());
+
+    // Compact AuthoringSpatialSnapshot carries interned chains & per-entity chain_id + override_count.
+    let snapshot = AuthoringSpatialSnapshot::from_expanded(chapter_02.id, &detailed, &catalog);
+    assert!(!snapshot.prefab_chains.is_empty());
+    let snap_rack = snapshot.entity(expanded_rack_id).unwrap();
+    assert!(snap_rack.prefab_chain_id.is_some());
+    assert!(snap_rack.override_count >= 1);
+    assert_eq!(
+        snapshot.prefab_chains[snap_rack.prefab_chain_id.unwrap().0 as usize],
+        detailed.provenance_table.get(chain_id).unwrap()
+    );
+
+    // Lowering directly to flat cooked NSCN and NPRF v1 (zero runtime patch overhead).
+    #[cfg(feature = "cook")]
+    {
+        use nara_scene::{
+            cook::{PrefabCook, cook_scene_with_cache},
+            cooked::{CookedPrefab, CookedScene},
+        };
+
+        let mut cook_cache = PrefabResolverCache::new();
+        let cooked_scene =
+            cook_scene_with_cache(&chapter_02, &catalog, &mut cook_cache, load).unwrap();
+        assert_eq!(&cooked_scene.bytes[..4], b"NSCN");
+        assert!(
+            cooked_scene
+                .prefab_dependencies
+                .contains(&weapon_rack_asset)
+        );
+        assert!(cooked_scene.prefab_dependencies.contains(&enemy_base_asset));
+        assert!(
+            cooked_scene
+                .prefab_dependencies
+                .contains(&boss_variant_asset)
+        );
+        let parsed_scene = CookedScene::parse(&cooked_scene.bytes).unwrap();
+        assert_eq!(parsed_scene.entity_count(), 2);
+
+        // Second cook hits cache AND still reports all transitive prefab dependencies!
+        let cached_scene =
+            cook_scene_with_cache(&chapter_02, &catalog, &mut cook_cache, load).unwrap();
+        assert_eq!(cached_scene.bytes, cooked_scene.bytes);
+        assert_eq!(
+            cached_scene.prefab_dependencies,
+            cooked_scene.prefab_dependencies
+        );
+        assert!(cook_cache.hits() > 0);
+
+        // Cook boss variant directly to NPRF v1.
+        let cooked_prefab = PrefabCook::prepare_with_cache(
+            boss_variant_asset,
+            &boss_doc,
+            &catalog,
+            &mut cook_cache,
+            load,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        assert_eq!(&cooked_prefab.bytes[..4], b"NPRF");
+        assert!(
+            cooked_prefab
+                .prefab_dependencies
+                .contains(&enemy_base_asset)
+        );
+        assert!(
+            cooked_prefab
+                .prefab_dependencies
+                .contains(&weapon_rack_asset)
+        );
+        let parsed_prefab = CookedPrefab::parse(&cooked_prefab.bytes).unwrap();
+        assert_eq!(parsed_prefab.entity_count(), 2);
+    }
+}
+
+#[test]
+fn mixed_variant_and_mount_cycles_fail_deterministically_cold_and_cached() {
+    use nara_scene::authoring::prefab::{
+        ExpandOptions, PrefabEdgeKind, PrefabGraphEdge, PrefabResolverCache, PrefabVariant,
+        expand_prefabs_with_cache,
+    };
+
+    let catalog = ComponentSchemaCatalog::default();
+    let a = asset_id(950);
+    let b = asset_id(951);
+    let c = asset_id(952);
+
+    // Cycle 1: A --Variant--> B --Mount--> C --Mount--> A
+    let mut doc_a = document([]);
+    doc_a.variant = Some(PrefabVariant::new(b));
+
+    let b_root = entity(1, None);
+    let mut b_mount = entity(2, Some(1));
+    b_mount.prefab = Some(PrefabInstance::new(c));
+    let doc_b = document([b_root, b_mount]);
+
+    let mut c_root = entity(3, None);
+    c_root.prefab = Some(PrefabInstance::new(a));
+    let doc_c = document([c_root]);
+
+    let mut root_mount = entity(100, None);
+    root_mount.prefab = Some(PrefabInstance::new(a));
+    let scene = document([root_mount]);
+
+    let library = BTreeMap::from([(a, doc_a), (b, doc_b), (c, doc_c)]);
+    let load = |id: AssetId| library.get(&id).cloned().ok_or("missing prefab");
+
+    let mut cache = PrefabResolverCache::new();
+    for _ in 0..2 {
+        let err = expand_prefabs_with_cache(
+            &scene,
+            &catalog,
+            ExpandOptions::default(),
+            &mut cache,
+            load,
+            |_| {},
+        )
+        .unwrap_err();
+        let edges = err.cycle_edges().expect("mixed cycle must report edges");
+        assert!(
+            edges.contains(&PrefabGraphEdge {
+                from: a,
+                to: b,
+                kind: PrefabEdgeKind::Variant,
+            }),
+            "{edges:?}"
+        );
+        assert!(
+            edges.contains(&PrefabGraphEdge {
+                from: b,
+                to: c,
+                kind: PrefabEdgeKind::Mount,
+            }),
+            "{edges:?}"
+        );
+        assert!(
+            edges.contains(&PrefabGraphEdge {
+                from: c,
+                to: a,
+                kind: PrefabEdgeKind::Mount,
+            }),
+            "{edges:?}"
+        );
+    }
+
+    // Cycle 2: A --Mount--> B --Variant--> A
+    let mut m_root = entity(11, None);
+    m_root.prefab = Some(PrefabInstance::new(b));
+    let m_a = document([m_root]);
+    let mut v_b = document([]);
+    v_b.variant = Some(PrefabVariant::new(a));
+    let lib2 = BTreeMap::from([(a, m_a), (b, v_b)]);
+    let mut cache2 = PrefabResolverCache::new();
+    let err2 = expand_prefabs_with_cache(
+        &scene,
+        &catalog,
+        ExpandOptions::default(),
+        &mut cache2,
+        |id| lib2.get(&id).cloned().ok_or("missing"),
+        |_| {},
+    )
+    .unwrap_err();
+    let edges2 = err2.cycle_edges().expect("mount->variant cycle edges");
+    assert!(edges2.contains(&PrefabGraphEdge {
+        from: a,
+        to: b,
+        kind: PrefabEdgeKind::Mount,
+    }));
+    assert!(edges2.contains(&PrefabGraphEdge {
+        from: b,
+        to: a,
+        kind: PrefabEdgeKind::Variant,
+    }));
+}
