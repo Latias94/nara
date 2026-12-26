@@ -326,6 +326,7 @@ fn moving_sources_test_only_nearby_cells_of_a_shared_resident_scene() {
         world.resource_mut::<WorldPartitionState>().chunks.insert(
             resident,
             Chunk {
+                region: RegionId::new(resident, [0, 0, 0]),
                 phase: ChunkPhase::Backoff {
                     retry_at: u64::MAX,
                     inputs: None,

@@ -293,6 +293,8 @@ fn instantiate_prefab_asset(
         Activation {
             instance,
             scene_id: prefab_id,
+            region: None,
+            generation: 0,
             #[cfg(all(feature = "hot-reload", any(unix, windows)))]
             reload: None,
             #[cfg(all(feature = "hot-reload", any(unix, windows)))]
@@ -301,6 +303,12 @@ fn instantiate_prefab_asset(
             kind: ActivationKind::Additive,
             preload: None,
             retain_on_failure: false,
+            suppressed_despawned: 0,
+            suppressed_migrated: 0,
+            inbound_spawns: Vec::new(),
+            inbound_leases: Vec::new(),
+            apply_live_origin: false,
+            authored_world_space: false,
         },
         prepared,
         dependencies,

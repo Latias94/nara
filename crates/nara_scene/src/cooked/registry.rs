@@ -72,6 +72,8 @@ pub(crate) struct ComponentRegistration {
     schema: fn() -> Result<TypeSchema, ComponentCodecError>,
     decode: DecodeColumn,
     #[cfg(feature = "runtime")]
+    new_builder: NewColumnBuilder,
+    #[cfg(feature = "runtime")]
     native_type: std::any::TypeId,
     #[cfg(feature = "runtime")]
     properties: SchemaPropertyOps,
@@ -88,6 +90,8 @@ impl ComponentRegistration {
             component: T::COMPONENT_ID,
             schema: T::type_schema,
             decode: decode_column::<T>,
+            #[cfg(feature = "runtime")]
+            new_builder: new_column_builder::<T>,
             #[cfg(feature = "runtime")]
             native_type: std::any::TypeId::of::<T>(),
             #[cfg(feature = "runtime")]
@@ -169,6 +173,8 @@ impl CookedRegistry {
                 }),
                 schema: Arc::new(schema.clone()),
                 decode: native.decode,
+                #[cfg(feature = "runtime")]
+                new_builder: native.new_builder,
                 #[cfg(feature = "runtime")]
                 properties: native.properties,
                 #[cfg(feature = "serde")]
@@ -258,6 +264,27 @@ impl CookedRegistry {
     }
 
     #[cfg(feature = "runtime")]
+    pub(super) fn lookup_column_entry(
+        &self,
+        type_hash: u64,
+        schema_hash: &[u8; 32],
+        unknown: UnknownComponentPolicy,
+    ) -> Result<Option<Entry>, CookedSceneError> {
+        let Some(entry) = self.entries.get(&type_hash) else {
+            if unknown == UnknownComponentPolicy::Skip {
+                return Ok(None);
+            }
+            return Err(CookedSceneError::MissingSchema { type_hash });
+        };
+        if &entry.schema_hash != schema_hash {
+            return Err(CookedSceneError::SchemaMismatch {
+                component: entry.component,
+            });
+        }
+        Ok(Some(entry.clone()))
+    }
+
+    #[cfg(feature = "runtime")]
     pub(crate) fn schema_properties(&self, id: &ComponentTypeId) -> Option<SchemaPropertyOps> {
         let id = id.as_str();
         let entry = self.entries.get(&wire::type_hash(id))?;
@@ -290,6 +317,9 @@ type DecodeColumn = fn(
     Option<&PrefabPreparation<'_>>,
 ) -> Result<Box<dyn ReadyColumn>, CookedSceneError>;
 
+#[cfg(feature = "runtime")]
+type NewColumnBuilder = fn(usize) -> Result<Box<dyn IncrementalColumnDecoder>, CookedSceneError>;
+
 #[derive(Clone)]
 pub(crate) struct Entry {
     component: &'static str,
@@ -300,17 +330,105 @@ pub(crate) struct Entry {
     schema: Arc<TypeSchema>,
     decode: DecodeColumn,
     #[cfg(feature = "runtime")]
+    new_builder: NewColumnBuilder,
+    #[cfg(feature = "runtime")]
     properties: SchemaPropertyOps,
     #[cfg(feature = "serde")]
     prepare_field: atomic::PrepareField,
 }
 
-pub(super) trait ReadyColumn: Any {
+#[cfg(feature = "runtime")]
+pub(super) struct FilteredRowTarget<'a> {
+    pub(super) wire_slot: usize,
+    pub(super) target_slot: usize,
+    pub(super) payload: &'a [u8],
+}
+
+#[cfg(feature = "runtime")]
+impl Entry {
+    pub(super) fn create_builder(
+        &self,
+        capacity: usize,
+    ) -> Result<Box<dyn IncrementalColumnDecoder>, CookedSceneError> {
+        (self.new_builder)(capacity)
+    }
+
+    pub(super) fn decode_filtered_row(
+        &self,
+        wire_entities: &[wire::EntityRow],
+        assets: &[nara_asset::AssetProductRef],
+        deferred_assets: &[nara_asset::AssetProductRef],
+        row: FilteredRowTarget<'_>,
+        decoder: &mut dyn IncrementalColumnDecoder,
+    ) -> Result<(), CookedSceneError> {
+        let entity = wire_entities[row.wire_slot].id;
+        let invalid = |source| CookedSceneError::Component {
+            component: self.component,
+            entity,
+            source,
+        };
+        decoder
+            .push(row.target_slot, row.payload)
+            .map_err(invalid)?;
+        if self.has_references {
+            let mut missing = None;
+            decoder
+                .visit(&mut |reference| {
+                    if missing.is_some() {
+                        return;
+                    }
+                    missing = match reference {
+                        PostcardReference::Asset {
+                            reference: asset,
+                            demand,
+                        } => {
+                            let listed = match demand {
+                                AssetReferenceDemand::Immediate => {
+                                    assets.binary_search(&asset).is_ok()
+                                }
+                                AssetReferenceDemand::Deferred => {
+                                    assets.binary_search(&asset).is_ok()
+                                        || deferred_assets.binary_search(&asset).is_ok()
+                                }
+                            };
+                            (!listed).then_some(CookedSceneError::MissingAssetReference {
+                                component: self.component,
+                                entity,
+                                asset,
+                            })
+                        }
+                        PostcardReference::Entity(target)
+                            if wire_entities
+                                .binary_search_by_key(&target, |row| row.id)
+                                .is_err() =>
+                        {
+                            Some(CookedSceneError::MissingEntityReference {
+                                component: self.component,
+                                entity,
+                                target,
+                            })
+                        }
+                        PostcardReference::Entity(_) => None,
+                    };
+                })
+                .map_err(invalid)?;
+            if let Some(error) = missing {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) trait ReadyColumn: Any + Send + Sync {
     fn insert(self: Box<Self>, world: &mut World, spawned: &[Entity]);
 
     fn register_component(&self, world: &mut World) -> nara_ecs::bevy_ecs::component::ComponentId;
 
     fn visit_components(&self, visit: &mut dyn FnMut(usize, std::any::TypeId));
+
+    #[cfg(feature = "runtime")]
+    fn remap_rows(&mut self, remap: &[Option<usize>]);
 
     #[cfg(feature = "runtime")]
     fn component_id(&self) -> &'static str;
@@ -320,6 +438,40 @@ pub(super) trait ReadyColumn: Any {
         &self,
         index: usize,
     ) -> Result<&dyn SchemaPropertyValues, SchemaPropertyError>;
+}
+
+#[cfg(feature = "runtime")]
+pub(super) trait IncrementalColumnDecoder: Send + Sync {
+    fn push(&mut self, index: usize, payload: &[u8]) -> Result<(), ComponentCodecError>;
+    fn visit(&self, visit: &mut dyn FnMut(PostcardReference)) -> Result<(), ComponentCodecError>;
+    fn finish(self: Box<Self>) -> Box<dyn ReadyColumn>;
+}
+
+#[cfg(feature = "runtime")]
+impl<T: Component + Schema> IncrementalColumnDecoder for TypedColumn<T> {
+    fn push(&mut self, index: usize, payload: &[u8]) -> Result<(), ComponentCodecError> {
+        self.0.push((index, T::decode_postcard(payload)?));
+        Ok(())
+    }
+
+    fn visit(&self, visit: &mut dyn FnMut(PostcardReference)) -> Result<(), ComponentCodecError> {
+        self.0
+            .last()
+            .expect("decoded row")
+            .1
+            .visit_postcard_references(visit)
+    }
+
+    fn finish(self: Box<Self>) -> Box<dyn ReadyColumn> {
+        self
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn new_column_builder<T: Component + Schema>(
+    capacity: usize,
+) -> Result<Box<dyn IncrementalColumnDecoder>, CookedSceneError> {
+    Ok(Box::new(TypedColumn::<T>(wire::reserved(capacity)?)))
 }
 
 impl dyn ReadyColumn {
@@ -355,6 +507,18 @@ impl<T: Component + Schema> ReadyColumn for TypedColumn<T> {
         for &(index, _) in &self.0 {
             visit(index, std::any::TypeId::of::<T>());
         }
+    }
+
+    #[cfg(feature = "runtime")]
+    fn remap_rows(&mut self, remap: &[Option<usize>]) {
+        self.0.retain_mut(|(slot, _)| {
+            if let Some(new_slot) = remap[*slot] {
+                *slot = new_slot;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     #[cfg(feature = "runtime")]

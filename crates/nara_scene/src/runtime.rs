@@ -12,8 +12,7 @@ use std::{
 };
 
 use nara_app::{
-    App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
-    RollbackCompatibility,
+    App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, RollbackCompatibility,
 };
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetError,
@@ -21,7 +20,7 @@ use nara_asset::{
     RuntimeAssetSource,
 };
 use nara_core::AssetId;
-use nara_ecs::{Component, DetectChangesMut, IntoScheduleConfigs, Resource, SystemSet};
+use nara_ecs::{Component, DetectChangesMut, IntoScheduleConfigs, Resource};
 use nara_reflect::{COMPONENT_REGISTRY_PLUGIN_ID, RegisterSchema, Schema, SchemaPropertyOps};
 use thiserror::Error;
 
@@ -31,6 +30,11 @@ use crate::{
 };
 
 use crate::cooked::{UnknownComponentPolicy, registry::ComponentRegistration};
+pub(crate) use crate::lifecycle::{
+    SCENE_PLUGIN_ID, SceneActivationGate, SceneActivationKey, SceneChunkLifecycleEvent,
+    SceneChunkLifecyclePhase, SceneInstanceId, ScenePrePublishContext, ScenePrePublishHooks,
+    SceneUpdateSet, SceneWorkBudget, StepBudgetTracker,
+};
 use dependency_validation::SharedDependencyKinds;
 pub use dependency_validation::{
     SceneDependencyKinds, register_optional_scene_dependencies, register_scene_dependency_kinds,
@@ -44,13 +48,13 @@ pub use hot_reload::{
 };
 pub(crate) use manager::SceneRetryStamp;
 pub use manager::{
-    LiveEntityAddress, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
-    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnBuilder, PrefabSpawnFailed,
-    PrefabSpawnOutcome, PrefabSpawnRequest, PrefabSpawnRequests, PrefabSpawnTicket, SceneEntityRef,
-    SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress,
-    SceneLoadState, SceneManager, SceneMember, ScenePreloadId, SceneSpawnOptions,
-    SceneSpawnOutcome, SceneTransition, SceneTransitionClock, SceneTransitionEvent,
-    SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
+    LiveEntityAddress, MigrationReceipt, MigrationTarget, PrefabCommandsExt,
+    PrefabInstantiateOptions, PrefabMember, PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady,
+    PrefabSpawnBuilder, PrefabSpawnFailed, PrefabSpawnOutcome, PrefabSpawnRequest,
+    PrefabSpawnRequests, PrefabSpawnTicket, SceneEntityRef, SceneError, SceneEvent,
+    SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager, SceneMember,
+    ScenePreloadId, SceneSpawnOptions, SceneSpawnOutcome, SceneTransition, SceneTransitionClock,
+    SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
     instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
     instantiate_scene_sync, load_scene_path, switch_scene_asset_sync,
     switch_scene_asset_sync_with_options, switch_scene_path, switch_scene_path_sync,
@@ -90,6 +94,10 @@ impl SceneAsset {
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub(crate) fn bytes_arc(&self) -> Arc<[u8]> {
+        Arc::clone(&self.bytes)
     }
 
     #[must_use]
@@ -415,6 +423,25 @@ impl SceneRegistry {
         Ok(prepared)
     }
 
+    pub(crate) fn native_registry(&self) -> Result<Arc<CookedRegistry>, SceneError> {
+        Ok(self.loader.native_registry()?)
+    }
+
+    pub(crate) fn validate_prepared_references(
+        &self,
+        scene_id: AssetId,
+        source: Option<&RuntimeAssetSource>,
+        preload_source: Option<&RuntimeAssetSource>,
+        prepared: &PreparedScene<'_>,
+    ) -> Result<(), SceneError> {
+        if let Some(preload_source) = preload_source
+            && Some(preload_source) != source
+        {
+            self.validate_asset_references(Some(preload_source), scene_id, prepared)?;
+        }
+        self.validate_asset_references(source, scene_id, prepared)
+    }
+
     fn validate_asset_references(
         &self,
         source: Option<&RuntimeAssetSource>,
@@ -535,13 +562,6 @@ fn register_native<'a>(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScenePlugin;
 
-pub const SCENE_PLUGIN_ID: PluginId = PluginId::new("nara.scene");
-
-/// Advances scene preloads, activations, and unloads during `TaskUpdate`, including the service
-/// poll in [`App::step_fixed`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
-pub struct SceneUpdateSet;
-
 const DECLARATION: PluginDeclaration = PluginDeclaration::new(
     SCENE_PLUGIN_ID,
     PluginCategory::Runtime,
@@ -597,6 +617,10 @@ impl Plugin for ScenePlugin {
             .register_asset_loader(PrefabAssetLoader::new(loader.clone()))?
             .register_asset_loader(nara_asset::tilemap::TileSetLoader)?
             .insert_resource(SceneRegistry { loader })?
+            .init_resource::<SceneWorkBudget>()?
+            .init_resource::<SceneActivationGate>()?
+            .init_resource::<ScenePrePublishHooks>()?
+            .init_resource::<crate::partition::PartitionEntityStateAppliers>()?
             .init_resource::<manager::SceneMemberIndex>()?
             .init_resource::<PrefabSpawnRequests>()?
             .init_resource::<SceneManager>()?;
@@ -613,6 +637,7 @@ impl Plugin for ScenePlugin {
         app.insert_resource(transitions)?
             .add_message::<PrefabSpawnFailed>()?
             .add_message::<SceneEvent>()?
+            .add_message::<SceneChunkLifecycleEvent>()?
             .add_message::<SceneTransitionEvent>()?
             .add_systems(
                 CoreStage::TaskUpdate,

@@ -24,6 +24,8 @@ mod prefab;
 pub(crate) mod registry;
 pub(crate) mod wire;
 
+#[cfg(feature = "runtime")]
+use std::collections::BTreeSet;
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use nara_asset::AssetProductRef;
@@ -214,6 +216,29 @@ impl<'a> CookedScene<'a> {
     ) -> Result<PreparedScene<'_>, CookedSceneError> {
         self.rows.prepare(registry, unknown, None)
     }
+
+    /// Prepares only the authored subtree rooted at `root_uuid` into an owned
+    /// [`PreparedScene<'static>`], detaching `root_uuid` to become a top-level root.
+    /// Returns `Ok(None)` when `root_uuid` is not present in this scene.
+    #[cfg(feature = "runtime")]
+    pub fn prepare_subtree(
+        &self,
+        registry: &CookedRegistry,
+        root_uuid: EntityUuid,
+        unknown: UnknownComponentPolicy,
+    ) -> Result<Option<PreparedScene<'static>>, CookedSceneError> {
+        let Ok(root_slot) = self
+            .rows
+            .entities
+            .binary_search_by_key(&root_uuid, |row| row.id)
+        else {
+            return Ok(None);
+        };
+        let keep = subtree_keep_mask(&self.rows.entities, root_slot);
+        let mut prepared = self.prepare_with_policy(registry, unknown)?.into_owned();
+        prepared.retain_slot_mask(&keep, Some(root_slot));
+        Ok(Some(prepared))
+    }
 }
 
 impl<'a> CookedRows<'a> {
@@ -307,8 +332,10 @@ pub struct PreparedScene<'a> {
 }
 
 impl PreparedScene<'_> {
-    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-    pub(crate) fn into_owned(self) -> PreparedScene<'static> {
+    /// Converts this prepared scene into an owned `'static` value suitable for incremental
+    /// off-world preparation and deferred atomic publish.
+    #[must_use]
+    pub fn into_owned(self) -> PreparedScene<'static> {
         PreparedScene {
             columns: self.columns,
             skipped: self.skipped,
@@ -317,6 +344,101 @@ impl PreparedScene<'_> {
             animation_targets: self.animation_targets,
             implicit_origin_roots: self.implicit_origin_roots,
         }
+    }
+
+    /// Filters out every entity whose UUID is in `suppressed_roots` together with its entire
+    /// descendant subtree, densely remapping all column slots, `ChildOf` parent indices, skipped
+    /// component metadata, and animation target bindings so zero suppressed entities are ever
+    /// spawned into the ECS world. Returns the total number of removed rows.
+    #[cfg(feature = "runtime")]
+    pub fn filter_suppressed_rows(&mut self, suppressed_roots: &BTreeSet<EntityUuid>) -> usize {
+        if suppressed_roots.is_empty() || self.entities.is_empty() {
+            return 0;
+        }
+        let keep = surviving_keep_mask(&self.entities, suppressed_roots);
+        let removed = keep.iter().filter(|&&kept| !kept).count();
+        if removed == 0 {
+            return 0;
+        }
+        self.retain_slot_mask(&keep, None);
+        removed
+    }
+
+    #[cfg(feature = "runtime")]
+    fn retain_slot_mask(&mut self, keep: &[bool], promote_to_root: Option<usize>) {
+        debug_assert_eq!(keep.len(), self.entities.len());
+        let mut remap = vec![None; self.entities.len()];
+        let mut surviving = Vec::with_capacity(self.entities.len());
+        for (old_slot, row) in self.entities.iter().enumerate() {
+            if keep[old_slot] {
+                let new_slot = surviving.len();
+                remap[old_slot] = Some(new_slot);
+                surviving.push(*row);
+            }
+        }
+        for (old_slot, new_slot) in remap.iter().enumerate() {
+            let Some(new_slot) = *new_slot else {
+                continue;
+            };
+            surviving[new_slot].parent = if promote_to_root == Some(old_slot) {
+                None
+            } else {
+                self.entities[old_slot]
+                    .parent
+                    .and_then(|old_parent| remap[old_parent])
+            };
+        }
+        for column in &mut self.columns {
+            column.remap_rows(&remap);
+        }
+        let mut remapped_skipped = BTreeMap::new();
+        let mut type_counts: BTreeMap<u64, usize> = BTreeMap::new();
+        for (old_slot, types) in std::mem::take(&mut self.skipped.rows) {
+            if let Some(new_slot) = remap[old_slot] {
+                for &type_hash in &types {
+                    *type_counts.entry(type_hash).or_insert(0) += 1;
+                }
+                remapped_skipped.insert(new_slot, types);
+            }
+        }
+        self.skipped.rows = remapped_skipped;
+        self.skipped.summary.retain_mut(|summary| {
+            let count = type_counts.get(&summary.type_hash).copied().unwrap_or(0);
+            summary.row_count = count;
+            count > 0
+        });
+        let surviving_ids: BTreeSet<EntityUuid> = surviving.iter().map(|row| row.id).collect();
+        self.animation_targets = Arc::new(filter_animation_targets(
+            &self.animation_targets,
+            &surviving_ids,
+        ));
+        if self.by_id.is_some() {
+            self.by_id = Some(
+                surviving
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, row)| (row.id, slot))
+                    .collect(),
+            );
+        }
+        self.entities = Cow::Owned(surviving);
+        self.implicit_origin_roots = None;
+    }
+
+    /// Validates origin-domain invariants against `world` and `parent` without shifting
+    /// transforms, allowing callers to validate before `PrePublish` and apply the live
+    /// [`WorldOriginOffset3d`] atomically at commit time.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn validate_origin_domains(
+        &mut self,
+        world: &mut World,
+        parent: Option<Entity>,
+        extra: Option<(usize, &[nara_ecs::bevy_ecs::component::ComponentId])>,
+    ) -> Result<(), CookedSceneError> {
+        let previous = self.implicit_origin_roots.take();
+        let result = self.prepare_origin(world, parent, None, extra);
+        self.implicit_origin_roots = previous;
+        result
     }
 
     fn remap_identities(&mut self, remap: &PrefabRemap) {
@@ -799,6 +921,430 @@ pub enum CookedSceneError {
     },
     #[error("NPRF derives duplicate entity UUID {0}")]
     PrefabUuidCollision(EntityUuid),
+}
+
+#[cfg(feature = "runtime")]
+fn surviving_keep_mask(
+    entities: &[EntityRow],
+    suppressed_roots: &BTreeSet<EntityUuid>,
+) -> Vec<bool> {
+    let mut state: Vec<Option<bool>> = vec![None; entities.len()];
+    for (slot, row) in entities.iter().enumerate() {
+        if suppressed_roots.contains(&row.id) {
+            state[slot] = Some(false);
+        }
+    }
+    let mut path = Vec::new();
+    for slot in 0..entities.len() {
+        if state[slot].is_some() {
+            continue;
+        }
+        path.clear();
+        let mut cursor = Some(slot);
+        let kept = loop {
+            let Some(node) = cursor else {
+                break true;
+            };
+            if let Some(resolved) = state[node] {
+                break resolved;
+            }
+            path.push(node);
+            cursor = entities[node].parent;
+        };
+        for node in path.drain(..) {
+            state[node] = Some(kept);
+        }
+    }
+    state.into_iter().map(|kept| kept.unwrap_or(true)).collect()
+}
+
+#[cfg(feature = "runtime")]
+fn subtree_keep_mask(entities: &[EntityRow], root_slot: usize) -> Vec<bool> {
+    let mut state: Vec<Option<bool>> = vec![None; entities.len()];
+    state[root_slot] = Some(true);
+    let mut path = Vec::new();
+    for slot in 0..entities.len() {
+        if state[slot].is_some() {
+            continue;
+        }
+        path.clear();
+        let mut cursor = Some(slot);
+        let in_subtree = loop {
+            let Some(node) = cursor else {
+                break false;
+            };
+            if let Some(resolved) = state[node] {
+                break resolved;
+            }
+            path.push(node);
+            cursor = entities[node].parent;
+        };
+        for node in path.drain(..) {
+            state[node] = Some(in_subtree);
+        }
+    }
+    state
+        .into_iter()
+        .map(|kept| kept.unwrap_or(false))
+        .collect()
+}
+
+#[cfg(feature = "runtime")]
+fn filter_animation_targets(
+    bindings: &AnimationTargetBindings,
+    surviving: &BTreeSet<EntityUuid>,
+) -> AnimationTargetBindings {
+    if bindings.is_empty()
+        || bindings
+            .players()
+            .keys()
+            .all(|owner| surviving.contains(owner))
+    {
+        return bindings.clone();
+    }
+    let mut new_scopes = Vec::new();
+    let mut scope_remap = BTreeMap::<u32, u32>::new();
+    let mut new_players = BTreeMap::new();
+    let old_scopes = bindings.scopes();
+    for (&owner, order) in bindings.players() {
+        if !surviving.contains(&owner) {
+            continue;
+        }
+        let mut remapped_order = Vec::with_capacity(order.len());
+        for &old_idx in order {
+            let new_idx = *scope_remap.entry(old_idx).or_insert_with(|| {
+                let idx = new_scopes.len() as u32;
+                new_scopes.push(old_scopes[old_idx as usize].clone());
+                idx
+            });
+            remapped_order.push(new_idx);
+        }
+        new_players.insert(owner, remapped_order);
+    }
+    if new_players.is_empty() {
+        return AnimationTargetBindings::default();
+    }
+    AnimationTargetBindings::from_parts(new_scopes, new_players)
+        .expect("filtered animation bindings preserve valid scope indices")
+}
+
+#[cfg(feature = "runtime")]
+struct OwnedColumnPlan {
+    type_hash: u64,
+    row_count: usize,
+    data_start: usize,
+    data_end: usize,
+    entry: Option<registry::Entry>,
+}
+
+#[cfg(feature = "runtime")]
+enum ActiveColumnState {
+    Typed {
+        entry: registry::Entry,
+        decoder: Box<dyn registry::IncrementalColumnDecoder>,
+    },
+    Skipped {
+        type_hash: u64,
+        surviving_rows: usize,
+    },
+}
+
+#[cfg(feature = "runtime")]
+struct ActiveColumnCursor {
+    column_index: usize,
+    byte_offset: usize,
+    decoded_rows: usize,
+    previous_entity: Option<usize>,
+    state: ActiveColumnState,
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) enum IncrementalPrepareStep {
+    InProgress {
+        decoded_columns: usize,
+        total_columns: usize,
+        decoded_rows: usize,
+        total_rows: usize,
+        columns_done: usize,
+        rows_done: usize,
+    },
+    Complete {
+        prepared: PreparedScene<'static>,
+        columns_done: usize,
+        rows_done: usize,
+    },
+}
+
+/// Resumable, 100% off-world column/row decoder producing an owned [`PreparedScene<'static>`]
+/// across multiple frames under a shared [`crate::SceneWorkBudget`] without spawning any ECS
+/// entities until atomic publish.
+#[cfg(feature = "runtime")]
+pub(crate) struct IncrementalScenePrepare {
+    bytes: Arc<[u8]>,
+    assets: Vec<AssetProductRef>,
+    deferred_assets: Vec<AssetProductRef>,
+    wire_entities: Vec<EntityRow>,
+    surviving_entities: Vec<EntityRow>,
+    slot_remap: Vec<Option<usize>>,
+    columns: Vec<OwnedColumnPlan>,
+    next_column: usize,
+    active_column: Option<ActiveColumnCursor>,
+    ready_columns: Vec<Box<dyn registry::ReadyColumn>>,
+    skipped: SkippedColumns,
+    animation_targets: Arc<AnimationTargetBindings>,
+    total_rows: usize,
+    decoded_rows: usize,
+}
+
+#[cfg(feature = "runtime")]
+impl IncrementalScenePrepare {
+    pub(crate) fn new(
+        bytes: Arc<[u8]>,
+        registry: &CookedRegistry,
+        unknown: UnknownComponentPolicy,
+        suppressed_roots: &BTreeSet<EntityUuid>,
+    ) -> Result<Self, CookedSceneError> {
+        let parsed = CookedScene::parse(&bytes)?;
+        let base_ptr = bytes.as_ptr() as usize;
+        let mut column_plans = Vec::with_capacity(parsed.rows.columns.len());
+        let mut total_rows = 0usize;
+        for column in &parsed.rows.columns {
+            let entry =
+                registry.lookup_column_entry(column.type_hash, &column.schema_hash, unknown)?;
+            let slice = column.data();
+            let data_start = (slice.as_ptr() as usize).saturating_sub(base_ptr);
+            let data_end = data_start + slice.len();
+            debug_assert!(data_end <= bytes.len());
+            total_rows = total_rows.saturating_add(column.row_count);
+            column_plans.push(OwnedColumnPlan {
+                type_hash: column.type_hash,
+                row_count: column.row_count,
+                data_start,
+                data_end,
+                entry,
+            });
+        }
+        let wire_entities = parsed.rows.entities;
+        let keep = if suppressed_roots.is_empty() {
+            vec![true; wire_entities.len()]
+        } else {
+            surviving_keep_mask(&wire_entities, suppressed_roots)
+        };
+        let mut slot_remap = vec![None; wire_entities.len()];
+        let mut surviving_entities = Vec::with_capacity(wire_entities.len());
+        for (old_slot, row) in wire_entities.iter().enumerate() {
+            if keep[old_slot] {
+                slot_remap[old_slot] = Some(surviving_entities.len());
+                surviving_entities.push(*row);
+            }
+        }
+        for (old_slot, new_slot) in slot_remap.iter().enumerate() {
+            if let Some(new_slot) = *new_slot {
+                surviving_entities[new_slot].parent = wire_entities[old_slot]
+                    .parent
+                    .and_then(|old_parent| slot_remap[old_parent]);
+            }
+        }
+        let assets = parsed.rows.assets;
+        let deferred_assets = parsed.rows.deferred_assets;
+        let animation_targets = parsed.rows.animation_targets;
+        drop(parsed.rows.columns);
+        Ok(Self {
+            bytes,
+            assets,
+            deferred_assets,
+            wire_entities,
+            surviving_entities,
+            slot_remap,
+            columns: column_plans,
+            next_column: 0,
+            active_column: None,
+            ready_columns: Vec::new(),
+            skipped: SkippedColumns::default(),
+            animation_targets,
+            total_rows,
+            decoded_rows: 0,
+        })
+    }
+
+    pub(crate) fn progress(&self) -> (usize, usize, usize, usize) {
+        (
+            self.next_column,
+            self.columns.len(),
+            self.decoded_rows,
+            self.total_rows,
+        )
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        max_columns: usize,
+        max_rows: usize,
+        should_stop: &mut impl FnMut() -> bool,
+    ) -> Result<IncrementalPrepareStep, CookedSceneError> {
+        let mut columns_done = 0usize;
+        let mut rows_done = 0usize;
+
+        while self.next_column < self.columns.len() {
+            if self.active_column.is_none() {
+                if columns_done >= max_columns
+                    || rows_done >= max_rows
+                    || ((columns_done > 0 || rows_done > 0) && should_stop())
+                {
+                    break;
+                }
+                let plan = &self.columns[self.next_column];
+                let state = match &plan.entry {
+                    Some(entry) => {
+                        let capacity = plan.row_count.min(self.surviving_entities.len());
+                        ActiveColumnState::Typed {
+                            entry: entry.clone(),
+                            decoder: entry.create_builder(capacity)?,
+                        }
+                    }
+                    None => ActiveColumnState::Skipped {
+                        type_hash: plan.type_hash,
+                        surviving_rows: 0,
+                    },
+                };
+                self.active_column = Some(ActiveColumnCursor {
+                    column_index: self.next_column,
+                    byte_offset: 0,
+                    decoded_rows: 0,
+                    previous_entity: None,
+                    state,
+                });
+            }
+
+            let mut finished_column = false;
+            if let Some(cursor) = &mut self.active_column {
+                let plan = &self.columns[cursor.column_index];
+                let col_bytes = &self.bytes[plan.data_start..plan.data_end];
+                while cursor.decoded_rows < plan.row_count {
+                    if rows_done >= max_rows || (rows_done > 0 && should_stop()) {
+                        break;
+                    }
+                    let mut reader = Reader::new(&col_bytes[cursor.byte_offset..]);
+                    let entity_slot = reader.read_u32()? as usize;
+                    let payload_size = reader.read_u32()? as usize;
+                    if entity_slot >= self.wire_entities.len()
+                        || cursor
+                            .previous_entity
+                            .is_some_and(|prev| prev >= entity_slot)
+                    {
+                        return Err(CookedSceneError::Format(
+                            "invalid column entity order or index",
+                        ));
+                    }
+                    let payload = reader.take(payload_size)?;
+                    cursor.byte_offset += wire::COLUMN_ROW_HEADER_LEN + payload_size;
+                    cursor.previous_entity = Some(entity_slot);
+                    cursor.decoded_rows += 1;
+                    self.decoded_rows += 1;
+                    rows_done += 1;
+
+                    if let Some(target_slot) = self.slot_remap[entity_slot] {
+                        match &mut cursor.state {
+                            ActiveColumnState::Typed { entry, decoder } => {
+                                entry.decode_filtered_row(
+                                    &self.wire_entities,
+                                    &self.assets,
+                                    &self.deferred_assets,
+                                    registry::FilteredRowTarget {
+                                        wire_slot: entity_slot,
+                                        target_slot,
+                                        payload,
+                                    },
+                                    decoder.as_mut(),
+                                )?;
+                            }
+                            ActiveColumnState::Skipped {
+                                type_hash,
+                                surviving_rows,
+                            } => {
+                                self.skipped
+                                    .rows
+                                    .entry(target_slot)
+                                    .or_default()
+                                    .push(*type_hash);
+                                *surviving_rows += 1;
+                            }
+                        }
+                    }
+                }
+                if cursor.decoded_rows == plan.row_count {
+                    if cursor.byte_offset != col_bytes.len() {
+                        return Err(CookedSceneError::Format("unexpected trailing bytes"));
+                    }
+                    finished_column = true;
+                }
+            }
+
+            if finished_column {
+                let cursor = self.active_column.take().expect("active column");
+                match cursor.state {
+                    ActiveColumnState::Typed { decoder, .. } => {
+                        self.ready_columns.push(decoder.finish());
+                    }
+                    ActiveColumnState::Skipped {
+                        type_hash,
+                        surviving_rows,
+                    } => {
+                        if surviving_rows > 0 {
+                            self.skipped.summary.push(SkippedComponent {
+                                type_hash,
+                                row_count: surviving_rows,
+                            });
+                        }
+                    }
+                }
+                self.next_column += 1;
+                columns_done += 1;
+            } else {
+                break;
+            }
+        }
+
+        if self.next_column < self.columns.len() {
+            return Ok(IncrementalPrepareStep::InProgress {
+                decoded_columns: self.next_column,
+                total_columns: self.columns.len(),
+                decoded_rows: self.decoded_rows,
+                total_rows: self.total_rows,
+                columns_done,
+                rows_done,
+            });
+        }
+
+        let surviving_ids: BTreeSet<EntityUuid> =
+            self.surviving_entities.iter().map(|row| row.id).collect();
+        let filtered_bindings = Arc::new(filter_animation_targets(
+            &self.animation_targets,
+            &surviving_ids,
+        ));
+        let prepared = PreparedScene {
+            columns: std::mem::take(&mut self.ready_columns),
+            skipped: std::mem::take(&mut self.skipped),
+            entities: Cow::Owned(std::mem::take(&mut self.surviving_entities)),
+            by_id: None,
+            animation_targets: Arc::clone(&filtered_bindings),
+            implicit_origin_roots: None,
+        };
+        if !filtered_bindings.validate(|owner| {
+            prepared
+                .row(owner)
+                .is_some_and(|row| row.get::<crate::components::AnimationSource>().is_some())
+        }) {
+            return Err(CookedSceneError::Format(
+                "animation binding owner has no animation source",
+            ));
+        }
+        Ok(IncrementalPrepareStep::Complete {
+            prepared,
+            columns_done,
+            rows_done,
+        })
+    }
 }
 
 #[cfg(all(test, feature = "cook"))]

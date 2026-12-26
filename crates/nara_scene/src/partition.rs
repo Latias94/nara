@@ -10,18 +10,19 @@ use nara_asset::{
 };
 use nara_core::{AssetId, Mat3, Vec3};
 use nara_ecs::{
-    DetectChanges, Entity, IntoScheduleConfigs, Query, Ref, Res, ResMut, Resource,
+    DetectChanges, Entity, IntoScheduleConfigs, Query, Ref, Res, ResMut, Resource, World,
     bevy_ecs::{change_detection::Tick, world::WorldId},
 };
+use nara_scene_data::RegionId;
 
 use crate::{
-    SCENE_PLUGIN_ID, SceneAsset, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
-    ScenePreloadId, SceneUpdateSet,
+    MigrationTarget, SCENE_PLUGIN_ID, SceneAsset, SceneInstanceId, SceneLoadProgress,
+    SceneLoadState, SceneManager, SceneMember, ScenePreloadId, SceneUpdateSet,
     runtime::SceneRetryStamp,
     spatial::{
-        GlobalTransform, SPATIAL_PLUGIN_ID, SpatialConsumerSet, SpatialRoots, StreamingSource3d,
-        StreamingVolume3d, StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionGrid,
-        WorldPartitionGridSource, propagate_spatial,
+        GlobalTransform, OriginExempt, SPATIAL_PLUGIN_ID, SpatialConsumerSet, SpatialRoots,
+        StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldOriginOffset3d,
+        WorldPartitionGrid, WorldPartitionGridSource, propagate_spatial,
     },
 };
 
@@ -31,9 +32,12 @@ mod ledger;
 
 use index::PartitionIndex;
 pub use ledger::{
-    ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState, ChunkEntityStateSnapshot,
-    ChunkLookup, ChunkStateSnapshot, PartitionChunkLedger, PartitionLedgerError,
-    PartitionLedgerSnapshot, ReconcileChunkReport,
+    ActivePlacement, ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState,
+    ChunkEntityStateSnapshot, ChunkLookup, ChunkStateSnapshot, MigratedInboundRecord,
+    OwnershipTarget, PartitionApplyContext, PartitionChunkLedger, PartitionEntityStateAppliers,
+    PartitionLedgerError, PartitionLedgerSnapshot, PartitionStateApplierFn, PartitionTrackedEntity,
+    PersistedEntityState, PersistentPlacement, PersistentWorldMember, ReconcileChunkReport,
+    WorldPoint3d,
 };
 
 /// Streams additive scenes using the scene manager and absolute 3D world distances.
@@ -59,13 +63,20 @@ impl Plugin for WorldPartitionPlugin {
             .add_systems(
                 CoreStage::PostUpdate,
                 (
-                    stream_chunks.in_set(SpatialConsumerSet::StreamChunks),
+                    (auto_migrate_tracked_entities, stream_chunks)
+                        .chain()
+                        .in_set(SpatialConsumerSet::StreamChunks),
                     maintain_residency.in_set(SpatialConsumerSet::MaintainResidency),
                 ),
             )?
             .add_systems(
                 CoreStage::TaskUpdate,
-                (propagate_spatial, stream_chunks, maintain_residency)
+                (
+                    propagate_spatial,
+                    auto_migrate_tracked_entities,
+                    stream_chunks,
+                    maintain_residency,
+                )
                     .chain()
                     .after(SceneUpdateSet)
                     .in_set(crate::spatial::SpatialTaskSet::Partition)
@@ -85,6 +96,7 @@ enum ChunkPhase {
 }
 
 struct Chunk {
+    region: RegionId,
     phase: ChunkPhase,
     failures: u8,
 }
@@ -197,6 +209,26 @@ impl WorldPartitionState {
     }
 
     #[must_use]
+    pub fn instance_for_region(&self, region: RegionId) -> Option<SceneInstanceId> {
+        let chunk = self.chunks.get(&region.scene)?;
+        if chunk.region != region {
+            return None;
+        }
+        match chunk.phase {
+            ChunkPhase::Activating(instance) => Some(instance),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn region_of_instance(&self, instance: SceneInstanceId) -> Option<RegionId> {
+        self.chunks.values().find_map(|chunk| match chunk.phase {
+            ChunkPhase::Activating(active) if active == instance => Some(chunk.region),
+            _ => None,
+        })
+    }
+
+    #[must_use]
     pub fn preload_count(&self) -> usize {
         self.chunks
             .values()
@@ -211,6 +243,17 @@ impl WorldPartitionState {
                 return None;
             };
             Some((scene, instance))
+        })
+    }
+
+    /// Iterates active/activating `(region, instance)` pairs using the immutable 3D [`RegionId`]
+    /// captured at enqueue time.
+    pub fn resident_regions(&self) -> impl Iterator<Item = (RegionId, SceneInstanceId)> + '_ {
+        self.chunks.values().filter_map(|chunk| {
+            let ChunkPhase::Activating(instance) = chunk.phase else {
+                return None;
+            };
+            Some((chunk.region, instance))
         })
     }
 
@@ -537,7 +580,7 @@ fn stream_chunks(
             activation_budget -= 1;
             accounting.dirty = true;
             preloads -= 1;
-            if let Ok(instance) = manager.add_partition_scene(preload) {
+            if let Ok(instance) = manager.add_partition_scene(preload, chunk.region) {
                 chunk.phase = ChunkPhase::Activating(instance);
             } else {
                 chunk.back_off(frame, manager.take_failed_preload_inputs(preload));
@@ -559,7 +602,9 @@ fn stream_chunks(
             Entry::Vacant(entry) => {
                 preload_budget -= 1;
                 demand.residency_changed = true;
+                let region = RegionId::new(scene, index.coord_of(scene).unwrap_or([0, 0, 0]));
                 entry.insert(Chunk {
+                    region,
                     phase: ChunkPhase::Preloading(manager.preload_scene(scene)),
                     failures: 0,
                 });
@@ -572,6 +617,7 @@ fn stream_chunks(
                     if changed {
                         chunk.failures = 0;
                     }
+                    chunk.region = RegionId::new(scene, index.coord_of(scene).unwrap_or([0, 0, 0]));
                     chunk.phase = ChunkPhase::Preloading(manager.preload_scene(scene));
                 }
             }
@@ -580,10 +626,124 @@ fn stream_chunks(
     accounting.dirty |= demand.residency_changed;
 }
 
+fn auto_migrate_tracked_entities(world: &mut World) {
+    if !world.contains_resource::<SceneManager>()
+        || !world.contains_resource::<WorldPartitionState>()
+        || !world.contains_resource::<WorldPartitionGrid>()
+    {
+        return;
+    }
+    let origin = world
+        .get_resource::<WorldOriginOffset3d>()
+        .copied()
+        .unwrap_or_default();
+    let tracked: Vec<(
+        Entity,
+        PartitionTrackedEntity,
+        [f64; 3],
+        Option<SceneInstanceId>,
+    )> = {
+        let mut query = world.query::<(
+            Entity,
+            &PartitionTrackedEntity,
+            &GlobalTransform,
+            Option<&SceneMember>,
+            Option<&OriginExempt>,
+        )>();
+        query
+            .iter(world)
+            .filter_map(|(entity, tracked, pose, member, exempt)| {
+                let pos = streaming_position(origin, pose.translation(), exempt.is_some());
+                pos.into_iter().all(f64::is_finite).then_some((
+                    entity,
+                    *tracked,
+                    pos,
+                    member.map(|m| m.0),
+                ))
+            })
+            .collect()
+    };
+    if tracked.is_empty() {
+        return;
+    }
+
+    let grid = {
+        let state = world.resource::<WorldPartitionState>();
+        state
+            .last_authored
+            .as_ref()
+            .map(|(_, _, authored)| authored.clone())
+            .unwrap_or_else(|| world.resource::<WorldPartitionGrid>().clone())
+    };
+    if !grid.cell_size.is_finite() || grid.cell_size <= 0.0 {
+        return;
+    }
+
+    let cell_size = f64::from(grid.cell_size);
+    for (entity, policy, pos, current_instance) in tracked {
+        let current_region =
+            current_instance.and_then(|inst| world.resource::<SceneManager>().region(inst));
+        let target_region = resolve_region_at_position(&grid, cell_size, pos);
+        if target_region == current_region && current_instance.is_some() {
+            continue;
+        }
+        if let Some(dest_region) = target_region {
+            let dest_instance = world
+                .resource::<WorldPartitionState>()
+                .instance_for_region(dest_region)
+                .filter(|&inst| {
+                    world.resource::<SceneManager>().state(inst) == Some(&SceneLoadState::Ready)
+                });
+            if let Some(dest) = dest_instance {
+                if current_instance != Some(dest) {
+                    let _ = SceneManager::migrate_entity_ownership(
+                        world,
+                        entity,
+                        MigrationTarget::Scene(dest),
+                    );
+                }
+                continue;
+            }
+        }
+        if policy.fallback_to_persistent_world && current_instance.is_some() {
+            let _ = SceneManager::migrate_entity_ownership(
+                world,
+                entity,
+                MigrationTarget::PersistentWorld,
+            );
+        }
+    }
+}
+
+fn resolve_region_at_position(
+    grid: &WorldPartitionGrid,
+    cell_size: f64,
+    pos: [f64; 3],
+) -> Option<RegionId> {
+    for cell in &grid.cells {
+        if let Some(bounds) = cell.bounds {
+            let min = bounds.min();
+            let max = bounds.max();
+            if (0..3).all(|i| pos[i] >= min[i] && pos[i] <= max[i]) {
+                return Some(RegionId::new(cell.scene, cell.coord));
+            }
+        }
+    }
+    let coord = [
+        (pos[0] / cell_size).floor() as i32,
+        (pos[1] / cell_size).floor() as i32,
+        (pos[2] / cell_size).floor() as i32,
+    ];
+    grid.cells
+        .iter()
+        .find(|cell| cell.bounds.is_none() && cell.coord == coord)
+        .map(|cell| RegionId::new(cell.scene, cell.coord))
+}
+
 fn maintain_residency(
     world: &mut nara_ecs::World,
 ) -> Result<(), nara_ecs::bevy_ecs::error::BevyError> {
-    let result = world.resource_scope(|world, mut state: nara_ecs::Mut<WorldPartitionState>| {
+    world.resource_scope(|world, mut state: nara_ecs::Mut<WorldPartitionState>| {
         let WorldPartitionState {
             accounting,
             cache,
@@ -635,11 +795,7 @@ fn maintain_residency(
             .tracker
             .evict_assets::<SceneAsset>(world, frame, policy)
             .map_err(nara_ecs::bevy_ecs::error::BevyError::error)
-    });
-    if result.is_ok() && world.contains_resource::<PartitionChunkLedger>() {
-        ledger::reconcile_world_partition_ledger(world);
-    }
-    result
+    })
 }
 
 fn streaming_position(origin: WorldOriginOffset3d, local: Vec3, exempt: bool) -> [f64; 3] {
