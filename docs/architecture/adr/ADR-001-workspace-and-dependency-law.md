@@ -17,7 +17,7 @@ separate authoring dependencies and a single WGPU identity per host for shared t
 | `nara` | Own the engine, reference games, and workflows. Use Rust Edition 2024 and MSRV `1.100.0`. |
 | `baozi` | Import GLB, glTF, VRM, OBJ, PLY, and STL through the authoring-only `nara_import_baozi`. Use crates.io `baozi = "0.3"`, currently locked to `0.3.1`. |
 | `dockspace` | Use the crates.io `0.11` release (currently `0.11.1`) as the docking session engine integrated directly by `fret-host` in `nara_editor`. |
-| `fret` | Pin every `fret-*` package, including hostless `fret-base` and native `fret-host`, to `83620c3a0fbbc0fe6c33d992a1501aedac739091` from `https://github.com/fret-ui/fret` across the active lockfiles. |
+| `fret` | Pin every `fret-*` package, including hostless `fret-base` and native `fret-host`, to `b1dae56a2f3bf29d32cec32c92f093e860487ab5` from `https://github.com/fret-ui/fret` across the active lockfiles. |
 
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
 crates own game services. `nara_scene_data` owns scene authoring documents, built-in component

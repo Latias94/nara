@@ -177,18 +177,18 @@ dockspace = "0.11.1"
 dopesheet = "0.4.0"
 encase = "=0.13.0"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-fret-a11y = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
-fret-base = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
-fret-compiler = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
-fret-core = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
-fret-data = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
-fret-devtools = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
-fret-dockspace = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
-fret-host = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
-fret-render = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
-fret-syntax = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
-fret-ui-assets = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
-fret-wgpu = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "83620c3a0fbbc0fe6c33d992a1501aedac739091" }
+fret-a11y = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
+fret-base = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
+fret-compiler = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
+fret-core = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
+fret-data = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
+fret-devtools = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
+fret-dockspace = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
+fret-host = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
+fret-render = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
+fret-syntax = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
+fret-ui-assets = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
+fret-wgpu = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
 glam = { version = "0.34", features = ["serde"] }
 bitflags = "2"
 getrandom = { version = "0.4.3", features = ["std"] }
