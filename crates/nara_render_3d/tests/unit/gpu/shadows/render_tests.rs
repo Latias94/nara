@@ -1416,3 +1416,122 @@ fn directional_filter_round_trips_through_view_padding() {
         );
     }
 }
+
+#[test]
+fn frozen_static_cascade_shadow_depth_axis_tracks_current_camera_and_matches_feature() {
+    use bytemuck::Zeroable;
+
+    let (mut world, image, view) = oblique_cascade_scene();
+    let config = ShadowConfig3d {
+        cascade_resolution: 256,
+        shadow_distance: 24.0,
+        static_cascade_cache: true,
+        static_cascade_guard_band: 0.25,
+        static_cascade_snap_texels: 4,
+        ..Default::default()
+    };
+    world.insert_resource(config);
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let proj = CameraProjection::Perspective {
+        fov_y: 0.85,
+        near: 0.25,
+        far: Some(48.0),
+    };
+    let make_pkt = |frame, eye: Vec3| {
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            mapping: proj
+                .view_mapping(Mat4::from_translation(eye), view.viewport)
+                .unwrap()
+                .into(),
+            ..view
+        });
+        build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap()
+    };
+
+    let mut scene = Scene::default();
+    let eye0 = Vec3::new(0.0, 2.0, 0.0);
+    let pkt0 = make_pkt(1, eye0);
+    scene.capture(&world, &pkt0, false, &LodViews::default());
+    let cam0 = ViewGeometry::new(pkt0.views()[0].mapping_3d().unwrap()).unwrap();
+    let c0 = Cascades::new_with_cache(
+        &scene,
+        cam0,
+        &super::CascadeProjection::new(cam0, scene.shadow_config).unwrap(),
+        &ViewVisibility::default(),
+        config.cascade_resolution,
+        &[],
+        None,
+    )
+    .unwrap();
+    assert!(c0.frozen[0].is_some());
+    assert_eq!(c0.matrices[0].origin, eye0);
+
+    let hint = super::StaticPlanHint {
+        resolution: config.cascade_resolution,
+        config,
+        light_entity: scene.lighting(RenderLayers::DEFAULT).sun_entity(),
+        light_direction: c0.light_direction,
+        filter: c0.filter,
+        pcss: c0.pcss,
+        visibility: ViewVisibility::default(),
+        frozen: c0.frozen,
+    };
+
+    // Walk camera forward along its view direction (-Z) strictly inside C0's guard band.
+    let eye1 = eye0 + Vec3::new(0.0, 0.0, -0.35);
+    let pkt1 = make_pkt(2, eye1);
+    scene.capture(&world, &pkt1, false, &LodViews::default());
+    let cam1 = ViewGeometry::new(pkt1.views()[0].mapping_3d().unwrap()).unwrap();
+    let c1 = Cascades::new_with_cache(
+        &scene,
+        cam1,
+        &super::CascadeProjection::new(cam1, scene.shadow_config).unwrap(),
+        &ViewVisibility::default(),
+        config.cascade_resolution,
+        &[],
+        Some(&hint),
+    )
+    .unwrap();
+
+    // Verify C0 projection stayed frozen at eye0 (!= eye1).
+    assert_eq!(
+        c1.matrices[0].origin, eye0,
+        "C0 projection must remain frozen at eye0 inside guard band"
+    );
+    assert_ne!(eye0, eye1);
+
+    // Write ViewData for current camera origin AND an offset origin, and verify receiver depth
+    // computed from `shadow_depth_axis` matches current camera & RenderFeature3d identically!
+    let feat_axis = cam1
+        .depth_axis
+        .extend(-cam1.near_center.dot(cam1.depth_axis));
+    for data_origin in [eye1, eye1 + Vec3::new(3.0, -1.5, 2.25)] {
+        let mut data = super::ViewData::zeroed();
+        data.camera_world_origin = data_origin.extend(0.0).to_array();
+        c1.write_view(&mut data, cam1);
+        let axis = nara_core::Vec4::from_array(data.shadow_depth_axis);
+
+        for sample_world in [
+            eye1 + Vec3::new(0.0, 0.0, -1.0),
+            eye1 + Vec3::new(0.5, -0.25, -5.0),
+            eye1 + Vec3::new(-1.0, 0.75, -14.0),
+            eye1 + Vec3::new(0.0, 0.0, -23.5),
+        ] {
+            let rel = sample_world - data_origin;
+            let main_depth = rel.extend(1.0).dot(axis);
+            let feat_depth = sample_world.extend(1.0).dot(feat_axis);
+            let cam_depth = cam1.distance(sample_world);
+            assert!(
+                (main_depth - cam_depth).abs() < 1e-4,
+                "main shadow_depth_axis drifted from current camera depth: main={main_depth} cam={cam_depth}"
+            );
+            assert!(
+                (main_depth - feat_depth).abs() < 1e-4,
+                "main shadow_depth_axis disagreed with RenderFeature3d depth_axis: main={main_depth} feat={feat_depth}"
+            );
+        }
+    }
+}

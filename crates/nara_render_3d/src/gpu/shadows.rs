@@ -110,6 +110,7 @@ pub(super) struct StaticPlanHint {
 pub(super) struct Cascades {
     pub(super) matrices: [ShadowProjection; CASCADE_COUNT],
     pub(super) frozen: [Option<FrozenCascade>; CASCADE_COUNT],
+    origin: Vec3,
     near_center_relative: Vec3,
     splits: [f32; CASCADE_COUNT],
     texel_sizes: [f32; CASCADE_COUNT],
@@ -124,6 +125,7 @@ pub(super) struct Cascades {
 
 pub(super) struct CascadeProjection {
     rays: [nara_core::Ray3d; 4],
+    origin: Vec3,
     near_center_relative: Vec3,
     splits: [f32; CASCADE_COUNT],
 }
@@ -185,6 +187,7 @@ impl CascadeProjection {
         }
         Some(Self {
             rays,
+            origin,
             near_center_relative,
             splits,
         })
@@ -192,7 +195,7 @@ impl CascadeProjection {
 }
 
 impl Cascades {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn new(
         scene: &Scene,
         camera: ViewGeometry,
@@ -244,6 +247,7 @@ impl Cascades {
         let world_origin_offset = scene.world_origin.accumulated_offset.map(f64::to_bits);
         let CascadeProjection {
             rays,
+            origin: projection_origin,
             near_center_relative,
             splits,
         } = *projection;
@@ -373,6 +377,7 @@ impl Cascades {
         Some(Self {
             matrices,
             frozen,
+            origin: projection_origin,
             near_center_relative,
             splits,
             texel_sizes,
@@ -397,12 +402,11 @@ impl Cascades {
         data.shadow_inverse_depth_spans[..CASCADE_COUNT].copy_from_slice(&self.inverse_depth_spans);
         data.shadow_texel_sizes[3] = self.pcss[0];
         data.shadow_inverse_depth_spans[3] = self.pcss[1];
+        // Freeze only light-space cascade projections; keep receiver depth selection
+        // anchored to the current camera's near plane (`self.origin + self.near_center_relative`).
         data.shadow_depth_axis = camera
             .depth_axis
-            .extend(
-                (origin - self.matrices[0].origin - self.near_center_relative)
-                    .dot(camera.depth_axis),
-            )
+            .extend((origin - self.origin - self.near_center_relative).dot(camera.depth_axis))
             .to_array();
         data.counts[2] = self.light as u32 + 1;
     }
@@ -489,16 +493,35 @@ fn fit_static_cascade(
     if !radius.is_finite() || radius <= 0.0 || resolution < ShadowConfig3d::MIN_CASCADE_RESOLUTION {
         return None;
     }
-    let base_radius = (radius * 16.0).ceil() / 16.0;
-    let base_radius = base_radius / (1.0 - 2.0 * margin / resolution as f32);
+    let raw_radius_q = (radius * 16.0).ceil() / 16.0;
+    let res_f = resolution as f32;
+    let usable_fraction = 1.0 - 2.0 * margin / res_f;
+    if !usable_fraction.is_finite() || usable_fraction <= 0.0 {
+        return None;
+    }
+    let base_radius = raw_radius_q / usable_fraction;
     let guard = if guard_band.is_finite() {
         guard_band.clamp(0.0, 0.5)
     } else {
         0.15
     };
-    let radius = base_radius * (1.0 + guard);
-    let texel = 2.0 * radius / resolution as f32;
-    let snap_step = f64::from(texel) * f64::from(snap_texels.clamp(1, 64));
+    let usable_texels = (res_f - 2.0 * margin).max(0.0);
+    // Bound snap step against resolution, filter margin, and guard band so the worst-case
+    // half-step shift never clips receiver frustum corners or consumes the whole guard band.
+    let guard_snap_cap = (usable_texels * 0.5 * guard / (1.0 + guard)).floor() as u32;
+    let resolution_snap_cap = (usable_texels * 0.5).floor() as u32;
+    let max_safe_snap = guard_snap_cap.min(resolution_snap_cap).clamp(1, 64);
+    let effective_snap = snap_texels.clamp(1, max_safe_snap);
+    let snap_denom = 1.0 - (2.0 * margin + effective_snap as f32) / res_f;
+    let guarded_radius = base_radius * (1.0 + guard);
+    let radius = if snap_denom > 0.0 {
+        // Add 1 ULP headroom so exact half-step boundary snaps stay inside `filter_margin_world`.
+        guarded_radius.max((raw_radius_q / snap_denom).next_up())
+    } else {
+        guarded_radius
+    };
+    let texel = 2.0 * radius / res_f;
+    let snap_step = f64::from(texel) * f64::from(effective_snap);
     let center = light_from_world.transform_point3(center);
     let [x, y, z] = absolute_origin;
     let abs_origin = Vec3::ZERO.as_dvec3().with_x(x).with_y(y).with_z(z);
@@ -811,6 +834,7 @@ pub(super) struct Cache {
     light: (Option<nara_ecs::Entity>, Vec3, Vec3, [f32; 2]),
     casters: (u64, ViewVisibility, Vec3),
     static_casters: (u64, ViewVisibility, [u64; 3]),
+    had_shadow_fades: bool,
     projections: [(Mat4, Vec3); CASCADE_COUNT],
     pub(super) features: [Vec<crate::ShadowStability>; CASCADE_COUNT],
     stable_features: [Vec<StableFeatureKey>; CASCADE_COUNT],
@@ -960,6 +984,8 @@ impl Cache {
                     Some(s) if light != s.light => Light,
                     Some(s)
                         if static_casters != s.static_casters
+                            || has_shadow_fades
+                            || s.had_shadow_fades
                             || stable_features[i] != s.stable_features[i] =>
                     {
                         Casters
@@ -1022,6 +1048,7 @@ impl Cache {
                 light,
                 casters,
                 static_casters,
+                had_shadow_fades: has_shadow_fades,
                 projections,
                 features,
                 stable_features,
@@ -1123,6 +1150,7 @@ impl Cache {
             light,
             casters,
             static_casters,
+            had_shadow_fades: scene.instances.has_shadow_fades(record.view.id),
             projections,
             features,
             stable_features,

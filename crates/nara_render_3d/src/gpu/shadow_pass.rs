@@ -706,22 +706,6 @@ impl DeviceData {
                     min_texels,
                 );
                 if visible_in != 0 {
-                    let base_lod = if is_static && let Some(anchors) = split_anchors {
-                        // Anchor direct static MultiMesh LOD to the frozen cascade origin.
-                        let first_layer = visible_in.trailing_zeros().min(2) as usize;
-                        distance_lod(
-                            draw.bounds,
-                            anchors[first_layer],
-                            record.scene.shadow_config.lod_distance_scale,
-                            record
-                                .scene
-                                .instances
-                                .multi_lods(draw.entity)
-                                .map(|lod| lod.transition[0]),
-                        )
-                    } else {
-                        record.batches.shadows.lod(record.scene, draw)
-                    };
                     let slot = u32::try_from(index)
                         .ok()
                         .and_then(|slot| slot.checked_add(1).map(|end| slot..end))
@@ -752,24 +736,60 @@ impl DeviceData {
                         }
                         command
                     };
-                    let packed_lod = pack_span_lod(base_lod, is_static);
-                    if let Some(previous) = self.shadow_commands.last_mut()
-                        && previous.command == command
-                        && previous.visible_in == visible_in
-                        && previous.base_lod == packed_lod
-                        && previous.slots.end == slot.start
-                    {
-                        previous.slots.end = slot.end;
-                    } else {
-                        self.shadow_commands
-                            .try_reserve(1)
-                            .map_err(|_| SHADOW_CAPACITY)?;
-                        self.shadow_commands.push(ShadowCommand {
-                            command,
-                            visible_in,
-                            base_lod: packed_lod,
-                            slots: slot,
-                        });
+                    let (lod_masks, bucket_count) =
+                        if is_static && let Some(anchors) = split_anchors {
+                            // Match `shadow_cull.wesl`: compute static MultiMesh LOD per cascade
+                            // using each layer's own frozen camera anchor, and coalesce only
+                            // layers whose computed base LOD agrees.
+                            let mut thresholds = [f32::INFINITY; 2];
+                            let mut threshold_count = 0usize;
+                            if draw.multi.is_some() {
+                                for (dst, lod) in thresholds
+                                    .iter_mut()
+                                    .zip(record.scene.instances.multi_lods(draw.entity).take(2))
+                                {
+                                    *dst = lod.transition[0];
+                                    threshold_count += 1;
+                                }
+                            }
+                            let scale = record.scene.shadow_config.lod_distance_scale;
+                            split_static_lod_masks(visible_in, |layer| {
+                                distance_lod(
+                                    draw.bounds,
+                                    anchors[layer.min(shadows::CASCADE_COUNT - 1)],
+                                    scale,
+                                    thresholds[..threshold_count].iter().copied(),
+                                )
+                            })
+                        } else {
+                            let base_lod = record.batches.shadows.lod(record.scene, draw);
+                            ([(visible_in, base_lod), (0, 0), (0, 0)], 1)
+                        };
+                    for &(layer_mask, base_lod) in &lod_masks[..bucket_count] {
+                        let packed_lod = pack_span_lod(base_lod, is_static);
+                        let tail_start = self.shadow_commands.len().saturating_sub(bucket_count);
+                        if let Some(previous) = self.shadow_commands[tail_start..]
+                            .iter_mut()
+                            .rev()
+                            .find(|previous| {
+                                previous.command == command
+                                    && previous.visible_in == layer_mask
+                                    && previous.base_lod == packed_lod
+                                    && previous.slots.end == slot.start
+                            })
+                        {
+                            previous.slots.end = slot.end;
+                        } else {
+                            self.shadow_commands
+                                .try_reserve(1)
+                                .map_err(|_| SHADOW_CAPACITY)?;
+                            self.shadow_commands.push(ShadowCommand {
+                                command,
+                                visible_in: layer_mask,
+                                base_lod: packed_lod,
+                                slots: slot.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -1170,6 +1190,31 @@ fn shadow_mask(
         });
         if visible { mask | (1 << index) } else { mask }
     })
+}
+
+/// Partitions set cascade bits in `visible_in` by each layer's computed `base_lod` (`0..=2`),
+/// coalescing only layers whose base LOD matches.
+fn split_static_lod_masks(
+    visible_in: u64,
+    mut lod_for_layer: impl FnMut(usize) -> u8,
+) -> ([(u64, u8); 3], usize) {
+    let mut masks = [0u64; 3];
+    let mut bits = visible_in;
+    while bits != 0 {
+        let layer = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let lod = lod_for_layer(layer).min(2);
+        masks[lod as usize] |= 1u64 << layer;
+    }
+    let mut out = [(0u64, 0u8); 3];
+    let mut len = 0;
+    for (lod, &mask) in masks.iter().enumerate() {
+        if mask != 0 {
+            out[len] = (mask, lod as u8);
+            len += 1;
+        }
+    }
+    (out, len)
 }
 
 pub(super) fn distance_lod(

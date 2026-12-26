@@ -286,6 +286,7 @@ impl MultiExtractor {
                 );
             // Companion SkinnedMultiMesh3d supplies per-instance skinning palettes; otherwise
             // each record places the same completed host-local pose.
+            let total_instances = multi.instances.as_slice().len();
             let prepared_skinned = if let Some(skinned) = skinned_companion {
                 Some(PreparedSkinnedMulti::prepare(
                     table,
@@ -293,6 +294,7 @@ impl MultiExtractor {
                     &levels,
                     skinned,
                     records.len(),
+                    total_instances,
                     bounds,
                 )?)
             } else {
@@ -360,13 +362,23 @@ impl MultiExtractor {
                     && cached.palette_revision == palette_revision
             });
             let dirty_stats = multi.instances.dirty_stats();
-            let prev_lod_meta = previous.as_ref().map(|cached| {
-                (
-                    cached.revision,
-                    cached.sparse_commits,
-                    cached.full_fallbacks,
-                    cached.lod_layout_generation,
-                )
+            // Decouple LOD hysteresis layout identity from full extraction cache compatibility:
+            // changing host transform, material, world origin, draw-list prefix, or skinned
+            // palette base/count must NOT reset LOD history. Only instance reordering, count/
+            // replacement changes, or mesh/LOD-parameter edits bump `lod_layout_generation`.
+            let prev_lod_gen = previous.as_ref().map(|cached| cached.lod_layout_generation);
+            let lod_layout_compatible = previous.as_ref().is_some_and(|cached| {
+                cached.start.is_some()
+                    && cached.count == records.len()
+                    && cached.fingerprint.mesh == fingerprint.mesh
+                    && cached.fingerprint.levels == fingerprint.levels
+                    && cached.fingerprint.lod_hysteresis_bits == fingerprint.lod_hysteresis_bits
+                    && cached.fingerprint.lod_transition_width_bits
+                        == fingerprint.lod_transition_width_bits
+                    && cached.fingerprint.history == fingerprint.history
+                    && dirty_stats.full_fallbacks == cached.full_fallbacks
+                    && (multi.instances.revision() == cached.revision
+                        || dirty_stats.sparse_commits > cached.sparse_commits)
             });
             let (mut compatible, recycled_dense) = match previous {
                 Some(cached)
@@ -393,18 +405,6 @@ impl MultiExtractor {
                 .as_ref()
                 .is_none_or(|cached| cached.palette_revision != palette_revision)
                 && prepared_skinned.is_some();
-            let lod_layout_generation = match prev_lod_meta {
-                Some((prev_rev, prev_sparse, prev_fallbacks, prev_gen))
-                    if compatible.is_some()
-                        && dirty_stats.full_fallbacks == prev_fallbacks
-                        && (multi.instances.revision() == prev_rev
-                            || dirty_stats.sparse_commits > prev_sparse) =>
-                {
-                    prev_gen
-                }
-                Some((_, _, _, prev_gen)) => prev_gen.wrapping_add(1),
-                None => 0,
-            };
             let dirty_spans = compatible.as_ref().map_or_else(
                 || std::iter::once(0..records.len()).collect(),
                 |cached| {
@@ -600,6 +600,11 @@ impl MultiExtractor {
                 table.live = start + records.len();
             }
             let stable = table.live == start + records.len();
+            let lod_layout_generation = match prev_lod_gen {
+                Some(prev_gen) if lod_layout_compatible && stable => prev_gen,
+                Some(prev_gen) => prev_gen.wrapping_add(1),
+                None => 0,
+            };
             if stable
                 && dense.is_none()
                 && compatible.is_some()
@@ -941,5 +946,200 @@ impl CasterSummary {
         }
         self.caster_buckets.extend(merged.into_iter().flatten());
         raw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Mesh3d, MultiMesh3dInstances, StandardMaterial, geometry, gpu::lod::LodViews};
+    use nara_asset::model::{
+        Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, VertexSkin,
+    };
+    use nara_core::{Color, Quat};
+    use nara_ecs::Schedule;
+    use nara_scene::{
+        WorldOriginOffset3d,
+        spatial::{Transform, propagate_spatial, register_spatial},
+    };
+
+    fn skinned_unit_mesh() -> Arc<MeshAsset> {
+        let base = geometry::cuboid(Vec3::ONE).unwrap();
+        let count = base.positions().len();
+        Arc::new(
+            MeshAsset::new(
+                base.positions().to_vec(),
+                base.indices().iter().collect::<Vec<u32>>(),
+                MeshAttributes {
+                    normals: base.attributes().normals.clone(),
+                    skin: Some(vec![
+                        VertexSkin {
+                            joints: [0, 0, 0, 0],
+                            weights: [1.0, 0.0, 0.0, 0.0],
+                        };
+                        count
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    fn propagate(world: &mut World) {
+        register_spatial(world);
+        let mut schedule = Schedule::default();
+        schedule.add_systems(propagate_spatial);
+        schedule.run(world);
+    }
+
+    #[test]
+    fn lod_layout_generation_ignores_host_transform_material_origin_and_skinned_palette_updates() {
+        let mut world = World::new();
+        let lod0 = skinned_unit_mesh();
+        let lod1 = skinned_unit_mesh();
+        let instances = MultiMesh3dInstances::new(vec![
+            MultiMesh3dInstance {
+                transform: Affine3A::from_translation(Vec3::new(-2.0, 0.0, 0.0)),
+                ..Default::default()
+            },
+            MultiMesh3dInstance {
+                transform: Affine3A::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+        let mut skinned = SkinnedMultiMesh3d::new(2).unwrap();
+        skinned
+            .palettes
+            .set_shared_palettes(2, vec![Mat4::IDENTITY; 2], vec![0, 0], Vec::new())
+            .unwrap();
+        let mat_a = StandardMaterial::from_asset(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                base_color: Color::rgb(0.8, 0.2, 0.2),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+        let mat_b = StandardMaterial::from_asset(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                base_color: Color::rgb(0.2, 0.8, 0.3),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+        let host = world
+            .spawn((
+                MultiMesh3d::from_mesh(Arc::clone(&lod0), instances)
+                    .with_lods([MultiMeshLod3d {
+                        mesh: lod1.into(),
+                        min_distance: 15.0,
+                        max_screen_fraction: None,
+                    }])
+                    .with_lod_hysteresis(1.5),
+                mat_a,
+                skinned,
+                Transform::IDENTITY,
+            ))
+            .id();
+        propagate(&mut world);
+
+        let mut table = InstanceTable::default();
+        let mut sync = |world: &World| {
+            table.begin_extraction();
+            assert!(table.sync(world, &LodViews::default()));
+            table.multi_lod_params(host).2
+        };
+
+        let gen0 = sync(&world);
+
+        // 1. Moving host Transform must NOT bump lod_layout_generation.
+        world.get_mut::<Transform>(host).unwrap().translation = Vec3::new(4.0, 1.0, -3.0);
+        propagate(&mut world);
+        assert_eq!(sync(&world), gen0, "host transform edit must keep LOD gen");
+
+        // 2. Changing host material must NOT bump lod_layout_generation.
+        world.entity_mut(host).insert(mat_b);
+        assert_eq!(sync(&world), gen0, "host material edit must keep LOD gen");
+
+        // 3. Rebasing world origin must NOT bump lod_layout_generation.
+        world.insert_resource(WorldOriginOffset3d {
+            accumulated_offset: [64.0, 0.0, -32.0],
+            generation: 1,
+            last_delta: Vec3::new(64.0, 0.0, -32.0),
+        });
+        assert_eq!(sync(&world), gen0, "world origin shift must keep LOD gen");
+
+        // 4. Spawning an unrelated entity (shifting table.live) must NOT bump lod_layout_generation.
+        world.spawn((
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+            Transform::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+        ));
+        propagate(&mut world);
+        assert_eq!(sync(&world), gen0, "prefix shift must keep LOD gen");
+
+        // 5. Updating SkinnedMultiMesh3d palette count and base offset must NOT bump lod_layout_generation.
+        world
+            .get_mut::<SkinnedMultiMesh3d>(host)
+            .unwrap()
+            .palettes
+            .set_shared_palettes(
+                2,
+                vec![
+                    Mat4::from_rotation_y(0.2),
+                    Mat4::IDENTITY,
+                    Mat4::from_rotation_y(-0.3),
+                    Mat4::IDENTITY,
+                ],
+                vec![0, 1],
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            sync(&world),
+            gen0,
+            "skinned palette count/layout update must keep LOD gen"
+        );
+
+        // 6. Sparse per-instance transform edit must NOT bump lod_layout_generation.
+        world
+            .get_mut::<MultiMesh3d>(host)
+            .unwrap()
+            .instances
+            .set_transform_if_changed(
+                0,
+                Affine3A::from_rotation_translation(Quat::from_rotation_y(0.4), Vec3::X * -1.5),
+            )
+            .unwrap();
+        assert_eq!(sync(&world), gen0, "sparse instance edit must keep LOD gen");
+
+        // 7. Full replace_all MUST bump lod_layout_generation.
+        world
+            .get_mut::<MultiMesh3d>(host)
+            .unwrap()
+            .instances
+            .replace_all(vec![
+                MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+                    ..Default::default()
+                },
+                MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(Vec3::new(-2.0, 0.0, 0.0)),
+                    ..Default::default()
+                },
+            ])
+            .unwrap();
+        let gen1 = sync(&world);
+        assert_eq!(gen1, gen0 + 1, "replace_all must bump LOD gen");
+
+        // 8. Changing LOD hysteresis MUST bump lod_layout_generation.
+        world.get_mut::<MultiMesh3d>(host).unwrap().lod_hysteresis = 2.5;
+        let gen2 = sync(&world);
+        assert_eq!(gen2, gen1 + 1, "lod_hysteresis change must bump LOD gen");
+
+        // 9. Changing visible_count MUST bump lod_layout_generation.
+        world.get_mut::<MultiMesh3d>(host).unwrap().visible_count = Some(1);
+        let gen3 = sync(&world);
+        assert_eq!(gen3, gen2 + 1, "visible_count change must bump LOD gen");
     }
 }
