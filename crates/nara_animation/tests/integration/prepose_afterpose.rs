@@ -4436,9 +4436,19 @@ fn phase2_skeletal_clip_and_pose_database_npak_loaders_and_validate_bytes() {
     PoseDatabaseAsset::validate_bytes(&pdb0_bytes).unwrap();
     assert!(SkeletalClipAsset::validate_bytes(&pclip_bytes[..12]).is_err());
     assert!(PoseDatabaseAsset::validate_bytes(&pdb0_bytes[..12]).is_err());
-
     let clip_id: AssetId = "0193a100-3333-7000-8000-000000000001".parse().unwrap();
     let db_id: AssetId = "0193a100-3333-7000-8000-000000000002".parse().unwrap();
+    let hot_ref = nara_asset::AssetProductRef::primary(clip_id);
+    assert!(matches!(
+        PoseDatabaseAsset::from_cooked(&pdb0_bytes),
+        Err(prepose::DatabaseError::InvalidMagic)
+    ));
+    let npdb_bytes = PoseDatabaseAsset::from_bytes(pdb0_bytes.clone())
+        .unwrap()
+        .with_hot_clips(vec![hot_ref])
+        .unwrap()
+        .encode_cooked()
+        .unwrap();
 
     let npak_bytes = encode_npak(&[
         NpakInput::new(
@@ -4450,7 +4460,7 @@ fn phase2_skeletal_clip_and_pose_database_npak_loaders_and_validate_bytes() {
         NpakInput::new(
             db_id,
             NpakEntryKind::PoseDatabase,
-            &pdb0_bytes,
+            &npdb_bytes,
             NpakCompression::Lz4,
         ),
     ])

@@ -1100,7 +1100,7 @@ mod tests {
         let baozi_ctx = ImportContext::new(&baozi_meta, "test").with_source_path(&baozi_path);
         let cooked_pose = nara_import_baozi::cook_pose_database(glb, &baozi_ctx, None).unwrap();
         let base_db =
-            nara_animation::PoseDatabaseAsset::from_cooked(&cooked_pose.database_product.bytes)
+            nara_animation::PoseDatabaseAsset::from_bytes(cooked_pose.database_product.bytes)
                 .unwrap();
 
         let make_importers = |hot_target: AssetId| {

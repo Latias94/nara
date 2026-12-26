@@ -1342,8 +1342,12 @@ fn validate_product_payload(
         }
         #[cfg(feature = "3d")]
         NpakEntryKind::PoseDatabase => {
-            let parsed =
-                nara_animation::PoseDatabaseAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            let parsed = if bytes.starts_with(b"NPDB") {
+                nara_animation::PoseDatabaseAsset::from_cooked(bytes)
+            } else {
+                nara_animation::PoseDatabaseAsset::from_bytes(bytes.to_vec())
+            }
+            .map_err(|e| invalid(&e))?;
             let expected_clips = parsed.clip_count() as usize;
             let hot_clips: Vec<AssetProductRef> = if !parsed.hot_clips().is_empty() {
                 if !product_dependencies.is_empty() && product_dependencies != parsed.hot_clips() {
@@ -1974,7 +1978,7 @@ mod tests {
         let ctx = ImportContext::new(&meta, "test").with_source_path(&path);
         let cooked_pose = nara_import_baozi::cook_pose_database(glb, &ctx, None).unwrap();
         let raw_pdb0 = cooked_pose.database_product.bytes;
-        let npdb = nara_animation::PoseDatabaseAsset::from_cooked(&raw_pdb0)
+        let npdb = nara_animation::PoseDatabaseAsset::from_bytes(raw_pdb0.clone())
             .unwrap()
             .with_hot_clips(vec![hot_a])
             .unwrap()

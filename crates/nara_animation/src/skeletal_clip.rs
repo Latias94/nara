@@ -870,21 +870,19 @@ impl PoseDatabaseAsset {
         })
     }
 
-    /// Parses either a cooked `NPDB` v1 envelope (carrying ordered hot fallback `PCLIP` product
-    /// references) or a legacy raw `PDB0` directory using default limits.
+    /// Parses a cooked `NPDB` v1 envelope (carrying ordered hot fallback `PCLIP` product
+    /// references) using default limits.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, DatabaseError> {
         Self::from_cooked_with_limits(bytes, DatabaseLimits::default())
     }
 
-    /// Parses either a cooked `NPDB` v1 envelope or a legacy raw `PDB0` directory under explicit
-    /// resource limits.
+    /// Parses a cooked `NPDB` v1 envelope under explicit resource limits.
+    ///
+    /// Raw `PDB0` payloads must use [`Self::from_bytes`] or [`Self::from_bytes_with_limits`].
     pub fn from_cooked_with_limits(
         bytes: &[u8],
         limits: DatabaseLimits,
     ) -> Result<Self, DatabaseError> {
-        if !bytes.starts_with(POSE_DATABASE_COOKED_MAGIC) {
-            return Self::from_bytes_with_limits(bytes.to_vec(), limits);
-        }
         let (hot_clips, pdb0_slice) = Self::decode_cooked_parts(bytes, limits)?;
         let db = Self::from_bytes_with_limits(pdb0_slice.to_vec(), limits)?;
         db.with_hot_clips(hot_clips)
@@ -1252,7 +1250,7 @@ impl nara_asset::AssetLoader for PoseDatabaseLoader {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PoseDatabaseLoaderError {
-    #[error("pose databases are cooked-only PDB0 payloads and cannot be loaded as raw source")]
+    #[error("pose databases are cooked-only NPDB payloads and cannot be loaded as raw source")]
     SourceUnsupported,
     #[error(transparent)]
     Database(#[from] DatabaseError),

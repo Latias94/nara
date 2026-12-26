@@ -456,8 +456,12 @@ impl Cooker {
             }
             #[cfg(feature = "3d")]
             NpakEntryKind::PoseDatabase => {
-                let parsed = nara_animation::PoseDatabaseAsset::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
+                let parsed = if bytes.starts_with(b"NPDB") {
+                    nara_animation::PoseDatabaseAsset::from_cooked(&bytes)
+                } else {
+                    nara_animation::PoseDatabaseAsset::from_bytes(bytes.clone())
+                }
+                .map_err(|error| asset.error(error))?;
                 let expected_clips = parsed.clip_count() as usize;
                 let hot_clips: Vec<AssetProductRef> = if !parsed.hot_clips().is_empty() {
                     if !dependencies.is_empty() && dependencies.as_slice() != parsed.hot_clips() {
