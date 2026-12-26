@@ -286,12 +286,23 @@ impl Gpu3dPass {
             self.draws
                 .prepare(&self.scene, frame, culling, min_screen_pixels);
         }
-        let changed = self.draws.plan_shadows(
+        let changed = self.draws.plan_shadows_with_static_cache(
             &self.scene,
             frame.views(),
             self.features.each_ref().map(Vec::as_slice),
             self.shadow_texture_limit.unwrap_or(u32::MAX),
             |v| has_consumer(v.id, Render3dShared::CSM_LABEL),
+            |v| {
+                let cut = self.scene.views.get(&v.id).and_then(|s| s.cut);
+                let lighting_cut = world
+                    .get::<crate::CameraLightingCut3d>(v.camera_entity)
+                    .map(|c| c.revision());
+                let hint = self
+                    .csm
+                    .submitted(v.id)
+                    .and_then(|sample| sample.plan_hint(frame, v, cut, lighting_cut));
+                (hint, lighting_cut)
+            },
         );
         reused && changed
     }

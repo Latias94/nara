@@ -34,6 +34,10 @@ mod procedural_geometry;
 #[cfg(not(target_family = "wasm"))]
 mod shading_render_tests;
 #[cfg(not(target_family = "wasm"))]
+mod skinned_multi_mesh_gpu;
+#[cfg(not(target_family = "wasm"))]
+mod static_csm_cache_gpu;
+#[cfg(not(target_family = "wasm"))]
 mod transmissive_shadows;
 
 #[cfg(not(target_family = "wasm"))]
