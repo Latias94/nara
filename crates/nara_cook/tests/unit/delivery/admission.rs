@@ -27,7 +27,10 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
         (asset::AUDIO_IMPORTER, asset::AUDIO_EXTENSIONS),
         (asset::AUDIO_MIX_IMPORTER, asset::AUDIO_MIX_EXTENSIONS),
         (asset::DATA_TABLE_IMPORTER, asset::DATA_TABLE_EXTENSIONS),
+        (asset::DIALOGUE_IMPORTER, asset::DIALOGUE_EXTENSIONS),
+        (asset::QUEST_IMPORTER, asset::QUEST_EXTENSIONS),
         (asset::FONT_IMPORTER, asset::FONT_EXTENSIONS),
+        (asset::HDR_IMAGE_IMPORTER, asset::HDR_IMAGE_EXTENSIONS),
         (asset::HEIGHTFIELD_IMPORTER, asset::HEIGHTFIELD_EXTENSIONS),
         (asset::LOCALIZATION_IMPORTER, asset::LOCALIZATION_EXTENSIONS),
         (asset::MATERIAL_2D_IMPORTER, asset::MATERIAL_2D_EXTENSIONS),
@@ -59,7 +62,7 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
     ];
     assert_eq!(
         registry.get(asset::IMAGE_IMPORTER).unwrap().extensions(),
-        &["png"]
+        &["png", "jpg", "jpeg", "webp"]
     );
     for (id, suffixes) in adapters {
         assert_eq!(registry.get(id).unwrap().extensions(), suffixes, "{id}");
@@ -591,4 +594,194 @@ fn offline_cook_prefers_the_matching_release_catalog_regardless_of_mtime() {
             SchemaCacheError::InvalidCatalog(_)
         ))
     ));
+}
+
+#[test]
+fn cook_delivers_hdr_narrative_and_tileset_companion_surface_maps() {
+    use nara_asset::{
+        image::{ImageAsset, ImageColorSpace, ImageFormat, encode_rgba8_png},
+        tilemap::TileSetAsset,
+    };
+    use nara_narrative::{DialogueGraphAsset, QuestCatalogAsset};
+
+    const HDR_ID: &str = "0193a100-1111-7000-8000-000000000101";
+    const DLG_ID: &str = "0193a100-1111-7000-8000-000000000102";
+    const QUEST_ID: &str = "0193a100-1111-7000-8000-000000000103";
+    const TILESET_ID: &str = "0193a100-1111-7000-8000-000000000104";
+    const ALBEDO_ID: &str = "0193a100-1111-7000-8000-000000000105";
+    const NORMAL_ID: &str = "0193a100-1111-7000-8000-000000000106";
+    const SPEC_ID: &str = "0193a100-1111-7000-8000-000000000107";
+    const MASK_ID: &str = "0193a100-1111-7000-8000-000000000108";
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let assets = project.join("assets");
+    fs::create_dir(&assets).unwrap();
+
+    // Minimal valid 2x1 Radiance RGBE .hdr with radiance > 1.0 (R=8.0, G=4.0, B=2.0).
+    // RGBE: mantissa = val / 2^(e-128) * 256 -> for e=132 (2^4=16): R=128, G=64, B=32, E=132.
+    let mut hdr_bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n".to_vec();
+    hdr_bytes.extend_from_slice(&[128, 64, 32, 132, 128, 128, 128, 128]);
+    fs::write(assets.join("sky.hdr"), &hdr_bytes).unwrap();
+    fs::write(
+        assets.join("sky.hdr.meta"),
+        format!(r#"AssetMeta(id: "{HDR_ID}", importer: "nara.hdr-image", settings: ())"#),
+    )
+    .unwrap();
+
+    let dlg_ron = r#"(
+    version: 1,
+    graph_id: "cook.intro",
+    entry_node: "start",
+    nodes: [
+        (id: "start", kind: Line(speaker_key: None, text_key: "dlg.hello", args: [], plural_count: None, next: "done")),
+        (id: "done", kind: End),
+    ],
+)"#;
+    fs::write(assets.join("intro.dialogue.ron"), dlg_ron).unwrap();
+    fs::write(
+        assets.join("intro.dialogue.ron.meta"),
+        format!(r#"AssetMeta(id: "{DLG_ID}", importer: "nara.dialogue", settings: ())"#),
+    )
+    .unwrap();
+
+    let quest_ron = r#"(
+    version: 1,
+    catalog_id: "cook.quests",
+    quests: [
+        (
+            quest_id: "q.escape",
+            title_key: "quest.escape.title",
+            description_key: "quest.escape.desc",
+            stages: [
+                (
+                    stage_id: "s1",
+                    title_key: "quest.escape.s1",
+                    objectives: [
+                        (objective_id: "o1", description_key: "quest.escape.o1", target_count: 1),
+                    ],
+                ),
+            ],
+        ),
+    ],
+)"#;
+    fs::write(assets.join("main.quest.ron"), quest_ron).unwrap();
+    fs::write(
+        assets.join("main.quest.ron.meta"),
+        format!(r#"AssetMeta(id: "{QUEST_ID}", importer: "nara.quest", settings: ())"#),
+    )
+    .unwrap();
+
+    let png_4x4 = encode_rgba8_png(4, 4, &[128, 128, 255, 255].repeat(16)).unwrap();
+    let png_8x8 = encode_rgba8_png(8, 8, &[128, 128, 255, 255].repeat(64)).unwrap();
+    for (file, id, srgb) in [
+        ("tiles.png", ALBEDO_ID, true),
+        ("tiles_n.png", NORMAL_ID, false),
+        ("tiles_s.png", SPEC_ID, false),
+        ("tiles_m.png", MASK_ID, false),
+    ] {
+        fs::write(assets.join(file), &png_4x4).unwrap();
+        fs::write(
+            assets.join(format!("{file}.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "nara.image", settings: (srgb: {srgb}))"#),
+        )
+        .unwrap();
+    }
+    let tileset_ron = format!(
+        r#"TileSet(
+    image: "{ALBEDO_ID}",
+    maps: (
+        normal_map: Some("{NORMAL_ID}"),
+        specular_roughness_map: Some("{SPEC_ID}"),
+        mask_map: Some("{MASK_ID}"),
+    ),
+    layout: (tile_size: (4.0, 4.0), columns: 1, rows: 1),
+    tiles: [()],
+)"#
+    );
+    fs::write(assets.join("ground.tileset.ron"), tileset_ron).unwrap();
+    fs::write(
+        assets.join("ground.tileset.ron.meta"),
+        format!(r#"AssetMeta(id: "{TILESET_ID}", importer: "nara.tileset", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = 'Wave107'\nversion = '0.1.0'\n[delivery]\nassets = ['{HDR_ID}', '{DLG_ID}', '{QUEST_ID}', '{TILESET_ID}']\n"
+        ),
+    )
+    .unwrap();
+
+    let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    let cooked_hdr = ImageAsset::from_cooked(
+        &archive
+            .read_kind(HDR_ID.parse().unwrap(), NpakEntryKind::Image)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cooked_hdr.format(), ImageFormat::Rgba16Float);
+    assert_eq!(cooked_hdr.color_space(), ImageColorSpace::Linear);
+
+    let cooked_dlg = DialogueGraphAsset::from_cooked(
+        &archive
+            .read_kind(DLG_ID.parse().unwrap(), NpakEntryKind::Dialogue)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cooked_dlg.graph_id(), "cook.intro");
+
+    let cooked_quest = QuestCatalogAsset::from_cooked(
+        &archive
+            .read_kind(QUEST_ID.parse().unwrap(), NpakEntryKind::Quest)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cooked_quest.catalog_id(), "cook.quests");
+
+    let cooked_ts = TileSetAsset::from_cooked(
+        &archive
+            .read_kind(TILESET_ID.parse().unwrap(), NpakEntryKind::TileSet)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cooked_ts.maps.normal_map, Some(NORMAL_ID.parse().unwrap()));
+    assert_eq!(
+        cooked_ts.maps.specular_roughness_map,
+        Some(SPEC_ID.parse().unwrap())
+    );
+    assert_eq!(cooked_ts.maps.mask_map, Some(MASK_ID.parse().unwrap()));
+    assert!(archive.entry(NORMAL_ID.parse().unwrap()).is_some());
+    assert!(archive.entry(SPEC_ID.parse().unwrap()).is_some());
+    assert!(archive.entry(MASK_ID.parse().unwrap()).is_some());
+    drop(archive);
+
+    // Reject sRGB companion normal map.
+    fs::write(
+        assets.join("tiles_n.png.meta"),
+        format!(r#"AssetMeta(id: "{NORMAL_ID}", importer: "nara.image", settings: (srgb: true))"#),
+    )
+    .unwrap();
+    let srgb_err = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+    assert!(
+        srgb_err.to_string().contains("Linear"),
+        "expected Linear color space diagnostic, got: {srgb_err}"
+    );
+
+    // Restore Linear and reject mismatched companion map extent.
+    fs::write(
+        assets.join("tiles_n.png.meta"),
+        format!(r#"AssetMeta(id: "{NORMAL_ID}", importer: "nara.image", settings: (srgb: false))"#),
+    )
+    .unwrap();
+    fs::write(assets.join("tiles_n.png"), &png_8x8).unwrap();
+    let extent_err = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+    assert!(
+        extent_err
+            .to_string()
+            .contains("does not match albedo extent"),
+        "expected extent mismatch diagnostic, got: {extent_err}"
+    );
 }

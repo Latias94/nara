@@ -20,10 +20,10 @@ separate authoring dependencies and a single WGPU identity per host for shared t
 | `fret` | Pin every `fret-*` package, including hostless `fret-base` and native `fret-host`, to `b1dae56a2f3bf29d32cec32c92f093e860487ab5` from `https://github.com/fret-ui/fret` across the active lockfiles. |
 
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
-crates own game services. `nara_scene_data` owns scene authoring documents, built-in component
-schemas, and spatial propagation. `nara_content` owns localization and typed game tables, and
-`nara_save` owns NSAV v1 checkpoints. Both are independent of `nara_scene` and exposed through
-`nara::content` and `nara::save`. `nara_render_data` owns GPU- and window-free shared/2D rendering components, cameras, and base
+crates own game services. `nara_scene_data` owns scene authoring documents, built-in component schemas, and spatial propagation.
+`nara_content` owns localization and typed tables, `nara_save` owns NSAV v1 checkpoints, and opt-in
+`nara_narrative` owns pure-data dialogue/quest graphs; all three stay independent of `nara_scene`.
+`nara_render_data` owns GPU- and window-free shared/2D rendering components, cameras, and base
 atmosphere; `nara_render_data_3d` splits out 3D-only authoring components and schemas. Both use
 window-free `nara_render_frame` (`camera-bridge`/`camera-data`) and depend inward on scene services. The native shell connects the UI-framework-independent
 `nara_editor_core` to those services. `nara_animation` owns skeletal poses, retargeting, and skin
@@ -60,7 +60,7 @@ capture to the version-matched `nara-shot` executable. See [the workspace map](.
 | `full-3d` | 3D plus the same presentation, delivery, and save services, `world-3d` (`nara_world_3d`), and cooked 3D navigation. |
 
 Keep every `nara_editor*` crate, project tooling, `dockspace`, `fret-host`, `fret-ui-assets`, `bevy_reflect`, model
-parsers, authoring codecs and watchers, `nara_dev_protocol`, and `tempfile` outside all shipping profiles.
+parsers, authoring codecs (`image`/`zune-jpeg`/`image-webp`/`exr`), watchers, `nara_dev_protocol`, and `tempfile` outside all shipping profiles.
 Reference-game lockfiles exclude editor crates. Open-GPUI, `gpui`, and `dear-imgui` are retired.
 Fret's runtime PNG decoder is limited to bitmap font rasterization through `fret-render`.
 `full-2d`, `full-3d`, `nara_ui/runtime`, and both reference-game shipping `desktop` profiles

@@ -22,7 +22,7 @@ use crate::spatial_migration::{has_retired_timeline_tracks, is_retired_track};
 
 use super::{
     Cooker, DeliveryError,
-    links::ProductLinks,
+    links::{ProductLinks, TileSurfaceMapCheck, TileSurfaceMapRole},
     pack::Payload,
     scene::{link_registry, record_component_links},
     source::Source,
@@ -101,7 +101,9 @@ impl Cooker {
             }
             NpakEntryKind::Image => {
                 let image = ImageAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
-                links.image_extents.insert(reference, image.extent());
+                let extent = image.extent();
+                let mut final_format = image.format();
+                let color_space = image.color_space();
                 if let Some(profile) = self
                     .export_profile
                     .as_ref()
@@ -116,13 +118,17 @@ impl Cooker {
                                 image.format()
                             )));
                         }
-                        bytes = image
-                            .compress(format)
-                            .map_err(|error| asset.error(error))?
+                        let encoded = image.compress(format).map_err(|error| asset.error(error))?;
+                        final_format = encoded.format();
+                        bytes = encoded
                             .encode_cooked()
                             .map_err(|error| asset.error(error))?;
                     }
                 }
+                links.image_extents.insert(reference, extent);
+                links
+                    .image_meta
+                    .insert(reference, (final_format, color_space));
             }
             #[cfg(feature = "2d")]
             NpakEntryKind::Shader2d => {
@@ -224,7 +230,26 @@ impl Cooker {
                 let tileset =
                     TileSetAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 let image = AssetProductRef::primary(tileset.image);
-                linked.push((image, NpakEntryKind::Image));
+                for dep in tileset.image_dependencies() {
+                    linked.push((AssetProductRef::primary(dep), NpakEntryKind::Image));
+                }
+                for (map_id, role) in [
+                    (tileset.maps.normal_map, TileSurfaceMapRole::Normal),
+                    (
+                        tileset.maps.specular_roughness_map,
+                        TileSurfaceMapRole::SpecularRoughness,
+                    ),
+                    (tileset.maps.mask_map, TileSurfaceMapRole::Mask),
+                ] {
+                    if let Some(map_id) = map_id {
+                        links.tile_surface_maps.push(TileSurfaceMapCheck {
+                            owner: reference,
+                            albedo: image,
+                            map: AssetProductRef::primary(map_id),
+                            role,
+                        });
+                    }
+                }
                 #[cfg(feature = "2d")]
                 if matches!(
                     asset.meta.importer(),

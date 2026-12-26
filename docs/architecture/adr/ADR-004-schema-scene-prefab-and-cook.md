@@ -66,10 +66,10 @@ See the [wire format index](../wire-formats.md) for section IDs, limits and comp
 
 `NpakEntryKind::Custom(u64)` reserves bit 63 for extensions. Derive the tag from the first eight
 BLAKE3 bytes of a portable dot-separated name, read little-endian, with bit 63 set. Built-in tags
-`1..=29` are deliverable (`Raw` tag `5` enforces general archive bounds; typed tags run
-format-specific validators), and decoders reject `0` and `30..(1 << 63)`. Tags
-`20..=28` identify `NPRF`, `NAGR`, `Shader3d`, `NLOC`, `NTBL`, `NTML`, `NMS2`, `NAMX`,
-and the `NTER` heightfield, respectively. `ProductCompression` carries the feature-independent
+`1..=34` are deliverable (`Raw` tag `5` enforces general archive bounds; typed tags run
+format-specific validators), and decoders reject `0` and `35..(1 << 63)`. Tags `20..=34` identify
+`NPRF`, `NAGR`, `Shader3d`, `NLOC`, `NTBL`, `NTML`, `NMS2`, `NAMX`, `NTER`, `NavMesh2d`, `PCLIP`,
+`PDB0`, `NCHR`, `NDLG`, and `NQST`, respectively. `ProductCompression` carries the feature-independent
 import hint `Auto` (0), `None` (1), `Lz4` (2), or `Zstd` (3) through `NIC1` and Cook. Archive rows
 store the codec actually used.
 
@@ -79,7 +79,8 @@ store the codec actually used.
 | `NMDL` | Node UUIDs, exact product links, skin palette bindings, node morph weights, cameras, and punctual lights with node-local axes; node transforms enforce the same finite shear-free TRS validity at Cook/decode and runtime instantiation. |
 | `NMSH`, `NSKL` | Mesh and skeleton. Meshes store dense or sparse position, normal, and tangent deltas with default morph weights. |
 | `NMAT` | PBR and unlit shading, clearcoat, sheen, and each texture slot's effective UV set and affine transform. |
-| `NIMG`, `NTLS` | Image and tileset. Images carry explicit mip counts and tightly packed levels. Tilesets and 3D materials preserve mip selection and the 1× to 16× sampler anisotropy limit. |
+| `NIMG`, `NTLS` | Image (`Rgba8`/BC/ETC2/ASTC + linear `Rgba16Float` tag 15) and tileset (optional companion normal/specular/mask maps via header byte 11 bit 7). Preserves mip counts and `1×..=16×` anisotropy. |
+| `NDLG`, `NQST` | Pure-data dialogue graphs (`Dialogue`, tag 33) and quest catalogs (`Quest`, tag 34) with deterministic bounded stepping, `NSAV`-compatible snapshots, and rollback-safe runtime state. |
 | `NPAN`, `NSAN`, `NAUD` | Property animation, sprite animation, and cooked audio. |
 | `NNAV` | Bakes `.nav2d.ron` to XY vertices and `.nav3d.ron` to XYZ vertices with indexed triangles and shared-edge walkable portals. NPAK v1 uses `NavMesh2d` (tag 29) and `NavMesh3d` (tag 19). |
 | `NUID`, `NUIA` | The cooked UI document (`NUID`) and cooked UI atlas (`NUIA`) carry typed resource links. |

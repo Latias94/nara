@@ -30,6 +30,7 @@ impl Cooker {
         if !matches!(
             importer,
             nara_asset::IMAGE_IMPORTER
+                | nara_asset::HDR_IMAGE_IMPORTER
                 | nara_asset::AUDIO_IMPORTER
                 | nara_asset::FONT_IMPORTER
                 | RAW_IMPORTER
@@ -53,6 +54,9 @@ impl Cooker {
         if importer == nara_asset::IMAGE_IMPORTER {
             nara_asset::image::ImageImportSettings::from_meta(source.meta)
                 .map_err(|error| source.error(error))?;
+        } else if importer == nara_asset::HDR_IMAGE_IMPORTER {
+            nara_asset::image::HdrImageImportSettings::from_meta(source.meta)
+                .map_err(|error| source.error(error))?;
         }
         let file = self.open_source(source)?;
         let limit = adapter.source_limit();
@@ -67,7 +71,9 @@ impl Cooker {
         Ok(Some(match importer {
             RAW_IMPORTER => (NpakEntryKind::Raw, len as usize),
             nara_asset::FONT_IMPORTER => (NpakEntryKind::Font, len as usize),
-            nara_asset::IMAGE_IMPORTER => (NpakEntryKind::Image, 0),
+            nara_asset::IMAGE_IMPORTER | nara_asset::HDR_IMAGE_IMPORTER => {
+                (NpakEntryKind::Image, 0)
+            }
             nara_asset::AUDIO_IMPORTER => (NpakEntryKind::Audio, 0),
             _ => unreachable!(),
         }))

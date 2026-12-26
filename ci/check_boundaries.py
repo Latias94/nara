@@ -48,7 +48,7 @@ SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{ATLAS_TOOLS}|{FRET_SOUR
 ASSET_CRATES = ("nara_asset", "nara_asset_core", "nara_asset_npak", "nara_asset_formats", "nara_asset_authoring")
 ASSET_CLASSIFICATION = Path("crates/nara_asset_core/src/classification.rs")
 SHIPPING_ASSET_BANS = re.compile(
-    rf"{SHIPPING_BANS.pattern}|^(?:nara_asset_authoring|notify|png|ron|image|block_compression|serde_json|rayon|rayon-core)$"
+    rf"{SHIPPING_BANS.pattern}|^(?:nara_asset_authoring|notify|png|ron|image|zune-jpeg|image-webp|exr|block_compression|serde_json|rayon|rayon-core)$"
 )
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
 STOCK_WASM_SHADER_COMPILERS = re.compile(rf"^(?:naga|nara_shader_build)$|{RUNTIME_WESL.pattern}")
@@ -668,10 +668,10 @@ def check_asset_watch_boundaries():
     for package, feature in (("nara_asset", "hot-reload"), ("nara", "asset-watch")):
         options = ("--no-default-features", "--features", feature)
         graph = resolved_features("-p", package, *options, edges="normal")
-        check_dependency_bans(package, graph, re.compile(r"^ron$"), options)
+        check_dependency_bans(package, graph, re.compile(r"^(?:ron|zune-jpeg|image-webp|exr)$"), options)
         for owner, forbidden in (
-            ("nara_asset_formats", {"authoring", "project-import"}),
-            ("nara_asset_authoring", {"authoring", "cook", "heightfield-import"}),
+            ("nara_asset_formats", {"authoring", "project-import", "image-import-raster", "hdr-import"}),
+            ("nara_asset_authoring", {"authoring", "cook", "heightfield-import", "image-import-raster", "hdr-import"}),
         ):
             leaked = graph.get(owner, set()) & forbidden
             if leaked:
@@ -679,6 +679,34 @@ def check_asset_watch_boundaries():
         missing = sorted({"notify", "image"} - graph.keys())
         if missing:
             raise SystemExit(f"{package}/{feature} is missing required packages: {', '.join(missing)}")
+
+
+def check_narrative_boundaries():
+    check_dependencies(
+        "nara_narrative",
+        re.compile(r"^(?:wgpu(?:-.*)?|winit|nara_scene(?:_data)?|nara_ui|nara_audio|nara_physics(?:2d|3d)?|nara_render_.*)$"),
+        "--all-features",
+        "--target",
+        "all",
+    )
+    check_dependencies(
+        "nara_narrative",
+        re.compile(r"^(?:ron|serde_json|nara_asset_authoring)$"),
+        "--no-default-features",
+        "--features",
+        "runtime",
+        "--target",
+        "all",
+    )
+    for profile in SHIPPING_PROFILES:
+        check_dependencies(
+            "nara",
+            re.compile(r"^nara_narrative$"),
+            "--no-default-features",
+            "--features",
+            profile,
+            edges="normal",
+        )
 
 
 def check_reference_game_defaults(game, *target):
@@ -2133,6 +2161,7 @@ def main(argv=None):
     check_nextest_gpu_coverage()
     check_core_dependency_boundaries()
     check_asset_watch_boundaries()
+    check_narrative_boundaries()
     check_network_boundaries()
     check_tooling_boundaries()
     check_dev_session_profiles()

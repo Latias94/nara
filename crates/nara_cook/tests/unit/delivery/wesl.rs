@@ -735,7 +735,7 @@ fn default_importers_leave_ktx2_open_for_custom_decoders_and_report_clear_unsupp
     assert!(
         error
             .to_string()
-            .contains("KTX2 image decoding is not supported by the built-in PNG importer"),
+            .contains("KTX2 image decoding is not supported by the built-in raster importer"),
         "{error}"
     );
 }

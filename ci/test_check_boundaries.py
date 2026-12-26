@@ -1760,11 +1760,24 @@ class ProfileFeatureTests(unittest.TestCase):
             with self.subTest(dimension=dimension):
                 self.assertTrue({"scene-cooked", "content"} <= set(features[dimension]))
                 self.assertIn(dimension, features[f"full-{dimension}"])
-                self.assertEqual(set(features[f"dev-{dimension}"]), {
-                    f"full-{dimension}", f"nav-bake-{dimension}", "asset-image-import", "shader-wesl",
-                    "debug-hud", "ui-source", "texture-gen", "geometry-gen",
-                })
+                expected = {
+                    f"full-{dimension}", f"nav-bake-{dimension}", "asset-image-import",
+                    "asset-image-raster", "shader-wesl", "debug-hud", "ui-source",
+                    "texture-gen", "geometry-gen",
+                }
+                if dimension == "3d":
+                    expected.add("asset-hdr-import")
+                self.assertEqual(set(features[f"dev-{dimension}"]), expected)
         check_boundaries.check_shipping_profile_features(features)
+
+    def test_shipping_asset_bans_block_raster_and_hdr_authoring_decoders(self):
+        for crate in ("zune-jpeg", "image-webp", "exr"):
+            self.assertIsNotNone(check_boundaries.SHIPPING_ASSET_BANS.match(crate), crate)
+
+    def test_narrative_boundaries_check_isolation_and_shipping_opt_in(self):
+        with patch.object(check_boundaries, "packages", return_value={"nara_core", "nara_reflect"}) as graph:
+            check_boundaries.check_narrative_boundaries()
+        self.assertGreaterEqual(graph.call_count, 7)
 
     def test_reference_game_3d_defaults_to_desktop_only(self):
         with Path("reference-game-3d/Cargo.toml").open("rb") as manifest:

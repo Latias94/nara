@@ -25,9 +25,9 @@ nara_save.workspace = true
 
 [features]
 default = []
-serde = ["dep:serde", "nara_core/serde", "nara_reflect/serde"]
+serde = ["dep:serde", "nara_core/serde"]
 cooked = ["serde", "nara_reflect/postcard"]
-authoring = ["serde", "dep:ron", "nara_asset/authoring"]
+authoring = ["serde", "dep:ron", "nara_asset/authoring", "nara_reflect/serde"]
 cook = ["authoring", "cooked", "nara_asset/cooked-portable"]
 localization = ["dep:nara_content"]
 runtime = [

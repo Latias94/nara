@@ -11,7 +11,7 @@ use nara_asset::{
     ImporterRegistry, MATERIAL_2D_EXTENSIONS, MATERIAL_2D_IMPORTER, PROPERTY_ANIMATION_EXTENSIONS,
     PROPERTY_ANIMATION_IMPORTER, SPRITE_ANIMATION_EXTENSIONS, SPRITE_ANIMATION_IMPORTER,
     TILESET_EXTENSIONS, TILESET_IMPORTER,
-    cook::register_png_importer,
+    cook::{register_hdr_image_importer, register_image_importer},
     register_raw_importer,
     tilemap::{MAX_TILESET_SOURCE_BYTES, TileSetAsset},
 };
@@ -29,7 +29,8 @@ mod tabular;
 
 pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     let mut importers = ImporterRegistry::new();
-    register_png_importer(&mut importers)?;
+    register_image_importer(&mut importers)?;
+    register_hdr_image_importer(&mut importers)?;
     crate::import_2d::cook::register(&mut importers)?;
     register(
         &mut importers,
@@ -73,6 +74,8 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     nara_audio::register_audio_mix_importer(&mut importers)?;
     nara_content::loc::register_localization_importer(&mut importers)?;
     nara_content::table::register_data_table_importer(&mut importers)?;
+    nara_narrative::register_dialogue_importer(&mut importers)?;
+    nara_narrative::register_quest_importer(&mut importers)?;
     tabular::register(&mut importers)?;
     nara_animation::timeline::register_timeline_importer(&mut importers)?;
     nara_render_data::mesh2d::register_mesh2d_importer(&mut importers)?;
@@ -99,7 +102,11 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
             let tileset = TileSetAsset::from_ron(utf8(bytes)?).map_err(ImportError::adapter)?;
             Ok((
                 tileset.encode_cooked().map_err(ImportError::adapter)?,
-                vec![AssetProductRef::primary(tileset.image)],
+                tileset
+                    .image_dependencies()
+                    .into_iter()
+                    .map(AssetProductRef::primary)
+                    .collect(),
             ))
         },
     )?;

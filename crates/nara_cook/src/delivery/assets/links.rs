@@ -5,7 +5,7 @@ use nara_asset::{
     convex_hull::convex_collision_kind,
     cooked::NpakEntryKind,
     fret::FretAtlasPage,
-    image::ImageExtent,
+    image::{ImageColorSpace, ImageExtent, ImageFormat},
     model::{CharacterRigAsset, MeshAsset, MeshTopology, ModelAsset, SkeletonAsset},
     tilemap::TileSetAsset,
 };
@@ -43,6 +43,30 @@ pub(super) struct AudioStreamReference {
     pub(super) clip: AssetId,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TileSurfaceMapRole {
+    Normal,
+    SpecularRoughness,
+    Mask,
+}
+
+impl TileSurfaceMapRole {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal_map",
+            Self::SpecularRoughness => "specular_roughness_map",
+            Self::Mask => "mask_map",
+        }
+    }
+}
+
+pub(super) struct TileSurfaceMapCheck {
+    pub(super) owner: AssetProductRef,
+    pub(super) albedo: AssetProductRef,
+    pub(super) map: AssetProductRef,
+    pub(super) role: TileSurfaceMapRole,
+}
+
 #[derive(Default)]
 pub(super) struct ProductLinks {
     #[cfg(feature = "3d")]
@@ -57,6 +81,8 @@ pub(super) struct ProductLinks {
     pub(super) audio_products: BTreeMap<AssetProductRef, (AudioCodec, bool)>,
     pub(super) product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind, bool)>,
     pub(super) image_extents: BTreeMap<AssetProductRef, ImageExtent>,
+    pub(super) image_meta: BTreeMap<AssetProductRef, (ImageFormat, ImageColorSpace)>,
+    pub(super) tile_surface_maps: Vec<TileSurfaceMapCheck>,
     #[cfg(feature = "2d")]
     pub(super) tile_atlases: Vec<(AssetProductRef, AssetProductRef, ImageExtent)>,
     pub(super) fret_atlas_pages: Vec<(AssetProductRef, usize, FretAtlasPage)>,
@@ -336,6 +362,64 @@ impl ProductLinks {
                     cooker.asset(image.source_id())?.record.path(),
                     actual.width,
                     actual.height
+                )));
+            }
+        }
+        for check in self.tile_surface_maps {
+            check_stop(stop)?;
+            let albedo_extent = self
+                .image_extents
+                .get(&check.albedo)
+                .ok_or_else(|| cooker.missing_product(check.albedo, Some(check.owner)))?;
+            let map_extent = self
+                .image_extents
+                .get(&check.map)
+                .ok_or_else(|| cooker.missing_product(check.map, Some(check.owner)))?;
+            if map_extent != albedo_extent {
+                return Err(cooker.asset(check.owner.source_id())?.error(format!(
+                    "tileset {} '{}' has extent {}x{}, which does not match albedo extent {}x{}",
+                    check.role.label(),
+                    cooker.asset(check.map.source_id())?.record.path(),
+                    map_extent.width,
+                    map_extent.height,
+                    albedo_extent.width,
+                    albedo_extent.height
+                )));
+            }
+            let &(format, color_space) = self
+                .image_meta
+                .get(&check.map)
+                .ok_or_else(|| cooker.missing_product(check.map, Some(check.owner)))?;
+            if color_space != ImageColorSpace::Linear {
+                return Err(cooker.asset(check.owner.source_id())?.error(format!(
+                    "tileset {} '{}' must use Linear color space, found {color_space:?}",
+                    check.role.label(),
+                    cooker.asset(check.map.source_id())?.record.path(),
+                )));
+            }
+            if format.is_hdr() {
+                return Err(cooker.asset(check.owner.source_id())?.error(format!(
+                    "tileset {} '{}' uses HDR format {format:?}, which is unsupported for 2D lighting maps",
+                    check.role.label(),
+                    cooker.asset(check.map.source_id())?.record.path(),
+                )));
+            }
+            let valid_channels = match check.role {
+                TileSurfaceMapRole::Normal => !matches!(format, ImageFormat::Bc4),
+                TileSurfaceMapRole::SpecularRoughness => !matches!(
+                    format,
+                    ImageFormat::Bc4
+                        | ImageFormat::Bc5
+                        | ImageFormat::Etc2Rgb8Unorm
+                        | ImageFormat::Etc2Rgb8UnormSrgb
+                ),
+                TileSurfaceMapRole::Mask => !matches!(format, ImageFormat::Bc4 | ImageFormat::Bc5),
+            };
+            if !valid_channels {
+                return Err(cooker.asset(check.owner.source_id())?.error(format!(
+                    "tileset {} '{}' uses {format:?}, which lacks required channels",
+                    check.role.label(),
+                    cooker.asset(check.map.source_id())?.record.path(),
                 )));
             }
         }

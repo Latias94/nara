@@ -44,16 +44,16 @@ pub(super) fn admit(
     }
     if !images.is_empty() {
         // An existing source can acquire a new, as yet unindexed companion on edit.
-        let existing = scan
-            .database
-            .records()
-            .filter_map(|record| Some((record.path(), Format::for_id(record.meta()?.importer())?)));
+        let existing = scan.database.records().filter_map(|record| {
+            let meta = record.meta()?;
+            Some((record.path(), Format::for_id(meta.importer())?, Some(meta)))
+        });
         let new = pending
             .iter()
-            .filter_map(|(path, id)| Some((path, Format::for_id(id)?)));
+            .filter_map(|(path, id)| Some((path, Format::for_id(id)?, None)));
         let scope = AssetPathScope::under(session.asset_root().clone());
         let mut referenced = BTreeSet::new();
-        for (path, format) in existing.chain(new) {
+        for (path, format, meta) in existing.chain(new) {
             let Some(entry) = scope.relative_path(path) else {
                 continue;
             };
@@ -61,16 +61,20 @@ pub(super) fn admit(
                 let (parent, name) = location(session, path)?;
                 let mut file = parent.open_file(name)?;
                 let bytes = read_bounded(&mut file, format.source_limit())?;
-                format.companion(&bytes, entry).map_err(io::Error::other)
+                format
+                    .companion_paths(&bytes, entry, meta)
+                    .map_err(io::Error::other)
             };
-            let relative = read().map_err(|source| AssetScanError::Io {
+            let relatives = read().map_err(|source| AssetScanError::Io {
                 operation: "read 2D image reference in",
                 path: path.as_str().into(),
                 source,
             })?;
-            let image = session.asset_root().joined(&relative);
-            if images.contains(&image) {
-                referenced.insert(image);
+            for relative in relatives {
+                let image = session.asset_root().joined(&relative);
+                if images.contains(&image) {
+                    referenced.insert(image);
+                }
             }
         }
         pending.extend(referenced.into_iter().map(|path| (path, IMAGE_IMPORTER)));

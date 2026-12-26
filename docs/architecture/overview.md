@@ -114,7 +114,7 @@ exclude `nara_asset_authoring`.
 Cook reads authoring files and product dependencies through the canonical `nara_asset_core` suffix
 table, reuses verified import bundles from the project-local `NIC1` cache
 (`nara.import-cache.codec.v1` / `nara.cooked-products.v1`), and writes cooked payloads into NPAK
-v1. Built-in `NpakEntryKind` tags `1..=29` are deliverable (`Raw` tag `5` is checked against
+v1. Built-in `NpakEntryKind` tags `1..=34` are deliverable (`Raw` tag `5` is checked against
 archive size bounds; typed tags carry format-specific delivery validators). The cooked UI
 document (`NUID`) and cooked UI atlas (`NUIA`) carry typed resource links. The runtime loads the
 same cooked product interfaces from archives and from development mounts.

@@ -3,11 +3,9 @@
 #[cfg(all(doc, feature = "full-2d"))]
 #[doc = include_str!("../docs/guides/first-2d-game.md")]
 mod first_2d_game_guide {}
-
 #[cfg(all(doc, feature = "full-3d"))]
 #[doc = include_str!("../docs/guides/first-3d-game.md")]
 mod first_3d_game_guide {}
-
 #[cfg(all(doc, feature = "render-3d", feature = "shader-wesl"))]
 #[doc = include_str!("../docs/guides/shaders-and-rendering.md")]
 mod shaders_and_rendering_guide {}
@@ -54,6 +52,8 @@ pub use nara_content as content;
 pub use nara_gi_3d as gi3d;
 #[cfg(feature = "runtime-input")]
 pub use nara_input as input;
+#[cfg(feature = "narrative")]
+pub use nara_narrative as narrative;
 /// Cooked navigation, steering, and optional mesh baking.
 #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
 pub mod nav {
@@ -323,6 +323,8 @@ pub mod prelude {
     pub use nara_input::replay::{
         FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog,
     };
+    #[cfg(feature = "narrative")]
+    pub use nara_narrative::prelude::*;
     #[cfg(feature = "net-rollback")]
     pub use nara_net::prelude::*;
     #[cfg(feature = "physics-2d")]
