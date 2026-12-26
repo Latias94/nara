@@ -1,34 +1,45 @@
-use nara_render_core::gpu::GpuAllocationId;
-use std::sync::Weak;
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, Weak},
+};
 
-use crate::shader::builtin::{FOLIAGE_3D, FOLIAGE_CULL_3D};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
+use nara_ecs::Entity;
 use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{
     RenderViewId,
-    gpu::{GpuContext, WgpuRenderError},
+    gpu::{GpuAllocationId, GpuContext, WgpuRenderError},
 };
+use nara_render_data_3d::{TerrainMaterialSet3d, TerrainMaterialSplat3d};
 
 use crate::{
     Heightfield3dAsset,
     clipmap::{MAX_RINGS, ring_transforms},
-    foliage::{BLADE_SIZE, CULL_LANES, FoliageLimits, GROUP_SCAN_SIZE, effective_spacing},
+    foliage::{
+        BLADE_SIZE, CULL_LANES, FoliageLimits, GROUP_SCAN_SIZE, effective_spacing,
+        foliage_envelope, species_kind_discriminant,
+    },
     gpu::{
         Surface, ViewUniform, buffer_layout, finite, immutable_buffer, padded_mat3, rgb,
         sampler_entry, sampler_layout, texture_entry, texture_layout,
     },
     heightfield::SharedHeightfieldBuffers,
     interactors::interactor_buffer,
+    shader::builtin::{
+        FOLIAGE_3D, FOLIAGE_CULL_3D, FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE,
+        FOLIAGE_CULL_3D_CS_MAIN_WORKGROUP_SIZE, FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE, dispatch,
+    },
 };
 
-use super::{FoliageField3d, TerrainClipmap};
-
-use crate::shader::builtin::{
-    FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE, FOLIAGE_CULL_3D_CS_MAIN_WORKGROUP_SIZE,
-    FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE, dispatch,
+#[cfg(test)]
+use super::trail::trail_compute_layout_entries;
+use super::{
+    FoliageField3d, TerrainClipmap, TerrainMaterialInfo,
+    trail::{TrailSampleBinding, trail_clamp_sampler, trail_motion_layout_entries},
 };
+
 const _: () = assert!(
     FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE[0] == FOLIAGE_CULL_3D_CS_MAIN_WORKGROUP_SIZE[0]
 );
@@ -77,6 +88,15 @@ pub(super) struct FoliageUniform {
     blade: [f32; 4],
     wind: [f32; 4],
     globals: nara_render_data::GlobalShaderParams,
+    clump_params: [f32; 4],
+    clump_origin: [f32; 4],
+    clump_cell_origin: [u32; 4],
+    trail_params: [f32; 4],
+    terrain_slope: [f32; 4],
+    terrain_material_grid: [u32; 4],
+    terrain_layer_colors: [[f32; 4]; TerrainMaterialSet3d::MAX_LAYERS],
+    species_params: [[f32; 4]; 5],
+    species_colors: [[f32; 4]; 5],
     controls: BladeControls,
     phases: [f32; 4],
     colors: [[f32; 4]; 4],
@@ -114,6 +134,41 @@ const _: () = {
     assert!(size_of::<FoliageUniform>().is_multiple_of(16));
 };
 
+fn build_species_tables(settings: &crate::FoliageSettings3d) -> ([[f32; 4]; 5], [[f32; 4]; 5]) {
+    let slots = settings.species_mix.as_array();
+    let weights: [f32; 5] = slots.map(|slot| finite(slot.weight, 0.0).max(0.0));
+    let total: f32 = weights.iter().sum();
+    if total <= 0.0 {
+        let mut params = [[1.0, 1.0, 1.0, 0.0]; 5];
+        let mut colors = [[1.0, 1.0, 1.0, 0.0]; 5];
+        params[0] = [1.0, 1.0, 1.0, 0.0];
+        colors[0] = [1.0, 1.0, 1.0, 1.0];
+        return (params, colors);
+    }
+    let last_active = weights.iter().rposition(|&w| w > 0.0).unwrap_or(0);
+    let mut running = 0.0_f32;
+    let mut params = [[0.0; 4]; 5];
+    let mut colors = [[0.0; 4]; 5];
+    for i in 0..5 {
+        let slot = slots[i];
+        let w = weights[i];
+        running += w;
+        let cdf = if i == last_active {
+            1.0
+        } else {
+            (running / total).clamp(0.0, 1.0)
+        };
+        params[i] = [
+            cdf,
+            finite(slot.height_scale, 1.0).clamp(0.1, 4.0),
+            finite(slot.width_scale, 1.0).clamp(0.1, 4.0),
+            species_kind_discriminant(slot.kind) as f32,
+        ];
+        colors[i] = rgb(slot.accent_color).extend(w).to_array();
+    }
+    (params, colors)
+}
+
 impl FoliageUniform {
     pub(super) fn new(
         surface: &Surface<FoliageField3d>,
@@ -121,10 +176,11 @@ impl FoliageUniform {
         view: &RenderFeature3dView<'_>,
         distance: f32,
         elapsed: f64,
-        (limits, wind_field, light_mask): (
+        (limits, wind_field, light_mask, trail_binding): (
             FoliageLimits,
             &nara_render_3d::WindField3d,
             Option<nara_render_3d::ProjectedLightMask>,
+            &TrailSampleBinding,
         ),
     ) -> Option<Self> {
         let field = &surface.component;
@@ -248,6 +304,67 @@ impl FoliageUniform {
                     ring_transforms(terrain, surface.local_eye(camera), clipmap.rings),
                 )
             });
+
+        // Floating-origin-safe Voronoi clump lattice coordinates computed in f64 from world cell origins.
+        let clump_scale = finite(field.settings.clump_scale, 0.0).max(0.0);
+        let clump_strength = finite(field.settings.clump_strength, 0.0).clamp(0.0, 1.0);
+        let clump_coherence = finite(field.settings.clump_lean_coherence, 0.55).clamp(0.0, 1.0);
+        let (clump_step, clump_origin_frac, clump_cell_xy) =
+            if clump_scale > 0.0 && clump_strength > 0.0 {
+                let scale = f64::from(clump_scale.max(0.1));
+                let cx = (x.first as f64 * f64::from(spacing)) / scale;
+                let cz = (z.first as f64 * f64::from(spacing)) / scale;
+                let bx = cx.floor();
+                let bz = cz.floor();
+                (
+                    (f64::from(spacing) / scale) as f32,
+                    [(cx - bx) as f32, (cz - bz) as f32],
+                    [bx as i64 as u32, bz as i64 as u32],
+                )
+            } else {
+                (0.0, [0.0, 0.0], [0, 0])
+            };
+        let terrain_root_blend = finite(field.settings.terrain_root_blend, 0.0).clamp(0.0, 1.0);
+        let terrain_normal_blend =
+            finite(field.settings.terrain_normal_blend, 0.36).clamp(0.0, 1.0);
+        let envelope = foliage_envelope(&field.settings);
+        let (species_params, species_colors) = build_species_tables(&field.settings);
+
+        let (terrain_slope, terrain_material_grid, terrain_layer_colors) =
+            if let Some(clipmap) = clipmap {
+                let mat = &clipmap.material;
+                let grid = if let Some(splat) = &mat.material_splat {
+                    [splat.columns, splat.rows, mat.layer_count, 1]
+                } else {
+                    [
+                        clipmap.heightfield.columns() as u32,
+                        clipmap.heightfield.rows() as u32,
+                        mat.layer_count,
+                        0,
+                    ]
+                };
+                (mat.slope, grid, mat.layer_colors)
+            } else {
+                (
+                    [-1.0, 0.15, 0.45, 0.0],
+                    [0, 0, 0, 0],
+                    [[0.0; 4]; TerrainMaterialSet3d::MAX_LAYERS],
+                )
+            };
+
+        let trail_active =
+            field.settings.trail_enabled && trail_binding.active && trail_binding.extent_m > 0.0;
+        let trail_params = if trail_active {
+            [
+                (trail_binding.origin_world_xz[0] - world_camera.x) as f32,
+                (trail_binding.origin_world_xz[1] - world_camera.z) as f32,
+                1.0 / trail_binding.extent_m,
+                (world_camera.y - trail_binding.trail_ref_y) as f32,
+            ]
+        } else {
+            [0.0; 4]
+        };
+
         Some(Self {
             view: ViewUniform::new(view, view.raster_relative_world_to_clip, light_mask),
             grid_axes: padded_mat3(grid_axes),
@@ -305,6 +422,25 @@ impl FoliageUniform {
                 frequency,
             ],
             globals,
+            clump_params: [clump_scale, clump_strength, clump_coherence, clump_step],
+            clump_origin: [
+                clump_origin_frac[0],
+                clump_origin_frac[1],
+                terrain_root_blend,
+                terrain_normal_blend,
+            ],
+            clump_cell_origin: [
+                clump_cell_xy[0],
+                clump_cell_xy[1],
+                u32::from(envelope.has_non_grass_species),
+                u32::from(trail_active),
+            ],
+            trail_params,
+            terrain_slope,
+            terrain_material_grid,
+            terrain_layer_colors,
+            species_params,
+            species_colors,
             controls: BladeControls::from(&field.settings),
             phases: [rolling, gust, pixel_x, pixel_y],
             colors: [
@@ -321,10 +457,65 @@ impl FoliageUniform {
         self.controls.interactor_count = count;
     }
 
+    pub(super) fn has_non_grass_species(&self) -> bool {
+        self.clump_cell_origin[2] != 0 && self.controls.pixel_card_mode == 0
+    }
+
     pub(super) fn interactor_margin(&self) -> f32 {
-        // Matches the blade reach used by the foliage cull shader.
-        let maximum_bend = (self.wind[2] + 0.31).max(0.97);
-        self.blade[2] * (1.0 + maximum_bend) + self.blade[0] * 1.27
+        // Matches the conservative blade reach including active species and macro-clump bounds.
+        let clump_active = self.clump_params[1] > 0.0 && self.clump_params[3] > 0.0;
+        let clump_height_mul = if clump_active {
+            (1.0 + 0.55 * self.clump_params[1]).min(1.55)
+        } else {
+            1.0
+        };
+        let clump_lean = if clump_active {
+            (0.55 * self.clump_params[1] * self.clump_params[2]).min(0.65)
+        } else {
+            0.0
+        };
+        let pixel_card = self.controls.pixel_card_mode != 0;
+        let mut max_h = 0.0_f32;
+        let mut max_w = 0.0_f32;
+        let mut max_bend_mul = 1.0_f32;
+        for i in 0..5 {
+            if self.species_colors[i][3] <= 0.0 {
+                continue;
+            }
+            let h_scale = self.species_params[i][1];
+            let w_scale = self.species_params[i][2];
+            let kind = (self.species_params[i][3] + 0.5) as u32;
+            let width_reach = if pixel_card {
+                1.8
+            } else {
+                match kind {
+                    1 | 2 => 2.3,
+                    3 => 2.5,
+                    4 => 1.7,
+                    _ => 1.0,
+                }
+            };
+            let bend_mul = if pixel_card {
+                1.0
+            } else {
+                match kind {
+                    2 => 1.25,
+                    3 => 1.35,
+                    _ => 1.0,
+                }
+            };
+            max_h = max_h.max(h_scale);
+            max_w = max_w.max(w_scale * width_reach);
+            max_bend_mul = max_bend_mul.max(bend_mul);
+        }
+        if max_h == 0.0 {
+            max_h = 1.0;
+            max_w = if pixel_card { 1.8 } else { 1.0 };
+        }
+        let height = self.blade[2] * max_h * clump_height_mul;
+        let width = self.blade[0] * max_w;
+        let maximum_bend = ((self.wind[2] + 0.31 + clump_lean) * max_bend_mul).max(0.97);
+        height * (1.0 + maximum_bend) + width * 1.27
     }
 
     fn workgroups(&self) -> u32 {
@@ -470,10 +661,23 @@ impl GridAxis {
 
 type HeightfieldKey = (usize, usize, u64);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerrainSplatKey {
+    Heightfield(HeightfieldKey),
+    Indexed(Entity, u64),
+}
+
 struct HeightfieldBuffers {
     source: Weak<Heightfield3dAsset>,
     heights: wgpu::Buffer,
     splats: wgpu::Buffer,
+}
+
+struct IndexedTerrainSplatBuffer {
+    source: Arc<TerrainMaterialSplat3d>,
+    revision: u64,
+    buffer: wgpu::Buffer,
+    last_used: u64,
 }
 
 struct Slot {
@@ -481,7 +685,8 @@ struct Slot {
     blades: wgpu::Buffer,
     indirect: wgpu::Buffer,
     render: wgpu::BindGroup,
-    cull: Option<([HeightfieldKey; 2], wgpu::BindGroup)>,
+    cull: Option<(([HeightfieldKey; 2], TerrainSplatKey), wgpu::BindGroup)>,
+    needs_coverage: bool,
     last_used: u64,
     lower_demand: Option<(u64, u32)>,
 }
@@ -520,6 +725,7 @@ impl Slot {
             indirect,
             render,
             cull: None,
+            needs_coverage: false,
             last_used: submission,
             lower_demand: None,
         })
@@ -576,7 +782,9 @@ struct CullScratch {
 
 struct MotionBindings {
     noise_residency: GpuAllocationId,
-    group: wgpu::BindGroup,
+    trail_generation: u64,
+    groups: [Option<wgpu::BindGroup>; 2],
+    active_parity: usize,
 }
 
 struct ViewMotion {
@@ -594,6 +802,7 @@ pub(super) struct FoliageGpu {
     render_layout: wgpu::BindGroupLayout,
     motion_layout: wgpu::BindGroupLayout,
     wind_sampler: wgpu::Sampler,
+    trail_sampler: wgpu::Sampler,
     // Shadow cascades share a buffer through ordered encoder copies. The camera retains its
     // rows separately because color reuses the depth prepass's blade data.
     motion: HashMap<(RenderViewId, bool), ViewMotion>,
@@ -601,18 +810,20 @@ pub(super) struct FoliageGpu {
     depth_layout: wgpu::PipelineLayout,
     pub(super) lighting: crate::gpu::WorldLighting,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    pipelines: HashMap<(Option<wgpu::TextureFormat>, u32, bool), wgpu::RenderPipeline>,
+    pipelines: HashMap<(Option<wgpu::TextureFormat>, u32, bool, bool), wgpu::RenderPipeline>,
     heightfield_buffers: SharedHeightfieldBuffers,
     fields: HashMap<HeightfieldKey, HeightfieldBuffers>,
+    indexed_splats: HashMap<Entity, IndexedTerrainSplatBuffer>,
+    next_splat_revision: u64,
     slots: Vec<Slot>,
     submission: u64,
 }
 
 struct FoliageLayoutEntries {
-    compute: [wgpu::BindGroupLayoutEntry; 5],
+    compute: [wgpu::BindGroupLayoutEntry; 6],
     scratch: [wgpu::BindGroupLayoutEntry; 1],
     render: [wgpu::BindGroupLayoutEntry; 2],
-    motion: [wgpu::BindGroupLayoutEntry; 3],
+    motion: [wgpu::BindGroupLayoutEntry; 5],
 }
 
 fn layout_entries() -> FoliageLayoutEntries {
@@ -620,7 +831,8 @@ fn layout_entries() -> FoliageLayoutEntries {
     let read = Storage { read_only: true };
     let write = Storage { read_only: false };
     let vertex = wgpu::ShaderStages::VERTEX;
-    let compute_buffers = [Uniform, read, read, write, write];
+    let compute_buffers = [Uniform, read, read, write, write, read];
+    let [trail_tex, trail_samp] = trail_motion_layout_entries();
     FoliageLayoutEntries {
         compute: std::array::from_fn(|binding| wgpu::BindGroupLayoutEntry {
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -649,6 +861,8 @@ fn layout_entries() -> FoliageLayoutEntries {
                 visibility: vertex,
                 ..buffer_layout(2, read)
             },
+            trail_tex,
+            trail_samp,
         ],
     }
 }
@@ -661,6 +875,8 @@ fn webgpu_core_foliage_layouts() {
         "Foliage cull",
         &[&entries.compute, &entries.scratch],
     );
+    let trail_entries = trail_compute_layout_entries();
+    nara_render_3d::assert_webgpu_core_layout("Foliage trail", &[&trail_entries]);
     nara_render_3d::assert_webgpu_core_layout(
         "Foliage draw and motion",
         &[
@@ -670,6 +886,98 @@ fn webgpu_core_foliage_layouts() {
             &nara_render_3d::scene_lighting_layout_entries(),
         ],
     );
+    nara_render_3d::assert_webgpu_core_layout(
+        "Foliage depth and shadow coverage",
+        &[&entries.render, &entries.motion],
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn repacked_blade_matches_48_byte_stride_and_exact_field_offsets() {
+    use crate::shader::builtin::FOLIAGE_TRAIL_3D;
+
+    for (name, source, binding) in [
+        ("FOLIAGE_3D", FOLIAGE_3D(), 1u32),
+        ("FOLIAGE_CULL_3D", FOLIAGE_CULL_3D(), 3u32),
+    ] {
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let (_, var) = module
+            .global_variables
+            .iter()
+            .find(|(_, var)| var.binding == Some(naga::ResourceBinding { group: 0, binding }))
+            .unwrap();
+        let naga::TypeInner::Array { base, stride, .. } = module.types[var.ty].inner else {
+            panic!("{name}: expected Blade storage array");
+        };
+        assert_eq!(
+            u64::from(stride),
+            BLADE_SIZE,
+            "{name}: Blade stride must stay 48 bytes"
+        );
+        let naga::TypeInner::Struct { members, span } = &module.types[base].inner else {
+            panic!("{name}: expected Blade struct");
+        };
+        assert_eq!(
+            u64::from(*span),
+            BLADE_SIZE,
+            "{name}: Blade span must stay 48 bytes"
+        );
+        let offsets: Vec<(&str, u32)> = members
+            .iter()
+            .map(|m| (m.name.as_deref().unwrap_or(""), m.offset))
+            .collect();
+        assert_eq!(
+            offsets,
+            vec![
+                ("position_from_eye", 0),
+                ("height", 12),
+                ("facing_sin_cos", 16),
+                ("width", 24),
+                ("lean", 28),
+                ("packed_normal", 32),
+                ("packed_ground_species", 36),
+                ("packed_variation", 40),
+                ("clump_bend_xy", 44),
+            ],
+            "{name}: Blade field layout drifted"
+        );
+    }
+
+    // Verify FOLIAGE_TRAIL_3D uniform and interactor buffer layouts match Rust POD structs.
+    let trail_module = naga::front::wgsl::parse_str(FOLIAGE_TRAIL_3D()).unwrap();
+    let (_, trail_uniform) = trail_module
+        .global_variables
+        .iter()
+        .find(|(_, var)| {
+            var.binding
+                == Some(naga::ResourceBinding {
+                    group: 0,
+                    binding: 0,
+                })
+        })
+        .unwrap();
+    let naga::TypeInner::Struct { span, .. } = &trail_module.types[trail_uniform.ty].inner else {
+        panic!("expected TrailUniform struct");
+    };
+    assert_eq!(*span as usize, size_of::<super::trail::TrailUniform>());
+
+    let (_, trail_interactors) = trail_module
+        .global_variables
+        .iter()
+        .find(|(_, var)| {
+            var.binding
+                == Some(naga::ResourceBinding {
+                    group: 0,
+                    binding: 1,
+                })
+        })
+        .unwrap();
+    let naga::TypeInner::Array { stride, .. } = trail_module.types[trail_interactors.ty].inner
+    else {
+        panic!("expected TrailInteractor array");
+    };
+    assert_eq!(stride as usize, size_of::<super::trail::TrailInteractor>());
 }
 
 impl FoliageGpu {
@@ -721,6 +1029,7 @@ impl FoliageGpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let trail_sampler = trail_clamp_sampler(device);
         let lighting = crate::gpu::WorldLighting::with_directional_cookies(device);
         let depth_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_foliage3d_depth"),
@@ -739,11 +1048,14 @@ impl FoliageGpu {
             render_layout,
             motion_layout,
             wind_sampler,
+            trail_sampler,
             motion: HashMap::new(),
             pipeline_cache: pipeline_cache.cloned(),
             pipelines: HashMap::new(),
             heightfield_buffers,
             fields: HashMap::new(),
+            indexed_splats: HashMap::new(),
+            next_splat_revision: 1,
             slots: Vec::new(),
             submission: 0,
         }
@@ -755,6 +1067,7 @@ impl FoliageGpu {
         view: &RenderFeature3dView<'_>,
         shadow: bool,
         wind: &nara_render_3d::WindField3d,
+        trail: &TrailSampleBinding,
         upload: Option<(&wgpu::Buffer, Range<u64>)>,
     ) {
         let motion = self
@@ -775,14 +1088,27 @@ impl FoliageGpu {
                 range.end - range.start,
             );
         }
-        if motion.bindings.as_ref().is_some_and(|cached| {
-            cached.noise_residency.is_live() && cached.noise_residency == wind.noise_residency
-        }) {
-            return;
+        let parity = trail.slot_parity & 1;
+        let invalidated = motion.bindings.as_ref().is_none_or(|cached| {
+            !cached.noise_residency.is_live()
+                || cached.noise_residency != wind.noise_residency
+                || cached.trail_generation != trail.ring_generation
+        });
+        if invalidated {
+            motion.bindings = Some(MotionBindings {
+                noise_residency: wind.noise_residency,
+                trail_generation: trail.ring_generation,
+                groups: [None, None],
+                active_parity: parity,
+            });
         }
-        motion.bindings = Some(MotionBindings {
-            noise_residency: wind.noise_residency,
-            group: nara_render_core::gpu::GpuContext::create_bind_group(
+        let bindings = motion
+            .bindings
+            .as_mut()
+            .expect("motion bindings initialized");
+        bindings.active_parity = parity;
+        if bindings.groups[parity].is_none() {
+            bindings.groups[parity] = Some(nara_render_core::gpu::GpuContext::create_bind_group(
                 gpu.device(),
                 &wgpu::BindGroupDescriptor {
                     label: Some("nara_foliage3d_motion"),
@@ -794,10 +1120,12 @@ impl FoliageGpu {
                             binding: 2,
                             resource: motion.interactors.as_entire_binding(),
                         },
+                        texture_entry(3, &trail.view),
+                        sampler_entry(4, &self.trail_sampler),
                     ],
                 },
-            ),
-        });
+            ));
+        }
     }
 
     pub(super) fn blade_limit(device: &wgpu::Device) -> FoliageLimits {
@@ -808,6 +1136,8 @@ impl FoliageGpu {
         self.submission = self.submission.saturating_add(1);
         self.motion
             .retain(|_, motion| self.submission - motion.last_used <= RESIZE_DELAY);
+        self.indexed_splats
+            .retain(|_, splat| self.submission - splat.last_used <= RESIZE_DELAY);
         // Each submission uses a contiguous prefix, so only its idle suffix can expire.
         while self
             .slots
@@ -834,11 +1164,16 @@ impl FoliageGpu {
         self.fields
             .retain(|_, field| field.source.strong_count() > 0);
         for slot in &mut self.slots {
-            if slot
-                .cull
-                .as_ref()
-                .is_some_and(|(keys, _)| keys.iter().any(|key| !self.fields.contains_key(key)))
-            {
+            if slot.cull.as_ref().is_some_and(|((keys, splat_key), _)| {
+                keys.iter().any(|key| !self.fields.contains_key(key))
+                    || match *splat_key {
+                        TerrainSplatKey::Heightfield(key) => !self.fields.contains_key(&key),
+                        TerrainSplatKey::Indexed(entity, rev) => self
+                            .indexed_splats
+                            .get(&entity)
+                            .is_none_or(|cached| cached.revision != rev),
+                    }
+            }) {
                 slot.cull = None;
             }
         }
@@ -874,6 +1209,39 @@ impl FoliageGpu {
         Ok(key)
     }
 
+    fn cache_indexed_terrain_splat(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        entity: Entity,
+        splat: &Arc<TerrainMaterialSplat3d>,
+    ) -> Result<TerrainSplatKey, WgpuRenderError> {
+        if let Some(cached) = self.indexed_splats.get_mut(&entity) {
+            cached.last_used = self.submission;
+            if Arc::ptr_eq(&cached.source, splat) || *cached.source == **splat {
+                cached.source = Arc::clone(splat);
+                return Ok(TerrainSplatKey::Indexed(entity, cached.revision));
+            }
+        }
+        let buffer = immutable_buffer(
+            gpu,
+            "nara_foliage3d_terrain_material_splats",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(&splat.texels.0),
+        )?;
+        let revision = self.next_splat_revision;
+        self.next_splat_revision = self.next_splat_revision.saturating_add(1).max(1);
+        self.indexed_splats.insert(
+            entity,
+            IndexedTerrainSplatBuffer {
+                source: Arc::clone(splat),
+                revision,
+                buffer,
+                last_used: self.submission,
+            },
+        );
+        Ok(TerrainSplatKey::Indexed(entity, revision))
+    }
+
     // Depth and color share blade data. Only color sees the final cascade and lighting bindings.
     pub(super) fn refresh_view(
         &self,
@@ -900,11 +1268,14 @@ impl FoliageGpu {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_draw(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         index: usize,
         [heights, splats]: [&Arc<Heightfield3dAsset>; 2],
+        terrain_material: Option<&TerrainMaterialInfo>,
+        needs_coverage: bool,
         uniform: &FoliageUniform,
         (upload, offset): (&wgpu::Buffer, u64),
     ) -> Result<(), WgpuRenderError> {
@@ -915,6 +1286,14 @@ impl FoliageGpu {
         let height_key = self.cache_heightfield(gpu, heights)?;
         let splat_key = self.cache_heightfield(gpu, splats)?;
         let keys = [height_key, splat_key];
+        let terrain_splat_key = match terrain_material
+            .and_then(|mat| mat.material_splat.as_ref().map(|splat| (mat.entity, splat)))
+        {
+            Some((entity, splat)) => self.cache_indexed_terrain_splat(gpu, entity, splat)?,
+            None => TerrainSplatKey::Heightfield(height_key),
+        };
+        let cache_key = (keys, terrain_splat_key);
+
         let workgroups = uniform.workgroups();
         let side = Self::blade_limit(gpu.device()).square_side();
         let max_workgroups = (side * side).div_ceil(CULL_LANES);
@@ -951,6 +1330,7 @@ impl FoliageGpu {
             )?);
         }
         let slot = &mut self.slots[index];
+        slot.needs_coverage = needs_coverage;
         slot.resize_if_needed(gpu, &self.render_layout, capacity, self.submission);
         gpu.encoder().copy_buffer_to_buffer(
             upload,
@@ -962,13 +1342,17 @@ impl FoliageGpu {
         if slot
             .cull
             .as_ref()
-            .is_some_and(|(cached, _)| *cached != keys)
+            .is_some_and(|(cached, _)| *cached != cache_key)
         {
             slot.cull = None;
         }
+        let terrain_splat_buffer = match terrain_splat_key {
+            TerrainSplatKey::Heightfield(key) => &self.fields[&key].splats,
+            TerrainSplatKey::Indexed(entity, _) => &self.indexed_splats[&entity].buffer,
+        };
         let (_, bindings) = slot.cull.get_or_insert_with(|| {
             (
-                keys,
+                cache_key,
                 bind_buffers(
                     gpu.device(),
                     "nara_foliage3d_cull",
@@ -979,6 +1363,7 @@ impl FoliageGpu {
                         &self.fields[&splat_key].splats,
                         &slot.blades,
                         &slot.indirect,
+                        terrain_splat_buffer,
                     ],
                 ),
             )
@@ -1011,14 +1396,29 @@ impl FoliageGpu {
         Ok(())
     }
 
+    pub(super) fn slot_coverage_flags(&self, draws: Range<usize>) -> (bool, bool) {
+        let mut any_plain = false;
+        let mut any_coverage = false;
+        for slot in &self.slots[draws] {
+            if slot.needs_coverage {
+                any_coverage = true;
+            } else {
+                any_plain = true;
+            }
+        }
+        (any_plain, any_coverage)
+    }
+
     pub(super) fn pipeline(
         &mut self,
         device: &wgpu::Device,
         view: &RenderFeature3dView<'_>,
         scene_lighting: Option<&wgpu::BindGroupLayout>,
         shadow: bool,
+        coverage_discard: bool,
     ) -> wgpu::RenderPipeline {
         let format = scene_lighting.map(|_| view.color_format);
+        let depth_coverage = format.is_none() && coverage_discard;
         let layout = if let Some(scene_lighting) = scene_lighting {
             self.pipeline_layout.get_or_insert_with(|| {
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1036,17 +1436,38 @@ impl FoliageGpu {
             &self.depth_layout
         };
         self.pipelines
-            .entry((format, view.sample_count, shadow))
+            .entry((format, view.sample_count, shadow, depth_coverage))
             .or_insert_with(|| {
                 let targets = format.map(|format| wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 });
+                let fragment = if format.is_some() {
+                    Some(wgpu::FragmentState {
+                        module: &self.render_shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: std::slice::from_ref(&targets),
+                    })
+                } else if depth_coverage {
+                    Some(wgpu::FragmentState {
+                        module: &self.render_shader,
+                        entry_point: Some("fs_depth_coverage"),
+                        compilation_options: Default::default(),
+                        targets: &[],
+                    })
+                } else {
+                    None
+                };
                 nara_render_core::gpu::GpuContext::create_render_pipeline(
                     device,
                     &wgpu::RenderPipelineDescriptor {
-                        label: Some("nara_foliage3d"),
+                        label: Some(if depth_coverage {
+                            "nara_foliage3d_depth_coverage"
+                        } else {
+                            "nara_foliage3d"
+                        }),
                         layout: Some(layout),
                         vertex: wgpu::VertexState {
                             module: &self.render_shader,
@@ -1077,12 +1498,7 @@ impl FoliageGpu {
                             count: view.sample_count,
                             ..Default::default()
                         },
-                        fragment: format.map(|_| wgpu::FragmentState {
-                            module: &self.render_shader,
-                            entry_point: Some("fs_main"),
-                            compilation_options: Default::default(),
-                            targets: std::slice::from_ref(&targets),
-                        }),
+                        fragment,
                         multiview_mask: None,
                         cache: self.pipeline_cache.as_ref(),
                     },
@@ -1097,13 +1513,31 @@ impl FoliageGpu {
         view: RenderViewId,
         shadow: bool,
         draws: Range<usize>,
+        plain_pipeline: Option<&wgpu::RenderPipeline>,
+        coverage_pipeline: Option<&wgpu::RenderPipeline>,
     ) {
         let motion = self.motion[&(view, shadow)]
             .bindings
             .as_ref()
             .expect("prepared foliage has motion bindings");
-        pass.set_bind_group(2, &motion.group, &[]);
+        let motion_group = motion.groups[motion.active_parity]
+            .as_ref()
+            .expect("prepared foliage has active trail parity motion group");
+        pass.set_bind_group(2, motion_group, &[]);
+        // Color passes provide only `plain_pipeline` (handles both plain and multi-species).
+        // Depth/Shadow passes bind plain or coverage-discard pipelines per slot without redundant switches.
+        let mut active_coverage: Option<bool> = None;
         for slot in &self.slots[draws] {
+            let use_coverage = coverage_pipeline.is_some() && slot.needs_coverage;
+            if active_coverage != Some(use_coverage) {
+                let pipeline = if use_coverage {
+                    coverage_pipeline.expect("coverage pipeline prepared")
+                } else {
+                    plain_pipeline.expect("plain pipeline prepared")
+                };
+                pass.set_pipeline(pipeline);
+                active_coverage = Some(use_coverage);
+            }
             pass.set_bind_group(0, &slot.render, &[]);
             pass.draw_indirect(&slot.indirect, 0);
         }

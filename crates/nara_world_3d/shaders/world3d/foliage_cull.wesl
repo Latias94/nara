@@ -1,5 +1,7 @@
 import package::core::math::{PI, unit};
-import package::world3d::foliage::{Blade, Foliage};
+import package::world3d::foliage::{
+    Blade, CLUMP_LEAN_MAX, Foliage, pack_ground_species, pack_octahedral_normal,
+};
 
 struct DrawIndirectArgs {
     vertex_count: u32,
@@ -19,6 +21,7 @@ struct GroupCount {
 @group(0) @binding(2) var<storage, read> splats: array<u32>;
 @group(0) @binding(3) var<storage, read_write> visible: array<Blade>;
 @group(0) @binding(4) var<storage, read_write> draw: DrawIndirectArgs;
+@group(0) @binding(5) var<storage, read> terrain_splats: array<u32>;
 @group(1) @binding(0) var<storage, read_write> groups: array<GroupCount>;
 
 const CULL_LANES = 64u;
@@ -75,6 +78,205 @@ fn splat_allowed(local: vec2f) -> bool {
         weights = select(weights, blend / max(total, 1.0e-20), total > 0.0);
     }
     return weights[channel] >= grass.limits.y;
+}
+
+// Representative linear terrain albedo at the blade root using the resolved Terrain3d's
+// 4-channel RGBA or 16-layer indexed TerrainMaterialSplat3d palette plus cliff slope_layer.
+// Surface albedo textures and dynamic snow accumulation are intentionally omitted here to keep
+// foliage compute/fragment bindings strictly within WebGPU Core limits.
+fn terrain_ground_albedo(uv: vec2f, normal: vec3f) -> vec3f {
+    let count = grass.terrain_material_grid.z;
+    if count == 0u {
+        return grass.colors[0].rgb;
+    }
+    var weights: array<f32, 16>;
+    if grass.terrain_material_grid.w == 0u {
+        var rgba = vec4f(1.0, 0.0, 0.0, 0.0);
+        if grass.terrain_slope.w > 0.0 && arrayLength(&terrain_splats) > 1u {
+            let shape = grass.terrain_material_grid.xy;
+            let last = shape - 1u;
+            let p = clamp(uv, vec2f(0.0), vec2f(1.0)) * vec2f(last);
+            let a = vec2u(p);
+            let b = min(a + 1u, last);
+            let f = fract(p);
+            let stride = shape.x;
+            let north = mix(
+                unpack4x8unorm(terrain_splats[a.y * stride + a.x]),
+                unpack4x8unorm(terrain_splats[a.y * stride + b.x]),
+                f.x,
+            );
+            let south = mix(
+                unpack4x8unorm(terrain_splats[b.y * stride + a.x]),
+                unpack4x8unorm(terrain_splats[b.y * stride + b.x]),
+                f.x,
+            );
+            let blend = mix(north, south, f.y);
+            let total = dot(blend, vec4f(1.0));
+            rgba = select(rgba, blend / max(total, 1.0e-20), total > 0.0);
+        }
+        for (var i = 0u; i < min(count, 4u); i += 1u) {
+            weights[i] = rgba[i];
+        }
+    } else if arrayLength(&terrain_splats) >= 2u {
+        let shape = grass.terrain_material_grid.xy;
+        let last = shape - 1u;
+        let grid = clamp(uv, vec2f(0.0), vec2f(1.0)) * vec2f(last);
+        let a = vec2u(grid);
+        let b = min(a + 1u, last);
+        let f = fract(grid);
+        let corners = array<vec2u, 4>(a, vec2u(b.x, a.y), vec2u(a.x, b.y), b);
+        let bilinear = vec4f(
+            (1.0 - f.x) * (1.0 - f.y),
+            f.x * (1.0 - f.y),
+            (1.0 - f.x) * f.y,
+            f.x * f.y,
+        );
+        for (var corner = 0u; corner < 4u; corner += 1u) {
+            let xy = corners[corner];
+            let offset = 2u * (xy.y * shape.x + xy.x);
+            let indices = terrain_splats[offset];
+            let local_weights = unpack4x8unorm(terrain_splats[offset + 1u]);
+            var valid = vec4f(0.0);
+            for (var i = 0u; i < 4u; i += 1u) {
+                let idx = (indices >> (i * 8u)) & 255u;
+                valid[i] = select(0.0, local_weights[i], idx < count);
+            }
+            let total = dot(valid, vec4f(1.0));
+            if total > 0.0 {
+                for (var i = 0u; i < 4u; i += 1u) {
+                    let idx = (indices >> (i * 8u)) & 255u;
+                    if valid[i] > 0.0 {
+                        weights[idx] += bilinear[corner] * valid[i] / total;
+                    }
+                }
+            } else {
+                weights[0] += bilinear[corner];
+            }
+        }
+    } else {
+        weights[0] = 1.0;
+    }
+
+    if grass.terrain_slope.x >= 0.0 {
+        let terrain_up = normalize(grass.grid_axes[1]);
+        let slope = 1.0 - clamp(dot(normal, terrain_up), 0.0, 1.0);
+        let start = grass.terrain_slope.y;
+        let end = grass.terrain_slope.z;
+        let amount = select(
+            smoothstep(start, max(end, start + 0.00001), slope),
+            step(start, slope),
+            end == start,
+        );
+        for (var i = 0u; i < count; i += 1u) {
+            weights[i] *= 1.0 - amount;
+        }
+        weights[u32(grass.terrain_slope.x)] += amount;
+    }
+
+    var color = vec3f(0.0);
+    var total_weight = 0.0;
+    for (var i = 0u; i < count; i += 1u) {
+        color += grass.terrain_layer_colors[i].rgb * weights[i];
+        total_weight += weights[i];
+    }
+    return select(grass.colors[0].rgb, color / max(total_weight, 1.0e-20), total_weight > 0.0);
+}
+
+struct VoronoiClump {
+    height_mul: f32,
+    clump_factor: f32,
+    clump_phase: f32,
+    clump_tint: f32,
+    species_roll: f32,
+    bend_xz: vec2f,
+}
+
+fn evaluate_clump(within_grid: vec2f) -> VoronoiClump {
+    let strength = grass.clump_params.y;
+    let step = grass.clump_params.w;
+    if strength <= 0.0 || step <= 0.0 {
+        return VoronoiClump(1.0, 0.0, 0.0, 0.5, 0.0, vec2f(0.0));
+    }
+    let p_clump = grass.clump_origin.xy + within_grid * step;
+    let base_cell = vec2i(floor(p_clump));
+    let local_f = p_clump - vec2f(base_cell);
+    var best_d2 = 1.0e9;
+    var best_diff = vec2f(0.0);
+    var best_seed = 0u;
+    for (var dz = -1; dz <= 1; dz += 1) {
+        for (var dx = -1; dx <= 1; dx += 1) {
+            let neighbor = base_cell + vec2i(dx, dz);
+            let world_cell = bitcast<vec2i>(grass.clump_cell_origin.xy + bitcast<vec2u>(neighbor));
+            let cseed = hash_cell(world_cell ^ vec2i(0x31a54f1d, 0x62c91b73));
+            let jitter = vec2f(random(cseed ^ 0x13579bdfu), random(cseed ^ 0x2468ace1u));
+            let site = vec2f(f32(dx), f32(dz)) + vec2f(0.15) + jitter * 0.70;
+            let diff = local_f - site;
+            let d2 = dot(diff, diff);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_diff = diff;
+                best_seed = cseed;
+            }
+        }
+    }
+    let f1 = sqrt(best_d2);
+    let clump_factor = 1.0 - smoothstep(0.0, 0.78, f1);
+    let cell_height_var = mix(0.74, 1.28, random(best_seed ^ 0x51a7c391u));
+    let envelope = mix(0.76, 1.24, clump_factor) * cell_height_var;
+    let height_mul = clamp(mix(1.0, envelope, strength), 0.45, 1.55);
+
+    let coherence = grass.clump_params.z;
+    let clump_angle = random(best_seed ^ 0x8d42e109u) * (2.0 * PI);
+    let clump_dir = vec2f(cos(clump_angle), sin(clump_angle));
+    let radial_len = length(best_diff);
+    let radial_dir = select(clump_dir, best_diff / radial_len, radial_len > 1.0e-4);
+    let coherent_raw = mix(clump_dir, radial_dir, 0.45 * smoothstep(0.05, 0.65, f1));
+    let coherent_dir = select(clump_dir, normalize(coherent_raw), dot(coherent_raw, coherent_raw) > 1.0e-6);
+    let lean_mag = strength * coherence * (0.18 + 0.34 * smoothstep(0.0, 0.7, f1));
+    let bend_xz = coherent_dir * min(lean_mag, CLUMP_LEAN_MAX);
+
+    let clump_tint = random(best_seed ^ 0x9b2f44c7u);
+    let clump_phase = random(best_seed ^ 0xc731e805u);
+    let species_roll = random(best_seed ^ 0x6f19a2d3u);
+    return VoronoiClump(height_mul, clump_factor, clump_phase, clump_tint, species_roll, bend_xz);
+}
+
+fn select_species_slot(seed: u32, clump: VoronoiClump) -> u32 {
+    let blade_roll = random(seed ^ 0x77b3d129u);
+    let use_clump = grass.clump_params.y > 0.0
+        && grass.clump_params.w > 0.0
+        && random(seed ^ 0x3e4c9a11u) < grass.clump_params.y * 0.78;
+    let roll = select(blade_roll, clump.species_roll, use_clump);
+    for (var i = 0u; i < 5u; i += 1u) {
+        if grass.species_colors[i].w > 0.0 && roll <= grass.species_params[i].x {
+            return i;
+        }
+    }
+    return 0u;
+}
+
+fn species_width_reach(kind: u32) -> f32 {
+    if grass.pixel_card_mode != 0u {
+        return 1.8;
+    }
+    switch kind {
+        case 1u: { return 2.3; }
+        case 2u: { return 2.3; }
+        case 3u: { return 2.5; }
+        case 4u: { return 1.7; }
+        default: { return 1.0; }
+    }
+}
+
+fn species_bend_mul(kind: u32) -> f32 {
+    if grass.pixel_card_mode != 0u {
+        return 1.0;
+    }
+    switch kind {
+        case 2u: { return 1.25; }
+        case 3u: { return 1.35; }
+        default: { return 1.0; }
+    }
 }
 
 struct Ground {
@@ -260,6 +462,9 @@ struct Candidate {
     width: f32,
     cell: vec2i,
     seed: u32,
+    uv: vec2f,
+    species_slot: u32,
+    clump: VoronoiClump,
 }
 
 fn blade_density(distance: f32) -> f32 {
@@ -311,17 +516,28 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
     if !skip_verified && rank >= density {
         return Candidate();
     }
+    let clump = evaluate_clump(within_grid);
+    let species_slot = select_species_slot(seed, clump);
+    let species = grass.species_params[species_slot];
+    let kind = min(u32(species.w + 0.5), 4u);
     // Shrink disappearing blades through a short band at each rank's LOD boundary.
     let lod = smoothstep(0.0, max(0.0001, min(0.16, (1.0 - density) * 0.5)), density - rank);
-    let height = mix(grass.blade.y, grass.blade.z, random(seed ^ 0x0b9d263du)) * lod;
-    let width = grass.blade.x * mix(0.70, 1.27, random(seed ^ 0xb8e168abu)) * lod;
+    let height = mix(grass.blade.y, grass.blade.z, random(seed ^ 0x0b9d263du))
+        * lod
+        * clump.height_mul
+        * species.y;
+    let width = grass.blade.x
+        * mix(0.70, 1.27, random(seed ^ 0xb8e168abu))
+        * lod
+        * species.z;
     if !skip_verified {
-        let maximum_bend = max(0.97, grass.wind.z + 0.31);
-        if !in_frustum(root, height * (1.0 + maximum_bend) + width) {
+        let clump_lean = length(clump.bend_xz);
+        let maximum_bend = max(0.97, (grass.wind.z + 0.31 + clump_lean) * species_bend_mul(kind));
+        if !in_frustum(root, height * (1.0 + maximum_bend) + width * species_width_reach(kind)) {
             return Candidate();
         }
     }
-    return Candidate(root, normal, height, width, cell, seed);
+    return Candidate(root, normal, height, width, cell, seed, uv, species_slot, clump);
 }
 
 @compute @workgroup_size(CULL_LANES) fn cs_count(
@@ -371,7 +587,8 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
         groups[i].offset += base;
     }
     if lane == SCAN_LANES - 1u {
-        draw.vertex_count = select(7u, 20u, grass.pixel_card_mode != 0u);
+        let strip_vertices = select(7u, 8u, grass.clump_cell_origin.z != 0u);
+        draw.vertex_count = select(strip_vertices, 20u, grass.pixel_card_mode != 0u);
         draw.instance_count = min(totals[lane], u32(grass.blade.w));
     }
 }
@@ -398,7 +615,31 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
     }
     let blade = candidate(invocation.x, true);
     let angle = random(blade.seed ^ 0xa1e3592fu) * (2.0 * PI);
-    let lean = mix(-0.21, 0.31, random(blade.seed ^ 0x458de747u));
-    let tint = mix(patch_tint(blade.cell), random(blade.seed ^ 0x4e8219e5u), 0.28);
-    visible[slot] = Blade(blade.position_from_eye, blade.height, vec2f(sin(angle), cos(angle)), blade.width, lean, blade.normal, tint);
+    let raw_lean = mix(-0.21, 0.31, random(blade.seed ^ 0x458de747u));
+    let lean_atten = mix(1.0, 0.35, grass.clump_params.y * grass.clump_params.z * select(0.0, 1.0, grass.clump_params.w > 0.0));
+    let lean = raw_lean * lean_atten;
+    let base_tint = mix(patch_tint(blade.cell), random(blade.seed ^ 0x4e8219e5u), 0.28);
+    let clump_active = grass.clump_params.y > 0.0 && grass.clump_params.w > 0.0;
+    let clump_tint = mix(blade.clump.clump_tint, random(blade.seed ^ 0x4e8219e5u), 0.18);
+    let tint = select(base_tint, mix(base_tint, clump_tint, grass.clump_params.y * 0.85), clump_active);
+    let variant = random(blade.seed ^ 0x91d36b27u);
+    var ground_albedo = grass.colors[0].rgb;
+    if grass.clump_origin.z > 0.0 && grass.terrain_material_grid.z > 0u {
+        ground_albedo = terrain_ground_albedo(blade.uv, blade.normal);
+    }
+    let packed_normal = pack_octahedral_normal(blade.normal);
+    let packed_ground_species = pack_ground_species(ground_albedo, blade.species_slot);
+    let packed_variation = pack4x8unorm(vec4f(tint, blade.clump.clump_factor, blade.clump.clump_phase, variant));
+    let clump_bend_xy = pack2x16snorm(clamp(blade.clump.bend_xz / CLUMP_LEAN_MAX, vec2f(-1.0), vec2f(1.0)));
+    visible[slot] = Blade(
+        blade.position_from_eye,
+        blade.height,
+        vec2f(sin(angle), cos(angle)),
+        blade.width,
+        lean,
+        packed_normal,
+        packed_ground_species,
+        packed_variation,
+        clump_bend_xy,
+    );
 }

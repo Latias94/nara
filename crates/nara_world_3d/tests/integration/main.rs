@@ -3,6 +3,8 @@ mod atmosphere;
 #[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod clouds_reflection;
 mod ergonomics;
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
+mod foliage_craft_gpu;
 mod foliage_trees;
 #[cfg(feature = "physics")]
 mod headless_simulation;

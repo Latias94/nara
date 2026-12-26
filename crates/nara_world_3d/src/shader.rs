@@ -67,7 +67,16 @@ mod tests {
             (
                 "FOLIAGE_3D",
                 builtin::FOLIAGE_3D(),
-                &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+                &[
+                    (Vertex, "vs_main"),
+                    (Fragment, "fs_main"),
+                    (Fragment, "fs_depth_coverage"),
+                ][..],
+            ),
+            (
+                "FOLIAGE_TRAIL_3D",
+                builtin::FOLIAGE_TRAIL_3D(),
+                &[(Compute, "cs_trail")][..],
             ),
             (
                 "TERRAIN_3D",

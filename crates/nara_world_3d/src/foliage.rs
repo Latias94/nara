@@ -2,8 +2,12 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
+use nara_core::Vec3;
 use nara_ecs::{Component, Entity};
 use nara_render_data::RenderQualityTier;
+#[cfg(any(feature = "render", test))]
+use nara_render_data_3d::FoliageSpeciesKind3d;
 use nara_render_data_3d::{FoliageField3dSource, FoliageSettings3d};
 use nara_scene::spatial::Transform;
 
@@ -15,11 +19,154 @@ mod feature;
 #[cfg(feature = "render")]
 pub use feature::FoliageFeature3d;
 
-// WGSL Blade packs three 16-byte vectors. One GroupCount holds a 64-bit mask,
-// count and offset. cs_scan stripes all groups across its lanes in a loop.
+// WGSL Blade packs three 16-byte vectors (position+height, facing+width+lean,
+// packed_normal+packed_ground_species+packed_variation+clump_bend_xy).
+// One GroupCount holds a 64-bit mask, count and offset. cs_scan stripes all groups
+// across its lanes in a loop.
 const BLADE_SIZE: u64 = 48;
 const GROUP_SCAN_SIZE: u64 = 16;
 const CULL_LANES: u32 = 64;
+#[cfg(any(feature = "render", test))]
+const CLUMP_LEAN_MAX: f32 = 0.65;
+
+/// Octahedral 2x16-snorm normal encoding matching `pack_octahedral_normal` in `foliage.wesl`.
+#[cfg(test)]
+pub(crate) fn pack_octahedral_normal(n: Vec3) -> u32 {
+    let inv_l1 = 1.0 / (n.x.abs() + n.y.abs() + n.z.abs()).max(1.0e-8);
+    let mut px = n.x * inv_l1;
+    let mut pz = n.z * inv_l1;
+    if n.y < 0.0 {
+        let sx = if px >= 0.0 { 1.0 } else { -1.0 };
+        let sz = if pz >= 0.0 { 1.0 } else { -1.0 };
+        let nx = (1.0 - pz.abs()) * sx;
+        let nz = (1.0 - px.abs()) * sz;
+        px = nx;
+        pz = nz;
+    }
+    let qx = (px.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+    let qz = (pz.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+    u32::from(qx) | (u32::from(qz) << 16)
+}
+
+/// Octahedral 2x16-snorm normal decoding matching `unpack_octahedral_normal` in `foliage.wesl`.
+#[cfg(test)]
+pub(crate) fn unpack_octahedral_normal(packed: u32) -> Vec3 {
+    let qx = (packed & 0xffff) as u16 as i16;
+    let qz = ((packed >> 16) & 0xffff) as u16 as i16;
+    let px = (f32::from(qx) / 32767.0).clamp(-1.0, 1.0);
+    let pz = (f32::from(qz) / 32767.0).clamp(-1.0, 1.0);
+    let mut nx = px;
+    let ny = 1.0 - px.abs() - pz.abs();
+    let mut nz = pz;
+    if ny < 0.0 {
+        let sx = if nx >= 0.0 { 1.0 } else { -1.0 };
+        let sz = if nz >= 0.0 { 1.0 } else { -1.0 };
+        let fx = (1.0 - nz.abs()) * sx;
+        let fz = (1.0 - nx.abs()) * sz;
+        nx = fx;
+        nz = fz;
+    }
+    Vec3::new(nx, ny, nz).normalize()
+}
+
+/// Conservative species + macro-clump envelope multipliers shared by CPU and GPU culling.
+#[cfg(any(feature = "render", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FoliageEnvelope {
+    pub(crate) max_height_mul: f32,
+    pub(crate) max_width_mul: f32,
+    pub(crate) max_bend_mul: f32,
+    pub(crate) max_clump_lean: f32,
+    pub(crate) has_non_grass_species: bool,
+}
+
+#[cfg(any(feature = "render", test))]
+pub(crate) fn species_kind_discriminant(kind: FoliageSpeciesKind3d) -> u32 {
+    match kind {
+        FoliageSpeciesKind3d::Grass => 0,
+        FoliageSpeciesKind3d::Wildflower => 1,
+        FoliageSpeciesKind3d::Clover => 2,
+        FoliageSpeciesKind3d::Fern => 3,
+        FoliageSpeciesKind3d::Reed => 4,
+    }
+}
+
+#[cfg(any(feature = "render", test))]
+pub(crate) fn species_width_reach_factor(kind: FoliageSpeciesKind3d, pixel_card: bool) -> f32 {
+    if pixel_card {
+        return 1.8;
+    }
+    match kind {
+        FoliageSpeciesKind3d::Grass => 1.0,
+        FoliageSpeciesKind3d::Wildflower => 2.3,
+        FoliageSpeciesKind3d::Clover => 2.3,
+        FoliageSpeciesKind3d::Fern => 2.5,
+        FoliageSpeciesKind3d::Reed => 1.7,
+    }
+}
+
+#[cfg(any(feature = "render", test))]
+pub(crate) fn species_bend_factor(kind: FoliageSpeciesKind3d, pixel_card: bool) -> f32 {
+    if pixel_card {
+        return 1.0;
+    }
+    match kind {
+        FoliageSpeciesKind3d::Clover => 1.25,
+        FoliageSpeciesKind3d::Fern => 1.35,
+        _ => 1.0,
+    }
+}
+
+#[cfg(any(feature = "render", test))]
+pub(crate) fn foliage_envelope(settings: &FoliageSettings3d) -> FoliageEnvelope {
+    let clump_scale = finite(settings.clump_scale, 0.0).max(0.0);
+    let clump_strength = finite(settings.clump_strength, 0.0).clamp(0.0, 1.0);
+    let clump_coherence = finite(settings.clump_lean_coherence, 0.55).clamp(0.0, 1.0);
+    let clump_active = clump_scale > 0.0 && clump_strength > 0.0;
+    let clump_height_mul = if clump_active {
+        (1.0 + 0.55 * clump_strength).min(1.55)
+    } else {
+        1.0
+    };
+    let max_clump_lean = if clump_active {
+        (0.55 * clump_strength * clump_coherence).min(CLUMP_LEAN_MAX)
+    } else {
+        0.0
+    };
+
+    let mut any_active = false;
+    let mut max_species_height = 0.0_f32;
+    let mut max_species_width = 0.0_f32;
+    let mut max_bend_mul = 1.0_f32;
+    let mut has_non_grass_species = false;
+    for slot in settings.species_mix.as_array() {
+        let weight = finite(slot.weight, 0.0).max(0.0);
+        if weight <= 0.0 {
+            continue;
+        }
+        any_active = true;
+        let h_scale = finite(slot.height_scale, 1.0).clamp(0.1, 4.0);
+        let w_scale = finite(slot.width_scale, 1.0).clamp(0.1, 4.0);
+        max_species_height = max_species_height.max(h_scale);
+        let width_reach = w_scale * species_width_reach_factor(slot.kind, settings.pixel_card_mode);
+        max_species_width = max_species_width.max(width_reach);
+        max_bend_mul = max_bend_mul.max(species_bend_factor(slot.kind, settings.pixel_card_mode));
+        if slot.kind != FoliageSpeciesKind3d::Grass {
+            has_non_grass_species = true;
+        }
+    }
+    if !any_active {
+        max_species_height = 1.0;
+        max_species_width = if settings.pixel_card_mode { 1.8 } else { 1.0 };
+    }
+    FoliageEnvelope {
+        max_height_mul: max_species_height * clump_height_mul,
+        max_width_mul: max_species_width,
+        max_bend_mul,
+        max_clump_lean,
+        has_non_grass_species: has_non_grass_species && !settings.pixel_card_mode,
+    }
+}
 
 #[derive(Clone, Copy)]
 struct FoliageLimits {
@@ -191,5 +338,59 @@ impl FoliageField3d {
             terrain: None,
             settings: source.settings,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn octahedral_normal_round_trip_bounds_error_across_sphere() {
+        // Exact zenith encoding with zero drift.
+        assert_eq!(
+            unpack_octahedral_normal(pack_octahedral_normal(Vec3::Y)),
+            Vec3::Y
+        );
+        let mut max_angle_rad = 0.0_f64;
+        let angle_between = |a: Vec3, b: Vec3| -> f64 {
+            let chord = (a.as_dvec3().normalize() - b.as_dvec3().normalize()).length();
+            2.0 * (0.5 * chord).clamp(0.0, 1.0).asin()
+        };
+        let samples = 2048;
+        let golden = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+        for i in 0..samples {
+            let y = 1.0 - 2.0 * (i as f32 + 0.5) / samples as f32;
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let theta = golden * i as f32;
+            let n = Vec3::new(r * theta.cos(), y, r * theta.sin()).normalize();
+            let decoded = unpack_octahedral_normal(pack_octahedral_normal(n));
+            max_angle_rad = max_angle_rad.max(angle_between(n, decoded));
+        }
+        for axis in [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ] {
+            let decoded = unpack_octahedral_normal(pack_octahedral_normal(axis));
+            max_angle_rad = max_angle_rad.max(angle_between(axis, decoded));
+        }
+        assert!(
+            max_angle_rad < 1.0e-4,
+            "octahedral normal max angular error {max_angle_rad} rad exceeded 1e-4"
+        );
+    }
+
+    #[test]
+    fn default_envelope_preserves_zero_overhead_grass_defaults() {
+        let env = foliage_envelope(&FoliageSettings3d::default());
+        assert_eq!(env.max_height_mul, 1.0);
+        assert_eq!(env.max_width_mul, 1.0);
+        assert_eq!(env.max_bend_mul, 1.0);
+        assert_eq!(env.max_clump_lean, 0.0);
+        assert!(!env.has_non_grass_species);
     }
 }
