@@ -2,8 +2,23 @@
 use std::{
     env, fs,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::Duration,
 };
+
+fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            fs::create_dir_all(&target)?;
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
 
 fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
@@ -13,9 +28,20 @@ fn main() -> io::Result<()> {
         .append(true)
         .create(true)
         .open(log.join("calls"))?;
+    let mut exes = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(log.join("exes"))?;
+    let mut builds = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(log.join("builds"))?;
     let lock = fs::File::create(log.join("active.lock"))?;
     lock.lock()?;
     writeln!(calls, "{}", env::current_dir()?.display())?;
+    writeln!(exes, "{}", env::current_exe()?.display())?;
+    let build_tag = if cfg!(tool_v2) { "v2" } else { "v1" };
+    writeln!(builds, "{build_tag}")?;
     match mode.to_str().unwrap() {
         "hang" => loop {
             std::thread::park();
@@ -35,13 +61,31 @@ fn main() -> io::Result<()> {
         "duplex" => {
             io::stderr().write_all(&vec![b'w'; 128 * 1024])?;
         }
+        "mutate_companion" => {
+            // Advance past coarse filesystem timestamp ticks so mtime > exec_started deterministically.
+            std::thread::sleep(Duration::from_millis(35));
+            fs::write(log.join("assets/words.bin"), b"mutated-during-import")?;
+        }
         _ => {}
     }
     let mut request = Vec::new();
     io::stdin().read_to_end(&mut request)?;
     fs::write(log.join("request"), request)?;
     let source = fs::read_dir("in")?.next().unwrap()?.path();
-    fs::write("out/result.bin", fs::read(&source)?)?;
+    let source_name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let per_source_outputs = log.join(format!("outputs.{source_name}"));
+    let shared_outputs = log.join("outputs");
+    if per_source_outputs.is_dir() {
+        copy_tree(&per_source_outputs, Path::new("out"))?;
+    } else if shared_outputs.is_dir() {
+        copy_tree(&shared_outputs, Path::new("out"))?;
+    } else {
+        fs::write("out/result.bin", fs::read(&source)?)?;
+    }
     if mode == "escape" {
         fs::write("escape.bin", b"outside")?;
     }
@@ -52,5 +96,11 @@ fn main() -> io::Result<()> {
     if mode == "symlink" {
         std::os::unix::fs::symlink("../in", "out/link")?;
     }
-    io::stdout().write_all(&fs::read(log.join("response"))?)
+    let per_source_response = log.join(format!("response.{source_name}"));
+    let response_path = if per_source_response.is_file() {
+        per_source_response
+    } else {
+        log.join("response")
+    };
+    io::stdout().write_all(&fs::read(response_path)?)
 }
