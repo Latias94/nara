@@ -51,9 +51,10 @@ pub fn request_viewport_device() -> Result<ViewportDevice, WgpuRenderError> {
                     required_limits.max_non_sampler_bindings.min(65_536);
             }
             // Both passes target WebGPU core. Wireframe is shader-based, including on software adapters.
-            let timestamps =
-                wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-            (adapter.features() & timestamps, required_limits)
+            let optional = wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                | wgpu::Features::PIPELINE_CACHE;
+            (adapter.features() & optional, required_limits)
         },
         wgpu::MemoryHints::Performance,
     )?;

@@ -25,11 +25,17 @@ impl<K: Eq + Hash + Copy> PipelineCache<K> {
     pub(crate) fn variant(
         &mut self,
         key: K,
-        create: impl FnOnce(&wgpu::Device, &wgpu::ShaderModule, K) -> wgpu::RenderPipeline,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+        create: impl FnOnce(
+            &wgpu::Device,
+            &wgpu::ShaderModule,
+            K,
+            Option<&wgpu::PipelineCache>,
+        ) -> wgpu::RenderPipeline,
     ) -> &wgpu::RenderPipeline {
         self.variants
             .entry(key)
-            .or_insert_with(|| create(&self.device, &self.shader, key))
+            .or_insert_with(|| create(&self.device, &self.shader, key, pipeline_cache))
     }
 }
 
@@ -41,6 +47,7 @@ pub(super) fn create(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
+    pipeline_cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("nara_editor_overlay_pipeline"),
@@ -72,6 +79,6 @@ pub(super) fn create(
         depth_stencil: None,
         multisample: Default::default(),
         multiview_mask: None,
-        cache: None,
+        cache: pipeline_cache,
     })
 }

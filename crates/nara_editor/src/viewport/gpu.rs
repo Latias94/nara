@@ -8,7 +8,10 @@ use fret_host::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
 use fret_render::{AlphaMode, ColorTransfer, TextureId};
 use fret_wgpu::{ExternalTextureDesc, ExternalTextureHandle, TextureSamplerDesc, WgpuUiRenderer};
 use nara_editor_viewport_wgpu::{ViewportDevice, ViewportError, ViewportGpu};
-use nara_render_core::gpu::{GpuContext, GpuDeviceErrors, SharedGpuErrorObserver, WgpuImageOutput};
+use nara_render_core::gpu::{
+    GpuContext, GpuDeviceErrors, PipelineCacheConfig, SharedGpuErrorObserver, WgpuImageOutput,
+    default_pipeline_cache_fingerprint,
+};
 
 pub const SCENE_TEXTURE_ID: TextureId = TextureId(1);
 
@@ -163,6 +166,10 @@ impl HostedViewportGpu {
             shared.queue.clone(),
             errors,
         );
+        gpu.install_pipeline_cache(&PipelineCacheConfig::from_env(
+            "nara_editor",
+            default_pipeline_cache_fingerprint("editor"),
+        ));
         Ok(Self {
             published: None,
             renderer: ViewportGpu::new(gpu)?,
@@ -226,6 +233,14 @@ impl HostedViewportGpu {
     pub(super) fn read_pixels(&mut self) -> Vec<u8> {
         let published = self.published.as_ref().unwrap();
         self.renderer.read_pixels(&published.output).unwrap()
+    }
+}
+
+impl Drop for HostedViewportGpu {
+    fn drop(&mut self) {
+        self.renderer
+            .gpu_context()
+            .flush_pipeline_cache_best_effort("editor");
     }
 }
 

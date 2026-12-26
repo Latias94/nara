@@ -29,6 +29,7 @@ impl PipelineCache<PipelineKey> {
         color: wgpu::TextureFormat,
         depth: Option<wgpu::TextureFormat>,
         stage: Stage,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> &wgpu::RenderPipeline {
         let key = PipelineKey {
             color,
@@ -39,7 +40,7 @@ impl PipelineCache<PipelineKey> {
                 stage
             },
         };
-        self.variant(key, create)
+        self.variant(key, pipeline_cache, create)
     }
 }
 
@@ -47,6 +48,7 @@ fn create(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     key: PipelineKey,
+    pipeline_cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     let (vertex, fragment, layout, compare) = match key.stage {
         Stage::Grid => (
@@ -103,6 +105,6 @@ fn create(
         }),
         multisample: Default::default(),
         multiview_mask: None,
-        cache: None,
+        cache: pipeline_cache,
     })
 }

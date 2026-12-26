@@ -514,6 +514,7 @@ impl RenderPass for EditorOverlay3dPass {
         if grid.is_none() && vertices.is_none() && spatial.is_none() {
             return Ok(());
         }
+        let pipeline_cache = context.pipeline_cache();
         let label = "nara.editor.gizmo3d";
         let mut pass = if depth.is_some() {
             context
@@ -527,7 +528,7 @@ impl RenderPass for EditorOverlay3dPass {
 
         let mut draws = 0;
         if let Some(grid) = grid.as_ref() {
-            pass.set_pipeline(pipelines.get(color, depth, Stage::Grid));
+            pass.set_pipeline(pipelines.get(color, depth, Stage::Grid, pipeline_cache));
             pass.set_vertex_buffer(0, grid.slice(..));
             pass.draw(0..6, 0..1);
             draws += 1;
@@ -544,14 +545,14 @@ impl RenderPass for EditorOverlay3dPass {
             }
             if let Some(vertices) = vertices.as_ref().filter(|_| !range.is_empty()) {
                 pass.set_vertex_buffer(0, vertices.slice(..));
-                pass.set_pipeline(pipelines.get(color, depth, stage));
+                pass.set_pipeline(pipelines.get(color, depth, stage, pipeline_cache));
                 pass.draw(range.start as u32..range.end as u32, 0..1);
                 draws += 1;
             }
             if matches!(index, 1 | 2)
                 && let Some((buffer, count)) = &spatial
             {
-                pass.set_pipeline(pipelines.get(color, depth, stage));
+                pass.set_pipeline(pipelines.get(color, depth, stage, pipeline_cache));
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..*count, 0..1);
                 draws += 1;
