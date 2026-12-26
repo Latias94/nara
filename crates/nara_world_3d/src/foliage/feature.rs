@@ -1,7 +1,12 @@
 mod gpu;
 mod interactions;
+mod trail;
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use nara_app::VirtualTime;
 use nara_core::{Aabb3d, Vec3};
@@ -10,26 +15,28 @@ use nara_ecs::{
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_3d::{
-    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dView,
+    Gpu3dPass, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
+    RenderFeature3dView,
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderViewId, ViewDimension,
     gpu::WgpuRenderError,
 };
 use nara_render_data::RenderLayers;
-use nara_render_data_3d::FoliageSettings3d;
+use nara_render_data_3d::{FoliageSettings3d, TerrainMaterialSet3d, TerrainMaterialSplat3d};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::{
     GpuWorldInteractor3d, Heightfield3dAsset, MAX_WORLD_INTERACTORS, Terrain3d,
     clipmap::{effective_ring_count, ring_resolution},
-    gpu::{Surface, finite, shadow_view},
+    gpu::{Surface, finite, rgb, shadow_view},
     heightfield::SharedHeightfieldBuffers,
 };
 use gpu::{FoliageGpu, FoliageUniform};
 use interactions::FootprintTrail;
+use trail::{FoliageTrailPreVisibility, FoliageTrailShared};
 
-use super::{FoliageField3d, view_distance};
+use super::{FoliageField3d, foliage_envelope, view_distance};
 
 type FieldQuery = (
     Entity,
@@ -43,15 +50,58 @@ type TerrainQuery = (
     &'static InheritedVisibility,
 );
 
-struct TerrainClipmap {
-    heightfield: Arc<Heightfield3dAsset>,
-    resolution: u32,
-    rings: usize,
-    layers: RenderLayers,
+pub(super) struct TerrainMaterialInfo {
+    pub(super) entity: Entity,
+    pub(super) layer_colors: [[f32; 4]; TerrainMaterialSet3d::MAX_LAYERS],
+    pub(super) layer_count: u32,
+    pub(super) slope: [f32; 4],
+    pub(super) material_splat: Option<Arc<TerrainMaterialSplat3d>>,
 }
 
-impl From<&Terrain3d> for TerrainClipmap {
-    fn from(terrain: &Terrain3d) -> Self {
+impl TerrainMaterialInfo {
+    fn from_terrain(entity: Entity, terrain: &Terrain3d) -> Self {
+        let layers = terrain.material_layers();
+        let layer_count = layers.len().clamp(1, TerrainMaterialSet3d::MAX_LAYERS);
+        let fallback = crate::TerrainLayer3d::default();
+        let layer_colors = std::array::from_fn(|i| {
+            let layer = layers.get(i).unwrap_or(&fallback);
+            rgb(layer.base_color).extend(0.0).to_array()
+        });
+        let slope_layer = terrain
+            .settings
+            .slope_layer
+            .filter(|&layer| usize::from(layer) < layer_count)
+            .map_or(-1.0, f32::from);
+        let slope_start = finite(terrain.settings.slope_start, 0.15).clamp(0.0, 1.0);
+        let slope_end = finite(terrain.settings.slope_end, 0.45).clamp(slope_start, 1.0);
+        let has_rgba_splat = f32::from(terrain.heightfield.splat_weights().is_some());
+        let material_splat = terrain
+            .settings
+            .material_splat
+            .as_ref()
+            .filter(|splat| splat.validate(layer_count).is_ok())
+            .cloned()
+            .map(Arc::new);
+        Self {
+            entity,
+            layer_colors,
+            layer_count: layer_count as u32,
+            slope: [slope_layer, slope_start, slope_end, has_rgba_splat],
+            material_splat,
+        }
+    }
+}
+
+pub(super) struct TerrainClipmap {
+    pub(super) heightfield: Arc<Heightfield3dAsset>,
+    pub(super) resolution: u32,
+    pub(super) rings: usize,
+    pub(super) layers: RenderLayers,
+    pub(super) material: TerrainMaterialInfo,
+}
+
+impl TerrainClipmap {
+    fn from_terrain(entity: Entity, terrain: &Terrain3d) -> Self {
         let resolution = ring_resolution(terrain.settings.ring_grid_resolution);
         Self {
             heightfield: Arc::clone(&terrain.heightfield),
@@ -62,18 +112,19 @@ impl From<&Terrain3d> for TerrainClipmap {
                 terrain.settings.lod_rings,
             ),
             layers: terrain.settings.render_layers,
+            material: TerrainMaterialInfo::from_terrain(entity, terrain),
         }
     }
 }
 
-struct ExtractedField {
-    surface: Surface<FoliageField3d>,
-    layers: RenderLayers,
-    terrain: Option<TerrainClipmap>,
+pub(super) struct ExtractedField {
+    pub(super) surface: Surface<FoliageField3d>,
+    pub(super) layers: RenderLayers,
+    pub(super) terrain: Option<TerrainClipmap>,
 }
 
 impl ExtractedField {
-    fn clipmap(&self, mask: RenderLayers) -> Option<&TerrainClipmap> {
+    pub(super) fn clipmap(&self, mask: RenderLayers) -> Option<&TerrainClipmap> {
         self.terrain
             .as_ref()
             .filter(|terrain| mask.intersects(terrain.layers))
@@ -92,15 +143,17 @@ pub struct FoliageFeature3d {
     upload_bytes: Vec<u8>,
     pending: Vec<usize>,
     views: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
-    reflections: std::collections::HashSet<RenderViewId>,
+    reflections: HashSet<RenderViewId>,
     elapsed: f64,
     footprints: FootprintTrail,
+    trail: Arc<Mutex<FoliageTrailShared>>,
     stamp: Option<RenderPresentationStamp>,
     recording_stamp: Option<RenderPresentationStamp>,
     next_slot: usize,
     draws: Range<usize>,
     depth_draws: HashMap<RenderViewId, Range<usize>>,
     pipeline: Option<wgpu::RenderPipeline>,
+    coverage_pipeline: Option<wgpu::RenderPipeline>,
     lighting: Option<wgpu::BindGroup>,
     gpu: Option<FoliageGpu>,
 }
@@ -112,13 +165,30 @@ impl RenderFeature3d for FoliageFeature3d {
         _backend: wgpu::Backend,
     ) {
         self.compute_unavailable = !capabilities.supports_compute();
+        self.trail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .prepare_device(capabilities);
     }
 
-    fn finish_frame_extraction(&mut self, _submitted: bool) {
+    fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        if !submitted {
+            self.trail
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .discard_target(frame);
+        }
+    }
+
+    fn finish_frame_extraction(&mut self, submitted: bool) {
         self.lighting = None;
         if let Some(gpu) = &mut self.gpu {
             gpu.lighting.finish_frame();
         }
+        self.trail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finish_submission(submitted);
     }
 
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
@@ -184,10 +254,10 @@ impl RenderFeature3d for FoliageFeature3d {
                     {
                         return None;
                     }
+                    let terrain_entity = field.terrain.unwrap_or(entity);
                     let terrain = self.terrains.as_ref().and_then(|(_, query)| {
-                        let (terrain, pose, visibility) = query
-                            .get_manual(world, field.terrain.unwrap_or(entity))
-                            .ok()?;
+                        let (terrain, pose, visibility) =
+                            query.get_manual(world, terrain_entity).ok()?;
                         if !visibility.get() {
                             return None;
                         }
@@ -195,10 +265,13 @@ impl RenderFeature3d for FoliageFeature3d {
                             .get_resource::<nara_render_data::CameraPresentationPoses>()
                             .map_or_else(
                                 || pose.affine(),
-                                |poses| poses.resolve(field.terrain.unwrap_or(entity), pose),
+                                |poses| poses.resolve(terrain_entity, pose),
                             );
                         let surface = Surface::new(entity, field.clone(), pose)?;
-                        Some((surface, TerrainClipmap::from(terrain)))
+                        Some((
+                            surface,
+                            TerrainClipmap::from_terrain(terrain_entity, terrain),
+                        ))
                     });
                     let (surface, terrain) = match terrain {
                         Some((surface, terrain)) => (surface, Some(terrain)),
@@ -228,15 +301,18 @@ impl RenderFeature3d for FoliageFeature3d {
             ));
         }
     }
+
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.inspect_demand(world, frames);
         self.extract_inspected(world, frames);
     }
+
     fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.stamp = frames.first().map(|frame| frame.presentation_stamp());
         self.draws = 0..0;
         self.depth_draws.clear();
         self.pipeline = None;
+        self.coverage_pipeline = None;
         self.lighting = None;
         if self
             .stamp
@@ -259,6 +335,17 @@ impl RenderFeature3d for FoliageFeature3d {
         if !self.fields.is_empty() {
             self.footprints.extract(world, time);
         }
+        self.trail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extract_submission(
+                world,
+                frames,
+                &self.fields,
+                &self.views,
+                &self.reflections,
+                self.stamp,
+            );
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
@@ -418,8 +505,13 @@ impl RenderFeature3d for FoliageFeature3d {
         self.draws = 0..0;
         self.depth_draws.clear();
         self.pipeline = None;
+        self.coverage_pipeline = None;
         self.gpu = None;
         self.lighting = None;
+        self.trail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_caches();
     }
 }
 
@@ -429,6 +521,14 @@ impl FoliageFeature3d {
             heightfield_buffers,
             ..Self::default()
         }
+    }
+
+    /// Registers both the private submission-level `PreVisibility` trail producer and this
+    /// foliage renderer on `pass`, ensuring CSM Shadow, Depth Prepass, and Color all sample
+    /// the exact same trail generation.
+    pub fn register(self, pass: &mut Gpu3dPass) {
+        pass.register_feature(FoliageTrailPreVisibility::new(Arc::clone(&self.trail)));
+        pass.register_feature(self);
     }
 
     // Count each submission once, including when there are no fields or 3D views.
@@ -444,6 +544,10 @@ impl FoliageFeature3d {
             if let Some(state) = &mut self.gpu {
                 state.begin_submission();
             }
+            self.trail
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_submission(self.stamp);
         }
     }
 
@@ -459,8 +563,19 @@ impl FoliageFeature3d {
         let reflection = self.reflections.contains(&view.view.id);
         self.begin_recording_submission();
         self.pipeline = None;
+        self.coverage_pipeline = None;
         self.lighting = None;
         self.draws = self.next_slot..self.next_slot;
+
+        // If the dedicated PreVisibility producer wasn't separately installed on this pass,
+        // execute pending trail updates once per submission before CSM/Depth/Color so all
+        // passes still sample the exact same generation.
+        let trail_binding = {
+            let mut trail = self.trail.lock().unwrap_or_else(PoisonError::into_inner);
+            trail.record_pending(gpu, Some(view.view.id))?;
+            trail.sample_binding_for_view(gpu.gpu_context(), gpu.pipeline_cache(), view.view.id)
+        };
+
         let Some(mask) = self.views.get(&view.view.id) else {
             return Ok(());
         };
@@ -486,7 +601,7 @@ impl FoliageFeature3d {
                 view,
                 distance,
                 self.elapsed,
-                (device_capacity, wind, light_mask),
+                (device_capacity, wind, light_mask, &trail_binding),
             ) {
                 self.uniforms.push(uniform);
                 self.pending.push(index);
@@ -535,18 +650,22 @@ impl FoliageFeature3d {
             view,
             shadow,
             wind,
+            &trail_binding,
             interactor_range.map(|range| (&upload, range)),
         );
         for (ordinal, (&index, uniform)) in self.pending.iter().zip(&self.uniforms).enumerate() {
             let field = &self.fields[index];
             let splats = &field.surface.component.heightfield;
-            let heights = field
-                .clipmap(mask.layers())
-                .map_or(splats, |terrain| &terrain.heightfield);
+            let clipmap = field.clipmap(mask.layers());
+            let heights = clipmap.map_or(splats, |terrain| &terrain.heightfield);
+            let terrain_material = clipmap.map(|terrain| &terrain.material);
+            let needs_coverage = uniform.has_non_grass_species();
             state.prepare_draw(
                 gpu,
                 self.next_slot,
                 [heights, splats],
+                terrain_material,
+                needs_coverage,
                 uniform,
                 (&upload, (ordinal * size_of::<FoliageUniform>()) as u64),
             )?;
@@ -565,6 +684,7 @@ impl FoliageFeature3d {
         shadow: bool,
     ) -> Result<(), WgpuRenderError> {
         self.pipeline = None;
+        self.coverage_pipeline = None;
         self.lighting = None;
         if self.draws.is_empty() {
             return Ok(());
@@ -583,22 +703,41 @@ impl FoliageFeature3d {
         } else {
             None
         };
-        self.pipeline = Some(state.pipeline(gpu.device(), view, scene_lighting, shadow));
         if color {
+            self.pipeline = Some(state.pipeline(gpu.device(), view, scene_lighting, shadow, false));
             self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
+        } else {
+            let (any_plain, any_coverage) = state.slot_coverage_flags(self.draws.clone());
+            if any_plain {
+                self.pipeline = Some(state.pipeline(gpu.device(), view, None, shadow, false));
+            }
+            if any_coverage {
+                self.coverage_pipeline =
+                    Some(state.pipeline(gpu.device(), view, None, shadow, true));
+            }
         }
         gpu.record_draw_calls(self.draws.len());
         Ok(())
     }
 
     fn record_blades(&self, pass: &mut wgpu::RenderPass<'_>, view: RenderViewId, shadow: bool) {
-        if let (Some(pipeline), Some(state)) = (&self.pipeline, &self.gpu) {
-            pass.set_pipeline(pipeline);
-            if let Some(lighting) = &self.lighting {
-                pass.set_bind_group(1, lighting, &[]);
-            }
-            state.draw(pass, view, shadow, self.draws.clone());
+        let Some(state) = &self.gpu else {
+            return;
+        };
+        if self.pipeline.is_none() && self.coverage_pipeline.is_none() {
+            return;
         }
+        if let Some(lighting) = &self.lighting {
+            pass.set_bind_group(1, lighting, &[]);
+        }
+        state.draw(
+            pass,
+            view,
+            shadow,
+            self.draws.clone(),
+            self.pipeline.as_ref(),
+            self.coverage_pipeline.as_ref(),
+        );
     }
 }
 
@@ -626,9 +765,11 @@ fn effective_distance(
 }
 
 fn blade_reach(settings: &FoliageSettings3d) -> f32 {
+    let env = foliage_envelope(settings);
     let minimum = finite(settings.blade_height_min, 0.38).clamp(0.01, 64.0);
-    let height = finite(settings.blade_height_max, 0.85).clamp(minimum, 64.0);
-    let width = finite(settings.blade_width, 0.07).clamp(0.002, 16.0);
-    let bend = finite(settings.wind_strength, 0.30).clamp(0.0, 1.5) + 0.31;
+    let height = finite(settings.blade_height_max, 0.85).clamp(minimum, 64.0) * env.max_height_mul;
+    let width = finite(settings.blade_width, 0.07).clamp(0.002, 16.0) * env.max_width_mul;
+    let bend = (finite(settings.wind_strength, 0.30).clamp(0.0, 1.5) + 0.31 + env.max_clump_lean)
+        * env.max_bend_mul;
     height * (1.0 + bend.max(1.5)) + 1.27 * width
 }

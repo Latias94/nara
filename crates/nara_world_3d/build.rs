@@ -42,6 +42,10 @@ const SHADERS: &[BuiltinShader] = &[
     },
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("FOLIAGE_TRAIL_3D", "world3d::foliage_trail")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
         features: PBR_FEATURES,
         ..BuiltinShader::stock("TERRAIN_3D", "world3d::terrain")
     },
