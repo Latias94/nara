@@ -71,12 +71,7 @@ fn phase_seven_prefab_stage_breadcrumbs_are_bounded_and_returnable() {
             base,
             "Base",
             second,
-            Some(&nara_scene::authoring::prefab::PrefabVariant {
-                base_prefab: first,
-                added_children: Vec::new(),
-                removed_children: Default::default(),
-                overrides: Default::default(),
-            }),
+            Some(&nara_scene::authoring::prefab::PrefabVariant::new(first)),
         )
         .unwrap();
     let labels = stack

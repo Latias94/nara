@@ -31,6 +31,84 @@ use super::{SceneComponent, SceneDocument, SceneDocumentError, SceneEntity};
 use crate::prefab_identity::child_id;
 pub use crate::prefab_identity::{MAX_EXPANDED_ENTITIES, MAX_PREFAB_DEPTH};
 
+/// Kind of dependency edge inside the unified prefab inheritance and mount graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PrefabEdgeKind {
+    Variant,
+    Mount,
+}
+
+/// Directed edge recorded in cycle diagnostics and compact provenance chains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PrefabGraphEdge {
+    pub from: AssetId,
+    pub to: AssetId,
+    pub kind: PrefabEdgeKind,
+}
+
+/// Compact interned identifier referencing a shared layer chain in [`PrefabProvenanceTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PrefabChainId(pub u32);
+
+/// One layer's contribution to an expanded field value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FieldLayerContribution {
+    pub asset: Option<AssetId>,
+    pub kind: PrefabEdgeKind,
+    pub address: String,
+    pub overridden: bool,
+}
+
+/// Per-component provenance stack emitted when [`ExpandOptions::include_field_provenance`] is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ComponentProvenance {
+    pub fields: BTreeMap<String, Vec<FieldLayerContribution>>,
+}
+
+/// Interned provenance table shared across entities of an [`ExpandedScene`] so snapshots avoid
+/// duplicating ancestor chains per entity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PrefabProvenanceTable {
+    pub chains: Vec<Vec<PrefabGraphEdge>>,
+}
+
+impl PrefabProvenanceTable {
+    pub fn intern(&mut self, chain: Vec<PrefabGraphEdge>) -> PrefabChainId {
+        if let Some(index) = self.chains.iter().position(|existing| existing == &chain) {
+            return PrefabChainId(index as u32);
+        }
+        let id = PrefabChainId(self.chains.len() as u32);
+        self.chains.push(chain);
+        id
+    }
+
+    #[must_use]
+    pub fn get(&self, id: PrefabChainId) -> Option<&[PrefabGraphEdge]> {
+        self.chains.get(id.0 as usize).map(Vec::as_slice)
+    }
+}
+
+/// Controls optional diagnostic metadata collected during prefab expansion (disabled by default
+/// in Cook paths for zero extra allocations).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExpandOptions {
+    pub include_field_provenance: bool,
+}
+
+impl ExpandOptions {
+    #[must_use]
+    pub const fn with_field_provenance(mut self, enabled: bool) -> Self {
+        self.include_field_provenance = enabled;
+        self
+    }
+}
+
 type EntityIds = BTreeMap<EntityUuid, EntityUuid>;
 
 #[derive(Debug, Clone, Default, PartialEq)]

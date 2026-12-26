@@ -569,11 +569,66 @@ impl SceneEntity {
     }
 }
 
+/// Sparse baseline captured from the effective parent value when an override was authored.
+///
+/// Allows 3-way prefab reconciliation to distinguish unchanged base values, explicit removals,
+/// and true concurrent edits without guessing from the current base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverrideBaseline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<RawRon>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub removed: bool,
+    #[serde(default)]
+    pub schema_version: ComponentSchemaVersion,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Raw RON insertion entry stored inside a [`RawKeyedListPatch`] so project-schema items survive
+/// schema-free scene parsing and round-trip cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawKeyedListInsert {
+    pub anchor: nara_reflect::InsertAnchor,
+    pub value: RawRon,
+}
+
+/// Sparse, schema-optional wire form of [`nara_reflect::KeyedListPatch`] persisted inline on a
+/// [`PrefabInstance`] or [`prefab::PrefabVariant`] and lowered to flat data during expansion/cook.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawKeyedListPatch {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub remove: BTreeSet<nara_reflect::ComponentPropertyKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub insert: Vec<RawKeyedListInsert>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reorder: Vec<nara_reflect::KeyedListReorder>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub patch: BTreeMap<nara_reflect::ComponentPropertyKey, BTreeMap<String, RawRon>>,
+}
+
+impl RawKeyedListPatch {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.remove.is_empty()
+            && self.insert.is_empty()
+            && self.reorder.is_empty()
+            && self.patch.is_empty()
+    }
+}
+
 /// An instance's source reference and sparse edits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrefabInstance {
     pub asset: AssetId,
     pub overrides: BTreeMap<String, RawRon>,
+    pub override_baselines: BTreeMap<String, OverrideBaseline>,
+    pub keyed_list_patches: BTreeMap<String, RawKeyedListPatch>,
     pub added_components: BTreeMap<ComponentTypeId, SceneComponent>,
     pub removed_components: BTreeSet<ComponentTypeId>,
 }
@@ -584,6 +639,8 @@ impl PrefabInstance {
         Self {
             asset,
             overrides: BTreeMap::new(),
+            override_baselines: BTreeMap::new(),
+            keyed_list_patches: BTreeMap::new(),
             added_components: BTreeMap::new(),
             removed_components: BTreeSet::new(),
         }

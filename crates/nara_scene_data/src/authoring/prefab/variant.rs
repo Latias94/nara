@@ -9,7 +9,10 @@ use nara_reflect::{ComponentSchemaCatalog, validate_component_value};
 use thiserror::Error;
 
 use super::{
-    super::{RawRon, SceneComponent, SceneDocument, SceneDocumentError, SceneEntity},
+    super::{
+        OverrideBaseline, RawKeyedListPatch, RawRon, SceneComponent, SceneDocument,
+        SceneDocumentError, SceneEntity,
+    },
     MAX_EXPANDED_ENTITIES, PrefabError, PrefabOverrideError, PrefabOverridePath,
     address::{find_schema, split_target},
 };
@@ -18,14 +21,16 @@ use super::{
 pub const MAX_PREFAB_VARIANT_DEPTH: usize = 16;
 
 /// Sparse edits in the base prefab's local UUID namespace. Use the existing
-/// `component.field` or `child:<uuid>/component::field` syntax. Nested mounts
-/// retain their own namespaces and are expanded after inheritance.
+/// `component.field` or `child:<uuid>/...` syntax. Nested mounts retain their
+/// own namespaces and are expanded after inheritance.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrefabVariant {
     pub base_prefab: AssetId,
     pub added_children: Vec<SceneEntity>,
     pub removed_children: BTreeSet<EntityUuid>,
     pub overrides: BTreeMap<String, RawRon>,
+    pub override_baselines: BTreeMap<String, OverrideBaseline>,
+    pub keyed_list_patches: BTreeMap<String, RawKeyedListPatch>,
 }
 
 impl PrefabVariant {
@@ -36,6 +41,8 @@ impl PrefabVariant {
             added_children: Vec::new(),
             removed_children: BTreeSet::new(),
             overrides: BTreeMap::new(),
+            override_baselines: BTreeMap::new(),
+            keyed_list_patches: BTreeMap::new(),
         }
     }
 }

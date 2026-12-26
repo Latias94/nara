@@ -33,12 +33,7 @@ fn entity(number: u128, parent: Option<u128>) -> SceneEntity {
 }
 
 fn instance(asset: u128) -> PrefabInstance {
-    PrefabInstance {
-        asset: asset_id(asset),
-        overrides: BTreeMap::new(),
-        added_components: Default::default(),
-        removed_components: Default::default(),
-    }
+    PrefabInstance::new(asset_id(asset))
 }
 
 fn document(entities: impl IntoIterator<Item = SceneEntity>) -> SceneDocument {

@@ -67,6 +67,8 @@ pub(super) fn decode(
                 added_children,
                 removed_children: v.removed_children.into_iter().map(|id| id.0).collect(),
                 overrides: v.overrides,
+                override_baselines: v.override_baselines,
+                keyed_list_patches: v.keyed_list_patches,
             })
         })
         .transpose()?;
@@ -110,6 +112,8 @@ pub(super) fn encode(
                     .map(|row| EntityOutput::encode(row, schemas, &document.assets))
                     .collect::<Result<_, _>>()?,
                 overrides: &v.overrides,
+                override_baselines: &v.override_baselines,
+                keyed_list_patches: &v.keyed_list_patches,
             })
         })
         .transpose()?;
@@ -166,6 +170,10 @@ struct VariantInput {
     removed_children: Vec<BindingId>,
     #[serde(default, deserialize_with = "unique_map")]
     overrides: BTreeMap<String, RawRon>,
+    #[serde(default, deserialize_with = "unique_map")]
+    override_baselines: BTreeMap<String, super::OverrideBaseline>,
+    #[serde(default, deserialize_with = "unique_map")]
+    keyed_list_patches: BTreeMap<String, super::RawKeyedListPatch>,
 }
 
 struct DocumentVisitor;
@@ -209,6 +217,10 @@ struct VariantOutput<'a> {
     removed_children: Vec<BindingId>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     overrides: &'a BTreeMap<String, RawRon>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    override_baselines: &'a BTreeMap<String, super::OverrideBaseline>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    keyed_list_patches: &'a BTreeMap<String, super::RawKeyedListPatch>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -334,6 +346,10 @@ struct EntityInput {
     #[serde(default, deserialize_with = "unique_map")]
     overrides: BTreeMap<String, RawRon>,
     #[serde(default, deserialize_with = "unique_map")]
+    override_baselines: BTreeMap<String, super::OverrideBaseline>,
+    #[serde(default, deserialize_with = "unique_map")]
+    keyed_list_patches: BTreeMap<String, super::RawKeyedListPatch>,
+    #[serde(default, deserialize_with = "unique_map")]
     added_components: BTreeMap<ComponentTypeId, RawRon>,
     #[serde(default, deserialize_with = "unique_map")]
     added_component_versions: BTreeMap<ComponentTypeId, ComponentSchemaVersion>,
@@ -373,11 +389,15 @@ impl EntityInput {
                 Some(PrefabInstance {
                     asset,
                     overrides: self.overrides,
+                    override_baselines: self.override_baselines,
+                    keyed_list_patches: self.keyed_list_patches,
                     added_components,
                     removed_components,
                 })
             }
             None if self.overrides.is_empty()
+                && self.override_baselines.is_empty()
+                && self.keyed_list_patches.is_empty()
                 && self.added_components.is_empty()
                 && self.added_component_versions.is_empty()
                 && self.removed_components.is_empty() =>
@@ -420,6 +440,16 @@ struct EntityOutput<'a> {
         serialize_with = "serialize_present"
     )]
     overrides: Option<&'a BTreeMap<String, RawRon>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_present"
+    )]
+    override_baselines: Option<&'a BTreeMap<String, super::OverrideBaseline>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_present"
+    )]
+    keyed_list_patches: Option<&'a BTreeMap<String, super::RawKeyedListPatch>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     added_components: BTreeMap<&'a ComponentTypeId, Cow<'a, RawRon>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -458,6 +488,16 @@ impl<'a> EntityOutput<'a> {
                 .prefab
                 .as_ref()
                 .map(|prefab| &prefab.overrides)
+                .filter(|values| !values.is_empty()),
+            override_baselines: entity
+                .prefab
+                .as_ref()
+                .map(|prefab| &prefab.override_baselines)
+                .filter(|values| !values.is_empty()),
+            keyed_list_patches: entity
+                .prefab
+                .as_ref()
+                .map(|prefab| &prefab.keyed_list_patches)
                 .filter(|values| !values.is_empty()),
             added_components: added.payloads,
             added_component_versions: added.versions,

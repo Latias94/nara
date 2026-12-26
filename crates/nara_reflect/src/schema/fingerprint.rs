@@ -475,6 +475,23 @@ fn feed_path(hasher: &mut blake3::Hasher, path: &ComponentFieldPath) {
                 feed_bytes(hasher, &[1]);
                 feed_bytes(hasher, &index.to_le_bytes());
             }
+            ComponentFieldPathSegment::Key(key) => {
+                feed_bytes(hasher, &[3]);
+                match key {
+                    super::ComponentPropertyKey::String(text) => {
+                        feed_bytes(hasher, &[0]);
+                        feed_str(hasher, text);
+                    }
+                    super::ComponentPropertyKey::I64(value) => {
+                        feed_bytes(hasher, &[1]);
+                        feed_bytes(hasher, &value.to_le_bytes());
+                    }
+                    super::ComponentPropertyKey::U64(value) => {
+                        feed_bytes(hasher, &[2]);
+                        feed_bytes(hasher, &value.to_le_bytes());
+                    }
+                }
+            }
         }
     }
 }

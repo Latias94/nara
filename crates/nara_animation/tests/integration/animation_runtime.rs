@@ -67,12 +67,7 @@ fn authored_animation_targets_survive_scene_loading_cook_and_play_snapshots() {
     let mount = |number, parent, asset| {
         let mut row = SceneEntity::new(entity_id(number), "Instance");
         row.parent = parent;
-        row.prefab = Some(PrefabInstance {
-            asset,
-            overrides: BTreeMap::new(),
-            added_components: BTreeMap::new(),
-            removed_components: Default::default(),
-        });
+        row.prefab = Some(PrefabInstance::new(asset));
         row
     };
     let (scene, inner, outer, clip, override_clip) = (

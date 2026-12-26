@@ -20,12 +20,22 @@ pub(super) const MAX_SHAPE_DEPTH: usize = 40;
 const MAX_SHAPE_NODES: usize = 16_384;
 
 impl ComponentPropertyKey {
-    fn from_value(value: ComponentValueRef<'_>) -> Option<Self> {
+    #[must_use]
+    pub fn from_value(value: ComponentValueRef<'_>) -> Option<Self> {
         match value.kind() {
             ComponentValueKind::String => value.as_str().map(|value| Self::String(value.into())),
             ComponentValueKind::I64 => value.as_i64().map(Self::I64),
             ComponentValueKind::U64 => value.as_u64().map(Self::U64),
             _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn to_value(&self) -> ComponentValue {
+        match self {
+            Self::String(value) => ComponentValue::String(value.clone()),
+            Self::I64(value) => ComponentValue::I64(*value),
+            Self::U64(value) => ComponentValue::U64(*value),
         }
     }
 }
@@ -730,6 +740,10 @@ fn validate_field_shape_budget(
                 ComponentFieldPathSegment::Field(name)
                 | ComponentFieldPathSegment::Variant(name) => name.len(),
                 ComponentFieldPathSegment::Index(_) => 4,
+                ComponentFieldPathSegment::Key(key) => match key {
+                    ComponentPropertyKey::String(text) => text.len().saturating_add(4),
+                    ComponentPropertyKey::I64(_) | ComponentPropertyKey::U64(_) => 8,
+                },
             })
         });
     budget.bytes = budget.bytes.saturating_add(path_bytes);

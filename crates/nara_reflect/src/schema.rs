@@ -26,7 +26,10 @@ pub use validation::ComponentRecordSchema;
 #[cfg(feature = "serde")]
 use attributes::deserialize_attributes;
 pub(crate) use attributes::validate_attributes;
-pub use patch::{BitmaskPatch, SetPatch, same_set_members, sort_set_items};
+pub use patch::{
+    BitmaskPatch, InsertAnchor, KeyedListInsert, KeyedListPatch, KeyedListPatchError,
+    KeyedListReorder, MAX_KEYED_LIST_PATCH_OPS, SetPatch, same_set_members, sort_set_items,
+};
 pub(crate) use patch::{SetItemKey, asset_product, validate_mask};
 pub(crate) use path::validate_alias;
 pub use path::validate_bitmask_registry_name;
@@ -594,11 +597,25 @@ pub struct ComponentShapeError {
     pub kind: ComponentShapeErrorKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    any(feature = "serde", feature = "postcard"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum ComponentPropertyKey {
     String(String),
     I64(i64),
     U64(u64),
+}
+
+impl Display for ComponentPropertyKey {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::String(value) => write!(formatter, "{value:?}"),
+            Self::I64(value) => write!(formatter, "{value}i"),
+            Self::U64(value) => write!(formatter, "{value}u"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

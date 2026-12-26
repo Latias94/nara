@@ -210,7 +210,7 @@ fn insert(root: &mut Value, path: &[Segment], value: Value) -> bool {
                 .get_mut(index)
                 .is_some_and(|child| insert(child, tail, value))
         }
-        Segment::Variant(_) => false,
+        Segment::Variant(_) | Segment::Key(_) => false,
     }
 }
 

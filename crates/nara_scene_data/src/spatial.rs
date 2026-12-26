@@ -18,9 +18,9 @@ pub use audio3d::{
 pub use frustum::{Frustum, ViewVisibility};
 pub use glam::{DAffine3, EulerRot};
 pub use large_world::{
-    FloatingOrigin3d, FloatingOriginSettings3d, StreamingSource3d, StreamingVolume3d,
-    StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionBounds3d, WorldPartitionCell,
-    WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
+    FloatingOrigin3d, FloatingOriginSettings3d, PersistentPlacementId, RegionId, StreamingSource3d,
+    StreamingVolume3d, StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionBounds3d,
+    WorldPartitionCell, WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
 };
 pub use morph_weights3d::MorphWeights3d;
 pub use nara_core::{Aabb3d, BoundingSphere};

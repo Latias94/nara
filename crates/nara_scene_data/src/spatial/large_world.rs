@@ -63,6 +63,72 @@ impl WorldOriginOffset3d {
     }
 }
 
+/// Stable 3D world-partition region identity pairing a scene asset with its 3D integer grid cell.
+///
+/// Uses explicit `x`/`y`/`z` coordinates so it derives deterministic `Ord`, `Hash`, `SchemaValue`,
+/// and `serde` without requiring fixed-array schema codecs or `glam/serde`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RegionId {
+    pub scene: AssetId,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+impl RegionId {
+    #[must_use]
+    pub const fn new(scene: AssetId, coord: [i32; 3]) -> Self {
+        Self {
+            scene,
+            x: coord[0],
+            y: coord[1],
+            z: coord[2],
+        }
+    }
+
+    #[must_use]
+    pub const fn from_ivec3(scene: AssetId, coord: nara_core::IVec3) -> Self {
+        Self {
+            scene,
+            x: coord.x,
+            y: coord.y,
+            z: coord.z,
+        }
+    }
+
+    #[must_use]
+    pub const fn coord(self) -> [i32; 3] {
+        [self.x, self.y, self.z]
+    }
+
+    #[must_use]
+    pub const fn ivec3(self) -> nara_core::IVec3 {
+        nara_core::IVec3::new(self.x, self.y, self.z)
+    }
+}
+
+/// Immutable home identity for a persistent world-partition entity across chunk unload/reload,
+/// save/load, and cross-region ownership migration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PersistentPlacementId {
+    pub home_region: RegionId,
+    pub entity: nara_core::EntityUuid,
+}
+
+impl PersistentPlacementId {
+    #[must_use]
+    pub const fn new(home_region: RegionId, entity: nara_core::EntityUuid) -> Self {
+        Self {
+            home_region,
+            entity,
+        }
+    }
+}
+
 /// A closed box in absolute partition coordinates, independent of the current world origin.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
@@ -305,5 +371,34 @@ impl WorldPartitionGridSource {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod region_id_tests {
+    use super::*;
+
+    #[test]
+    fn region_id_and_persistent_placement_preserve_3d_coords_and_order() {
+        let a = AssetId::try_from_bytes([1; 16]).unwrap();
+        let r0 = RegionId::new(a, [0, 0, -1]);
+        let r1 = RegionId::new(a, [0, 0, 0]);
+        let r2 = RegionId::from_ivec3(a, nara_core::IVec3::new(0, 0, 1));
+        assert!(r0 < r1 && r1 < r2);
+        assert_eq!(r2.coord(), [0, 0, 1]);
+        assert_eq!(r2.ivec3(), nara_core::IVec3::new(0, 0, 1));
+
+        let entity = nara_core::EntityUuid::try_from_bytes([2; 16]).unwrap();
+        let placement = PersistentPlacementId::new(r1, entity);
+        assert_eq!(placement.home_region, r1);
+        assert_eq!(placement.entity, entity);
+
+        #[cfg(feature = "schema")]
+        {
+            let encoded = nara_reflect::SchemaValue::encode(&placement).unwrap();
+            let decoded: PersistentPlacementId =
+                nara_reflect::SchemaValue::decode((&encoded).into(), "placement").unwrap();
+            assert_eq!(decoded, placement);
+        }
     }
 }

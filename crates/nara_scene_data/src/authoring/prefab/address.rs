@@ -401,9 +401,10 @@ fn shape_at_path<'a>(
                 shape.path_kind(&tail[index..]).ok()?;
                 return Some(ValueShape::Dynamic);
             }
-            (
-                ComponentValueShape::List { item } | ComponentValueShape::KeyedList { item, .. },
-                ComponentFieldPathSegment::Index(_),
+            (ComponentValueShape::List { item }, ComponentFieldPathSegment::Index(_))
+            | (
+                ComponentValueShape::KeyedList { item, .. },
+                ComponentFieldPathSegment::Index(_) | ComponentFieldPathSegment::Key(_),
             ) => item,
             (ComponentValueShape::Scalar { kind, .. }, ComponentFieldPathSegment::Index(_))
                 if index + 1 == tail.len() =>

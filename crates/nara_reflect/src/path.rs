@@ -6,7 +6,7 @@ use std::{
     str::{Chars, FromStr},
 };
 
-use crate::ComponentTypeId;
+use crate::{ComponentPropertyKey, ComponentTypeId};
 
 /// Maximum number of path segments accepted when decoding a serialized [`ComponentFieldPath`].
 pub const MAX_COMPONENT_FIELD_PATH_SEGMENTS: usize = 64;
@@ -164,6 +164,9 @@ impl Display for ComponentFieldPath {
                 ComponentFieldPathSegment::Index(list_index) => {
                     write!(formatter, "[{list_index}]")?;
                 }
+                ComponentFieldPathSegment::Key(key) => {
+                    write!(formatter, "[key={key}]")?;
+                }
             }
         }
 
@@ -280,6 +283,11 @@ impl FieldPathParser<'_> {
         let segment = if self.peek() == Some('"') {
             self.chars.next();
             ComponentFieldPathSegment::Field(self.quoted_field()?)
+        } else if self.chars.as_str().starts_with("key=") {
+            for _ in 0..4 {
+                self.chars.next();
+            }
+            ComponentFieldPathSegment::Key(self.property_key()?)
         } else {
             let start = self.offset();
             let index = self
@@ -290,6 +298,40 @@ impl FieldPathParser<'_> {
         };
         self.consume(']')?;
         Ok(segment)
+    }
+
+    fn property_key(&mut self) -> Result<ComponentPropertyKey, ComponentFieldPathParseError> {
+        if self.peek() == Some('"') {
+            self.chars.next();
+            return Ok(ComponentPropertyKey::String(self.quoted_field()?));
+        }
+        let start = self.offset();
+        let negative = if self.peek() == Some('-') {
+            self.chars.next();
+            true
+        } else {
+            false
+        };
+        let _ = self.token(|character| character.is_ascii_digit())?;
+        let end = self.offset();
+        let raw_num = &self.text[start..end];
+        match self.peek() {
+            Some('i') => {
+                self.chars.next();
+                let value = raw_num
+                    .parse::<i64>()
+                    .map_err(|_| ComponentFieldPathParseError::Syntax { offset: start })?;
+                Ok(ComponentPropertyKey::I64(value))
+            }
+            Some('u') if !negative => {
+                self.chars.next();
+                let value = raw_num
+                    .parse::<u64>()
+                    .map_err(|_| ComponentFieldPathParseError::Syntax { offset: start })?;
+                Ok(ComponentPropertyKey::U64(value))
+            }
+            _ => Err(ComponentFieldPathParseError::Syntax { offset: start }),
+        }
     }
 
     fn quoted_field(&mut self) -> Result<String, ComponentFieldPathParseError> {
@@ -358,6 +400,7 @@ pub enum ComponentFieldPathSegment {
     Field(String),
     Index(u32),
     Variant(String),
+    Key(ComponentPropertyKey),
 }
 
 impl ComponentFieldPathSegment {
@@ -374,6 +417,11 @@ impl ComponentFieldPathSegment {
     #[must_use]
     pub fn variant(name: impl Into<String>) -> Self {
         Self::Variant(name.into())
+    }
+
+    #[must_use]
+    pub fn key(key: ComponentPropertyKey) -> Self {
+        Self::Key(key)
     }
 
     /// Checks whether this segment uses a valid enum variant name.
@@ -393,6 +441,7 @@ enum BinaryFieldPathSegment {
     Field(String),
     Index(u32),
     Variant(String),
+    Key(ComponentPropertyKey),
 }
 
 #[cfg(any(feature = "serde", feature = "postcard"))]
@@ -468,6 +517,10 @@ fn serialize_text_segment<S: serde::Serializer>(
             state.serialize_field("kind", "index")?;
             state.serialize_field("value", index)?;
         }
+        ComponentFieldPathSegment::Key(key) => {
+            state.serialize_field("kind", "key")?;
+            state.serialize_field("value", key)?;
+        }
     }
     state.end()
 }
@@ -476,7 +529,7 @@ fn serialize_text_segment<S: serde::Serializer>(
 fn deserialize_text_segment<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ComponentFieldPathSegment, D::Error> {
-    use ComponentFieldPathSegment::{Field, Index, Variant};
+    use ComponentFieldPathSegment::{Field, Index, Key, Variant};
 
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -490,12 +543,14 @@ fn deserialize_text_segment<'de, D: serde::Deserializer<'de>>(
     enum SegmentValue {
         Field(String),
         Index(u32),
+        Key(ComponentPropertyKey),
     }
 
     let wire = <Wire as serde::Deserialize>::deserialize(deserializer)?;
     match (wire.kind.as_str(), wire.value) {
         ("field", SegmentValue::Field(field)) => Ok(Field(field)),
         ("index", SegmentValue::Index(index)) => Ok(Index(index)),
+        ("key", SegmentValue::Key(key)) => Ok(Key(key)),
         ("variant", SegmentValue::Field(name)) if valid_variant_name(&name) => Ok(Variant(name)),
         ("variant", _) => Err(serde::de::Error::custom(
             "invalid component enum variant name",
@@ -505,6 +560,9 @@ fn deserialize_text_segment<'de, D: serde::Deserializer<'de>>(
         )),
         ("index", _) => Err(serde::de::Error::custom(
             "component field path segment 'index' value must be an integer",
+        )),
+        ("key", _) => Err(serde::de::Error::custom(
+            "component field path segment 'key' value must be a typed ComponentPropertyKey",
         )),
         (kind, _) => Err(serde::de::Error::custom(format!(
             "unknown component field path segment kind '{kind}'"
@@ -543,6 +601,13 @@ pub enum ComponentFieldPathError {
     },
     InvalidPackedElement {
         path: ComponentFieldPath,
+    },
+    KeyRequiresSchema {
+        path: ComponentFieldPath,
+    },
+    KeyNotFound {
+        path: ComponentFieldPath,
+        key: ComponentPropertyKey,
     },
 }
 
@@ -588,6 +653,18 @@ impl Display for ComponentFieldPathError {
                 write!(
                     formatter,
                     "invalid packed element at component field path '{path}'"
+                )
+            }
+            Self::KeyRequiresSchema { path } => {
+                write!(
+                    formatter,
+                    "keyed list segment at '{path}' requires a matching KeyedList schema"
+                )
+            }
+            Self::KeyNotFound { path, key } => {
+                write!(
+                    formatter,
+                    "keyed list entry {key} was not found at component field path '{path}'"
                 )
             }
         }
