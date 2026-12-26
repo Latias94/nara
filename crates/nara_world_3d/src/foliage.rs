@@ -27,7 +27,41 @@ const BLADE_SIZE: u64 = 48;
 const GROUP_SCAN_SIZE: u64 = 16;
 const CULL_LANES: u32 = 64;
 #[cfg(any(feature = "render", test))]
-const CLUMP_LEAN_MAX: f32 = 0.65;
+pub(crate) const CLUMP_MAX_HEIGHT_GAIN: f32 = 1.24 * 1.28 - 1.0;
+#[cfg(any(feature = "render", test))]
+pub(crate) const CLUMP_MAX_HEIGHT_MUL: f32 = 1.55;
+#[cfg(any(feature = "render", test))]
+pub(crate) const CLUMP_LEAN_MAX: f32 = 0.65;
+
+/// Effective macro-clump strength after applying the `clump_scale > 0` activation gate.
+#[cfg(any(feature = "render", test))]
+pub(crate) fn effective_clump_strength(clump_scale: f32, clump_strength: f32) -> f32 {
+    if clump_scale > 0.0 {
+        clump_strength
+    } else {
+        0.0
+    }
+}
+
+/// Exact upper bound on `evaluate_clump().height_mul` matching `foliage_cull.wesl`.
+#[cfg(any(feature = "render", test))]
+pub(crate) fn clump_max_height_mul(effective_strength: f32) -> f32 {
+    if effective_strength > 0.0 {
+        (1.0 + CLUMP_MAX_HEIGHT_GAIN * effective_strength).min(CLUMP_MAX_HEIGHT_MUL)
+    } else {
+        1.0
+    }
+}
+
+/// Conservative upper bound on `length(evaluate_clump().bend_xz)` matching `foliage_cull.wesl`.
+#[cfg(any(feature = "render", test))]
+pub(crate) fn clump_max_lean(effective_strength: f32, coherence: f32) -> f32 {
+    if effective_strength > 0.0 {
+        (0.55 * effective_strength * coherence).min(CLUMP_LEAN_MAX)
+    } else {
+        0.0
+    }
+}
 
 /// Octahedral 2x16-snorm normal encoding matching `pack_octahedral_normal` in `foliage.wesl`.
 #[cfg(test)]
@@ -120,19 +154,13 @@ pub(crate) fn species_bend_factor(kind: FoliageSpeciesKind3d, pixel_card: bool) 
 #[cfg(any(feature = "render", test))]
 pub(crate) fn foliage_envelope(settings: &FoliageSettings3d) -> FoliageEnvelope {
     let clump_scale = finite(settings.clump_scale, 0.0).max(0.0);
-    let clump_strength = finite(settings.clump_strength, 0.0).clamp(0.0, 1.0);
+    let clump_strength = effective_clump_strength(
+        clump_scale,
+        finite(settings.clump_strength, 0.0).clamp(0.0, 1.0),
+    );
     let clump_coherence = finite(settings.clump_lean_coherence, 0.55).clamp(0.0, 1.0);
-    let clump_active = clump_scale > 0.0 && clump_strength > 0.0;
-    let clump_height_mul = if clump_active {
-        (1.0 + 0.55 * clump_strength).min(1.55)
-    } else {
-        1.0
-    };
-    let max_clump_lean = if clump_active {
-        (0.55 * clump_strength * clump_coherence).min(CLUMP_LEAN_MAX)
-    } else {
-        0.0
-    };
+    let clump_height_mul = clump_max_height_mul(clump_strength);
+    let max_clump_lean = clump_max_lean(clump_strength, clump_coherence);
 
     let mut any_active = false;
     let mut max_species_height = 0.0_f32;
@@ -392,5 +420,36 @@ mod tests {
         assert_eq!(env.max_bend_mul, 1.0);
         assert_eq!(env.max_clump_lean, 0.0);
         assert!(!env.has_non_grass_species);
+    }
+
+    #[test]
+    fn clump_envelope_matches_shader_supremum_and_disables_when_scale_is_zero() {
+        // At intermediate strength = 0.5, shader envelope reaches 1.24 * 1.28 = 1.5872,
+        // giving mix(1.0, 1.5872, 0.5) = 1.2936 (strictly above old 1.275 underestimation).
+        let mid = foliage_envelope(&FoliageSettings3d {
+            clump_scale: 2.0,
+            clump_strength: 0.5,
+            clump_lean_coherence: 0.8,
+            ..Default::default()
+        });
+        assert!((mid.max_height_mul - 1.2936).abs() < 1.0e-6);
+        assert!(mid.max_clump_lean > 0.0);
+
+        let full = foliage_envelope(&FoliageSettings3d {
+            clump_scale: 2.0,
+            clump_strength: 1.0,
+            ..Default::default()
+        });
+        assert_eq!(full.max_height_mul, CLUMP_MAX_HEIGHT_MUL);
+
+        // Zero clump_scale must completely disable clumping even when clump_strength > 0.
+        let disabled = foliage_envelope(&FoliageSettings3d {
+            clump_scale: 0.0,
+            clump_strength: 0.9,
+            clump_lean_coherence: 1.0,
+            ..Default::default()
+        });
+        assert_eq!(disabled.max_height_mul, 1.0);
+        assert_eq!(disabled.max_clump_lean, 0.0);
     }
 }

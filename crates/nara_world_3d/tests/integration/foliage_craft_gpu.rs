@@ -208,20 +208,22 @@ fn spawn_camera(world: &mut World, samples: MsaaSamples) -> Entity {
     world.spawn((camera, RenderLayers::DEFAULT)).id()
 }
 
-fn make_view(
+fn make_view_with_id(
+    id: RenderViewId,
     image: RenderImagePacket,
     camera: Entity,
     eye: Vec3,
     focus: Vec3,
     clear: Color,
+    layers: nara_render_core::RenderLayerMask,
 ) -> ExtractedView {
     let viewport = ViewportRect::from_extent(image.extent()).unwrap();
     let pose = Transform::from_translation(eye)
         .try_looking_at(focus, Vec3::Y)
         .unwrap();
     ExtractedView {
-        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
-        id: RenderViewId::try_acquire().unwrap(),
+        view_layers: layers,
+        id,
         camera_entity: camera,
         target: RenderTarget::Image(image.image()),
         order: 0,
@@ -236,6 +238,24 @@ fn make_view(
         .into(),
         load: ViewLoadOp::Clear(clear),
     }
+}
+
+fn make_view(
+    image: RenderImagePacket,
+    camera: Entity,
+    eye: Vec3,
+    focus: Vec3,
+    clear: Color,
+) -> ExtractedView {
+    make_view_with_id(
+        RenderViewId::try_acquire().unwrap(),
+        image,
+        camera,
+        eye,
+        focus,
+        clear,
+        nara_render_core::RenderLayerMask::DEFAULT,
+    )
 }
 
 fn extract_interactors(world: &mut World, elapsed: Duration, delta: Duration) {
@@ -284,6 +304,31 @@ fn mean_rgb_region(
         (sum[1] / denom) as f32,
         (sum[2] / denom) as f32,
     ]
+}
+
+fn mean_abs_diff_region(
+    a: &[[u8; 4]],
+    b: &[[u8; 4]],
+    width: usize,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let mut total = 0u64;
+    let mut count = 0u64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = a[y * width + x];
+            let q = b[y * width + x];
+            total += u64::from(p[0].abs_diff(q[0]))
+                + u64::from(p[1].abs_diff(q[1]))
+                + u64::from(p[2].abs_diff(q[2]));
+            count += 1;
+        }
+    }
+    total as f32 / (count.max(1) * 3) as f32
 }
 
 fn mean_abs_diff(a: &[[u8; 4]], b: &[[u8; 4]]) -> f32 {
@@ -363,6 +408,28 @@ fn default_settings_preserve_grass_and_pixel_card_parity() {
     assert!(
         mean_abs_diff(default_pixels, &frames_explicit[0]) < 0.05,
         "explicit defaults must remain bit-consistent with stock grass"
+    );
+
+    // P2-20: Setting clump_scale = 0.0 with non-zero clump_strength must disable clumping
+    // identically across compute, vertex gust-phase, and fragment AO.
+    let mut disabled_clump = explicit_defaults;
+    disabled_clump.clump_scale = 0.0;
+    disabled_clump.clump_strength = 0.92;
+    disabled_clump.clump_lean_coherence = 0.85;
+    world.get_mut::<FoliageField3d>(field).unwrap().settings = disabled_clump;
+    let img2b = capture.image();
+    let v2b = make_view(
+        img2b,
+        camera,
+        Vec3::new(0.0, 2.2, 6.0),
+        Vec3::new(0.0, 0.3, 0.0),
+        Color::rgb(0.02, 0.03, 0.05),
+    );
+    let (frames_disabled_clump, _) = capture.draw(&world, &[img2b], &[v2b]);
+    assert!(
+        mean_abs_diff(default_pixels, &frames_disabled_clump[0]) < 0.05,
+        "clump_scale=0.0 with non-zero clump_strength must match unclumped grass identically (diff={})",
+        mean_abs_diff(default_pixels, &frames_disabled_clump[0])
     );
 
     // Pixel-card preset must render cleanly without errors or unwanted SDF discard.
@@ -631,10 +698,19 @@ fn persistent_trail_stamping_height_filter_decay_pause_rebase_reflection_and_128
 
     let eye = Vec3::new(0.0, 4.5, 6.2);
     let focus = Vec3::new(0.0, 0.0, 0.0);
+    let primary_img = capture.image();
+    let primary_view_id = RenderViewId::try_acquire().unwrap();
     let render_primary = |cap: &mut Capture, w: &World, cam_eye: Vec3, cam_focus: Vec3| {
-        let img = cap.image();
-        let v = make_view(img, camera, cam_eye, cam_focus, Color::BLACK);
-        cap.draw(w, &[img], &[v]).0.pop().unwrap()
+        let v = make_view_with_id(
+            primary_view_id,
+            primary_img,
+            camera,
+            cam_eye,
+            cam_focus,
+            Color::BLACK,
+            nara_render_core::RenderLayerMask::DEFAULT,
+        );
+        cap.draw(w, &[primary_img], &[v]).0.pop().unwrap()
     };
 
     // Baseline untouched meadow.
@@ -770,11 +846,22 @@ fn persistent_trail_stamping_height_filter_decay_pause_rebase_reflection_and_128
         .entity_mut(field_entity)
         .insert(GlobalTransform::IDENTITY);
 
-    // 4. PlanarReflectionGuard view + split-screen secondary primary camera isolation.
+    // 4. PlanarReflectionGuard view + orphan reflection isolation + split-screen secondary primary camera.
     let img_refl = capture.image();
-    let img_primary = capture.image();
+    let img_orphan_refl = capture.image();
     let img_split = capture.image();
+    let refl_view_id = RenderViewId::try_acquire().unwrap();
+    let orphan_refl_view_id = RenderViewId::try_acquire().unwrap();
+    let missing_consumer_id = RenderViewId::try_acquire().unwrap();
+    let split_view_id = RenderViewId::try_acquire().unwrap();
     let refl_cam = world
+        .spawn((
+            Camera::pbr_3d(),
+            PlanarReflectionGuard,
+            RenderLayers::DEFAULT,
+        ))
+        .id();
+    let orphan_refl_cam = world
         .spawn((
             Camera::pbr_3d(),
             PlanarReflectionGuard,
@@ -787,38 +874,78 @@ fn persistent_trail_stamping_height_filter_decay_pause_rebase_reflection_and_128
         Duration::from_millis(550),
         Duration::from_millis(200),
     );
-    let v_refl = make_view(
-        img_refl,
-        refl_cam,
-        Vec3::new(0.0, 4.5, -6.2),
-        focus,
-        Color::BLACK,
-    );
     world.entity_mut(refl_cam).insert(PbrViewInheritance {
-        consumer: v_refl.id,
+        consumer: primary_view_id,
         camera,
         override_fog: false,
     });
-    let v_primary = make_view(img_primary, camera, eye, focus, Color::BLACK);
-    let v_split = make_view(
+    world
+        .entity_mut(orphan_refl_cam)
+        .insert(PbrViewInheritance {
+            consumer: missing_consumer_id,
+            camera: split_cam,
+            override_fog: false,
+        });
+    let v_refl = make_view_with_id(
+        refl_view_id,
+        img_refl,
+        refl_cam,
+        eye,
+        focus,
+        Color::BLACK,
+        nara_render_core::RenderLayerMask::DEFAULT,
+    );
+    let v_orphan_refl = make_view_with_id(
+        orphan_refl_view_id,
+        img_orphan_refl,
+        orphan_refl_cam,
+        eye,
+        focus,
+        Color::BLACK,
+        nara_render_core::RenderLayerMask::DEFAULT,
+    );
+    let v_primary = make_view_with_id(
+        primary_view_id,
+        primary_img,
+        camera,
+        eye,
+        focus,
+        Color::BLACK,
+        nara_render_core::RenderLayerMask::DEFAULT,
+    );
+    let v_split = make_view_with_id(
+        split_view_id,
         img_split,
         split_cam,
         Vec3::new(10.0, 4.5, 6.2),
         Vec3::new(10.0, 0.0, 0.0),
         Color::BLACK,
+        nara_render_core::RenderLayerMask::DEFAULT,
     );
-    // Deliberately record reflection BEFORE primary view in the same submission!
+    // Deliberately record reflections BEFORE primary view in the same submission!
     let (multi_frames, _) = capture.draw(
         &world,
-        &[img_refl, img_primary, img_split],
-        &[v_refl, v_primary, v_split],
+        &[img_refl, img_orphan_refl, primary_img, img_split],
+        &[v_refl, v_orphan_refl, v_primary, v_split],
     );
-    assert_eq!(multi_frames.len(), 3);
+    assert_eq!(multi_frames.len(), 4);
     // Primary view must still show clear trail (not wiped by reflection or split-screen camera!).
-    let mid_decay_diff = mean_abs_diff(&baseline, &multi_frames[1]);
+    let mid_decay_diff = mean_abs_diff(&baseline, &multi_frames[2]);
     assert!(
         mid_decay_diff > 2.0 && mid_decay_diff < persistent_diff + 1.0,
         "primary trail should decay smoothly once per submission without reflection/split-screen interference (mid={mid_decay_diff}, initial={persistent_diff})"
+    );
+    // Reflection inheriting primary_view_id must observe the trail, whereas the orphan reflection
+    // (same RenderLayers::DEFAULT, absent consumer) MUST see an untouched meadow.
+    let refl_diff = mean_abs_diff(&baseline, &multi_frames[0]);
+    let orphan_diff = mean_abs_diff(&baseline, &multi_frames[1]);
+    assert!(
+        refl_diff > 1.5,
+        "reflection inheriting primary consumer must sample primary trail (refl_diff={refl_diff})"
+    );
+    assert!(
+        orphan_diff < 0.5 && orphan_diff < refl_diff * 0.25,
+        "reflection with absent consumer must bind dummy empty trail rather than leaking a same-layer primary view (orphan={orphan_diff}, refl={refl_diff})"
     );
 
     // 5. Exponential decay exp(-2.995732 * dt / recovery_seconds): advance past 2.5x recovery_seconds
@@ -1142,6 +1269,8 @@ fn multi_species_ground_cover_depth_shadow_color_parity_and_visual_capture() {
     let eye = Vec3::new(0.0, 2.35, 7.6);
     let focus = Vec3::new(0.0, 0.55, -2.5);
     let sky_clear = Color::rgb(0.42, 0.66, 0.92);
+    let meadow_img = capture.image();
+    let meadow_view_id = RenderViewId::try_acquire().unwrap();
     let mut elapsed_ms = 0u64;
     for step in 0..16 {
         let u = step as f32 / 15.0;
@@ -1159,9 +1288,16 @@ fn multi_species_ground_cover_depth_shadow_color_parity_and_visual_capture() {
             Duration::from_millis(elapsed_ms),
             Duration::from_millis(60),
         );
-        let img = capture.image();
-        let v = make_view(img, camera, eye, focus, sky_clear);
-        let _ = capture.draw(&world, &[img], &[v]);
+        let v = make_view_with_id(
+            meadow_view_id,
+            meadow_img,
+            camera,
+            eye,
+            focus,
+            sky_clear,
+            nara_render_core::RenderLayerMask::DEFAULT,
+        );
+        let _ = capture.draw(&world, &[meadow_img], &[v]);
     }
     // Despawn walker so final frame shows the clean persistent trampled trail through the meadow!
     world.despawn(walker);
@@ -1171,9 +1307,16 @@ fn multi_species_ground_cover_depth_shadow_color_parity_and_visual_capture() {
         Duration::from_millis(elapsed_ms),
         Duration::from_millis(60),
     );
-    let final_img = capture.image();
-    let final_view = make_view(final_img, camera, eye, focus, sky_clear);
-    let (final_frames, _) = capture.draw(&world, &[final_img], &[final_view]);
+    let final_view = make_view_with_id(
+        meadow_view_id,
+        meadow_img,
+        camera,
+        eye,
+        focus,
+        sky_clear,
+        nara_render_core::RenderLayerMask::DEFAULT,
+    );
+    let (final_frames, _) = capture.draw(&world, &[meadow_img], &[final_view]);
     let pixels = &final_frames[0];
 
     if let Ok(path) = std::env::var("NARA_FOLIAGE_CRAFT_SNAPSHOT") {
@@ -1200,5 +1343,656 @@ fn multi_species_ground_cover_depth_shadow_color_parity_and_visual_capture() {
     assert!(
         yellow_flowers > 5_000,
         "wildflowers should stand out across the clumped meadow ({yellow_flowers} blossom px)"
+    );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn trail_short_recovery_long_persistence_and_multi_field_isolation() {
+    let eye = Vec3::new(0.0, 4.5, 6.2);
+    let focus = Vec3::new(0.0, 0.0, 0.0);
+
+    // Helper running a single-field stamp -> despawn -> decay timeline and measuring:
+    // - full-frame mean_abs_diff at immediate post-despawn, t = 0.5s, and t = 3.0s
+    // - mean_abs_diff between t = 0.5s and a calibrated live 5% crush reference
+    // - warm-soil exposure (mean R - G delta) at immediate post-despawn and t = 0.5s.
+    struct TimelineMetrics {
+        diff_init: f32,
+        diff_0_5s: f32,
+        diff_3_0s: f32,
+        diff_vs_5pct_ref: f32,
+        soil_rise_init: f32,
+        soil_rise_0_5s: f32,
+    }
+
+    let run_timeline = |trail_enabled: bool, recovery_seconds: f32| -> TimelineMetrics {
+        let mut capture = Capture::with_pre_visibility_foliage(256, 192);
+        let mut world = base_world(false);
+        let camera = spawn_camera(&mut world, MsaaSamples::Off);
+        let hf = Arc::new(Heightfield3dAsset::flat(33, 33, Vec2::splat(30.0), 0.0).unwrap());
+        let mut terrain = Terrain3d::new(Arc::clone(&hf));
+        terrain.settings.layers[0] = TerrainLayer3d {
+            base_color: Color::rgb(0.62, 0.34, 0.14),
+            uv_scale: 0.0,
+            ..Default::default()
+        };
+        let terrain_entity = world
+            .spawn((
+                terrain,
+                GlobalTransform::IDENTITY,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let settings = FoliageSettings3d {
+            spacing: 0.14,
+            blade_width: 0.09,
+            blade_height_min: 0.55,
+            blade_height_max: 0.80,
+            min_elevation: -2.0,
+            use_world_wind: false,
+            wind_strength: 0.0,
+            trail_enabled,
+            trail_extent_m: 32.0,
+            trail_recovery_seconds: recovery_seconds,
+            ..Default::default()
+        };
+        world.spawn((
+            FoliageField3d::new(hf)
+                .with_terrain(terrain_entity)
+                .with_settings(settings),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+
+        let img = capture.image();
+        let view_id = RenderViewId::try_acquire().unwrap();
+        let render = |cap: &mut Capture, w: &World| {
+            let v = make_view_with_id(
+                view_id,
+                img,
+                camera,
+                eye,
+                focus,
+                Color::BLACK,
+                nara_render_core::RenderLayerMask::DEFAULT,
+            );
+            cap.draw(w, &[img], &[v]).0.pop().unwrap()
+        };
+
+        extract_interactors(
+            &mut world,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        );
+        let baseline = render(&mut capture, &world);
+        let soil_index = |pixels: &[[u8; 4]]| {
+            let rgb = mean_rgb_region(pixels, 256, 24, 232, 32, 176);
+            rgb[0] - rgb[1]
+        };
+        let baseline_soil = soil_index(&baseline);
+
+        // Capture a calibrated 5% live crush reference while paused (delta = 0) so it does not
+        // pollute either the GPU trail ring or the CPU FootprintTrail history.
+        let mut ref_interactors = Vec::with_capacity(25);
+        for gz in -2..=2 {
+            for gx in -2..=2 {
+                ref_interactors.push(
+                    world
+                        .spawn((
+                            WorldInteractor3d {
+                                shape: InteractorShape3d::Sphere { radius: 0.55 },
+                                radius_falloff: 0.25,
+                                bend_strength: 0.05,
+                                ..Default::default()
+                            },
+                            GlobalTransform::from_transform(Transform::from_xyz(
+                                gx as f32 * 0.9,
+                                0.2,
+                                gz as f32 * 0.7,
+                            )),
+                            RenderLayers::DEFAULT,
+                        ))
+                        .id(),
+                );
+            }
+        }
+        extract_interactors(&mut world, Duration::from_millis(100), Duration::ZERO);
+        let calibrated_5pct = render(&mut capture, &world);
+        for e in ref_interactors {
+            world.despawn(e);
+        }
+
+        // Stamp 25 interactors (fits within both CPU 64-slot and GPU 256-slot budgets for fair comparison).
+        let mut interactors = Vec::with_capacity(25);
+        for gz in -2..=2 {
+            for gx in -2..=2 {
+                let e = world
+                    .spawn((
+                        WorldInteractor3d {
+                            shape: InteractorShape3d::Sphere { radius: 0.55 },
+                            radius_falloff: 0.25,
+                            bend_strength: 1.0,
+                            ..Default::default()
+                        },
+                        GlobalTransform::from_transform(Transform::from_xyz(
+                            gx as f32 * 0.9,
+                            0.2,
+                            gz as f32 * 0.7,
+                        )),
+                        RenderLayers::DEFAULT,
+                    ))
+                    .id();
+                interactors.push(e);
+            }
+        }
+        extract_interactors(
+            &mut world,
+            Duration::from_millis(200),
+            Duration::from_millis(100),
+        );
+        let _live = render(&mut capture, &world);
+
+        // Despawn all interactors and capture immediate residual (+16ms).
+        for e in interactors {
+            world.despawn(e);
+        }
+        let mut elapsed_ms = 216u64;
+        extract_interactors(
+            &mut world,
+            Duration::from_millis(elapsed_ms),
+            Duration::from_millis(16),
+        );
+        let after_despawn = render(&mut capture, &world);
+        let diff_init = mean_abs_diff(&baseline, &after_despawn);
+        let soil_rise_init = (soil_index(&after_despawn) - baseline_soil).max(0.0);
+
+        // Advance to t = +0.5s after stamp (elapsed = 700ms).
+        let step_ms = 50u64;
+        while elapsed_ms < 700 {
+            let next = (elapsed_ms + step_ms).min(700);
+            let dt = next - elapsed_ms;
+            elapsed_ms = next;
+            extract_interactors(
+                &mut world,
+                Duration::from_millis(elapsed_ms),
+                Duration::from_millis(dt),
+            );
+            let _ = render(&mut capture, &world);
+        }
+        let at_0_5s = render(&mut capture, &world);
+        let diff_0_5s = mean_abs_diff(&baseline, &at_0_5s);
+        let diff_vs_5pct_ref = mean_abs_diff(&calibrated_5pct, &at_0_5s);
+        let soil_rise_0_5s = (soil_index(&at_0_5s) - baseline_soil).max(0.0);
+
+        // Advance to t = +3.0s after stamp (elapsed = 3200ms, strictly past 2.2s legacy CPU trail lifetime).
+        while elapsed_ms < 3200 {
+            let next = (elapsed_ms + 100).min(3200);
+            let dt = next - elapsed_ms;
+            elapsed_ms = next;
+            extract_interactors(
+                &mut world,
+                Duration::from_millis(elapsed_ms),
+                Duration::from_millis(dt),
+            );
+            let _ = render(&mut capture, &world);
+        }
+        let at_3_0s = render(&mut capture, &world);
+        let diff_3_0s = mean_abs_diff(&baseline, &at_3_0s);
+
+        TimelineMetrics {
+            diff_init,
+            diff_0_5s,
+            diff_3_0s,
+            diff_vs_5pct_ref,
+            soil_rise_init,
+            soil_rise_0_5s,
+        }
+    };
+
+    // P2-23 (a): Short GPU trail_recovery_seconds = 0.5 must reach ~5% residual at 0.5s,
+    // closely matching the calibrated 5% live-crush reference and decaying strictly faster than
+    // legacy 2.2s CPU FootprintTrail (~33% residual at 0.5s).
+    let short_gpu = run_timeline(true, 0.5);
+    let cpu_fallback = run_timeline(false, 0.5);
+    assert!(
+        short_gpu.diff_init > 4.0 && cpu_fallback.diff_init > 4.0,
+        "both GPU and CPU trails must visibly crush grass immediately after despawn (gpu={}, cpu={})",
+        short_gpu.diff_init,
+        cpu_fallback.diff_init
+    );
+    assert!(
+        short_gpu.diff_0_5s < cpu_fallback.diff_0_5s * 0.60
+            && short_gpu.diff_vs_5pct_ref < cpu_fallback.diff_vs_5pct_ref * 0.45
+            && short_gpu.soil_rise_init > 1.0
+            && short_gpu.soil_rise_0_5s < short_gpu.soil_rise_init * 0.25,
+        "GPU recovery=0.5s must decay to ~5% at 0.5s without legacy 2.2s CPU history overriding it \
+         (gpu_0_5s={}, cpu_0_5s={}, gpu_vs_5pct={}, cpu_vs_5pct={}, gpu_soil_rise={}/{}, cpu_soil_rise={}/{})",
+        short_gpu.diff_0_5s,
+        cpu_fallback.diff_0_5s,
+        short_gpu.diff_vs_5pct_ref,
+        cpu_fallback.diff_vs_5pct_ref,
+        short_gpu.soil_rise_0_5s,
+        short_gpu.soil_rise_init,
+        cpu_fallback.soil_rise_0_5s,
+        cpu_fallback.soil_rise_init,
+    );
+    assert!(
+        short_gpu.diff_3_0s < 0.25 && cpu_fallback.diff_3_0s < 0.25,
+        "both short GPU trail and expired 2.2s CPU trail must fully recover by 3.0s (gpu={}, cpu={})",
+        short_gpu.diff_3_0s,
+        cpu_fallback.diff_3_0s
+    );
+
+    // P2-23 (b): Long GPU trail_recovery_seconds = 6.0 must strictly outlast the 2.2s CPU lifetime at t = 3.0s.
+    let long_gpu = run_timeline(true, 6.0);
+    assert!(
+        long_gpu.diff_init > 4.0 && long_gpu.diff_0_5s > long_gpu.diff_init * 0.65,
+        "GPU recovery=6.0s must remain strongly depressed at 0.5s (init={}, at_0_5s={})",
+        long_gpu.diff_init,
+        long_gpu.diff_0_5s
+    );
+    assert!(
+        long_gpu.diff_3_0s > 2.5 && long_gpu.diff_3_0s > long_gpu.diff_init * 0.25,
+        "GPU recovery=6.0s must strictly outlast legacy 2.2s CPU FootprintTrail at t=3.0s (at_3_0s={}, init={}, cpu_3_0s={})",
+        long_gpu.diff_3_0s,
+        long_gpu.diff_init,
+        cpu_fallback.diff_3_0s
+    );
+
+    // P1-9: Two foliage fields in ONE view with distinct recovery_seconds, extent, and RenderLayers
+    // must keep isolated trail rings and bind their matching trail textures per draw batch.
+    let mut capture = Capture::with_pre_visibility_foliage(256, 192);
+    let mut world = base_world(false);
+    let both_layers = RenderLayers::layer(0).with(1);
+    let mut cam = Camera::pbr_3d();
+    cam.pbr_mut().unwrap().msaa = MsaaSamples::Off;
+    let camera = world.spawn((cam, both_layers)).id();
+
+    let patch_hf = Arc::new(Heightfield3dAsset::flat(17, 17, Vec2::new(6.0, 10.0), 0.0).unwrap());
+    let base_patch = FoliageSettings3d {
+        spacing: 0.14,
+        blade_width: 0.09,
+        blade_height_min: 0.55,
+        blade_height_max: 0.80,
+        min_elevation: -2.0,
+        use_world_wind: false,
+        wind_strength: 0.0,
+        trail_enabled: true,
+        ..Default::default()
+    };
+    let mut left_settings = base_patch;
+    left_settings.trail_extent_m = 16.0;
+    left_settings.trail_recovery_seconds = 0.5;
+    let mut right_settings = base_patch;
+    right_settings.trail_extent_m = 48.0;
+    right_settings.trail_recovery_seconds = 6.0;
+
+    // Left field at x = -3.2 (layer 0, fast 0.5s recovery); right field at x = +3.2 (layer 1, slow 6.0s recovery).
+    world.spawn((
+        FoliageField3d::new(Arc::clone(&patch_hf)).with_settings(left_settings),
+        GlobalTransform::from_transform(Transform::from_xyz(-3.2, 0.0, 0.0)),
+        InheritedVisibility::VISIBLE,
+        RenderLayers::layer(0),
+    ));
+    world.spawn((
+        FoliageField3d::new(patch_hf).with_settings(right_settings),
+        GlobalTransform::from_transform(Transform::from_xyz(3.2, 0.0, 0.0)),
+        InheritedVisibility::VISIBLE,
+        RenderLayers::layer(1),
+    ));
+
+    let img = capture.image();
+    let view_id = RenderViewId::try_acquire().unwrap();
+    let render_both = |cap: &mut Capture, w: &World| {
+        let v = make_view_with_id(
+            view_id,
+            img,
+            camera,
+            Vec3::new(0.0, 5.2, 7.2),
+            Vec3::ZERO,
+            Color::rgb(0.45, 0.24, 0.10),
+            both_layers.mask(),
+        );
+        cap.draw(w, &[img], &[v]).0.pop().unwrap()
+    };
+
+    extract_interactors(
+        &mut world,
+        Duration::from_millis(100),
+        Duration::from_millis(100),
+    );
+    let baseline = render_both(&mut capture, &world);
+
+    // Stamp symmetrical interactors on left (layer 0) and right (layer 1), then despawn.
+    let mut stamps = Vec::new();
+    for &z in &[-1.2_f32, 0.0, 1.2] {
+        for &dx in &[-0.8_f32, 0.0, 0.8] {
+            stamps.push(
+                world
+                    .spawn((
+                        WorldInteractor3d {
+                            shape: InteractorShape3d::Sphere { radius: 0.55 },
+                            radius_falloff: 0.25,
+                            bend_strength: 1.0,
+                            ..Default::default()
+                        },
+                        GlobalTransform::from_transform(Transform::from_xyz(-3.2 + dx, 0.2, z)),
+                        RenderLayers::layer(0),
+                    ))
+                    .id(),
+            );
+            stamps.push(
+                world
+                    .spawn((
+                        WorldInteractor3d {
+                            shape: InteractorShape3d::Sphere { radius: 0.55 },
+                            radius_falloff: 0.25,
+                            bend_strength: 1.0,
+                            ..Default::default()
+                        },
+                        GlobalTransform::from_transform(Transform::from_xyz(3.2 + dx, 0.2, z)),
+                        RenderLayers::layer(1),
+                    ))
+                    .id(),
+            );
+        }
+    }
+    extract_interactors(
+        &mut world,
+        Duration::from_millis(200),
+        Duration::from_millis(100),
+    );
+    let _ = render_both(&mut capture, &world);
+    for e in stamps {
+        world.despawn(e);
+    }
+
+    let mut elapsed_ms = 216u64;
+    extract_interactors(
+        &mut world,
+        Duration::from_millis(elapsed_ms),
+        Duration::from_millis(16),
+    );
+    let initial = render_both(&mut capture, &world);
+    let left_init = mean_abs_diff_region(&baseline, &initial, 256, 16, 116, 40, 165);
+    let right_init = mean_abs_diff_region(&baseline, &initial, 256, 140, 240, 40, 165);
+    assert!(
+        left_init > 3.5 && right_init > 3.5,
+        "both isolated fields must visibly stamp trails (left={left_init}, right={right_init})"
+    );
+
+    // Advance 0.6s: left field (recovery=0.5s) must recover near baseline while right field (recovery=6.0s) stays crushed!
+    while elapsed_ms < 800 {
+        let next = (elapsed_ms + 50).min(800);
+        let dt = next - elapsed_ms;
+        elapsed_ms = next;
+        extract_interactors(
+            &mut world,
+            Duration::from_millis(elapsed_ms),
+            Duration::from_millis(dt),
+        );
+        let _ = render_both(&mut capture, &world);
+    }
+    let after_0_6s = render_both(&mut capture, &world);
+    let left_0_6s = mean_abs_diff_region(&baseline, &after_0_6s, 256, 16, 116, 40, 165);
+    let right_0_6s = mean_abs_diff_region(&baseline, &after_0_6s, 256, 140, 240, 40, 165);
+    let soil_region = |pixels: &[[u8; 4]], x0: usize, x1: usize| {
+        let rgb = mean_rgb_region(pixels, 256, x0, x1, 40, 165);
+        rgb[0] - rgb[1]
+    };
+    let base_left_soil = soil_region(&baseline, 16, 116);
+    let base_right_soil = soil_region(&baseline, 140, 240);
+    let init_left_soil_rise = (soil_region(&initial, 16, 116) - base_left_soil).max(0.0);
+    let init_right_soil_rise = (soil_region(&initial, 140, 240) - base_right_soil).max(0.0);
+    let after_left_soil_rise = (soil_region(&after_0_6s, 16, 116) - base_left_soil).max(0.0);
+    let after_right_soil_rise = (soil_region(&after_0_6s, 140, 240) - base_right_soil).max(0.0);
+    assert!(
+        left_0_6s < left_init * 0.40
+            && init_left_soil_rise > 1.0
+            && after_left_soil_rise < init_left_soil_rise * 0.25,
+        "left field (recovery=0.5s, extent=16m) must recover quickly without merging right field's 6.0s recovery \
+         (left_0_6s={left_0_6s}, left_init={left_init}, soil_rise={after_left_soil_rise}/{init_left_soil_rise})"
+    );
+    assert!(
+        right_0_6s > right_init * 0.50
+            && right_0_6s > left_0_6s * 1.8
+            && init_right_soil_rise > 1.0
+            && after_right_soil_rise > init_right_soil_rise * 0.45,
+        "right field (recovery=6.0s, extent=48m) must keep its slow recovery isolated from left field \
+         (right_0_6s={right_0_6s}, right_init={right_init}, left_0_6s={left_0_6s}, soil_rise={after_right_soil_rise}/{init_right_soil_rise})"
+    );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn restricted_zero_storage_textures_renders_foliage_with_cpu_trail_fallback() {
+    use nara_render_3d::{
+        FeatureDescriptor, RenderFeature3d, RenderFeature3dPrepare,
+        RenderFeature3dShadowCasterView, ShadowStability, ViewBlackboard,
+    };
+    use nara_render_core::{
+        RenderFramePacket, RenderPresentationStamp,
+        gpu::{GpuCapabilitiesSummary, WgpuRenderError},
+    };
+
+    /// Wraps `FoliageFeature3d` while reporting `max_storage_textures_per_shader_stage = 0` so we
+    /// exercise the restricted-capability fallback end-to-end inside a real `Gpu3dPass`.
+    struct RestrictedStorageFoliage(FoliageFeature3d);
+
+    impl RenderFeature3d for RestrictedStorageFoliage {
+        fn prepare_device(
+            &mut self,
+            mut capabilities: GpuCapabilitiesSummary,
+            backend: wgpu::Backend,
+        ) {
+            capabilities.storage_textures = false;
+            capabilities.max_storage_textures_per_shader_stage = 0;
+            self.0.prepare_device(capabilities, backend);
+        }
+
+        fn begin_frame_extraction(
+            &mut self,
+            world: &World,
+            frames: &[&RenderFramePacket],
+            complete: bool,
+        ) {
+            self.0.begin_frame_extraction(world, frames, complete);
+        }
+
+        fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+            self.0.finish_target(frame, submitted);
+        }
+
+        fn retire_targets(
+            &mut self,
+            retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool,
+        ) {
+            self.0.retire_targets(retired);
+        }
+
+        fn finish_frame_extraction(&mut self, submitted: bool) {
+            self.0.finish_frame_extraction(submitted);
+        }
+
+        fn descriptor(&self) -> FeatureDescriptor {
+            self.0.descriptor()
+        }
+
+        fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+            self.0.inspect_demand(world, frames);
+        }
+
+        fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+            self.0.extract(world, frames);
+        }
+
+        fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+            self.0.extract_inspected(world, frames);
+        }
+
+        fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+            self.0.is_active_for_view(view)
+        }
+
+        fn shadow_caster_bounds(
+            &self,
+            view: &ExtractedView,
+            visit: &mut dyn FnMut(nara_core::Aabb3d),
+        ) {
+            self.0.shadow_caster_bounds(view, visit);
+        }
+
+        fn prepare_depth_prepass(
+            &mut self,
+            gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.0.prepare_depth_prepass(gpu, board)
+        }
+
+        fn depth_prepass(
+            &mut self,
+            pass: &mut wgpu::RenderPass<'_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.0.depth_prepass(pass, board)
+        }
+
+        fn shadow_stability(
+            &self,
+            cascade: &RenderFeature3dShadowCasterView<'_>,
+        ) -> ShadowStability {
+            self.0.shadow_stability(cascade)
+        }
+
+        fn prepare_shadow_cascade(
+            &mut self,
+            cascade: &RenderFeature3dShadowCasterView<'_>,
+            gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.0.prepare_shadow_cascade(cascade, gpu, board)
+        }
+
+        fn shadow_cascade(
+            &mut self,
+            cascade: &RenderFeature3dShadowCasterView<'_>,
+            pass: &mut wgpu::RenderPass<'_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.0.shadow_cascade(cascade, pass, board)
+        }
+
+        fn prepare(
+            &mut self,
+            gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.0.prepare(gpu, board)
+        }
+
+        fn draw(
+            &mut self,
+            pass: &mut wgpu::RenderPass<'_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.0.draw(pass, board)
+        }
+
+        fn clear_caches(&mut self) {
+            self.0.clear_caches();
+        }
+    }
+
+    let mut capture = Capture::with_setup(256, 192, |pass| {
+        pass.register_feature(nara_world_3d::TerrainFeature3d::default());
+        pass.register_feature(RestrictedStorageFoliage(FoliageFeature3d::default()));
+    });
+
+    let mut world = base_world(false);
+    let camera = spawn_camera(&mut world, MsaaSamples::Off);
+    let hf = Arc::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(24.0), 0.0).unwrap());
+    let settings = FoliageSettings3d {
+        spacing: 0.16,
+        blade_width: 0.09,
+        blade_height_min: 0.50,
+        blade_height_max: 0.78,
+        min_elevation: -2.0,
+        use_world_wind: false,
+        wind_strength: 0.0,
+        // Request GPU trails even though prepare_device reports max_storage_textures_per_shader_stage == 0.
+        trail_enabled: true,
+        trail_extent_m: 32.0,
+        trail_recovery_seconds: 0.5,
+        ..Default::default()
+    };
+    world.spawn((
+        FoliageField3d::new(hf).with_settings(settings),
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+
+    let img = capture.image();
+    let view_id = RenderViewId::try_acquire().unwrap();
+    let eye = Vec3::new(0.0, 4.2, 6.0);
+    let focus = Vec3::ZERO;
+    let render = |cap: &mut Capture, w: &World| {
+        let v = make_view_with_id(
+            view_id,
+            img,
+            camera,
+            eye,
+            focus,
+            Color::rgb(0.45, 0.24, 0.10),
+            nara_render_core::RenderLayerMask::DEFAULT,
+        );
+        cap.draw(w, &[img], &[v]).0.pop().unwrap()
+    };
+
+    extract_interactors(
+        &mut world,
+        Duration::from_millis(100),
+        Duration::from_millis(100),
+    );
+    let baseline = render(&mut capture, &world);
+    let green_px = baseline
+        .iter()
+        .filter(|p| p[1] > p[0].saturating_add(12) && p[1] > p[2].saturating_add(12))
+        .count();
+    assert!(
+        green_px > 4_000,
+        "restricted device must still render foliage via fallback dummy trail texture ({green_px} green px)"
+    );
+
+    // Stamp an interactor and despawn it: CPU FootprintTrail fallback must take over cleanly.
+    let stamp = world
+        .spawn((
+            WorldInteractor3d {
+                shape: InteractorShape3d::Sphere { radius: 1.5 },
+                radius_falloff: 0.4,
+                bend_strength: 1.0,
+                ..Default::default()
+            },
+            GlobalTransform::from_transform(Transform::from_xyz(0.0, 0.2, 0.0)),
+            RenderLayers::DEFAULT,
+        ))
+        .id();
+    extract_interactors(
+        &mut world,
+        Duration::from_millis(200),
+        Duration::from_millis(100),
+    );
+    let _ = render(&mut capture, &world);
+    world.despawn(stamp);
+    extract_interactors(
+        &mut world,
+        Duration::from_millis(250),
+        Duration::from_millis(50),
+    );
+    let fallback_trail = render(&mut capture, &world);
+    let diff = mean_abs_diff(&baseline, &fallback_trail);
+    assert!(
+        diff > 1.5,
+        "restricted device without storage textures must fall back to CPU FootprintTrail persistence (diff={diff})"
     );
 }

@@ -754,6 +754,7 @@ fn static_transform_insert_remove_and_reparent_survive_rollback() {
     let mut runner = RollbackWorldRunner::new(app).unwrap();
     runner.step(STEP, RecordedActions::default()).unwrap();
     let checkpoint = runner.capture_checkpoint().unwrap();
+    let checkpoint_digest = runner.canonical_digest().unwrap();
 
     // Remove StaticTransform from parent_a, add StaticTransform to parent_b, reparent parent_a under anchor, and move both.
     {
@@ -765,62 +766,86 @@ fn static_transform_insert_remove_and_reparent_survive_rollback() {
         world.get_mut::<Transform>(parent_b).unwrap().translation = Vec3::new(25.0, 0.0, 0.0);
     }
     runner.step(STEP, RecordedActions::default()).unwrap();
-    assert_eq!(
-        runner
-            .app()
-            .world()
-            .get::<GlobalTransform>(child)
-            .unwrap()
-            .translation(),
-        Vec3::new(57.0, 3.0, 0.0)
-    );
-    assert_eq!(
-        runner
-            .app()
-            .world()
-            .get::<GlobalTransform>(parent_b)
-            .unwrap()
-            .translation(),
-        Vec3::new(25.0, 0.0, 0.0)
-    );
+    {
+        let world = runner.app().world();
+        assert!(world.get::<StaticTransform>(parent_a).is_none());
+        assert!(world.get::<StaticTransform>(parent_b).is_some());
+        assert_eq!(
+            world.get::<GlobalTransform>(child).unwrap().translation(),
+            Vec3::new(57.0, 3.0, 0.0)
+        );
+        assert_eq!(
+            world
+                .get::<GlobalTransform>(parent_b)
+                .unwrap()
+                .translation(),
+            Vec3::new(25.0, 0.0, 0.0)
+        );
+    }
+    assert_ne!(runner.canonical_digest().unwrap(), checkpoint_digest);
 
-    // Restore checkpoint and verify propagation after table migration works for both tracked and untracked entities.
+    // Restore checkpoint and verify StaticTransform marker presence is restored automatically
+    // (without manually re-inserting it) before stepping spatial propagation.
     runner.restore_checkpoint(&checkpoint).unwrap();
-    runner.step(STEP, RecordedActions::default()).unwrap();
-    assert_eq!(
-        runner
-            .app()
-            .world()
-            .get::<GlobalTransform>(child)
-            .unwrap()
-            .translation(),
-        Vec3::new(2.0, 3.0, 0.0)
-    );
-    assert_eq!(
-        runner
-            .app()
-            .world()
-            .get::<GlobalTransform>(parent_b)
-            .unwrap()
-            .translation(),
-        Vec3::new(10.0, 0.0, 0.0)
-    );
+    {
+        let world = runner.app().world();
+        assert!(
+            world.get::<StaticTransform>(anchor).is_some(),
+            "anchor must retain StaticTransform after rollback restore"
+        );
+        assert!(
+            world.get::<StaticTransform>(parent_a).is_some(),
+            "parent_a must have StaticTransform restored by rollback checkpoint"
+        );
+        assert!(
+            world.get::<StaticTransform>(parent_b).is_none(),
+            "parent_b must have StaticTransform removed by rollback checkpoint"
+        );
+        assert!(world.get::<ChildOf>(parent_a).is_none());
+    }
+    assert_eq!(runner.canonical_digest().unwrap(), checkpoint_digest);
 
-    // Re-insert StaticTransform on parent_a, move it, and confirm child still propagates cleanly.
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    {
+        let world = runner.app().world();
+        assert!(world.get::<StaticTransform>(parent_a).is_some());
+        assert!(world.get::<StaticTransform>(parent_b).is_none());
+        assert_eq!(
+            world.get::<GlobalTransform>(child).unwrap().translation(),
+            Vec3::new(2.0, 3.0, 0.0)
+        );
+        assert_eq!(
+            world
+                .get::<GlobalTransform>(parent_b)
+                .unwrap()
+                .translation(),
+            Vec3::new(10.0, 0.0, 0.0)
+        );
+    }
+
+    // Move restored StaticTransform parent_a (without manually re-inserting the marker) and
+    // dynamic parent_b, and confirm both propagate cleanly.
     {
         let world = runner.app_mut().world_mut().unwrap();
-        world.entity_mut(parent_a).insert(StaticTransform);
         world.get_mut::<Transform>(parent_a).unwrap().translation = Vec3::new(4.0, 0.0, 0.0);
+        world.get_mut::<Transform>(parent_b).unwrap().translation = Vec3::new(12.0, 0.0, 0.0);
     }
     runner.step(STEP, RecordedActions::default()).unwrap();
-    assert_eq!(
-        runner
-            .app()
-            .world()
-            .get::<GlobalTransform>(child)
-            .unwrap()
-            .translation(),
-        Vec3::new(4.0, 3.0, 0.0)
-    );
+    {
+        let world = runner.app().world();
+        assert!(world.get::<StaticTransform>(parent_a).is_some());
+        assert!(world.get::<StaticTransform>(parent_b).is_none());
+        assert_eq!(
+            world.get::<GlobalTransform>(child).unwrap().translation(),
+            Vec3::new(4.0, 3.0, 0.0)
+        );
+        assert_eq!(
+            world
+                .get::<GlobalTransform>(parent_b)
+                .unwrap()
+                .translation(),
+            Vec3::new(12.0, 0.0, 0.0)
+        );
+    }
 }
 mod wire;

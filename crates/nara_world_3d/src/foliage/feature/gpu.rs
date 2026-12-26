@@ -18,8 +18,9 @@ use crate::{
     Heightfield3dAsset,
     clipmap::{MAX_RINGS, ring_transforms},
     foliage::{
-        BLADE_SIZE, CULL_LANES, FoliageLimits, GROUP_SCAN_SIZE, effective_spacing,
-        foliage_envelope, species_kind_discriminant,
+        BLADE_SIZE, CULL_LANES, FoliageLimits, GROUP_SCAN_SIZE, clump_max_height_mul,
+        clump_max_lean, effective_clump_strength, effective_spacing, foliage_envelope,
+        species_kind_discriminant,
     },
     gpu::{
         Surface, ViewUniform, buffer_layout, finite, immutable_buffer, padded_mat3, rgb,
@@ -307,23 +308,25 @@ impl FoliageUniform {
 
         // Floating-origin-safe Voronoi clump lattice coordinates computed in f64 from world cell origins.
         let clump_scale = finite(field.settings.clump_scale, 0.0).max(0.0);
-        let clump_strength = finite(field.settings.clump_strength, 0.0).clamp(0.0, 1.0);
+        let clump_strength = effective_clump_strength(
+            clump_scale,
+            finite(field.settings.clump_strength, 0.0).clamp(0.0, 1.0),
+        );
         let clump_coherence = finite(field.settings.clump_lean_coherence, 0.55).clamp(0.0, 1.0);
-        let (clump_step, clump_origin_frac, clump_cell_xy) =
-            if clump_scale > 0.0 && clump_strength > 0.0 {
-                let scale = f64::from(clump_scale.max(0.1));
-                let cx = (x.first as f64 * f64::from(spacing)) / scale;
-                let cz = (z.first as f64 * f64::from(spacing)) / scale;
-                let bx = cx.floor();
-                let bz = cz.floor();
-                (
-                    (f64::from(spacing) / scale) as f32,
-                    [(cx - bx) as f32, (cz - bz) as f32],
-                    [bx as i64 as u32, bz as i64 as u32],
-                )
-            } else {
-                (0.0, [0.0, 0.0], [0, 0])
-            };
+        let (clump_step, clump_origin_frac, clump_cell_xy) = if clump_strength > 0.0 {
+            let scale = f64::from(clump_scale.max(0.1));
+            let cx = (x.first as f64 * f64::from(spacing)) / scale;
+            let cz = (z.first as f64 * f64::from(spacing)) / scale;
+            let bx = cx.floor();
+            let bz = cz.floor();
+            (
+                (f64::from(spacing) / scale) as f32,
+                [(cx - bx) as f32, (cz - bz) as f32],
+                [bx as i64 as u32, bz as i64 as u32],
+            )
+        } else {
+            (0.0, [0.0, 0.0], [0, 0])
+        };
         let terrain_root_blend = finite(field.settings.terrain_root_blend, 0.0).clamp(0.0, 1.0);
         let terrain_normal_blend =
             finite(field.settings.terrain_normal_blend, 0.36).clamp(0.0, 1.0);
@@ -463,17 +466,13 @@ impl FoliageUniform {
 
     pub(super) fn interactor_margin(&self) -> f32 {
         // Matches the conservative blade reach including active species and macro-clump bounds.
-        let clump_active = self.clump_params[1] > 0.0 && self.clump_params[3] > 0.0;
-        let clump_height_mul = if clump_active {
-            (1.0 + 0.55 * self.clump_params[1]).min(1.55)
-        } else {
-            1.0
-        };
-        let clump_lean = if clump_active {
-            (0.55 * self.clump_params[1] * self.clump_params[2]).min(0.65)
+        let effective_strength = if self.clump_params[3] > 0.0 {
+            self.clump_params[1]
         } else {
             0.0
         };
+        let clump_height_mul = clump_max_height_mul(effective_strength);
+        let clump_lean = clump_max_lean(effective_strength, self.clump_params[2]);
         let pixel_card = self.controls.pixel_card_mode != 0;
         let mut max_h = 0.0_f32;
         let mut max_w = 0.0_f32;
@@ -686,6 +685,7 @@ struct Slot {
     indirect: wgpu::Buffer,
     render: wgpu::BindGroup,
     cull: Option<(([HeightfieldKey; 2], TerrainSplatKey), wgpu::BindGroup)>,
+    motion: Option<(MotionGroupKey, usize, wgpu::BindGroup)>,
     needs_coverage: bool,
     last_used: u64,
     lower_demand: Option<(u64, u32)>,
@@ -725,6 +725,7 @@ impl Slot {
             indirect,
             render,
             cull: None,
+            motion: None,
             needs_coverage: false,
             last_used: submission,
             lower_demand: None,
@@ -780,16 +781,22 @@ struct CullScratch {
     bindings: wgpu::BindGroup,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct MotionGroupKey {
+    live_only: bool,
+    trail_generation: u64,
+}
+
 struct MotionBindings {
     noise_residency: GpuAllocationId,
-    trail_generation: u64,
     groups: [Option<wgpu::BindGroup>; 2],
-    active_parity: usize,
+    last_used: u64,
 }
 
 struct ViewMotion {
-    interactors: wgpu::Buffer,
-    bindings: Option<MotionBindings>,
+    live_interactors: wgpu::Buffer,
+    fallback_interactors: wgpu::Buffer,
+    bindings: HashMap<MotionGroupKey, MotionBindings>,
     last_used: u64,
 }
 
@@ -1061,71 +1068,103 @@ impl FoliageGpu {
         }
     }
 
-    pub(super) fn prepare_motion(
+    pub(super) fn prepare_motion_buffers(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
         shadow: bool,
-        wind: &nara_render_3d::WindField3d,
-        trail: &TrailSampleBinding,
-        upload: Option<(&wgpu::Buffer, Range<u64>)>,
+        live_upload: Option<(&wgpu::Buffer, Range<u64>)>,
+        fallback_upload: Option<(&wgpu::Buffer, Range<u64>)>,
     ) {
         let motion = self
             .motion
             .entry((view.view.id, shadow))
             .or_insert_with(|| ViewMotion {
-                interactors: interactor_buffer(gpu, "nara_foliage3d_interactors"),
-                bindings: None,
+                live_interactors: interactor_buffer(gpu, "nara_foliage3d_interactors_live"),
+                fallback_interactors: interactor_buffer(gpu, "nara_foliage3d_interactors"),
+                bindings: HashMap::new(),
                 last_used: self.submission,
             });
         motion.last_used = self.submission;
-        if let Some((source, range)) = upload {
+        if let Some((source, range)) = live_upload {
             gpu.encoder().copy_buffer_to_buffer(
                 source,
                 range.start,
-                &motion.interactors,
+                &motion.live_interactors,
                 0,
                 range.end - range.start,
             );
         }
+        if let Some((source, range)) = fallback_upload {
+            gpu.encoder().copy_buffer_to_buffer(
+                source,
+                range.start,
+                &motion.fallback_interactors,
+                0,
+                range.end - range.start,
+            );
+        }
+    }
+
+    pub(super) fn prepare_motion_binding(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+        shadow: bool,
+        wind: &nara_render_3d::WindField3d,
+        live_only: bool,
+        trail: &TrailSampleBinding,
+    ) -> (MotionGroupKey, usize, wgpu::BindGroup) {
+        let motion = self
+            .motion
+            .get_mut(&(view.view.id, shadow))
+            .expect("view motion buffers prepared");
+        motion.last_used = self.submission;
+        let key = MotionGroupKey {
+            live_only,
+            trail_generation: trail.ring_generation,
+        };
         let parity = trail.slot_parity & 1;
-        let invalidated = motion.bindings.as_ref().is_none_or(|cached| {
-            !cached.noise_residency.is_live()
-                || cached.noise_residency != wind.noise_residency
-                || cached.trail_generation != trail.ring_generation
-        });
-        if invalidated {
-            motion.bindings = Some(MotionBindings {
-                noise_residency: wind.noise_residency,
-                trail_generation: trail.ring_generation,
-                groups: [None, None],
-                active_parity: parity,
-            });
-        }
-        let bindings = motion
+        let interactors = if live_only {
+            &motion.live_interactors
+        } else {
+            &motion.fallback_interactors
+        };
+        let entry = motion
             .bindings
-            .as_mut()
-            .expect("motion bindings initialized");
-        bindings.active_parity = parity;
-        if bindings.groups[parity].is_none() {
-            bindings.groups[parity] = Some(nara_render_core::gpu::GpuContext::create_bind_group(
-                gpu.device(),
-                &wgpu::BindGroupDescriptor {
-                    label: Some("nara_foliage3d_motion"),
-                    layout: &self.motion_layout,
-                    entries: &[
-                        texture_entry(0, &wind.noise),
-                        sampler_entry(1, &self.wind_sampler),
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: motion.interactors.as_entire_binding(),
-                        },
-                        texture_entry(3, &trail.view),
-                        sampler_entry(4, &self.trail_sampler),
-                    ],
-                },
-            ));
+            .entry(key)
+            .or_insert_with(|| MotionBindings {
+                noise_residency: wind.noise_residency,
+                groups: [None, None],
+                last_used: self.submission,
+            });
+        if !entry.noise_residency.is_live() || entry.noise_residency != wind.noise_residency {
+            entry.noise_residency = wind.noise_residency;
+            entry.groups = [None, None];
         }
+        entry.last_used = self.submission;
+        let group = entry.groups[parity]
+            .get_or_insert_with(|| {
+                nara_render_core::gpu::GpuContext::create_bind_group(
+                    gpu.device(),
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("nara_foliage3d_motion"),
+                        layout: &self.motion_layout,
+                        entries: &[
+                            texture_entry(0, &wind.noise),
+                            sampler_entry(1, &self.wind_sampler),
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: interactors.as_entire_binding(),
+                            },
+                            texture_entry(3, &trail.view),
+                            sampler_entry(4, &self.trail_sampler),
+                        ],
+                    },
+                )
+            })
+            .clone();
+        (key, parity, group)
     }
 
     pub(super) fn blade_limit(device: &wgpu::Device) -> FoliageLimits {
@@ -1134,8 +1173,13 @@ impl FoliageGpu {
 
     pub(super) fn begin_submission(&mut self) {
         self.submission = self.submission.saturating_add(1);
-        self.motion
-            .retain(|_, motion| self.submission - motion.last_used <= RESIZE_DELAY);
+        let submission = self.submission;
+        self.motion.retain(|_, motion| {
+            motion
+                .bindings
+                .retain(|_, cached| submission - cached.last_used <= RESIZE_DELAY);
+            submission - motion.last_used <= RESIZE_DELAY
+        });
         self.indexed_splats
             .retain(|_, splat| self.submission - splat.last_used <= RESIZE_DELAY);
         // Each submission uses a contiguous prefix, so only its idle suffix can expire.
@@ -1153,17 +1197,14 @@ impl FoliageGpu {
 
     pub(super) fn prune_bindings(&mut self) {
         for motion in self.motion.values_mut() {
-            if motion
+            motion
                 .bindings
-                .as_ref()
-                .is_some_and(|bindings| !bindings.noise_residency.is_live())
-            {
-                motion.bindings = None;
-            }
+                .retain(|_, bindings| bindings.noise_residency.is_live());
         }
         self.fields
             .retain(|_, field| field.source.strong_count() > 0);
         for slot in &mut self.slots {
+            slot.motion = None;
             if slot.cull.as_ref().is_some_and(|((keys, splat_key), _)| {
                 keys.iter().any(|key| !self.fields.contains_key(key))
                     || match *splat_key {
@@ -1276,6 +1317,7 @@ impl FoliageGpu {
         [heights, splats]: [&Arc<Heightfield3dAsset>; 2],
         terrain_material: Option<&TerrainMaterialInfo>,
         needs_coverage: bool,
+        motion: (MotionGroupKey, usize, wgpu::BindGroup),
         uniform: &FoliageUniform,
         (upload, offset): (&wgpu::Buffer, u64),
     ) -> Result<(), WgpuRenderError> {
@@ -1331,6 +1373,7 @@ impl FoliageGpu {
         }
         let slot = &mut self.slots[index];
         slot.needs_coverage = needs_coverage;
+        slot.motion = Some(motion);
         slot.resize_if_needed(gpu, &self.render_layout, capacity, self.submission);
         gpu.encoder().copy_buffer_to_buffer(
             upload,
@@ -1510,23 +1553,15 @@ impl FoliageGpu {
     pub(super) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        view: RenderViewId,
-        shadow: bool,
         draws: Range<usize>,
         plain_pipeline: Option<&wgpu::RenderPipeline>,
         coverage_pipeline: Option<&wgpu::RenderPipeline>,
     ) {
-        let motion = self.motion[&(view, shadow)]
-            .bindings
-            .as_ref()
-            .expect("prepared foliage has motion bindings");
-        let motion_group = motion.groups[motion.active_parity]
-            .as_ref()
-            .expect("prepared foliage has active trail parity motion group");
-        pass.set_bind_group(2, motion_group, &[]);
         // Color passes provide only `plain_pipeline` (handles both plain and multi-species).
         // Depth/Shadow passes bind plain or coverage-discard pipelines per slot without redundant switches.
+        // Group 2 binds each slot's exact trail texture and interactor buffer (live-only vs CPU fallback).
         let mut active_coverage: Option<bool> = None;
+        let mut active_motion: Option<(MotionGroupKey, usize)> = None;
         for slot in &self.slots[draws] {
             let use_coverage = coverage_pipeline.is_some() && slot.needs_coverage;
             if active_coverage != Some(use_coverage) {
@@ -1537,6 +1572,14 @@ impl FoliageGpu {
                 };
                 pass.set_pipeline(pipeline);
                 active_coverage = Some(use_coverage);
+            }
+            let (motion_key, motion_parity, motion_group) = slot
+                .motion
+                .as_ref()
+                .expect("prepared foliage slot has motion binding");
+            if active_motion != Some((*motion_key, *motion_parity)) {
+                pass.set_bind_group(2, motion_group, &[]);
+                active_motion = Some((*motion_key, *motion_parity));
             }
             pass.set_bind_group(0, &slot.render, &[]);
             pass.draw_indirect(&slot.indirect, 0);
@@ -1569,6 +1612,30 @@ fn bind_buffers<const N: usize>(
             entries: &entries,
         },
     )
+}
+
+#[cfg(test)]
+#[test]
+fn interactor_margin_matches_unified_clump_height_bound_and_zero_scale_gate() {
+    let mut uniform = FoliageUniform::zeroed();
+    uniform.blade = [0.07, 0.38, 1.0, 1024.0];
+    uniform.wind = [1.0, 0.0, 0.30, 0.42];
+    uniform.species_params[0] = [1.0, 1.0, 1.0, 0.0];
+    uniform.species_colors[0] = [1.0, 1.0, 1.0, 1.0];
+
+    // Clump disabled when clump_scale == 0 (clump_step == 0).
+    uniform.clump_params = [0.0, 0.0, 0.8, 0.0];
+    let base_margin = uniform.interactor_margin();
+    assert!((base_margin - (1.0 * (1.0 + 0.97) + 0.07 * 1.27)).abs() < 1.0e-5);
+
+    // Intermediate clump_strength = 0.5 uses exact shader supremum 1 + 0.5872 * 0.5 = 1.2936.
+    uniform.clump_params = [2.0, 0.5, 0.8, 0.15];
+    let mid_margin = uniform.interactor_margin();
+    let expected_height = 1.0_f32 * 1.2936;
+    let expected_lean = 0.55_f32 * 0.5 * 0.8;
+    let expected_bend = (0.30_f32 + 0.31 + expected_lean).max(0.97);
+    let expected_margin = expected_height * (1.0 + expected_bend) + 0.07 * 1.27;
+    assert!((mid_margin - expected_margin).abs() < 1.0e-5);
 }
 
 #[cfg(test)]

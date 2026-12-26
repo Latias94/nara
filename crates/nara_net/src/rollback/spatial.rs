@@ -5,8 +5,8 @@ use nara_scene_data::{
     SpatialDiscontinuity,
     spatial::{
         FloatingOrigin3d, FloatingOriginSettings3d, GlobalRenderOrder2d, GlobalTransform,
-        OriginExempt, RenderOrder2d, SpatialAffineOverride, Transform, WorldOriginOffset3d,
-        is_origin_exempt,
+        OriginExempt, RenderOrder2d, SpatialAffineOverride, StaticTransform, Transform,
+        WorldOriginOffset3d, is_origin_exempt,
     },
 };
 
@@ -27,6 +27,7 @@ pub(super) fn register(runner: &mut RollbackWorldRunner) {
     runner.register_scoped_capture::<OriginExempt>(PartialEq::eq);
     runner.register_scoped_capture::<SpatialAffineOverride>(PartialEq::eq);
     runner.register_scoped_capture::<SpatialDiscontinuity>(PartialEq::eq);
+    runner.register_scoped_capture::<StaticTransform>(PartialEq::eq);
     runner.register_scoped_capture::<ChildOf>(|left, right| left.parent() == right.parent());
     runner.register_scoped_capture::<Disabled>(|_, _| true);
 }
@@ -114,6 +115,7 @@ pub(super) fn write_digest(
                 || world.get::<RenderOrder2d>(entity).is_some()
                 || world.get::<GlobalRenderOrder2d>(entity).is_some()
                 || world.get::<OriginExempt>(entity).is_some()
+                || world.get::<StaticTransform>(entity).is_some()
         })
         .collect();
     if !rows.is_empty() {
@@ -165,6 +167,7 @@ pub(super) fn write_digest(
                 )?;
             }
             digest.push_bool(world.get::<OriginExempt>(entity).is_some());
+            digest.push_bool(world.get::<StaticTransform>(entity).is_some());
         }
     }
     let origin = world.get_resource::<WorldOriginOffset3d>();

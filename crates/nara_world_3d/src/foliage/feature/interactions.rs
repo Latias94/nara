@@ -45,6 +45,27 @@ impl FootprintTrail {
         shadow_projection: Option<(Mat4, Vec3)>,
         margin: f32,
     ) -> WorldInteractorSelection {
+        self.select_mode(view, mask, shadow_projection, margin, true)
+    }
+
+    pub(super) fn select_live_only(
+        &self,
+        view: &ExtractedView,
+        mask: RenderLayers,
+        shadow_projection: Option<(Mat4, Vec3)>,
+        margin: f32,
+    ) -> WorldInteractorSelection {
+        self.select_mode(view, mask, shadow_projection, margin, false)
+    }
+
+    fn select_mode(
+        &self,
+        view: &ExtractedView,
+        mask: RenderLayers,
+        shadow_projection: Option<(Mat4, Vec3)>,
+        margin: f32,
+        include_history: bool,
+    ) -> WorldInteractorSelection {
         let mut selection = WorldInteractorSelection::default();
         let view = shadow_projection.map_or_else(
             || InteractorView::new(view, None),
@@ -53,7 +74,9 @@ impl FootprintTrail {
         if let Some(view) = view {
             let (active, history) = self.samples.split_at(self.active_count);
             view.select_layered(&mut selection, mask, active, margin, |_| true);
-            view.select_layered(&mut selection, mask, history, margin, |_| true);
+            if include_history {
+                view.select_layered(&mut selection, mask, history, margin, |_| true);
+            }
         }
         selection
     }
@@ -190,6 +213,70 @@ impl FootprintTrail {
 
 fn cell(center: Vec3) -> [i64; 2] {
     [center.x.floor() as i64, center.z.floor() as i64]
+}
+
+#[cfg(test)]
+#[test]
+fn select_live_only_excludes_decayed_cpu_footprint_history() {
+    use nara_ecs::Mut;
+    use nara_render_core::{RenderTarget, RenderViewId, ViewLoadOp, ViewMapping3d, ViewportRect};
+    use nara_scene::spatial::{GlobalTransform, Transform};
+
+    use crate::{WorldInteractor3d, WorldInteractorState3d};
+
+    let mut world = World::new();
+    world.init_resource::<WorldInteractorState3d>();
+    let layers = RenderLayers::DEFAULT;
+    let first = world
+        .spawn((
+            WorldInteractor3d::default(),
+            GlobalTransform::from_transform(Transform::from_xyz(0.0, 0.0, 2.0)),
+            layers,
+        ))
+        .id();
+    let mut trail = FootprintTrail::default();
+    let sample = |w: &mut World, t: &mut FootprintTrail, elapsed_ms: u64, delta_ms: u64| {
+        let time = VirtualTime {
+            elapsed: Duration::from_millis(elapsed_ms),
+            delta: Duration::from_millis(delta_ms),
+            ..Default::default()
+        };
+        w.resource_scope(|w, mut state: Mut<WorldInteractorState3d>| {
+            let mut query = w.query::<(Entity, &WorldInteractor3d, &GlobalTransform)>();
+            state.extract(time.delta_seconds(), Default::default(), query.iter(w));
+        });
+        t.extract(w, time);
+    };
+
+    sample(&mut world, &mut trail, 100, 100);
+    assert!(world.despawn(first));
+    let live_pos = Vec3::new(3.0, 0.0, 2.0);
+    world.spawn((
+        WorldInteractor3d::default(),
+        GlobalTransform::from_transform(Transform::from_translation(live_pos)),
+        layers,
+    ));
+    sample(&mut world, &mut trail, 150, 50);
+
+    let view = ExtractedView {
+        view_layers: nara_render_core::RenderLayerMask::DEFAULT,
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: Entity::PLACEHOLDER,
+        target: RenderTarget::PrimaryWindow,
+        order: 0,
+        viewport: ViewportRect::new(0, 0, 100, 100).unwrap(),
+        mapping: ViewMapping3d::new(Mat4::from_scale(Vec3::new(0.1, 1.0, 0.1)))
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Load,
+    };
+    assert_eq!(trail.select(&view, layers, None, 0.0).rows().len(), 2);
+    let live_only = trail.select_live_only(&view, layers, None, 0.0);
+    assert_eq!(live_only.rows().len(), 1);
+    assert_eq!(
+        &live_only.rows()[0].position_radius[..3],
+        &live_pos.to_array()
+    );
 }
 
 #[cfg(test)]
