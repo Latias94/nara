@@ -600,7 +600,7 @@ fn clamped_bloom_radius(scene: Extent2d, radius: f32) -> f32 {
     nonnegative(radius).min(scene.width.max(scene.height) as f32)
 }
 
-const HALF_FLOAT_MAX: f32 = 65_504.0;
+const HALF_FLOAT_MAX: f32 = nara_core::MAX_HALF_FLOAT;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

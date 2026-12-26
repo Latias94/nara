@@ -61,7 +61,7 @@ pub(crate) const MAX_RASTER_DIRECTIONAL_LIGHTS_2D: usize = 4;
 pub(crate) const MAX_LIGHT_OCCLUDERS: usize = 1_024;
 #[cfg(test)]
 const MAX_OCCLUDER_VERTICES: usize = LightOccluderShape2d::MAX_VERTICES;
-const MAX_HDR_CHANNEL: f32 = 65_504.0;
+const MAX_HDR_CHANNEL: f32 = nara_core::MAX_HALF_FLOAT;
 
 /// Global fallback when a view has no authored [`Lighting2d`].
 #[derive(Debug, Default, Clone, Copy, Resource)]

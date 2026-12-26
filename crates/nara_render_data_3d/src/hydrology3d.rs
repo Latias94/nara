@@ -337,6 +337,32 @@ impl HydrologyWaterBody3d {
     }
 }
 
+/// Submitted vs applied count when a bounded 3D world budget trims overflow candidates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldBudgetCount3d {
+    /// Eligible candidates evaluated before enforcing the budget cap.
+    pub submitted: usize,
+    /// Candidates retained after enforcing the budget cap.
+    pub applied: usize,
+}
+
+impl WorldBudgetCount3d {
+    #[must_use]
+    pub const fn new(submitted: usize, applied: usize) -> Self {
+        Self { submitted, applied }
+    }
+
+    #[must_use]
+    pub const fn dropped(self) -> usize {
+        self.submitted.saturating_sub(self.applied)
+    }
+
+    pub fn record(&mut self, submitted: usize, applied: usize) {
+        self.submitted = self.submitted.saturating_add(submitted);
+        self.applied = self.applied.saturating_add(applied);
+    }
+}
+
 /// XZ grid of channel candidates. Queries evaluate the channel at the requested coordinates.
 #[derive(Clone, Debug, Default, Resource)]
 pub struct HydrologyField3d {
@@ -345,6 +371,7 @@ pub struct HydrologyField3d {
     river_layers: nara_render_data::RenderLayers,
     bodies: Vec<HydrologyWaterBody3d>,
     exclusions: Vec<(crate::WaterExclusion3d, Affine3A)>,
+    exclusion_stats: WorldBudgetCount3d,
     exclusion_origin: [f64; 3],
     channel_layers: Vec<nara_render_data::RenderLayers>,
     mean_bounds: Vec<[[f64; 2]; 2]>,
@@ -363,6 +390,7 @@ impl HydrologyField3d {
         frame: EnvironmentFrame3d,
     ) {
         self.exclusions.clear();
+        self.exclusion_stats = WorldBudgetCount3d::default();
         self.channel_layers.clear();
         self.segments.clear();
         self.anchors.clear();
@@ -421,6 +449,27 @@ impl HydrologyField3d {
         self.exclusion_origin = origin_offset;
         self.exclusions.clear();
         self.exclusions.extend(exclusions);
+        self.exclusion_stats =
+            WorldBudgetCount3d::new(self.exclusions.len(), self.exclusions.len());
+    }
+
+    /// Replace the exclusions while preserving submitted/applied overflow diagnostics.
+    pub fn set_exclusions_with_stats(
+        &mut self,
+        origin_offset: [f64; 3],
+        exclusions: impl IntoIterator<Item = (crate::WaterExclusion3d, Affine3A)>,
+        stats: WorldBudgetCount3d,
+    ) {
+        self.exclusion_origin = origin_offset;
+        self.exclusions.clear();
+        self.exclusions.extend(exclusions);
+        self.exclusion_stats = stats;
+    }
+
+    /// Submitted vs applied exclusion volume counts from the latest rebuild.
+    #[must_use]
+    pub const fn exclusion_stats(&self) -> WorldBudgetCount3d {
+        self.exclusion_stats
     }
 
     fn excluded_layers(&self, world: [f64; 3]) -> nara_render_data::RenderLayers {

@@ -136,11 +136,7 @@ impl nara_dev_runtime::DevRuntimeOutputDriver for DesktopOutput {
     }
     fn output_status(&self, world: &World) -> nara_dev_runtime::DevOutputStatus {
         let frame = self.presented_frame(world);
-        let error = world
-            .get_resource::<DesktopPresentation>()
-            .and_then(|p| p.last_error())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let presentation = world.get_resource::<DesktopPresentation>();
         nara_dev_runtime::DevOutputStatus {
             presented_frame: frame,
             submitted_frame: match self.max_submitted_frame.load(Ordering::Acquire) {
@@ -152,8 +148,8 @@ impl nara_dev_runtime::DevRuntimeOutputDriver for DesktopOutput {
                 generation => Some(generation),
             },
             device_lost: self.lost.load(Ordering::Acquire)
-                || error.contains("device") && error.contains("lost"),
-            renderer_fallback: error.contains("fallback")
+                || presentation.is_some_and(DesktopPresentation::is_device_lost),
+            renderer_fallback: presentation.is_some_and(DesktopPresentation::is_renderer_fallback)
                 || world.get_resource::<RenderShaderErrors>().is_some_and(|e| {
                     !e.material_pipeline_errors.is_empty()
                         || !e.custom_post_process_errors.is_empty()

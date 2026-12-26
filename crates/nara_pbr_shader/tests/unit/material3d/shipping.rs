@@ -38,21 +38,21 @@ fn material_shader_rejects_invalid_wire_and_limits() {
     // Mutate each independent digest, recomputing the outer checksum. A valid
     // envelope alone must never authorize a stale base, interface or PSO key.
     let source_len = u32::from_le_bytes(PRODUCT[18..22].try_into().unwrap()) as usize;
-    let source_start = PRODUCT.len() - DIGEST_BYTES - source_len;
+    let source_start = PRODUCT.len() - blake3::OUT_LEN - source_len;
     for offset in [
         13,
         14,
         18,
         22,
         26,
-        source_start - 3 * DIGEST_BYTES,
-        source_start - 2 * DIGEST_BYTES,
-        source_start - DIGEST_BYTES,
+        source_start - 3 * blake3::OUT_LEN,
+        source_start - 2 * blake3::OUT_LEN,
+        source_start - blake3::OUT_LEN,
         source_start,
     ] {
         let mut bytes = PRODUCT.to_vec();
         bytes[offset] ^= 0x80;
-        let (body, digest) = bytes.split_last_chunk_mut::<32>().unwrap();
+        let (body, digest) = bytes.split_last_chunk_mut::<{ blake3::OUT_LEN }>().unwrap();
         digest.copy_from_slice(blake3::hash(body).as_bytes());
         assert!(Shader3dAsset::from_cooked(&bytes).is_err());
     }

@@ -53,28 +53,27 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
         },
         soft_depth: 0.0,
         style,
+        capture_index: 0,
         uv_rect: FULL_UV_RECT,
     };
-    let scene = VfxScene {
-        stats: Default::default(),
-        items: vec![
-            quad(-2.0, 0),
-            quad(1.0, 0),
-            quad(-5.0, 0),
-            quad(-2.0, 0),
-            quad(-4.0, 1),
-        ],
-        styles: [RenderLayers::DEFAULT, RenderLayers::layer(1)]
-            .into_iter()
-            .map(|layers| VfxStyle {
-                entity: nara_ecs::Entity::PLACEHOLDER,
-                mesh: None,
-                image: None,
-                layers,
-                blend: VfxBlendMode::Alpha,
-            })
-            .collect(),
-    };
+    let mut scene = VfxScene::default();
+    scene.items = vec![
+        quad(-2.0, 0),
+        quad(1.0, 0),
+        quad(-5.0, 0),
+        quad(-2.0, 0),
+        quad(-4.0, 1),
+    ];
+    scene.styles = [RenderLayers::DEFAULT, RenderLayers::layer(1)]
+        .into_iter()
+        .map(|layers| VfxStyle {
+            entity: nara_ecs::Entity::PLACEHOLDER,
+            mesh: None,
+            image: None,
+            layers,
+            blend: VfxBlendMode::Alpha,
+        })
+        .collect();
     let mut prepared = ViewInstances::default();
     let view = view(Mat4::IDENTITY);
     prepared

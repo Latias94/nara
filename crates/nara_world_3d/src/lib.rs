@@ -65,7 +65,7 @@ pub use nara_render_data_3d::{
     HydrologyField3d, HydrologySample3d, River3d, RiverControlPoint3d, SurfaceAccumulation3d,
     SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d,
     TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSplatTexel3d, WaterPhase3d,
-    WaterSurfaceQuery,
+    WaterSurfaceQuery, WorldBudgetCount3d,
 };
 #[cfg(feature = "render")]
 pub use surface_accumulation::SurfaceAccumulationFeature3d;

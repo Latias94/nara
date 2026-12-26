@@ -8,6 +8,8 @@ use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMappi
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
 
+use nara_render_data_3d::WorldBudgetCount3d;
+
 use super::{FogVolume3d, FogVolumeBlend3d, MAX_FOG_VOLUMES, VolumetricFog3d};
 use crate::gpu::{Surface, SurfaceExtraction};
 
@@ -19,12 +21,14 @@ pub(super) struct FogExtraction {
     surfaces: SurfaceExtraction<FogVolume3d>,
     pub views: HashMap<RenderViewId, FogView>,
     volume_candidates: Vec<(f64, Entity, GpuFogVolume)>,
+    pub volume_stats: WorldBudgetCount3d,
 }
 
 pub(super) struct FogView {
     pub settings: VolumetricFog3d,
     pub layers: RenderLayers,
     pub volumes: Vec<GpuFogVolume>,
+    pub stats: WorldBudgetCount3d,
 }
 
 impl FogView {
@@ -50,6 +54,7 @@ pub(super) struct GpuFogVolume {
 
 impl FogExtraction {
     pub fn capture(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.volume_stats = WorldBudgetCount3d::default();
         self.surfaces.capture(world, frames);
         match &mut self.settings {
             Some((id, query)) if *id == world.id() => query.update_archetypes(world),
@@ -109,9 +114,19 @@ impl FogExtraction {
                     }
                     bounds.volume(surface, settings)
                 }));
-            self.volume_candidates
-                .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            self.volume_candidates.truncate(MAX_FOG_VOLUMES);
+            let submitted = self.volume_candidates.len();
+            let cmp = |a: &(f64, Entity, GpuFogVolume), b: &(f64, Entity, GpuFogVolume)| {
+                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+            };
+            if submitted > MAX_FOG_VOLUMES {
+                self.volume_candidates
+                    .select_nth_unstable_by(MAX_FOG_VOLUMES, cmp);
+                self.volume_candidates.truncate(MAX_FOG_VOLUMES);
+            }
+            self.volume_candidates.sort_unstable_by(cmp);
+            let applied = self.volume_candidates.len();
+            let stats = WorldBudgetCount3d::new(submitted, applied);
+            self.volume_stats.record(submitted, applied);
             let has_global_fog = settings.base_density > 0.0
                 && (settings.extinction_scale > 0.0
                     || settings.emissive_color.to_vec3().max_element() > 0.0);
@@ -130,9 +145,11 @@ impl FogExtraction {
                 volumes: Vec::new(),
                 layers,
                 settings,
+                stats,
             });
             captured.settings = settings;
             captured.layers = layers;
+            captured.stats = stats;
             captured.volumes.clear();
             captured
                 .volumes
@@ -271,5 +288,51 @@ impl ViewBounds {
                 ],
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_render_core::{Extent2d, ViewportRect};
+    use nara_render_data::CameraProjection;
+
+    #[test]
+    fn fog_volume_overflow_tracks_submitted_and_dropped_and_keeps_nearest() {
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        let viewport = ViewportRect::from_extent(Extent2d::new(64, 64).unwrap()).unwrap();
+        let mapping = CameraProjection::Perspective {
+            fov_y: std::f32::consts::FRAC_PI_3,
+            near: 0.1,
+            far: Some(400.0),
+        }
+        .view_mapping(Mat4::IDENTITY, viewport)
+        .unwrap();
+        let frame = crate::gpu::test_frame(&world, [(camera, mapping)]);
+        let total = MAX_FOG_VOLUMES + 7;
+        for i in 0..total {
+            // Place volumes farther first so nearest volumes have the highest entity indices.
+            let z = -(10.0 + (total - i) as f32 * 2.0);
+            world.spawn((
+                FogVolume3d {
+                    half_extents: Vec3::splat(1.0),
+                    density: 0.25,
+                    ..Default::default()
+                },
+                GlobalTransform::from(nara_scene::spatial::Transform::from_xyz(0.0, 0.0, z)),
+                InheritedVisibility::VISIBLE,
+            ));
+        }
+        let mut extraction = FogExtraction::default();
+        extraction.capture(&world, &[&frame]);
+        assert_eq!(
+            extraction.volume_stats,
+            WorldBudgetCount3d::new(total, MAX_FOG_VOLUMES)
+        );
+        assert_eq!(extraction.volume_stats.dropped(), 7);
+        let view = &extraction.views[&frame.views()[0].id];
+        assert_eq!(view.volumes.len(), MAX_FOG_VOLUMES);
+        assert_eq!(view.stats, WorldBudgetCount3d::new(total, MAX_FOG_VOLUMES));
     }
 }

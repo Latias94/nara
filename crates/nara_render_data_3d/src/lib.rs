@@ -95,7 +95,7 @@ pub use heightfield_sources::{
 };
 pub use hydrology3d::{
     HydrologyField3d, HydrologySample3d, HydrologyWaterBody3d, River3d, RiverControlPoint3d,
-    WaterPhase3d, WaterSurfaceQuery, freeze_potential,
+    WaterPhase3d, WaterSurfaceQuery, WorldBudgetCount3d, freeze_potential,
 };
 pub use lighting3d::{
     AreaLight3d, AreaLightRect3d, CameraLightingCut3d, CookieAtlasLayout, CookieAtlasLimits,

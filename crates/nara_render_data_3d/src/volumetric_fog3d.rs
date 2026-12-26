@@ -82,7 +82,11 @@ impl VolumetricFog3d {
             height_falloff: finite(self.height_falloff, defaults.height_falloff).clamp(0.0, 16.0),
             base_height: finite(self.base_height, defaults.base_height),
             albedo: rgb(self.albedo, defaults.albedo, 1.0),
-            ambient_inscatter: rgb(self.ambient_inscatter, defaults.ambient_inscatter, 65_504.0),
+            ambient_inscatter: rgb(
+                self.ambient_inscatter,
+                defaults.ambient_inscatter,
+                nara_core::MAX_HALF_FLOAT,
+            ),
             anisotropy: finite(self.anisotropy, defaults.anisotropy).clamp(-0.9, 0.9),
             max_distance: finite(self.max_distance, defaults.max_distance)
                 .clamp(near_plane + 0.01, 20_000.0),
@@ -93,7 +97,11 @@ impl VolumetricFog3d {
             grid_dimensions: FogGridDimensions([width, height, slices]),
             extinction_scale: finite(self.extinction_scale, defaults.extinction_scale)
                 .clamp(0.0, 64.0),
-            emissive_color: rgb(self.emissive_color, defaults.emissive_color, 65_504.0),
+            emissive_color: rgb(
+                self.emissive_color,
+                defaults.emissive_color,
+                nara_core::MAX_HALF_FLOAT,
+            ),
             sky_coupling: finite(self.sky_coupling, defaults.sky_coupling).clamp(0.0, 1.0),
         }
     }
@@ -170,7 +178,7 @@ impl FogVolume3d {
                 .clamp(Vec3::ZERO, Vec3::splat(20_000.0)),
             density: finite(self.density, defaults.density).clamp(0.0, 64.0),
             albedo: rgb(self.albedo, defaults.albedo, 1.0),
-            emissive: rgb(self.emissive, defaults.emissive, 65_504.0),
+            emissive: rgb(self.emissive, defaults.emissive, nara_core::MAX_HALF_FLOAT),
             edge_falloff: finite(self.edge_falloff, defaults.edge_falloff).clamp(0.0, 1.0),
             anisotropy_override: self
                 .anisotropy_override

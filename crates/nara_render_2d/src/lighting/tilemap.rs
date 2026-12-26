@@ -33,7 +33,16 @@ impl TilemapOccluder2d {
         let Some(affine) = crate::projected_affine(global) else {
             return Vec::new();
         };
-        let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+        let mut cache = match self.cache.lock() {
+            Ok(guard) => guard,
+            Err(err) => {
+                let mut guard = err.into_inner();
+                guard.log = None;
+                guard.chunks.clear();
+                self.cache.clear_poison();
+                guard
+            }
+        };
         let log = map.mutation_log();
         let mut state = log.snapshot();
         let reset = cache.log.as_ref() != Some(log);
@@ -130,3 +139,34 @@ mod hydration {
 
 #[cfg(feature = "tilemap-source-hydration")]
 pub(crate) use hydration::hydrate_tilemap_occluders;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tilemap::{TileCell, TileCoord, TileDefinition, TileIndex};
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn poisoned_occluder_cache_resets_and_rebuilds_cleanly() {
+        let mut map = Tilemap::new(Vec2::splat(16.0));
+        map.set_tile_definitions(&[TileDefinition {
+            solid: true,
+            ..Default::default()
+        }]);
+        map.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex::new(0)));
+        let occluder = TilemapOccluder2d::default();
+        assert_eq!(occluder.capture(&map, &GlobalTransform::IDENTITY).len(), 1);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cache = occluder.cache.lock().unwrap();
+            cache.chunks.clear();
+            panic!("simulated mid-update poison");
+        }));
+        assert!(panicked.is_err());
+        assert!(occluder.cache.is_poisoned());
+
+        let rebuilt = occluder.capture(&map, &GlobalTransform::IDENTITY);
+        assert!(!occluder.cache.is_poisoned());
+        assert_eq!(rebuilt.len(), 1);
+    }
+}

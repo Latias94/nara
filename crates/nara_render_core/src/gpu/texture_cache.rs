@@ -260,19 +260,24 @@ fn estimated_allocation_bytes(descriptor: &wgpu::TextureDescriptor<'_>) -> u64 {
 }
 
 #[derive(Debug)]
-struct CachedTexture {
+struct GpuTextureHandle {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+#[derive(Debug)]
+struct CachedTexture<H = GpuTextureHandle> {
+    handle: H,
     allocation: OnceLock<GpuAllocation>,
     descriptor: PooledTextureDescriptor,
     estimated_bytes: u64,
     last_used_frame: u64,
 }
 
-#[derive(Debug, Default)]
-struct TexturePool {
+#[derive(Debug)]
+struct TexturePool<H = GpuTextureHandle> {
     epoch: Option<GpuEpoch>,
-    textures: VecDeque<CachedTexture>,
+    textures: VecDeque<CachedTexture<H>>,
     idle_budget_bytes: u64,
     max_active: usize,
     active: usize,
@@ -281,7 +286,24 @@ struct TexturePool {
     reused: u64,
 }
 
-fn lock_pool(cache: &Mutex<TexturePool>) -> std::sync::MutexGuard<'_, TexturePool> {
+impl<H> Default for TexturePool<H> {
+    fn default() -> Self {
+        Self {
+            epoch: None,
+            textures: VecDeque::new(),
+            idle_budget_bytes: 0,
+            max_active: 0,
+            active: 0,
+            frame: 0,
+            created: 0,
+            reused: 0,
+        }
+    }
+}
+
+fn lock_pool<H: Send + 'static>(
+    cache: &Mutex<TexturePool<H>>,
+) -> std::sync::MutexGuard<'_, TexturePool<H>> {
     loop {
         let poison = match cache.lock() {
             Ok(pool) => return pool,
@@ -296,18 +318,16 @@ fn lock_pool(cache: &Mutex<TexturePool>) -> std::sync::MutexGuard<'_, TexturePoo
             .textures
             .iter()
             .try_fold(0u64, |n, t| n.checked_add(t.estimated_bytes));
-        let obsolete =
+        let obsolete: Vec<_> =
             if count > pool.max_active || bytes.is_none_or(|b| b > pool.idle_budget_bytes) {
-                Some(std::mem::take(&mut pool.textures))
+                pool.textures.drain(..).collect()
             } else {
-                None
+                Vec::new()
             };
         pool.created = pool.created.max((pool.active + pool.textures.len()) as u64);
         cache.clear_poison();
         drop(pool);
-        if let Some(textures) = obsolete {
-            super::work::retire_on_worker(Box::new(textures));
-        }
+        retire_cached_textures(obsolete);
         if WARNED.set(()).is_ok() {
             nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
                 code: Some("nara.render.texture_pool_poison".into()),
@@ -318,7 +338,7 @@ fn lock_pool(cache: &Mutex<TexturePool>) -> std::sync::MutexGuard<'_, TexturePoo
         }
     }
 }
-impl TexturePool {
+impl<H> TexturePool<H> {
     fn estimated_idle_bytes(&self) -> u64 {
         // Admission bounds this sum by the previous budget.
         self.textures
@@ -327,7 +347,7 @@ impl TexturePool {
             .sum()
     }
 
-    fn trim_idle(&mut self, budget_bytes: u64, retired: &mut Vec<CachedTexture>) {
+    fn trim_idle(&mut self, budget_bytes: u64, retired: &mut Vec<CachedTexture<H>>) {
         let mut idle_bytes = self.estimated_idle_bytes();
         while idle_bytes > budget_bytes
             && let Some(oldest) = self.textures.pop_front()
@@ -400,20 +420,11 @@ impl TextureCache {
 
     /// Changes the idle byte budget and immediately evicts the oldest entries as needed.
     pub fn set_idle_budget_bytes(&self, budget_bytes: u64) {
-        let mut retired = Vec::new();
-        let mut pool = lock_pool(&self.0);
-        if pool.idle_budget_bytes != budget_bytes {
-            pool.idle_budget_bytes = budget_bytes;
-            pool.trim_idle(budget_bytes, &mut retired);
-        }
+        set_idle_budget_bytes_in(&self.0, budget_bytes);
     }
 
     pub(super) fn reset(&mut self) {
-        let (budget, max_active) = {
-            let pool = lock_pool(&self.0);
-            (pool.idle_budget_bytes, pool.max_active)
-        };
-        *self = Self::with_limits(budget, max_active);
+        reset_in(&mut self.0);
     }
 
     pub fn stats(&self) -> TextureCacheStats {
@@ -507,8 +518,7 @@ impl TextureCache {
                 ..Default::default()
             });
             let cached = CachedTexture {
-                texture,
-                view,
+                handle: GpuTextureHandle { texture, view },
                 allocation: OnceLock::new(),
                 descriptor,
                 estimated_bytes: estimated_allocation_bytes(&allocation),
@@ -593,7 +603,7 @@ impl TextureLease {
     pub fn target(&self) -> RenderTargetView<'_> {
         let entry = self.cached.as_ref().expect("texture lease is live");
         RenderTargetView {
-            view: &entry.view,
+            view: &entry.handle.view,
             extent: Extent2d {
                 width: entry.descriptor.size.width,
                 height: entry.descriptor.size.height,
@@ -603,8 +613,14 @@ impl TextureLease {
     }
 
     pub fn texture(&self) -> Option<&wgpu::Texture> {
-        self.is_live()
-            .then(|| &self.cached.as_ref().expect("texture lease is live").texture)
+        self.is_live().then(|| {
+            &self
+                .cached
+                .as_ref()
+                .expect("texture lease is live")
+                .handle
+                .texture
+        })
     }
 
     fn is_live(&self) -> bool {
@@ -668,7 +684,34 @@ impl Drop for TextureLease {
     }
 }
 
-fn retire_cached_textures(mut retired: Vec<CachedTexture>) {
+fn set_idle_budget_bytes_in<H: Send + 'static>(cache: &Mutex<TexturePool<H>>, budget_bytes: u64) {
+    let mut retired = Vec::new();
+    {
+        let mut pool = lock_pool(cache);
+        if pool.idle_budget_bytes != budget_bytes {
+            pool.idle_budget_bytes = budget_bytes;
+            pool.trim_idle(budget_bytes, &mut retired);
+        }
+    }
+    retire_cached_textures(retired);
+}
+
+fn reset_in<H: Send + 'static>(cache: &mut Arc<Mutex<TexturePool<H>>>) {
+    let mut retired = Vec::new();
+    let (budget, max_active) = {
+        let mut pool = lock_pool(cache);
+        retired.extend(pool.textures.drain(..));
+        (pool.idle_budget_bytes, pool.max_active)
+    };
+    retire_cached_textures(retired);
+    *cache = Arc::new(Mutex::new(TexturePool {
+        idle_budget_bytes: budget,
+        max_active,
+        ..TexturePool::default()
+    }));
+}
+
+fn retire_cached_textures<H: Send + 'static>(mut retired: Vec<CachedTexture<H>>) {
     if retired.is_empty() {
         return;
     }

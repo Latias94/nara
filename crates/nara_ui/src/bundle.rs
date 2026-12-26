@@ -1,10 +1,14 @@
 //! Admission of cooked Fret images before mounting a document.
 
+#[cfg(any(feature = "fret-authoring", feature = "runtime"))]
 use std::collections::BTreeMap;
 
 use fret_data::runtime::{BundleError, FretBundle};
-use nara_asset::{NpakEntryKind, fret::FretDocumentAsset};
+#[cfg(any(feature = "fret-authoring", feature = "runtime"))]
+use nara_asset::NpakEntryKind;
+use nara_asset::fret::FretDocumentAsset;
 
+#[cfg(any(feature = "fret-authoring", feature = "runtime"))]
 pub(crate) const KIT_ROOT: &str = "@fret_ui/app/";
 
 #[cfg(any(feature = "fret-authoring", feature = "runtime"))]

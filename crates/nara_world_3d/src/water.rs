@@ -4,7 +4,8 @@ mod ocean;
 mod reflection;
 mod river;
 mod surface;
-use crate::hydrology::{ExclusionQuery, Exclusions, MAX_WATER_EXCLUSIONS};
+use crate::hydrology::{ExclusionQuery, Exclusions, MAX_WATER_EXCLUSIONS, exclusion_distance_sq};
+use nara_render_data_3d::WorldBudgetCount3d;
 pub use surface::{WaterSurfaceError, WaterSurfaceHook, WaterSurfaceParams3d};
 #[cfg(test)]
 mod sampling_tests;
@@ -189,12 +190,31 @@ impl WaterUniform {
         exclusions: &Exclusions,
         origin: Vec3,
         layers: nara_render_data::RenderLayers,
-    ) {
-        let mut count = 0;
-        for &(_, volume, inverse) in &exclusions.active {
+        scratch: &mut Vec<(f64, Entity, usize)>,
+    ) -> WorldBudgetCount3d {
+        scratch.clear();
+        for (index, &(entity, volume, inverse, world_from_local)) in
+            exclusions.active.iter().enumerate()
+        {
             if !volume.render_layers.intersects(layers) {
                 continue;
             }
+            let dist_sq = exclusion_distance_sq(&volume, inverse, world_from_local, origin);
+            scratch.push((dist_sq, entity, index));
+        }
+        let submitted = scratch.len();
+        let cmp = |a: &(f64, Entity, usize), b: &(f64, Entity, usize)| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.index().cmp(&b.1.index()))
+        };
+        if submitted > MAX_WATER_EXCLUSIONS {
+            scratch.select_nth_unstable_by(MAX_WATER_EXCLUSIONS, cmp);
+            scratch.truncate(MAX_WATER_EXCLUSIONS);
+        }
+        scratch.sort_unstable_by(cmp);
+        let mut count = 0;
+        for &(_, _, index) in scratch.iter() {
+            let (_, volume, inverse, _) = exclusions.active[index];
             let mut relative = Mat4::from(inverse).as_dmat4();
             relative.w_axis = relative * origin.as_dvec3().extend(1.0);
             let mut rows = relative.as_mat4().transpose().to_cols_array_2d();
@@ -208,6 +228,7 @@ impl WaterUniform {
             count += 1;
         }
         self.origin_count[3] = count as f32;
+        WorldBudgetCount3d::new(submitted, count)
     }
 }
 
@@ -270,6 +291,8 @@ pub struct WaterFeature3d {
     world_id: Option<WorldId>,
     exclusion_query: Option<QueryState<ExclusionQuery<'static>>>,
     exclusions: Exclusions,
+    exclusion_scratch: Vec<(f64, Entity, usize)>,
+    exclusion_stats: WorldBudgetCount3d,
     hooks: HashMap<Entity, (surface::Shader, WaterSurfaceParams3d)>,
     lighting: Option<wgpu::BindGroup>,
     bytes: Vec<u8>,
@@ -295,6 +318,12 @@ impl WaterFeature3d {
         let maps = self.gpu.as_ref()?.oceans.get(&entity)?;
         maps.has_recorded_update()
             .then_some((&maps.displacement, &maps.normal))
+    }
+
+    /// Submitted vs applied water exclusion volumes across surfaces prepared in the latest frame.
+    #[must_use]
+    pub const fn exclusion_stats(&self) -> WorldBudgetCount3d {
+        self.exclusion_stats
     }
 
     /// Foam history prepared for the active view, when admitted for this surface.
@@ -462,13 +491,15 @@ impl RenderFeature3d for WaterFeature3d {
         }
         self.hooks.clear();
         self.exclusions.active.clear();
+        self.exclusions.stats = WorldBudgetCount3d::default();
+        self.exclusion_stats = WorldBudgetCount3d::default();
         if !self.surfaces.is_empty() {
             if self.exclusion_query.is_none() {
                 self.exclusion_query = QueryState::try_new(world);
             }
             if let Some(query) = &mut self.exclusion_query {
                 query.update_archetypes(world);
-                self.exclusions.capture(
+                self.exclusions.capture_all(
                     query.iter_manual(world),
                     world.get_resource::<nara_render_data::CameraPresentationPoses>(),
                 );
@@ -525,7 +556,7 @@ impl RenderFeature3d for WaterFeature3d {
                 .mapping_3d()
                 .and_then(|map| map.camera_world_position())
                 .unwrap_or(Vec3::ZERO);
-            surfaces.sort_by(|(_, a), (_, b)| {
+            surfaces.sort_unstable_by(|(_, a), (_, b)| {
                 let distance = |surface: &Surface<Water3d>| {
                     if surface.component.infinite_ocean {
                         return 0.0;
@@ -936,7 +967,14 @@ impl RenderFeature3d for WaterFeature3d {
                 pixel: PixelWater::new(water, absolute_origin),
                 exclusions: Default::default(),
             };
-            uniform.pack_exclusions(&self.exclusions, origin, water.render_layers);
+            let exclusion_stats = uniform.pack_exclusions(
+                &self.exclusions,
+                origin,
+                water.render_layers,
+                &mut self.exclusion_scratch,
+            );
+            self.exclusion_stats
+                .record(exclusion_stats.submitted, exclusion_stats.applied);
             let foam = FoamUniform {
                 relative_from_local,
                 up: up.extend(threshold).to_array(),
@@ -1433,5 +1471,51 @@ mod culling_tests {
             })
             .collect();
         assert_eq!(entries, [(entity, false), (entity, true)]);
+    }
+
+    #[test]
+    fn water_uniform_pack_exclusions_prioritizes_nearest_and_tracks_overflow() {
+        use nara_scene::spatial::Transform;
+
+        let mut world = World::new();
+        for i in 0..MAX_WATER_EXCLUSIONS {
+            world.spawn((
+                crate::WaterExclusion3d::default(),
+                nara_scene::spatial::GlobalTransform::from(Transform::from_xyz(
+                    200.0 + i as f32 * 4.0,
+                    0.0,
+                    0.0,
+                )),
+                nara_scene::spatial::InheritedVisibility::VISIBLE,
+                nara_scene::spatial::Visibility::Visible,
+            ));
+        }
+        // Higher-index volume right at the camera origin should take slot 0 despite spawning last.
+        world.spawn((
+            crate::WaterExclusion3d::default(),
+            nara_scene::spatial::GlobalTransform::from(Transform::from_xyz(2.0, 0.0, 0.0)),
+            nara_scene::spatial::InheritedVisibility::VISIBLE,
+            nara_scene::spatial::Visibility::Visible,
+        ));
+        let mut exclusions = Exclusions::default();
+        let mut query = world.query::<ExclusionQuery>();
+        exclusions.capture_all(query.iter(&world), None);
+
+        let mut uniform: WaterUniform = bytemuck::Zeroable::zeroed();
+        let mut scratch = Vec::new();
+        let stats = uniform.pack_exclusions(
+            &exclusions,
+            Vec3::ZERO,
+            nara_render_data::RenderLayers::ALL,
+            &mut scratch,
+        );
+        assert_eq!(
+            stats,
+            WorldBudgetCount3d::new(MAX_WATER_EXCLUSIONS + 1, MAX_WATER_EXCLUSIONS)
+        );
+        assert_eq!(stats.dropped(), 1);
+        assert_eq!(uniform.origin_count[3], MAX_WATER_EXCLUSIONS as f32);
+        // Closest exclusion (at x = +2.0) maps camera origin (0,0,0) to local (-2.0, 0, 0).
+        assert!((uniform.exclusions[0][0][3] + 2.0).abs() < 1.0e-5);
     }
 }

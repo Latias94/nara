@@ -222,6 +222,7 @@ impl Renderer {
         };
         // Validate every graph, submission field update, and the combined lease budget before
         // acquiring any swapchain surface texture, preparing overlays, or recording commands.
+        self.plans.ensure_capacity(jobs.len());
         let plans = (|| {
             nara_app::profile_scope!("nara.render.plan");
             context.callbacks().check_submission_capacity()?;
@@ -262,15 +263,7 @@ impl Renderer {
         let (submission_plan, plans) = match plans {
             Ok(plans) => plans,
             Err(error) => {
-                let error = self
-                    .context
-                    .check_signal(&mut self.error_cursor)
-                    .err()
-                    .unwrap_or(error);
-                if invalidates_gpu_caches(&error) {
-                    self.discard_caches();
-                }
-                return Ok((Some(Err(error)), A::default()));
+                return Ok((Some(Err(self.abort_pre_record_error(error))), A::default()));
             }
         };
         if let Some(budget) = prewarm_budget {
@@ -279,8 +272,7 @@ impl Renderer {
             }) {
                 Ok(progress) => progress,
                 Err(err) => {
-                    self.passes.abort_frame();
-                    return Ok((Some(Err(err)), A::default()));
+                    return Ok((Some(Err(self.abort_pre_record_error(err))), A::default()));
                 }
             };
             if let Some(state) = progress {
@@ -290,8 +282,7 @@ impl Renderer {
             }
         }
         if let Err(error) = self.passes.prepare_draw_pipelines(context) {
-            self.passes.abort_frame();
-            return Ok((Some(Err(error)), A::default()));
+            return Ok((Some(Err(self.abort_pre_record_error(error))), A::default()));
         }
         let needed: Vec<WindowId> = jobs
             .iter()
@@ -641,6 +632,31 @@ impl Renderer {
         let output = rendered.map(|report| RenderFrameOutput { report, images });
         Ok((Some(output), acquired))
     }
+
+    fn abort_pre_record_error(&mut self, error: WgpuRenderError) -> WgpuRenderError {
+        finish_pre_record_error(
+            self,
+            error,
+            |renderer| renderer.passes.abort_frame(),
+            |renderer| renderer.context.check_signal(&mut renderer.error_cursor),
+            Renderer::discard_caches,
+        )
+    }
+}
+
+pub(super) fn finish_pre_record_error<S>(
+    state: &mut S,
+    error: WgpuRenderError,
+    abort_frame: impl FnOnce(&mut S),
+    check_signal: impl FnOnce(&mut S) -> Result<(), WgpuRenderError>,
+    discard_caches: impl FnOnce(&mut S),
+) -> WgpuRenderError {
+    abort_frame(state);
+    let error = check_signal(state).err().unwrap_or(error);
+    if invalidates_gpu_caches(&error) {
+        discard_caches(state);
+    }
+    error
 }
 
 pub(super) fn retry_jobs<'a, 'view>(

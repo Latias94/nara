@@ -15,7 +15,7 @@ const LUNAR_MONTH_DAYS: f32 = 29.53059;
 // The GPU evaluates the cirrus pattern in this periodic world-space domain.
 const CIRRUS_TILE_METRES: f64 = 262_144.0;
 pub const DEFAULT_IBL_SUN_ANGLE: f32 = 0.025;
-pub const MAX_RADIANCE: f32 = 65_504.0;
+pub const MAX_RADIANCE: f32 = nara_core::MAX_HALF_FLOAT;
 
 /// Marks a directional light driven by the sun's world-space illumination.
 #[derive(Clone, Copy, Debug, Default, Component)]

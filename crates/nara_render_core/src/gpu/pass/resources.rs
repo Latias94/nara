@@ -346,12 +346,21 @@ impl GpuFrameResources {
         self.mesh_vertices = Vec::new();
         self.residency_bind_groups.clear();
         self.uploads = FrameRingBuffer::default();
+        for lease in &self.transients {
+            lease.discard();
+        }
+        self.transients.clear();
+        self.retained.clear();
         self.textures.reset();
         self.persistent_textures.reset();
         self.retire_history(|_| true);
         // Recoverable recording errors must preserve committed world fields.
         self.pending_persistent.clear();
         self.pending_temporal.clear();
+        self.planned_history.clear();
+        self.skipped_history.clear();
+        self.history_scratch.clear();
+        self.staged_pairs.clear();
         self.in_flight_history.clear();
         self.view_exposure.clear();
         self.staged_targets.clear();

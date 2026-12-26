@@ -168,7 +168,7 @@ pub(super) fn downsample_rgba16f(
     extent: ImageExtent,
     pixels: &[u8],
 ) -> Result<Vec<u8>, ImageAssetCreateError> {
-    const MAX_HDR_HALF: f64 = 65_504.0;
+    const MAX_HDR_HALF: f64 = nara_core::MAX_HALF_FLOAT as f64;
     let width = (extent.width / 2).max(1);
     let height = (extent.height / 2).max(1);
     let source_width = extent.width as usize;

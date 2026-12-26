@@ -61,7 +61,8 @@ pub(super) struct Draws {
 pub(super) struct Resources {
     pipes: Option<Pipelines>,
     pub(super) slots: HashMap<(RenderViewId, Slot), Draws>,
-    images: HashMap<[wgpu::TextureView; 2], wgpu::BindGroup>,
+    images: HashMap<[wgpu::TextureView; 2], (wgpu::BindGroup, u64)>,
+    frame: u64,
     instances: Vec<SpriteInstanceGpu>,
 }
 // Match the renderer's reflected-view convention. Shadow winding is independent.
@@ -143,16 +144,10 @@ impl Resources {
             draws.use_lighting = false;
             draws.batches.clear();
         }
-        if self.images.len()
-            > views
-                .values()
-                .map(Vec::len)
-                .sum::<usize>()
-                .saturating_mul(2)
-                .max(32)
-        {
-            self.images.clear();
-        }
+        self.frame = self.frame.saturating_add(1);
+        let frame = self.frame;
+        self.images
+            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 2);
     }
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, id: RenderViewId, slot: Slot) {
         let Some(draws) = self.slots.get(&(id, slot)) else {
@@ -253,18 +248,23 @@ impl Resources {
                 None => gpu.white_image(),
             };
             let pair = [sampled(&batch[0].quad.image)?, sampled(&batch[0].normal)?];
-            let group = self.images.entry(pair).or_insert_with_key(|pair| {
-                bind_group(
-                    gpu.device(),
-                    "sprite images",
-                    &pipes.layouts[1],
-                    &[
-                        texture_binding(0, &pair[0]),
-                        texture_binding(1, &pair[1]),
-                        sampler_binding(2, &pipes.linear),
-                    ],
+            let frame = self.frame;
+            let (group, used) = self.images.entry(pair).or_insert_with_key(|pair| {
+                (
+                    bind_group(
+                        gpu.device(),
+                        "sprite images",
+                        &pipes.layouts[1],
+                        &[
+                            texture_binding(0, &pair[0]),
+                            texture_binding(1, &pair[1]),
+                            sampler_binding(2, &pipes.linear),
+                        ],
+                    ),
+                    frame,
                 )
             });
+            *used = frame;
             draws.batches.push((start..end, group.clone()));
         }
         if !self.instances.is_empty() {

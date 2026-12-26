@@ -272,6 +272,7 @@ fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
         buffer: wgpu::Buffer,
         descriptors: [PooledTextureDescriptor; 2],
         prepares: Rc<Cell<usize>>,
+        aborts: Rc<Cell<usize>>,
         prepared: Option<RenderFrameTarget>,
     }
 
@@ -279,6 +280,11 @@ fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
         fn prepare(&mut self, _: &World, frame: &RenderFramePacket) {
             self.prepares.set(self.prepares.get() + 1);
             self.prepared = Some(frame.target());
+        }
+
+        fn abort_frame(&mut self) {
+            self.aborts.set(self.aborts.get() + 1);
+            self.prepared = None;
         }
 
         fn scratch_textures(
@@ -364,6 +370,7 @@ fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
         mapped_at_creation: false,
     });
     let prepares = Rc::new(Cell::new(0));
+    let aborts = Rc::new(Cell::new(0));
     renderer
         .passes_mut()
         .register_overlay(
@@ -372,6 +379,7 @@ fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
                 buffer: buffer.clone(),
                 descriptors: [scratch, upload],
                 prepares: Rc::clone(&prepares),
+                aborts: Rc::clone(&aborts),
                 prepared: None,
             },
         )
@@ -381,6 +389,7 @@ fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
         renderer.render_frame(&world, &batch, &[]),
         Err(WgpuRenderError::TargetsBusy)
     ));
+    assert_eq!(aborts.get(), 1);
     assert_eq!(renderer.texture_cache_stats(), cache);
     assert_eq!(prepares.get(), 0);
     gpu.queue().submit([]);
@@ -666,4 +675,144 @@ fn feature_pipeline_records_sorted_callbacks_and_distinct_fullscreen_targets() {
             ]
         );
     }
+}
+
+#[test]
+fn frame_plan_cache_keeps_nine_plus_targets_hot_and_evicts_lru() {
+    let mut cache = FramePlanCache::<u32>::default();
+    let targets = 12_u32;
+    for target in 0..targets {
+        assert!(cache.get(|&id| id == target).is_none());
+        cache.insert(Arc::new(target));
+    }
+    assert_eq!(cache.len(), targets as usize);
+
+    // Repeatedly alternating 12 (> 8) targets hits 100% without thrashing.
+    for _ in 0..5 {
+        for target in 0..targets {
+            let hit = cache.get(|&id| id == target);
+            assert_eq!(hit.as_deref(), Some(&target));
+        }
+    }
+
+    // Fill to the minimum default capacity (32), touch target 0 (making it MRU),
+    // and insert one more plan; target 1 (the true LRU) must be evicted while target 0 stays hot.
+    for target in targets..(PLAN_CACHE_MIN_CAPACITY as u32) {
+        cache.insert(Arc::new(target));
+    }
+    assert_eq!(cache.len(), PLAN_CACHE_MIN_CAPACITY);
+    assert_eq!(cache.get(|&id| id == 0).as_deref(), Some(&0));
+    cache.insert(Arc::new(999));
+    assert_eq!(cache.len(), PLAN_CACHE_MIN_CAPACITY);
+    assert_eq!(cache.get(|&id| id == 0).as_deref(), Some(&0));
+    assert!(cache.get(|&id| id == 1).is_none());
+
+    // Larger active submissions grow capacity so all active targets remain cached.
+    let mut wide = FramePlanCache::<u32>::default();
+    let active = 40_u32;
+    wide.ensure_capacity(active as usize);
+    for target in 0..active {
+        wide.insert(Arc::new(target));
+    }
+    for _ in 0..3 {
+        for target in 0..active {
+            assert_eq!(wide.get(|&id| id == target).as_deref(), Some(&target));
+        }
+    }
+}
+
+#[test]
+fn pre_record_error_aborts_frame_and_discards_caches_when_invalidated() {
+    struct LifecycleProbe {
+        aborts: Rc<Cell<usize>>,
+        clears: Rc<Cell<usize>>,
+    }
+
+    impl RenderPass for LifecycleProbe {
+        fn abort_frame(&mut self) {
+            self.aborts.set(self.aborts.get() + 1);
+        }
+
+        fn clear_caches(&mut self) {
+            self.clears.set(self.clears.get() + 1);
+        }
+
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    struct Harness {
+        passes: RenderPassRegistry,
+        signal: Option<WgpuRenderError>,
+        discard_calls: usize,
+    }
+
+    let aborts = Rc::new(Cell::new(0));
+    let clears = Rc::new(Cell::new(0));
+    let mut passes = RenderPassRegistry::default();
+    passes
+        .register_overlay(
+            PassId("test.pre_record_lifecycle"),
+            LifecycleProbe {
+                aborts: Rc::clone(&aborts),
+                clears: Rc::clone(&clears),
+            },
+        )
+        .unwrap();
+
+    let mut harness = Harness {
+        passes,
+        signal: None,
+        discard_calls: 0,
+    };
+
+    // Recoverable planning failure (TargetsBusy) still aborts pass frame state without wiping caches.
+    let error = finish_pre_record_error(
+        &mut harness,
+        WgpuRenderError::TargetsBusy,
+        |h| h.passes.abort_frame(),
+        |h| h.signal.take().map_or(Ok(()), Err),
+        |h| {
+            h.discard_calls += 1;
+            h.passes.clear_caches();
+        },
+    );
+    assert!(matches!(error, WgpuRenderError::TargetsBusy));
+    assert_eq!(aborts.get(), 1);
+    assert_eq!(harness.discard_calls, 0);
+    assert_eq!(clears.get(), 0);
+
+    // Recoverable error superseded by a DeviceLost signal aborts AND discards caches.
+    harness.signal = Some(WgpuRenderError::DeviceLost);
+    let error = finish_pre_record_error(
+        &mut harness,
+        WgpuRenderError::TargetsBusy,
+        |h| h.passes.abort_frame(),
+        |h| h.signal.take().map_or(Ok(()), Err),
+        |h| {
+            h.discard_calls += 1;
+            h.passes.clear_caches();
+        },
+    );
+    assert!(matches!(error, WgpuRenderError::DeviceLost));
+    assert_eq!(aborts.get(), 2);
+    assert_eq!(harness.discard_calls, 1);
+    assert_eq!(clears.get(), 1);
+
+    // Prewarm/pipeline preparation Device error aborts AND discards caches.
+    let error = finish_pre_record_error(
+        &mut harness,
+        WgpuRenderError::Device("out of memory".into()),
+        |h| h.passes.abort_frame(),
+        |h| h.signal.take().map_or(Ok(()), Err),
+        |h| {
+            h.discard_calls += 1;
+            h.passes.clear_caches();
+        },
+    );
+    assert!(matches!(error, WgpuRenderError::Device(_)));
+    assert_eq!(aborts.get(), 3);
+    assert_eq!(harness.discard_calls, 2);
+    assert_eq!(clears.get(), 2);
 }

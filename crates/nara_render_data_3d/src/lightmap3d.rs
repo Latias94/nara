@@ -16,7 +16,7 @@ use std::sync::{
 };
 
 const MAX_LIGHTMAP_LAYERS: usize = 256;
-const MAX_HALF: f32 = 65_504.0;
+const MAX_HALF: f32 = nara_core::MAX_HALF_FLOAT;
 
 /// Layout of each lightmap set in a v1 atlas. L0 is followed by the three signed
 /// directional coefficients (X, Y, Z) when present, then the mixed-light visibility page.

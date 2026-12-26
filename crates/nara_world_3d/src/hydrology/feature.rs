@@ -495,8 +495,10 @@ impl HydrologyScope {
         ];
         let sample = self.field.sample_mean_water(world)?;
         Some([
-            ((sample.surface_y - bounds.height_origin_y) as f32)
-                .clamp(WorldFieldShared::HYDROLOGY_MIN_VALID_HEIGHT, 65504.0),
+            ((sample.surface_y - bounds.height_origin_y) as f32).clamp(
+                WorldFieldShared::HYDROLOGY_MIN_VALID_HEIGHT,
+                nara_core::MAX_HALF_FLOAT,
+            ),
             sample.flow_velocity.x,
             sample.flow_velocity.y,
             sample.ice_thickness,

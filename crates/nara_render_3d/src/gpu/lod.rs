@@ -32,7 +32,7 @@ struct LodView {
     id: RenderViewId,
     target: RenderTarget,
     camera: Option<Entity>,
-    order: (bool, i32),
+    order: (bool, i32, usize),
     eye: Vec3,
     layers: RenderLayers,
 }
@@ -53,7 +53,8 @@ impl LodViews {
                     let target = frame.target().logical_id();
                     frame.views().iter().map(move |view| (target, view))
                 })
-                .filter_map(|(target, view)| {
+                .enumerate()
+                .filter_map(|(packet_index, (target, view))| {
                     let camera = Camera::new(view.mapping_3d()?)?;
                     let eye = camera.mapping.camera_world_position().unwrap_or_else(|| {
                         if camera.eye.w != 0.0 {
@@ -85,13 +86,14 @@ impl LodViews {
                         order: (
                             view.target.window_id(Some(primary)) != Some(primary),
                             view.order,
+                            packet_index,
                         ),
                         eye,
                         layers: RenderLayers::from_mask(view.view_layers),
                     })
                 }),
         );
-        self.active.sort_by_key(|view| view.order);
+        self.active.sort_unstable_by_key(|view| view.order);
     }
 
     pub(super) fn clear(&mut self) {

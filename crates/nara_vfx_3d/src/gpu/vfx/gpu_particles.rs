@@ -1236,8 +1236,10 @@ impl Params {
                 nonnegative(settings.start_size).min(1.0e5),
                 nonnegative(settings.end_size).min(1.0e5),
             ],
-            start_color: visible_color(settings.start_color).map(|value| value.min(65_504.0)),
-            end_color: visible_color(settings.end_color).map(|value| value.min(65_504.0)),
+            start_color: visible_color(settings.start_color)
+                .map(|value| value.min(nara_core::MAX_HALF_FLOAT)),
+            end_color: visible_color(settings.end_color)
+                .map(|value| value.min(nara_core::MAX_HALF_FLOAT)),
             collision: [
                 0.0,
                 nonnegative(settings.restitution).min(1.0),

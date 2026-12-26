@@ -166,7 +166,7 @@ pub(super) fn displacement_limit(config: OceanSpectrumConfig) -> f32 {
         * config.wind_speed
         * config.amplitude_scale
         * config.choppiness.max(1.0))
-    .min(65504.0)
+    .min(nara_core::MAX_HALF_FLOAT)
 }
 
 fn target_key(frame: &RenderFramePacket) -> (RenderTarget, RenderPresentationStamp) {

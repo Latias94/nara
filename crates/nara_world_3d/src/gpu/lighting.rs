@@ -404,7 +404,8 @@ impl WorldLighting {
 }
 
 pub(crate) fn rgb(color: Color) -> Vec3 {
-    Vec3::new(color.r, color.g, color.b).map(|value| finite(value, 0.0).clamp(0.0, 65_504.0))
+    Vec3::new(color.r, color.g, color.b)
+        .map(|value| finite(value, 0.0).clamp(0.0, nara_core::MAX_HALF_FLOAT))
 }
 
 /// Bound celestial radiance by the peak of the scene light while preserving its chromaticity.

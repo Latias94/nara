@@ -168,9 +168,7 @@ impl Gpu3dPass {
             feature.retire_targets(&matches);
         }
         if let Some(gpu) = &mut self.gpu {
-            if matches!(target, RenderTarget::Image(_)) {
-                gpu.ibl.discard(target, stamp);
-            }
+            gpu.ibl.discard(target, stamp);
             gpu.custom_bindings.retire_targets(same);
         }
         if self.driven.retire_target(target, stamp) || matches!(target, RenderTarget::Window(_)) {
@@ -881,6 +879,7 @@ impl RenderPresentationHook for Gpu3dPass {
         }
 
         if let Some(gpu) = &mut self.gpu {
+            gpu.ibl.discard_matching(window_target);
             gpu.custom_bindings.retire_targets(window_target);
         }
         self.mesh_presentation.detach(_world);

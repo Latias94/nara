@@ -27,6 +27,7 @@ pub(crate) struct VfxScene {
     pub(crate) stats: super::VfxBudgetStats,
     pub(crate) items: Vec<VfxItem>,
     pub(crate) styles: Vec<VfxStyle>,
+    ranks: Vec<(std::cmp::Reverse<i32>, Entity)>,
 }
 
 pub(crate) struct VfxStyle {
@@ -42,6 +43,7 @@ pub(crate) struct VfxItem {
     pub(crate) geometry: VfxGeometry,
     pub(crate) soft_depth: f32,
     pub(crate) style: usize,
+    pub(crate) capture_index: u32,
     pub(crate) uv_rect: [f32; 4],
 }
 
@@ -176,13 +178,13 @@ impl VfxScene {
         self.capture_trails(world, layers, queries, &admission);
         self.stats.captured = self.items.len();
         if self.items.len() > limit {
-            // Preserve authored particle and segment order within a source.
-            let ranks: Vec<_> = self
-                .styles
-                .iter()
-                .map(|style| rank(world, style.entity))
-                .collect();
-            self.items.sort_by_key(|item| ranks[item.style]);
+            // Preserve authored particle and segment order within a source via capture_index.
+            self.ranks.clear();
+            self.ranks
+                .extend(self.styles.iter().map(|style| rank(world, style.entity)));
+            let ranks = &self.ranks;
+            self.items
+                .sort_unstable_by_key(|item| (ranks[item.style], item.capture_index));
         }
     }
 
@@ -228,6 +230,7 @@ impl VfxScene {
                 BillboardAlignment3d::ScreenAligned => QuadFacing::Screen,
                 BillboardAlignment3d::YAxis => QuadFacing::YAxis,
             };
+            let capture_index = u32::try_from(self.items.len()).unwrap_or(u32::MAX);
             self.items.push(VfxItem {
                 geometry: VfxGeometry::Quad {
                     center: center.as_dvec3().to_array(),
@@ -237,6 +240,7 @@ impl VfxScene {
                 },
                 soft_depth: nonnegative(billboard.soft_depth),
                 style: self.styles.len(),
+                capture_index,
                 uv_rect: FULL_UV_RECT,
             });
             self.styles.push(style(
@@ -352,10 +356,12 @@ impl VfxScene {
                         },
                     },
                 };
+                let capture_index = u32::try_from(self.items.len()).unwrap_or(u32::MAX);
                 self.items.push(VfxItem {
                     geometry,
                     soft_depth,
                     style: self.styles.len(),
+                    capture_index,
                     uv_rect: flipbook_uv(emitter.flipbook, age, half_texel),
                 });
             }
@@ -403,10 +409,12 @@ impl VfxScene {
                 if !admission.accept(self, entity.id(), entity_layers, bounds) {
                     continue;
                 }
+                let capture_index = u32::try_from(self.items.len()).unwrap_or(u32::MAX);
                 self.items.push(VfxItem {
                     geometry: VfxGeometry::Ribbon { start, end },
                     soft_depth,
                     style: self.styles.len(),
+                    capture_index,
                     uv_rect: FULL_UV_RECT,
                 });
             }
@@ -441,6 +449,40 @@ fn rounded_particle_sphere_intersects_large_world_ortho_edge() {
     let relative = f64::from(sphere.center().x) - origin;
     assert!(relative > 1.1);
     assert!(relative - f64::from(sphere.radius()) <= 1.1);
+}
+
+#[test]
+fn overflow_capture_unstable_sort_preserves_priority_and_capture_order() {
+    let mut world = World::new();
+    let low = world
+        .spawn((
+            Billboard3d {
+                size: Vec2::ONE,
+                ..Default::default()
+            },
+            GlobalTransform::IDENTITY,
+            super::VfxPriority(1),
+        ))
+        .id();
+    let mut trail = Trail3d::default();
+    trail.settings.lifetime = 1.0;
+    trail.advance(Vec3::new(0.0, 0.0, 0.0), 0.05);
+    trail.advance(Vec3::new(1.0, 0.0, 0.0), 0.05);
+    trail.advance(Vec3::new(2.0, 0.0, 0.0), 0.05);
+    trail.advance(Vec3::new(3.0, 0.0, 0.0), 0.05);
+    let high = world
+        .spawn((trail, GlobalTransform::IDENTITY, super::VfxPriority(10)))
+        .id();
+
+    let mut scene = VfxScene::default();
+    let mut queries = VfxQueries::default();
+    scene.capture_eligible(&world, RenderLayers::ALL, &mut queries, 2, &|_, _, _| true);
+    assert_eq!(scene.items.len(), 3);
+    assert_eq!(scene.styles[scene.items[0].style].entity, high);
+    assert_eq!(scene.styles[scene.items[1].style].entity, high);
+    assert_eq!(scene.styles[scene.items[2].style].entity, low);
+    // Authored segment order within the higher-priority trail is preserved.
+    assert!(scene.items[0].capture_index < scene.items[1].capture_index);
 }
 
 fn visible_layers(entity: EntityRef<'_>, active_layers: RenderLayers) -> Option<RenderLayers> {

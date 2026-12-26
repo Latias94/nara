@@ -135,8 +135,8 @@ impl ExtractedInfluences {
                         return None;
                     }
                     let [red, green, blue, _] = proxy.color.to_array();
-                    let rgb =
-                        (Vec3::new(red, green, blue) * proxy.intensity).min(Vec3::splat(65_504.0));
+                    let rgb = (Vec3::new(red, green, blue) * proxy.intensity)
+                        .min(Vec3::splat(nara_core::MAX_HALF_FLOAT));
                     if rgb == Vec3::ZERO {
                         return None;
                     }

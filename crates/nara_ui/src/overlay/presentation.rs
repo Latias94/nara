@@ -195,15 +195,19 @@ impl RenderPresentationHook for FretOverlay {
         image: Handle<RenderImage2d>,
         stamp: Option<RenderPresentationStamp>,
     ) {
-        self.retire_target_pass_states(RenderTarget::Image(image));
+        let target = RenderTarget::Image(image);
+        self.retire_target_pass_states(target);
+        self.recorded.retain(|record| {
+            record.target != target || stamp.is_some_and(|stamp| record.stamp != stamp)
+        });
         #[cfg(feature = "ui-inspect")]
         for surface in self.surfaces.borrow_mut().values_mut() {
-            surface.retire_inspection(RenderTarget::Image(image), stamp);
+            surface.retire_inspection(target, stamp);
         }
         if matches!(self.kind, OverlayKind::Screen)
             && let Some(hud) = world.get_resource::<ProjectedWorldHud>()
         {
-            hud.retire(RenderTarget::Image(image), stamp);
+            hud.retire(target, stamp);
         }
         if matches!(self.kind, OverlayKind::World) {
             for surface in self.surfaces.borrow_mut().values_mut() {
@@ -220,13 +224,19 @@ impl RenderPresentationHook for FretOverlay {
     }
 
     fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
-        self.retire_target_pass_states(RenderTarget::Window(window));
+        let target = RenderTarget::Window(window);
+        self.retire_target_pass_states(target);
+        self.recorded.retain(|record| record.target != target);
         self.pending.retain(|(target, _), _| *target != window);
         self.pending_hud.retain(|(target, _), _| *target != window);
+        #[cfg(feature = "ui-inspect")]
+        for surface in self.surfaces.borrow_mut().values_mut() {
+            surface.retire_inspection(target, None);
+        }
         if matches!(self.kind, OverlayKind::Screen)
             && let Some(hud) = world.get_resource::<ProjectedWorldHud>()
         {
-            hud.retire(RenderTarget::Window(window), None);
+            hud.retire(target, None);
         }
         for surface in self
             .surfaces

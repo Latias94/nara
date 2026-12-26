@@ -42,6 +42,14 @@ pub struct VolumetricFogFeature3d {
     world: Option<WorldId>,
 }
 
+impl VolumetricFogFeature3d {
+    /// Submitted vs applied local fog volumes across views captured in the latest frame.
+    #[must_use]
+    pub const fn volume_stats(&self) -> nara_render_data_3d::WorldBudgetCount3d {
+        self.extraction.volume_stats
+    }
+}
+
 impl RenderFeature3d for VolumetricFogFeature3d {
     fn prepare_device(
         &mut self,

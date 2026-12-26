@@ -392,7 +392,7 @@ pub struct Renderer {
     surface_pixels: HashMap<WindowId, u64>,
     canvas: CanvasPipelines,
     post_process: SceneComposite,
-    plans: Vec<Arc<FramePlan>>,
+    plans: validate::FramePlanCache<FramePlan>,
     passes: RenderPassRegistry,
 }
 
@@ -416,7 +416,7 @@ impl Renderer {
             surface_pixels: HashMap::new(),
             canvas: CanvasPipelines::default(),
             post_process: SceneComposite::default(),
-            plans: Vec::new(),
+            plans: validate::FramePlanCache::default(),
             passes: RenderPassRegistry::default(),
         }
     }
@@ -805,7 +805,9 @@ fn invalidates_gpu_caches(error: &WgpuRenderError) -> bool {
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
-use submit::retry_jobs;
+use submit::{finish_pre_record_error, retry_jobs};
+#[cfg(all(test, not(target_family = "wasm")))]
+use validate::{FramePlanCache, PLAN_CACHE_MIN_CAPACITY};
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/renderer.rs"]

@@ -161,7 +161,7 @@ impl ViewFog {
 fn linear_rgb(color: Color) -> Vec3 {
     Vec3::from_array([color.r, color.g, color.b].map(|channel| {
         if channel.is_finite() {
-            channel.clamp(0.0, 65_504.0)
+            channel.clamp(0.0, nara_core::MAX_HALF_FLOAT)
         } else {
             0.0
         }

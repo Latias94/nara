@@ -22,6 +22,15 @@ use crate::{
 pub const WARMUP_FRAMES: u64 = 30;
 pub const VERIFY_FRAMES: u64 = 8;
 pub const GPU_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SOFTWARE_GPU_TIMEOUT: Duration = Duration::from_secs(180);
+
+pub fn gpu_timeout(device_type: nara::render_wgpu::wgpu::DeviceType) -> Duration {
+    if device_type == nara::render_wgpu::wgpu::DeviceType::Cpu {
+        SOFTWARE_GPU_TIMEOUT
+    } else {
+        GPU_TIMEOUT
+    }
+}
 
 pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     let start = Instant::now();
@@ -142,7 +151,7 @@ pub fn offscreen_scene(
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,
         assert_zero_steady_allocations: true,
-        gpu_timeout: submission_timeout(device_type, GPU_TIMEOUT),
+        gpu_timeout: gpu_timeout(device_type),
         readback_timeout: submission_timeout(
             device_type,
             OffscreenRunnerConfig::default().readback_timeout,
