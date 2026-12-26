@@ -291,12 +291,7 @@ fn mip_streaming_color_coded_10_mip_lifecycle_hysteresis_and_zero_steady_state_a
     assert_eq!(rebuilds.load(Ordering::Relaxed), 1);
 
     // 2. Promote Tail (3) -> Mid (2): decodes ONLY mip 2; copies mips 3..10 GPU-to-GPU!
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash,
-        desired_mip: 2,
-        pinned: false,
-        priority: 100,
-    });
+    renderer.submit_mip_demand(ImageMipDemand::new(hash, 2, 100));
     let (px_transition, _) = render_and_sample(&mut renderer, &world);
     assert_eq!(
         px_transition, MIP_COLORS[3],
@@ -309,23 +304,13 @@ fn mip_streaming_color_coded_10_mip_lifecycle_hysteresis_and_zero_steady_state_a
     assert_eq!(renderer.mip_residency_stats().promotions, 1);
 
     // Next frame samples committed Blue (mip 2) and rebuilds BindGroup exactly once.
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash,
-        desired_mip: 2,
-        pinned: false,
-        priority: 100,
-    });
+    renderer.submit_mip_demand(ImageMipDemand::new(hash, 2, 100));
     let (px_mid, _) = render_and_sample(&mut renderer, &world);
     assert_eq!(px_mid, MIP_COLORS[2], "promoted mid mip must sample Blue");
     assert_eq!(rebuilds.load(Ordering::Relaxed), 2);
 
     // 3. Promote Mid (2) -> Mip0 (0): decodes ONLY mips 0 and 1; copies mips 2..10 GPU-to-GPU!
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash,
-        desired_mip: 0,
-        pinned: false,
-        priority: 100,
-    });
+    renderer.submit_mip_demand(ImageMipDemand::new(hash, 0, 100));
     let _ = render_and_sample(&mut renderer, &world);
     assert_eq!(renderer.image_resident_base_mip(hash), Some(0));
     assert_eq!(decode_calls[0].load(Ordering::Relaxed), 1);
@@ -333,12 +318,7 @@ fn mip_streaming_color_coded_10_mip_lifecycle_hysteresis_and_zero_steady_state_a
     assert_eq!(decode_calls[2].load(Ordering::Relaxed), 1);
     assert_eq!(renderer.mip_residency_stats().promotions, 2);
 
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash,
-        desired_mip: 0,
-        pinned: false,
-        priority: 100,
-    });
+    renderer.submit_mip_demand(ImageMipDemand::new(hash, 0, 100));
     let (px_full, _) = render_and_sample(&mut renderer, &world);
     assert_eq!(px_full, MIP_COLORS[0], "promoted mip 0 must sample Red");
     let rebuilds_at_steady = rebuilds.load(Ordering::Relaxed);
@@ -363,12 +343,7 @@ fn mip_streaming_color_coded_10_mip_lifecycle_hysteresis_and_zero_steady_state_a
     // 5. Demote Mip0 (0) -> Mid (2) sustained past demote_grace_frames (4): ZERO provider decodes!
     let decodes_before_demote = CountingColorMipProvider::total_calls(&decode_calls);
     for _ in 0..4 {
-        renderer.submit_mip_demand(ImageMipDemand {
-            hash,
-            desired_mip: 2,
-            pinned: false,
-            priority: 100,
-        });
+        renderer.submit_mip_demand(ImageMipDemand::new(hash, 2, 100));
         let _ = render_and_sample(&mut renderer, &world);
     }
     assert_eq!(renderer.image_resident_base_mip(hash), Some(2));
@@ -379,12 +354,7 @@ fn mip_streaming_color_coded_10_mip_lifecycle_hysteresis_and_zero_steady_state_a
         "demotion must perform 0 CPU decodes"
     );
 
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash,
-        desired_mip: 2,
-        pinned: false,
-        priority: 100,
-    });
+    renderer.submit_mip_demand(ImageMipDemand::new(hash, 2, 100));
     let (px_demoted, _) = render_and_sample(&mut renderer, &world);
     assert_eq!(
         px_demoted, MIP_COLORS[2],
@@ -428,12 +398,7 @@ fn mip_streaming_transactional_rollback_on_targets_busy_preserves_live_texture()
         extent,
     );
     // Frame 2: promote tail (3) -> mid (2, Blue).
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash,
-        desired_mip: 2,
-        pinned: false,
-        priority: 100,
-    });
+    renderer.submit_mip_demand(ImageMipDemand::new(hash, 2, 100));
     let (out2, _) = renderer
         .render_to_image(
             &world,
@@ -453,12 +418,7 @@ fn mip_streaming_transactional_rollback_on_targets_busy_preserves_live_texture()
 
     // Frame 3: request promotion to mip 0 (Red), but simulate TargetsBusy rollback!
     force_busy.store(true, Ordering::Release);
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash,
-        desired_mip: 0,
-        pinned: false,
-        priority: 100,
-    });
+    renderer.submit_mip_demand(ImageMipDemand::new(hash, 0, 100));
     assert!(matches!(
         renderer.render_to_image(
             &world,
@@ -538,18 +498,8 @@ fn mip_streaming_tight_budget_demotes_gracefully_invalidates_bind_groups_and_set
     let (a0, b0, _) = step(&mut renderer, &world);
     assert_eq!((a0, b0), (MIP_COLORS[3], MIP_COLORS[3]));
 
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash: hash_a,
-        desired_mip: 0,
-        pinned: false,
-        priority: 200,
-    });
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash: hash_b,
-        desired_mip: 0,
-        pinned: false,
-        priority: 50,
-    });
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_a, 0, 200));
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_b, 0, 50));
     let _ = step(&mut renderer, &world);
     assert_eq!(renderer.image_resident_base_mip(hash_a), Some(0));
     assert_eq!(renderer.image_resident_base_mip(hash_b), Some(0));
@@ -567,18 +517,8 @@ fn mip_streaming_tight_budget_demotes_gracefully_invalidates_bind_groups_and_set
         mip_streaming: MipStreamingConfig::minimal_test(),
         ..RenderMemoryBudget::desktop()
     });
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash: hash_a,
-        desired_mip: 0,
-        pinned: false,
-        priority: 200,
-    });
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash: hash_b,
-        desired_mip: 0,
-        pinned: false,
-        priority: 50,
-    });
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_a, 0, 200));
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_b, 0, 50));
     let _ = step(&mut renderer, &world);
     assert_eq!(renderer.image_resident_base_mip(hash_a), Some(0));
     assert_eq!(renderer.image_resident_base_mip(hash_b), Some(3));
@@ -592,18 +532,8 @@ fn mip_streaming_tight_budget_demotes_gracefully_invalidates_bind_groups_and_set
     assert!(stats_after.demotions >= 1);
 
     // Next frame samples A=Red (mip 0), B=Yellow (tail, NOT blank white!) and invalidates BindGroup.
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash: hash_a,
-        desired_mip: 0,
-        pinned: false,
-        priority: 200,
-    });
-    renderer.submit_mip_demand(ImageMipDemand {
-        hash: hash_b,
-        desired_mip: 0,
-        pinned: false,
-        priority: 50,
-    });
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_a, 0, 200));
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_b, 0, 50));
     let (a_settled, b_settled, _) = step(&mut renderer, &world);
     assert_eq!(a_settled, MIP_COLORS[0]);
     assert_eq!(b_settled, MIP_COLORS[3]);
@@ -614,18 +544,8 @@ fn mip_streaming_tight_budget_demotes_gracefully_invalidates_bind_groups_and_set
     assert_eq!(renderer.mip_residency_stats().unretired_bytes, 0);
     let settled_rebuilds = rebuilds.load(Ordering::Relaxed);
     for _ in 0..3 {
-        renderer.submit_mip_demand(ImageMipDemand {
-            hash: hash_a,
-            desired_mip: 0,
-            pinned: false,
-            priority: 200,
-        });
-        renderer.submit_mip_demand(ImageMipDemand {
-            hash: hash_b,
-            desired_mip: 0,
-            pinned: false,
-            priority: 50,
-        });
+        renderer.submit_mip_demand(ImageMipDemand::new(hash_a, 0, 200));
+        renderer.submit_mip_demand(ImageMipDemand::new(hash_b, 0, 50));
         let (a_px, b_px, work) = step(&mut renderer, &world);
         assert_eq!((a_px, b_px), (MIP_COLORS[0], MIP_COLORS[3]));
         assert_eq!(work.created_texture_calls, 0);
@@ -741,12 +661,7 @@ fn mip_streaming_bc7_block_compressed_promote_and_demote_handles_1x1_tail() {
         (5, Some(2)),
     ] {
         if let Some(m) = demand_mip {
-            renderer.submit_mip_demand(ImageMipDemand {
-                hash,
-                desired_mip: m,
-                pinned: false,
-                priority: 100,
-            });
+            renderer.submit_mip_demand(ImageMipDemand::new(hash, m, 100));
         }
         let (out, _) = renderer
             .render_to_image(

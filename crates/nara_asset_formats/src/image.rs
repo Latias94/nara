@@ -645,13 +645,9 @@ pub fn plan_mip_base(
         }
         candidate -= 1;
     }
-    // Even mip 0 is not a multiple of `bw` (e.g., NPOT ASTC 6x6); check if mip 0 itself needs
-    // RGBA8 expansion or can stay pinned full-res with rounded physical copy extent.
-    if clamped == 0 {
-        MipBasePlan::PinnedFullRes
-    } else {
-        MipBasePlan::ExpandToRgba8 { base_mip: clamped }
-    }
+    // Even mip 0 is not a multiple of `bw` (e.g., NPOT ASTC 6x6); expand to RGBA8 so the
+    // texture stays valid on WebGPU and remains freely streamable across all mip levels.
+    MipBasePlan::ExpandToRgba8 { base_mip: clamped }
 }
 
 /// Metadata, always-resident cold tail bytes, and on-demand mip provider for a streamable image.
@@ -660,8 +656,10 @@ pub struct StreamableImageDescriptor {
     format: ImageFormat,
     color_space: ImageColorSpace,
     flags: ImageFlags,
+    initial_flags: ImageFlags,
     mip_level_count: u32,
     tail_base_mip: u32,
+    base_stable_id: ImageContentHash,
     stable_id: ImageContentHash,
     tail_pixels: ImagePixels,
     provider: Arc<dyn ImageMipProvider>,
@@ -718,8 +716,10 @@ impl StreamableImageDescriptor {
             format,
             color_space,
             flags,
+            initial_flags: flags,
             mip_level_count,
             tail_base_mip,
+            base_stable_id: stable_id,
             stable_id,
             tail_pixels: ImagePixels {
                 packed: Arc::new(tail_pixels),
@@ -1038,22 +1038,28 @@ impl ImageAsset {
                     );
                 }
                 ImageStorage::Streamable(desc) => {
-                    let next_hash = ImageContentHash::for_streamable(
-                        self.extent,
-                        self.format,
-                        self.color_space,
-                        flags,
-                        self.mip_level_count,
-                        desc.stable_id.as_bytes(),
-                        b"flags-override",
-                    );
+                    let next_hash = if flags == desc.initial_flags {
+                        desc.base_stable_id
+                    } else {
+                        ImageContentHash::for_streamable(
+                            self.extent,
+                            self.format,
+                            self.color_space,
+                            flags,
+                            self.mip_level_count,
+                            desc.base_stable_id.as_bytes(),
+                            b"flags-override",
+                        )
+                    };
                     let updated = StreamableImageDescriptor {
                         extent: desc.extent,
                         format: desc.format,
                         color_space: desc.color_space,
                         flags,
+                        initial_flags: desc.initial_flags,
                         mip_level_count: desc.mip_level_count,
                         tail_base_mip: desc.tail_base_mip,
+                        base_stable_id: desc.base_stable_id,
                         stable_id: next_hash,
                         tail_pixels: desc.tail_pixels.clone(),
                         provider: Arc::clone(&desc.provider),
@@ -1113,7 +1119,21 @@ impl ImageAsset {
         self.resident_mips().map(|(_, mip)| mip)
     }
 
-    /// Returns the tightly packed mip-0 bytes ONLY when mip 0 is resident in CPU memory.
+    /// Returns the finest mip level currently resident in CPU memory alongside its true mip
+    /// extent (`mip 0` for resident images, or `tail_base_mip` for streamable images).
+    ///
+    /// CPU consumers that sample or inspect resident pixels without triggering mip-0 I/O
+    /// (such as alpha picking or thumbnailing) should use this instead of pairing `extent()`
+    /// with `pixels()`.
+    #[must_use]
+    pub fn resident_base_mip(&self) -> ImageMip<'_> {
+        self.resident_mips()
+            .next()
+            .map(|(_, mip)| mip)
+            .expect("validated image always has at least one resident mip")
+    }
+
+    /// Returns tightly packed mip-0 bytes ONLY when mip 0 is resident in CPU memory.
     #[must_use]
     pub fn try_resident_base_pixels(&self) -> Option<&[u8]> {
         match &self.storage {
@@ -1219,6 +1239,9 @@ impl ImageAsset {
         {
             return Err(ImageAssetCreateError::InvalidMipSource);
         }
+        let Some(base_pixels) = self.try_resident_base_pixels() else {
+            return Err(ImageAssetCreateError::InvalidMipSource);
+        };
         self.validate_bake_extent()?;
         let count = self.extent.mip_level_count();
         if count == 1 {
@@ -1230,7 +1253,7 @@ impl ImageAsset {
             self.color_space,
             count,
         )?)?;
-        bytes.extend_from_slice(self.pixels());
+        bytes.extend_from_slice(base_pixels);
         let mut previous = 0;
         for level in 0..count - 1 {
             let extent = self.extent.mip_extent(level).expect("validated mip count");
@@ -1259,6 +1282,9 @@ impl ImageAsset {
         {
             return Err(ImageAssetCreateError::InvalidMipSource);
         }
+        let Some(base_pixels) = self.try_resident_base_pixels() else {
+            return Err(ImageAssetCreateError::InvalidMipSource);
+        };
         self.validate_bake_extent()?;
         let count = self.extent.mip_level_count();
         if count == 1 {
@@ -1270,7 +1296,7 @@ impl ImageAsset {
             self.color_space,
             count,
         )?)?;
-        bytes.extend_from_slice(self.pixels());
+        bytes.extend_from_slice(base_pixels);
         let mut previous = 0;
         for level in 0..count - 1 {
             let extent = self.extent.mip_extent(level).expect("validated mip count");
@@ -1291,6 +1317,9 @@ impl ImageAsset {
 
     #[cfg(feature = "mip-bake")]
     pub fn compress(self, format: ImageFormat) -> Result<Self, ImageAssetCreateError> {
+        if self.try_resident_base_pixels().is_none() {
+            return Err(ImageAssetCreateError::InvalidMipSource);
+        }
         if self.format == format {
             return Ok(self);
         }
@@ -1324,11 +1353,11 @@ impl ImageAsset {
     }
 
     /// Expands block-compressed base texels to RGBA8 for CPU sampling, retaining their color space.
-    /// Already uncompressed images retain their original allocation.
+    /// Already uncompressed resident images retain their original allocation.
+    ///
+    /// Rejects streamable images whose mip 0 is not resident in CPU memory; use
+    /// [`Self::materialize_base_rgba8`] when on-demand mip-0 decoding is desired.
     pub fn decode_base_rgba8(self) -> Result<Self, ImageAssetCreateError> {
-        if self.format == ImageFormat::Rgba8 {
-            return Ok(self);
-        }
         if self.format.is_hdr() {
             return Err(ImageAssetCreateError::UnsupportedBlockCodec {
                 format: self.format,
@@ -1337,6 +1366,9 @@ impl ImageAsset {
         let Some(base_pixels) = self.try_resident_base_pixels() else {
             return Err(ImageAssetCreateError::InvalidMipSource);
         };
+        if self.format == ImageFormat::Rgba8 {
+            return Ok(self);
+        }
         let data = decode_block_compressed_to_rgba8(
             self.format,
             ImageMip {
@@ -1352,6 +1384,62 @@ impl ImageAsset {
             1,
             data,
         )
+    }
+
+    /// Materializes a CPU-resident single-mip RGBA8 base image, decoding only mip 0 on demand
+    /// when `self` is streamable and expanding block-compressed base blocks when needed.
+    pub fn materialize_base_rgba8(&self) -> Result<Self, ImageMipLoadError> {
+        if self.format.is_hdr() {
+            return Err(ImageMipLoadError::InvalidImage(
+                ImageAssetCreateError::UnsupportedBlockCodec {
+                    format: self.format,
+                },
+            ));
+        }
+        if let Some(base_pixels) = self.try_resident_base_pixels() {
+            if self.format == ImageFormat::Rgba8 && !self.is_streamable() {
+                return Ok(self.clone());
+            }
+            let data = if self.format == ImageFormat::Rgba8 {
+                base_pixels.to_vec()
+            } else {
+                decode_block_compressed_to_rgba8(
+                    self.format,
+                    ImageMip {
+                        extent: self.extent,
+                        bytes: base_pixels,
+                    },
+                )?
+            };
+            return Ok(Self::with_mips_and_flags(
+                self.extent,
+                ImageFormat::Rgba8,
+                self.color_space,
+                self.flags,
+                1,
+                data,
+            )?);
+        }
+        let mip0 = self.decode_mip(0)?;
+        let data = if self.format == ImageFormat::Rgba8 {
+            mip0
+        } else {
+            decode_block_compressed_to_rgba8(
+                self.format,
+                ImageMip {
+                    extent: self.extent,
+                    bytes: &mip0,
+                },
+            )?
+        };
+        Ok(Self::with_mips_and_flags(
+            self.extent,
+            ImageFormat::Rgba8,
+            self.color_space,
+            self.flags,
+            1,
+            data,
+        )?)
     }
 
     #[cfg(any(feature = "image-import", feature = "mip-bake"))]

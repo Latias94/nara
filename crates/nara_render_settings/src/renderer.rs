@@ -341,12 +341,14 @@ impl MipStreamingConfig {
 }
 
 /// Requested mip residency for one sampled image during a submission.
+///
+/// Stores the demand at quarter-mip precision (`desired_quarter_mips = floor(lod * 4)`) so
+/// integer base mip selection and sub-mip demotion hysteresis share a single source of truth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageMipDemand {
     pub hash: ImageContentHash,
-    /// Coarsest acceptable base mip level (`0` = full resolution).
-    pub desired_mip: u32,
-    /// When `true`, forces full-resolution residency (`desired_mip = 0`) ahead of unpinned draws
+    desired_quarter_mips: u32,
+    /// When `true`, forces full-resolution residency (`desired_mip() == 0`) ahead of unpinned draws
     /// (used for `ScalarPacker`, `IBL`, `ColorGradingLut`, `UI`, and `BaseOnly` pixel art).
     pub pinned: bool,
     /// Tie-breaking priority (higher values win promotion/retention under budget pressure).
@@ -355,12 +357,74 @@ pub struct ImageMipDemand {
 
 impl ImageMipDemand {
     #[must_use]
+    pub const fn new(hash: ImageContentHash, desired_mip: u32, priority: u32) -> Self {
+        Self {
+            hash,
+            desired_quarter_mips: desired_mip.saturating_mul(4),
+            pinned: false,
+            priority,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_quarter_mips(
+        hash: ImageContentHash,
+        desired_quarter_mips: u32,
+        priority: u32,
+    ) -> Self {
+        Self {
+            hash,
+            desired_quarter_mips,
+            pinned: false,
+            priority,
+        }
+    }
+
+    /// Constructs a fractional screen-coverage mip demand from a floating-point LOD
+    /// (`log2(tex_extent / screen_px)`), preserving quarter-mip precision for hysteresis.
+    #[must_use]
+    pub fn from_lod(hash: ImageContentHash, lod: f32, max_mip: u32, priority: u32) -> Self {
+        let max_quarter = max_mip.saturating_mul(4);
+        let desired_quarter_mips = if lod.is_finite() && lod > 0.0 {
+            ((lod * 4.0).floor() as u32).min(max_quarter)
+        } else {
+            0
+        };
+        Self {
+            hash,
+            desired_quarter_mips,
+            pinned: false,
+            priority,
+        }
+    }
+
+    #[must_use]
     pub const fn pinned(hash: ImageContentHash) -> Self {
         Self {
             hash,
-            desired_mip: 0,
+            desired_quarter_mips: 0,
             pinned: true,
             priority: u32::MAX,
+        }
+    }
+
+    /// Coarsest acceptable integer base mip level (`0` = full resolution).
+    #[must_use]
+    pub const fn desired_mip(self) -> u32 {
+        if self.pinned {
+            0
+        } else {
+            self.desired_quarter_mips / 4
+        }
+    }
+
+    /// Coarsest acceptable demand in quarter-mip units (`0` = full resolution).
+    #[must_use]
+    pub const fn desired_quarter_mips(self) -> u32 {
+        if self.pinned {
+            0
+        } else {
+            self.desired_quarter_mips
         }
     }
 
@@ -368,12 +432,12 @@ impl ImageMipDemand {
     #[must_use]
     pub const fn merge(self, other: Self) -> Self {
         let pinned = self.pinned || other.pinned;
-        let desired_mip = if pinned {
+        let desired_quarter_mips = if pinned {
             0
-        } else if self.desired_mip <= other.desired_mip {
-            self.desired_mip
+        } else if self.desired_quarter_mips <= other.desired_quarter_mips {
+            self.desired_quarter_mips
         } else {
-            other.desired_mip
+            other.desired_quarter_mips
         };
         let priority = if self.priority >= other.priority {
             self.priority
@@ -382,7 +446,7 @@ impl ImageMipDemand {
         };
         Self {
             hash: self.hash,
-            desired_mip,
+            desired_quarter_mips,
             pinned,
             priority,
         }
@@ -690,31 +754,19 @@ mod tests {
             [7u8; 32],
             b"asset-a",
         );
-        let far = ImageMipDemand {
-            hash,
-            desired_mip: 4,
-            pinned: false,
-            priority: 10,
-        };
-        let near = ImageMipDemand {
-            hash,
-            desired_mip: 1,
-            pinned: false,
-            priority: 25,
-        };
+        let far = ImageMipDemand::new(hash, 4, 10);
+        let near = ImageMipDemand::from_lod(hash, 1.5, 9, 25);
+        assert_eq!(near.desired_mip(), 1);
+        assert_eq!(near.desired_quarter_mips(), 6);
         assert_eq!(
             far.merge(near),
-            ImageMipDemand {
-                hash,
-                desired_mip: 1,
-                pinned: false,
-                priority: 25,
-            }
+            ImageMipDemand::from_quarter_mips(hash, 6, 25)
         );
         let pinned = ImageMipDemand::pinned(hash);
         let merged = far.merge(pinned);
         assert!(merged.pinned);
-        assert_eq!(merged.desired_mip, 0);
+        assert_eq!(merged.desired_mip(), 0);
+        assert_eq!(merged.desired_quarter_mips(), 0);
     }
 
     #[test]

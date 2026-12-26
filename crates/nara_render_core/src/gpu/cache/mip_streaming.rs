@@ -27,14 +27,9 @@ pub(super) struct AggregatedDemand {
 
 impl AggregatedDemand {
     pub(super) fn from_demand(demand: ImageMipDemand) -> Self {
-        let desired_quarter_mips = if demand.pinned {
-            0
-        } else {
-            demand.desired_mip.saturating_mul(4)
-        };
         Self {
             demand,
-            desired_quarter_mips,
+            desired_quarter_mips: demand.desired_quarter_mips(),
         }
     }
 
@@ -44,35 +39,16 @@ impl AggregatedDemand {
         pinned: bool,
         priority: u32,
     ) -> Self {
-        if pinned {
-            Self {
-                demand: ImageMipDemand::pinned(hash),
-                desired_quarter_mips: 0,
-            }
+        let demand = if pinned {
+            ImageMipDemand::pinned(hash)
         } else {
-            Self {
-                demand: ImageMipDemand {
-                    hash,
-                    desired_mip: quarter_mips / 4,
-                    pinned: false,
-                    priority,
-                },
-                desired_quarter_mips: quarter_mips,
-            }
-        }
+            ImageMipDemand::from_quarter_mips(hash, quarter_mips, priority)
+        };
+        Self::from_demand(demand)
     }
 
     pub(super) fn merge(self, other: Self) -> Self {
-        let demand = self.demand.merge(other.demand);
-        let desired_quarter_mips = if demand.pinned {
-            0
-        } else {
-            self.desired_quarter_mips.min(other.desired_quarter_mips)
-        };
-        Self {
-            demand,
-            desired_quarter_mips,
-        }
+        Self::from_demand(self.demand.merge(other.demand))
     }
 }
 
@@ -510,14 +486,14 @@ impl GpuImageCache {
                 } else {
                     match pressure {
                         MemoryPressureLevel::Nominal => (
-                            agg.demand.desired_mip.min(effective_tail_mip),
+                            agg.demand.desired_mip().min(effective_tail_mip),
                             agg.desired_quarter_mips
                                 .min(effective_tail_mip.saturating_mul(4)),
                             false,
                         ),
                         MemoryPressureLevel::Elevated => (
                             agg.demand
-                                .desired_mip
+                                .desired_mip()
                                 .saturating_add(1)
                                 .min(effective_tail_mip),
                             agg.desired_quarter_mips
@@ -888,14 +864,14 @@ impl GpuImageCache {
                 for layer in old_entry.layers.iter() {
                     if let Some(agg) = demands.get(&layer.content_hash()) {
                         combined = Some(match combined {
-                            None => (agg.demand.desired_mip, agg.demand.pinned),
+                            None => (agg.demand.desired_mip(), agg.demand.pinned),
                             Some((m, p)) => {
                                 let pinned = p || agg.demand.pinned;
                                 (
                                     if pinned {
                                         0
                                     } else {
-                                        m.min(agg.demand.desired_mip)
+                                        m.min(agg.demand.desired_mip())
                                     },
                                     pinned,
                                 )

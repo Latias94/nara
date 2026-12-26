@@ -118,11 +118,13 @@ impl BufferedPositionalReader {
     }
 
     fn fill_window(&mut self, at: u64) -> io::Result<()> {
+        // Invalidate the cached window before mutating `self.buf` so a mid-read I/O error
+        // never leaves partially overwritten bytes exposed to subsequent reads.
+        self.buf_len = 0;
         let remaining = self.len.saturating_sub(at);
         let to_read = remaining.min(BUFFERED_READ_AHEAD as u64) as usize;
         if to_read == 0 {
             self.buf_origin = at;
-            self.buf_len = 0;
             return Ok(());
         }
         if self.buf.len() < to_read {
@@ -339,5 +341,68 @@ mod tests {
             Arc::new(PositionalBytes::new(Arc::new(vec![1u8; 16])));
         assert!(SubRangeReopenable::new(Arc::clone(&parent), 8, 9).is_err());
         assert!(SubRangeReopenable::new(parent, u64::MAX - 4, 8).is_err());
+    }
+
+    #[test]
+    fn buffered_positional_reader_invalidates_window_on_mid_read_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct CorruptOnFailSource {
+            data: Vec<u8>,
+            fail_offset: u64,
+            should_fail: AtomicBool,
+        }
+
+        impl PositionalRead for CorruptOnFailSource {
+            fn byte_len(&self) -> u64 {
+                self.data.len() as u64
+            }
+
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                if offset == self.fail_offset && self.should_fail.swap(false, Ordering::AcqRel) {
+                    buf.fill(0xEE);
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "simulated partial corruption before I/O failure",
+                    ));
+                }
+                let start = offset as usize;
+                buf.copy_from_slice(&self.data[start..start + buf.len()]);
+                Ok(())
+            }
+        }
+
+        let mut data = vec![0u8; BUFFERED_READ_AHEAD * 2];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let source = Arc::new(CorruptOnFailSource {
+            data: data.clone(),
+            fail_offset: BUFFERED_READ_AHEAD as u64,
+            should_fail: AtomicBool::new(true),
+        });
+        let mut reader = BufferedPositionalReader::new(source);
+
+        // Prime cached window [0..BUFFERED_READ_AHEAD).
+        let mut head = [0u8; 16];
+        reader.read_exact(&mut head).unwrap();
+        assert_eq!(&head, &data[..16]);
+
+        // Seek to second window and trigger a mid-read error that scribbles 0xEE into `buf`.
+        reader
+            .seek(SeekFrom::Start(BUFFERED_READ_AHEAD as u64))
+            .unwrap();
+        let mut second = [0u8; 16];
+        assert_eq!(
+            reader.read(&mut second).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+
+        // Seek back into the original first window: reader MUST re-read clean bytes rather than
+        // returning the 0xEE-corrupted buffer!
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut reread = [0u8; 16];
+        reader.read_exact(&mut reread).unwrap();
+        assert_eq!(&reread, &data[..16]);
     }
 }

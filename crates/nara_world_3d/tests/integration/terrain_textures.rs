@@ -662,12 +662,9 @@ fn terrain_streamable_d2_array_mip_stepping_and_gl_guard() {
     assert_eq!(mip0_decodes.load(Ordering::Relaxed), 0);
 
     // Frame 1: demand mip 0 for the streamable terrain layer -> promotes coherent D2Array!
-    probe.renderer.submit_mip_demand(ImageMipDemand {
-        hash: layer_hash,
-        desired_mip: 0,
-        pinned: false,
-        priority: 200,
-    });
+    probe
+        .renderer
+        .submit_mip_demand(ImageMipDemand::new(layer_hash, 0, 200));
     let _ = probe.render(&world);
     assert_eq!(mip0_decodes.load(Ordering::Relaxed), 1);
     assert_eq!(probe.renderer.mip_residency_stats().promotions, 1);
@@ -683,12 +680,9 @@ fn terrain_streamable_d2_array_mip_stepping_and_gl_guard() {
     assert_eq!(work_promoted.created_texture_calls, 0);
 
     // Frame 3 -> 4: demote back to tail mip 2 with 0 extra CPU decodes -> renders Blue again!
-    probe.renderer.submit_mip_demand(ImageMipDemand {
-        hash: layer_hash,
-        desired_mip: 2,
-        pinned: false,
-        priority: 200,
-    });
+    probe
+        .renderer
+        .submit_mip_demand(ImageMipDemand::new(layer_hash, 2, 200));
     let _ = probe.render(&world);
     assert_eq!(mip0_decodes.load(Ordering::Relaxed), 1);
     assert_eq!(probe.renderer.mip_residency_stats().demotions, 1);

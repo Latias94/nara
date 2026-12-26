@@ -398,6 +398,7 @@ impl ColorGradingLut {
             && self.size.checked_pow(2) == Some(extent.height)
             && image.format() == ImageFormat::Rgba8
             && !image.flags().contains(ImageFlags::NORMAL_MAP)
+            && image.try_resident_base_pixels().is_some()
     }
 }
 

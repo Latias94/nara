@@ -1238,13 +1238,13 @@ fn record_draw_mip_demands(
         } else {
             let uv_scale = material_slot_uv_scale(material, slot_index);
             let tex_extent = image.extent().width.max(image.extent().height) as f32 * uv_scale;
-            let desired_mip = (tex_extent / screen_px).max(1.0).log2().floor().max(0.0) as u32;
-            ImageMipDemand {
+            let lod = (tex_extent / screen_px).max(1.0).log2().max(0.0);
+            ImageMipDemand::from_lod(
                 hash,
-                desired_mip: desired_mip.min(image.mip_level_count().saturating_sub(1)),
-                pinned: false,
+                lod,
+                image.mip_level_count().saturating_sub(1),
                 priority,
-            }
+            )
         };
         demands
             .entry(hash)

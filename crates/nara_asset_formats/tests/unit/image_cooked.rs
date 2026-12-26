@@ -379,7 +379,8 @@ fn plan_mip_base_handles_uncompressed_hdr_bc7_etc2_and_astc6x6_edges() {
         }
     );
 
-    // ASTC 6x6 1024x1024: NO mip level is a multiple of 6 on both axes!
+    // ASTC 6x6 1024x1024: NO mip level is a multiple of 6 on both axes -> expand to RGBA8
+    // at any requested mip (including 0) so the texture remains valid and streamable!
     assert_eq!(
         plan_mip_base(
             ImageExtent::new(1024, 1024),
@@ -388,7 +389,7 @@ fn plan_mip_base_handles_uncompressed_hdr_bc7_etc2_and_astc6x6_edges() {
             0,
             true
         ),
-        MipBasePlan::PinnedFullRes
+        MipBasePlan::ExpandToRgba8 { base_mip: 0 }
     );
     assert_eq!(
         plan_mip_base(
@@ -569,11 +570,61 @@ fn streamable_image_descriptor_separates_identical_tails_and_materializes_bit_id
     assert_eq!(materialized, tex_a);
     assert_eq!(calls_a.load(Ordering::Acquire), 3); // 1 earlier + 2 for levels 0,1
 
-    // try_with_flags preserves streamable identity separation.
+    // try_with_flags preserves streamable identity separation and is round-trip idempotent.
     let flagged = stream_a
         .clone()
         .try_with_flags(ImageFlags::PREMULTIPLIED_ALPHA)
         .unwrap();
     assert!(flagged.is_streamable());
     assert_ne!(flagged.content_hash(), stream_a.content_hash());
+    let round_tripped = flagged.clone().try_with_flags(ImageFlags::empty()).unwrap();
+    assert_eq!(round_tripped.content_hash(), stream_a.content_hash());
+    let reflagged = round_tripped
+        .try_with_flags(ImageFlags::PREMULTIPLIED_ALPHA)
+        .unwrap();
+    assert_eq!(reflagged.content_hash(), flagged.content_hash());
+
+    // Streamable Rgba8 without resident mip 0 MUST fail decode_base_rgba8 cleanly (no OOB panic),
+    // while resident_base_mip returns the 64x64 tail extent and materialize_base_rgba8 decodes
+    // ONLY mip 0.
+    assert!(matches!(
+        stream_a.clone().decode_base_rgba8(),
+        Err(crate::image::ImageAssetCreateError::InvalidMipSource)
+    ));
+    let tail = stream_a.resident_base_mip();
+    assert_eq!(tail.extent, ImageExtent::new(64, 64));
+    assert_eq!(tail.bytes.len(), 64 * 64 * 4);
+
+    let before_base = calls_a.load(Ordering::Acquire);
+    let base_rgba = stream_a.materialize_base_rgba8().unwrap();
+    assert!(!base_rgba.is_streamable());
+    assert_eq!(base_rgba.extent(), ImageExtent::new(256, 256));
+    assert_eq!(base_rgba.mip_level_count(), 1);
+    assert_eq!(base_rgba.pixels(), tex_a.pixels());
+    assert_eq!(calls_a.load(Ordering::Acquire), before_base + 1);
+
+    #[cfg(any(feature = "image-import", feature = "mip-bake"))]
+    {
+        assert!(matches!(
+            stream_a
+                .clone()
+                .generate_mips(crate::image::ImageMipFilter::Color),
+            Err(crate::image::ImageAssetCreateError::InvalidMipSource)
+        ));
+        assert!(matches!(
+            stream_a.clone().generate_alpha_coverage_mips(0.5),
+            Err(crate::image::ImageAssetCreateError::InvalidMipSource)
+        ));
+    }
+    #[cfg(feature = "mip-bake")]
+    {
+        assert!(matches!(
+            stream_a.clone().compress(ImageFormat::Bc7),
+            Err(crate::image::ImageAssetCreateError::InvalidMipSource)
+        ));
+        assert!(matches!(
+            stream_a.clone().compress(ImageFormat::Rgba8),
+            Err(crate::image::ImageAssetCreateError::InvalidMipSource)
+        ));
+    }
 }

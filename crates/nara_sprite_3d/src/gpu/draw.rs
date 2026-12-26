@@ -267,12 +267,7 @@ impl Resources {
                         {
                             gpu.submit_mip_demand(ImageMipDemand::pinned(i.content_hash()));
                         } else {
-                            gpu.submit_mip_demand(ImageMipDemand {
-                                hash: i.content_hash(),
-                                desired_mip: 0,
-                                pinned: false,
-                                priority: 64,
-                            });
+                            gpu.submit_mip_demand(ImageMipDemand::new(i.content_hash(), 0, 64));
                         }
                         let (view, alloc, rev) = gpu.sampled_image_with_residency(i)?;
                         Ok((view, Some(alloc), rev))
