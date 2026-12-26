@@ -38,7 +38,7 @@ pub(super) fn analyze(
         cancelled = cancelled || stop();
         cancelled
     };
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(12);
     let mut groups = BTreeMap::<AssetId, BTreeSet<&str>>::new();
     for error in &scan.errors {
         if stop() {
@@ -165,7 +165,7 @@ fn head_id(
     let mut run = |args: &[&str]| {
         let time = deadline
             .checked_duration_since(Instant::now())?
-            .min(Duration::from_secs(1));
+            .min(Duration::from_secs(3));
         let limits = ProcessLimits {
             memory_bytes: None,
             cpu_time_secs: None,
