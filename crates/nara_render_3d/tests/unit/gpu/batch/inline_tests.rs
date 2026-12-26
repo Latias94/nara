@@ -1903,3 +1903,237 @@ fn mtoon_uv_animated_mask_flags_dynamic_shadow_and_slot_seven_invalidation() {
     scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
     assert!(scene.instances.caster_revision > rev_before);
 }
+
+#[test]
+fn projected_screen_extent_px_close_up_4k_wall_on_1080p_requests_mip_0() {
+    let extent = Extent2d::new(1920, 1080).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let projection = CameraProjection::Perspective {
+        fov_y: std::f32::consts::FRAC_PI_3,
+        near: 0.1,
+        far: Some(100.0),
+    };
+    let mapping = projection.view_mapping(Mat4::IDENTITY, viewport).unwrap();
+    let clip = mapping.world_to_clip_matrix();
+    // 6x6 wall at z = -1.0 extends well beyond the 1080p viewport edges (NDC ~[-5.2, 5.2]).
+    let bounds = Aabb3d::new(Vec3::new(-3.0, -3.0, -1.05), Vec3::new(3.0, 3.0, -0.95)).unwrap();
+    let screen_px = projected_screen_extent_px(bounds, clip, [1920.0, 1080.0]);
+    assert!(
+        screen_px >= 4096.0,
+        "close-up wall extending beyond 1080p viewport must not clamp at 1920px, got {screen_px}"
+    );
+    let lod = (4096.0 / screen_px).max(1.0).log2().max(0.0);
+    let dummy_hash = nara_asset::image::ImageAsset::new(
+        nara_asset::image::ImageExtent::new(1, 1),
+        nara_asset::image::ImageFormat::Rgba8,
+        nara_asset::image::ImageColorSpace::Linear,
+        vec![255; 4],
+    )
+    .unwrap()
+    .content_hash();
+    assert_eq!(
+        ImageMipDemand::from_lod(dummy_hash, lod, 12, 100).desired_mip(),
+        0
+    );
+}
+
+#[test]
+fn multimesh_mip_demand_uses_max_visible_instance_screen_extent() {
+    use crate::{Material3dAsset, Material3dDescriptor, StandardMaterial};
+    use nara_asset::{
+        AssetProductRef, AssetServer, Assets, TextureRef,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+        model::{TextureBinding3d, TextureUvSet, UvTransform2d},
+    };
+    use nara_core::Affine3A;
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_scene::spatial::InheritedVisibility;
+
+    let mut world = World::new();
+    let extent_tex = ImageExtent::new(256, 256);
+    let mips = extent_tex.mip_level_count();
+    let mut bytes = Vec::new();
+    for level in 0..mips {
+        let ext = extent_tex.mip_extent(level).unwrap();
+        bytes.extend_from_slice(&[200, 100, 50, 255].repeat(ext.pixel_count() as usize));
+    }
+    let tex = ImageAsset::with_mips(
+        extent_tex,
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        mips,
+        bytes,
+    )
+    .unwrap();
+    let tex_hash = tex.content_hash();
+    let product = AssetProductRef::from_bytes([19; 32]).unwrap();
+    let handle = world
+        .get_resource_or_init::<AssetServer>()
+        .reserve_product::<ImageAsset>(product)
+        .unwrap();
+    world
+        .get_resource_or_init::<Assets<ImageAsset>>()
+        .insert(handle, tex);
+
+    let camera = world.spawn(Camera::pbr_3d()).id();
+    let extent = Extent2d::new(512, 512).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let projection = CameraProjection::Perspective {
+        fov_y: std::f32::consts::FRAC_PI_3,
+        near: 0.1,
+        far: Some(200.0),
+    };
+    let mapping = projection.view_mapping(Mat4::IDENTITY, viewport).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        view_layers: RenderLayers::DEFAULT.mask(),
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        viewport,
+        mapping: mapping.into(),
+        order: 0,
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let frame = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mesh = geometry::quad(Vec2::ONE).unwrap();
+    // Instance 0 is very far away (z = -120 -> ~4px on screen -> would demand mip 6!).
+    // Instance 1 is close up in frustum (z = -1.2 -> >360px on screen -> demands mip 0!).
+    // Instance 2 is behind the camera (z = +2 -> frustum-culled).
+    let instances = MultiMesh3dInstances::new(vec![
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::NEG_Z * 120.0),
+            ..Default::default()
+        },
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::NEG_Z * 1.2),
+            ..Default::default()
+        },
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::Z * 2.0),
+            ..Default::default()
+        },
+    ])
+    .unwrap();
+    let multi = MultiMesh3d::from_mesh(mesh, instances);
+    world.spawn((
+        multi,
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+        StandardMaterial::from_asset(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                base_color_texture: Some(TextureBinding3d {
+                    texture: TextureRef::product(product),
+                    sampler: SamplerDescriptor::LINEAR_CLAMP,
+                    uv_set: TextureUvSet::Uv0,
+                    uv_transform: UvTransform2d::IDENTITY,
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        )),
+    ));
+
+    let mut scene = Scene::default();
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut draws = ViewDraws::default();
+    draws.prepare(&scene, &frame, None, 0.0);
+
+    let demand = draws
+        .mip_demands
+        .get(&tex_hash)
+        .expect("MultiMesh3d must emit mip demand for its material texture");
+    assert_eq!(
+        demand.desired_mip(),
+        0,
+        "MultiMesh3d demand must use max visible instance extent (instance 1), not far instance 0"
+    );
+}
+
+#[test]
+#[cfg(feature = "shader-reflect")]
+fn custom_material_emits_mip_demands_for_textures_and_image_arrays() {
+    use nara_asset::image::{
+        ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor,
+    };
+
+    let make_mipped = |val: u8| {
+        let extent = ImageExtent::new(64, 64);
+        let mips = extent.mip_level_count();
+        let mut bytes = Vec::new();
+        for level in 0..mips {
+            let ext = extent.mip_extent(level).unwrap();
+            bytes.extend_from_slice(&[val, 10, 20, 255].repeat(ext.pixel_count() as usize));
+        }
+        ImageAsset::with_mips(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            mips,
+            bytes,
+        )
+        .unwrap()
+    };
+
+    let custom_tex = make_mipped(100);
+    let custom_tex_hash = custom_tex.content_hash();
+    let arr_l0 = make_mipped(150);
+    let arr_l1 = make_mipped(200);
+    let arr_h0 = arr_l0.content_hash();
+    let arr_h1 = arr_l1.content_hash();
+
+    let mut custom = ShaderMaterial3d::from_wgsl(
+        r"
+        @group(3) @binding(4) var custom_tex: texture_2d<f32>;
+        @group(3) @binding(5) var custom_sampler: sampler;
+        @group(3) @binding(6) var custom_arr: texture_2d_array<f32>;
+        fn lighting_custom(input: LightingCustomInput) -> vec3f {
+            let c0 = textureSample(custom_tex, custom_sampler, vec2f(0.5, 0.5));
+            let c1 = textureSample(custom_arr, custom_sampler, vec2f(0.5, 0.5), 0);
+            return c0.rgb * c1.rgb + input.shaded_color * 0.0;
+        }
+        ",
+    )
+    .unwrap();
+    custom
+        .set_custom_texture(4, nara_asset::TextureRef::inline(custom_tex))
+        .unwrap();
+    custom
+        .set_custom_sampler(5, SamplerDescriptor::LINEAR_CLAMP)
+        .unwrap();
+    custom
+        .set_custom_image_array(6, vec![arr_l0, arr_l1])
+        .unwrap();
+
+    let mut world = World::new();
+    let mesh = geometry::quad(Vec2::ONE).unwrap();
+    world.spawn((
+        Mesh3d::from_mesh(mesh),
+        GlobalTransform::IDENTITY,
+        nara_scene::spatial::InheritedVisibility::VISIBLE,
+        custom,
+    ));
+    let frame = batch_frame(&mut world);
+    let mut scene = Scene::default();
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut draws = ViewDraws::default();
+    draws.prepare(&scene, &frame, None, 0.0);
+
+    assert!(
+        draws.mip_demands.contains_key(&custom_tex_hash),
+        "custom texture_2d binding must emit ImageMipDemand"
+    );
+    assert!(
+        draws.mip_demands.contains_key(&arr_h0) && draws.mip_demands.contains_key(&arr_h1),
+        "custom texture_2d_array binding must emit ImageMipDemand for every layer"
+    );
+}

@@ -1132,3 +1132,431 @@ fn pbr_tier2_streamable_scalar_packer_pinned_and_base_only_pixel_art() {
         "settled 3D scene must perform 0 steady-state GPU texture allocations"
     );
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn pbr_tier2_streamable_tail_resident_image_reused_by_scalar_packer_promotes_cleanly() {
+    use nara_asset::image::{
+        ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider,
+        StreamableImageDescriptor,
+    };
+    use nara_render_core::gpu::{MipStreamingConfig, RenderMemoryBudget};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ColorProvider {
+        levels: Vec<Vec<u8>>,
+        mip0_decodes: Arc<AtomicUsize>,
+    }
+    impl ImageMipProvider for ColorProvider {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            if level == 0 {
+                self.mip0_decodes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.levels
+                .get(level as usize)
+                .cloned()
+                .ok_or(ImageMipLoadError::OutOfRange {
+                    level,
+                    count: self.levels.len() as u32,
+                })
+        }
+    }
+
+    let extent_tex = ImageExtent::new(256, 256);
+    let mip_count = extent_tex.mip_level_count();
+    let tail_base = 2; // 64x64 Blue tail, 256x256 White mip 0
+    let mut levels = Vec::with_capacity(mip_count as usize);
+    for level in 0..mip_count {
+        let ext = extent_tex.mip_extent(level).unwrap();
+        let c = if level == 0 {
+            [255, 255, 255, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        levels.push(c.repeat(ext.pixel_count() as usize));
+    }
+    let mut tail_pixels = Vec::new();
+    for bytes in &levels[tail_base as usize..] {
+        tail_pixels.extend_from_slice(bytes);
+    }
+    let mip0_decodes = Arc::new(AtomicUsize::new(0));
+    let stable_id = ImageContentHash::for_streamable(
+        extent_tex,
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        ImageFlags::empty(),
+        mip_count,
+        *blake3::hash(b"shared-tail-then-scalar").as_bytes(),
+        b"shared-tail-then-scalar",
+    );
+    let shared_img = ImageAsset::from_streamable(
+        StreamableImageDescriptor::new(
+            extent_tex,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            ImageFlags::empty(),
+            mip_count,
+            tail_base,
+            stable_id,
+            tail_pixels,
+            Arc::new(ColorProvider {
+                levels,
+                mip0_decodes: Arc::clone(&mip0_decodes),
+            }),
+        )
+        .unwrap(),
+    );
+    let shared_hash = shared_img.content_hash();
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .expect("native WGPU adapter");
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
+        .unwrap();
+
+    let extent = Extent2d::new(128, 128).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)
+        .unwrap()
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let mut world = World::new();
+    world.insert_resource(RenderMemoryBudget {
+        mip_streaming: MipStreamingConfig::minimal_test(),
+        ..RenderMemoryBudget::desktop()
+    });
+    let camera = world.spawn(Camera::pbr_3d()).id();
+    world.spawn(nara_render_3d::AmbientLight {
+        color: Color::WHITE,
+        intensity: 0.9,
+    });
+    let product = AssetProductRef::from_bytes([94; 32]).unwrap();
+    let handle = world
+        .get_resource_or_init::<AssetServer>()
+        .reserve_product::<ImageAsset>(product)
+        .unwrap();
+    world
+        .get_resource_or_init::<Assets<ImageAsset>>()
+        .insert(handle, shared_img);
+
+    let quad_mesh = {
+        let half = Vec2::new(0.25, 0.25);
+        let positions = [
+            -half,
+            Vec2::new(half.x, -half.y),
+            half,
+            Vec2::new(-half.x, half.y),
+        ];
+        Arc::new(
+            MeshAsset::new(
+                positions.map(|p| p.extend(0.0)).to_vec(),
+                vec![0, 1, 2, 0, 2, 3],
+                MeshAttributes {
+                    normals: Some(vec![Vec3::Z; 4]),
+                    tex_coords_0: Some(vec![Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO]),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+    };
+
+    // Frame 0: render as a small distant/ordinary Unlit albedo so the image mounts as tail-resident
+    // (resident_base_mip == 2) in GpuImageCache!
+    let quad_entity = world
+        .spawn((
+            Mesh3d::from_mesh(Arc::clone(&quad_mesh)),
+            pose(Vec3::new(0.0, 0.0, -3.0), 0.0),
+            InheritedVisibility::VISIBLE,
+            material(Material3dDescriptor {
+                base_color: Color::WHITE,
+                base_color_texture: Some(TextureBinding3d {
+                    texture: product.into(),
+                    sampler: SamplerDescriptor::LINEAR_CLAMP,
+                    uv_set: TextureUvSet::Uv0,
+                    uv_transform: UvTransform2d::IDENTITY,
+                }),
+                shading_model: ShadingModel3d::Unlit,
+                ..Default::default()
+            }),
+        ))
+        .id();
+
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        view_layers: RenderLayers::DEFAULT.mask(),
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        order: 0,
+        viewport,
+        mapping: PROJECTION
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+
+    let p0 = build_image_render_frame_packet(generation, 0, &views, image)
+        .unwrap()
+        .unwrap();
+    let _ = renderer
+        .render_to_image(&world, &RenderInput::capture(&world, p0))
+        .unwrap();
+    assert_eq!(renderer.image_resident_base_mip(shared_hash), Some(2));
+    assert_eq!(mip0_decodes.load(Ordering::Relaxed), 0);
+
+    // Now bind the SAME tail-resident streamable image as a FullPbr scalar map (`clearcoat_texture`),
+    // forcing ScalarPacker -> `sampled_image_full_res`.
+    world
+        .entity_mut(quad_entity)
+        .insert(material(Material3dDescriptor {
+            base_color: Color::WHITE,
+            metallic: 0.0,
+            roughness: 1.0,
+            clearcoat_factor: 1.0,
+            clearcoat_texture: Some(TextureBinding3d {
+                texture: product.into(),
+                sampler: SamplerDescriptor::LINEAR_CLAMP,
+                uv_set: TextureUvSet::Uv0,
+                uv_transform: UvTransform2d::IDENTITY,
+            }),
+            ..Default::default()
+        }));
+
+    // Frame 1 (and at most Frame 2): promotes cleanly to mip 0 and SUCCEEDS with zero livelock!
+    let mut succeeded = false;
+    for frame in 1..=3 {
+        let pkt = build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap();
+        match renderer.render_to_image(&world, &RenderInput::capture(&world, pkt)) {
+            Ok(_) => {
+                succeeded = true;
+                break;
+            }
+            Err(nara_render_core::gpu::WgpuRenderError::TargetsBusy) => continue,
+            Err(other) => panic!("unexpected error promoting tail image for ScalarPacker: {other}"),
+        }
+    }
+    assert!(
+        succeeded,
+        "ScalarPacker must promote already tail-resident streamable image without TargetsBusy livelock"
+    );
+    assert_eq!(renderer.image_resident_base_mip(shared_hash), Some(0));
+    assert_eq!(mip0_decodes.load(Ordering::Relaxed), 1);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[cfg(feature = "shader-reflect")]
+#[ignore = "requires a native WGPU adapter"]
+fn pbr_tier2_streamable_custom_material_texture_promotes_and_invalidates_bind_group() {
+    use nara_asset::image::{
+        ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider,
+        StreamableImageDescriptor,
+    };
+    use nara_render_3d::ShaderMaterial3d;
+    use nara_render_core::gpu::{MipStreamingConfig, RenderMemoryBudget};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ColorProvider {
+        levels: Vec<Vec<u8>>,
+        mip0_decodes: Arc<AtomicUsize>,
+    }
+    impl ImageMipProvider for ColorProvider {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            if level == 0 {
+                self.mip0_decodes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.levels
+                .get(level as usize)
+                .cloned()
+                .ok_or(ImageMipLoadError::OutOfRange {
+                    level,
+                    count: self.levels.len() as u32,
+                })
+        }
+    }
+
+    let extent_tex = ImageExtent::new(256, 256);
+    let mip_count = extent_tex.mip_level_count();
+    let tail_base = 2; // 64x64 Blue tail, 256x256 Red mip 0
+    let mut levels = Vec::with_capacity(mip_count as usize);
+    for level in 0..mip_count {
+        let ext = extent_tex.mip_extent(level).unwrap();
+        let c = if level == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        levels.push(c.repeat(ext.pixel_count() as usize));
+    }
+    let mut tail_pixels = Vec::new();
+    for bytes in &levels[tail_base as usize..] {
+        tail_pixels.extend_from_slice(bytes);
+    }
+    let mip0_decodes = Arc::new(AtomicUsize::new(0));
+    let stable_id = ImageContentHash::for_streamable(
+        extent_tex,
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        ImageFlags::empty(),
+        mip_count,
+        *blake3::hash(b"custom-mat-streamable").as_bytes(),
+        b"custom-mat-streamable",
+    );
+    let custom_img = ImageAsset::from_streamable(
+        StreamableImageDescriptor::new(
+            extent_tex,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            ImageFlags::empty(),
+            mip_count,
+            tail_base,
+            stable_id,
+            tail_pixels,
+            Arc::new(ColorProvider {
+                levels,
+                mip0_decodes: Arc::clone(&mip0_decodes),
+            }),
+        )
+        .unwrap(),
+    );
+    let custom_hash = custom_img.content_hash();
+
+    let mut custom = ShaderMaterial3d::from_wgsl_with_options(
+        r"
+        @group(3) @binding(4) var custom_tex: texture_2d<f32>;
+        @group(3) @binding(5) var custom_sampler: sampler;
+        fn lighting_custom(input: LightingCustomInput) -> vec3f {
+            let c = textureSampleLevel(custom_tex, custom_sampler, vec2f(0.5, 0.5), 0.0);
+            return c.rgb + input.shaded_color * 0.0;
+        }
+        ",
+        nara_render_3d::Material3dOptions {
+            tier: nara_render_3d::MaterialLayoutTier::UnlitCustom,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    custom
+        .set_custom_texture(4, nara_asset::TextureRef::inline(custom_img))
+        .unwrap();
+    custom
+        .set_custom_sampler(5, SamplerDescriptor::LINEAR_CLAMP)
+        .unwrap();
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .expect("native WGPU adapter");
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
+        .unwrap();
+
+    let extent = Extent2d::new(300, 300).unwrap();
+    let readback = ImageReadback::new(&gpu, extent);
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)
+        .unwrap()
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let mut world = World::new();
+    world.insert_resource(RenderMemoryBudget {
+        mip_streaming: MipStreamingConfig::minimal_test(),
+        ..RenderMemoryBudget::desktop()
+    });
+    let camera = world.spawn(Camera::pbr_3d()).id();
+
+    let half = Vec2::new(1.5, 1.5);
+    let positions = [
+        -half,
+        Vec2::new(half.x, -half.y),
+        half,
+        Vec2::new(-half.x, half.y),
+    ];
+    let mesh = Arc::new(
+        MeshAsset::new(
+            positions.map(|p| p.extend(0.0)).to_vec(),
+            vec![0, 1, 2, 0, 2, 3],
+            MeshAttributes {
+                normals: Some(vec![Vec3::Z; 4]),
+                tex_coords_0: Some(vec![Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO]),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    world.spawn((
+        Mesh3d::from_mesh(mesh),
+        pose(Vec3::new(0.0, 0.0, -3.0), 0.0),
+        InheritedVisibility::VISIBLE,
+        custom,
+    ));
+
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        view_layers: RenderLayers::DEFAULT.mask(),
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        order: 0,
+        viewport,
+        mapping: PROJECTION
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+
+    let render_center = |renderer: &mut Renderer, frame: u64| {
+        let pkt = build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let (out, report) = renderer
+            .render_to_image(&world, &RenderInput::capture(&world, pkt))
+            .unwrap();
+        let px = readback.read(&gpu, &out);
+        renderer.poll_gpu().unwrap();
+        renderer.check_errors().unwrap();
+        (px[(150 * 300 + 150) as usize], report.work)
+    };
+
+    // Frame 0: custom pipeline compiles & mounts Blue tail; record_draw_mip_demands emits mip 0.
+    // Allow 1-2 warmup frames if custom pipeline validation completes asynchronously.
+    let mut saw_mip0_red = false;
+    for frame in 0..8 {
+        let (center, _) = render_center(&mut renderer, frame);
+        if renderer.image_resident_base_mip(custom_hash) == Some(0)
+            && center[0] > 200
+            && center[2] < 20
+        {
+            saw_mip0_red = true;
+            break;
+        }
+    }
+    assert!(
+        saw_mip0_red,
+        "custom ShaderMaterial3d streamable texture must promote to mip 0 and immediately invalidate PreparedResources & CustomBindings"
+    );
+    assert_eq!(mip0_decodes.load(Ordering::Relaxed), 1);
+
+    // Steady state after promotion: 0 new texture creations.
+    let (_, steady) = render_center(&mut renderer, 9);
+    assert_eq!(steady.created_texture_calls, 0);
+}

@@ -8,7 +8,9 @@ use nara_ecs::Entity;
 use nara_pbr_shader::{Material3dBindingKind, Material3dResourceLayout};
 use nara_render_core::{
     RenderTarget, RenderViewId,
-    gpu::{GpuAllocationId, GraphTexture, RenderPassContext, WgpuRenderError},
+    gpu::{
+        GpuAllocationId, GraphTexture, PhysicalImageRevision, RenderPassContext, WgpuRenderError,
+    },
 };
 
 use crate::{
@@ -63,6 +65,7 @@ impl DeviceData {
                         owner: Some(target),
                         scene_color: mips.allocation_id,
                         images: Vec::new(),
+                        sampled_images: Vec::new(),
                     },
                 )
             });
@@ -121,6 +124,7 @@ pub(super) struct PreparedResources {
     entries: Vec<(u32, BoundResource)>,
     scene_color_slot: Option<usize>,
     frame_images: Vec<(usize, Handle<RenderImage2d>)>,
+    sampled_images: Vec<(GpuAllocationId, PhysicalImageRevision)>,
 }
 
 impl PreparedResources {
@@ -128,12 +132,17 @@ impl PreparedResources {
         &self.key
     }
 
+    pub(super) fn is_live(&self) -> bool {
+        self.sampled_images.iter().all(|(id, _)| id.is_live())
+    }
+
     pub(super) fn matches(
         &self,
         layout: &Material3dResourceLayout,
         material: &ShaderMaterial3d,
     ) -> bool {
-        self.key.layout == *layout
+        self.is_live()
+            && self.key.layout == *layout
             && self.key.uniform_size == uniform_size(layout, material)
             && self.key.resources == material.resource_digest()
     }
@@ -150,6 +159,7 @@ impl PreparedResources {
         let mut entries = Vec::with_capacity(material.resource_layout().bindings().len());
         let mut scene_color_slot = None;
         let mut frame_images = Vec::new();
+        let mut sampled_images = Vec::new();
         for entry in material.resource_layout().bindings() {
             let binding = entry.binding;
             let missing = || MaterialBindingError::Missing {
@@ -204,11 +214,15 @@ impl PreparedResources {
                                 }
                                 .into());
                             }
-                            BoundResource::Texture(images.view(context, Some(image))?)
+                            let (view, id, rev) = images.view_with_residency(context, image)?;
+                            sampled_images.push((id, rev));
+                            BoundResource::Texture(view)
                         }
                     },
                     CustomResource::ImageArray(layers) => {
-                        BoundResource::Texture(context.sampled_image_array(layers)?)
+                        let (view, id, rev) = context.sampled_image_array_with_residency(layers)?;
+                        sampled_images.push((id, rev));
+                        BoundResource::Texture(view)
                     }
                     CustomResource::Sampler(sampler) => {
                         BoundResource::Sampler(context.image_sampler(*sampler))
@@ -222,6 +236,7 @@ impl PreparedResources {
             entries,
             scene_color_slot,
             frame_images,
+            sampled_images,
         })
     }
 }
@@ -264,12 +279,14 @@ struct GroupDependencies {
     owner: Option<RenderTarget>,
     scene_color: Option<GpuAllocationId>,
     images: Vec<(Handle<RenderImage2d>, GpuAllocationId)>,
+    sampled_images: Vec<(GpuAllocationId, PhysicalImageRevision)>,
 }
 
 impl GroupDependencies {
     fn is_live(&self) -> bool {
         self.scene_color.is_none_or(GpuAllocationId::is_live)
             && self.images.iter().all(|(_, id)| id.is_live())
+            && self.sampled_images.iter().all(|(id, _)| id.is_live())
     }
 
     fn targets(&self) -> impl Iterator<Item = RenderTarget> + '_ {
@@ -409,6 +426,7 @@ impl CustomBindings {
         let target = context.frame.temporal_target();
         let mut dependencies = GroupDependencies {
             owner: (transient || resources.key.uniform_size.is_some()).then_some(target),
+            sampled_images: resources.sampled_images.clone(),
             ..Default::default()
         };
         if let (Some(slot), Some(color)) = (resources.scene_color_slot, scene_color) {

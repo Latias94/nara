@@ -544,7 +544,7 @@ fn terrain_streamable_d2_array_mip_stepping_and_gl_guard() {
         StreamableImageDescriptor,
     };
     use nara_render_core::gpu::{
-        ImageMipDemand, MipStreamingConfig, RenderMemoryBudget, gl_safe_d2_array_layers,
+        MipStreamingConfig, RenderMemoryBudget, gl_safe_d2_array_layers,
         is_gl_cube_ambiguous_d2_array,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -653,6 +653,7 @@ fn terrain_streamable_d2_array_mip_stepping_and_gl_guard() {
     let mut probe = Probe::new(camera, pose);
 
     // Frame 0: cold load mounts ONLY the 64x64 tail (Blue, 0 mip-0 CPU decodes, 0 blank frames!).
+    // During Frame 0 prepare, TerrainFeature3d automatically submits mip-0 array demand!
     let (cold_px, _) = probe.render(&world);
     let cold_sample = probe.pixel(&cold_px, 1.0, 1.0);
     assert!(
@@ -661,10 +662,7 @@ fn terrain_streamable_d2_array_mip_stepping_and_gl_guard() {
     );
     assert_eq!(mip0_decodes.load(Ordering::Relaxed), 0);
 
-    // Frame 1: demand mip 0 for the streamable terrain layer -> promotes coherent D2Array!
-    probe
-        .renderer
-        .submit_mip_demand(ImageMipDemand::new(layer_hash, 0, 200));
+    // Frame 1: automatic TerrainFeature3d array demand promotes coherent D2Array to mip 0!
     let _ = probe.render(&world);
     assert_eq!(mip0_decodes.load(Ordering::Relaxed), 1);
     assert_eq!(probe.renderer.mip_residency_stats().promotions, 1);
@@ -679,13 +677,32 @@ fn terrain_streamable_d2_array_mip_stepping_and_gl_guard() {
     );
     assert_eq!(work_promoted.created_texture_calls, 0);
 
-    // Frame 3 -> 4: demote back to tail mip 2 with 0 extra CPU decodes -> renders Blue again!
-    probe
-        .renderer
-        .submit_mip_demand(ImageMipDemand::new(layer_hash, 2, 200));
+    // Frame 3 -> 5: zoom out (height = 56.0 -> texels_per_px ~4.5 -> automatic desired_mip = 2)
+    // so TerrainFeature3d automatically demotes back to tail mip 2 with 0 extra CPU decodes,
+    // then switch back to close-up to verify readback samples Blue tail again!
+    let far_projection = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 56.0,
+        near: 0.1,
+        far: 40.0,
+    };
+    let close_mapping = probe.mapping;
+    probe.mapping = far_projection
+        .view_mapping(
+            pose.affine().into(),
+            ViewportRect::from_extent(probe.image.extent()).unwrap(),
+        )
+        .unwrap();
+    // Frame 3 (far): prepares automatic desired_mip = 2 for Frame 4.
+    let _ = probe.render(&world);
+    // Frame 4 (far): pre-consumer migration commits demotion to tail mip 2 (0 extra CPU decodes)
+    // and keeps automatic demand at mip 2 so Frame 5 renders the demoted tail with 0 allocations.
     let _ = probe.render(&world);
     assert_eq!(mip0_decodes.load(Ordering::Relaxed), 1);
     assert_eq!(probe.renderer.mip_residency_stats().demotions, 1);
+    let _ = layer_hash;
+    // Frame 5 (close): renders the already-committed demoted Blue tail with 0 texture creations!
+    probe.mapping = close_mapping;
     let (demoted_px, work_demoted) = probe.render(&world);
     let demoted_sample = probe.pixel(&demoted_px, 1.0, 1.0);
     assert!(
@@ -693,4 +710,131 @@ fn terrain_streamable_d2_array_mip_stepping_and_gl_guard() {
         "demoted terrain array must sample Blue tail again, got {demoted_sample:?}"
     );
     assert_eq!(work_demoted.created_texture_calls, 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn terrain_streamable_auto_promotes_without_manual_demand() {
+    use nara_asset::image::{
+        ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider,
+        StreamableImageDescriptor,
+    };
+    use nara_render_core::gpu::{MipStreamingConfig, RenderMemoryBudget};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct AutoTerrainProvider {
+        levels: Vec<Vec<u8>>,
+        mip0_decodes: Arc<AtomicUsize>,
+    }
+    impl ImageMipProvider for AutoTerrainProvider {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            if level == 0 {
+                self.mip0_decodes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.levels
+                .get(level as usize)
+                .cloned()
+                .ok_or(ImageMipLoadError::OutOfRange {
+                    level,
+                    count: self.levels.len() as u32,
+                })
+        }
+    }
+
+    let extent = ImageExtent::new(256, 256);
+    let mip_count = extent.mip_level_count();
+    let tail_base = 2; // 64x64 Blue tail, 256x256 Red mip 0
+    let mut levels = Vec::with_capacity(mip_count as usize);
+    for level in 0..mip_count {
+        let ext = extent.mip_extent(level).unwrap();
+        let rgba = if level == 0 {
+            [225, 32, 24, 255]
+        } else {
+            [24, 40, 225, 255]
+        };
+        levels.push(rgba.repeat(ext.pixel_count() as usize));
+    }
+    let mut tail_pixels = Vec::new();
+    for bytes in &levels[tail_base as usize..] {
+        tail_pixels.extend_from_slice(bytes);
+    }
+    let mip0_decodes = Arc::new(AtomicUsize::new(0));
+    let stable_id = ImageContentHash::for_streamable(
+        extent,
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        ImageFlags::empty(),
+        mip_count,
+        content_digest(b"terrain-auto-promote-layer3"),
+        b"terrain-auto-promote-layer3",
+    );
+    let streamable_layer = ImageAsset::from_streamable(
+        StreamableImageDescriptor::new(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            ImageFlags::empty(),
+            mip_count,
+            tail_base,
+            stable_id,
+            tail_pixels,
+            Arc::new(AutoTerrainProvider {
+                levels,
+                mip0_decodes: Arc::clone(&mip0_decodes),
+            }),
+        )
+        .unwrap(),
+    );
+
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    world.init_resource::<Assets<ImageAsset>>();
+    world.insert_resource(RenderMemoryBudget {
+        mip_streaming: MipStreamingConfig::minimal_test(),
+        ..RenderMemoryBudget::desktop()
+    });
+    let camera = world
+        .spawn(Camera::pbr_3d().try_with_projection(PROJECTION).unwrap())
+        .id();
+    world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 0.85,
+    });
+    let (albedo_ref, albedo_handle) = install_image(&mut world, 78);
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(albedo_handle, streamable_layer);
+
+    let mut terrain = cliff();
+    terrain.settings.layers[3].albedo_texture = Some(albedo_ref.into());
+    terrain.settings.layers[3].uv_scale = 0.03;
+    world.spawn((terrain, Transform::IDENTITY, GlobalTransform::IDENTITY));
+    let pose = Transform::from_translation(Vec3::NEG_X * 16.0)
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
+    let mut probe = Probe::new(camera, pose);
+
+    // NO manual `submit_mip_demand` or `submit_array_mip_demand` anywhere in this test!
+    // Frame 0: cold load mounts Blue tail (0 mip-0 decodes) and TerrainFeature3d submits demand.
+    let (px0, _) = probe.render(&world);
+    let sample0 = probe.pixel(&px0, 1.0, 1.0);
+    assert!(
+        sample0[2] > sample0[0].saturating_add(50),
+        "cold load must sample Blue tail, got {sample0:?}"
+    );
+    assert_eq!(mip0_decodes.load(Ordering::Relaxed), 0);
+
+    // Frame 1: pre-consumer migration automatically promotes terrain D2Array to mip 0!
+    let _ = probe.render(&world);
+    assert_eq!(mip0_decodes.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.renderer.mip_residency_stats().promotions, 1);
+
+    // Frame 2: automatically samples promoted Red mip 0 with 0 extra texture allocations!
+    let (px2, work2) = probe.render(&world);
+    let sample2 = probe.pixel(&px2, 1.0, 1.0);
+    assert!(
+        sample2[0] > sample2[2].saturating_add(50),
+        "close-up terrain must automatically promote to Red mip 0, got {sample2:?}"
+    );
+    assert_eq!(work2.created_texture_calls, 0);
 }

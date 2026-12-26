@@ -38,23 +38,39 @@ impl PartialEq for CookieTile {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CookieSource {
     Base,
-    Mip(usize),
+    Mip(u32),
     ResampleRgba8,
 }
 
 impl CookieSource {
     fn select(image: &ImageAsset, max_axis: u32) -> Option<Self> {
-        match image
-            .mips()
-            .position(|mip| mip.extent.width.max(mip.extent.height) <= max_axis)
-        {
-            Some(0) => Some(Self::Base),
-            Some(level) => Some(Self::Mip(level)),
-            None => (image.format() == ImageFormat::Rgba8).then_some(Self::ResampleRgba8),
+        let base = image.extent();
+        if base.width.max(base.height) <= max_axis {
+            return Some(Self::Base);
         }
+        // Inspect the full logical mip pyramid (or resident mips) without mistaking a streamable
+        // image's `tail_base_mip` for mip 0 (`CookieSource::Base`).
+        for (level, mip) in image.resident_mips() {
+            if mip.extent.width.max(mip.extent.height) <= max_axis {
+                // Check if an even finer non-resident mip fits `<= max_axis`.
+                let finest_fitting = (1..level).find(|&cand| {
+                    base.mip_extent(cand)
+                        .is_some_and(|ext| ext.width.max(ext.height) <= max_axis)
+                });
+                return Some(Self::Mip(finest_fitting.unwrap_or(level)));
+            }
+        }
+        for level in 1..image.mip_level_count() {
+            if let Some(ext) = base.mip_extent(level)
+                && ext.width.max(ext.height) <= max_axis
+            {
+                return Some(Self::Mip(level));
+            }
+        }
+        (image.format() == ImageFormat::Rgba8).then_some(Self::ResampleRgba8)
     }
 }
 
@@ -75,14 +91,34 @@ impl CookieTile {
                 let source = match self.source {
                     CookieSource::Base => unreachable!(),
                     CookieSource::Mip(level) => {
-                        let mip = self.image.mips().nth(level).expect("selected cookie mip");
-                        ImageAsset::new(
-                            mip.extent,
-                            self.image.format(),
-                            self.image.color_space(),
-                            mip.bytes.to_vec(),
-                        )
-                        .map_err(|err| WgpuRenderError::Validation(err.to_string()))?
+                        if let Some((_, mip)) =
+                            self.image.resident_mips().find(|(l, _)| *l == level)
+                        {
+                            ImageAsset::new(
+                                mip.extent,
+                                self.image.format(),
+                                self.image.color_space(),
+                                mip.bytes.to_vec(),
+                            )
+                            .map_err(|err| WgpuRenderError::Validation(err.to_string()))?
+                        } else {
+                            let extent = self
+                                .image
+                                .extent()
+                                .mip_extent(level)
+                                .ok_or(WgpuRenderError::InvalidTarget("selected cookie mip"))?;
+                            let bytes = self
+                                .image
+                                .decode_mip(level)
+                                .map_err(|err| WgpuRenderError::Validation(err.to_string()))?;
+                            ImageAsset::new(
+                                extent,
+                                self.image.format(),
+                                self.image.color_space(),
+                                bytes,
+                            )
+                            .map_err(|err| WgpuRenderError::Validation(err.to_string()))?
+                        }
                     }
                     CookieSource::ResampleRgba8 => {
                         resample_rgba8(&self.image, ImageExtent::new(width, height))?
@@ -171,8 +207,22 @@ fn resample_rgba8(image: &ImageAsset, extent: ImageExtent) -> Result<ImageAsset,
     let linear = srgb.then(|| {
         std::array::from_fn::<_, 256, _>(|code| Color::from_srgb_u8(code as u8, 0, 0, 0).r)
     });
-    let source = image.extent();
-    let pixels = image.pixels().as_chunks::<4>().0;
+    let decoded_owned;
+    let (source, raw_bytes): (ImageExtent, &[u8]) =
+        if let Some(base_pixels) = image.try_resident_base_pixels() {
+            (image.extent(), base_pixels)
+        } else if let Some((_, mip)) = image
+            .resident_mips()
+            .find(|(_, mip)| mip.extent.width >= extent.width && mip.extent.height >= extent.height)
+        {
+            (mip.extent, mip.bytes)
+        } else {
+            decoded_owned = image
+                .decode_mip(0)
+                .map_err(|err| WgpuRenderError::Validation(err.to_string()))?;
+            (image.extent(), &decoded_owned)
+        };
+    let pixels = raw_bytes.as_chunks::<4>().0;
     let sample = |x: usize, y: usize| {
         let rgba = pixels[y * source.width as usize + x];
         let [r, g, b, a] = rgba.map(|channel| f32::from(channel) / 255.0);
@@ -302,7 +352,7 @@ impl CookieAtlas {
         {
             let upload = tile
                 .upload_image(&mut self.converted)
-                .and_then(|image| ctx.sampled_image(image));
+                .and_then(|image| ctx.sampled_image_full_res(image));
             let Some(view) = completed_upload(upload)? else {
                 continue;
             };
@@ -542,5 +592,102 @@ mod tests {
         assert!(atlas.complete(&plan));
         atlas.invalidate();
         assert_eq!(atlas.ready_region(second_rect), [0; 4]);
+    }
+
+    #[test]
+    fn streamable_cookies_never_mistake_tail_for_base_and_resample_from_resident_mip() {
+        use nara_asset::image::{ImageMipLoadError, ImageMipProvider, StreamableImageDescriptor};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CookieMipProvider {
+            levels: Vec<Vec<u8>>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl ImageMipProvider for CookieMipProvider {
+            fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(self.levels[level as usize].clone())
+            }
+        }
+
+        // 256x256 streamable cookie with 3 mips (256=Red, 128=Green, 64=Blue tail).
+        let extent = ImageExtent::new(256, 256);
+        let mip_count = 3u32;
+        let tail_base = 2u32;
+        let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        let levels: Vec<Vec<u8>> = (0..mip_count)
+            .map(|l| {
+                let ext = extent.mip_extent(l).unwrap();
+                colors[l as usize].repeat(ext.pixel_count() as usize)
+            })
+            .collect();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let stable_id = ImageContentHash::for_streamable(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            ImageFlags::empty(),
+            mip_count,
+            *blake3::hash(b"streamable-cookie-2d").as_bytes(),
+            b"streamable-cookie-2d",
+        );
+        let streamable = ImageAsset::from_streamable(
+            StreamableImageDescriptor::new(
+                extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                ImageFlags::empty(),
+                mip_count,
+                tail_base,
+                stable_id,
+                levels[2].clone(),
+                Arc::new(CookieMipProvider {
+                    levels,
+                    calls: Arc::clone(&calls),
+                }),
+            )
+            .unwrap(),
+        );
+
+        // 1. max_axis = 256: base (256) fits -> selects Base (NOT tail), so CookieAtlas::prepare
+        // calls sampled_image_full_res to get full-res mip 0!
+        let plan_base = CookiePlan::pack(std::iter::once(&streamable), 256);
+        assert_eq!(plan_base.tiles[0].source, CookieSource::Base);
+
+        // 2. max_axis = 128: base (256) exceeds limit, mip 1 (128, Green) fits -> selects Mip(1),
+        // NEVER mistaking tail mip 2 (64) for Base!
+        let plan_mid = CookiePlan::pack(std::iter::once(&streamable), 128);
+        assert_eq!(plan_mid.tiles[0].source, CookieSource::Mip(1));
+        let mut converted = HashMap::new();
+        let mid_img = plan_mid.tiles[0].upload_image(&mut converted).unwrap();
+        assert_eq!(mid_img.extent(), ImageExtent::new(128, 128));
+        assert_eq!(&mid_img.pixels()[..4], &[0, 255, 0, 255]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // 3. max_axis = 64: mip 2 (64, Blue) is already resident -> 0 extra provider decodes!
+        let plan_tail = CookiePlan::pack(std::iter::once(&streamable), 64);
+        assert_eq!(plan_tail.tiles[0].source, CookieSource::Mip(2));
+        let mut converted_tail = HashMap::new();
+        let tail_img = plan_tail.tiles[0]
+            .upload_image(&mut converted_tail)
+            .unwrap();
+        assert_eq!(tail_img.extent(), ImageExtent::new(64, 64));
+        assert_eq!(&tail_img.pixels()[..4], &[0, 0, 255, 255]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // 4. max_axis = 32: even tail (64x64) exceeds max_axis -> ResampleRgba8 resamples cleanly
+        // from the resident 64x64 tail without panicking on `image.pixels()` or decoding mip 0!
+        let plan_small = CookiePlan::pack(std::iter::once(&streamable), 32);
+        assert_eq!(plan_small.tiles[0].source, CookieSource::ResampleRgba8);
+        let mut converted_small = HashMap::new();
+        let small_img = plan_small.tiles[0]
+            .upload_image(&mut converted_small)
+            .unwrap();
+        assert_eq!(small_img.extent(), ImageExtent::new(30, 30));
+        assert_eq!(&small_img.pixels()[..4], &[0, 0, 255, 255]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

@@ -895,7 +895,12 @@ impl SpriteTilePass {
             }
         }
 
+        let has_surfaces = self.sprites.has_any_surfaces();
+        let owners = self.sprites.owners.as_deref();
+        let mut owner_offset = 0usize;
         for batch in self.sprites.as_slice() {
+            let owner_range = owner_offset..owner_offset + batch.instances.len();
+            owner_offset = owner_range.end;
             let view = frame
                 .local_view_index(batch.view_index)
                 .and_then(|idx| views.get(idx));
@@ -932,7 +937,65 @@ impl SpriteTilePass {
                     }
                 }
             }
+            if has_surfaces && let Some(batch_owners) = owners.and_then(|all| all.get(owner_range))
+            {
+                for owner in batch_owners {
+                    if let Some(surface) = self.sprites.surface_for(*owner, batch.kind) {
+                        if let Some(crate::sprite_render::batching::NormalMapState::Ready(normal)) =
+                            &surface.normal
+                        {
+                            push_texture(normal, batch.material.sampler, screen_px);
+                        }
+                        if let Some(spec) = &surface.specular_map {
+                            push_texture(spec, batch.material.sampler, screen_px);
+                        }
+                        if let Some(mask) = &surface.mask_map {
+                            push_texture(mask, batch.material.sampler, screen_px);
+                        }
+                    }
+                }
+            }
         }
+        if has_surfaces && owners.is_none() {
+            let max_viewport_px = views
+                .iter()
+                .map(|v| v.viewport.physical_width.max(v.viewport.physical_height) as f32)
+                .fold(1024.0f32, f32::max);
+            for surface in self
+                .sprites
+                .surfaces
+                .values()
+                .chain(self.sprites.tilemap_surfaces.values())
+            {
+                if let Some(crate::sprite_render::batching::NormalMapState::Ready(normal)) =
+                    &surface.normal
+                {
+                    push_texture(
+                        normal,
+                        crate::material::SamplerDescriptor::LINEAR_CLAMP,
+                        max_viewport_px,
+                    );
+                }
+                if let Some(spec) = &surface.specular_map {
+                    push_texture(
+                        spec,
+                        crate::material::SamplerDescriptor::LINEAR_CLAMP,
+                        max_viewport_px,
+                    );
+                }
+                if let Some(mask) = &surface.mask_map {
+                    push_texture(
+                        mask,
+                        crate::material::SamplerDescriptor::LINEAR_CLAMP,
+                        max_viewport_px,
+                    );
+                }
+            }
+        }
+        self.auxiliary
+            .for_each_view_texture(frame, |image, sampler, screen_px| {
+                push_texture(image, sampler, screen_px);
+            });
         self.mip_demands.extend(merged.into_values());
     }
 

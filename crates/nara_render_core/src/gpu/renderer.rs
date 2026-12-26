@@ -496,6 +496,12 @@ impl Renderer {
         self.resources.images.resident_base_mip(hash)
     }
 
+    /// Returns the currently resident base mip level for a cached 2D image array.
+    #[must_use]
+    pub fn array_resident_base_mip(&self, layers: &[nara_asset::image::ImageAsset]) -> Option<u32> {
+        self.resources.images.array_resident_base_mip(layers)
+    }
+
     /// Returns the current physical revision for a cached sampled image.
     #[must_use]
     pub fn image_physical_revision(

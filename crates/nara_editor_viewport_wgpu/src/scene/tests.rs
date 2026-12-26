@@ -2623,3 +2623,65 @@ fn sprite_and_mesh_offer_independent_pick_candidates_and_zero_size_stops_ticks()
     assert!(!scene.has_active_3d_flipbooks());
     assert_eq!(count(&scene), 1);
 }
+
+#[test]
+fn rgba8_alpha_pixels_materializes_streamable_base_mip_without_panicking() {
+    use nara_asset::image::{
+        ImageColorSpace, ImageContentHash, ImageExtent, ImageFlags, ImageMipLoadError,
+        ImageMipProvider, StreamableImageDescriptor,
+    };
+
+    struct BaseMipProvider(Vec<Vec<u8>>);
+    impl ImageMipProvider for BaseMipProvider {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            Ok(self.0[level as usize].clone())
+        }
+    }
+
+    let extent = ImageExtent::new(128, 128);
+    let mip_count = extent.mip_level_count();
+    let tail_base = 2; // 32x32 tail, 128x128 mip 0
+    let mut levels = Vec::with_capacity(mip_count as usize);
+    for level in 0..mip_count {
+        let ext = extent.mip_extent(level).unwrap();
+        let px = if level == 0 {
+            [10, 20, 30, 177]
+        } else {
+            [90, 90, 90, 0]
+        };
+        levels.push(px.repeat(ext.pixel_count() as usize));
+    }
+    let mut tail = Vec::new();
+    for bytes in &levels[tail_base as usize..] {
+        tail.extend_from_slice(bytes);
+    }
+    let stable_id = ImageContentHash::for_streamable(
+        extent,
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        ImageFlags::empty(),
+        mip_count,
+        *blake3::hash(b"editor-streamable-alpha").as_bytes(),
+        b"editor-streamable-alpha",
+    );
+    let streamable = ImageAsset::from_streamable(
+        StreamableImageDescriptor::new(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            ImageFlags::empty(),
+            mip_count,
+            tail_base,
+            stable_id,
+            tail,
+            Arc::new(BaseMipProvider(levels)),
+        )
+        .unwrap(),
+    );
+
+    let (w, h, pixels) = rgba8_alpha_pixels(&streamable)
+        .expect("streamable RGBA8 image must materialize base mip 0 for alpha picking");
+    assert_eq!((w, h), (128, 128));
+    assert_eq!(pixels.len(), 128 * 128 * 4);
+    assert_eq!(&pixels[..4], &[10, 20, 30, 177]);
+}
