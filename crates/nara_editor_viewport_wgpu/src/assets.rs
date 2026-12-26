@@ -55,9 +55,11 @@ fn classify_preview_image(path: &str) -> Option<PreviewImageKind> {
             ..
         }) => match suffix {
             "png" | "jpg" | "jpeg" | "webp" => Some(PreviewImageKind::Raster),
-            "ktx2" => Some(PreviewImageKind::Ktx2),
             _ => None,
         },
+        Some(SuffixClassification::UnsupportedDiscovery { suffix: "ktx2" }) => {
+            Some(PreviewImageKind::Ktx2)
+        }
         _ => None,
     }
 }
