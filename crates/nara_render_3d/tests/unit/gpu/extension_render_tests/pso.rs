@@ -161,8 +161,8 @@ fn custom_inventory() -> (PsoManifest, Shader3dAsset) {
 #[test]
 fn cook_state_requires_a_lock_before_reading_an_archive_but_exports_do_not() {
     let temp = TestTempDir::new("pso-delivery");
-    let state = temp.path().join(".nara");
-    fs::create_dir(&state).unwrap();
+    let state = nara_core::ProjectWorkspaceLayout::new(temp.path()).cook_dir();
+    fs::create_dir_all(&state).unwrap();
     let manifest = PsoManifest::new([stock()]).unwrap();
     let cooked = manifest.encode_cooked();
     let pack = nara_asset::cooked::encode_npak(&[]).unwrap();
