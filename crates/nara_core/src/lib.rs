@@ -60,6 +60,9 @@ pub use time::{Stopwatch, Timer, TimerMode};
 pub use viewport::{Extent2d, ViewMapping3d, ViewportRect, orthographic_half_extents};
 pub use workspace::ProjectWorkspaceLayout;
 
+/// Largest finite IEEE-754 binary16 (FP16) value, used for HDR channel clamping.
+pub const MAX_HALF_FLOAT: f32 = 65_504.0;
+
 /// A local player or UI input seat.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

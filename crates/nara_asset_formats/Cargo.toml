@@ -15,13 +15,13 @@ uuid = { workspace = true, features = ["v5"] }
 nara_asset_core.workspace = true
 nara_asset_npak = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
-nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false, optional = true }
+nara_reflect = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 block_compression = { version = "=0.11.0", default-features = false, features = ["bc15", "bc7"], optional = true }
 ron = { workspace = true, optional = true }
 
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] , optional = true }
+lz4_flex = { workspace = true, optional = true }
 
 [dev-dependencies]
 postcard = { workspace = true, features = ["use-std"] }

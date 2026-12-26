@@ -34,7 +34,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 nara_asset = { workspace = true, default-features = false, features = ["runtime"], optional = true }
-nara_reflect = { workspace = true, default-features = false, optional = true }
+nara_reflect = { workspace = true, default-features = false, features = ["runtime"], optional = true }
 nara_scene = { workspace = true, default-features = false, features = ["serde"], optional = true }
 nara_render_data = { workspace = true, default-features = false, optional = true }
 nara_render_data_3d = { workspace = true, default-features = false, optional = true }

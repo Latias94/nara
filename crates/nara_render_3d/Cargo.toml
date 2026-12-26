@@ -13,7 +13,6 @@ bitflags = { workspace = true, optional = true }
 nara_animation = { workspace = true, features = ["runtime", "skeletal-3d"], optional = true }
 bytemuck = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
-naga = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true }
@@ -53,7 +52,7 @@ wgpu = [
     "nara_render_data_3d/model-scene", "nara_render_data_3d/material-animation",
 ]
 debug-draw = ["nara_render_core?/debug-draw"]
-shader-reflect = ["dep:naga", "nara_pbr_shader?/shader-reflect", "nara_render_core?/shader-reflect", "nara_post_process?/shader-reflect"]
+shader-reflect = ["nara_pbr_shader?/shader-reflect", "nara_render_core?/shader-reflect", "nara_post_process?/shader-reflect"]
 shader-wesl = ["shader-reflect", "nara_pbr_shader?/shader-wesl", "nara_render_core?/shader-wesl"]
 
 [dev-dependencies]

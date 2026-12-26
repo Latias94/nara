@@ -14,7 +14,7 @@ nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
-nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false, optional = true }
+nara_reflect = { workspace = true, optional = true }
 nara_render_frame = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_data = { workspace = true, optional = true }
 nara_render_data_3d = { workspace = true, optional = true, features = ["runtime"] }

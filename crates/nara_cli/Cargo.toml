@@ -19,7 +19,6 @@ nara_core.workspace = true
 nara_cook.workspace = true
 nara_dev_protocol = { workspace = true, features = ["editor-ipc-transport"] }
 nara_project = { workspace = true, features = ["replay"] }
-nara_reflect = { workspace = true, features = ["serde"] }
 nara_ui = { workspace = true, features = ["fret-source"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -32,6 +31,7 @@ nara_asset = { workspace = true, features = ["cook"] }
 nara_ecs.workspace = true
 nara_input = { workspace = true, features = ["replay"] }
 nara_manifest.workspace = true
+nara_reflect = { workspace = true, features = ["serde"] }
 nara_scene = { workspace = true, features = ["cook"] }
 tempfile.workspace = true
 toml.workspace = true

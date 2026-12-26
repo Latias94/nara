@@ -2609,7 +2609,6 @@ dependencies = [
  "nara_asset_npak",
  "nara_core",
  "nara_ecs",
- "ron",
  "thiserror 2.0.21",
  "wasm-bindgen",
 ]
@@ -2642,7 +2641,6 @@ dependencies = [
  "nara_reflect",
  "serde",
  "thiserror 2.0.21",
- "uuid",
 ]
 
 [[package]]
@@ -2876,7 +2874,6 @@ name = "nara_gridmap_3d"
 version = "0.1.0"
 dependencies = [
  "nara_core",
- "nara_render_data",
  "serde",
 ]
 
@@ -3178,7 +3175,6 @@ dependencies = [
  "blake3",
  "bytemuck",
  "js-sys",
- "naga",
  "nara_animation",
  "nara_app",
  "nara_asset",
@@ -3208,20 +3204,17 @@ dependencies = [
  "bcdec_rs",
  "blake3",
  "bytemuck",
- "encase",
  "glam 0.34.3",
  "nara_app",
  "nara_asset",
  "nara_core",
  "nara_ecs",
- "nara_material_derive",
  "nara_render_frame",
  "nara_render_settings",
  "nara_render_shaders",
  "nara_shader_build",
  "nara_window",
  "pollster",
- "serde",
  "thiserror 2.0.21",
  "wasm-bindgen-futures",
  "wgpu",
@@ -3399,7 +3392,6 @@ dependencies = [
  "nara_render_data",
  "nara_render_data_3d",
  "nara_sprite_anim",
- "serde",
 ]
 
 [[package]]

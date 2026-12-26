@@ -11,13 +11,13 @@ description = "Asset identities, typed stores, dependency graphs and catalogues 
 blake3.workspace = true
 nara_core.workspace = true
 thiserror.workspace = true
-uuid = { workspace = true, features = ["v5"] }
 nara_ecs = { workspace = true, optional = true }
-nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false, optional = true }
+nara_reflect = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
+uuid = { workspace = true, features = ["v5"] }
 
 [features]
 default = []

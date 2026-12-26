@@ -367,7 +367,7 @@ def check_gridmap_3d_boundaries():
     check_dependencies(
         "nara_gridmap_3d", re.compile(forbidden),
         "--no-default-features", "--features", "runtime", "--target", "all",
-        required=("nara_app", "nara_render_data", "nara_scene"),
+        required=("nara_app", "nara_geometry_gen", "nara_scene"),
     )
 
 

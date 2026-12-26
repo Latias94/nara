@@ -34,6 +34,32 @@ pub use static_query::{
 use nara_app::{App, CoreStage, FixedSimSet, PluginError};
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, Resource, SystemSet};
 
+/// Standard Earth surface gravitational acceleration (`m/s²`).
+pub const GRAVITY_METERS_PER_SECOND_SQUARED: f32 = 9.81;
+/// Minimum upward normal dot product treated as walkable ground.
+pub const GROUND_DOT: f32 = 1.0e-3;
+/// Default downward ground-probe prediction distance in simulation units.
+pub const GROUND_PREDICTION: f32 = 0.05;
+
+/// Converts a single-step Nara damping coefficient (`v' = v / (1 + d * dt)`) into the
+/// equivalent per-substep Baryx rate (`v' = v / (1 + d_sub * dt / N)^N`).
+#[inline]
+#[must_use]
+pub fn baryx_equivalent_damping(damping: f32, dt: f32, substeps: u32) -> f32 {
+    if damping <= 0.0 || dt <= 0.0 || substeps <= 1 || !damping.is_finite() || !dt.is_finite() {
+        return damping;
+    }
+    let n = f64::from(substeps);
+    let dt64 = f64::from(dt);
+    let d64 = f64::from(damping);
+    let per_substep = (n / dt64) * ((1.0 + d64 * dt64).powf(1.0 / n) - 1.0);
+    if per_substep.is_finite() && per_substep >= 0.0 {
+        per_substep as f32
+    } else {
+        damping
+    }
+}
+
 /// Selects which physics solver backs a Nara physics world or static collision scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicsBackend {

@@ -427,7 +427,7 @@ fn strip_prefix_under(base: &Path, target: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn is_verified_macos_system_symlink(path: &Path) -> bool {
+pub fn is_verified_macos_system_symlink(path: &Path) -> bool {
     let expected = match path.to_str() {
         Some("/var") => Path::new("/private/var"),
         Some("/tmp") => Path::new("/private/tmp"),
