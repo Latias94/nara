@@ -234,7 +234,11 @@ fn nic1_is_only_advisory_even_for_unique_content() {
     assert_eq!(hint.asset_id.unwrap().to_string(), ID);
     let plan = plan_safe_fixes(root, &mut || false).unwrap();
     assert!(plan.is_empty());
-    assert!(!root.join(".nara/tx").exists());
+    assert!(
+        !nara_core::ProjectWorkspaceLayout::new(root)
+            .tx_dir()
+            .exists()
+    );
     let result = apply_safe_fixes(root, false, &mut |_| panic!(), &mut || false).unwrap();
     assert_eq!(result.actions, plan);
     assert_eq!(
@@ -264,7 +268,10 @@ fn ambiguous_or_unverified_rename_cannot_be_auto_fixed() {
     fs::write(root.join("assets/b/y.bin"), b"different").unwrap();
     assert!(plan_safe_fixes(root, &mut || false).unwrap().is_empty());
     fs::write(root.join("assets/b/y.bin"), b"original").unwrap();
-    for file in fs::read_dir(root.join(".nara/cache")).unwrap().flatten() {
+    for file in fs::read_dir(nara_core::ProjectWorkspaceLayout::new(root).import_cache_dir())
+        .unwrap()
+        .flatten()
+    {
         if file.file_name().to_string_lossy().starts_with("bundle-") {
             fs::write(file.path(), b"NIC1").unwrap();
         }

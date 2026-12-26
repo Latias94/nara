@@ -35,17 +35,18 @@ fn cached_mount_honors_the_configured_budget_on_shutdown() {
             b"first"
         );
         drop(source);
-        let bundles = std::fs::read_dir(root.join(".nara/cache"))
-            .unwrap()
-            .filter(|entry| {
-                entry
-                    .as_ref()
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("bundle-")
-            })
-            .count();
+        let bundles =
+            std::fs::read_dir(nara_core::ProjectWorkspaceLayout::new(root).import_cache_dir())
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("bundle-")
+                })
+                .count();
         assert_eq!(bundles, expected);
     }
 }
@@ -77,12 +78,16 @@ fn preview_imports_survive_an_unavailable_cache_and_reject_non_regular_entries()
     fs::remove_file(&state).unwrap();
 
     assert_eq!(read(&mount()), b"first");
-    let entry = fs::read_dir(state.join("cache"))
+    let entry = fs::read_dir(nara_core::ProjectWorkspaceLayout::new(root).import_cache_dir())
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .find_map(|entry| {
+            let path = entry.unwrap().path();
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("bundle-"))
+                .then_some(path)
+        })
+        .unwrap();
     fs::remove_file(&entry).unwrap();
     fs::create_dir(&entry).unwrap();
     assert_eq!(read(&mount()), b"first");

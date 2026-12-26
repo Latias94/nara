@@ -16,9 +16,9 @@ use nara_cook::{
 fn cooks_sprite_shaders_and_retires_previous_3d_pipeline_manifests() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
-    let state = root.join(".nara");
+    let state = nara_core::ProjectWorkspaceLayout::new(root).cook_dir();
     let assets = root.join("assets");
-    fs::create_dir(&state).unwrap();
+    fs::create_dir_all(&state).unwrap();
     fs::create_dir(&assets).unwrap();
     for name in ["pso_manifest.json", "pso_manifest.npso"] {
         fs::write(state.join(name), b"previous 3D Cook artifact").unwrap();
@@ -75,9 +75,9 @@ fn warm_schema_cache_cannot_smuggle_builtin_3d_link_components_past_2d_cook() {
 
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
-    let state = root.join(".nara");
+    let schema_path = root.join(nara_cook::schema::SCHEMA_CACHE_PATH);
     let assets = root.join("assets");
-    fs::create_dir(&state).unwrap();
+    fs::create_dir_all(schema_path.parent().unwrap()).unwrap();
     fs::create_dir(&assets).unwrap();
 
     let scene_id = "0193a100-1111-7000-8000-000000000002";
@@ -105,11 +105,7 @@ fn warm_schema_cache_cannot_smuggle_builtin_3d_link_components_past_2d_cook() {
         ComponentSchemaVersion(1),
     )])
     .unwrap();
-    fs::write(
-        state.join("schema_cache.json"),
-        catalog.to_json_string().unwrap(),
-    )
-    .unwrap();
+    fs::write(schema_path, catalog.to_json_string().unwrap()).unwrap();
 
     let error = cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
     assert!(

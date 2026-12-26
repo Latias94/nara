@@ -189,7 +189,11 @@ fn cook_rejects_shader_and_fret_authoring_sources_marked_raw() {
                 if path == &format!("assets/{file}") && message == "authoring files require a cooked importer"),
             "{file} should fail Cook with an authoring importer diagnostic"
         );
-        assert!(!project.join(".nara/game.npak").exists());
+        assert!(
+            !nara_core::ProjectWorkspaceLayout::new(project)
+                .cook_archive()
+                .exists()
+        );
     }
 }
 

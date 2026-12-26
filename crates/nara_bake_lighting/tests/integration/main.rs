@@ -556,7 +556,8 @@ fn assert_delivered(root: &Path, baked: &str, expected: &[u8]) {
     )
     .unwrap();
     cook(root);
-    let archive = NpakArchive::open(root.join(".nara/game.npak")).unwrap();
+    let archive =
+        NpakArchive::open(nara_core::ProjectWorkspaceLayout::new(root).cook_archive()).unwrap();
     let baked = archive
         .read_product_kind(
             AssetProductRef::primary(baked.parse().unwrap()),

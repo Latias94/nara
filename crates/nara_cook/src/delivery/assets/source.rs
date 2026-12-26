@@ -138,13 +138,16 @@ impl Cooker {
             let cancel = &self.tools.cancel;
             let max_bytes = options.max_bytes;
             let max_entries = options.max_entries;
+            let shared_ddc = options.shared_ddc.clone();
+            let bypass_cache = options.bypass_cache;
             thread::scope(|scope| {
                 let worker = thread::Builder::new().spawn_scoped(scope, || {
-                    import(&mut ImportCacheOptions {
-                        max_bytes,
-                        max_entries,
-                        stop: &mut || cancel.load(Ordering::Acquire),
-                    })
+                    let mut stop_worker = || cancel.load(Ordering::Acquire);
+                    let mut worker_options =
+                        ImportCacheOptions::bounded(max_bytes, max_entries, &mut stop_worker)
+                            .with_optional_shared_ddc(shared_ddc)
+                            .with_bypass_cache(bypass_cache);
+                    import(&mut worker_options)
                 })?;
                 while !worker.is_finished() {
                     if (options.stop)() {

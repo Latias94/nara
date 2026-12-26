@@ -475,10 +475,13 @@ impl ProductLinks {
                 }
             }
         }
-        if cooker.cache_misses > 0
-            && let Some(cache) = &cooker.cache
-        {
-            let _ = cache.prune(ImportCacheGcPolicy::default());
+        if let Some(cache) = &cooker.cache {
+            if cooker.cache_misses > 0 {
+                let _ = cache.prune(ImportCacheGcPolicy::default());
+            }
+            if cache.stats().l2_writes > 0 {
+                let _ = cache.prune_shared_ddc();
+            }
         }
         #[cfg(feature = "3d")]
         let (pso_manifest, pso_manifest_cooked) = {

@@ -80,7 +80,7 @@ fn scale_bench() {
     assert_eq!(original.index().len(), COUNT);
     check_archive(&cold.archive, &ids, false);
     let bundles = || {
-        fs::read_dir(root.join(".nara/cache"))
+        fs::read_dir(nara_core::ProjectWorkspaceLayout::new(root).import_cache_dir())
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|s| s == "bin"))

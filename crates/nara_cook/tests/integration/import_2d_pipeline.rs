@@ -180,8 +180,10 @@ fn drop_exports_cook_and_reuse_only_unchanged_bundles() {
     let ground = meta(root, "ground.png", IMAGE_IMPORTER);
     let world_image = meta(root, "world.png", IMAGE_IMPORTER);
     let pack = NpakArchive::from_bytes(fs::read(&first.archive).unwrap()).unwrap();
-    let manifest =
-        AssetBuildManifest::decode(&fs::read(root.join(".nara/assets.manifest")).unwrap()).unwrap();
+    let manifest = AssetBuildManifest::decode(
+        &fs::read(nara_core::ProjectWorkspaceLayout::new(root).cook_asset_manifest()).unwrap(),
+    )
+    .unwrap();
     for entry in pack.entries() {
         assert!(manifest.index().contains_key(&entry.reference()));
     }
@@ -247,7 +249,7 @@ fn bad_edits_keep_the_published_archive_and_manifest() {
     fs::remove_file(root.join("assets/unused.png")).unwrap();
     let id = meta(root, path, TILED_IMPORTER);
     let archive = fs::read(&good.archive).unwrap();
-    let manifest = root.join(".nara/assets.manifest");
+    let manifest = nara_core::ProjectWorkspaceLayout::new(root).cook_asset_manifest();
     let published = fs::read(&manifest).unwrap();
     let rejected = |reason: &str| {
         let error = cook_project(root, ProjectTrust::Untrusted, || false, |_| {})

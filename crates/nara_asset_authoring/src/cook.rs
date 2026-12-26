@@ -20,8 +20,9 @@ pub use crate::importer::project_dependencies::{
 };
 #[cfg(all(feature = "cook", any(unix, windows)))]
 pub use cache::{
-    DEFAULT_MAX_CACHE_BYTES, ImportCache, ImportCacheError, ImportCacheGcPolicy,
-    ImportCacheGcReport, ImportCacheKey, ImportCacheOptions, RenameEvidence,
+    CacheHitTier, DEFAULT_MAX_CACHE_BYTES, ImportCache, ImportCacheError, ImportCacheGcPolicy,
+    ImportCacheGcReport, ImportCacheKey, ImportCacheOptions, ImportCacheStats, RenameEvidence,
+    SharedDdcConfig, SharedDdcMode, prune_shared_ddc,
 };
 
 #[cfg(feature = "cook")]

@@ -1,5 +1,6 @@
 //! Crash-recoverable authoring transactions confined to one project root.
 use nara_core::{
+    ProjectWorkspaceLayout,
     fs::{
         CanonicalPath, FileAccess, FileIdentity, SafeDir, is_link_at,
         journal::{
@@ -256,9 +257,10 @@ impl AuthoringTransaction {
     pub fn preflight(&self, hook: &mut TxPreCommitHook<'_>) -> Result<Vec<String>, TxError> {
         let paths = self.plan()?.paths();
         if !paths.is_empty() {
-            if let Some(mut tx) =
-                optional_not_found(self.root.open_dir(".nara").and_then(|d| d.open_dir("tx")))?
-            {
+            if let Some(mut tx) = optional_not_found(
+                self.root
+                    .open_nested_dir(ProjectWorkspaceLayout::TX_COMPONENTS),
+            )? {
                 check_pending(&mut tx)?;
             }
             hook(&paths)?;
@@ -282,9 +284,10 @@ impl AuthoringTransaction {
             return Ok(TxReport::default());
         }
         pre_commit(&affected_paths)?;
-        let state = self.root.ensure_durable_dir(".nara")?;
-        let _lock = lock(&state)?;
-        let mut tx = state.ensure_durable_dir("tx")?;
+        let mut tx = self
+            .root
+            .ensure_durable_nested_dir(ProjectWorkspaceLayout::TX_COMPONENTS)?;
+        let _lock = lock(&tx)?;
         check_pending(&mut tx)?;
         self.verify_inputs()?;
         journal.verify(&self.root, false)?;
@@ -397,7 +400,7 @@ const PENDING_RECOVERY_MSG: &str =
     "pending authoring transaction requires recovery; run 'nara asset recover'";
 
 impl TxError {
-    /// Returns whether this conflict came from an unrecovered transaction journal in `.nara/tx`.
+    /// Returns whether this conflict came from an unrecovered transaction journal in `.nara/local/tx`.
     #[must_use]
     pub fn is_pending_recovery(&self) -> bool {
         matches!(self, Self::Conflict(message) if message == PENDING_RECOVERY_MSG)
@@ -421,8 +424,8 @@ fn changed(path: &str) -> TxError {
 fn invalid(reason: &str) -> TxError {
     TxError::InvalidJournal(reason.into())
 }
-fn lock(state: &SafeDir) -> io::Result<File> {
-    let file = state.lock_file("tx.lock")?;
+fn lock(tx: &SafeDir) -> io::Result<File> {
+    let file = tx.lock_file(ProjectWorkspaceLayout::TX_LOCK_FILE)?;
     file.try_lock()?;
     Ok(file)
 }
@@ -819,7 +822,9 @@ fn cleanup(path: &CanonicalPath, tx: &SafeDir, id: &str, mut dir: SafeDir) -> Re
     dir.sync_entries()?;
     drop(dir);
     let name = format!("{id}.backups");
-    let full = path.join_portable(".nara/tx").join(&name);
+    let full = path
+        .join_portable(ProjectWorkspaceLayout::TX_REL)
+        .join(&name);
     if is_link_at(&full)? {
         return Err(invalid("linked backup directory"));
     }
@@ -848,10 +853,9 @@ pub fn recover_pending_transactions_with_hook(
     let project = AuthoringTransaction::new(project_root)?;
     let root = &project.root;
     let mut report = TxRecoveryReport::default();
-    let Some(state) = optional_not_found(root.open_dir(".nara"))? else {
-        return Ok(report);
-    };
-    let Some(mut precheck) = optional_not_found(state.open_dir("tx"))? else {
+    let Some(mut precheck) =
+        optional_not_found(root.open_nested_dir(ProjectWorkspaceLayout::TX_COMPONENTS))?
+    else {
         return Ok(report);
     };
     if !precheck
@@ -862,10 +866,12 @@ pub fn recover_pending_transactions_with_hook(
         return Ok(report);
     }
     drop(precheck);
-    let _lock = lock(&state)?;
-    let Some(mut tx) = optional_not_found(state.open_dir("tx"))? else {
+    let Some(mut tx) =
+        optional_not_found(root.open_nested_dir(ProjectWorkspaceLayout::TX_COMPONENTS))?
+    else {
         return Ok(report);
     };
+    let _lock = lock(&tx)?;
     let mut ids = BTreeSet::new();
     let mut stages = Vec::new();
     for entry in tx.read_dir()? {
@@ -995,9 +1001,13 @@ mod fast_path_tests {
     fn recovery_fast_path_skips_tx_lock_when_no_journals_or_backups_exist() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        std::fs::create_dir_all(root.join(".nara/tx")).unwrap();
-        let state = SafeDir::open_root(root).unwrap().open_dir(".nara").unwrap();
-        let held = state.lock_file("tx.lock").unwrap();
+        let tx_dir = ProjectWorkspaceLayout::new(root).tx_dir();
+        std::fs::create_dir_all(&tx_dir).unwrap();
+        let tx = SafeDir::open_root(root)
+            .unwrap()
+            .open_nested_dir(ProjectWorkspaceLayout::TX_COMPONENTS)
+            .unwrap();
+        let held = tx.lock_file(ProjectWorkspaceLayout::TX_LOCK_FILE).unwrap();
         held.try_lock().unwrap();
         assert_eq!(
             recover_pending_transactions(root).unwrap(),
@@ -1005,7 +1015,7 @@ mod fast_path_tests {
         );
         // Once a journal or backup appears, recovery must still respect tx.lock.
         let tx_id = nara_core::identity::try_uuid_v7().unwrap().to_string();
-        std::fs::create_dir(root.join(".nara/tx").join(format!("{tx_id}.backups"))).unwrap();
+        std::fs::create_dir(tx_dir.join(format!("{tx_id}.backups"))).unwrap();
         assert!(matches!(
             recover_pending_transactions(root),
             Err(TxError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock

@@ -9,7 +9,7 @@ Usage: nara-shot --archive <path.npak> --out <image.png> [options]
                       [--min-ssim N] [--max-mae N] [--max-mismatch-ratio N] [--channel-tolerance N]
                                     Diff defaults to exact RGBA equality. MAE and ratios use 0..1.
   --budget                          Sample offscreen runtime budgets after warmup.
-                                    Uses .nara/game.npak and 20 samples by default. --frames overrides.
+                                    Uses .nara/derived/cook/game.npak and 20 samples by default. --frames overrides.
   --strict                          Reject blank or corrupt PNGs. In budget mode reject skipped components or dependencies.
   --scene <uuid|archive-path>       Select a scene. Omit for a single-scene archive.
   --width <px> --height <px>        Target dimensions (default 1280 x 720).

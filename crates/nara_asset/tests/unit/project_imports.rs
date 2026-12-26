@@ -130,7 +130,7 @@ fn preview_import_bypasses_contended_disk_cache_before_lock_release() {
         })
         .unwrap();
     let root = directory.path();
-    let cache = root.join(".nara/cache");
+    let cache = nara_core::ProjectWorkspaceLayout::new(root).import_cache_dir();
     fs::create_dir_all(&cache).unwrap();
     let lock = fs::File::create(cache.join(".gc.lock")).unwrap();
     lock.lock().unwrap();

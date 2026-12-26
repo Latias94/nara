@@ -527,7 +527,7 @@ fn offline_cook_prefers_the_matching_release_catalog_regardless_of_mtime() {
     .with_postcard_codec()])
     .unwrap();
     let fresh_json = fresh.to_json_string().unwrap();
-    fs::create_dir(project.join(PROJECT_STATE)).unwrap();
+    fs::create_dir_all(ProjectWorkspaceLayout::new(project).schema_dir()).unwrap();
     fs::write(other_release_cache, &fresh_json).unwrap();
     let scene_path = project.join("assets/entry.scene.ron");
     let mut scene = SceneDocument::read(&scene_path).unwrap();

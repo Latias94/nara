@@ -74,6 +74,13 @@ impl Cooker {
         self.catalog_fingerprint
     }
 
+    pub(super) fn cache_stats(&self) -> nara_asset::cook::ImportCacheStats {
+        self.cache
+            .as_ref()
+            .map(ImportCache::stats)
+            .unwrap_or_default()
+    }
+
     pub(super) fn open(
         session: &crate::project::AuthoringSession,
         export: Option<&super::ExportPlan>,
@@ -115,7 +122,11 @@ impl Cooker {
             .use_import_cache
             .then(|| ImportCache::new(source.root()).ok())
             .flatten()
-            .map(ImportCache::best_effort);
+            .map(|cache| {
+                cache
+                    .best_effort()
+                    .with_optional_shared_ddc(policy.shared_ddc.clone())
+            });
         Ok(Self {
             contracts: None,
             target: export.map_or(super::ExportTarget::Host, |plan| plan.target),

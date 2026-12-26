@@ -20,7 +20,9 @@ use crate::delivery::assets::Payload;
 fn cook_cancels_while_publication_lock_is_held() {
     let project = tempfile::tempdir().unwrap();
     let root = SourceDirectory::open_root(project.path()).unwrap();
-    let state = root.ensure_dir(super::super::PROJECT_STATE).unwrap();
+    let state = root
+        .ensure_nested_dir(ProjectWorkspaceLayout::COOK_COMPONENTS)
+        .unwrap();
     let lock = state.lock_file(COOK_LOCK).unwrap();
     lock.lock().unwrap();
     let (release, released) = std::sync::mpsc::channel();
@@ -36,7 +38,11 @@ fn cook_cancels_while_publication_lock_is_held() {
     release.send(()).ok();
     waiter.join().unwrap();
     assert!(matches!(result, Err(DeliveryError::Interrupted)));
-    assert!(!project.path().join(".nara/packs").exists());
+    assert!(
+        !ProjectWorkspaceLayout::new(project.path())
+            .cook_packs_dir()
+            .exists()
+    );
 }
 
 fn key(value: u128) -> AssetProductRef {
@@ -144,7 +150,7 @@ fn desktop_boot_preloads_the_declared_products_and_their_dependencies() {
         (late, payload(NpakEntryKind::Raw, vec![], b"late")),
     ]);
     cook(&pack, &[], &[boot.source_id()], temp.path(), &mut || false).unwrap();
-    let path = temp.path().join(".nara").join(GAME_ARCHIVE);
+    let path = ProjectWorkspaceLayout::new(temp.path()).cook_archive();
     let source = open_scene_archive(&path).unwrap();
     let archive = NpakArchive::open(&path).unwrap();
     let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -514,7 +520,7 @@ fn web_input_uses_actual_stored_lengths_and_zstd_workspace() {
 fn cook_collects_only_packs_obsoleted_by_a_successful_publication() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
-    let state = root.join(".nara");
+    let state = ProjectWorkspaceLayout::new(root).cook_dir();
     let scenes = scene_ids();
     let (original, _) = cook(
         &two_scene_pack(b"original"),
@@ -562,7 +568,7 @@ fn cancellation_keeps_a_repaired_pack_referenced_by_the_active_manifest() {
     let scenes = scene_ids();
     let pack = two_scene_pack(b"original");
     let (published, _) = cook(&pack, &scenes, &[], project.path(), &mut || false).unwrap();
-    let state = project.path().join(".nara");
+    let state = ProjectWorkspaceLayout::new(project.path()).cook_dir();
     let repaired = state.join(published.manifest.boot().relative_url());
     fs::remove_file(&repaired).unwrap();
     let result = cook(&pack, &scenes, &[], project.path(), &mut || {
@@ -581,7 +587,7 @@ fn failed_segment_publish_removes_new_files_but_keeps_existing_files() {
     let scenes = scene_ids();
     let original = two_scene_pack(b"original");
     let (published, _) = cook(&original, &scenes, &[], project.path(), &mut || false).unwrap();
-    let state = project.path().join(".nara");
+    let state = ProjectWorkspaceLayout::new(project.path()).cook_dir();
     let existing = state.join(published.manifest.segments()[0].relative_url());
     fs::write(&existing, b"damaged").unwrap();
     let result = cook(
@@ -670,12 +676,13 @@ fn cook(
 fn untrusted_cook_rejects_links_at_packs_before_writing_any_pack() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
+    let layout = ProjectWorkspaceLayout::new(&project);
     let outside = root.path().join("outside");
-    fs::create_dir_all(project.join(".nara")).unwrap();
+    fs::create_dir_all(layout.cook_dir()).unwrap();
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("sentinel"), b"untouched").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, project.join(".nara/packs")).unwrap();
+    std::os::unix::fs::symlink(&outside, layout.cook_packs_dir()).unwrap();
     #[cfg(windows)]
     assert!(
         std::process::Command::new("cmd")
@@ -684,7 +691,7 @@ fn untrusted_cook_rejects_links_at_packs_before_writing_any_pack() {
                 "/C",
                 "mklink",
                 "/J",
-                r"project\.nara\packs",
+                r"project\.nara\derived\cook\packs",
                 "outside"
             ])
             .current_dir(root.path())
@@ -704,17 +711,17 @@ fn untrusted_cook_rejects_links_at_packs_before_writing_any_pack() {
     assert!(result.is_err());
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
     assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"untouched");
-    assert!(!project.join(".nara/game.npak").exists());
-    assert!(!project.join(".nara/assets.manifest").exists());
-    assert!(!project.join(".nara").join(PSO_MANIFEST).exists());
-    assert!(!project.join(".nara").join(PSO_MANIFEST_COOKED).exists());
+    assert!(!layout.cook_archive().exists());
+    assert!(!layout.cook_asset_manifest().exists());
+    assert!(!layout.cook_pso_manifest_json().exists());
+    assert!(!layout.cook_pso_manifest_cooked().exists());
 }
 
 #[test]
 fn cook_serializes_concurrent_publications() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
-    let workspace = root.join(".nara");
+    let workspace = ProjectWorkspaceLayout::new(root).cook_dir();
     let scenes = scene_ids();
     let start = std::sync::Barrier::new(2);
     std::thread::scope(|threads| {
@@ -744,7 +751,7 @@ fn cook_serializes_concurrent_publications() {
 #[test]
 fn failed_first_manifest_rename_leaves_no_desktop_archive() {
     let project = tempfile::tempdir().unwrap();
-    let state = project.path().join(".nara");
+    let state = ProjectWorkspaceLayout::new(project.path()).cook_dir();
     fs::create_dir_all(state.join(ASSET_BUILD_MANIFEST)).unwrap();
     let result = cook(
         &two_scene_pack(b"first scene"),
@@ -771,7 +778,7 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
     let old = two_scene_pack(b"first scene");
     cook(&old, &scene_ids(), &[], root, &mut || false).unwrap();
     let original_archive = open_project_archive(root).unwrap();
-    let state_path = root.join(".nara");
+    let state_path = ProjectWorkspaceLayout::new(root).cook_dir();
     let state = SourceDirectory::open_root(&state_path).unwrap();
     let lock = state.lock_file(COOK_LOCK).unwrap();
     lock.lock().unwrap();
@@ -1001,7 +1008,7 @@ fn cook_snapshot_shares_readers_and_excludes_writers() {
         })
     })
     .unwrap();
-    let state = SourceDirectory::open_root(&root.join(".nara")).unwrap();
+    let state = SourceDirectory::open_root(&ProjectWorkspaceLayout::new(root).cook_dir()).unwrap();
     let writer = state.lock_file(COOK_LOCK).unwrap();
     writer.try_lock().unwrap();
     stage_bytes(&state, b"pending", false)
@@ -1041,7 +1048,7 @@ fn web_files_follow_static_file_permissions_and_cook_stays_private() {
         fs::metadata(&report.manifest).unwrap().len() + packs.bytes
     );
     let (cooked, _) = cook(&pack, &scene_ids(), &[], project.path(), &mut || false).unwrap();
-    let state = project.path().join(".nara");
+    let state = ProjectWorkspaceLayout::new(project.path()).cook_dir();
     assert_eq!(mode(&state.join(ASSET_BUILD_MANIFEST)) & 0o077, 0);
     #[cfg(feature = "3d")]
     for (name, _) in pack.pso_files() {
@@ -1059,7 +1066,7 @@ fn rollback_preflight_validates_all_five_entries_before_mutating_targets() {
     let root = project.path();
     let old = two_scene_pack(b"first scene");
     cook(&old, &scene_ids(), &[], root, &mut || false).unwrap();
-    let state_path = root.join(".nara");
+    let state_path = ProjectWorkspaceLayout::new(root).cook_dir();
     let state = SourceDirectory::open_root(&state_path).unwrap();
     let lock = state.lock_file(COOK_LOCK).unwrap();
     lock.lock().unwrap();

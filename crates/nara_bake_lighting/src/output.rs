@@ -13,7 +13,7 @@ use nara_cook::{
     source::baked_scene_provenance,
 };
 use nara_core::{
-    AssetId,
+    AssetId, ProjectWorkspaceLayout,
     vfs::{wait_for_lock, write_atomic},
 };
 
@@ -25,15 +25,16 @@ use transaction::{Bundle, optional};
 const MAX_SIDECAR_BYTES: u64 = 1024 * 1024;
 
 pub(super) fn lock(project: &Path, stop: impl Fn() -> bool) -> Result<File, BakeError> {
-    let state_path = project.join(".nara");
-    let lock_path = state_path.join("bake-lighting.lock");
+    let layout = ProjectWorkspaceLayout::new(project);
+    let locks_path = layout.locks_dir();
+    let lock_path = layout.bake_lighting_lock();
     let root = SourceDirectory::open_root(project)
         .map_err(io_at(project, "open the project directory"))?;
-    let state = root
-        .ensure_durable_dir(".nara")
-        .map_err(io_at(&state_path, "open the project state directory"))?;
-    let lock = state
-        .lock_file("bake-lighting.lock")
+    let locks = root
+        .ensure_durable_nested_dir(ProjectWorkspaceLayout::LOCKS_COMPONENTS)
+        .map_err(io_at(&locks_path, "open the project lock directory"))?;
+    let lock = locks
+        .lock_file(ProjectWorkspaceLayout::BAKE_LIGHTING_LOCK_FILE)
         .map_err(io_at(&lock_path, "open the bake lock"))?;
     if !wait_for_lock(|| lock.try_lock(), &stop)
         .map_err(io_at(&lock_path, "acquire the bake lock"))?
@@ -436,5 +437,16 @@ mod tests {
         assert_eq!(mode(&bundle), mode(&reference));
         assert_eq!(mode(&root.path().join("baked-lighting")), mode(&reference));
         assert_eq!(mode(&root.path().join(".nara")), mode(&reference) & 0o700);
+    }
+
+    #[test]
+    fn bake_lock_lives_in_canonical_run_locks_tier() {
+        let root = tempfile::tempdir().unwrap();
+        let _guard = lock(root.path(), || false).unwrap();
+        assert!(
+            ProjectWorkspaceLayout::new(root.path())
+                .bake_lighting_lock()
+                .is_file()
+        );
     }
 }

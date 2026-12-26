@@ -18,7 +18,7 @@ use nara_asset::{
     source::{SourceDirectory, StagedSourceFile},
 };
 use nara_core::{
-    AssetId,
+    AssetId, ProjectWorkspaceLayout,
     fs::journal::{
         JournalSpec, JournaledDirCommit, hash_file as hash, optional_not_found as optional,
     },
@@ -385,14 +385,14 @@ pub(super) fn cook(
     stop: &mut impl FnMut() -> bool,
 ) -> Result<(PublishedPacks, u64), DeliveryError> {
     let project = SourceDirectory::open_root(project)?;
-    let state = project.ensure_dir(super::PROJECT_STATE)?;
+    let state = project.ensure_nested_dir(ProjectWorkspaceLayout::COOK_COMPONENTS)?;
     let lock = state.lock_file(COOK_LOCK)?;
     if !wait_for_lock(|| lock.try_lock(), &mut *stop)? {
         return Err(DeliveryError::Interrupted);
     }
     check_stop(stop)?;
     recover(&state)?;
-    let mut directory = state.ensure_dir("packs")?;
+    let mut directory = state.ensure_dir(ProjectWorkspaceLayout::PACKS_DIR)?;
     let mut archive = state.stage_file(false)?;
     let bytes = write_archive(
         pack,
@@ -523,8 +523,8 @@ fn prune_packs(directory: &mut SourceDirectory, manifest: &AssetBuildManifest) {
     let _ = directory.sync_entries();
 }
 
-const COOK_LOCK: &str = "cook.lock";
-const PENDING_COOK: &str = "cook-pending";
+const COOK_LOCK: &str = ProjectWorkspaceLayout::COOK_LOCK_FILE;
+const PENDING_COOK: &str = ProjectWorkspaceLayout::COOK_PENDING_FILE;
 const JOURNAL_MAGIC: &[u8; 4] = b"NCP1";
 const ROLLBACK_FILES: [(&str, &str); 5] = [
     (GAME_ARCHIVE, "cook-rollback.npak"),
@@ -578,7 +578,8 @@ pub(super) fn read_snapshot<T>(
     mut stop: impl FnMut() -> bool,
     read: impl FnOnce(&SourceDirectory) -> io::Result<T>,
 ) -> io::Result<T> {
-    let state = SourceDirectory::open_root(project)?.open_dir(super::PROJECT_STATE)?;
+    let state = SourceDirectory::open_root(project)?
+        .open_nested_dir(ProjectWorkspaceLayout::COOK_COMPONENTS)?;
     let lock = state.open_file(COOK_LOCK)?;
     if !wait_for_lock(|| lock.try_lock_shared(), &mut stop)? || stop() {
         return Err(io::ErrorKind::Interrupted.into());

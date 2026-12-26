@@ -118,7 +118,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
         &["lite", "runtime", "schema"],
     );
     let mobile_catalog = marker_catalog(61);
-    fs::create_dir(project.join(PROJECT_STATE)).unwrap();
+    fs::create_dir_all(ProjectWorkspaceLayout::new(project).schema_dir()).unwrap();
     fs::write(
         project.join(mobile_cache),
         mobile_catalog.to_json_string().unwrap(),
@@ -146,7 +146,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
                 project,
                 &plan.profile.features,
                 target,
-                trust.into(),
+                &trust.into(),
                 &mut || false,
                 &mut emit
             )
@@ -245,7 +245,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
             project,
             profile.web_features.as_ref().unwrap(),
             ExportTarget::Web,
-            ProjectTrust::Untrusted.into(),
+            &ProjectTrust::Untrusted.into(),
             &mut || false,
             &mut |_| {}
         )

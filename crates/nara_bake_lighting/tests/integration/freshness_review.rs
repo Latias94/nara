@@ -79,9 +79,10 @@ fn deliver(baked_entry: bool, rebake: bool) {
     select(root, entry, "");
     let spawn = add_respawn(root);
     if baked_entry && !rebake {
-        let archive = fs::read(root.join(".nara/game.npak")).unwrap();
+        let archive_path = nara_core::ProjectWorkspaceLayout::new(root).cook_archive();
+        let archive = fs::read(&archive_path).unwrap();
         assert_stale(root, baked, SOURCE);
-        assert_eq!(fs::read(root.join(".nara/game.npak")).unwrap(), archive);
+        assert_eq!(fs::read(&archive_path).unwrap(), archive);
         return;
     }
     if rebake {
@@ -96,7 +97,8 @@ fn deliver(baked_entry: bool, rebake: bool) {
         delivered.delivery_scenes[0].freshness,
         SceneFreshness::Fresh
     );
-    let archive = NpakArchive::open(root.join(".nara/game.npak")).unwrap();
+    let archive =
+        NpakArchive::open(nara_core::ProjectWorkspaceLayout::new(root).cook_archive()).unwrap();
     let payload = archive
         .read_product_kind(
             AssetProductRef::primary(entry.parse().unwrap()),
@@ -478,11 +480,9 @@ fn check_baked_schema_upgrade(pin_at_bake: Option<bool>) {
     let used_v1 = schema(&used, "SpawnMarker", 1);
     let write_catalog = |used: ComponentSchema, unused: ComponentSchema| {
         let catalog = ComponentSchemaCatalog::from_components(vec![used, unused]).unwrap();
-        fs::write(
-            root.join(SCHEMA_CACHE_PATH),
-            catalog.to_json_string().unwrap(),
-        )
-        .unwrap();
+        let cache_path = root.join(SCHEMA_CACHE_PATH);
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        fs::write(cache_path, catalog.to_json_string().unwrap()).unwrap();
     };
     write_catalog(used_v1.clone(), schema(&unused, "UnusedMarker", 1));
     let mut schemas = builtin_component_schemas().unwrap();
