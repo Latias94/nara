@@ -74,6 +74,12 @@ impl Cooker {
         self.catalog_fingerprint
     }
 
+    pub(super) fn external_importer_fingerprints(
+        &self,
+    ) -> BTreeMap<String, crate::external_importer::ExternalImporterFingerprint> {
+        self.tools.fingerprints.clone()
+    }
+
     pub(super) fn cache_stats(&self) -> nara_asset::cook::ImportCacheStats {
         self.cache
             .as_ref()
@@ -162,7 +168,7 @@ impl Cooker {
             contracts: index.contracts.clone(),
             target: super::ExportTarget::Host,
             limits: CookPackLimits::default(),
-            tools: Default::default(),
+            tools: index.tools.clone(),
             source: index.directory().clone(),
             database: index.scan_report().database.clone(),
             automatic_assets: Vec::new(),

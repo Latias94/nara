@@ -406,14 +406,13 @@ impl ProductLinks {
             }
             let valid_channels = match check.role {
                 TileSurfaceMapRole::Normal => !matches!(format, ImageFormat::Bc4),
-                TileSurfaceMapRole::SpecularRoughness => !matches!(
+                TileSurfaceMapRole::SpecularRoughness | TileSurfaceMapRole::Mask => !matches!(
                     format,
                     ImageFormat::Bc4
                         | ImageFormat::Bc5
                         | ImageFormat::Etc2Rgb8Unorm
                         | ImageFormat::Etc2Rgb8UnormSrgb
                 ),
-                TileSurfaceMapRole::Mask => !matches!(format, ImageFormat::Bc4 | ImageFormat::Bc5),
             };
             if !valid_channels {
                 return Err(cooker.asset(check.owner.source_id())?.error(format!(

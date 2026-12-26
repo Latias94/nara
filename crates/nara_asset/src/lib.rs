@@ -20,8 +20,8 @@ pub use nara_asset_formats::authoring::importer::project_dependencies::Dependenc
 #[cfg(feature = "authoring")]
 pub use nara_asset_formats::authoring::{
     AssetImporter, AssetMeta, AssetMetaError, AssetRecord, ImportContext, ImportError,
-    ImportedBundle, ImportedProduct, ImporterRegistry, authoring_refs, import_settings_serde,
-    parse_authoring_ron,
+    ImportedBundle, ImportedProduct, ImporterRegistry, MAX_META_BYTES, authoring_refs,
+    import_settings_serde, parse_authoring_ron,
 };
 #[cfg(all(feature = "authoring", not(any(unix, windows))))]
 pub use nara_asset_formats::authoring::{AssetReferenceResolver, ProjectAssetDatabase};

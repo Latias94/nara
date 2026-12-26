@@ -36,6 +36,14 @@ const MAX_EXR_HEADER_SCAN_BYTES: usize = 512 * 1024;
 #[cfg(feature = "hdr-import")]
 const MAX_EXR_PARTS: usize = 64;
 #[cfg(feature = "hdr-import")]
+const MAX_EXR_CHANNELS: usize = 64;
+#[cfg(feature = "hdr-import")]
+const MAX_EXR_BYTES_PER_PIXEL: usize = 256;
+#[cfg(feature = "hdr-import")]
+const MAX_EXR_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(feature = "hdr-import")]
+const MAX_EXR_CHUNKS: u64 = 65_536;
+#[cfg(feature = "hdr-import")]
 const NEGATIVE_EPSILON: f32 = -1e-4;
 #[cfg(feature = "hdr-import")]
 const ALPHA_UPPER_EPSILON: f32 = 1.0 + 1e-4;
@@ -307,8 +315,227 @@ fn parse_exr_box2i(bytes: &[u8]) -> Result<([i32; 4], ImageExtent), HdrDecodeErr
     Ok(([x_min, y_min, x_max, y_max], extent))
 }
 
-/// Pre-validates OpenEXR headers (`displayWindow`, `dataWindow`, deep flags, part count, and
-/// offset arithmetic) BEFORE invoking `OpenExrDecoder`, blocking oversized data windows and OOM.
+#[cfg(feature = "hdr-import")]
+#[derive(Clone, Copy)]
+struct ExrTileDesc {
+    x_size: u32,
+    y_size: u32,
+    level_mode: u8,
+    round_up: bool,
+}
+
+#[cfg(feature = "hdr-import")]
+fn parse_exr_channels(payload: &[u8]) -> Result<(usize, usize), HdrDecodeError> {
+    let mut pos = 0usize;
+    let mut channel_count = 0usize;
+    let mut bytes_per_pixel = 0usize;
+    loop {
+        if pos >= payload.len() {
+            return Err(HdrDecodeError::InvalidHeader(
+                "unterminated OpenEXR chlist attribute",
+            ));
+        }
+        if payload[pos] == 0 {
+            pos += 1;
+            break;
+        }
+        let rel =
+            payload[pos..]
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or(HdrDecodeError::InvalidHeader(
+                    "unterminated OpenEXR channel name",
+                ))?;
+        if rel == 0 {
+            return Err(HdrDecodeError::InvalidHeader("empty OpenEXR channel name"));
+        }
+        pos += rel + 1;
+        if pos + 16 > payload.len() {
+            return Err(HdrDecodeError::InvalidHeader(
+                "truncated OpenEXR channel descriptor",
+            ));
+        }
+        let pixel_type = i32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap());
+        let sample_bytes = match pixel_type {
+            0 | 2 => 4usize, // UINT or FLOAT
+            1 => 2usize,     // HALF
+            _ => {
+                return Err(HdrDecodeError::InvalidHeader(
+                    "invalid OpenEXR channel pixel type",
+                ));
+            }
+        };
+        let x_sampling = i32::from_le_bytes(payload[pos + 8..pos + 12].try_into().unwrap());
+        let y_sampling = i32::from_le_bytes(payload[pos + 12..pos + 16].try_into().unwrap());
+        if x_sampling <= 0 || y_sampling <= 0 {
+            return Err(HdrDecodeError::InvalidHeader(
+                "OpenEXR channel sampling must be positive",
+            ));
+        }
+        pos += 16;
+        channel_count += 1;
+        if channel_count > MAX_EXR_CHANNELS {
+            return Err(HdrDecodeError::UnsupportedExr(
+                "OpenEXR exceeds maximum supported channel count",
+            ));
+        }
+        bytes_per_pixel =
+            bytes_per_pixel
+                .checked_add(sample_bytes)
+                .ok_or(HdrDecodeError::UnsupportedExr(
+                    "OpenEXR channel byte stride overflow",
+                ))?;
+        if bytes_per_pixel > MAX_EXR_BYTES_PER_PIXEL {
+            return Err(HdrDecodeError::UnsupportedExr(
+                "OpenEXR exceeds maximum supported bytes per pixel",
+            ));
+        }
+    }
+    if pos != payload.len() || channel_count == 0 {
+        return Err(HdrDecodeError::InvalidHeader(
+            "invalid OpenEXR chlist attribute",
+        ));
+    }
+    Ok((channel_count, bytes_per_pixel))
+}
+
+#[cfg(feature = "hdr-import")]
+fn parse_exr_compression_lines(payload: &[u8]) -> Result<u32, HdrDecodeError> {
+    if payload.len() != 1 {
+        return Err(HdrDecodeError::InvalidHeader(
+            "OpenEXR compression attribute must be 1 byte",
+        ));
+    }
+    match payload[0] {
+        0..=2 => Ok(1),      // NO_COMPRESSION, RLE, ZIPS
+        3 | 5 => Ok(16),     // ZIP16, PXR24
+        4 | 6..=8 => Ok(32), // PIZ, B44, B44A, DWAA
+        9 => Ok(256),        // DWAB
+        _ => Err(HdrDecodeError::UnsupportedExr(
+            "unsupported OpenEXR compression method",
+        )),
+    }
+}
+
+#[cfg(feature = "hdr-import")]
+fn parse_exr_tiledesc(payload: &[u8]) -> Result<ExrTileDesc, HdrDecodeError> {
+    if payload.len() != 9 {
+        return Err(HdrDecodeError::InvalidHeader(
+            "OpenEXR tiledesc attribute must be 9 bytes",
+        ));
+    }
+    let x_size = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    let y_size = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    if x_size == 0 || y_size == 0 {
+        return Err(HdrDecodeError::InvalidHeader(
+            "OpenEXR tile dimensions must be non-zero",
+        ));
+    }
+    let mode = payload[8];
+    let level_mode = mode & 0x0F;
+    let rounding_mode = (mode >> 4) & 0x0F;
+    if level_mode > 2 || rounding_mode > 1 {
+        return Err(HdrDecodeError::InvalidHeader(
+            "invalid OpenEXR tiledesc level or rounding mode",
+        ));
+    }
+    Ok(ExrTileDesc {
+        x_size,
+        y_size,
+        level_mode,
+        round_up: rounding_mode == 1,
+    })
+}
+
+#[cfg(feature = "hdr-import")]
+fn exr_num_levels(size: u32, round_up: bool) -> u32 {
+    if size <= 1 {
+        return 1;
+    }
+    if round_up {
+        (32 - (size - 1).leading_zeros()) + 1
+    } else {
+        32 - size.leading_zeros()
+    }
+}
+
+#[cfg(feature = "hdr-import")]
+fn exr_level_size(size: u32, level: u32, round_up: bool) -> u32 {
+    if level == 0 {
+        return size;
+    }
+    let shift = level.min(31);
+    let shifted = if round_up {
+        let mask = (1u64 << shift) - 1;
+        ((u64::from(size) + mask) >> shift) as u32
+    } else {
+        size >> shift
+    };
+    shifted.max(1)
+}
+
+#[cfg(feature = "hdr-import")]
+fn exr_tiled_chunk_count(
+    extent: ImageExtent,
+    tile: ExrTileDesc,
+    max_chunks: u64,
+) -> Result<u64, HdrDecodeError> {
+    let tiles_for = |w: u32, h: u32| -> Option<u64> {
+        let tx = u64::from(w).div_ceil(u64::from(tile.x_size));
+        let ty = u64::from(h).div_ceil(u64::from(tile.y_size));
+        tx.checked_mul(ty)
+    };
+    let mut total = 0u64;
+    let mut add_level = |w: u32, h: u32| -> Result<(), HdrDecodeError> {
+        let count = tiles_for(w, h).ok_or(HdrDecodeError::UnsupportedExr(
+            "OpenEXR tile chunk count exceeds limit",
+        ))?;
+        total = total
+            .checked_add(count)
+            .ok_or(HdrDecodeError::UnsupportedExr(
+                "OpenEXR tile chunk count exceeds limit",
+            ))?;
+        if total > max_chunks {
+            return Err(HdrDecodeError::UnsupportedExr(
+                "OpenEXR tile chunk count exceeds limit",
+            ));
+        }
+        Ok(())
+    };
+    match tile.level_mode {
+        0 => add_level(extent.width, extent.height)?,
+        1 => {
+            let levels = exr_num_levels(extent.width.max(extent.height), tile.round_up);
+            for level in 0..levels {
+                add_level(
+                    exr_level_size(extent.width, level, tile.round_up),
+                    exr_level_size(extent.height, level, tile.round_up),
+                )?;
+            }
+        }
+        2 => {
+            let levels_x = exr_num_levels(extent.width, tile.round_up);
+            let levels_y = exr_num_levels(extent.height, tile.round_up);
+            for ly in 0..levels_y {
+                let lh = exr_level_size(extent.height, ly, tile.round_up);
+                for lx in 0..levels_x {
+                    let lw = exr_level_size(extent.width, lx, tile.round_up);
+                    add_level(lw, lh)?;
+                }
+            }
+        }
+        _ => {
+            return Err(HdrDecodeError::InvalidHeader(
+                "invalid OpenEXR tiledesc level mode",
+            ));
+        }
+    }
+    Ok(total)
+}
+
+/// Pre-validates OpenEXR headers (`displayWindow`, `dataWindow`, `channels`, `compression`,
+/// `tiles`, deep flags, part count, chunk budgets, and offset arithmetic) BEFORE invoking
+/// `OpenExrDecoder`, blocking oversized windows, channel/stride bombs, and chunk-table OOM.
 #[cfg(feature = "hdr-import")]
 fn prevalidate_exr_header(bytes: &[u8]) -> Result<ImageExtent, HdrDecodeError> {
     if bytes.len() < 8 || &bytes[..4] != EXR_MAGIC {
@@ -323,11 +550,13 @@ fn prevalidate_exr_header(bytes: &[u8]) -> Result<ImageExtent, HdrDecodeError> {
             "deep OpenEXR data is not supported",
         ));
     }
+    let single_part_tiled = (version & 0x200) != 0;
     let multi_part = (version & 0x1000) != 0;
     let scan_end = bytes.len().min(MAX_EXR_HEADER_SCAN_BYTES);
     let slice = &bytes[..scan_end];
     let mut pos = 8usize;
     let mut parts = 0usize;
+    let mut total_chunks = 0u64;
     let mut first_display: Option<ImageExtent> = None;
 
     let read_cstr =
@@ -355,6 +584,11 @@ fn prevalidate_exr_header(bytes: &[u8]) -> Result<ImageExtent, HdrDecodeError> {
         }
         let mut display_box: Option<([i32; 4], ImageExtent)> = None;
         let mut data_box: Option<([i32; 4], ImageExtent)> = None;
+        let mut channels_info: Option<(usize, usize)> = None;
+        let mut compression_lines: Option<u32> = None;
+        let mut tile_desc: Option<ExrTileDesc> = None;
+        let mut part_is_tiled = !multi_part && single_part_tiled;
+        let mut declared_chunk_count: Option<u64> = None;
         loop {
             if pos >= slice.len() {
                 return Err(HdrDecodeError::InvalidHeader(
@@ -387,24 +621,101 @@ fn prevalidate_exr_header(bytes: &[u8]) -> Result<ImageExtent, HdrDecodeError> {
                 display_box = Some(parse_exr_box2i(payload)?);
             } else if name == b"dataWindow" && attr_type == b"box2i" {
                 data_box = Some(parse_exr_box2i(payload)?);
-            } else if name == b"type" && payload.starts_with(b"deep") {
-                return Err(HdrDecodeError::UnsupportedExr(
-                    "deep OpenEXR layers are not supported",
-                ));
+            } else if name == b"channels" && attr_type == b"chlist" {
+                channels_info = Some(parse_exr_channels(payload)?);
+            } else if name == b"compression" && attr_type == b"compression" {
+                compression_lines = Some(parse_exr_compression_lines(payload)?);
+            } else if name == b"tiles" && attr_type == b"tiledesc" {
+                tile_desc = Some(parse_exr_tiledesc(payload)?);
+                part_is_tiled = true;
+            } else if name == b"chunkCount" && attr_type == b"int" {
+                if payload.len() != 4 {
+                    return Err(HdrDecodeError::InvalidHeader(
+                        "OpenEXR chunkCount attribute must be 4 bytes",
+                    ));
+                }
+                let raw_chunks = i32::from_le_bytes(payload[0..4].try_into().unwrap());
+                let chunks = u64::try_from(raw_chunks).map_err(|_| {
+                    HdrDecodeError::InvalidHeader("negative OpenEXR chunkCount attribute")
+                })?;
+                if chunks > MAX_EXR_CHUNKS {
+                    return Err(HdrDecodeError::UnsupportedExr(
+                        "OpenEXR chunk count exceeds limit",
+                    ));
+                }
+                declared_chunk_count = Some(chunks);
+            } else if name == b"type" {
+                if payload.starts_with(b"deep") {
+                    return Err(HdrDecodeError::UnsupportedExr(
+                        "deep OpenEXR layers are not supported",
+                    ));
+                }
+                if payload == b"tiledimage" {
+                    part_is_tiled = true;
+                }
             }
         }
         let (display_coords, display_extent) = display_box.ok_or(HdrDecodeError::InvalidHeader(
             "OpenEXR header missing displayWindow",
         ))?;
-        let (data_coords, _data_extent) = data_box.ok_or(HdrDecodeError::InvalidHeader(
+        let (data_coords, data_extent) = data_box.ok_or(HdrDecodeError::InvalidHeader(
             "OpenEXR header missing dataWindow",
         ))?;
         // Ensure data-to-display offset subtraction cannot overflow i32 inside the EXR crate.
         if data_coords[0].checked_sub(display_coords[0]).is_none()
             || data_coords[1].checked_sub(display_coords[1]).is_none()
+            || data_coords[2].checked_sub(display_coords[0]).is_none()
+            || data_coords[3].checked_sub(display_coords[1]).is_none()
         {
             return Err(HdrDecodeError::InvalidHeader(
                 "OpenEXR window coordinate offset overflows i32",
+            ));
+        }
+        let (_channel_count, bytes_per_pixel) = channels_info.ok_or(
+            HdrDecodeError::InvalidHeader("OpenEXR header missing channels"),
+        )?;
+        let lines_per_chunk = compression_lines.ok_or(HdrDecodeError::InvalidHeader(
+            "OpenEXR header missing compression",
+        ))?;
+        if part_is_tiled && tile_desc.is_none() {
+            return Err(HdrDecodeError::InvalidHeader(
+                "tiled OpenEXR header missing tiles attribute",
+            ));
+        }
+        let (chunk_bytes, computed_chunks) = if let Some(tile) = tile_desc {
+            let chunk_bytes = u64::from(tile.x_size)
+                .checked_mul(u64::from(tile.y_size))
+                .and_then(|px| px.checked_mul(bytes_per_pixel as u64))
+                .ok_or(HdrDecodeError::UnsupportedExr(
+                    "OpenEXR single-chunk size exceeds limit",
+                ))?;
+            let chunks = exr_tiled_chunk_count(data_extent, tile, MAX_EXR_CHUNKS)?;
+            (chunk_bytes, chunks)
+        } else {
+            let chunk_bytes = u64::from(data_extent.width)
+                .checked_mul(u64::from(lines_per_chunk))
+                .and_then(|px| px.checked_mul(bytes_per_pixel as u64))
+                .ok_or(HdrDecodeError::UnsupportedExr(
+                    "OpenEXR single-chunk size exceeds limit",
+                ))?;
+            let chunks = u64::from(data_extent.height).div_ceil(u64::from(lines_per_chunk));
+            (chunk_bytes, chunks)
+        };
+        if chunk_bytes > MAX_EXR_CHUNK_BYTES {
+            return Err(HdrDecodeError::UnsupportedExr(
+                "OpenEXR single-chunk size exceeds limit",
+            ));
+        }
+        let part_chunks = declared_chunk_count.map_or(computed_chunks, |c| c.max(computed_chunks));
+        total_chunks =
+            total_chunks
+                .checked_add(part_chunks)
+                .ok_or(HdrDecodeError::UnsupportedExr(
+                    "OpenEXR chunk count exceeds limit",
+                ))?;
+        if total_chunks > MAX_EXR_CHUNKS {
+            return Err(HdrDecodeError::UnsupportedExr(
+                "OpenEXR chunk count exceeds limit",
             ));
         }
         if first_display.is_none() {

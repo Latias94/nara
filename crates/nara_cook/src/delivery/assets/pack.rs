@@ -289,6 +289,7 @@ impl Cooker {
         let mut materials = Vec::new();
         // Keep only the kind for cross-product checks after scheduling dependency edges.
         let mut inspected = BTreeMap::new();
+        let mut skipped_external_sources = BTreeSet::new();
         let mut product_graph: BTreeMap<AssetProductRef, Vec<AssetProductRef>> = BTreeMap::new();
         let mut links = ProductLinks::default();
         for &id in scenes {
@@ -319,6 +320,11 @@ impl Cooker {
                         if !reference.is_primary() {
                             return Err(self.missing_product(reference, owner));
                         }
+                        return Ok(());
+                    }
+                    if metadata_only && self.inspect_external_tool(source)? {
+                        budget.reserve_bytes(source, AssetProductRef::primary(id), 0)?;
+                        skipped_external_sources.insert(id);
                         return Ok(());
                     }
                     if source.meta.importer() == BAKED_SCENE_IMPORTER {
@@ -379,6 +385,13 @@ impl Cooker {
                             )
                         {
                             let mut hard = product.dependencies;
+                            #[cfg(feature = "3d")]
+                            if product.kind == NpakEntryKind::PoseDatabase
+                                && let Ok(parsed) =
+                                    nara_animation::PoseDatabaseAsset::from_cooked(&product.bytes)
+                            {
+                                hard.extend_from_slice(parsed.hot_clips());
+                            }
                             let mut deferred = Vec::new();
                             normalize_product_dependencies(
                                 source,
@@ -437,7 +450,10 @@ impl Cooker {
                     self.cache_hits += usize::from(hit);
                     self.cache_misses += usize::from(!hit);
                 }
-                if !pack.contains_key(&reference) && !inspected.contains_key(&reference) {
+                if !pack.contains_key(&reference)
+                    && !inspected.contains_key(&reference)
+                    && !skipped_external_sources.contains(&id)
+                {
                     return Err(self.missing_product(reference, owner));
                 }
                 Ok(())
@@ -1042,6 +1058,121 @@ mod tests {
                 .iter()
                 .any(|d| d.message.contains(&missing_hot.to_string())),
             "expected missing hot clip dependency diagnostic, got {missing_diags:?}"
+        );
+    }
+
+    #[cfg(feature = "baozi-importer")]
+    #[test]
+    fn metadata_only_extracts_pose_database_embedded_hot_clips() {
+        use nara_asset::{AssetMeta, ImportContext, ImportedBundle, ImporterRegistry};
+
+        let project = tempfile::tempdir().unwrap();
+        let assets = project.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let db_id: AssetId = "0193f300-657f-7000-8000-000000000211".parse().unwrap();
+        let hot_id: AssetId = "0193f300-657f-7000-8000-000000000212".parse().unwrap();
+        let missing_hot: AssetId = "0193f300-657f-7000-8000-000000000213".parse().unwrap();
+
+        for (name, id, importer) in [
+            ("db.bin", db_id, "fixture.db"),
+            ("hot.bin", hot_id, "fixture.hot"),
+        ] {
+            fs::write(assets.join(name), b"x").unwrap();
+            fs::write(
+                assets.join(format!("{name}.meta")),
+                format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+            )
+            .unwrap();
+        }
+        fs::write(
+            project.path().join("nara.toml"),
+            "[project]\nname='PoseDbEmbedded'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+
+        let glb =
+            include_bytes!("../../../tests/fixtures/baozi_extended/RiggedSimple/RiggedSimple.glb");
+        let baozi_meta = AssetMeta::from_ron(format!(
+            r#"AssetMeta(id: "{db_id}", importer: "nara.baozi", settings: ())"#
+        ))
+        .unwrap();
+        let baozi_path = AssetSourcePath::new("assets/rigged.glb").unwrap();
+        let baozi_ctx = ImportContext::new(&baozi_meta, "test").with_source_path(&baozi_path);
+        let cooked_pose = nara_import_baozi::cook_pose_database(glb, &baozi_ctx, None).unwrap();
+        let base_db =
+            nara_animation::PoseDatabaseAsset::from_cooked(&cooked_pose.database_product.bytes)
+                .unwrap();
+
+        let make_importers = |hot_target: AssetId| {
+            let npdb_bytes = base_db
+                .clone()
+                .with_hot_clips(vec![AssetProductRef::primary(hot_target)])
+                .unwrap()
+                .encode_cooked()
+                .unwrap();
+            let mut importers = ImporterRegistry::new();
+            importers
+                .register_path_independent_adapter("fixture.db", "v1", move |_, ctx| {
+                    // Empty product.dependencies: hot clip ref exists ONLY inside embedded NPDB!
+                    Ok(ImportedBundle::primary_only(
+                        ctx.source_id(),
+                        NpakEntryKind::PoseDatabase,
+                        npdb_bytes.clone(),
+                        Vec::new(),
+                    ))
+                })
+                .unwrap();
+            importers
+                .register_path_independent_adapter("fixture.hot", "v1", |_, ctx| {
+                    Ok(ImportedBundle::primary_only(
+                        ctx.source_id(),
+                        NpakEntryKind::SkeletalClip,
+                        b"not-checked-in-metadata-only".to_vec(),
+                        Vec::new(),
+                    ))
+                })
+                .unwrap();
+            importers
+        };
+
+        let session = AuthoringSession::open(project.path()).unwrap();
+        let mut cooker = Cooker::open(
+            &session,
+            None,
+            ProjectTrust::Untrusted.into(),
+            ComponentSchemaCatalog::default(),
+        )
+        .unwrap();
+        cooker.cache = None;
+        cooker.importers = std::sync::Arc::new(make_importers(hot_id));
+        let mut ok_diags = Vec::new();
+        cooker
+            .inspect_products(
+                &[],
+                &[db_id],
+                &mut ok_diags,
+                InspectionMode::MetadataOnly,
+                &mut || false,
+            )
+            .unwrap();
+        assert!(ok_diags.is_empty(), "{ok_diags:?}");
+
+        cooker.importers = std::sync::Arc::new(make_importers(missing_hot));
+        let mut missing_diags = Vec::new();
+        cooker
+            .inspect_products(
+                &[],
+                &[db_id],
+                &mut missing_diags,
+                InspectionMode::MetadataOnly,
+                &mut || false,
+            )
+            .unwrap();
+        assert!(
+            missing_diags
+                .iter()
+                .any(|d| d.message.contains(&missing_hot.to_string())),
+            "MetadataOnly must traverse embedded NPDB hot_clips, got {missing_diags:?}"
         );
     }
 

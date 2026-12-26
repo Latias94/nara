@@ -4,14 +4,18 @@ use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
 };
 use nara_cook::{
-    delivery::{DeliveryError, cook_project},
+    check::{CheckOptions, apply_safe_fixes, check_project, check_project_interruptible},
+    delivery::{
+        DeliveryError, cook_project, verify_bake_archive, verify_delivery_archive_interruptible,
+    },
     external_importer::{ExternalImporterBridge, ExternalToolError},
     process::ToolWaitError,
-    source::{Inspection, InspectionMode},
+    source::{Cancelled, Inspection, InspectionMode, inspection_catalog_with_cache},
 };
 use nara_dev_protocol::external_tool::*;
 use nara_project::workflow::{
     AuthoringSession, ProjectTrust, diagnostics::Diagnostic, external_importers,
+    inspect::inspect_asset,
 };
 use std::{fs, path::Path, process::Command};
 
@@ -344,6 +348,18 @@ fn executable_link_traversal_is_rejected_before_registration() {
     assert!(
         matches!(err, ExternalToolError::Invalid(ref msg) if msg.contains("link")),
         "expected link rejection for parent-traversed link, got {err:?}"
+    );
+
+    // Also test absolute path traversing a directory link/junction.
+    spec.executable = root
+        .join("linked_bin")
+        .join(format!("helper{}", std::env::consts::EXE_SUFFIX));
+    let err = ExternalImporterBridge::new(root, &spec, ProjectTrust::Trusted)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, ExternalToolError::Invalid(ref msg) if msg.contains("link")),
+        "expected link rejection for absolute linked path, got {err:?}"
     );
 
     // On Unix (or Windows with Developer Mode), also verify final file symlink rejection.
@@ -874,6 +890,316 @@ fn companion_escape_rejected_and_mid_run_mutation_prevents_nic1_caching() {
     assert!(has_nic1_entries(root));
     let warm = cook_project(root, ProjectTrust::Trusted, || false, |_| {}).unwrap();
     assert_eq!((warm.cache_hits, warm.cache_misses), (1, 0));
+}
+
+#[test]
+fn check_safe_fixes_inspect_asset_and_trusted_metadata_only_never_spawn_external_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut spec = project(root);
+    compile(root, &spec);
+
+    // Add a regular raw asset alongside the external-importer asset.
+    fs::write(root.join("assets/readme.txt"), b"hello").unwrap();
+    fs::write(
+        root.join("assets/readme.txt.meta"),
+        format!(r#"AssetMeta(id:"{ID_RAW}",importer:"nara.raw",settings:())"#),
+    )
+    .unwrap();
+
+    // 1. `check_project`, `check_project_interruptible`, `apply_safe_fixes`, and `inspect_asset`
+    //    must all succeed cleanly in metadata-only mode without spawning external tools.
+    let _ = check_project(root).unwrap();
+    let _ = check_project_interruptible(root, CheckOptions::default(), &mut || false).unwrap();
+    let fix_report = apply_safe_fixes(root, true, &mut |_| Ok(()), &mut || false).unwrap();
+    assert!(fix_report.dry_run);
+    let raw_report = inspect_asset(root, "assets/readme.txt").unwrap();
+    assert_eq!(raw_report.importer, "nara.raw");
+    let ext_report = inspect_asset(root, "assets/story.dialogue").unwrap();
+    assert_eq!(ext_report.importer, "studio.dialogue");
+    assert!(
+        !root.join("calls").exists(),
+        "metadata-only check/fix/inspect must never execute external tools"
+    );
+
+    // 2. Even on a `Trusted` `AuthoringSession`, `InspectionMode::MetadataOnly` with a full
+    //    Schema catalog must NEVER execute external tools!
+    let catalog = inspection_catalog_with_cache(None).unwrap();
+    let trusted_session = AuthoringSession::open_with_trust(root, ProjectTrust::Trusted).unwrap();
+    let trusted_index = trusted_session.inspect().unwrap();
+    let report = trusted_index
+        .inspect_dependencies(
+            trusted_session.manifest().delivery.as_ref(),
+            &[],
+            Some(&catalog),
+            InspectionMode::MetadataOnly,
+            &mut || false,
+        )
+        .unwrap();
+    assert!(
+        report.diagnostics.is_empty(),
+        "trusted MetadataOnly inspection failed: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        !root.join("calls").exists(),
+        "Trusted InspectionMode::MetadataOnly must NEVER spawn external tools"
+    );
+
+    // 3. In `InspectionMode::Validate`, `tools` cancellation is threaded through `Inspection`.
+    spec.args[1] = "hang".into();
+    manifest(root, &spec);
+    let hang_session = AuthoringSession::open_with_trust(root, ProjectTrust::Trusted).unwrap();
+    let hang_index = hang_session.inspect().unwrap();
+    let err = hang_index
+        .inspect_dependencies(
+            hang_session.manifest().delivery.as_ref(),
+            &[],
+            Some(&catalog),
+            InspectionMode::Validate,
+            &mut || fs::read_to_string(root.join("calls")).is_ok_and(|s| !s.is_empty()),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err, Cancelled);
+    assert_eq!(calls(root), 1);
+}
+
+#[test]
+fn cook_receipt_freshness_detects_external_tool_binary_and_manifest_config_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut spec = project(root);
+    compile(root, &spec);
+    let assets_dir = root.join("assets");
+
+    let first = cook_project(root, ProjectTrust::Trusted, || false, |_| {}).unwrap();
+    assert_eq!(
+        (first.cache_hits, first.cache_misses, calls(root)),
+        (0, 1, 1)
+    );
+
+    // Unchanged project verifies fresh in both `verify_bake_archive` and `verify_delivery_archive_interruptible`
+    // without spawning the external tool.
+    verify_bake_archive(root, &assets_dir).unwrap();
+    assert!(
+        verify_delivery_archive_interruptible(root, &assets_dir, || false)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        calls(root),
+        1,
+        "freshness checks must not spawn external tools"
+    );
+
+    // 1. Replacing the tool binary invalidates both receipt verifiers with RecookRequired.
+    compile_with_cfgs(root, &spec.executable, &["tool_v2"]);
+    assert!(matches!(
+        verify_bake_archive(root, &assets_dir),
+        Err(DeliveryError::RecookRequired(_))
+    ));
+    assert!(matches!(
+        verify_delivery_archive_interruptible(root, &assets_dir, || false),
+        Err(DeliveryError::RecookRequired(_))
+    ));
+    assert_eq!(calls(root), 1);
+
+    // Re-cooking refreshes the receipt for v2.
+    cook_project(root, ProjectTrust::Trusted, || false, |_| {}).unwrap();
+    assert_eq!(calls(root), 2);
+    verify_bake_archive(root, &assets_dir).unwrap();
+    assert!(
+        verify_delivery_archive_interruptible(root, &assets_dir, || false)
+            .unwrap()
+            .is_some()
+    );
+
+    // 2. Changing `[plugins.external_importers]` manifest config (e.g. args/version) invalidates both.
+    spec.args.push("--extra".into());
+    manifest(root, &spec);
+    assert!(matches!(
+        verify_bake_archive(root, &assets_dir),
+        Err(DeliveryError::RecookRequired(_))
+    ));
+    assert!(matches!(
+        verify_delivery_archive_interruptible(root, &assets_dir, || false),
+        Err(DeliveryError::RecookRequired(_))
+    ));
+    assert_eq!(calls(root), 2);
+}
+
+#[test]
+fn companion_zero_sleep_same_size_and_meta_mutations_prevent_nic1_caching() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut spec = project(root);
+    compile(root, &spec);
+
+    fs::write(root.join("assets/words.bin"), b"initial").unwrap();
+    fs::write(
+        root.join("assets/words.bin.meta"),
+        format!(r#"AssetMeta(id:"{ID_B}",importer:"nara.raw",settings:())"#),
+    )
+    .unwrap();
+    write_response_file(
+        &root.join("response"),
+        &ExternalImporterResponse {
+            protocol_version: EXTERNAL_IMPORTER_PROTOCOL_VERSION,
+            status: ExternalToolStatus::Ok,
+            products: vec![ExternalProducedProduct {
+                path: "result.bin".into(),
+                name: None,
+                kind: "studio.dialogue.v1".into(),
+                product_dependencies: vec![],
+                compression: ExternalProductCompression::Auto,
+            }],
+            dependencies: vec!["words.bin".into()],
+            diagnostics: vec![],
+            tool_fingerprint: "v1".into(),
+        },
+    );
+
+    // 1. Zero-sleep, same-length content mutation caught deterministically by pre-spawn snapshot.
+    spec.args[1] = "mutate_companion_fast".into();
+    manifest(root, &spec);
+    let fast_racy = cook_project(root, ProjectTrust::Trusted, || false, |_| {}).unwrap();
+    assert_eq!((fast_racy.cache_hits, fast_racy.cache_misses), (0, 1));
+    assert!(
+        !has_nic1_entries(root),
+        "zero-sleep same-length companion mutation must NOT be published to NIC1"
+    );
+
+    // 2. Zero-sleep companion `.meta` byte mutation (same UUID) also prevented from NIC1.
+    spec.args[1] = "mutate_companion_meta".into();
+    manifest(root, &spec);
+    let meta_racy = cook_project(root, ProjectTrust::Trusted, || false, |_| {}).unwrap();
+    assert_eq!((meta_racy.cache_hits, meta_racy.cache_misses), (0, 1));
+    assert!(
+        !has_nic1_entries(root),
+        "companion .meta mutation during tool execution must NOT be published to NIC1"
+    );
+}
+
+#[test]
+fn embedded_self_loop_and_intra_bundle_cycle_from_external_tool_are_rejected_before_nic1() {
+    use nara_asset::{
+        model::{ModelAsset, ModelNode, ModelPrimitive},
+        tilemap::{TileAtlasLayout, TileDefinition, TileSetAsset, TileSetMaps},
+    };
+    use nara_core::{Affine3A, Vec2};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut spec = project(root);
+    compile(root, &spec);
+
+    let id: AssetId = ID.parse().unwrap();
+    let sub = AssetProductRef::named(id, "sub").unwrap();
+
+    // 1. Embedded self-loop: TileSet referencing its own primary UUID as `image`.
+    let self_tileset = TileSetAsset {
+        animations: Vec::new(),
+        image: id,
+        maps: TileSetMaps::default(),
+        layout: TileAtlasLayout::new(Vec2::new(4.0, 4.0), 1, 1).unwrap(),
+        sampler: nara_asset::image::SamplerDescriptor::NEAREST_CLAMP,
+        tiles: vec![TileDefinition::default()],
+        terrains: Vec::new(),
+        rules: Vec::new(),
+    }
+    .encode_cooked()
+    .unwrap();
+    fs::create_dir_all(root.join("outputs")).unwrap();
+    fs::write(root.join("outputs/self.ntls"), &self_tileset).unwrap();
+    write_response_file(
+        &root.join("response"),
+        &ExternalImporterResponse {
+            protocol_version: EXTERNAL_IMPORTER_PROTOCOL_VERSION,
+            status: ExternalToolStatus::Ok,
+            products: vec![ExternalProducedProduct {
+                path: "self.ntls".into(),
+                name: None,
+                kind: "tile_set".into(),
+                product_dependencies: vec![],
+                compression: ExternalProductCompression::Auto,
+            }],
+            dependencies: vec![],
+            diagnostics: vec![],
+            tool_fingerprint: "v1".into(),
+        },
+    );
+    let err = cook_project(root, ProjectTrust::Trusted, || false, |_| {})
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string().contains("itself"),
+        "expected embedded self-loop rejection, got {err}"
+    );
+    assert!(
+        !has_nic1_entries(root),
+        "embedded self-loop must never be written to NIC1"
+    );
+
+    // 2. Intra-bundle cycle via embedded Model -> A#sub and explicit A#sub -> A.
+    let model_bytes = ModelAsset::new(vec![ModelNode {
+        id: "0193a100-1111-7000-8000-000000000099".parse().unwrap(),
+        name: "root".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        primitives: vec![ModelPrimitive {
+            mesh: sub,
+            material: None,
+        }],
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    }])
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    fs::write(root.join("outputs/model.nmdl"), &model_bytes).unwrap();
+    fs::write(root.join("outputs/sub.raw"), b"sub").unwrap();
+    spec.version = "v-embed-cycle".into();
+    manifest(root, &spec);
+    write_response_file(
+        &root.join("response"),
+        &ExternalImporterResponse {
+            protocol_version: EXTERNAL_IMPORTER_PROTOCOL_VERSION,
+            status: ExternalToolStatus::Ok,
+            products: vec![
+                ExternalProducedProduct {
+                    path: "model.nmdl".into(),
+                    name: None,
+                    kind: "model".into(),
+                    product_dependencies: vec![],
+                    compression: ExternalProductCompression::Auto,
+                },
+                ExternalProducedProduct {
+                    path: "sub.raw".into(),
+                    name: Some("sub".into()),
+                    kind: "raw".into(),
+                    product_dependencies: vec![AssetProductRef::primary(id)],
+                    compression: ExternalProductCompression::Auto,
+                },
+            ],
+            dependencies: vec![],
+            diagnostics: vec![],
+            tool_fingerprint: "v-embed-cycle".into(),
+        },
+    );
+    let err = cook_project(root, ProjectTrust::Trusted, || false, |_| {})
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string().contains("product dependency cycle"),
+        "expected embedded intra-bundle cycle rejection, got {err}"
+    );
+    assert!(
+        !has_nic1_entries(root),
+        "embedded intra-bundle cycle must never be written to NIC1"
+    );
 }
 
 #[test]

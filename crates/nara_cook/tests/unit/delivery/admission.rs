@@ -784,4 +784,153 @@ fn cook_delivers_hdr_narrative_and_tileset_companion_surface_maps() {
             .contains("does not match albedo extent"),
         "expected extent mismatch diagnostic, got: {extent_err}"
     );
+
+    // Restore 4x4 normal map and verify TileSurfaceMapRole::Mask rejects RGB-only Etc2Rgb8
+    // (which drops LightMaskChannel2d::A) while accepting Etc2Rgba8.
+    fs::write(assets.join("tiles_n.png"), &png_4x4).unwrap();
+    fs::write(
+        assets.join("tiles_m.png.meta"),
+        format!(
+            r#"AssetMeta(id: "{MASK_ID}", importer: "nara.image", settings: (srgb: false, compression: Etc2Rgb8))"#
+        ),
+    )
+    .unwrap();
+    let etc2_rgb_err =
+        cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+    assert!(
+        etc2_rgb_err.to_string().contains("lacks required channels"),
+        "expected missing alpha channel rejection for Mask Etc2Rgb8, got: {etc2_rgb_err}"
+    );
+    fs::write(
+        assets.join("tiles_m.png.meta"),
+        format!(
+            r#"AssetMeta(id: "{MASK_ID}", importer: "nara.image", settings: (srgb: false, compression: Etc2Rgba8))"#
+        ),
+    )
+    .unwrap();
+    cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+}
+
+#[test]
+fn portable_bake_importer_accepts_stock_hdr_image_for_cross_target_baked_scenes() {
+    use crate::baked_scene::{
+        BakeDependencies, BakeDependency, BakeInput, BakeLightingMode, BakeRecipe,
+        BakedSceneFreshness, SceneFreshness, freshness_filename,
+    };
+    use crate::source::{Inspection, baked_scene_id};
+    use nara_asset::{AssetImporter, AssetSourcePath, ImportContext, ImportedBundle};
+
+    let stock = stock_importers().unwrap();
+    assert!(portable_bake_importer(
+        stock.get(nara_asset::HDR_IMAGE_IMPORTER).unwrap()
+    ));
+
+    // A non-stock adapter overriding the same ID is not treated as portable.
+    struct CustomHdr;
+    impl AssetImporter for CustomHdr {
+        fn id(&self) -> &str {
+            nara_asset::HDR_IMAGE_IMPORTER
+        }
+        fn version(&self) -> &str {
+            "custom.hdr.v1"
+        }
+        fn import(
+            &self,
+            _: &[u8],
+            _: &ImportContext<'_>,
+        ) -> Result<ImportedBundle, nara_asset::ImportError> {
+            unreachable!()
+        }
+    }
+    assert!(!portable_bake_importer(&CustomHdr));
+
+    // End-to-end cross-target freshness check: a baked scene with an HDR environment dependency
+    // baked on another target stays Fresh when cooked for the local host (or Web) target.
+    const AUTHORED_ID: &str = "0193a100-1111-7000-8000-000000000201";
+    const HDR_ID: &str = "0193a100-1111-7000-8000-000000000202";
+    let authored_id: AssetId = AUTHORED_ID.parse().unwrap();
+    let baked_id = baked_scene_id(authored_id).unwrap();
+    let hdr_id: AssetId = HDR_ID.parse().unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let assets = project.join("assets");
+    fs::create_dir(&assets).unwrap();
+
+    let mut hdr_bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n".to_vec();
+    hdr_bytes.extend_from_slice(&[128, 64, 32, 132, 128, 128, 128, 128]);
+    let hdr_meta =
+        format!(r#"AssetMeta(id: "{HDR_ID}", importer: "nara.hdr-image", settings: ())"#);
+    fs::write(assets.join("env.hdr"), &hdr_bytes).unwrap();
+    fs::write(assets.join("env.hdr.meta"), &hdr_meta).unwrap();
+
+    let authored_doc = SceneDocument::new(AUTHORED_ID.parse().unwrap());
+    let authored_path = assets.join("level.scene.ron");
+    authored_doc.write(&authored_path).unwrap();
+    let authored_bytes = fs::read(&authored_path).unwrap();
+    let authored_meta =
+        format!(r#"AssetMeta(id: "{AUTHORED_ID}", importer: "nara.scene", settings: ())"#);
+    fs::write(assets.join("level.scene.ron.meta"), &authored_meta).unwrap();
+
+    let schemas = scene_schemas(&Default::default()).unwrap();
+    let catalog = ComponentSchemaCatalog::from_components(schemas).unwrap();
+    let cooked_scene = nara_scene::cook::cook_flattened_scene(&authored_doc, &catalog).unwrap();
+    fs::write(assets.join("level.baked.nscn"), &cooked_scene.bytes).unwrap();
+    fs::write(
+        assets.join("level.baked.nscn.meta"),
+        format!(
+            r#"AssetMeta(id: "{baked_id}", importer: "nara.baked-scene", settings: (authored_scene: "{authored_id}", freshness: true))"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = 'PortableHdrBake'\nversion = '0.1.0'\n[delivery]\nscenes = ['{baked_id}']\n"
+        ),
+    )
+    .unwrap();
+
+    let mut deps = BakeDependencies::default();
+    deps.record(BakeDependency {
+        path: AssetSourcePath::new("assets/env.hdr").unwrap(),
+        asset_id: hdr_id,
+        digest: Some(hash::hash_bytes(&hdr_bytes).to_hex().to_string()),
+        sidecar_digest: hash::hash_bytes(hdr_meta.as_bytes()).to_hex().to_string(),
+        input: BakeInput::Imported {
+            importer_version: stock
+                .get(nara_asset::HDR_IMAGE_IMPORTER)
+                .unwrap()
+                .version()
+                .to_owned(),
+            import_target: "wasm32-unknown-unknown".into(),
+        },
+    })
+    .unwrap();
+    let index = Inspection::open(project).unwrap();
+    let authored_asset = index.resolve("assets/level.scene.ron").unwrap();
+    let freshness = BakedSceneFreshness::new(
+        (authored_asset, hash::hash_bytes(&authored_bytes)),
+        &authored_doc,
+        &catalog,
+        deps,
+        BakeRecipe {
+            mode: BakeLightingMode::Indirect,
+            directional: false,
+            samples: 1,
+            bounces: 1,
+            atlas_size: 64,
+        },
+        &cooked_scene.bytes,
+        false,
+    )
+    .unwrap();
+    let manifest_bytes = freshness.encode(baked_id).unwrap();
+    let manifest_path = assets.join(freshness_filename(baked_id));
+    fs::write(&manifest_path, manifest_bytes).unwrap();
+    assert!(manifest_path.is_file());
+
+    let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    assert_eq!(report.delivery_scenes.len(), 1);
+    assert_eq!(report.delivery_scenes[0].freshness, SceneFreshness::Fresh);
 }

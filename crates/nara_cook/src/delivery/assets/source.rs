@@ -79,6 +79,29 @@ impl Cooker {
         }))
     }
 
+    /// Metadata-only inspections must never spawn external importer subprocesses even when
+    /// constructed from a trusted `AuthoringSession`. Verify confinement and source size only.
+    pub(super) fn inspect_external_tool(&self, source: Source<'_>) -> Result<bool, DeliveryError> {
+        let importer = source.meta.importer();
+        if !self.tools.ids.contains(importer) {
+            return Ok(false);
+        }
+        let adapter = self
+            .importers
+            .resolve(source.meta)
+            .map_err(|error| source.error(error))?;
+        let file = self.open_source(source)?;
+        let limit = adapter.source_limit();
+        let len = file
+            .metadata()
+            .map_err(|error| source.io_error(error))?
+            .len();
+        if len > limit as u64 {
+            return Err(source.error(format!("source exceeds {limit} bytes")));
+        }
+        Ok(true)
+    }
+
     pub(super) fn cook_asset(
         &self,
         asset: Source<'_>,

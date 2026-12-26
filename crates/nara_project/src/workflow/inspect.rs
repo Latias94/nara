@@ -452,7 +452,7 @@ pub(super) fn inspect_asset_interruptible(
     target: &str,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<AssetInspection, InspectError> {
-    let index = Inspection::open(project_dir)?;
+    let index = Inspection::open_metadata_only(project_dir)?;
     inspect_asset_with_index(&index, target, stop)
 }
 

@@ -1078,3 +1078,48 @@ fn invalid_async_cannot_spawn_a_slow_capture() {
             .contains("async")
     );
 }
+
+#[test]
+fn mcp_inspect_asset_probes_hdr_and_exr_assets() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname = 'HdrProbe'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'hdr-probe'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+
+    const HDR_ID: &str = "0193a100-1111-7000-8000-000000000777";
+    let mut hdr_bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n".to_vec();
+    hdr_bytes.extend_from_slice(&[128, 64, 32, 132].repeat(8));
+    fs::write(root.join("assets/sky.hdr"), &hdr_bytes).unwrap();
+    fs::write(
+        root.join("assets/sky.hdr.meta"),
+        format!(r#"AssetMeta(id: "{HDR_ID}", importer: "nara.hdr-image", settings: ())"#),
+    )
+    .unwrap();
+
+    let options = McpOptions::default();
+    let mut session = Session::new(root, &options, None);
+    session.lifecycle = Lifecycle::Ready;
+    let (_, value) = call(
+        &mut session,
+        "nara_inspect",
+        json!({ "kind": "asset", "target": "assets/sky.hdr" }),
+    );
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["asset_id"], HDR_ID, "{value}");
+    assert_eq!(value["importer"], "nara.hdr-image", "{value}");
+    assert_eq!(value["status"], "ok", "{value}");
+    assert_eq!(value["image"]["format"], "hdr", "{value}");
+    assert_eq!(value["image"]["width"], 4, "{value}");
+    assert_eq!(value["image"]["height"], 2, "{value}");
+}

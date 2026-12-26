@@ -334,6 +334,183 @@ fn hdr_decoders_validate_values_clamping_and_reject_nan_inf_negative_and_bombs()
     ));
 }
 
+#[cfg(feature = "hdr-import")]
+#[test]
+fn exr_prevalidation_rejects_window_overflow_channel_stride_and_tile_chunk_bombs() {
+    fn push_attr(buf: &mut Vec<u8>, name: &[u8], kind: &[u8], payload: &[u8]) {
+        buf.extend_from_slice(name);
+        buf.push(0);
+        buf.extend_from_slice(kind);
+        buf.push(0);
+        buf.extend_from_slice(&(payload.len() as i32).to_le_bytes());
+        buf.extend_from_slice(payload);
+    }
+    fn box2i_bytes(coords: [i32; 4]) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (i, v) in coords.into_iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+    fn chlist_bytes(count: usize, pixel_type: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..count {
+            out.extend_from_slice(format!("c{i}").as_bytes());
+            out.push(0);
+            out.extend_from_slice(&pixel_type.to_le_bytes());
+            out.push(0); // pLinear
+            out.extend_from_slice(&[0, 0, 0]); // reserved
+            out.extend_from_slice(&1i32.to_le_bytes()); // xSampling
+            out.extend_from_slice(&1i32.to_le_bytes()); // ySampling
+        }
+        out.push(0);
+        out
+    }
+    fn tiledesc_bytes(x_size: u32, y_size: u32, level_mode: u8, rounding_mode: u8) -> [u8; 9] {
+        let mut out = [0u8; 9];
+        out[0..4].copy_from_slice(&x_size.to_le_bytes());
+        out[4..8].copy_from_slice(&y_size.to_le_bytes());
+        out[8] = (level_mode & 0x0F) | ((rounding_mode & 0x0F) << 4);
+        out
+    }
+    fn build_header(
+        version: u32,
+        display: [i32; 4],
+        data: [i32; 4],
+        channels: &[u8],
+        compression: u8,
+        tiles: Option<[u8; 9]>,
+    ) -> Vec<u8> {
+        let mut buf = vec![0x76, 0x2f, 0x31, 0x01];
+        buf.extend_from_slice(&version.to_le_bytes());
+        push_attr(&mut buf, b"displayWindow", b"box2i", &box2i_bytes(display));
+        push_attr(&mut buf, b"dataWindow", b"box2i", &box2i_bytes(data));
+        push_attr(&mut buf, b"channels", b"chlist", channels);
+        push_attr(&mut buf, b"compression", b"compression", &[compression]);
+        if let Some(tile) = tiles {
+            push_attr(&mut buf, b"tiles", b"tiledesc", &tile);
+        }
+        buf.push(0);
+        buf
+    }
+
+    let rgba_f32 = chlist_bytes(4, 2);
+
+    // (a) `data_max - display_min` i32 overflow while `data_min - display_min` still fits in i32.
+    let overflow_x = build_header(
+        2,
+        [-2_000_000_000, 0, -1_999_999_997, 3],
+        [147_483_646, 0, 147_483_649, 3],
+        &rgba_f32,
+        0,
+        None,
+    );
+    assert!(matches!(
+        ImageAsset::from_exr(&overflow_x),
+        Err(HdrDecodeError::InvalidHeader(msg)) if msg.contains("overflows i32")
+    ));
+    let overflow_y = build_header(
+        2,
+        [0, -2_000_000_000, 3, -1_999_999_997],
+        [0, 147_483_646, 3, 147_483_649],
+        &rgba_f32,
+        0,
+        None,
+    );
+    assert!(matches!(
+        ImageAsset::from_exr(&overflow_y),
+        Err(HdrDecodeError::InvalidHeader(msg)) if msg.contains("overflows i32")
+    ));
+
+    // (b1) Excessive channel count (> 64 channels) rejected before OpenExrDecoder.
+    let too_many_channels = build_header(
+        2,
+        [0, 0, 3, 3],
+        [0, 0, 3, 3],
+        &chlist_bytes(65, 1), // 65 HALF channels (130 bpp, > 64 channels)
+        0,
+        None,
+    );
+    assert!(matches!(
+        ImageAsset::from_exr(&too_many_channels),
+        Err(HdrDecodeError::UnsupportedExr(msg)) if msg.contains("channel count")
+    ));
+
+    // (b2) Single-chunk uncompressed byte budget (> 64 MiB): 64 FLOAT channels (256 bpp) with
+    // DWAB (256 lines) on a 4096x256 window = 4096 * 256 * 256 = 256 MiB per chunk!
+    let huge_scanline_chunk = build_header(
+        2,
+        [0, 0, 4095, 255],
+        [0, 0, 4095, 255],
+        &chlist_bytes(64, 2),
+        9, // DWAB (256 scanlines/chunk)
+        None,
+    );
+    assert!(matches!(
+        ImageAsset::from_exr(&huge_scanline_chunk),
+        Err(HdrDecodeError::UnsupportedExr(msg)) if msg.contains("single-chunk")
+    ));
+
+    // (b3) Oversized tile chunk uncompressed size (> 64 MiB): 4096x4096 tile * 16 bpp = 256 MiB!
+    let huge_tile_chunk = build_header(
+        2 | 0x200,
+        [0, 0, 3, 3],
+        [0, 0, 3, 3],
+        &rgba_f32,
+        0,
+        Some(tiledesc_bytes(4096, 4096, 0, 0)),
+    );
+    assert!(matches!(
+        ImageAsset::from_exr(&huge_tile_chunk),
+        Err(HdrDecodeError::UnsupportedExr(msg)) if msg.contains("single-chunk")
+    ));
+
+    // (c1) Zero tile dimensions rejected immediately.
+    for (tx, ty) in [(0, 16), (16, 0)] {
+        let zero_tile = build_header(
+            2 | 0x200,
+            [0, 0, 15, 15],
+            [0, 0, 15, 15],
+            &rgba_f32,
+            0,
+            Some(tiledesc_bytes(tx, ty, 0, 0)),
+        );
+        assert!(matches!(
+            ImageAsset::from_exr(&zero_tile),
+            Err(HdrDecodeError::InvalidHeader(msg)) if msg.contains("tile dimensions")
+        ));
+    }
+
+    // (c2) Tiny 1x1 tile chunk_count bomb on 512x512 ONE_LEVEL (262,144 chunks > 65,536).
+    let tiny_tile_one_level = build_header(
+        2 | 0x200,
+        [0, 0, 511, 511],
+        [0, 0, 511, 511],
+        &rgba_f32,
+        0,
+        Some(tiledesc_bytes(1, 1, 0, 0)),
+    );
+    assert!(matches!(
+        ImageAsset::from_exr(&tiny_tile_one_level),
+        Err(HdrDecodeError::UnsupportedExr(msg)) if msg.contains("chunk count")
+    ));
+
+    // (c3) RIPMAP level-mode chunk bomb: 512x512 ONE_LEVEL with 4x4 tiles is 16,384 chunks (<= 65,536),
+    // but RIPMAP_LEVELS (mode 2) expands to 66,049 chunks (> MAX_EXR_CHUNKS = 65,536)!
+    let ripmap_chunk_bomb = build_header(
+        2 | 0x200,
+        [0, 0, 511, 511],
+        [0, 0, 511, 511],
+        &rgba_f32,
+        0,
+        Some(tiledesc_bytes(4, 4, 2, 1)),
+    );
+    assert!(matches!(
+        ImageAsset::from_exr(&ripmap_chunk_bomb),
+        Err(HdrDecodeError::UnsupportedExr(msg)) if msg.contains("chunk count")
+    ));
+}
+
 #[cfg(all(feature = "authoring", feature = "hdr-import"))]
 #[test]
 fn hdr_import_settings_enforce_importer_panorama_and_mipmaps() {

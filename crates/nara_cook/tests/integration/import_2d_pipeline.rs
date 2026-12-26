@@ -348,6 +348,136 @@ fn registry_admits_compound_suffixes_without_claiming_json() {
     assert!(!nara_asset::requires_cooked_importer(&path));
 }
 
+#[test]
+fn tiled_and_ldtk_auto_discovery_writes_typed_linear_companion_sidecars() {
+    use nara_asset::image::{ImageColorSpace, ImageFlags, ImageImportSettings};
+
+    // 1. Tiled (.tmj) with companion normal/specular_roughness/mask PNGs and NO pre-existing .meta.
+    {
+        let dir = project();
+        let root = dir.path();
+        for name in [
+            "ground.png",
+            "ground_n.png",
+            "ground_sr.png",
+            "ground_m.png",
+        ] {
+            png(root, name, 128);
+        }
+        let mut map = tiled("../ground.png");
+        map["tilesets"][0]["properties"] = json!([
+            {"name": "normal_map", "type": "file", "value": "../ground_n.png"},
+            {"name": "specular_roughness_map", "type": "file", "value": "../ground_sr.png"},
+            {"name": "mask_map", "type": "file", "value": "../ground_m.png"},
+        ]);
+        write_json(root, "maps/room.tmj", &map);
+
+        let report = cook(root);
+        let map_id = meta(root, "maps/room.tmj", TILED_IMPORTER);
+        let albedo_id = meta(root, "ground.png", IMAGE_IMPORTER);
+        let normal_id = meta(root, "ground_n.png", IMAGE_IMPORTER);
+        let spec_id = meta(root, "ground_sr.png", IMAGE_IMPORTER);
+        let mask_id = meta(root, "ground_m.png", IMAGE_IMPORTER);
+
+        let read_settings = |name: &str| {
+            let text =
+                fs::read_to_string(root.join("assets").join(format!("{name}.meta"))).unwrap();
+            ImageImportSettings::from_meta(&AssetMeta::from_ron(text).unwrap()).unwrap()
+        };
+        assert!(read_settings("ground.png").srgb);
+        assert!(!read_settings("ground.png").normal_map);
+        assert!(!read_settings("ground_n.png").srgb);
+        assert!(read_settings("ground_n.png").normal_map);
+        assert!(!read_settings("ground_sr.png").srgb);
+        assert!(!read_settings("ground_sr.png").normal_map);
+        assert!(!read_settings("ground_m.png").srgb);
+        assert!(!read_settings("ground_m.png").normal_map);
+
+        let archive = NpakArchive::open(&report.archive).unwrap();
+        let ts =
+            TileSetAsset::from_cooked(&archive.read_kind(map_id, NpakEntryKind::TileSet).unwrap())
+                .unwrap();
+        assert_eq!(ts.image, albedo_id);
+        assert_eq!(ts.maps.normal_map, Some(normal_id));
+        assert_eq!(ts.maps.specular_roughness_map, Some(spec_id));
+        assert_eq!(ts.maps.mask_map, Some(mask_id));
+
+        let cooked_normal =
+            ImageAsset::from_cooked(&archive.read_kind(normal_id, NpakEntryKind::Image).unwrap())
+                .unwrap();
+        assert_eq!(cooked_normal.color_space(), ImageColorSpace::Linear);
+        assert!(cooked_normal.flags().contains(ImageFlags::NORMAL_MAP));
+        for id in [spec_id, mask_id] {
+            let cooked =
+                ImageAsset::from_cooked(&archive.read_kind(id, NpakEntryKind::Image).unwrap())
+                    .unwrap();
+            assert_eq!(cooked.color_space(), ImageColorSpace::Linear);
+            assert!(!cooked.flags().contains(ImageFlags::NORMAL_MAP));
+        }
+    }
+
+    // 2. LDtk (.ldtk) with companion normal/specular_roughness/mask PNGs and NO pre-existing .meta.
+    {
+        let dir = project();
+        let root = dir.path();
+        for name in ["world.png", "world_n.png", "world_sr.png", "world_m.png"] {
+            png(root, name, 128);
+        }
+        let mut doc = ldtk();
+        doc["defs"]["tilesets"][0]["tags"] = json!([
+            "terrain",
+            "normal_map=../world_n.png",
+            "specular_roughness_map=../world_sr.png",
+            "mask_map=../world_m.png",
+        ]);
+        write_json(root, "maps/world.ldtk", &doc);
+
+        let report = cook(root);
+        let map_id = meta(root, "maps/world.ldtk", LDTK_IMPORTER);
+        let normal_id = meta(root, "world_n.png", IMAGE_IMPORTER);
+        let spec_id = meta(root, "world_sr.png", IMAGE_IMPORTER);
+        let mask_id = meta(root, "world_m.png", IMAGE_IMPORTER);
+
+        let archive = NpakArchive::open(&report.archive).unwrap();
+        let ts =
+            TileSetAsset::from_cooked(&archive.read_kind(map_id, NpakEntryKind::TileSet).unwrap())
+                .unwrap();
+        assert_eq!(ts.maps.normal_map, Some(normal_id));
+        assert_eq!(ts.maps.specular_roughness_map, Some(spec_id));
+        assert_eq!(ts.maps.mask_map, Some(mask_id));
+
+        let cooked_normal =
+            ImageAsset::from_cooked(&archive.read_kind(normal_id, NpakEntryKind::Image).unwrap())
+                .unwrap();
+        assert_eq!(cooked_normal.color_space(), ImageColorSpace::Linear);
+        assert!(cooked_normal.flags().contains(ImageFlags::NORMAL_MAP));
+    }
+
+    // 3. Same PNG referenced as BOTH Albedo and NormalMap keeps default settings: () so links.rs
+    //    reports the Linear color-space conflict cleanly instead of silently dropping sRGB.
+    {
+        let dir = project();
+        let root = dir.path();
+        png(root, "shared.png", 128);
+        let mut map = tiled("../shared.png");
+        map["tilesets"][0]["properties"] = json!([
+            {"name": "normal_map", "type": "file", "value": "../shared.png"},
+        ]);
+        write_json(root, "maps/conflict.tmj", &map);
+
+        let err = cook_project(root, ProjectTrust::Untrusted, || false, |_| {})
+            .expect_err("albedo + normal_map pointing at same PNG must fail with Linear conflict");
+        assert!(
+            err.to_string().contains("Linear"),
+            "expected Linear color space conflict diagnostic, got: {err}"
+        );
+        let shared_meta =
+            AssetMeta::from_ron(fs::read_to_string(root.join("assets/shared.png.meta")).unwrap())
+                .unwrap();
+        assert_eq!(shared_meta.settings_ron().trim(), "()");
+    }
+}
+
 // This uses the module's existing project(), png(), tiled(), cook() and meta() helpers.
 fn audit2d_layer(root: &Path, map: &Value, layer: i32) -> (nara_core::EntityUuid, [f32; 2]) {
     let path = "maps/room.tmj";

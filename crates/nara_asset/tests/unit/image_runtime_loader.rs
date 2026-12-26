@@ -147,3 +147,83 @@ fn cooked_rgba16f_nimg_loads_through_runtime_image_loader() {
     let r = f16_to_f32(u16::from_le_bytes([loaded.pixels()[0], loaded.pixels()[1]]));
     assert!((r - 12.0).abs() < 1e-3);
 }
+
+#[cfg(feature = "hdr-import")]
+#[test]
+fn project_hdr_and_exr_load_in_source_mode() {
+    use crate::image::{ImageFormat, encode_rgb32f_hdr, encode_rgba32f_exr, f16_to_f32};
+
+    const HDR_ID: &str = "0193a100-1111-7000-8000-000000000005";
+    const EXR_ID: &str = "0193a100-1111-7000-8000-000000000006";
+
+    let project = tempfile::tempdir().unwrap();
+    let assets = project.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+
+    let hdr = encode_rgb32f_hdr(4, 2, &[[10.0, 4.0, 0.5]; 8]).unwrap();
+    let exr = encode_rgba32f_exr(2, 2, &[[14.0, 2.5, 0.25, 0.75]; 4]).unwrap();
+
+    fs::write(assets.join("sky.hdr"), &hdr).unwrap();
+    fs::write(
+        assets.join("sky.hdr.meta"),
+        format!(
+            r#"AssetMeta(id: "{HDR_ID}", importer: "nara.hdr-image", settings: (mipmaps: true, panorama: true))"#
+        ),
+    )
+    .unwrap();
+    fs::write(assets.join("studio.exr"), &exr).unwrap();
+    fs::write(
+        assets.join("studio.exr.meta"),
+        format!(r#"AssetMeta(id: "{EXR_ID}", importer: "nara.hdr-image", settings: ())"#),
+    )
+    .unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, ImagePlugin)).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_project_dir(project.path(), "assets").unwrap())
+        .unwrap();
+    let world = app.world_mut().unwrap();
+
+    let hdr_path_handle = world
+        .resource_mut::<AssetServer>()
+        .load_path::<ImageAsset>("sky.hdr")
+        .unwrap();
+    let hdr_handle = load_asset_sync::<ImageAsset>(world, HDR_ID.parse().unwrap()).unwrap();
+    assert_eq!(hdr_handle, hdr_path_handle);
+    let hdr_img = world
+        .resource::<Assets<ImageAsset>>()
+        .get(hdr_handle)
+        .unwrap();
+    assert_eq!(hdr_img.format(), ImageFormat::Rgba16Float);
+    assert_eq!(hdr_img.color_space(), ImageColorSpace::Linear);
+    assert_eq!(hdr_img.mip_level_count(), 3);
+    let hdr_r = f16_to_f32(u16::from_le_bytes([
+        hdr_img.pixels()[0],
+        hdr_img.pixels()[1],
+    ]));
+    assert!((hdr_r - 10.0).abs() < 0.25, "hdr_r={hdr_r}");
+
+    let exr_path_handle = world
+        .resource_mut::<AssetServer>()
+        .load_path::<ImageAsset>("studio.exr")
+        .unwrap();
+    let exr_handle = load_asset_sync::<ImageAsset>(world, EXR_ID.parse().unwrap()).unwrap();
+    assert_eq!(exr_handle, exr_path_handle);
+    let exr_img = world
+        .resource::<Assets<ImageAsset>>()
+        .get(exr_handle)
+        .unwrap();
+    assert_eq!(exr_img.format(), ImageFormat::Rgba16Float);
+    assert_eq!(exr_img.color_space(), ImageColorSpace::Linear);
+    assert_eq!(exr_img.mip_level_count(), 1);
+    let exr_r = f16_to_f32(u16::from_le_bytes([
+        exr_img.pixels()[0],
+        exr_img.pixels()[1],
+    ]));
+    let exr_a = f16_to_f32(u16::from_le_bytes([
+        exr_img.pixels()[6],
+        exr_img.pixels()[7],
+    ]));
+    assert!((exr_r - 14.0).abs() < 0.05, "exr_r={exr_r}");
+    assert!((exr_a - 0.75).abs() < 0.01, "exr_a={exr_a}");
+}

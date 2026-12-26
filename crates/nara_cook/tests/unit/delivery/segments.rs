@@ -668,7 +668,13 @@ fn cook(
     stop: &mut impl FnMut() -> bool,
 ) -> Result<(PublishedPacks, u64), DeliveryError> {
     let fingerprint = nara_reflect::ComponentSchemaCatalog::default().fingerprint();
-    let receipt = CookReceipt::new("assets", None, fingerprint, Default::default())?;
+    let receipt = CookReceipt::new(
+        "assets",
+        None,
+        fingerprint,
+        Default::default(),
+        Default::default(),
+    )?;
     super::cook(pack, scenes, declared, root, receipt, stop)
 }
 
@@ -854,10 +860,16 @@ fn publish_replacement(state: &SourceDirectory, publish_receipt: bool) {
     archive.file().rewind().unwrap();
     let archive_hash = hash(archive.file()).unwrap();
     let fingerprint = nara_reflect::ComponentSchemaCatalog::default().fingerprint();
-    let receipt = CookReceipt::new("assets", None, fingerprint, Default::default())
-        .unwrap()
-        .stage(state, archive_len, archive_hash)
-        .unwrap();
+    let receipt = CookReceipt::new(
+        "assets",
+        None,
+        fingerprint,
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .stage(state, archive_len, archive_hash)
+    .unwrap();
     #[cfg(feature = "3d")]
     let [pso_json, pso_cooked] = stage_pso(state, &replacement, false).unwrap();
     #[cfg(not(feature = "3d"))]

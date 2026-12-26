@@ -13,10 +13,40 @@ use nara_asset::{
 use nara_core::{identity::try_uuid_v7, vfs::read_bounded};
 
 use super::DeliveryError;
-use crate::{import_2d::cook::Format, project::AuthoringSession};
+use crate::{
+    import_2d::cook::{CompanionImageRole, Format},
+    project::AuthoringSession,
+};
 
 pub(super) fn automatic(id: &str) -> bool {
     id == nara_asset::SPRITE_ANIMATION_IMPORTER || Format::for_id(id).is_some()
+}
+
+fn merge_companion_role(
+    existing: CompanionImageRole,
+    incoming: CompanionImageRole,
+) -> CompanionImageRole {
+    match (existing, incoming) {
+        (a, b) if a == b => a,
+        // If the exact same image is referenced as both Albedo and a linear companion map,
+        // keep default sRGB settings so `links.rs` reports the conflict cleanly.
+        (CompanionImageRole::Albedo, _) | (_, CompanionImageRole::Albedo) => {
+            CompanionImageRole::Albedo
+        }
+        (CompanionImageRole::NormalMap, CompanionImageRole::LinearSurfaceMap)
+        | (CompanionImageRole::LinearSurfaceMap, CompanionImageRole::NormalMap) => {
+            CompanionImageRole::LinearSurfaceMap
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn companion_settings_ron(role: CompanionImageRole) -> &'static str {
+    match role {
+        CompanionImageRole::Albedo => "()",
+        CompanionImageRole::NormalMap => "(srgb: false, normal_map: true)",
+        CompanionImageRole::LinearSurfaceMap => "(srgb: false)",
+    }
 }
 
 pub(super) fn admit(
@@ -24,7 +54,7 @@ pub(super) fn admit(
     scan: AssetScanReport,
 ) -> Result<AssetScanReport, DeliveryError> {
     let registry = session.importers();
-    let mut pending = BTreeMap::new();
+    let mut pending: BTreeMap<AssetSourcePath, (&str, &'static str)> = BTreeMap::new();
     let mut images = BTreeSet::new();
     for issue in &scan.errors {
         let AssetScanError::MissingSidecar { path } = issue else {
@@ -39,7 +69,7 @@ pub(super) fn admit(
         if id == IMAGE_IMPORTER {
             images.insert(path.clone());
         } else if automatic(id) {
-            pending.insert(path.clone(), id);
+            pending.insert(path.clone(), (id, "()"));
         }
     }
     if !images.is_empty() {
@@ -50,9 +80,9 @@ pub(super) fn admit(
         });
         let new = pending
             .iter()
-            .filter_map(|(path, id)| Some((path, Format::for_id(id)?, None)));
+            .filter_map(|(path, &(id, _))| Some((path, Format::for_id(id)?, None)));
         let scope = AssetPathScope::under(session.asset_root().clone());
-        let mut referenced = BTreeSet::new();
+        let mut referenced: BTreeMap<AssetSourcePath, CompanionImageRole> = BTreeMap::new();
         for (path, format, meta) in existing.chain(new) {
             let Some(entry) = scope.relative_path(path) else {
                 continue;
@@ -70,20 +100,27 @@ pub(super) fn admit(
                 path: path.as_str().into(),
                 source,
             })?;
-            for relative in relatives {
+            for (relative, role) in relatives {
                 let image = session.asset_root().joined(&relative);
                 if images.contains(&image) {
-                    referenced.insert(image);
+                    referenced
+                        .entry(image)
+                        .and_modify(|existing| *existing = merge_companion_role(*existing, role))
+                        .or_insert(role);
                 }
             }
         }
-        pending.extend(referenced.into_iter().map(|path| (path, IMAGE_IMPORTER)));
+        pending.extend(
+            referenced
+                .into_iter()
+                .map(|(path, role)| (path, (IMAGE_IMPORTER, companion_settings_ron(role)))),
+        );
     }
     if pending.is_empty() {
         return Ok(scan);
     }
-    for (path, importer) in pending {
-        publish(session, &path, importer).map_err(|source| AssetScanError::Io {
+    for (path, (importer, settings)) in pending {
+        publish(session, &path, importer, settings).map_err(|source| AssetScanError::Io {
             operation: "create sprite or map sidecar",
             path: path.meta_path().into(),
             source,
@@ -106,14 +143,19 @@ fn location<'a>(
     Ok((parent, name))
 }
 
-fn publish(session: &AuthoringSession, path: &AssetSourcePath, importer: &str) -> io::Result<()> {
+fn publish(
+    session: &AuthoringSession,
+    path: &AssetSourcePath,
+    importer: &str,
+    settings: &str,
+) -> io::Result<()> {
     let (parent, name) = location(session, path)?;
     parent.open_file(name)?;
     let id = try_uuid_v7()?;
     let mut staged = parent.stage_file(false)?;
     writeln!(
         staged.file(),
-        r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#
+        r#"AssetMeta(id: "{id}", importer: "{importer}", settings: {settings})"#
     )?;
     staged.file().sync_all()?;
     match staged.publish(&format!("{name}.meta"), false) {

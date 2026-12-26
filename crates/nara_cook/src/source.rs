@@ -102,6 +102,8 @@ pub struct Inspection {
     pub(crate) contracts: Option<crate::ProductContractRegistry>,
     #[cfg(feature = "delivery")]
     pub(crate) importers: std::sync::Arc<nara_asset::ImporterRegistry>,
+    #[cfg(feature = "delivery")]
+    pub(crate) tools: crate::external_importer::ToolRun,
     directory: DirAssetSource,
     scan: AssetScanReport,
     asset_root: AssetSourcePath,
@@ -153,6 +155,8 @@ impl Inspection {
             asset_root: session.asset_root().clone(),
             #[cfg(feature = "delivery")]
             importers: session.importers.clone(),
+            #[cfg(feature = "delivery")]
+            tools: session.tools.clone(),
             scan,
             document_hashes: BTreeMap::new(),
         }

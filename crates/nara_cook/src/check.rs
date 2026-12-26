@@ -245,7 +245,7 @@ pub fn check_project_interruptible(
     if stop() {
         return Err(crate::source::Cancelled.into());
     }
-    let session = AuthoringSession::open(project_dir)?;
+    let session = AuthoringSession::open_metadata_only(project_dir)?;
     let manifest = session.manifest();
     CargoPackage::read(project_dir)?;
     let root = session.asset_root();

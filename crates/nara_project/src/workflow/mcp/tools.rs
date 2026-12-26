@@ -10,9 +10,9 @@ use std::{
 };
 
 use nara_asset::{
-    ANIMATION_GRAPH_IMPORTER, ASEPRITE_IMPORTER, AUDIO_IMPORTER, IMAGE_IMPORTER, MODEL_IMPORTER,
-    PROPERTY_ANIMATION_IMPORTER, SPRITE_ANIMATION_IMPORTER, SuffixClassification,
-    TIMELINE_IMPORTER, classify_authoring_filename,
+    ANIMATION_GRAPH_IMPORTER, ASEPRITE_IMPORTER, AUDIO_IMPORTER, HDR_IMAGE_IMPORTER,
+    IMAGE_IMPORTER, MODEL_IMPORTER, PROPERTY_ANIMATION_IMPORTER, SPRITE_ANIMATION_IMPORTER,
+    SuffixClassification, TIMELINE_IMPORTER, classify_authoring_filename,
 };
 use nara_cook::{
     cargo::{BuildEvent, BuildRequest},
@@ -404,6 +404,7 @@ fn media_importer(importer: &str) -> bool {
     matches!(
         importer,
         IMAGE_IMPORTER
+            | HDR_IMAGE_IMPORTER
             | AUDIO_IMPORTER
             | MODEL_IMPORTER
             | ASEPRITE_IMPORTER

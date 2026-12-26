@@ -4,8 +4,8 @@ use ron::{error::SpannedError, value::RawValue};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AUDIO_IMPORTER, AssetId, AssetSourceKind, FONT_IMPORTER, IMAGE_IMPORTER, PREFAB_IMPORTER,
-    SCENE_IMPORTER,
+    AUDIO_IMPORTER, AssetId, AssetSourceKind, FONT_IMPORTER, HDR_IMAGE_IMPORTER, IMAGE_IMPORTER,
+    PREFAB_IMPORTER, SCENE_IMPORTER,
 };
 
 pub const MAX_META_BYTES: usize = 64 * 1024;
@@ -97,7 +97,7 @@ impl AssetMeta {
     #[must_use]
     pub fn source_kind(&self) -> AssetSourceKind {
         match self.importer() {
-            IMAGE_IMPORTER => AssetSourceKind::Image,
+            IMAGE_IMPORTER | HDR_IMAGE_IMPORTER => AssetSourceKind::Image,
             AUDIO_IMPORTER => AssetSourceKind::Audio,
             FONT_IMPORTER => AssetSourceKind::Font,
             SCENE_IMPORTER => AssetSourceKind::Scene,
