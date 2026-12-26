@@ -13,7 +13,8 @@ pub struct ClusterCapacity;
 // Match the fragment lookup in pbr/clusters.wesl.
 const COLUMNS: usize = 16;
 const ROWS: usize = 9;
-const SLICES: usize = 24;
+pub const SLICES: usize = 24;
+const CELLS_PER_SLICE: usize = COLUMNS * ROWS;
 pub const CELLS: usize = COLUMNS * ROWS * SLICES;
 const HEADER_WORDS: usize = CELLS + 1;
 const ROUNDING_SLACK: f64 = 2.0e-6;
@@ -183,6 +184,66 @@ impl ClusterSpan {
     }
 }
 
+/// Disjoint per-Z-slice output buffers for Pass 2 of deterministic cluster table packing.
+pub struct PreparedClusterSlice<'a> {
+    slice: usize,
+    base_offset: u32,
+    header: &'a mut [u32],
+    payload: &'a mut [u32],
+}
+
+/// Read-only spans and optional dense masks shared across all Z-slices during Pass 2.
+pub struct ClusterPackPlan<'a> {
+    spans: &'a [(u32, ClusterSpan)],
+    masks: Option<&'a [AxisMasks]>,
+    entry_count: usize,
+}
+
+impl ClusterPackPlan<'_> {
+    /// Packs one Z-slice deterministically into its disjoint header and payload slices.
+    pub fn pack_slice(&self, slice: PreparedClusterSlice<'_>) {
+        if let Some(masks) = self.masks {
+            pack_dense_slice(
+                slice.slice,
+                slice.base_offset,
+                slice.header,
+                slice.payload,
+                masks,
+            );
+        } else {
+            pack_sparse_slice(
+                slice.slice,
+                slice.base_offset,
+                slice.header,
+                slice.payload,
+                self.spans,
+            );
+        }
+    }
+
+    /// Number of admitted primitives in this table.
+    #[must_use]
+    pub const fn span_count(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Total cell-primitive entries written across all Z-slices in this table.
+    #[must_use]
+    pub const fn entry_count(&self) -> usize {
+        self.entry_count
+    }
+}
+
+/// Runs Pass 2 sequentially across all Z-slices in ascending slice order.
+pub fn pack_slices_sequential(
+    plan: &ClusterPackPlan<'_>,
+    slices: [PreparedClusterSlice<'_>; SLICES],
+) {
+    for slice in slices {
+        plan.pack_slice(slice);
+    }
+}
+
 /// Packs each cell's primitive indices in insertion order.
 #[derive(Default)]
 pub struct ClusterLists {
@@ -198,8 +259,18 @@ impl ClusterLists {
         entries: impl Iterator<Item = (u32, ClusterSpan)>,
         max_binding_bytes: u64,
     ) -> Result<&[u32], ClusterCapacity> {
+        self.pack_with(entries, max_binding_bytes, pack_slices_sequential)
+    }
+
+    /// Packs a single table using a caller-supplied Z-slice executor (sequential or parallel).
+    pub fn pack_with(
+        &mut self,
+        entries: impl Iterator<Item = (u32, ClusterSpan)>,
+        max_binding_bytes: u64,
+        mut run_slices: impl FnMut(&ClusterPackPlan<'_>, [PreparedClusterSlice<'_>; SLICES]),
+    ) -> Result<&[u32], ClusterCapacity> {
         self.words.clear();
-        self.append_table(entries, max_binding_bytes)?;
+        self.append_table_with(entries, max_binding_bytes, &mut run_slices)?;
         Ok(&self.words)
     }
 
@@ -209,14 +280,26 @@ impl ClusterLists {
         probes: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
         max_binding_bytes: u64,
     ) -> Result<(&[u32], u32), ClusterCapacity> {
+        self.pack_view_with(lights, probes, max_binding_bytes, pack_slices_sequential)
+    }
+
+    /// Packs optional light and probe tables sequentially in header/offset order while
+    /// executing each table's Pass 2 Z-slice writes via `run_slices`.
+    pub fn pack_view_with(
+        &mut self,
+        lights: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
+        probes: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
+        max_binding_bytes: u64,
+        mut run_slices: impl FnMut(&ClusterPackPlan<'_>, [PreparedClusterSlice<'_>; SLICES]),
+    ) -> Result<(&[u32], u32), ClusterCapacity> {
         self.words.clear();
         if let Some(lights) = lights {
-            self.append_table(lights, max_binding_bytes)?;
+            self.append_table_with(lights, max_binding_bytes, &mut run_slices)?;
         }
         // The shader adds this base to the probe table's relative header offsets.
         let probe_offset = if let Some(probes) = probes {
             let offset = self.words.len() as u32;
-            self.append_table(probes, max_binding_bytes)?;
+            self.append_table_with(probes, max_binding_bytes, &mut run_slices)?;
             offset
         } else {
             0
@@ -224,10 +307,11 @@ impl ClusterLists {
         Ok((&self.words, probe_offset))
     }
 
-    fn append_table(
+    fn append_table_with(
         &mut self,
         entries: impl Iterator<Item = (u32, ClusterSpan)>,
         max_binding_bytes: u64,
+        run_slices: &mut impl FnMut(&ClusterPackPlan<'_>, [PreparedClusterSlice<'_>; SLICES]),
     ) -> Result<(), ClusterCapacity> {
         let start = self.words.len();
         let max_words = (max_binding_bytes / size_of::<u32>() as u64).min(u64::from(u32::MAX));
@@ -243,52 +327,68 @@ impl ClusterLists {
             .map_err(|_| ClusterCapacity)?;
         self.words.resize(start + HEADER_WORDS, 0);
         let mut words = HEADER_WORDS;
+        let mut slice_counts = [0usize; SLICES];
         for (index, span) in entries {
-            let count = span.columns.len() * span.rows.len() * span.slices.len();
+            let xy = span.columns.len() * span.rows.len();
+            let count = xy * span.slices.len();
             words = words.checked_add(count).ok_or(ClusterCapacity)?;
             if words > table_limit {
                 return Err(ClusterCapacity);
             }
+            for z in span.slices.clone() {
+                slice_counts[z] += xy;
+            }
             self.spans.try_reserve(1).map_err(|_| ClusterCapacity)?;
             self.spans.push((index, span));
         }
+        let entry_count = words - HEADER_WORDS;
         self.words
-            .try_reserve(words - HEADER_WORDS)
+            .try_reserve(entry_count)
             .map_err(|_| ClusterCapacity)?;
         self.words.resize(start + words, 0);
-        let table = &mut self.words[start..];
+
+        let mut slice_offsets = [0usize; SLICES + 1];
+        slice_offsets[0] = HEADER_WORDS;
+        for z in 0..SLICES {
+            slice_offsets[z + 1] = slice_offsets[z] + slice_counts[z];
+        }
+        debug_assert_eq!(slice_offsets[SLICES], words);
+
         // Amortize the fixed per-cell mask scan only for dense assignments.
-        if self.spans.len() >= 16 && (words - HEADER_WORDS) / self.spans.len() >= 128 {
+        let use_dense = self.spans.len() >= 16 && entry_count / self.spans.len() >= 128;
+        if use_dense {
             self.masks.clear();
             self.masks
                 .try_reserve(self.spans.len().div_ceil(64))
                 .map_err(|_| ClusterCapacity)?;
             self.masks.extend(self.spans.chunks(64).map(AxisMasks::new));
-            pack_dense(table, &self.masks);
-            return Ok(());
         }
-        // Every count and offset is bounded by the checked table length above.
-        let header = &mut table[..HEADER_WORDS];
-        for (_, span) in &self.spans {
-            for cell in span.cells() {
-                header[cell + 1] += 1;
+
+        let table = &mut self.words[start..];
+        let (header_all, payload_all) = table.split_at_mut(HEADER_WORDS);
+        header_all[CELLS] = words as u32;
+        let mut header_rest = &mut header_all[..CELLS];
+        let mut payload_rest = payload_all;
+        let slices: [PreparedClusterSlice<'_>; SLICES] = std::array::from_fn(|z| {
+            let (header, next_header) =
+                std::mem::take(&mut header_rest).split_at_mut(CELLS_PER_SLICE);
+            header_rest = next_header;
+            let (payload, next_payload) =
+                std::mem::take(&mut payload_rest).split_at_mut(slice_counts[z]);
+            payload_rest = next_payload;
+            PreparedClusterSlice {
+                slice: z,
+                base_offset: slice_offsets[z] as u32,
+                header,
+                payload,
             }
-        }
-        let mut end = HEADER_WORDS as u32;
-        for offset in header {
-            end += *offset;
-            *offset = end;
-        }
-        for (index, span) in &self.spans {
-            for cell in span.cells() {
-                let offset = table[cell];
-                table[cell] = offset + 1;
-                table[offset as usize] = *index;
-            }
-        }
-        // The forward cursors ended at the start of the next cell. Restore the start table.
-        table.copy_within(0..CELLS, 1);
-        table[0] = HEADER_WORDS as u32;
+        });
+        let plan = ClusterPackPlan {
+            spans: &self.spans,
+            masks: use_dense.then_some(self.masks.as_slice()),
+            entry_count,
+        };
+        run_slices(&plan, slices);
         Ok(())
     }
 }
@@ -325,33 +425,86 @@ impl AxisMasks {
     }
 }
 
-// Intersect the three intervals and emit in insertion order, writing each
-// cell's entire list contiguously instead of scattering across a large table.
-fn pack_dense(table: &mut [u32], groups: &[AxisMasks]) {
-    let mut cursor = HEADER_WORDS;
-    for z in 0..SLICES {
-        for y in 0..ROWS {
-            for x in 0..COLUMNS {
-                let cell = (z * ROWS + y) * COLUMNS + x;
-                table[cell] = cursor as u32;
-                for group in groups {
-                    let mut bits = group.x[x] & group.y[y] & group.z[z];
-                    if bits == u64::MAX {
-                        table[cursor..cursor + 64].copy_from_slice(&group.ids);
-                        cursor += 64;
-                        continue;
-                    }
-                    while bits != 0 {
-                        table[cursor] = group.ids[bits.trailing_zeros() as usize];
-                        cursor += 1;
-                        bits &= bits - 1;
-                    }
+// Intersect the three intervals for one Z-slice and emit in insertion order, writing each
+// cell's entire list contiguously into this slice's disjoint payload region.
+fn pack_dense_slice(
+    z: usize,
+    base_offset: u32,
+    header_slice: &mut [u32],
+    payload_slice: &mut [u32],
+    groups: &[AxisMasks],
+) {
+    let mut cursor = 0usize;
+    for y in 0..ROWS {
+        for x in 0..COLUMNS {
+            let local_cell = y * COLUMNS + x;
+            header_slice[local_cell] = base_offset + cursor as u32;
+            for group in groups {
+                let mut bits = group.x[x] & group.y[y] & group.z[z];
+                if bits == u64::MAX {
+                    payload_slice[cursor..cursor + 64].copy_from_slice(&group.ids);
+                    cursor += 64;
+                    continue;
+                }
+                while bits != 0 {
+                    payload_slice[cursor] = group.ids[bits.trailing_zeros() as usize];
+                    cursor += 1;
+                    bits &= bits - 1;
                 }
             }
         }
     }
-    debug_assert_eq!(cursor, table.len());
-    table[CELLS] = cursor as u32;
+    debug_assert_eq!(cursor, payload_slice.len());
+}
+
+// Count and scatter one Z-slice's overlapping spans in insertion order within L1-sized stack arrays.
+fn pack_sparse_slice(
+    z: usize,
+    base_offset: u32,
+    header_slice: &mut [u32],
+    payload_slice: &mut [u32],
+    spans: &[(u32, ClusterSpan)],
+) {
+    if payload_slice.is_empty() {
+        header_slice.fill(base_offset);
+        return;
+    }
+    let mut counts = [0u32; CELLS_PER_SLICE];
+    for (_, span) in spans {
+        if !span.slices.contains(&z) {
+            continue;
+        }
+        for y in span.rows.clone() {
+            let row_start = y * COLUMNS;
+            for x in span.columns.clone() {
+                counts[row_start + x] += 1;
+            }
+        }
+    }
+    let mut local_cursors = [0usize; CELLS_PER_SLICE];
+    let mut cursor = 0usize;
+    for ((header, local_cursor), &count) in
+        header_slice.iter_mut().zip(&mut local_cursors).zip(&counts)
+    {
+        *header = base_offset + cursor as u32;
+        *local_cursor = cursor;
+        cursor += count as usize;
+    }
+    debug_assert_eq!(cursor, payload_slice.len());
+    for (index, span) in spans {
+        if !span.slices.contains(&z) {
+            continue;
+        }
+        for y in span.rows.clone() {
+            let row_start = y * COLUMNS;
+            for x in span.columns.clone() {
+                let local_cell = row_start + x;
+                let dst = local_cursors[local_cell];
+                local_cursors[local_cell] = dst + 1;
+                payload_slice[dst] = *index;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

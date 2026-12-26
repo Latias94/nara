@@ -14,6 +14,7 @@ mod dynamic_reflection_probe;
 mod ergonomics;
 #[cfg(not(target_family = "wasm"))]
 mod extension_render_tests;
+mod extract_scaling;
 #[cfg(not(target_family = "wasm"))]
 mod gtao_render_tests;
 mod lightmap_sh;

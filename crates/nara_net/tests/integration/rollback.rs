@@ -547,4 +547,280 @@ fn delayed_inputs_start_neutral_and_queue_memory_advances_with_the_window() {
         matches!(queue.input(REMOTE, NetTick(25)), Some(RollbackInput::Predicted(input)) if input == &held(REMOTE, "move"))
     );
 }
+
+#[test]
+fn static_transform_parent_rollback_propagates_to_untracked_child_and_ticks() {
+    use nara_core::Vec3;
+    use nara_ecs::{ChildOf, DetectChanges};
+    use nara_net::rollback::RollbackTracked;
+    use nara_scene_data::spatial::{
+        GlobalRenderOrder2d, GlobalTransform, InheritedVisibility, RenderOrder2d, SpatialPlugin,
+        StaticTransform, Transform, Visibility,
+    };
+
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, SpatialPlugin)).unwrap();
+    let (hidden_grandparent, parent, child) = {
+        let world = app.world_mut().unwrap();
+        let hidden_grandparent = world
+            .spawn((
+                StaticTransform,
+                Transform::from_xyz(100.0, 0.0, 0.0),
+                Visibility::Hidden,
+                RenderOrder2d {
+                    layer: 3,
+                    sub_order: 50.0,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        // Parent A is rollback-tracked and carries StaticTransform.
+        let parent = world
+            .spawn((
+                RollbackTracked,
+                StaticTransform,
+                Transform::from_xyz(1.0, 2.0, 3.0),
+                Visibility::Inherited,
+                RenderOrder2d {
+                    layer: 2,
+                    sub_order: 5.0,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        // Child B is intentionally UNTRACKED (not in rollback snapshot scope!).
+        let child = world
+            .spawn((
+                ChildOf(parent),
+                Transform::from_xyz(0.0, 4.0, 0.0),
+                Visibility::Inherited,
+                RenderOrder2d {
+                    layer: 1,
+                    sub_order: 2.0,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        (hidden_grandparent, parent, child)
+    };
+
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    {
+        let world = runner.app().world();
+        assert_eq!(
+            world.get::<GlobalTransform>(child).unwrap().translation(),
+            Vec3::new(1.0, 6.0, 3.0)
+        );
+        assert!(world.get::<InheritedVisibility>(child).unwrap().get());
+        assert_eq!(
+            world.get::<GlobalRenderOrder2d>(child).unwrap().sub_order,
+            7.0
+        );
+    }
+
+    let checkpoint = runner.capture_checkpoint().unwrap();
+
+    // Mutate tracked StaticTransform parent A: move, change RenderOrder2d, and reparent under hidden grandparent.
+    {
+        let world = runner.app_mut().world_mut().unwrap();
+        world.get_mut::<Transform>(parent).unwrap().translation = Vec3::new(11.0, 2.0, 3.0);
+        world.get_mut::<RenderOrder2d>(parent).unwrap().sub_order = 20.0;
+        world.entity_mut(parent).insert(ChildOf(hidden_grandparent));
+    }
+    runner.step(STEP, RecordedActions::default()).unwrap();
+
+    // Confirm untracked child B followed all three derived channels.
+    let (tick_global_before, tick_vis_before, tick_order_before) = {
+        let world = runner.app().world();
+        assert_eq!(
+            world.get::<GlobalTransform>(child).unwrap().translation(),
+            Vec3::new(111.0, 6.0, 3.0)
+        );
+        assert!(!world.get::<InheritedVisibility>(child).unwrap().get());
+        assert_eq!(
+            world.get::<GlobalRenderOrder2d>(child).unwrap().sub_order,
+            72.0
+        );
+        (
+            world
+                .entity(child)
+                .get_ref::<GlobalTransform>()
+                .unwrap()
+                .last_changed(),
+            world
+                .entity(child)
+                .get_ref::<InheritedVisibility>()
+                .unwrap()
+                .last_changed(),
+            world
+                .entity(child)
+                .get_ref::<GlobalRenderOrder2d>()
+                .unwrap()
+                .last_changed(),
+        )
+    };
+
+    // Restore checkpoint: untracked child B must NOT have been restored by snapshot directly.
+    runner.restore_checkpoint(&checkpoint).unwrap();
+    {
+        let world = runner.app().world();
+        assert_eq!(
+            world.get::<GlobalTransform>(child).unwrap().translation(),
+            Vec3::new(111.0, 6.0, 3.0)
+        );
+        assert!(!world.get::<InheritedVisibility>(child).unwrap().get());
+        assert_eq!(
+            world.get::<GlobalRenderOrder2d>(child).unwrap().sub_order,
+            72.0
+        );
+    }
+
+    // First spatial propagation pass after rollback restore must restore B through StaticTransform parent A!
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    {
+        let world = runner.app().world();
+        let now = world.read_change_tick();
+        assert_eq!(
+            world.get::<GlobalTransform>(child).unwrap().translation(),
+            Vec3::new(1.0, 6.0, 3.0)
+        );
+        assert!(world.get::<InheritedVisibility>(child).unwrap().get());
+        assert_eq!(
+            world.get::<GlobalRenderOrder2d>(child).unwrap().sub_order,
+            7.0
+        );
+        assert!(
+            world
+                .entity(child)
+                .get_ref::<GlobalTransform>()
+                .unwrap()
+                .last_changed()
+                .is_newer_than(tick_global_before, now)
+        );
+        assert!(
+            world
+                .entity(child)
+                .get_ref::<InheritedVisibility>()
+                .unwrap()
+                .last_changed()
+                .is_newer_than(tick_vis_before, now)
+        );
+        assert!(
+            world
+                .entity(child)
+                .get_ref::<GlobalRenderOrder2d>()
+                .unwrap()
+                .last_changed()
+                .is_newer_than(tick_order_before, now)
+        );
+    }
+}
+
+#[test]
+fn static_transform_insert_remove_and_reparent_survive_rollback() {
+    use nara_core::Vec3;
+    use nara_ecs::ChildOf;
+    use nara_net::rollback::RollbackTracked;
+    use nara_scene_data::spatial::{GlobalTransform, SpatialPlugin, StaticTransform, Transform};
+
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, SpatialPlugin)).unwrap();
+    let (anchor, parent_a, parent_b, child) = {
+        let world = app.world_mut().unwrap();
+        let anchor = world
+            .spawn((
+                RollbackTracked,
+                StaticTransform,
+                Transform::from_xyz(50.0, 0.0, 0.0),
+            ))
+            .id();
+        let parent_a = world
+            .spawn((
+                RollbackTracked,
+                StaticTransform,
+                Transform::from_xyz(2.0, 0.0, 0.0),
+            ))
+            .id();
+        let parent_b = world
+            .spawn((RollbackTracked, Transform::from_xyz(10.0, 0.0, 0.0)))
+            .id();
+        let child = world
+            .spawn((ChildOf(parent_a), Transform::from_xyz(0.0, 3.0, 0.0)))
+            .id();
+        (anchor, parent_a, parent_b, child)
+    };
+
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    let checkpoint = runner.capture_checkpoint().unwrap();
+
+    // Remove StaticTransform from parent_a, add StaticTransform to parent_b, reparent parent_a under anchor, and move both.
+    {
+        let world = runner.app_mut().world_mut().unwrap();
+        world.entity_mut(parent_a).remove::<StaticTransform>();
+        world.entity_mut(parent_a).insert(ChildOf(anchor));
+        world.get_mut::<Transform>(parent_a).unwrap().translation = Vec3::new(7.0, 0.0, 0.0);
+        world.entity_mut(parent_b).insert(StaticTransform);
+        world.get_mut::<Transform>(parent_b).unwrap().translation = Vec3::new(25.0, 0.0, 0.0);
+    }
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    assert_eq!(
+        runner
+            .app()
+            .world()
+            .get::<GlobalTransform>(child)
+            .unwrap()
+            .translation(),
+        Vec3::new(57.0, 3.0, 0.0)
+    );
+    assert_eq!(
+        runner
+            .app()
+            .world()
+            .get::<GlobalTransform>(parent_b)
+            .unwrap()
+            .translation(),
+        Vec3::new(25.0, 0.0, 0.0)
+    );
+
+    // Restore checkpoint and verify propagation after table migration works for both tracked and untracked entities.
+    runner.restore_checkpoint(&checkpoint).unwrap();
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    assert_eq!(
+        runner
+            .app()
+            .world()
+            .get::<GlobalTransform>(child)
+            .unwrap()
+            .translation(),
+        Vec3::new(2.0, 3.0, 0.0)
+    );
+    assert_eq!(
+        runner
+            .app()
+            .world()
+            .get::<GlobalTransform>(parent_b)
+            .unwrap()
+            .translation(),
+        Vec3::new(10.0, 0.0, 0.0)
+    );
+
+    // Re-insert StaticTransform on parent_a, move it, and confirm child still propagates cleanly.
+    {
+        let world = runner.app_mut().world_mut().unwrap();
+        world.entity_mut(parent_a).insert(StaticTransform);
+        world.get_mut::<Transform>(parent_a).unwrap().translation = Vec3::new(4.0, 0.0, 0.0);
+    }
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    assert_eq!(
+        runner
+            .app()
+            .world()
+            .get::<GlobalTransform>(child)
+            .unwrap()
+            .translation(),
+        Vec3::new(4.0, 3.0, 0.0)
+    );
+}
 mod wire;

@@ -4,6 +4,75 @@ use nara_ecs::{Component, QueryState, With, bevy_ecs::change_detection::Contiguo
 use nara_render_data_3d::{DetailLayer3d, Lightmap3d, Lightmap3dSource};
 use nara_scene::spatial::{ChildOf, WorldOriginOffset3d};
 
+const RIGID_EXTRACT_PAR_THRESHOLD: usize = 256;
+const RIGID_EXTRACT_CHUNK_SIZE: usize = 128;
+
+#[derive(Clone, Copy)]
+struct RigidJob {
+    transform: Affine3A,
+    local_bounds: Aabb3d,
+}
+
+#[derive(Clone, Copy)]
+struct PrecomputedRigid {
+    data: Option<DrawData>,
+    world_bounds: Option<Aabb3d>,
+    center: Vec3,
+}
+
+impl Default for PrecomputedRigid {
+    fn default() -> Self {
+        Self {
+            data: None,
+            world_bounds: None,
+            center: Vec3::ZERO,
+        }
+    }
+}
+
+fn precompute_rigid_chunk(jobs: &[RigidJob], out: &mut [PrecomputedRigid]) {
+    for (job, slot) in jobs.iter().zip(out.iter_mut()) {
+        let data = DrawData::from_transform(job.transform, Vec3::ZERO);
+        let world_bounds = data
+            .is_some()
+            .then(|| job.local_bounds.transformed(job.transform))
+            .flatten();
+        let center = world_bounds.map_or_else(|| job.transform.translation.into(), Aabb3d::center);
+        *slot = PrecomputedRigid {
+            data,
+            world_bounds,
+            center,
+        };
+    }
+}
+
+fn precompute_rigid_jobs(jobs: &[RigidJob], out: &mut Vec<PrecomputedRigid>, allow_parallel: bool) {
+    out.clear();
+    out.resize(jobs.len(), PrecomputedRigid::default());
+    #[cfg(not(target_arch = "wasm32"))]
+    if allow_parallel && jobs.len() >= RIGID_EXTRACT_PAR_THRESHOLD {
+        nara_app::tasks::compute_pool().scope(|scope| {
+            for (job_chunk, out_chunk) in jobs
+                .chunks(RIGID_EXTRACT_CHUNK_SIZE)
+                .zip(out.chunks_mut(RIGID_EXTRACT_CHUNK_SIZE))
+            {
+                scope.spawn(async move {
+                    precompute_rigid_chunk(job_chunk, out_chunk);
+                });
+            }
+        });
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = allow_parallel;
+    for (job_chunk, out_chunk) in jobs
+        .chunks(RIGID_EXTRACT_CHUNK_SIZE)
+        .zip(out.chunks_mut(RIGID_EXTRACT_CHUNK_SIZE))
+    {
+        precompute_rigid_chunk(job_chunk, out_chunk);
+    }
+}
+
 type MeshQuery = (
     Entity,
     Ref<'static, Mesh3d>,
@@ -104,6 +173,12 @@ impl Store {
     }
 }
 
+struct PreparedRigidRow {
+    mesh: Arc<MeshAsset>,
+    transform: Affine3A,
+    job_index: usize,
+}
+
 #[derive(Default)]
 pub(super) struct StaticMeshes {
     query: Option<QueryState<MeshQuery>>,
@@ -122,6 +197,11 @@ pub(super) struct StaticMeshes {
     instance: Column<MaterialInstanceData3d>,
     layers: Column<RenderLayers>,
     teleport: Column<nara_app::SpatialDiscontinuity>,
+    rigid_jobs: Vec<RigidJob>,
+    rigid_results: Vec<PrecomputedRigid>,
+    prepared_rows: Vec<Option<PreparedRigidRow>>,
+    #[cfg(test)]
+    force_sequential: bool,
 }
 
 impl StaticMeshes {
@@ -176,8 +256,15 @@ impl StaticMeshes {
             query,
             shader,
             tables: cache,
+            rigid_jobs,
+            rigid_results,
+            prepared_rows,
             ..
         } = self;
+        #[cfg(test)]
+        let allow_parallel = !self.force_sequential;
+        #[cfg(not(test))]
+        let allow_parallel = true;
         let Some(query) = query else {
             return Ok(());
         };
@@ -278,30 +365,91 @@ impl StaticMeshes {
                 }
                 cached.dirty.sort_unstable();
                 cached.dirty.dedup();
-                let mut cursor = 0;
-                for i in cached.dirty.iter().copied().chain([entities.len()]) {
-                    // Repair only shifted order entries after a row starts/stops emitting.
-                    if table.live == cached.offsets[cursor] {
-                        table.live = cached.offsets[i];
-                    } else {
-                        for (row, &entity) in entities.iter().enumerate().take(i).skip(cursor) {
-                            let order = table.live;
-                            if cached.offsets[row] != cached.offsets[row + 1] {
-                                let slot =
-                                    table.slots[&InstanceKey(entity, Variant::Authored, None)];
-                                table.draws[slot].order = table.live;
-                                table.mark_live(slot);
+                let precompute = cached.dirty.len() >= RIGID_EXTRACT_PAR_THRESHOLD;
+                if precompute {
+                    rigid_jobs.clear();
+                    prepared_rows.clear();
+                    prepared_rows.reserve(cached.dirty.len());
+                    for &row in &cached.dirty {
+                        let prepared = if visibility[row].get() {
+                            let entity_id = entities[row];
+                            let entity = world.entity(entity_id);
+                            if !entity.contains::<LodGroup3d>()
+                                && let Some(mesh) =
+                                    table.mesh_snapshots.resolve(world, &meshes[row].0)
+                                && !has_deformation(&mesh)
+                            {
+                                let transform = presentation.map_or_else(
+                                    || transforms[row].affine(),
+                                    |poses| poses.resolve(entity_id, &transforms[row]),
+                                );
+                                let job_index = rigid_jobs.len();
+                                rigid_jobs.push(RigidJob {
+                                    transform,
+                                    local_bounds: mesh.bounds(),
+                                });
+                                Some(PreparedRigidRow {
+                                    mesh,
+                                    transform,
+                                    job_index,
+                                })
+                            } else {
+                                None
                             }
-                            cached.offsets[row] = order;
-                        }
+                        } else {
+                            None
+                        };
+                        prepared_rows.push(prepared);
                     }
-                    cached.offsets[i] = table.live;
-                    if i < entities.len() && visibility[i].get() {
-                        cached.dynamic |=
-                            table.extract_mesh(world, entities[i], &meshes[i], &transforms[i])?;
-                    }
-                    cursor = i + 1;
+                    precompute_rigid_jobs(rigid_jobs, rigid_results, allow_parallel);
                 }
+                let mut cursor = 0;
+                let mut dirty_idx = 0;
+                let commit_result: Result<(), &'static str> = (|| {
+                    for i in cached.dirty.iter().copied().chain([entities.len()]) {
+                        // Repair only shifted order entries after a row starts/stops emitting.
+                        if table.live == cached.offsets[cursor] {
+                            table.live = cached.offsets[i];
+                        } else {
+                            for (row, &entity) in entities.iter().enumerate().take(i).skip(cursor) {
+                                let order = table.live;
+                                if cached.offsets[row] != cached.offsets[row + 1] {
+                                    let slot =
+                                        table.slots[&InstanceKey(entity, Variant::Authored, None)];
+                                    table.draws[slot].order = table.live;
+                                    table.mark_live(slot);
+                                }
+                                cached.offsets[row] = order;
+                            }
+                        }
+                        cached.offsets[i] = table.live;
+                        if i < entities.len() {
+                            if visibility[i].get() {
+                                if precompute && let Some(row) = prepared_rows[dirty_idx].take() {
+                                    table.commit_precomputed_rigid_draw(
+                                        world,
+                                        entities[i],
+                                        &row.mesh,
+                                        row.transform,
+                                        rigid_results[row.job_index],
+                                    )?;
+                                } else {
+                                    cached.dynamic |= table.extract_mesh(
+                                        world,
+                                        entities[i],
+                                        &meshes[i],
+                                        &transforms[i],
+                                    )?;
+                                }
+                            }
+                            dirty_idx += 1;
+                        }
+                        cursor = i + 1;
+                    }
+                    Ok(())
+                })();
+                prepared_rows.clear();
+                commit_result?;
             } else {
                 cached.entities.clear();
                 cached.entities.extend_from_slice(entities);
@@ -315,13 +463,69 @@ impl StaticMeshes {
                     || (lightmaps && first.contains::<ChildOf>());
                 cached.offsets.clear();
                 cached.offsets.push(start);
-                for (i, &entity) in entities.iter().enumerate() {
-                    if visibility[i].get() {
-                        cached.dynamic |=
-                            table.extract_mesh(world, entity, &meshes[i], &transforms[i])?;
+                let precompute = entities.len() >= RIGID_EXTRACT_PAR_THRESHOLD;
+                if precompute {
+                    rigid_jobs.clear();
+                    prepared_rows.clear();
+                    prepared_rows.reserve(entities.len());
+                    for (i, &entity_id) in entities.iter().enumerate() {
+                        let prepared = if visibility[i].get() {
+                            let entity = world.entity(entity_id);
+                            if !entity.contains::<LodGroup3d>()
+                                && let Some(mesh) =
+                                    table.mesh_snapshots.resolve(world, &meshes[i].0)
+                                && !has_deformation(&mesh)
+                            {
+                                let transform = presentation.map_or_else(
+                                    || transforms[i].affine(),
+                                    |poses| poses.resolve(entity_id, &transforms[i]),
+                                );
+                                let job_index = rigid_jobs.len();
+                                rigid_jobs.push(RigidJob {
+                                    transform,
+                                    local_bounds: mesh.bounds(),
+                                });
+                                Some(PreparedRigidRow {
+                                    mesh,
+                                    transform,
+                                    job_index,
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        prepared_rows.push(prepared);
                     }
-                    cached.offsets.push(table.live);
+                    precompute_rigid_jobs(rigid_jobs, rigid_results, allow_parallel);
                 }
+                let commit_result: Result<(), &'static str> = (|| {
+                    for (i, &entity) in entities.iter().enumerate() {
+                        if visibility[i].get() {
+                            if precompute && let Some(row) = prepared_rows[i].take() {
+                                table.commit_precomputed_rigid_draw(
+                                    world,
+                                    entity,
+                                    &row.mesh,
+                                    row.transform,
+                                    rigid_results[row.job_index],
+                                )?;
+                            } else {
+                                cached.dynamic |= table.extract_mesh(
+                                    world,
+                                    entity,
+                                    &meshes[i],
+                                    &transforms[i],
+                                )?;
+                            }
+                        }
+                        cached.offsets.push(table.live);
+                    }
+                    Ok(())
+                })();
+                prepared_rows.clear();
+                commit_result?;
             }
         }
         cache.retain(|_, cached| cached.seen);
@@ -330,6 +534,186 @@ impl StaticMeshes {
 }
 
 impl InstanceTable {
+    fn commit_precomputed_rigid_draw(
+        &mut self,
+        world: &World,
+        id: Entity,
+        mesh: &Arc<MeshAsset>,
+        transform: Affine3A,
+        precomputed: PrecomputedRigid,
+    ) -> Result<(), &'static str> {
+        const CAPACITY: &str = "3D draw buffer";
+        #[cfg(test)]
+        {
+            self.mesh_calls += 1;
+            self.extracted += 1;
+        }
+        let entity = world.entity(id);
+        let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
+        let request = DrawRequest::AUTHORED;
+        let (host, base) = self.resolve_host(world, entity, None, request.shadow, true);
+        let Host {
+            route,
+            unresolved_lightmap,
+            teleport_generation,
+            no_shadow_caster,
+            no_shadow_receiver,
+            no_decal_receiver,
+            ..
+        } = host;
+        let lightmap = host.lightmap;
+        let appearance = DrawAppearance::new(
+            entity
+                .get::<MaterialInstanceData3d>()
+                .map_or(Vec4::ZERO, |data| data.0),
+            Vec4::ONE,
+        );
+        let key = InstanceKey(id, request.variant, None);
+        let slot = self.slots.get(&key).copied();
+        let previous = slot.map(|slot| &self.draws[slot]);
+        let transform_changed = previous.is_none_or(|draw| draw.transform != transform)
+            || slot.is_some_and(|slot| self.data[slot].translation_low() != Vec3::ZERO);
+        let mesh_changed = previous.is_none_or(|draw| !Arc::ptr_eq(&draw.mesh.0, mesh));
+        let geometry_changed = transform_changed || mesh_changed;
+        let material_changed =
+            previous.is_none_or(|draw| host.material != self.materials.get(draw.material).key);
+        self.caster_changed |= previous.is_none_or(|old| {
+            old.no_shadow_caster != no_shadow_caster
+                || (!no_shadow_caster
+                    && (transform_changed
+                        || mesh_changed
+                        || material_changed
+                        || old.layers != layers
+                        || old.route != route
+                        || old.teleport_generation != teleport_generation))
+        });
+        if self.live == self.order.len() {
+            self.order.try_reserve(1).map_err(|_| CAPACITY)?;
+        }
+        let previous_data = slot.map(|slot| self.data[slot]);
+        let data = if transform_changed {
+            precomputed.data
+        } else {
+            previous_data
+        };
+        let Some(mut data) = data else { return Ok(()) };
+        if host.material.detail.is_none()
+            && let Some(layer) = entity.get::<DetailLayer3d>()
+        {
+            self.materials.report_detail(layer, host.detail_tier);
+        }
+        let order = self.live;
+        if let Some(slot) = slot
+            && self.draws[slot].route == route
+            && !geometry_changed
+            && !material_changed
+        {
+            let draw = &mut self.draws[slot];
+            draw.teleport_generation = teleport_generation;
+            draw.order = order;
+            draw.lod_group = false;
+            draw.dithered = false;
+            draw.layers = layers;
+            draw.no_shadow_caster = no_shadow_caster;
+            draw.no_decal_receiver = no_decal_receiver;
+            draw.lightmap = lightmap;
+            draw.unresolved_lightmap = unresolved_lightmap;
+            draw.multi = None;
+            let data = &mut self.data[slot];
+            let fade = 0.0f32.to_bits();
+            let flags = (data.flags & !NO_SHADOW_RECEIVER)
+                | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
+            if (data.flags, data.morph[3]) != (flags, fade) {
+                (data.flags, data.morph[3]) = (flags, fade);
+                self.dirty.insert(slot);
+            }
+            self.update_appearance(slot, appearance);
+            self.mark_live(slot);
+            return Ok(());
+        }
+
+        if let Some(previous) = previous_data {
+            data.surface_index = previous.surface_index;
+            data.lightmap_uv_rect = previous.lightmap_uv_rect;
+            data.lightmap_meta = previous.lightmap_meta;
+            data.shadowmask_lights = previous.shadowmask_lights;
+            data.outline_color = previous.outline_color;
+        }
+        let mesh = MeshKey(Arc::clone(mesh));
+        data.skin_offset = 0;
+        data.skin_count = 0;
+        data.morph = [0; 4];
+        data.flags &= REFLECTED_TRANSFORM;
+        let center = precomputed.center;
+        let bounds = precomputed
+            .world_bounds
+            .and_then(|bounds| pad_vertex_bounds(bounds, route.padding));
+        let (material, double_sided) = if material_changed {
+            if let Some(slot) = slot {
+                self.materials.release(self.draws[slot].material);
+            }
+            self.material_edits.try_reserve(1).map_err(|_| CAPACITY)?;
+            self.material_edits.push((order, base));
+            (0, false)
+        } else {
+            let material = self.draws[slot.expect("retained material")].material;
+            (material, self.materials.get(material).double_sided)
+        };
+        data.morph[3] = 0.0f32.to_bits();
+        let reflected =
+            (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
+        data.flags = (data.flags & !(NO_SHADOW_RECEIVER | USES_SCENE_COLOR))
+            | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER)
+            | (u32::from(route.scene_color) * USES_SCENE_COLOR);
+        let draw = Draw {
+            entity: id,
+            teleport_generation,
+            variant: request.variant,
+            lod_group: false,
+            dithered: false,
+            order,
+            mesh,
+            material,
+            bounds,
+            center,
+            reflected,
+            double_sided,
+            route,
+            layers,
+            no_shadow_caster,
+            no_decal_receiver,
+            transform,
+            lightmap,
+            unresolved_lightmap,
+            multi: None,
+            uncertain_winding: false,
+        };
+        let slot = if let Some(slot) = slot {
+            self.draws[slot] = draw;
+            self.update_appearance(slot, appearance);
+            if bytemuck::bytes_of(&self.data[slot]) != bytemuck::bytes_of(&data) {
+                self.data[slot] = data;
+                self.dirty.insert(slot);
+            }
+            slot
+        } else {
+            self.draws.try_reserve(1).map_err(|_| CAPACITY)?;
+            self.appearances.try_reserve(1).map_err(|_| CAPACITY)?;
+            self.data.try_reserve(1).map_err(|_| CAPACITY)?;
+            self.slots.try_reserve(1).map_err(|_| CAPACITY)?;
+            let slot = self.draws.len();
+            self.slots.insert(key, slot);
+            self.draws.push(draw);
+            self.data.push(data);
+            self.appearances.push(appearance);
+            self.dirty_appearances.push(slot);
+            self.dirty.insert(slot);
+            slot
+        };
+        self.mark_live(slot);
+        Ok(())
+    }
+
     fn extract_mesh(
         &mut self,
         world: &World,
@@ -363,5 +747,177 @@ impl InstanceTable {
             return Ok(has_deformation(&mesh));
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use nara_asset::model::{MeshAsset, MeshAttributes};
+    use nara_core::Quat;
+    use nara_ecs::Schedule;
+    use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
+
+    fn unit_mesh() -> Arc<MeshAsset> {
+        Arc::new(
+            MeshAsset::new(
+                vec![
+                    Vec3::new(-0.5, -0.5, 0.0),
+                    Vec3::new(0.5, -0.5, 0.0),
+                    Vec3::new(0.0, 0.5, 0.0),
+                ],
+                vec![0, 1, 2],
+                MeshAttributes::default(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn propagate(world: &mut World) {
+        register_spatial(world);
+        let mut sched = Schedule::default();
+        sched.add_systems(propagate_spatial);
+        sched.run(world);
+    }
+
+    fn assert_tables_byte_identical(a: &InstanceTable, b: &InstanceTable) {
+        assert_eq!(a.order, b.order);
+        assert_eq!(a.draws.len(), b.draws.len());
+        assert_eq!(a.dirty, b.dirty);
+        assert_eq!(a.dirty_appearances, b.dirty_appearances);
+        assert_eq!(a.mesh_calls, b.mesh_calls);
+        assert_eq!(a.extracted, b.extracted);
+        assert_eq!(
+            bytemuck::cast_slice::<DrawData, u8>(&a.data),
+            bytemuck::cast_slice::<DrawData, u8>(&b.data)
+        );
+        assert_eq!(
+            bytemuck::cast_slice::<DrawAppearance, u8>(&a.appearances),
+            bytemuck::cast_slice::<DrawAppearance, u8>(&b.appearances)
+        );
+        for (lhs, rhs) in a.draws.iter().zip(&b.draws) {
+            assert_eq!(lhs.entity, rhs.entity);
+            assert_eq!(lhs.order, rhs.order);
+            assert_eq!(lhs.material, rhs.material);
+            assert_eq!(lhs.reflected, rhs.reflected);
+            assert_eq!(lhs.double_sided, rhs.double_sided);
+            assert_eq!(lhs.no_shadow_caster, rhs.no_shadow_caster);
+            assert_eq!(
+                lhs.center.to_array().map(f32::to_bits),
+                rhs.center.to_array().map(f32::to_bits)
+            );
+            assert_eq!(
+                lhs.bounds.map(|b| (
+                    b.min().to_array().map(f32::to_bits),
+                    b.max().to_array().map(f32::to_bits)
+                )),
+                rhs.bounds.map(|b| (
+                    b.min().to_array().map(f32::to_bits),
+                    b.max().to_array().map(f32::to_bits)
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn extract_static_meshes_parallel_is_byte_identical_to_sequential_across_lifecycle() {
+        let mut world = World::new();
+        let mesh = unit_mesh();
+        let entities: Vec<_> = (0..2_048usize)
+            .map(|i| {
+                let scale = if i % 97 == 0 {
+                    Vec3::ZERO
+                } else if i % 13 == 0 {
+                    Vec3::new(-1.0, 1.5, 1.0)
+                } else {
+                    Vec3::splat(1.0 + (i % 5) as f32 * 0.25)
+                };
+                let t =
+                    Transform::from_xyz((i % 64) as f32 * 2.0, (i / 64) as f32, -((i % 31) as f32))
+                        .with_rotation(Quat::from_rotation_y((i as f32) * 0.03))
+                        .with_scale(scale);
+                let entity = world.spawn((Mesh3d::from_mesh(Arc::clone(&mesh)), t)).id();
+                if i % 29 == 0 {
+                    world.entity_mut(entity).insert(InheritedVisibility::HIDDEN);
+                }
+                entity
+            })
+            .collect();
+        propagate(&mut world);
+        // Re-apply explicit hidden flags on every 29th entity after propagation.
+        for (i, &e) in entities.iter().enumerate() {
+            if i % 29 == 0 {
+                world.entity_mut(e).insert(InheritedVisibility::HIDDEN);
+            }
+        }
+
+        let mut seq = InstanceTable::default();
+        seq.meshes.force_sequential = true;
+        let mut par = InstanceTable::default();
+
+        // Pass 1: Cold table build (> RIGID_EXTRACT_PAR_THRESHOLD).
+        seq.begin_extraction();
+        par.begin_extraction();
+        let t0 = std::time::Instant::now();
+        assert!(seq.sync(&world, &LodViews::default()));
+        let seq_cold = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        assert!(par.sync(&world, &LodViews::default()));
+        let par_cold = t1.elapsed();
+        assert_tables_byte_identical(&seq, &par);
+        seq.dirty.clear();
+        par.dirty.clear();
+        seq.dirty_appearances.clear();
+        par.dirty_appearances.clear();
+
+        // Pass 2: Incremental update moving 1,024 meshes, toggling visibility and singular scales.
+        for (i, &e) in entities.iter().enumerate().take(1_024) {
+            let mut t = world.get_mut::<Transform>(e).unwrap();
+            t.translation.x += 5.5;
+            if i == 0 {
+                t.scale = Vec3::ONE; // recover from singular zero scale
+            }
+            if i == 5 {
+                t.scale = Vec3::ZERO; // become singular
+            }
+        }
+        propagate(&mut world);
+        world
+            .entity_mut(entities[29])
+            .insert(InheritedVisibility::VISIBLE);
+        world
+            .entity_mut(entities[3])
+            .insert(InheritedVisibility::HIDDEN);
+
+        let rev_seq_before = seq.caster_revision;
+        let rev_par_before = par.caster_revision;
+        seq.begin_extraction();
+        par.begin_extraction();
+        let t2 = std::time::Instant::now();
+        assert!(seq.sync(&world, &LodViews::default()));
+        let seq_inc = t2.elapsed();
+        let t3 = std::time::Instant::now();
+        assert!(par.sync(&world, &LodViews::default()));
+        let par_inc = t3.elapsed();
+        assert_tables_byte_identical(&seq, &par);
+        eprintln!(
+            "static_meshes_parity(2048): cold seq={seq_cold:?} par={par_cold:?}; dirty_1024 seq={seq_inc:?} par={par_inc:?}"
+        );
+        assert_ne!(seq.caster_revision, rev_seq_before);
+        assert_ne!(par.caster_revision, rev_par_before);
+        seq.dirty.clear();
+        par.dirty.clear();
+        seq.dirty_appearances.clear();
+        par.dirty_appearances.clear();
+
+        // Pass 3: Despawn a slice of entities so table membership changes and compaction triggers.
+        for &e in &entities[100..200] {
+            world.despawn(e);
+        }
+        seq.begin_extraction();
+        par.begin_extraction();
+        assert!(seq.sync(&world, &LodViews::default()));
+        assert!(par.sync(&world, &LodViews::default()));
+        assert_tables_byte_identical(&seq, &par);
     }
 }
