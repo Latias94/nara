@@ -11,13 +11,16 @@ use nara_asset::{
 use nara_core::AssetId;
 use nara_ecs::{MessageWriter, Res, ResMut, Resource};
 use nara_narrative::{
-    DialogueChoiceOption, DialogueGraphAsset, DialogueNode, DialogueNodeKind, DialogueStepOutcome,
-    NARRATIVE_PLUGIN_ID, NarrativeAssetLibrary, NarrativeCommand, NarrativeCommandEvent,
-    NarrativeCondition, NarrativeConfirmedEffects, NarrativeMutation, NarrativePlugin,
-    NarrativeState, NarrativeValue, QuestCatalogAsset, QuestDef, QuestEvent, QuestObjectiveDef,
-    QuestStageDef, QuestState,
+    ContentMismatchPolicy, DialogueChoiceOption, DialogueGraphAsset, DialogueNode,
+    DialogueNodeKind, DialogueStepOutcome, DialogueWaitState, NARRATIVE_PLUGIN_ID,
+    NarrativeAssetLibrary, NarrativeCommand, NarrativeCommandEvent, NarrativeCondition,
+    NarrativeConfirmedEffects, NarrativeEffectSource, NarrativeMutation, NarrativePlugin,
+    NarrativeSnapshot, NarrativeState, NarrativeValue, QuestCatalogAsset, QuestDef, QuestEvent,
+    QuestObjectiveDef, QuestStageDef, QuestState,
 };
 use nara_net::rollback::{CanonicalDigest, RollbackPlan};
+use nara_reflect::Schema;
+use nara_save::round_trip_typed_snapshot;
 
 const STEP: Duration = Duration::from_millis(16);
 
@@ -657,4 +660,528 @@ fn cooked_asset_loaders_load_dialogue_and_quest_products_separately_from_fixed_s
         library.quest_catalog(qst_ref).unwrap().content_digest(),
         quests.content_digest()
     );
+}
+
+#[test]
+fn restore_fixed_timeline_automatically_rolls_back_speculative_effects_without_manual_cleanup() {
+    let mut app = build_rollback_app("choice_override");
+    let dialogue_ref = product_ref(500);
+
+    // Advance to tick 50 and enqueue + confirm an early effect to verify `delivered` survives rollback.
+    for _ in 1..=50 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    {
+        let world = app.world_mut().unwrap();
+        let mut effects = world
+            .remove_resource::<NarrativeConfirmedEffects>()
+            .unwrap();
+        let mut state = world.resource_mut::<NarrativeState>();
+        state.enqueue_effect(
+            50,
+            NarrativeEffectSource::DialogueCommand {
+                graph: dialogue_ref,
+                node_id: "early_ping".into(),
+            },
+            NarrativeCommand::new("pre_checkpoint_confirmed"),
+            &mut effects,
+        );
+        let confirmed = effects.confirm_through(50);
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].payload.command.id, "pre_checkpoint_confirmed");
+        world.insert_resource(effects);
+    }
+
+    // Advance to tick 90 and enqueue an unconfirmed pre-checkpoint effect (must survive rollback to tick 99).
+    for _ in 51..=90 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    {
+        let world = app.world_mut().unwrap();
+        let mut effects = world
+            .remove_resource::<NarrativeConfirmedEffects>()
+            .unwrap();
+        let mut state = world.resource_mut::<NarrativeState>();
+        state.enqueue_effect(
+            90,
+            NarrativeEffectSource::DialogueCommand {
+                graph: dialogue_ref,
+                node_id: "pre_pending".into(),
+            },
+            NarrativeCommand::new("pre_checkpoint_pending"),
+            &mut effects,
+        );
+        world.insert_resource(effects);
+    }
+
+    for _ in 91..=99 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    assert_eq!(app.capture_fixed_clock().unwrap().time().tick(), 99);
+    let checkpoint_99 = app.capture_fixed_timeline().unwrap();
+
+    // Speculatively execute Branch A (ticks 100..=105), enqueuing grant_override_key + unlock_campaign_alpha.
+    for _ in 100..=105 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    {
+        let effects = app.world().resource::<NarrativeConfirmedEffects>();
+        assert_eq!(effects.pending_count(), 3);
+        assert_eq!(effects.confirmed_count(), 1);
+    }
+
+    // Restore ONLY via App::restore_fixed_timeline — NO manual `effects.rollback_from(...)` call!
+    app.restore_fixed_timeline(&checkpoint_99).unwrap();
+    {
+        let world = app.world_mut().unwrap();
+        let effects = world.resource::<NarrativeConfirmedEffects>();
+        // Branch A's speculative effects (>= tick 100) were automatically purged; tick 90 and delivered survive!
+        assert_eq!(effects.pending_count(), 1);
+        assert_eq!(effects.confirmed_count(), 1);
+        world
+            .resource_mut::<ChoiceSchedule>()
+            .choices_by_tick
+            .insert(100, "choice_stabilize".into());
+    }
+
+    // Replay authoritative Branch B (ticks 100..=110) and confirm through tick 110.
+    for _ in 100..=110 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    let delivered = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<NarrativeConfirmedEffects>()
+        .confirm_through(110);
+    let ids: Vec<&str> = delivered
+        .iter()
+        .map(|rec| rec.payload.command.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "pre_checkpoint_pending",
+            "grant_stabilizer_cell",
+            "unlock_campaign_beta",
+        ]
+    );
+    assert!(!ids.contains(&"grant_override_key"));
+    assert!(!ids.contains(&"unlock_campaign_alpha"));
+    assert!(!ids.contains(&"pre_checkpoint_confirmed"));
+}
+
+#[test]
+fn dialogue_and_quest_command_sequences_stay_aligned_across_quests_and_sequential_dialogues() {
+    let dlg_ref_1 = product_ref(601);
+    let dlg_ref_2 = product_ref(602);
+    let quest_ref = product_ref(603);
+
+    let dlg_1 = DialogueGraphAsset::new(
+        "seq.dlg1",
+        "cmd1",
+        vec![
+            DialogueNode {
+                id: "cmd1".into(),
+                kind: DialogueNodeKind::Command {
+                    command: NarrativeCommand::new("dlg1_cmd"),
+                    next: "end".into(),
+                },
+            },
+            DialogueNode {
+                id: "end".into(),
+                kind: DialogueNodeKind::End,
+            },
+        ],
+    )
+    .unwrap();
+    let dlg_2 = DialogueGraphAsset::new(
+        "seq.dlg2",
+        "cmd2a",
+        vec![
+            DialogueNode {
+                id: "cmd2a".into(),
+                kind: DialogueNodeKind::Command {
+                    command: NarrativeCommand::new("dlg2_cmd_a"),
+                    next: "cmd2b".into(),
+                },
+            },
+            DialogueNode {
+                id: "cmd2b".into(),
+                kind: DialogueNodeKind::Command {
+                    command: NarrativeCommand::new("dlg2_cmd_b"),
+                    next: "end".into(),
+                },
+            },
+            DialogueNode {
+                id: "end".into(),
+                kind: DialogueNodeKind::End,
+            },
+        ],
+    )
+    .unwrap();
+    let quests = QuestCatalogAsset::new(
+        "seq.quests",
+        vec![
+            QuestDef {
+                quest_id: "q_first".into(),
+                title_key: "t".into(),
+                description_key: "d".into(),
+                prerequisites: vec![],
+                auto_start: true,
+                start_condition: None,
+                stages: vec![QuestStageDef {
+                    stage_id: "s1".into(),
+                    title_key: "st".into(),
+                    objectives: vec![QuestObjectiveDef {
+                        objective_id: "o1".into(),
+                        description_key: "od".into(),
+                        target_count: 1,
+                        progress_key: Some("q1_done".into()),
+                        args: vec![],
+                        plural_count: None,
+                    }],
+                    completion_condition: None,
+                    failure_condition: None,
+                    on_enter: vec![],
+                    on_complete: vec![],
+                }],
+                completion_condition: None,
+                failure_condition: None,
+                on_complete: vec![],
+                on_fail: vec![],
+                reward_commands: vec![
+                    NarrativeCommand::new("quest_reward_1"),
+                    NarrativeCommand::new("quest_reward_2"),
+                ],
+            },
+            QuestDef {
+                quest_id: "q_second".into(),
+                title_key: "t2".into(),
+                description_key: "d2".into(),
+                prerequisites: vec!["q_first".into()],
+                auto_start: true,
+                start_condition: None,
+                stages: vec![QuestStageDef {
+                    stage_id: "s1".into(),
+                    title_key: "st2".into(),
+                    objectives: vec![QuestObjectiveDef {
+                        objective_id: "o1".into(),
+                        description_key: "od2".into(),
+                        target_count: 1,
+                        progress_key: Some("q2_done".into()),
+                        args: vec![],
+                        plural_count: None,
+                    }],
+                    completion_condition: None,
+                    failure_condition: None,
+                    on_enter: vec![],
+                    on_complete: vec![],
+                }],
+                completion_condition: None,
+                failure_condition: None,
+                on_complete: vec![],
+                on_fail: vec![],
+                reward_commands: vec![NarrativeCommand::new("quest_reward_3")],
+            },
+        ],
+    )
+    .unwrap();
+
+    let mut app = App::new();
+    app.add_plugins(NarrativePlugin).unwrap();
+    {
+        let mut library = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<NarrativeAssetLibrary>();
+        library.insert_dialogue(dlg_ref_1, dlg_1);
+        library.insert_dialogue(dlg_ref_2, dlg_2);
+        library.insert_quest_catalog(quest_ref, quests);
+    }
+
+    fn drive_sequence_check(
+        time: Res<FixedTime>,
+        library: Res<NarrativeAssetLibrary>,
+        mut state: ResMut<NarrativeState>,
+        mut effects: ResMut<NarrativeConfirmedEffects>,
+        mut cmd_events: MessageWriter<NarrativeCommandEvent>,
+        mut quest_events: MessageWriter<QuestEvent>,
+    ) {
+        let tick = time.tick();
+        let dlg1 = library.dialogue(product_ref(601)).unwrap();
+        let dlg2 = library.dialogue(product_ref(602)).unwrap();
+        let catalog = library.quest_catalog(product_ref(603)).unwrap();
+
+        if tick == 1 {
+            // (a) Quest completes with 2 reward commands (seq 1, 2) THEN dialogue 1 hits Command (seq 3).
+            state.blackboard.set("q1_done", 1_i64).unwrap();
+            state
+                .evaluate_quests(
+                    tick,
+                    product_ref(603),
+                    catalog,
+                    &mut effects,
+                    Some(&mut cmd_events),
+                    Some(&mut quest_events),
+                )
+                .unwrap();
+            assert_eq!(state.committed_effect_sequence, 2);
+
+            state.start_dialogue(product_ref(601), dlg1);
+            let out = state
+                .step_dialogue(tick, dlg1, &mut effects, Some(&mut cmd_events))
+                .unwrap();
+            assert!(matches!(
+                out,
+                DialogueStepOutcome::Command { sequence: 3, .. }
+            ));
+            assert_eq!(
+                state.active_dialogue.as_ref().unwrap().wait_state(),
+                &DialogueWaitState::WaitingCommandAck { sequence: 3 }
+            );
+            assert_eq!(state.committed_effect_sequence, 3);
+        }
+        if tick == 2 {
+            // Ack dialogue 1 using sequence 3, finish dialogue 1, then start dialogue 2 & hit Command (seq 4).
+            let acked = state.ack_dialogue_command(3).unwrap();
+            assert_eq!(acked.id, "dlg1_cmd");
+            assert!(matches!(
+                state
+                    .step_dialogue(tick, dlg1, &mut effects, Some(&mut cmd_events))
+                    .unwrap(),
+                DialogueStepOutcome::Finished { .. }
+            ));
+
+            // (b) Dialogue 2 starts and hits Command -> must get sequence 4!
+            state.start_dialogue(product_ref(602), dlg2);
+            let out = state
+                .step_dialogue(tick, dlg2, &mut effects, Some(&mut cmd_events))
+                .unwrap();
+            assert!(matches!(
+                out,
+                DialogueStepOutcome::Command { sequence: 4, .. }
+            ));
+            assert_eq!(
+                state.active_dialogue.as_ref().unwrap().wait_state(),
+                &DialogueWaitState::WaitingCommandAck { sequence: 4 }
+            );
+            assert_eq!(state.committed_effect_sequence, 4);
+        }
+        if tick == 3 {
+            // Complete quest 2 (seq 5) BEFORE acking dialogue 2 (seq 4) and stepping to second Command (seq 6)!
+            state.blackboard.set("q2_done", 1_i64).unwrap();
+            state
+                .evaluate_quests(
+                    tick,
+                    product_ref(603),
+                    catalog,
+                    &mut effects,
+                    Some(&mut cmd_events),
+                    Some(&mut quest_events),
+                )
+                .unwrap();
+            assert_eq!(state.committed_effect_sequence, 5);
+
+            // Ack sequence 4 (from tick 2), then step to cmd2b (seq 6)!
+            assert_eq!(state.ack_dialogue_command(4).unwrap().id, "dlg2_cmd_a");
+            let out = state
+                .step_dialogue(tick, dlg2, &mut effects, Some(&mut cmd_events))
+                .unwrap();
+            assert!(matches!(
+                out,
+                DialogueStepOutcome::Command { sequence: 6, .. }
+            ));
+            assert_eq!(state.ack_dialogue_command(6).unwrap().id, "dlg2_cmd_b");
+        }
+    }
+
+    app.add_systems(CoreStage::FixedUpdate, drive_sequence_check)
+        .unwrap();
+    app.initialize_simulation().unwrap();
+
+    // Tick 1: verify NarrativeCommandEvent for dlg1_cmd carries sequence == 3.
+    app.step_fixed_simulation(STEP).unwrap();
+    let tick1_events = app
+        .world()
+        .resource::<FixedEventLog<NarrativeCommandEvent>>()
+        .at(1)
+        .to_vec();
+    assert_eq!(tick1_events.len(), 3);
+    assert_eq!(tick1_events[0].sequence, 1);
+    assert_eq!(tick1_events[1].sequence, 2);
+    assert_eq!(tick1_events[2].sequence, 3);
+    assert_eq!(tick1_events[2].command.id, "dlg1_cmd");
+
+    // Tick 2: verify NarrativeCommandEvent for dlg2_cmd_a carries sequence == 4.
+    app.step_fixed_simulation(STEP).unwrap();
+    let tick2_events = app
+        .world()
+        .resource::<FixedEventLog<NarrativeCommandEvent>>()
+        .at(2)
+        .to_vec();
+    assert_eq!(tick2_events.len(), 1);
+    assert_eq!(tick2_events[0].sequence, 4);
+    assert_eq!(tick2_events[0].command.id, "dlg2_cmd_a");
+
+    // Tick 3: verify quest reward (5) and second dialogue command (6).
+    app.step_fixed_simulation(STEP).unwrap();
+    let tick3_events = app
+        .world()
+        .resource::<FixedEventLog<NarrativeCommandEvent>>()
+        .at(3)
+        .to_vec();
+    assert_eq!(tick3_events.len(), 2);
+    assert_eq!(tick3_events[0].sequence, 5);
+    assert_eq!(tick3_events[0].command.id, "quest_reward_3");
+    assert_eq!(tick3_events[1].sequence, 6);
+    assert_eq!(tick3_events[1].command.id, "dlg2_cmd_b");
+
+    // Confirm all 6 effects and verify exact sequence parity on NarrativeEffect too!
+    let delivered = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<NarrativeConfirmedEffects>()
+        .confirm_through(3);
+    let pairs: Vec<(u64, &str)> = delivered
+        .iter()
+        .map(|rec| (rec.payload.sequence, rec.payload.command.id.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (1, "quest_reward_1"),
+            (2, "quest_reward_2"),
+            (3, "dlg1_cmd"),
+            (4, "dlg2_cmd_a"),
+            (5, "quest_reward_3"),
+            (6, "dlg2_cmd_b"),
+        ]
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Schema)]
+#[schema(crate = "nara_reflect", id = "test.PeerSaveRoot", version = 1)]
+struct PeerSaveRoot {
+    narrative: NarrativeSnapshot,
+}
+
+#[test]
+fn snapshot_restore_preserves_committed_effect_sequence_and_peer_digest_parity() {
+    let dialogue_ref = product_ref(701);
+    let quest_ref = product_ref(702);
+    let graph = DialogueGraphAsset::new(
+        "peer.dlg",
+        "cmd_node",
+        vec![
+            DialogueNode {
+                id: "cmd_node".into(),
+                kind: DialogueNodeKind::Command {
+                    command: NarrativeCommand::new("grant_badge"),
+                    next: "end".into(),
+                },
+            },
+            DialogueNode {
+                id: "end".into(),
+                kind: DialogueNodeKind::End,
+            },
+        ],
+    )
+    .unwrap();
+    let catalog = reactor_quests();
+
+    // Source state with 5 prior committed effects and active dialogue ready at `cmd_node`.
+    let mut source = NarrativeState::new();
+    let mut source_effects = NarrativeConfirmedEffects::new();
+    source.register_quest_catalog(quest_ref, &catalog);
+    for i in 0..5_u64 {
+        source.enqueue_effect(
+            i + 1,
+            NarrativeEffectSource::QuestReward {
+                quest_id: format!("prior_{i}"),
+            },
+            NarrativeCommand::new("prior_reward"),
+            &mut source_effects,
+        );
+    }
+    assert_eq!(source.committed_effect_sequence, 5);
+    source.start_dialogue(dialogue_ref, &graph);
+
+    // Persist and round-trip through real NSAV v1.
+    let saved_root = PeerSaveRoot {
+        narrative: source.capture_snapshot().unwrap(),
+    };
+    assert_eq!(saved_root.narrative.committed_effect_sequence, 5);
+    let loaded_root = round_trip_typed_snapshot(&saved_root).unwrap();
+    assert_eq!(loaded_root.narrative.committed_effect_sequence, 5);
+
+    // Peer A: completely fresh state & effect queue.
+    let mut peer_a = NarrativeState::new();
+    let mut effects_a = NarrativeConfirmedEffects::new();
+
+    // Peer B: dirty state with 12 prior effects (some delivered, some pending).
+    let mut peer_b = NarrativeState::new();
+    let mut effects_b = NarrativeConfirmedEffects::new();
+    for i in 0..12_u64 {
+        peer_b.enqueue_effect(
+            i + 1,
+            NarrativeEffectSource::DialogueCommand {
+                graph: dialogue_ref,
+                node_id: "cmd_node".into(),
+            },
+            NarrativeCommand::new("grant_badge"),
+            &mut effects_b,
+        );
+    }
+    let _ = effects_b.confirm_through(6);
+    assert_eq!(peer_b.committed_effect_sequence, 12);
+    assert_eq!(effects_b.confirmed_count(), 6);
+    assert_eq!(effects_b.pending_count(), 6);
+
+    // Both peers load the same snapshot and reset their confirmed effect queues.
+    peer_a
+        .restore_snapshot(
+            &loaded_root.narrative,
+            Some(&graph),
+            &[&catalog],
+            ContentMismatchPolicy::Error,
+        )
+        .unwrap();
+    effects_a.reset();
+
+    peer_b
+        .restore_snapshot(
+            &loaded_root.narrative,
+            Some(&graph),
+            &[&catalog],
+            ContentMismatchPolicy::Error,
+        )
+        .unwrap();
+    effects_b.reset();
+
+    assert_eq!(peer_a.committed_effect_sequence, 5);
+    assert_eq!(peer_b.committed_effect_sequence, 5);
+    assert_eq!(effects_b.pending_count(), 0);
+    assert_eq!(effects_b.confirmed_count(), 0);
+    assert_eq!(peer_a.canonical_digest(), peer_b.canonical_digest());
+
+    // Next dialogue command produces identical sequence (6), identical effect delivery, and identical digest!
+    let out_a = peer_a
+        .step_dialogue(10, &graph, &mut effects_a, None)
+        .unwrap();
+    let out_b = peer_b
+        .step_dialogue(10, &graph, &mut effects_b, None)
+        .unwrap();
+    assert_eq!(out_a, out_b);
+    assert!(matches!(
+        out_a,
+        DialogueStepOutcome::Command { sequence: 6, .. }
+    ));
+    assert_eq!(peer_a.canonical_digest(), peer_b.canonical_digest());
+
+    let delivered_a = effects_a.confirm_through(10);
+    let delivered_b = effects_b.confirm_through(10);
+    assert_eq!(delivered_a.len(), 1);
+    assert_eq!(delivered_a, delivered_b);
+    assert_eq!(delivered_a[0].payload.sequence, 6);
+    assert_eq!(delivered_a[0].payload.command.id, "grant_badge");
 }

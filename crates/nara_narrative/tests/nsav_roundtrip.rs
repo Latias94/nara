@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use nara_core::{AssetId, source::AssetProductRef};
 use nara_narrative::{
     CatalogReconcileOutcome, ContentDigest, ContentMismatchPolicy, DialogueChoiceOption,
-    DialogueGraphAsset, DialogueNode, DialogueNodeKind, DialogueSession, DialogueStepOutcome,
-    DialogueWaitState, MAX_SNAPSHOT_COLLECTION_ELEMENTS, NarrativeBlackboard, NarrativeCommand,
+    DialogueGraphAsset, DialogueNode, DialogueNodeKind, DialogueSession, DialogueSessionSnapshot,
+    DialogueStepOutcome, DialogueWaitState, MAX_NODE_CHOICES, MAX_OBJECTIVE_TARGET,
+    MAX_SNAPSHOT_COLLECTION_ELEMENTS, NarrativeBlackboard, NarrativeCommand, NarrativeCondition,
     NarrativeMutation, NarrativeRestoreError, NarrativeSnapshot, NarrativeSnapshotError,
-    NarrativeValue, QuestCatalogAsset, QuestCatalogRecord, QuestDef, QuestObjectiveDef,
-    QuestStageDef, QuestState, QuestTracker, ReconcileOutcome,
+    NarrativeValue, PendingNarrativeCommand, QuestCatalogAsset, QuestCatalogRecord, QuestDef,
+    QuestObjectiveDef, QuestStageDef, QuestState, QuestTracker, ReconcileOutcome,
 };
 use nara_reflect::Schema;
 use nara_save::{MemorySaveBackend, SaveStore, decode_typed_snapshot, round_trip_typed_snapshot};
@@ -437,10 +438,472 @@ fn snapshot_enforces_unified_collection_budget_cap() {
             catalog: product_ref(99),
             content_digest: ContentDigest::ZERO,
         }],
+        committed_effect_sequence: 0,
     };
     assert!(huge.total_collection_elements() > MAX_SNAPSHOT_COLLECTION_ELEMENTS);
     assert!(matches!(
         huge.validate(),
         Err(NarrativeSnapshotError::CollectionBudgetExceeded { .. })
     ));
+}
+
+#[test]
+fn corrupt_snapshots_rejected_by_validate_reconcile_and_quest_restore() {
+    let graph = dialogue_v1();
+    let catalog = quests_v1();
+    let graph_ref = product_ref(30);
+    let catalog_ref = product_ref(31);
+
+    let make_dialogue_snap =
+        |node_id: &str,
+         wait_state: DialogueWaitState,
+         committed_sequence: u64,
+         pending_commands: Vec<PendingNarrativeCommand>| NarrativeSnapshot {
+            blackboard: NarrativeBlackboard::new(),
+            active_dialogue: Some(DialogueSessionSnapshot {
+                graph: graph_ref,
+                content_digest: graph.content_digest(),
+                current_node_id: node_id.to_owned(),
+                wait_state,
+                committed_sequence,
+                pending_commands,
+            }),
+            quests: BTreeMap::new(),
+            quest_catalogs: vec![],
+            committed_effect_sequence: committed_sequence,
+        };
+
+    let sample_cmd = PendingNarrativeCommand {
+        sequence: 1,
+        command: NarrativeCommand::new("unlock_airlock").with_arg("bay", 3_i64),
+    };
+
+    // 6a. NarrativeSnapshot::validate() rejects inconsistent wait states, bad choices, bad progress.
+    assert!(matches!(
+        make_dialogue_snap(
+            "done",
+            DialogueWaitState::WaitingCommandAck { sequence: 0 },
+            1,
+            vec![sample_cmd.clone()],
+        )
+        .validate(),
+        Err(NarrativeSnapshotError::InvalidPendingCommandSequence)
+    ));
+    assert!(matches!(
+        make_dialogue_snap(
+            "done",
+            DialogueWaitState::WaitingCommandAck { sequence: 2 },
+            1,
+            vec![sample_cmd.clone()],
+        )
+        .validate(),
+        Err(NarrativeSnapshotError::InvalidPendingCommandSequence)
+    ));
+    assert!(matches!(
+        make_dialogue_snap(
+            "done",
+            DialogueWaitState::WaitingCommandAck { sequence: 1 },
+            1,
+            vec![],
+        )
+        .validate(),
+        Err(NarrativeSnapshotError::InvalidWaitState { .. })
+    ));
+    assert!(matches!(
+        make_dialogue_snap(
+            "intro",
+            DialogueWaitState::Ready,
+            1,
+            vec![sample_cmd.clone()],
+        )
+        .validate(),
+        Err(NarrativeSnapshotError::InvalidWaitState { .. })
+    ));
+    assert!(matches!(
+        make_dialogue_snap(
+            "done",
+            DialogueWaitState::Finished,
+            1,
+            vec![sample_cmd.clone()],
+        )
+        .validate(),
+        Err(NarrativeSnapshotError::InvalidWaitState { .. })
+    ));
+    assert!(matches!(
+        make_dialogue_snap(
+            "reactor_choice",
+            DialogueWaitState::WaitingChoice {
+                available_choice_ids: vec![],
+            },
+            0,
+            vec![],
+        )
+        .validate(),
+        Err(NarrativeSnapshotError::InvalidAvailableChoices { .. })
+    ));
+    assert!(matches!(
+        make_dialogue_snap(
+            "reactor_choice",
+            DialogueWaitState::WaitingChoice {
+                available_choice_ids: vec!["bypass".into(), "bypass".into()],
+            },
+            0,
+            vec![],
+        )
+        .validate(),
+        Err(NarrativeSnapshotError::InvalidAvailableChoices { .. })
+    ));
+    assert!(matches!(
+        make_dialogue_snap(
+            "reactor_choice",
+            DialogueWaitState::WaitingChoice {
+                available_choice_ids: (0..=MAX_NODE_CHOICES).map(|i| format!("c_{i}")).collect(),
+            },
+            0,
+            vec![],
+        )
+        .validate(),
+        Err(NarrativeSnapshotError::InvalidAvailableChoices { .. })
+    ));
+
+    // Negative and out-of-range objective progress rejected by validate().
+    for bad_progress in [-1_i64, MAX_OBJECTIVE_TARGET + 1] {
+        let bad_quest_snap = NarrativeSnapshot {
+            blackboard: NarrativeBlackboard::new(),
+            active_dialogue: None,
+            quests: BTreeMap::from([(
+                "restore_power".into(),
+                QuestState::Active {
+                    stage_id: "collect_cells".into(),
+                    progress: BTreeMap::from([("battery".into(), bad_progress)]),
+                },
+            )]),
+            quest_catalogs: vec![],
+            committed_effect_sequence: 0,
+        };
+        assert!(matches!(
+            bad_quest_snap.validate(),
+            Err(NarrativeSnapshotError::InvalidObjectiveProgress { .. })
+        ));
+    }
+
+    // 6b. DialogueSession::reconcile_graph() validates wait_state vs node.kind under ExactMatch.
+    // WaitingChoice on a Line node -> rejected.
+    assert!(matches!(
+        make_dialogue_snap(
+            "intro",
+            DialogueWaitState::WaitingChoice {
+                available_choice_ids: vec!["bypass".into()],
+            },
+            0,
+            vec![],
+        )
+        .restore_dialogue(&graph, ContentMismatchPolicy::Error),
+        Err(NarrativeRestoreError::IncompatibleWaitState { .. })
+    ));
+    // WaitingChoice referencing an unknown choice_id on a Choice node -> rejected.
+    assert!(matches!(
+        make_dialogue_snap(
+            "reactor_choice",
+            DialogueWaitState::WaitingChoice {
+                available_choice_ids: vec!["ghost_choice".into()],
+            },
+            0,
+            vec![],
+        )
+        .restore_dialogue(&graph, ContentMismatchPolicy::Error),
+        Err(NarrativeRestoreError::IncompatibleWaitState { .. })
+    ));
+    // WaitingCommandAck at a node not targeted by any matching Command node -> rejected.
+    assert!(matches!(
+        make_dialogue_snap(
+            "intro",
+            DialogueWaitState::WaitingCommandAck { sequence: 1 },
+            1,
+            vec![sample_cmd.clone()],
+        )
+        .restore_dialogue(&graph, ContentMismatchPolicy::Error),
+        Err(NarrativeRestoreError::IncompatibleWaitState { .. })
+    ));
+    // WaitingCommandAck with forged command payload -> rejected.
+    assert!(matches!(
+        make_dialogue_snap(
+            "done",
+            DialogueWaitState::WaitingCommandAck { sequence: 1 },
+            1,
+            vec![PendingNarrativeCommand {
+                sequence: 1,
+                command: NarrativeCommand::new("forged_cheat_cmd"),
+            }],
+        )
+        .restore_dialogue(&graph, ContentMismatchPolicy::Error),
+        Err(NarrativeRestoreError::IncompatibleWaitState { .. })
+    ));
+    // Finished on a non-End node -> rejected.
+    assert!(matches!(
+        make_dialogue_snap("intro", DialogueWaitState::Finished, 0, vec![])
+            .restore_dialogue(&graph, ContentMismatchPolicy::Error),
+        Err(NarrativeRestoreError::IncompatibleWaitState { .. })
+    ));
+
+    // Legitimate WaitingCommandAck session round-trips through NSAV v1 and restores under ExactMatch.
+    let mut live_bb = NarrativeBlackboard::new();
+    let mut live_session = DialogueSession::start(graph_ref, &graph);
+    live_session.step(&graph, &mut live_bb).unwrap();
+    live_session.step(&graph, &mut live_bb).unwrap();
+    live_session.select_choice(&graph, "bypass").unwrap();
+    let cmd_out = live_session.step(&graph, &mut live_bb).unwrap();
+    let seq = match cmd_out {
+        DialogueStepOutcome::Command { sequence, .. } => sequence,
+        other => panic!("expected command, got {other:?}"),
+    };
+    let pending_snap =
+        NarrativeSnapshot::capture(&live_bb, Some(&live_session), &QuestTracker::new(), vec![])
+            .unwrap();
+    let save_root = CampaignSave {
+        chapter: 1,
+        play_ticks: 42,
+        narrative: pending_snap,
+    };
+    let roundtripped = round_trip_typed_snapshot(&save_root).unwrap();
+    let (mut restored_cmd_session, outcome) = roundtripped
+        .narrative
+        .restore_dialogue(&graph, ContentMismatchPolicy::Error)
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, ReconcileOutcome::ExactMatch);
+    assert_eq!(
+        restored_cmd_session.ack_command(seq).unwrap().id,
+        "unlock_airlock"
+    );
+    assert!(matches!(
+        restored_cmd_session.step(&graph, &mut live_bb).unwrap(),
+        DialogueStepOutcome::Finished { .. }
+    ));
+
+    // 6c. restore_quest_tracker() validates active quests under BOTH ExactMatch and NewCatalog.
+    let exact_record = vec![QuestCatalogRecord {
+        catalog_id: catalog.catalog_id().to_owned(),
+        catalog: catalog_ref,
+        content_digest: catalog.content_digest(),
+    }];
+    for records in [exact_record, vec![]] {
+        // Invalid stage_id -> MissingResumeStage
+        let bad_stage = NarrativeSnapshot {
+            blackboard: NarrativeBlackboard::new(),
+            active_dialogue: None,
+            quests: BTreeMap::from([(
+                "restore_power".into(),
+                QuestState::Active {
+                    stage_id: "nonexistent_stage".into(),
+                    progress: BTreeMap::new(),
+                },
+            )]),
+            quest_catalogs: records.clone(),
+            committed_effect_sequence: 0,
+        };
+        assert!(matches!(
+            bad_stage.restore_quest_tracker(&[&catalog], ContentMismatchPolicy::Error),
+            Err(NarrativeRestoreError::MissingResumeStage { .. })
+        ));
+
+        // Unknown objective_id -> InvalidQuestProgress
+        let bad_obj = NarrativeSnapshot {
+            blackboard: NarrativeBlackboard::new(),
+            active_dialogue: None,
+            quests: BTreeMap::from([(
+                "restore_power".into(),
+                QuestState::Active {
+                    stage_id: "collect_cells".into(),
+                    progress: BTreeMap::from([("ghost_objective".into(), 1)]),
+                },
+            )]),
+            quest_catalogs: records.clone(),
+            committed_effect_sequence: 0,
+        };
+        assert!(matches!(
+            bad_obj.restore_quest_tracker(&[&catalog], ContentMismatchPolicy::Error),
+            Err(NarrativeRestoreError::InvalidQuestProgress { .. })
+        ));
+
+        // Progress exceeding stage objective target_count (3) -> InvalidQuestProgress
+        let over_target = NarrativeSnapshot {
+            blackboard: NarrativeBlackboard::new(),
+            active_dialogue: None,
+            quests: BTreeMap::from([(
+                "restore_power".into(),
+                QuestState::Active {
+                    stage_id: "collect_cells".into(),
+                    progress: BTreeMap::from([("battery".into(), 99)]),
+                },
+            )]),
+            quest_catalogs: records,
+            committed_effect_sequence: 0,
+        };
+        assert!(matches!(
+            over_target.restore_quest_tracker(&[&catalog], ContentMismatchPolicy::Error),
+            Err(NarrativeRestoreError::InvalidQuestProgress { .. })
+        ));
+    }
+}
+
+#[test]
+fn resume_if_node_exists_reevaluates_choice_conditions_against_blackboard() {
+    let graph_ref = product_ref(40);
+    let graph_v1 = dialogue_v1();
+
+    let mut bb = NarrativeBlackboard::new();
+    bb.set("has_master_key", false).unwrap();
+    bb.set("has_vent_code", true).unwrap();
+
+    let mut session = DialogueSession::start(graph_ref, &graph_v1);
+    session.step(&graph_v1, &mut bb).unwrap();
+    session.step(&graph_v1, &mut bb).unwrap();
+    assert_eq!(
+        session.wait_state(),
+        &DialogueWaitState::WaitingChoice {
+            available_choice_ids: vec!["bypass".into(), "abort".into()],
+        }
+    );
+
+    let snapshot =
+        NarrativeSnapshot::capture(&bb, Some(&session), &QuestTracker::new(), vec![]).unwrap();
+
+    // v2 updates `reactor_choice`:
+    // - adds a FALSE condition to old option "bypass" (must now be blocked!)
+    // - keeps "abort" unconditional
+    // - adds new eligible option "vent" (condition true -> must appear!)
+    // - adds new locked option "secret" (condition false -> must stay hidden!)
+    let graph_v2 = DialogueGraphAsset::new(
+        "airlock.talk",
+        "intro",
+        vec![
+            DialogueNode {
+                id: "intro".into(),
+                kind: DialogueNodeKind::Line {
+                    speaker_key: Some("npc.engineer".into()),
+                    text_key: "dlg.airlock.intro".into(),
+                    args: vec![],
+                    plural_count: None,
+                    next: "reactor_choice".into(),
+                },
+            },
+            DialogueNode {
+                id: "reactor_choice".into(),
+                kind: DialogueNodeKind::Choice {
+                    prompt_key: Some("dlg.airlock.prompt".into()),
+                    prompt_args: vec![],
+                    prompt_plural_count: None,
+                    options: vec![
+                        DialogueChoiceOption {
+                            choice_id: "bypass".into(),
+                            text_key: "dlg.airlock.bypass".into(),
+                            args: vec![],
+                            plural_count: None,
+                            condition: Some(NarrativeCondition::FlagSet("has_master_key".into())),
+                            next: "done".into(),
+                        },
+                        DialogueChoiceOption {
+                            choice_id: "abort".into(),
+                            text_key: "dlg.airlock.abort".into(),
+                            args: vec![],
+                            plural_count: None,
+                            condition: None,
+                            next: "done".into(),
+                        },
+                        DialogueChoiceOption {
+                            choice_id: "vent".into(),
+                            text_key: "dlg.airlock.vent".into(),
+                            args: vec![],
+                            plural_count: None,
+                            condition: Some(NarrativeCondition::FlagSet("has_vent_code".into())),
+                            next: "done".into(),
+                        },
+                        DialogueChoiceOption {
+                            choice_id: "secret".into(),
+                            text_key: "dlg.airlock.secret".into(),
+                            args: vec![],
+                            plural_count: None,
+                            condition: Some(NarrativeCondition::FlagSet("has_secret".into())),
+                            next: "done".into(),
+                        },
+                    ],
+                },
+            },
+            DialogueNode {
+                id: "done".into(),
+                kind: DialogueNodeKind::End,
+            },
+        ],
+    )
+    .unwrap();
+
+    let (mut resumed, outcome) = snapshot
+        .restore_dialogue(&graph_v2, ContentMismatchPolicy::ResumeIfNodeExists)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::ResumedAtStableNode {
+            node_id: "reactor_choice".into()
+        }
+    );
+    assert_eq!(
+        resumed.wait_state(),
+        &DialogueWaitState::WaitingChoice {
+            available_choice_ids: vec!["abort".into(), "vent".into()],
+        }
+    );
+    // Newly false condition blocks old "bypass" choice!
+    assert!(resumed.select_choice(&graph_v2, "bypass").is_err());
+    assert!(resumed.select_choice(&graph_v2, "secret").is_err());
+    // Newly added eligible "vent" option is selectable!
+    resumed.select_choice(&graph_v2, "vent").unwrap();
+
+    // v3 gates ALL choices behind false conditions -> falls back to Ready.
+    let graph_v3_all_false = DialogueGraphAsset::new(
+        "airlock.talk",
+        "intro",
+        vec![
+            DialogueNode {
+                id: "intro".into(),
+                kind: DialogueNodeKind::Line {
+                    speaker_key: None,
+                    text_key: "dlg.airlock.intro".into(),
+                    args: vec![],
+                    plural_count: None,
+                    next: "reactor_choice".into(),
+                },
+            },
+            DialogueNode {
+                id: "reactor_choice".into(),
+                kind: DialogueNodeKind::Choice {
+                    prompt_key: None,
+                    prompt_args: vec![],
+                    prompt_plural_count: None,
+                    options: vec![DialogueChoiceOption {
+                        choice_id: "bypass".into(),
+                        text_key: "dlg.airlock.bypass".into(),
+                        args: vec![],
+                        plural_count: None,
+                        condition: Some(NarrativeCondition::FlagSet("has_master_key".into())),
+                        next: "done".into(),
+                    }],
+                },
+            },
+            DialogueNode {
+                id: "done".into(),
+                kind: DialogueNodeKind::End,
+            },
+        ],
+    )
+    .unwrap();
+    let (resumed_empty, _) = snapshot
+        .restore_dialogue(
+            &graph_v3_all_false,
+            ContentMismatchPolicy::ResumeIfNodeExists,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed_empty.wait_state(), &DialogueWaitState::Ready);
 }

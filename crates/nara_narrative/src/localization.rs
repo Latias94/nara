@@ -171,28 +171,42 @@ struct ResolvedBoolLabels {
     false_text: String,
 }
 
+fn template_error_locale(err: &TemplateValidationError, fallback: &LocaleId) -> LocaleId {
+    match err {
+        TemplateValidationError::MissingKey { locale, .. }
+        | TemplateValidationError::MissingPluralCount { locale, .. }
+        | TemplateValidationError::PlaceholderMismatch { locale, .. }
+        | TemplateValidationError::Format { locale, .. } => locale.clone(),
+        _ => fallback.clone(),
+    }
+}
+
 impl ResolvedBoolLabels {
-    fn from_catalog(
-        catalog: &LocalizationCatalog,
+    fn literal() -> Self {
+        Self {
+            true_text: BOOL_TRUE_TEXT.to_owned(),
+            false_text: BOOL_FALSE_TEXT.to_owned(),
+        }
+    }
+
+    fn validate_from_localization(
+        localization: &Localization,
         format: &NarrativeBoolFormat,
         report: &mut NarrativeLocReport,
     ) -> Self {
         match format {
-            NarrativeBoolFormat::Literal => Self {
-                true_text: BOOL_TRUE_TEXT.to_owned(),
-                false_text: BOOL_FALSE_TEXT.to_owned(),
-            },
+            NarrativeBoolFormat::Literal => Self::literal(),
             NarrativeBoolFormat::LocalizedKeys {
                 true_key,
                 false_key,
             } => {
-                let true_text = match catalog.validate_template_call(true_key, &[], None) {
-                    Ok(text) => text,
+                let true_text = match localization.validate_template_call(true_key, &[], None) {
+                    Ok((_, text)) => text,
                     Err(err) => {
                         report.diagnostics.push(NarrativeLocDiagnostic {
                             owner: "bool_format/true_key".to_owned(),
                             kind: NarrativeLocIssueKind::InvalidBoolKey {
-                                locale: catalog.locale().clone(),
+                                locale: template_error_locale(&err, localization.active_locale()),
                                 key: true_key.clone(),
                                 reason: err.to_string(),
                             },
@@ -200,13 +214,13 @@ impl ResolvedBoolLabels {
                         BOOL_TRUE_TEXT.to_owned()
                     }
                 };
-                let false_text = match catalog.validate_template_call(false_key, &[], None) {
-                    Ok(text) => text,
+                let false_text = match localization.validate_template_call(false_key, &[], None) {
+                    Ok((_, text)) => text,
                     Err(err) => {
                         report.diagnostics.push(NarrativeLocDiagnostic {
                             owner: "bool_format/false_key".to_owned(),
                             kind: NarrativeLocIssueKind::InvalidBoolKey {
-                                locale: catalog.locale().clone(),
+                                locale: template_error_locale(&err, localization.active_locale()),
                                 key: false_key.clone(),
                                 reason: err.to_string(),
                             },
@@ -227,10 +241,7 @@ impl ResolvedBoolLabels {
         format: &NarrativeBoolFormat,
     ) -> Result<Self, NarrativeLocError> {
         match format {
-            NarrativeBoolFormat::Literal => Ok(Self {
-                true_text: BOOL_TRUE_TEXT.to_owned(),
-                false_text: BOOL_FALSE_TEXT.to_owned(),
-            }),
+            NarrativeBoolFormat::Literal => Ok(Self::literal()),
             NarrativeBoolFormat::LocalizedKeys {
                 true_key,
                 false_key,
@@ -238,14 +249,14 @@ impl ResolvedBoolLabels {
                 let (_, true_text) = localization
                     .validate_template_call(true_key, &[], None)
                     .map_err(|err| NarrativeLocError::InvalidBoolKey {
-                        locale: localization.active_locale().clone(),
+                        locale: template_error_locale(&err, localization.active_locale()),
                         key: true_key.clone(),
                         message: err.to_string(),
                     })?;
                 let (_, false_text) = localization
                     .validate_template_call(false_key, &[], None)
                     .map_err(|err| NarrativeLocError::InvalidBoolKey {
-                        locale: localization.active_locale().clone(),
+                        locale: template_error_locale(&err, localization.active_locale()),
                         key: false_key.clone(),
                         message: err.to_string(),
                     })?;
@@ -326,10 +337,29 @@ impl ValidationTarget<'_> {
             .iter()
             .map(|(name, val)| (name.as_str(), bools.map_value(val)))
             .collect();
-        let sample_count = plural_count.map(|src| match src {
-            NarrativeArgSource::Literal(NarrativeValue::Int(n)) => *n,
-            _ => 2,
-        });
+        let sample_count = match plural_count {
+            None => None,
+            Some(NarrativeArgSource::Literal(NarrativeValue::Int(n))) => Some(*n),
+            Some(NarrativeArgSource::BlackboardKey(_)) => Some(2),
+            Some(NarrativeArgSource::Literal(other)) => {
+                let locale = match self {
+                    Self::Catalog(catalog) => catalog.locale().clone(),
+                    Self::Localization(loc) => loc.active_locale().clone(),
+                };
+                report.diagnostics.push(NarrativeLocDiagnostic {
+                    owner: owner.to_owned(),
+                    kind: NarrativeLocIssueKind::FormatError {
+                        locale,
+                        key: key.to_owned(),
+                        message: format!(
+                            "plural_count literal must be Int, found {}",
+                            other.kind_name()
+                        ),
+                    },
+                });
+                return;
+            }
+        };
         let call_result = match self {
             Self::Catalog(catalog) => catalog
                 .validate_template_call(key, &loc_args, sample_count)
@@ -352,8 +382,7 @@ pub fn validate_dialogue_localization(
     catalog: &LocalizationCatalog,
 ) -> NarrativeLocReport {
     let mut report = NarrativeLocReport::default();
-    let bools =
-        ResolvedBoolLabels::from_catalog(catalog, &NarrativeBoolFormat::Literal, &mut report);
+    let bools = ResolvedBoolLabels::literal();
     validate_dialogue_against(
         graph,
         ValidationTarget::Catalog(catalog),
@@ -372,34 +401,8 @@ pub fn validate_dialogue_localization_with_options(
     bool_format: &NarrativeBoolFormat,
 ) -> NarrativeLocReport {
     let mut report = NarrativeLocReport::default();
-    let bools = match ResolvedBoolLabels::from_localization(localization, bool_format) {
-        Ok(labels) => labels,
-        Err(NarrativeLocError::InvalidBoolKey {
-            locale,
-            key,
-            message,
-        }) => {
-            report.diagnostics.push(NarrativeLocDiagnostic {
-                owner: "bool_format".to_owned(),
-                kind: NarrativeLocIssueKind::InvalidBoolKey {
-                    locale,
-                    key,
-                    reason: message,
-                },
-            });
-            ResolvedBoolLabels {
-                true_text: BOOL_TRUE_TEXT.to_owned(),
-                false_text: BOOL_FALSE_TEXT.to_owned(),
-            }
-        }
-        Err(NarrativeLocError::Template(err)) => {
-            report.push_template_error("bool_format", err);
-            ResolvedBoolLabels {
-                true_text: BOOL_TRUE_TEXT.to_owned(),
-                false_text: BOOL_FALSE_TEXT.to_owned(),
-            }
-        }
-    };
+    let bools =
+        ResolvedBoolLabels::validate_from_localization(localization, bool_format, &mut report);
     validate_dialogue_against(
         graph,
         ValidationTarget::Localization(localization),
@@ -482,8 +485,7 @@ pub fn validate_quest_localization(
     loc_catalog: &LocalizationCatalog,
 ) -> NarrativeLocReport {
     let mut report = NarrativeLocReport::default();
-    let bools =
-        ResolvedBoolLabels::from_catalog(loc_catalog, &NarrativeBoolFormat::Literal, &mut report);
+    let bools = ResolvedBoolLabels::literal();
     validate_quest_against(
         catalog,
         ValidationTarget::Catalog(loc_catalog),
@@ -501,34 +503,8 @@ pub fn validate_quest_localization_with_options(
     bool_format: &NarrativeBoolFormat,
 ) -> NarrativeLocReport {
     let mut report = NarrativeLocReport::default();
-    let bools = match ResolvedBoolLabels::from_localization(localization, bool_format) {
-        Ok(labels) => labels,
-        Err(NarrativeLocError::InvalidBoolKey {
-            locale,
-            key,
-            message,
-        }) => {
-            report.diagnostics.push(NarrativeLocDiagnostic {
-                owner: "bool_format".to_owned(),
-                kind: NarrativeLocIssueKind::InvalidBoolKey {
-                    locale,
-                    key,
-                    reason: message,
-                },
-            });
-            ResolvedBoolLabels {
-                true_text: BOOL_TRUE_TEXT.to_owned(),
-                false_text: BOOL_FALSE_TEXT.to_owned(),
-            }
-        }
-        Err(NarrativeLocError::Template(err)) => {
-            report.push_template_error("bool_format", err);
-            ResolvedBoolLabels {
-                true_text: BOOL_TRUE_TEXT.to_owned(),
-                false_text: BOOL_FALSE_TEXT.to_owned(),
-            }
-        }
-    };
+    let bools =
+        ResolvedBoolLabels::validate_from_localization(localization, bool_format, &mut report);
     validate_quest_against(
         catalog,
         ValidationTarget::Localization(localization),
@@ -645,5 +621,67 @@ pub fn format_dialogue_outcome(
             }))
         }
         DialogueStepOutcome::Command { .. } | DialogueStepOutcome::Finished { .. } => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_content::loc::LocEntry;
+
+    #[test]
+    fn non_int_literal_plural_count_emits_diagnostic_instead_of_coercing() {
+        let locale = LocaleId::parse("en").unwrap();
+        let catalog = LocalizationCatalog::new(
+            locale.clone(),
+            vec![],
+            BTreeMap::from([(
+                "dlg.cells".to_owned(),
+                LocEntry::Plural(BTreeMap::from([
+                    (PluralCategory::One, "{count} cell".to_owned()),
+                    (PluralCategory::Other, "{count} cells".to_owned()),
+                ])),
+            )]),
+        )
+        .unwrap();
+        let bools = ResolvedBoolLabels::literal();
+        let mut report = NarrativeLocReport::default();
+
+        ValidationTarget::Catalog(&catalog).validate_entry(
+            "dialogue:test/node:n1/text",
+            "dlg.cells",
+            &[],
+            Some(&NarrativeArgSource::Literal(NarrativeValue::Bool(true))),
+            &bools,
+            &mut report,
+        );
+        ValidationTarget::Catalog(&catalog).validate_entry(
+            "dialogue:test/node:n2/text",
+            "dlg.cells",
+            &[],
+            Some(&NarrativeArgSource::Literal(NarrativeValue::Text(
+                "many".into(),
+            ))),
+            &bools,
+            &mut report,
+        );
+
+        assert_eq!(report.diagnostics.len(), 2);
+        assert!(matches!(
+            &report.diagnostics[0].kind,
+            NarrativeLocIssueKind::FormatError {
+                locale: loc,
+                key,
+                message,
+            } if loc == &locale && key == "dlg.cells" && message.contains("Bool")
+        ));
+        assert!(matches!(
+            &report.diagnostics[1].kind,
+            NarrativeLocIssueKind::FormatError {
+                locale: loc,
+                key,
+                message,
+            } if loc == &locale && key == "dlg.cells" && message.contains("Text")
+        ));
     }
 }

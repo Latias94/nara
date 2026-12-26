@@ -153,7 +153,11 @@ impl CompareOp {
 
 /// Pure-data predicate evaluated against a [`NarrativeBlackboard`] without implicit type coercion.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub enum NarrativeCondition {
     /// True iff `key` exists and holds `NarrativeValue::Bool(true)`.
     FlagSet(String),
@@ -209,6 +213,48 @@ impl NarrativeCondition {
         Ok(())
     }
 
+    /// Returns `Some(true)` or `Some(false)` if this condition evaluates to a compile-time
+    /// constant regardless of blackboard contents, or `None` if it depends on runtime state.
+    #[must_use]
+    pub fn static_bool(&self) -> Option<bool> {
+        self.static_bool_depth(1)
+    }
+
+    fn static_bool_depth(&self, depth: usize) -> Option<bool> {
+        if depth > MAX_CONDITION_DEPTH {
+            return Some(false);
+        }
+        match self {
+            Self::FlagSet(_)
+            | Self::Equals { .. }
+            | Self::NotEquals { .. }
+            | Self::IntCompare { .. } => None,
+            Self::All(children) => {
+                let mut all_true = true;
+                for child in children {
+                    match child.static_bool_depth(depth + 1) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => all_true = false,
+                    }
+                }
+                all_true.then_some(true)
+            }
+            Self::Any(children) => {
+                let mut all_false = true;
+                for child in children {
+                    match child.static_bool_depth(depth + 1) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => all_false = false,
+                    }
+                }
+                all_false.then_some(false)
+            }
+            Self::Not(inner) => inner.static_bool_depth(depth + 1).map(|b| !b),
+        }
+    }
+
     /// Evaluates the condition against `blackboard` with strict type matching.
     #[must_use]
     pub fn evaluate(&self, blackboard: &NarrativeBlackboard) -> bool {
@@ -240,7 +286,11 @@ impl NarrativeCondition {
 
 /// Pure-data mutation applied to a [`NarrativeBlackboard`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub enum NarrativeMutation {
     Set { key: String, value: NarrativeValue },
     Increment { key: String, delta: i64 },
@@ -265,7 +315,11 @@ impl NarrativeMutation {
 /// Deterministic, pure-data command emitted by a dialogue node or quest reward.
 #[derive(Debug, Clone, PartialEq, Eq, SchemaValue)]
 #[schema(crate = "nara_reflect")]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct NarrativeCommand {
     pub id: String,
     #[cfg_attr(

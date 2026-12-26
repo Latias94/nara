@@ -63,7 +63,11 @@ type Result<T> = std::result::Result<T, NarrativeCodecError>;
 impl DialogueGraphAsset {
     /// Encodes this validated dialogue graph into canonical `NDLG v1` binary wire bytes.
     pub fn encode_cooked(&self) -> Result<Vec<u8>> {
-        encode_dialogue_parts(self.graph_id(), self.entry_node(), self.nodes())
+        Ok(encode_dialogue_parts(
+            self.graph_id(),
+            self.entry_node(),
+            self.nodes(),
+        )?)
     }
 
     /// Decodes and validates a cooked `NDLG v1` payload.
@@ -94,7 +98,7 @@ impl DialogueGraphAsset {
 impl QuestCatalogAsset {
     /// Encodes this validated quest catalog into canonical `NQST v1` binary wire bytes.
     pub fn encode_cooked(&self) -> Result<Vec<u8>> {
-        encode_quest_parts(self.catalog_id(), self.quests())
+        Ok(encode_quest_parts(self.catalog_id(), self.quests())?)
     }
 
     /// Decodes and validates a cooked `NQST v1` payload.
@@ -125,7 +129,7 @@ pub(crate) fn encode_dialogue_parts(
     graph_id: &str,
     entry_node: &str,
     nodes: &[DialogueNode],
-) -> Result<Vec<u8>> {
+) -> std::result::Result<Vec<u8>, WireError> {
     let mut writer = BoundedByteWriter::new(MAX_NDLG_BYTES);
     write_header(&mut writer, NDLG_MAGIC)?;
     writer.put_str_u32(graph_id, MAX_ID_BYTES)?;
@@ -138,7 +142,10 @@ pub(crate) fn encode_dialogue_parts(
     Ok(writer.into_bytes())
 }
 
-pub(crate) fn encode_quest_parts(catalog_id: &str, quests: &[QuestDef]) -> Result<Vec<u8>> {
+pub(crate) fn encode_quest_parts(
+    catalog_id: &str,
+    quests: &[QuestDef],
+) -> std::result::Result<Vec<u8>, WireError> {
     let mut writer = BoundedByteWriter::new(MAX_NQST_BYTES);
     write_header(&mut writer, NQST_MAGIC)?;
     writer.put_str_u32(catalog_id, MAX_ID_BYTES)?;
@@ -149,7 +156,10 @@ pub(crate) fn encode_quest_parts(catalog_id: &str, quests: &[QuestDef]) -> Resul
     Ok(writer.into_bytes())
 }
 
-fn write_header(writer: &mut BoundedByteWriter, magic: &[u8; 4]) -> Result<()> {
+fn write_header(
+    writer: &mut BoundedByteWriter,
+    magic: &[u8; 4],
+) -> std::result::Result<(), WireError> {
     writer.put_bytes(magic)?;
     writer.put_u16(NARRATIVE_WIRE_VERSION)?;
     writer.put_u16(0)?; // flags
@@ -170,7 +180,11 @@ fn read_header(reader: &mut ByteReader<'_>, magic: &[u8; 4]) -> Result<()> {
     Ok(())
 }
 
-fn write_opt_str(writer: &mut BoundedByteWriter, text: Option<&str>, max_len: usize) -> Result<()> {
+fn write_opt_str(
+    writer: &mut BoundedByteWriter,
+    text: Option<&str>,
+    max_len: usize,
+) -> std::result::Result<(), WireError> {
     match text {
         Some(value) => {
             writer.put_bool(true)?;
@@ -189,7 +203,10 @@ fn read_opt_str(reader: &mut ByteReader<'_>, max_len: usize) -> Result<Option<St
     }
 }
 
-fn write_value(writer: &mut BoundedByteWriter, value: &NarrativeValue) -> Result<()> {
+fn write_value(
+    writer: &mut BoundedByteWriter,
+    value: &NarrativeValue,
+) -> std::result::Result<(), WireError> {
     writer.put_u8(value.wire_tag())?;
     match value {
         NarrativeValue::Bool(v) => writer.put_bool(*v)?,
@@ -213,7 +230,10 @@ fn read_value(reader: &mut ByteReader<'_>) -> Result<NarrativeValue> {
     }
 }
 
-fn write_arg_source(writer: &mut BoundedByteWriter, source: &NarrativeArgSource) -> Result<()> {
+fn write_arg_source(
+    writer: &mut BoundedByteWriter,
+    source: &NarrativeArgSource,
+) -> std::result::Result<(), WireError> {
     match source {
         NarrativeArgSource::Literal(value) => {
             writer.put_u8(0)?;
@@ -243,7 +263,7 @@ fn read_arg_source(reader: &mut ByteReader<'_>) -> Result<NarrativeArgSource> {
 fn write_opt_arg_source(
     writer: &mut BoundedByteWriter,
     source: Option<&NarrativeArgSource>,
-) -> Result<()> {
+) -> std::result::Result<(), WireError> {
     match source {
         Some(value) => {
             writer.put_bool(true)?;
@@ -265,7 +285,7 @@ fn read_opt_arg_source(reader: &mut ByteReader<'_>) -> Result<Option<NarrativeAr
 fn write_args_vec(
     writer: &mut BoundedByteWriter,
     args: &[(String, NarrativeArgSource)],
-) -> Result<()> {
+) -> std::result::Result<(), WireError> {
     writer.put_len_u32(args.len())?;
     for (name, source) in args {
         writer.put_str_u32(name, MAX_ID_BYTES)?;
@@ -289,11 +309,12 @@ fn write_condition(
     writer: &mut BoundedByteWriter,
     condition: &NarrativeCondition,
     depth: usize,
-) -> Result<()> {
+) -> std::result::Result<(), WireError> {
     if depth > MAX_CONDITION_DEPTH {
-        return Err(NarrativeCodecError::Invalid(
-            "condition nesting exceeds MAX_CONDITION_DEPTH",
-        ));
+        return Err(WireError::LimitExceeded {
+            limit: MAX_CONDITION_DEPTH,
+            actual: depth,
+        });
     }
     match condition {
         NarrativeCondition::FlagSet(key) => {
@@ -396,7 +417,7 @@ fn read_condition(reader: &mut ByteReader<'_>, depth: usize) -> Result<Narrative
 fn write_opt_condition(
     writer: &mut BoundedByteWriter,
     condition: Option<&NarrativeCondition>,
-) -> Result<()> {
+) -> std::result::Result<(), WireError> {
     match condition {
         Some(cond) => {
             writer.put_bool(true)?;
@@ -415,7 +436,10 @@ fn read_opt_condition(reader: &mut ByteReader<'_>) -> Result<Option<NarrativeCon
     }
 }
 
-fn write_mutations(writer: &mut BoundedByteWriter, mutations: &[NarrativeMutation]) -> Result<()> {
+fn write_mutations(
+    writer: &mut BoundedByteWriter,
+    mutations: &[NarrativeMutation],
+) -> std::result::Result<(), WireError> {
     writer.put_len_u32(mutations.len())?;
     for mutation in mutations {
         match mutation {
@@ -466,7 +490,10 @@ fn read_mutations(reader: &mut ByteReader<'_>) -> Result<Vec<NarrativeMutation>>
     Ok(mutations)
 }
 
-fn write_command(writer: &mut BoundedByteWriter, command: &NarrativeCommand) -> Result<()> {
+fn write_command(
+    writer: &mut BoundedByteWriter,
+    command: &NarrativeCommand,
+) -> std::result::Result<(), WireError> {
     writer.put_str_u32(&command.id, MAX_ID_BYTES)?;
     writer.put_len_u32(command.args.len())?;
     for (key, value) in &command.args {
@@ -493,7 +520,10 @@ fn read_command(reader: &mut ByteReader<'_>) -> Result<NarrativeCommand> {
     Ok(NarrativeCommand { id, args })
 }
 
-fn write_dialogue_node_kind(writer: &mut BoundedByteWriter, kind: &DialogueNodeKind) -> Result<()> {
+fn write_dialogue_node_kind(
+    writer: &mut BoundedByteWriter,
+    kind: &DialogueNodeKind,
+) -> std::result::Result<(), WireError> {
     match kind {
         DialogueNodeKind::Line {
             speaker_key,
@@ -616,7 +646,10 @@ fn read_dialogue_node_kind(reader: &mut ByteReader<'_>) -> Result<DialogueNodeKi
     }
 }
 
-fn write_quest_def(writer: &mut BoundedByteWriter, quest: &QuestDef) -> Result<()> {
+fn write_quest_def(
+    writer: &mut BoundedByteWriter,
+    quest: &QuestDef,
+) -> std::result::Result<(), WireError> {
     writer.put_str_u32(&quest.quest_id, MAX_ID_BYTES)?;
     writer.put_str_u32(&quest.title_key, MAX_ID_BYTES)?;
     writer.put_str_u32(&quest.description_key, MAX_ID_BYTES)?;

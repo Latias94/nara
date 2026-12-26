@@ -95,6 +95,8 @@ for incompatible additions. Most products use a four-byte magic and u16 version.
 | `NAMX` | nara_audio | Master gain, limiter, buses, effects, sends and snapshots |
 | `NLOC` | nara_content | Locale, fallbacks and text or plural entries |
 | `NTBL` | nara_content | Table ID, schema digest, columns, typed cells and indices |
+| `NDLG` | nara_narrative | v1 (NPAK tag 33), bounded dialogue graph ID, entry node and sorted stable-ID nodes (lines, choices, branches, mutations, commands, jumps, end) |
+| `NQST` | nara_narrative | v1 (NPAK tag 34), bounded quest catalog ID and sorted acyclic quest definitions with stages, objectives, conditions, mutations and reward commands |
 
 Fret and `Shader2d` products use UTF-8 WGSL. Post-process shaders use `NPPS`. Fonts retain their own format. Raw and custom products use
 their owner's codecs. NPAK kind tags and payload magics are separate namespaces.

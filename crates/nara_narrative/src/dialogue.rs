@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use nara_core::source::AssetProductRef;
+use nara_core::{source::AssetProductRef, wire::WireError};
 use nara_reflect::SchemaValue;
 use thiserror::Error;
 
@@ -38,6 +38,16 @@ impl NarrativeArgSource {
         }
     }
 
+    pub fn validate_plural_count(&self) -> Result<(), NarrativeValidationError> {
+        self.validate()?;
+        if let Self::Literal(value @ (NarrativeValue::Bool(_) | NarrativeValue::Text(_))) = self {
+            return Err(NarrativeValidationError::InvalidPluralCountLiteral {
+                found: value.kind_name(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn resolve(
         &self,
         blackboard: &NarrativeBlackboard,
@@ -51,7 +61,11 @@ impl NarrativeArgSource {
 
 /// One selectable option inside a [`DialogueNodeKind::Choice`] node.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct DialogueChoiceOption {
     pub choice_id: String,
     pub text_key: String,
@@ -66,7 +80,11 @@ pub struct DialogueChoiceOption {
 
 /// Behavior of a node inside a [`DialogueGraphAsset`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub enum DialogueNodeKind {
     Line {
         #[cfg_attr(feature = "serde", serde(default))]
@@ -119,7 +137,11 @@ impl DialogueNodeKind {
 
 /// One node in a [`DialogueGraphAsset`] addressed by its stable string `id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct DialogueNode {
     pub id: String,
     pub kind: DialogueNodeKind,
@@ -156,6 +178,10 @@ pub enum DialogueValidationError {
     TooManyMutations { node_id: String, actual: usize },
     #[error("pure-logic cycle with no Line/Choice/Command/End exit detected at node '{node_id}'")]
     UnboundedLogicCycle { node_id: String },
+    #[error("encoded dialogue graph exceeds NDLG v1 size limit of {limit} bytes (needed {actual})")]
+    PayloadTooLarge { limit: usize, actual: usize },
+    #[error("dialogue graph wire encoding failed: {0}")]
+    Wire(#[from] WireError),
 }
 
 /// Validated, immutable dialogue graph addressed exclusively by stable string node IDs.
@@ -209,7 +235,12 @@ impl DialogueGraphAsset {
         validate_dialogue_semantics(&nodes, &node_index)?;
 
         let cooked_bytes = crate::wire::encode_dialogue_parts(&graph_id, &entry_node, &nodes)
-            .expect("validated dialogue graph must encode within NDLG v1 bounds");
+            .map_err(|err| match err {
+                WireError::LimitExceeded { limit, actual } => {
+                    DialogueValidationError::PayloadTooLarge { limit, actual }
+                }
+                other => DialogueValidationError::Wire(other),
+            })?;
         let content_digest = ContentDigest::blake3(&cooked_bytes);
 
         Ok(Self {
@@ -345,7 +376,7 @@ fn validate_dialogue_semantics(
                 validate_identifier(text_key, "line text_key")?;
                 validate_args_list(&node.id, args)?;
                 if let Some(plural) = plural_count {
-                    plural.validate()?;
+                    plural.validate_plural_count()?;
                 }
                 check_target(&node.id, next)?;
                 can_reach_exit[idx] = true;
@@ -362,7 +393,7 @@ fn validate_dialogue_semantics(
                 }
                 validate_args_list(&node.id, prompt_args)?;
                 if let Some(plural) = prompt_plural_count {
-                    plural.validate()?;
+                    plural.validate_plural_count()?;
                 }
                 if options.is_empty() || options.len() > MAX_NODE_CHOICES {
                     return Err(DialogueValidationError::InvalidChoiceCount {
@@ -382,7 +413,7 @@ fn validate_dialogue_semantics(
                     validate_identifier(&option.text_key, "choice text_key")?;
                     validate_args_list(&node.id, &option.args)?;
                     if let Some(plural) = &option.plural_count {
-                        plural.validate()?;
+                        plural.validate_plural_count()?;
                     }
                     if let Some(cond) = &option.condition {
                         cond.validate()?;
@@ -400,8 +431,13 @@ fn validate_dialogue_semantics(
                 condition.validate()?;
                 let then_idx = check_target(&node.id, then_node)?;
                 let else_idx = check_target(&node.id, else_node)?;
-                reverse_logic_edges[then_idx].push(idx);
-                reverse_logic_edges[else_idx].push(idx);
+                let static_outcome = condition.static_bool();
+                if static_outcome != Some(false) {
+                    reverse_logic_edges[then_idx].push(idx);
+                }
+                if static_outcome != Some(true) {
+                    reverse_logic_edges[else_idx].push(idx);
+                }
             }
             DialogueNodeKind::Mutate { mutations, next } => {
                 if mutations.len() > MAX_MUTATIONS_PER_NODE {
@@ -631,8 +667,10 @@ impl DialogueSession {
     pub fn from_snapshot(
         snapshot: &DialogueSessionSnapshot,
         graph: &DialogueGraphAsset,
+        blackboard: &NarrativeBlackboard,
         policy: ContentMismatchPolicy,
     ) -> Result<(Self, ReconcileOutcome), NarrativeRestoreError> {
+        snapshot.validate()?;
         let mut session = Self {
             graph_ref: snapshot.graph,
             content_digest: snapshot.content_digest,
@@ -641,7 +679,7 @@ impl DialogueSession {
             sequence: snapshot.committed_sequence,
             pending_commands: snapshot.pending_commands.clone(),
         };
-        let outcome = session.reconcile_graph(graph, policy)?;
+        let outcome = session.reconcile_graph(graph, blackboard, policy)?;
         Ok((session, outcome))
     }
 
@@ -649,14 +687,16 @@ impl DialogueSession {
     pub fn reconcile_graph(
         &mut self,
         graph: &DialogueGraphAsset,
+        blackboard: &NarrativeBlackboard,
         policy: ContentMismatchPolicy,
     ) -> Result<ReconcileOutcome, NarrativeRestoreError> {
         if self.content_digest == graph.content_digest() {
-            if graph.node(&self.current_node_id).is_none() {
+            let Some(node) = graph.node(&self.current_node_id) else {
                 return Err(NarrativeRestoreError::MissingResumeNode {
                     node_id: self.current_node_id.clone(),
                 });
-            }
+            };
+            self.validate_wait_state_for_exact_graph(graph, node)?;
             return Ok(ReconcileOutcome::ExactMatch);
         }
         match policy {
@@ -683,11 +723,19 @@ impl DialogueSession {
                         available_choice_ids,
                     } => {
                         if let DialogueNodeKind::Choice { options, .. } = &node.kind {
-                            let valid_ids: BTreeSet<&str> =
-                                options.iter().map(|opt| opt.choice_id.as_str()).collect();
-                            available_choice_ids.retain(|id| valid_ids.contains(id.as_str()));
-                            if available_choice_ids.is_empty() {
+                            let recomputed: Vec<String> = options
+                                .iter()
+                                .filter(|opt| {
+                                    opt.condition
+                                        .as_ref()
+                                        .is_none_or(|cond| cond.evaluate(blackboard))
+                                })
+                                .map(|opt| opt.choice_id.clone())
+                                .collect();
+                            if recomputed.is_empty() {
                                 self.wait_state = DialogueWaitState::Ready;
+                            } else {
+                                *available_choice_ids = recomputed;
                             }
                         } else {
                             self.wait_state = DialogueWaitState::Ready;
@@ -708,6 +756,95 @@ impl DialogueSession {
         }
     }
 
+    fn validate_wait_state_for_exact_graph(
+        &self,
+        graph: &DialogueGraphAsset,
+        node: &DialogueNode,
+    ) -> Result<(), NarrativeRestoreError> {
+        let incompat = |reason: &'static str| NarrativeRestoreError::IncompatibleWaitState {
+            node_id: self.current_node_id.clone(),
+            reason,
+        };
+        match &self.wait_state {
+            DialogueWaitState::Ready => {
+                if !self.pending_commands.is_empty() {
+                    return Err(incompat("Ready wait_state must not have pending commands"));
+                }
+            }
+            DialogueWaitState::WaitingChoice {
+                available_choice_ids,
+            } => {
+                if !self.pending_commands.is_empty() {
+                    return Err(incompat(
+                        "WaitingChoice wait_state must not have pending commands",
+                    ));
+                }
+                let DialogueNodeKind::Choice { options, .. } = &node.kind else {
+                    return Err(incompat("WaitingChoice requires a Choice node"));
+                };
+                if available_choice_ids.is_empty() || available_choice_ids.len() > MAX_NODE_CHOICES
+                {
+                    return Err(incompat(
+                        "WaitingChoice requires between 1 and MAX_NODE_CHOICES choice IDs",
+                    ));
+                }
+                let valid_ids: BTreeSet<&str> =
+                    options.iter().map(|opt| opt.choice_id.as_str()).collect();
+                let mut seen = BTreeSet::new();
+                for choice_id in available_choice_ids {
+                    if !seen.insert(choice_id.as_str()) {
+                        return Err(incompat("WaitingChoice contains duplicate choice_id"));
+                    }
+                    if !valid_ids.contains(choice_id.as_str()) {
+                        return Err(incompat(
+                            "WaitingChoice references a choice_id absent from node options",
+                        ));
+                    }
+                }
+            }
+            DialogueWaitState::WaitingCommandAck { sequence } => {
+                if *sequence == 0 || *sequence > self.sequence {
+                    return Err(incompat(
+                        "WaitingCommandAck sequence must be in 1..=committed_sequence",
+                    ));
+                }
+                let [pending] = self.pending_commands.as_slice() else {
+                    return Err(incompat(
+                        "WaitingCommandAck requires exactly one matching pending command",
+                    ));
+                };
+                if pending.sequence != *sequence {
+                    return Err(incompat(
+                        "WaitingCommandAck sequence does not match pending command sequence",
+                    ));
+                }
+                let has_matching_command = graph.nodes().iter().any(|candidate| {
+                    matches!(
+                        &candidate.kind,
+                        DialogueNodeKind::Command { command, next }
+                            if next == &self.current_node_id && command == &pending.command
+                    )
+                });
+                if !has_matching_command {
+                    return Err(incompat(
+                        "WaitingCommandAck does not match any Command node transitioning to current_node_id",
+                    ));
+                }
+            }
+            DialogueWaitState::Finished => {
+                if !self.pending_commands.is_empty() {
+                    return Err(incompat(
+                        "Finished wait_state must not have pending commands",
+                    ));
+                }
+                if !matches!(node.kind, DialogueNodeKind::End) {
+                    return Err(incompat("Finished wait_state requires an End node"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Advances the dialogue until the next yielding/halting node using [`DEFAULT_MAX_STEP_OPS`].
     pub fn step(
         &mut self,
@@ -715,6 +852,16 @@ impl DialogueSession {
         blackboard: &mut NarrativeBlackboard,
     ) -> Result<DialogueStepOutcome, NarrativeStepError> {
         self.step_with_budget(graph, blackboard, DEFAULT_MAX_STEP_OPS)
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn step_with_sequence_floor(
+        &mut self,
+        graph: &DialogueGraphAsset,
+        blackboard: &mut NarrativeBlackboard,
+        sequence_floor: u64,
+    ) -> Result<DialogueStepOutcome, NarrativeStepError> {
+        self.step_with_budget_and_floor(graph, blackboard, DEFAULT_MAX_STEP_OPS, sequence_floor)
     }
 
     /// Advances the dialogue with an explicit deterministic work budget.
@@ -727,6 +874,16 @@ impl DialogueSession {
         graph: &DialogueGraphAsset,
         blackboard: &mut NarrativeBlackboard,
         max_ops: u32,
+    ) -> Result<DialogueStepOutcome, NarrativeStepError> {
+        self.step_with_budget_and_floor(graph, blackboard, max_ops, 0)
+    }
+
+    fn step_with_budget_and_floor(
+        &mut self,
+        graph: &DialogueGraphAsset,
+        blackboard: &mut NarrativeBlackboard,
+        max_ops: u32,
+        sequence_floor: u64,
     ) -> Result<DialogueStepOutcome, NarrativeStepError> {
         if graph.content_digest() != self.content_digest {
             return Err(NarrativeStepError::ContentDigestMismatch {
@@ -752,11 +909,11 @@ impl DialogueSession {
         let mut undo: Vec<(String, Option<NarrativeValue>)> = Vec::new();
 
         loop {
-            ops = ops.saturating_add(1);
-            if ops > max_ops {
+            if ops >= max_ops {
                 blackboard.rollback_undo(undo);
                 return Err(NarrativeStepError::WorkBudgetExceeded { limit: max_ops });
             }
+            ops += 1;
 
             let Some(node) = graph.node(&cursor) else {
                 blackboard.rollback_undo(undo);
@@ -895,7 +1052,8 @@ impl DialogueSession {
                         blackboard.rollback_undo(undo);
                         return Err(NarrativeStepError::PendingCommandBufferFull);
                     }
-                    let Some(next_seq) = self.sequence.checked_add(1) else {
+                    let base_seq = self.sequence.max(sequence_floor);
+                    let Some(next_seq) = base_seq.checked_add(1) else {
                         blackboard.rollback_undo(undo);
                         return Err(NarrativeStepError::SequenceOverflow);
                     };

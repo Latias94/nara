@@ -14,9 +14,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use nara_app::{
-    App, ConfirmedEffectQueue, CoreStage, FixedBytes, FixedCheckpoint, FixedRestore,
-    FixedSimulation, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
-    RollbackCompatibility,
+    App, ConfirmedEffectQueue, ConfirmedEffectRecord, CoreStage, FixedBytes, FixedCheckpoint,
+    FixedRestore, FixedSimulation, FixedTime, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId, RollbackCompatibility,
 };
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetLoadContext, AssetLoadSet, AssetLoader, AssetProductRef,
@@ -205,10 +205,13 @@ pub enum NarrativeEffectSource {
 }
 
 /// Stable deduplication key for [`NarrativeConfirmedEffects`].
+///
+/// Ordered primarily by monotonic `sequence` so effects emitted on the same fixed tick deliver
+/// in exact causal emission order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NarrativeEffectKey {
-    pub source: NarrativeEffectSource,
     pub sequence: u64,
+    pub source: NarrativeEffectSource,
     pub command_id: String,
 }
 
@@ -222,9 +225,65 @@ pub struct NarrativeEffect {
 
 /// Resource holding speculative narrative effects outside rollback snapshots.
 ///
-/// On rollback to tick `T`, call `rollback_from(T)`. On confirmation through tick `C`, call
-/// `confirm_through(C)` to deliver each irreversible effect exactly once.
-pub type NarrativeConfirmedEffects = ConfirmedEffectQueue<NarrativeEffect, NarrativeEffectKey>;
+/// `App::restore_fixed_timeline` automatically rolls back speculative pending effects from
+/// `restored_tick + 1` onward while keeping delivered confirmation history intact. On confirmation
+/// through tick `C`, call [`Self::confirm_through`] to deliver each irreversible effect exactly
+/// once. On full save-slot load, call [`Self::reset`] to clear both pending and delivered history.
+#[derive(Debug, Default, Resource)]
+pub struct NarrativeConfirmedEffects(ConfirmedEffectQueue<NarrativeEffect, NarrativeEffectKey>);
+
+impl NarrativeConfirmedEffects {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enqueue(
+        &mut self,
+        speculative_tick: u64,
+        key: NarrativeEffectKey,
+        payload: NarrativeEffect,
+    ) {
+        self.0.enqueue(speculative_tick, key, payload);
+    }
+
+    pub fn rollback_from(&mut self, tick: u64) {
+        self.0.rollback_from(tick);
+    }
+
+    #[must_use]
+    pub fn confirm_through(
+        &mut self,
+        confirmed_tick: u64,
+    ) -> Vec<ConfirmedEffectRecord<NarrativeEffectKey, NarrativeEffect>> {
+        self.0.confirm_through(confirmed_tick)
+    }
+
+    pub fn retain_confirmed_window(&mut self, min_tick: u64) {
+        self.0.retain_confirmed_window(min_tick);
+    }
+
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.0.pending_count()
+    }
+
+    #[must_use]
+    pub fn confirmed_count(&self) -> usize {
+        self.0.confirmed_count()
+    }
+
+    #[must_use]
+    pub fn was_delivered(&self, key: &NarrativeEffectKey) -> bool {
+        self.0.was_delivered(key)
+    }
+
+    /// Clears all pending speculative effects, delivered deduplication keys, and delivery
+    /// sequence state (for example when loading a fresh save slot).
+    pub fn reset(&mut self) {
+        self.0 = ConfirmedEffectQueue::default();
+    }
+}
 
 /// Rollback-safe fixed message published whenever a dialogue command or quest reward fires.
 /// Read by tick through `nara_app::FixedEventLog<NarrativeCommandEvent>`.
@@ -275,11 +334,23 @@ impl NarrativeState {
         command: NarrativeCommand,
         queue: &mut NarrativeConfirmedEffects,
     ) -> u64 {
-        self.committed_effect_sequence = self
+        let next_seq = self
             .committed_effect_sequence
             .checked_add(1)
             .expect("narrative effect sequence exhausted");
-        let sequence = self.committed_effect_sequence;
+        self.enqueue_effect_with_sequence(tick, next_seq, source, command, queue);
+        next_seq
+    }
+
+    fn enqueue_effect_with_sequence(
+        &mut self,
+        tick: u64,
+        sequence: u64,
+        source: NarrativeEffectSource,
+        command: NarrativeCommand,
+        queue: &mut NarrativeConfirmedEffects,
+    ) {
+        self.committed_effect_sequence = self.committed_effect_sequence.max(sequence);
         let key = NarrativeEffectKey {
             source: source.clone(),
             sequence,
@@ -294,7 +365,6 @@ impl NarrativeState {
                 command,
             },
         );
-        sequence
     }
 
     /// Starts a new active dialogue session at `graph.entry_node()`.
@@ -312,14 +382,16 @@ impl NarrativeState {
         effects: &mut NarrativeConfirmedEffects,
         command_events: Option<&mut MessageWriter<NarrativeCommandEvent>>,
     ) -> Result<DialogueStepOutcome, NarrativeStepError> {
+        let sequence_floor = self.committed_effect_sequence;
         let Some(session) = &mut self.active_dialogue else {
             return Err(NarrativeStepError::SessionFinished);
         };
         let graph_ref = session.graph_ref();
-        let outcome = session.step(graph, &mut self.blackboard)?;
+        let outcome =
+            session.step_with_sequence_floor(graph, &mut self.blackboard, sequence_floor)?;
         if let DialogueStepOutcome::Command {
             node_id,
-            sequence: _,
+            sequence,
             command,
         } = &outcome
         {
@@ -327,12 +399,18 @@ impl NarrativeState {
                 graph: graph_ref,
                 node_id: node_id.clone(),
             };
-            let effect_seq = self.enqueue_effect(tick, source.clone(), command.clone(), effects);
+            self.enqueue_effect_with_sequence(
+                tick,
+                *sequence,
+                source.clone(),
+                command.clone(),
+                effects,
+            );
             if let Some(writer) = command_events {
                 writer.write(NarrativeCommandEvent {
                     tick,
                     source,
-                    sequence: effect_seq,
+                    sequence: *sequence,
                     command: command.clone(),
                 });
             }
@@ -467,11 +545,12 @@ impl NarrativeState {
                 },
             )
             .collect();
-        NarrativeSnapshot::capture(
+        NarrativeSnapshot::capture_with_effect_sequence(
             &self.blackboard,
             self.active_dialogue.as_ref(),
             &self.quests,
             catalogs,
+            self.committed_effect_sequence,
         )
     }
 
@@ -513,10 +592,14 @@ impl NarrativeState {
             }
         }
 
+        let dialogue_seq = active_dialogue
+            .as_ref()
+            .map_or(0, DialogueSession::sequence);
         self.blackboard = snapshot.blackboard.clone();
         self.active_dialogue = active_dialogue;
         self.quests = quests;
         self.quest_catalog_digests = digests;
+        self.committed_effect_sequence = snapshot.committed_effect_sequence.max(dialogue_seq);
         self.last_step_outcome = None;
         Ok(())
     }
@@ -705,14 +788,26 @@ impl FixedCheckpoint for NarrativeCheckpointHook {
 
     fn capture_related(world: &World, _owners: &[Entity]) -> FixedRestore {
         let saved = world.get_resource::<NarrativeState>().cloned();
-        Box::new(move |world| match &saved {
-            Some(saved) => {
-                if world.get_resource::<NarrativeState>() != Some(saved) {
-                    world.insert_resource(saved.clone());
+        let captured_tick = world.get_resource::<FixedTime>().map(FixedTime::tick);
+        Box::new(move |world| {
+            match &saved {
+                Some(saved) => {
+                    if world.get_resource::<NarrativeState>() != Some(saved) {
+                        world.insert_resource(saved.clone());
+                    }
+                }
+                None => {
+                    world.remove_resource::<NarrativeState>();
                 }
             }
-            None => {
-                world.remove_resource::<NarrativeState>();
+            if let Some(tick) = world
+                .get_resource::<FixedTime>()
+                .map(FixedTime::tick)
+                .or(captured_tick)
+                && let Some(next_tick) = tick.checked_add(1)
+                && let Some(mut effects) = world.get_resource_mut::<NarrativeConfirmedEffects>()
+            {
+                effects.rollback_from(next_tick);
             }
         })
     }

@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use nara_core::wire::WireError;
 use nara_reflect::SchemaValue;
 use thiserror::Error;
 
@@ -30,7 +31,11 @@ use crate::{
 
 /// One trackable objective inside a [`QuestStageDef`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct QuestObjectiveDef {
     pub objective_id: String,
     pub description_key: String,
@@ -49,7 +54,11 @@ pub struct QuestObjectiveDef {
 
 /// One sequential stage inside a [`QuestDef`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct QuestStageDef {
     pub stage_id: String,
     pub title_key: String,
@@ -68,7 +77,11 @@ pub struct QuestStageDef {
 
 /// Pure-data definition of one quest in a [`QuestCatalogAsset`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct QuestDef {
     pub quest_id: String,
     pub title_key: String,
@@ -195,6 +208,10 @@ pub enum QuestValidationError {
         "quest '{quest_id}' defines {actual} reward commands, exceeding limit {MAX_QUEST_REWARD_COMMANDS}"
     )]
     TooManyRewardCommands { quest_id: String, actual: usize },
+    #[error("encoded quest catalog exceeds NQST v1 size limit of {limit} bytes (needed {actual})")]
+    PayloadTooLarge { limit: usize, actual: usize },
+    #[error("quest catalog wire encoding failed: {0}")]
+    Wire(#[from] WireError),
 }
 
 /// Validated, immutable quest catalog with acyclic prerequisite DAG and canonical BLAKE3 digest.
@@ -231,8 +248,13 @@ impl QuestCatalogAsset {
             }
         }
         validate_quest_semantics(&quests, &quest_index)?;
-        let cooked_bytes = crate::wire::encode_quest_parts(&catalog_id, &quests)
-            .expect("validated quest catalog must encode within NQST v1 bounds");
+        let cooked_bytes =
+            crate::wire::encode_quest_parts(&catalog_id, &quests).map_err(|err| match err {
+                WireError::LimitExceeded { limit, actual } => {
+                    QuestValidationError::PayloadTooLarge { limit, actual }
+                }
+                other => QuestValidationError::Wire(other),
+            })?;
         let content_digest = ContentDigest::blake3(&cooked_bytes);
         Ok(Self {
             catalog_id,
@@ -447,7 +469,7 @@ fn validate_quest_semantics(
                     source.validate()?;
                 }
                 if let Some(plural) = &obj.plural_count {
-                    plural.validate()?;
+                    plural.validate_plural_count()?;
                 }
             }
         }
@@ -756,6 +778,14 @@ impl QuestTracker {
         let mut events = Vec::new();
         let mut ops: u32 = 0;
 
+        let consume_op = |ops: &mut u32| -> Result<(), QuestError> {
+            if *ops >= max_ops {
+                return Err(QuestError::CascadeBudgetExceeded { limit: max_ops });
+            }
+            *ops += 1;
+            Ok(())
+        };
+
         let result: Result<(), QuestError> = (|| {
             loop {
                 let mut changed = false;
@@ -772,10 +802,7 @@ impl QuestTracker {
                             {
                                 continue;
                             }
-                            ops = ops.saturating_add(1);
-                            if ops > max_ops {
-                                return Err(QuestError::CascadeBudgetExceeded { limit: max_ops });
-                            }
+                            consume_op(&mut ops)?;
                             if !self.states.contains_key(&quest.quest_id)
                                 && self.states.len() >= MAX_QUEST_TRACKER_ENTRIES
                             {
@@ -818,12 +845,7 @@ impl QuestTracker {
                                     let clamped = val.clamp(0, obj.target_count);
                                     let current = *progress.get(&obj.objective_id).unwrap_or(&0);
                                     if clamped != current {
-                                        ops = ops.saturating_add(1);
-                                        if ops > max_ops {
-                                            return Err(QuestError::CascadeBudgetExceeded {
-                                                limit: max_ops,
-                                            });
-                                        }
+                                        consume_op(&mut ops)?;
                                         progress.insert(obj.objective_id.clone(), clamped);
                                         events.push(QuestEvent::ObjectiveProgressed {
                                             quest_id: quest.quest_id.clone(),
@@ -857,12 +879,7 @@ impl QuestTracker {
                                 .as_ref()
                                 .is_some_and(|cond| cond.evaluate(blackboard));
                             if quest_failed || stage_failed {
-                                ops = ops.saturating_add(1);
-                                if ops > max_ops {
-                                    return Err(QuestError::CascadeBudgetExceeded {
-                                        limit: max_ops,
-                                    });
-                                }
+                                consume_op(&mut ops)?;
                                 blackboard.apply_batch_recording_undo(&quest.on_fail, &mut undo)?;
                                 self.states
                                     .insert(quest.quest_id.clone(), QuestState::Failed);
@@ -894,12 +911,7 @@ impl QuestTracker {
                                 if !quest_cond_met {
                                     continue;
                                 }
-                                ops = ops.saturating_add(1);
-                                if ops > max_ops {
-                                    return Err(QuestError::CascadeBudgetExceeded {
-                                        limit: max_ops,
-                                    });
-                                }
+                                consume_op(&mut ops)?;
                                 blackboard
                                     .apply_batch_recording_undo(&stage.on_complete, &mut undo)?;
                                 blackboard
@@ -912,12 +924,7 @@ impl QuestTracker {
                                 });
                                 changed = true;
                             } else {
-                                ops = ops.saturating_add(1);
-                                if ops > max_ops {
-                                    return Err(QuestError::CascadeBudgetExceeded {
-                                        limit: max_ops,
-                                    });
-                                }
+                                consume_op(&mut ops)?;
                                 blackboard
                                     .apply_batch_recording_undo(&stage.on_complete, &mut undo)?;
                                 let next_stage = &quest.stages[stage_idx + 1];

@@ -13,6 +13,7 @@ use nara_narrative::{
     QuestCatalogAsset, QuestDef, QuestObjectiveDef, QuestStageDef, format_dialogue_outcome,
     narrative_value_to_loc_arg, validate_dialogue_localization,
     validate_dialogue_localization_with_options, validate_quest_localization,
+    validate_quest_localization_with_options,
 };
 
 fn locale(tag: &str) -> LocaleId {
@@ -337,4 +338,124 @@ fn validates_bool_mapping_plurals_missing_keys_and_quest_catalog_entries() {
             ..
         } if missing == &BTreeSet::from(["missing_var".to_owned()])
     )));
+}
+
+#[test]
+fn localized_bool_keys_validate_both_independently_and_preserve_reported_locale() {
+    let graph = DialogueGraphAsset::new(
+        "loc.bools",
+        "line_1",
+        vec![
+            DialogueNode {
+                id: "line_1".into(),
+                kind: DialogueNodeKind::Line {
+                    speaker_key: None,
+                    text_key: "dlg.flag".into(),
+                    args: vec![(
+                        "armed".into(),
+                        NarrativeArgSource::Literal(NarrativeValue::Bool(true)),
+                    )],
+                    plural_count: None,
+                    next: "end".into(),
+                },
+            },
+            DialogueNode {
+                id: "end".into(),
+                kind: DialogueNodeKind::End,
+            },
+        ],
+    )
+    .unwrap();
+
+    let quests = QuestCatalogAsset::new(
+        "loc.bools.quests",
+        vec![QuestDef {
+            quest_id: "q1".into(),
+            title_key: "q.title".into(),
+            description_key: "q.desc".into(),
+            prerequisites: vec![],
+            auto_start: false,
+            start_condition: None,
+            stages: vec![QuestStageDef {
+                stage_id: "s1".into(),
+                title_key: "q.s1".into(),
+                objectives: vec![QuestObjectiveDef {
+                    objective_id: "o1".into(),
+                    description_key: "q.o1".into(),
+                    target_count: 1,
+                    progress_key: None,
+                    args: vec![(
+                        "armed".into(),
+                        NarrativeArgSource::Literal(NarrativeValue::Bool(false)),
+                    )],
+                    plural_count: None,
+                }],
+                completion_condition: None,
+                failure_condition: None,
+                on_enter: vec![],
+                on_complete: vec![],
+            }],
+            completion_condition: None,
+            failure_condition: None,
+            on_complete: vec![],
+            on_fail: vec![],
+            reward_commands: vec![],
+        }],
+    )
+    .unwrap();
+
+    // Active locale `fr` falls back to `en`.
+    // `bool.true_broken` lives in `en` with an unexpected placeholder `{oops}` (reported locale: `en`).
+    // `bool.false_missing` is missing from both `fr` and `en` (reported locale: `fr`).
+    let en = catalog(
+        "en",
+        &[],
+        &[
+            ("dlg.flag", LocEntry::Text("Flag={armed}".into())),
+            ("q.title", LocEntry::Text("Title".into())),
+            ("q.desc", LocEntry::Text("Desc".into())),
+            ("q.s1", LocEntry::Text("Stage".into())),
+            ("q.o1", LocEntry::Text("Obj={armed}".into())),
+            ("bool.true_broken", LocEntry::Text("YES {oops}".into())),
+        ],
+    );
+    let fr = catalog("fr", &["en"], &[]);
+
+    let mut loc = Localization::new(locale("fr"), locale("en"));
+    loc.register_catalog(en);
+    loc.register_catalog(fr);
+
+    let bad_format = NarrativeBoolFormat::LocalizedKeys {
+        true_key: "bool.true_broken".into(),
+        false_key: "bool.false_missing".into(),
+    };
+
+    for report in [
+        validate_dialogue_localization_with_options(&graph, &loc, &bad_format),
+        validate_quest_localization_with_options(&quests, &loc, &bad_format),
+    ] {
+        assert_eq!(report.diagnostics.len(), 2);
+        assert!(report.diagnostics.iter().any(|d| {
+            d.owner == "bool_format/true_key"
+                && matches!(
+                    &d.kind,
+                    NarrativeLocIssueKind::InvalidBoolKey {
+                        locale: reported,
+                        key,
+                        ..
+                    } if reported == &locale("en") && key == "bool.true_broken"
+                )
+        }));
+        assert!(report.diagnostics.iter().any(|d| {
+            d.owner == "bool_format/false_key"
+                && matches!(
+                    &d.kind,
+                    NarrativeLocIssueKind::InvalidBoolKey {
+                        locale: reported,
+                        key,
+                        ..
+                    } if reported == &locale("fr") && key == "bool.false_missing"
+                )
+        }));
+    }
 }

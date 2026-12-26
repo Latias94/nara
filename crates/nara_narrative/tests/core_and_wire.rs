@@ -4,11 +4,12 @@ use nara_core::{AssetId, source::AssetProductRef};
 use nara_narrative::{
     BlackboardError, CompareOp, DialogueChoiceOption, DialogueGraphAsset, DialogueNode,
     DialogueNodeKind, DialogueSession, DialogueStepOutcome, DialogueValidationError,
-    DialogueWaitState, MAX_CONDITION_DEPTH, NDLG_MAGIC, NQST_MAGIC, NarrativeArgSource,
-    NarrativeBlackboard, NarrativeCodecError, NarrativeCommand, NarrativeCondition,
-    NarrativeMutation, NarrativeStepError, NarrativeValidationError, NarrativeValue,
-    QuestCatalogAsset, QuestDef, QuestError, QuestEvent, QuestObjectiveDef, QuestStageDef,
-    QuestState, QuestTracker, QuestValidationError,
+    DialogueWaitState, MAX_CONDITION_DEPTH, MAX_MUTATIONS_PER_NODE, MAX_NDLG_BYTES, MAX_NQST_BYTES,
+    MAX_STRING_BYTES, NDLG_MAGIC, NQST_MAGIC, NarrativeArgSource, NarrativeBlackboard,
+    NarrativeCodecError, NarrativeCommand, NarrativeCondition, NarrativeMutation,
+    NarrativeStepError, NarrativeValidationError, NarrativeValue, QuestCatalogAsset, QuestDef,
+    QuestError, QuestEvent, QuestObjectiveDef, QuestStageDef, QuestState, QuestTracker,
+    QuestValidationError,
 };
 
 fn sample_asset_ref(suffix: u16) -> AssetProductRef {
@@ -966,4 +967,447 @@ fn cook_importers_register_and_validate_cooked_payloads() {
     let q_product = q_bundle.primary();
     assert_eq!(q_product.kind, NpakEntryKind::Quest);
     validate_cooked_quest(&q_product.bytes).unwrap();
+}
+
+#[test]
+fn static_constant_branch_conditions_cannot_bypass_termination_check() {
+    assert_eq!(NarrativeCondition::All(vec![]).static_bool(), Some(true));
+    assert_eq!(NarrativeCondition::Any(vec![]).static_bool(), Some(false));
+    assert_eq!(
+        NarrativeCondition::Not(Box::new(NarrativeCondition::All(vec![]))).static_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        NarrativeCondition::All(vec![
+            NarrativeCondition::FlagSet("x".into()),
+            NarrativeCondition::Any(vec![]),
+        ])
+        .static_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        NarrativeCondition::Any(vec![
+            NarrativeCondition::FlagSet("x".into()),
+            NarrativeCondition::All(vec![]),
+        ])
+        .static_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        NarrativeCondition::All(vec![
+            NarrativeCondition::FlagSet("x".into()),
+            NarrativeCondition::All(vec![]),
+        ])
+        .static_bool(),
+        None
+    );
+
+    let make_graph = |condition: NarrativeCondition, then_node: &str, else_node: &str| {
+        DialogueGraphAsset::new(
+            "const.branch",
+            "branch",
+            vec![
+                DialogueNode {
+                    id: "branch".into(),
+                    kind: DialogueNodeKind::Branch {
+                        condition,
+                        then_node: then_node.into(),
+                        else_node: else_node.into(),
+                    },
+                },
+                DialogueNode {
+                    id: "spin".into(),
+                    kind: DialogueNodeKind::Jump {
+                        target: "branch".into(),
+                    },
+                },
+                DialogueNode {
+                    id: "end".into(),
+                    kind: DialogueNodeKind::End,
+                },
+            ],
+        )
+    };
+
+    // Always-true branches into spin -> rejected.
+    assert!(matches!(
+        make_graph(NarrativeCondition::All(vec![]), "spin", "end"),
+        Err(DialogueValidationError::UnboundedLogicCycle { .. })
+    ));
+    assert!(matches!(
+        make_graph(
+            NarrativeCondition::Any(vec![
+                NarrativeCondition::FlagSet("x".into()),
+                NarrativeCondition::All(vec![]),
+            ]),
+            "spin",
+            "end",
+        ),
+        Err(DialogueValidationError::UnboundedLogicCycle { .. })
+    ));
+
+    // Always-false branches into spin -> rejected.
+    assert!(matches!(
+        make_graph(NarrativeCondition::Any(vec![]), "end", "spin"),
+        Err(DialogueValidationError::UnboundedLogicCycle { .. })
+    ));
+    assert!(matches!(
+        make_graph(
+            NarrativeCondition::Not(Box::new(NarrativeCondition::All(vec![]))),
+            "end",
+            "spin",
+        ),
+        Err(DialogueValidationError::UnboundedLogicCycle { .. })
+    ));
+    assert!(matches!(
+        make_graph(
+            NarrativeCondition::All(vec![
+                NarrativeCondition::FlagSet("x".into()),
+                NarrativeCondition::Any(vec![]),
+            ]),
+            "end",
+            "spin",
+        ),
+        Err(DialogueValidationError::UnboundedLogicCycle { .. })
+    ));
+
+    // Dynamic conditions with an exit path remain valid.
+    assert!(make_graph(NarrativeCondition::FlagSet("x".into()), "spin", "end").is_ok());
+    assert!(
+        make_graph(
+            NarrativeCondition::All(vec![
+                NarrativeCondition::FlagSet("x".into()),
+                NarrativeCondition::All(vec![]),
+            ]),
+            "spin",
+            "end",
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn work_budgets_handle_zero_and_u32_max_without_overflow() {
+    let graph = sample_dialogue();
+    let mut bb = NarrativeBlackboard::new();
+    bb.set("player_name", "Ada").unwrap();
+
+    let mut session = DialogueSession::start(sample_asset_ref(71), &graph);
+    assert_eq!(
+        session.step_with_budget(&graph, &mut bb, 0),
+        Err(NarrativeStepError::WorkBudgetExceeded { limit: 0 })
+    );
+    assert_eq!(session.current_node_id(), "start");
+    assert!(matches!(
+        session.step_with_budget(&graph, &mut bb, u32::MAX).unwrap(),
+        DialogueStepOutcome::Line { .. }
+    ));
+
+    let catalog = sample_quest_catalog();
+    let mut tracker = QuestTracker::new();
+    let mut q_bb = NarrativeBlackboard::new();
+    // Zero budget succeeds when no transition occurs.
+    assert!(
+        tracker
+            .evaluate_with_budget(&catalog, &mut q_bb, 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Zero budget rejects and rolls back as soon as an auto-start would fire.
+    q_bb.set("power_quest_ready", true).unwrap();
+    assert_eq!(
+        tracker.evaluate_with_budget(&catalog, &mut q_bb, 0),
+        Err(QuestError::CascadeBudgetExceeded { limit: 0 })
+    );
+    assert_eq!(tracker.state("power_door"), &QuestState::Inactive);
+    assert_eq!(q_bb.get_bool("cells_stage_entered"), None);
+
+    // u32::MAX budget completes normally without overflow.
+    assert!(
+        !tracker
+            .evaluate_with_budget(&catalog, &mut q_bb, u32::MAX)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(tracker.state("power_door").is_active());
+}
+
+#[test]
+fn oversized_dialogue_and_quest_assets_return_typed_error_instead_of_panicking() {
+    let big_text = "x".repeat(MAX_STRING_BYTES);
+
+    // 40 Mutate nodes * 64 mutations * 4096 bytes ~= 10 MiB > MAX_NDLG_BYTES (8 MiB).
+    let mut dlg_nodes = Vec::with_capacity(41);
+    for i in 0..40_usize {
+        let next = if i + 1 == 40 {
+            "end".to_owned()
+        } else {
+            format!("m_{:02}", i + 1)
+        };
+        let mutations = (0..MAX_MUTATIONS_PER_NODE)
+            .map(|m| NarrativeMutation::Set {
+                key: format!("k_{m}"),
+                value: NarrativeValue::Text(big_text.clone()),
+            })
+            .collect();
+        dlg_nodes.push(DialogueNode {
+            id: format!("m_{i:02}"),
+            kind: DialogueNodeKind::Mutate { mutations, next },
+        });
+    }
+    dlg_nodes.push(DialogueNode {
+        id: "end".into(),
+        kind: DialogueNodeKind::End,
+    });
+    let dlg_err = DialogueGraphAsset::new("oversized.dlg", "m_00", dlg_nodes).unwrap_err();
+    assert!(matches!(
+        dlg_err,
+        DialogueValidationError::PayloadTooLarge {
+            limit: MAX_NDLG_BYTES,
+            ..
+        }
+    ));
+
+    // 40 QuestDefs * 64 on_complete mutations * 4096 bytes ~= 10 MiB > MAX_NQST_BYTES (8 MiB).
+    let quests: Vec<QuestDef> = (0..40_usize)
+        .map(|i| QuestDef {
+            quest_id: format!("q_{i:02}"),
+            title_key: "t".into(),
+            description_key: "d".into(),
+            prerequisites: vec![],
+            auto_start: false,
+            start_condition: None,
+            stages: vec![QuestStageDef {
+                stage_id: "s0".into(),
+                title_key: "st".into(),
+                objectives: vec![QuestObjectiveDef {
+                    objective_id: "o0".into(),
+                    description_key: "od".into(),
+                    target_count: 1,
+                    progress_key: None,
+                    args: vec![],
+                    plural_count: None,
+                }],
+                completion_condition: None,
+                failure_condition: None,
+                on_enter: vec![],
+                on_complete: vec![],
+            }],
+            completion_condition: None,
+            failure_condition: None,
+            on_complete: (0..MAX_MUTATIONS_PER_NODE)
+                .map(|m| NarrativeMutation::Set {
+                    key: format!("k_{m}"),
+                    value: NarrativeValue::Text(big_text.clone()),
+                })
+                .collect(),
+            on_fail: vec![],
+            reward_commands: vec![],
+        })
+        .collect();
+    let q_err = QuestCatalogAsset::new("oversized.quests", quests).unwrap_err();
+    assert!(matches!(
+        q_err,
+        QuestValidationError::PayloadTooLarge {
+            limit: MAX_NQST_BYTES,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn non_int_literal_plural_count_rejected_statically_in_dialogue_and_quests() {
+    for (bad_val, expected_kind) in [
+        (NarrativeValue::Bool(true), "Bool"),
+        (NarrativeValue::Text("3".into()), "Text"),
+    ] {
+        // 1. Line plural_count
+        let line_err = DialogueGraphAsset::new(
+            "bad.line.plural",
+            "n",
+            vec![
+                DialogueNode {
+                    id: "n".into(),
+                    kind: DialogueNodeKind::Line {
+                        speaker_key: None,
+                        text_key: "t".into(),
+                        args: vec![],
+                        plural_count: Some(NarrativeArgSource::Literal(bad_val.clone())),
+                        next: "end".into(),
+                    },
+                },
+                DialogueNode {
+                    id: "end".into(),
+                    kind: DialogueNodeKind::End,
+                },
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            line_err,
+            DialogueValidationError::Validation(
+                NarrativeValidationError::InvalidPluralCountLiteral {
+                    found: expected_kind
+                }
+            )
+        );
+
+        // 2. Choice prompt_plural_count
+        let prompt_err = DialogueGraphAsset::new(
+            "bad.prompt.plural",
+            "c",
+            vec![
+                DialogueNode {
+                    id: "c".into(),
+                    kind: DialogueNodeKind::Choice {
+                        prompt_key: Some("p".into()),
+                        prompt_args: vec![],
+                        prompt_plural_count: Some(NarrativeArgSource::Literal(bad_val.clone())),
+                        options: vec![DialogueChoiceOption {
+                            choice_id: "o".into(),
+                            text_key: "ot".into(),
+                            args: vec![],
+                            plural_count: None,
+                            condition: None,
+                            next: "end".into(),
+                        }],
+                    },
+                },
+                DialogueNode {
+                    id: "end".into(),
+                    kind: DialogueNodeKind::End,
+                },
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            prompt_err,
+            DialogueValidationError::Validation(
+                NarrativeValidationError::InvalidPluralCountLiteral {
+                    found: expected_kind
+                }
+            )
+        );
+
+        // 3. Choice option plural_count
+        let opt_err = DialogueGraphAsset::new(
+            "bad.opt.plural",
+            "c",
+            vec![
+                DialogueNode {
+                    id: "c".into(),
+                    kind: DialogueNodeKind::Choice {
+                        prompt_key: None,
+                        prompt_args: vec![],
+                        prompt_plural_count: None,
+                        options: vec![DialogueChoiceOption {
+                            choice_id: "o".into(),
+                            text_key: "ot".into(),
+                            args: vec![],
+                            plural_count: Some(NarrativeArgSource::Literal(bad_val.clone())),
+                            condition: None,
+                            next: "end".into(),
+                        }],
+                    },
+                },
+                DialogueNode {
+                    id: "end".into(),
+                    kind: DialogueNodeKind::End,
+                },
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            opt_err,
+            DialogueValidationError::Validation(
+                NarrativeValidationError::InvalidPluralCountLiteral {
+                    found: expected_kind
+                }
+            )
+        );
+
+        // 4. Quest objective plural_count
+        let quest_err = QuestCatalogAsset::new(
+            "bad.quest.plural",
+            vec![QuestDef {
+                quest_id: "q".into(),
+                title_key: "qt".into(),
+                description_key: "qd".into(),
+                prerequisites: vec![],
+                auto_start: false,
+                start_condition: None,
+                stages: vec![QuestStageDef {
+                    stage_id: "s".into(),
+                    title_key: "st".into(),
+                    objectives: vec![QuestObjectiveDef {
+                        objective_id: "o".into(),
+                        description_key: "od".into(),
+                        target_count: 1,
+                        progress_key: None,
+                        args: vec![],
+                        plural_count: Some(NarrativeArgSource::Literal(bad_val)),
+                    }],
+                    completion_condition: None,
+                    failure_condition: None,
+                    on_enter: vec![],
+                    on_complete: vec![],
+                }],
+                completion_condition: None,
+                failure_condition: None,
+                on_complete: vec![],
+                on_fail: vec![],
+                reward_commands: vec![],
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(
+            quest_err,
+            QuestValidationError::Validation(NarrativeValidationError::InvalidPluralCountLiteral {
+                found: expected_kind
+            })
+        );
+    }
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn ron_authoring_rejects_unknown_fields_in_nested_types() {
+    use nara_narrative::{DialogueGraphSource, QuestCatalogSource};
+
+    let bad_dialogues = [
+        // Typo on DialogueNode
+        r#"(version: 1, graph_id: "g", entry_node: "a", nodes: [(id: "a", extra_node_field: 1, kind: End)])"#,
+        // Typo on DialogueNodeKind::Line
+        r#"(version: 1, graph_id: "g", entry_node: "a", nodes: [(id: "a", kind: Line(text_key: "t", next: "a", typo_field: true))])"#,
+        // Typo on DialogueChoiceOption
+        r#"(version: 1, graph_id: "g", entry_node: "c", nodes: [(id: "c", kind: Choice(options: [(choice_id: "o", text_key: "t", next: "e", bogus: 1)])), (id: "e", kind: End)])"#,
+        // Typo on NarrativeCommand
+        r#"(version: 1, graph_id: "g", entry_node: "c", nodes: [(id: "c", kind: Command(command: (id: "cmd", unknown_arg: 1), next: "e")), (id: "e", kind: End)])"#,
+        // Typo on NarrativeCondition
+        r#"(version: 1, graph_id: "g", entry_node: "b", nodes: [(id: "b", kind: Branch(condition: Equals(key: "k", value: Bool(true), oops: 1), then_node: "e", else_node: "e")), (id: "e", kind: End)])"#,
+        // Typo on NarrativeMutation
+        r#"(version: 1, graph_id: "g", entry_node: "m", nodes: [(id: "m", kind: Mutate(mutations: [Set(key: "k", value: Int(1), typo: 2)], next: "e")), (id: "e", kind: End)])"#,
+    ];
+    for (idx, ron_src) in bad_dialogues.iter().enumerate() {
+        assert!(
+            DialogueGraphSource::from_ron(ron_src).is_err(),
+            "dialogue typo case {idx} must be rejected"
+        );
+    }
+
+    let bad_quests = [
+        // Typo on QuestDef
+        r#"(version: 1, catalog_id: "c", quests: [(quest_id: "q", title_key: "t", description_key: "d", bogus_quest: true, stages: [(stage_id: "s", title_key: "st", objectives: [(objective_id: "o", description_key: "od", target_count: 1)])])])"#,
+        // Typo on QuestStageDef
+        r#"(version: 1, catalog_id: "c", quests: [(quest_id: "q", title_key: "t", description_key: "d", stages: [(stage_id: "s", title_key: "st", bogus_stage: 1, objectives: [(objective_id: "o", description_key: "od", target_count: 1)])])])"#,
+        // Typo on QuestObjectiveDef
+        r#"(version: 1, catalog_id: "c", quests: [(quest_id: "q", title_key: "t", description_key: "d", stages: [(stage_id: "s", title_key: "st", objectives: [(objective_id: "o", description_key: "od", target_count: 1, bogus_obj: 1)])])])"#,
+    ];
+    for (idx, ron_src) in bad_quests.iter().enumerate() {
+        assert!(
+            QuestCatalogSource::from_ron(ron_src).is_err(),
+            "quest typo case {idx} must be rejected"
+        );
+    }
 }

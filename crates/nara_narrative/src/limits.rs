@@ -97,6 +97,8 @@ pub enum NarrativeValidationError {
     TooManyConditionChildren { actual: usize },
     #[error("command '{command_id}' has {actual} args, exceeding limit {MAX_COMMAND_ARGS}")]
     TooManyCommandArgs { command_id: String, actual: usize },
+    #[error("plural_count literal must be Int, found {found}")]
+    InvalidPluralCountLiteral { found: &'static str },
 }
 
 /// Validates a non-empty stable identifier (node ID, quest ID, key, localization key).
