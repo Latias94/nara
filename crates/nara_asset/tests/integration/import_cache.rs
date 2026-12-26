@@ -401,7 +401,26 @@ fn nic1_preserves_custom_kinds_and_compression_hints_but_rejects_reserved_tags()
         &payload[kind_offset..kind_offset + 8],
         &kind.to_wire().to_le_bytes()
     );
-    for tag in [0u64, 33, 100, CUSTOM_TAG_BIT - 1] {
+    for kind in [
+        NpakEntryKind::Dialogue,
+        NpakEntryKind::Quest,
+        NpakEntryKind::custom("vendor.dialogue.v1").unwrap(),
+    ] {
+        let test_bundle = ImportedBundle::primary_only(
+            reference.source_id(),
+            kind,
+            b"narrative".to_vec(),
+            vec![],
+        );
+        let test_key =
+            ImportCacheKey::new(&kind.to_wire().to_le_bytes(), b"meta", "narrative.v1", "pc");
+        cache
+            .get_or_insert_bundle_with(test_key, || Ok::<_, Infallible>(test_bundle.clone()))
+            .unwrap();
+        assert_eq!(cache.read_bundle(test_key).unwrap(), Some(test_bundle));
+    }
+
+    for tag in [0u64, 35, 100, CUSTOM_TAG_BIT - 1] {
         payload[kind_offset..kind_offset + 8].copy_from_slice(&tag.to_le_bytes());
         fs::write(
             &path,

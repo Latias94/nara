@@ -61,13 +61,36 @@ pub struct ExternalToolDiagnostic {
     pub message: String,
 }
 
+/// Preferred archive compression hint carried by the external importer wire protocol.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalProductCompression {
+    #[default]
+    Auto,
+    None,
+    Lz4,
+    Zstd,
+}
+
+impl ExternalProductCompression {
+    #[must_use]
+    pub const fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalProducedProduct {
     pub path: PathBuf,
     pub name: Option<String>,
-    /// Portable namespaced kind, hashed by NpakEntryKind::custom. `raw` is reserved.
+    /// Canonical built-in kind name (e.g. `raw`, `image`, `mesh`) or portable namespaced
+    /// custom kind (`vendor.asset.v1`). Single-segment unknown names are rejected by the host.
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub product_dependencies: Vec<nara_core::source::AssetProductRef>,
+    #[serde(default, skip_serializing_if = "ExternalProductCompression::is_auto")]
+    pub compression: ExternalProductCompression,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +132,10 @@ fn suffix(s: &str) -> bool {
         })
 }
 
+fn hex_blake3(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl ExternalToolSpec {
     pub fn validate(&self) -> io::Result<()> {
         require(id(&self.tool_id), "invalid tool_id")?;
@@ -122,7 +149,7 @@ impl ExternalToolSpec {
             "invalid arguments",
         )?;
         require(
-            text(&self.version, 128) && self.content_digest.as_ref().is_none_or(|s| text(s, 256)),
+            text(&self.version, 128) && self.content_digest.as_ref().is_none_or(|s| hex_blake3(s)),
             "invalid version or digest",
         )?;
         require(
@@ -194,7 +221,8 @@ impl ExternalImporterResponse {
             require(
                 path(&product.path)
                     && suffix(&product.kind)
-                    && product.name.as_ref().is_none_or(|s| text(s, 256)),
+                    && product.name.as_ref().is_none_or(|s| text(s, 256))
+                    && product.product_dependencies.len() <= 256,
                 "invalid product",
             )?;
             nara_core::vfs::VfsPath::new(product.path.to_str().unwrap_or_default())?;
@@ -221,13 +249,6 @@ pub fn read_frame(reader: impl io::Read, limit: usize) -> io::Result<Vec<u8>> {
     nara_core::vfs::read_stream_bounded(reader, limit)
 }
 
-#[cfg(any(
-    test,
-    all(
-        feature = "editor-ipc-transport",
-        any(target_os = "linux", target_os = "macos", windows)
-    )
-))]
 mod json {
     use super::*;
     macro_rules! codec {
@@ -290,6 +311,8 @@ mod tests {
                 path: "out.bin".into(),
                 name: None,
                 kind: "vendor.text".into(),
+                product_dependencies: vec![],
+                compression: ExternalProductCompression::Auto,
             }],
             dependencies: vec![],
             diagnostics: vec![],

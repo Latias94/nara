@@ -9,7 +9,8 @@ use crate::{
 
 use super::{
     ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat,
-    MAX_IMPORT_DIMENSION, MAX_IMPORT_PIXELS, mip_byte_len, payload_byte_len,
+    MAX_IMPORT_DIMENSION, MAX_IMPORT_PIXELS, mip_byte_len, payload_byte_len, validate_hdr_pixels,
+    validate_image_flags,
 };
 
 const MAGIC: &[u8; 4] = b"NIMG";
@@ -145,6 +146,9 @@ impl<'a> CookedImageHeader<'a> {
         } else {
             pixels.extend_from_slice(mip.bytes);
         }
+        if self.format.is_hdr() {
+            validate_hdr_pixels(&pixels)?;
+        }
         Ok(pixels)
     }
 
@@ -212,6 +216,8 @@ impl ImageAsset {
         options: NimgEncodeOptions,
     ) -> Result<Vec<u8>, CookedImageError> {
         validate_extent(self.extent)?;
+        let merged_flags = self.flags | options.flags;
+        validate_image_flags(self.format, merged_flags)?;
         let codec = match options.compression {
             NimgCompression::Raw => NimgPayloadCodec::Raw,
             NimgCompression::Auto | NimgCompression::Lz4 => NimgPayloadCodec::Lz4,
@@ -223,7 +229,7 @@ impl ImageAsset {
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
         bytes.extend_from_slice(&[self.format.tag(), self.color_space.tag()]);
-        bytes.extend_from_slice(&(self.flags | options.flags).bits().to_le_bytes());
+        bytes.extend_from_slice(&merged_flags.bits().to_le_bytes());
         bytes.extend_from_slice(&[codec as u8, 0]);
         bytes.extend_from_slice(&self.extent.width.to_le_bytes());
         bytes.extend_from_slice(&self.extent.height.to_le_bytes());
@@ -279,6 +285,7 @@ impl ImageAsset {
             12 => ImageFormat::Astc6x6UnormSrgb,
             13 => ImageFormat::Astc8x8Unorm,
             14 => ImageFormat::Astc8x8UnormSrgb,
+            15 => ImageFormat::Rgba16Float,
 
             _ => return Err(CookedImageError::InvalidHeader("unknown pixel format")),
         };
@@ -304,6 +311,7 @@ impl ImageAsset {
         );
         let mip_level_count = reader.u32().map_err(truncated)?;
         validate_extent(extent)?;
+        validate_image_flags(format, flags)?;
         let decoded_len = payload_byte_len(extent, format, color_space, mip_level_count)?;
         let table = reader
             .take(mip_level_count as usize * MIP_ENTRY_BYTES)

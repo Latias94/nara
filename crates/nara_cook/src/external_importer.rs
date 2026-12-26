@@ -140,6 +140,12 @@ struct Product {
     path: String,
     name: Option<String>,
     kind: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    product_dependencies: Vec<nara_asset::AssetProductRef>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    compression: nara_dev_protocol::external_tool::ExternalProductCompression,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

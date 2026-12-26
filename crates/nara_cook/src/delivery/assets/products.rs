@@ -476,6 +476,14 @@ impl Cooker {
             NpakEntryKind::CharacterRig => {
                 CharacterRigAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
             }
+            NpakEntryKind::Dialogue => {
+                nara_narrative::validate_cooked_dialogue(&bytes)
+                    .map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::Quest => {
+                nara_narrative::validate_cooked_quest(&bytes)
+                    .map_err(|error| asset.error(error))?;
+            }
         }
         for (target, expected) in linked {
             crate::delivery::check_stop(stop)?;
@@ -512,6 +520,15 @@ fn material_uv_sets(material: &Material3dAsset) -> [bool; 2] {
 
 fn texture_format(profile: &str, image: &ImageAsset) -> Result<ImageFormat, &'static str> {
     use ImageFormat::*;
+    if !matches!(
+        profile,
+        "default" | "rgba8" | "bc" | "bc7" | "etc2" | "astc"
+    ) {
+        return Err("unsupported texture profile");
+    }
+    if image.format().is_hdr() {
+        return Ok(image.format());
+    }
     let srgb = image.color_space() == ImageColorSpace::Srgb;
     Ok(match profile {
         "default" => image.format(),
@@ -532,6 +549,6 @@ fn texture_format(profile: &str, image: &ImageAsset) -> Result<ImageFormat, &'st
         }
         "astc" if srgb => Astc4x4UnormSrgb,
         "astc" => Astc4x4Unorm,
-        _ => return Err("unsupported texture profile"),
+        _ => unreachable!("profile validated above"),
     })
 }

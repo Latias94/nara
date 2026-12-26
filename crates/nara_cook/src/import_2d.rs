@@ -313,6 +313,7 @@ impl TilesetGrid {
         Ok(TileSetAsset {
             animations: Vec::new(),
             image,
+            maps: Default::default(),
             layout,
             sampler: SamplerDescriptor::NEAREST_CLAMP,
             tiles: vec![TileDefinition::default(); self.tile_count as usize],

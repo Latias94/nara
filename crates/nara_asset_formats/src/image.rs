@@ -32,6 +32,7 @@ pub use decode::{ImageDecodeError, ImageEncodeError, encode_rgba8_png};
 pub const MAX_IMPORT_DIMENSION: u32 = 16_384;
 pub const MAX_IMPORT_PIXELS: u64 = 16_777_216;
 pub const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_HDR_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -195,13 +196,26 @@ pub enum ImageFormat {
     Astc6x6UnormSrgb,
     Astc8x8Unorm,
     Astc8x8UnormSrgb,
+    Rgba16Float,
 }
 
 impl ImageFormat {
+    /// Returns true for pixel formats stored directly without block compression.
+    #[must_use]
+    pub const fn is_uncompressed(self) -> bool {
+        matches!(self, Self::Rgba8 | Self::Rgba16Float)
+    }
+
+    /// Returns true for linear floating-point HDR pixel formats.
+    #[must_use]
+    pub const fn is_hdr(self) -> bool {
+        matches!(self, Self::Rgba16Float)
+    }
+
     #[must_use]
     pub const fn block_width(self) -> u32 {
         match self {
-            Self::Rgba8 => 1,
+            Self::Rgba8 | Self::Rgba16Float => 1,
             Self::Astc6x6Unorm | Self::Astc6x6UnormSrgb => 6,
             Self::Astc8x8Unorm | Self::Astc8x8UnormSrgb => 8,
             _ => 4,
@@ -212,7 +226,7 @@ impl ImageFormat {
     pub const fn bytes_per_block(self) -> u32 {
         match self {
             Self::Rgba8 => 4,
-            Self::Bc4 | Self::Etc2Rgb8Unorm | Self::Etc2Rgb8UnormSrgb => 8,
+            Self::Rgba16Float | Self::Bc4 | Self::Etc2Rgb8Unorm | Self::Etc2Rgb8UnormSrgb => 8,
             _ => 16,
         }
     }
@@ -220,7 +234,7 @@ impl ImageFormat {
     /// Mobile formats encode the sampling transfer function in their format tag.
     pub const fn mobile_color_space(self) -> Option<ImageColorSpace> {
         match self {
-            Self::Rgba8 | Self::Bc4 | Self::Bc5 | Self::Bc7 => None,
+            Self::Rgba8 | Self::Rgba16Float | Self::Bc4 | Self::Bc5 | Self::Bc7 => None,
             Self::Etc2Rgb8UnormSrgb
             | Self::Etc2Rgba8UnormSrgb
             | Self::Astc4x4UnormSrgb
@@ -246,8 +260,109 @@ impl ImageFormat {
             Self::Astc6x6UnormSrgb => 12,
             Self::Astc8x8Unorm => 13,
             Self::Astc8x8UnormSrgb => 14,
+            Self::Rgba16Float => 15,
         }
     }
+}
+
+/// Converts an IEEE-754 binary16 bit pattern to `f32`.
+#[must_use]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    match exp {
+        0 => {
+            if mant == 0 {
+                f32::from_bits(sign)
+            } else {
+                // Exact in binary32: mant is a 10-bit integer scaled by 2^-24.
+                let value = (mant as f32) * f32::from_bits(0x3380_0000);
+                f32::from_bits(sign | value.to_bits())
+            }
+        }
+        31 => f32::from_bits(sign | 0x7F80_0000 | (mant << 13)),
+        _ => f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13)),
+    }
+}
+
+/// Converts an `f32` to IEEE-754 binary16 using round-to-nearest-even.
+#[must_use]
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7FFF_FFFF;
+    if abs >= 0x7F80_0000 {
+        return if abs == 0x7F80_0000 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00 | (((abs >> 13) as u16) & 0x03FF)
+        };
+    }
+    // Round-to-nearest-even overflow threshold for binary16 (65520.0).
+    if abs >= 0x477F_F000 {
+        return sign | 0x7C00;
+    }
+    if abs < 0x3880_0000 {
+        if abs < 0x3300_0000 {
+            return sign;
+        }
+        let exp = (abs >> 23) as i32 - 127;
+        let sig = (abs & 0x007F_FFFF) | 0x0080_0000;
+        let shift = (-14 - exp) as u32 + 13;
+        let half = 1u32 << (shift - 1);
+        let rem = sig & ((1u32 << shift) - 1);
+        let mut q = sig >> shift;
+        if rem > half || (rem == half && (q & 1) != 0) {
+            q += 1;
+        }
+        return sign | (q as u16);
+    }
+    let exp = ((abs >> 23) - 112) as u16;
+    let mant = abs & 0x007F_FFFF;
+    let rem = mant & 0x1FFF;
+    let mut q = mant >> 13;
+    if rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0) {
+        q += 1;
+    }
+    sign | ((exp << 10) + q as u16)
+}
+
+/// Validates packed little-endian RGBA16F pixels:
+/// RGB lanes must be finite and in `0.0..=65504.0`; alpha must be finite and in `0.0..=1.0`.
+pub(crate) fn validate_hdr_pixels(pixels: &[u8]) -> Result<(), ImageAssetCreateError> {
+    if !pixels.len().is_multiple_of(8) {
+        return Err(ImageAssetCreateError::InvalidHdrPixel);
+    }
+    let (chunks, _) = pixels.as_chunks::<8>();
+    for pixel in chunks {
+        let r = u16::from_le_bytes([pixel[0], pixel[1]]);
+        let g = u16::from_le_bytes([pixel[2], pixel[3]]);
+        let b = u16::from_le_bytes([pixel[4], pixel[5]]);
+        let a = u16::from_le_bytes([pixel[6], pixel[7]]);
+        for lane in [r, g, b] {
+            let finite = (lane & 0x7C00) != 0x7C00;
+            let non_negative = (lane & 0x8000) == 0 || (lane & 0x7FFF) == 0;
+            if !finite || !non_negative {
+                return Err(ImageAssetCreateError::InvalidHdrPixel);
+            }
+        }
+        // Binary16 1.0 is 0x3C00; positive binary16 encodings are order-preserving.
+        if a != 0x8000 && a > 0x3C00 {
+            return Err(ImageAssetCreateError::InvalidHdrPixel);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_image_flags(
+    format: ImageFormat,
+    flags: ImageFlags,
+) -> Result<(), ImageAssetCreateError> {
+    if format.is_hdr() && flags != ImageFlags::empty() {
+        return Err(ImageAssetCreateError::InvalidFlags { format, flags });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,12 +566,16 @@ impl ImageAsset {
         pixels: Vec<u8>,
     ) -> Result<Self, ImageAssetCreateError> {
         let expected = payload_byte_len(extent, format, color_space, mip_level_count)?;
+        validate_image_flags(format, flags)?;
         if pixels.len() != expected {
             return Err(ImageAssetCreateError::PixelLengthMismatch {
                 extent,
                 expected,
                 actual: pixels.len(),
             });
+        }
+        if format.is_hdr() {
+            validate_hdr_pixels(&pixels)?;
         }
         Ok(Self {
             extent,
@@ -499,9 +618,9 @@ impl ImageAsset {
         self.flags
     }
 
-    /// Replaces the flags while retaining the shared pixel bytes.
-    #[must_use]
-    pub fn with_flags(mut self, flags: ImageFlags) -> Self {
+    /// Replaces the flags after validating that they are supported by this image format.
+    pub fn try_with_flags(mut self, flags: ImageFlags) -> Result<Self, ImageAssetCreateError> {
+        validate_image_flags(self.format, flags)?;
         if self.flags != flags {
             self.flags = flags;
             self.content_hash = ImageContentHash::compute(
@@ -513,7 +632,20 @@ impl ImageAsset {
                 &self.pixels.packed,
             );
         }
-        self
+        Ok(self)
+    }
+
+    /// Replaces the flags while retaining the shared pixel bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `flags` are invalid for this image's format (for example, `NORMAL_MAP` or
+    /// `PREMULTIPLIED_ALPHA` on `ImageFormat::Rgba16Float`). Use [`Self::try_with_flags`] for
+    /// fallible inputs.
+    #[must_use]
+    pub fn with_flags(self, flags: ImageFlags) -> Self {
+        self.try_with_flags(flags)
+            .expect("image flags must be valid for the image format")
     }
 
     #[must_use]
@@ -638,6 +770,11 @@ impl ImageAsset {
         if self.format == ImageFormat::Rgba8 {
             return Ok(self);
         }
+        if self.format.is_hdr() {
+            return Err(ImageAssetCreateError::UnsupportedBlockCodec {
+                format: self.format,
+            });
+        }
         let data = decode_block_compressed_to_rgba8(
             self.format,
             ImageMip {
@@ -696,7 +833,11 @@ fn payload_byte_len(
     if format
         .mobile_color_space()
         .is_some_and(|expected| color != expected)
-        || (color == ImageColorSpace::Srgb && matches!(format, ImageFormat::Bc4 | ImageFormat::Bc5))
+        || (color == ImageColorSpace::Srgb
+            && matches!(
+                format,
+                ImageFormat::Bc4 | ImageFormat::Bc5 | ImageFormat::Rgba16Float
+            ))
     {
         return Err(ImageAssetCreateError::InvalidColor { format, color });
     }
@@ -762,4 +903,11 @@ pub enum ImageAssetCreateError {
     UnsupportedBlockCodec { format: ImageFormat },
     #[error("invalid or unsupported LDR block for {format:?}")]
     InvalidBlock { format: ImageFormat },
+    #[error("image format {format:?} does not support flags {flags:?}")]
+    InvalidFlags {
+        format: ImageFormat,
+        flags: ImageFlags,
+    },
+    #[error("HDR image contains non-finite, negative, or out-of-range binary16 pixels")]
+    InvalidHdrPixel,
 }

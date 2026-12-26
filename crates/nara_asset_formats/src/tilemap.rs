@@ -200,10 +200,37 @@ pub struct TileDefinition {
     pub collision_group: u32,
 }
 
+/// Optional companion surface maps sharing the tile set's atlas layout and UVs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct TileSetMaps {
+    pub normal_map: Option<AssetId>,
+    pub specular_roughness_map: Option<AssetId>,
+    pub mask_map: Option<AssetId>,
+}
+
+impl TileSetMaps {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.normal_map.is_none()
+            && self.specular_roughness_map.is_none()
+            && self.mask_map.is_none()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = AssetId> {
+        [self.normal_map, self.specular_roughness_map, self.mask_map]
+            .into_iter()
+            .flatten()
+    }
+}
+
 /// An atlas and its tile definitions, with the image identified by its persistent UUID.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TileSetAsset {
     pub image: AssetId,
+    /// Optional companion normal, specular-roughness, and lighting mask atlases.
+    pub maps: TileSetMaps,
     pub layout: TileAtlasLayout,
     pub animations: Vec<TileAnimationSequence>,
     pub sampler: SamplerDescriptor,
@@ -213,6 +240,21 @@ pub struct TileSetAsset {
     pub terrains: Vec<TileTerrain>,
     /// Higher priorities win. Rules of equal priority for a terrain keep declaration order.
     pub rules: Vec<TileAutotileRule>,
+}
+
+impl TileSetAsset {
+    /// Returns every unique image dependency referenced by this tile set in deterministic order:
+    /// albedo first, followed by present companion surface maps (normal, specular-roughness, mask).
+    #[must_use]
+    pub fn image_dependencies(&self) -> Vec<AssetId> {
+        let mut deps = vec![self.image];
+        for id in self.maps.iter() {
+            if !deps.contains(&id) {
+                deps.push(id);
+            }
+        }
+        deps
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

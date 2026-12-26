@@ -12,6 +12,7 @@ fn tileset() -> TileSetAsset {
     TileSetAsset {
         animations: Vec::new(),
         image: "0193a100-1111-7000-8000-000000000001".parse().unwrap(),
+        maps: Default::default(),
         layout: TileAtlasLayout::grid(Vec2::ONE, 2, 1),
         sampler: Default::default(),
         tiles: vec![TileDefinition::default(); 2],

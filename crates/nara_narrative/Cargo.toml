@@ -1,0 +1,40 @@
+[package]
+name = "nara_narrative"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-data dialogue graphs, quest catalogs, and rollback-safe narrative runtime for Nara."
+
+[dependencies]
+blake3 = { workspace = true, optional = true }
+nara_app = { workspace = true, optional = true }
+nara_asset = { workspace = true, optional = true }
+nara_content = { workspace = true, optional = true }
+nara_core.workspace = true
+nara_ecs = { workspace = true, optional = true }
+nara_reflect.workspace = true
+ron = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+nara_net = { workspace = true, features = ["rollback"] }
+nara_save.workspace = true
+
+[features]
+default = []
+serde = ["dep:serde", "nara_core/serde", "nara_reflect/serde"]
+cooked = ["dep:blake3", "serde", "nara_reflect/postcard"]
+authoring = ["serde", "dep:ron", "nara_asset/authoring"]
+cook = ["authoring", "cooked", "nara_asset/cooked-portable"]
+localization = ["dep:nara_content"]
+runtime = [
+    "cooked",
+    "dep:nara_app",
+    "dep:nara_ecs",
+    "dep:nara_asset",
+    "nara_asset/runtime",
+    "nara_asset/cooked-portable",
+]

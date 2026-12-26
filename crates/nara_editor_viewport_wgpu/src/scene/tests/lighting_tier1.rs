@@ -214,6 +214,7 @@ fn tilemap_shadow_hydration_tracks_cells_and_collision_only_tileset_reload() {
         TileSetAsset {
             animations: Vec::new(),
             image: image_id,
+            maps: Default::default(),
             layout: TileAtlasLayout::new(Vec2::splat(8.0), 2, 1).unwrap(),
             sampler: SamplerDescriptor::NEAREST_CLAMP,
             tiles: vec![

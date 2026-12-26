@@ -36,14 +36,28 @@ fn built_in_wire_tags_remain_stable() {
         SkeletalClip,
         PoseDatabase,
         CharacterRig,
+        Dialogue,
+        Quest,
     ];
-    for (tag, kind) in (1..=32).zip(builtin) {
+    for (tag, kind) in (1..=34).zip(builtin) {
         assert_eq!(kind.to_wire(), tag);
         assert_eq!(kind.checked_to_wire(), Some(tag));
         assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
         assert_eq!(NpakEntryKind::custom_raw(tag), None);
+        let name = kind.builtin_name().expect("built-in kind name");
+        assert_eq!(NpakEntryKind::from_builtin_name(name), Some(kind));
+        assert_eq!(kind.to_string(), name);
     }
-    for tag in [0, 33, 100, CUSTOM_TAG_BIT - 1] {
+    for invalid in [
+        "",
+        "unknown",
+        "Scene",
+        "vendor.dialogue.v1",
+        "custom:0x8000000000000001",
+    ] {
+        assert_eq!(NpakEntryKind::from_builtin_name(invalid), None);
+    }
+    for tag in [0, 35, 100, CUSTOM_TAG_BIT - 1] {
         assert_eq!(NpakEntryKind::from_wire(tag), None);
         assert_eq!(NpakEntryKind::custom_raw(tag), None);
     }
@@ -62,6 +76,8 @@ fn built_in_wire_tags_remain_stable() {
         (SkeletalClip, "skeletal_clip"),
         (PoseDatabase, "pose_database"),
         (CharacterRig, "character_rig"),
+        (Dialogue, "dialogue"),
+        (Quest, "quest"),
     ] {
         assert_eq!(kind.builtin_name(), Some(name));
         assert_eq!(kind.to_string(), name);

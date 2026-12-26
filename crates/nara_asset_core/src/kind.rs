@@ -63,6 +63,10 @@ pub enum NpakEntryKind {
     PoseDatabase,
     /// A unified character rig encoded as NCHR.
     CharacterRig,
+    /// A cooked NDLG dialogue graph.
+    Dialogue,
+    /// A cooked NQST quest catalog.
+    Quest,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
@@ -134,6 +138,8 @@ impl NpakEntryKind {
             Self::SkeletalClip => 30,
             Self::PoseDatabase => 31,
             Self::CharacterRig => 32,
+            Self::Dialogue => 33,
+            Self::Quest => 34,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -183,6 +189,8 @@ impl NpakEntryKind {
             30 => Some(Self::SkeletalClip),
             31 => Some(Self::PoseDatabase),
             32 => Some(Self::CharacterRig),
+            33 => Some(Self::Dialogue),
+            34 => Some(Self::Quest),
             _ => Self::custom_raw(tag),
         }
     }
@@ -221,7 +229,51 @@ impl NpakEntryKind {
             Self::SkeletalClip => "skeletal_clip",
             Self::PoseDatabase => "pose_database",
             Self::CharacterRig => "character_rig",
+            Self::Dialogue => "dialogue",
+            Self::Quest => "quest",
             Self::Custom(_) => return None,
+        })
+    }
+
+    /// Parses a canonical built-in kind name (matching [`fmt::Display`]).
+    #[must_use]
+    pub fn from_builtin_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "scene" => Self::Scene,
+            "image" => Self::Image,
+            "shader2d" => Self::Shader2d,
+            "material2d" => Self::Material2d,
+            "raw" => Self::Raw,
+            "audio" => Self::Audio,
+            "font" => Self::Font,
+            "tile_set" => Self::TileSet,
+            "sprite_animation" => Self::SpriteAnimation,
+            "property_animation" => Self::PropertyAnimation,
+            "mesh" => Self::Mesh,
+            "skeleton" => Self::Skeleton,
+            "material3d" => Self::Material3d,
+            "model" => Self::Model,
+            "post_process_shader" => Self::PostProcessShader,
+            "fret_bundle" => Self::FretBundle,
+            "fret_atlas" => Self::FretAtlas,
+            "fret_shader" => Self::FretShader,
+            "nav_mesh3d" => Self::NavMesh3d,
+            "prefab" => Self::Prefab,
+            "animation_graph" => Self::AnimationGraph,
+            "shader3d" => Self::Shader3d,
+            "localization_catalog" => Self::LocalizationCatalog,
+            "data_table" => Self::DataTable,
+            "timeline" => Self::Timeline,
+            "mesh2d" => Self::Mesh2d,
+            "audio_mix" => Self::AudioMix,
+            "heightfield" => Self::Heightfield,
+            "nav_mesh2d" => Self::NavMesh2d,
+            "skeletal_clip" => Self::SkeletalClip,
+            "pose_database" => Self::PoseDatabase,
+            "character_rig" => Self::CharacterRig,
+            "dialogue" => Self::Dialogue,
+            "quest" => Self::Quest,
+            _ => return None,
         })
     }
 }

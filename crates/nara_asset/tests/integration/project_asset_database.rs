@@ -285,7 +285,12 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
     let root = tempfile::tempdir().unwrap();
     let sources = [
         ("png", "nara.image", Some(Image)),
+        ("jpg", "nara.image", Some(Image)),
+        ("jpeg", "nara.image", Some(Image)),
+        ("webp", "nara.image", Some(Image)),
         ("ktx2", "nara.image", Some(Image)),
+        ("hdr", "nara.hdr-image", Some(Image)),
+        ("exr", "nara.hdr-image", Some(Image)),
         ("ogg", "nara.audio", Some(Audio)),
         ("opus", "nara.audio", Some(Audio)),
         ("wav", "nara.audio", Some(Audio)),
@@ -315,6 +320,8 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
         ("timeline.ron", "nara.timeline", Some(Timeline)),
         ("loc.ron", "nara.localization", Some(LocalizationCatalog)),
         ("table.ron", "nara.data-table", Some(DataTable)),
+        ("dialogue.ron", "nara.dialogue", Some(Dialogue)),
+        ("quest.ron", "nara.quest", Some(Quest)),
         ("nav2d.ron", "nara.nav-mesh-2d", Some(NavMesh2d)),
         ("nav3d.ron", "nara.nav-mesh-3d", Some(NavMesh3d)),
         ("tileset.ron", "nara.tileset", Some(TileSet)),
@@ -449,7 +456,7 @@ fn discovery_reports_unsupported_sources_and_preserves_explicit_raw_admission() 
     let root = root.path();
     let unsupported = [
         "settings.ron",
-        "cover.JPG",
+        "photo.PSD",
         "model.fbx",
         "song.flac",
         "sprite.aseprite",

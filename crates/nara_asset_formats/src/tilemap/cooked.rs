@@ -5,7 +5,8 @@ use uuid::Uuid;
 use crate::image::{AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor};
 
 use super::{
-    TileAtlasLayout, TileDefinition, TileSetAsset, TileSetAssetError, validate_layout_and_count,
+    TileAtlasLayout, TileDefinition, TileSetAsset, TileSetAssetError, TileSetMaps,
+    validate_layout_and_count,
 };
 
 mod rules;
@@ -186,6 +187,7 @@ impl TileSetAsset {
         let (terrains, rules) = rules.decode()?;
         Ok(Self {
             image,
+            maps: TileSetMaps::default(),
             layout,
             animations,
             sampler,

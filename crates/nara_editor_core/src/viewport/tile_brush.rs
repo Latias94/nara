@@ -714,6 +714,7 @@ mod tests {
         let mut tileset = TileSetAsset {
             animations: Vec::new(),
             image: map().tileset,
+            maps: Default::default(),
             layout: TileAtlasLayout::grid(Vec2::splat(8.), 5, 1),
             sampler: Default::default(),
             tiles: vec![TileDefinition::default(); 5],

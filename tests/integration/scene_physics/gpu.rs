@@ -69,6 +69,7 @@ fn repeated_scene_switches_release_unused_native_textures() {
                 TileSetAsset {
                     animations: Vec::new(),
                     image: texture,
+                    maps: Default::default(),
                     layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
                     sampler: SamplerDescriptor::NEAREST_CLAMP,
                     tiles: vec![TileDefinition::default()],

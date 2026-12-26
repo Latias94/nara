@@ -27,6 +27,7 @@ fn tilemap_and_polygon_obstacles_bake_in_the_same_xy_space() {
     let tileset = TileSetAsset {
         animations: Vec::new(),
         image,
+        maps: Default::default(),
         layout: TileAtlasLayout::grid(Vec2::splat(16.0), 2, 1),
         sampler: Default::default(),
         tiles: vec![

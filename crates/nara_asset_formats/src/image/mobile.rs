@@ -98,13 +98,19 @@ pub fn decode_mobile_block_rgba8(
         | ImageFormat::Etc2Rgb8UnormSrgb
         | ImageFormat::Etc2Rgba8Unorm
         | ImageFormat::Etc2Rgba8UnormSrgb => etc2::decode(block, output),
-        _ => astc::decode(
+        ImageFormat::Astc4x4Unorm
+        | ImageFormat::Astc4x4UnormSrgb
+        | ImageFormat::Astc6x6Unorm
+        | ImageFormat::Astc6x6UnormSrgb
+        | ImageFormat::Astc8x8Unorm
+        | ImageFormat::Astc8x8UnormSrgb => astc::decode(
             u128::from_le_bytes(block.try_into().map_err(|_| invalid)?),
             format.block_width() as usize,
             color == ImageColorSpace::Srgb,
             output,
         )
         .ok_or(invalid)?,
+        _ => return Err(Error::UnsupportedBlockCodec { format }),
     }
     Ok(())
 }
@@ -140,8 +146,10 @@ pub fn decode_block_compressed_to_rgba8(
     validate_mip(extent, format, bytes)?;
     if format.mobile_color_space().is_none() {
         #[cfg(feature = "mip-bake")]
-        if format != ImageFormat::Rgba8
-            && extent.width.is_multiple_of(4)
+        if matches!(
+            format,
+            ImageFormat::Bc4 | ImageFormat::Bc5 | ImageFormat::Bc7
+        ) && extent.width.is_multiple_of(4)
             && extent.height.is_multiple_of(4)
         {
             return super::mipmap::decode_blocks(extent, bytes, format);

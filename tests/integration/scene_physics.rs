@@ -110,6 +110,7 @@ fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders()
     let tileset = TileSetAsset {
         animations: Vec::new(),
         image: image_id,
+        maps: Default::default(),
         layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         tiles: vec![TileDefinition {
@@ -286,6 +287,7 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
     let tileset = TileSetAsset {
         animations: Vec::new(),
         image: image_id,
+        maps: Default::default(),
         layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         tiles: vec![TileDefinition::default()],

@@ -25,6 +25,7 @@ fn tileset() -> TileSetAsset {
     TileSetAsset {
         animations: Vec::new(),
         image: IMAGE.parse().unwrap(),
+        maps: Default::default(),
         layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         tiles: vec![TileDefinition {

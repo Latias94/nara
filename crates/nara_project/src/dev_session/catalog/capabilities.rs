@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 // lists are private. The workspace test compares the complete table in both directions.
 const SUFFIXES: &[&[&str]] = &[
     IMAGE_EXTENSIONS,
+    HDR_IMAGE_EXTENSIONS,
     AUDIO_EXTENSIONS,
     AUDIO_MIX_EXTENSIONS,
     FONT_EXTENSIONS,
@@ -26,6 +27,8 @@ const SUFFIXES: &[&[&str]] = &[
     TIMELINE_EXTENSIONS,
     LOCALIZATION_EXTENSIONS,
     DATA_TABLE_EXTENSIONS,
+    DIALOGUE_EXTENSIONS,
+    QUEST_EXTENSIONS,
     NAV_MESH_2D_EXTENSIONS,
     NAV_MESH_3D_EXTENSIONS,
     HEIGHTFIELD_EXTENSIONS,
@@ -38,8 +41,7 @@ const SUFFIXES: &[&[&str]] = &[
     FRET_SHADER_EXTENSIONS,
     RAW_EXTENSIONS,
     &[
-        "po", "csv", "ron", "meta", "jpg", "jpeg", "webp", "hdr", "exr", "mp3", "flac", "fbx",
-        "blend", "psd", "aseprite",
+        "po", "csv", "ron", "meta", "mp3", "flac", "fbx", "blend", "psd", "aseprite",
     ],
 ];
 
@@ -67,7 +69,7 @@ fn describe(ext: &str) -> Option<Value> {
                 IMAGE_IMPORTER if ext == "ktx2" => {
                     item["builtin_decoder"] = json!(false);
                     item["note"] = json!(
-                        "Image classification and editor preview only. Supply a custom KTX2 importer for Cook. The built-in image importer decodes PNG."
+                        "Image classification and editor preview only. Supply a custom KTX2 importer for Cook. The built-in image importer decodes PNG, JPEG, and WebP."
                     );
                 }
                 MODEL_IMPORTER => item["requires_feature"] = json!("nara_cook/baozi-importer"),

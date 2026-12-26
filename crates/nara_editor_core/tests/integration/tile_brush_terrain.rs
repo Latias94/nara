@@ -98,6 +98,7 @@ fn shared_candidate_tileset() -> TileSetAsset {
     TileSetAsset {
         animations: Vec::new(),
         image: TILESET_ID.parse().unwrap(),
+        maps: Default::default(),
         layout: TileAtlasLayout::grid(Vec2::splat(8.0), 9, 1),
         sampler: Default::default(),
         tiles: vec![TileDefinition::default(); 9],
@@ -429,6 +430,7 @@ fn cardinal_fallback_delegates_to_shared_nara_asset_solver() {
     let ruleless = TileSetAsset {
         animations: Vec::new(),
         image: TILESET_ID.parse().unwrap(),
+        maps: Default::default(),
         layout: TileAtlasLayout::grid(Vec2::splat(8.0), 16, 1),
         sampler: Default::default(),
         tiles: vec![TileDefinition::default(); 16],

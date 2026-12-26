@@ -104,7 +104,8 @@ use PrimaryProduct::{Direct, Imported, NoProduct};
 
 suffix_table! {
     importers {
-        IMAGE_IMPORTER = "nara.image", IMAGE_EXTENSIONS = &["png", "ktx2"], Direct(Image), RequireCooked;
+        IMAGE_IMPORTER = "nara.image", IMAGE_EXTENSIONS = &["png", "jpg", "jpeg", "webp", "ktx2"], Direct(Image), RequireCooked;
+        HDR_IMAGE_IMPORTER = "nara.hdr-image", HDR_IMAGE_EXTENSIONS = &["hdr", "exr"], Imported(Image), RequireCooked;
         AUDIO_IMPORTER = "nara.audio", AUDIO_EXTENSIONS = &["ogg", "opus", "wav"], Direct(Audio), Inherit;
         AUDIO_MIX_IMPORTER = "nara.audio-mix", AUDIO_MIX_EXTENSIONS = &["audiomix.ron"], Imported(AudioMix), RequireCooked;
         FONT_IMPORTER = "nara.font", FONT_EXTENSIONS = &["ttf", "otf", "ttc"], Direct(Font), Inherit;
@@ -125,6 +126,8 @@ suffix_table! {
         TIMELINE_IMPORTER = "nara.timeline", TIMELINE_EXTENSIONS = &["timeline.ron"], Imported(Timeline), RequireCooked;
         LOCALIZATION_IMPORTER = "nara.localization", LOCALIZATION_EXTENSIONS = &["loc.ron"], Imported(LocalizationCatalog), RequireCooked;
         DATA_TABLE_IMPORTER = "nara.data-table", DATA_TABLE_EXTENSIONS = &["table.ron"], Imported(DataTable), RequireCooked;
+        DIALOGUE_IMPORTER = "nara.dialogue", DIALOGUE_EXTENSIONS = &["dialogue.ron"], Imported(Dialogue), RequireCooked;
+        QUEST_IMPORTER = "nara.quest", QUEST_EXTENSIONS = &["quest.ron"], Imported(Quest), RequireCooked;
         NAV_MESH_2D_IMPORTER = "nara.nav-mesh-2d", NAV_MESH_2D_EXTENSIONS = &["nav2d.ron"], Imported(NavMesh2d), RequireCooked;
         NAV_MESH_3D_IMPORTER = "nara.nav-mesh-3d", NAV_MESH_3D_EXTENSIONS = &["nav3d.ron"], Imported(NavMesh3d), RequireCooked;
         HEIGHTFIELD_IMPORTER = "nara.heightfield", HEIGHTFIELD_EXTENSIONS = &["heightfield.ron"], Imported(Heightfield), RequireCooked;
@@ -141,8 +144,7 @@ suffix_table! {
         "po" => "PO catalogs require an explicit import policy",
         "csv" => "CSV files can contain data tables, localization catalogs, or raw data",
     }
-    explicit &["ron", "meta", "jpg", "jpeg", "webp", "hdr", "exr", "mp3", "flac",
-        "fbx", "blend", "psd", "aseprite"]
+    explicit &["ron", "meta", "mp3", "flac", "fbx", "blend", "psd", "aseprite"]
 }
 
 /// Returns the most specific built-in authoring rule, ignoring ASCII case.

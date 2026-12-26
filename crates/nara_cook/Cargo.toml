@@ -21,6 +21,8 @@ private-tempdir = ["dep:tempfile"]
 web-export = ["delivery", "dep:brotli", "dep:flate2", "dep:wasmparser"]
 delivery = [
     "dep:nara_animation",
+    "dep:nara_dev_protocol",
+    "dep:nara_narrative",
     "dep:nara_render_frame",
     "dep:nara_ui",
     "private-tempdir",
@@ -46,8 +48,10 @@ nara_audio = { workspace = true, features = ["authoring"] }
 nara_content = { workspace = true, features = ["authoring"] }
 nara_sprite_anim = { workspace = true, features = ["authoring"] }
 nara_core = { workspace = true, features = ["serde"] }
+nara_dev_protocol = { workspace = true, optional = true }
 nara_import_baozi = { workspace = true, optional = true }
 nara_manifest = { workspace = true, features = ["asset-scan"] }
+nara_narrative = { workspace = true, optional = true, features = ["cook"] }
 nara_nav = { workspace = true, optional = true }
 nara_nav_bake = { workspace = true, optional = true }
 nara_pbr_shader = { workspace = true, optional = true, features = ["authoring", "shader-reflect", "shader-wesl"] }

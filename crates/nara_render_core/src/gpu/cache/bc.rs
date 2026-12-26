@@ -27,7 +27,7 @@ impl StripDecoder {
         let channels = match format {
             ImageFormat::Bc4 => 1,
             ImageFormat::Bc5 => 2,
-            ImageFormat::Rgba8 => {
+            ImageFormat::Rgba8 | ImageFormat::Rgba16Float => {
                 return Err(WgpuRenderError::InvalidTarget("expected compressed blocks"));
             }
             _ => 4,
@@ -69,8 +69,22 @@ impl StripDecoder {
                     ImageFormat::Bc4 => bcdec_rs::bc4(block, &mut decoded, 4, false),
                     ImageFormat::Bc5 => bcdec_rs::bc5(block, &mut decoded, 8, false),
                     ImageFormat::Bc7 => bcdec_rs::bc7(block, &mut decoded, 16),
-                    _ => nara_asset::image::decode_mobile_block_rgba8(format, block, &mut decoded)
-                        .map_err(|e| WgpuRenderError::Validation(e.to_string()))?,
+                    ImageFormat::Etc2Rgb8Unorm
+                    | ImageFormat::Etc2Rgb8UnormSrgb
+                    | ImageFormat::Etc2Rgba8Unorm
+                    | ImageFormat::Etc2Rgba8UnormSrgb
+                    | ImageFormat::Astc4x4Unorm
+                    | ImageFormat::Astc4x4UnormSrgb
+                    | ImageFormat::Astc6x6Unorm
+                    | ImageFormat::Astc6x6UnormSrgb
+                    | ImageFormat::Astc8x8Unorm
+                    | ImageFormat::Astc8x8UnormSrgb => {
+                        nara_asset::image::decode_mobile_block_rgba8(format, block, &mut decoded)
+                            .map_err(|e| WgpuRenderError::Validation(e.to_string()))?
+                    }
+                    ImageFormat::Rgba8 | ImageFormat::Rgba16Float => {
+                        return Err(WgpuRenderError::InvalidTarget("expected compressed blocks"));
+                    }
                 };
                 let left = block_column * side;
                 let valid = (width - left).min(side) * channels;

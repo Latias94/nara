@@ -49,6 +49,7 @@ members = [
     "crates/nara_input",
     "crates/nara_manifest",
     "crates/nara_material_derive",
+    "crates/nara_narrative",
     "crates/nara_nav",
     "crates/nara_nav_bake",
     "crates/nara_net",
@@ -122,6 +123,7 @@ nara_import_baozi = { version = "0.1.0", path = "crates/nara_import_baozi" }
 nara_input = { version = "0.1.0", path = "crates/nara_input" }
 nara_manifest = { version = "0.1.0", path = "crates/nara_manifest" }
 nara_material_derive = { version = "0.1.0", path = "crates/nara_material_derive" }
+nara_narrative = { version = "0.1.0", path = "crates/nara_narrative", default-features = false }
 nara_nav = { version = "0.1.0", path = "crates/nara_nav", default-features = false }
 nara_nav_bake = { version = "0.1.0", path = "crates/nara_nav_bake", default-features = false }
 nara_net = { version = "0.1.0", path = "crates/nara_net", default-features = false }
@@ -251,6 +253,7 @@ nara_ecs = { workspace = true, optional = true }
 nara_geometry_gen = { workspace = true, optional = true }
 nara_gridmap_3d = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
+nara_narrative = { workspace = true, optional = true }
 nara_nav = { workspace = true, optional = true }
 nara_nav_bake = { workspace = true, optional = true }
 nara_net = { workspace = true, optional = true }
@@ -302,8 +305,8 @@ net-rollback = ["net-ecs", "runtime-input", "nara_net/rollback"]
 3d = ["physics-3d", "render-3d", "camera-rig-3d", "picking-3d", "ragdoll", "scene-cooked", "content"]
 full-2d = ["2d", "nav-2d", "audio-device", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
 full-3d = ["3d", "world-3d", "gi-3d", "nav-3d", "audio-device", "audio-occlusion-3d", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
-dev-2d = ["full-2d", "nav-bake-2d", "asset-image-import", "shader-wesl", "debug-hud", "ui-source", "texture-gen", "geometry-gen"]
-dev-3d = ["full-3d", "nav-bake-3d", "asset-image-import", "shader-wesl", "debug-hud", "ui-source", "texture-gen", "geometry-gen"]
+dev-2d = ["full-2d", "nav-bake-2d", "asset-image-import", "asset-image-raster", "shader-wesl", "debug-hud", "ui-source", "texture-gen", "geometry-gen"]
+dev-3d = ["full-3d", "nav-bake-3d", "asset-image-import", "asset-image-raster", "asset-hdr-import", "shader-wesl", "debug-hud", "ui-source", "texture-gen", "geometry-gen"]
 texture-gen = ["runtime-core", "dep:nara_texture_gen", "nara_texture_gen?/render-data"]
 geometry-gen = ["runtime-core", "dep:nara_geometry_gen", "nara_geometry_gen?/mesh2d"]
 runtime-core = [
@@ -330,6 +333,7 @@ scene-3d = ["runtime-core", "nara_ui?/world-ui"]
 scene-hot-reload = ["scene-cook", "asset-watch", "nara_scene/hot-reload"]
 scene-cook = ["nara_test_support/scene-cook", "scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_sprite_anim?/authoring", "nara_render_2d?/animation-authoring", "nara_content?/cook", "asset-authoring"]
 content = ["runtime-core", "dep:nara_content", "nara_content/runtime"]
+narrative = ["runtime-core", "dep:nara_narrative", "nara_narrative/runtime"]
 save = ["runtime-core", "dep:nara_save"]
 web-save = ["save", "nara_save/web-save"]
 sprite-anim = ["runtime-core", "nara_sprite_anim/runtime", "nara_dev_runtime?/sprite-anim"]
@@ -371,6 +375,8 @@ asset-authoring = ["runtime-core", "nara_asset/authoring"]
 asset-cook = ["asset-authoring", "nara_asset/cook"]
 asset-cooked = ["runtime-core", "nara_asset/cooked", "nara_audio?/cooked", "nara_physics3d?/cooked"]
 asset-image-import = ["runtime-core", "nara_asset/image-import", "nara_render_core?/image-import"]
+asset-image-raster = ["asset-image-import", "nara_asset/image-import-raster"]
+asset-hdr-import = ["asset-image-import", "nara_asset/hdr-import"]
 asset-watch = ["asset-image-import", "nara_asset/hot-reload"]
 material-authoring = ["dep:nara_render_2d", "nara_render_2d/material-authoring", "dep:nara_render_core", "nara_render_core/material"]
 shader-reflect = [
@@ -403,6 +409,7 @@ serde = [
     "nara_asset?/serde",
     "nara_core?/serde",
     "nara_input?/serde",
+    "nara_narrative?/serde",
     "nara_reflect?/serde",
     "nara_render_2d?/serde",
     "nara_render_core?/serde",

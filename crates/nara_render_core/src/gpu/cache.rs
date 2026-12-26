@@ -314,7 +314,7 @@ impl GpuImageCache {
             self.staging_frame = Some(frame);
             self.remaining = self.staging_bytes_per_frame;
         }
-        if format.is_compressed() || image.format() == ImageFormat::Rgba8 {
+        if format.is_compressed() || image.format().is_uncompressed() {
             return Ok(0);
         }
         let channels = format.block_copy_size(None).expect("sampled color format") as usize;
@@ -335,7 +335,7 @@ impl GpuImageCache {
         for image in layers.iter().skip(progress.layer as usize) {
             for mip in image.mips().skip(progress.level as usize) {
                 let format = texture.format();
-                let decode = !format.is_compressed() && image.format() != ImageFormat::Rgba8;
+                let decode = !format.is_compressed() && !image.format().is_uncompressed();
                 let size = copy_extent(mip.extent, format);
                 let (bw, bh) = format.block_dimensions();
                 let pitch = size.width / bw * format.block_copy_size(None).expect("color format");
@@ -615,6 +615,7 @@ fn image_format(
         (Astc4x4Unorm | Astc4x4UnormSrgb, true) => astc(AstcBlock::B4x4),
         (Astc6x6Unorm | Astc6x6UnormSrgb, true) => astc(AstcBlock::B6x6),
         (Astc8x8Unorm | Astc8x8UnormSrgb, true) => astc(AstcBlock::B8x8),
+        (Rgba16Float, _) => T::Rgba16Float,
         (Rgba8, _) | (_, false) => T::Rgba8Unorm,
     };
     if color_space == ImageColorSpace::Srgb {

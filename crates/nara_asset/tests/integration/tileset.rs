@@ -25,6 +25,7 @@ fn fixture() -> TileSetAsset {
     TileSetAsset {
         animations: Vec::new(),
         image: IMAGE_ID.parse::<AssetId>().unwrap(),
+        maps: Default::default(),
         layout: TileAtlasLayout::grid(Vec2::new(16.0, 8.0), 3, 2)
             .with_margin(Vec2::new(2.0, 1.0))
             .with_spacing(Vec2::new(1.0, 2.0)),
@@ -775,6 +776,7 @@ fn halo_terrain_solve_matches_monolithic_grid_across_chunk_seams() {
     let mut asset = TileSetAsset {
         animations: Vec::new(),
         image: IMAGE_ID.parse().unwrap(),
+        maps: Default::default(),
         layout: TileAtlasLayout::grid(Vec2::splat(8.0), 6, 1),
         sampler: SamplerDescriptor::LINEAR_CLAMP,
         tiles: vec![TileDefinition::default(); 6],

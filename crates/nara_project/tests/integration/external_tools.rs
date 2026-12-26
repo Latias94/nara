@@ -47,6 +47,8 @@ fn response(root: &Path, path: &str, fingerprint: &str) {
             path: path.into(),
             kind: "studio.dialogue.v1".into(),
             name: None,
+            product_dependencies: vec![],
+            compression: ExternalProductCompression::Auto,
         }],
         dependencies: vec![],
         diagnostics: vec![ExternalToolDiagnostic {
@@ -196,9 +198,12 @@ fn real_tool_cooks_caches_invalidates_and_cancels() {
     fs::write(root.join("response"), reply.to_json().unwrap()).unwrap();
     assert_eq!(cook(ProjectTrust::Trusted).unwrap().cache_misses, 1);
     assert_eq!(calls(root), 2);
-    spec.content_digest = Some("revision-3".into());
+    let digest = blake3::hash(&fs::read(root.join(&spec.executable)).unwrap())
+        .to_hex()
+        .to_string();
+    spec.content_digest = Some(digest.clone());
     manifest(root, &spec);
-    reply.tool_fingerprint = "revision-3".into();
+    reply.tool_fingerprint = digest;
     fs::write(root.join("response"), reply.to_json().unwrap()).unwrap();
     assert_eq!(cook(ProjectTrust::Trusted).unwrap().cache_misses, 1);
     assert_eq!(calls(root), 3);

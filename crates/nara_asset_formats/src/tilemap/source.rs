@@ -11,13 +11,23 @@ use crate::image::SamplerDescriptor;
 use super::{
     MAX_TILE_RULE_CANDIDATES, MAX_TILESET_RULES, MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TERRAINS,
     MAX_TILESET_TILES, TileAtlasLayout, TileAutotileRule, TileDefinition, TileRuleCandidate,
-    TileSetAsset, TileSetAssetError, TileTerrain, validate_layout_and_count,
+    TileSetAsset, TileSetAssetError, TileSetMaps, TileTerrain, validate_layout_and_count,
 };
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TileSetMapsSource {
+    normal_map: Option<String>,
+    specular_roughness_map: Option<String>,
+    mask_map: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(rename = "TileSet", deny_unknown_fields)]
 struct TileSetSource {
     image: String,
+    #[serde(default)]
+    maps: TileSetMapsSource,
     #[serde(with = "TileAtlasSource")]
     layout: TileAtlasLayout,
     #[serde(default)]
@@ -58,8 +68,29 @@ impl TileSetAsset {
         validate_source_len(source.len())?;
         let source: TileSetSource = ron::from_str(source)?;
         validate_layout_and_count(&source.layout, source.tiles.len())?;
+        let maps = TileSetMaps {
+            normal_map: source
+                .maps
+                .normal_map
+                .as_deref()
+                .map(str::parse)
+                .transpose()?,
+            specular_roughness_map: source
+                .maps
+                .specular_roughness_map
+                .as_deref()
+                .map(str::parse)
+                .transpose()?,
+            mask_map: source
+                .maps
+                .mask_map
+                .as_deref()
+                .map(str::parse)
+                .transpose()?,
+        };
         let mut asset = Self {
             image: source.image.parse()?,
+            maps,
             layout: source.layout,
             animations: source.animations,
             sampler: source.sampler,

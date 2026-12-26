@@ -1896,6 +1896,7 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
         TileSetAsset {
             animations: Vec::new(),
             image: donut_image_id,
+            maps: Default::default(),
             layout: TileAtlasLayout::new(Vec2::splat(16.0), 1, 1).unwrap(),
             sampler: SamplerDescriptor::NEAREST_CLAMP,
             tiles: vec![TileDefinition::default()],
@@ -2312,6 +2313,7 @@ fn tilemap_pick_occupancy_reuses_arc_across_camera_redraws_and_updates_on_edit()
         TileSetAsset {
             animations: Vec::new(),
             image: image_id,
+            maps: Default::default(),
             layout: TileAtlasLayout::new(Vec2::splat(16.0), 1, 1).unwrap(),
             sampler: SamplerDescriptor::NEAREST_CLAMP,
             tiles: vec![TileDefinition::default()],
