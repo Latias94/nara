@@ -128,20 +128,21 @@ fn remove_file_checked(path: &Path, allow_busy: bool) -> io::Result<bool> {
 }
 
 fn is_busy_error(error: &io::Error) -> bool {
-    if matches!(
+    let common = matches!(
         error.kind(),
         io::ErrorKind::PermissionDenied
             | io::ErrorKind::WouldBlock
             | io::ErrorKind::ResourceBusy
             | io::ErrorKind::ExecutableFileBusy
-    ) {
-        return true;
-    }
+    );
     #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
-        return true;
+    {
+        common || matches!(error.raw_os_error(), Some(5 | 32 | 33))
     }
-    false
+    #[cfg(not(windows))]
+    {
+        common
+    }
 }
 
 fn remove_dir_if_empty(path: &Path) -> io::Result<()> {
