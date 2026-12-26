@@ -236,7 +236,7 @@ fn snapshot_mount_loads_a_3d_wesl_material_without_a_cooked_archive() -> GameRes
     let product = nara::asset::prepare_asset(&source, shader.parse()?, &Shader3dLoader)?;
     let material: &Shader3dAsset = product.value();
     assert!(material.compiled().hooks().lighting_custom);
-    assert!(!root.join(".nara/game.npak").exists());
+    assert!(!nara::scene::cooked::boot::project_cooked_archive(root).exists());
     Ok(())
 }
 
@@ -358,10 +358,20 @@ fn snapshot_resolves_a_new_png_image_without_cook() -> GameResult<()> {
 }
 
 fn assert_only_import_cache(root: &Path) -> GameResult<()> {
-    let mut state = fs::read_dir(root.join(".nara"))?;
-    assert_eq!(state.next().transpose()?.unwrap().file_name(), "cache");
+    let layout = nara::core::ProjectWorkspaceLayout::new(root);
+    let mut state = fs::read_dir(layout.state_dir())?;
+    assert_eq!(
+        state.next().transpose()?.unwrap().file_name(),
+        nara::core::ProjectWorkspaceLayout::DERIVED_DIR
+    );
     assert!(state.next().is_none());
-    let names: Vec<_> = fs::read_dir(root.join(".nara/cache"))?
+    let mut derived = fs::read_dir(layout.derived_dir())?;
+    assert_eq!(
+        derived.next().transpose()?.unwrap().file_name(),
+        nara::core::ProjectWorkspaceLayout::IMPORT_CACHE_DIR
+    );
+    assert!(derived.next().is_none());
+    let names: Vec<_> = fs::read_dir(layout.import_cache_dir())?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<Result<_, _>>()?;
     assert!(

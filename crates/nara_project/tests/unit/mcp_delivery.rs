@@ -1,11 +1,16 @@
 use std::sync::atomic::AtomicBool;
 
+use nara_core::ProjectWorkspaceLayout;
+
 use super::*;
 
 fn cook_with_timeout(project: &Path, timeout: Duration) -> ToolOutput {
     let cancelled = AtomicBool::new(false);
     let control = ToolControl::new(&cancelled, timeout);
-    control.finish(Tool::Asset, cook(project, &control))
+    control.finish(
+        Tool::Asset,
+        cook_with_options(project, CookOptions::default(), &control),
+    )
 }
 
 #[test]
@@ -19,7 +24,11 @@ fn expired_cook_reports_a_structured_timeout() {
     let report = cook_with_timeout(project.path(), Duration::ZERO);
     assert!(!report.ok);
     assert_eq!(report.value["diagnostics"][0]["code"], "nara.mcp.timeout");
-    assert!(!project.path().join(".nara/game.npak").exists());
+    assert!(
+        !ProjectWorkspaceLayout::new(project.path())
+            .cook_archive()
+            .exists()
+    );
 }
 
 #[test]
@@ -33,11 +42,13 @@ fn bake_deadline_interrupts_the_publication_lock_wait() {
         "[project]\nname = 'Fixture'\nversion = '0.1.0'\n",
     )
     .unwrap();
-    let state = nara_asset::source::SourceDirectory::open_root(root)
+    let locks = nara_asset::source::SourceDirectory::open_root(root)
         .unwrap()
-        .ensure_dir(".nara")
+        .ensure_nested_dir(ProjectWorkspaceLayout::LOCKS_COMPONENTS)
         .unwrap();
-    let lock = state.lock_file("bake-lighting.lock").unwrap();
+    let lock = locks
+        .lock_file(ProjectWorkspaceLayout::BAKE_LIGHTING_LOCK_FILE)
+        .unwrap();
     lock.lock().unwrap();
     let (send, receive) = mpsc::channel();
     thread::scope(|scope| {
@@ -69,11 +80,13 @@ fn async_bake_can_be_cancelled_while_the_publication_lock_is_held() {
         "[project]\nname='Fixture'\nversion='0.1.0'\n",
     )
     .unwrap();
-    let state = nara_asset::source::SourceDirectory::open_root(root)
+    let locks = nara_asset::source::SourceDirectory::open_root(root)
         .unwrap()
-        .ensure_dir(".nara")
+        .ensure_nested_dir(ProjectWorkspaceLayout::LOCKS_COMPONENTS)
         .unwrap();
-    let lock = state.lock_file("bake-lighting.lock").unwrap();
+    let lock = locks
+        .lock_file(ProjectWorkspaceLayout::BAKE_LIGHTING_LOCK_FILE)
+        .unwrap();
     lock.lock().unwrap();
     let options = McpOptions {
         trusted: true,
@@ -157,11 +170,11 @@ fn cook_times_out_while_the_import_cache_lock_is_held() {
     assert!(warm.ok, "{}", warm.value);
     let directory = nara_asset::source::SourceDirectory::open_root(path)
         .unwrap()
-        .open_dir(".nara")
-        .unwrap()
-        .open_dir("cache")
+        .open_nested_dir(ProjectWorkspaceLayout::IMPORT_CACHE_COMPONENTS)
         .unwrap();
-    let lock = directory.lock_file(".gc.lock").unwrap();
+    let lock = directory
+        .lock_file(ProjectWorkspaceLayout::IMPORT_CACHE_GC_LOCK_FILE)
+        .unwrap();
     lock.lock().unwrap();
     let (send, receive) = mpsc::channel();
     thread::scope(|scope| {
@@ -179,4 +192,65 @@ fn cook_times_out_while_the_import_cache_lock_is_held() {
             report.value
         );
     });
+}
+
+#[test]
+fn mcp_cook_reuses_isolated_shared_ddc_across_projects() {
+    use nara_cook::delivery::SharedDdcConfig;
+    use std::fs;
+
+    const SCENE: &str = "0193a100-1111-7000-8000-000000000042";
+    let shared = tempfile::tempdir().unwrap();
+    let ddc = SharedDdcConfig::read_write(shared.path().to_path_buf());
+    let setup = |root: &Path| {
+        fs::write(
+            root.join("nara.toml"),
+            format!(
+                "[project]\nname = 'SharedDdc'\nversion = '0.1.0'\n[delivery]\nscenes = ['{SCENE}']\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'shared-ddc-fixture'\nversion = '0.1.0'\n",
+        )
+        .unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::create_dir(root.join("assets")).unwrap();
+        fs::write(
+            root.join("assets/main.scene.ron"),
+            format!(r#"Scene(version: 1, id: "{SCENE}", entities: [])"#),
+        )
+        .unwrap();
+        fs::write(
+            root.join("assets/main.scene.ron.meta"),
+            format!("AssetMeta(id: \"{SCENE}\", importer: \"nara.scene\", settings: ())"),
+        )
+        .unwrap();
+    };
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    setup(first.path());
+    setup(second.path());
+
+    let cancelled = AtomicBool::new(false);
+    let control = ToolControl::new(&cancelled, Duration::from_secs(10));
+    let cold = cook_with_options(
+        first.path(),
+        CookOptions::default().with_shared_ddc(ddc.clone()),
+        &control,
+    );
+    assert!(cold.ok, "{}", cold.value);
+    assert_eq!(cold.value["cache_misses"], 1);
+    assert_eq!(cold.value["cache_hits"], 0);
+
+    let warm = cook_with_options(
+        second.path(),
+        CookOptions::default().with_shared_ddc(ddc),
+        &control,
+    );
+    assert!(warm.ok, "{}", warm.value);
+    assert_eq!(warm.value["cache_hits"], 1);
+    assert_eq!(warm.value["cache_misses"], 0);
 }

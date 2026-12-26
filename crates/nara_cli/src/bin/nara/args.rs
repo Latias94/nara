@@ -14,6 +14,19 @@ use nara_project::workflow::{
 mod global;
 pub(super) use global::{Format, Global};
 mod tools;
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CleanOptions {
+    pub cache: bool,
+    pub cook: bool,
+    pub rebuild: bool,
+    pub run: bool,
+    pub trash: bool,
+    pub local: bool,
+    pub all: bool,
+    pub shared_cache: bool,
+    pub gpu_cache: bool,
+    pub dry_run: bool,
+}
 #[derive(Debug, Default)]
 pub(super) struct CheckOptions {
     pub scope: Option<String>,
@@ -132,6 +145,10 @@ pub(super) enum Command {
         project: PathBuf,
         options: CheckOptions,
     },
+    Clean {
+        project: PathBuf,
+        options: CleanOptions,
+    },
     Inspect {
         project: PathBuf,
         target: InspectTarget,
@@ -196,7 +213,7 @@ pub(super) enum Command {
     #[cfg(feature = "delivery")]
     Export {
         project: PathBuf,
-        output: PathBuf,
+        output: Option<PathBuf>,
         options: ExportOptions,
     },
 }
@@ -340,6 +357,7 @@ fn parse_command(
     match command {
         "new" => parse_new(a),
         "check" => parse_check(a),
+        "clean" => parse_clean(a),
         "run" => parse_run(a, false),
         "inspect" => parse_inspect(a),
         "verify" => verify::parse_verify(a),
@@ -519,6 +537,29 @@ fn parse_ui(mut arguments: Arguments) -> Result<Command, String> {
         input,
         output,
         check,
+    })
+}
+
+fn parse_clean(mut a: Arguments) -> Result<Command, String> {
+    let mut options = CleanOptions::default();
+    while let Some(option) = a.next_project_option()? {
+        match option.to_str() {
+            Some("--cache") if !options.cache => options.cache = true,
+            Some("--cook") if !options.cook => options.cook = true,
+            Some("--rebuild") if !options.rebuild => options.rebuild = true,
+            Some("--run") if !options.run => options.run = true,
+            Some("--trash") if !options.trash => options.trash = true,
+            Some("--local") if !options.local => options.local = true,
+            Some("--all") if !options.all => options.all = true,
+            Some("--shared-cache") if !options.shared_cache => options.shared_cache = true,
+            Some("--gpu-cache") if !options.gpu_cache => options.gpu_cache = true,
+            Some("--dry-run") if !options.dry_run => options.dry_run = true,
+            _ => return Err(unknown_option(&option)),
+        }
+    }
+    Ok(Command::Clean {
+        project: a.project(),
+        options,
     })
 }
 
@@ -702,7 +743,7 @@ fn parse_export(mut arguments: Arguments) -> Result<Command, String> {
     }
     Ok(Command::Export {
         project: arguments.project(),
-        output: output.ok_or("export requires --out <directory>")?,
+        output,
         options,
     })
 }

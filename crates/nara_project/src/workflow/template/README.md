@@ -10,19 +10,19 @@ The editor can also launch the current scene snapshot with the `editor-play` Car
 
 ## Export
 
-Run `nara build export --out ../my-game-export --trusted` to build a release for the current desktop
-platform. Open `game.exe` on Windows or `game` on macOS and Linux. Distribute the executable and
-`game.npak` together. The game opens the archive beside the executable, regardless of the working
-directory. The export builds with `--no-default-features --features desktop` and loads the cooked
-scene and texture. Set the entry scene as the first item in `[delivery].scenes` in `nara.toml`.
-List startup assets referenced by Rust code in `[delivery].boot_assets` to prefetch them in both
-desktop and web builds.
+Run `nara build export --trusted` to build a release for the current desktop platform into
+`dist/host/` (pass `--out <dir>` to override). Open `game.exe` on Windows or `game` on macOS and
+Linux. Distribute the executable and `game.npak` together. The game opens the archive beside the
+executable, regardless of the working directory. The export builds with
+`--no-default-features --features desktop` and loads the cooked scene and texture. Set the entry
+scene as the first item in `[delivery].scenes` in `nara.toml`. List startup assets referenced by
+Rust code in `[delivery].boot_assets` to prefetch them in both desktop and web builds.
 
-Run `nara build export --target web --out ../my-game-web --trusted` to export for WebGPU. Install the
-`wasm32-unknown-unknown` Rust target and the `wasm-bindgen-cli` version reported by Export. Serve the
-whole output directory over HTTPS or on localhost, for example with
-`python -m http.server --directory ../my-game-web`, then open it in Chromium or Edge with WebGPU
-enabled. The browser preloads the startup asset packs before the generated Wasm module starts.
+Run `nara build export --target web --trusted` to export for WebGPU into `dist/web/` (or pass
+`--out <dir>`). Install the `wasm32-unknown-unknown` Rust target and the `wasm-bindgen-cli` version
+reported by Export. Serve the whole output directory over HTTPS or on localhost, for example with
+`python -m http.server --directory dist/web`, then open it in Chromium or Edge with WebGPU enabled.
+The browser preloads the startup asset packs before the generated Wasm module starts.
 `[delivery].web_features` can override `[delivery].features` for the web build. Binary-required
 features are included in both builds.
 
@@ -40,8 +40,8 @@ metadata (`title`, `width`, and `height`). The running app configures its window
 
 Register scene components in `register_game_components` in `src/lib.rs`. Run
 `nara inspect schema refresh --trusted` to build `src/bin/nara_schema.rs` and update
-`.nara/schema_cache.json`. Run `nara inspect schema` to read the last cached catalog. Trust permits
-Cargo and project code to run.
+`.nara/derived/schema/authoring.json`. Run `nara inspect schema` to read the last cached catalog.
+Trust permits Cargo and project code to run.
 Run `cargo run --no-default-features --features schema --bin nara_schema` to print the catalog
 directly.
 

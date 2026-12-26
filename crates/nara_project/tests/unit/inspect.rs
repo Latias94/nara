@@ -820,7 +820,11 @@ fn baked_delivery_entry_resolves_to_authored_preview_snapshot_and_verification()
             .cooked_products
             .is_some()
     );
-    fs::write(root.join(".nara/cook-pending"), b"interrupted").unwrap();
+    fs::write(
+        nara_core::ProjectWorkspaceLayout::new(root).cook_pending(),
+        b"interrupted",
+    )
+    .unwrap();
     let verify = verify_project(root, &perf, || false, |_| {}, |_| {});
     assert!(
         verify

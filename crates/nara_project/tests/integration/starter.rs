@@ -76,6 +76,24 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert!(!project.join("src/source.rs").exists());
     let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
     assert!(main.contains("open_web_scene_archive().await?"));
+    assert!(!main.contains("\".nara\""));
+    let gitignore = fs::read_to_string(project.join(".gitignore")).unwrap();
+    for line in ["/target/", "/.nara/", "/dist/"] {
+        assert!(gitignore.lines().any(|entry| entry == line), "{gitignore}");
+    }
+    let gitattributes = fs::read_to_string(project.join(".gitattributes")).unwrap();
+    for ext in ["rs", "toml", "ron", "wesl", "wgsl", "fret", "json", "md"] {
+        assert!(
+            gitattributes.contains(&format!("*.{ext} text eol=lf")),
+            "{ext}: {gitattributes}"
+        );
+    }
+    for ext in ["glb", "vrm", "png", "ktx2", "opus", "wav", "ttf"] {
+        assert!(
+            gitattributes.contains(&format!("# *.{ext} filter=lfs diff=lfs merge=lfs -text")),
+            "{ext}: {gitattributes}"
+        );
+    }
 
     let diagnostics = workflow::check_project(&project).unwrap();
     assert!(
@@ -308,6 +326,16 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     );
     assert_eq!(features("schema"), ["nara/serde", "nara/scene-cooked"]);
     assert_eq!(features("hot-reload"), ["source"]);
+    let main = read("src/main.rs");
+    assert!(main.contains("boot::project_cook_dir(&project)"));
+    assert!(!main.contains("\".nara\""));
+    let gitignore = read(".gitignore");
+    for line in ["/target/", "/.nara/", "/dist/"] {
+        assert!(gitignore.lines().any(|entry| entry == line), "{gitignore}");
+    }
+    let gitattributes = read(".gitattributes");
+    assert!(gitattributes.contains("*.rs text eol=lf"));
+    assert!(gitattributes.contains("# *.glb filter=lfs diff=lfs merge=lfs -text"));
     assert_eq!(features("desktop"), ["nara/full-3d", "nara/asset-cooked"]);
 
     assert!(read("src/lib.rs").contains("id = \"game.Turntable\", version = 1"));

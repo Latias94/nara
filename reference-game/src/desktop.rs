@@ -594,13 +594,13 @@ fn install_gallery_sector(app: &mut App, sector: Sector) -> Result<(), Box<dyn E
             .with_file_name("game.npak")
             .is_file()
         {
-            let local = Path::new(".nara/game.npak");
+            let local = nara::scene::cooked::boot::project_cooked_archive(Path::new("."));
             let archive = if local.is_file() {
                 local
             } else {
-                Path::new("reference-game/.nara/game.npak")
+                nara::scene::cooked::boot::project_cooked_archive(Path::new("reference-game"))
             };
-            return install_archive(app, archive, sector);
+            return install_archive(app, &archive, sector);
         }
         install_current_runtime(app, sector)
     }

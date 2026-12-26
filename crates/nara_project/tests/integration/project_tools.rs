@@ -139,8 +139,8 @@ fn untrusted_discovery_is_cache_only_and_fails_closed() {
 fn cached_product_readers_must_be_unique_per_target() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
-    fs::create_dir(root.join(".nara")).unwrap();
     let cache = root.join(TOOL_DESCRIPTOR_CACHE_PATH);
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
     let product = |target: &str, version: u32| {
         json!({
             "kind": "loot",

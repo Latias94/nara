@@ -95,8 +95,9 @@ fn snapshot_copy_fingerprints_the_exact_bytes_staged_for_capture() {
 fn pack_protection_checks_secondary_views_and_aovs() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
-    let packs = root.join(".nara/packs");
-    let neighbor = root.join(".nara/packs-preview");
+    let layout = nara_core::ProjectWorkspaceLayout::new(&root);
+    let packs = layout.cook_packs_dir();
+    let neighbor = layout.cook_dir().join("packs-preview");
     std::fs::create_dir_all(&packs).unwrap();
     std::fs::create_dir(&neighbor).unwrap();
     let mut outputs = CaptureOutputPlan {

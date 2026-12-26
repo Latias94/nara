@@ -8,6 +8,7 @@ fn nara(project: &Path, target: &Path, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_nara"))
         .current_dir(project)
         .env("CARGO_TARGET_DIR", target)
+        .env("NARA_SHARED_CACHE_MODE", "off")
         .args(args)
         .output()
         .unwrap();
@@ -96,7 +97,7 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
         assert!(!project.join(out).exists());
     }
     for command in [
-        "new", "check", "inspect", "run", "verify", "mcp", "build", "migrate", "session",
+        "new", "check", "clean", "inspect", "run", "verify", "mcp", "build", "migrate", "session",
         "capture", "find", "explain", "asset",
     ] {
         assert!(nara(root, &target, &[command, "--help"]).contains(&format!("nara {command}")));
@@ -126,6 +127,7 @@ fn locked_export_requires_a_lockfile_and_only_unlocked_creates_it() {
             .current_dir(root)
             .env("CARGO_TARGET_DIR", &target)
             .env("CARGO_NET_OFFLINE", "true")
+            .env("NARA_SHARED_CACHE_MODE", "off")
             .args(["build", "export", "--out", out, "--trusted", "--json"])
             .args(flags)
             .output()
@@ -233,6 +235,7 @@ fn web_export_rejects_missing_startup_before_publishing() {
             .current_dir(root)
             .env("CARGO_TARGET_DIR", &target)
             .env("CARGO_NET_OFFLINE", "true")
+            .env("NARA_SHARED_CACHE_MODE", "off")
             .args([
                 "build",
                 "export",
@@ -395,5 +398,92 @@ fn main() {
     assert_eq!(
         fs::read(root.join("warm/game.npak")).unwrap(),
         fs::read(root.join("force/game.npak")).unwrap()
+    );
+}
+
+#[test]
+fn export_defaults_to_dist_target_and_cli_wires_shared_ddc() {
+    const BOOT: &str = "0193a100-1111-7000-8000-000000000099";
+    let setup = |root: &Path| {
+        fs::create_dir(root.join("assets")).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = 'dist-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'dist-fixture'\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            root.join("nara.toml"),
+            "[project]\nname = 'Dist Fixture'\nversion = '0.1.0'\n[delivery]\nboot_assets = ['boot.txt']\n[delivery.presets.release-pc]\ntarget = 'host'\n",
+        )
+        .unwrap();
+        fs::write(root.join("assets/boot.txt"), "shared payload\n").unwrap();
+        fs::write(
+            root.join("assets/boot.txt.meta"),
+            format!(r#"AssetMeta(id: "{BOOT}", importer: "nara.raw", settings: ())"#),
+        )
+        .unwrap();
+    };
+
+    let shared_ddc = tempfile::tempdir().unwrap();
+    let project_a = tempfile::tempdir().unwrap();
+    let project_b = tempfile::tempdir().unwrap();
+    setup(project_a.path());
+    setup(project_b.path());
+    let target = fixture_target("workflow-dist-default");
+
+    let run_with_ddc = |root: &Path, mode: &str, args: &[&str]| -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_nara"))
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("NARA_SHARED_CACHE_DIR", shared_ddc.path())
+            .env("NARA_SHARED_CACHE_MODE", mode)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    // 1. Default export without --out lands in `dist/host/`, populating L2 Shared DDC.
+    let exported_host = run_with_ddc(
+        project_a.path(),
+        "read-write",
+        &["build", "export", "--unlocked", "--trusted", "--json"],
+    );
+    assert_eq!(exported_host["cache_misses"], 1, "{exported_host}");
+    assert!(project_a.path().join("dist/host/game.npak").is_file());
+
+    // 2. Named preset export without --out lands in `dist/<preset>/`.
+    let exported_preset = run_with_ddc(
+        project_a.path(),
+        "read-write",
+        &[
+            "build",
+            "export",
+            "--preset",
+            "release-pc",
+            "--trusted",
+            "--json",
+        ],
+    );
+    assert_eq!(exported_preset["cache_hits"], 1, "{exported_preset}");
+    assert!(project_a.path().join("dist/release-pc/game.npak").is_file());
+
+    // 3. A brand-new project with cold L1 gets an L2 Shared DDC hit via CLI cook.
+    let cooked_b = run_with_ddc(project_b.path(), "read-only", &["build", "cook", "--json"]);
+    assert_eq!(cooked_b["cache_hits"], 1, "{cooked_b}");
+    assert_eq!(cooked_b["cache_misses"], 0, "{cooked_b}");
+    assert!(
+        nara_core::ProjectWorkspaceLayout::new(project_b.path())
+            .cook_archive()
+            .is_file()
     );
 }

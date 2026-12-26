@@ -52,6 +52,7 @@ fn run(project: &Path, flags: &[&str], requests: &[Value]) -> Vec<Value> {
         .args(flags)
         .env("CARGO", project.join("unexpected-cargo"))
         .env("NARA_EDITOR_IPC_DIR", project.join("unexpected-discovery"))
+        .env("NARA_SHARED_CACHE_MODE", "off")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

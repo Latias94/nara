@@ -72,7 +72,11 @@ fn untrusted_tool_inspection_updates_the_console_without_starting_a_worker() {
         assert_eq!(ws.tool_status.active_health, Some(ToolHealth::Unavailable));
         assert_eq!(ws.status, JobStatus::Idle);
         assert_eq!(ws.trust, ProjectTrust::Untrusted);
-        assert!(!root.join(".nara/tools.lock").exists());
+        assert!(
+            !nara_core::ProjectWorkspaceLayout::new(root)
+                .tools_lock()
+                .exists()
+        );
     })
     .unwrap();
 }

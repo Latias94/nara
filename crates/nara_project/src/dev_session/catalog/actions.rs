@@ -59,5 +59,19 @@ pub(super) fn items() -> Vec<Value> {
         json!({"name":"nara_sync", "owner":"nara_dev_protocol", "stages":["observed","applied","presented"],"options":["paths","timeout_ms"]}),
         json!({"name":"nara_checkpoint", "owner":"nara_dev_protocol", "ops":["capabilities","capture","rollback","drop"],
             "admission":"Check capabilities before capture. Use checkpoint_id for rollback or drop."}),
+        json!({
+            "name": "clean",
+            "command": "nara clean",
+            "owner": "nara_cli",
+            "summary": "Reclaim derived caches, trash, stale run state, or OS-level caches safely.",
+            "default_scope": ".nara/derived",
+            "scopes": ["--cache", "--cook", "--rebuild", "--run", "--trash", "--local", "--all", "--shared-cache", "--gpu-cache"],
+            "options": ["--dry-run"],
+            "protections": [
+                "Preserves .nara/local by default.",
+                "Skips active lockfiles and leased rebuild generations.",
+                "Protects pending save-journal/pending.ron and pending tx WAL journals."
+            ]
+        }),
     ]
 }

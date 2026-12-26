@@ -316,7 +316,7 @@ const GUIDES: &[Guide] = &[
         "Fret UI compilation failed",
         "The standalone Fret UI source failed to compile to .fretb.",
         "Inspect the reported source span and run nara check --ui.",
-        "nara build ui assets/hud.fret assets/hud.fretb",
+        "nara build ui assets/hud.fret --out assets/hud.fretb",
         FRET,
     ),
     Guide(

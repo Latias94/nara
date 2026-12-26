@@ -6,7 +6,7 @@ use std::{
 use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
 use nara_cook::{
     cargo::BuildEvent,
-    delivery::{DeliveryError, cook_project},
+    delivery::{CookOptions, DeliveryError, cook_project_with_options, default_importers},
     process::ProjectTrust,
 };
 use nara_dev_protocol::visual_verification::CaptureSettings;
@@ -33,18 +33,36 @@ pub(super) fn bake_lighting(
 }
 
 pub(super) fn cook(project: &Path, control: &ToolControl<'_>) -> ToolOutput {
-    let mut diagnostics = Vec::new();
-    let result = cook_project(
+    cook_with_options(
         project,
-        ProjectTrust::Trusted,
-        || control.stop(),
-        |event| {
-            if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
-                collect_build_diagnostics(diagnostic, &mut diagnostics);
-            }
-            build_event(control, event);
-        },
-    );
+        CookOptions::default().with_env_shared_ddc(),
+        control,
+    )
+}
+
+pub(super) fn cook_with_options(
+    project: &Path,
+    options: CookOptions,
+    control: &ToolControl<'_>,
+) -> ToolOutput {
+    let mut diagnostics = Vec::new();
+    let result = default_importers()
+        .map_err(DeliveryError::from)
+        .and_then(|importers| {
+            cook_project_with_options(
+                project,
+                ProjectTrust::Trusted,
+                options,
+                importers,
+                || control.stop(),
+                |event| {
+                    if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
+                        collect_build_diagnostics(diagnostic, &mut diagnostics);
+                    }
+                    build_event(control, event);
+                },
+            )
+        });
     let report = match result {
         Ok(report) => report,
         Err(error) => {

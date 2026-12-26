@@ -3,7 +3,7 @@ use super::{
     RequestFence, Result, ToolReply, ToolRequest,
 };
 use nara_cook::process::SupervisedProcess;
-use nara_core::fs::SafeDir;
+use nara_core::{ProjectWorkspaceLayout, fs::SafeDir};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -38,7 +38,9 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn spawn(session: &ProjectToolSession) -> Result<Self> {
         let root = SafeDir::open_root(&session.project)?;
-        let lease = root.ensure_dir(".nara")?.lock_file("tools.lock")?;
+        let lease = root
+            .ensure_nested_dir(ProjectWorkspaceLayout::LOCKS_COMPONENTS)?
+            .lock_file(ProjectWorkspaceLayout::TOOLS_LOCK_FILE)?;
         lease.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => Error::Busy,
             std::fs::TryLockError::Error(error) => Error::Io(error),

@@ -87,41 +87,62 @@ pub struct ExplainEntry {
 
 /// Queries canonical descriptors without reading the caller's project or executing its code.
 pub fn query_catalog(query: &FindQuery) -> Value {
-    let topic = query.topic.unwrap_or(FindTopic::Api);
+    let mut topic = query.topic.unwrap_or(FindTopic::Api);
     let needle = query
         .query
         .as_deref()
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let mut items = match topic {
-        FindTopic::Api | FindTopic::Prelude => api::items(topic),
-        FindTopic::Capabilities => capabilities::items(),
-        FindTopic::ShaderAbi => shaders::items(),
-        FindTopic::Fret => fret::items(),
-        FindTopic::Cookbook => cookbook::items(),
-        FindTopic::Actions => actions::items(),
-        FindTopic::Explain => all_explain_codes()
-            .into_iter()
-            .map(|entry| json!(entry))
-            .collect(),
-    };
-    if !needle.is_empty() {
-        if topic == FindTopic::Explain
-            && let Some(entry) = explain_code(query.query.as_deref().unwrap_or_default().trim())
-        {
-            items = vec![json!(entry)];
-        } else {
-            items.retain(|item| matches_query(item, &needle));
+    let collect = |topic: FindTopic| -> Vec<Value> {
+        let mut items = match topic {
+            FindTopic::Api | FindTopic::Prelude => api::items(topic),
+            FindTopic::Capabilities => capabilities::items(),
+            FindTopic::ShaderAbi => shaders::items(),
+            FindTopic::Fret => fret::items(),
+            FindTopic::Cookbook => cookbook::items(),
+            FindTopic::Actions => actions::items(),
+            FindTopic::Explain => all_explain_codes()
+                .into_iter()
+                .map(|entry| json!(entry))
+                .collect(),
+        };
+        if !needle.is_empty() {
+            if topic == FindTopic::Explain
+                && let Some(entry) = explain_code(query.query.as_deref().unwrap_or_default().trim())
+            {
+                items = vec![json!(entry)];
+            } else {
+                items.retain(|item| matches_query(item, &needle));
+            }
+            // Exact identifiers win even when another entry mentions the requested item.
+            items.sort_by_key(|item| {
+                !["name", "id", "code", "suffix", "role"].iter().any(|key| {
+                    item[*key]
+                        .as_str()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(&needle))
+                })
+            });
         }
-        // Exact identifiers win even when another entry mentions the requested item.
-        items.sort_by_key(|item| {
-            !["name", "id", "code", "suffix", "role"].iter().any(|key| {
-                item[*key]
-                    .as_str()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(&needle))
-            })
-        });
+        items
+    };
+    let mut items = collect(topic);
+    if query.topic.is_none() && !needle.is_empty() && items.is_empty() {
+        for fallback in [
+            FindTopic::Actions,
+            FindTopic::Cookbook,
+            FindTopic::Capabilities,
+            FindTopic::ShaderAbi,
+            FindTopic::Fret,
+            FindTopic::Explain,
+        ] {
+            let found = collect(fallback);
+            if !found.is_empty() {
+                topic = fallback;
+                items = found;
+                break;
+            }
+        }
     }
     let total = items.len();
     items.truncate(query.limit.unwrap_or(total));

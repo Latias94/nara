@@ -25,7 +25,9 @@ fn project(root: &Path, delivery: &str) {
 
 fn cli(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nara"));
-    command.current_dir(root);
+    command
+        .current_dir(root)
+        .env("NARA_SHARED_CACHE_MODE", "off");
     command
 }
 
@@ -103,9 +105,21 @@ fn inspect_and_check_keep_stdout_machine_readable() {
             .contains(id)
     );
     assert!(root.join("assets/new.bin.meta").is_file());
-    assert!(!root.join(".nara/game.npak").exists());
-    if root.join(".nara/tx").is_dir() {
-        assert_eq!(fs::read_dir(root.join(".nara/tx")).unwrap().count(), 0);
+    let layout = nara_core::ProjectWorkspaceLayout::new(root);
+    assert!(!layout.cook_archive().exists());
+    let tx_dir = layout.tx_dir();
+    if tx_dir.is_dir() {
+        assert_eq!(
+            fs::read_dir(&tx_dir)
+                .unwrap()
+                .filter(|entry| {
+                    entry.as_ref().is_ok_and(|entry| {
+                        entry.file_name() != nara_core::ProjectWorkspaceLayout::TX_LOCK_FILE
+                    })
+                })
+                .count(),
+            0
+        );
     }
 
     fs::write(root.join("assets/unclaimed.csv"), b"col\ncontent\n").unwrap();
@@ -560,7 +574,7 @@ fn schema_prints_the_catalog_by_default_and_an_envelope_with_json() {
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join(SCHEMA_CACHE_PATH);
-    fs::create_dir(path.parent().unwrap()).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
     let expected = ComponentSchemaCatalog::default().to_json_string().unwrap();
     fs::write(&path, &expected).unwrap();
     let output = cli(root.path())
@@ -627,7 +641,11 @@ fn inspect_and_check_report_unmatched_model_override_slots() {
         let output = cli(root).args(args).output().unwrap();
         let report = payload(&output, true);
         if args[0] == "inspect" {
-            assert!(!root.join(".nara/cache").exists());
+            assert!(
+                !nara_core::ProjectWorkspaceLayout::new(root)
+                    .import_cache_dir()
+                    .exists()
+            );
         }
         for (code, slot) in [
             (
@@ -822,9 +840,10 @@ fn shot_rejects_invalid_capture_options_and_protected_outputs_before_cooking() {
     assert_eq!(fs::read(baseline).unwrap(), bytes);
     assert!(!root.path().join(".nara").exists());
 
-    fs::create_dir_all(root.path().join(".nara/packs/nested")).unwrap();
-    let before = directory_contents(&root.path().join(".nara"));
-    let shot = |out| {
+    let layout = nara_core::ProjectWorkspaceLayout::new(root.path());
+    fs::create_dir_all(layout.cook_packs_dir().join("nested")).unwrap();
+    let before = directory_contents(&layout.state_dir());
+    let shot = |out: &str| {
         cli(root.path())
             .args([
                 "capture",
@@ -847,18 +866,21 @@ fn shot_rejects_invalid_capture_options_and_protected_outputs_before_cooking() {
             .output()
             .unwrap()
     };
-    for out in [".nara/packs/view.png", ".nara/packs/nested/view.png"] {
-        let report = payload(&shot(out), false);
+    let packs_rel = nara_core::ProjectWorkspaceLayout::COOK_PACKS_REL;
+    for out in [
+        format!("{packs_rel}/view.png"),
+        format!("{packs_rel}/nested/view.png"),
+    ] {
+        let report = payload(&shot(&out), false);
         assert_eq!(report["diagnostics"][0]["code"], "nara.shot.output_failed");
     }
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(root.path().join(".nara/packs"), root.path().join("alias"))
-            .unwrap();
+        std::os::unix::fs::symlink(layout.cook_packs_dir(), root.path().join("alias")).unwrap();
         let report = payload(&shot("alias/view.png"), false);
         assert_eq!(report["diagnostics"][0]["code"], "nara.shot.output_failed");
     }
-    assert_eq!(directory_contents(&root.path().join(".nara")), before);
+    assert_eq!(directory_contents(&layout.state_dir()), before);
 }
 
 #[cfg(feature = "delivery")]
@@ -907,7 +929,7 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
     fs::write(root.join("game.npak"), b"archive fixture").unwrap();
     fs::write(root.join("ref.png"), b"reference fixture").unwrap();
     let helper_path = shot_probe(root);
-    let shot = |out| {
+    let shot = |out: &str| {
         let mut command = cli(root);
         command.args([
             "capture",
@@ -1002,7 +1024,8 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
         format!(r#"AssetMeta(id: "{SELECTED}", importer: "nara.scene", settings: ())"#),
     )
     .unwrap();
-    fs::create_dir_all(root.join(".nara/packs")).unwrap();
+    let layout = nara_core::ProjectWorkspaceLayout::new(root);
+    fs::create_dir_all(layout.cook_packs_dir()).unwrap();
     for name in [
         "game.npak",
         "assets.manifest",
@@ -1010,9 +1033,9 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
         "pso_manifest.json",
         "pso_manifest.npso",
     ] {
-        fs::write(root.join(".nara").join(name), name).unwrap();
+        fs::write(layout.cook_dir().join(name), name).unwrap();
     }
-    let before = directory_contents(&root.join(".nara"));
+    let before = directory_contents(&layout.state_dir());
     fs::create_dir_all(root.join("src/bin")).unwrap();
     let catalog = nara_reflect::ComponentSchemaCatalog::default()
         .to_json_string()
@@ -1717,7 +1740,11 @@ fn catalog_and_session_cli_report_actual_state() {
     );
     assert!(!root.join(".nara").exists());
     use nara_project::workflow::events::*;
-    let spool = EventSpool::with_file(root.join(".nara/session-events.jsonl"), 10).unwrap();
+    let spool = EventSpool::with_file(
+        nara_core::ProjectWorkspaceLayout::new(root).session_events(),
+        10,
+    )
+    .unwrap();
     for channel in [
         EventChannel::Runtime,
         EventChannel::Asset,
@@ -2738,9 +2765,10 @@ fn wave_102a_asset_ops_codegen_and_check_fix_work_end_to_end() {
     assert!(!root.join("assets/extra.bin.meta").exists());
 
     // 8. `nara asset recover` cleans orphan WAL staging files cleanly.
-    fs::create_dir_all(root.join(".nara/tx")).unwrap();
+    let tx_dir = nara_core::ProjectWorkspaceLayout::new(root).tx_dir();
+    fs::create_dir_all(&tx_dir).unwrap();
     fs::write(
-        root.join(".nara/tx/.nara-tx-0123456789abcdef0123456789abcdef"),
+        tx_dir.join(".nara-tx-0123456789abcdef0123456789abcdef"),
         b"orphan",
     )
     .unwrap();

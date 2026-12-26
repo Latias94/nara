@@ -536,7 +536,7 @@ fn control_plane_stays_available_while_background_work_is_held() {
 fn event_cursor_keeps_order_and_recovers_read_only_after_a_partial_write() {
     use crate::workflow::events::DEFAULT_EVENT_SPOOL_CAPACITY;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(".nara/session-events.jsonl");
+    let path = nara_core::ProjectWorkspaceLayout::new(dir.path()).session_events();
     let trusted = McpOptions {
         trusted: true,
         editor_ipc: false,

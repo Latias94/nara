@@ -2,6 +2,7 @@
 
 #[cfg(feature = "delivery")]
 mod bake_lighting;
+mod clean_cli;
 mod cli_json;
 #[cfg(feature = "delivery")]
 mod heightfield;

@@ -249,7 +249,7 @@ mod tests {
             fs::write(project.join("nara.toml"), include_str!("../nara.toml"))?;
             fs::write(project.join("assets").join(RECIPE), [])?;
         }
-        let archive = archive_root.join(".nara/game.npak");
+        let archive = nara::scene::cooked::boot::project_cooked_archive(&archive_root);
         let snapshot = snapshot_root.join("drafts/preview.scene.ron");
         let loose = root.join("preview.scene.ron");
         let find = |configured, snapshot, archive| {

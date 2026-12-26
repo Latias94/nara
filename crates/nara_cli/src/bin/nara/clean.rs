@@ -1,0 +1,1628 @@
+use std::{
+    fs::{self, File, TryLockError},
+    io,
+    path::{Path, PathBuf},
+};
+
+use nara_core::{
+    ProjectWorkspaceLayout,
+    fs::{LinkedEntry, SafeDir, is_link, is_link_at},
+    paths::{pipeline_cache_dir, shared_ddc_dir},
+};
+use serde::Serialize;
+
+use super::{Outcome, Report, args::CleanOptions};
+
+const MAX_WALK_DEPTH: usize = 64;
+
+#[derive(Debug, Default, Serialize)]
+struct CleanEntry {
+    scope: &'static str,
+    path: String,
+    bytes: u64,
+    files: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct SkippedEntry {
+    scope: &'static str,
+    path: String,
+    reason: &'static str,
+    detail: String,
+}
+
+#[derive(Debug, Default)]
+struct CleanSummary {
+    reclaimed_bytes: u64,
+    reclaimed_files: u64,
+    cleaned: Vec<CleanEntry>,
+    skipped: Vec<SkippedEntry>,
+}
+
+impl CleanSummary {
+    fn record_cleaned(&mut self, scope: &'static str, path: String, bytes: u64, files: u64) {
+        self.reclaimed_bytes = self.reclaimed_bytes.saturating_add(bytes);
+        self.reclaimed_files = self.reclaimed_files.saturating_add(files);
+        self.cleaned.push(CleanEntry {
+            scope,
+            path,
+            bytes,
+            files,
+        });
+    }
+
+    fn record_skipped(
+        &mut self,
+        scope: &'static str,
+        path: String,
+        reason: &'static str,
+        detail: impl Into<String>,
+    ) {
+        self.skipped.push(SkippedEntry {
+            scope,
+            path,
+            reason,
+            detail: detail.into(),
+        });
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct WalkStats {
+    bytes: u64,
+    files: u64,
+    had_skipped: bool,
+}
+
+enum OpenChild {
+    Present(SafeDir),
+    Missing,
+    Symlink,
+    NotDir,
+}
+
+enum LockProbe {
+    Absent,
+    Acquired(File),
+    Busy,
+    Symlink,
+}
+
+fn is_link_io_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<LinkedEntry>())
+}
+
+fn open_child_safe(parent: &SafeDir, name: &str) -> io::Result<OpenChild> {
+    match parent.open_dir(name) {
+        Ok(dir) => Ok(OpenChild::Present(dir)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(OpenChild::Missing),
+        Err(error) if is_link_io_error(&error) => Ok(OpenChild::Symlink),
+        Err(error) if error.kind() == io::ErrorKind::NotADirectory => Ok(OpenChild::NotDir),
+        Err(error) => Err(error),
+    }
+}
+
+fn probe_lock(dir: &SafeDir, name: &str) -> io::Result<LockProbe> {
+    let file = match dir.open_file(name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LockProbe::Absent),
+        Err(error) if is_link_io_error(&error) => return Ok(LockProbe::Symlink),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(LockProbe::Acquired(file)),
+        Err(TryLockError::WouldBlock) => Ok(LockProbe::Busy),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn remove_file_checked(path: &Path, allow_busy: bool) -> io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) if allow_busy && is_busy_error(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_busy_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ResourceBusy
+            | io::ErrorKind::ExecutableFileBusy
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+        return true;
+    }
+    false
+}
+
+fn remove_dir_if_empty(path: &Path) -> io::Result<()> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_dir_entries(
+    dir: &mut SafeDir,
+    dir_path: &Path,
+    display_prefix: &str,
+    scope: &'static str,
+    dry_run: bool,
+    allow_busy_skip: bool,
+    skip_names: &[&str],
+    depth: usize,
+    summary: &mut CleanSummary,
+) -> io::Result<WalkStats> {
+    if depth >= MAX_WALK_DEPTH {
+        summary.record_skipped(
+            scope,
+            display_prefix.to_owned(),
+            "depth_limit",
+            "directory nesting exceeded safe clean depth limit",
+        );
+        return Ok(WalkStats {
+            had_skipped: true,
+            ..Default::default()
+        });
+    }
+    let mut stats = WalkStats::default();
+    for entry in dir.read_dir()? {
+        let Some(name) = entry.name.to_str() else {
+            let child_display = format!("{display_prefix}/{}", entry.name.to_string_lossy());
+            summary.record_skipped(
+                scope,
+                child_display,
+                "invalid_name",
+                "skipped non-UTF-8 entry name",
+            );
+            stats.had_skipped = true;
+            continue;
+        };
+        if skip_names.contains(&name) {
+            continue;
+        }
+        let child_path = dir_path.join(name);
+        let child_display = format!("{display_prefix}/{name}");
+        match is_link_at(&child_path) {
+            Ok(true) => {
+                summary.record_skipped(
+                    scope,
+                    child_display,
+                    "symlink",
+                    "refusing to follow or remove symbolic link or junction",
+                );
+                stats.had_skipped = true;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+            Ok(false) => {}
+        }
+        if entry.is_dir {
+            let child_stats = match open_child_safe(dir, name)? {
+                OpenChild::Present(mut child_dir) => {
+                    let result = clean_dir_entries(
+                        &mut child_dir,
+                        &child_path,
+                        &child_display,
+                        scope,
+                        dry_run,
+                        allow_busy_skip,
+                        &[],
+                        depth + 1,
+                        summary,
+                    )?;
+                    drop(child_dir);
+                    if !dry_run && !result.had_skipped {
+                        let _ = remove_dir_if_empty(&child_path);
+                    }
+                    result
+                }
+                OpenChild::Missing => WalkStats::default(),
+                OpenChild::Symlink => {
+                    summary.record_skipped(
+                        scope,
+                        child_display,
+                        "symlink",
+                        "refusing to traverse symlinked directory",
+                    );
+                    WalkStats {
+                        had_skipped: true,
+                        ..Default::default()
+                    }
+                }
+                OpenChild::NotDir => WalkStats {
+                    had_skipped: true,
+                    ..Default::default()
+                },
+            };
+            stats.bytes = stats.bytes.saturating_add(child_stats.bytes);
+            stats.files = stats.files.saturating_add(child_stats.files);
+            stats.had_skipped |= child_stats.had_skipped;
+        } else {
+            let meta = match fs::symlink_metadata(&child_path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if is_link(&meta) {
+                summary.record_skipped(
+                    scope,
+                    child_display,
+                    "symlink",
+                    "refusing to follow or remove symbolic link",
+                );
+                stats.had_skipped = true;
+                continue;
+            }
+            if !meta.is_file() {
+                stats.had_skipped = true;
+                continue;
+            }
+            let len = meta.len();
+            if dry_run || remove_file_checked(&child_path, allow_busy_skip)? {
+                stats.bytes = stats.bytes.saturating_add(len);
+                stats.files = stats.files.saturating_add(1);
+            } else {
+                summary.record_skipped(
+                    scope,
+                    child_display,
+                    "active_lock",
+                    "file is currently held open by another process",
+                );
+                stats.had_skipped = true;
+            }
+        }
+    }
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_locked_subdir(
+    parent: &SafeDir,
+    parent_path: &Path,
+    child_name: &str,
+    display_path: &str,
+    scope: &'static str,
+    lock_files: &[&str],
+    dry_run: bool,
+    summary: &mut CleanSummary,
+) -> io::Result<bool> {
+    let mut dir = match open_child_safe(parent, child_name)? {
+        OpenChild::Present(dir) => dir,
+        OpenChild::Missing => return Ok(false),
+        OpenChild::Symlink => {
+            summary.record_skipped(
+                scope,
+                display_path.to_owned(),
+                "symlink",
+                "refusing to traverse symlinked directory",
+            );
+            return Ok(true);
+        }
+        OpenChild::NotDir => {
+            summary.record_skipped(
+                scope,
+                display_path.to_owned(),
+                "not_a_directory",
+                "expected a directory",
+            );
+            return Ok(true);
+        }
+    };
+    let child_path = parent_path.join(child_name);
+    let mut guards = Vec::with_capacity(lock_files.len());
+    let mut present_locks = Vec::with_capacity(lock_files.len());
+    for &lock_name in lock_files {
+        match probe_lock(&dir, lock_name)? {
+            LockProbe::Absent => {}
+            LockProbe::Acquired(file) => {
+                guards.push(file);
+                present_locks.push(lock_name);
+            }
+            LockProbe::Busy => {
+                summary.record_skipped(
+                    scope,
+                    display_path.to_owned(),
+                    "active_lock",
+                    format!("{lock_name} is held by another process"),
+                );
+                return Ok(true);
+            }
+            LockProbe::Symlink => {
+                summary.record_skipped(
+                    scope,
+                    format!("{display_path}/{lock_name}"),
+                    "symlink",
+                    "refusing to follow symlinked lockfile",
+                );
+                return Ok(true);
+            }
+        }
+    }
+
+    let mut stats = clean_dir_entries(
+        &mut dir,
+        &child_path,
+        display_path,
+        scope,
+        dry_run,
+        false,
+        lock_files,
+        0,
+        summary,
+    )?;
+    // Release lock handles before unlinking lockfiles and removing the directory on Windows.
+    drop(guards);
+    for lock_name in present_locks {
+        let lock_path = child_path.join(lock_name);
+        if let Ok(meta) = fs::symlink_metadata(&lock_path)
+            && !is_link(&meta)
+            && meta.is_file()
+        {
+            let len = meta.len();
+            if dry_run || remove_file_checked(&lock_path, true)? {
+                stats.bytes = stats.bytes.saturating_add(len);
+                stats.files = stats.files.saturating_add(1);
+            } else {
+                summary.record_skipped(
+                    scope,
+                    format!("{display_path}/{lock_name}"),
+                    "active_lock",
+                    format!("{lock_name} became busy during cleanup"),
+                );
+                stats.had_skipped = true;
+            }
+        }
+    }
+    drop(dir);
+    if !dry_run && !stats.had_skipped {
+        remove_dir_if_empty(&child_path)?;
+    }
+    if stats.files > 0 || !stats.had_skipped {
+        summary.record_cleaned(scope, display_path.to_owned(), stats.bytes, stats.files);
+    }
+    Ok(stats.had_skipped)
+}
+
+fn clean_rebuild_dir(
+    derived_dir: &SafeDir,
+    derived_path: &Path,
+    dry_run: bool,
+    summary: &mut CleanSummary,
+) -> io::Result<bool> {
+    let mut rebuild_dir = match open_child_safe(derived_dir, ProjectWorkspaceLayout::REBUILD_DIR)? {
+        OpenChild::Present(dir) => dir,
+        OpenChild::Missing => return Ok(false),
+        OpenChild::Symlink => {
+            summary.record_skipped(
+                "rebuild",
+                ProjectWorkspaceLayout::REBUILD_DIR_REL.to_owned(),
+                "symlink",
+                "refusing to traverse symlinked rebuild directory",
+            );
+            return Ok(true);
+        }
+        OpenChild::NotDir => return Ok(true),
+    };
+    let rebuild_path = derived_path.join(ProjectWorkspaceLayout::REBUILD_DIR);
+    let mut any_skipped = false;
+    let mut total_bytes = 0u64;
+    let mut total_files = 0u64;
+    let mut cleaned_any_gen = false;
+
+    for entry in rebuild_dir.read_dir()? {
+        let Some(name) = entry.name.to_str() else {
+            summary.record_skipped(
+                "rebuild",
+                format!(
+                    "{}/{}",
+                    ProjectWorkspaceLayout::REBUILD_DIR_REL,
+                    entry.name.to_string_lossy()
+                ),
+                "invalid_name",
+                "skipped non-UTF-8 rebuild entry",
+            );
+            any_skipped = true;
+            continue;
+        };
+        let child_path = rebuild_path.join(name);
+        let child_display = format!("{}/{name}", ProjectWorkspaceLayout::REBUILD_DIR_REL);
+        match is_link_at(&child_path) {
+            Ok(true) => {
+                summary.record_skipped(
+                    "rebuild",
+                    child_display,
+                    "symlink",
+                    "refusing to follow symlinked rebuild entry",
+                );
+                any_skipped = true;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+            Ok(false) => {}
+        }
+        if entry.is_dir {
+            let mut slot = match open_child_safe(&rebuild_dir, name)? {
+                OpenChild::Present(dir) => dir,
+                OpenChild::Missing => continue,
+                OpenChild::Symlink => {
+                    summary.record_skipped(
+                        "rebuild",
+                        child_display,
+                        "symlink",
+                        "refusing to traverse symlinked rebuild generation",
+                    );
+                    any_skipped = true;
+                    continue;
+                }
+                OpenChild::NotDir => {
+                    any_skipped = true;
+                    continue;
+                }
+            };
+            let lease = match probe_lock(&slot, ".active")? {
+                LockProbe::Absent => None,
+                LockProbe::Acquired(file) => Some(file),
+                LockProbe::Busy => {
+                    summary.record_skipped(
+                        "rebuild",
+                        child_display,
+                        "active_lock",
+                        "rebuild generation has an active .active lease",
+                    );
+                    any_skipped = true;
+                    continue;
+                }
+                LockProbe::Symlink => {
+                    summary.record_skipped(
+                        "rebuild",
+                        format!("{child_display}/.active"),
+                        "symlink",
+                        "refusing to follow symlinked .active lease",
+                    );
+                    any_skipped = true;
+                    continue;
+                }
+            };
+            let mut stats = clean_dir_entries(
+                &mut slot,
+                &child_path,
+                &child_display,
+                "rebuild",
+                dry_run,
+                false,
+                &[".active"],
+                0,
+                summary,
+            )?;
+            let had_lease = lease.is_some();
+            drop(lease);
+            if had_lease {
+                let lease_path = child_path.join(".active");
+                if let Ok(meta) = fs::symlink_metadata(&lease_path)
+                    && !is_link(&meta)
+                    && meta.is_file()
+                {
+                    let len = meta.len();
+                    if dry_run || remove_file_checked(&lease_path, true)? {
+                        stats.bytes = stats.bytes.saturating_add(len);
+                        stats.files = stats.files.saturating_add(1);
+                    } else {
+                        summary.record_skipped(
+                            "rebuild",
+                            format!("{child_display}/.active"),
+                            "active_lock",
+                            "rebuild generation lease became busy during cleanup",
+                        );
+                        stats.had_skipped = true;
+                    }
+                }
+            }
+            drop(slot);
+            if !dry_run && !stats.had_skipped {
+                remove_dir_if_empty(&child_path)?;
+            }
+            any_skipped |= stats.had_skipped;
+            if stats.files > 0 || !stats.had_skipped {
+                total_bytes = total_bytes.saturating_add(stats.bytes);
+                total_files = total_files.saturating_add(stats.files);
+                cleaned_any_gen = true;
+            }
+        } else if let Ok(meta) = fs::symlink_metadata(&child_path)
+            && meta.is_file()
+        {
+            let len = meta.len();
+            if dry_run || remove_file_checked(&child_path, true)? {
+                total_bytes = total_bytes.saturating_add(len);
+                total_files = total_files.saturating_add(1);
+                cleaned_any_gen = true;
+            } else {
+                summary.record_skipped(
+                    "rebuild",
+                    child_display,
+                    "active_lock",
+                    "file is currently held open by another process",
+                );
+                any_skipped = true;
+            }
+        }
+    }
+    drop(rebuild_dir);
+    if !dry_run && !any_skipped {
+        remove_dir_if_empty(&rebuild_path)?;
+    }
+    if cleaned_any_gen || !any_skipped {
+        summary.record_cleaned(
+            "rebuild",
+            ProjectWorkspaceLayout::REBUILD_DIR_REL.to_owned(),
+            total_bytes,
+            total_files,
+        );
+    }
+    Ok(any_skipped)
+}
+
+fn clean_tools_dir(
+    state_dir: &SafeDir,
+    derived_dir: &SafeDir,
+    derived_path: &Path,
+    dry_run: bool,
+    summary: &mut CleanSummary,
+) -> io::Result<bool> {
+    // Check `.nara/run/locks/tools.lock` if present so we never delete tool cache under a live worker.
+    let _tools_lock = match open_child_safe(state_dir, ProjectWorkspaceLayout::RUN_DIR)? {
+        OpenChild::Present(run_dir) => {
+            match open_child_safe(&run_dir, ProjectWorkspaceLayout::LOCKS_DIR)? {
+                OpenChild::Present(locks_dir) => {
+                    match probe_lock(&locks_dir, ProjectWorkspaceLayout::TOOLS_LOCK_FILE)? {
+                        LockProbe::Absent => None,
+                        LockProbe::Acquired(file) => Some(file),
+                        LockProbe::Busy => {
+                            if matches!(
+                                open_child_safe(derived_dir, ProjectWorkspaceLayout::TOOLS_DIR)?,
+                                OpenChild::Present(_)
+                            ) {
+                                summary.record_skipped(
+                                    "tools",
+                                    ProjectWorkspaceLayout::TOOLS_DIR_REL.to_owned(),
+                                    "active_lock",
+                                    "tools.lock is held by an active project tools worker",
+                                );
+                                return Ok(true);
+                            }
+                            return Ok(false);
+                        }
+                        LockProbe::Symlink => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    clean_locked_subdir(
+        derived_dir,
+        derived_path,
+        ProjectWorkspaceLayout::TOOLS_DIR,
+        ProjectWorkspaceLayout::TOOLS_DIR_REL,
+        "tools",
+        &[],
+        dry_run,
+        summary,
+    )
+}
+
+fn clean_run_tier(
+    state_dir: &SafeDir,
+    state_path: &Path,
+    dry_run: bool,
+    summary: &mut CleanSummary,
+) -> io::Result<()> {
+    let mut run_dir = match open_child_safe(state_dir, ProjectWorkspaceLayout::RUN_DIR)? {
+        OpenChild::Present(dir) => dir,
+        OpenChild::Missing => return Ok(()),
+        OpenChild::Symlink => {
+            summary.record_skipped(
+                "run",
+                ProjectWorkspaceLayout::RUN_REL.to_owned(),
+                "symlink",
+                "refusing to traverse symlinked .nara/run directory",
+            );
+            return Ok(());
+        }
+        OpenChild::NotDir => return Ok(()),
+    };
+    let run_path = state_path.join(ProjectWorkspaceLayout::RUN_DIR);
+    let mut any_skipped = false;
+
+    for entry in run_dir.read_dir()? {
+        let Some(name) = entry.name.to_str() else {
+            summary.record_skipped(
+                "run",
+                format!(
+                    "{}/{}",
+                    ProjectWorkspaceLayout::RUN_REL,
+                    entry.name.to_string_lossy()
+                ),
+                "invalid_name",
+                "skipped non-UTF-8 entry in .nara/run",
+            );
+            any_skipped = true;
+            continue;
+        };
+        let child_path = run_path.join(name);
+        let child_display = format!("{}/{name}", ProjectWorkspaceLayout::RUN_REL);
+        match is_link_at(&child_path) {
+            Ok(true) => {
+                summary.record_skipped(
+                    "run",
+                    child_display,
+                    "symlink",
+                    "refusing to follow symlinked entry in .nara/run",
+                );
+                any_skipped = true;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+            Ok(false) => {}
+        }
+
+        if name == ProjectWorkspaceLayout::LOCKS_DIR && entry.is_dir {
+            any_skipped |= clean_run_locks(&run_dir, &run_path, dry_run, summary)?;
+        } else if name == ProjectWorkspaceLayout::SESSION_DIR && entry.is_dir {
+            any_skipped |= clean_run_session(&run_dir, &run_path, dry_run, summary)?;
+        } else if entry.is_dir {
+            match open_child_safe(&run_dir, name)? {
+                OpenChild::Present(mut sub) => {
+                    let stats = clean_dir_entries(
+                        &mut sub,
+                        &child_path,
+                        &child_display,
+                        "run",
+                        dry_run,
+                        true,
+                        &[],
+                        0,
+                        summary,
+                    )?;
+                    drop(sub);
+                    if !dry_run && !stats.had_skipped {
+                        remove_dir_if_empty(&child_path)?;
+                    }
+                    any_skipped |= stats.had_skipped;
+                    if stats.files > 0 || !stats.had_skipped {
+                        summary.record_cleaned("run", child_display, stats.bytes, stats.files);
+                    }
+                }
+                OpenChild::Missing => {}
+                OpenChild::Symlink => {
+                    summary.record_skipped(
+                        "run",
+                        child_display,
+                        "symlink",
+                        "refusing to traverse symlinked directory",
+                    );
+                    any_skipped = true;
+                }
+                OpenChild::NotDir => any_skipped = true,
+            }
+        } else if let Ok(meta) = fs::symlink_metadata(&child_path)
+            && meta.is_file()
+        {
+            let len = meta.len();
+            if dry_run || remove_file_checked(&child_path, true)? {
+                summary.record_cleaned("run", child_display, len, 1);
+            } else {
+                summary.record_skipped(
+                    "run",
+                    child_display,
+                    "active_lock",
+                    "runtime file is currently held open",
+                );
+                any_skipped = true;
+            }
+        }
+    }
+
+    drop(run_dir);
+    if !dry_run && !any_skipped {
+        remove_dir_if_empty(&run_path)?;
+    }
+    Ok(())
+}
+
+fn clean_run_locks(
+    run_dir: &SafeDir,
+    run_path: &Path,
+    dry_run: bool,
+    summary: &mut CleanSummary,
+) -> io::Result<bool> {
+    let mut locks_dir = match open_child_safe(run_dir, ProjectWorkspaceLayout::LOCKS_DIR)? {
+        OpenChild::Present(dir) => dir,
+        OpenChild::Missing => return Ok(false),
+        OpenChild::Symlink => {
+            summary.record_skipped(
+                "run",
+                ProjectWorkspaceLayout::LOCKS_REL.to_owned(),
+                "symlink",
+                "refusing to traverse symlinked locks directory",
+            );
+            return Ok(true);
+        }
+        OpenChild::NotDir => return Ok(true),
+    };
+    let locks_path = run_path.join(ProjectWorkspaceLayout::LOCKS_DIR);
+    let mut any_skipped = false;
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+
+    for entry in locks_dir.read_dir()? {
+        let Some(name) = entry.name.to_str() else {
+            any_skipped = true;
+            continue;
+        };
+        let child_path = locks_path.join(name);
+        let child_display = format!("{}/{name}", ProjectWorkspaceLayout::LOCKS_REL);
+        match is_link_at(&child_path) {
+            Ok(true) => {
+                summary.record_skipped(
+                    "run",
+                    child_display,
+                    "symlink",
+                    "refusing to follow symlinked lockfile",
+                );
+                any_skipped = true;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+            Ok(false) => {}
+        }
+        if entry.is_dir {
+            any_skipped = true;
+            continue;
+        }
+        match probe_lock(&locks_dir, name)? {
+            LockProbe::Absent => continue,
+            LockProbe::Busy => {
+                summary.record_skipped(
+                    "run",
+                    child_display,
+                    "active_lock",
+                    format!("{name} is held by another process"),
+                );
+                any_skipped = true;
+                continue;
+            }
+            LockProbe::Symlink => {
+                summary.record_skipped(
+                    "run",
+                    child_display,
+                    "symlink",
+                    "refusing to follow symlinked lockfile",
+                );
+                any_skipped = true;
+                continue;
+            }
+            LockProbe::Acquired(file) => {
+                let len = file.metadata()?.len();
+                drop(file);
+                if dry_run || remove_file_checked(&child_path, true)? {
+                    bytes = bytes.saturating_add(len);
+                    files = files.saturating_add(1);
+                } else {
+                    summary.record_skipped(
+                        "run",
+                        child_display,
+                        "active_lock",
+                        format!("{name} became busy during cleanup"),
+                    );
+                    any_skipped = true;
+                }
+            }
+        }
+    }
+    drop(locks_dir);
+    if !dry_run && !any_skipped {
+        remove_dir_if_empty(&locks_path)?;
+    }
+    if files > 0 || !any_skipped {
+        summary.record_cleaned(
+            "run",
+            ProjectWorkspaceLayout::LOCKS_REL.to_owned(),
+            bytes,
+            files,
+        );
+    }
+    Ok(any_skipped)
+}
+
+fn clean_run_session(
+    run_dir: &SafeDir,
+    run_path: &Path,
+    dry_run: bool,
+    summary: &mut CleanSummary,
+) -> io::Result<bool> {
+    let mut session_dir = match open_child_safe(run_dir, ProjectWorkspaceLayout::SESSION_DIR)? {
+        OpenChild::Present(dir) => dir,
+        OpenChild::Missing => return Ok(false),
+        OpenChild::Symlink => {
+            summary.record_skipped(
+                "run",
+                ProjectWorkspaceLayout::SESSION_REL.to_owned(),
+                "symlink",
+                "refusing to traverse symlinked session directory",
+            );
+            return Ok(true);
+        }
+        OpenChild::NotDir => return Ok(true),
+    };
+    let mut lock_names: Vec<String> = vec![
+        ProjectWorkspaceLayout::SESSION_LOCK_FILE.to_owned(),
+        ProjectWorkspaceLayout::SESSION_CLIENT_LOCK_FILE.to_owned(),
+    ];
+    for entry in session_dir.read_dir()? {
+        if let Some(name) = entry.name.to_str()
+            && name.ends_with(".lock")
+            && !lock_names.iter().any(|existing| existing == name)
+        {
+            lock_names.push(name.to_owned());
+        }
+    }
+    let lock_refs: Vec<&str> = lock_names.iter().map(String::as_str).collect();
+    drop(session_dir);
+    clean_locked_subdir(
+        run_dir,
+        run_path,
+        ProjectWorkspaceLayout::SESSION_DIR,
+        ProjectWorkspaceLayout::SESSION_REL,
+        "run",
+        &lock_refs,
+        dry_run,
+        summary,
+    )
+}
+
+fn clean_save_journal_dir(
+    local_dir: &SafeDir,
+    local_path: &Path,
+    dry_run: bool,
+    summary: &mut CleanSummary,
+) -> io::Result<bool> {
+    let mut dir = match open_child_safe(local_dir, ProjectWorkspaceLayout::SAVE_JOURNAL_DIR)? {
+        OpenChild::Present(dir) => dir,
+        OpenChild::Missing => return Ok(false),
+        OpenChild::Symlink => {
+            summary.record_skipped(
+                "local",
+                ProjectWorkspaceLayout::SAVE_JOURNAL_REL.to_owned(),
+                "symlink",
+                "refusing to traverse symlinked save-journal directory",
+            );
+            return Ok(true);
+        }
+        OpenChild::NotDir => return Ok(true),
+    };
+    let journal_path = local_path.join(ProjectWorkspaceLayout::SAVE_JOURNAL_DIR);
+    let lock = match probe_lock(&dir, "transaction.lock")? {
+        LockProbe::Absent => None,
+        LockProbe::Acquired(file) => Some(file),
+        LockProbe::Busy => {
+            summary.record_skipped(
+                "local",
+                ProjectWorkspaceLayout::SAVE_JOURNAL_REL.to_owned(),
+                "active_lock",
+                "save-journal transaction.lock is held by an active editor save",
+            );
+            return Ok(true);
+        }
+        LockProbe::Symlink => {
+            summary.record_skipped(
+                "local",
+                format!(
+                    "{}/transaction.lock",
+                    ProjectWorkspaceLayout::SAVE_JOURNAL_REL
+                ),
+                "symlink",
+                "refusing to follow symlinked save-journal lockfile",
+            );
+            return Ok(true);
+        }
+    };
+    let entries = dir.read_dir()?;
+    let has_pending = entries
+        .iter()
+        .any(|entry| entry.name == ProjectWorkspaceLayout::SAVE_JOURNAL_PENDING_FILE);
+    if has_pending {
+        summary.record_skipped(
+            "local",
+            ProjectWorkspaceLayout::SAVE_JOURNAL_REL.to_owned(),
+            "pending_wal",
+            "protected non-empty save-journal containing pending.ron",
+        );
+        return Ok(true);
+    }
+    let mut stats = clean_dir_entries(
+        &mut dir,
+        &journal_path,
+        ProjectWorkspaceLayout::SAVE_JOURNAL_REL,
+        "local",
+        dry_run,
+        false,
+        &["transaction.lock"],
+        0,
+        summary,
+    )?;
+    let had_lock = lock.is_some();
+    drop(lock);
+    if had_lock {
+        let lock_path = journal_path.join("transaction.lock");
+        if let Ok(meta) = fs::symlink_metadata(&lock_path)
+            && !is_link(&meta)
+            && meta.is_file()
+        {
+            let len = meta.len();
+            if dry_run || remove_file_checked(&lock_path, true)? {
+                stats.bytes = stats.bytes.saturating_add(len);
+                stats.files = stats.files.saturating_add(1);
+            } else {
+                stats.had_skipped = true;
+            }
+        }
+    }
+    drop(dir);
+    if !dry_run && !stats.had_skipped {
+        remove_dir_if_empty(&journal_path)?;
+    }
+    if stats.files > 0 || !stats.had_skipped {
+        summary.record_cleaned(
+            "local",
+            ProjectWorkspaceLayout::SAVE_JOURNAL_REL.to_owned(),
+            stats.bytes,
+            stats.files,
+        );
+    }
+    Ok(stats.had_skipped)
+}
+
+fn clean_tx_dir(
+    local_dir: &SafeDir,
+    local_path: &Path,
+    dry_run: bool,
+    summary: &mut CleanSummary,
+) -> io::Result<bool> {
+    let mut dir = match open_child_safe(local_dir, ProjectWorkspaceLayout::TX_DIR)? {
+        OpenChild::Present(dir) => dir,
+        OpenChild::Missing => return Ok(false),
+        OpenChild::Symlink => {
+            summary.record_skipped(
+                "local",
+                ProjectWorkspaceLayout::TX_REL.to_owned(),
+                "symlink",
+                "refusing to traverse symlinked tx directory",
+            );
+            return Ok(true);
+        }
+        OpenChild::NotDir => return Ok(true),
+    };
+    let tx_path = local_path.join(ProjectWorkspaceLayout::TX_DIR);
+    let lock = match probe_lock(&dir, ProjectWorkspaceLayout::TX_LOCK_FILE)? {
+        LockProbe::Absent => None,
+        LockProbe::Acquired(file) => Some(file),
+        LockProbe::Busy => {
+            summary.record_skipped(
+                "local",
+                ProjectWorkspaceLayout::TX_REL.to_owned(),
+                "active_lock",
+                "tx.lock is held by an active authoring transaction",
+            );
+            return Ok(true);
+        }
+        LockProbe::Symlink => {
+            summary.record_skipped(
+                "local",
+                format!(
+                    "{}/{}",
+                    ProjectWorkspaceLayout::TX_REL,
+                    ProjectWorkspaceLayout::TX_LOCK_FILE
+                ),
+                "symlink",
+                "refusing to follow symlinked tx.lock",
+            );
+            return Ok(true);
+        }
+    };
+    let has_pending_wal = dir
+        .read_dir()?
+        .iter()
+        .any(|entry| entry.name != ProjectWorkspaceLayout::TX_LOCK_FILE);
+    if has_pending_wal {
+        summary.record_skipped(
+            "local",
+            ProjectWorkspaceLayout::TX_REL.to_owned(),
+            "pending_wal",
+            "protected non-empty tx WAL directory; run `nara asset recover` first",
+        );
+        return Ok(true);
+    }
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let mut had_skipped = false;
+    let had_lock = lock.is_some();
+    drop(lock);
+    if had_lock {
+        let lock_path = tx_path.join(ProjectWorkspaceLayout::TX_LOCK_FILE);
+        if let Ok(meta) = fs::symlink_metadata(&lock_path)
+            && !is_link(&meta)
+            && meta.is_file()
+        {
+            let len = meta.len();
+            if dry_run || remove_file_checked(&lock_path, true)? {
+                bytes = bytes.saturating_add(len);
+                files = files.saturating_add(1);
+            } else {
+                summary.record_skipped(
+                    "local",
+                    format!(
+                        "{}/{}",
+                        ProjectWorkspaceLayout::TX_REL,
+                        ProjectWorkspaceLayout::TX_LOCK_FILE
+                    ),
+                    "active_lock",
+                    "tx.lock became busy during cleanup",
+                );
+                had_skipped = true;
+            }
+        }
+    }
+    drop(dir);
+    if !dry_run && !had_skipped {
+        remove_dir_if_empty(&tx_path)?;
+    }
+    if files > 0 || !had_skipped {
+        summary.record_cleaned(
+            "local",
+            ProjectWorkspaceLayout::TX_REL.to_owned(),
+            bytes,
+            files,
+        );
+    }
+    Ok(had_skipped)
+}
+
+fn clean_local_tier(
+    state_dir: &SafeDir,
+    state_path: &Path,
+    dry_run: bool,
+    summary: &mut CleanSummary,
+) -> io::Result<()> {
+    let mut local_dir = match open_child_safe(state_dir, ProjectWorkspaceLayout::LOCAL_DIR)? {
+        OpenChild::Present(dir) => dir,
+        OpenChild::Missing => return Ok(()),
+        OpenChild::Symlink => {
+            summary.record_skipped(
+                "local",
+                ProjectWorkspaceLayout::LOCAL_REL.to_owned(),
+                "symlink",
+                "refusing to traverse symlinked .nara/local directory",
+            );
+            return Ok(());
+        }
+        OpenChild::NotDir => return Ok(()),
+    };
+    let local_path = state_path.join(ProjectWorkspaceLayout::LOCAL_DIR);
+    let mut any_skipped = false;
+
+    for entry in local_dir.read_dir()? {
+        let Some(name) = entry.name.to_str() else {
+            summary.record_skipped(
+                "local",
+                format!(
+                    "{}/{}",
+                    ProjectWorkspaceLayout::LOCAL_REL,
+                    entry.name.to_string_lossy()
+                ),
+                "invalid_name",
+                "skipped non-UTF-8 entry in .nara/local",
+            );
+            any_skipped = true;
+            continue;
+        };
+        let child_path = local_path.join(name);
+        let child_display = format!("{}/{name}", ProjectWorkspaceLayout::LOCAL_REL);
+        match is_link_at(&child_path) {
+            Ok(true) => {
+                summary.record_skipped(
+                    "local",
+                    child_display,
+                    "symlink",
+                    "refusing to follow symlinked entry in .nara/local",
+                );
+                any_skipped = true;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+            Ok(false) => {}
+        }
+
+        if name == ProjectWorkspaceLayout::SAVE_JOURNAL_DIR && entry.is_dir {
+            any_skipped |= clean_save_journal_dir(&local_dir, &local_path, dry_run, summary)?;
+        } else if name == ProjectWorkspaceLayout::TX_DIR && entry.is_dir {
+            any_skipped |= clean_tx_dir(&local_dir, &local_path, dry_run, summary)?;
+        } else if entry.is_dir {
+            let scope = if name == ProjectWorkspaceLayout::TRASH_DIR {
+                "trash"
+            } else {
+                "local"
+            };
+            any_skipped |= clean_locked_subdir(
+                &local_dir,
+                &local_path,
+                name,
+                &child_display,
+                scope,
+                &[],
+                dry_run,
+                summary,
+            )?;
+        } else if let Ok(meta) = fs::symlink_metadata(&child_path)
+            && meta.is_file()
+        {
+            let len = meta.len();
+            if dry_run || remove_file_checked(&child_path, true)? {
+                summary.record_cleaned("local", child_display, len, 1);
+            } else {
+                summary.record_skipped(
+                    "local",
+                    child_display,
+                    "active_lock",
+                    "local file is currently held open",
+                );
+                any_skipped = true;
+            }
+        }
+    }
+
+    drop(local_dir);
+    if !dry_run && !any_skipped {
+        remove_dir_if_empty(&local_path)?;
+    }
+    Ok(())
+}
+
+fn clean_os_cache(
+    dir_opt: Option<PathBuf>,
+    scope: &'static str,
+    lock_file: Option<&str>,
+    dry_run: bool,
+    summary: &mut CleanSummary,
+) -> io::Result<()> {
+    let Some(dir_path) = dir_opt else {
+        summary.record_skipped(
+            scope,
+            String::new(),
+            "unavailable",
+            format!("{scope} directory is not configured on this platform"),
+        );
+        return Ok(());
+    };
+    let display = dir_path.display().to_string();
+    match is_link_at(&dir_path) {
+        Ok(true) => {
+            summary.record_skipped(
+                scope,
+                display,
+                "symlink",
+                format!("refusing to traverse symlinked {scope} root"),
+            );
+            return Ok(());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(false) => {}
+    }
+    let mut root = match SafeDir::open_canonical_root(&dir_path) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if is_link_io_error(&error) => {
+            summary.record_skipped(
+                scope,
+                display,
+                "symlink",
+                format!("refusing to traverse symlinked {scope} root"),
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut lock_guard = None;
+    if let Some(lock_name) = lock_file {
+        match probe_lock(&root, lock_name)? {
+            LockProbe::Absent => {}
+            LockProbe::Acquired(file) => lock_guard = Some((lock_name, file)),
+            LockProbe::Busy => {
+                summary.record_skipped(
+                    scope,
+                    display,
+                    "active_lock",
+                    format!("{lock_name} is held by another process"),
+                );
+                return Ok(());
+            }
+            LockProbe::Symlink => {
+                summary.record_skipped(
+                    scope,
+                    format!("{display}/{lock_name}"),
+                    "symlink",
+                    "refusing to follow symlinked lockfile",
+                );
+                return Ok(());
+            }
+        }
+    }
+    let skip_names: Vec<&str> = lock_file.into_iter().collect();
+    let mut stats = clean_dir_entries(
+        &mut root,
+        &dir_path,
+        &display,
+        scope,
+        dry_run,
+        true,
+        &skip_names,
+        0,
+        summary,
+    )?;
+    if let Some((lock_name, file)) = lock_guard {
+        drop(file);
+        let lock_path = dir_path.join(lock_name);
+        if let Ok(meta) = fs::symlink_metadata(&lock_path)
+            && !is_link(&meta)
+            && meta.is_file()
+        {
+            let len = meta.len();
+            if dry_run || remove_file_checked(&lock_path, true)? {
+                stats.bytes = stats.bytes.saturating_add(len);
+                stats.files = stats.files.saturating_add(1);
+            } else {
+                summary.record_skipped(
+                    scope,
+                    format!("{display}/{lock_name}"),
+                    "active_lock",
+                    format!("{lock_name} became busy during cleanup"),
+                );
+                stats.had_skipped = true;
+            }
+        }
+    }
+    drop(root);
+    if stats.files > 0 {
+        summary.record_cleaned(scope, display, stats.bytes, stats.files);
+    }
+    Ok(())
+}
+
+pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
+    let explicit = options.cache
+        || options.cook
+        || options.rebuild
+        || options.run
+        || options.trash
+        || options.local
+        || options.all
+        || options.shared_cache
+        || options.gpu_cache;
+
+    let clean_derived = !explicit || options.all;
+    let clean_cache = clean_derived || options.cache;
+    let clean_cook = clean_derived || options.cook;
+    let clean_rebuild = clean_derived || options.rebuild;
+    let clean_schema = clean_derived;
+    let clean_tools = clean_derived;
+    let clean_run = options.all || options.run;
+    let clean_local = options.local;
+    let clean_trash = !clean_local && (options.all || options.trash);
+    let has_project_scopes = clean_derived
+        || clean_cache
+        || clean_cook
+        || clean_rebuild
+        || clean_run
+        || clean_trash
+        || clean_local;
+
+    let mut scopes = Vec::new();
+    if !explicit {
+        scopes.push("derived");
+    } else {
+        for (enabled, name) in [
+            (options.all, "all"),
+            (options.cache, "cache"),
+            (options.cook, "cook"),
+            (options.rebuild, "rebuild"),
+            (options.run, "run"),
+            (options.trash, "trash"),
+            (options.local, "local"),
+            (options.shared_cache, "shared-cache"),
+            (options.gpu_cache, "gpu-cache"),
+        ] {
+            if enabled {
+                scopes.push(name);
+            }
+        }
+    }
+
+    let mut summary = CleanSummary::default();
+
+    if has_project_scopes {
+        let layout = ProjectWorkspaceLayout::new(project);
+        let state_path = layout.state_dir();
+        match is_link_at(&state_path) {
+            Ok(true) => {
+                summary.record_skipped(
+                    "project",
+                    ProjectWorkspaceLayout::STATE_DIR.to_owned(),
+                    "symlink",
+                    "refusing to traverse symlinked .nara directory",
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(false) => {
+                let project_dir = SafeDir::open_canonical_root(project)?;
+                let state_dir =
+                    match open_child_safe(&project_dir, ProjectWorkspaceLayout::STATE_DIR)? {
+                        OpenChild::Present(dir) => Some(dir),
+                        OpenChild::Missing => None,
+                        OpenChild::Symlink => {
+                            summary.record_skipped(
+                                "project",
+                                ProjectWorkspaceLayout::STATE_DIR.to_owned(),
+                                "symlink",
+                                "refusing to traverse symlinked .nara directory",
+                            );
+                            None
+                        }
+                        OpenChild::NotDir => {
+                            summary.record_skipped(
+                                "project",
+                                ProjectWorkspaceLayout::STATE_DIR.to_owned(),
+                                "not_a_directory",
+                                ".nara is not a directory",
+                            );
+                            None
+                        }
+                    };
+
+                if let Some(state_dir) = state_dir {
+                    if clean_derived || clean_cache || clean_cook || clean_rebuild {
+                        match open_child_safe(&state_dir, ProjectWorkspaceLayout::DERIVED_DIR)? {
+                            OpenChild::Present(mut derived_dir) => {
+                                let derived_path = layout.derived_dir();
+                                let mut derived_skipped = false;
+                                if clean_cache {
+                                    derived_skipped |= clean_locked_subdir(
+                                        &derived_dir,
+                                        &derived_path,
+                                        ProjectWorkspaceLayout::IMPORT_CACHE_DIR,
+                                        ProjectWorkspaceLayout::IMPORT_CACHE_REL,
+                                        "cache",
+                                        &[ProjectWorkspaceLayout::IMPORT_CACHE_GC_LOCK_FILE],
+                                        options.dry_run,
+                                        &mut summary,
+                                    )?;
+                                }
+                                if clean_cook {
+                                    derived_skipped |= clean_locked_subdir(
+                                        &derived_dir,
+                                        &derived_path,
+                                        ProjectWorkspaceLayout::COOK_DIR,
+                                        ProjectWorkspaceLayout::COOK_DIR_REL,
+                                        "cook",
+                                        &[ProjectWorkspaceLayout::COOK_LOCK_FILE],
+                                        options.dry_run,
+                                        &mut summary,
+                                    )?;
+                                }
+                                if clean_schema {
+                                    derived_skipped |= clean_locked_subdir(
+                                        &derived_dir,
+                                        &derived_path,
+                                        ProjectWorkspaceLayout::SCHEMA_DIR,
+                                        ProjectWorkspaceLayout::SCHEMA_DIR_REL,
+                                        "schema",
+                                        &[],
+                                        options.dry_run,
+                                        &mut summary,
+                                    )?;
+                                }
+                                if clean_tools {
+                                    derived_skipped |= clean_tools_dir(
+                                        &state_dir,
+                                        &derived_dir,
+                                        &derived_path,
+                                        options.dry_run,
+                                        &mut summary,
+                                    )?;
+                                }
+                                if clean_rebuild {
+                                    derived_skipped |= clean_rebuild_dir(
+                                        &derived_dir,
+                                        &derived_path,
+                                        options.dry_run,
+                                        &mut summary,
+                                    )?;
+                                }
+                                if clean_derived {
+                                    let known = [
+                                        ProjectWorkspaceLayout::IMPORT_CACHE_DIR,
+                                        ProjectWorkspaceLayout::COOK_DIR,
+                                        ProjectWorkspaceLayout::SCHEMA_DIR,
+                                        ProjectWorkspaceLayout::TOOLS_DIR,
+                                        ProjectWorkspaceLayout::REBUILD_DIR,
+                                    ];
+                                    let stray = clean_dir_entries(
+                                        &mut derived_dir,
+                                        &derived_path,
+                                        ProjectWorkspaceLayout::DERIVED_REL,
+                                        "derived",
+                                        options.dry_run,
+                                        false,
+                                        &known,
+                                        0,
+                                        &mut summary,
+                                    )?;
+                                    derived_skipped |= stray.had_skipped;
+                                    if stray.files > 0 {
+                                        summary.record_cleaned(
+                                            "derived",
+                                            ProjectWorkspaceLayout::DERIVED_REL.to_owned(),
+                                            stray.bytes,
+                                            stray.files,
+                                        );
+                                    }
+                                }
+                                drop(derived_dir);
+                                if !options.dry_run && !derived_skipped {
+                                    remove_dir_if_empty(&derived_path)?;
+                                }
+                            }
+                            OpenChild::Missing => {}
+                            OpenChild::Symlink => {
+                                summary.record_skipped(
+                                    "derived",
+                                    ProjectWorkspaceLayout::DERIVED_REL.to_owned(),
+                                    "symlink",
+                                    "refusing to traverse symlinked .nara/derived directory",
+                                );
+                            }
+                            OpenChild::NotDir => {}
+                        }
+                    }
+
+                    if clean_trash {
+                        match open_child_safe(&state_dir, ProjectWorkspaceLayout::LOCAL_DIR)? {
+                            OpenChild::Present(local_dir) => {
+                                let local_path = layout.local_dir();
+                                clean_locked_subdir(
+                                    &local_dir,
+                                    &local_path,
+                                    ProjectWorkspaceLayout::TRASH_DIR,
+                                    ProjectWorkspaceLayout::TRASH_REL,
+                                    "trash",
+                                    &[],
+                                    options.dry_run,
+                                    &mut summary,
+                                )?;
+                                drop(local_dir);
+                                if !options.dry_run {
+                                    remove_dir_if_empty(&local_path)?;
+                                }
+                            }
+                            OpenChild::Missing => {}
+                            OpenChild::Symlink => {
+                                summary.record_skipped(
+                                    "trash",
+                                    ProjectWorkspaceLayout::LOCAL_REL.to_owned(),
+                                    "symlink",
+                                    "refusing to traverse symlinked .nara/local directory",
+                                );
+                            }
+                            OpenChild::NotDir => {}
+                        }
+                    }
+
+                    if clean_local {
+                        clean_local_tier(&state_dir, &state_path, options.dry_run, &mut summary)?;
+                    }
+
+                    if clean_run {
+                        clean_run_tier(&state_dir, &state_path, options.dry_run, &mut summary)?;
+                    }
+
+                    drop(state_dir);
+                    drop(project_dir);
+                    if !options.dry_run {
+                        remove_dir_if_empty(&state_path)?;
+                    }
+                }
+            }
+        }
+    }
+
+    if options.shared_cache {
+        clean_os_cache(
+            shared_ddc_dir(),
+            "shared-cache",
+            Some(ProjectWorkspaceLayout::IMPORT_CACHE_GC_LOCK_FILE),
+            options.dry_run,
+            &mut summary,
+        )?;
+    }
+
+    if options.gpu_cache {
+        clean_os_cache(
+            pipeline_cache_dir(),
+            "gpu-cache",
+            None,
+            options.dry_run,
+            &mut summary,
+        )?;
+    }
+
+    let mut text = if summary.cleaned.is_empty() && summary.reclaimed_files == 0 {
+        if options.dry_run {
+            "Dry run: nothing to clean.".to_owned()
+        } else {
+            "Nothing to clean.".to_owned()
+        }
+    } else if options.dry_run {
+        format!(
+            "Dry run: would reclaim {} bytes across {} files.",
+            summary.reclaimed_bytes, summary.reclaimed_files
+        )
+    } else {
+        format!(
+            "Reclaimed {} bytes across {} files.",
+            summary.reclaimed_bytes, summary.reclaimed_files
+        )
+    };
+    for skipped in &summary.skipped {
+        text.push_str(&format!(
+            "\nSkipped {} ({}): {}",
+            skipped.path, skipped.reason, skipped.detail
+        ));
+    }
+
+    let data = serde_json::json!({
+        "project": project,
+        "dry_run": options.dry_run,
+        "applied": !options.dry_run,
+        "scopes": scopes,
+        "reclaimed_bytes": summary.reclaimed_bytes,
+        "reclaimed_files": summary.reclaimed_files,
+        "cleaned": summary.cleaned,
+        "skipped": summary.skipped,
+    });
+    Ok(Report::new(data).text(text))
+}

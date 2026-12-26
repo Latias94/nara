@@ -435,7 +435,7 @@ fn copy_snapshot(
 
 fn protect_project_packs(project: &Path, outputs: &CaptureOutputPlan) -> io::Result<()> {
     let packs = match nara_core::fs::CanonicalPath::resolve_existing(
-        &project.join(".nara").join("packs"),
+        &nara_core::ProjectWorkspaceLayout::new(project).cook_packs_dir(),
     ) {
         Ok(packs) => packs,
         // Every planned output already has an existing, canonical parent.
@@ -450,7 +450,10 @@ fn protect_project_packs(project: &Path, outputs: &CaptureOutputPlan) -> io::Res
         if packs.contains(&nara_core::fs::CanonicalPath::resolve(path)?) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "capture outputs must be outside the project .nara/packs directory",
+                format!(
+                    "capture outputs must be outside the project {} directory",
+                    nara_core::ProjectWorkspaceLayout::COOK_PACKS_REL
+                ),
             ));
         }
     }
@@ -689,7 +692,9 @@ fn capture_protects_nested_packs_under_a_verbatim_project_root() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
     assert!(root.to_string_lossy().starts_with(r"\\?\"));
-    let packs = root.join(".nara").join("packs").join("nested");
+    let packs = nara_core::ProjectWorkspaceLayout::new(&root)
+        .cook_packs_dir()
+        .join("nested");
     std::fs::create_dir_all(&packs).unwrap();
     let settings = CaptureSettings::default();
     let inside = settings.output_plan(&packs.join("shot.png"), &[]).unwrap();

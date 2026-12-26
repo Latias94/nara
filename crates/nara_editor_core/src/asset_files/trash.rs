@@ -57,9 +57,7 @@ fn discard(project: &Path, trash: &SafeDir, dir: SafeDir, key: &str) -> io::Resu
 
 fn has_pending_tx_journals(project: &Path) -> io::Result<bool> {
     let Some(mut tx_dir) = optional(
-        SafeDir::open_root(project)?
-            .open_dir(".nara")
-            .and_then(|d| d.open_dir("tx")),
+        SafeDir::open_root(project)?.open_nested_dir(ProjectWorkspaceLayout::TX_COMPONENTS),
     )?
     else {
         return Ok(false);

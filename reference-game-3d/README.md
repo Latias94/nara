@@ -24,7 +24,7 @@ cargo run --locked -p nara_cli --bin nara -- build cook reference-game-3d --trus
 cargo run --locked --manifest-path reference-game-3d/Cargo.toml -- --project reference-game-3d
 ```
 
-`--project <dir>` opens `<dir>/.nara/game.npak`. `--archive <game.npak>` opens an explicit
+`--project <dir>` opens `<dir>/.nara/derived/cook/game.npak`. `--archive <game.npak>` opens an explicit
 archive. By default the executable opens `game.npak` beside itself, regardless of the working
 directory. Builds with `source` enabled can fall back to the development project. On Linux,
 install the [desktop audio build dependencies](../README.md#linux-dependencies).
