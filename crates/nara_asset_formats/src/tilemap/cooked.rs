@@ -16,6 +16,11 @@ const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 68;
 const TILE_BYTES: usize = 5;
 const ANIMATIONS: u8 = 0x80;
+const SURFACE_MAPS_FLAG: u8 = 0x80;
+const MAP_NORMAL: u8 = 1 << 0;
+const MAP_SPECULAR_ROUGHNESS: u8 = 1 << 1;
+const MAP_MASK: u8 = 1 << 2;
+const MAP_MASK_ALL: u8 = MAP_NORMAL | MAP_SPECULAR_ROUGHNESS | MAP_MASK;
 const SOLID: u8 = 1;
 const ONE_WAY: u8 = 2;
 
@@ -31,6 +36,12 @@ impl TileSetAsset {
     /// and 2 for mirror repeat. Each tile record is a flags byte (bit 0 solid, bit 1 one-way)
     /// followed by its `u32` collision group.
     ///
+    /// Bit 7 of header byte 11 (`anisotropy_clamp`) announces an optional surface maps section
+    /// after the optional animation section and before terrain records: a non-zero 3-bit presence
+    /// mask (`bit 0 = normal`, `bit 1 = specular_roughness`, `bit 2 = mask`) followed by 16-byte
+    /// UUIDs for each set bit in bit order. Mapless tile sets leave byte 11 bit 7 cleared and
+    /// remain byte-identical to earlier NTLS v1 outputs.
+    ///
     /// Bit 7 of the first tile announces an animation section after the tile records.
     /// A u16 sequence count precedes each base ID and frame count (both u16), then
     /// each frame's local tile ID (u16) and nonzero duration in milliseconds (u32).
@@ -45,17 +56,38 @@ impl TileSetAsset {
         validate_layout_and_count(&self.layout, count)?;
         super::validate_tile_animations(&self.animations, count)?;
         self.validate_rule_data()?;
+        let maps_mask = (u8::from(self.maps.normal_map.is_some()) * MAP_NORMAL)
+            | (u8::from(self.maps.specular_roughness_map.is_some()) * MAP_SPECULAR_ROUGHNESS)
+            | (u8::from(self.maps.mask_map.is_some()) * MAP_MASK);
+        let maps_len = if maps_mask == 0 {
+            0
+        } else {
+            1 + 16 * (maps_mask.count_ones() as usize)
+        };
+        let anim_len = if self.animations.is_empty() {
+            0
+        } else {
+            2 + self
+                .animations
+                .iter()
+                .map(|clip| 4 + clip.frames.len() * 6)
+                .sum::<usize>()
+        };
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(HEADER_BYTES + count * TILE_BYTES + rules::wire_len(self))?;
+        bytes.try_reserve_exact(
+            HEADER_BYTES + count * TILE_BYTES + anim_len + maps_len + rules::wire_len(self),
+        )?;
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
+        let anisotropy_byte = self.sampler.anisotropy_clamp.get()
+            | if maps_mask != 0 { SURFACE_MAPS_FLAG } else { 0 };
         bytes.extend_from_slice(&[
             filter_tag(self.sampler.min_filter),
             filter_tag(self.sampler.mag_filter),
             self.sampler.mipmap_filter.tag(),
             address_tag(self.sampler.address_mode_u),
             address_tag(self.sampler.address_mode_v),
-            self.sampler.anisotropy_clamp.get(),
+            anisotropy_byte,
         ]);
         bytes.extend_from_slice(self.image.as_uuid().as_bytes());
         bytes.extend_from_slice(&self.layout.columns.to_le_bytes());
@@ -89,6 +121,19 @@ impl TileSetAsset {
                 }
             }
         }
+        if maps_mask != 0 {
+            bytes.push(maps_mask);
+            for id in [
+                self.maps.normal_map,
+                self.maps.specular_roughness_map,
+                self.maps.mask_map,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                bytes.extend_from_slice(id.as_uuid().as_bytes());
+            }
+        }
         rules::write(self, &mut bytes)?;
         Ok(bytes)
     }
@@ -107,7 +152,9 @@ impl TileSetAsset {
                 }
                 error => truncated(error),
             })?;
-        let [min, mag, mip, u, v, anisotropy] = reader.array().map_err(truncated)?;
+        let [min, mag, mip, u, v, anisotropy_flags] = reader.array().map_err(truncated)?;
+        let has_surface_maps = anisotropy_flags & SURFACE_MAPS_FLAG != 0;
+        let anisotropy = anisotropy_flags & !SURFACE_MAPS_FLAG;
         let sampler = SamplerDescriptor {
             min_filter: read_filter(min)?,
             mag_filter: read_filter(mag)?,
@@ -163,6 +210,29 @@ impl TileSetAsset {
             }
             super::validate_tile_animations(&animations, count)?;
         }
+        let maps = if has_surface_maps {
+            let short = |_| TileSetAssetError::InvalidCooked("truncated surface maps");
+            let mask = reader.u8().map_err(short)?;
+            if mask == 0 || (mask & !MAP_MASK_ALL) != 0 {
+                return Err(TileSetAssetError::InvalidCooked(
+                    "invalid surface maps presence mask",
+                ));
+            }
+            let mut read_map = |bit: u8| -> Result<Option<AssetId>, TileSetAssetError> {
+                if mask & bit == 0 {
+                    return Ok(None);
+                }
+                let raw: [u8; 16] = reader.array().map_err(short)?;
+                Ok(Some(AssetId::try_from_uuid(Uuid::from_bytes(raw))?))
+            };
+            TileSetMaps {
+                normal_map: read_map(MAP_NORMAL)?,
+                specular_roughness_map: read_map(MAP_SPECULAR_ROUGHNESS)?,
+                mask_map: read_map(MAP_MASK)?,
+            }
+        } else {
+            TileSetMaps::default()
+        };
         let rules = rules::Records::validate(reader.as_slice(), count, terrain_count, rule_count)?;
         let tile_records = tiles.as_chunks::<TILE_BYTES>().0;
         if tile_records
@@ -187,7 +257,7 @@ impl TileSetAsset {
         let (terrains, rules) = rules.decode()?;
         Ok(Self {
             image,
-            maps: TileSetMaps::default(),
+            maps,
             layout,
             animations,
             sampler,

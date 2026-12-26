@@ -1,6 +1,8 @@
-use super::{Import2dError, Invalid, TilesetGrid, cells, dimensions, parse};
+use super::{
+    Import2dError, Invalid, TilesetCompanionMapPaths, TilesetGrid, cells, dimensions, parse,
+};
 use nara_asset::tilemap::{
-    TileAnimationFrame, TileAnimationSequence, TileSetAsset, validate_tile_animations,
+    TileAnimationFrame, TileAnimationSequence, TileSetAsset, TileSetMaps, validate_tile_animations,
 };
 use nara_core::AssetId;
 use serde::{Deserialize, de};
@@ -34,11 +36,49 @@ pub struct TiledTilesetDef {
     pub image: Option<String>,
     pub grid: TilesetGrid,
     pub animations: Vec<TileAnimationSequence>,
+    pub properties: TiledProperties,
 }
 
 impl TiledTilesetDef {
+    /// Extracts optional `normal_map`, `specular_roughness_map`, and `mask_map` relative paths
+    /// authored as `file` or `string` custom properties on the Tiled tileset.
+    pub fn companion_map_paths(&self) -> Result<TilesetCompanionMapPaths, Import2dError> {
+        let read = |key: &str| -> Result<Option<String>, Import2dError> {
+            let Some(value) = self.properties.get(key) else {
+                return Ok(None);
+            };
+            let path = match value {
+                TiledPropertyValue::File(path) | TiledPropertyValue::String(path) => path,
+                _ => {
+                    return Err(Invalid(
+                        "Tiled tileset companion map property must be a file or string",
+                    ));
+                }
+            };
+            if path.trim().is_empty() {
+                return Err(Invalid(
+                    "Tiled tileset companion map path must be non-empty",
+                ));
+            }
+            Ok(Some(path.clone()))
+        };
+        Ok(TilesetCompanionMapPaths {
+            normal_map: read("normal_map")?,
+            specular_roughness_map: read("specular_roughness_map")?,
+            mask_map: read("mask_map")?,
+        })
+    }
+
     pub fn to_tileset_asset(&self, image_id: AssetId) -> Result<TileSetAsset, Import2dError> {
-        let mut asset = self.grid.asset(image_id)?;
+        self.to_tileset_asset_with_maps(image_id, TileSetMaps::default())
+    }
+
+    pub fn to_tileset_asset_with_maps(
+        &self,
+        image_id: AssetId,
+        maps: TileSetMaps,
+    ) -> Result<TileSetAsset, Import2dError> {
+        let mut asset = self.grid.asset_with_maps(image_id, maps)?;
         asset.animations.clone_from(&self.animations);
         Ok(asset)
     }
@@ -249,6 +289,8 @@ struct Tileset {
     spacing: u32,
     #[serde(default)]
     tiles: Vec<TileMetadata>,
+    #[serde(default, deserialize_with = "properties")]
+    properties: TiledProperties,
 }
 
 #[derive(Deserialize)]
@@ -495,6 +537,7 @@ pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError
             name: t.name,
             image: t.image,
             grid,
+            properties: t.properties,
         });
     }
     let mut ctx = TiledParseCtx {

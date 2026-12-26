@@ -50,14 +50,14 @@ const FORMATS: &[Format] = &[
     Format {
         id: TILED_IMPORTER,
         extensions: TILED_EXTENSIONS,
-        version: Cow::Borrowed("nara.tiled.ntls-nscn.v1"),
+        version: Cow::Borrowed("nara.tiled.ntls-nscn.v2"),
         parse: |bytes| import_tiled_json(bytes).map(Source::Tiled),
     },
     #[cfg(feature = "2d")]
     Format {
         id: LDTK_IMPORTER,
         extensions: LDTK_EXTENSIONS,
-        version: Cow::Borrowed("nara.ldtk.ntls-nscn.v1"),
+        version: Cow::Borrowed("nara.ldtk.ntls-nscn.v2"),
         parse: |bytes| import_ldtk_json(bytes).map(Source::Ldtk),
     },
 ];
@@ -107,6 +107,50 @@ impl Format {
             .map_err(ImportError::adapter)?
             .image_path(entry)
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn companion_paths(
+        self,
+        bytes: &[u8],
+        entry: &str,
+        #[cfg(feature = "2d")] meta: Option<&nara_asset::AssetMeta>,
+        #[cfg(not(feature = "2d"))] _meta: Option<&nara_asset::AssetMeta>,
+    ) -> Result<Vec<AssetSourcePath>, ImportError> {
+        let source = (self.parse)(bytes).map_err(ImportError::adapter)?;
+        let mut paths = vec![source.image_path(entry)?];
+        #[cfg(feature = "2d")]
+        {
+            let config = meta
+                .map(MapImportSemanticConfig::from_meta)
+                .transpose()?
+                .unwrap_or_default();
+            let extra = match &source {
+                Source::Aseprite(_, _) => super::TilesetCompanionMapPaths::default(),
+                Source::Tiled(map) => map
+                    .atlas()
+                    .map_err(ImportError::adapter)?
+                    .0
+                    .companion_map_paths()
+                    .map_err(ImportError::adapter)?
+                    .with_overrides(&config.maps),
+                Source::Ldtk(project) => project
+                    .atlas()
+                    .map_err(ImportError::adapter)?
+                    .0
+                    .companion_map_paths()
+                    .map_err(ImportError::adapter)?
+                    .with_overrides(&config.maps),
+            };
+            for rel in extra.iter() {
+                let resolved =
+                    super::resolve_image_path(entry, rel).map_err(ImportError::adapter)?;
+                if !paths.contains(&resolved) {
+                    paths.push(resolved);
+                }
+            }
+        }
+        Ok(paths)
+    }
 }
 
 impl AssetImporter for Format {
@@ -146,16 +190,39 @@ impl AssetImporter for Format {
         }
         let id = ctx.source_id();
         let image = meta.id();
+        #[cfg(feature = "2d")]
+        let resolve_companion = |rel: &str| -> Result<AssetId, ImportError> {
+            let map_path =
+                super::resolve_image_path(io.entry_path(), rel).map_err(ImportError::adapter)?;
+            // Fingerprint every companion image and its sidecar into NIC1.
+            let map_meta = io
+                .resolve_path_with_meta(map_path.as_str())
+                .map_err(|source| ImportError::ResolveDependency {
+                    path: map_path.to_string(),
+                    source,
+                })?;
+            if map_meta.importer() != IMAGE_IMPORTER {
+                return Err(ImportError::adapter(format!(
+                    "expected image at '{map_path}', found {}",
+                    map_meta.importer()
+                )));
+            }
+            Ok(map_meta.id())
+        };
         match source {
             Source::Aseprite(sheet, _) => animation(id, image, sheet),
             #[cfg(feature = "2d")]
             Source::Tiled(map) => {
                 let config = MapImportSemanticConfig::from_meta(ctx.meta())?;
+                let map_paths = map.tilesets[0]
+                    .companion_map_paths()
+                    .map_err(ImportError::adapter)?
+                    .with_overrides(&config.maps);
+                let maps = map_paths.resolve_maps(resolve_companion)?;
                 map_bundle(
                     id,
-                    image,
                     map.tilesets[0]
-                        .to_tileset_asset(image)
+                        .to_tileset_asset_with_maps(image, maps)
                         .map_err(ImportError::adapter)?,
                     tile_scene::lower_tiled_scene(id, &map, &config)?.scene,
                 )
@@ -163,11 +230,15 @@ impl AssetImporter for Format {
             #[cfg(feature = "2d")]
             Source::Ldtk(project) => {
                 let config = MapImportSemanticConfig::from_meta(ctx.meta())?;
+                let map_paths = project.tilesets[0]
+                    .companion_map_paths()
+                    .map_err(ImportError::adapter)?
+                    .with_overrides(&config.maps);
+                let maps = map_paths.resolve_maps(resolve_companion)?;
                 map_bundle(
                     id,
-                    image,
                     project.tilesets[0]
-                        .to_tileset_asset(image)
+                        .to_tileset_asset_with_maps(image, maps)
                         .map_err(ImportError::adapter)?,
                     tile_scene::lower_ldtk_scene(id, &project, &config)?.scene,
                 )
@@ -179,17 +250,21 @@ impl AssetImporter for Format {
 #[cfg(feature = "2d")]
 fn map_bundle(
     id: AssetId,
-    image: AssetId,
     set: nara_asset::tilemap::TileSetAsset,
     scene: nara_scene::cook::CookedSceneOutput,
 ) -> Result<ImportedBundle, ImportError> {
     let bytes = set.encode_cooked().map_err(ImportError::adapter)?;
+    let dependencies = set
+        .image_dependencies()
+        .into_iter()
+        .map(AssetProductRef::primary)
+        .collect();
     ImportedBundle::new(
         ImportedProduct::new(
             AssetProductRef::primary(id),
             NpakEntryKind::TileSet,
             bytes,
-            vec![AssetProductRef::primary(image)],
+            dependencies,
         ),
         vec![ImportedProduct::new(
             AssetProductRef::named(id, "tilemap").ok_or(ImportError::EmptyProductName)?,

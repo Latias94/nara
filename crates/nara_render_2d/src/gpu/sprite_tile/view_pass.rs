@@ -231,7 +231,7 @@ impl RenderViewPass for SpriteTilePass {
                 msaa_supported,
             );
         }
-        let has_surfaces = !self.sprites.surfaces.is_empty();
+        let has_surfaces = self.sprites.has_any_surfaces();
         let mut owner_offset = 0;
         for (index, batch) in self.sprites.as_slice().iter().enumerate() {
             let owner_range = owner_offset..owner_offset + batch.instances.len();
@@ -263,8 +263,7 @@ impl RenderViewPass for SpriteTilePass {
                         .is_some_and(|owners| {
                             owners.iter().any(|owner| {
                                 self.sprites
-                                    .surfaces
-                                    .get(owner)
+                                    .surface_for(*owner, batch.kind)
                                     .is_some_and(|surface| surface.authored)
                             })
                         });

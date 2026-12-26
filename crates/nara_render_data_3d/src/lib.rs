@@ -16,6 +16,7 @@ macro_rules! render_setters {
     )+};
 }
 
+pub mod assembly;
 pub mod atmosphere3d;
 mod auto_exposure3d;
 #[cfg(feature = "runtime")]
@@ -64,6 +65,10 @@ mod volumetric_fog3d;
 pub mod world3d;
 mod world_ui;
 
+pub use assembly::{
+    MeshAssemblyPartSpec, MeshAssemblySpawnError, MeshAssemblyTrySpawnError, SpawnedAssemblyPart3d,
+    SpawnedMeshAssembly3d, spawn_mesh_assembly, try_spawn_mesh_assembly,
+};
 pub use atmosphere3d::{
     AtmosphericSky3d, CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, DayNightClock,
     DayNightCycle3d, DayNightSample, HeroCloudVolume3d,

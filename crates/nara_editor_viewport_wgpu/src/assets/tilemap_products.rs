@@ -10,7 +10,8 @@ use nara_asset::{
     tilemap::{MAX_TILESET_SOURCE_BYTES, TileSetAsset},
 };
 use nara_cook::import_2d::{
-    MAX_SOURCE_BYTES, import_ldtk_json, import_tiled_json, resolve_image_path,
+    MAX_SOURCE_BYTES, MapImportSemanticConfig, import_ldtk_json, import_tiled_json,
+    resolve_image_path,
 };
 use nara_core::{AssetId, vfs::DirAssetSource};
 
@@ -61,12 +62,36 @@ pub(super) fn load_tileset_product(
         TILED_IMPORTER => {
             let map = import_tiled_json(&bytes).map_err(invalid)?;
             let (set, image) = map.atlas().map_err(invalid)?;
-            set.to_tileset_asset(resolve(image)?).map_err(invalid)
+            let config = record
+                .meta()
+                .map(MapImportSemanticConfig::from_meta)
+                .transpose()
+                .map_err(|error| PreviewError::Tilemap(format!("{path}: {error}")))?
+                .unwrap_or_default();
+            let map_paths = set
+                .companion_map_paths()
+                .map_err(invalid)?
+                .with_overrides(&config.maps);
+            let maps = map_paths.resolve_maps(&resolve)?;
+            set.to_tileset_asset_with_maps(resolve(image)?, maps)
+                .map_err(invalid)
         }
         LDTK_IMPORTER => {
             let project = import_ldtk_json(&bytes).map_err(invalid)?;
             let (set, image) = project.atlas().map_err(invalid)?;
-            set.to_tileset_asset(resolve(image)?).map_err(invalid)
+            let config = record
+                .meta()
+                .map(MapImportSemanticConfig::from_meta)
+                .transpose()
+                .map_err(|error| PreviewError::Tilemap(format!("{path}: {error}")))?
+                .unwrap_or_default();
+            let map_paths = set
+                .companion_map_paths()
+                .map_err(invalid)?
+                .with_overrides(&config.maps);
+            let maps = map_paths.resolve_maps(&resolve)?;
+            set.to_tileset_asset_with_maps(resolve(image)?, maps)
+                .map_err(invalid)
         }
         _ => Err(PreviewError::Tilemap(format!(
             "{path}: unsupported TileSet importer '{importer}' for 2D preview"

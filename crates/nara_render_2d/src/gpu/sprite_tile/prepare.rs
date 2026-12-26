@@ -387,7 +387,7 @@ impl SpriteTilePass {
                         let (owner, _) = self
                             .sprites
                             .lighting_identity(draw.position.0, draw.position.1);
-                        owner.and_then(|owner| self.sprites.surfaces.get(&owner))
+                        owner.and_then(|owner| self.sprites.surface_for(owner, batch.kind))
                     })
                     .unwrap_or(&default_surface);
                 let mut sprite = native.prepare_draw(

@@ -15,6 +15,25 @@ pub struct GridMaterialSlot {
     pub material: Option<AssetProductRef>,
     pub cast_shadow: bool,
 }
+impl GridMaterialSlot {
+    /// Deterministic assembly slot name that keeps `(material, cast_shadow)` pairs distinct.
+    #[must_use]
+    pub fn assembly_slot_name(self) -> String {
+        let shadow = if self.cast_shadow { "cast" } else { "nocast" };
+        match self.material {
+            Some(product) => format!("material:{product}:shadow={shadow}"),
+            None => format!("default:shadow={shadow}"),
+        }
+    }
+
+    /// Builds an [`nara_geometry_gen::AssemblySlotDesc`] preserving this slot's shadow policy.
+    #[must_use]
+    pub fn assembly_slot_desc(self) -> nara_geometry_gen::AssemblySlotDesc {
+        nara_geometry_gen::AssemblySlotDesc::new(self.assembly_slot_name())
+            .with_cast_shadows(self.cast_shadow)
+            .with_receive_shadows(true)
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct GridChunkMesh3d {
     pub mesh: MeshAsset,
@@ -30,6 +49,31 @@ impl GridChunkMesh3d {
             },
             self.slots,
         )
+    }
+
+    /// Converts this baked chunk mesh into a compacted [`nara_geometry_gen::BuiltAssembly3d`],
+    /// preserving distinct slots for every `(material, cast_shadow)` pair.
+    ///
+    /// Returns `None` when the chunk has no drawn triangles or slots.
+    #[must_use]
+    pub fn into_assembly(&self) -> Option<nara_geometry_gen::BuiltAssembly3d> {
+        if self.slots.is_empty() || self.mesh.indices().is_empty() {
+            return None;
+        }
+        let mut assembly = nara_geometry_gen::MeshAssembly3d::new();
+        let mut slot_ids = Vec::with_capacity(self.slots.len());
+        for &slot in &self.slots {
+            let id = assembly.ensure_slot(slot.assembly_slot_desc()).ok()?;
+            slot_ids.push(id);
+        }
+        assembly
+            .add_mesh_by_submesh(&self.mesh, nara_core::Affine3A::IDENTITY, |submesh| {
+                slot_ids.get(submesh).copied().ok_or(
+                    nara_geometry_gen::GeometryGenError::UnknownSlot(submesh as u32),
+                )
+            })
+            .ok()?;
+        assembly.build_parts().ok()
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +97,14 @@ pub struct GridChunkBakeOutput {
     pub mesh: Option<GridChunkMesh3d>,
     pub collision: Option<GridChunkCollision3d>,
     pub nav: GridChunkNavGeometry3d,
+}
+impl GridChunkBakeOutput {
+    /// Builds a compacted [`nara_geometry_gen::BuiltAssembly3d`] from the baked render mesh,
+    /// returning `None` for empty or fully occluded chunks while leaving collision and nav intact.
+    #[must_use]
+    pub fn assembly(&self) -> Option<nara_geometry_gen::BuiltAssembly3d> {
+        self.mesh.as_ref().and_then(GridChunkMesh3d::into_assembly)
+    }
 }
 
 pub fn bake_all_chunks(map: &GridMap3d) -> Result<Vec<GridChunkBakeOutput>, GridMap3dError> {

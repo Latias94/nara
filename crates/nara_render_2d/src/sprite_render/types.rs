@@ -177,6 +177,7 @@ impl ExtractedSprites {
 pub(super) struct SpriteSnapshot {
     sprites: Vec<ExtractedSprite>,
     pub(super) surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
+    pub(super) tilemap_surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
     needs_texture_checks: bool,
     tilemaps: Vec<ExtractedTilemap>,
     tile_cells: usize,
@@ -189,6 +190,7 @@ impl PartialEq for SpriteSnapshot {
     fn eq(&self, other: &Self) -> bool {
         self.sprites == other.sprites
             && self.surfaces == other.surfaces
+            && self.tilemap_surfaces == other.tilemap_surfaces
             && self.tilemaps == other.tilemaps
             && self.images == other.images
             && self.products == other.products
@@ -218,6 +220,11 @@ impl SpriteSnapshot {
             surfaces.clear();
         } else if !self.surfaces.is_empty() {
             self.surfaces = Arc::default();
+        }
+        if let Some(tilemap_surfaces) = Arc::get_mut(&mut self.tilemap_surfaces) {
+            tilemap_surfaces.clear();
+        } else if !self.tilemap_surfaces.is_empty() {
+            self.tilemap_surfaces = Arc::default();
         }
         self.tilemaps.clear();
         self.tile_cells = 0;
@@ -550,6 +557,7 @@ impl SpriteMaterialKey {
 pub struct QueuedSpriteItems {
     items: Vec<QueuedSpriteItem>,
     pub(super) surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
+    pub(super) tilemap_surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
     #[cfg(feature = "wgpu")]
     pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
     #[cfg(feature = "wgpu")]
@@ -733,6 +741,7 @@ impl SpriteBatch {
 pub struct SpriteBatches {
     pub(super) batches: Arc<Vec<SpriteBatch>>,
     pub(crate) surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
+    pub(crate) tilemap_surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
     #[cfg(feature = "wgpu")]
     pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
     #[cfg(feature = "wgpu")]
@@ -753,10 +762,32 @@ impl SpriteBatches {
         Self::default()
     }
 
+    #[cfg(feature = "wgpu")]
+    #[must_use]
+    pub(crate) fn has_any_surfaces(&self) -> bool {
+        !self.surfaces.is_empty() || !self.tilemap_surfaces.is_empty()
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[must_use]
+    pub(crate) fn surface_for(
+        &self,
+        owner: Entity,
+        kind: SpriteBatchKind,
+    ) -> Option<&super::surface::CapturedSurface2d> {
+        if kind == SpriteBatchKind::Tilemap
+            && let Some(surface) = self.tilemap_surfaces.get(&owner)
+        {
+            return Some(surface);
+        }
+        self.surfaces.get(&owner)
+    }
+
     #[cfg(all(test, feature = "wgpu"))]
     pub(crate) fn replace(&mut self, batches: Vec<SpriteBatch>) {
         self.batches = batches.into();
         self.surfaces = Arc::default();
+        self.tilemap_surfaces = Arc::default();
         #[cfg(feature = "wgpu")]
         {
             self.views = None;

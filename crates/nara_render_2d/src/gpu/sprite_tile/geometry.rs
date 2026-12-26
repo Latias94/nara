@@ -252,14 +252,15 @@ impl ReceiverQuery {
         unlit: bool,
     ) -> (LightingDraw2d, &'a CapturedSurface2d) {
         let (owner, z) = sprites.lighting_identity(position.0, position.1);
+        let kind = sprites.as_slice()[position.0].kind;
         let surface = owner
-            .and_then(|owner| sprites.surfaces.get(&owner))
+            .and_then(|owner| sprites.surface_for(owner, kind))
             .unwrap_or(default);
         (self.record(surface, owner, z, unlit), surface)
     }
 
     fn needs_splits(&self, sprites: &SpriteBatches, unlit: bool) -> bool {
-        !sprites.surfaces.is_empty()
+        sprites.has_any_surfaces()
             || (!unlit && (self.painter_z || !self.exclusion_owners.is_empty()))
     }
 }

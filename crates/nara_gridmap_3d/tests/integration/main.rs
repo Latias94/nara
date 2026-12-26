@@ -456,4 +456,93 @@ fn non_occluding_solids_keep_shared_faces_and_enclosed_chunks_have_no_mesh() {
     assert!(
         enclosed.mesh.is_none() && enclosed.collision.is_none() && enclosed.nav.indices.is_empty()
     );
+    assert!(enclosed.assembly().is_none());
+}
+
+#[test]
+fn grid_chunk_into_assembly_preserves_material_shadow_slots_and_keeps_collision_nav_intact() {
+    let shared_material = nara_asset::AssetProductRef::primary(
+        "0193f100-9999-7000-8000-000000000077".parse().unwrap(),
+    );
+    let mut map = grid(4);
+
+    let mut caster = GridPaletteEntry::new(10, "stone_cast", Solid);
+    caster.material = Some(shared_material);
+    caster.cast_shadow = true;
+    caster.solid_collider = true;
+    caster.walkable_nav = true;
+    map.insert_palette_entry(caster).unwrap();
+
+    let mut non_caster = GridPaletteEntry::new(11, "stone_nocast", Solid);
+    non_caster.material = Some(shared_material);
+    non_caster.cast_shadow = false;
+    non_caster.solid_collider = true;
+    non_caster.walkable_nav = true;
+    map.insert_palette_entry(non_caster).unwrap();
+
+    let mut default_nocast = GridPaletteEntry::new(12, "default_nocast", Solid);
+    default_nocast.material = None;
+    default_nocast.cast_shadow = false;
+    map.insert_palette_entry(default_nocast).unwrap();
+
+    let mut patch = GridMap3dPatch::new();
+    patch
+        .set_cell(&map, P::new(0, 0, 0), V::new(10))
+        .set_cell(&map, P::new(2, 0, 0), V::new(11))
+        .set_cell(&map, P::new(0, 0, 2), V::new(12));
+    patch.apply(&mut map).unwrap();
+
+    let baked = bake_chunk(&map, C::default()).unwrap();
+    let expected_collision = baked.collision.clone();
+    let expected_nav = baked.nav.clone();
+    assert!(expected_collision.is_some());
+    assert!(!expected_nav.indices.is_empty());
+
+    let chunk_mesh = baked.mesh.as_ref().expect("non-empty chunk mesh");
+    assert_eq!(chunk_mesh.slots.len(), 3);
+
+    let assembly = chunk_mesh
+        .into_assembly()
+        .expect("non-empty chunk converts to assembly");
+    assert_eq!(baked.assembly(), Some(assembly.clone()));
+    assert_eq!(assembly.parts().len(), 3);
+
+    // Same material with different cast_shadow policy MUST remain two distinct slots!
+    let cast_slot = GridMaterialSlot {
+        material: Some(shared_material),
+        cast_shadow: true,
+    };
+    let nocast_slot = GridMaterialSlot {
+        material: Some(shared_material),
+        cast_shadow: false,
+    };
+    let cast_part = assembly
+        .part_by_name(&cast_slot.assembly_slot_name())
+        .expect("cast shadow part");
+    let nocast_part = assembly
+        .part_by_name(&nocast_slot.assembly_slot_name())
+        .expect("non-cast shadow part");
+    assert_ne!(cast_part.slot_id, nocast_part.slot_id);
+    assert!(cast_part.slot.cast_shadows);
+    assert!(!nocast_part.slot.cast_shadows);
+    assert!(cast_part.slot.receive_shadows);
+    assert!(nocast_part.slot.receive_shadows);
+
+    // Total triangle indices and union bounds match the baked chunk mesh.
+    let part_indices: usize = assembly
+        .parts()
+        .iter()
+        .map(|part| part.mesh.indices().len())
+        .sum();
+    assert_eq!(part_indices, chunk_mesh.mesh.indices().len());
+    assert_eq!(assembly.bounds(), Some(chunk_mesh.mesh.bounds()));
+
+    // Collision and nav outputs remain completely intact.
+    assert_eq!(baked.collision, expected_collision);
+    assert_eq!(baked.nav, expected_nav);
+
+    // Empty chunk yields None.
+    let empty = bake_chunk(&map, C::new(5, 5, 5)).unwrap();
+    assert!(empty.mesh.is_none());
+    assert!(empty.assembly().is_none());
 }

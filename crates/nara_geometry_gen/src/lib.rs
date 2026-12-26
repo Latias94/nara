@@ -30,6 +30,18 @@ pub enum GeometryGenError {
     Allocation(#[from] TryReserveError),
     #[error("invalid geometry parameter: {0}")]
     InvalidParameter(&'static str),
+    #[error(
+        "assembly slot name '{0}' is already registered or conflicts with existing slot settings"
+    )]
+    DuplicateSlotName(String),
+    #[error("assembly slot {0} is not registered")]
+    UnknownSlot(u32),
+    #[error("assembly socket name '{0}' is already registered")]
+    DuplicateSocketName(String),
+    #[error("mesh assembly contains no geometry")]
+    EmptyAssembly,
+    #[error("GLB export failed: {0}")]
+    GlbExport(#[from] nara_asset_formats::model::GlbExportError),
     #[error("mesh construction failed: {0}")]
     Mesh(#[from] nara_asset_formats::model::MeshAssetError),
     #[cfg(feature = "mesh2d")]
@@ -37,6 +49,7 @@ pub enum GeometryGenError {
     Mesh2d(#[from] nara_render_data::mesh2d::Mesh2dError),
 }
 
+pub mod assembly;
 pub mod builder;
 pub mod ops;
 pub mod primitives;
@@ -47,6 +60,10 @@ mod stock;
 mod surfaces;
 pub mod sweep;
 
+pub use assembly::{
+    AssemblySlotDesc, AssemblySlotId, AssemblySocket3d, BuiltAssembly3d, BuiltAssemblyPart,
+    MeshAssembly3d, export_assembly_to_glb, export_assembly_to_glb_default,
+};
 pub use builder::{
     BuiltMesh3d, EllipsoidNormalProxy3d, MAX_INDICES, MAX_VERTICES, MeshBuilder3d,
     NormalWeighting3d, Vertex3d, beveled_box, double_sided_card, ellipsoid,

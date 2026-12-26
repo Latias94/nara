@@ -427,3 +427,352 @@ fn orientation_plane_hydrates_all_boundary_cells_and_can_be_removed() {
             .all(|(_, cell)| !cell.flip_x && !cell.flip_y && cell.rotation == TileRotation::None)
     );
 }
+
+#[test]
+fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_and_cleanup() {
+    use nara_asset::{AssetEvents, AssetProductRef, AssetServer, AssetStates, Assets};
+
+    let tileset_v1_id: AssetId = "0193f100-7777-7000-8000-000000000001".parse().unwrap();
+    let tileset_v2_id: AssetId = "0193f100-7777-7000-8000-000000000002".parse().unwrap();
+    let albedo_id: AssetId = "0193f100-7777-7000-8000-000000000010".parse().unwrap();
+    let normal_v1_id: AssetId = "0193f100-7777-7000-8000-000000000011".parse().unwrap();
+    let spec_v1_id: AssetId = "0193f100-7777-7000-8000-000000000012".parse().unwrap();
+    let mask_v1_id: AssetId = "0193f100-7777-7000-8000-000000000013".parse().unwrap();
+    let normal_v2_id: AssetId = "0193f100-7777-7000-8000-000000000014".parse().unwrap();
+    let missing_map_id: AssetId = "0193f100-7777-7000-8000-000000000015".parse().unwrap();
+
+    let solid_image = |rgba: [u8; 4]| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            rgba.to_vec(),
+        )
+        .unwrap()
+    };
+
+    let tileset_v1 = TileSetAsset {
+        animations: Vec::new(),
+        image: albedo_id,
+        maps: TileSetMaps {
+            normal_map: Some(normal_v1_id),
+            specular_roughness_map: Some(spec_v1_id),
+            mask_map: Some(mask_v1_id),
+        },
+        layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
+        sampler: SamplerDescriptor::NEAREST_CLAMP,
+        tiles: vec![TileDefinition::default()],
+        terrains: Vec::new(),
+        rules: Vec::new(),
+    };
+    let tileset_v2 = TileSetAsset {
+        maps: TileSetMaps {
+            normal_map: Some(normal_v2_id),
+            specular_roughness_map: None,
+            mask_map: Some(mask_v1_id),
+        },
+        ..tileset_v1.clone()
+    };
+
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(
+            &asset_id_path(tileset_v1_id),
+            tileset_v1.encode_cooked().unwrap(),
+        )
+        .unwrap();
+    files
+        .insert(
+            &asset_id_path(tileset_v2_id),
+            tileset_v2.encode_cooked().unwrap(),
+        )
+        .unwrap();
+    files
+        .insert(
+            &asset_id_path(albedo_id),
+            solid_image([255, 255, 255, 255]).encode_cooked().unwrap(),
+        )
+        .unwrap();
+    files
+        .insert(
+            &asset_id_path(normal_v1_id),
+            solid_image([128, 128, 255, 255]).encode_cooked().unwrap(),
+        )
+        .unwrap();
+    files
+        .insert(
+            &asset_id_path(spec_v1_id),
+            solid_image([200, 150, 100, 128]).encode_cooked().unwrap(),
+        )
+        .unwrap();
+    files
+        .insert(
+            &asset_id_path(mask_v1_id),
+            solid_image([255, 255, 255, 255]).encode_cooked().unwrap(),
+        )
+        .unwrap();
+    files
+        .insert(
+            &asset_id_path(normal_v2_id),
+            solid_image([220, 128, 200, 255]).encode_cooked().unwrap(),
+        )
+        .unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        AssetPlugin,
+        ImagePlugin,
+        ScenePlugin,
+        TilemapSourceHydrationPlugin,
+    ))
+    .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Cooked,
+        files,
+    ))
+    .unwrap();
+
+    // Load only the tileset + albedo + 2 of 3 companion maps; reserve mask_v1_id WITHOUT publishing it.
+    let world = app.world_mut().unwrap();
+    let ts1_handle = load_asset_sync::<TileSetAsset>(world, tileset_v1_id).unwrap();
+    let _albedo_h = load_asset_sync::<ImageAsset>(world, albedo_id).unwrap();
+    let normal_v1_h = load_asset_sync::<ImageAsset>(world, normal_v1_id).unwrap();
+    let spec_v1_h = load_asset_sync::<ImageAsset>(world, spec_v1_id).unwrap();
+    let mask_v1_reserved = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(AssetProductRef::primary(mask_v1_id))
+        .unwrap();
+
+    let entity = world
+        .spawn(TilemapSource {
+            tileset: tileset_v1_id,
+            tile_size: Vec2::ONE,
+            width: 1,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+            layer: 0,
+            cells: vec![1].into(),
+        })
+        .id();
+
+    // Tick 1: tileset_v1 is ready, but mask_v1 is only reserved (NOT resident yet!).
+    // Hydration MUST initiate independent requests for all 4 images and MUST NOT publish an
+    // incomplete visual tileset!
+    app.update_with_delta(Duration::ZERO).unwrap();
+    {
+        let world = app.world();
+        assert!(
+            world.get::<Tilemap>(entity).is_none(),
+            "must not publish tilemap while companion mask_map is only reserved and not resident"
+        );
+        let tracked = world
+            .get::<HydratedTilemap>(entity)
+            .expect("candidate tracked on first tick");
+        let cand = tracked.candidate.as_ref().expect("candidate initialized");
+        assert!(cand.albedo.handle.is_some());
+        assert!(cand.normal_map.as_ref().unwrap().handle.is_some());
+        assert!(
+            cand.specular_roughness_map
+                .as_ref()
+                .unwrap()
+                .handle
+                .is_some()
+        );
+        assert_eq!(
+            cand.mask_map.as_ref().unwrap().handle,
+            Some(mask_v1_reserved)
+        );
+    }
+
+    // Pump ticks until async loader commits mask_v1 and hydration publishes the complete visual tileset.
+    for _ in 0..20 {
+        if app.world().get::<Tilemap>(entity).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    let world = app.world();
+    let map = world.get::<Tilemap>(entity).expect("hydrated tilemap");
+    let visual = map.authored_tileset().expect("published visual tileset");
+    assert_eq!(visual.normal_map(), Some(normal_v1_h));
+    assert_eq!(visual.specular_roughness_map(), Some(spec_v1_h));
+    assert_eq!(visual.mask_map(), Some(mask_v1_reserved));
+    assert_eq!(visual.maps(), tileset_v1.maps);
+
+    let leases = world.resource::<AssetServer>().leases();
+    for id in [
+        tileset_v1_id,
+        albedo_id,
+        normal_v1_id,
+        spec_v1_id,
+        mask_v1_id,
+    ] {
+        assert!(
+            leases.lease_count(AssetProductRef::primary(id)) >= 1,
+            "published asset {id} must be leased"
+        );
+    }
+
+    // Now switch tileset_v1 in-place to reference a missing companion map:
+    // candidate fails to become resident -> MUST retain the last complete published visual tileset + leases!
+    let mut broken = tileset_v1.clone();
+    broken.maps.normal_map = Some(missing_map_id);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<TileSetAsset>>()
+        .insert(ts1_handle, broken);
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(5));
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    let map = app.world().get::<Tilemap>(entity).unwrap();
+    let visual = map.authored_tileset().unwrap();
+    assert_eq!(visual.normal_map(), Some(normal_v1_h));
+    assert_eq!(visual.specular_roughness_map(), Some(spec_v1_h));
+    assert_eq!(visual.mask_map(), Some(mask_v1_reserved));
+    assert!(
+        app.world()
+            .resource::<AssetServer>()
+            .leases()
+            .lease_count(AssetProductRef::primary(normal_v1_id))
+            >= 1
+    );
+
+    // Same-UUID revision update on normal_v1_h (after restoring tileset_v1): propagates cleanly!
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<TileSetAsset>>()
+        .insert(ts1_handle, tileset_v1.clone());
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let prev_normal_rev = app
+        .world()
+        .get::<HydratedTilemap>(entity)
+        .unwrap()
+        .published
+        .as_ref()
+        .unwrap()
+        .images
+        .normal_map
+        .unwrap()
+        .revision;
+    {
+        let world = app.world_mut().unwrap();
+        let updated_normal = solid_image([200, 128, 220, 255]);
+        world.resource_scope(|world, mut images: nara_ecs::Mut<Assets<ImageAsset>>| {
+            world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
+                images
+                    .commit_loaded(
+                        normal_v1_h,
+                        updated_normal,
+                        &mut states,
+                        &mut world.resource_mut::<AssetEvents>(),
+                    )
+                    .unwrap();
+            });
+        });
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let next_normal_rev = app
+        .world()
+        .get::<HydratedTilemap>(entity)
+        .unwrap()
+        .published
+        .as_ref()
+        .unwrap()
+        .images
+        .normal_map
+        .unwrap()
+        .revision;
+    assert_ne!(prev_normal_rev, next_normal_rev);
+
+    // Switch to tileset_v2: atomically swaps visual tileset and leases once tileset_v2 + normal_v2 are resident!
+    // normal_v1 & spec_v1 leases drop to 0, while normal_v2 & shared mask_v1 & albedo stay leased.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<TilemapSource>(entity)
+        .unwrap()
+        .tileset = tileset_v2_id;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<Tilemap>(entity)
+            .unwrap()
+            .authored_tileset()
+            .unwrap()
+            .maps(),
+        tileset_v1.maps
+    );
+    for _ in 0..20 {
+        if app
+            .world()
+            .get::<Tilemap>(entity)
+            .and_then(|m| m.authored_tileset())
+            .is_some_and(|v| v.maps() == tileset_v2.maps)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    let world = app.world();
+    let visual = world
+        .get::<Tilemap>(entity)
+        .unwrap()
+        .authored_tileset()
+        .unwrap();
+    assert_eq!(visual.maps(), tileset_v2.maps);
+    assert!(visual.normal_map().is_some());
+    assert!(visual.specular_roughness_map().is_none());
+    assert_eq!(visual.mask_map(), Some(mask_v1_reserved));
+
+    let leases = world.resource::<AssetServer>().leases();
+    assert_eq!(
+        leases.lease_count(AssetProductRef::primary(tileset_v1_id)),
+        0
+    );
+    assert_eq!(
+        leases.lease_count(AssetProductRef::primary(normal_v1_id)),
+        0
+    );
+    assert_eq!(leases.lease_count(AssetProductRef::primary(spec_v1_id)), 0);
+    assert!(leases.lease_count(AssetProductRef::primary(tileset_v2_id)) >= 1);
+    assert!(leases.lease_count(AssetProductRef::primary(albedo_id)) >= 1);
+    assert!(leases.lease_count(AssetProductRef::primary(normal_v2_id)) >= 1);
+    assert!(leases.lease_count(AssetProductRef::primary(mask_v1_id)) >= 1);
+
+    // Late-arriving stale command guard: queue hydration for tileset_v2, then mutate source
+    // to tileset_v1 before applying deferred commands -> stale command must NOT overwrite!
+    {
+        let world = app.world_mut().unwrap();
+        let mut hydrate = IntoSystem::into_system(hydrate_tilemaps);
+        hydrate.initialize(world);
+        world.get_mut::<TilemapSource>(entity).unwrap().layer = 7;
+        hydrate.run_without_applying_deferred((), world).unwrap();
+        // Mutate source before deferred apply_hydration runs.
+        world.get_mut::<TilemapSource>(entity).unwrap().layer = 9;
+        hydrate.apply_deferred(world);
+        // Layer 7 stale command was rejected cleanly (map still at old layer 0 until next tick).
+        assert_eq!(
+            world.get::<Tilemap>(entity).unwrap().layer,
+            TileLayer::new(0)
+        );
+    }
+
+    // Removing TilemapSource removes HydratedTilemap and releases ALL leases cleanly.
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<TilemapSource>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let leases = app.world().resource::<AssetServer>().leases();
+    for id in [tileset_v2_id, albedo_id, normal_v2_id, mask_v1_id] {
+        assert_eq!(
+            leases.lease_count(AssetProductRef::primary(id)),
+            0,
+            "removed tilemap must release lease on {id}"
+        );
+    }
+}

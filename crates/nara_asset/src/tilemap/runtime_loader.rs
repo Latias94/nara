@@ -1,9 +1,11 @@
-use crate::{AssetError, AssetLoadContext, AssetLoader, NpakEntryKind, RuntimeAssetMode};
+use crate::{
+    AssetError, AssetLoadContext, AssetLoader, AssetProductRef, NpakEntryKind, RuntimeAssetMode,
+};
 
 use super::{TileSetAsset, TileSetAssetError};
 
-/// Loads tile set metadata and checks the referenced image's kind when indexed by the source.
-/// Consumers can request the image independently with its own typed loader.
+/// Loads tile set metadata and declares typed image dependencies for the albedo atlas and
+/// every configured companion surface map. Consumers still load image payloads independently.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TileSetLoader;
 
@@ -31,7 +33,9 @@ impl AssetLoader for TileSetLoader {
             #[cfg(not(feature = "authoring"))]
             RuntimeAssetMode::Source => return Err(TileSetLoaderError::SourceDisabled),
         };
-        context.validate_dependency_kind(asset.image, NpakEntryKind::Image)?;
+        for image_id in asset.image_dependencies() {
+            context.depend_on_product(AssetProductRef::primary(image_id), NpakEntryKind::Image)?;
+        }
         Ok(asset)
     }
 }

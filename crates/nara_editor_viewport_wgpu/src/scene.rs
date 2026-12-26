@@ -32,7 +32,10 @@ use nara_render_2d::{
     material::{AlphaMode, BlendMode, ShaderMaterial2d},
     sprite::{NineSlice, PainterOrder, Sprite, SpriteScaleMode, painter_hierarchy_root},
     sprite_render::{SpriteRenderPlugin, SpriteRenderStats},
-    tilemap::{TileCell, TileCoord, TileDefinition, TileIndex, TileLayer, TileSet, Tilemap},
+    tilemap::{
+        TileCell, TileCoord, TileDefinition, TileIndex, TileLayer, TileSet, TileSetMapHandles,
+        Tilemap,
+    },
 };
 use nara_render_3d::{
     CameraShading3d, Mesh3d, NotShadowCaster, NotShadowReceiver, Render3dCorePlugin, RenderLayers,
@@ -298,17 +301,19 @@ impl PreviewScene {
                     .filter(|key| key.is_primary())
                     .map(|key| key.source_id())
                     .filter(|id| assets.images.contains_key(id));
+                let tileset_images = row
+                    .map
+                    .as_ref()
+                    .and_then(|map| assets.tilesets.get(&map.tileset))
+                    .map(nara_asset::tilemap::TileSetAsset::image_dependencies)
+                    .into_iter()
+                    .flatten();
                 for id in sprite
                     .and_then(|sprite| sprite.image)
                     .into_iter()
                     .chain(normal)
                     .chain(sky)
-                    .chain(
-                        row.map
-                            .as_ref()
-                            .and_then(|map| assets.tilesets.get(&map.tileset))
-                            .map(|set| set.image),
-                    )
+                    .chain(tileset_images)
                 {
                     if let Entry::Vacant(entry) = images.entry(id) {
                         let Some(prepared) = assets.images.get(&id) else {
@@ -372,8 +377,26 @@ impl PreviewScene {
                     let Some(atlas_image) = images.get(&source.image) else {
                         continue;
                     };
-                    let visual = TileSet::from_asset(atlas_image.handle, source)
-                        .map_err(|error| PreviewError::Tilemap(error.to_string()))?;
+                    let map_handles = TileSetMapHandles {
+                        normal_map: source
+                            .maps
+                            .normal_map
+                            .and_then(|id| images.get(&id))
+                            .map(|image| image.handle),
+                        specular_roughness_map: source
+                            .maps
+                            .specular_roughness_map
+                            .and_then(|id| images.get(&id))
+                            .map(|image| image.handle),
+                        mask_map: source
+                            .maps
+                            .mask_map
+                            .and_then(|id| images.get(&id))
+                            .map(|image| image.handle),
+                    };
+                    let visual =
+                        TileSet::from_asset_with_maps(atlas_image.handle, source, map_handles)
+                            .map_err(|error| PreviewError::Tilemap(error.to_string()))?;
                     let previous = self.tilesets.get(&map.tileset);
                     let handle = match previous {
                         Some(previous) => previous.handle,
@@ -538,7 +561,7 @@ impl PreviewScene {
                     let Some(source) = assets.tilesets.get(&map.tileset) else {
                         return self.install_document(document, Some(assets));
                     };
-                    if *set.definitions != source.tiles[..] {
+                    if *set.definitions != source.tiles[..] || set.visual.maps() != source.maps {
                         return self.install_document(document, Some(assets));
                     }
                     if assets.tilemap_errors.contains_key(&row.id)
