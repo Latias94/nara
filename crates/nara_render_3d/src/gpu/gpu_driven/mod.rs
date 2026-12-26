@@ -1,6 +1,10 @@
 //! GPU-driven 3D Hi-Z culling, LOD bucketing, and indirect shadow culling.
 
-use std::{collections::HashMap, mem::size_of};
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    mem::size_of,
+};
 
 use nara_core::{Mat4, Vec3, Vec4};
 use nara_ecs::Entity;
@@ -33,8 +37,8 @@ mod cull;
 mod shadow_cull;
 
 use cull::{
-    ARG_STRIDE, COMMAND_BYTES, CullBuffers, CullPipeline, INSTANCE_STRIDE, Params, UploadCache,
-    WORKGROUP_SIZE,
+    ARG_STRIDE, COMMAND_BYTES, CullBuffers, CullPipeline, INSTANCE_STRIDE, LodTemplateConfig,
+    Params, UploadCache, WORKGROUP_SIZE,
 };
 pub(super) use cull::{CullScratch, InstanceBounds};
 use shadow_cull::{ShadowCullBuffers, ShadowCullPipeline};
@@ -125,9 +129,9 @@ impl CullLimits {
             && instances > 0
             && limits.max_uniform_buffer_binding_size >= size_of::<Params>() as u64
             && limits.max_buffer_size >= size_of::<Params>() as u64
-            && limits.max_bindings_per_bind_group >= 7
+            && limits.max_bindings_per_bind_group >= 8
             && limits.max_sampled_textures_per_shader_stage >= 1
-            && limits.max_storage_buffers_per_shader_stage >= 5
+            && limits.max_storage_buffers_per_shader_stage >= 6
             && limits.max_storage_textures_per_shader_stage >= 1
             && limits.max_bind_groups_plus_vertex_buffers >= 5
             && limits.max_bind_groups >= 3
@@ -213,11 +217,49 @@ impl TemporalHistory {
 }
 
 #[derive(Default)]
+struct LodHistoryState {
+    published: Option<(HistoryKey, u64)>,
+    pending: Option<(RenderPresentationStamp, HistoryKey, u64)>,
+}
+
+impl LodHistoryState {
+    fn is_valid(&self, key: HistoryKey, layout_signature: u64) -> bool {
+        self.published == Some((key, layout_signature))
+    }
+
+    fn publish(&mut self, stamp: RenderPresentationStamp) {
+        self.published = self
+            .pending
+            .take()
+            .filter(|(recorded, _, _)| *recorded == stamp)
+            .map(|(_, key, layout)| (key, layout));
+    }
+
+    fn discard(&mut self, stamp: RenderPresentationStamp) {
+        if self.pending.is_some_and(|(pending, _, _)| pending == stamp) {
+            self.pending = None;
+        }
+        // A submitted-but-unpresented pass may have already mutated the GPU buffer.
+        self.published = None;
+    }
+
+    fn abort(&mut self) {
+        self.pending = None;
+    }
+
+    fn reset(&mut self) {
+        self.published = None;
+        self.pending = None;
+    }
+}
+
+#[derive(Default)]
 struct CullView {
     published: Option<RenderPresentationStamp>,
     stats: Option<GpuDrivenStats>,
     recorded: Option<(RenderPresentationStamp, GpuDrivenStats)>,
     history: TemporalHistory,
+    lod_history: LodHistoryState,
     pyramid: Option<DepthPyramid>,
     buffers: Option<CullBuffers>,
     csm_shadow: Option<ShadowCullBuffers>,
@@ -345,6 +387,7 @@ impl GpuDriven {
                 {
                     entry.history.pending = None;
                 }
+                entry.lod_history.discard(stamp);
             }
         }
     }
@@ -380,6 +423,7 @@ impl GpuDriven {
     pub(super) fn reset_history(&mut self, target: RenderTarget, id: RenderViewId) {
         if let Some(view) = self.views.get_mut(&(target, id)) {
             view.history = TemporalHistory::default();
+            view.lod_history.reset();
         }
     }
 
@@ -387,6 +431,7 @@ impl GpuDriven {
         for view in self.views.values_mut() {
             view.recorded = None;
             view.history.pending = None;
+            view.lod_history.abort();
             if let Some(pyramid) = &mut view.pyramid {
                 pyramid.prune_seeds();
             }
@@ -398,6 +443,7 @@ impl GpuDriven {
         for view in self.views.values_mut() {
             view.recorded = None;
             view.history.pending = None;
+            view.lod_history.abort();
         }
     }
 
@@ -458,6 +504,7 @@ impl GpuDriven {
             entry.published = Some(stamp);
             entry.stats = Some(stats);
             entry.history.publish(stamp);
+            entry.lod_history.publish(stamp);
         }
         if self.views.finish_target(ViewTarget::Output, frame, true) {
             // Single-target renders commit a new view set without a complete extraction.
@@ -533,11 +580,15 @@ impl GpuDriven {
             .is_none_or(|pyramid| pyramid.extent != extent)
         {
             entry.history.previous = None;
+            entry.lod_history.reset();
             entry.pyramid = Some(DepthPyramid::new(context, hiz, extent));
         }
-        let previous_clip = metadata
-            .filter(|metadata| metadata.temporal.reset_geometry)
-            .map_or_else(|| entry.history.previous_clip(key, basis), |_| None);
+        let reset_geometry = metadata.is_some_and(|metadata| metadata.temporal.reset_geometry);
+        let previous_clip = if reset_geometry {
+            None
+        } else {
+            entry.history.previous_clip(key, basis)
+        };
         let pyramid = entry.pyramid.as_ref().ok_or(missing_cull_data())?;
         let camera_origin = metadata.map_or_else(fallback_origin, |data| data.camera_position);
         fill(
@@ -549,13 +600,18 @@ impl GpuDriven {
         let instance_count = self.scratch.bounds.len() as u32;
         let slot_stride = self.scratch.slot_stride;
         let argument_count = self.scratch.argument_count();
-        let buffers = CullBuffers::fit(
+        let layout_signature = self.scratch.layout_signature;
+        let (buffers, history_reset) = CullBuffers::fit(
             &mut entry.buffers,
             context,
             instance_count,
             slot_stride,
             argument_count,
         )?;
+        let lod_history_valid = !history_reset
+            && !reset_geometry
+            && previous_clip.is_some()
+            && entry.lod_history.is_valid(key, layout_signature);
         buffers.upload(
             context,
             &self.scratch,
@@ -563,6 +619,7 @@ impl GpuDriven {
                 key.viewport,
                 clip,
                 previous_clip,
+                lod_history_valid,
                 camera_origin,
                 self.config.resolved_min_screen_pixels(),
                 (instance_count, argument_count, slot_stride),
@@ -576,6 +633,7 @@ impl GpuDriven {
         entry.slot_stride = slot_stride;
         entry.argument_count = argument_count;
         entry.history.pending = Some((stamp, History { key, clip, basis }));
+        entry.lod_history.pending = Some((stamp, key, layout_signature));
         if let Some((_, stats)) = &mut entry.recorded {
             stats.hiz_pass1_active = previous_clip.is_some();
         }
@@ -715,6 +773,17 @@ impl GpuDriven {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(super) struct CullSlotBuffers<'a> {
+    pub(super) args: &'a wgpu::Buffer,
+    pub(super) flags: &'a wgpu::Buffer,
+    pub(super) slots: &'a wgpu::Buffer,
+    pub(super) lod_history: &'a wgpu::Buffer,
+    pub(super) args_per_region: usize,
+    pub(super) slot_stride: usize,
+    pub(super) instance_count: usize,
+}
+
 #[cfg(test)]
 impl GpuDriven {
     /// Returns the number of tracked `(target, view)` culling state entries.
@@ -741,6 +810,26 @@ impl GpuDriven {
             entry.argument_count as usize,
             entry.instance_count as usize,
         ))
+    }
+
+    /// Returns the main-view indirect culling buffers and region strides for GPU readback tests.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn cull_slot_buffers(
+        &self,
+        target: RenderTarget,
+        id: RenderViewId,
+    ) -> Option<CullSlotBuffers<'_>> {
+        let entry = self.views.get(&(target, id))?;
+        let buffers = entry.buffers.as_ref()?;
+        Some(CullSlotBuffers {
+            args: &buffers.arguments,
+            flags: &buffers.flags,
+            slots: &buffers.slots,
+            lod_history: &buffers.lod_history,
+            args_per_region: entry.argument_count as usize,
+            slot_stride: entry.slot_stride as usize,
+            instance_count: entry.instance_count as usize,
+        })
     }
 
     /// Returns `(bounds_writes, templates_writes)` upload counts for a view's static cull buffers.
@@ -987,6 +1076,7 @@ fn fill_views(
         .try_reserve(next_slot as usize)
         .map_err(|_| WgpuRenderError::Capacity("3D culling bounds"))?;
     scratch.reserve_templates(batches.indirect_arguments as usize)?;
+    let mut layout_hasher = DefaultHasher::new();
     let mut next_arg = batches.indirect_arguments;
     for (batch, id) in batches_iter() {
         let draw = &scene.instances.draws[batch.draw];
@@ -1013,8 +1103,36 @@ fn fill_views(
             transitions[i] = level.transition;
             lod_count = (i + 2) as u32;
         }
+        let (lod_hysteresis, lod_transition_width, lod_layout_generation) =
+            draw.multi.map_or((0.0, 0.0, 0), |_| {
+                scene.instances.multi_lod_params(draw.entity)
+            });
         let bounds_base = id.instance_base;
         let lod_group_plus_one = if lod_count > 1 { id.argument + 1 } else { 0 };
+        (
+            draw.entity,
+            bounds_base,
+            instances.len(),
+            lod_count,
+            draw.multi.map(|m| m.history),
+            lod_layout_generation,
+            lod_hysteresis.to_bits(),
+            lod_transition_width.to_bits(),
+            transitions.map(|t| t.map(f32::to_bits)),
+        )
+            .hash(&mut layout_hasher);
+        if let Some(&first_slot) = instances.first() {
+            if scene
+                .instances
+                .dense_run(first_slot, instances)
+                .is_some_and(|run| run.len() == instances.len())
+            {
+                (true, first_slot).hash(&mut layout_hasher);
+            } else {
+                false.hash(&mut layout_hasher);
+                instances.hash(&mut layout_hasher);
+            }
+        }
         debug_assert_eq!(scratch.bounds.len(), bounds_base as usize);
         let screen_outline_view = (draw.route.screen_outline_width > 0.0).then(|| {
             (
@@ -1061,10 +1179,17 @@ fn fill_views(
                 bounds_base,
                 batch.instances.clone(),
                 offsets,
-                (lod, lod_count, transitions),
+                LodTemplateConfig {
+                    level: lod,
+                    count: lod_count,
+                    transitions,
+                    hysteresis: lod_hysteresis,
+                    transition_width: lod_transition_width,
+                },
             );
         }
     }
     scratch.slot_stride = next_slot;
+    scratch.layout_signature = layout_hasher.finish();
     Ok(())
 }

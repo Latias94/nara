@@ -71,8 +71,57 @@ fn blossom_coverage(uv: vec2f, seed: f32) -> f32 {
         * (1.0 - smoothstep(0.72, 0.97, outline));
 }
 
+fn tree_screen_ign(world_pos: vec3f) -> f32 {
+    let rel = world_pos - view.camera_world_origin.xyz;
+    let clip = view.world_to_clip * vec4f(rel, 1.0);
+    let ndc = clip.xy / max(abs(clip.w), 1.0e-5);
+    let inv = max(view.attachment_inverse_size.xy, vec2f(1.0 / 4096.0));
+    let pixel = (ndc * vec2f(0.5, -0.5) + 0.5) / inv;
+    return tree_noise(floor(pixel));
+}
+
+fn tree_foliage_alpha(world_pos: vec3f, uv0: vec2f, uv1: vec2f, base_alpha: f32) -> f32 {
+    let part = u32(max(uv1.y, 0.0));
+    let flower = (part & 4u) != 0u;
+    let p = material_parameters;
+    let leaves = tree_blend(p.leaf_spring, p.leaf_summer, p.leaf_autumn, p.leaf_winter);
+    let blossoms = tree_blend(p.blossom_spring, p.blossom_summer, p.blossom_autumn, p.blossom_winter);
+    let coverage = select(leaves.w, blossoms.w, flower);
+    let cluster = floor(uv1.x) / 4096.0;
+    let shape_alpha = select(base_alpha, blossom_coverage(uv0, cluster), flower);
+    if coverage <= 0.0 {
+        return 0.0;
+    }
+    if coverage >= 1.0 {
+        return shape_alpha;
+    }
+    // Blend fine UV micro-erosion near the camera into screen-space IGN on distant cards,
+    // using analytical camera distance so depth, color, motion, and shadow coverage stay identical.
+    let dist = distance(world_pos, view.eye.xyz);
+    let far = smoothstep(26.0, 92.0, dist);
+    let uv_micro = tree_noise(floor(uv0 * 88.0) + cluster * 29.0);
+    let ign = tree_screen_ign(world_pos);
+    let micro = mix(uv_micro, ign, far);
+    let cluster_term = mix(cluster, 0.5, far * 0.42);
+    let spread = mix(0.22, 0.62, far);
+    let threshold = clamp(cluster_term + (micro - 0.5) * spread, 0.002, 0.998);
+    let feather = mix(0.08, 0.14, far);
+    let fade = smoothstep(threshold - feather, threshold + feather, coverage);
+    return shape_alpha * fade;
+}
+
+fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
+    let part = u32(max(input.uv1.y, 0.0));
+    if (part & 6u) == 0u {
+        return input.base_color_alpha;
+    }
+    return tree_foliage_alpha(input.world_position, input.uv0, input.uv1, input.base_color_alpha);
+}
+
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
-    let part = u32(input.uv1.y + 0.0001);
+    // Evaluate derivatives before any non-uniform part branching.
+    let normal_footprint = min(0.45, length(fwidth(input.world_normal)));
+    let part = u32(max(input.uv1.y, 0.0));
     let foliage = (part & 6u) != 0u;
     let flower = (part & 4u) != 0u;
     var base = input.base_color;
@@ -84,25 +133,23 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         let season = select(leaves, blossoms, flower);
         let cluster = floor(input.uv1.x) / 4096.0;
         let micro = tree_noise(floor(input.uv0 * 88.0) + cluster * 29.0);
-        // UV-space noise evaluates identically from the camera and the shadow light.
-        let threshold = clamp(cluster + (micro - 0.5) * 0.19, 0.002, 0.998);
-        let visible = season.w >= threshold;
         let color = select(base.rgb * season.rgb, season.rgb * (0.68 + 0.32 * micro), flower);
-        let alpha = select(base.a, blossom_coverage(input.uv0, cluster), flower);
-        base = vec4f(color, select(0.0, alpha, visible));
+        let alpha = tree_foliage_alpha(input.world_position, input.uv0, input.uv1, base.a);
+        base = vec4f(color, alpha);
         normal *= select(-1.0, 1.0, input.front_facing);
     }
     let snow = max(dot(material_parameters.snow, view.globals.climate_weights), view.globals.surface_targets.x);
-    let receptive = fract(input.uv1.y) / 0.75;
+    let receptive = clamp((fract(input.uv1.y) - 0.0625) / 0.75, 0.0, 1.0);
     let crystal = tree_noise(floor(input.uv0 * 61.0));
     let cap = smoothstep(0.13, 0.63, receptive * snow + 0.14 * crystal * snow);
     base = vec4f(mix(base.rgb, vec3f(0.78, 0.88, 0.98), cap), base.a);
-    return SurfaceOverrideOutput(base, normal, input.metallic, input.roughness, input.ao,
+    let roughness = min(1.0, sqrt(input.roughness * input.roughness + 0.5 * normal_footprint * normal_footprint));
+    return SurfaceOverrideOutput(base, normal, input.metallic, roughness, input.ao,
         input.emissive, input.alpha_cutoff);
 }
 
 fn direct_light_custom(input: DirectLightingInput) -> DirectLightingOutput {
-    let canopy = (u32(input.uv1.y + 0.0001) & 6u) != 0u;
+    let canopy = (u32(max(input.uv1.y, 0.0)) & 6u) != 0u;
     let thickness = clamp((fract(input.uv1.x) - 0.25) * 2.0, 0.0, 1.0);
     let back = max(-dot(input.world_normal, input.light_direction), 0.0);
     let forward = pow(max(dot(-input.light_direction, input.view_direction), 0.0), 3.0);

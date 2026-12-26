@@ -31,6 +31,7 @@ struct RequestShape {
     wireframe: bool,
     cloud: bool,
     indirect: bool,
+    indirect_lod_dither: bool,
     spec: super::ResolvedLighting,
     occluded: bool,
 }
@@ -280,12 +281,15 @@ impl MaterialRequests {
         };
         let mesh = MeshPipeline::for_draw(draw, material.alpha).for_view(view_reflected);
         let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
+        let indirect_lod_dither =
+            crate::gpu::draw::uses_indirect_lod_dither(scene, draw, pass, indirect);
         let shape = RequestShape {
             mesh,
             pass,
             wireframe,
             cloud,
             indirect,
+            indirect_lod_dither,
             spec,
             occluded,
             uses_tier2: material.uses_tier2,
@@ -412,6 +416,7 @@ impl RequestShape {
             wireframe,
             cloud,
             indirect,
+            indirect_lod_dither,
             spec,
             occluded,
             transparent_with_z_write,
@@ -428,6 +433,23 @@ impl RequestShape {
                 .with_cloud(cloud)
                 .specialized(spec.for_mesh(self.uses_tier2));
             if indirect && let Some(variant) = pipeline.indirect_variant() {
+                let variant = if indirect_lod_dither {
+                    PassPipeline::new(
+                        pass,
+                        MeshPipeline {
+                            dithered: true,
+                            ..mesh
+                        },
+                        occluded,
+                        layer,
+                    )
+                    .with_cloud(cloud)
+                    .specialized(spec.for_mesh(self.uses_tier2))
+                    .indirect_variant()
+                    .unwrap_or(variant)
+                } else {
+                    variant
+                };
                 emit(variant);
                 if !matches!(pass, DrawPass::Shadow) {
                     return;

@@ -663,6 +663,24 @@ fn expand(
                         if matches!(pass, DrawPass::Shadow) {
                             if indirect && view.shadows == ShadowDemand::Both {
                                 variants.extend(pipeline.indirect_variant());
+                                if view.indirect && view.dithered {
+                                    // Indirect MultiMesh3d cross-fade dithers main passes while
+                                    // keeping indirect shadow casters on the non-dithered PSO.
+                                    variants.extend(
+                                        PassPipeline::new(
+                                            pass,
+                                            MeshPipeline {
+                                                dithered: false,
+                                                has_aux,
+                                                ..key
+                                            },
+                                            occluded,
+                                            layer,
+                                        )
+                                        .for_tier(entry.tier)
+                                        .indirect_variant(),
+                                    );
+                                }
                             }
                             variants.insert(pipeline);
                             continue;

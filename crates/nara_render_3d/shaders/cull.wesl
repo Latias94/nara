@@ -37,8 +37,8 @@ struct DrawTemplate {
     view_instance_base: u32,
     lod_level: u32,
     lod_count: u32,
-    _pad0: u32,
-    _pad1: u32,
+    lod_hysteresis: f32,
+    lod_transition_width: f32,
     lod1_transition: vec2f,
     lod2_transition: vec2f,
 }
@@ -46,6 +46,11 @@ struct DrawTemplate {
 const OCCLUDED: u32 = 1u;
 const MAIN: u32 = 2u;
 const RECOVERED: u32 = 4u;
+const IN_TRANSITION: u32 = 1u << 12u;
+const PREV_HIZ_VALID: u32 = 1u;
+const PREV_LOD_HISTORY_VALID: u32 = 2u;
+const LOD_HISTORY_NONE: u32 = 0xffffffffu;
+const UNBOUNDED_CUTOFF: f32 = 1.0e30;
 
 @group(0) @binding(0) var<uniform> params: CullParams;
 @group(0) @binding(1) var<storage, read> bounds: array<InstanceBounds>;
@@ -54,6 +59,7 @@ const RECOVERED: u32 = 4u;
 @group(0) @binding(4) var<storage, read_write> flags: array<u32>;
 @group(0) @binding(5) var hiz: texture_2d<f32>;
 @group(0) @binding(6) var<storage, read_write> draw_slots: array<vec4u>;
+@group(0) @binding(7) var<storage, read_write> lod_history: array<u32>;
 
 var<workgroup> batch_info: vec4u;
 var<workgroup> batch_meta: vec2u;
@@ -119,6 +125,56 @@ fn meets_transition(distance_to_camera: f32, footprint: f32, transition: vec2f) 
     return distance_to_camera >= transition.x && footprint <= transition.y;
 }
 
+fn meets_transition_hysteresis(
+    distance_to_camera: f32,
+    footprint: f32,
+    transition: vec2f,
+    prev_ge: bool,
+    has_prev: bool,
+    margin: f32,
+) -> bool {
+    if !has_prev || margin <= 0.0 {
+        return meets_transition(distance_to_camera, footprint, transition);
+    }
+    let d_thresh = select(transition.x + margin, max(transition.x - margin, 0.0), prev_ge);
+    if transition.y >= UNBOUNDED_CUTOFF {
+        return distance_to_camera >= d_thresh;
+    }
+    let scale = 1.0 + margin / max(transition.x, 1.0);
+    let fp_thresh = select(transition.y / scale, transition.y * scale, prev_ge);
+    return distance_to_camera >= d_thresh && footprint <= fp_thresh;
+}
+
+fn effective_cutoff(
+    distance_to_camera: f32,
+    footprint: f32,
+    proj_scale: f32,
+    transition: vec2f,
+    is_ortho: bool,
+) -> f32 {
+    let base = max(transition.x, 0.0);
+    if transition.y >= UNBOUNDED_CUTOFF {
+        return base;
+    }
+    if is_ortho {
+        return select(UNBOUNDED_CUTOFF, base, footprint <= transition.y);
+    }
+    let f_max = max(transition.y, 1.0e-6);
+    let d_fp = select(proj_scale / f_max, distance_to_camera * (footprint / f_max), distance_to_camera > 1.0e-4);
+    return max(base, d_fp);
+}
+
+fn encode_transition(outgoing: u32, incoming: u32, raw_fraction: f32) -> u32 {
+    let q = u32(round(clamp(raw_fraction, 0.0, 1.0) * 65535.0));
+    if q == 0u {
+        return outgoing << 8u;
+    }
+    if q >= 65535u {
+        return incoming << 8u;
+    }
+    return (outgoing << 8u) | (incoming << 10u) | IN_TRANSITION | (q << 16u);
+}
+
 fn hidden(aabb: InstanceBounds, matrix: mat4x4f) -> bool {
     var lower = vec2f(1.0);
     var upper = vec2f(0.0);
@@ -170,25 +226,108 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
         || too_small_on_screen(aabb, params.current_clip, params.viewport_size, params.min_screen_pixels)
     {
         flags[slot] = 0u;
+        lod_history[slot] = LOD_HISTORY_NONE;
         return;
     }
-    var selected_lod = 0u;
-    if aabb.lod_group_plus_one != 0u {
+    let history_valid = (params.previous_valid & PREV_LOD_HISTORY_VALID) != 0u;
+    var lod_bits = 0u;
+    if aabb.lod_group_plus_one == 0u {
+        lod_history[slot] = LOD_HISTORY_NONE;
+    } else {
         let head = templates[aabb.lod_group_plus_one - 1u];
         let center = aabb.minimum * 0.5 + aabb.maximum * 0.5;
         let diameter = length(aabb.maximum - aabb.minimum);
         let distance_to_camera = distance(center, params.camera_origin);
+        let proj_scale = diameter * length(row(params.current_clip, 1u).xyz) * 0.5;
         let clip_w = (params.current_clip * vec4f(center, 1.0)).w;
-        let footprint = diameter * length(row(params.current_clip, 1u).xyz) * 0.5 / max(clip_w, 1e-6);
-        if head.lod_count > 1u && meets_transition(distance_to_camera, footprint, head.lod1_transition) {
-            selected_lod = 1u;
-            if head.lod_count > 2u && meets_transition(distance_to_camera, footprint, head.lod2_transition) {
-                selected_lod = 2u;
+        let footprint = proj_scale / max(clip_w, 1e-6);
+        let margin = max(head.lod_hysteresis, 0.0);
+        let width = max(head.lod_transition_width, 0.0);
+        let prev_raw = select(LOD_HISTORY_NONE, lod_history[slot], history_valid);
+        let has_prev = prev_raw != LOD_HISTORY_NONE;
+        if width > 0.0 && head.lod_count > 1u {
+            var d_eff = distance_to_camera;
+            if has_prev {
+                let prev_d = bitcast<f32>(prev_raw);
+                d_eff = clamp(prev_d, max(distance_to_camera - margin, 0.0), distance_to_camera + margin);
             }
+            lod_history[slot] = bitcast<u32>(d_eff);
+            let row3 = row(params.current_clip, 3u);
+            let is_ortho = dot(row3.xyz, row3.xyz) <= 1e-12;
+            let c1 = effective_cutoff(distance_to_camera, footprint, proj_scale, head.lod1_transition, is_ortho);
+            let has_lod2 = head.lod_count > 2u;
+            let c2_raw = select(
+                UNBOUNDED_CUTOFF,
+                effective_cutoff(distance_to_camera, footprint, proj_scale, head.lod2_transition, is_ortho),
+                has_lod2,
+            );
+            let c2 = max(c2_raw, c1);
+            let half_w = width * 0.5;
+            if c1 >= UNBOUNDED_CUTOFF * 0.5 {
+                lod_bits = 0u;
+            } else if has_lod2 && c2 <= c1 {
+                let left = min(half_w, c1 * 0.5);
+                let start = c1 - left;
+                let end = c1 + half_w;
+                if start < d_eff && d_eff < end {
+                    lod_bits = encode_transition(0u, 2u, (d_eff - start) / (end - start));
+                } else {
+                    lod_bits = select(0u, 2u, d_eff >= c1) << 8u;
+                }
+            } else {
+                let has_finite_c2 = has_lod2 && c2 < UNBOUNDED_CUTOFF * 0.5;
+                let left1 = min(half_w, c1 * 0.5);
+                let right1 = select(half_w, min(half_w, (c2 - c1) * 0.5), has_finite_c2);
+                let start1 = c1 - left1;
+                let end1 = c1 + right1;
+                let left2 = select(0.0, min(half_w, (c2 - c1) * 0.5), has_finite_c2);
+                let start2 = c2 - left2;
+                let end2 = c2 + half_w;
+                if start1 < d_eff && d_eff < end1 {
+                    lod_bits = encode_transition(0u, 1u, (d_eff - start1) / (end1 - start1));
+                } else if has_finite_c2 && start2 < d_eff && d_eff < end2 {
+                    lod_bits = encode_transition(1u, 2u, (d_eff - start2) / (end2 - start2));
+                } else if d_eff < c1 {
+                    lod_bits = 0u;
+                } else if has_finite_c2 && d_eff >= c2 {
+                    lod_bits = 2u << 8u;
+                } else {
+                    lod_bits = 1u << 8u;
+                }
+            }
+        } else {
+            let prev_lod = select(0u, prev_raw & 3u, has_prev);
+            var selected_lod = 0u;
+            if head.lod_count > 1u
+                && meets_transition_hysteresis(
+                    distance_to_camera,
+                    footprint,
+                    head.lod1_transition,
+                    prev_lod >= 1u,
+                    has_prev,
+                    margin,
+                )
+            {
+                selected_lod = 1u;
+                if head.lod_count > 2u
+                    && meets_transition_hysteresis(
+                        distance_to_camera,
+                        footprint,
+                        head.lod2_transition,
+                        prev_lod >= 2u,
+                        has_prev,
+                        margin,
+                    )
+                {
+                    selected_lod = 2u;
+                }
+            }
+            lod_history[slot] = selected_lod;
+            lod_bits = selected_lod << 8u;
         }
     }
-    let occluded = params.previous_valid != 0u && hidden(aabb, params.previous_clip);
-    flags[slot] = select(MAIN, OCCLUDED, occluded) | (selected_lod << 8u);
+    let occluded = (params.previous_valid & PREV_HIZ_VALID) != 0u && hidden(aabb, params.previous_clip);
+    flags[slot] = select(MAIN, OCCLUDED, occluded) | lod_bits;
 }
 
 @compute @workgroup_size(64)
@@ -221,11 +360,19 @@ fn compact(argument: u32, lane: u32, recover: bool) {
         let member = offset + lane;
         let slot = batch.x + member;
         var visible = vec2u(0u);
+        var fade_bits = 0u;
         if member < batch.y {
             let flag = flags[slot];
-            let lod_match = ((flag >> 8u) & 3u) == lod_info.y;
-            if lod_match {
+            let is_primary = ((flag >> 8u) & 3u) == lod_info.y;
+            let in_transition = (flag & IN_TRANSITION) != 0u;
+            let is_secondary = in_transition && (((flag >> 10u) & 3u) == lod_info.y);
+            if is_primary || is_secondary {
                 visible = vec2u(u32((flag & (MAIN | RECOVERED)) != 0u), u32((flag & RECOVERED) != 0u));
+                if in_transition {
+                    let frac = f32(flag >> 16u) / 65535.0;
+                    let fade = select(-frac, frac, is_primary);
+                    fade_bits = bitcast<u32>(fade);
+                }
             }
         }
         scan[lane] = visible;
@@ -239,8 +386,8 @@ fn compact(argument: u32, lane: u32, recover: bool) {
         }
         let prefix = counts + scan[lane];
         if visible.x != 0u {
-            // Keep the original view instance index for the motion history lookup and reserve .z for LOD cross-fade.
-            let draw_instance = vec4u(bounds[slot].draw_slot, batch.w + member, 0u, 0u);
+            // Keep the original view instance index for the motion history lookup and pack signed LOD cross-fade in .z.
+            let draw_instance = vec4u(bounds[slot].draw_slot, batch.w + member, fade_bits, 0u);
             draw_slots[lod_info.x + prefix.x - 1u] = draw_instance;
             if visible.y != 0u {
                 draw_slots[params.slot_stride + lod_info.x + prefix.y - 1u] = draw_instance;

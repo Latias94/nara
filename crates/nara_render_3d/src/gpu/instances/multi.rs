@@ -49,6 +49,9 @@ pub(super) struct CachedHost {
     revision: u64,
     geometry_revision: u64,
     palette_revision: u64,
+    sparse_commits: u64,
+    full_fallbacks: u64,
+    lod_layout_generation: u64,
     // The order slice is the stable ordinal -> dense slot mapping. Compaction repairs
     // it in place. A shifted prefix or a rejected transform forces a full rebuild.
     start: Option<usize>,
@@ -70,6 +73,8 @@ struct Fingerprint {
     skinned_multi: SkinnedMultiFingerprint,
     layers: RenderLayers,
     padding: f32,
+    lod_hysteresis_bits: u32,
+    lod_transition_width_bits: u32,
     history: (usize, usize, u64),
     origin: Option<nara_scene::spatial::WorldOriginOffset3d>,
 }
@@ -158,6 +163,19 @@ impl InstanceTable {
             .flatten()
     }
 
+    pub(in crate::gpu) fn multi_lod_params(&self, entity: Entity) -> (f32, f32, u64) {
+        self.multi
+            .hosts
+            .get(&entity)
+            .map_or((0.0, 0.0, 0), |cached| {
+                (
+                    f32::from_bits(cached.fingerprint.lod_hysteresis_bits),
+                    f32::from_bits(cached.fingerprint.lod_transition_width_bits),
+                    cached.lod_layout_generation,
+                )
+            })
+    }
+
     pub(in crate::gpu) fn multi_caster_buckets(&self, entity: Entity) -> Option<&[Aabb3d]> {
         self.multi
             .hosts
@@ -242,6 +260,16 @@ impl MultiExtractor {
             } else {
                 0.0
             };
+            let lod_hysteresis = if multi.lod_hysteresis.is_finite() {
+                multi.lod_hysteresis.max(0.0)
+            } else {
+                0.0
+            };
+            let lod_transition_width = if multi.lod_transition_width.is_finite() {
+                multi.lod_transition_width.max(0.0)
+            } else {
+                0.0
+            };
             let material = multi
                 .material
                 .as_ref()
@@ -317,6 +345,8 @@ impl MultiExtractor {
                 skinned_multi: skinned_multi_fp,
                 layers,
                 padding,
+                lod_hysteresis_bits: lod_hysteresis.to_bits(),
+                lod_transition_width_bits: lod_transition_width.to_bits(),
                 history,
                 origin,
             };
@@ -328,6 +358,15 @@ impl MultiExtractor {
                     && cached.revision == multi.instances.revision()
                     && cached.geometry_revision == multi.instances.geometry_revision()
                     && cached.palette_revision == palette_revision
+            });
+            let dirty_stats = multi.instances.dirty_stats();
+            let prev_lod_meta = previous.as_ref().map(|cached| {
+                (
+                    cached.revision,
+                    cached.sparse_commits,
+                    cached.full_fallbacks,
+                    cached.lod_layout_generation,
+                )
             });
             let (mut compatible, recycled_dense) = match previous {
                 Some(cached)
@@ -354,6 +393,18 @@ impl MultiExtractor {
                 .as_ref()
                 .is_none_or(|cached| cached.palette_revision != palette_revision)
                 && prepared_skinned.is_some();
+            let lod_layout_generation = match prev_lod_meta {
+                Some((prev_rev, prev_sparse, prev_fallbacks, prev_gen))
+                    if compatible.is_some()
+                        && dirty_stats.full_fallbacks == prev_fallbacks
+                        && (multi.instances.revision() == prev_rev
+                            || dirty_stats.sparse_commits > prev_sparse) =>
+                {
+                    prev_gen
+                }
+                Some((_, _, _, prev_gen)) => prev_gen.wrapping_add(1),
+                None => 0,
+            };
             let dirty_spans = compatible.as_ref().map_or_else(
                 || std::iter::once(0..records.len()).collect(),
                 |cached| {
@@ -585,6 +636,9 @@ impl MultiExtractor {
                     revision: multi.instances.revision(),
                     geometry_revision: multi.instances.geometry_revision(),
                     palette_revision,
+                    sparse_commits: dirty_stats.sparse_commits,
+                    full_fallbacks: dirty_stats.full_fallbacks,
+                    lod_layout_generation,
                     start: stable.then_some(start),
                     count: table.live - start,
                     dense,
