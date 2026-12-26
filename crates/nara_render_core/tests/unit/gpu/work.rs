@@ -536,7 +536,8 @@ fn native_work_stats_charge_intentional_descriptor_creation() {
     });
     let mut work = WgpuNativeWorkStats::default();
     let scope = FrameWorkScope::begin(device);
-    let _pipeline = crate::gpu::compute_pipeline(device, &shader, &layout, "main");
+    let _pipeline =
+        crate::gpu::compute_pipeline(device, &shader, &layout, "main", gpu.pipeline_cache());
     let _group = crate::gpu::GpuContext::create_bind_group(
         device,
         &wgpu::BindGroupDescriptor {

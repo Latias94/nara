@@ -421,6 +421,7 @@ impl VolumePass {
         raymarch_inputs: &[wgpu::BindGroupLayoutEntry],
     ) -> Self {
         let device = gpu.device();
+        let pipeline_cache = gpu.pipeline_cache();
         let pipeline = |entry, entries| {
             let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(entry),
@@ -432,7 +433,7 @@ impl VolumePass {
                 immediate_size: 0,
             });
             (
-                compute_pipeline(device, &shader, Some(&layout), entry),
+                compute_pipeline(device, pipeline_cache, &shader, Some(&layout), entry),
                 bindings,
             )
         };
@@ -467,6 +468,7 @@ impl VolumePass {
             workgroups,
             composite: SurfacePipeline::with_blend(
                 device,
+                pipeline_cache,
                 label,
                 shader,
                 &entries.composite,

@@ -243,12 +243,12 @@ impl Gpu3dPass {
     /// Supplies the persistent driver cache used by subsequent pipeline creation on its device.
     pub fn set_pipeline_cache(&mut self, cache: Option<PersistentPipelineCache>) {
         if let Some(gpu) = &mut self.gpu {
-            gpu.pipelines.set_pipeline_cache(
-                cache
-                    .as_ref()
-                    .and_then(|cache| cache.pipeline_cache_for(&gpu.device))
-                    .cloned(),
-            );
+            let resolved = cache
+                .as_ref()
+                .and_then(|cache| cache.pipeline_cache_for(&gpu.device))
+                .cloned();
+            gpu.pipeline_cache = resolved.clone();
+            gpu.pipelines.set_pipeline_cache(resolved);
         }
         self.pipeline_cache = cache;
     }
@@ -340,23 +340,26 @@ impl Gpu3dPass {
                     && entry.alpha.blend().is_none()
             });
         if warm_opaque && demand.is_none_or(|d| d.indirect) {
-            self.driven.prewarm_culling(context.device());
+            self.driven
+                .prewarm_culling(context.device(), context.pipeline_cache());
         }
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
         gpu.pipelines.poll_groups(frame);
+        let pipeline_cache = gpu.pipeline_cache.as_ref().or(context.pipeline_cache());
         if warm_opaque {
             if context.capabilities().supports_compute_storage_textures()
                 && entries
                     .iter()
                     .any(|entry| entry.tier == nara_pbr_shader::MaterialLayoutTier::FullPbr)
             {
-                gpu.images.prewarm_scalar_packer(context.device());
+                gpu.images
+                    .prewarm_scalar_packer(context.device(), pipeline_cache);
             }
             if demand.is_none_or(|view| view.mrt.velocity) {
-                gpu.motion.prewarm_surface(context.device());
+                gpu.motion.prewarm_surface(context.device(), pipeline_cache);
             }
             gpu.gtao
-                .get_or_insert_with(|| GtaoPipelines::new(context.device()));
+                .get_or_insert_with(|| GtaoPipelines::new(context.device(), pipeline_cache));
         }
         Ok(indirect)
     }
@@ -483,6 +486,7 @@ impl Gpu3dPass {
             .pipeline_cache
             .as_ref()
             .and_then(|cache| cache.pipeline_cache_for(context.device()))
+            .or_else(|| context.pipeline_cache())
             .cloned();
         let mut gpu = DeviceData::new(context, cache)?;
         gpu.pipelines.redraw_waker = self
@@ -561,6 +565,7 @@ struct DeviceData {
     auto_exposure: Option<auto_exposure::Exposure>,
     epoch: GpuEpoch,
     device: wgpu::Device,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     context_waker: Option<Waker>,
     pipelines: Pipelines,
     instances: InstanceBuffer,
@@ -606,6 +611,7 @@ impl DeviceData {
         Ok(Self {
             epoch: context.epoch(),
             device: device.clone(),
+            pipeline_cache: pipeline_cache.clone(),
             context_waker: context.callbacks().redraw_waker(),
             pipelines: Pipelines::new(device, pipeline_cache),
             auto_exposure: None,

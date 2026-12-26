@@ -124,7 +124,12 @@ impl ViewMsaaPipelines {
             self.0 = None;
         }
         self.0
-            .get_or_insert_with(|| (ctx.epoch, MsaaPipelines::new(ctx.device)))
+            .get_or_insert_with(|| {
+                (
+                    ctx.epoch,
+                    MsaaPipelines::new(ctx.device, ctx.pipeline_cache()),
+                )
+            })
             .1
             .copy_color(ctx, source, destination, MSAA_SAMPLES, frame)
     }

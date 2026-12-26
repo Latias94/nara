@@ -116,7 +116,9 @@ impl Gpu3dPass {
                 context.record_scope("3d.auto_exposure", |context| {
                     self.device_data(context.gpu_context())?
                         .auto_exposure
-                        .get_or_insert_with(|| auto_exposure::Exposure::new(context.device))
+                        .get_or_insert_with(|| {
+                            auto_exposure::Exposure::new(context.device, context.pipeline_cache())
+                        })
                         .record(context, view, color.view, temporal, exposure)
                 })?;
             }
@@ -616,9 +618,9 @@ impl Gpu3dPass {
             }
             schedule::GTAO | schedule::GTAO_BLUR => {
                 context.insert_debug_marker("3d.gtao");
-                let pipelines = gpu
-                    .gtao
-                    .get_or_insert_with(|| GtaoPipelines::new(context.device));
+                let pipelines = gpu.gtao.get_or_insert_with(|| {
+                    GtaoPipelines::new(context.device, context.pipeline_cache())
+                });
                 let depth_res = pass.read(texture::DEPTH)?;
                 let depth = depth_res.target;
                 let depth_alloc = depth_res.allocation_id;
@@ -665,9 +667,9 @@ impl Gpu3dPass {
                 let fallback = gpu.screen_fallbacks.get_or_insert_with(|| {
                     crate::ScreenLightingFallbacks::new(context.device, context.queue)
                 });
-                let pipelines = gpu
-                    .gtao
-                    .get_or_insert_with(|| GtaoPipelines::new(context.device));
+                let pipelines = gpu.gtao.get_or_insert_with(|| {
+                    GtaoPipelines::new(context.device, context.pipeline_cache())
+                });
                 return pipelines.capture(
                     context,
                     view,

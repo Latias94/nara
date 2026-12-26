@@ -329,7 +329,8 @@ impl CloudGpu {
             })
             .create_view(&Default::default());
         let shader = shader_module(device, NOISE_LABEL, CLOUDS_NOISE_3D());
-        let generate = compute_pipeline(device, &shader, None, "generate_noise");
+        let pipeline_cache = gpu.pipeline_cache();
+        let generate = compute_pipeline(device, pipeline_cache, &shader, None, "generate_noise");
         let noise_bindings = nara_render_core::gpu::GpuContext::create_bind_group(
             device,
             &wgpu::BindGroupDescriptor {
@@ -340,7 +341,7 @@ impl CloudGpu {
         );
         let sampler = repeat_linear_sampler(device, NOISE_LABEL);
         let shader = shader_module(device, CLOUD_LABEL, CLOUDS_3D());
-        let shadow = compute_pipeline(device, &shader, None, "project_shadow");
+        let shadow = compute_pipeline(device, pipeline_cache, &shader, None, "project_shadow");
         let pass = VolumePass::new::<CloudUniform>(
             gpu,
             CLOUD_LABEL,

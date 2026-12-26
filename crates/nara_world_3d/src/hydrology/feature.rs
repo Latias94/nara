@@ -532,7 +532,7 @@ impl HydrologyScope {
             .as_ref()
             .is_none_or(|producer| producer.epoch != epoch)
         {
-            self.gpu = Some(Producer::new(pass.device(), epoch));
+            self.gpu = Some(Producer::new(pass.device(), pass.pipeline_cache(), epoch));
         }
         let state = self.gpu.as_mut().unwrap();
         let source = pass.upload_buffer(
@@ -691,7 +691,7 @@ fn hydrology_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
 }
 
 impl Producer {
-    fn new(device: &wgpu::Device, epoch: GpuEpoch) -> Self {
+    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>, epoch: GpuEpoch) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
             entries: &hydrology_layout_entries(),
@@ -710,7 +710,7 @@ impl Producer {
                 module: &shader,
                 entry_point: Some("cs_main"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             },
         );
         let data = device.create_buffer(&wgpu::BufferDescriptor {

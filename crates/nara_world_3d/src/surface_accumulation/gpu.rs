@@ -133,6 +133,7 @@ struct Compute {
 impl Compute {
     fn new(
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         shader: &wgpu::ShaderModule,
         entry: &'static str,
         workgroup: [u32; 3],
@@ -156,7 +157,7 @@ impl Compute {
                 module: shader,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             },
         );
         let params = buffer(
@@ -258,8 +259,10 @@ impl AccumulationGpu {
             label: Some("nara_world_surface_accumulation"),
             source: wgpu::ShaderSource::Wgsl(SHADER().into()),
         });
+        let pipeline_cache = gpu.pipeline_cache();
         let height = Compute::new(
             device,
+            pipeline_cache,
             &shader,
             "export_height",
             builtin::SURFACE_ACCUMULATION_EXPORT_HEIGHT_WORKGROUP_SIZE,
@@ -268,6 +271,7 @@ impl AccumulationGpu {
         );
         let accumulation = Compute::new(
             device,
+            pipeline_cache,
             &shader,
             "accumulate",
             builtin::SURFACE_ACCUMULATION_ACCUMULATE_WORKGROUP_SIZE,

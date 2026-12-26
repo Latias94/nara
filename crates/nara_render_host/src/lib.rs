@@ -3,6 +3,27 @@
 mod startup;
 pub use startup::{StartupPhase, StartupProgress};
 
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+pub(crate) fn default_pipeline_cache_config(
+    app_key: Option<&str>,
+    tag: &str,
+) -> nara_render_core::gpu::PipelineCacheConfig {
+    let key = app_key
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        })
+        .unwrap_or_else(|| "nara".to_owned());
+    nara_render_core::gpu::PipelineCacheConfig::from_env(
+        key,
+        nara_render_core::gpu::default_pipeline_cache_fingerprint(tag),
+    )
+}
+
 #[cfg(all(
     feature = "winit",
     any(

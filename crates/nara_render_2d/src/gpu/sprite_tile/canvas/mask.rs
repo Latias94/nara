@@ -16,7 +16,11 @@ pub(super) struct SpriteStencil {
 }
 
 impl SpriteStencil {
-    pub(super) fn new(device: &wgpu::Device, textures: &wgpu::BindGroupLayout) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        textures: &wgpu::BindGroupLayout,
+    ) -> Self {
         let label = Some("nara.2d.sprite_mask");
         let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label,
@@ -63,7 +67,7 @@ impl SpriteStencil {
                         primitive: Default::default(),
                         multisample: Default::default(),
                         multiview_mask: None,
-                        cache: None,
+                        cache,
                     },
                 )
             });

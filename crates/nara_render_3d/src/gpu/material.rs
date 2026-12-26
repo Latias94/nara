@@ -245,8 +245,13 @@ impl ImageBindings {
         }
     }
 
-    pub(super) fn prewarm_scalar_packer(&mut self, device: &wgpu::Device) {
-        self.packer.get_or_insert_with(|| ScalarPacker::new(device));
+    pub(super) fn prewarm_scalar_packer(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) {
+        self.packer
+            .get_or_insert_with(|| ScalarPacker::new(device, cache));
     }
 
     pub(super) fn begin_frame(&mut self, frame: u64) {
@@ -582,7 +587,9 @@ impl ImageBindings {
                     }
                     let atlas = self
                         .packer
-                        .get_or_insert_with(|| ScalarPacker::new(context.device))
+                        .get_or_insert_with(|| {
+                            ScalarPacker::new(context.device, context.pipeline_cache())
+                        })
                         .pack(context, &self.views, layout, size, reservation)?;
                     self.pending.insert(hashes, (owner, atlas));
                 }
@@ -753,7 +760,7 @@ struct ScalarPacker {
 impl ScalarPacker {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_pbr_pack_layer"),
             source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::PBR_PACK_LAYER().into()),
@@ -806,7 +813,7 @@ impl ScalarPacker {
                 module: &shader,
                 entry_point: Some("pack"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             },
         );
         Self { pipeline, layout }

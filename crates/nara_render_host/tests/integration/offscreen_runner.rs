@@ -189,7 +189,7 @@ fn vulkan_runner_records_churn_uploads_and_optional_mesh_buffers_after_warmup() 
                 label: Some("steady work probe"),
                 source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
             });
-            compute_pipeline(device, &shader, &layout, "main");
+            compute_pipeline(device, &shader, &layout, "main", context.pipeline_cache());
             let _group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("geometry group"),
                 layout: &layout,
@@ -1149,4 +1149,133 @@ fn paused_maintenance_coalesces_one_frame_without_gameplay() {
     assert_eq!(updates.load(Ordering::Relaxed), 0);
     assert_eq!(runner.runtime().world().resource::<FixedTime>().tick(), 0);
     runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn vulkan_runner_flushes_and_reuses_persistent_pipeline_cache() {
+    use nara_render_core::gpu::{PipelineCacheConfig, default_pipeline_cache_fingerprint};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "nara-offscreen-pso-cache-{}-{stamp}",
+        std::process::id()
+    )));
+    let fp = default_pipeline_cache_fingerprint("offscreen-test");
+    let config = PipelineCacheConfig::in_dir(&dir.0, "nara_offscreen_test", fp);
+    let cache_path = config.cache_path().unwrap();
+
+    let build_app = || {
+        let mut app = App::new();
+        app.add_plugins(RenderPlugin::default()).unwrap();
+        let mut passes = RenderPassRegistry::default();
+        passes
+            .register_overlay(PassId("test.cache_probe"), CacheProbePass::default())
+            .unwrap();
+        app.world_mut().unwrap().insert_non_send(passes);
+        app
+    };
+
+    #[derive(Default)]
+    struct CacheProbePass {
+        pipeline: Option<wgpu::RenderPipeline>,
+    }
+
+    impl RenderPass for CacheProbePass {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let pipeline = self.pipeline.get_or_insert_with(|| {
+                let shader = context
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("cache_probe_shader"),
+                        source: wgpu::ShaderSource::Wgsl(
+                            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { \
+                                var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0)); \
+                                return vec4(p[i], 0.0, 1.0); \
+                             } \
+                             @fragment fn fs() -> @location(0) vec4<f32> { return vec4(0.25, 0.5, 0.75, 1.0); }"
+                                .into(),
+                        ),
+                    });
+                nara_render_core::gpu::RasterPipeline {
+                    vertex: (&shader, "vs"),
+                    cache: context.pipeline_cache(),
+                    ..nara_render_core::gpu::RasterPipeline::fullscreen(
+                        "cache_probe_pipeline",
+                        &shader,
+                        "fs",
+                        &[Some(context.target.format.into())],
+                    )
+                }
+                .create(context.device)
+            });
+            let mut pass = begin_color_pass(
+                context.encoder,
+                context.target.view,
+                "cache_probe_pass",
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            );
+            pass.set_pipeline(pipeline);
+            pass.draw(0..3, 0..1);
+            Ok(())
+        }
+    }
+
+    let cold_gpu = OffscreenRunner::request_gpu_with_pipeline_cache(
+        Some(wgpu::Backends::VULKAN),
+        None,
+        config.clone(),
+    )
+    .unwrap();
+    let cold_stats = cold_gpu.persistent_pipeline_cache().unwrap().stats();
+    assert_eq!((cold_stats.creations, cold_stats.hits), (1, 0));
+    let mut cold_runner = OffscreenRunner::builder(
+        cold_gpu,
+        build_app(),
+        Extent2d::new(16, 16).unwrap(),
+        OffscreenRunnerConfig::default(),
+    )
+    .unwrap()
+    .start()
+    .unwrap();
+    cold_runner.step(Duration::from_millis(16)).unwrap();
+    cold_runner.finish().unwrap();
+    assert!(
+        std::fs::metadata(&cache_path)
+            .map(|meta| meta.len() > 80)
+            .unwrap_or(false),
+        "expected non-empty NPLC v1 cache at {cache_path:?}"
+    );
+
+    let warm_gpu = OffscreenRunner::request_gpu_with_pipeline_cache(
+        Some(wgpu::Backends::VULKAN),
+        None,
+        config,
+    )
+    .unwrap();
+    let warm_stats = warm_gpu.persistent_pipeline_cache().unwrap().stats();
+    assert_eq!(warm_stats.creations, 1);
+    assert_eq!(warm_stats.hits, 1);
+    let mut warm_runner = OffscreenRunner::builder(
+        warm_gpu,
+        build_app(),
+        Extent2d::new(16, 16).unwrap(),
+        OffscreenRunnerConfig::default(),
+    )
+    .unwrap()
+    .start()
+    .unwrap();
+    warm_runner.step(Duration::from_millis(16)).unwrap();
+    warm_runner.finish().unwrap();
 }

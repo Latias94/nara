@@ -677,9 +677,13 @@ impl NativeScene {
                 Some(material),
             )
         } else {
-            let pipelines =
-                self.pipelines
-                    .stock(ctx.device, &self.textures.layout, key, self.frame)?;
+            let pipelines = self.pipelines.stock(
+                ctx.device,
+                ctx.pipeline_cache(),
+                &self.textures.layout,
+                key,
+                self.frame,
+            )?;
             let texture = self.textures.bind_texture(
                 ctx,
                 batch.image.as_ref(),

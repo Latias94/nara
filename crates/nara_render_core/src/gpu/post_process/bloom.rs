@@ -235,6 +235,7 @@ impl BloomPipelines {
                         RasterPipeline {
                             vertex: (shader, "vs_main"),
                             layout: Some(&bindings.layouts.composite_exposure),
+                            cache: context.pipeline_cache(),
                             ..RasterPipeline::fullscreen(
                                 "nara_bloom_temporal",
                                 shader,
@@ -285,6 +286,7 @@ impl BloomPipelines {
                                 },
                             ],
                             None,
+                            context.pipeline_cache(),
                         )
                     });
                     pipeline.draw_to(context.encoder, &view, &[&source_group, &settings.uniform]);
@@ -293,6 +295,7 @@ impl BloomPipelines {
             BloomStep::Horizontal | BloomStep::Vertical => {
                 validate_classic_bloom(source.target, output.target, source.target.extent)?;
                 let [horizontal, vertical] = self.classic.get_or_insert_with(|| {
+                    let cache = context.pipeline_cache();
                     let pipeline = |label, fragment| {
                         FullscreenPipeline::new(
                             device,
@@ -302,6 +305,7 @@ impl BloomPipelines {
                             label,
                             ["vs_main", fragment],
                             None,
+                            cache,
                         )
                     };
                     [
@@ -329,6 +333,7 @@ impl BloomPipelines {
                     ));
                 }
                 let [downsample, upsample] = self.mip_chain.get_or_insert_with(|| {
+                    let cache = context.pipeline_cache();
                     let pipeline = |label, fragment, blend| {
                         FullscreenPipeline::new(
                             device,
@@ -338,6 +343,7 @@ impl BloomPipelines {
                             label,
                             ["vs_bloom_mip", fragment],
                             blend,
+                            cache,
                         )
                     };
                     [

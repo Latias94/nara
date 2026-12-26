@@ -498,6 +498,7 @@ impl MaterialPass {
             }
             state.admit(
                 device,
+                gpu.pipeline_cache(),
                 &shader,
                 format,
                 self.frame,
@@ -819,9 +820,11 @@ impl CustomState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit(
         &mut self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         shader: &PostProcessShaderAsset,
         format: wgpu::TextureFormat,
         frame: u64,
@@ -849,7 +852,7 @@ impl CustomState {
             .filter(|gpu| gpu.matches(size, scene_inputs))
         {
             self.pending = None;
-            gpu.plan_pipeline(device, shader, key, frame, destination)?
+            gpu.plan_pipeline(device, cache, shader, key, frame, destination)?
         } else {
             if let Some(gpu) = &mut self.gpu {
                 gpu.validation = None;
@@ -865,7 +868,7 @@ impl CustomState {
                 .pending
                 .as_mut()
                 .expect("initialized pipeline candidate");
-            let pipeline = gpu.plan_pipeline(device, shader, key, frame, destination)?;
+            let pipeline = gpu.plan_pipeline(device, cache, shader, key, frame, destination)?;
             if pipeline.is_some() {
                 self.gpu = self.pending.take();
             }
@@ -967,6 +970,7 @@ impl CustomGpu {
     fn plan_pipeline(
         &mut self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         shader: &PostProcessShaderAsset,
         key: PipelineKey,
         frame: u64,
@@ -986,11 +990,19 @@ impl CustomGpu {
             let state = if _replacement {
                 let mut stock = self.stock_vertex.clone();
                 let device = device.clone();
+                let pipeline_cache = cache.cloned();
                 let shader = shader.clone();
                 let layout = self.pipeline_layout.clone();
                 let Some(state) = PipelineValidation::queue(frame, redraw.as_ref(), move || {
                     let pipeline = validate_custom_pipeline(&device, || {
-                        create_pipeline(&device, &shader, &layout, &mut stock, key.1)
+                        create_pipeline(
+                            &device,
+                            pipeline_cache.as_ref(),
+                            &shader,
+                            &layout,
+                            &mut stock,
+                            key.1,
+                        )
                     })?;
                     Ok((pipeline, stock))
                 }) else {
@@ -1006,7 +1018,14 @@ impl CustomGpu {
             let state = state.unwrap_or_else(|| {
                 PipelineValidation::start(device, || {
                     Ok((
-                        create_pipeline(device, shader, &self.pipeline_layout, &mut stock, key.1),
+                        create_pipeline(
+                            device,
+                            cache,
+                            shader,
+                            &self.pipeline_layout,
+                            &mut stock,
+                            key.1,
+                        ),
                         stock,
                     ))
                 })
@@ -1092,6 +1111,7 @@ struct Candidate {
 }
 fn create_pipeline(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     shader: &PostProcessShaderAsset,
     layout: &wgpu::PipelineLayout,
     stock_vertex: &mut Option<wgpu::ShaderModule>,
@@ -1118,5 +1138,6 @@ fn create_pipeline(
         (vertex, "vs_main"),
         (&fragment, "fs_main"),
         format.into(),
+        cache,
     )
 }

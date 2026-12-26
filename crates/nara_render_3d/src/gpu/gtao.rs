@@ -85,16 +85,23 @@ pub(super) enum SsilHistoryAdmission {
 }
 
 impl GtaoPipelines {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(EVALUATE),
             source: wgpu::ShaderSource::Wgsl(GTAO().into()),
         });
-        let evaluate =
-            create_pipeline(device, &shader, EVALUATE, "fs_gtao", &[Some(FORMAT.into())]);
+        let evaluate = create_pipeline(
+            device,
+            cache,
+            &shader,
+            EVALUATE,
+            "fs_gtao",
+            &[Some(FORMAT.into())],
+        );
         let evaluate_layout = evaluate.get_bind_group_layout(0);
         let blur = create_pipeline(
             device,
+            cache,
             &shader,
             BLUR,
             "fs_gtao_blur",
@@ -109,7 +116,7 @@ impl GtaoPipelines {
             evaluate_groups: ResidencyBindGroupCache::default(),
             blur_groups: ResidencyBindGroupCache::default(),
             pending: None,
-            history: history::OpaqueHistory::new(device, &shader),
+            history: history::OpaqueHistory::new(device, cache, &shader),
         }
     }
 
@@ -329,6 +336,7 @@ impl NormalPipelines {
                 });
             let pipeline = create_pipeline(
                 context.device,
+                context.pipeline_cache(),
                 &shader,
                 NORMAL,
                 "fs_view_normal",
@@ -469,6 +477,7 @@ fn record_bound(
 
 fn create_pipeline(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     shader: &wgpu::ShaderModule,
     label: &str,
     fragment: &str,
@@ -485,6 +494,7 @@ fn create_pipeline(
     });
     RasterPipeline {
         layout: Some(&layout),
+        cache,
         ..RasterPipeline::fullscreen(label, shader, fragment, targets)
     }
     .create(device)

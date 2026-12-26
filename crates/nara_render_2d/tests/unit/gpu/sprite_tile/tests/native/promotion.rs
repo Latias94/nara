@@ -745,6 +745,7 @@ fn stock_pipeline_513_is_created_once_per_submission() {
                                 .pipelines
                                 .stock(
                                     native.gpu.device(),
+                                    native.gpu.pipeline_cache(),
                                     &native.textures.layout,
                                     key,
                                     native.frame + 1,

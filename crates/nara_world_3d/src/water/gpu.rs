@@ -308,6 +308,7 @@ pub(super) struct WaterGpu {
     surface_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     pipelines: WaterPipelines<WaterPipelineKey, wgpu::RenderPipeline>,
     pub(super) lighting: WorldLighting,
     parameters: Option<wgpu::Buffer>,
@@ -414,10 +415,12 @@ impl WaterGpu {
             usage: wgpu::BufferUsages::VERTEX,
             mapped_at_creation: false,
         });
+        let pipeline_cache = gpu.pipeline_cache();
         Self {
             surface_layout,
             pipeline_layout,
             shader: shader_module(device, WATER_LABEL, WATER_3D()),
+            pipeline_cache: pipeline_cache.cloned(),
             pipelines: WaterPipelines::new(),
             lighting,
             parameters: None,
@@ -432,7 +435,7 @@ impl WaterGpu {
             oceans: HashMap::new(),
             ocean_budget: GpuByteBudget::new(OCEAN_BUDGET_BYTES),
             frame: 0,
-            foam: FoamCompute::new(device),
+            foam: FoamCompute::new(device, pipeline_cache),
             foam_frames: Vec::new(),
         }
     }
@@ -486,7 +489,7 @@ impl WaterGpu {
                             targets: &[Some(view.color_format.into())],
                         }),
                         multiview_mask: None,
-                        cache: None,
+                        cache: self.pipeline_cache.as_ref(),
                     },
                 )
             })
@@ -608,7 +611,7 @@ impl WaterGpu {
             };
             let compute = self
                 .ocean_compute
-                .get_or_insert_with(|| OceanCompute::new(gpu.device()));
+                .get_or_insert_with(|| OceanCompute::new(gpu.device(), gpu.pipeline_cache()));
             self.oceans.insert(
                 entity,
                 OceanMaps::new(gpu, compute, config.resolution, reservation),

@@ -434,7 +434,7 @@ pub(super) struct CullPipeline {
 }
 
 impl CullPipeline {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         use super::{BufferBindingType::Uniform, READ, WRITE, cull_buffer};
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_culling"),
@@ -456,10 +456,11 @@ impl CullPipeline {
             label: Some("nara_3d_culling"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PBR_CULL())),
         });
-        let main = compute_pipeline(device, &shader, &layout, "cull_main");
-        let recover = compute_pipeline(device, &shader, &layout, "cull_recover");
-        let compact = compute_pipeline(device, &shader, &layout, "compact_main");
-        let compact_recovered = compute_pipeline(device, &shader, &layout, "compact_recovered");
+        let main = compute_pipeline(device, &shader, &layout, "cull_main", cache);
+        let recover = compute_pipeline(device, &shader, &layout, "cull_recover", cache);
+        let compact = compute_pipeline(device, &shader, &layout, "compact_main", cache);
+        let compact_recovered =
+            compute_pipeline(device, &shader, &layout, "compact_recovered", cache);
         Self {
             layout,
             main,

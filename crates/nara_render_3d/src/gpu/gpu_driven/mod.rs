@@ -273,10 +273,18 @@ impl GpuDriven {
         }
     }
 
-    pub(super) fn prewarm_culling(&mut self, device: &wgpu::Device) {
+    pub(super) fn prewarm_culling(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) {
         if self.cull_limits().is_some() {
-            self.pipelines
-                .get_or_insert_with(|| (CullPipeline::new(device), HizPipelines::new(device)));
+            self.pipelines.get_or_insert_with(|| {
+                (
+                    CullPipeline::new(device, cache),
+                    HizPipelines::new(device, cache),
+                )
+            });
         }
     }
 
@@ -486,9 +494,13 @@ impl GpuDriven {
         ) -> Result<(), WgpuRenderError>,
     ) -> Result<(), WgpuRenderError> {
         let device = context.device;
-        let (cull, hiz) = self
-            .pipelines
-            .get_or_insert_with(|| (CullPipeline::new(device), HizPipelines::new(device)));
+        let (cull, hiz) = self.pipelines.get_or_insert_with(|| {
+            let cache = context.pipeline_cache();
+            (
+                CullPipeline::new(device, cache),
+                HizPipelines::new(device, cache),
+            )
+        });
         let key = HistoryKey {
             source: context.frame.source_generation(),
             camera: view.camera_entity,
@@ -650,7 +662,7 @@ impl GpuDriven {
         let device = context.device;
         let pipeline = self
             .shadow_pipeline
-            .get_or_insert_with(|| ShadowCullPipeline::new(device));
+            .get_or_insert_with(|| ShadowCullPipeline::new(device, context.pipeline_cache()));
         let stamp = context.frame.presentation_stamp();
         let view_key = (context.frame.target().logical_id(), id);
         let entry = self

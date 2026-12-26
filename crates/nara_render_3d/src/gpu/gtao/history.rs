@@ -37,9 +37,14 @@ pub(super) struct OpaqueHistory {
 }
 
 impl OpaqueHistory {
-    pub(super) fn new(device: &wgpu::Device, shader: &wgpu::ShaderModule) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        shader: &wgpu::ShaderModule,
+    ) -> Self {
         let capture = create_pipeline(
             device,
+            cache,
             shader,
             LABEL,
             "fs_opaque_history",

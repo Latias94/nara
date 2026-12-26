@@ -106,7 +106,7 @@ impl GpuVfx {
         }
         let gpu = self
             .gpu
-            .get_or_insert_with(|| DeviceVfx::new(context.device));
+            .get_or_insert_with(|| DeviceVfx::new(context.device, context.pipeline_cache()));
 
         self.bytes.clear();
         self.bytes
@@ -226,10 +226,10 @@ struct DeviceVfx {
 type ImageGroups<K, V> = super::active_groups::ActiveGroups<K, V, RETAIN_IMAGES>;
 
 impl DeviceVfx {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         Self {
             device: device.clone(),
-            pipelines: Pipelines::new(device),
+            pipelines: Pipelines::new(device, cache),
             view_groups: ResidencyBindGroupCache::default(),
             images: ImageGroups::new(),
         }

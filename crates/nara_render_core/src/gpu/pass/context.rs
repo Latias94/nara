@@ -115,6 +115,12 @@ impl<'a> RenderPassContext<'a> {
         self.gpu
     }
 
+    /// Returns the active driver pipeline cache handle for descriptors created on this device.
+    #[must_use]
+    pub fn pipeline_cache(&self) -> Option<&'a wgpu::PipelineCache> {
+        self.gpu.pipeline_cache()
+    }
+
     /// Keeps a resource or accounting reservation alive while the current commands are in flight.
     /// Discarding the target also releases its retentions.
     pub fn retain_for_submission(&mut self, resource: impl Send + Sync + 'static) {

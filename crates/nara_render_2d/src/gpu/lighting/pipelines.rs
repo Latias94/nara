@@ -54,6 +54,7 @@ impl UnlitComposite {
         };
         const COPY: &str = "nara.2d.lighting.unlit";
         self.groups.begin_frame();
+        let pipeline_cache = ctx.pipeline_cache();
         let (pipeline, layout) =
             self.cache
                 .get_or_try_create(ctx.target.format, self.groups.frame, |device| {
@@ -66,6 +67,7 @@ impl UnlitComposite {
                     let mut raster =
                         RasterPipeline::fullscreen(COPY, &module, "fs_passthrough", &colors);
                     raster.vertex = (&module, "vs_main");
+                    raster.cache = pipeline_cache;
                     let pipeline = raster.create(device);
                     let layout = pipeline.get_bind_group_layout(0);
                     Ok((pipeline, layout))
@@ -92,12 +94,16 @@ pub(super) struct Pipelines {
 }
 
 impl Pipelines {
-    pub(super) fn new(device: &wgpu::Device, tier: LightingTier) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        tier: LightingTier,
+    ) -> Self {
         Self {
             device: device.clone(),
             binning: None,
             shadows: None,
-            composite: CompositePipelines::new(device, tier),
+            composite: CompositePipelines::new(device, cache, tier),
             normal_groups: BindGroups::default(),
             tier,
         }
@@ -128,7 +134,13 @@ impl Pipelines {
         }
         let kernel = self.binning.get_or_insert_with(|| {
             let shader = shader(ctx.device, "nara_2d_tile_lights", TILED_LIGHTS_2D());
-            ComputeKernel::new(ctx.device, &shader, "bin_lights", &bin_entries())
+            ComputeKernel::new(
+                ctx.device,
+                ctx.pipeline_cache(),
+                &shader,
+                "bin_lights",
+                &bin_entries(),
+            )
         });
         let entries = [
             view.uniform.binding(1)?,
@@ -315,9 +327,10 @@ impl ShadowKernels {
     fn new(ctx: &mut RenderPassContext<'_>) -> Self {
         let shader = shader(ctx.device, "nara_2d_shadow_field", SHADOW_FIELD_2D());
         let (seed, flood, evaluate) = shadow_entries();
-        let seed = ComputeKernel::new(ctx.device, &shader, "seed", &seed);
-        let flood = ComputeKernel::new(ctx.device, &shader, "flood", &flood);
-        let evaluate = ComputeKernel::new(ctx.device, &shader, "evaluate", &evaluate);
+        let cache = ctx.pipeline_cache();
+        let seed = ComputeKernel::new(ctx.device, cache, &shader, "seed", &seed);
+        let flood = ComputeKernel::new(ctx.device, cache, &shader, "flood", &flood);
+        let evaluate = ComputeKernel::new(ctx.device, cache, &shader, "evaluate", &evaluate);
         let jump_stride = u64::from(ctx.device.limits().min_uniform_buffer_offset_alignment).max(4);
         let size = jump_stride * u64::from(JUMP_COUNT);
         let jumps = ctx.create_buffer(&wgpu::BufferDescriptor {
@@ -352,6 +365,7 @@ struct ComputeKernel {
 impl ComputeKernel {
     fn new(
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         shader: &wgpu::ShaderModule,
         entry: &'static str,
         entries: &[wgpu::BindGroupLayoutEntry],
@@ -373,7 +387,7 @@ impl ComputeKernel {
                 module: shader,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             },
         );
         Self {
@@ -421,12 +435,17 @@ struct CompositePipelines {
     alpha_layout: wgpu::BindGroupLayout,
     rgb_groups: BindGroups,
     alpha_groups: BindGroups,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     cache: RenderPipelineCache<(wgpu::TextureFormat, CompositeMode), ()>,
     use_index: u64,
 }
 
 impl CompositePipelines {
-    fn new(device: &wgpu::Device, tier: LightingTier) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+        tier: LightingTier,
+    ) -> Self {
         let source = if tier == LightingTier::Raster {
             LIGHTING_2D_RASTER()
         } else {
@@ -447,6 +466,7 @@ impl CompositePipelines {
             alpha_layout,
             rgb_groups: BindGroups::default(),
             alpha_groups: BindGroups::default(),
+            pipeline_cache: pipeline_cache.cloned(),
             cache: RenderPipelineCache::new(device, 16),
             use_index: 0,
         }
@@ -458,6 +478,7 @@ impl CompositePipelines {
         mode: CompositeMode,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
         self.use_index = self.use_index.saturating_add(1);
+        let pipeline_cache = self.pipeline_cache.as_ref();
         let (pipeline, ()) =
             self.cache
                 .get_or_try_create((format, mode), self.use_index, |device| {
@@ -505,7 +526,7 @@ impl CompositePipelines {
                                 })],
                             }),
                             multiview_mask: None,
-                            cache: None,
+                            cache: pipeline_cache,
                         },
                     );
                     Ok((pipeline, ()))

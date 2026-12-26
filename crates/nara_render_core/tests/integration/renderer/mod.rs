@@ -1268,3 +1268,93 @@ fn read_pixels(
         .copied()
         .collect()
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn persistent_pipeline_cache_round_trips_and_hits_on_vulkan() {
+    use nara_render_core::gpu::{
+        GpuContext, GpuDeviceRequirements, PipelineCacheConfig, RasterPipeline,
+        default_pipeline_cache_fingerprint, wgpu,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "nara-render-core-pso-cache-{}-{stamp}",
+        std::process::id()
+    )));
+    let fp = default_pipeline_cache_fingerprint("nara_test");
+    let config = PipelineCacheConfig::in_dir(&dir.0, "nara_test", fp);
+    let cache_path = config.cache_path().unwrap();
+
+    let open_vulkan = |cache_cfg: PipelineCacheConfig| {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(descriptor);
+        GpuContext::request_with_requirements(
+            instance,
+            None,
+            GpuDeviceRequirements {
+                pipeline_cache: Some(cache_cfg),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let build_pipeline = |context: &GpuContext| {
+        let shader = context
+            .device()
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nara_pso_cache_test"),
+                source: wgpu::ShaderSource::Wgsl(
+                    "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { \
+                        var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0)); \
+                        return vec4(p[i], 0.0, 1.0); \
+                     } \
+                     @fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0, 0.5, 0.25, 1.0); }"
+                        .into(),
+                ),
+            });
+        RasterPipeline {
+            vertex: (&shader, "vs"),
+            cache: context.pipeline_cache(),
+            ..RasterPipeline::fullscreen(
+                "nara_pso_cache_test",
+                &shader,
+                "fs",
+                &[Some(wgpu::TextureFormat::Rgba8UnormSrgb.into())],
+            )
+        }
+        .create(context.device())
+    };
+
+    let cold = open_vulkan(config.clone());
+    assert_eq!(cold.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    assert!(cold.pipeline_cache().is_some());
+    let cold_stats = cold.persistent_pipeline_cache().unwrap().stats();
+    assert_eq!((cold_stats.creations, cold_stats.hits), (1, 0));
+    let _pipeline = build_pipeline(&cold);
+    cold.flush_pipeline_cache().unwrap();
+    let bytes = std::fs::read(&cache_path).unwrap();
+    assert_eq!(&bytes[..8], b"NPLC\x01\0\0\0");
+    assert!(bytes.len() > 80, "expected non-empty NPLC v1 payload");
+    drop(cold);
+
+    let warm = open_vulkan(config);
+    assert!(warm.pipeline_cache().is_some());
+    let warm_stats = warm.persistent_pipeline_cache().unwrap().stats();
+    assert_eq!(warm_stats.creations, 1);
+    assert_eq!(warm_stats.hits, 1);
+    let _warm_pipeline = build_pipeline(&warm);
+}

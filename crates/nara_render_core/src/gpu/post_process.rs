@@ -502,6 +502,7 @@ impl NativePostProcess {
                     "nara_post_copy",
                     ["vs_main", "fs_passthrough"],
                     blend.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    context.pipeline_cache(),
                 )
             });
         let source = self.bindings.texture(context, source.view);
@@ -566,6 +567,7 @@ impl NativePostProcess {
                 "nara_post_composite",
                 ["vs_main", fragment],
                 None,
+                context.pipeline_cache(),
             )
         });
         let mut groups = [&scene, &settings.uniform, bloom.unwrap_or(&scene), &scene];

@@ -35,7 +35,9 @@ pub(super) use depth::DepthPhase;
 
 impl DeviceData {
     pub(super) fn raster_msaa(&mut self, device: &wgpu::Device) -> &mut MsaaPipelines {
-        self.msaa.get_or_insert_with(|| MsaaPipelines::new(device))
+        let cache = self.pipeline_cache.as_ref();
+        self.msaa
+            .get_or_insert_with(|| MsaaPipelines::new(device, cache))
     }
 
     pub(super) fn record_opaque<'a>(

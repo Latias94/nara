@@ -164,9 +164,9 @@ impl CanvasComposite {
                     if let Some(stencil) = recorder.stencil
                         && recorder.mask != Some((clip.view.mask, clip.receiver))
                     {
-                        let writer = self
-                            .stencil
-                            .get_or_insert_with(|| StencilWriter::new(recorder.ctx.device));
+                        let writer = self.stencil.get_or_insert_with(|| {
+                            StencilWriter::new(recorder.ctx.device, recorder.ctx.pipeline_cache())
+                        });
                         writer.write(
                             recorder,
                             stencil,
@@ -239,6 +239,7 @@ impl CanvasComposite {
                 CompositeBlend::MultiplySource,
             ],
         };
+        let pipeline_cache = ctx.pipeline_cache();
         let mut pass = begin_color_pass(
             ctx.encoder,
             target.view,
@@ -262,6 +263,7 @@ impl CanvasComposite {
                         Ok((
                             create_pipeline(
                                 device,
+                                pipeline_cache,
                                 &self.shader,
                                 &self.layout,
                                 target.format,
@@ -317,7 +319,7 @@ struct StencilWriter {
 }
 
 impl StencilWriter {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara.2d.clip_mask"),
             source: wgpu::ShaderSource::Wgsl(CLIP_MASK_2D().into()),
@@ -343,7 +345,7 @@ impl StencilWriter {
                 primitive: Default::default(),
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache,
             },
         );
         let layout = pipeline.get_bind_group_layout(0);
@@ -369,7 +371,11 @@ impl StencilWriter {
             .is_some_and(|r| r.mode == nara_render_data::SpriteMaskMode::KeepInside);
         if let Some(receiver) = clip.receiver {
             let sprites = self.sprites.get_or_insert_with(|| {
-                super::mask::SpriteStencil::new(recorder.ctx.device, textures)
+                super::mask::SpriteStencil::new(
+                    recorder.ctx.device,
+                    recorder.ctx.pipeline_cache(),
+                    textures,
+                )
             });
             sprites.prepare(
                 recorder.ctx.device,
@@ -475,6 +481,7 @@ pub(in super::super) fn stencil_state(write: bool) -> wgpu::DepthStencilState {
 
 fn create_pipeline(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     shader: &wgpu::ShaderModule,
     bindings: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
@@ -540,7 +547,7 @@ fn create_pipeline(
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         },
     )
 }

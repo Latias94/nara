@@ -273,6 +273,7 @@ impl NativeScene {
                     source: wgpu::ShaderSource::Wgsl(MSAA_DEPTH.into()),
                 })
         });
+        let pipeline_cache = ctx.pipeline_cache();
         let (pipeline, layout) =
             self.clear_pipelines
                 .get_or_try_create(target.format, self.frame, |device| {
@@ -302,7 +303,7 @@ impl NativeScene {
                             depth_stencil: None,
                             multisample: Default::default(),
                             multiview_mask: None,
-                            cache: None,
+                            cache: pipeline_cache,
                         },
                     );
                     let layout = pipeline.get_bind_group_layout(0);

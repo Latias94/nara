@@ -633,9 +633,13 @@ impl NativeScene {
         );
         key.stencil = lighting.stencil;
         key.sample_count = lighting.sample_count(ctx.target.format);
-        let pipelines = self
-            .pipelines
-            .stock(ctx.device, &self.textures.layout, key, self.frame)?;
+        let pipelines = self.pipelines.stock(
+            ctx.device,
+            ctx.pipeline_cache(),
+            &self.textures.layout,
+            key,
+            self.frame,
+        )?;
         let texture = self.textures.bind(
             ctx,
             emitter.image.as_ref().and_then(Option::as_ref),

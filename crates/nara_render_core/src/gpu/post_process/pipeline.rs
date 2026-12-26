@@ -261,10 +261,12 @@ pub fn create_fullscreen_pipeline(
     (vertex, vertex_entry): (&wgpu::ShaderModule, &str),
     (fragment, fragment_entry): (&wgpu::ShaderModule, &str),
     target: wgpu::ColorTargetState,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     crate::gpu::RasterPipeline {
         vertex: (vertex, vertex_entry),
         layout,
+        cache,
         ..crate::gpu::RasterPipeline::fullscreen(label, fragment, fragment_entry, &[Some(target)])
     }
     .create(device)
@@ -272,6 +274,7 @@ pub fn create_fullscreen_pipeline(
 
 impl FullscreenPipeline {
     /// Compiles a fullscreen triangle pipeline reading both entry points from `shader`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
@@ -280,6 +283,7 @@ impl FullscreenPipeline {
         label: &'static str,
         [vertex, fragment]: [&'static str; 2],
         blend: Option<wgpu::BlendState>,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let target = wgpu::ColorTargetState {
             format,
@@ -293,6 +297,7 @@ impl FullscreenPipeline {
             (shader, vertex),
             (shader, fragment),
             target,
+            cache,
         );
         Self { label, pipeline }
     }

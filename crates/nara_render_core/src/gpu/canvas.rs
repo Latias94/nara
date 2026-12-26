@@ -29,7 +29,12 @@ impl CanvasPipelines {
             .entry((context.target.format, linear))
             .or_insert_with(|| {
                 let entry = if linear { "fs_linear" } else { "fs_main" };
-                create_pipeline(context.device, context.target.format, entry)
+                create_pipeline(
+                    context.device,
+                    context.target.format,
+                    entry,
+                    context.pipeline_cache(),
+                )
             });
         let viewport = canvas.map(CanvasViewport::new);
         let rect = CanvasViewport::target_edges(viewport, context.target.extent);
@@ -73,10 +78,14 @@ impl CanvasPipelines {
         color: Color,
         preserve_outside: bool,
     ) -> Result<(), WgpuRenderError> {
-        let pipeline = self
-            .clear
-            .entry(context.target.format)
-            .or_insert_with(|| create_pipeline(context.device, context.target.format, "fs_clear"));
+        let pipeline = self.clear.entry(context.target.format).or_insert_with(|| {
+            create_pipeline(
+                context.device,
+                context.target.format,
+                "fs_clear",
+                context.pipeline_cache(),
+            )
+        });
         let color = premultiplied_clear_color(color);
         let rgba = [
             color.r as f32,
@@ -120,6 +129,7 @@ fn create_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     fragment_entry: &str,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara_canvas_shader"),
@@ -132,5 +142,6 @@ fn create_pipeline(
         (&shader, "vs_main"),
         (&shader, fragment_entry),
         format.into(),
+        cache,
     )
 }

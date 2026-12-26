@@ -18,7 +18,13 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
     .unwrap();
     let device = gpu.device();
     let queue = gpu.queue();
-    let pipeline = crate::compute_pipeline(device, UPDATE, shader::DDGI_UPDATE(), &UPDATE_ENTRIES);
+    let pipeline = crate::compute_pipeline(
+        device,
+        gpu.pipeline_cache(),
+        UPDATE,
+        shader::DDGI_UPDATE(),
+        &UPDATE_ENTRIES,
+    );
     let counts = UVec3::new(4, 3, 3);
     let oct = 4;
     let stride = oct + 2;

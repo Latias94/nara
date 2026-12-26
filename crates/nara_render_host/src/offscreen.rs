@@ -18,8 +18,8 @@ use nara_render_core::{
     RenderImageTargets,
     gpu::{
         DEFAULT_GPU_TIMEOUT, FrameReadback, GpuContext, GpuDeviceRequirements,
-        GpuResidencySnapshot, RenderFrameOutput, RenderPassRegistry, Renderer, WgpuImageOutput,
-        WgpuNativeWorkStats, WgpuRenderError, init_telemetry_resources, poll_gpu,
+        GpuResidencySnapshot, PipelineCacheConfig, RenderFrameOutput, RenderPassRegistry, Renderer,
+        WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError, init_telemetry_resources, poll_gpu,
     },
 };
 #[cfg(feature = "render-diagnostics")]
@@ -410,10 +410,40 @@ impl OffscreenRunnerBuilder {
     }
 }
 
+struct PipelineCacheFlushGuard {
+    context: GpuContext,
+    flushed: bool,
+}
+
+impl PipelineCacheFlushGuard {
+    fn new(context: GpuContext) -> Self {
+        Self {
+            context,
+            flushed: false,
+        }
+    }
+
+    fn flush_once(&mut self) {
+        if !self.flushed {
+            self.flushed = true;
+            if !self.context.is_lost() {
+                self.context.flush_pipeline_cache_best_effort("offscreen");
+            }
+        }
+    }
+}
+
+impl Drop for PipelineCacheFlushGuard {
+    fn drop(&mut self) {
+        self.flush_once();
+    }
+}
+
 /// Drives a native runtime and submits its image targets using one renderer and GPU context.
 pub struct OffscreenRunner {
     runtime: RuntimeInstance,
     renderer: Renderer,
+    pipeline_cache_flush: PipelineCacheFlushGuard,
     readback: RefCell<FrameReadback>,
     primary: Option<Handle<RenderImage2d>>,
     config: OffscreenRunnerConfig,
@@ -423,22 +453,41 @@ pub struct OffscreenRunner {
 }
 
 impl OffscreenRunner {
-    /// Requests an adapter without a surface, using environment defaults for unset options.
+    /// Requests an adapter without a surface, using environment defaults for unset options
+    /// and loading the desktop GPU pipeline cache from the environment unless overridden.
     pub fn request_gpu(
         backends: Option<wgpu::Backends>,
         requirements: Option<GpuDeviceRequirements>,
+    ) -> Result<GpuContext, WgpuRenderError> {
+        let mut requirements = requirements.unwrap_or_default();
+        if requirements.pipeline_cache.is_none() {
+            requirements.pipeline_cache =
+                Some(crate::default_pipeline_cache_config(None, "offscreen"));
+        }
+        Self::request_gpu_with_requirements(backends, requirements)
+    }
+
+    /// Requests an adapter without a surface using an explicit [`PipelineCacheConfig`].
+    pub fn request_gpu_with_pipeline_cache(
+        backends: Option<wgpu::Backends>,
+        requirements: Option<GpuDeviceRequirements>,
+        pipeline_cache: PipelineCacheConfig,
+    ) -> Result<GpuContext, WgpuRenderError> {
+        let mut requirements = requirements.unwrap_or_default();
+        requirements.pipeline_cache = Some(pipeline_cache);
+        Self::request_gpu_with_requirements(backends, requirements)
+    }
+
+    fn request_gpu_with_requirements(
+        backends: Option<wgpu::Backends>,
+        requirements: GpuDeviceRequirements,
     ) -> Result<GpuContext, WgpuRenderError> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         if let Some(backends) = backends {
             descriptor.backends = backends;
         }
         let instance = wgpu::Instance::new(descriptor);
-        match requirements {
-            Some(requirements) => {
-                GpuContext::request_with_requirements(instance, None, requirements)
-            }
-            None => GpuContext::request(instance, None),
-        }
+        GpuContext::request_with_requirements(instance, None, requirements)
     }
 
     /// Starts an app with its existing image targets and an optional primary image to register.
@@ -542,9 +591,11 @@ impl OffscreenRunner {
         config: OffscreenRunnerConfig,
         configure: impl FnOnce(&mut Renderer, &mut World) -> Result<(), E>,
     ) -> Result<Self, E> {
+        let pipeline_cache_flush = PipelineCacheFlushGuard::new(renderer.context().clone());
         let mut runner = Self {
             runtime: RuntimeInstance::start(app).map_err(OffscreenRunnerError::from)?,
             renderer,
+            pipeline_cache_flush,
             readback: RefCell::new(FrameReadback::default()),
             primary,
             config,
@@ -930,7 +981,9 @@ impl OffscreenRunner {
     /// Retires the runtime and returns the renderer with its warmed passes and caches.
     pub fn into_renderer(mut self) -> Result<Renderer, OffscreenRunnerError> {
         let gpu = self.renderer.check_errors();
-        self.runtime.finish().map_err(Box::new)?;
+        let finished = self.runtime.finish();
+        self.pipeline_cache_flush.flush_once();
+        finished.map_err(Box::new)?;
         gpu?;
         Ok(self.renderer)
     }

@@ -28,7 +28,7 @@ use nara_window::{
 #[cfg(feature = "render-diagnostics")]
 use nara_render_core::gpu::RenderDiagnostics;
 #[cfg(not(target_family = "wasm"))]
-use nara_render_core::gpu::{GpuProfilerConfig, render_stats_enabled};
+use nara_render_core::gpu::{GpuProfilerConfig, PipelineCacheConfig, render_stats_enabled};
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use nara_render_core::gpu::{retire_on_worker, retire_on_worker_with};
 use nara_render_core::{
@@ -351,8 +351,43 @@ pub struct DesktopPresentationDriver {
     last_frame: Option<u64>,
     publication: TargetPublication,
     pending_registration_error: Option<String>,
+    #[cfg(not(target_family = "wasm"))]
+    pipeline_cache: Option<PipelineCacheConfig>,
+    #[cfg(not(target_family = "wasm"))]
+    cache_flush: DesktopPipelineCacheFlushGuard,
     #[cfg(target_arch = "wasm32")]
     web: web::WebPresentation,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct DesktopPipelineCacheFlushGuard(Option<GpuContext>);
+
+#[cfg(not(target_family = "wasm"))]
+impl DesktopPipelineCacheFlushGuard {
+    fn track(&mut self, context: GpuContext) {
+        self.0 = Some(context);
+    }
+
+    fn flush_and_clear(&mut self, fallback: Option<&GpuContext>) {
+        let tracked = self.0.take();
+        if let Some(context) = tracked.as_ref().or(fallback)
+            && !context.is_lost()
+        {
+            context.flush_pipeline_cache_best_effort("desktop");
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for DesktopPipelineCacheFlushGuard {
+    fn drop(&mut self) {
+        self.flush_and_clear(None);
+    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -421,6 +456,14 @@ struct ImageRetry {
 }
 
 impl DesktopPresentationDriver {
+    /// Overrides the default desktop GPU pipeline cache configuration used when opening a device.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn with_pipeline_cache(mut self, config: PipelineCacheConfig) -> Self {
+        self.pipeline_cache = Some(config);
+        self
+    }
+
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     fn retirement_pending(&mut self) -> Result<bool, AppRunError> {
         use std::sync::mpsc::TryRecvError;
@@ -1100,10 +1143,24 @@ impl DesktopPresentationDriver {
         if let Some(result) = self.web.take_device() {
             return self.install_renderer(world, result.map_err(desktop_error)?);
         }
+        #[cfg(not(target_family = "wasm"))]
+        let mut requirements = world
+            .get_resource::<GpuDeviceRequirements>()
+            .cloned()
+            .unwrap_or_default();
+        #[cfg(target_family = "wasm")]
         let requirements = world
             .get_resource::<GpuDeviceRequirements>()
             .cloned()
             .unwrap_or_default();
+        #[cfg(not(target_family = "wasm"))]
+        if requirements.pipeline_cache.is_none() {
+            requirements.pipeline_cache = Some(
+                self.pipeline_cache
+                    .clone()
+                    .unwrap_or_else(|| desktop_pipeline_cache_config(world)),
+            );
+        }
         if let Some(startup) = world.get_resource::<StartupTimeline>() {
             self.startup = startup.clone();
         }
@@ -1164,6 +1221,14 @@ impl DesktopPresentationDriver {
         if !self.device.install(context.epoch()) {
             return Ok(false);
         }
+        #[cfg(not(target_family = "wasm"))]
+        if context.persistent_pipeline_cache().is_none()
+            && let Some(config) = self.pipeline_cache.as_ref()
+        {
+            context.install_pipeline_cache(config);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        self.cache_flush.track(context.clone());
         #[cfg(not(target_family = "wasm"))]
         if render_stats_enabled() {
             let info = context.adapter().get_info();
@@ -1344,6 +1409,8 @@ impl DesktopPresentationDriver {
             self.first_frame = FirstFrame::Awaiting;
         }
         self.device.lose(epoch);
+        #[cfg(not(target_family = "wasm"))]
+        self.cache_flush.clear();
         context.retire().map_err(desktop_error)?;
         self.device.retire(epoch);
         record_error(world, WgpuRenderError::DeviceLost);
@@ -1505,6 +1572,8 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                 Err(WgpuRenderError::GpuBoundaryBusy) => return Ok(false),
                 Err(error) => completion = completion.and(Err(desktop_error(error))),
             }
+            #[cfg(not(target_family = "wasm"))]
+            self.cache_flush.flush_and_clear(Some(renderer.context()));
             renderer.context().retire().map_err(desktop_error)?;
         }
         if runtime.state() != RuntimeState::Stopped {
@@ -1529,6 +1598,29 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         self.device.close();
         completion.map(|()| true)
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn desktop_pipeline_cache_config(world: &mut World) -> PipelineCacheConfig {
+    let primary = world
+        .get_resource::<PrimaryWindowId>()
+        .map(|primary| primary.0);
+    let mut fallback = None;
+    let mut title = None;
+    for window in world.query::<&Window>().iter(world) {
+        let candidate = window.title.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if primary == Some(window.id) {
+            title = Some(candidate.to_owned());
+            break;
+        }
+        if fallback.is_none() {
+            fallback = Some(candidate.to_owned());
+        }
+    }
+    crate::default_pipeline_cache_config(title.or(fallback).as_deref(), "desktop")
 }
 
 fn propagate_image_redraws(packets: &[RenderFramePacket], changed: &mut HashSet<RenderTarget>) {

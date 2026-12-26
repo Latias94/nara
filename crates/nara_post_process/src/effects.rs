@@ -776,7 +776,7 @@ impl EffectState {
         }
         let native = self
             .native
-            .get_or_insert_with(|| EffectGpu::new(device, &effect));
+            .get_or_insert_with(|| EffectGpu::new(device, context.pipeline_cache(), &effect));
         let (uniform, uniform_id) = context.upload_buffer_with_allocation(
             "nara_post_effect_parameters",
             wgpu::BufferUsages::UNIFORM,
@@ -892,7 +892,11 @@ struct EffectGpu {
 }
 
 impl EffectGpu {
-    fn new(device: &wgpu::Device, effect: &Effect<'_>) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        effect: &Effect<'_>,
+    ) -> Self {
         let (label, fragment) = effect.entry();
         let mut entries = vec![texture_layout_entry(0)];
         let sampler = effect.uses_sampler().then(|| {
@@ -940,6 +944,7 @@ impl EffectGpu {
                 label,
                 ["vs_main", fragment],
                 None,
+                cache,
             ),
             bindings: BindingCache::default(),
         }

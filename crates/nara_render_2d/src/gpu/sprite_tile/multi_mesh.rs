@@ -540,9 +540,13 @@ impl NativeScene {
         key.flat_lit = lighting.forward() && !key.normal_mapped;
         key.use_view_lighting(lighting);
         key.stencil = lighting.stencil;
-        let DrawPipelines { color, coverage } =
-            self.pipelines
-                .stock(ctx.device, &self.textures.layout, key, self.frame)?;
+        let DrawPipelines { color, coverage } = self.pipelines.stock(
+            ctx.device,
+            ctx.pipeline_cache(),
+            &self.textures.layout,
+            key,
+            self.frame,
+        )?;
         let texture = self.textures.bind_texture(
             ctx,
             mesh.texture.as_ref(),

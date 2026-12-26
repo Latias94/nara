@@ -1,12 +1,9 @@
 target/
+/dist/
 repo-ref/
 .worktrees/
 .nara-supervised-play-canary-*/
-**/.nara/schema_cache.json
-**/.nara/editor-layout.json
-**/.nara/cache/
-**/.nara/game.npak
-**/.nara/delivery-schema-*.json
+**/.nara/
 __pycache__/
 docs/reviews/
 .codex-research/
