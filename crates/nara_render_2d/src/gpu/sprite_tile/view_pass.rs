@@ -324,16 +324,29 @@ impl RenderViewPass for SpriteTilePass {
                 lighting.set_snapshot(snapshot.filter(|_| lighting.tier != LightingTier::Unlit));
             }
         }
+        let device_limits = gpu.map(|g| g.device().limits());
         self.shadow_extent = frame
             .views()
             .iter()
             .zip(&self.view_lighting)
-            .filter_map(|(view, lighting)| lighting.shadow_grid(view).map(|grid| grid.extent))
+            .filter_map(|(view, lighting)| {
+                lighting
+                    .shadow_grid(view, device_limits.as_ref())
+                    .map(|grid| grid.extent)
+            })
             .reduce(|a, b| Extent2d {
                 width: a.width.max(b.width),
                 height: a.height.max(b.height),
             });
+        self.collect_2d_mip_demands(frame);
         self.clear_prepared();
+    }
+
+    fn collect_mip_demands(&self, out: &mut Vec<nara_render_core::gpu::ImageMipDemand>) {
+        out.extend(self.mip_demands.iter().copied());
+        for capture in self.captures.values() {
+            out.extend(capture.mip_demands.iter().copied());
+        }
     }
 
     fn needs_hdr(&self) -> bool {
@@ -438,7 +451,12 @@ impl RenderViewPass for SpriteTilePass {
             (color, load.then_some(base_color))
         };
         let mut shadows = Vec::new();
-        if lighting.shadow_grid(view).is_some()
+        let device_limits = self
+            .native
+            .borrow()
+            .as_ref()
+            .map(|native| native.gpu.device().limits());
+        if lighting.shadow_grid(view, device_limits.as_ref()).is_some()
             && let Some(extent) = self.shadow_extent
         {
             for (key, descriptor) in texture::SHADOWS
@@ -621,7 +639,8 @@ impl RenderViewPass for SpriteTilePass {
                 separate_alpha: lighting.has_additive,
                 shadow: None,
             };
-            layers.shadow = shadow_views(lighting, view, pass)?;
+            let limits = ctx.device.limits();
+            layers.shadow = shadow_views(lighting, view, Some(&limits), pass)?;
             return self.lighting.execute_layers(ctx, view, layers, snapshot);
         }
         let unlit_layer = match step {
@@ -659,11 +678,12 @@ impl RenderViewPass for SpriteTilePass {
                 .ok_or(WgpuRenderError::InvalidTarget(
                     "2D forward lighting was not captured",
                 ))?;
+            let limits = ctx.device.limits();
             let prepared = self.lighting.prepare_view(
                 ctx,
                 view,
                 snapshot,
-                shadow_views(lighting, view, pass)?,
+                shadow_views(lighting, view, Some(&limits), pass)?,
             )?;
             self.bind_draw_lighting(ctx, index, &prepared)?;
         }
@@ -827,6 +847,99 @@ impl RenderViewPass for SpriteTilePass {
 }
 
 impl SpriteTilePass {
+    fn collect_2d_mip_demands(&mut self, frame: &RenderFramePacket) {
+        use nara_asset::image::{FilterMode, MipmapFilterMode};
+        use nara_render_core::gpu::ImageMipDemand;
+        use std::collections::HashMap;
+
+        self.mip_demands.clear();
+        let mut merged: HashMap<nara_asset::image::ImageContentHash, ImageMipDemand> =
+            HashMap::new();
+        let views = frame.views();
+        let mut push_texture = |image: &nara_render_core::image::PreparedImageResource,
+                                sampler: crate::material::SamplerDescriptor,
+                                screen_px: f32| {
+            let hash = image.content_hash();
+            // Pin pixel art (`Nearest` / `BaseOnly`) and single-mip textures at full resolution.
+            let pinned = sampler.mipmap_filter == MipmapFilterMode::BaseOnly
+                || sampler.min_filter == FilterMode::Nearest
+                || sampler.mag_filter == FilterMode::Nearest
+                || image.mip_level_count() <= 1;
+            let demand = if pinned {
+                ImageMipDemand::pinned(hash)
+            } else {
+                let tex_extent = image.extent().width.max(image.extent().height) as f32;
+                let desired_mip = (tex_extent / screen_px.max(1.0))
+                    .max(1.0)
+                    .log2()
+                    .floor()
+                    .max(0.0) as u32;
+                ImageMipDemand {
+                    hash,
+                    desired_mip: desired_mip.min(image.mip_level_count().saturating_sub(1)),
+                    pinned: false,
+                    priority: screen_px.clamp(1.0, 65_535.0) as u32,
+                }
+            };
+            merged
+                .entry(hash)
+                .and_modify(|existing| *existing = existing.merge(demand))
+                .or_insert(demand);
+        };
+        fn resolve_prepared(
+            tex: &crate::sprite_render::batching::PreparedTexture2d,
+        ) -> Option<&nara_render_core::image::PreparedImageResource> {
+            match tex {
+                crate::sprite_render::batching::PreparedTexture2d::Image(snap)
+                | crate::sprite_render::batching::PreparedTexture2d::Product(_, snap) => {
+                    Some(snap.resource())
+                }
+                crate::sprite_render::batching::PreparedTexture2d::Inline(res) => Some(res),
+                crate::sprite_render::batching::PreparedTexture2d::RenderTarget(_) => None,
+            }
+        }
+
+        for batch in self.sprites.as_slice() {
+            let view = frame
+                .local_view_index(batch.view_index)
+                .and_then(|idx| views.get(idx));
+            let viewport_px = view.map_or(1024.0, |v| {
+                v.viewport.physical_width.max(v.viewport.physical_height) as f32
+            });
+            // Estimate largest quad screen footprint across instances (clip space spans [-1, 1]).
+            let mut max_screen_px = 0.0f32;
+            if let Some(v) = view {
+                let vp_w = v.viewport.physical_width as f32 * 0.5;
+                let vp_h = v.viewport.physical_height as f32 * 0.5;
+                for inst in batch.instances.as_slice() {
+                    let sx = (inst.x_axis.x * vp_w).hypot(inst.x_axis.y * vp_h) * 2.0;
+                    let sy = (inst.y_axis.x * vp_w).hypot(inst.y_axis.y * vp_h) * 2.0;
+                    max_screen_px = max_screen_px.max(sx.max(sy));
+                }
+            }
+            let screen_px = if max_screen_px > 0.0 {
+                max_screen_px
+            } else {
+                viewport_px
+            };
+            if let Some(image) = batch.image.as_ref().and_then(resolve_prepared) {
+                push_texture(image, batch.material.sampler, screen_px);
+            }
+            if let crate::sprite_render::batching::NormalMapState::Ready(normal) = &batch.normal_map
+            {
+                push_texture(normal, batch.material.sampler, screen_px);
+            }
+            if let Some(ext) = &batch.material_extension {
+                for (_, tex) in &ext.textures {
+                    if let Some(image) = resolve_prepared(tex) {
+                        push_texture(image, batch.material.sampler, screen_px);
+                    }
+                }
+            }
+        }
+        self.mip_demands.extend(merged.into_values());
+    }
+
     fn publish_picks(world: &World, frame: &RenderFramePacket, capture: Option<PresentedTarget2d>) {
         if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
             presented.publish(frame, capture.map(|snapshot| Box::new(snapshot) as _));
@@ -908,9 +1021,10 @@ impl RenderPresentationHook for SpriteTilePass {
 fn shadow_views<'a>(
     lighting: &ViewLighting,
     view: &ExtractedView,
+    limits: Option<&wgpu::Limits>,
     pass: ViewPassResources<'a>,
 ) -> Result<Option<[nara_render_core::gpu::GraphTexture<'a>; 2]>, WgpuRenderError> {
-    if lighting.shadow_grid(view).is_none() {
+    if lighting.shadow_grid(view, limits).is_none() {
         return Ok(None);
     }
     Ok(Some([

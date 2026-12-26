@@ -34,7 +34,7 @@ fn scalar_atlas_accounts_for_packed_mips_padding_and_live_replacements() {
     );
     assert_eq!(cost, 96);
     let mut bindings = ImageBindings::new();
-    bindings.scalar_budget = GpuByteBudget::new(2 * cost);
+    bindings.set_scalar_budget_bytes(2 * cost);
     let old = bindings.reserve_scalar_bytes(cost, 1).unwrap();
     let in_flight = old.clone();
     let replacement = bindings.reserve_scalar_bytes(cost, 2).unwrap();
@@ -43,6 +43,14 @@ fn scalar_atlas_accounts_for_packed_mips_padding_and_live_replacements() {
     assert!(
         matches!(bindings.reserve_scalar_bytes(4, 2), Err(WgpuRenderError::ByteBudget { used, .. }) if used == 2 * cost)
     );
+    // Dynamic shrink must preserve active reservation balance (never reset used to 0!).
+    bindings.set_scalar_budget_bytes(cost);
+    assert_eq!(bindings.scalar_stats().limit_bytes, cost);
+    assert_eq!(bindings.scalar_stats().reserved_bytes, 2 * cost);
+    assert!(matches!(
+        bindings.reserve_scalar_bytes(4, 2),
+        Err(WgpuRenderError::ByteBudget { used, limit, .. }) if used == 2 * cost && limit == cost
+    ));
     drop(in_flight);
     assert_eq!(bindings.scalar_stats().reserved_bytes, cost);
     drop(replacement);
@@ -108,7 +116,7 @@ fn scalar_atlas_budget_counts_unique_pending_gpu_products() {
     .start()
     .unwrap();
     let mut images = ImageBindings::new();
-    images.scalar_budget = GpuByteBudget::new(64);
+    images.set_scalar_budget_bytes(64);
     runner
         .renderer_mut()
         .passes_mut()

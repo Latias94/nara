@@ -602,3 +602,209 @@ fn check_standalone_lighting(downlevel: bool) {
         }
     }
 }
+
+#[test]
+fn shadow_grid_scales_cleanly_for_high_dpi_1080p_1440p_and_4k_viewports() {
+    for (width, height) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+        let viewport = ViewportRect::new(0, 0, width, height).unwrap();
+        let mapping = ViewMapping2d::orthographic(Mat3::IDENTITY, 10.0, viewport).unwrap();
+        let grid = crate::lighting::ShadowGrid::new_with_max_axis(
+            mapping,
+            viewport.extent(),
+            crate::lighting::DESKTOP_MAX_FIELD_AXIS,
+        )
+        .unwrap_or_else(|| panic!("expected valid ShadowGrid for {width}x{height}"));
+        assert!(
+            grid.extent.width <= crate::lighting::DESKTOP_MAX_FIELD_AXIS
+                && grid.extent.height <= crate::lighting::DESKTOP_MAX_FIELD_AXIS,
+            "{width}x{height} -> {:?}",
+            grid.extent
+        );
+        assert_eq!(
+            grid.extent.width, 2048,
+            "{width}x{height} -> {:?}",
+            grid.extent
+        );
+        assert_eq!(
+            grid.extent.height, 1152,
+            "{width}x{height} -> {:?}",
+            grid.extent
+        );
+        let (min, max) = grid.bounds();
+        let (lo, hi) = crate::lighting::view_world_bounds(mapping, 0.0).unwrap();
+        assert!(min.cmple(lo).all() && max.cmpge(hi).all());
+        assert!(grid.jumps().count() <= resources::JUMP_COUNT as usize);
+    }
+
+    // Wasm axis ceiling (1024) scales 1080p proportionally too instead of disabling shadows.
+    let vp_1080 = ViewportRect::new(0, 0, 1920, 1080).unwrap();
+    let map_1080 = ViewMapping2d::orthographic(Mat3::IDENTITY, 10.0, vp_1080).unwrap();
+    let wasm_grid = crate::lighting::ShadowGrid::new_with_max_axis(
+        map_1080,
+        vp_1080.extent(),
+        crate::lighting::WASM_MAX_FIELD_AXIS,
+    )
+    .unwrap();
+    assert_eq!(wasm_grid.extent.width, 1024);
+    assert_eq!(wasm_grid.extent.height, 576);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn standalone_lighting_1080p_jfa_shadow_renders_cleanly() {
+    use nara_ecs::Entity;
+    use nara_render_core::{
+        Color, Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket, build_image_render_frame_packet,
+        gpu::{
+            GpuContext, GpuFrameResources, RenderTargetView, Renderer, WgpuNativeWorkStats,
+            begin_color_pass,
+        },
+    };
+
+    let descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    let info = gpu.adapter().get_info();
+    eprintln!(
+        "1080p 2D JFA shadow test on {} ({:?})",
+        info.name, info.backend
+    );
+    let mut error_tracker = Renderer::new(gpu.clone());
+    let device = gpu.device();
+    let extent = Extent2d::new(1920, 1080).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mapping = ViewMapping2d::orthographic(Mat3::IDENTITY, 10.0, viewport).unwrap();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        Entity::PLACEHOLDER,
+        nara_core::RenderLayerMask::DEFAULT,
+        RenderTarget::Image(image.image()),
+        viewport,
+        mapping,
+        0,
+        Some(Color::TRANSPARENT),
+    );
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut world = World::new();
+    world.insert_resource(crate::lighting::LightingDefaults2d(
+        crate::lighting::Lighting2d {
+            ambient: Color::rgb(0.05, 0.05, 0.05),
+        },
+    ));
+    // Light on the left (-3, 0), solid occluder at (0, 0) casting shadow to the right (+3, 0).
+    world.spawn((
+        PointLight2d {
+            color: Color::WHITE,
+            intensity: 2.0,
+            radius: 12.0,
+        },
+        Transform::from_xy(-3.0, 0.0),
+    ));
+    world.spawn((
+        LightOccluder2d {
+            half_extents: Vec2::new(0.4, 2.0),
+        },
+        Transform::from_xy(0.0, 0.0),
+    ));
+    register_spatial(&mut world);
+    let mut schedule = Schedule::default();
+    schedule.add_systems(propagate_spatial);
+    schedule.run(&mut world);
+
+    let snapshot = capture_view_lighting_2d(&world, &view).unwrap();
+    assert!(
+        snapshot.uses_shadow_field(),
+        "1080p view must enable JFA shadow field"
+    );
+    let grid = ShadowGrid::for_view_with_limits(&view, &snapshot, Some(&device.limits())).unwrap();
+    assert_eq!(grid.extent, Extent2d::new(2048, 1152).unwrap());
+    assert_eq!(
+        LightingTier::for_view(&gpu, &view, &snapshot),
+        LightingTier::Tiled
+    );
+
+    let make_tex = |format, usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nara.2d.test.1080p_jfa"),
+            size: wgpu::Extent3d {
+                width: extent.width,
+                height: extent.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+    };
+    let source = make_tex(SOURCE_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING);
+    let source_view = source.create_view(&Default::default());
+    let target = make_tex(
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::COPY_SRC,
+    );
+    let target_view = target.create_view(&Default::default());
+
+    let mut lighting = LightPass2d::default();
+    let mut resources = GpuFrameResources::new(&gpu);
+    let mut work = WgpuNativeWorkStats::default();
+    lighting.begin_frame();
+    let mut encoder = gpu.create_command_encoder("nara.2d.test.1080p_jfa");
+    begin_color_pass(
+        &mut encoder,
+        &source_view,
+        LABEL,
+        wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+    );
+    {
+        let mut ctx = RenderPassContext::new(
+            &gpu,
+            &mut encoder,
+            RenderTargetView {
+                view: &target_view,
+                extent,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+            },
+            &packet,
+            &mut work,
+            &mut resources,
+        );
+        lighting
+            .execute(
+                &mut ctx,
+                &view,
+                RenderTargetView {
+                    view: &source_view,
+                    extent,
+                    format: SOURCE_FORMAT,
+                },
+                &snapshot,
+            )
+            .unwrap();
+    }
+    gpu.queue().submit([encoder.finish()]);
+    let pixels = crate::gpu::tests::read(device, gpu.queue(), &target, extent);
+    error_tracker.check_errors().unwrap();
+
+    // Sample pixel on lit side (x = -2.0 -> ~768, y = 540) vs shadowed side (x = +3.0 -> ~1248, y = 540).
+    let lit = pixels[540 * 1920 + 768];
+    let shadowed = pixels[540 * 1920 + 1248];
+    assert!(
+        lit[0] > shadowed[0].saturating_add(80),
+        "1080p JFA shadow must clearly darken occluded side: lit={lit:?} shadowed={shadowed:?}"
+    );
+}

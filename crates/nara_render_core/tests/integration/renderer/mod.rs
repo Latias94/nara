@@ -38,6 +38,7 @@ const EDITOR_PASS: PassId = PassId("test.editor");
 mod batch;
 #[cfg(all(feature = "image-runtime", feature = "render-prepare"))]
 mod image;
+mod mip_streaming;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]

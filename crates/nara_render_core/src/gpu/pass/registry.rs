@@ -377,6 +377,15 @@ impl RenderPassRegistry {
         }
     }
 
+    pub(in crate::gpu) fn collect_mip_demands(
+        &self,
+        out: &mut Vec<nara_render_settings::ImageMipDemand>,
+    ) {
+        for (_, pass) in &self.views {
+            pass.collect_mip_demands(out);
+        }
+    }
+
     pub(in crate::gpu) fn collect_telemetry(
         &self,
         telemetry: &mut crate::gpu::GpuTelemetry,

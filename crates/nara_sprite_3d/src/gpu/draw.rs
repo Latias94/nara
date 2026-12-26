@@ -1,6 +1,9 @@
 use super::*;
 use nara_core::Mat4;
-use nara_render_core::gpu::{bind_group, sampler_binding, texture_binding};
+use nara_render_core::gpu::{
+    GpuAllocationId, ImageMipDemand, PhysicalImageRevision, bind_group, sampler_binding,
+    texture_binding,
+};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -57,11 +60,14 @@ pub(super) struct Draws {
     batches: Vec<(Range<u32>, wgpu::BindGroup)>,
     ready: bool,
 }
+type SpriteImageKey = ([wgpu::TextureView; 2], [PhysicalImageRevision; 2]);
+type SpriteImageEntry = (wgpu::BindGroup, [Option<GpuAllocationId>; 2], u64);
+
 #[derive(Default)]
 pub(super) struct Resources {
     pipes: Option<Pipelines>,
     pub(super) slots: HashMap<(RenderViewId, Slot), Draws>,
-    images: HashMap<[wgpu::TextureView; 2], (wgpu::BindGroup, u64)>,
+    images: HashMap<SpriteImageKey, SpriteImageEntry>,
     frame: u64,
     instances: Vec<SpriteInstanceGpu>,
 }
@@ -146,8 +152,9 @@ impl Resources {
         }
         self.frame = self.frame.saturating_add(1);
         let frame = self.frame;
-        self.images
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 2);
+        self.images.retain(|_, (_, ids, used)| {
+            frame.saturating_sub(*used) <= 2 && ids.iter().flatten().all(|id| id.is_live())
+        });
     }
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, id: RenderViewId, slot: Slot) {
         let Some(draws) = self.slots.get(&(id, slot)) else {
@@ -243,13 +250,42 @@ impl Resources {
             if start == end {
                 continue;
             }
-            let mut sampled = |image: &Option<Arc<ImageAsset>>| match image {
-                Some(i) => gpu.sampled_image(i),
-                None => gpu.white_image(),
+            let mut sampled = |image: &Option<Arc<ImageAsset>>| -> Result<
+                (
+                    wgpu::TextureView,
+                    Option<GpuAllocationId>,
+                    PhysicalImageRevision,
+                ),
+                WgpuRenderError,
+            > {
+                match image {
+                    Some(i) => {
+                        // Sprite3d quads sample linear/pixel-art sprites; pin single-mip and small
+                        // sprites, and emit screen-space mip demand for multi-mip streamable sheets.
+                        if i.mip_level_count() <= 1
+                            || i.extent().width.max(i.extent().height) <= 128
+                        {
+                            gpu.submit_mip_demand(ImageMipDemand::pinned(i.content_hash()));
+                        } else {
+                            gpu.submit_mip_demand(ImageMipDemand {
+                                hash: i.content_hash(),
+                                desired_mip: 0,
+                                pinned: false,
+                                priority: 64,
+                            });
+                        }
+                        let (view, alloc, rev) = gpu.sampled_image_with_residency(i)?;
+                        Ok((view, Some(alloc), rev))
+                    }
+                    None => Ok((gpu.white_image()?, None, PhysicalImageRevision::ZERO)),
+                }
             };
-            let pair = [sampled(&batch[0].quad.image)?, sampled(&batch[0].normal)?];
+            let (albedo_view, albedo_id, albedo_rev) = sampled(&batch[0].quad.image)?;
+            let (normal_view, normal_id, normal_rev) = sampled(&batch[0].normal)?;
+            let key = ([albedo_view, normal_view], [albedo_rev, normal_rev]);
+            let ids = [albedo_id, normal_id];
             let frame = self.frame;
-            let (group, used) = self.images.entry(pair).or_insert_with_key(|pair| {
+            let (group, _, used) = self.images.entry(key).or_insert_with_key(|(pair, _)| {
                 (
                     bind_group(
                         gpu.device(),
@@ -261,6 +297,7 @@ impl Resources {
                             sampler_binding(2, &pipes.linear),
                         ],
                     ),
+                    ids,
                     frame,
                 )
             });

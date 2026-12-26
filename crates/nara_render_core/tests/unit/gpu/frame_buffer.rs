@@ -177,3 +177,60 @@ fn byte_budget_counts_in_flight_pairs_and_evicts_the_least_recently_used() {
     assert_eq!(ring.cached_bytes, 336 * MIB as u64);
     wait(&gpu, submit(&mut ring, &gpu, third));
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn set_budget_enforces_hard_cap_including_uncached_uploads() {
+    let gpu = gpu();
+    let mut ring = FrameRingBuffer::default();
+    // 2 MiB cached pool + 1 MiB max single => hard cap = 4 MiB total (cached + uncached).
+    ring.set_budget(2 * MIB as u64, MIB as u64, 4);
+    assert_eq!(ring.hard_limit_bytes(), 4 * MIB as u64);
+    let payload = vec![7u8; MIB];
+    let mut work = WgpuNativeWorkStats::default();
+    let mut cmd = encoder(&gpu);
+    // 1st 1 MiB upload -> cached pair (2 MiB).
+    ring.upload(
+        &gpu,
+        &mut cmd,
+        &mut work,
+        "cached 1 MiB",
+        wgpu::BufferUsages::STORAGE,
+        &payload,
+    )
+    .unwrap();
+    // 2nd 1 MiB upload -> uncached pair (2 MiB); total active = 4 MiB == hard_limit.
+    ring.upload(
+        &gpu,
+        &mut cmd,
+        &mut work,
+        "uncached 1 MiB",
+        wgpu::BufferUsages::STORAGE,
+        &payload,
+    )
+    .unwrap();
+    assert_eq!(ring.cached_bytes(), 2 * MIB as u64);
+    assert_eq!(ring.active_bytes(), 4 * MIB as u64);
+    // 3rd 1 MiB upload -> exceeds hard cap (6 MiB > 4 MiB), rejected with ByteBudget!
+    assert!(matches!(
+        ring.upload(
+            &gpu,
+            &mut cmd,
+            &mut work,
+            "overflow 1 MiB",
+            wgpu::BufferUsages::STORAGE,
+            &payload,
+        ),
+        Err(WgpuRenderError::ByteBudget {
+            resource: "frame ring upload buffers",
+            ..
+        })
+    ));
+    let sub = submit(&mut ring, &gpu, cmd);
+    let owner = gpu.owner().unwrap();
+    ring.end_frame(&gpu, &owner, Some(&sub));
+    drop(owner);
+    wait(&gpu, sub);
+    ring.begin_frame(gpu.epoch());
+    assert_eq!(ring.active_bytes(), 2 * MIB as u64);
+}

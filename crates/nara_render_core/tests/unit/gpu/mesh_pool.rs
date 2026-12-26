@@ -77,4 +77,13 @@ fn the_geometry_pool_honors_both_page_and_byte_budgets() {
         ..Default::default()
     });
     assert_eq!(tiny.page_budget(DEFAULT_MAX_PAGES, u64::MAX), 0);
+
+    // Desktop budgets > 384 MiB scale above the 64-page default, while Wasm budgets clamp down.
+    let mut pool = MeshPool::default();
+    pool.set_budget(capacity, Some(512 * 1024 * 1024));
+    assert_eq!(pool.page_limit, Some((512 * 1024 * 1024 / bytes) as usize));
+    pool.set_budget(capacity, Some(128 * 1024 * 1024));
+    assert_eq!(pool.page_limit, Some((128 * 1024 * 1024 / bytes) as usize));
+    pool.set_budget(capacity, Some(64 * 1024 * 1024));
+    assert_eq!(pool.page_limit, Some((64 * 1024 * 1024 / bytes) as usize));
 }

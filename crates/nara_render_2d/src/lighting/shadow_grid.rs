@@ -3,11 +3,34 @@ use nara_render_core::{Extent2d, ViewMapping2d};
 
 use super::view_world_bounds;
 
-pub(crate) const MAX_FIELD_AXIS: u32 = 1024;
+/// Maximum JFA shadow field axis on Desktop targets (covers 1080p/1440p/4K cleanly via clamped
+/// proportional scaling while keeping seed buffers within 64 MiB).
+pub(crate) const DESKTOP_MAX_FIELD_AXIS: u32 = 2048;
+/// Maximum JFA shadow field axis on Wasm/browser targets.
+pub(crate) const WASM_MAX_FIELD_AXIS: u32 = 1024;
+/// Upper bound used to size the static JFA jump-step uniform table (`2048.ilog2() == 11`).
+pub(crate) const MAX_FIELD_AXIS: u32 = DESKTOP_MAX_FIELD_AXIS;
 const SHADOW_OVERSCAN: f32 = 0.2;
+/// Rejects near-singular extreme shear projections where the unscaled field would expand more
+/// than 16× beyond the overscanned viewport extent.
+const MAX_SHEAR_EXPANSION: f64 = 16.0;
+
+/// Returns the target-appropriate shadow field axis ceiling, clamped by `device_max_tex_2d` when known.
+#[must_use]
+pub(crate) const fn default_max_field_axis(device_max_tex_2d: Option<u32>) -> u32 {
+    let base = if cfg!(target_family = "wasm") {
+        WASM_MAX_FIELD_AXIS
+    } else {
+        DESKTOP_MAX_FIELD_AXIS
+    };
+    match device_max_tex_2d {
+        Some(limit) if limit < base => limit,
+        _ => base,
+    }
+}
 
 /// The same texel-aligned domain is used for CPU caster selection and GPU sampling.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ShadowGrid {
     pub(crate) extent: Extent2d,
     pub(crate) coordinates: [f32; 4],
@@ -15,6 +38,18 @@ pub(crate) struct ShadowGrid {
 
 impl ShadowGrid {
     pub(crate) fn new(mapping: ViewMapping2d, pixels: Extent2d) -> Option<Self> {
+        Self::new_with_max_axis(mapping, pixels, default_max_field_axis(None))
+    }
+
+    pub(crate) fn new_with_max_axis(
+        mapping: ViewMapping2d,
+        pixels: Extent2d,
+        max_field_axis: u32,
+    ) -> Option<Self> {
+        let max_field_axis = max_field_axis.min(MAX_FIELD_AXIS);
+        if max_field_axis == 0 {
+            return None;
+        }
         let (min, _) = view_world_bounds(mapping, SHADOW_OVERSCAN)?;
         let matrix = mapping.clip_to_world_matrix();
         // Derive scale independently of translation to keep the cache key bit-stable.
@@ -25,15 +60,30 @@ impl ShadowGrid {
             .truncate()
             .as_dvec2()
             .perp_dot(matrix.y_axis.truncate().as_dvec2());
+        let viewport_max = f64::from(pixels.width.max(pixels.height));
         let pixels = Vec2::new(pixels.width as f32, pixels.height as f32).as_dvec2() * 0.5;
         let x = Vec2::new(matrix.y_axis.y, -matrix.x_axis.y).as_dvec2() * pixels / area;
         let y = Vec2::new(-matrix.y_axis.x, matrix.x_axis.x).as_dvec2() * pixels / area;
         let (xx, yy) = (x.length_squared(), y.length_squared());
         let pixels_per_world = ((xx + yy + (xx - yy).hypot(2.0 * x.dot(y))) * 0.5).sqrt();
-        let size = (span * pixels_per_world).ceil().max(Vec2::ONE.as_dvec2());
-        if !pixels_per_world.is_finite() || size.max_element() > f64::from(MAX_FIELD_AXIS) {
+        let unscaled = (span * pixels_per_world).ceil().max(Vec2::ONE.as_dvec2());
+        let shear_limit =
+            viewport_max * (1.0 + 2.0 * f64::from(SHADOW_OVERSCAN)) * MAX_SHEAR_EXPANSION;
+        if !pixels_per_world.is_finite() || unscaled.max_element() > shear_limit {
             return None;
         }
+        // High-DPI Desktop viewports (1080p/1440p/4K) proportionally downscale the JFA field
+        // into `<= max_field_axis` rather than silently disabling 2D JFA shadows.
+        let max_axis = f64::from(max_field_axis);
+        let size = if unscaled.max_element() > max_axis {
+            let scale = max_axis / unscaled.max_element();
+            (unscaled * scale).round().clamp(
+                Vec2::ONE.as_dvec2(),
+                Vec2::splat(max_axis as f32).as_dvec2(),
+            )
+        } else {
+            unscaled
+        };
         let texel = (span / size).as_vec2();
         // Anchor on the camera center so odd extents do not place a snap boundary at zero.
         let center = matrix.z_axis.truncate().as_dvec2();
@@ -53,7 +103,7 @@ impl ShadowGrid {
         })
     }
 
-    pub(super) fn bounds(self) -> (Vec2, Vec2) {
+    pub(crate) fn bounds(self) -> (Vec2, Vec2) {
         let [x, y, width, height] = self.coordinates;
         let min = Vec2::new(x, y);
         let size = Vec2::new(

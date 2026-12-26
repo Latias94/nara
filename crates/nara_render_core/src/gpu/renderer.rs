@@ -377,6 +377,10 @@ pub struct RenderFrameOutput {
     pub images: Vec<(RenderImagePacket, WgpuImageOutput)>,
 }
 
+/// Optional ECS resource publishing current GPU memory pressure for mip streaming hysteresis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, nara_ecs::Resource)]
+pub struct RenderMemoryPressure(pub nara_core::MemoryPressureLevel);
+
 pub use nara_render_settings::RenderMemoryBudget;
 /// Executes ordered scene views, compositing, and overlays into window or image targets.
 pub struct Renderer {
@@ -412,7 +416,7 @@ impl Renderer {
             native_work: None,
             error_cursor: 0,
             resources,
-            memory_budget: RenderMemoryBudget::default(),
+            memory_budget: RenderMemoryBudget::for_target(),
             surface_pixels: HashMap::new(),
             canvas: CanvasPipelines::default(),
             post_process: SceneComposite::default(),
@@ -436,6 +440,78 @@ impl Renderer {
 
     pub fn texture_cache_stats(&self) -> TextureCacheStats {
         self.resources.textures.stats()
+    }
+
+    /// Sets the current GPU memory pressure level (`Elevated` adds +1 mip bias; `Critical`
+    /// clamps unpinned textures toward their tail). Overridden by [`RenderMemoryPressure`] when
+    /// present in the ECS [`World`].
+    pub fn set_memory_pressure(&mut self, pressure: nara_core::MemoryPressureLevel) {
+        self.resources.images.set_memory_pressure(pressure);
+    }
+
+    /// Returns sampled-image mip residency counters on this renderer.
+    #[must_use]
+    pub fn mip_residency_stats(&self) -> super::MipResidencyStats {
+        self.resources.images.mip_residency_stats()
+    }
+
+    /// Submits an explicit mip residency demand to be applied on the next submission's pre-consumer
+    /// migration step.
+    pub fn submit_mip_demand(&mut self, demand: super::ImageMipDemand) {
+        self.resources.images.submit_mip_demand(demand);
+    }
+
+    /// Submits a continuous quarter-mip residency demand (`floor(lod * 4.0)`).
+    pub fn submit_mip_demand_quarter_mips(
+        &mut self,
+        hash: nara_asset::image::ImageContentHash,
+        quarter_mips: u32,
+        pinned: bool,
+        priority: u32,
+    ) {
+        self.resources
+            .images
+            .submit_mip_demand_quarter_mips(hash, quarter_mips, pinned, priority);
+    }
+
+    /// Submits a coherent mip residency demand for a `D2Array` texture stack.
+    pub fn submit_array_mip_demand(
+        &mut self,
+        layers: &[nara_asset::image::ImageAsset],
+        desired_mip: u32,
+        pinned: bool,
+        priority: u32,
+    ) {
+        self.resources
+            .images
+            .submit_array_mip_demand(layers, desired_mip, pinned, priority);
+    }
+
+    /// Returns the currently resident base mip level for a cached sampled image.
+    #[must_use]
+    pub fn image_resident_base_mip(
+        &self,
+        hash: nara_asset::image::ImageContentHash,
+    ) -> Option<u32> {
+        self.resources.images.resident_base_mip(hash)
+    }
+
+    /// Returns the current physical revision for a cached sampled image.
+    #[must_use]
+    pub fn image_physical_revision(
+        &self,
+        hash: nara_asset::image::ImageContentHash,
+    ) -> Option<super::PhysicalImageRevision> {
+        self.resources.images.physical_revision(hash)
+    }
+
+    /// Returns the current physical [`super::GpuAllocationId`] for a cached sampled image.
+    #[must_use]
+    pub fn image_allocation_id(
+        &self,
+        hash: nara_asset::image::ImageContentHash,
+    ) -> Option<super::GpuAllocationId> {
+        self.resources.images.allocation_id(hash)
     }
 
     /// Estimated backing memory available for reuse in the transient and history pools.
@@ -490,6 +566,7 @@ impl Renderer {
             let owner = self.context.owner()?;
             let status = self.context.poll_owned(&owner)?;
             self.resources.submission_fields.settle();
+            self.resources.images.settle_retired(&self.context);
             if self.resources.settle_in_flight_history() {
                 self.context.collect(&owner)?;
             }

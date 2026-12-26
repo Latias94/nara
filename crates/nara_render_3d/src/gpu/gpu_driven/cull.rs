@@ -104,6 +104,14 @@ impl InstanceBounds {
             lod_group_plus_one,
         }
     }
+
+    /// Reconstructs the world-space AABB for CPU frustum checks (e.g. mip demand estimation).
+    pub(in crate::gpu) fn aabb(self) -> Option<Aabb3d> {
+        Aabb3d::new(
+            Vec3::from_array(self.minimum),
+            Vec3::from_array(self.maximum),
+        )
+    }
 }
 
 #[repr(C)]

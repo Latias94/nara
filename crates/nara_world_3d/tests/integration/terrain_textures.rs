@@ -535,3 +535,168 @@ fn terrain_normal_detail_keeps_its_slope_under_non_uniform_and_mirrored_scale() 
         );
     }
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn terrain_streamable_d2_array_mip_stepping_and_gl_guard() {
+    use nara_asset::image::{
+        ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider,
+        StreamableImageDescriptor,
+    };
+    use nara_render_core::gpu::{
+        ImageMipDemand, MipStreamingConfig, RenderMemoryBudget, gl_safe_d2_array_layers,
+        is_gl_cube_ambiguous_d2_array,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Verify OpenGL 6-layer cube-ambiguity guard invariants.
+    assert!(is_gl_cube_ambiguous_d2_array(64, 64, 1));
+    assert!(is_gl_cube_ambiguous_d2_array(64, 64, 6));
+    assert!(!is_gl_cube_ambiguous_d2_array(64, 64, 4));
+    assert_eq!(gl_safe_d2_array_layers(wgpu::Backend::Gl, 64, 64, 6), 7);
+    assert_eq!(gl_safe_d2_array_layers(wgpu::Backend::Vulkan, 64, 64, 6), 6);
+
+    struct TerrainColorProvider {
+        levels: Vec<Vec<u8>>,
+        mip0_decodes: Arc<AtomicUsize>,
+    }
+    impl ImageMipProvider for TerrainColorProvider {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            if level == 0 {
+                self.mip0_decodes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.levels
+                .get(level as usize)
+                .cloned()
+                .ok_or(ImageMipLoadError::OutOfRange {
+                    level,
+                    count: self.levels.len() as u32,
+                })
+        }
+    }
+
+    // Build a 256x256 9-mip streamable terrain layer: mip 0 = Red, tail (mip 2 = 64x64) = Blue.
+    let extent = ImageExtent::new(256, 256);
+    let mip_count = extent.mip_level_count();
+    let tail_base = 2;
+    let mut levels = Vec::with_capacity(mip_count as usize);
+    for level in 0..mip_count {
+        let ext = extent.mip_extent(level).unwrap();
+        let rgba = if level == 0 {
+            [225, 32, 24, 255]
+        } else {
+            [24, 40, 225, 255]
+        };
+        levels.push(rgba.repeat(ext.pixel_count() as usize));
+    }
+    let mut tail_pixels = Vec::new();
+    for bytes in &levels[tail_base as usize..] {
+        tail_pixels.extend_from_slice(bytes);
+    }
+    let mip0_decodes = Arc::new(AtomicUsize::new(0));
+    let stable_id = ImageContentHash::for_streamable(
+        extent,
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        ImageFlags::empty(),
+        mip_count,
+        content_digest(b"terrain-streamable-layer3"),
+        b"terrain-streamable-layer3",
+    );
+    let streamable_layer = ImageAsset::from_streamable(
+        StreamableImageDescriptor::new(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            ImageFlags::empty(),
+            mip_count,
+            tail_base,
+            stable_id,
+            tail_pixels,
+            Arc::new(TerrainColorProvider {
+                levels,
+                mip0_decodes: Arc::clone(&mip0_decodes),
+            }),
+        )
+        .unwrap(),
+    );
+    let layer_hash = streamable_layer.content_hash();
+
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    world.init_resource::<Assets<ImageAsset>>();
+    world.insert_resource(RenderMemoryBudget {
+        mip_streaming: MipStreamingConfig::minimal_test(),
+        ..RenderMemoryBudget::desktop()
+    });
+    let camera = world
+        .spawn(Camera::pbr_3d().try_with_projection(PROJECTION).unwrap())
+        .id();
+    world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 0.85,
+    });
+    let (albedo_ref, albedo_handle) = install_image(&mut world, 77);
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(albedo_handle, streamable_layer);
+
+    let mut terrain = cliff();
+    terrain.settings.layers[3].albedo_texture = Some(albedo_ref.into());
+    // Choose uv_scale = 0.03 so a 256x256 texture has < 1 texel/pixel on the 96x96 viewport
+    // (hardware LOD <= 0) and distinctly distinguishes mip 0 (Red) from tail mip 2 (Blue).
+    terrain.settings.layers[3].uv_scale = 0.03;
+    world.spawn((terrain, Transform::IDENTITY, GlobalTransform::IDENTITY));
+    let pose = Transform::from_translation(Vec3::NEG_X * 16.0)
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
+    let mut probe = Probe::new(camera, pose);
+
+    // Frame 0: cold load mounts ONLY the 64x64 tail (Blue, 0 mip-0 CPU decodes, 0 blank frames!).
+    let (cold_px, _) = probe.render(&world);
+    let cold_sample = probe.pixel(&cold_px, 1.0, 1.0);
+    assert!(
+        cold_sample[2] > cold_sample[0].saturating_add(50),
+        "cold terrain array must sample Blue tail, got {cold_sample:?}"
+    );
+    assert_eq!(mip0_decodes.load(Ordering::Relaxed), 0);
+
+    // Frame 1: demand mip 0 for the streamable terrain layer -> promotes coherent D2Array!
+    probe.renderer.submit_mip_demand(ImageMipDemand {
+        hash: layer_hash,
+        desired_mip: 0,
+        pinned: false,
+        priority: 200,
+    });
+    let _ = probe.render(&world);
+    assert_eq!(mip0_decodes.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.renderer.mip_residency_stats().promotions, 1);
+
+    // Frame 2: TerrainTextureCache re-queries residency, invalidates cached D2Array view &
+    // TerrainGpu bind group, rendering mip-0 Red!
+    let (promoted_px, work_promoted) = probe.render(&world);
+    let promoted_sample = probe.pixel(&promoted_px, 1.0, 1.0);
+    assert!(
+        promoted_sample[0] > promoted_sample[2].saturating_add(50),
+        "promoted terrain array must sample Red mip 0 after revision invalidation, got {promoted_sample:?}"
+    );
+    assert_eq!(work_promoted.created_texture_calls, 0);
+
+    // Frame 3 -> 4: demote back to tail mip 2 with 0 extra CPU decodes -> renders Blue again!
+    probe.renderer.submit_mip_demand(ImageMipDemand {
+        hash: layer_hash,
+        desired_mip: 2,
+        pinned: false,
+        priority: 200,
+    });
+    let _ = probe.render(&world);
+    assert_eq!(mip0_decodes.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.renderer.mip_residency_stats().demotions, 1);
+    let (demoted_px, work_demoted) = probe.render(&world);
+    let demoted_sample = probe.pixel(&demoted_px, 1.0, 1.0);
+    assert!(
+        demoted_sample[2] > demoted_sample[0].saturating_add(50),
+        "demoted terrain array must sample Blue tail again, got {demoted_sample:?}"
+    );
+    assert_eq!(work_demoted.created_texture_calls, 0);
+}

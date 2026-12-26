@@ -154,6 +154,29 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
         self.context.sampled_image(image)
     }
 
+    /// Returns a sampled view alongside its physical allocation identity and revision.
+    pub fn sampled_image_with_residency(
+        &mut self,
+        image: &ImageAsset,
+    ) -> Result<
+        (
+            wgpu::TextureView,
+            GpuAllocationId,
+            nara_render_core::gpu::PhysicalImageRevision,
+        ),
+        WgpuRenderError,
+    > {
+        self.context.sampled_image_with_residency(image)
+    }
+
+    /// Returns a guaranteed full-resolution (`base_mip == 0`) sampled view, pinning the image.
+    pub fn sampled_image_full_res(
+        &mut self,
+        image: &ImageAsset,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        self.context.sampled_image_full_res(image)
+    }
+
     /// Returns the shared 1×1 white fallback texture view.
     pub fn white_image(&mut self) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.context.white_image()
@@ -165,6 +188,38 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
         layers: &Arc<[ImageAsset]>,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.context.sampled_image_array(layers)
+    }
+
+    /// Returns a sampled 2D array view alongside its physical allocation identity and revision.
+    pub fn sampled_image_array_with_residency(
+        &mut self,
+        layers: &Arc<[ImageAsset]>,
+    ) -> Result<
+        (
+            wgpu::TextureView,
+            GpuAllocationId,
+            nara_render_core::gpu::PhysicalImageRevision,
+        ),
+        WgpuRenderError,
+    > {
+        self.context.sampled_image_array_with_residency(layers)
+    }
+
+    /// Submits a sampled-image mip residency demand for the renderer's streaming cache.
+    pub fn submit_mip_demand(&mut self, demand: nara_render_core::gpu::ImageMipDemand) {
+        self.context.submit_mip_demand(demand);
+    }
+
+    /// Submits a coherent mip residency demand for a 2D texture array stack.
+    pub fn submit_array_mip_demand(
+        &mut self,
+        layers: &[ImageAsset],
+        desired_mip: u32,
+        pinned: bool,
+        priority: u32,
+    ) {
+        self.context
+            .submit_array_mip_demand(layers, desired_mip, pinned, priority);
     }
 
     /// Returns the stock group 0 PBR layout matching the active view's scene lighting group.

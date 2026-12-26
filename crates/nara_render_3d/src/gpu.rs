@@ -176,6 +176,7 @@ pub struct Gpu3dPass {
     gi: gi_status::GiDiagnostics,
     startup_prewarm: Option<StartupPrewarm>,
     redraw_waker: Option<Waker>,
+    scalar_budget_bytes: Option<u64>,
     features: [Vec<Box<dyn RenderFeature3d>>; 4],
     pre_visibility: Vec<Box<dyn RenderFeature3d>>,
 }
@@ -489,6 +490,9 @@ impl Gpu3dPass {
             .or_else(|| context.pipeline_cache())
             .cloned();
         let mut gpu = DeviceData::new(context, cache)?;
+        if let Some(bytes) = self.scalar_budget_bytes {
+            gpu.images.set_scalar_budget_bytes(bytes);
+        }
         gpu.pipelines.redraw_waker = self
             .redraw_waker
             .clone()

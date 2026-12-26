@@ -13,7 +13,7 @@ use nara_asset::{AssetProductRef, AssetResolver, AssetServer, NpakEntryKind};
 use nara_core::{Color, Diagnostic, DiagnosticSeverity};
 use nara_ecs::{IntoScheduleConfigs, Local, World};
 use nara_render_3d::RenderFeature3dPrepare;
-use nara_render_core::gpu::WgpuRenderError;
+use nara_render_core::gpu::{GpuAllocationId, PhysicalImageRevision, WgpuRenderError};
 use nara_render_data_3d::{TerrainMaterialSet3d, resolve_image_product};
 
 use super::{Terrain3d, Terrain3dSource, TerrainLayer3d, layer_texture_refs, layer_texture_slots};
@@ -187,31 +187,51 @@ pub(super) struct TerrainTextureCache {
     active: HashSet<ArrayKey>,
 }
 
-enum CachedArray {
-    Pending(Arc<[ImageAsset]>),
-    Resident(wgpu::TextureView),
+struct CachedArray {
+    layers: Arc<[ImageAsset]>,
+    resident: Option<(wgpu::TextureView, GpuAllocationId, PhysicalImageRevision)>,
 }
 
 impl CachedArray {
+    fn new(layers: Arc<[ImageAsset]>) -> Self {
+        Self {
+            layers,
+            resident: None,
+        }
+    }
+
     fn view(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
     ) -> Result<Option<wgpu::TextureView>, WgpuRenderError> {
-        match self {
-            Self::Resident(view) => Ok(Some(view.clone())),
-            Self::Pending(layers) => match gpu.sampled_image_array(layers) {
-                Ok(view) => {
-                    *self = Self::Resident(view.clone());
-                    Ok(Some(view))
+        // Always re-query the core cache (O(1) steady-state hit) so any committed coherent
+        // D2Array mip migration or physical revision bump invalidates our cached view cleanly
+        // without pinning retired GPU memory.
+        match gpu.sampled_image_array_with_residency(&self.layers) {
+            Ok((view, allocation_id, revision)) => {
+                let changed = self
+                    .resident
+                    .as_ref()
+                    .is_none_or(|(_, id, rev)| *id != allocation_id || *rev != revision);
+                if changed {
+                    self.resident = Some((view.clone(), allocation_id, revision));
                 }
-                Err(WgpuRenderError::TargetsBusy) => {
-                    if let Some(waker) = gpu.gpu_context().callbacks().redraw_waker() {
-                        waker.wake();
-                    }
-                    Ok(None)
+                Ok(Some(view))
+            }
+            Err(WgpuRenderError::TargetsBusy) => {
+                if let Some(waker) = gpu.gpu_context().callbacks().redraw_waker() {
+                    waker.wake();
                 }
-                Err(error) => Err(error),
-            },
+                // If an earlier live view exists, continue sampling it instead of flickering.
+                if let Some((view, id, _)) = &self.resident
+                    && id.is_live()
+                {
+                    return Ok(Some(view.clone()));
+                }
+                self.resident = None;
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -307,7 +327,7 @@ impl TerrainTextureCache {
                     let layers = array
                         .build_layers(edge_limit, gpu.gpu_context().adapter().get_info().backend)
                         .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
-                    entry.insert(CachedArray::Pending(layers))
+                    entry.insert(CachedArray::new(layers))
                 }
             };
             // Pending arrays keep their sampling bits clear so the shader uses neutral values.
@@ -379,14 +399,47 @@ fn build_layer(
         let (prior_bytes, output) = bytes.split_at_mut(offset);
         if let Some(image) = source {
             // Keep authored mips when their dimensions fit. Avoid discarding detail along a
-            // short axis when another axis needs to shrink.
+            // short axis when another axis needs to shrink. For streamable images, load only the
+            // exact needed mip level on demand instead of assuming all mips are CPU-resident.
             let width = target.width.min(image.extent().width);
             let height = target.height.min(image.extent().height);
-            let authored = image
-                .mips()
-                .take_while(|mip| mip.extent.width >= width && mip.extent.height >= height)
-                .last()
+            let mut chosen_level = 0u32;
+            for candidate in 0..image.mip_level_count() {
+                let Some(ext) = image.extent().mip_extent(candidate) else {
+                    break;
+                };
+                if ext.width >= width && ext.height >= height {
+                    chosen_level = candidate;
+                } else {
+                    break;
+                }
+            }
+            let authored_extent = image
+                .extent()
+                .mip_extent(chosen_level)
                 .expect("the base mip meets the minimum extent");
+            let decoded_owned;
+            let authored_bytes: &[u8] = if chosen_level >= image.tail_base_mip() {
+                let offset = (chosen_level - image.tail_base_mip()) as usize;
+                image
+                    .resident_mips()
+                    .nth(offset)
+                    .expect("validated resident mip")
+                    .1
+                    .bytes
+            } else {
+                decoded_owned = image.decode_mip(chosen_level).map_err(|_| {
+                    ImageAssetCreateError::InvalidMipCount {
+                        extent: authored_extent,
+                        count: image.mip_level_count(),
+                    }
+                })?;
+                &decoded_owned
+            };
+            let authored = ImageMip {
+                extent: authored_extent,
+                bytes: authored_bytes,
+            };
             if authored.extent == target {
                 output.copy_from_slice(authored.bytes);
             } else {

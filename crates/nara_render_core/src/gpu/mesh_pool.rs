@@ -14,6 +14,7 @@ const PAGE_VERTEX_BYTES: u64 = 4 * 1024 * 1024;
 const PAGE_INDEX_BYTES: u64 = 2 * 1024 * 1024;
 const EMPTY_PAGE_GRACE: u64 = 64;
 const DEFAULT_MAX_PAGES: usize = 64;
+const DESKTOP_MAX_PAGES: usize = 256;
 const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -320,7 +321,12 @@ impl MeshPool {
 
     /// Shrink between submissions, releasing empty pages first without renumbering survivors.
     pub fn set_budget(&mut self, capacity: PageCapacity, bytes: Option<u64>) {
-        let limit = capacity.page_budget(DEFAULT_MAX_PAGES, bytes.unwrap_or(DEFAULT_MAX_BYTES));
+        let max_pages = if bytes.is_some() {
+            DESKTOP_MAX_PAGES
+        } else {
+            DEFAULT_MAX_PAGES
+        };
+        let limit = capacity.page_budget(max_pages, bytes.unwrap_or(DEFAULT_MAX_BYTES));
         if self.page_limit.replace(limit) == Some(limit) {
             return;
         }

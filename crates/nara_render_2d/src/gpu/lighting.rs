@@ -120,7 +120,7 @@ impl LightingTier {
             if resources::tiled_view_fits(
                 limits,
                 view.viewport,
-                ShadowGrid::for_view(view, lighting),
+                ShadowGrid::for_view_with_limits(view, lighting, Some(limits)),
                 lights.locals.len(),
                 lights.directionals.len(),
                 lighting.selected_occluders(false),
@@ -309,15 +309,16 @@ impl LightPass2d {
                 "lighting was planned on an unsupported tier",
             ));
         }
+        let device_limits = context.device.limits();
         let grid = (tier == LightingTier::Tiled)
-            .then(|| ShadowGrid::for_view(view, lighting))
+            .then(|| ShadowGrid::for_view_with_limits(view, lighting, Some(&device_limits)))
             .flatten();
         let data = ViewData::capture(
             view,
             lighting,
             grid,
             tier,
-            context.device.limits().max_texture_dimension_2d,
+            device_limits.max_texture_dimension_2d,
         )?;
         if self
             .pipelines

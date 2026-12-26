@@ -121,6 +121,9 @@ pub trait RenderViewPass: Any {
     ) {
     }
 
+    /// Appends per-submission sampled image mip demands aggregated across extracted views.
+    fn collect_mip_demands(&self, _out: &mut Vec<nara_render_settings::ImageMipDemand>) {}
+
     /// Declares same-submission image reads inferred from this destination's draw data.
     /// Runs before graph planning. The resolved inputs are available during planning and
     /// through [`RenderPassContext::frame_image`] when recording.

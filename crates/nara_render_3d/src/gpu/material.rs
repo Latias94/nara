@@ -1,7 +1,10 @@
-use nara_render_core::gpu::{GpuAllocation, GpuAllocationId, GpuByteBudget, GpuByteReservation};
+use nara_render_core::gpu::{GpuAllocation, GpuAllocationId, PhysicalImageRevision};
 use std::{
     collections::{HashMap, hash_map::Entry},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -33,7 +36,65 @@ use nara_render_core::gpu::dispatch_compute;
 pub(super) const TEXTURE_SLOTS: usize = 10;
 const MAX_MATERIAL_BINDINGS: usize = 1024;
 const SCALAR_ATLAS_BINDING: u32 = 10;
-const SCALAR_ATLAS_BYTES: u64 = 192 * 1024 * 1024;
+const SCALAR_ATLAS_BYTES: u64 =
+    nara_render_core::gpu::RenderMemoryBudget::DEFAULT_DESKTOP_SCALAR_ATLAS_BUDGET_BYTES;
+
+/// Dynamic GPU byte budget whose limit can shrink or grow at runtime while preserving the
+/// exact balance of all outstanding and in-flight [`DynamicByteReservation`] tokens.
+struct DynamicByteBudget {
+    limit: u64,
+    used: Arc<AtomicU64>,
+}
+
+impl DynamicByteBudget {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            used: Arc::default(),
+        }
+    }
+
+    const fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    fn set_limit(&mut self, limit: u64) {
+        self.limit = limit;
+    }
+
+    fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    fn reserve(&self, bytes: u64) -> Option<DynamicByteReservation> {
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&next| next <= self.limit)
+            })
+            .ok()?;
+        Some(DynamicByteReservation(Arc::new(DynamicReservedBytes {
+            bytes,
+            used: Arc::clone(&self.used),
+        })))
+    }
+}
+
+#[derive(Clone)]
+struct DynamicByteReservation(
+    #[expect(dead_code, reason = "RAII guard holding reservation alive until drop")]
+    Arc<DynamicReservedBytes>,
+);
+
+struct DynamicReservedBytes {
+    bytes: u64,
+    used: Arc<AtomicU64>,
+}
+
+impl Drop for DynamicReservedBytes {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FallbackTexture {
@@ -174,8 +235,14 @@ struct MToonUniformEntry {
     used: u64,
 }
 
+type CachedImageView = (
+    wgpu::TextureView,
+    Option<GpuAllocationId>,
+    PhysicalImageRevision,
+);
+
 pub(super) struct ImageBindings {
-    views: HashMap<Option<ImageContentHash>, wgpu::TextureView>,
+    views: HashMap<Option<ImageContentHash>, CachedImageView>,
     materials: HashMap<MaterialKey, MaterialBinding>,
     // Solid-color draws share the same fallback textures and sampler layout.
     solid: Option<(MaterialLayoutTier, wgpu::BindGroup)>,
@@ -186,7 +253,7 @@ pub(super) struct ImageBindings {
     packer: Option<ScalarPacker>,
     packed: HashMap<ScalarImages, PackedScalars>,
     pending: HashMap<ScalarImages, (TargetEncoder, PackedScalars)>,
-    scalar_budget: GpuByteBudget,
+    scalar_budget: DynamicByteBudget,
     #[cfg(test)]
     pub(super) mtoon_buffers_created: usize,
     #[cfg(test)]
@@ -206,6 +273,7 @@ pub struct ScalarAtlasStats {
 struct MaterialKey {
     tier: MaterialLayoutTier,
     slots: [(Option<ImageContentHash>, SamplerDescriptor); TEXTURE_SLOTS],
+    image_revisions: [(Option<GpuAllocationId>, PhysicalImageRevision); TEXTURE_SLOTS],
     frame_views: [Option<wgpu::TextureView>; TEXTURE_SLOTS],
     packed_view: Option<wgpu::TextureView>,
     mtoon_slot: Option<usize>,
@@ -237,11 +305,34 @@ impl ImageBindings {
             packer: None,
             packed: HashMap::new(),
             pending: HashMap::new(),
-            scalar_budget: GpuByteBudget::new(SCALAR_ATLAS_BYTES),
+            scalar_budget: DynamicByteBudget::new(SCALAR_ATLAS_BYTES),
             #[cfg(test)]
             mtoon_buffers_created: 0,
             #[cfg(test)]
             mtoon_bind_groups_created: 0,
+        }
+    }
+
+    /// Updates the scalar atlas byte ceiling while preserving existing live and in-flight
+    /// reservation balances, evicting oldest resident atlases when shrinking below usage.
+    pub(super) fn set_scalar_budget_bytes(&mut self, bytes: u64) {
+        self.scalar_budget.set_limit(bytes);
+        while self.scalar_budget.used() > self.scalar_budget.limit() {
+            let victim = self
+                .packed
+                .iter()
+                .min_by_key(|(images, entry)| {
+                    (
+                        entry.used,
+                        images.map(|hash| hash.map(ImageContentHash::as_bytes)),
+                    )
+                })
+                .map(|(&key, _)| key);
+            let Some(victim) = victim else {
+                break;
+            };
+            self.packed.remove(&victim);
+            self.prune_packed_groups();
         }
     }
 
@@ -321,7 +412,7 @@ impl ImageBindings {
         &mut self,
         bytes: u64,
         frame: u64,
-    ) -> Result<GpuByteReservation, WgpuRenderError> {
+    ) -> Result<DynamicByteReservation, WgpuRenderError> {
         if bytes <= self.scalar_budget.limit() {
             loop {
                 if let Some(reservation) = self.scalar_budget.reserve(bytes) {
@@ -362,22 +453,37 @@ impl ImageBindings {
         image: Option<&ImageAsset>,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
         let hash = image.map(ImageAsset::content_hash);
-        Ok(Self::cache_view(&mut self.views, context, hash, image)?.clone())
+        Ok(Self::cache_view(&mut self.views, context, hash, image)?
+            .0
+            .clone())
     }
 
     fn cache_view<'a>(
-        views: &'a mut HashMap<Option<ImageContentHash>, wgpu::TextureView>,
+        views: &'a mut HashMap<Option<ImageContentHash>, CachedImageView>,
         context: &mut RenderPassContext<'_>,
         hash: Option<ImageContentHash>,
         image: Option<&ImageAsset>,
-    ) -> Result<&'a wgpu::TextureView, WgpuRenderError> {
+    ) -> Result<&'a CachedImageView, WgpuRenderError> {
         Ok(match views.entry(hash) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(match image {
-                Some(image) => context.sampled_image(image)?,
-                None => context.white_image()?,
+                Some(image) => {
+                    let (view, id, rev) = context.sampled_image_with_residency(image)?;
+                    (view, Some(id), rev)
+                }
+                None => (context.white_image()?, None, PhysicalImageRevision::ZERO),
             }),
         })
+    }
+
+    fn cache_full_res_view(
+        context: &mut RenderPassContext<'_>,
+        image: Option<&ImageAsset>,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        match image {
+            Some(image) => context.sampled_image_full_res(image),
+            None => context.white_image(),
+        }
     }
 
     fn mtoon_uniform(
@@ -576,21 +682,22 @@ impl ImageBindings {
                         &context.device.limits(),
                         context.adapter.get_info().backend,
                     )?;
-                    let reservation = self.reserve_scalar_bytes(bytes, frame)?;
+                    let mut full_res_views: HashMap<ImageContentHash, wgpu::TextureView> =
+                        HashMap::with_capacity(layout.pages.len());
                     for page in &layout.pages {
-                        Self::cache_view(
-                            &mut self.views,
+                        let view = Self::cache_full_res_view(
                             context,
-                            Some(page.image),
                             images.slots[page.slot].image.as_ref(),
                         )?;
+                        full_res_views.insert(page.image, view);
                     }
+                    let reservation = self.reserve_scalar_bytes(bytes, frame)?;
                     let atlas = self
                         .packer
                         .get_or_insert_with(|| {
                             ScalarPacker::new(context.device, context.pipeline_cache())
                         })
-                        .pack(context, &self.views, layout, size, reservation)?;
+                        .pack(context, &full_res_views, layout, size, reservation)?;
                     self.pending.insert(hashes, (owner, atlas));
                 }
                 &mut self
@@ -604,13 +711,6 @@ impl ImageBindings {
         } else {
             None
         };
-        let key = MaterialKey {
-            tier,
-            slots,
-            frame_views,
-            packed_view: packed.as_ref().map(|entry| entry.view.clone()),
-            mtoon_slot: (tier == MaterialLayoutTier::MToon).then_some(material_slot),
-        };
         let packed_info = packed.as_ref().map(|entry| {
             (
                 entry.view.clone(),
@@ -618,6 +718,27 @@ impl ImageBindings {
                 entry.reservation.clone(),
             )
         });
+        // Resolve physical sampled-image views and revisions BEFORE cache lookup so any
+        // committed mip promotion or demotion invalidates stale material bind groups immediately.
+        let mut image_revisions = [(None, PhysicalImageRevision::ZERO); TEXTURE_SLOTS];
+        for index in 0..slot_count {
+            if frame_views[index].is_none()
+                && (tier != MaterialLayoutTier::FullPbr || !matches!(index, 5 | 6 | 9))
+            {
+                let &(_, alloc_id, rev) =
+                    Self::cache_view(&mut self.views, context, slots[index].0, slot_image(index))?;
+                image_revisions[index] = (alloc_id, rev);
+                residency[index] = alloc_id;
+            }
+        }
+        let key = MaterialKey {
+            tier,
+            slots,
+            image_revisions,
+            frame_views,
+            packed_view: packed_info.as_ref().map(|(view, _, _)| view.clone()),
+            mtoon_slot: (tier == MaterialLayoutTier::MToon).then_some(material_slot),
+        };
         if let Some(binding) = self.materials.get(&key)
             && binding.used == frame
         {
@@ -625,19 +746,6 @@ impl ImageBindings {
         }
         if let Some((_, _, reservation)) = &packed_info {
             context.retain_for_submission(reservation.clone());
-        }
-        // Touch the shared images used directly by the draw, including on a bind group hit.
-        for index in 0..slot_count {
-            if key.frame_views[index].is_none()
-                && (tier != MaterialLayoutTier::FullPbr || !matches!(index, 5 | 6 | 9))
-            {
-                Self::cache_view(
-                    &mut self.views,
-                    context,
-                    key.slots[index].0,
-                    slot_image(index),
-                )?;
-            }
         }
         let mtoon_buffer = mtoon_entry
             .map(|(params, hash)| self.mtoon_uniform(context, material_slot, &params, hash, frame));
@@ -662,7 +770,7 @@ impl ImageBindings {
                         {
                             packed_view
                         }
-                        _ => &self.views[&key.slots[slot].0],
+                        _ => &self.views[&key.slots[slot].0].0,
                     };
                     wgpu::BindingResource::TextureView(view)
                 } else {
@@ -749,7 +857,7 @@ struct PackedScalars {
     view: wgpu::TextureView,
     residency: Arc<GpuAllocation>,
     used: u64,
-    reservation: GpuByteReservation,
+    reservation: DynamicByteReservation,
 }
 
 struct ScalarPacker {
@@ -822,10 +930,10 @@ impl ScalarPacker {
     fn pack(
         &self,
         context: &mut RenderPassContext<'_>,
-        views: &HashMap<Option<ImageContentHash>, wgpu::TextureView>,
+        views: &HashMap<ImageContentHash, wgpu::TextureView>,
         layout: ScalarLayout,
         size: wgpu::Extent3d,
-        reservation: GpuByteReservation,
+        reservation: DynamicByteReservation,
     ) -> Result<PackedScalars, WgpuRenderError> {
         const PARAM_BYTES: u64 = 32;
         let alignment =
@@ -838,7 +946,7 @@ impl ScalarPacker {
                 let [_, _, _, height, row_words, ..] = parameters;
                 bytes.extend_from_slice(bytemuck::bytes_of(&parameters));
                 bytes.resize(bytes.len() + (stride - PARAM_BYTES) as usize, 0);
-                dispatches.push((&views[&Some(page.image)], [row_words, height]));
+                dispatches.push((&views[&page.image], [row_words, height]));
             })
             .ok_or(WgpuRenderError::Capacity("3D packed scalar textures"))?;
         }
