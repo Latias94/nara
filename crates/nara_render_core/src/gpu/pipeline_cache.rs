@@ -134,26 +134,33 @@ pub fn pipeline_cache_filename(app_key: &str, shader_fingerprint: blake3::Hash) 
     format!("{key}-{}.nplc", &hex[..16])
 }
 
-/// Derives a default engine pipeline cache fingerprint incorporating the `nara_render_core`
-/// package version, built-in core shaders, and a caller-supplied domain `tag`.
-#[must_use]
-pub fn default_pipeline_cache_fingerprint(tag: &str) -> blake3::Hash {
+const BUILTIN_PIPELINE_CACHE_SHADERS: [&str; 6] = [
+    crate::shader::builtin::CANVAS,
+    crate::shader::builtin::DEBUG_LINES,
+    crate::shader::builtin::DEPTH_PYRAMID,
+    crate::shader::builtin::MSAA_DEPTH,
+    crate::shader::builtin::POST_PROCESS,
+    crate::shader::builtin::SCENE_COLOR_MIPS,
+];
+
+fn pipeline_cache_fingerprint_from_sources(tag: &str, sources: &[&str]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"nara.pipeline-cache.fingerprint.v1\0");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b"\0");
     hasher.update(tag.as_bytes());
     hasher.update(b"\0");
-    for source in [
-        crate::shader::builtin::CANVAS,
-        crate::shader::builtin::DEPTH_PYRAMID,
-        crate::shader::builtin::MSAA_DEPTH,
-        crate::shader::builtin::POST_PROCESS,
-        crate::shader::builtin::SCENE_COLOR_MIPS,
-    ] {
+    for source in sources {
         hasher.update(blake3::hash(source.as_bytes()).as_bytes());
     }
     hasher.finalize()
+}
+
+/// Derives a default engine pipeline cache fingerprint incorporating the `nara_render_core`
+/// package version, built-in core shaders, and a caller-supplied domain `tag`.
+#[must_use]
+pub fn default_pipeline_cache_fingerprint(tag: &str) -> blake3::Hash {
+    pipeline_cache_fingerprint_from_sources(tag, &BUILTIN_PIPELINE_CACHE_SHADERS)
 }
 
 /// Mixes caller-owned domain bytes into an existing pipeline cache fingerprint.
@@ -247,6 +254,20 @@ struct VulkanCache {
 }
 
 impl PersistentPipelineCache {
+    #[cfg(test)]
+    pub(crate) fn disabled_for_test() -> Self {
+        Self {
+            stats: PipelineCacheStats::default(),
+            #[cfg(any(
+                windows,
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "linux"
+            ))]
+            vulkan: None,
+        }
+    }
+
     /// One cache object creation and a hit if a validated disk payload seeded it.
     /// Disabled backends report zero for both counters.
     #[must_use]
@@ -495,5 +516,28 @@ mod tests {
 
         let mixed = cfg.clone().with_extra_fingerprint(b"extra");
         assert_ne!(mixed.cache_path(), cfg.cache_path());
+    }
+
+    #[test]
+    fn default_pipeline_cache_fingerprint_covers_debug_lines_and_all_builtin_shaders() {
+        assert!(
+            BUILTIN_PIPELINE_CACHE_SHADERS.contains(&crate::shader::builtin::DEBUG_LINES),
+            "DEBUG_LINES shader must be included in default_pipeline_cache_fingerprint"
+        );
+        let baseline = default_pipeline_cache_fingerprint("desktop");
+        assert_eq!(
+            baseline,
+            pipeline_cache_fingerprint_from_sources("desktop", &BUILTIN_PIPELINE_CACHE_SHADERS)
+        );
+        for (index, source) in BUILTIN_PIPELINE_CACHE_SHADERS.iter().enumerate() {
+            let mutated = format!("{source}\n// mutation-{index}");
+            let mut sources = BUILTIN_PIPELINE_CACHE_SHADERS;
+            sources[index] = &mutated;
+            assert_ne!(
+                pipeline_cache_fingerprint_from_sources("desktop", &sources),
+                baseline,
+                "mutating builtin shader index {index} must change the pipeline cache fingerprint"
+            );
+        }
     }
 }

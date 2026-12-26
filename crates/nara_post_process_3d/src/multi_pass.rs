@@ -263,10 +263,12 @@ impl MultiPassEffect {
                 uniform: uniform_id,
                 textures: textures.iter().copied().map(TextureKey::from).collect(),
             };
+            let pipeline_cache = context.pipeline_cache();
             let pipeline = native.pipelines.entry(output.format).or_insert_with(|| {
                 RasterPipeline {
                     vertex: (&gpu.shader, "vs_main"),
                     layout: Some(&native.pipeline_layout),
+                    cache: pipeline_cache,
                     ..RasterPipeline::fullscreen(
                         label,
                         &gpu.shader,

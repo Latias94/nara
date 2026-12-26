@@ -130,6 +130,18 @@ struct ManagedPipelineCache {
     path: PathBuf,
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn try_store_managed_pipeline_cache(
+    slot: &OnceLock<ManagedPipelineCache>,
+    cache: PersistentPipelineCache,
+    path: PathBuf,
+) -> bool {
+    if cache.pipeline_cache().is_none() {
+        return false;
+    }
+    slot.set(ManagedPipelineCache { cache, path }).is_ok()
+}
+
 struct DeviceBinding {
     capabilities: GpuCapabilitiesSummary,
     queue: wgpu::Queue,
@@ -526,8 +538,9 @@ impl GpuContext {
 
     /// Loads and attaches a managed [`PersistentPipelineCache`] once for this device.
     ///
-    /// Returns `true` if a cache configuration was installed, or `false` if disabled,
-    /// unsupported on the current target (such as Wasm), or already installed.
+    /// Returns `true` if a live driver pipeline cache was installed, or `false` if disabled,
+    /// unsupported on the current target/device (such as Wasm, non-Vulkan backends, or devices
+    /// without `PIPELINE_CACHE`), or already installed.
     pub fn install_pipeline_cache(&self, config: &PipelineCacheConfig) -> bool {
         #[cfg(target_family = "wasm")]
         {
@@ -553,10 +566,7 @@ impl GpuContext {
                     config.shader_fingerprint,
                 )
             };
-            self.binding
-                .pipeline_cache
-                .set(ManagedPipelineCache { cache, path })
-                .is_ok()
+            try_store_managed_pipeline_cache(&self.binding.pipeline_cache, cache, path)
         }
     }
 

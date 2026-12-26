@@ -1130,6 +1130,22 @@ impl DesktopPresentationDriver {
         Ok(!retry_first_frame)
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn resolve_device_requirements(&self, world: &mut World) -> GpuDeviceRequirements {
+        let mut requirements = world
+            .get_resource::<GpuDeviceRequirements>()
+            .cloned()
+            .unwrap_or_default();
+        if requirements.pipeline_cache.is_none() {
+            requirements.pipeline_cache = Some(
+                self.pipeline_cache
+                    .clone()
+                    .unwrap_or_else(|| desktop_pipeline_cache_config(world)),
+            );
+        }
+        requirements
+    }
+
     fn ensure_renderer(
         &mut self,
         world: &mut World,
@@ -1144,23 +1160,12 @@ impl DesktopPresentationDriver {
             return self.install_renderer(world, result.map_err(desktop_error)?);
         }
         #[cfg(not(target_family = "wasm"))]
-        let mut requirements = world
-            .get_resource::<GpuDeviceRequirements>()
-            .cloned()
-            .unwrap_or_default();
+        let requirements = self.resolve_device_requirements(world);
         #[cfg(target_family = "wasm")]
         let requirements = world
             .get_resource::<GpuDeviceRequirements>()
             .cloned()
             .unwrap_or_default();
-        #[cfg(not(target_family = "wasm"))]
-        if requirements.pipeline_cache.is_none() {
-            requirements.pipeline_cache = Some(
-                self.pipeline_cache
-                    .clone()
-                    .unwrap_or_else(|| desktop_pipeline_cache_config(world)),
-            );
-        }
         if let Some(startup) = world.get_resource::<StartupTimeline>() {
             self.startup = startup.clone();
         }
@@ -1220,12 +1225,6 @@ impl DesktopPresentationDriver {
     ) -> Result<bool, AppRunError> {
         if !self.device.install(context.epoch()) {
             return Ok(false);
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if context.persistent_pipeline_cache().is_none()
-            && let Some(config) = self.pipeline_cache.as_ref()
-        {
-            context.install_pipeline_cache(config);
         }
         #[cfg(not(target_family = "wasm"))]
         self.cache_flush.track(context.clone());

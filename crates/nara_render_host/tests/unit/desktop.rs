@@ -1232,3 +1232,42 @@ fn partial_desktop_targets_publish_only_after_retry() {
         assert_eq!(world.resource::<ViewOverrides<u32>>().get(id), Some(&2));
     }
 }
+
+#[test]
+fn desktop_pipeline_cache_resolution_respects_world_explicit_disable_over_driver_override() {
+    let fp = nara_render_core::gpu::default_pipeline_cache_fingerprint("desktop-test");
+    let driver_cfg = PipelineCacheConfig::in_dir("driver-cache", "driver_app", fp);
+    let world_cfg = PipelineCacheConfig::in_dir("world-cache", "world_app", fp);
+    let driver = DesktopPresentationDriver::default().with_pipeline_cache(driver_cfg.clone());
+
+    // World explicit `PipelineCacheConfig::disabled()` must beat driver `.with_pipeline_cache(...)`.
+    let mut world = World::new();
+    world.insert_resource(GpuDeviceRequirements {
+        pipeline_cache: Some(PipelineCacheConfig::disabled()),
+        ..Default::default()
+    });
+    let resolved = driver.resolve_device_requirements(&mut world);
+    assert_eq!(
+        resolved.pipeline_cache,
+        Some(PipelineCacheConfig::disabled())
+    );
+
+    // World explicit enabled config also beats driver override.
+    world.insert_resource(GpuDeviceRequirements {
+        pipeline_cache: Some(world_cfg.clone()),
+        ..Default::default()
+    });
+    let resolved = driver.resolve_device_requirements(&mut world);
+    assert_eq!(resolved.pipeline_cache, Some(world_cfg));
+
+    // When World leaves `pipeline_cache: None`, driver override applies.
+    world.insert_resource(GpuDeviceRequirements::default());
+    let resolved = driver.resolve_device_requirements(&mut world);
+    assert_eq!(resolved.pipeline_cache, Some(driver_cfg));
+
+    // When neither World nor driver sets one, desktop default config applies.
+    let default_driver = DesktopPresentationDriver::default();
+    let expected_default = desktop_pipeline_cache_config(&mut world);
+    let resolved = default_driver.resolve_device_requirements(&mut world);
+    assert_eq!(resolved.pipeline_cache, Some(expected_default));
+}
