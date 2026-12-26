@@ -300,12 +300,14 @@ impl Backing {
     }
 }
 
+#[cfg(any(unix, windows))]
 struct NpakProductSlice {
     backing: Backing,
     base_offset: u64,
     len: u64,
 }
 
+#[cfg(any(unix, windows))]
 impl nara_core::PositionalRead for NpakProductSlice {
     fn byte_len(&self) -> u64 {
         self.len

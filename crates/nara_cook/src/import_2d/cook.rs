@@ -114,6 +114,7 @@ impl Format {
         #[cfg(not(feature = "2d"))] _meta: Option<&nara_asset::AssetMeta>,
     ) -> Result<Vec<(AssetSourcePath, CompanionImageRole)>, ImportError> {
         let source = (self.parse)(bytes).map_err(ImportError::adapter)?;
+        #[cfg_attr(not(feature = "2d"), allow(unused_mut))]
         let mut paths = vec![(source.image_path(entry)?, CompanionImageRole::Albedo)];
         #[cfg(feature = "2d")]
         {

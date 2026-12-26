@@ -28,11 +28,11 @@ passes with validated hazards, color and coverage.
 - Present or discard any borrowed `SurfaceFrame` before reconfiguring or releasing its surface, and
   never acquire or configure `Detached`, `ZeroExtent`, `Occluded`, or `Closing` windows so stalled
   surfaces never block healthy sibling windows. Validate pipelines outside frame submission.
-- Use one `TextureCache` per renderer for image outputs, scene attachments, and scratch, counting
-  format blocks, mip levels, and samples. Non-BC fallback decodes BC4/BC5/BC7 into R8/RG8/RGBA8
-  using reusable row strips within per-frame staging budgets rather than allocating full expanded
-  mip buffers. Hold texture leases through verified completion and external sampling.
-  `FrameRingBuffer` pools up to 24 upload pairs (32 MiB per buffer, 384 MiB unified cap).
+- Use one `TextureCache` per renderer (counting format blocks, mips, samples) with tiered
+  `PlatformLimitProfile` / `RenderMemoryBudget` scaling (`Desktop` up to 16K/2048/1 GiB vs Wasm
+  WebGPU Core). Stream multi-mip `NIMG v1` tail-first via pre-consumer `nara_mip_migrations` with
+  commit/rollback symmetry, quarter-mip hysteresis, and `PhysicalImageRevision` bind invalidation.
+  `FrameRingBuffer`, `MeshPool`, `ScalarAtlas`, and strip-decoded non-BC uploads enforce tier caps.
 - Retain a world-scoped dense instance table and a persistent GPU `DrawData` buffer. Compact
   material slots and upload coalesced dirty ranges once per submission. Destinations share the
   draw buffer and prepare their own visibility lists, outline masks, and frame-image bindings.
