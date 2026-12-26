@@ -444,6 +444,9 @@ pub fn set_runtime_asset_source(
     world: &mut World,
     mut source: RuntimeAssetSource,
 ) -> Result<(), AssetLoadError> {
+    let memory_ledger = world
+        .get_resource::<crate::MemoryLedgerResource>()
+        .map(|resource| resource.ledger().clone());
     let mut server = world
         .get_resource_mut::<AssetServer>()
         .ok_or(AssetLoadError::MissingPlugin)?;
@@ -453,6 +456,9 @@ pub fn set_runtime_asset_source(
     source.reset_residency_cache();
     let mount_leases = Arc::new(server.leases().clone());
     source.backend().attach_lease_registry(&mount_leases);
+    if let Some(ledger) = &memory_ledger {
+        source.backend().attach_memory_ledger(ledger);
+    }
     server.mount_leases = Some(mount_leases);
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     let clear_project_imports = {

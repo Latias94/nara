@@ -54,8 +54,17 @@ pub(crate) struct Surface {
 #[cfg(any(feature = "2d", feature = "3d"))]
 fn decode_surface_rgba8(asset: &ImageAsset) -> Option<ImageAsset> {
     if asset.format().is_hdr() {
-        let mut rgba = Vec::with_capacity(asset.extent().pixel_count() as usize * 4);
-        for pixel in asset.pixels().as_chunks::<8>().0 {
+        let (extent, bytes): (nara_asset::image::ImageExtent, std::borrow::Cow<'_, [u8]>) =
+            if let Some(pixels) = asset.try_resident_base_pixels() {
+                (asset.extent(), std::borrow::Cow::Borrowed(pixels))
+            } else if let Ok(mip0) = asset.decode_mip(0) {
+                (asset.extent(), std::borrow::Cow::Owned(mip0))
+            } else {
+                let mip = asset.resident_base_mip();
+                (mip.extent, std::borrow::Cow::Borrowed(mip.bytes))
+            };
+        let mut rgba = Vec::with_capacity(extent.pixel_count() as usize * 4);
+        for pixel in bytes.as_chunks::<8>().0 {
             let r = f16_to_f32(u16::from_le_bytes([pixel[0], pixel[1]])).max(0.0);
             let g = f16_to_f32(u16::from_le_bytes([pixel[2], pixel[3]])).max(0.0);
             let b = f16_to_f32(u16::from_le_bytes([pixel[4], pixel[5]])).max(0.0);
@@ -75,15 +84,27 @@ fn decode_surface_rgba8(asset: &ImageAsset) -> Option<ImageAsset> {
                 (a * 255.0).round() as u8,
             ]);
         }
-        return ImageAsset::new(
-            asset.extent(),
-            ImageFormat::Rgba8,
-            ImageColorSpace::Linear,
-            rgba,
-        )
-        .ok();
+        return ImageAsset::new(extent, ImageFormat::Rgba8, ImageColorSpace::Linear, rgba).ok();
     }
-    asset.clone().decode_base_rgba8().ok()
+    if let Ok(image) = asset.materialize_base_rgba8() {
+        return Some(image);
+    }
+    let mip = asset.resident_base_mip();
+    if asset.format() == ImageFormat::Rgba8 {
+        ImageAsset::new(
+            mip.extent,
+            ImageFormat::Rgba8,
+            asset.color_space(),
+            mip.bytes.to_vec(),
+        )
+        .ok()
+    } else {
+        nara_asset::image::decode_block_compressed_to_rgba8(asset.format(), mip)
+            .ok()
+            .and_then(|rgba| {
+                ImageAsset::new(mip.extent, ImageFormat::Rgba8, asset.color_space(), rgba).ok()
+            })
+    }
 }
 
 // Decode and scan a shared atlas once, independent of sprite and camera counts.
@@ -110,7 +131,8 @@ impl Images {
                     .or_insert_with(|| {
                         let image = decode_surface_rgba8(asset).map(Arc::new);
                         let alpha = image.as_ref().map_or(1., |i| {
-                            i.pixels()
+                            i.resident_base_mip()
+                                .bytes
                                 .as_chunks::<4>()
                                 .0
                                 .iter()
@@ -513,5 +535,126 @@ mod hdr_snapshot_tests {
         assert_eq!(rgba8.format(), ImageFormat::Rgba8);
         assert!(rgba8.pixels()[0] > 230 && rgba8.pixels()[1] == 0);
         assert!((surface.max_alpha - 0.25).abs() < 0.02);
+    }
+
+    #[test]
+    fn streamable_ldr_and_hdr_surfaces_decode_and_fallback_without_oob() {
+        use nara_asset::image::{
+            ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider,
+            StreamableImageDescriptor,
+        };
+
+        struct StaticProvider(Option<Vec<u8>>);
+        impl ImageMipProvider for StaticProvider {
+            fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+                match (&self.0, level) {
+                    (Some(bytes), 0) => Ok(bytes.clone()),
+                    _ => Err(ImageMipLoadError::Io(std::io::Error::other(format!(
+                        "unavailable mip {level}"
+                    )))),
+                }
+            }
+        }
+
+        let extent = ImageExtent::new(16, 16);
+        let mip_count = extent.mip_level_count();
+        let mut ldr_tail = Vec::new();
+        for level in 2..mip_count {
+            let ext = extent.mip_extent(level).unwrap();
+            for _ in 0..ext.pixel_count() {
+                ldr_tail.extend_from_slice(&[20, 40, 200, 128]);
+            }
+        }
+        // Materializes mip 0 when provider supplies it.
+        let mip0_ldr = [10, 200, 30, 255].repeat(extent.pixel_count() as usize);
+        let streamable_ok = ImageAsset::from_streamable(
+            StreamableImageDescriptor::new(
+                extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Srgb,
+                ImageFlags::empty(),
+                mip_count,
+                2,
+                ImageContentHash::for_streamable(
+                    extent,
+                    ImageFormat::Rgba8,
+                    ImageColorSpace::Srgb,
+                    ImageFlags::empty(),
+                    mip_count,
+                    [31; 32],
+                    b"capture-ok",
+                ),
+                ldr_tail.clone(),
+                Arc::new(StaticProvider(Some(mip0_ldr))),
+            )
+            .unwrap(),
+        );
+        let decoded_ok = decode_surface_rgba8(&streamable_ok).unwrap();
+        assert_eq!(decoded_ok.extent(), extent);
+        assert_eq!(&decoded_ok.pixels()[..4], &[10, 200, 30, 255]);
+
+        // Falls back cleanly to resident 4x4 tail when provider fails.
+        let streamable_fallback = ImageAsset::from_streamable(
+            StreamableImageDescriptor::new(
+                extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Srgb,
+                ImageFlags::empty(),
+                mip_count,
+                2,
+                ImageContentHash::for_streamable(
+                    extent,
+                    ImageFormat::Rgba8,
+                    ImageColorSpace::Srgb,
+                    ImageFlags::empty(),
+                    mip_count,
+                    [32; 32],
+                    b"capture-fb",
+                ),
+                ldr_tail,
+                Arc::new(StaticProvider(None)),
+            )
+            .unwrap(),
+        );
+        let decoded_fb = decode_surface_rgba8(&streamable_fallback).unwrap();
+        assert_eq!(decoded_fb.extent(), ImageExtent::new(4, 4));
+        assert_eq!(&decoded_fb.pixels()[..4], &[20, 40, 200, 128]);
+
+        // Streamable HDR image falls back cleanly to resident 4x4 tail when provider fails.
+        let mut hdr_tail = Vec::new();
+        for level in 2..mip_count {
+            let ext = extent.mip_extent(level).unwrap();
+            for _ in 0..ext.pixel_count() {
+                for lane in [12.0_f32, 0.0, 0.0, 0.5] {
+                    hdr_tail.extend_from_slice(&f32_to_f16(lane).to_le_bytes());
+                }
+            }
+        }
+        let streamable_hdr = ImageAsset::from_streamable(
+            StreamableImageDescriptor::new(
+                extent,
+                ImageFormat::Rgba16Float,
+                ImageColorSpace::Linear,
+                ImageFlags::empty(),
+                mip_count,
+                2,
+                ImageContentHash::for_streamable(
+                    extent,
+                    ImageFormat::Rgba16Float,
+                    ImageColorSpace::Linear,
+                    ImageFlags::empty(),
+                    mip_count,
+                    [33; 32],
+                    b"capture-hdr",
+                ),
+                hdr_tail,
+                Arc::new(StaticProvider(None)),
+            )
+            .unwrap(),
+        );
+        let decoded_hdr = decode_surface_rgba8(&streamable_hdr).unwrap();
+        assert_eq!(decoded_hdr.extent(), ImageExtent::new(4, 4));
+        assert!(decoded_hdr.pixels()[0] > 230 && decoded_hdr.pixels()[1] == 0);
+        assert!((decoded_hdr.pixels()[3] as i32 - 128).abs() <= 1);
     }
 }

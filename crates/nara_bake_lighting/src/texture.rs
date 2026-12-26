@@ -9,7 +9,9 @@ pub(super) fn rgb(color: Color) -> Vec3 {
 }
 
 pub(super) fn sample(image: &ImageAsset, uv: Vec2, sampler: SamplerDescriptor) -> Vec4 {
-    let extent = image.extent();
+    let mip = image.resident_base_mip();
+    let extent = mip.extent;
+    let bytes = mip.bytes;
     let wrap = |value: f32, mode| match mode {
         AddressMode::ClampToEdge => value.clamp(0.0, 1.0),
         AddressMode::Repeat => value.rem_euclid(1.0),
@@ -29,7 +31,6 @@ pub(super) fn sample(image: &ImageAsset, uv: Vec2, sampler: SamplerDescriptor) -
     let texel = |x: i32, y: i32| {
         let x = address(x, extent.width, sampler.address_mode_u);
         let y = address(y, extent.height, sampler.address_mode_v);
-        let bytes = image.pixels();
         if is_hdr {
             let index = (y * extent.width as usize + x) * 8;
             let r = f16_to_f32(u16::from_le_bytes([bytes[index], bytes[index + 1]]));
@@ -64,4 +65,117 @@ pub(super) fn sample(image: &ImageAsset, uv: Vec2, sampler: SamplerDescriptor) -
     texel(x, y)
         .lerp(texel(x + 1, y), t.x)
         .lerp(texel(x, y + 1).lerp(texel(x + 1, y + 1), t.x), t.y)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use nara_asset::image::{
+        ImageContentHash, ImageExtent, ImageFlags, ImageMipLoadError, ImageMipProvider,
+        StreamableImageDescriptor, f32_to_f16,
+    };
+
+    use super::*;
+
+    struct CountingProvider(AtomicUsize);
+    impl ImageMipProvider for CountingProvider {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(ImageMipLoadError::Io(std::io::Error::other(format!(
+                "unexpected mip {level}"
+            ))))
+        }
+    }
+
+    #[test]
+    fn sample_reads_resident_tail_on_streamable_ldr_and_hdr_images_without_oob() {
+        let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
+
+        // Streamable 256x256 RGBA8 with 64x64 tail: left red, right green.
+        let ldr_extent = ImageExtent::new(256, 256);
+        let ldr_mips = ldr_extent.mip_level_count();
+        let mut ldr_tail = Vec::new();
+        for level in 2..ldr_mips {
+            let ext = ldr_extent.mip_extent(level).unwrap();
+            for _y in 0..ext.height {
+                for x in 0..ext.width {
+                    if x < ext.width / 2 {
+                        ldr_tail.extend_from_slice(&[255, 0, 0, 255]);
+                    } else {
+                        ldr_tail.extend_from_slice(&[0, 255, 0, 255]);
+                    }
+                }
+            }
+        }
+        let ldr = ImageAsset::from_streamable(
+            StreamableImageDescriptor::new(
+                ldr_extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                ImageFlags::empty(),
+                ldr_mips,
+                2,
+                ImageContentHash::for_streamable(
+                    ldr_extent,
+                    ImageFormat::Rgba8,
+                    ImageColorSpace::Linear,
+                    ImageFlags::empty(),
+                    ldr_mips,
+                    [19; 32],
+                    b"bake-ldr",
+                ),
+                ldr_tail,
+                Arc::clone(&provider) as Arc<dyn ImageMipProvider>,
+            )
+            .unwrap(),
+        );
+        let left = sample(&ldr, Vec2::new(0.25, 0.5), SamplerDescriptor::NEAREST_CLAMP);
+        let right = sample(&ldr, Vec2::new(0.75, 0.5), SamplerDescriptor::NEAREST_CLAMP);
+        assert!((left.x - 1.0).abs() < 1e-4 && left.y < 1e-4);
+        assert!(right.x < 1e-4 && (right.y - 1.0).abs() < 1e-4);
+
+        // Streamable 16x16 Rgba16Float with 4x4 tail: uniform HDR radiance [4.0, 2.0, 0.5, 1.0].
+        let hdr_extent = ImageExtent::new(16, 16);
+        let hdr_mips = hdr_extent.mip_level_count();
+        let mut hdr_tail = Vec::new();
+        for level in 2..hdr_mips {
+            let ext = hdr_extent.mip_extent(level).unwrap();
+            for _ in 0..ext.pixel_count() {
+                for lane in [4.0_f32, 2.0, 0.5, 1.0] {
+                    hdr_tail.extend_from_slice(&f32_to_f16(lane).to_le_bytes());
+                }
+            }
+        }
+        let hdr = ImageAsset::from_streamable(
+            StreamableImageDescriptor::new(
+                hdr_extent,
+                ImageFormat::Rgba16Float,
+                ImageColorSpace::Linear,
+                ImageFlags::empty(),
+                hdr_mips,
+                2,
+                ImageContentHash::for_streamable(
+                    hdr_extent,
+                    ImageFormat::Rgba16Float,
+                    ImageColorSpace::Linear,
+                    ImageFlags::empty(),
+                    hdr_mips,
+                    [23; 32],
+                    b"bake-hdr",
+                ),
+                hdr_tail,
+                Arc::clone(&provider) as Arc<dyn ImageMipProvider>,
+            )
+            .unwrap(),
+        );
+        let hdr_sample = sample(&hdr, Vec2::new(0.75, 0.75), SamplerDescriptor::LINEAR_CLAMP);
+        assert!((hdr_sample.x - 4.0).abs() < 0.05);
+        assert!((hdr_sample.y - 2.0).abs() < 0.05);
+        assert!((hdr_sample.z - 0.5).abs() < 0.05);
+        assert_eq!(provider.0.load(Ordering::Relaxed), 0);
+    }
 }

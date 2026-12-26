@@ -178,11 +178,28 @@ impl AssetThumbnailRequest {
             return Ok(hit);
         }
         let image = decode(&bytes)?;
-        if !image.format().is_uncompressed() {
-            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
-        }
         let source = image.extent();
         if source.width == 0 || source.height == 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+        }
+        let is_hdr = image.format().is_hdr();
+        // Sample the resident base mip directly so streamable images never wake disk for mip 0;
+        // expand block-compressed resident tails to RGBA8 cleanly.
+        let decoded_compressed = if image.format().is_uncompressed() {
+            None
+        } else {
+            let mip = image.resident_base_mip();
+            let rgba = nara_asset::image::decode_block_compressed_to_rgba8(image.format(), mip)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+            Some(
+                ImageAsset::new(mip.extent, ImageFormat::Rgba8, image.color_space(), rgba)
+                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?,
+            )
+        };
+        let sampled = decoded_compressed.as_ref().unwrap_or(&image);
+        let mip = sampled.resident_base_mip();
+        let sample_extent = mip.extent;
+        if sample_extent.width == 0 || sample_extent.height == 0 {
             return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
         let longest = source.width.max(source.height);
@@ -195,14 +212,13 @@ impl AssetThumbnailRequest {
         let center = |index: u32, input: u32, output: u32| {
             (u64::from(2 * index + 1) * u64::from(input) / u64::from(2 * output)) as usize
         };
-        let is_hdr = image.format().is_hdr();
         for y in 0..extent.height {
-            let row = center(y, source.height, extent.height);
+            let row = center(y, sample_extent.height, extent.height);
             for x in 0..extent.width {
-                let column = center(x, source.width, extent.width);
+                let column = center(x, sample_extent.width, extent.width);
                 if is_hdr {
-                    let offset = (row * source.width as usize + column) * 8;
-                    let pixel = &image.pixels()[offset..offset + 8];
+                    let offset = (row * sample_extent.width as usize + column) * 8;
+                    let pixel = &mip.bytes[offset..offset + 8];
                     let r = f16_to_f32(u16::from_le_bytes([pixel[0], pixel[1]])).max(0.0);
                     let g = f16_to_f32(u16::from_le_bytes([pixel[2], pixel[3]])).max(0.0);
                     let b = f16_to_f32(u16::from_le_bytes([pixel[4], pixel[5]])).max(0.0);
@@ -214,8 +230,8 @@ impl AssetThumbnailRequest {
                         (a * 255.0).round() as u8,
                     ]);
                 } else {
-                    let offset = (row * source.width as usize + column) * 4;
-                    rgba.extend_from_slice(&image.pixels()[offset..offset + 4]);
+                    let offset = (row * sample_extent.width as usize + column) * 4;
+                    rgba.extend_from_slice(&mip.bytes[offset..offset + 4]);
                 }
             }
         }
@@ -443,5 +459,103 @@ mod tests {
         assert_eq!(thumb.rgba.len(), 8 * 4 * 4);
         assert!(thumb.rgba[0] > 230 && thumb.rgba[1] == 0 && thumb.rgba[3] == 255);
         assert!(thumb.rgba[6] > 100 && thumb.rgba[7] == 128);
+    }
+
+    #[test]
+    fn streamable_thumbnail_samples_resident_tail_and_preserves_logical_caption() {
+        use nara_asset::image::{
+            ImageColorSpace, ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider,
+            StreamableImageDescriptor,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProvider(AtomicUsize);
+        impl ImageMipProvider for CountingProvider {
+            fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(ImageMipLoadError::Io(std::io::Error::other(format!(
+                    "unexpected mip {level}"
+                ))))
+            }
+        }
+
+        let extent = ImageExtent::new(256, 256);
+        let mip_count = extent.mip_level_count();
+        let mut tail = Vec::new();
+        for level in 2..mip_count {
+            let ext = extent.mip_extent(level).unwrap();
+            for _y in 0..ext.height {
+                for x in 0..ext.width {
+                    if x < ext.width / 2 {
+                        tail.extend_from_slice(&[240, 20, 10, 255]);
+                    } else {
+                        tail.extend_from_slice(&[10, 30, 250, 255]);
+                    }
+                }
+            }
+        }
+        let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
+        let streamable = ImageAsset::from_streamable(
+            StreamableImageDescriptor::new(
+                extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Srgb,
+                ImageFlags::empty(),
+                mip_count,
+                2,
+                ImageContentHash::for_streamable(
+                    extent,
+                    ImageFormat::Rgba8,
+                    ImageColorSpace::Srgb,
+                    ImageFlags::empty(),
+                    mip_count,
+                    [41; 32],
+                    b"thumb",
+                ),
+                tail,
+                Arc::clone(&provider) as Arc<dyn ImageMipProvider>,
+            )
+            .unwrap(),
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let assets_dir = temp.path().join("assets");
+        std::fs::create_dir(&assets_dir).unwrap();
+        std::fs::write(assets_dir.join("atlas.png"), b"stub-png").unwrap();
+        let assets = SafeDir::open_root(&assets_dir).unwrap();
+        let mut cache = AssetThumbnailCache::default();
+        let thumb = cache
+            .get_or_decode_in(&assets, "atlas.png", |_| Ok(streamable.clone()))
+            .unwrap();
+        assert_eq!(thumb.source, ImageExtent::new(256, 256));
+        assert_eq!(thumb.extent, ImageExtent::new(64, 64));
+        assert_eq!(thumb.caption, "256×256");
+        // Left half red, right half blue.
+        let left_px = (32 * 64 + 8) * 4;
+        let right_px = (32 * 64 + 56) * 4;
+        assert_eq!(&thumb.rgba[left_px..left_px + 4], &[240, 20, 10, 255]);
+        assert_eq!(&thumb.rgba[right_px..right_px + 4], &[10, 30, 250, 255]);
+
+        // Studio flipbook crop on a streamable atlas also samples resident tail cleanly.
+        let clip = nara_sprite_anim::Clip::new(
+            nara_sprite_anim::PlaybackMode::Loop,
+            [nara_sprite_anim::Frame::new(
+                nara_sprite_anim::TextureRegion::new(
+                    nara_core::Vec2::new(0.5, 0.0),
+                    nara_core::Vec2::new(0.5, 1.0),
+                ),
+                std::time::Duration::from_millis(100),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let flipbook_ron = nara_sprite_anim::SpriteAnimationSet::new([("idle".into(), clip)])
+            .unwrap()
+            .to_ron()
+            .unwrap();
+        let card = AssetThumbnail::flipbook(flipbook_ron.as_bytes(), Some(&streamable));
+        let center = (32 * 64 + 32) * 4;
+        assert_eq!(&card.rgba[center..center + 4], &[10, 30, 250, 255]);
+        assert_eq!(provider.0.load(Ordering::Relaxed), 0);
     }
 }

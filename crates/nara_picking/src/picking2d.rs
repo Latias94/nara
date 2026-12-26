@@ -1396,33 +1396,39 @@ fn sprite_alpha_passes(
     if !image.format().is_uncompressed() {
         return true;
     }
-    let extent = image.extent();
-    if extent.width == 0 || extent.height == 0 {
+    let logical_extent = image.extent();
+    if logical_extent.width == 0 || logical_extent.height == 0 {
+        return true;
+    }
+    let mip = image.resident_base_mip();
+    if mip.extent.width == 0 || mip.extent.height == 0 {
         return true;
     }
     let bytes_per_pixel = usize::from(image.format().bytes_per_block() as u8);
-    let pixels = image.pixels();
-    let expected = (extent.width as usize)
-        .checked_mul(extent.height as usize)
+    let expected = (mip.extent.width as usize)
+        .checked_mul(mip.extent.height as usize)
         .and_then(|count| count.checked_mul(bytes_per_pixel));
-    if expected.is_none_or(|len| pixels.len() < len) {
+    if expected.is_none_or(|len| mip.bytes.len() < len) {
         return true;
     }
     let local = Vec2::new(relative.x, -relative.y) / half_size * sprite.visible_size().signum();
     let uv = sprite
-        .texture_uv_at(local, extent)
+        .texture_uv_at(local, logical_extent)
         .clamp(Vec2::ZERO, Vec2::ONE);
     let [u, v] = uv.to_array();
-    let px =
-        ((u * extent.width as f32).floor() as i64).clamp(0, i64::from(extent.width) - 1) as usize;
-    let py =
-        ((v * extent.height as f32).floor() as i64).clamp(0, i64::from(extent.height) - 1) as usize;
-    let texel = py * extent.width as usize + px;
+    let px = ((u * mip.extent.width as f32).floor() as i64)
+        .clamp(0, i64::from(mip.extent.width) - 1) as usize;
+    let py = ((v * mip.extent.height as f32).floor() as i64)
+        .clamp(0, i64::from(mip.extent.height) - 1) as usize;
+    let texel = py * mip.extent.width as usize + px;
     let texel_alpha = match image.format() {
-        ImageFormat::Rgba8 => f32::from(pixels[texel * 4 + 3]) / 255.0,
+        ImageFormat::Rgba8 => f32::from(mip.bytes[texel * 4 + 3]) / 255.0,
         ImageFormat::Rgba16Float => {
             let offset = texel * 8 + 6;
-            let value = f16_to_f32(u16::from_le_bytes([pixels[offset], pixels[offset + 1]]));
+            let value = f16_to_f32(u16::from_le_bytes([
+                mip.bytes[offset],
+                mip.bytes[offset + 1],
+            ]));
             if value.is_finite() {
                 value.clamp(0.0, 1.0)
             } else {

@@ -350,15 +350,18 @@ impl Draw {
         if lo.min_element() < 0. || hi.max_element() > 1. || (lo == Vec2::ZERO && hi == Vec2::ONE) {
             return self.surface.max_alpha;
         }
-        let extent = image.extent();
+        if image.format() != nara_asset::image::ImageFormat::Rgba8 {
+            return self.surface.max_alpha;
+        }
+        let mip = image.resident_base_mip();
+        let extent = mip.extent;
         let size = Vec2::new(extent.width as f32, extent.height as f32);
         let start = (lo * size).floor();
         let end = (hi * size).ceil();
         let mut alpha = 0;
         for y in start.y as usize..end.y as usize {
             let offset = y * extent.width as usize;
-            let span =
-                &image.pixels()[4 * (offset + start.x as usize)..4 * (offset + end.x as usize)];
+            let span = &mip.bytes[4 * (offset + start.x as usize)..4 * (offset + end.x as usize)];
             for pixel in span.as_chunks::<4>().0 {
                 alpha = alpha.max(pixel[3]);
             }

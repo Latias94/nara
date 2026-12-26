@@ -279,12 +279,13 @@ fn bind(
     s: &Surface,
 ) -> wgpu::BindGroup {
     let (width, height, format, pixels) = if let Some(i) = &s.image {
+        let mip = i.resident_base_mip();
         let f = if i.color_space() == ImageColorSpace::Srgb {
             Format::Rgba8UnormSrgb
         } else {
             Format::Rgba8Unorm
         };
-        (i.extent().width, i.extent().height, f, i.pixels())
+        (mip.extent.width, mip.extent.height, f, mip.bytes)
     } else {
         (1, 1, Format::Rgba8Unorm, &[255u8; 4][..])
     };

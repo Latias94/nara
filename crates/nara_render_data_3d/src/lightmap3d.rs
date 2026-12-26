@@ -225,6 +225,9 @@ impl LightmapAtlas3d {
                     format: image.format(),
                 });
             }
+            let Some(pixels) = image.try_resident_base_pixels() else {
+                return Err(LightmapAtlasError::NonResidentImage { layer });
+            };
             let linear: [u16; 256] = std::array::from_fn(|code| positive_half(code as f32 / 255.0));
             let rgb = if image.color_space() == ImageColorSpace::Srgb {
                 std::array::from_fn(|code| positive_half(srgb_channel(code as f32 / 255.0)))
@@ -232,8 +235,7 @@ impl LightmapAtlas3d {
                 linear
             };
             pages.push(PackedU16(
-                image
-                    .pixels()
+                pixels
                     .as_chunks::<4>()
                     .0
                     .iter()
@@ -359,6 +361,8 @@ pub enum LightmapAtlasError {
     },
     #[error("lightmap layer {layer} uses {format:?}; expected uncompressed RGBA8")]
     UnsupportedFormat { layer: usize, format: ImageFormat },
+    #[error("lightmap layer {layer} does not have mip 0 resident in CPU memory")]
+    NonResidentImage { layer: usize },
     #[error("lightmap layer {layer} has {actual} texels, expected {expected}")]
     TexelCount {
         layer: usize,
@@ -822,5 +826,61 @@ mod hdr_guard_tests {
                 format: ImageFormat::Rgba16Float,
             }
         );
+    }
+
+    #[test]
+    fn from_images_rejects_non_resident_streamable_images_with_typed_error() {
+        use nara_asset::image::{
+            ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider,
+            StreamableImageDescriptor,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProvider(AtomicUsize);
+        impl ImageMipProvider for CountingProvider {
+            fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(ImageMipLoadError::Io(std::io::Error::other(format!(
+                    "unexpected mip {level}"
+                ))))
+            }
+        }
+
+        let extent = ImageExtent::new(64, 64);
+        let mip_count = extent.mip_level_count();
+        let tail_base_mip = 2;
+        let mut tail = Vec::new();
+        for level in tail_base_mip..mip_count {
+            let ext = extent.mip_extent(level).unwrap();
+            tail.resize(tail.len() + ext.pixel_count() as usize * 4, 128);
+        }
+        let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
+        let streamable = ImageAsset::from_streamable(
+            StreamableImageDescriptor::new(
+                extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                ImageFlags::empty(),
+                mip_count,
+                tail_base_mip,
+                ImageContentHash::for_streamable(
+                    extent,
+                    ImageFormat::Rgba8,
+                    ImageColorSpace::Linear,
+                    ImageFlags::empty(),
+                    mip_count,
+                    [13; 32],
+                    b"lightmap",
+                ),
+                tail,
+                Arc::clone(&provider) as Arc<dyn ImageMipProvider>,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            LightmapAtlas3d::from_images([streamable]).unwrap_err(),
+            LightmapAtlasError::NonResidentImage { layer: 0 }
+        );
+        assert_eq!(provider.0.load(Ordering::Relaxed), 0);
     }
 }

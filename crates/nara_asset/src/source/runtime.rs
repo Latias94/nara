@@ -415,6 +415,10 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
     /// the mounted source expires the registration even if the byte cache is retained.
     fn attach_lease_registry(&self, _leases: &Arc<AssetLeaseRegistry>) {}
 
+    /// Associates a unified [`nara_core::MemoryLedger`] with cache-backed runtime sources so
+    /// resident segment bytes are reflected in [`nara_core::MemoryDomain::CpuSegmentCache`].
+    fn attach_memory_ledger(&self, _ledger: &nara_core::MemoryLedger) {}
+
     /// Ensures a product is locally readable before invoking a synchronous loader.
     #[cfg(feature = "cooked-portable")]
     fn request<'a>(

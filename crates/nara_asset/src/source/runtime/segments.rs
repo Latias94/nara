@@ -56,6 +56,18 @@ impl SegmentedAssetBackend {
         Self(SegmentedArchive::new(manifest, transport, budgets))
     }
 
+    /// Associates a unified [`nara_core::MemoryLedger`] so resident segment bytes are mirrored
+    /// into [`nara_core::MemoryDomain::CpuSegmentCache`].
+    #[must_use]
+    pub fn with_memory_ledger(self, ledger: nara_core::MemoryLedger) -> Self {
+        Self(self.0.with_memory_ledger(ledger))
+    }
+
+    /// Attaches or replaces the [`nara_core::MemoryLedger`] mirrored by resident segment leases.
+    pub fn attach_memory_ledger(&self, ledger: &nara_core::MemoryLedger) {
+        self.0.attach_memory_ledger(ledger);
+    }
+
     pub fn manifest(&self) -> &AssetBuildManifest {
         self.0.manifest()
     }
@@ -138,6 +150,10 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
 
     fn attach_lease_registry(&self, leases: &Arc<AssetLeaseRegistry>) {
         self.0.attach_lease_registry(leases);
+    }
+
+    fn attach_memory_ledger(&self, ledger: &nara_core::MemoryLedger) {
+        self.0.attach_memory_ledger(ledger);
     }
 
     fn reserve_gpu_staging(&self, bytes: usize) -> Result<Option<GpuStagingLease>, AssetLoadError> {

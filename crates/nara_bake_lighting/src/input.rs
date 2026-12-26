@@ -198,7 +198,7 @@ impl<'a> Products<'a> {
         let image = self.product(reference, NpakEntryKind::Image, |bytes| {
             ImageAsset::from_cooked(bytes)
                 .map_err(invalid)?
-                .decode_base_rgba8()
+                .materialize_base_rgba8()
                 .map(Arc::new)
                 .map_err(invalid)
         })?;
@@ -221,7 +221,10 @@ impl<'a> Products<'a> {
             if image.format() == ImageFormat::Rgba16Float {
                 Ok(Arc::new(image))
             } else {
-                image.decode_base_rgba8().map(Arc::new).map_err(invalid)
+                image
+                    .materialize_base_rgba8()
+                    .map(Arc::new)
+                    .map_err(invalid)
             }
         })?;
         self.environment_images
@@ -249,7 +252,8 @@ impl<'a> Products<'a> {
             let image = self.product(reference, NpakEntryKind::Image, |bytes| {
                 let image = ImageAsset::from_cooked(bytes).map_err(invalid)?;
                 Ok((image.format() == ImageFormat::Rgba8
-                    && !image.flags().contains(ImageFlags::NORMAL_MAP))
+                    && !image.flags().contains(ImageFlags::NORMAL_MAP)
+                    && image.try_resident_base_pixels().is_some())
                 .then(|| Arc::new(image)))
             })?;
             self.cookie_images.insert(reference, image.clone());

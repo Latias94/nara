@@ -122,3 +122,48 @@ fn plain_get_stream_is_invisible_until_verified_eof_and_server_can_retry() {
     assert_eq!(backend.budget_used(SegmentMemory::Transfer), 0);
     assert!(backend.budget_used(SegmentMemory::ResidentOutput) >= LATER_BYTES.len());
 }
+
+#[test]
+fn mounting_segmented_source_attaches_world_memory_ledger_resource() {
+    use nara_core::{MemoryCeilingProfile, MemoryDomain, MemoryLedger};
+
+    let boot = pack(key(1), BOOT_BYTES);
+    let later = pack(key(2), LATER_BYTES);
+    let manual = Manual::default();
+    let backend = SegmentedAssetBackend::new(
+        manifest(&boot, &later),
+        manual.clone(),
+        SegmentBudgetConfig::default(),
+    );
+    // Preload boot BEFORE mounting into App to prove retroactive ledger attachment works too.
+    let cancel = SegmentCancellation::default();
+    let mut boot_req = std::pin::pin!(backend.request_segment(SegmentId::BOOT, &cancel));
+    assert!(poll(boot_req.as_mut()).is_pending());
+    feed(&manual, &boot, SegmentHttpResponse::Full);
+    assert_eq!(poll(boot_req.as_mut()), Poll::Ready(Ok(())));
+
+    let ledger = MemoryLedger::new(MemoryCeilingProfile::Desktop);
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.insert_resource(crate::MemoryLedgerResource::new(ledger.clone()))
+        .unwrap();
+    app.set_asset_source(RuntimeAssetSource::new(backend.clone()))
+        .unwrap();
+
+    let boot_used = backend.budget_used(SegmentMemory::ResidentOutput) as u64;
+    assert!(boot_used > 0);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuSegmentCache), boot_used);
+
+    // Subsequent segment loads also mirror into the world's ledger.
+    let mut later_req = std::pin::pin!(backend.request_segment(fixtures::LATER, &cancel));
+    assert!(poll(later_req.as_mut()).is_pending());
+    feed(&manual, &later, SegmentHttpResponse::Full);
+    assert_eq!(poll(later_req.as_mut()), Poll::Ready(Ok(())));
+    assert_eq!(
+        ledger.domain_used(MemoryDomain::CpuSegmentCache),
+        backend.budget_used(SegmentMemory::ResidentOutput) as u64
+    );
+
+    assert!(backend.evict_segment(fixtures::LATER));
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuSegmentCache), boot_used);
+}

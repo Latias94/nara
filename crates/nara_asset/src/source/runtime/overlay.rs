@@ -156,6 +156,13 @@ impl RuntimeAssetBackend for ProductOverlay {
         }
     }
 
+    fn attach_memory_ledger(&self, ledger: &nara_core::MemoryLedger) {
+        self.primary.backend().attach_memory_ledger(ledger);
+        if let Some(fallback) = &self.fallback {
+            fallback.backend().attach_memory_ledger(ledger);
+        }
+    }
+
     fn reserve_gpu_staging(&self, bytes: usize) -> Result<Option<GpuStagingLease>, AssetLoadError> {
         match (self.primary.reserve_gpu_staging(bytes)?, &self.fallback) {
             (None, Some(fallback)) => fallback.reserve_gpu_staging(bytes),
@@ -324,6 +331,19 @@ impl RuntimeAssetBackend for ProductOverlay {
                     fallback.backend().read_product_range(product, offset, len)
                 })
             }
+            Ok(None)
+                if self.fallback.is_some()
+                    && matches!(
+                        self.primary.residency(product, None),
+                        AssetResidency::Missing(missing) if missing == product
+                    ) =>
+            {
+                self.fallback
+                    .as_ref()
+                    .expect("checked fallback")
+                    .backend()
+                    .read_product_range(product, offset, len)
+            }
             result => result,
         }
     }
@@ -341,6 +361,19 @@ impl RuntimeAssetBackend for ProductOverlay {
                     fallback.backend().open_product_slice(product)
                 })
             }
+            Ok(None)
+                if self.fallback.is_some()
+                    && matches!(
+                        self.primary.residency(product, None),
+                        AssetResidency::Missing(missing) if missing == product
+                    ) =>
+            {
+                self.fallback
+                    .as_ref()
+                    .expect("checked fallback")
+                    .backend()
+                    .open_product_slice(product)
+            }
             result => result,
         }
     }
@@ -354,6 +387,19 @@ impl RuntimeAssetBackend for ProductOverlay {
                 self.fallback.as_ref().map_or(Err(error), |fallback| {
                     fallback.backend().product_uncompressed_len(product)
                 })
+            }
+            Ok(None)
+                if self.fallback.is_some()
+                    && matches!(
+                        self.primary.residency(product, None),
+                        AssetResidency::Missing(missing) if missing == product
+                    ) =>
+            {
+                self.fallback
+                    .as_ref()
+                    .expect("checked fallback")
+                    .backend()
+                    .product_uncompressed_len(product)
             }
             result => result,
         }
@@ -641,6 +687,12 @@ mod distribution {
             }
         }
 
+        fn attach_memory_ledger(&self, ledger: &nara_core::MemoryLedger) {
+            for (source, _) in self.layers() {
+                source.backend().attach_memory_ledger(ledger);
+            }
+        }
+
         fn reserve_gpu_staging(
             &self,
             bytes: usize,
@@ -662,6 +714,14 @@ mod distribution {
             for source in self.candidates(product) {
                 match source.backend().read_product_range(product, offset, len) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(None)
+                        if matches!(
+                            source.residency(product, None),
+                            AssetResidency::Missing(key) if key == product
+                        ) =>
+                    {
+                        continue;
+                    }
                     result => return result,
                 }
             }
@@ -675,6 +735,14 @@ mod distribution {
             for source in self.candidates(product) {
                 match source.backend().open_product_slice(product) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(None)
+                        if matches!(
+                            source.residency(product, None),
+                            AssetResidency::Missing(key) if key == product
+                        ) =>
+                    {
+                        continue;
+                    }
                     result => return result,
                 }
             }
@@ -685,6 +753,14 @@ mod distribution {
             for source in self.candidates(product) {
                 match source.backend().product_uncompressed_len(product) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(None)
+                        if matches!(
+                            source.residency(product, None),
+                            AssetResidency::Missing(key) if key == product
+                        ) =>
+                    {
+                        continue;
+                    }
                     result => return result,
                 }
             }

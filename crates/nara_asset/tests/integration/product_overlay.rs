@@ -273,3 +273,192 @@ fn overlay_forwards_resident_reads_and_falls_back_only_for_missing_keys() {
         ]
     );
 }
+
+#[cfg(all(feature = "cook", any(unix, windows)))]
+#[test]
+fn project_overlay_and_distribution_overlay_range_slice_fallthrough_and_shadowing() {
+    use std::{fs, io};
+
+    use nara_asset::{
+        OverlayAssetBackend, SCENE_IMPORTER,
+        cooked::{NpakCompression, NpakInput, PatchMode, PatchPolicy, TombstoneSet, encode_npak},
+    };
+
+    let owned_id: AssetId = "0193a100-1111-7000-8000-000000000011".parse().unwrap();
+    let archive_only_id: AssetId = "0193a100-1111-7000-8000-000000000012".parse().unwrap();
+    let tombstoned_id: AssetId = "0193a100-1111-7000-8000-000000000013".parse().unwrap();
+    let owned_product = AssetProductRef::primary(owned_id);
+    let archive_only_product = AssetProductRef::primary(archive_only_id);
+    let tombstoned_product = AssetProductRef::primary(tombstoned_id);
+
+    let directory = tempfile::tempdir().unwrap();
+    let assets = directory.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(assets.join("owned.scene.ron"), b"project-owned-scene").unwrap();
+    fs::write(
+        assets.join("owned.scene.ron.meta"),
+        format!(r#"AssetMeta(id: "{owned_id}", importer: "{SCENE_IMPORTER}", settings: ())"#),
+    )
+    .unwrap();
+
+    let project_source = RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap();
+    let archive_bytes = encode_npak(&[
+        NpakInput::for_product(
+            owned_product,
+            Scene,
+            b"stale-fallback-scene",
+            NpakCompression::None,
+        ),
+        NpakInput::for_product(
+            archive_only_product,
+            Raw,
+            b"0123456789abcdef",
+            NpakCompression::None,
+        ),
+        NpakInput::for_product(
+            tombstoned_product,
+            Raw,
+            b"deleted-in-patch",
+            NpakCompression::None,
+        ),
+    ])
+    .unwrap();
+    let npak_source = RuntimeAssetSource::from_npak_bytes(archive_bytes).unwrap();
+
+    // 1. ProductOverlay: ProjectBackend (primary) + NpakArchive (fallback)
+    let product_overlay = project_source.clone().with_product_overrides(
+        [(tombstoned_product, Raw, b"override-bytes".to_vec())],
+        Some(npak_source.clone()),
+    );
+    // Product missing from ProjectBackend falls through to NpakArchive for range/slice/len!
+    assert_eq!(
+        product_overlay
+            .read_product_range(archive_only_product, 4, 6)
+            .unwrap()
+            .as_deref(),
+        Some(b"456789".as_slice())
+    );
+    assert_eq!(
+        product_overlay
+            .product_uncompressed_len(archive_only_product)
+            .unwrap(),
+        Some(16)
+    );
+    let slice = product_overlay
+        .open_product_slice(archive_only_product)
+        .unwrap()
+        .expect("fallback archive slice should open");
+    assert_eq!(slice.byte_len(), 16);
+    let mut reader = slice.open_reader().unwrap();
+    let mut all = Vec::new();
+    io::Read::read_to_end(&mut reader, &mut all).unwrap();
+    assert_eq!(all, b"0123456789abcdef");
+
+    // Product owned by ProjectBackend returns Ok(None) and NEVER leaks stale fallback bytes!
+    assert_eq!(
+        product_overlay
+            .read_product_range(owned_product, 0, 5)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        product_overlay
+            .product_uncompressed_len(owned_product)
+            .unwrap(),
+        None
+    );
+    assert!(
+        product_overlay
+            .open_product_slice(owned_product)
+            .unwrap()
+            .is_none()
+    );
+
+    // Explicit override shadows fallback on range/slice/len too.
+    assert_eq!(
+        product_overlay
+            .read_product_range(tombstoned_product, 0, 8)
+            .unwrap()
+            .as_deref(),
+        Some(b"override".as_slice())
+    );
+    assert_eq!(
+        product_overlay
+            .product_uncompressed_len(tombstoned_product)
+            .unwrap(),
+        Some(14)
+    );
+
+    // 2. OverlayAssetBackend: ProjectBackend delta layer over NpakArchive base + tombstone
+    let mut dist = OverlayAssetBackend::new(npak_source, [0x42; 32]);
+    let mut tombstones = TombstoneSet::default();
+    tombstones.insert(tombstoned_product);
+    dist.mount_layer(
+        project_source,
+        PatchPolicy {
+            mode: PatchMode::Overlay,
+            priority: 10,
+        },
+        tombstones,
+    );
+    let dist_source = RuntimeAssetSource::new(dist);
+
+    // Missing in project patch layer -> falls through cleanly to NpakArchive base!
+    assert_eq!(
+        dist_source
+            .read_product_range(archive_only_product, 10, 6)
+            .unwrap()
+            .as_deref(),
+        Some(b"abcdef".as_slice())
+    );
+    assert_eq!(
+        dist_source
+            .product_uncompressed_len(archive_only_product)
+            .unwrap(),
+        Some(16)
+    );
+    let base_slice = dist_source
+        .open_product_slice(archive_only_product)
+        .unwrap()
+        .expect("base archive slice should open");
+    assert_eq!(base_slice.byte_len(), 16);
+
+    // Owned by project patch layer -> Ok(None), NEVER leaks stale base bytes!
+    assert_eq!(
+        dist_source.read_product_range(owned_product, 0, 5).unwrap(),
+        None
+    );
+    assert_eq!(
+        dist_source.product_uncompressed_len(owned_product).unwrap(),
+        None
+    );
+    assert!(
+        dist_source
+            .open_product_slice(owned_product)
+            .unwrap()
+            .is_none()
+    );
+
+    // Tombstoned in patch layer -> NotFound, NEVER leaks through to base!
+    assert_eq!(
+        dist_source
+            .read_product_range(tombstoned_product, 0, 4)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        dist_source
+            .open_product_slice(tombstoned_product)
+            .err()
+            .map(|e| e.kind()),
+        Some(io::ErrorKind::NotFound)
+    );
+    assert_eq!(
+        dist_source
+            .product_uncompressed_len(tombstoned_product)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+}

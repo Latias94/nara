@@ -418,6 +418,29 @@ impl RuntimeAssetBackend for ProjectBackend {
         self.0.database().record_for_stable_id(id)?.meta().cloned()
     }
 
+    fn read_product_range(
+        &self,
+        product: AssetProductRef,
+        _offset: u64,
+        _len: usize,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        self.ensure_product_present(product)?;
+        Ok(None)
+    }
+
+    fn open_product_slice(
+        &self,
+        product: AssetProductRef,
+    ) -> std::io::Result<Option<Arc<dyn nara_core::ReopenableBytes>>> {
+        self.ensure_product_present(product)?;
+        Ok(None)
+    }
+
+    fn product_uncompressed_len(&self, product: AssetProductRef) -> std::io::Result<Option<u64>> {
+        self.ensure_product_present(product)?;
+        Ok(None)
+    }
+
     fn resolve_product_snapshot(
         &self,
         reference: AssetProductRef,
@@ -441,6 +464,41 @@ impl RuntimeAssetBackend for ProjectBackend {
 }
 
 impl ProjectBackend {
+    fn ensure_product_present(&self, product: AssetProductRef) -> std::io::Result<()> {
+        let database = self.0.database();
+        match self.imported(product, &database) {
+            Ok(Some(import)) => {
+                if import.bundle.get(product).is_some() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("project import does not contain product '{product}'"),
+                    ))
+                }
+            }
+            Ok(None) => {
+                if product.is_primary()
+                    && database.record_for_stable_id(product.source_id()).is_some()
+                {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("project does not contain product '{product}'"),
+                    ))
+                }
+            }
+            Err(AssetLoadError::NotFound { .. }) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("project does not contain product '{product}'"),
+            )),
+            // Preserve failures on catalogued project assets as non-NotFound so overlays never
+            // silently fall through to stale fallback bytes.
+            Err(error) => Err(std::io::Error::other(error)),
+        }
+    }
+
     fn read_raw(
         &self,
         reference: AssetProductRef,

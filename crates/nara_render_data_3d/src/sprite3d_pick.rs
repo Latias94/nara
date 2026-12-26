@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use nara_asset::image::{ImageAsset, ImageFormat, f16_to_f32};
+use nara_asset::image::{ImageAsset, ImageFormat, ImageMip, f16_to_f32};
 use nara_core::{Ray3d, Vec2, Vec3};
 use nara_ecs::{Entity, Resource};
 use nara_render_frame::RenderViewId;
@@ -138,13 +138,18 @@ impl Sprite3dPickQuad {
         if !image.format().is_uncompressed() {
             return true;
         }
-        let extent = image.extent();
-        if extent.width == 0 || extent.height == 0 {
+        let logical_extent = image.extent();
+        if logical_extent.width == 0 || logical_extent.height == 0 {
             return false;
         }
+        let mip = image.resident_base_mip();
+        if mip.extent.width == 0 || mip.extent.height == 0 {
+            return false;
+        }
+        let format = image.format();
         let cutoff = self.alpha_cutoff;
-        let clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, extent);
-        let alpha = sample_uncompressed_alpha(image, clamped, self.sharp_bilinear);
+        let clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, mip.extent);
+        let alpha = sample_uncompressed_alpha(format, mip, clamped, self.sharp_bilinear);
         if alpha >= cutoff {
             return true;
         }
@@ -153,8 +158,8 @@ impl Sprite3dPickQuad {
             && self.outline_width_texels.is_finite()
             && self.outline_width_texels > 0.0
         {
-            let dx = self.outline_width_texels / extent.width as f32;
-            let dy = self.outline_width_texels / extent.height as f32;
+            let dx = self.outline_width_texels / logical_extent.width as f32;
+            let dy = self.outline_width_texels / logical_extent.height as f32;
             for offset in [
                 Vec2::new(dx, 0.0),
                 Vec2::new(-dx, 0.0),
@@ -169,8 +174,9 @@ impl Sprite3dPickQuad {
                 {
                     continue;
                 }
-                let sample_uv = clamp_uv_inside_region(candidate, self.uv_min, self.uv_max, extent);
-                if sample_uncompressed_alpha(image, sample_uv, false) >= cutoff {
+                let sample_uv =
+                    clamp_uv_inside_region(candidate, self.uv_min, self.uv_max, mip.extent);
+                if sample_uncompressed_alpha(format, mip, sample_uv, false) >= cutoff {
                     return true;
                 }
             }
@@ -203,19 +209,19 @@ fn clamp_uv_inside_region(
     Vec2::new(x, y)
 }
 
-fn uncompressed_texel_alpha(image: &ImageAsset, x: u32, y: u32) -> f32 {
-    let extent = image.extent();
+fn uncompressed_texel_alpha(format: ImageFormat, mip: ImageMip<'_>, x: u32, y: u32) -> f32 {
+    let extent = mip.extent;
     let cx = x.min(extent.width - 1);
     let cy = y.min(extent.height - 1);
     let texel = cy as usize * extent.width as usize + cx as usize;
-    match image.format() {
-        ImageFormat::Rgba8 => image
-            .pixels()
+    match format {
+        ImageFormat::Rgba8 => mip
+            .bytes
             .get(texel * 4 + 3)
             .map_or(1.0, |&alpha_u8| f32::from(alpha_u8) / 255.0),
         ImageFormat::Rgba16Float => {
             let offset = texel * 8 + 6;
-            image.pixels().get(offset..offset + 2).map_or(1.0, |pair| {
+            mip.bytes.get(offset..offset + 2).map_or(1.0, |pair| {
                 let value = f16_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
                 if value.is_finite() {
                     value.clamp(0.0, 1.0)
@@ -228,14 +234,19 @@ fn uncompressed_texel_alpha(image: &ImageAsset, x: u32, y: u32) -> f32 {
     }
 }
 
-fn sample_uncompressed_alpha(image: &ImageAsset, uv: Vec2, nearest: bool) -> f32 {
-    let extent = image.extent();
+fn sample_uncompressed_alpha(
+    format: ImageFormat,
+    mip: ImageMip<'_>,
+    uv: Vec2,
+    nearest: bool,
+) -> f32 {
+    let extent = mip.extent;
     let u = uv.x.clamp(0.0, 1.0);
     let v = uv.y.clamp(0.0, 1.0);
     if nearest {
         let x = ((u * extent.width as f32).floor() as u32).min(extent.width - 1);
         let y = ((v * extent.height as f32).floor() as u32).min(extent.height - 1);
-        return uncompressed_texel_alpha(image, x, y);
+        return uncompressed_texel_alpha(format, mip, x, y);
     }
     let fx = (u * extent.width as f32 - 0.5).clamp(0.0, (extent.width - 1) as f32);
     let fy = (v * extent.height as f32 - 0.5).clamp(0.0, (extent.height - 1) as f32);
@@ -245,10 +256,10 @@ fn sample_uncompressed_alpha(image: &ImageAsset, uv: Vec2, nearest: bool) -> f32
     let y1 = (y0 + 1).min(extent.height - 1);
     let tx = fx - x0 as f32;
     let ty = fy - y0 as f32;
-    let a00 = uncompressed_texel_alpha(image, x0, y0);
-    let a10 = uncompressed_texel_alpha(image, x1, y0);
-    let a01 = uncompressed_texel_alpha(image, x0, y1);
-    let a11 = uncompressed_texel_alpha(image, x1, y1);
+    let a00 = uncompressed_texel_alpha(format, mip, x0, y0);
+    let a10 = uncompressed_texel_alpha(format, mip, x1, y0);
+    let a01 = uncompressed_texel_alpha(format, mip, x0, y1);
+    let a11 = uncompressed_texel_alpha(format, mip, x1, y1);
     let top = a00 + (a10 - a00) * tx;
     let bottom = a01 + (a11 - a01) * tx;
     top + (bottom - top) * ty
@@ -359,5 +370,111 @@ mod hdr_pick_tests {
         let right_ray = Ray3d::new(Vec3::new(0.5, 0.0, 2.0), Vec3::NEG_Z).unwrap();
         assert!(quad.intersect_ray(left_ray, 10.0).is_none());
         assert!(quad.intersect_ray(right_ray, 10.0).is_some());
+    }
+
+    #[test]
+    fn sprite3d_pick_samples_streamable_tail_quadrants_with_zero_provider_calls() {
+        use nara_asset::image::{
+            ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider,
+            StreamableImageDescriptor,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProvider(AtomicUsize);
+        impl ImageMipProvider for CountingProvider {
+            fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(ImageMipLoadError::Io(std::io::Error::other(format!(
+                    "unexpected mip {level}"
+                ))))
+            }
+        }
+
+        // Logical 256x256 image with 64x64 resident tail (tail_base_mip = 2).
+        // Top-left (x < half, y < half) and bottom-right (x >= half, y >= half) are opaque;
+        // top-right and bottom-left are transparent.
+        let extent = ImageExtent::new(256, 256);
+        let mip_count = extent.mip_level_count();
+        let tail_base_mip = 2;
+        let mut tail = Vec::new();
+        for level in tail_base_mip..mip_count {
+            let ext = extent.mip_extent(level).unwrap();
+            for y in 0..ext.height {
+                for x in 0..ext.width {
+                    let opaque = (x < ext.width / 2) == (y < ext.height / 2);
+                    tail.extend_from_slice(&[255, 255, 255, if opaque { 255 } else { 0 }]);
+                }
+            }
+        }
+        let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
+        let image = Arc::new(ImageAsset::from_streamable(
+            StreamableImageDescriptor::new(
+                extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Srgb,
+                ImageFlags::empty(),
+                mip_count,
+                tail_base_mip,
+                ImageContentHash::for_streamable(
+                    extent,
+                    ImageFormat::Rgba8,
+                    ImageColorSpace::Srgb,
+                    ImageFlags::empty(),
+                    mip_count,
+                    [17; 32],
+                    b"sprite3d",
+                ),
+                tail,
+                Arc::clone(&provider) as Arc<dyn ImageMipProvider>,
+            )
+            .unwrap(),
+        ));
+
+        for sharp_bilinear in [true, false] {
+            let quad = Sprite3dPickQuad {
+                entity: Entity::PLACEHOLDER,
+                render_layers: RenderLayers::DEFAULT,
+                center: Vec3::ZERO,
+                right_half: Vec3::X,
+                up_half: Vec3::Y,
+                uv_min: Vec2::ZERO,
+                uv_max: Vec2::ONE,
+                flip_x: false,
+                flip_y: false,
+                alpha_cutoff: 0.5,
+                double_sided: true,
+                sharp_bilinear,
+                outline_alpha: 0.0,
+                outline_width_texels: 0.0,
+                sort_key: 0.0,
+                image: Some(Arc::clone(&image)),
+            };
+            // Quad world mapping: (-x, +y) => top-left UV (u=0.25, v=0.25) => opaque
+            let tl = Ray3d::new(Vec3::new(-0.5, 0.5, 2.0), Vec3::NEG_Z).unwrap();
+            // (+x, +y) => top-right UV (u=0.75, v=0.25) => transparent
+            let tr = Ray3d::new(Vec3::new(0.5, 0.5, 2.0), Vec3::NEG_Z).unwrap();
+            // (-x, -y) => bottom-left UV (u=0.25, v=0.75) => transparent
+            let bl = Ray3d::new(Vec3::new(-0.5, -0.5, 2.0), Vec3::NEG_Z).unwrap();
+            // (+x, -y) => bottom-right UV (u=0.75, v=0.75) => opaque
+            let br = Ray3d::new(Vec3::new(0.5, -0.5, 2.0), Vec3::NEG_Z).unwrap();
+
+            assert!(
+                quad.intersect_ray(tl, 10.0).is_some(),
+                "top-left should hit"
+            );
+            assert!(
+                quad.intersect_ray(tr, 10.0).is_none(),
+                "top-right should miss"
+            );
+            assert!(
+                quad.intersect_ray(bl, 10.0).is_none(),
+                "bottom-left should miss"
+            );
+            assert!(
+                quad.intersect_ray(br, 10.0).is_some(),
+                "bottom-right should hit"
+            );
+        }
+        assert_eq!(provider.0.load(Ordering::Relaxed), 0);
     }
 }

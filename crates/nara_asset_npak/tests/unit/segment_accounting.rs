@@ -486,3 +486,101 @@ fn segment_budget_presets_preserve_default_and_tier_hierarchy() {
     assert!(wasm_std.gpu_staging_bytes > wasm_low.gpu_staging_bytes);
     assert_eq!(SegmentBudgetConfig::for_target(), desktop);
 }
+
+#[test]
+fn segmented_archive_mirrors_resident_bytes_and_shared_handles_into_memory_ledger() {
+    use nara_core::{MemoryCeilingProfile, MemoryDomain, MemoryLedger};
+
+    let boot = pack(key(1), BOOT_BYTES);
+    let bgm_bytes = vec![0xA5_u8; 4_096];
+    let other_bytes = vec![0x5A_u8; 2_048];
+    let region_a = encode_npak(&[
+        NpakInput::for_product(
+            key(2),
+            NpakEntryKind::Audio,
+            &bgm_bytes,
+            NpakCompression::None,
+        ),
+        NpakInput::for_product(
+            key(3),
+            NpakEntryKind::Raw,
+            &other_bytes,
+            NpakCompression::None,
+        ),
+    ])
+    .unwrap();
+    let manifest = AssetBuildManifest::new(
+        descriptor(&boot),
+        vec![AssetSegmentDescriptor {
+            product_count: 2,
+            ..descriptor(&region_a)
+        }],
+        [
+            (key(1), product(SegmentId::BOOT)),
+            (
+                key(2),
+                AssetSegmentProduct {
+                    segment: SegmentId(1),
+                    kind: NpakEntryKind::Audio,
+                },
+            ),
+            (key(3), product(SegmentId(1))),
+        ]
+        .into_iter()
+        .collect(),
+    )
+    .unwrap();
+
+    let boot_cost = output_bytes(BOOT_BYTES) as u64;
+    let bgm_cost = output_bytes(&bgm_bytes) as u64;
+    let other_cost = output_bytes(&other_bytes) as u64;
+
+    let ledger = MemoryLedger::new(MemoryCeilingProfile::Desktop);
+    let manual = Manual::default();
+    let cancel = SegmentCancellation::default();
+    let archive = SegmentedArchive::new(manifest, manual.clone(), SegmentBudgetConfig::default())
+        .with_memory_ledger(ledger.clone());
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuSegmentCache), 0);
+
+    {
+        let mut req_boot = std::pin::pin!(archive.request_segment(SegmentId::BOOT, &cancel));
+        assert!(poll(req_boot.as_mut()).is_pending());
+        feed(&manual, &boot, SegmentHttpResponse::Full);
+        assert_eq!(poll(req_boot.as_mut()), Poll::Ready(Ok(())));
+    }
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuSegmentCache), boot_cost);
+
+    {
+        let mut req_a = std::pin::pin!(archive.request_segment(SegmentId(1), &cancel));
+        assert!(poll(req_a.as_mut()).is_pending());
+        feed(&manual, &region_a, SegmentHttpResponse::Full);
+        assert_eq!(poll(req_a.as_mut()), Poll::Ready(Ok(())));
+    }
+    assert_eq!(
+        ledger.domain_used(MemoryDomain::CpuSegmentCache),
+        boot_cost + bgm_cost + other_cost
+    );
+
+    // External handle outlives segment eviction.
+    let shared_bgm = archive
+        .read_product_shared(key(2), Some(NpakEntryKind::Audio))
+        .unwrap()
+        .unwrap();
+    let positional = shared_bgm.clone().into_positional();
+    assert!(archive.evict_segment(SegmentId(1)));
+    assert!(!archive.is_resident(SegmentId(1)));
+    assert_eq!(
+        ledger.domain_used(MemoryDomain::CpuSegmentCache),
+        boot_cost + bgm_cost
+    );
+
+    // Dropping the archive frees the boot segment, leaving only the externally held product.
+    drop(archive);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuSegmentCache), bgm_cost);
+
+    drop(shared_bgm);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuSegmentCache), bgm_cost);
+
+    drop(positional);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuSegmentCache), 0);
+}

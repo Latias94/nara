@@ -73,12 +73,39 @@ pub enum SegmentError {
     Allocation,
 }
 
+struct LedgerBinding {
+    ledger: nara_core::MemoryLedger,
+    reservation: Option<nara_core::MemoryReservation>,
+}
+
 struct Budgets {
     config: SegmentBudgetConfig,
     used: [AtomicUsize; 4],
+    ledger: Mutex<Option<LedgerBinding>>,
 }
 
 impl Budgets {
+    fn sync_ledger(&self) {
+        let mut guard = self.ledger.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(binding) = guard.as_mut() else {
+            return;
+        };
+        let used = self.used[SegmentMemory::ResidentOutput as usize].load(Ordering::Acquire) as u64;
+        if binding.reservation.as_ref().map_or(0, |r| r.bytes()) == used {
+            return;
+        }
+        // Drop the previous reservation BEFORE recording the updated total so
+        // MemoryDomain::CpuSegmentCache never transiently double-counts.
+        binding.reservation = None;
+        if used != 0 {
+            binding.reservation = Some(
+                binding
+                    .ledger
+                    .record_unbounded(nara_core::MemoryDomain::CpuSegmentCache, used),
+            );
+        }
+    }
+
     fn reserve(
         self: &Arc<Self>,
         memory: SegmentMemory,
@@ -94,6 +121,9 @@ impl Budgets {
                 requested: bytes,
                 limit,
             })?;
+        if memory == SegmentMemory::ResidentOutput && bytes != 0 {
+            self.sync_ledger();
+        }
         Ok(SegmentBudgetLease {
             budgets: self.clone(),
             memory,
@@ -128,6 +158,9 @@ impl Drop for SegmentBudgetLease {
     fn drop(&mut self) {
         if self.bytes != 0 {
             self.budgets.used[self.memory as usize].fetch_sub(self.bytes, Ordering::AcqRel);
+            if self.memory == SegmentMemory::ResidentOutput {
+                self.budgets.sync_ledger();
+            }
         }
     }
 }
@@ -742,9 +775,37 @@ impl SegmentedArchive {
             budgets: Arc::new(Budgets {
                 config: budgets,
                 used: Default::default(),
+                ledger: Mutex::new(None),
             }),
             transport: Arc::new(transport),
         }))
+    }
+
+    /// Associates a unified [`nara_core::MemoryLedger`] so resident segment bytes are mirrored
+    /// into [`nara_core::MemoryDomain::CpuSegmentCache`] via RAII reservations.
+    #[must_use]
+    pub fn with_memory_ledger(self, ledger: nara_core::MemoryLedger) -> Self {
+        self.attach_memory_ledger(&ledger);
+        self
+    }
+
+    /// Attaches or replaces the [`nara_core::MemoryLedger`] mirrored by resident segment leases,
+    /// rebinding any already-resident segment products without double-counting.
+    pub fn attach_memory_ledger(&self, ledger: &nara_core::MemoryLedger) {
+        {
+            let mut guard = self
+                .0
+                .budgets
+                .ledger
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Drop any previous ledger binding before mirroring into the new ledger.
+            *guard = Some(LedgerBinding {
+                ledger: ledger.clone(),
+                reservation: None,
+            });
+        }
+        self.0.budgets.sync_ledger();
     }
 
     pub fn manifest(&self) -> &AssetBuildManifest {

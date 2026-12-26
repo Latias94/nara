@@ -160,12 +160,35 @@ impl AssetThumbnail {
         } else {
             "Flipbook".into()
         });
-        if let Some(atlas) = atlas.filter(|a| a.format() == ImageFormat::Rgba8)
+        if let Some(atlas) = atlas
             && let Some((_, clip)) = set.as_ref().and_then(|s| s.clips().next())
             && let Some(frame) = clip.frames().first()
         {
             let region = frame.region();
-            if card.crop(atlas, region.min, region.size) {
+            let decoded_atlas;
+            let sampled_atlas = if atlas.format() == ImageFormat::Rgba8 {
+                Some(atlas)
+            } else if !atlas.format().is_hdr() {
+                let mip = atlas.resident_base_mip();
+                decoded_atlas =
+                    nara_asset::image::decode_block_compressed_to_rgba8(atlas.format(), mip)
+                        .ok()
+                        .and_then(|rgba| {
+                            ImageAsset::new(
+                                mip.extent,
+                                ImageFormat::Rgba8,
+                                atlas.color_space(),
+                                rgba,
+                            )
+                            .ok()
+                        });
+                decoded_atlas.as_ref()
+            } else {
+                None
+            };
+            if let Some(sampled_atlas) = sampled_atlas
+                && card.crop(sampled_atlas, region.min, region.size)
+            {
                 return card;
             }
         }
@@ -192,7 +215,8 @@ impl AssetThumbnail {
     }
 
     fn crop(&mut self, image: &ImageAsset, min: Vec2, size: Vec2) -> bool {
-        let extent = image.extent();
+        let mip = image.resident_base_mip();
+        let extent = mip.extent;
         let bounds = Vec2::new(extent.width as f32, extent.height as f32);
         let start = (min * bounds).round();
         let end = ((min + size) * bounds).round();
@@ -211,7 +235,7 @@ impl AssetThumbnail {
                 let p = (start + uv * span).min(end - Vec2::ONE);
                 let src = (p.y as usize * extent.width as usize + p.x as usize) * 4;
                 let dst = ((y + pad.y as usize) * SIDE + x + pad.x as usize) * 4;
-                self.rgba[dst..dst + 4].copy_from_slice(&image.pixels()[src..src + 4]);
+                self.rgba[dst..dst + 4].copy_from_slice(&mip.bytes[src..src + 4]);
             }
         }
         true

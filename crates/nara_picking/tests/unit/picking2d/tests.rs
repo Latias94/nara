@@ -1244,3 +1244,115 @@ fn tied_sprites_follow_renderer_sibling_order_at_scale() {
         Some(sprites[0])
     );
 }
+
+#[test]
+fn alpha_picking_samples_streamable_sprite_tail_quadrants_with_zero_provider_calls() {
+    use nara_asset::image::{
+        ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFlags, ImageFormat,
+        ImageMipLoadError, ImageMipProvider, StreamableImageDescriptor,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingProvider(AtomicUsize);
+    impl ImageMipProvider for CountingProvider {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(ImageMipLoadError::Io(std::io::Error::other(format!(
+                "unexpected mip {level}"
+            ))))
+        }
+    }
+
+    // 256x256 streamable sprite with 64x64 resident tail (tail_base_mip = 2).
+    // Top-left (u < 0.5, v < 0.5) and bottom-right (u >= 0.5, v >= 0.5) are opaque;
+    // top-right and bottom-left are transparent.
+    let extent = ImageExtent::new(256, 256);
+    let mip_count = extent.mip_level_count();
+    let tail_base_mip = 2;
+    let mut tail = Vec::new();
+    for level in tail_base_mip..mip_count {
+        let ext = extent.mip_extent(level).unwrap();
+        for y in 0..ext.height {
+            for x in 0..ext.width {
+                let opaque = (x < ext.width / 2) == (y < ext.height / 2);
+                tail.extend_from_slice(&[255, 255, 255, if opaque { 255 } else { 0 }]);
+            }
+        }
+    }
+    let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
+    let image = ImageAsset::from_streamable(
+        StreamableImageDescriptor::new(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            ImageFlags::empty(),
+            mip_count,
+            tail_base_mip,
+            ImageContentHash::for_streamable(
+                extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Srgb,
+                ImageFlags::empty(),
+                mip_count,
+                [53; 32],
+                b"picking2d",
+            ),
+            tail,
+            Arc::clone(&provider) as Arc<dyn ImageMipProvider>,
+        )
+        .unwrap(),
+    );
+
+    let mut app = App::new();
+    app.add_plugins(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let back = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(100.0), Color::WHITE).with_layer(0),
+            Transform::IDENTITY,
+            Pickable2d,
+        ))
+        .id();
+    let front = world
+        .spawn((
+            Sprite::from_image(image, Vec2::splat(100.0)).with_layer(1),
+            Transform::IDENTITY,
+            Pickable2d,
+        ))
+        .id();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+
+    let world = app.world();
+    let strict = Pick2dPolicy::strict();
+    // World 2D (+Y up): top-left is (-25, +25), top-right is (+25, +25),
+    // bottom-left is (-25, -25), bottom-right is (+25, -25).
+    assert_eq!(
+        pick_2d_with_policy(world, Vec2::new(-25.0, 25.0), RenderLayers::DEFAULT, strict),
+        Some(front),
+        "top-left opaque quadrant must hit streamable sprite"
+    );
+    assert_eq!(
+        pick_2d_with_policy(world, Vec2::new(25.0, 25.0), RenderLayers::DEFAULT, strict),
+        Some(back),
+        "top-right transparent quadrant must pass through to back sprite"
+    );
+    assert_eq!(
+        pick_2d_with_policy(
+            world,
+            Vec2::new(-25.0, -25.0),
+            RenderLayers::DEFAULT,
+            strict
+        ),
+        Some(back),
+        "bottom-left transparent quadrant must pass through to back sprite"
+    );
+    assert_eq!(
+        pick_2d_with_policy(world, Vec2::new(25.0, -25.0), RenderLayers::DEFAULT, strict),
+        Some(front),
+        "bottom-right opaque quadrant must hit streamable sprite"
+    );
+    assert_eq!(provider.0.load(Ordering::Relaxed), 0);
+}

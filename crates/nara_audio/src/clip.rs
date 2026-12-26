@@ -370,10 +370,13 @@ impl AssetLoader for AudioClipLoader {
 /// Tracks decoded PCM residency of `Assets<AudioClip>` inside [`nara_core::MemoryLedger`]
 /// (`MemoryDomain::CpuAudioPcm`), deduplicated by underlying `Arc<[Frame]>` allocation identity
 /// so cloned clip handles never double-count.
+///
+/// Stores only raw pointer keys alongside [`nara_core::MemoryReservation`] (never `Weak<[Frame]>`)
+/// so dropped clips release their PCM heap backing immediately instead of staying pinned until
+/// the next tracker sync.
 #[derive(Default, nara_ecs::Resource)]
 pub struct AudioClipPcmTracker {
-    tracked:
-        std::collections::HashMap<usize, (std::sync::Weak<[Frame]>, nara_core::MemoryReservation)>,
+    tracked: std::collections::HashMap<usize, nara_core::MemoryReservation>,
 }
 
 impl AudioClipPcmTracker {
@@ -383,27 +386,22 @@ impl AudioClipPcmTracker {
         clips: &nara_asset::Assets<AudioClip>,
         ledger: &nara_core::MemoryLedger,
     ) {
-        let mut seen = std::collections::HashSet::new();
+        let mut live = std::collections::HashMap::<usize, u64>::new();
         for (_, clip) in clips.iter() {
             let ptr = std::sync::Arc::as_ptr(&clip.0.frames) as *const Frame as usize;
-            if !seen.insert(ptr) {
-                continue;
-            }
-            let weak = std::sync::Arc::downgrade(&clip.0.frames);
-            let bytes = clip.pcm_byte_len();
-            let same_live = self
-                .tracked
-                .get(&ptr)
-                .is_some_and(|(existing, reservation)| {
-                    existing.ptr_eq(&weak) && reservation.bytes() == bytes
-                });
-            if !same_live {
-                let reservation =
-                    ledger.record_unbounded(nara_core::MemoryDomain::CpuAudioPcm, bytes);
-                self.tracked.insert(ptr, (weak, reservation));
-            }
+            live.entry(ptr).or_insert_with(|| clip.pcm_byte_len());
         }
-        self.tracked.retain(|ptr, _| seen.contains(ptr));
+        // Release removed or resized reservations BEFORE recording replacements so transient
+        // ledger totals never double-count dropped clips or same-address allocator reuse.
+        self.tracked.retain(|ptr, reservation| {
+            live.get(ptr)
+                .is_some_and(|&bytes| reservation.bytes() == bytes)
+        });
+        for (ptr, bytes) in live {
+            self.tracked.entry(ptr).or_insert_with(|| {
+                ledger.record_unbounded(nara_core::MemoryDomain::CpuAudioPcm, bytes)
+            });
+        }
     }
 
     pub fn clear(&mut self) {

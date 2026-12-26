@@ -399,3 +399,64 @@ fn stereo_hash_matches_canonical_bytes_across_buffer_boundaries() {
         assert_eq!(clip.content_hash_u64().to_le_bytes(), hash[..8]);
     }
 }
+
+#[test]
+fn pcm_tracker_does_not_pin_weak_allocations_and_updates_replacements_without_double_count() {
+    use std::sync::Arc;
+
+    use nara_asset::{AssetServer, Assets};
+    use nara_core::{MemoryCeilingProfile, MemoryDomain, MemoryLedger};
+
+    let ledger = MemoryLedger::new(MemoryCeilingProfile::Custom {
+        cpu_linear_cap_bytes: 16 * 1024,
+        gpu_resident_cap_bytes: 16 * 1024,
+    });
+    let mut server = AssetServer::new();
+    let mut clips = Assets::<AudioClip>::default();
+    let mut tracker = AudioClipPcmTracker::default();
+
+    let clip_a = AudioClip::from_mono_f32(48_000, &vec![0.25_f32; 1_000]).unwrap();
+    let bytes_a = clip_a.pcm_byte_len();
+    let handle = server.reserve_anonymous::<AudioClip>().unwrap();
+    clips.insert(handle, clip_a);
+
+    tracker.sync(&clips, &ledger);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuAudioPcm), bytes_a);
+    // Tracker must NOT retain Weak<[Frame]> handles that would pin dropped clip heap backing.
+    let stored = clips.get(handle).unwrap();
+    assert_eq!(Arc::weak_count(&stored.0.frames), 0);
+    let observer = Arc::downgrade(&stored.0.frames);
+
+    // Removing the clip from Assets<AudioClip> immediately drops the strong Arc<[Frame]>
+    // BEFORE tracker.sync() runs!
+    let removed = clips.remove(handle);
+    drop(removed);
+    assert_eq!(observer.strong_count(), 0);
+    assert!(observer.upgrade().is_none());
+
+    // Replacing with a clip of different size updates ledger cleanly without double-counting
+    // or tripping a transient pressure spike above the larger allocation.
+    let clip_b = AudioClip::from_mono_f32(48_000, &vec![-0.5_f32; 1_200]).unwrap();
+    let bytes_b = clip_b.pcm_byte_len();
+    assert!(bytes_a + bytes_b > 16 * 1024);
+    clips.insert(handle, clip_b);
+    tracker.sync(&clips, &ledger);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuAudioPcm), bytes_b);
+    assert_eq!(Arc::weak_count(&clips.get(handle).unwrap().0.frames), 0);
+
+    // Also test direct same-key size mismatch in tracker (simulating same-address allocator reuse)
+    // drops the old reservation before recording the new one.
+    let ptr = Arc::as_ptr(&clips.get(handle).unwrap().0.frames) as *const Frame as usize;
+    tracker.tracked.remove(&ptr);
+    tracker.tracked.insert(
+        ptr,
+        ledger.record_unbounded(MemoryDomain::CpuAudioPcm, bytes_a),
+    );
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuAudioPcm), bytes_a);
+    tracker.sync(&clips, &ledger);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuAudioPcm), bytes_b);
+
+    clips.remove(handle);
+    tracker.sync(&clips, &ledger);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuAudioPcm), 0);
+}

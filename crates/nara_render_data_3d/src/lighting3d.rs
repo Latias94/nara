@@ -437,12 +437,15 @@ fn encompass(left: ImageExtent, right: ImageExtent) -> ImageExtent {
 }
 
 fn is_cookie_image(image: &ImageAsset) -> bool {
-    image.format() == ImageFormat::Rgba8 && !image.flags().contains(ImageFlags::NORMAL_MAP)
+    image.format() == ImageFormat::Rgba8
+        && !image.flags().contains(ImageFlags::NORMAL_MAP)
+        && image.try_resident_base_pixels().is_some()
 }
 
 /// Converts rows from an RGBA8 cookie to linear RGBA16F. Cookie sampling uses RGB.
 pub struct CookiePixels<'a> {
     image: &'a ImageAsset,
+    pixels: &'a [u8],
     rgb: [u16; 256],
     linear: [f32; 256],
 }
@@ -455,6 +458,7 @@ impl<'a> CookiePixels<'a> {
         if !is_cookie_image(image) {
             return None;
         }
+        let pixels = image.try_resident_base_pixels()?;
         let linear = std::array::from_fn(|index| {
             if image.color_space() == ImageColorSpace::Srgb {
                 Color::from_srgb_u8(index as u8, 0, 0, 255).r
@@ -464,6 +468,7 @@ impl<'a> CookiePixels<'a> {
         });
         Some(Self {
             image,
+            pixels,
             rgb: linear.map(positive_half),
             linear,
         })
@@ -473,7 +478,7 @@ impl<'a> CookiePixels<'a> {
         let stride = self.image.extent().width as usize * 4;
         let start = rows.start.min(self.image.extent().height) as usize * stride;
         let end = rows.end.min(self.image.extent().height) as usize * stride;
-        self.image.pixels()[start..end.max(start)]
+        self.pixels[start..end.max(start)]
             .as_chunks::<4>()
             .0
             .iter()
@@ -494,7 +499,7 @@ impl<'a> CookiePixels<'a> {
         let Some(first) = base.mip_extent(1) else {
             return;
         };
-        let original = self.image.pixels().as_chunks::<4>().0;
+        let original = self.pixels.as_chunks::<4>().0;
         let mut pixels = Vec::with_capacity(first.pixel_count() as usize);
         let mut previous = base;
         for level in 1..base.mip_level_count() {
@@ -575,5 +580,79 @@ mod hdr_cookie_tests {
             let cookie = LightCookie3d::from_image(hdr);
             assert!(cookie.resolve(&world).is_none());
         }
+    }
+
+    #[test]
+    fn cookie_pixels_rejects_non_resident_streamable_images_without_panicking() {
+        use nara_asset::image::{ImageMipLoadError, ImageMipProvider, StreamableImageDescriptor};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingProvider(AtomicUsize);
+        impl ImageMipProvider for CountingProvider {
+            fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(ImageMipLoadError::Io(std::io::Error::other(format!(
+                    "unexpected mip {level}"
+                ))))
+            }
+        }
+
+        let make_streamable =
+            |extent: ImageExtent, tail_base_mip: u32, provider: Arc<CountingProvider>| {
+                let mip_count = extent.mip_level_count();
+                let mut tail = Vec::new();
+                for level in tail_base_mip..mip_count {
+                    let ext = extent.mip_extent(level).unwrap();
+                    tail.resize(tail.len() + ext.pixel_count() as usize * 4, 200);
+                }
+                ImageAsset::from_streamable(
+                    StreamableImageDescriptor::new(
+                        extent,
+                        ImageFormat::Rgba8,
+                        ImageColorSpace::Linear,
+                        ImageFlags::empty(),
+                        mip_count,
+                        tail_base_mip,
+                        ImageContentHash::for_streamable(
+                            extent,
+                            ImageFormat::Rgba8,
+                            ImageColorSpace::Linear,
+                            ImageFlags::empty(),
+                            mip_count,
+                            [11; 32],
+                            b"cookie",
+                        ),
+                        tail,
+                        provider,
+                    )
+                    .unwrap(),
+                )
+            };
+
+        let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
+        let non_resident = make_streamable(ImageExtent::new(64, 64), 2, Arc::clone(&provider));
+        assert!(!is_cookie_image(&non_resident));
+        assert!(CookiePixels::new(&non_resident).is_none());
+        #[cfg(feature = "runtime")]
+        {
+            let world = nara_ecs::World::new();
+            let cookie = LightCookie3d::from_image(non_resident);
+            assert!(cookie.resolve(&world).is_none());
+        }
+        assert_eq!(provider.0.load(Ordering::Relaxed), 0);
+
+        // Streamable with mip 0 resident (`tail_base_mip == 0`) works cleanly.
+        let resident = make_streamable(ImageExtent::new(8, 8), 0, Arc::clone(&provider));
+        assert!(is_cookie_image(&resident));
+        let cookie_pixels = CookiePixels::new(&resident).unwrap();
+        let mut visited_levels = Vec::new();
+        cookie_pixels.visit_mips(|level, iter| {
+            visited_levels.push((level, iter.count()));
+        });
+        assert_eq!(visited_levels, vec![(0, 64), (1, 16), (2, 4), (3, 1)]);
+        assert_eq!(provider.0.load(Ordering::Relaxed), 0);
     }
 }
