@@ -557,11 +557,12 @@ impl InstanceTable {
             unresolved_lightmap,
             teleport_generation,
             no_shadow_caster,
+            shadow_mobility,
             no_shadow_receiver,
             no_decal_receiver,
             ..
         } = host;
-        let lightmap = host.lightmap;
+        let lightmap = host.lightmap.clone();
         let appearance = DrawAppearance::new(
             entity
                 .get::<MaterialInstanceData3d>()
@@ -577,8 +578,13 @@ impl InstanceTable {
         let geometry_changed = transform_changed || mesh_changed;
         let material_changed =
             previous.is_none_or(|draw| host.material != self.materials.get(draw.material).key);
-        self.caster_changed |= previous.is_none_or(|old| {
+        let mobility_changed = previous.is_none_or(|draw| draw.shadow_mobility != shadow_mobility);
+        let was_static = previous.is_some_and(|old| self.is_static_shadow_caster(old));
+        let becomes_static =
+            self.is_static_candidate(&host, mesh, base.as_ref(), false, false, false);
+        let draw_caster_edited = previous.is_none_or(|old| {
             old.no_shadow_caster != no_shadow_caster
+                || mobility_changed
                 || (!no_shadow_caster
                     && (transform_changed
                         || mesh_changed
@@ -587,6 +593,9 @@ impl InstanceTable {
                         || old.route != route
                         || old.teleport_generation != teleport_generation))
         });
+        self.caster_changed |= draw_caster_edited;
+        self.static_caster_changed |= (was_static != becomes_static)
+            || ((was_static || becomes_static) && draw_caster_edited);
         if self.live == self.order.len() {
             self.order.try_reserve(1).map_err(|_| CAPACITY)?;
         }
@@ -615,6 +624,7 @@ impl InstanceTable {
             draw.dithered = false;
             draw.layers = layers;
             draw.no_shadow_caster = no_shadow_caster;
+            draw.shadow_mobility = shadow_mobility;
             draw.no_decal_receiver = no_decal_receiver;
             draw.lightmap = lightmap;
             draw.unresolved_lightmap = unresolved_lightmap;
@@ -681,6 +691,7 @@ impl InstanceTable {
             route,
             layers,
             no_shadow_caster,
+            shadow_mobility,
             no_decal_receiver,
             transform,
             lightmap,
