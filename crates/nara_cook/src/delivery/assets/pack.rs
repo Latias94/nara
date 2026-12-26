@@ -21,6 +21,8 @@ use crate::{diagnostics::Diagnostic, source::InspectionMode};
 
 pub const DEFAULT_COOK_TOTAL_BYTES: usize = 4usize.saturating_mul(1024 * 1024 * 1024);
 pub const DEFAULT_MAX_PACK_BYTES: usize = (nara_manifest::DEFAULT_SEGMENT_MIB as usize) << 20;
+pub const MAX_PRODUCT_DEPENDENCIES: usize = 16_384;
+pub const MAX_PACK_DEPENDENCY_EDGES: usize = 524_288;
 
 /// Uncompressed product budgets. Each delivery segment (or standalone export)
 /// includes its generated boot index. The local aggregate archive used by Cook
@@ -45,6 +47,8 @@ impl Default for CookPackLimits {
 pub(super) struct PackBudget {
     bytes: usize,
     entries: usize,
+    max_product_dependencies: usize,
+    dependency_edges: usize,
 }
 
 impl PackBudget {
@@ -53,7 +57,29 @@ impl PackBudget {
         Self {
             bytes: limits.max_total_bytes,
             entries: MAX_NPAK_ENTRIES,
+            max_product_dependencies: MAX_PRODUCT_DEPENDENCIES,
+            dependency_edges: MAX_PACK_DEPENDENCY_EDGES,
         }
+    }
+
+    fn reserve_dependencies(
+        &mut self,
+        source: Source<'_>,
+        reference: AssetProductRef,
+        count: usize,
+    ) -> Result<(), DeliveryError> {
+        if count > self.max_product_dependencies {
+            return Err(source.error(format!(
+                "product {reference} declares {count} dependencies, exceeding the per-product limit of {}",
+                self.max_product_dependencies
+            )));
+        }
+        self.dependency_edges = self.dependency_edges.checked_sub(count).ok_or_else(|| {
+            source.error(format!(
+                "cooked pack dependency edge budget exceeded at product {reference}"
+            ))
+        })?;
+        Ok(())
     }
 }
 
@@ -193,7 +219,7 @@ impl Cooker {
     ) -> Result<Pack, DeliveryError> {
         let (pack, links, walk) = self.walk_products(scenes, assets, inputs, stop, budget, None)?;
         self.check_orphan_sidecars()?;
-        links.finish(self, pack, stop).map_err(|error| {
+        let mut pack = links.finish(self, pack, stop).map_err(|error| {
             let diagnostic = Diagnostic::from(&error);
             let reference = diagnostic
                 .product_ref
@@ -203,7 +229,9 @@ impl Cooker {
             } else {
                 error
             }
-        })
+        })?;
+        self.validate_final_pack_graph(&mut pack, &walk, stop)?;
+        Ok(pack)
     }
 
     pub(super) fn inspect_products(
@@ -261,6 +289,7 @@ impl Cooker {
         let mut materials = Vec::new();
         // Keep only the kind for cross-product checks after scheduling dependency edges.
         let mut inspected = BTreeMap::new();
+        let mut product_graph: BTreeMap<AssetProductRef, Vec<AssetProductRef>> = BTreeMap::new();
         let mut links = ProductLinks::default();
         for &id in scenes {
             check_stop(stop)?;
@@ -328,6 +357,12 @@ impl Cooker {
                                 )
                                 .map_err(|error| walk.locate(source.error(error), product_ref))?;
                         }
+                        if product.dependencies.contains(&product_ref) {
+                            return Err(walk.locate(
+                                source.error(format!("product {product_ref} depends on itself")),
+                                product_ref,
+                            ));
+                        }
                         if metadata_only
                             && matches!(
                                 product.kind,
@@ -343,20 +378,41 @@ impl Cooker {
                                     | NpakEntryKind::Custom(_)
                             )
                         {
-                            for dependency in product.dependencies {
+                            let mut hard = product.dependencies;
+                            let mut deferred = Vec::new();
+                            normalize_product_dependencies(
+                                source,
+                                product_ref,
+                                &mut hard,
+                                &mut deferred,
+                                &mut budget,
+                            )
+                            .map_err(|error| walk.locate(error, product_ref))?;
+                            for &dependency in &hard {
                                 check_stop(stop)?;
                                 walk.schedule(dependency, Some(product_ref));
                             }
+                            product_graph.insert(product_ref, hard);
                             inspected.insert(product_ref, product.kind);
                             continue;
                         }
-                        let payload = self
+                        let mut payload = self
                             .pack_product(source, product, &mut links, stop)
                             .map_err(|error| walk.locate(error, product_ref))?;
-                        for dependency in payload.all_dependencies() {
+                        normalize_product_dependencies(
+                            source,
+                            product_ref,
+                            &mut payload.dependencies,
+                            &mut payload.deferred_dependencies,
+                            &mut budget,
+                        )
+                        .map_err(|error| walk.locate(error, product_ref))?;
+                        let edges: Vec<AssetProductRef> = payload.all_dependencies().collect();
+                        for &dependency in &edges {
                             check_stop(stop)?;
                             walk.schedule(dependency, Some(product_ref));
                         }
+                        product_graph.insert(product_ref, edges);
                         if diagnostics.is_some() {
                             inspected.insert(product_ref, payload.kind);
                             if !matches!(
@@ -413,6 +469,14 @@ impl Cooker {
                 }
             }
         }
+        if let Some(cycle) = find_product_cycle(&product_graph, stop)? {
+            let error = self.cycle_error(&cycle, &walk);
+            if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                diagnostics.push(Diagnostic::from(&error));
+            } else {
+                return Err(error);
+            }
+        }
         if let Some(diagnostics) = diagnostics {
             links.check_inspected_kinds(&inspected, stop, |error, reference| {
                 diagnostics.push(Diagnostic::from(&walk.locate(error, reference)));
@@ -421,6 +485,180 @@ impl Cooker {
         check_stop(stop)?;
         Ok((pack, links, walk))
     }
+
+    fn cycle_error(&self, cycle: &[AssetProductRef], walk: &DependencyWalk) -> DeliveryError {
+        let owner = cycle[0];
+        let chain = crate::delivery::dependency_chain(cycle);
+        let error = match self.asset(owner.source_id()) {
+            Ok(source) => source.error(format!("product dependency cycle: {chain}")),
+            Err(_) => DeliveryError::Asset {
+                id: owner.source_id(),
+                path: owner.to_string(),
+                message: format!("product dependency cycle: {chain}"),
+            },
+        };
+        walk.locate(error, owner)
+    }
+
+    /// Re-validates final dependency edges after `ProductLinks::finish` attaches derived links
+    /// (such as convex hull links) so hard-over-deferred precedence and acyclicity always hold.
+    fn validate_final_pack_graph(
+        &self,
+        pack: &mut Pack,
+        walk: &DependencyWalk,
+        stop: &mut impl FnMut() -> bool,
+    ) -> Result<(), DeliveryError> {
+        let mut graph = BTreeMap::new();
+        let mut total_edges = 0usize;
+        for (&reference, payload) in &mut pack.products {
+            check_stop(stop)?;
+            let source = self.asset(reference.source_id())?;
+            dedup_preserve_order(
+                source,
+                reference,
+                &mut payload.dependencies,
+                &mut payload.deferred_dependencies,
+            )
+            .map_err(|error| walk.locate(error, reference))?;
+            let count = payload.dependencies.len() + payload.deferred_dependencies.len();
+            if count > MAX_PRODUCT_DEPENDENCIES {
+                return Err(walk.locate(
+                    source.error(format!(
+                        "product {reference} declares {count} dependencies, exceeding the per-product limit of {MAX_PRODUCT_DEPENDENCIES}"
+                    )),
+                    reference,
+                ));
+            }
+            total_edges = total_edges.checked_add(count).ok_or_else(|| {
+                walk.locate(
+                    source.error(format!(
+                        "cooked pack dependency edge budget exceeded at product {reference}"
+                    )),
+                    reference,
+                )
+            })?;
+            if total_edges > MAX_PACK_DEPENDENCY_EDGES {
+                return Err(walk.locate(
+                    source.error(format!(
+                        "cooked pack dependency edge budget exceeded at product {reference}"
+                    )),
+                    reference,
+                ));
+            }
+            graph.insert(reference, payload.all_dependencies().collect());
+        }
+        if let Some(cycle) = find_product_cycle(&graph, stop)? {
+            return Err(self.cycle_error(&cycle, walk));
+        }
+        Ok(())
+    }
+}
+
+/// Validates and deduplicates one product's hard and deferred dependencies without sorting,
+/// preserving positional order (for example, `PoseDatabase` hot clips). Hard dependencies
+/// take deterministic precedence over deferred references to the same target.
+fn dedup_preserve_order(
+    source: Source<'_>,
+    reference: AssetProductRef,
+    dependencies: &mut Vec<AssetProductRef>,
+    deferred_dependencies: &mut Vec<AssetProductRef>,
+) -> Result<(), DeliveryError> {
+    let mut hard_seen = BTreeSet::new();
+    let mut hard_out = Vec::with_capacity(dependencies.len());
+    for &target in dependencies.iter() {
+        if target == reference {
+            return Err(source.error(format!("product {reference} depends on itself")));
+        }
+        if hard_seen.insert(target) {
+            hard_out.push(target);
+        }
+    }
+    *dependencies = hard_out;
+
+    let mut deferred_seen = BTreeSet::new();
+    let mut deferred_out = Vec::with_capacity(deferred_dependencies.len());
+    for &target in deferred_dependencies.iter() {
+        if target == reference {
+            return Err(source.error(format!("product {reference} depends on itself")));
+        }
+        if !hard_seen.contains(&target) && deferred_seen.insert(target) {
+            deferred_out.push(target);
+        }
+    }
+    *deferred_dependencies = deferred_out;
+    Ok(())
+}
+
+fn normalize_product_dependencies(
+    source: Source<'_>,
+    reference: AssetProductRef,
+    dependencies: &mut Vec<AssetProductRef>,
+    deferred_dependencies: &mut Vec<AssetProductRef>,
+    budget: &mut PackBudget,
+) -> Result<(), DeliveryError> {
+    dedup_preserve_order(source, reference, dependencies, deferred_dependencies)?;
+    budget.reserve_dependencies(
+        source,
+        reference,
+        dependencies.len() + deferred_dependencies.len(),
+    )
+}
+
+/// Iterative 3-color DFS over the complete product dependency graph (hard + deferred edges).
+/// Returns the first deterministic cycle path (`A -> ... -> A`) if any cycle exists.
+fn find_product_cycle(
+    graph: &BTreeMap<AssetProductRef, Vec<AssetProductRef>>,
+    stop: &mut impl FnMut() -> bool,
+) -> Result<Option<Vec<AssetProductRef>>, DeliveryError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Visit {
+        Visiting,
+        Visited,
+    }
+    let mut state: BTreeMap<AssetProductRef, Visit> = BTreeMap::new();
+    let mut path = Vec::new();
+    let mut stack = Vec::new();
+    for &start in graph.keys() {
+        check_stop(stop)?;
+        if state.contains_key(&start) {
+            continue;
+        }
+        state.insert(start, Visit::Visiting);
+        path.push(start);
+        stack.push((start, 0usize));
+        while let Some((node, next_index)) = stack.last_mut() {
+            check_stop(stop)?;
+            let neighbors = graph.get(node).map(Vec::as_slice).unwrap_or(&[]);
+            if *next_index < neighbors.len() {
+                let target = neighbors[*next_index];
+                *next_index += 1;
+                match state.get(&target) {
+                    Some(Visit::Visited) => {}
+                    Some(Visit::Visiting) => {
+                        let start_pos = path
+                            .iter()
+                            .position(|&item| item == target)
+                            .expect("visiting node is on active path");
+                        let mut cycle = path[start_pos..].to_vec();
+                        cycle.push(target);
+                        return Ok(Some(cycle));
+                    }
+                    None => {
+                        if graph.contains_key(&target) {
+                            state.insert(target, Visit::Visiting);
+                            path.push(target);
+                            stack.push((target, 0));
+                        }
+                    }
+                }
+            } else {
+                let (finished, _) = stack.pop().expect("non-empty DFS stack");
+                path.pop();
+                state.insert(finished, Visit::Visited);
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(in crate::delivery) struct Payload {
@@ -615,7 +853,12 @@ mod tests {
                 &ids,
                 None,
                 &mut || false,
-                PackBudget { bytes, entries },
+                PackBudget {
+                    bytes,
+                    entries,
+                    max_product_dependencies: MAX_PRODUCT_DEPENDENCIES,
+                    dependency_edges: MAX_PACK_DEPENDENCY_EDGES,
+                },
                 Some((InspectionMode::MetadataOnly, &mut diagnostics)),
             )
             .unwrap();
@@ -642,7 +885,12 @@ mod tests {
             &ids,
             None,
             &mut || false,
-            PackBudget { bytes, entries },
+            PackBudget {
+                bytes,
+                entries,
+                max_product_dependencies: MAX_PRODUCT_DEPENDENCIES,
+                dependency_edges: MAX_PACK_DEPENDENCY_EDGES,
+            },
         ) {
             Err(DeliveryError::Asset { id, path, message }) => {
                 assert_eq!(id, ids[1]);
@@ -794,6 +1042,311 @@ mod tests {
                 .iter()
                 .any(|d| d.message.contains(&missing_hot.to_string())),
             "expected missing hot clip dependency diagnostic, got {missing_diags:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_self_ref_cycles_budgets_and_validates_on_nic1_cache_hits() {
+        use nara_asset::{ImportedBundle, ImportedProduct, ImporterRegistry};
+        use nara_content::table::DataTableSource;
+
+        let project = tempfile::tempdir().unwrap();
+        let assets = project.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let id_a: AssetId = "0193f300-657f-7000-8000-000000000301".parse().unwrap();
+        let id_b: AssetId = "0193f300-657f-7000-8000-000000000302".parse().unwrap();
+        let id_c: AssetId = "0193f300-657f-7000-8000-000000000303".parse().unwrap();
+        let id_d: AssetId = "0193f300-657f-7000-8000-000000000304".parse().unwrap();
+        for (name, id, importer) in [
+            ("a.bin", id_a, "fixture.a"),
+            ("b.bin", id_b, "fixture.b"),
+            ("c.bin", id_c, "fixture.c"),
+            ("d.bin", id_d, "fixture.d"),
+        ] {
+            fs::write(assets.join(name), name.as_bytes()).unwrap();
+            fs::write(
+                assets.join(format!("{name}.meta")),
+                format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+            )
+            .unwrap();
+        }
+        fs::write(
+            project.path().join("nara.toml"),
+            "[project]\nname='GraphTest'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+
+        let ref_a = AssetProductRef::primary(id_a);
+        let ref_b = AssetProductRef::primary(id_b);
+        let ref_c = AssetProductRef::primary(id_c);
+        let ref_d = AssetProductRef::primary(id_d);
+        let sub_a = AssetProductRef::named(id_a, "sub").unwrap();
+
+        let open_cooker = |importers: ImporterRegistry, use_cache: bool| {
+            let session = AuthoringSession::open(project.path()).unwrap();
+            let mut policy: crate::delivery::CookPolicy = ProjectTrust::Untrusted.into();
+            policy.use_import_cache = use_cache;
+            let mut cooker =
+                Cooker::open(&session, None, policy, ComponentSchemaCatalog::default()).unwrap();
+            cooker.importers = std::sync::Arc::new(importers);
+            cooker
+        };
+
+        // 1. Self-reference on ImportedProduct.dependencies (both Cook and MetadataOnly).
+        let mut self_ref_importers = ImporterRegistry::new();
+        self_ref_importers
+            .register_path_independent_adapter("fixture.a", "v-self", move |_, ctx| {
+                Ok(ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    NpakEntryKind::Raw,
+                    b"a".to_vec(),
+                    vec![ref_a],
+                ))
+            })
+            .unwrap();
+        let mut cooker = open_cooker(self_ref_importers, false);
+        let err = cooker
+            .build_pack(&[], &[id_a], &mut || false)
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("depends on itself"),
+            "expected self-ref error, got {err}"
+        );
+        let mut diags = Vec::new();
+        cooker
+            .inspect_products(
+                &[],
+                &[id_a],
+                &mut diags,
+                InspectionMode::MetadataOnly,
+                &mut || false,
+            )
+            .unwrap();
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("depends on itself")),
+            "expected self-ref diagnostic in MetadataOnly, got {diags:?}"
+        );
+
+        // 2. Same-bundle cycle (A -> A#sub -> A).
+        let mut same_bundle_importers = ImporterRegistry::new();
+        same_bundle_importers
+            .register_path_independent_adapter("fixture.a", "v-bundle-cycle", move |_, ctx| {
+                let primary = ImportedProduct::new(
+                    AssetProductRef::primary(ctx.source_id()),
+                    NpakEntryKind::Raw,
+                    b"primary".to_vec(),
+                    vec![sub_a],
+                );
+                let sub =
+                    ImportedProduct::new(sub_a, NpakEntryKind::Raw, b"sub".to_vec(), vec![ref_a]);
+                ImportedBundle::new(primary, vec![sub])
+            })
+            .unwrap();
+        let mut cooker = open_cooker(same_bundle_importers, false);
+        let err = cooker
+            .build_pack(&[], &[id_a], &mut || false)
+            .err()
+            .unwrap();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("product dependency cycle")
+                && msg.contains(&ref_a.to_string())
+                && msg.contains(&sub_a.to_string()),
+            "expected same-bundle cycle error, got {msg}"
+        );
+
+        // 3. Cross-source cycle (A -> B -> C -> A) AND NIC1 cache hit validation!
+        // First cook A -> B -> C (acyclic) into NIC1 so A and B are warm cache entries.
+        let build_chain_importers = |c_version: &'static str, c_deps: Vec<AssetProductRef>| {
+            let mut reg = ImporterRegistry::new();
+            reg.register_path_independent_adapter("fixture.a", "v-cache-1", move |_, ctx| {
+                Ok(ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    NpakEntryKind::Raw,
+                    b"a".to_vec(),
+                    vec![ref_b],
+                ))
+            })
+            .unwrap();
+            reg.register_path_independent_adapter("fixture.b", "v-cache-1", move |_, ctx| {
+                Ok(ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    NpakEntryKind::Raw,
+                    b"b".to_vec(),
+                    vec![ref_c],
+                ))
+            })
+            .unwrap();
+            reg.register_path_independent_adapter("fixture.c", c_version, move |_, ctx| {
+                Ok(ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    NpakEntryKind::Raw,
+                    b"c".to_vec(),
+                    c_deps.clone(),
+                ))
+            })
+            .unwrap();
+            reg
+        };
+        let mut cooker = open_cooker(build_chain_importers("v-acyclic", vec![]), true);
+        assert_eq!(
+            cooker
+                .build_pack(&[], &[id_a], &mut || false)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!((cooker.cache_hits, cooker.cache_misses), (0, 3));
+
+        // Now C introduces a back-edge C -> A while A and B come straight from NIC1 cache hits.
+        let mut cooker = open_cooker(build_chain_importers("v-cyclic", vec![ref_a]), true);
+        let err = cooker
+            .build_pack(&[], &[id_a], &mut || false)
+            .err()
+            .unwrap();
+        assert_eq!(cooker.cache_hits, 2, "A and B must have hit NIC1");
+        assert_eq!(cooker.cache_misses, 1, "only C should have missed NIC1");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("product dependency cycle")
+                && msg.contains(&ref_a.to_string())
+                && msg.contains(&ref_b.to_string())
+                && msg.contains(&ref_c.to_string()),
+            "expected cross-source cycle on NIC1 hit, got {msg}"
+        );
+
+        // 4. Mixed hard + deferred cycle (DataTable A --deferred--> B --hard--> A).
+        let table = DataTableSource::from_ron(&format!(
+            r#"(
+                version: 1,
+                table_id: "links",
+                primary_key: "id",
+                columns: [(name: "id", kind: String), (name: "target", kind: AssetRef)],
+                rows: [{{"id": "row1", "target": "{id_b}"}}],
+            )"#
+        ))
+        .unwrap()
+        .into_table();
+        let table_bytes = table.encode_cooked().unwrap();
+        let mut deferred_cycle = ImporterRegistry::new();
+        deferred_cycle
+            .register_path_independent_adapter("fixture.a", "v-def-1", move |_, ctx| {
+                Ok(ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    NpakEntryKind::DataTable,
+                    table_bytes.clone(),
+                    vec![],
+                ))
+            })
+            .unwrap();
+        deferred_cycle
+            .register_path_independent_adapter("fixture.b", "v-def-1", move |_, ctx| {
+                Ok(ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    NpakEntryKind::Raw,
+                    b"b".to_vec(),
+                    vec![ref_a],
+                ))
+            })
+            .unwrap();
+        let mut cooker = open_cooker(deferred_cycle, false);
+        let err = cooker
+            .build_pack(&[], &[id_a], &mut || false)
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("product dependency cycle"),
+            "expected deferred+hard cycle error, got {err}"
+        );
+
+        // 5. Order-preserving deduplication + hard-over-deferred precedence + budgets.
+        let mut order_importers = ImporterRegistry::new();
+        order_importers
+            .register_path_independent_adapter("fixture.a", "v-order", move |_, ctx| {
+                Ok(ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    NpakEntryKind::Raw,
+                    b"a".to_vec(),
+                    vec![ref_d, ref_b, ref_d, ref_c, ref_b],
+                ))
+            })
+            .unwrap();
+        for (importer, byte) in [
+            ("fixture.b", b"b"),
+            ("fixture.c", b"c"),
+            ("fixture.d", b"d"),
+        ] {
+            order_importers
+                .register_path_independent_adapter(importer, "v-order", move |_, ctx| {
+                    Ok(ImportedBundle::primary_only(
+                        ctx.source_id(),
+                        NpakEntryKind::Raw,
+                        byte.to_vec(),
+                        vec![],
+                    ))
+                })
+                .unwrap();
+        }
+        let mut cooker = open_cooker(order_importers.clone(), false);
+        let pack = cooker.build_pack(&[], &[id_a], &mut || false).unwrap();
+        assert_eq!(
+            pack.products[&ref_a].dependencies,
+            vec![ref_d, ref_b, ref_c],
+            "deduplication must preserve positional order without sorting"
+        );
+
+        // Hard-over-deferred precedence check.
+        let mut hard = vec![ref_c, ref_b, ref_c];
+        let mut deferred = vec![ref_b, ref_d, ref_d];
+        dedup_preserve_order(cooker.asset(id_a).unwrap(), ref_a, &mut hard, &mut deferred).unwrap();
+        assert_eq!(hard, vec![ref_c, ref_b]);
+        assert_eq!(deferred, vec![ref_d]);
+
+        // Per-product dependency budget check.
+        let mut cooker = open_cooker(order_importers.clone(), false);
+        let err = cooker
+            .build_pack_with_budget(
+                &[],
+                &[id_a],
+                None,
+                &mut || false,
+                PackBudget {
+                    bytes: DEFAULT_COOK_TOTAL_BYTES,
+                    entries: MAX_NPAK_ENTRIES,
+                    max_product_dependencies: 2,
+                    dependency_edges: MAX_PACK_DEPENDENCY_EDGES,
+                },
+            )
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("per-product limit"),
+            "expected per-product budget error, got {err}"
+        );
+
+        // Per-pack dependency edge budget check.
+        let mut cooker = open_cooker(order_importers, false);
+        let err = cooker
+            .build_pack_with_budget(
+                &[],
+                &[id_a],
+                None,
+                &mut || false,
+                PackBudget {
+                    bytes: DEFAULT_COOK_TOTAL_BYTES,
+                    entries: MAX_NPAK_ENTRIES,
+                    max_product_dependencies: MAX_PRODUCT_DEPENDENCIES,
+                    dependency_edges: 2,
+                },
+            )
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("dependency edge budget"),
+            "expected per-pack dependency edge budget error, got {err}"
         );
     }
 }

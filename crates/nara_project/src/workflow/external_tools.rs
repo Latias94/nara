@@ -35,9 +35,16 @@ pub fn external_importers(
     if config.tools.len() > 64 {
         return Err(invalid("too many external importers".into()));
     }
+    let mut seen_ids = std::collections::BTreeSet::new();
     for spec in &config.tools {
         spec.validate()
             .map_err(|e| invalid(format!("{}: {e}", spec.tool_id)))?;
+        if !seen_ids.insert(spec.tool_id.as_str()) {
+            return Err(invalid(format!(
+                "duplicate external importer tool_id '{}'",
+                spec.tool_id
+            )));
+        }
     }
     Ok(config.tools)
 }
