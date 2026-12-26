@@ -583,8 +583,8 @@ impl DocumentWorkspace {
         #[cfg(any(unix, windows))]
         self.pending_saves.remove(&document);
         self.sessions.remove(&document);
-        self.notify(DocumentWorkspaceChange::Closed(document));
         self.sources.retain(|_, id| *id != document);
+        self.notify(DocumentWorkspaceChange::Closed(document));
         self.publish([], projections);
         Ok(())
     }

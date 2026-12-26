@@ -48,6 +48,12 @@ impl Publication {
             cleanup_pending: Default::default(),
         })
     }
+
+    fn lock_epoch(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.epoch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 pub struct AutosaveSnapshot {
@@ -62,9 +68,7 @@ pub struct AutosaveSnapshot {
 
 impl AutosaveSnapshot {
     pub fn write(self, cancelled: &AtomicBool) -> Result<bool, EditorError> {
-        if cancelled.load(Ordering::Acquire)
-            || *self.publication.epoch.lock().unwrap() != self.epoch
-        {
+        if cancelled.load(Ordering::Acquire) || *self.publication.lock_epoch() != self.epoch {
             return Ok(false);
         }
         let scene = self.scene;
@@ -89,7 +93,7 @@ impl AutosaveSnapshot {
         stage.file().write_all(body.as_bytes())?;
         stage.file().sync_all()?;
         // Serialize only the rename with invalidation. Never hold this lock for fsync.
-        let epoch = self.publication.epoch.lock().unwrap();
+        let epoch = self.publication.lock_epoch();
         if *epoch != self.epoch || cancelled.load(Ordering::Acquire) {
             return Ok(false);
         }
@@ -121,7 +125,7 @@ struct Cleanup(AutosaveManager, u64);
 
 impl Cleanup {
     fn run(self) -> Result<(), EditorError> {
-        let epoch = self.0.publication.epoch.lock().unwrap();
+        let epoch = self.0.publication.lock_epoch();
         if *epoch == self.1 {
             self.0.remove(epoch)?;
         }
@@ -259,7 +263,7 @@ impl EditorSession {
             return Ok(None);
         }
         let manager = self.autosave.as_ref().ok_or(EditorError::NoPath)?;
-        let epoch = *manager.publication.epoch.lock().unwrap();
+        let epoch = *manager.publication.lock_epoch();
         Ok(Some(AutosaveSnapshot {
             root: manager.root.clone(),
             relative: manager.relative.clone(),
@@ -281,7 +285,7 @@ impl EditorSession {
             return None;
         }
         let publication = &manager.publication;
-        let mut epoch = publication.epoch.lock().unwrap();
+        let mut epoch = publication.lock_epoch();
         if publication.cleanup_pending.load(Ordering::Acquire) {
             return None;
         }
@@ -298,7 +302,7 @@ impl EditorSession {
         let Some(manager) = &self.autosave else {
             return Ok(());
         };
-        let mut epoch = manager.publication.epoch.lock().unwrap();
+        let mut epoch = manager.publication.lock_epoch();
         *epoch += 1;
         manager.remove(epoch)
     }
@@ -516,6 +520,34 @@ mod tests {
         let mut workspace = DocumentWorkspace::new();
         let id = workspace.open_scene(session).unwrap();
         workspace.close_document(id).unwrap();
+        assert!(detect_autosave_recovery(root, SCENE).is_none());
+    }
+
+    #[test]
+    fn poisoned_autosave_publication_recovers_on_clear_and_snapshot() {
+        let project = setup();
+        let root = project.path();
+        let mut session = open(root);
+        add(&mut session);
+        assert!(session.write_autosave().unwrap());
+        let publication = session.autosave.as_ref().unwrap().publication.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = publication.epoch.lock().unwrap();
+            panic!("poison autosave epoch mutex");
+        })
+        .join();
+        assert!(
+            session
+                .autosave
+                .as_ref()
+                .unwrap()
+                .publication
+                .epoch
+                .is_poisoned()
+        );
+        // Shutdown / clear_autosave and subsequent snapshot calls must recover without panicking.
+        assert!(session.autosave_snapshot().unwrap().is_some());
+        session.clear_autosave().unwrap();
         assert!(detect_autosave_recovery(root, SCENE).is_none());
     }
 }

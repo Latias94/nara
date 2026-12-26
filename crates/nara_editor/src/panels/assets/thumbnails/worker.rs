@@ -21,6 +21,8 @@ const WINDOW: usize = 16;
 pub(super) enum Preview {
     #[cfg(test)]
     Panic,
+    #[cfg(test)]
+    Hook(Arc<dyn Fn() + Send + Sync>),
     Image,
     Material2d,
     Material,
@@ -48,6 +50,11 @@ impl ThumbJob {
         match self.preview {
             #[cfg(test)]
             Preview::Panic => panic!("thumbnail renderer"),
+            #[cfg(test)]
+            Preview::Hook(hook) => {
+                hook();
+                return None;
+            }
             Preview::Image => {
                 let path = request.path().to_owned();
                 request.decode_in(&assets, |bytes| decode_path(&path, bytes))
@@ -113,8 +120,9 @@ impl Drop for WorkerWake {
 
 pub(super) struct Worker {
     jobs: Option<SyncSender<ThumbJob>>,
-    results: Receiver<Completion>,
+    results: Option<Receiver<Completion>>,
     thread: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     outstanding: VecDeque<ThumbJob>,
 }
@@ -128,7 +136,9 @@ impl Worker {
         let (jobs, input) = mpsc::sync_channel::<ThumbJob>(WINDOW);
         let (output, results) = mpsc::channel();
         let ready = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let pending = ready.clone();
+        let stop_flag = stop.clone();
         let current = generation;
         let thread = thread::Builder::new()
             .name("nara-editor-thumbs".into())
@@ -140,9 +150,21 @@ impl Worker {
                 };
                 let results_tx = output;
                 if retries > 0 {
-                    thread::sleep(std::time::Duration::from_millis(10 << (retries - 1)));
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(10 << (retries - 1));
+                    while !stop_flag.load(Ordering::Acquire) {
+                        let Some(remaining) =
+                            deadline.checked_duration_since(std::time::Instant::now())
+                        else {
+                            break;
+                        };
+                        thread::park_timeout(remaining);
+                    }
                 }
                 for job in input {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     let generation = job.generation;
                     let slot = job.slot;
                     // A cancelled job still releases its slot, without opening the file.
@@ -153,6 +175,9 @@ impl Worker {
                     } else {
                         None
                     };
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     let result = Completion {
                         generation,
                         slot,
@@ -166,11 +191,30 @@ impl Worker {
             })?;
         Ok(Self {
             jobs: Some(jobs),
-            results,
+            results: Some(results),
             thread: Some(thread),
+            stop,
             ready,
             outstanding: VecDeque::new(),
         })
+    }
+
+    fn signal_stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        drop(self.jobs.take());
+        drop(self.results.take());
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
+    }
+
+    pub fn retire(mut self, retirements: &crate::workspace::jobs::RetirementTracker) {
+        self.signal_stop();
+        if let Some(thread) = self.thread.take() {
+            retirements.reap(move || {
+                let _ = thread.join();
+            });
+        }
     }
 
     pub fn has_results(&self) -> bool {
@@ -208,8 +252,11 @@ impl Worker {
     pub fn poll(&mut self) -> (Vec<Completion>, bool) {
         self.ready.store(false, Ordering::Release);
         let mut completed = Vec::new();
+        let Some(results) = &self.results else {
+            return (completed, false);
+        };
         loop {
-            match self.results.try_recv() {
+            match results.try_recv() {
                 Ok(result) => {
                     self.outstanding.pop_front();
                     completed.push(result);
@@ -221,8 +268,11 @@ impl Worker {
     }
 
     pub fn wait_for_batch(&mut self) -> Result<Vec<Completion>, mpsc::RecvError> {
+        let Some(results) = &self.results else {
+            return Err(mpsc::RecvError);
+        };
         let batch = (0..self.outstanding.len())
-            .map(|_| self.results.recv())
+            .map(|_| results.recv())
             .collect::<Result<_, _>>()?;
         self.outstanding.clear();
         self.ready.store(false, Ordering::Release);
@@ -231,15 +281,21 @@ impl Worker {
 
     #[cfg(test)]
     pub fn disconnect(&mut self) {
+        self.stop.store(true, Ordering::Release);
         drop(self.jobs.take());
-        self.thread.take().unwrap().join().unwrap();
-        while self.results.try_recv().is_ok() {}
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            thread.join().unwrap();
+        }
+        if let Some(results) = &self.results {
+            while results.try_recv().is_ok() {}
+        }
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        drop(self.jobs.take());
+        self.signal_stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

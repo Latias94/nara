@@ -183,22 +183,11 @@ fn map_link_io_error(error: io::Error) -> ExternalToolError {
     ExternalToolError::Io(error)
 }
 
-#[cfg(target_os = "macos")]
-fn is_verified_macos_system_symlink(path: &Path) -> bool {
-    let expected = match path.to_str() {
-        Some("/var") => Path::new("/private/var"),
-        Some("/tmp") => Path::new("/private/tmp"),
-        Some("/etc") => Path::new("/private/etc"),
-        _ => return false,
-    };
-    fs::canonicalize(path).is_ok_and(|canon| canon == expected)
-}
-
 fn open_dir_step(stack: &mut Vec<SafeDir>, name: &str) -> Result<(), ExternalToolError> {
     #[cfg(target_os = "macos")]
     if stack.len() == 1 && matches!(name, "var" | "tmp" | "etc") {
         let root_link = Path::new("/").join(name);
-        if is_verified_macos_system_symlink(&root_link) {
+        if nara_core::vfs::is_verified_macos_system_symlink(&root_link) {
             let private = stack[0].open_dir("private").map_err(map_link_io_error)?;
             let target = private.open_dir(name).map_err(map_link_io_error)?;
             stack.push(private);

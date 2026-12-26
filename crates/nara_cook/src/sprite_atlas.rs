@@ -15,7 +15,9 @@ use std::{
 use tex_packer_core as pack;
 use tex_packer_layout::LayoutError;
 
-const MAX_SIDE: u32 = 8192;
+// Matches WebGPU's guaranteed default `max_texture_dimension_2d` (8192 px) so cooked
+// sprite atlas pages remain portable across desktop and WebGPU targets.
+const MAX_ATLAS_PAGE_SIDE: u32 = 8192;
 const MAX_SPRITES: usize = 16_384;
 const MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -90,8 +92,8 @@ impl SpriteAtlasInput {
 
     fn validate(&self) -> Result<(), SpriteAtlasError> {
         if self.name.trim().is_empty()
-            || !(1..=MAX_SIDE).contains(&self.width)
-            || !(1..=MAX_SIDE).contains(&self.height)
+            || !(1..=MAX_ATLAS_PAGE_SIDE).contains(&self.width)
+            || !(1..=MAX_ATLAS_PAGE_SIDE).contains(&self.height)
             || self.rgba.len() != (self.width * self.height * 4) as usize
             || !self.pivot.is_finite()
             || self.pivot.min_element() < 0.
@@ -353,11 +355,11 @@ fn pack_channels<'a>(
     if inputs.len() > MAX_SPRITES {
         return Err(SpriteAtlasError::TooManySprites);
     }
-    if !(1..=MAX_SIDE).contains(&config.max_page_width)
-        || !(1..=MAX_SIDE).contains(&config.max_page_height)
+    if !(1..=MAX_ATLAS_PAGE_SIDE).contains(&config.max_page_width)
+        || !(1..=MAX_ATLAS_PAGE_SIDE).contains(&config.max_page_height)
         || !(1..=MAX_SPRITES).contains(&config.max_pages)
-        || config.padding > MAX_SIDE
-        || config.extrude > MAX_SIDE
+        || config.padding > MAX_ATLAS_PAGE_SIDE
+        || config.extrude > MAX_ATLAS_PAGE_SIDE
     {
         return Err(SpriteAtlasError::InvalidConfig);
     }

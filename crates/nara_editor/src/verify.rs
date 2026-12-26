@@ -979,8 +979,6 @@ pub fn copy_relay_project(root: &std::path::Path) -> Result<TempDir> {
             )?;
         }
     }
-    #[cfg(test)]
-    crate::workspace::migrate_fixture_assets(scratch.path())?;
     Ok(scratch)
 }
 

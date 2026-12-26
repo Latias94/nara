@@ -6,6 +6,8 @@ use super::{Arguments, BakeLightingOptions, Command, text_arg, unknown_option, v
 
 pub(super) fn parse(mut args: Arguments) -> Result<Command, String> {
     let mut options = BakeLightingOptions::default();
+    let mut explicit_mode = None;
+    let mut include_direct = false;
     let mut seen = BTreeSet::new();
     while let Some(arg) = args.next_project_option()? {
         if !seen.insert(arg.clone()) {
@@ -20,21 +22,21 @@ pub(super) fn parse(mut args: Arguments) -> Result<Command, String> {
                 options.output_dir = Some(value_path(&mut args, "--output-dir")?)
             }
             Some("--mode") => {
-                options.mode = match text_arg(&mut args, "--mode")?.as_str() {
+                explicit_mode = Some(match text_arg(&mut args, "--mode")?.as_str() {
                     "indirect" => BakeLightingMode::Indirect,
                     "static" => BakeLightingMode::Static,
                     "mixed-shadowmask" => BakeLightingMode::MixedShadowmask,
                     _ => return Err("--mode requires indirect, static, or mixed-shadowmask".into()),
-                };
+                });
             }
             Some("--directional") => options.directional_lightmaps = true,
-            Some("--include-direct") => options.include_direct = true,
+            Some("--include-direct") => include_direct = true,
             Some("--pin-baked") => options.pin_baked = true,
             Some("--dry-run") => options.dry_run = true,
             _ => return Err(unknown_option(&arg)),
         }
     }
-    options.validate_mode(seen.contains(std::ffi::OsStr::new("--mode")))?;
+    options.mode = BakeLightingOptions::resolve_mode(explicit_mode, include_direct)?;
     if options.samples == 0 {
         return Err("--samples must be positive".into());
     }

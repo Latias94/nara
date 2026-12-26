@@ -93,12 +93,12 @@ impl ProcessPump {
         let requested = stop.clone();
         let worker = thread::Builder::new()
             .name("nara-session-output".into())
-            .spawn(move || process.wait(|| requested.load(Ordering::Relaxed), &mut |_| {}))?;
+            .spawn(move || process.wait(|| requested.load(Ordering::Acquire), &mut |_| {}))?;
         Ok(Self { stop, worker })
     }
 
     fn join(self) -> io::Result<ExitStatus> {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         self.worker
             .join()
             .map_err(|_| io::Error::other("session process worker failed"))?

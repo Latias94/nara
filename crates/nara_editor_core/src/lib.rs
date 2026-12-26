@@ -37,9 +37,9 @@ mod asset_files;
 #[cfg(any(unix, windows))]
 pub use asset_files::{
     AssetFileError, AssetImportDraft, AssetReferenceHit, AssetThumbnail, AssetThumbnailCache,
-    AssetThumbnailEntry, AssetThumbnailRequest, ContainerCompression, ImageCompression,
-    ImageFilter, ImageSettings, TrashedAsset, delete_project_asset, rename_project_asset,
-    restore_trashed_asset, scan_asset_references, trashed_assets,
+    AssetThumbnailEntry, AssetThumbnailRequest, ContainerCompression, ImageColorUsage,
+    ImageCompression, ImageFilter, ImageSettings, TrashedAsset, delete_project_asset,
+    rename_project_asset, restore_trashed_asset, scan_asset_references, trashed_assets,
 };
 mod collider;
 pub use collider::{Collider2dShape, ColliderProduct};

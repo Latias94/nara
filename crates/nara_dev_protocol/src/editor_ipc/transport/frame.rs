@@ -8,10 +8,9 @@ use serde_json::{from_slice as decode_json, to_writer as encode_json_to_writer};
 
 use super::super::{EditorControlEnvelope, EditorIpcErrorCode, MAX_EDITOR_IPC_FRAME_BYTES};
 use super::{EditorIpcError, FRAME_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_TIME, Stream, io_error};
-use crate::local_ipc::zeroize_bytes;
+use crate::local_ipc::{IO_CHUNK_BYTES, zeroize_bytes};
 
 const PREFIX_BYTES: usize = size_of::<u32>();
-const IO_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(super) struct FrameReader {

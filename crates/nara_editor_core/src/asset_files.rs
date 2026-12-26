@@ -6,7 +6,8 @@ pub use trash::{TrashedAsset, delete_project_asset, restore_trashed_asset, trash
 mod thumbnails;
 
 pub use import::{
-    AssetImportDraft, ContainerCompression, ImageCompression, ImageFilter, ImageSettings,
+    AssetImportDraft, ContainerCompression, ImageColorUsage, ImageCompression, ImageFilter,
+    ImageSettings,
 };
 pub use thumbnails::{
     AssetThumbnail, AssetThumbnailCache, AssetThumbnailEntry, AssetThumbnailRequest,

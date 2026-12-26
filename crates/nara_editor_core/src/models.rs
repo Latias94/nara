@@ -134,8 +134,12 @@ impl SelectionState {
     }
 
     pub(crate) fn retain(&mut self, mut contains: impl FnMut(EntityUuid) -> bool) {
+        let before_filters = self.hidden.len() + self.locked.len();
         self.hidden.retain(|id| contains(*id));
         self.locked.retain(|id| contains(*id));
+        if self.hidden.len() + self.locked.len() != before_filters {
+            self.filter_revision = self.filter_revision.wrapping_add(1);
+        }
         self.entities.retain(|entity| contains(*entity));
         if self.anchor.is_some_and(|anchor| !contains(anchor)) {
             self.anchor = self.active();
@@ -273,4 +277,30 @@ fn editor_filters_survive_selection_changes_and_skip_range_members() {
     assert_eq!(selection.active(), Some(c));
     selection.toggle_lock(b);
     assert!(selection.selectable(b));
+}
+
+#[test]
+fn selection_retain_bumps_filter_revision_only_when_filters_shrink() {
+    let [a, b, c] = std::array::from_fn(|_| EntityUuid::try_random().unwrap());
+    let mut selection = SelectionState::default();
+    selection.replace([a, b, c]);
+    selection.toggle_visibility(b);
+    selection.toggle_lock(c);
+    let rev_before = selection.filter_revision();
+
+    // Removing only a non-filtered entity must not bump filter_revision.
+    selection.retain(|id| id != a);
+    assert_eq!(selection.filter_revision(), rev_before);
+
+    // Removing a hidden entity must bump filter_revision.
+    selection.retain(|id| id != b);
+    let rev_after_hidden = selection.filter_revision();
+    assert_eq!(rev_after_hidden, rev_before.wrapping_add(1));
+
+    // Removing a locked entity must bump filter_revision again.
+    selection.retain(|id| id != c);
+    assert_eq!(
+        selection.filter_revision(),
+        rev_after_hidden.wrapping_add(1)
+    );
 }

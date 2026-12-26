@@ -420,21 +420,20 @@ fn probe_media(project: &Path, path: &str, control: &ToolControl<'_>) -> ToolOut
 }
 
 fn inspect_media(project: &Path, path: &str, control: &ToolControl<'_>, plan: bool) -> ToolOutput {
-    let Ok(root) = project.canonicalize() else {
+    let Ok(root) = nara_core::fs::CanonicalPath::resolve_existing(project) else {
         return ToolOutput::invalid("Project root is unavailable");
     };
     let assets_dir = crate::workflow::read_manifest_config(project)
         .ok()
         .map(|manifest| manifest.paths.assets);
-    let target = probe::resolve_probe_target(&root, path, assets_dir.as_deref());
+    let target = probe::resolve_probe_target(root.as_path(), path, assets_dir.as_deref());
+    let resolved_target = nara_core::fs::CanonicalPath::resolve_existing(&target)
+        .map(nara_core::fs::CanonicalPath::into_path_buf)
+        .unwrap_or(target);
     let request = ProbeRequest {
         protocol_version: probe::PROBE_PROTOCOL_VERSION,
-        path: target
-            .canonicalize()
-            .unwrap_or(target)
-            .to_string_lossy()
-            .into_owned(),
-        project_root: Some(root.to_string_lossy().into_owned()),
+        path: resolved_target.to_string_lossy().into_owned(),
+        project_root: Some(root.as_path().to_string_lossy().into_owned()),
         limits: probe::ProbeLimits::DEFAULT,
     };
     let report = match probe::resolve_probe_worker_executable(None) {
@@ -542,9 +541,8 @@ fn asset(project: &Path, args: AssetArgs, control: &ToolControl<'_>) -> ToolOutp
             if let Some(scene) = args.scene {
                 options.insert("scene".into(), json!(scene));
             }
-            let explicit_mode = options.contains_key("mode");
             with_args(Value::Object(options), |args| {
-                delivery::bake_lighting(project, args, explicit_mode, control)
+                delivery::bake_lighting(project, args, control)
             })
         }
         #[cfg(not(feature = "delivery"))]

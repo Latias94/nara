@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
+use nara_bake_lighting::{BakeLightingMode, BakeLightingOptions, bake_project_lighting};
 use nara_cook::{
     cargo::BuildEvent,
     delivery::{CookOptions, DeliveryError, cook_project_with_options, default_importers},
@@ -19,15 +19,59 @@ use crate::workflow::{
     shot::{self, ArchiveSelection, ShotOptions, capture_project},
 };
 
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct BakeLightingArgs {
+    scene: Option<String>,
+    samples: u32,
+    bounces: u32,
+    atlas_size: u32,
+    output_dir: Option<PathBuf>,
+    mode: Option<BakeLightingMode>,
+    directional_lightmaps: bool,
+    include_direct: bool,
+    pin_baked: bool,
+    dry_run: bool,
+}
+
+impl Default for BakeLightingArgs {
+    fn default() -> Self {
+        let defaults = BakeLightingOptions::default();
+        Self {
+            scene: defaults.scene,
+            samples: defaults.samples,
+            bounces: defaults.bounces,
+            atlas_size: defaults.atlas_size,
+            output_dir: defaults.output_dir,
+            mode: None,
+            directional_lightmaps: defaults.directional_lightmaps,
+            include_direct: false,
+            pin_baked: defaults.pin_baked,
+            dry_run: defaults.dry_run,
+        }
+    }
+}
+
 pub(super) fn bake_lighting(
     project: &Path,
-    options: BakeLightingOptions,
-    explicit_mode: bool,
+    args: BakeLightingArgs,
     control: &ToolControl<'_>,
 ) -> ToolOutput {
-    if let Err(error) = options.validate_mode(explicit_mode) {
-        return ToolOutput::invalid(error);
-    }
+    let mode = match BakeLightingOptions::resolve_mode(args.mode, args.include_direct) {
+        Ok(mode) => mode,
+        Err(error) => return ToolOutput::invalid(error),
+    };
+    let options = BakeLightingOptions {
+        scene: args.scene,
+        samples: args.samples,
+        bounces: args.bounces,
+        atlas_size: args.atlas_size,
+        output_dir: args.output_dir,
+        mode,
+        directional_lightmaps: args.directional_lightmaps,
+        pin_baked: args.pin_baked,
+        dry_run: args.dry_run,
+    };
     let report = bake_project_lighting(project, &options, || control.stop());
     ToolOutput::report(&report, &report.diagnostics)
 }

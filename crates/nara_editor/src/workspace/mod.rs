@@ -7,7 +7,7 @@ mod fixtures;
 #[cfg(test)]
 use crate::verify::copy_relay_project;
 #[cfg(test)]
-pub(crate) use fixtures::{copy_vault_project, fixture, migrate_fixture_assets};
+pub(crate) use fixtures::{copy_vault_project, fixture};
 pub mod hot_reload;
 pub mod jobs;
 mod live;
@@ -543,7 +543,9 @@ impl Workspace {
         self.retirements
             .retire_project(self.project.directory().to_owned(), gate, finish);
         self.clear_autosaves(false);
-        self.ipc = None;
+        if let Some(ipc) = self.ipc.take() {
+            self.retirements.reap(move || drop(ipc));
+        }
     }
 }
 

@@ -135,7 +135,7 @@ impl FixedCheckpoint for AudioPlayer {
         let d = world.resource::<AudioDopplerSettings>();
         out.floats([d.speed_of_sound, d.min_pitch_ratio, d.max_pitch_ratio]);
         let mut rows = listeners(world);
-        rows.sort_by_key(|&e| EntityOrderKey::new(e, world.get(e)));
+        rows.sort_unstable_by_key(|&e| EntityOrderKey::new(e, world.get(e)));
         out.len_prefix(rows.len());
         for e in rows {
             out.entity(e);

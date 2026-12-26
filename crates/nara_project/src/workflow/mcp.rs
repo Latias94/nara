@@ -65,7 +65,25 @@ pub fn serve_io(
     options: &McpOptions,
     editor_ipc_dir: Option<&Path>,
     input: impl BufRead + Send + 'static,
+    output: impl Write,
+) -> io::Result<()> {
+    serve_io_with_shutdown(
+        project,
+        options,
+        editor_ipc_dir,
+        input,
+        output,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+fn serve_io_with_shutdown(
+    project: &Path,
+    options: &McpOptions,
+    editor_ipc_dir: Option<&Path>,
+    input: impl BufRead + Send + 'static,
     mut output: impl Write,
+    shutdown: Arc<AtomicBool>,
 ) -> io::Result<()> {
     if options.editor_ipc && !options.trusted {
         return Err(io::Error::new(
@@ -76,15 +94,16 @@ pub fn serve_io(
     let (send, receive) = mpsc::sync_channel(REQUEST_QUEUE_CAPACITY);
     let (reply, replies) = mpsc::sync_channel(REPLY_QUEUE_CAPACITY);
     let reply = Arc::new(reply);
-    let shutdown = Arc::new(AtomicBool::new(false));
     let _shutdown = ShutdownOnDrop(Arc::clone(&shutdown));
     let reader_shutdown = Arc::clone(&shutdown);
+    let eof_observed = Arc::new(AtomicBool::new(false));
+    let reader_eof = Arc::clone(&eof_observed);
     // The input reader cannot keep the reply stream open after the session executor exits.
     let rejected = Arc::downgrade(&reply);
     let reader = thread::Builder::new()
         .name("nara-mcp-input".into())
         .spawn(move || {
-            read_calls(input, send, &reader_shutdown, |id, error| {
+            read_calls(input, send, &reader_shutdown, &reader_eof, |id, error| {
                 let Some(rejected) = rejected.upgrade() else {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 };
@@ -98,7 +117,7 @@ pub fn serve_io(
                                 io::Error::new(io::ErrorKind::WouldBlock, "MCP reply queue is full")
                             }
                             mpsc::TrySendError::Disconnected(_) => {
-                                reader_shutdown.store(true, Ordering::Relaxed);
+                                reader_shutdown.store(true, Ordering::Release);
                                 io::ErrorKind::BrokenPipe.into()
                             }
                         }
@@ -112,11 +131,16 @@ pub fn serve_io(
         .name("nara-mcp-session".into())
         .spawn(move || -> io::Result<()> {
             let shutdown = ShutdownOnDrop(shutdown);
-            let mut session = Session::new(&project, &options, editor_ipc_dir.as_deref());
+            let mut session = Session::with_shutdown(
+                &project,
+                &options,
+                editor_ipc_dir.as_deref(),
+                Arc::clone(&shutdown.0),
+            );
             let mut active: Option<InFlightCall> = None;
             let mut deferred = VecDeque::<IncomingCall>::new();
             let mut input_open = true;
-            while !shutdown.0.load(Ordering::Relaxed) {
+            while !shutdown.0.load(Ordering::Acquire) {
                 let incoming = if let Some(job) = &active {
                     let wait = Duration::from_millis(10);
                     let poll = if input_open { Duration::ZERO } else { wait };
@@ -158,7 +182,7 @@ pub fn serve_io(
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 };
-                if shutdown.0.load(Ordering::Relaxed) {
+                if shutdown.0.load(Ordering::Acquire) {
                     break;
                 }
                 let (call, cancelled) = incoming;
@@ -195,7 +219,7 @@ pub fn serve_io(
         }
     }
     // Join the executor so it always signals background cancellation, even on a pipe failure.
-    _shutdown.0.store(true, Ordering::Relaxed);
+    _shutdown.0.store(true, Ordering::Release);
     let executor_result = match executor.join() {
         Ok(result) => result,
         Err(panic) => resume_unwind(panic),
@@ -204,9 +228,23 @@ pub fn serve_io(
         return Err(error);
     }
     executor_result?;
-    reader
-        .join()
-        .map_err(|_| io::Error::other("MCP input reader panicked"))?
+    if eof_observed.load(Ordering::Acquire) {
+        return reader
+            .join()
+            .map_err(|_| io::Error::other("MCP input reader panicked"))?;
+    }
+    // On non-EOF shutdown, stdin may still be blocked in a synchronous read. Poll briefly so
+    // any reader I/O error still propagates without hanging indefinitely on an open pipe.
+    let deadline = Instant::now() + Duration::from_millis(50);
+    while !reader.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    if reader.is_finished() {
+        return reader
+            .join()
+            .map_err(|_| io::Error::other("MCP input reader panicked"))?;
+    }
+    Ok(())
 }
 
 // Keep ordinary pipelined bursts in executor order even if the reader runs first.
@@ -218,7 +256,7 @@ struct ShutdownOnDrop(Arc<AtomicBool>);
 
 impl Drop for ShutdownOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -277,14 +315,17 @@ fn read_calls(
     mut input: impl BufRead,
     send: mpsc::SyncSender<IncomingCall>,
     shutdown: &AtomicBool,
+    eof_observed: &AtomicBool,
     mut reject: impl FnMut(Value, RpcError) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut pending = HashMap::<Value, Weak<AtomicBool>>::new();
     let mut line = Vec::new();
-    while !shutdown.load(Ordering::Relaxed)
-        && let Some(fits) = rpc::read_line(&mut input, &mut line)?
-    {
-        if shutdown.load(Ordering::Relaxed) {
+    while !shutdown.load(Ordering::Acquire) {
+        let Some(fits) = rpc::read_line(&mut input, &mut line)? else {
+            eof_observed.store(true, Ordering::Release);
+            break;
+        };
+        if shutdown.load(Ordering::Acquire) {
             break;
         }
         let call = if fits {
@@ -450,6 +491,7 @@ struct Session<'a> {
     spool: EventSpool,
     workers: Arc<AtomicUsize>,
     worker_cancel: Option<Arc<AtomicBool>>,
+    shutdown: Arc<AtomicBool>,
     managed: control::Managed,
     edits: editor::Transactions,
 }

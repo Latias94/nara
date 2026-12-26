@@ -47,7 +47,7 @@ impl PoseSamples {
                             .is_some_and(|p| p.fixed_in_world(world, **e))
                 })
                 .collect();
-            ordered.sort_by_key(|(e, _)| out.order(**e));
+            ordered.sort_unstable_by_key(|(e, _)| out.order(**e));
             out.len_prefix(ordered.len());
             for (&e, sample) in ordered {
                 out.entity(e);

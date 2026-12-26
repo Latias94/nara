@@ -96,7 +96,7 @@ impl ImportedLdtkProject {
 pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ELEMENTS: usize = 524_288;
 pub const MAX_CELLS: usize = 262_144;
-pub const MAX_SIDE: u32 = 16_384;
+pub const MAX_SIDE: u32 = nara_asset::image::MAX_IMPORT_DIMENSION;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Import2dError {

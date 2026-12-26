@@ -385,6 +385,7 @@ impl EditorApp {
         let mut hierarchy_panel = HierarchyPanel::default();
         let mut inspector_panel = InspectorPanel::default();
         let mut assets_panel = AssetsPanel::default();
+        assets_panel.set_retirements(retirements.clone());
         let mut console_panel = ConsolePanel::default();
 
         if let Some(ws) = &mut workspace {

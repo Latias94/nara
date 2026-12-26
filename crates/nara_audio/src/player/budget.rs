@@ -228,7 +228,9 @@ impl AudioPlayback {
         if !live.0.contains_key(&entity) {
             live.0.insert(entity, self.materialize(mixer)?);
         }
-        let mut voice = live.0[&entity].lock().unwrap();
+        let mut voice = live.0[&entity]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let track = self.transport.as_ref().unwrap();
         let mut settings = track.settings;
         settings.spatial_sends = self.sends;
@@ -266,7 +268,7 @@ impl AudioPlayerUpdate<'_, '_> {
             if !p.live().is_some_and(|v| Arc::ptr_eq(&v, voice)) {
                 return false;
             }
-            let voice = voice.lock().unwrap();
+            let voice = voice.lock().unwrap_or_else(PoisonError::into_inner);
             !voice.routed.was_stolen()
                 && voice.routed.handle.state() != KiraPlaybackState::Stopped
                 && !(voice.stopping && p.resync)
@@ -346,8 +348,12 @@ impl AudioPlayerUpdate<'_, '_> {
             let (_, player, mut p, ..) = self.players.get_mut(c.entity).unwrap();
             let Some(t) = &p.transport else { continue };
             if c.admitted
-                && p.live()
-                    .is_some_and(|v| !v.lock().unwrap().routed.was_stolen())
+                && p.live().is_some_and(|v| {
+                    !v.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .routed
+                        .was_stolen()
+                })
             {
                 if p.residency == Residency::Virtual {
                     diagnostics.promotions = diagnostics.promotions.saturating_add(1);

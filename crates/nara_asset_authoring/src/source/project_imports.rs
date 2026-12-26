@@ -6,7 +6,6 @@ use std::{
 #[cfg(feature = "cook")]
 use std::{
     path::Path,
-    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -135,22 +134,26 @@ impl Drop for ImportLeader<'_> {
 #[cfg(feature = "cook")]
 struct ProjectImportCache {
     max_cache_bytes: u64,
-    cache: OnceLock<Option<ImportCache>>,
+    cache: Mutex<Option<ImportCache>>,
     gc: IdleCacheGc,
 }
 
 #[cfg(feature = "cook")]
 impl ProjectImportCache {
-    fn open(&self, root: &Path) -> Option<&ImportCache> {
-        self.cache
-            .get_or_init(|| {
-                ImportCache::new(root).ok().map(|cache| {
-                    cache
-                        .with_max_cache_bytes(self.max_cache_bytes)
-                        .best_effort()
-                })
-            })
-            .as_ref()
+    fn open(&self, root: &Path) -> Option<ImportCache> {
+        {
+            let slot = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cache) = slot.as_ref() {
+                return Some(cache.clone());
+            }
+        }
+        let created = ImportCache::new(root).ok().map(|cache| {
+            cache
+                .with_max_cache_bytes(self.max_cache_bytes)
+                .best_effort()
+        })?;
+        let mut slot = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(slot.get_or_insert(created).clone())
     }
 }
 
@@ -174,7 +177,7 @@ impl ProjectImports {
     pub fn with_disk_cache(mut self, max_cache_bytes: u64) -> Self {
         self.disk = Some(ProjectImportCache {
             max_cache_bytes,
-            cache: OnceLock::new(),
+            cache: Mutex::new(None),
             gc: IdleCacheGc::default(),
         });
         self
@@ -199,13 +202,13 @@ impl ProjectImports {
                 &self.registry,
                 bytes,
                 context,
-                || disk.gc.request(cache),
+                || disk.gc.request(&cache),
                 &mut options,
             ) {
                 Ok((bundle, dependencies, hit)) => {
                     // A new mount can have a lower budget even when every product is cached.
                     if hit {
-                        disk.gc.request(cache);
+                        disk.gc.request(&cache);
                     }
                     return Ok((bundle, dependencies));
                 }

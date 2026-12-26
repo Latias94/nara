@@ -1360,7 +1360,7 @@ impl PreviewScene {
                 }
             }
         }
-        staged.sort_by(|left, right| {
+        staged.sort_unstable_by(|left, right| {
             left.painter
                 .compare(&right.painter)
                 .then_with(|| left.hierarchy.cmp(&right.hierarchy))

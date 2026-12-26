@@ -10,7 +10,8 @@ use std::{
 };
 
 use nara_asset::{AssetProductRef, SCENE_IMPORTER, source::LinkedSourceEntry};
-use nara_core::vfs::{join_native_path, to_slash_path};
+use nara_core::fs::CanonicalPath;
+use nara_core::vfs::{join_native_path, strip_verbatim_prefix, to_slash_path};
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema};
 use nara_render_data::RenderLayers;
@@ -60,20 +61,31 @@ pub struct BakeLightingOptions {
     pub mode: BakeLightingMode,
     /// Store L0 and three signed L1 coefficients instead of a scalar irradiance page.
     pub directional_lightmaps: bool,
-    /// Select static lighting when the mode is indirect. Used by the CLI's `--include-direct`.
-    pub include_direct: bool,
     /// Keep this snapshot eligible for delivery after its authored inputs change.
     pub pin_baked: bool,
     pub dry_run: bool,
 }
 
 impl BakeLightingOptions {
-    /// Validates the static-mode alias when a caller supplied a mode explicitly.
-    pub fn validate_mode(&self, explicit_mode: bool) -> Result<(), &'static str> {
-        if self.include_direct && explicit_mode && self.mode != BakeLightingMode::Static {
-            return Err("include_direct requires static when mode is specified");
+    /// Returns `true` when the configured mode bakes direct lighting (`BakeLightingMode::Static`).
+    #[must_use]
+    pub const fn include_direct(&self) -> bool {
+        matches!(self.mode, BakeLightingMode::Static)
+    }
+
+    /// Resolves an input-boundary `include_direct` alias together with an optional explicit
+    /// `mode`, rejecting conflicting non-static explicit modes.
+    pub fn resolve_mode(
+        explicit_mode: Option<BakeLightingMode>,
+        include_direct: bool,
+    ) -> Result<BakeLightingMode, &'static str> {
+        match (explicit_mode, include_direct) {
+            (Some(BakeLightingMode::Static), _) => Ok(BakeLightingMode::Static),
+            (Some(_), true) => Err("include_direct requires static when mode is specified"),
+            (Some(mode), false) => Ok(mode),
+            (None, true) => Ok(BakeLightingMode::Static),
+            (None, false) => Ok(BakeLightingMode::Indirect),
         }
-        Ok(())
     }
 }
 
@@ -87,7 +99,6 @@ impl Default for BakeLightingOptions {
             output_dir: None,
             mode: BakeLightingMode::Indirect,
             directional_lightmaps: false,
-            include_direct: false,
             pin_baked: false,
             dry_run: false,
         }
@@ -217,10 +228,7 @@ pub fn bake_project_lighting_with_threads(
     stop: impl Fn() -> bool,
 ) -> BakeLightingReport {
     let started = Instant::now();
-    let mode = match options.mode {
-        BakeLightingMode::Indirect if options.include_direct => BakeLightingMode::Static,
-        mode => mode,
-    };
+    let mode = options.mode;
     let effective_atlas_size = options.atlas_size.clamp(64, 2048).next_power_of_two();
     let mut report = BakeLightingReport {
         schema_version: DIAGNOSTICS_SCHEMA_VERSION,
@@ -229,7 +237,7 @@ pub fn bake_project_lighting_with_threads(
         dry_run: options.dry_run,
         mode,
         directional_lightmaps: options.directional_lightmaps,
-        include_direct: mode == BakeLightingMode::Static,
+        include_direct: options.include_direct(),
         samples: options.samples,
         bounces: options.bounces,
         atlas_size: effective_atlas_size,
@@ -286,26 +294,26 @@ fn bake(
     if stop() {
         return Err(BakeError::Interrupted);
     }
-    let project = project
-        .canonicalize()
+    let project = CanonicalPath::resolve_existing(project)
         .map_err(io_at(project, "resolve the project directory"))?;
-    let manifest = read_manifest_config(&project)
+    let manifest = read_manifest_config(project.as_path())
         .map_err(|error| InspectError::from(Diagnostic::from(&error)))?;
     // Keep the UUID check and publication in the same project-wide bake transaction.
     let _lock = (!options.dry_run)
-        .then(|| output::lock(&project, stop))
+        .then(|| output::lock(project.as_path(), stop))
         .transpose()?;
-    let index = Inspection::scan(&project, &manifest)?;
+    let index = Inspection::scan(project.as_path(), &manifest)?;
     if options.scene.is_none() {
         report.diagnostics.extend(index.diagnostics());
     }
     let assets = if let Some(selector) = &options.scene {
         let path = Path::new(selector);
         let selector = if path.is_absolute() {
-            let absolute = path
-                .canonicalize()
+            let absolute = CanonicalPath::resolve_existing(path)
                 .map_err(io_at(path, "resolve the scene path"))?;
-            to_slash_path(absolute.strip_prefix(&project).map_err(invalid)?)
+            let relative = relative_within_canonical(&project, &absolute)
+                .ok_or_else(|| invalid("scene path is outside the project directory"))?;
+            to_slash_path(relative)
         } else {
             to_slash_path(selector)
         };
@@ -449,19 +457,51 @@ fn bake(
         let index = published_index.as_ref().unwrap_or(&index);
         for entry in &delivery.scenes {
             if let Ok(asset) = index.resolve_delivery("scenes", entry)
-                && let Ok(path) = join_native_path(&project, asset.path()).canonicalize()
+                && let Ok(path) =
+                    CanonicalPath::resolve_existing(&project.join_portable(asset.path()))
             {
-                selected.insert((asset.id(), path));
+                selected.insert((asset.id(), path.into_path_buf()));
             }
         }
     }
     if !report.scenes.is_empty() {
-        report_delivery_selection(&project, &index, &selected, report)?;
+        report_delivery_selection(project.as_path(), &index, &selected, report)?;
     }
     if stop() {
         Err(BakeError::Interrupted)
     } else {
         Ok(())
+    }
+}
+
+fn relative_within_canonical(root: &CanonicalPath, candidate: &CanonicalPath) -> Option<PathBuf> {
+    if !root.contains(candidate) {
+        return None;
+    }
+    #[cfg(not(windows))]
+    {
+        candidate
+            .as_path()
+            .strip_prefix(root.as_path())
+            .ok()
+            .map(Path::to_path_buf)
+    }
+    #[cfg(windows)]
+    {
+        let root_norm = strip_verbatim_prefix(root.as_path());
+        let cand_norm = strip_verbatim_prefix(candidate.as_path());
+        let mut root_components = root_norm.components();
+        let mut cand_components = cand_norm.components();
+        for expected in &mut root_components {
+            let actual = cand_components.next()?;
+            if !expected
+                .as_os_str()
+                .eq_ignore_ascii_case(actual.as_os_str())
+            {
+                return None;
+            }
+        }
+        Some(cand_components.as_path().to_path_buf())
     }
 }
 
@@ -472,7 +512,6 @@ fn report_delivery_selection(
     report: &mut BakeLightingReport,
 ) -> Result<(), BakeError> {
     let asset_root = join_native_path(project, index.asset_root().as_str());
-    use nara_core::fs::CanonicalPath;
     let asset_root = CanonicalPath::resolve_existing(&asset_root)
         .map_err(io_at(&asset_root, "resolve the asset root"))?;
     for scene in &mut report.scenes {

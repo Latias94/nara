@@ -5,6 +5,9 @@ use std::{
     sync::atomic::{Ordering, compiler_fence},
 };
 
+/// Shared bounded I/O chunk size for framed local IPC transports (`dev_channel` & `editor_ipc`).
+pub(crate) const IO_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Overwrites every byte in `bytes` with zero using volatile stores and a compiler fence.
 pub fn zeroize_bytes(bytes: &mut [u8]) {
     for byte in bytes {
