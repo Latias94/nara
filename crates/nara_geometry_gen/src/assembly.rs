@@ -252,7 +252,7 @@ impl MeshAssembly3d {
     ) -> Result<&mut Self> {
         let slot_index = self.checked_slot_index(slot)?;
         validate_affine(transform)?;
-        let mut compacted = compact_builder(&builder, slot.raw())?;
+        let mut compacted = compact_builder(&builder, &builder.indices, slot.raw())?;
         compacted.transform(transform.into())?;
         compacted.ensure_tangents()?;
         let (total_v, total_i) = self.total_counts();
@@ -279,7 +279,7 @@ impl MeshAssembly3d {
         validate_affine(transform)?;
         let mut staged = MeshBuilder3d::new();
         staged.add_mesh(mesh, transform, slot.raw())?;
-        let compacted = compact_builder(&staged, slot.raw())?;
+        let compacted = compact_builder(&staged, &staged.indices, slot.raw())?;
         let (total_v, total_i) = self.total_counts();
         index_budget(
             total_v.saturating_add(compacted.vertices.len()),
@@ -324,19 +324,7 @@ impl MeshAssembly3d {
             if indices.is_empty() {
                 continue;
             }
-            let mut slice_builder = MeshBuilder3d {
-                vertices: imported.vertices.clone(),
-                indices,
-                face_groups: Vec::new(),
-                uv1: imported.uv1.clone(),
-                aux: imported.aux.clone(),
-                tangents: imported.tangents.clone(),
-                seams: imported.seams.clone(),
-            };
-            slice_builder
-                .face_groups
-                .resize(slice_builder.indices.len() / 3, slot.raw());
-            let mut compacted = compact_builder(&slice_builder, slot.raw())?;
+            let mut compacted = compact_builder(&imported, &indices, slot.raw())?;
             compacted.transform(transform.into())?;
             compacted.ensure_tangents()?;
             total_v = total_v.saturating_add(compacted.vertices.len());
@@ -402,7 +390,8 @@ impl MeshAssembly3d {
             if entry.builder.indices.is_empty() {
                 continue;
             }
-            let mut part = compact_builder(&entry.builder, target_id.raw())?;
+            let mut part =
+                compact_builder(&entry.builder, &entry.builder.indices, target_id.raw())?;
             part.transform(transform.into())?;
             part.ensure_tangents()?;
             total_v = total_v.saturating_add(part.vertices.len());
@@ -444,7 +433,7 @@ impl MeshAssembly3d {
             if entry.builder.indices.is_empty() {
                 continue;
             }
-            let mut compacted = compact_builder(&entry.builder, 0)?;
+            let mut compacted = compact_builder(&entry.builder, &entry.builder.indices, 0)?;
             compacted.ensure_tangents()?;
             let built = compacted.build_with_material_groups()?;
             parts.push(BuiltAssemblyPart {
@@ -472,7 +461,8 @@ impl MeshAssembly3d {
                 continue;
             }
             non_empty = true;
-            let mut compacted = compact_builder(&entry.builder, entry.id.raw())?;
+            let mut compacted =
+                compact_builder(&entry.builder, &entry.builder.indices, entry.id.raw())?;
             compacted.ensure_tangents()?;
             combined.merge(compacted, Affine3A::IDENTITY)?;
         }
@@ -542,11 +532,15 @@ fn validate_affine(transform: Affine3A) -> Result<Mat4> {
     Ok(matrix)
 }
 
-fn compact_builder(source: &MeshBuilder3d, group_id: u32) -> Result<MeshBuilder3d> {
-    if source.indices.is_empty() || !source.indices.len().is_multiple_of(3) {
+fn compact_builder(
+    source: &MeshBuilder3d,
+    indices: &[u32],
+    group_id: u32,
+) -> Result<MeshBuilder3d> {
+    if indices.is_empty() || !indices.len().is_multiple_of(3) {
         return Err(GeometryGenError::UnsupportedMesh);
     }
-    for (tri_idx, tri) in source.indices.as_chunks::<3>().0.iter().enumerate() {
+    for (tri_idx, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
         let [a, b, c] = *tri;
         let va = source
             .vertices
@@ -570,8 +564,8 @@ fn compact_builder(source: &MeshBuilder3d, group_id: u32) -> Result<MeshBuilder3
     let mut remap = vec![u32::MAX; source.vertices.len()];
     let mut kept = Vec::new();
     let mut new_indices = Vec::new();
-    new_indices.try_reserve_exact(source.indices.len())?;
-    for &old in &source.indices {
+    new_indices.try_reserve_exact(indices.len())?;
+    for &old in indices {
         let mapped = &mut remap[old as usize];
         if *mapped == u32::MAX {
             *mapped = kept.len() as u32;

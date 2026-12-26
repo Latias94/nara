@@ -330,7 +330,10 @@ fn hydrate_tilemaps(
                         && published.tileset_revision == revision
                         && published.images == resolved
                 });
-                if !unchanged || tracked.grid_changed || map.is_none() {
+                let rejected = tracked.rejected == Some((handle, revision))
+                    && !tracked.grid_changed
+                    && map.is_some();
+                if !rejected && (!unchanged || tracked.grid_changed || map.is_none()) {
                     let visual = TileSet::from_asset_with_maps(
                         resolved.albedo.handle,
                         tileset,

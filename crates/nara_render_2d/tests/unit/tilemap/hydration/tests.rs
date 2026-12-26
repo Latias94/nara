@@ -776,3 +776,139 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
         );
     }
 }
+
+#[test]
+fn terrain_refresh_rejection_does_not_requeue_hydration_until_revision_or_grid_changes() {
+    let tileset_id = "0193f100-2222-7000-8000-000000000042".parse().unwrap();
+    let image_id = "0193f100-2222-7000-8000-000000000043".parse().unwrap();
+    let terrain = TileTerrainId(0);
+    let tileset = TileSetAsset {
+        animations: Vec::new(),
+        image: image_id,
+        maps: Default::default(),
+        layout: TileAtlasLayout::grid(Vec2::ONE, 2, 1),
+        sampler: SamplerDescriptor::NEAREST_CLAMP,
+        tiles: vec![TileDefinition::default(); 2],
+        terrains: vec![TileTerrain {
+            name: "land".into(),
+            default_tile: TileIndex(0),
+        }],
+        rules: vec![TileAutotileRule {
+            terrain,
+            priority: 0,
+            neighbors: TileRuleNeighbors::default(),
+            candidates: vec![TileRuleCandidate {
+                tile: TileIndex(0),
+                weight: 1,
+            }],
+        }],
+    };
+    let (mut app, handle) = two_tile_app(tileset_id, &tileset);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(TilemapSource {
+            tileset: tileset_id,
+            tile_size: Vec2::ONE,
+            width: 2,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+            layer: 0,
+            cells: vec![1, 0].into(),
+        })
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    // Paint a runtime terrain cell so a terrainless tileset reload fails `prepare_terrain_refresh`.
+    let painted = TileCoord::new(1, 0);
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Tilemap>(entity)
+            .unwrap()
+            .set_terrain(painted, Some(terrain), &tileset)
+            .unwrap()
+    );
+
+    let mut invalid = tileset.clone();
+    invalid.terrains.clear();
+    invalid.rules.clear();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<TileSetAsset>>()
+        .insert(handle, invalid);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let invalid_rev = app
+        .world()
+        .resource::<Assets<TileSetAsset>>()
+        .slot_revision(handle);
+    assert_eq!(
+        app.world().get::<HydratedTilemap>(entity).unwrap().rejected,
+        Some((handle, invalid_rev))
+    );
+
+    // On subsequent unchanged ticks, `hydrate_tilemaps` must NOT re-queue `apply_hydration`.
+    // Clearing `rejected` between `run_without_applying_deferred` and `apply_deferred` observes
+    // directly whether a hydration command was enqueued (an enqueued `apply_hydration` would
+    // re-run `prepare_terrain_refresh` and restore `rejected = Some((handle, invalid_rev))`).
+    {
+        let world = app.world_mut().unwrap();
+        let mut hydrate = IntoSystem::into_system(hydrate_tilemaps);
+        hydrate.initialize(world);
+        hydrate.set_last_run(world.read_change_tick());
+        assert!(!world.get::<HydratedTilemap>(entity).unwrap().grid_changed);
+
+        for _ in 0..3 {
+            world.increment_change_tick();
+            hydrate.run_without_applying_deferred((), world).unwrap();
+            world.get_mut::<HydratedTilemap>(entity).unwrap().rejected = None;
+            hydrate.apply_deferred(world);
+            assert_eq!(
+                world.get::<HydratedTilemap>(entity).unwrap().rejected,
+                None,
+                "rejected tileset revision must not re-queue hydration on unchanged ticks"
+            );
+            world.get_mut::<HydratedTilemap>(entity).unwrap().rejected =
+                Some((handle, invalid_rev));
+        }
+
+        // Mutating the grid (e.g. TileOrientations) MUST bypass the rejection skip and re-queue hydration.
+        world.increment_change_tick();
+        world.entity_mut(entity).insert(TileOrientations {
+            words: vec![0].into(),
+        });
+        hydrate.run_without_applying_deferred((), world).unwrap();
+        world.get_mut::<HydratedTilemap>(entity).unwrap().rejected = None;
+        hydrate.apply_deferred(world);
+        assert_eq!(
+            world.get::<HydratedTilemap>(entity).unwrap().rejected,
+            Some((handle, invalid_rev)),
+            "grid change must re-trigger hydration attempt"
+        );
+    }
+
+    // Publishing a new valid tileset revision clears `rejected` and applies both tileset and grid.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<TilemapSource>(entity)
+        .unwrap()
+        .layer = 3;
+    let mut fixed = tileset;
+    fixed.rules[0].candidates[0].tile = TileIndex(1);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<TileSetAsset>>()
+        .insert(handle, fixed);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world();
+    assert_eq!(world.get::<HydratedTilemap>(entity).unwrap().rejected, None);
+    let map = world.get::<Tilemap>(entity).unwrap();
+    assert_eq!(map.layer, TileLayer::new(3));
+    assert_eq!(
+        map.get_cell(painted).map(|cell| cell.tile),
+        Some(TileIndex(1))
+    );
+}
