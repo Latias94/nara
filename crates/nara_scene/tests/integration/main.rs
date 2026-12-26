@@ -34,6 +34,8 @@ mod spatial_snapshot;
 mod spline_sampling;
 #[cfg(feature = "cook")]
 mod spline_schemas;
+#[cfg(all(feature = "runtime", feature = "cook"))]
+mod streaming_budget_and_migration;
 mod world_origin;
 #[cfg(all(feature = "runtime", feature = "cook"))]
 mod world_partition;

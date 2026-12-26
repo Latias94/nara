@@ -11,6 +11,8 @@ mod interpolation;
 mod modeling;
 mod motor;
 mod one_way_and_areas;
+#[cfg(feature = "scene-runtime")]
+mod partition_migration;
 mod physics_parity;
 mod platformer;
 mod soak;

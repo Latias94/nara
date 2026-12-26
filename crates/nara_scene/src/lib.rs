@@ -12,8 +12,15 @@ pub mod cooked;
 #[derive(nara_ecs::Resource)]
 pub struct ModelSceneColliderAuthority;
 
+#[path = "runtime/lifecycle.rs"]
+mod lifecycle;
 mod pool;
 mod reparent;
+pub use lifecycle::{
+    SCENE_PLUGIN_ID, SceneActivationGate, SceneActivationKey, SceneChunkLifecycleEvent,
+    SceneChunkLifecyclePhase, SceneInstanceId, ScenePrePublishContext, ScenePrePublishHook,
+    ScenePrePublishHooks, SceneUpdateSet, SceneWorkBudget,
+};
 #[cfg(feature = "cooked")]
 use nara_scene_data::prefab_identity;
 pub use pool::{EntityPool, EntityPoolConfig, PoolKey, PoolStats};
@@ -44,16 +51,22 @@ pub use spatial::{
 mod partition;
 #[cfg(feature = "runtime")]
 pub use partition::{
-    ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState, ChunkEntityStateSnapshot,
-    ChunkLookup, ChunkStateSnapshot, PartitionChunkLedger, PartitionLedgerError,
-    PartitionLedgerSnapshot, PartitionResidencyBudget, PartitionResidencyStats,
-    ReconcileChunkReport, WorldPartitionBudget, WorldPartitionPlugin, WorldPartitionState,
+    ActivePlacement, ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState,
+    ChunkEntityStateSnapshot, ChunkLookup, ChunkStateSnapshot, MigratedInboundRecord,
+    OwnershipTarget, PartitionApplyContext, PartitionChunkLedger, PartitionEntityStateAppliers,
+    PartitionLedgerError, PartitionLedgerSnapshot, PartitionResidencyBudget,
+    PartitionResidencyStats, PartitionStateApplierFn, PartitionTrackedEntity, PersistedEntityState,
+    PersistentPlacement, PersistentWorldMember, ReconcileChunkReport, WorldPartitionBudget,
+    WorldPartitionPlugin, WorldPartitionState, WorldPoint3d,
 };
 pub use spatial::{
-    StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldPartitionBounds3d,
-    WorldPartitionCell, WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
+    PersistentPlacementId, RegionId, StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d,
+    WorldPartitionBounds3d, WorldPartitionCell, WorldPartitionCellSource, WorldPartitionGrid,
+    WorldPartitionGridSource,
 };
 
+#[cfg(feature = "runtime")]
+pub use nara_reflect::ComponentRegistryPlugin;
 pub use nara_scene_data::{
     DespawnAfter, Easing, EntityIdentity, EntityOrderKey, MAX_SOURCE_DOCUMENT_BYTES, Name,
     SpatialDiscontinuity, Tags,
@@ -68,16 +81,16 @@ pub use runtime::{
 };
 #[cfg(feature = "runtime")]
 pub use runtime::{
-    LiveEntityAddress, PrefabAsset, PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions,
-    PrefabMember, PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnBuilder,
-    PrefabSpawnFailed, PrefabSpawnOutcome, PrefabSpawnRequest, PrefabSpawnRequests,
-    PrefabSpawnTicket, RegisterSceneComponent, SCENE_PLUGIN_ID, SceneAsset, SceneAssetError,
-    SceneAssetLoader, SceneDependencyKinds, SceneEntityRef, SceneError, SceneEvent,
-    SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager,
-    SceneMember, ScenePlugin, ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome,
-    SceneTransition, SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind,
-    SceneTransitionPhase, SceneTransitionRequest, SceneUpdateSet, bridge,
-    instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
+    LiveEntityAddress, MigrationReceipt, MigrationTarget, PrefabAsset, PrefabAssetLoader,
+    PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
+    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnBuilder, PrefabSpawnFailed,
+    PrefabSpawnOutcome, PrefabSpawnRequest, PrefabSpawnRequests, PrefabSpawnTicket,
+    RegisterSceneComponent, SceneAsset, SceneAssetError, SceneAssetLoader, SceneDependencyKinds,
+    SceneEntityRef, SceneError, SceneEvent, SceneInstantiateOptions, SceneLoadProgress,
+    SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId, SceneRegistry,
+    SceneSpawnOptions, SceneSpawnOutcome, SceneTransition, SceneTransitionClock,
+    SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
+    bridge, instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
     instantiate_scene_sync, load_scene_path, register_optional_scene_dependencies,
     register_scene_dependency_kinds, register_scene_dependency_validator, switch_scene_asset_sync,
     switch_scene_asset_sync_with_options, switch_scene_path, switch_scene_path_sync,
@@ -106,10 +119,13 @@ pub mod prelude {
     };
     #[cfg(feature = "runtime")]
     pub use crate::{
-        PartitionResidencyBudget, PartitionResidencyStats, PrefabAsset, PrefabReady,
-        PrefabSpawnBuilder, PrefabSpawnFailed, PrefabSpawnRequest, PrefabSpawnRequests,
-        PrefabSpawnTicket, RegisterSceneComponent, SceneAsset, SceneEntityRef, SceneError,
-        SceneEvent, SceneInstanceId, SceneManager, SceneMember, ScenePlugin, WorldPartitionBudget,
+        MigrationReceipt, MigrationTarget, PartitionResidencyBudget, PartitionResidencyStats,
+        PartitionTrackedEntity, PersistentPlacement, PersistentPlacementId, PersistentWorldMember,
+        PrefabAsset, PrefabReady, PrefabSpawnBuilder, PrefabSpawnFailed, PrefabSpawnRequest,
+        PrefabSpawnRequests, PrefabSpawnTicket, RegionId, RegisterSceneComponent,
+        SceneActivationGate, SceneActivationKey, SceneAsset, SceneChunkLifecycleEvent,
+        SceneChunkLifecyclePhase, SceneEntityRef, SceneError, SceneEvent, SceneInstanceId,
+        SceneManager, SceneMember, ScenePlugin, SceneWorkBudget, WorldPartitionBudget,
         load_scene_path, switch_scene_path, switch_scene_path_sync, switch_scene_sync,
     };
 }

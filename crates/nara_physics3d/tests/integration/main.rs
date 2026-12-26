@@ -9,6 +9,8 @@ mod debug_draw;
 mod fixed_physics;
 mod interpolation;
 mod modeling;
+#[cfg(feature = "scene-runtime")]
+mod partition_migration;
 mod physics_areas;
 mod queries;
 #[cfg(feature = "ragdoll")]

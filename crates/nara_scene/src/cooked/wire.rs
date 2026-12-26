@@ -39,7 +39,12 @@ pub(crate) struct Column<'a> {
     data: &'a [u8],
 }
 
-impl Column<'_> {
+impl<'a> Column<'a> {
+    #[cfg(feature = "runtime")]
+    pub(crate) const fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
     pub(crate) fn read_rows(
         &self,
         entity_count: usize,

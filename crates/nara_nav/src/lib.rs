@@ -24,6 +24,8 @@ mod orca;
 mod origin;
 #[cfg(feature = "2d")]
 mod origin2d;
+#[cfg(feature = "scene-runtime")]
+mod partition_bridge;
 #[cfg(feature = "3d")]
 mod query;
 #[cfg(feature = "2d")]
@@ -92,6 +94,16 @@ pub use tiled::{
     TiledNavRaycastHit, TiledNavRaycastOutcome,
 };
 
+#[cfg(all(feature = "2d", feature = "scene-runtime"))]
+pub use partition_bridge::{
+    Nav2dChunkBuilder, Nav2dRegionMapper, PartitionNav2dBridgePlugin, PartitionNav2dBridgeState,
+    PartitionNav2dProvider,
+};
+#[cfg(all(feature = "3d", feature = "scene-runtime"))]
+pub use partition_bridge::{
+    Nav3dTileBuilder, PartitionNav3dBridgePlugin, PartitionNav3dBridgeState, PartitionNav3dProvider,
+};
+
 /// Path queries, steering, and plugins for the selected navigation dimensions.
 pub mod prelude {
     #[cfg(feature = "2d")]
@@ -99,6 +111,14 @@ pub mod prelude {
         FlowField2d, GlobalGridCell, GridCell, GridNav2d, GridNavError, GridPath2d,
         GridPathOptions, NavChunkCoord2d, PartitionedGridNav2d, PartitionedGridNavError,
         PartitionedGridPath2d,
+    };
+    #[cfg(all(feature = "2d", feature = "scene-runtime"))]
+    pub use crate::partition_bridge::{
+        PartitionNav2dBridgePlugin, PartitionNav2dBridgeState, PartitionNav2dProvider,
+    };
+    #[cfg(all(feature = "3d", feature = "scene-runtime"))]
+    pub use crate::partition_bridge::{
+        PartitionNav3dBridgePlugin, PartitionNav3dBridgeState, PartitionNav3dProvider,
     };
     #[cfg(feature = "2d")]
     pub use crate::{

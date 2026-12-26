@@ -19,7 +19,10 @@ impl SceneLoadProgress {
             SceneLoadState::LoadingDependencies { loaded, total } => {
                 Self::LoadingDependencies { loaded, total }
             }
-            SceneLoadState::Ready => Self::Ready,
+            SceneLoadState::Preparing { .. }
+            | SceneLoadState::PendingPublish
+            | SceneLoadState::Ready => Self::Ready,
+            SceneLoadState::Retiring { .. } | SceneLoadState::Unloaded => Self::Stale,
             SceneLoadState::Failed(message) => Self::Failed(message),
         }
     }
@@ -169,12 +172,35 @@ impl SceneManager {
     pub(crate) fn add_partition_scene(
         &mut self,
         preload: ScenePreloadId,
+        region: nara_scene_data::RegionId,
     ) -> Result<SceneInstanceId, SceneError> {
         let (scene_id, mut request) = self.take_preloaded(preload)?;
-        let instance = self.reserve_instance(scene_id);
+        debug_assert_eq!(scene_id, region.scene);
+        let generation = self.next_region_generation(region);
+        let instance = self.reserve_region_instance(scene_id, Some(region), generation);
         request.authored_world_space = true;
+        request.region = Some(region);
+        request.generation = generation;
         self.pending.insert(instance, request);
         Ok(instance)
+    }
+
+    /// Queues an additive region-backed scene instance with an immutable 3D [`RegionId`] and
+    /// monotonic instance generation, participating in off-world budgeted preparation, pre-`Ready`
+    /// ledger restoration, lifecycle events, and [`crate::SceneActivationGate`].
+    pub fn load_region_scene(&mut self, region: nara_scene_data::RegionId) -> SceneInstanceId {
+        let generation = self.next_region_generation(region);
+        let instance = self.reserve_region_instance(region.scene, Some(region), generation);
+        self.pending.insert(
+            instance,
+            PendingScene {
+                authored_world_space: true,
+                region: Some(region),
+                generation,
+                ..PendingScene::default()
+            },
+        );
+        instance
     }
 
     /// Consumes a ready preload and queues a replacement for the main scene. Like

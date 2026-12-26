@@ -9,7 +9,7 @@ use std::{
 
 use nara_asset::{
     AssetError, AssetLease, AssetLoadError, AssetPath, AssetPathError, AssetProductRef,
-    AssetServer, Handle, NpakEntryKind, RuntimeAssetSource,
+    AssetServer, Handle, NpakEntryKind, RuntimeAssetSource, is_runtime_asset_resident,
 };
 use nara_core::{AssetId, EntityUuid};
 use nara_ecs::bevy_ecs::{lifecycle::HookContext, world::DeferredWorld};
@@ -17,17 +17,31 @@ use nara_ecs::{
     ChildOf, Children, Component, Entity, Message, Messages, Mut, Res, ResMut, Resource, World,
     bevy_ecs::entity::EntityHashMap, bevy_ecs::entity::EntityHashSet, bevy_ecs::world::WorldId,
 };
+use nara_scene_data::{AnimationTargetBindings, PersistentPlacementId, RegionId};
 use thiserror::Error;
 
-use nara_scene_data::AnimationTargetBindings;
-
-use crate::cooked::{
-    CookedScene, CookedSceneError, PreparedScene, SkippedComponent, UnknownComponentPolicy,
+use crate::{
+    WorldOriginOffset3d,
+    cooked::{
+        CookedScene, CookedSceneError, IncrementalPrepareStep, IncrementalScenePrepare,
+        PreparedScene, SkippedComponent, UnknownComponentPolicy,
+    },
+    partition::{
+        ChunkCoord2d, ChunkEntityPersistedState, MigratedInboundRecord, PartitionApplyContext,
+        PartitionChunkLedger, PartitionEntityStateAppliers, PersistentPlacement,
+    },
+    spatial::OriginExempt,
 };
 
-use super::{SceneAsset, SceneAssetError, SceneRegistry};
+use super::{
+    SceneActivationGate, SceneActivationKey, SceneAsset, SceneAssetError, SceneChunkLifecycleEvent,
+    SceneChunkLifecyclePhase, ScenePrePublishContext, ScenePrePublishHooks, SceneRegistry,
+    SceneWorkBudget, StepBudgetTracker,
+};
+pub(crate) use crate::SceneInstanceId;
 
 mod dependencies;
+mod migrate;
 mod prefab;
 mod preload;
 mod spawn;
@@ -36,6 +50,7 @@ pub(super) use spawn::{ReloadActivation, ReloadMode, prepare_reload_scene};
 mod transition;
 
 use dependencies::{SceneDependencies, SceneLease};
+pub use migrate::{MigrationReceipt, MigrationTarget};
 use nara_asset::AssetPrefetches as Prefetches;
 pub use prefab::{
     PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
@@ -97,27 +112,6 @@ pub fn switch_scene_path(world: &mut World, path: &str) -> Result<SceneInstanceI
 pub fn load_scene_path(world: &mut World, path: &str) -> Result<SceneInstanceId, SceneError> {
     let id = resolve_mounted_scene_path(world, path)?;
     Ok(world.resource_mut::<SceneManager>().load_scene(id))
-}
-
-/// An instance identifier scoped to the current world. Persist only the authored UUIDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(
-    any(feature = "serde", feature = "postcard"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
-pub struct SceneInstanceId(u64);
-
-impl SceneInstanceId {
-    #[must_use]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-
-    /// Constructs a candidate instance ID to resolve in the receiving world.
-    #[must_use]
-    pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
-    }
 }
 
 /// A live entity address valid only in the originating world or bridge session.
@@ -183,8 +177,29 @@ struct SceneEntityIdentity(LiveEntityAddress);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SceneLoadState {
     LoadingScene,
-    LoadingDependencies { loaded: usize, total: usize },
+    LoadingDependencies {
+        loaded: usize,
+        total: usize,
+    },
+    /// Incrementally decoding columns and filtering suppressed rows off-world inside owned
+    /// `PreparedScene<'static>` without spawning any ECS entities.
+    Preparing {
+        decoded_columns: usize,
+        total_columns: usize,
+        decoded_rows: usize,
+        total_rows: usize,
+    },
+    /// Off-world preparation and validation finished; waiting for [`SceneActivationGate`]
+    /// acknowledgements before atomic publish.
+    PendingPublish,
     Ready,
+    /// Detached from active partition indexes; awaiting retirement gate ack and bounded despawn.
+    Retiring {
+        remaining: usize,
+        total: usize,
+    },
+    /// All entities finished despawning and leases have been released.
+    Unloaded,
     Failed(String),
 }
 
@@ -199,13 +214,44 @@ impl SceneLoadState {
         matches!(self, Self::Failed(_))
     }
 
+    #[must_use]
+    pub const fn is_preparing(&self) -> bool {
+        matches!(self, Self::Preparing { .. })
+    }
+
+    #[must_use]
+    pub const fn is_pending_publish(&self) -> bool {
+        matches!(self, Self::PendingPublish)
+    }
+
+    #[must_use]
+    pub const fn is_retiring(&self) -> bool {
+        matches!(self, Self::Retiring { .. })
+    }
+
+    #[must_use]
+    pub const fn is_unloaded(&self) -> bool {
+        matches!(self, Self::Unloaded)
+    }
+
     /// Fraction of the scene and its required dependencies that have loaded.
     #[must_use]
     pub fn fraction(&self) -> f32 {
         match *self {
-            Self::LoadingScene | Self::Failed(_) => 0.0,
+            Self::LoadingScene | Self::Retiring { .. } | Self::Unloaded | Self::Failed(_) => 0.0,
             Self::LoadingDependencies { loaded, total } => dependency_fraction(loaded, total),
-            Self::Ready => 1.0,
+            Self::Preparing {
+                decoded_rows,
+                total_rows,
+                ..
+            } => {
+                if total_rows == 0 {
+                    1.0
+                } else {
+                    (decoded_rows.min(total_rows) as f64 / total_rows as f64) as f32
+                }
+            }
+            Self::PendingPublish | Self::Ready => 1.0,
         }
     }
 }
@@ -367,15 +413,59 @@ pub enum SceneError {
     PreloadFailed { scene_id: AssetId, message: String },
     #[error("a scene transition is already in progress")]
     TransitionInProgress,
+    #[error("migration target scene instance {instance:?} is not Ready or is retiring")]
+    InvalidMigrationTarget { instance: SceneInstanceId },
+    #[error("migration source entity {entity:?} does not exist or is retiring")]
+    MigrationSourceMissing { entity: Entity },
+    #[error("migrating entity UUID {uuid} conflicts with an existing entity in {target:?}")]
+    MigrationUuidConflict {
+        uuid: EntityUuid,
+        target: SceneInstanceId,
+    },
+    #[error("failed to preserve transform/origin domain during migration: {0}")]
+    Reparent(#[from] crate::ReparentError),
 }
 
 type SceneValidator = Box<dyn FnOnce(&PreparedScene<'_>) -> Result<(), String> + Send + Sync>;
 
+struct PreparedInboundSpawn {
+    record: MigratedInboundRecord,
+    prepared: PreparedScene<'static>,
+}
+
+enum PendingPrepare {
+    Decoding {
+        decoder: IncrementalScenePrepare,
+        suppressed_despawned: usize,
+        suppressed_migrated: usize,
+    },
+    LoadingInboundTemplates {
+        prepared: PreparedScene<'static>,
+        suppressed_despawned: usize,
+        suppressed_migrated: usize,
+        inbound: Vec<MigratedInboundRecord>,
+        template_handles: BTreeMap<AssetId, Handle<SceneAsset>>,
+        template_pins: BTreeMap<AssetId, AssetLease>,
+        template_deps: BTreeMap<AssetId, SceneDependencies>,
+    },
+    ReadyToPublish {
+        prepared: PreparedScene<'static>,
+        suppressed_despawned: usize,
+        suppressed_migrated: usize,
+        inbound_spawns: Vec<PreparedInboundSpawn>,
+        inbound_leases: Vec<AssetLease>,
+    },
+}
+
 #[derive(Default)]
 struct PendingScene {
     authored_world_space: bool,
+    region: Option<RegionId>,
+    generation: u64,
+    pre_publish_emitted: bool,
     scene: Option<Handle<SceneAsset>>,
     prepared: Option<(SceneAsset, SceneDependencies)>,
+    prepare: Option<PendingPrepare>,
     root_pin: Option<AssetLease>,
     prefetches: Prefetches,
     preload_source: Option<RuntimeAssetSource>,
@@ -386,12 +476,16 @@ struct PendingScene {
 
 struct Instance {
     scene_id: AssetId,
+    region: Option<RegionId>,
+    generation: u64,
+    staged_in_world: bool,
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     reload: Option<ReloadScene>,
     state: SceneLoadState,
     entities: BTreeMap<EntityUuid, Entity>,
     prefab_targets: Option<(Arc<AnimationTargetBindings>, EntityHashMap<EntityUuid>)>,
     lease: Option<SceneLease>,
+    migrated_leases: Vec<AssetLease>,
     failed_inputs: Option<SceneRetryStamp>,
 }
 
@@ -405,15 +499,24 @@ pub(super) struct ReloadScene {
 }
 
 impl Instance {
+    #[cfg(test)]
     fn loading(scene_id: AssetId) -> Self {
+        Self::loading_region(scene_id, None, 0)
+    }
+
+    fn loading_region(scene_id: AssetId, region: Option<RegionId>, generation: u64) -> Self {
         Self {
             scene_id,
+            region,
+            generation,
+            staged_in_world: false,
             #[cfg(all(feature = "hot-reload", any(unix, windows)))]
             reload: None,
             state: SceneLoadState::LoadingScene,
             entities: BTreeMap::new(),
             prefab_targets: None,
             lease: None,
+            migrated_leases: Vec::new(),
             failed_inputs: None,
         }
     }
@@ -421,8 +524,37 @@ impl Instance {
 
 struct RetirementJob {
     entry: Instance,
+    state: SceneLoadState,
     // Rollbacks were never published and must not emit Unloaded.
     notify_unloaded: bool,
+    retire_event_emitted: bool,
+    awaiting_retire_ack: bool,
+    budget_or_gate_paused: bool,
+    queue: Vec<Entity>,
+    total_entities: usize,
+    transferred_slots: EntityHashSet,
+    owned_set: BTreeSet<Entity>,
+}
+
+impl RetirementJob {
+    fn new(entry: Instance, notify_unloaded: bool) -> Self {
+        let total = entry.entities.len();
+        Self {
+            entry,
+            state: SceneLoadState::Retiring {
+                remaining: total,
+                total,
+            },
+            notify_unloaded,
+            retire_event_emitted: false,
+            awaiting_retire_ack: false,
+            budget_or_gate_paused: false,
+            queue: Vec::new(),
+            total_entities: total,
+            transferred_slots: EntityHashSet::default(),
+            owned_set: BTreeSet::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -464,6 +596,8 @@ pub struct SceneManager {
     unload: BTreeSet<SceneInstanceId>,
     retiring: Retirement,
     unfinished_retirements: BTreeMap<SceneInstanceId, RetirementJob>,
+    region_generations: BTreeMap<RegionId, u64>,
+    persistent_world: BTreeMap<PersistentPlacementId, migrate::PersistentWorldEntry>,
     main: Option<SceneInstanceId>,
     switching: Option<SceneInstanceId>,
 }
@@ -570,10 +704,54 @@ impl SceneManager {
         self.next
     }
 
+    fn next_region_generation(&mut self, region: RegionId) -> u64 {
+        let entry = self.region_generations.entry(region).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
     fn reserve_instance(&mut self, scene_id: AssetId) -> SceneInstanceId {
+        self.reserve_region_instance(scene_id, None, 0)
+    }
+
+    fn reserve_region_instance(
+        &mut self,
+        scene_id: AssetId,
+        region: Option<RegionId>,
+        generation: u64,
+    ) -> SceneInstanceId {
         let instance = SceneInstanceId(self.next_id());
-        self.instances.insert(instance, Instance::loading(scene_id));
+        self.instances.insert(
+            instance,
+            Instance::loading_region(scene_id, region, generation),
+        );
         instance
+    }
+
+    /// Returns the immutable 3D [`RegionId`] captured for a partition-backed instance.
+    #[must_use]
+    pub fn region(&self, instance: SceneInstanceId) -> Option<RegionId> {
+        self.instances
+            .get(&instance)
+            .and_then(|entry| entry.region)
+            .or_else(|| {
+                self.unfinished_retirements
+                    .get(&instance)
+                    .and_then(|job| job.entry.region)
+            })
+    }
+
+    /// Returns the monotonic generation captured for a partition-backed instance.
+    #[must_use]
+    pub fn generation(&self, instance: SceneInstanceId) -> Option<u64> {
+        self.instances
+            .get(&instance)
+            .map(|entry| entry.generation)
+            .or_else(|| {
+                self.unfinished_retirements
+                    .get(&instance)
+                    .map(|job| job.entry.generation)
+            })
     }
 
     fn set_prefab_targets(
@@ -690,7 +868,30 @@ impl SceneManager {
 
     #[must_use]
     pub fn state(&self, instance: SceneInstanceId) -> Option<&SceneLoadState> {
-        self.instances.get(&instance).map(|entry| &entry.state)
+        self.instances
+            .get(&instance)
+            .map(|entry| &entry.state)
+            .or_else(|| {
+                self.unfinished_retirements
+                    .get(&instance)
+                    .filter(|job| job.notify_unloaded && job.budget_or_gate_paused)
+                    .map(|job| &job.state)
+            })
+    }
+
+    /// Returns the live load state, or [`SceneLoadState::Unloaded`] after retirement finishes.
+    #[must_use]
+    pub fn lifecycle_state(&self, instance: SceneInstanceId) -> SceneLoadState {
+        self.instances
+            .get(&instance)
+            .map(|entry| entry.state.clone())
+            .or_else(|| {
+                self.unfinished_retirements
+                    .get(&instance)
+                    .filter(|job| job.notify_unloaded)
+                    .map(|job| job.state.clone())
+            })
+            .unwrap_or(SceneLoadState::Unloaded)
     }
 
     pub(crate) fn take_failed_activation_inputs(
@@ -701,7 +902,7 @@ impl SceneManager {
         self.instances.get_mut(&instance)?.failed_inputs.take()
     }
 
-    /// Whether all currently requested scene instances have finished activation.
+    /// Whether all currently requested scene instances have finished activation and retirement.
     pub fn content_ready(world: &World) -> bool {
         world.get_resource::<Self>().is_none_or(|manager| {
             manager.pending.is_empty()
@@ -709,6 +910,10 @@ impl SceneManager {
                     .instances
                     .values()
                     .all(|instance| instance.state.is_ready())
+                && manager
+                    .unfinished_retirements
+                    .values()
+                    .all(|job| !job.notify_unloaded)
         })
     }
 
@@ -892,21 +1097,32 @@ pub(super) fn refresh_scene_leases(server: Res<AssetServer>, mut manager: ResMut
 
 pub(super) fn update_scenes(world: &mut World) {
     transition::start_or_cancel(world);
-    let mut manager = world.resource_mut::<SceneManager>();
-    let retiring = std::mem::take(&mut manager.unload);
-    let retries: Vec<_> = manager.unfinished_retirements.keys().copied().collect();
+    let mut budget = StepBudgetTracker::from_budget(
+        world
+            .get_resource::<SceneWorkBudget>()
+            .copied()
+            .unwrap_or_default(),
+    );
+
+    let (retiring, retries) = {
+        let mut manager = world.resource_mut::<SceneManager>();
+        let retiring = std::mem::take(&mut manager.unload);
+        let retries: Vec<_> = manager.unfinished_retirements.keys().copied().collect();
+        (retiring, retries)
+    };
     for instance in retries {
         let job = world
             .resource_mut::<SceneManager>()
             .unfinished_retirements
             .remove(&instance);
         if let Some(job) = job {
-            retire(world, instance, Some(job));
+            retire_with_budget(world, instance, Some(job), &mut budget, true);
         }
     }
     for instance in retiring {
-        unload(world, instance);
+        retire_with_budget(world, instance, None, &mut budget, true);
     }
+
     if !world.resource::<SceneManager>().preloads.is_empty() {
         world.resource_scope(|world, mut manager: Mut<SceneManager>| {
             let source_generation = world.resource::<AssetServer>().runtime_source_generation();
@@ -915,50 +1131,502 @@ pub(super) fn update_scenes(world: &mut World) {
             }
         });
     }
+
     let pending = std::mem::take(&mut world.resource_mut::<SceneManager>().pending);
     for (instance, mut request) in pending {
         let manager = world.resource::<SceneManager>();
         // Hooks run while earlier requests are committed and can cancel a request in this batch.
         if manager.unload.contains(&instance) {
+            cancel_unpublished_request(world, instance, &mut request);
             continue;
         }
         let Some(entry) = manager.instances.get(&instance) else {
+            cancel_unpublished_request(world, instance, &mut request);
             continue;
         };
         let scene_id = entry.scene_id;
-        let progress = if request.preload.is_some() {
-            request
-                .ready_preload(world, scene_id)
-                .map(|asset| Progress::Ready(asset.clone()))
+        let kind = if manager.switching == Some(instance) {
+            ActivationKind::Replace { sync_epoch: None }
         } else {
-            request.advance(world, scene_id)
+            ActivationKind::Additive
         };
-        match progress {
-            Ok(Progress::Loading(state)) => {
-                let mut manager = world.resource_mut::<SceneManager>();
-                if let Some(entry) = manager.instances.get_mut(&instance) {
-                    entry.state = state;
-                    manager.pending.insert(instance, request);
+
+        // 1. Advance asset & dependency loading if off-world preparation hasn't started yet.
+        if request.prepare.is_none() {
+            let progress = if request.preload.is_some() {
+                request
+                    .ready_preload(world, scene_id)
+                    .map(|asset| Progress::Ready(asset.clone()))
+            } else {
+                request.advance(world, scene_id)
+            };
+            match progress {
+                Ok(Progress::Loading(state)) => {
+                    let mut manager = world.resource_mut::<SceneManager>();
+                    if let Some(entry) = manager.instances.get_mut(&instance) {
+                        entry.state = state;
+                        manager.pending.insert(instance, request);
+                    }
+                    continue;
                 }
-            }
-            Ok(Progress::Ready(asset)) => {
-                let manager = world.resource::<SceneManager>();
-                let kind = if manager.switching == Some(instance) {
-                    ActivationKind::Replace { sync_epoch: None }
-                } else {
-                    ActivationKind::Additive
-                };
-                if let Err(error) =
-                    instantiate_pending(world, Some(instance), scene_id, &asset, &mut request, kind)
-                {
+                Ok(Progress::Ready(asset)) => {
+                    match begin_offworld_prepare(world, scene_id, &asset, &request) {
+                        Ok(prepare) => {
+                            request.prepare = Some(prepare);
+                        }
+                        Err(error) => {
+                            fail(world, instance, scene_id, &request, &error);
+                            continue;
+                        }
+                    }
+                }
+                Err(error) => {
                     fail(world, instance, scene_id, &request, &error);
+                    continue;
                 }
             }
+        }
+
+        // 2. Advance off-world Preparing / LoadingInboundTemplates / PendingPublish within the
+        //    shared global SceneWorkBudget.
+        match advance_offworld_prepare(world, instance, scene_id, &mut request, kind, &mut budget) {
+            Ok(PrepareAdvance::KeepPending(state)) => {
+                let cancelled = {
+                    let mut manager = world.resource_mut::<SceneManager>();
+                    if manager.unload.contains(&instance) {
+                        Some(request)
+                    } else {
+                        if let Some(entry) = manager.instances.get_mut(&instance) {
+                            entry.state = state;
+                            manager.pending.insert(instance, request);
+                        }
+                        None
+                    }
+                };
+                if let Some(mut request) = cancelled {
+                    cancel_unpublished_request(world, instance, &mut request);
+                }
+            }
+            Ok(PrepareAdvance::Published) => {}
             Err(error) => fail(world, instance, scene_id, &request, &error),
         }
     }
     prefab::advance_requests(world);
     transition::advance(world);
+}
+
+enum PrepareAdvance {
+    KeepPending(SceneLoadState),
+    Published,
+}
+
+fn cancel_unpublished_request(
+    world: &mut World,
+    instance: SceneInstanceId,
+    request: &mut PendingScene,
+) {
+    if let Some(region) = request.region {
+        let key = SceneActivationKey::new(region, instance, request.generation);
+        if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
+            gate.cancel_publish(key);
+        }
+        if request.pre_publish_emitted {
+            emit_lifecycle(
+                world,
+                SceneChunkLifecycleEvent {
+                    region,
+                    instance,
+                    generation: request.generation,
+                    phase: SceneChunkLifecyclePhase::Cancelled,
+                },
+            );
+        }
+    }
+    let mut manager = world.resource_mut::<SceneManager>();
+    manager.unload.remove(&instance);
+    manager.pending.remove(&instance);
+    if manager.switching == Some(instance) {
+        manager.switching = None;
+    }
+    manager.instances.remove(&instance);
+}
+
+fn begin_offworld_prepare(
+    world: &World,
+    scene_id: AssetId,
+    asset: &SceneAsset,
+    request: &PendingScene,
+) -> Result<PendingPrepare, SceneError> {
+    let native = world.resource::<SceneRegistry>().native_registry()?;
+    let (suppressed, suppressed_despawned, suppressed_migrated) = request
+        .region
+        .and_then(|region| {
+            world
+                .get_resource::<PartitionChunkLedger>()
+                .map(|ledger| ledger.suppressed_authored_for_region(region))
+        })
+        .unwrap_or_default();
+    let decoder = IncrementalScenePrepare::new(
+        asset.bytes_arc(),
+        &native,
+        request.options.unknown_components,
+        &suppressed,
+    )?;
+    let _ = scene_id;
+    Ok(PendingPrepare::Decoding {
+        decoder,
+        suppressed_despawned,
+        suppressed_migrated,
+    })
+}
+
+fn advance_offworld_prepare(
+    world: &mut World,
+    instance: SceneInstanceId,
+    scene_id: AssetId,
+    request: &mut PendingScene,
+    kind: ActivationKind,
+    budget: &mut StepBudgetTracker,
+) -> Result<PrepareAdvance, SceneError> {
+    let asset = request
+        .prepared
+        .as_ref()
+        .map(|(asset, _)| asset.clone())
+        .ok_or(SceneError::ActivationCancelled { scene_id })?;
+
+    // Phase A: Off-world incremental column/row decode.
+    if let Some(PendingPrepare::Decoding {
+        decoder,
+        suppressed_despawned,
+        suppressed_migrated,
+    }) = request.prepare.as_mut()
+    {
+        if !budget.has_decode_budget() {
+            let (decoded_columns, total_columns, decoded_rows, total_rows) = decoder.progress();
+            return Ok(PrepareAdvance::KeepPending(SceneLoadState::Preparing {
+                decoded_columns,
+                total_columns,
+                decoded_rows,
+                total_rows,
+            }));
+        }
+        let max_cols = budget.columns_remaining();
+        let max_rows = budget.rows_remaining();
+        let step_result = decoder.step(max_cols, max_rows, &mut || budget.time_exceeded())?;
+        match step_result {
+            IncrementalPrepareStep::InProgress {
+                decoded_columns,
+                total_columns,
+                decoded_rows,
+                total_rows,
+                columns_done,
+                rows_done,
+            } => {
+                budget.consume_decode(columns_done, rows_done);
+                return Ok(PrepareAdvance::KeepPending(SceneLoadState::Preparing {
+                    decoded_columns,
+                    total_columns,
+                    decoded_rows,
+                    total_rows,
+                }));
+            }
+            IncrementalPrepareStep::Complete {
+                mut prepared,
+                columns_done,
+                rows_done,
+            } => {
+                budget.consume_decode(columns_done, rows_done);
+                let suppressed_despawned = *suppressed_despawned;
+                let suppressed_migrated = *suppressed_migrated;
+                spawn::offset_roots(&mut prepared, request.options.transform)?;
+                world
+                    .resource::<SceneRegistry>()
+                    .validate_prepared_references(
+                        scene_id,
+                        world.get_resource::<RuntimeAssetSource>(),
+                        request.preload_source.as_ref(),
+                        &prepared,
+                    )?;
+                spawn::validate_activation_parent(
+                    world,
+                    scene_id,
+                    request.options.parent,
+                    kind.replaces_main(),
+                )?;
+                prepared.validate_origin_domains(world, request.options.parent, None)?;
+                let (_, dependencies) = request
+                    .prepared
+                    .as_ref()
+                    .ok_or(SceneError::ActivationCancelled { scene_id })?;
+                spawn::validate_activation(
+                    world,
+                    scene_id,
+                    &prepared,
+                    request.options.parent,
+                    kind.replaces_main(),
+                    dependencies,
+                )?;
+                if let Some(validate) = request.validate.take() {
+                    validate(&prepared)
+                        .map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
+                }
+                let inbound = request
+                    .region
+                    .and_then(|region| {
+                        world
+                            .get_resource::<PartitionChunkLedger>()
+                            .map(|ledger| ledger.pending_inbound_for_region(region))
+                    })
+                    .unwrap_or_default();
+                if inbound.is_empty() {
+                    request.prepare = Some(PendingPrepare::ReadyToPublish {
+                        prepared,
+                        suppressed_despawned,
+                        suppressed_migrated,
+                        inbound_spawns: Vec::new(),
+                        inbound_leases: Vec::new(),
+                    });
+                } else {
+                    request.prepare = Some(PendingPrepare::LoadingInboundTemplates {
+                        prepared,
+                        suppressed_despawned,
+                        suppressed_migrated,
+                        inbound,
+                        template_handles: BTreeMap::new(),
+                        template_pins: BTreeMap::new(),
+                        template_deps: BTreeMap::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Phase B: Ensure template scenes & dependencies for inbound MigratedInboundRecords are loaded
+    // (enables B-first reload after save-while-both-unloaded!).
+    if matches!(
+        request.prepare,
+        Some(PendingPrepare::LoadingInboundTemplates { .. })
+    ) {
+        let ready = advance_inbound_templates(
+            world,
+            scene_id,
+            &asset,
+            request.options,
+            &mut request.prepare,
+        )?;
+        if !ready {
+            return Ok(PrepareAdvance::KeepPending(SceneLoadState::Preparing {
+                decoded_columns: 0,
+                total_columns: 0,
+                decoded_rows: 0,
+                total_rows: 0,
+            }));
+        }
+    }
+
+    // Phase C: PrePublish lifecycle event & SceneActivationGate barrier.
+    if matches!(request.prepare, Some(PendingPrepare::ReadyToPublish { .. })) {
+        if let Some(region) = request.region {
+            let key = SceneActivationKey::new(region, instance, request.generation);
+            if !request.pre_publish_emitted {
+                request.pre_publish_emitted = true;
+                emit_lifecycle(
+                    world,
+                    SceneChunkLifecycleEvent {
+                        region,
+                        instance,
+                        generation: request.generation,
+                        phase: SceneChunkLifecyclePhase::PrePublish,
+                    },
+                );
+                let gated = world
+                    .get_resource_mut::<SceneActivationGate>()
+                    .is_some_and(|mut gate| gate.prepare_publish(key));
+                if gated {
+                    return Ok(PrepareAdvance::KeepPending(SceneLoadState::PendingPublish));
+                }
+            } else if let Some(gate) = world.get_resource::<SceneActivationGate>() {
+                if gate.is_aborted(key) {
+                    world
+                        .resource_mut::<SceneActivationGate>()
+                        .cancel_publish(key);
+                    return Err(SceneError::ActivationCancelled { scene_id });
+                }
+                if !gate.is_publish_acked(key) {
+                    return Ok(PrepareAdvance::KeepPending(SceneLoadState::PendingPublish));
+                }
+                world
+                    .resource_mut::<SceneActivationGate>()
+                    .commit_publish(key);
+            }
+        }
+
+        let Some(PendingPrepare::ReadyToPublish {
+            prepared,
+            suppressed_despawned,
+            suppressed_migrated,
+            inbound_spawns,
+            inbound_leases,
+        }) = request.prepare.take()
+        else {
+            unreachable!()
+        };
+        let (_, dependencies) = request
+            .prepared
+            .as_mut()
+            .ok_or(SceneError::ActivationCancelled { scene_id })?;
+        commit_scene(
+            world,
+            Activation {
+                instance,
+                scene_id,
+                region: request.region,
+                generation: request.generation,
+                #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+                reload: Some(ReloadScene {
+                    scene_id,
+                    asset,
+                    options: request.options,
+                    include_published_root: true,
+                }),
+                #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+                reload_batch: None,
+                parent: request.options.parent,
+                kind,
+                preload: request.preload.as_ref(),
+                retain_on_failure: true,
+                suppressed_despawned,
+                suppressed_migrated,
+                inbound_spawns,
+                inbound_leases,
+                apply_live_origin: true,
+                authored_world_space: request.authored_world_space,
+            },
+            prepared,
+            dependencies,
+        )?;
+        return Ok(PrepareAdvance::Published);
+    }
+
+    Ok(PrepareAdvance::KeepPending(SceneLoadState::PendingPublish))
+}
+
+fn advance_inbound_templates(
+    world: &mut World,
+    scene_id: AssetId,
+    self_asset: &SceneAsset,
+    options: SceneInstantiateOptions,
+    prepare_slot: &mut Option<PendingPrepare>,
+) -> Result<bool, SceneError> {
+    let Some(PendingPrepare::LoadingInboundTemplates {
+        inbound,
+        template_handles,
+        template_pins,
+        template_deps,
+        ..
+    }) = prepare_slot.as_mut()
+    else {
+        return Ok(true);
+    };
+
+    let template_scenes: BTreeSet<AssetId> = inbound.iter().map(|r| r.template_scene).collect();
+    let mut all_ready = true;
+    for &template_id in &template_scenes {
+        if template_id == scene_id {
+            continue;
+        }
+        let root = AssetProductRef::primary(template_id);
+        template_pins
+            .entry(template_id)
+            .or_insert_with(|| world.resource::<AssetServer>().acquire_lease(root));
+        let handle = match template_handles.get(&template_id).copied() {
+            Some(handle) => handle,
+            None => {
+                let handle = world
+                    .resource_mut::<AssetServer>()
+                    .load_id::<SceneAsset>(template_id)?;
+                template_handles.insert(template_id, handle);
+                handle
+            }
+        };
+        if !is_runtime_asset_resident(world, handle.id()) {
+            all_ready = false;
+            continue;
+        }
+        let template_asset = preload::resident_scene(world, template_id, handle)?;
+        if let std::collections::btree_map::Entry::Vacant(slot) = template_deps.entry(template_id) {
+            let pin = template_pins
+                .remove(&template_id)
+                .unwrap_or_else(|| world.resource::<AssetServer>().acquire_lease(root));
+            let deps = SceneDependencies::new(
+                world,
+                root,
+                template_asset.asset_dependencies(),
+                true,
+                options.skip_unregistered_dependencies,
+                pin,
+                crate::runtime::dependency_validation::optional_scene_products(
+                    world,
+                    &template_asset,
+                )?,
+            )?;
+            slot.insert(deps);
+        }
+        let deps = template_deps.get_mut(&template_id).expect("template deps");
+        let (loaded, total) = deps.advance(world, None)?;
+        if loaded < total {
+            all_ready = false;
+        }
+    }
+
+    if !all_ready {
+        return Ok(false);
+    }
+
+    let native = world.resource::<SceneRegistry>().native_registry()?;
+    let mut inbound_spawns = Vec::with_capacity(inbound.len());
+    for record in inbound.iter() {
+        let template_asset = if record.template_scene == scene_id {
+            self_asset.clone()
+        } else {
+            let handle = template_handles[&record.template_scene];
+            preload::resident_scene(world, record.template_scene, handle)?
+        };
+        let cooked = CookedScene::parse(template_asset.bytes())?;
+        if let Some(prepared_subtree) =
+            cooked.prepare_subtree(&native, record.template_entity, options.unknown_components)?
+        {
+            inbound_spawns.push(PreparedInboundSpawn {
+                record: record.clone(),
+                prepared: prepared_subtree,
+            });
+        }
+    }
+    let mut inbound_leases = Vec::new();
+    for (_, mut deps) in std::mem::take(template_deps) {
+        inbound_leases.push(deps.take_lease(world).lease);
+    }
+    for (_, pin) in std::mem::take(template_pins) {
+        inbound_leases.push(pin);
+    }
+
+    let Some(PendingPrepare::LoadingInboundTemplates {
+        prepared,
+        suppressed_despawned,
+        suppressed_migrated,
+        ..
+    }) = prepare_slot.take()
+    else {
+        unreachable!()
+    };
+    *prepare_slot = Some(PendingPrepare::ReadyToPublish {
+        prepared,
+        suppressed_despawned,
+        suppressed_migrated,
+        inbound_spawns,
+        inbound_leases,
+    });
+    Ok(true)
 }
 
 fn instantiate_pending(
@@ -1016,6 +1684,8 @@ fn instantiate_pending(
         Activation {
             instance,
             scene_id,
+            region: request.region,
+            generation: request.generation,
             #[cfg(all(feature = "hot-reload", any(unix, windows)))]
             reload: Some(ReloadScene {
                 scene_id,
@@ -1029,6 +1699,12 @@ fn instantiate_pending(
             kind,
             preload: request.preload.as_ref(),
             retain_on_failure,
+            suppressed_despawned: 0,
+            suppressed_migrated: 0,
+            inbound_spawns: Vec::new(),
+            inbound_leases: Vec::new(),
+            apply_live_origin: false,
+            authored_world_space: request.authored_world_space,
         },
         prepared,
         dependencies,
@@ -1089,6 +1765,8 @@ impl ActivationKind {
 struct Activation<'a> {
     instance: SceneInstanceId,
     scene_id: AssetId,
+    region: Option<RegionId>,
+    generation: u64,
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     reload: Option<ReloadScene>,
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
@@ -1097,6 +1775,12 @@ struct Activation<'a> {
     kind: ActivationKind,
     preload: Option<&'a PreloadStamp>,
     retain_on_failure: bool,
+    suppressed_despawned: usize,
+    suppressed_migrated: usize,
+    inbound_spawns: Vec<PreparedInboundSpawn>,
+    inbound_leases: Vec<AssetLease>,
+    apply_live_origin: bool,
+    authored_world_space: bool,
 }
 
 fn commit_scene(
@@ -1125,7 +1809,7 @@ fn membership(instance: SceneInstanceId, entity: EntityUuid) -> (SceneMember, Sc
 fn commit_instance(
     world: &mut World,
     activation: Activation<'_>,
-    prepared: PreparedScene<'_>,
+    mut prepared: PreparedScene<'_>,
     dependencies: &mut SceneDependencies,
     initialize: impl FnOnce(&mut World, &[Entity]),
     validate: impl FnOnce(&World, &BTreeMap<EntityUuid, Entity>) -> Result<(), SceneError>,
@@ -1133,6 +1817,8 @@ fn commit_instance(
     let Activation {
         instance,
         scene_id,
+        region,
+        generation,
         #[cfg(all(feature = "hot-reload", any(unix, windows)))]
         reload,
         #[cfg(all(feature = "hot-reload", any(unix, windows)))]
@@ -1141,6 +1827,12 @@ fn commit_instance(
         kind,
         preload,
         retain_on_failure,
+        mut suppressed_despawned,
+        mut suppressed_migrated,
+        mut inbound_spawns,
+        inbound_leases,
+        apply_live_origin,
+        authored_world_space,
     } = activation;
     let replace = kind.replaces_main();
     let cancelled = || SceneError::ActivationCancelled { scene_id };
@@ -1158,6 +1850,45 @@ fn commit_instance(
         manager.switching = None;
     }
 
+    // Re-filter against latest ledger right before atomic publish so mid-prepare despawns or
+    // migrations never spawn even for a single tick.
+    if let Some(region) = region
+        && let Some(ledger) = world.get_resource::<PartitionChunkLedger>()
+    {
+        let (latest_suppressed, latest_despawned, latest_migrated) =
+            ledger.suppressed_authored_for_region(region);
+        let newly_removed = prepared.filter_suppressed_rows(&latest_suppressed);
+        if newly_removed > 0 {
+            suppressed_despawned = latest_despawned;
+            suppressed_migrated = latest_migrated;
+        }
+        inbound_spawns.retain(|inbound| {
+            ledger.active_placement(inbound.record.placement).is_none()
+                && ledger
+                    .inbound_record(region, inbound.record.placement)
+                    .is_some()
+        });
+    }
+
+    // Re-apply the live WorldOriginOffset3d atomically at publish time so any OriginRebase
+    // occurring mid-prepare or while waiting on SceneActivationGate remains 100% coherent.
+    if apply_live_origin {
+        kind.prepare_origin(world, &mut prepared, parent, authored_world_space)?;
+    }
+
+    let expected_ledger_revision = region.and_then(|_| {
+        world
+            .get_resource::<PartitionChunkLedger>()
+            .map(PartitionChunkLedger::revision)
+    });
+    let mutated_authored = region
+        .and_then(|r| {
+            world
+                .get_resource::<PartitionChunkLedger>()
+                .map(|ledger| ledger.mutated_authored_for_region(r))
+        })
+        .unwrap_or_default();
+
     let source_generation = world.resource::<AssetServer>().runtime_source_generation();
     let lease = dependencies.take_lease(world);
     let parents: Vec<_> = prepared
@@ -1165,17 +1896,167 @@ fn commit_instance(
         .map(|row| (row.id(), row.parent()))
         .collect();
     let required_components = prepared.expected_components();
-    let entities =
+    let mut entities =
         prepared.spawn_with(world, parent, |uuid| membership(instance, uuid), initialize);
-    world
-        .resource_mut::<SceneManager>()
-        .stage(instance, entities);
+    let authored_live: Vec<(EntityUuid, Entity)> = entities
+        .iter()
+        .map(|(&uuid, &entity)| (uuid, entity))
+        .collect();
+    if let Some(region) = region {
+        for &(uuid, live) in &authored_live {
+            if let Ok(mut entity_mut) = world.get_entity_mut(live) {
+                entity_mut.insert(PersistentPlacement(PersistentPlacementId::new(
+                    region, uuid,
+                )));
+            }
+        }
+    }
+
+    // Spawn durable inbound migrated entities (and their authored subtrees) positioned against
+    // the exact live WorldOriginOffset3d strictly before Ready!
+    let live_origin = world
+        .get_resource::<WorldOriginOffset3d>()
+        .copied()
+        .unwrap_or_default();
+    let mut inbound_live: Vec<(
+        PersistentPlacementId,
+        Entity,
+        Option<crate::partition::PersistedEntityState>,
+    )> = Vec::with_capacity(inbound_spawns.len());
+    for mut inbound in inbound_spawns {
+        let root_uuid = inbound.record.template_entity;
+        let Some(root_slot) = inbound
+            .prepared
+            .rows()
+            .position(|row| row.id() == root_uuid)
+        else {
+            continue;
+        };
+        let exempt = inbound
+            .prepared
+            .row(root_uuid)
+            .and_then(|row| row.get::<OriginExempt>())
+            .is_some();
+        let local_transform = inbound.record.local_transform(live_origin, exempt);
+        inbound
+            .prepared
+            .set_transform_rows(vec![(root_slot, local_transform)]);
+        let spawned_inbound = inbound.prepared.spawn_with(
+            world,
+            parent,
+            |uuid| membership(instance, uuid),
+            |_, _| {},
+        );
+        let root_entity = spawned_inbound[&root_uuid];
+        if let Ok(mut root_mut) = world.get_entity_mut(root_entity) {
+            root_mut.insert(PersistentPlacement(inbound.record.placement));
+        }
+        for (uuid, entity) in spawned_inbound {
+            entities.insert(uuid, entity);
+        }
+        inbound_live.push((
+            inbound.record.placement,
+            root_entity,
+            inbound.record.persisted_state,
+        ));
+    }
+
+    {
+        let mut manager = world.resource_mut::<SceneManager>();
+        if let Some(entry) = manager.instances.get_mut(&instance) {
+            entry.staged_in_world = true;
+        }
+        manager.stage(instance, entities);
+    }
+    world.flush();
+
+    // Run pre-Ready persisted state attachment, typed appliers, and pre-publish hooks strictly
+    // BEFORE emitting Ready or updating visit_count / live_entities!
+    let mut restored_mutated = 0usize;
+    let pre_publish_result: Result<(), SceneError> = (|| {
+        if let Some(region) = region {
+            for &(uuid, live_entity) in &authored_live {
+                if let Some(persisted) = mutated_authored.get(&uuid) {
+                    if let Ok(mut target) = world.get_entity_mut(live_entity) {
+                        target.insert(ChunkEntityPersistedState {
+                            chunk: ChunkCoord2d::from_grid_coord(region.coord()),
+                            region,
+                            entity: uuid,
+                            revision: persisted.revision,
+                            state: persisted.state.clone(),
+                        });
+                    }
+                    let ctx = PartitionApplyContext {
+                        region,
+                        placement: PersistentPlacementId::new(region, uuid),
+                        instance,
+                        revision: persisted.revision,
+                        state: &persisted.state,
+                    };
+                    PartitionEntityStateAppliers::apply_for_entity(world, live_entity, &ctx)
+                        .map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
+                    restored_mutated += 1;
+                }
+            }
+            for (placement, root_entity, persisted_opt) in &inbound_live {
+                if let Some(persisted) = persisted_opt {
+                    if let Ok(mut target) = world.get_entity_mut(*root_entity) {
+                        target.insert(ChunkEntityPersistedState {
+                            chunk: ChunkCoord2d::from_grid_coord(region.coord()),
+                            region,
+                            entity: placement.entity,
+                            revision: persisted.revision,
+                            state: persisted.state.clone(),
+                        });
+                    }
+                    let ctx = PartitionApplyContext {
+                        region,
+                        placement: *placement,
+                        instance,
+                        revision: persisted.revision,
+                        state: &persisted.state,
+                    };
+                    PartitionEntityStateAppliers::apply_for_entity(world, *root_entity, &ctx)
+                        .map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
+                    restored_mutated += 1;
+                }
+            }
+        }
+        let staged_entities = world
+            .resource::<SceneManager>()
+            .instances
+            .get(&instance)
+            .map(|entry| entry.entities.clone())
+            .unwrap_or_default();
+        let hook_ctx = ScenePrePublishContext {
+            region,
+            instance,
+            scene_id,
+            generation,
+        };
+        ScenePrePublishHooks::run_all(world, &hook_ctx, &staged_entities)
+            .map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
+        if let Some(expected_rev) = expected_ledger_revision
+            && world
+                .get_resource::<PartitionChunkLedger>()
+                .map(PartitionChunkLedger::revision)
+                != Some(expected_rev)
+        {
+            return Err(SceneError::ValidationFailed {
+                scene_id,
+                message: "partition ledger revision changed during pre-publish restoration".into(),
+            });
+        }
+        Ok(())
+    })();
     world.flush();
 
     let world_id = world.id();
     let manager = world.resource::<SceneManager>();
     let entry = manager.instances.get(&instance).ok_or_else(cancelled)?;
-    let result = if manager.unload.contains(&instance)
+    let result = if let Err(error) = pre_publish_result {
+        Err(error)
+    } else if manager.unload.contains(&instance)
         || promotion.is_some_and(|previous| manager.main != previous)
         || kind.superseded(manager)
         || (kind == ActivationKind::Transition && transition::staging_cancelled(world))
@@ -1198,7 +2079,8 @@ fn commit_instance(
                             required.iter_ids().all(|id| entity.contains_id(id))
                         })
             })
-        }) {
+        })
+    {
         Err(cancelled())
     } else {
         (|| {
@@ -1237,6 +2119,26 @@ fn commit_instance(
         return Err(error);
     }
 
+    // Commit ledger visit_count / live_entities strictly after all pre-publish checks pass.
+    if let Some(region) = region
+        && let Some(mut ledger) = world.get_resource_mut::<PartitionChunkLedger>()
+    {
+        let inbound_pairs: Vec<(PersistentPlacementId, Entity)> = inbound_live
+            .iter()
+            .map(|&(placement, entity, _)| (placement, entity))
+            .collect();
+        ledger.commit_region_publish(
+            region,
+            instance,
+            generation,
+            &authored_live,
+            &inbound_pairs,
+            suppressed_despawned,
+            suppressed_migrated,
+            restored_mutated,
+        );
+    }
+
     // Publish the incoming instance before any retirement hook can run.
     if kind == ActivationKind::Transition {
         transition::mark_published(world);
@@ -1248,6 +2150,7 @@ fn commit_instance(
         .expect("validated instance");
     entry.state = SceneLoadState::Ready;
     entry.lease = Some(lease);
+    entry.migrated_leases.extend(inbound_leases);
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     {
         entry.reload = reload;
@@ -1273,6 +2176,17 @@ fn commit_instance(
         manager.main = Some(instance);
     }
     emit(world, SceneEvent::Ready { instance, scene_id });
+    if let Some(region) = region {
+        emit_lifecycle(
+            world,
+            SceneChunkLifecycleEvent {
+                region,
+                instance,
+                generation,
+                phase: SceneChunkLifecyclePhase::Ready,
+            },
+        );
+    }
 
     if let Some(Some(previous)) = promotion {
         unload(world, previous);
@@ -1294,6 +2208,21 @@ fn fail(
     let failed_inputs = request
         .authored_world_space
         .then(|| request.retry_stamp(world));
+    if let Some(region) = request.region {
+        let key = SceneActivationKey::new(region, instance, request.generation);
+        if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
+            gate.cancel_publish(key);
+        }
+        emit_lifecycle(
+            world,
+            SceneChunkLifecycleEvent {
+                region,
+                instance,
+                generation: request.generation,
+                phase: SceneChunkLifecyclePhase::Failed,
+            },
+        );
+    }
     let mut manager = world.resource_mut::<SceneManager>();
     manager.pending.remove(&instance);
     let Some(entry) = manager.instances.get_mut(&instance) else {
@@ -1322,15 +2251,15 @@ fn rollback_staging(world: &mut World, instance: SceneInstanceId, retain_on_fail
     else {
         return;
     };
-    // Keep the failed request visible to fail() independently of cleanup progress.
-    let retained = retain_on_failure.then(|| Instance::loading(entry.scene_id));
-    retire(
+    let retained = retain_on_failure
+        .then(|| Instance::loading_region(entry.scene_id, entry.region, entry.generation));
+    let mut unlimited = StepBudgetTracker::unlimited();
+    retire_with_budget(
         world,
         instance,
-        Some(RetirementJob {
-            entry,
-            notify_unloaded: false,
-        }),
+        Some(RetirementJob::new(entry, false)),
+        &mut unlimited,
+        false,
     );
     if let Some(entry) = retained {
         world
@@ -1341,43 +2270,149 @@ fn rollback_staging(world: &mut World, instance: SceneInstanceId, retain_on_fail
 }
 
 fn unload(world: &mut World, instance: SceneInstanceId) {
-    retire(world, instance, None);
+    let mut unlimited = StepBudgetTracker::unlimited();
+    retire_with_budget(world, instance, None, &mut unlimited, false);
 }
 
-fn retire(world: &mut World, instance: SceneInstanceId, mut initial: Option<RetirementJob>) {
+#[cfg(test)]
+fn retire(world: &mut World, instance: SceneInstanceId, initial: Option<RetirementJob>) {
+    let mut unlimited = StepBudgetTracker::unlimited();
+    retire_with_budget(world, instance, initial, &mut unlimited, false);
+}
+
+fn retire_with_budget(
+    world: &mut World,
+    instance: SceneInstanceId,
+    mut initial: Option<RetirementJob>,
+    budget: &mut StepBudgetTracker,
+    respect_retire_gate: bool,
+) {
     let mut pending = vec![instance];
     let mut newly_retiring = Retirement::default();
     while let Some(instance) = pending.pop() {
-        let mut manager = world.resource_mut::<SceneManager>();
-        let job = if let Some(job) = initial.take() {
+        let mut job = if let Some(job) = initial.take() {
             job
-        } else if let Some(entry) = manager.instances.remove(&instance) {
-            manager.unload.remove(&instance);
-            if entry.state == SceneLoadState::Ready {
-                manager.world_revision = manager.world_revision.saturating_add(1);
-            }
-            manager.pending.remove(&instance);
-            if manager.main == Some(instance) {
-                manager.main = None;
-            }
-            if manager.switching == Some(instance) {
-                manager.switching = None;
-            }
-            // Failed requests can retain a placeholder while rollback still owns the members.
-            if manager.unfinished_retirements.contains_key(&instance) {
+        } else {
+            let (entry, pending_req, was_staged) = {
+                let mut manager = world.resource_mut::<SceneManager>();
+                let Some(entry) = manager.instances.remove(&instance) else {
+                    continue;
+                };
+                manager.unload.remove(&instance);
+                let pending_req = manager.pending.remove(&instance);
+                if entry.state == SceneLoadState::Ready {
+                    manager.world_revision = manager.world_revision.saturating_add(1);
+                }
+                if manager.main == Some(instance) {
+                    manager.main = None;
+                }
+                if manager.switching == Some(instance) {
+                    manager.switching = None;
+                }
+                // Failed requests can retain a placeholder while rollback still owns the members.
+                if manager.unfinished_retirements.contains_key(&instance) {
+                    continue;
+                }
+                let was_staged = entry.staged_in_world
+                    || entry.state == SceneLoadState::Ready
+                    || !entry.entities.is_empty();
+                (entry, pending_req, was_staged)
+            };
+
+            // Cancelling an unpublished request during Loading*/Preparing/PendingPublish or Failed
+            // drops the off-world state with 0 entities spawned, 0 observers, and 0 Unloaded event.
+            if !was_staged {
+                if let Some(region) = entry.region {
+                    let key = SceneActivationKey::new(region, instance, entry.generation);
+                    if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
+                        gate.cancel_publish(key);
+                    }
+                    if pending_req.is_some_and(|req| req.pre_publish_emitted) {
+                        emit_lifecycle(
+                            world,
+                            SceneChunkLifecycleEvent {
+                                region,
+                                instance,
+                                generation: entry.generation,
+                                phase: SceneChunkLifecyclePhase::Cancelled,
+                            },
+                        );
+                    }
+                }
                 continue;
             }
-            RetirementJob {
-                notify_unloaded: !matches!(entry.state, SceneLoadState::Failed(_)),
-                entry,
-            }
-        } else {
-            continue;
+            let notify_unloaded = !matches!(entry.state, SceneLoadState::Failed(_));
+            RetirementJob::new(entry, notify_unloaded)
         };
+
+        // On first entry into Retiring: detach from PartitionChunkLedger immediately, emit
+        // SceneChunkLifecycleEvent::Retiring, and open any gated retirement barrier BEFORE
+        // despawning any entities (keeping static colliders alive while nav unmounts!).
+        if !job.retire_event_emitted {
+            job.retire_event_emitted = true;
+            if let Some(region) = job.entry.region {
+                if world.contains_resource::<PartitionChunkLedger>() {
+                    world.resource_scope(|world, mut ledger: Mut<PartitionChunkLedger>| {
+                        ledger.on_region_retiring(world, region, instance, job.entry.generation);
+                    });
+                }
+                if job.notify_unloaded {
+                    emit_lifecycle(
+                        world,
+                        SceneChunkLifecycleEvent {
+                            region,
+                            instance,
+                            generation: job.entry.generation,
+                            phase: SceneChunkLifecyclePhase::Retiring,
+                        },
+                    );
+                    if respect_retire_gate {
+                        let key = SceneActivationKey::new(region, instance, job.entry.generation);
+                        let gated = world
+                            .get_resource_mut::<SceneActivationGate>()
+                            .is_some_and(|mut gate| gate.prepare_retire(key));
+                        if gated {
+                            job.awaiting_retire_ack = true;
+                            job.budget_or_gate_paused = true;
+                            world
+                                .resource_mut::<SceneManager>()
+                                .unfinished_retirements
+                                .insert(instance, job);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        if job.awaiting_retire_ack {
+            if let Some(region) = job.entry.region {
+                let key = SceneActivationKey::new(region, instance, job.entry.generation);
+                let acked = world
+                    .get_resource::<SceneActivationGate>()
+                    .is_none_or(|gate| gate.is_retire_acked(key));
+                if !acked {
+                    world
+                        .resource_mut::<SceneManager>()
+                        .unfinished_retirements
+                        .insert(instance, job);
+                    continue;
+                }
+                if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
+                    gate.commit_retire(key);
+                }
+            }
+            job.awaiting_retire_ack = false;
+        }
+
         #[cfg(feature = "serde")]
         super::bridge::live::retire_instance(world, instance);
-        let (dependents, complete) =
-            despawn_members(world, instance, &job.entry, &mut newly_retiring);
+
+        let (dependents, complete) = if budget.retire_remaining() == usize::MAX {
+            despawn_members(world, instance, &job.entry, &mut newly_retiring)
+        } else {
+            despawn_members_bounded(world, instance, &mut job, &mut newly_retiring, budget)
+        };
         pending.extend(dependents.into_iter().rev());
         let retired_candidates: Vec<_> = if complete {
             job.entry
@@ -1402,23 +2437,224 @@ fn retire(world: &mut World, instance: SceneInstanceId, mut initial: Option<Reti
                 .map(|(&uuid, &live)| (uuid, live))
                 .collect()
         };
-        let mut manager = world.resource_mut::<SceneManager>();
-        manager.remove_uuid_candidates(instance, retired_candidates);
-        if !complete {
-            manager.unfinished_retirements.insert(instance, job);
-        } else if job.notify_unloaded {
-            emit(
-                world,
-                SceneEvent::Unloaded {
-                    instance,
-                    scene_id: job.entry.scene_id,
-                },
-            );
+        let finished_notify = {
+            let mut manager = world.resource_mut::<SceneManager>();
+            manager.remove_uuid_candidates(instance, retired_candidates);
+            if !complete {
+                manager.unfinished_retirements.insert(instance, job);
+                None
+            } else if job.notify_unloaded {
+                Some((job.entry.region, job.entry.generation, job.entry.scene_id))
+            } else {
+                None
+            }
+        };
+        if let Some((region, generation, scene_id)) = finished_notify {
+            emit(world, SceneEvent::Unloaded { instance, scene_id });
+            if let Some(region) = region {
+                emit_lifecycle(
+                    world,
+                    SceneChunkLifecycleEvent {
+                        region,
+                        instance,
+                        generation,
+                        phase: SceneChunkLifecyclePhase::Unloaded,
+                    },
+                );
+            }
         }
     }
     world
         .resource_mut::<SceneManager>()
         .clear_retirement(newly_retiring);
+}
+
+fn despawn_members_bounded(
+    world: &mut World,
+    instance: SceneInstanceId,
+    job: &mut RetirementJob,
+    newly_retiring: &mut Retirement,
+    budget: &mut StepBudgetTracker,
+) -> (BTreeSet<SceneInstanceId>, bool) {
+    world.init_resource::<SceneMemberIndex>();
+    let committed = job.entry.state == SceneLoadState::Ready;
+    let transferred = |world: &World, entity| {
+        committed
+            && world
+                .get::<SceneMember>(entity)
+                .is_some_and(|&SceneMember(owner)| {
+                    owner != instance
+                        && world.resource::<SceneManager>().state(owner)
+                            == Some(&SceneLoadState::Ready)
+                })
+    };
+
+    const MAX_CLEANUP_PASSES: usize = 8;
+    let mut dependents = BTreeSet::new();
+    let mut hit_budget = false;
+
+    for _ in 0..MAX_CLEANUP_PASSES {
+        if job.queue.is_empty() {
+            job.owned_set.clear();
+            job.transferred_slots.clear();
+            for &entity in job.entry.entities.values() {
+                if transferred(world, entity) {
+                    job.transferred_slots.insert(entity);
+                } else if world.get_entity(entity).is_ok() {
+                    job.owned_set.insert(entity);
+                }
+            }
+            for entity in scene_members(world, instance) {
+                if world.get_entity(entity).is_ok() {
+                    job.owned_set.insert(entity);
+                }
+            }
+            if job.owned_set.is_empty() {
+                job.budget_or_gate_paused = false;
+                job.state = SceneLoadState::Retiring {
+                    remaining: 0,
+                    total: job.total_entities,
+                };
+                return (dependents, true);
+            }
+            let (despawn, detach) = retirement_order(
+                world,
+                instance,
+                &job.owned_set,
+                &job.transferred_slots,
+                committed,
+            );
+            dependents.extend(detach.iter().filter_map(|&(_, dep)| dep));
+            {
+                let mut manager = world.resource_mut::<SceneManager>();
+                newly_retiring.instances.extend(
+                    std::iter::once(instance)
+                        .chain(dependents.iter().copied())
+                        .filter(|&inst| manager.retiring.instances.insert(inst)),
+                );
+                newly_retiring.entities.extend(
+                    despawn
+                        .iter()
+                        .copied()
+                        .chain(
+                            detach
+                                .iter()
+                                .filter_map(|(entity, dep)| dep.map(|_| *entity)),
+                        )
+                        .filter(|&entity| manager.retiring.entities.insert(entity)),
+                );
+            }
+            for (entity, _) in detach {
+                if let Ok(mut target) = world.get_entity_mut(entity) {
+                    target.remove::<ChildOf>();
+                }
+            }
+            job.total_entities = job.total_entities.max(despawn.len());
+            // Reverse so popping from the end despawns children (leaves) first in O(1)!
+            let mut stack = despawn;
+            stack.reverse();
+            job.queue = stack;
+        }
+
+        let limit = budget.retire_remaining();
+        if limit == 0 {
+            hit_budget = true;
+            break;
+        }
+        let mut despawned_this_pass = 0usize;
+        let under_retiring_owner = |world: &World, owned: &BTreeSet<Entity>, entity| {
+            ancestor_chain(world, entity)
+                .skip(1)
+                .take_while(|parent| {
+                    owned.contains(parent) || world.get::<SceneMember>(*parent).is_none()
+                })
+                .find(|parent| owned.contains(parent))
+                .is_some_and(|parent| !transferred(world, parent))
+        };
+
+        while despawned_this_pass < limit {
+            let Some(entity) = job.queue.pop() else {
+                break;
+            };
+            if transferred(world, entity) {
+                if under_retiring_owner(world, &job.owned_set, entity)
+                    && let Ok(mut target) = world.get_entity_mut(entity)
+                {
+                    target.remove::<ChildOf>();
+                }
+                continue;
+            }
+            if (job.owned_set.contains(&entity)
+                || under_retiring_owner(world, &job.owned_set, entity))
+                && world.get_entity(entity).is_ok()
+            {
+                loop {
+                    let mut foreign = Vec::new();
+                    let mut visited = EntityHashSet::default();
+                    let mut stack = vec![entity];
+                    while let Some(node) = stack.pop() {
+                        if !visited.insert(node) {
+                            continue;
+                        }
+                        let Some(children) = world.get::<Children>(node) else {
+                            continue;
+                        };
+                        for &child in children.iter() {
+                            if let Some(&SceneMember(owner)) = world.get::<SceneMember>(child)
+                                && owner != instance
+                                && (!job.owned_set.contains(&child) || transferred(world, child))
+                            {
+                                let dependent = (committed
+                                    && !job.transferred_slots.contains(&child)
+                                    && !transferred(world, child)
+                                    && world.get::<PrefabParentUnloadPolicy>(child)
+                                        == Some(&PrefabParentUnloadPolicy::DespawnWithParent))
+                                .then_some(owner);
+                                foreign.push((child, dependent));
+                            } else {
+                                stack.push(child);
+                            }
+                        }
+                    }
+                    if foreign.is_empty() {
+                        break;
+                    }
+                    for &(child, dependent) in &foreign {
+                        if let Some(dependent) = dependent {
+                            dependents.insert(dependent);
+                        }
+                        if let Ok(mut target) = world.get_entity_mut(child) {
+                            target.remove::<ChildOf>();
+                        }
+                    }
+                }
+                if !transferred(world, entity)
+                    && (job.owned_set.contains(&entity)
+                        || under_retiring_owner(world, &job.owned_set, entity))
+                    && let Ok(entity_mut) = world.get_entity_mut(entity)
+                {
+                    entity_mut.despawn();
+                    despawned_this_pass += 1;
+                    budget.consume_retire(1);
+                }
+            }
+        }
+        world.flush();
+        if !job.queue.is_empty() {
+            hit_budget = true;
+            break;
+        }
+    }
+
+    let remaining_members = scene_members(world, instance).count();
+    let complete = job.queue.is_empty() && remaining_members == 0;
+    let remaining = job.queue.len().max(remaining_members);
+    job.budget_or_gate_paused = !complete && hit_budget;
+    job.state = SceneLoadState::Retiring {
+        remaining,
+        total: job.total_entities.max(remaining),
+    };
+    (dependents, complete)
 }
 
 impl SceneManager {
@@ -1669,6 +2905,12 @@ fn retirement_order(
 
 fn emit(world: &mut World, event: SceneEvent) {
     world.resource_mut::<Messages<SceneEvent>>().write(event);
+}
+
+fn emit_lifecycle(world: &mut World, event: SceneChunkLifecycleEvent) {
+    if let Some(mut messages) = world.get_resource_mut::<Messages<SceneChunkLifecycleEvent>>() {
+        messages.write(event);
+    }
 }
 
 #[test]

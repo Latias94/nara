@@ -19,9 +19,14 @@ nara_scene.workspace = true
 rstar.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+nara_asset = { workspace = true, features = ["runtime", "cooked"] }
+nara_scene = { workspace = true, features = ["runtime"] }
+
 [features]
 default = ["2d", "3d"]
 2d = []
 3d = ["nara_app/tasks"]
 rollback = ["dep:nara_input"]
 debug-draw = ["dep:nara_render_frame"]
+scene-runtime = []
