@@ -460,3 +460,117 @@ fn export_assembly_to_glb_emits_valid_multi_part_glb() {
     assert!(json_custom.contains("\"name\":\"PolishedBrass\""));
     assert!(json_custom.contains("\"metallicFactor\":1"));
 }
+
+#[test]
+fn add_mesh_by_submesh_compacts_each_submesh_independently_and_fails_atomically() {
+    // Build a 3-submesh source MeshAsset with uv1, colors, aux, plus an unreferenced outlier vertex.
+    let mut source_assembly = MeshAssembly3d::new();
+    let g0 = source_assembly
+        .add_slot(AssemblySlotDesc::new("g0"))
+        .unwrap();
+    let g1 = source_assembly
+        .add_slot(AssemblySlotDesc::new("g1"))
+        .unwrap();
+    let g2 = source_assembly
+        .add_slot(AssemblySlotDesc::new("g2"))
+        .unwrap();
+    let box_verts = unit_box_builder().vertices().len();
+    source_assembly
+        .add_builder(
+            g0,
+            unit_box_builder(),
+            Affine3A::from_translation(Vec3::new(-4.0, 0.0, 0.0)),
+        )
+        .unwrap();
+    source_assembly
+        .add_builder(
+            g1,
+            unit_box_builder(),
+            Affine3A::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+        )
+        .unwrap();
+    source_assembly
+        .add_builder(
+            g2,
+            unit_box_builder(),
+            Affine3A::from_translation(Vec3::new(6.0, 0.0, 0.0)),
+        )
+        .unwrap();
+    let multi_submesh = source_assembly.build_combined().unwrap().mesh;
+    assert_eq!(multi_submesh.submeshes().len(), 3);
+    assert_eq!(multi_submesh.positions().len(), box_verts * 3);
+
+    let mut target = MeshAssembly3d::new();
+    let slot_a = target.add_slot(AssemblySlotDesc::new("a")).unwrap();
+    let slot_b = target
+        .add_slot(AssemblySlotDesc::new("b").with_cast_shadows(false))
+        .unwrap();
+
+    // Atomic failure when a later submesh maps to an unknown slot leaves target completely empty.
+    assert!(matches!(
+        target.add_mesh_by_submesh(&multi_submesh, Affine3A::IDENTITY, |ordinal| {
+            match ordinal {
+                0 => Ok(slot_a),
+                1 => Ok(AssemblySlotId(99)),
+                _ => Ok(slot_b),
+            }
+        }),
+        Err(GeometryGenError::UnknownSlot(99))
+    ));
+    assert!(target.is_empty());
+
+    // Route submeshes 0 and 2 into slot_a, and submesh 1 into slot_b under a mirrored transform.
+    let mirror = Affine3A::from_scale_rotation_translation(
+        Vec3::new(-1.0, 1.0, 1.0),
+        Quat::IDENTITY,
+        Vec3::new(1.0, 0.0, 0.0),
+    );
+    target
+        .add_mesh_by_submesh(&multi_submesh, mirror, |ordinal| match ordinal {
+            0 | 2 => Ok(slot_a),
+            _ => Ok(slot_b),
+        })
+        .unwrap();
+
+    let built = target.build_parts().unwrap();
+    let combined = target.build_combined().unwrap();
+    assert_eq!(built.parts().len(), 2);
+
+    // Each slot retains ONLY the vertices referenced by its assigned submeshes.
+    let part_a = built.part(slot_a).expect("slot_a built");
+    let part_b = built.part(slot_b).expect("slot_b built");
+    assert_eq!(part_a.mesh.positions().len(), box_verts * 2);
+    assert_eq!(part_b.mesh.positions().len(), box_verts);
+    assert!(part_a.mesh.attributes().tex_coords_1.is_some());
+    assert!(part_a.mesh.attributes().colors.is_some());
+    assert!(part_b.mesh.attributes().tex_coords_1.is_some());
+    assert!(part_b.mesh.attributes().colors.is_some());
+    assert!(
+        part_b
+            .mesh
+            .aux()
+            .expect("aux preserved")
+            .iter()
+            .all(|row: &MeshAuxVertex| row.thickness == 0.75)
+    );
+
+    // Tight bounds on slot_b prove submesh 1 did not carry vertices from submeshes 0 or 2!
+    let b_bounds = part_b.mesh.bounds();
+    assert!((b_bounds.min() - Vec3::new(0.5, 1.5, -0.5)).length() < 1e-5);
+    assert!((b_bounds.max() - Vec3::new(1.5, 2.5, 0.5)).length() < 1e-5);
+
+    // Geometric equivalence with build_combined() and valid outward normals after mirror.
+    for (part, &submesh) in built.parts().iter().zip(combined.mesh.submeshes()) {
+        let part_tris = collect_triangles(&part.mesh, part.mesh.submeshes()[0]);
+        let combined_tris = collect_triangles(&combined.mesh, submesh);
+        assert_eq!(part_tris, combined_tris);
+        let normals = part.mesh.attributes().normals.as_ref().unwrap();
+        for tri in part.mesh.draw_triangles() {
+            let [a, b, c] = tri.map(|i| part.mesh.positions()[i as usize]);
+            let face_normal = (b - a).cross(c - a).normalize();
+            for i in tri {
+                assert!(face_normal.dot(normals[i as usize]) > 0.99);
+            }
+        }
+    }
+}

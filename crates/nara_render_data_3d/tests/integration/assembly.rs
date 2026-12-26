@@ -223,3 +223,47 @@ fn spawn_mesh_assembly_rolls_back_atomically_on_mid_spawn_validation_and_callbac
         Err(MeshAssemblySpawnError::MissingParent(e)) if e == ghost
     ));
 }
+
+#[test]
+fn try_spawn_mesh_assembly_pre_validates_all_parts_before_mutating_world_or_calling_on_part() {
+    let mut world = World::new();
+    let specs = build_two_part_specs(&mut world);
+    let root = world.spawn(Transform::IDENTITY).id();
+    let initial_spawned = world.entities().count_spawned();
+
+    let invalid_cases = [
+        {
+            let mut bad_transform = specs.clone();
+            bad_transform[1].local_transform = Transform::from_xyz(f32::NAN, 0.0, 0.0);
+            bad_transform
+        },
+        {
+            let mut dup_name = specs.clone();
+            dup_name[1].name = specs[0].name.clone();
+            dup_name
+        },
+        {
+            let mut empty_name = specs.clone();
+            empty_name[1].name = "   ".into();
+            empty_name
+        },
+    ];
+
+    for bad_specs in invalid_cases {
+        let mut on_part_calls = 0usize;
+        let err = try_spawn_mesh_assembly(&mut world, root, &bad_specs, |_, _, _| {
+            on_part_calls += 1;
+            Ok::<(), &'static str>(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, MeshAssemblyTrySpawnError::Spawn(_)));
+        assert_eq!(
+            on_part_calls, 0,
+            "on_part must not run when a later part fails pre-validation"
+        );
+        assert_eq!(world.entities().count_spawned(), initial_spawned);
+        assert!(world.get::<Children>(root).is_none());
+        assert_eq!(world.query::<&Mesh3d>().iter(&world).count(), 0);
+        assert_eq!(world.query::<&ChildOf>().iter(&world).count(), 0);
+    }
+}

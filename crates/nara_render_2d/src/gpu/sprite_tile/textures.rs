@@ -18,6 +18,7 @@ pub(super) struct SpriteTextureCache {
     bindings: FrameCache<wgpu::TextureView, ImageBindings, RETAIN_IMAGES, MAX_CACHED_IMAGES>,
     flat_normal_linear: wgpu::TextureView,
     flat_normal_srgb: wgpu::TextureView,
+    black_specular_linear: wgpu::TextureView,
 }
 
 // Physical view identity also distinguishes simultaneous versions of a render target.
@@ -38,6 +39,7 @@ impl SpriteTextureCache {
                 queue,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
             ),
+            black_specular_linear: create_black_specular(device, queue),
         }
     }
 
@@ -92,7 +94,8 @@ impl SpriteTextureCache {
         surface: &CapturedSurface2d,
     ) -> Result<[wgpu::TextureView; 3], WgpuRenderError> {
         let normal = self.normal_view(ctx, normal)?;
-        let mut map = |image: Option<&PreparedImageResource>| {
+        let mut map = |image: Option<&PreparedImageResource>,
+                       fallback: Option<&wgpu::TextureView>| {
             if let Some(image) = image {
                 match ctx.sampled_prepared_image(image) {
                     Ok(view) => return Ok(view),
@@ -100,8 +103,15 @@ impl SpriteTextureCache {
                         if let Some(waker) = ctx.gpu_context().callbacks().redraw_waker() {
                             waker.wake_by_ref();
                         }
+                        if let Some(fallback) = fallback {
+                            return Ok(fallback.clone());
+                        }
                     }
-                    Err(WgpuRenderError::Capacity(_)) => {}
+                    Err(WgpuRenderError::Capacity(_)) => {
+                        if let Some(fallback) = fallback {
+                            return Ok(fallback.clone());
+                        }
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -109,8 +119,11 @@ impl SpriteTextureCache {
         };
         Ok([
             normal,
-            map(surface.specular_map.as_ref())?,
-            map(surface.mask_map.as_ref())?,
+            map(
+                surface.specular_map.as_ref(),
+                Some(&self.black_specular_linear),
+            )?,
+            map(surface.mask_map.as_ref(), None)?,
         ])
     }
 
@@ -200,10 +213,13 @@ impl SpriteTextureCache {
     }
 }
 
-fn create_flat_normal(
+fn create_solid_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    label: &str,
+    view_label: &str,
     format: wgpu::TextureFormat,
+    rgba: [u8; 4],
 ) -> wgpu::TextureView {
     let size = wgpu::Extent3d {
         width: 1,
@@ -211,7 +227,7 @@ fn create_flat_normal(
         depth_or_array_layers: 1,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("nara_2d_flat_normal"),
+        label: Some(label),
         size,
         mip_level_count: 1,
         sample_count: 1,
@@ -223,14 +239,40 @@ fn create_flat_normal(
     // The device fallback is available regardless of the asset upload budget.
     queue.write_texture(
         texture.as_image_copy(),
-        &[128, 128, 255, 255],
+        &rgba,
         wgpu::TexelCopyBufferLayout::default(),
         size,
     );
     texture.create_view(&wgpu::TextureViewDescriptor {
-        label: Some("nara_2d_flat_normal_view"),
+        label: Some(view_label),
         ..Default::default()
     })
+}
+
+fn create_flat_normal(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
+    create_solid_texture(
+        device,
+        queue,
+        "nara_2d_flat_normal",
+        "nara_2d_flat_normal_view",
+        format,
+        [128, 128, 255, 255],
+    )
+}
+
+fn create_black_specular(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    create_solid_texture(
+        device,
+        queue,
+        "nara_2d_black_specular",
+        "nara_2d_black_specular_view",
+        wgpu::TextureFormat::Rgba8Unorm,
+        [0, 0, 0, 255],
+    )
 }
 
 pub(super) fn sprite_entries() -> [wgpu::BindGroupLayoutEntry; 2] {

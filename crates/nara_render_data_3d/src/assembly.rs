@@ -166,8 +166,9 @@ pub fn spawn_mesh_assembly(
 /// Spawns parented child entities for each [`MeshAssemblyPartSpec`] under `parent`, invoking
 /// `on_part` on each newly created child entity.
 ///
-/// If validation or `on_part` fails mid-spawn, every child entity already created in this call
-/// is despawned immediately, leaving zero leaked entities.
+/// All parts are validated before any child entity is spawned or `on_part` is invoked.
+/// If `on_part` fails mid-spawn, every child entity already created in this call is despawned
+/// immediately, leaving zero leaked entities.
 pub fn try_spawn_mesh_assembly<E>(
     world: &mut World,
     parent: Entity,
@@ -182,11 +183,14 @@ pub fn try_spawn_mesh_assembly<E>(
     }
 
     let mut seen_names = BTreeSet::new();
+    for (index, part) in parts.iter().enumerate() {
+        validate_part(index, part, &mut seen_names)?;
+    }
+
     let mut spawned = Vec::with_capacity(parts.len());
 
     let result: Result<(), MeshAssemblyTrySpawnError<E>> = (|| {
         for (index, part) in parts.iter().enumerate() {
-            validate_part(index, part, &mut seen_names)?;
             let mut entity = world.spawn((
                 ChildOf(parent),
                 Name::new(part.name.clone()),

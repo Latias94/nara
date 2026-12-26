@@ -733,7 +733,13 @@ fn importer_labels_and_placement_follow_canonical_classification() {
     assert_eq!(file_label("library.wgsl"), "Shader library");
     assert!(supports_image("sprite.PNG"));
     assert!(supports_image("sprite.ktx2"));
-    assert!(!supports_image("photo.jpg"));
+    assert!(supports_image("photo.jpg"));
+    assert!(supports_image("photo.JPEG"));
+    assert!(supports_image("sprite.webp"));
+    assert!(!supports_image("concept.psd"));
+    assert!(!supports_image("legacy.bmp"));
+    assert!(!supports_image("sky.hdr"));
+    assert!(!supports_image("sky.exr"));
 }
 
 #[test]

@@ -251,6 +251,135 @@ fn tileset_companion_maps_drive_lighting_and_isolate_colocated_sprite() {
     }
 }
 
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn tileset_companion_maps_animated_tile_does_not_bleed_specular_across_atlas() {
+    use nara_render_2d::tilemap::TileAnimationFrame;
+
+    let (mut app, image, _) = scene(Color::BLACK);
+    let world = app.world_mut().unwrap();
+
+    // 2x1 atlas with LINEAR_CLAMP:
+    //   tile 0 = zero specular [0, 0, 0, 255]
+    //   tile 1 = bright glossy specular [255, 255, 255, 25]
+    // Without `surface_atlas_bounds` populated in `quad.wesl::vs_main`, sampling near the right
+    // edge of animated tile 0 (u ~ 0.475) linearly blends texel 0 (u = 0.25) with adjacent tile 1
+    // (u = 0.75) and leaks strong specular radiance across the atlas cell boundary.
+    let albedo = image_asset(world, 2, 1, [[32, 32, 32, 255], [32, 32, 32, 255]]);
+    let flat_normal = image_asset(world, 2, 1, [[128, 128, 255, 255], [128, 128, 255, 255]]);
+    let specular = image_asset(world, 2, 1, [[0, 0, 0, 255], [255, 255, 255, 25]]);
+    let layout = TileAtlasLayout::grid(Vec2::ONE, 2, 1);
+
+    let anim_frames_0 = vec![
+        TileAnimationFrame {
+            tile_id: 0,
+            duration_ms: 10_000,
+        },
+        TileAnimationFrame {
+            tile_id: 1,
+            duration_ms: 10_000,
+        },
+    ];
+    let anim_frames_1 = vec![
+        TileAnimationFrame {
+            tile_id: 1,
+            duration_ms: 10_000,
+        },
+        TileAnimationFrame {
+            tile_id: 0,
+            duration_ms: 10_000,
+        },
+    ];
+
+    let ref_tileset = add_asset(
+        world,
+        TileSet::from_image(albedo, layout.clone())
+            .with_sampler(SamplerDescriptor::LINEAR_CLAMP)
+            .with_alpha_mode(AlphaMode::Opaque)
+            .with_tile_animation(0, anim_frames_0.clone())
+            .unwrap(),
+    )
+    .unwrap();
+    let spec_only_tileset = add_asset(
+        world,
+        TileSet::from_image(albedo, layout.clone())
+            .with_sampler(SamplerDescriptor::LINEAR_CLAMP)
+            .with_alpha_mode(AlphaMode::Opaque)
+            .with_specular_roughness_map(specular)
+            .with_tile_animation(0, anim_frames_0.clone())
+            .unwrap()
+            .with_tile_animation(1, anim_frames_1)
+            .unwrap(),
+    )
+    .unwrap();
+    let normal_and_spec_tileset = add_asset(
+        world,
+        TileSet::from_image(albedo, layout)
+            .with_sampler(SamplerDescriptor::LINEAR_CLAMP)
+            .with_alpha_mode(AlphaMode::Opaque)
+            .with_normal_map(flat_normal)
+            .with_specular_roughness_map(specular)
+            .with_tile_animation(0, anim_frames_0)
+            .unwrap(),
+    )
+    .unwrap();
+
+    let tile_size = Vec2::splat(1.6);
+    let spawn_single = |world: &mut World, origin: Vec2, tileset, tile_id: u32| {
+        let mut map = Tilemap::new(tile_size).with_tileset(tileset);
+        map.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex::new(tile_id)));
+        world.spawn((map, Transform::from_translation(origin.extend(0.0))));
+    };
+
+    let origin_ref = PIXEL_CENTER + Vec2::new(-2.6, 0.2);
+    let origin_spec_only = PIXEL_CENTER + Vec2::new(1.0, 0.2);
+    let origin_normal_spec = PIXEL_CENTER + Vec2::new(-2.6, -1.8);
+    let origin_active_spec = PIXEL_CENTER + Vec2::new(1.0, -1.8);
+
+    spawn_single(world, origin_ref, ref_tileset, 0);
+    spawn_single(world, origin_spec_only, spec_only_tileset, 0);
+    spawn_single(world, origin_normal_spec, normal_and_spec_tileset, 0);
+    spawn_single(world, origin_active_spec, spec_only_tileset, 1);
+
+    // Nearly overhead directional light produces uniform diffuse + strong specular when active.
+    world.spawn(DirectionalLight2d {
+        direction: Vec2::NEG_X,
+        elevation: std::f32::consts::FRAC_PI_2 - 0.12,
+        intensity: 2.0,
+        casts_shadows: false,
+        ..Default::default()
+    });
+
+    let mut probe = Probe::new(app, image);
+    let frame = HdrFrame::read(&mut probe);
+
+    // Probe near the right edge of tile 0 (u = 0.5 * 1.52 / 1.6 = 0.475), adjacent to tile 1.
+    let edge_offset = Vec2::new(1.52, 0.8);
+    let ref_px = frame.at(origin_ref + edge_offset);
+    let spec_only_px = frame.at(origin_spec_only + edge_offset);
+    let normal_spec_px = frame.at(origin_normal_spec + edge_offset);
+    let active_spec_px = frame.at(origin_active_spec + edge_offset);
+
+    assert_pixel(
+        spec_only_px,
+        ref_px,
+        TOLERANCE,
+        "animated specular-only tile must not bleed adjacent atlas cell specular",
+    );
+    assert_pixel(
+        normal_spec_px,
+        ref_px,
+        TOLERANCE,
+        "animated normal+specular tile must not bleed adjacent atlas cell specular",
+    );
+    assert!(
+        active_spec_px[0] - ref_px[0] > 0.5,
+        "animated tile 1 must still exhibit strong specular response: active={active_spec_px:?} vs ref={ref_px:?}"
+    );
+
+    finish(probe);
+}
+
 fn render_tileset_comparison_png(path: &PathBuf) {
     const W: u32 = 768;
     const H: u32 = 256;

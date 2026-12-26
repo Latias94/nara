@@ -89,9 +89,26 @@ fn vs_main(
     output.position = vec4<f32>(center + x_axis * corner.x + y_axis * corner.y, 0.0, 1.0);
     output.color = color;
     output.uv = uv_min + local_uv * uv_size;
-    @if(NORMAL_LIGHTING) output.normal_basis = normal_basis;
-    @if(NORMAL_LIGHTING) output.normal_encoding = normal_encoding;
-    @if(NORMAL_LIGHTING) output.normal_uv_bounds = normal_uv_bounds;
+    @if(NORMAL_LIGHTING) {
+        output.normal_basis = normal_basis;
+        output.normal_encoding = normal_encoding;
+        output.normal_uv_bounds = normal_uv_bounds;
+        output.surface_atlas_bounds = select(
+            vec4f(0.0),
+            normal_uv_bounds,
+            any(normal_uv_bounds != vec4f(0.0, 0.0, 1.0, 1.0)),
+        );
+    }
+    @else {
+        let uv_end = uv_min + uv_size;
+        let min_uv = min(uv_min, uv_end);
+        let max_uv = max(uv_min, uv_end);
+        output.surface_atlas_bounds = select(
+            vec4f(0.0),
+            vec4f(min_uv, max_uv),
+            any(min_uv != vec2f(0.0)) || any(max_uv != vec2f(1.0)),
+        );
+    }
     return output;
 }
 
