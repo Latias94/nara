@@ -19,6 +19,28 @@ const STARTER_IMAGE: &[u8] = &[
     0xae, 0x42, 0x60, 0x82,
 ];
 
+const STARTER_GITIGNORE: &str = "/target/\n/.nara/\n/dist/\n";
+
+const STARTER_GITATTRIBUTES: &str = "\
+# Normalize text source, scene, shader, and metadata files to LF across platforms.\n\
+*.rs text eol=lf\n\
+*.toml text eol=lf\n\
+*.ron text eol=lf\n\
+*.wesl text eol=lf\n\
+*.wgsl text eol=lf\n\
+*.fret text eol=lf\n\
+*.json text eol=lf\n\
+*.md text eol=lf\n\
+\n\
+# Optional Git LFS rules for large binary authoring assets (uncomment after `git lfs install`):\n\
+# *.glb filter=lfs diff=lfs merge=lfs -text\n\
+# *.vrm filter=lfs diff=lfs merge=lfs -text\n\
+# *.png filter=lfs diff=lfs merge=lfs -text\n\
+# *.ktx2 filter=lfs diff=lfs merge=lfs -text\n\
+# *.opus filter=lfs diff=lfs merge=lfs -text\n\
+# *.wav filter=lfs diff=lfs merge=lfs -text\n\
+# *.ttf filter=lfs diff=lfs merge=lfs -text\n";
+
 /// The game and authored assets to scaffold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StarterTemplate {
@@ -93,27 +115,30 @@ fn write_2d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         name = toml_string(package),
     );
     let scene = format!(
-        include_str!("template/main.scene.ron"),
+        include_str!("template/assets/main.scene.ron"),
         document = new_id()?,
         entity = new_id()?,
         camera = new_id()?,
         prefab_asset = prefab_asset,
     );
     let prefab = format!(
-        include_str!("template/sprite.prefab.ron"),
+        include_str!("template/assets/sprite.prefab.ron"),
         document = new_id()?,
         entity = new_id()?,
         image_asset = image_asset,
     );
     let scene_meta = format!(
-        include_str!("template/main.scene.ron.meta"),
+        include_str!("template/assets/main.scene.ron.meta"),
         id = scene_asset
     );
     let prefab_meta = format!(
-        include_str!("template/sprite.prefab.ron.meta"),
+        include_str!("template/assets/sprite.prefab.ron.meta"),
         id = prefab_asset
     );
-    let image_meta = format!(include_str!("template/white.png.meta"), id = image_asset);
+    let image_meta = format!(
+        include_str!("template/assets/white.png.meta"),
+        id = image_asset
+    );
     let files = [
         ("README.md", include_bytes!("template/README.md").as_slice()),
         ("nara.toml", project_manifest.as_bytes()),
@@ -123,15 +148,15 @@ fn write_2d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         ("assets/sprite.prefab.ron.meta", prefab_meta.as_bytes()),
         ("assets/white.png", STARTER_IMAGE),
         ("assets/white.png.meta", image_meta.as_bytes()),
-        ("src/lib.rs", include_bytes!("template/lib.rs")),
-        ("src/main.rs", include_bytes!("template/main.rs")),
+        ("src/lib.rs", include_bytes!("template/src/lib.rs")),
+        ("src/main.rs", include_bytes!("template/src/main.rs")),
         (
             "src/editor_play.rs",
-            include_bytes!("template/editor_play.rs"),
+            include_bytes!("template/src/editor_play.rs"),
         ),
         (
             "src/bin/nara_schema.rs",
-            include_bytes!("template/nara_schema.rs"),
+            include_bytes!("template/src/bin/nara_schema.rs"),
         ),
     ];
 
@@ -353,7 +378,8 @@ fn write_project(
             directories.push(path);
         }
         let common = [
-            (".gitignore", "/target/\n/.nara/\n".as_bytes()),
+            (".gitignore", STARTER_GITIGNORE.as_bytes()),
+            (".gitattributes", STARTER_GITATTRIBUTES.as_bytes()),
             ("Cargo.toml", cargo.as_bytes()),
         ];
         for (name, contents) in files.iter().copied().chain(common) {

@@ -1,6 +1,6 @@
 use super::{CodegenError, CodegenProvenance, digest, optional};
-use nara_cook::{project::AuthoringSession, schema::SCHEMA_CACHE_PATH};
-use nara_core::{fs::SafeDir, vfs::read_stream_bounded};
+use nara_cook::project::AuthoringSession;
+use nara_core::{ProjectWorkspaceLayout, fs::SafeDir, vfs::read_stream_bounded};
 use serde_json::Value;
 use std::{collections::BTreeSet, io, path::Path};
 
@@ -18,11 +18,8 @@ fn canonical_digest(mut value: Value) -> Result<String, CodegenError> {
 }
 
 fn schema_digest(root: &SafeDir) -> Result<String, CodegenError> {
-    let (folder, name) = SCHEMA_CACHE_PATH
-        .split_once('/')
-        .expect("project schema cache path");
-    if let Some(dir) = optional(root.open_dir(folder))?
-        && let Some(file) = optional(dir.open_file(name))?
+    if let Some(dir) = optional(root.open_nested_dir(ProjectWorkspaceLayout::SCHEMA_COMPONENTS))?
+        && let Some(file) = optional(dir.open_file(ProjectWorkspaceLayout::AUTHORING_SCHEMA_FILE))?
     {
         let bytes = read_stream_bounded(file, 8 * 1024 * 1024)?;
         return canonical_digest(serde_json::from_slice(&bytes)?);

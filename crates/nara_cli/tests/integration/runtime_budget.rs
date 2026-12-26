@@ -745,15 +745,17 @@ fn cli_rejects_trace_destinations_that_name_verification_inputs() {
     let config = r#"{"max_vram_mb":8.5}"#;
     fs::write(root.join("limits.json"), config).unwrap();
     let manifest = fs::read_to_string(root.join("nara.toml")).unwrap();
-    fs::create_dir(root.join(".nara")).unwrap();
-    fs::write(root.join(".nara/game.npak"), "active archive").unwrap();
-    fs::hard_link(root.join(".nara/game.npak"), root.join("archive-alias")).unwrap();
+    let layout = nara_core::ProjectWorkspaceLayout::new(root);
+    fs::create_dir_all(layout.cook_dir()).unwrap();
+    fs::write(layout.cook_archive(), "active archive").unwrap();
+    fs::hard_link(layout.cook_archive(), root.join("archive-alias")).unwrap();
+    let archive_rel = nara_core::ProjectWorkspaceLayout::COOK_ARCHIVE_REL;
     for (destination, input, contents) in [
         ("./snapshot.json", "snapshot.json", SNAPSHOT),
         ("nara.toml", "nara.toml", manifest.as_str()),
         ("limits.json", "limits.json", config),
-        (".nara/game.npak", ".nara/game.npak", "active archive"),
-        ("archive-alias", ".nara/game.npak", "active archive"),
+        (archive_rel, archive_rel, "active archive"),
+        ("archive-alias", archive_rel, "active archive"),
     ] {
         let report = verify(
             root,

@@ -67,7 +67,7 @@ pub fn dispatch(arguments: &[OsString]) -> GameResult<bool> {
     }
     let archive = match remaining {
         [] => {
-            let cooked = PathBuf::from(".nara/game.npak");
+            let cooked = nara::scene::cooked::boot::project_cooked_archive(Path::new("."));
             if cooked.is_file() {
                 cooked
             } else {

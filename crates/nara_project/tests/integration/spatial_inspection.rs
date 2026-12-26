@@ -644,7 +644,7 @@ fn schema_examples_are_canonical_for_builtin_and_cached_components() {
         ),
     ]);
     let cache = root.join(SCHEMA_CACHE_PATH);
-    fs::create_dir(cache.parent().unwrap()).unwrap();
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
     fs::write(
         &cache,
         ComponentSchemaCatalog::from_components([cached.clone(), tuple.clone()])

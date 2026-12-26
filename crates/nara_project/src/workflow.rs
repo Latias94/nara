@@ -40,7 +40,10 @@ pub use starter::{
 
 #[cfg(feature = "delivery")]
 pub use nara_cook::{
-    delivery::{ExportOptions, ExportTarget, export_project_for_target as export_project},
+    delivery::{
+        CookOptions, ExportOptions, ExportTarget, SharedDdcConfig, SharedDdcMode,
+        export_project_for_target as export_project, export_project_with_shared_ddc,
+    },
     project::resolve_export_profile,
     spatial_migration::{stage_camera_migration, stage_spatial_migration},
 };

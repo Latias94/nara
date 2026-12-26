@@ -132,6 +132,7 @@ fn directional_mixed_bake_is_delivered_by_cook() {
     let command = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_nara"))
             .current_dir(root)
+            .env("NARA_SHARED_CACHE_MODE", "off")
             .args(args)
             .output()
             .unwrap()
@@ -174,7 +175,8 @@ fn directional_mixed_bake_is_delivered_by_cook() {
     assert_eq!(entry["authored_scene_id"], row["authored_scene_id"]);
     assert_eq!(entry["source_digest"], row["authored_scene_digest"]);
     assert_eq!(entry["baked_digest"], row["baked_output_digest"]);
-    let archive = NpakArchive::open(root.join(".nara/game.npak")).unwrap();
+    let archive =
+        NpakArchive::open(nara_core::ProjectWorkspaceLayout::new(root).cook_archive()).unwrap();
     let bytes = archive
         .read_product_kind(
             AssetProductRef::primary(baked.parse().unwrap()),
@@ -254,11 +256,13 @@ fn bake_filesystem_failure_preserves_the_diagnostic_and_exit_code() {
     assert_eq!(report["ok"], false);
     assert_eq!(report["failure_kind"], "tool");
     assert_eq!(report["diagnostics"][0]["code"], "nara.bake_lighting.io");
+    let reported_path = report["diagnostics"][0]["path"]
+        .as_str()
+        .unwrap()
+        .replace('\\', "/");
     assert!(
-        report["diagnostics"][0]["path"]
-            .as_str()
-            .unwrap()
-            .ends_with(".nara")
+        reported_path.ends_with(nara_core::ProjectWorkspaceLayout::LOCKS_REL),
+        "{reported_path}"
     );
 
     let text = Command::new(env!("CARGO_BIN_EXE_nara"))
@@ -267,7 +271,7 @@ fn bake_filesystem_failure_preserves_the_diagnostic_and_exit_code() {
         .output()
         .unwrap();
     assert_eq!(text.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&text.stderr).contains("open the project state directory"));
+    assert!(String::from_utf8_lossy(&text.stderr).contains("open the project lock directory"));
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {

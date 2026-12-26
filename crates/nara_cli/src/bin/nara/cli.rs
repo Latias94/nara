@@ -20,7 +20,10 @@ use serde::Serialize;
 #[cfg(feature = "delivery")]
 use nara_bake_lighting::bake_project_lighting;
 #[cfg(feature = "delivery")]
-use nara_cook::delivery::{DeliveryError, DeliveryReport, cook_project};
+use nara_cook::delivery::{
+    CookOptions, DeliveryError, DeliveryReport, SharedDdcConfig, cook_project_with_options,
+    default_importers, export_project_with_shared_ddc,
+};
 use nara_cook::{
     baked_scene::DeliveryScene,
     cargo::{BuildDiagnostic, BuildError, BuildEvent, BuildRequest, build_interruptible},
@@ -36,6 +39,8 @@ use nara_cook::{
     },
 };
 #[cfg(feature = "delivery")]
+use nara_project::workflow::resolve_export_profile;
+#[cfg(feature = "delivery")]
 use nara_project::workflow::shot::{capture_project, capture_ui_preview};
 use nara_project::workflow::{
     StarterError, StarterTemplate, create_project_with_template,
@@ -47,11 +52,10 @@ use nara_project::workflow::{
     replay::{ReplayOutcome, compare_logs, run_project},
     verify::verify_project,
 };
-#[cfg(feature = "delivery")]
-use nara_project::workflow::{export_project, resolve_export_profile};
 
 mod args;
 mod check;
+mod clean;
 mod help;
 mod inspect;
 mod render;
@@ -85,6 +89,7 @@ pub(super) fn run() -> ExitCode {
         Ok(command) => {
             match &command {
                 Command::Check { project, .. }
+                | Command::Clean { project, .. }
                 | Command::Schema { project, .. }
                 | Command::Inspect { project, .. }
                 | Command::Verify { project, .. }
@@ -226,6 +231,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
             compile_ui(&root.join(&input), &root.join(output), check, &input)
         }
         Command::Check { project, options } => check::run(&project, options, g.deny_warnings),
+        Command::Clean { project, options } => clean::run(&project, options),
         Command::Inspect { project, target } => inspect::show(&project, target, g.trusted),
         Command::Schema { project, refresh } => inspect::schema(&project, refresh, g),
         Command::Run {
@@ -459,13 +465,15 @@ fn execute(command: Command, g: &Global) -> Outcome {
         }
         #[cfg(feature = "delivery")]
         Command::Cook { project, trusted } => deliver(g, |stop, emit| {
-            cook_project(
+            cook_project_with_options(
                 &project,
                 if trusted {
                     ProjectTrust::Trusted
                 } else {
                     ProjectTrust::Untrusted
                 },
+                CookOptions::default().with_env_shared_ddc(),
+                default_importers()?,
                 stop,
                 emit,
             )
@@ -476,14 +484,45 @@ fn execute(command: Command, g: &Global) -> Outcome {
             output,
             options,
         } => deliver(g, |stop, emit| {
-            export_project(
+            let (output, created_dist) = match output {
+                Some(output) => (output, false),
+                None => {
+                    let profile = resolve_export_profile(
+                        &project,
+                        options.preset.as_deref(),
+                        options.target,
+                    )?;
+                    let slot = profile.preset.as_deref().unwrap_or(profile.target.as_str());
+                    if slot.contains('/') || nara_core::vfs::VfsPath::new(slot).is_err() {
+                        return Err(DeliveryError::Io(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "export preset {slot:?} is not a valid dist directory name; pass --out"
+                            ),
+                        )));
+                    }
+                    let layout = nara_core::ProjectWorkspaceLayout::new(&project);
+                    let dist_dir = layout.dist_dir();
+                    let existed = dist_dir.try_exists()?;
+                    nara_core::fs::SafeDir::open_root(&project)?
+                        .ensure_authored_dir(nara_core::ProjectWorkspaceLayout::DIST_DIR)?;
+                    (layout.dist_target_dir(slot), !existed)
+                }
+            };
+            let result = export_project_with_shared_ddc(
                 &project,
                 &output,
                 options,
+                SharedDdcConfig::from_env(),
                 ProjectTrust::Trusted,
+                default_importers()?,
                 stop,
                 emit,
-            )
+            );
+            if result.is_err() && created_dist {
+                let _ = fs::remove_dir(nara_core::ProjectWorkspaceLayout::new(&project).dist_dir());
+            }
+            result
         }),
     }
 }
@@ -838,7 +877,7 @@ mod tests {
     fn delivery_displays_error_diagnostics_and_scene_status_on_failure() {
         let id = "0193a100-1111-7000-8000-000000000201".parse().unwrap();
         let report = DeliveryReport {
-            archive: ".nara/game.npak".into(),
+            archive: nara_core::ProjectWorkspaceLayout::COOK_ARCHIVE_REL.into(),
             pso_manifest: None,
             pso_manifest_cooked: None,
             segmented: None,

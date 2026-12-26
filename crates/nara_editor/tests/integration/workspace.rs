@@ -40,7 +40,7 @@ fn bad_tool_caches_warn_without_preventing_project_open() {
         assert!(ws.console.entries().iter().any(|line| {
             line.severity == DiagnosticSeverity::Warning && line.message.contains(expected)
         }));
-        assert!(!root.join(".nara/tools.lock").exists());
+        assert!(!ProjectWorkspaceLayout::new(root).tools_lock().exists());
     }
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use args::AssetMode;
 use nara_cook::process::SupervisedProcess;
-use nara_core::vfs::open_and_read_bounded;
+use nara_core::{ProjectWorkspaceLayout, fs::SafeDir, vfs::open_and_read_bounded};
 use nara_dev_protocol::rebuild::{RebuildHandoverStatus, ReplayDriveMode, ReplayExecutionMode};
 use nara_project::dev_session::rebuild::{CandidateRebuildCoordinator, CandidateRebuildRequest};
 use nara_project::workflow::replay::{ReplayRunOptions, read_recording};
@@ -163,8 +163,6 @@ pub(super) fn run(
 
 const CONTROL_LIMIT: usize = nara_dev_protocol::session_rpc::MAX_SESSION_RPC_REQUEST_BYTES + 1024;
 const REPLY_LIMIT: usize = nara_dev_protocol::session_rpc::MAX_SESSION_RPC_RESPONSE_BYTES + 1024;
-const SPOOL: &str = ".nara/session-events.jsonl";
-const LOCK: &str = ".nara/session.lock";
 fn disconnected(action: &str) -> Report {
     let mut r = Report::new(json!({"action":action,"status":"disconnected","attached":false}));
     if action != "status" {
@@ -178,9 +176,10 @@ fn disconnected(action: &str) -> Report {
     r
 }
 pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome {
+    let layout = ProjectWorkspaceLayout::new(project);
     let action = options.action.as_str();
     if action == "events" {
-        let path = project.join(SPOOL);
+        let path = layout.session_events();
         let spool = if path.is_file() {
             EventSpool::read_only_file(path, events::DEFAULT_EVENT_SPOOL_CAPACITY)?
         } else {
@@ -193,14 +192,13 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
             None,
         ));
     }
-    let lock = match fs::File::open(project.join(LOCK)) {
+    let lock = match fs::File::open(layout.session_lock()) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(disconnected(action)),
         Err(e) => return Err(e.into()),
     };
-    let dir = project.join(".nara");
     // Acquire in the same order as startup. The owner cannot change until the reply is consumed.
-    let guard = client_lock(&dir)?;
+    let guard = client_lock(&layout)?;
     guard.try_lock().map_err(io::Error::from)?;
     match lock.try_lock_shared() {
         Ok(()) => return Ok(disconnected(action)),
@@ -208,7 +206,7 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         Err(e) => return Err(e.into()),
     }
     let state: Value = serde_json::from_slice(&open_and_read_bounded(
-        &dir.join("session-state.json"),
+        &layout.session_state(),
         CONTROL_LIMIT,
     )?)?;
     if action == "status" {
@@ -237,8 +235,8 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         ));
     }
     let id = std::process::id();
-    let path = dir.join("session-request.json");
-    let response = dir.join("session-reply.json");
+    let path = layout.session_request();
+    let response = layout.session_reply();
     let nonce = nara_core::identity::try_uuid_v7()?.to_string();
     let request = json!({"session_epoch":epoch,"pid":id,"nonce":nonce,"action":action,"ticks":options.ticks.unwrap_or(1),"arguments":options.arguments});
     let bytes = serde_json::to_vec(&request)?;
@@ -294,12 +292,12 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         "No reply from supervisor",
     ))
 }
-fn client_lock(dir: &Path) -> io::Result<fs::File> {
+fn client_lock(layout: &ProjectWorkspaceLayout<'_>) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("session-client.lock"))
+        .open(layout.session_client_lock())
 }
 
 fn dispatch_request(
@@ -402,7 +400,10 @@ fn handle_request(
     };
     reply["nonce"] = nonce.into();
     reply["session_epoch"] = epoch.into();
-    publish_json(&path.with_file_name("session-reply.json"), &reply);
+    publish_json(
+        &path.with_file_name(ProjectWorkspaceLayout::SESSION_REPLY_FILE),
+        &reply,
+    );
     Ok(Some(reply))
 }
 
@@ -412,20 +413,23 @@ fn supervise(
     options: &RunOptions,
     stop: impl Fn() -> bool,
 ) -> Outcome {
-    let dir = project.join(".nara");
-    fs::create_dir_all(&dir)?;
-    let guard = client_lock(&dir)?;
+    let layout = ProjectWorkspaceLayout::new(project);
+    SafeDir::open_root(project)?.ensure_nested_dir(ProjectWorkspaceLayout::SESSION_COMPONENTS)?;
+    let guard = client_lock(&layout)?;
     guard.lock()?;
     let owner = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(project.join(LOCK))?;
+        .open(layout.session_lock())?;
     owner.try_lock().map_err(io::Error::from)?;
-    let spool = EventSpool::with_file(project.join(SPOOL), events::DEFAULT_EVENT_SPOOL_CAPACITY)?;
-    let request = dir.join("session-request.json");
-    let state = dir.join("session-state.json");
-    for path in [&request, &dir.join("session-reply.json")] {
+    let spool = EventSpool::with_file(
+        layout.session_events(),
+        events::DEFAULT_EVENT_SPOOL_CAPACITY,
+    )?;
+    let request = layout.session_request();
+    let state = layout.session_state();
+    for path in [&request, &layout.session_reply()] {
         if path.is_file() {
             fs::remove_file(path)?;
         }
@@ -717,7 +721,8 @@ mod tests {
         }
         // Hold the readiness handshake until a new client has submitted its first request.
         let wait = Instant::now();
-        while !Path::new(".nara/session-request.json").exists() {
+        let req = ProjectWorkspaceLayout::new(Path::new(".")).session_request();
+        while !req.exists() {
             assert!(wait.elapsed() < Duration::from_secs(8));
             thread::sleep(Duration::from_millis(2));
         }
@@ -856,11 +861,11 @@ mod tests {
     fn foreground_session_forwards_controls_with_one_lease() {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path();
-        let dir = project.join(".nara");
-        fs::create_dir_all(&dir).unwrap();
-        let state = dir.join("session-state.json");
-        let request = dir.join("session-request.json");
-        let response = dir.join("session-reply.json");
+        let layout = ProjectWorkspaceLayout::new(project);
+        fs::create_dir_all(layout.session_dir()).unwrap();
+        let state = layout.session_state();
+        let request = layout.session_request();
+        let response = layout.session_reply();
         for path in [&state, &request, &response] {
             fs::write(
                 path,
@@ -898,7 +903,7 @@ mod tests {
             };
             assert!(epoch.is_string());
             // Seeing the state file may precede release of the startup lock.
-            let startup = client_lock(&dir).unwrap();
+            let startup = client_lock(&layout).unwrap();
             startup.lock().unwrap();
             assert!(!request.exists() && !response.exists());
             drop(startup);

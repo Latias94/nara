@@ -20,7 +20,7 @@ use serde_json::json;
 #[test]
 fn event_spool_enforces_serialized_budget_recovers_crash_tail_and_coordinates_writers() {
     let dir = tempfile::tempdir().unwrap();
-    let spool_path = dir.path().join(".nara/session-events.jsonl");
+    let spool_path = nara_core::ProjectWorkspaceLayout::new(dir.path()).session_events();
     let spool_a = EventSpool::with_file(&spool_path, 8).unwrap();
     let spool_b = EventSpool::with_file(&spool_path, 8).unwrap();
     let stamp = EventStamp {

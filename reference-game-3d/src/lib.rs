@@ -190,7 +190,7 @@ pub fn run() -> GameResult<()> {
         return run_window(source, None, false);
     }
     let archive = archive
-        .or_else(|| project.map(|root| root.join(".nara/game.npak")))
+        .or_else(|| project.map(|root| boot::project_cooked_archive(&root)))
         .map_or_else(default_archive, Ok)?;
     if record.is_some()
         || replay_input.is_some()
@@ -256,7 +256,7 @@ fn select_default_archive(dev_cwd: Option<&Path>, packaged: PathBuf) -> PathBuf 
         && !packaged.is_file()
     {
         for root in [current, &current.join("reference-game-3d")] {
-            let cooked = root.join(".nara/game.npak");
+            let cooked = boot::project_cooked_archive(root);
             if root.join("nara.toml").is_file() && cooked.is_file() {
                 return cooked;
             }
@@ -336,8 +336,8 @@ mod archive_tests {
         let temporary = tempfile::tempdir()?;
         let checkout = temporary.path().join("checkout");
         let project = checkout.join("reference-game-3d");
-        let cooked = project.join(".nara/game.npak");
-        fs::create_dir_all(project.join(".nara"))?;
+        let cooked = super::boot::project_cooked_archive(&project);
+        fs::create_dir_all(cooked.parent().unwrap())?;
         fs::write(project.join("nara.toml"), [])?;
         fs::write(&cooked, b"project cook")?;
 

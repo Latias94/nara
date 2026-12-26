@@ -10,10 +10,12 @@ pub(super) const COMMANDS: &[(&str,&str)] = &[
 ("check", "nara check [project] [--all|--assets|--scenes|--shaders|--ui|--schemas] [--fix [--dry-run]] [--max-diagnostics <N>] [--deny-warnings]
     --fix creates missing sidecars safely without masking unmatched orphans. Preview changes with --fix --dry-run."),
 ("build", "nara build [cook] [project] [--trusted]
-  nara build export [project] --out <dir> --trusted [--preset <name>] [--target host|web] [--force] [--unlocked]
+  nara build export [project] [--out <dir>] --trusted [--preset <name>] [--target host|web] [--force] [--unlocked]
   nara build bake-lighting [project] [--scene <path|uuid>] [--samples <N>] [--bounces <N>] [--atlas-size <N>] [--output-dir <dir>] [--mode indirect|static|mixed-shadowmask] [--directional] [--include-direct] [--pin-baked] [--dry-run]
   nara build ui <in.fret> --out <out.fretb> [--check]
   nara build codegen [project] [--check] [--editor-ipc <dir>]"),
+("clean", "nara clean [project] [--cache] [--cook] [--rebuild] [--run] [--trash] [--local] [--all] [--shared-cache] [--gpu-cache] [--dry-run]
+    Defaults to cleaning .nara/derived/ while preserving .nara/local/, active locks, and pending WALs."),
 ("codegen", "nara codegen [project] [--check] [--editor-ipc <dir>]"),
 ("run", "nara run [project] --trusted [--mode windowed|offscreen|headless] [--source|--cooked] [--supervised] [--bin <name>] [--features <list>] [--release] [-- <game args>]"),
 ("verify", "nara verify gameplay [project] --trusted [--log <expected.json>] [--bin <name>] [--features <list>] [--release]

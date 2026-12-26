@@ -156,7 +156,8 @@ impl CandidateRebuildCoordinator {
             let path = slot.path.clone();
             staged = Some(dir.clone());
             candidate_binary = Some(format!(
-                ".nara/rebuild/gen-{n}/{}",
+                "{}/gen-{n}/{}",
+                nara_core::ProjectWorkspaceLayout::REBUILD_DIR_REL,
                 path.file_name().unwrap_or_default().to_string_lossy()
             ));
             candidate_binary_digest = Some(slot.digest.clone());

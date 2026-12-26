@@ -33,8 +33,8 @@ mod tool_cache {
             Some(ToolHealth::Unavailable)
         );
         assert!(!root.join(".nara").exists());
-        fs::create_dir(root.join(".nara")).unwrap();
         let path = root.join(TOOL_DESCRIPTOR_CACHE_PATH);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, CACHE).unwrap();
         for (trust, health) in [
             (ProjectTrust::Untrusted, ToolHealth::UntrustedCacheOnly),
@@ -52,7 +52,11 @@ mod tool_cache {
             assert!(status.active_tool.is_none() && status.diagnostic.is_none());
         }
         // The project worker acquires this lease before starting any executable.
-        assert!(!root.join(".nara/tools.lock").exists());
+        assert!(
+            !nara_core::ProjectWorkspaceLayout::new(root)
+                .tools_lock()
+                .exists()
+        );
         assert_eq!(fs::read_to_string(path).unwrap(), CACHE);
     }
 
@@ -60,20 +64,25 @@ mod tool_cache {
     fn invalid_cache_discards_every_descriptor() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
-        fs::create_dir(root.join(".nara")).unwrap();
+        let path = root.join(TOOL_DESCRIPTOR_CACHE_PATH);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         for text in [
             "{".to_owned(),
             CACHE.replace("Game", "Other"),
             CACHE.replace("zones", "loot"),
         ] {
-            fs::write(root.join(TOOL_DESCRIPTOR_CACHE_PATH), text).unwrap();
+            fs::write(&path, text).unwrap();
             let status =
                 ProjectToolStatusSnapshot::read_cache(root, "Game", ProjectTrust::Untrusted);
             assert_eq!(status.active_health, Some(ToolHealth::Degraded));
             assert_eq!(status.cached_tools.invalid, 1);
             assert_eq!(status.cached_tools.total, 0);
             assert!(status.diagnostic.is_some());
-            assert!(!root.join(".nara/tools.lock").exists());
+            assert!(
+                !nara_core::ProjectWorkspaceLayout::new(root)
+                    .tools_lock()
+                    .exists()
+            );
         }
     }
 }

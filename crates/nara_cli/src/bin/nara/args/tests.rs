@@ -123,7 +123,20 @@ fn cooking_can_use_the_cache_and_export_requires_build_trust() {
     assert!(matches!(
         parse(["build","export", ".", "--trusted", "--out", "dist", "--json"].map(Into::into)).unwrap(),
         Command::Export { output, options: ExportOptions { target: None, preset: None, force: false, lockfile: LockfilePolicy::Locked }, .. }
-            if output.to_str() == Some("dist")
+            if output.as_deref() == Some(std::path::Path::new("dist"))
+    ));
+    assert!(matches!(
+        parse(["build", "export", ".", "--trusted"].map(Into::into)).unwrap(),
+        Command::Export {
+            output: None,
+            options: ExportOptions {
+                target: None,
+                preset: None,
+                force: false,
+                lockfile: LockfilePolicy::Locked
+            },
+            ..
+        }
     ));
     assert!(matches!(
         parse(
@@ -446,4 +459,53 @@ fn ui_preview_has_independent_dimensions_and_exclusive_modes() {
             "{extra:?}"
         );
     }
+}
+
+#[test]
+fn clean_parses_scopes_dry_run_and_rejects_duplicates() {
+    let Command::Clean { project, options } = parse(["clean"].map(Into::into)).unwrap() else {
+        panic!("expected clean");
+    };
+    assert_eq!(project, std::path::Path::new("."));
+    assert_eq!(options, super::CleanOptions::default());
+
+    let Command::Clean { project, options } = parse(
+        [
+            "clean",
+            "my-game",
+            "--cache",
+            "--cook",
+            "--rebuild",
+            "--run",
+            "--trash",
+            "--local",
+            "--all",
+            "--shared-cache",
+            "--gpu-cache",
+            "--dry-run",
+        ]
+        .map(Into::into),
+    )
+    .unwrap() else {
+        panic!("expected clean");
+    };
+    assert_eq!(project, std::path::Path::new("my-game"));
+    assert!(
+        options.cache
+            && options.cook
+            && options.rebuild
+            && options.run
+            && options.trash
+            && options.local
+            && options.all
+            && options.shared_cache
+            && options.gpu_cache
+            && options.dry_run
+    );
+    assert!(parse(["clean", "--cache", "--cache"].map(Into::into)).is_err());
+    assert!(parse(["clean", "--unknown"].map(Into::into)).is_err());
+    assert!(matches!(
+        parse(["help", "clean"].map(Into::into)).unwrap(),
+        Command::SubcommandHelp(help) if help.contains("nara clean")
+    ));
 }

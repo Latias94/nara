@@ -113,7 +113,8 @@ impl<'a> Session<'a> {
         options: &'a McpOptions,
         editor_ipc_dir: Option<&'a Path>,
     ) -> Self {
-        let path = project.join(".nara/session-events.jsonl");
+        let layout = nara_core::ProjectWorkspaceLayout::new(project);
+        let path = layout.session_events();
         let capacity = DEFAULT_EVENT_SPOOL_CAPACITY;
         let readable = fs::metadata(&path)
             .is_ok_and(|meta| meta.is_file() && meta.len() <= 8 * 1024 * 1024)
@@ -122,10 +123,15 @@ impl<'a> Session<'a> {
                 .ok()
                 .zip(project.canonicalize().ok())
                 .is_some_and(|(path, root)| path.starts_with(root));
-        let parent = project.join(".nara");
         let writable_path = project.is_dir()
-            && !nara_core::fs::is_link_at(&parent).unwrap_or(false)
-            && !nara_core::fs::is_link_at(&path).unwrap_or(false);
+            && [
+                layout.state_dir(),
+                layout.run_dir(),
+                layout.session_dir(),
+                path.clone(),
+            ]
+            .iter()
+            .all(|candidate| !nara_core::fs::is_link_at(candidate).unwrap_or(false));
         let durable = if options.trusted && writable_path && (readable || !path.exists()) {
             EventSpool::with_file(&path, capacity).ok()
         } else {
@@ -553,13 +559,17 @@ fn launch(
             };
             let binary = package.default_binary();
             let features = package.supervised_features(binary);
-            let state = project.join(".nara");
-            if let Err(error) = nara_core::fs::SafeDir::open_root(&project)
-                .and_then(|root| root.ensure_dir(".nara"))
-            {
+            let layout = nara_core::ProjectWorkspaceLayout::new(&project);
+            let run_dir = layout.run_dir();
+            if let Err(error) = nara_core::fs::SafeDir::open_root(&project).and_then(|root| {
+                root.ensure_nested_dir(nara_core::ProjectWorkspaceLayout::RUN_COMPONENTS)
+            }) {
                 return session_error(error);
             }
-            let artifacts = match nara_cook::process::private_tempdir_in(&state, "mcp-play-") {
+            let artifacts = match nara_cook::process::private_tempdir_in(
+                &run_dir,
+                nara_core::ProjectWorkspaceLayout::MCP_PLAY_DIR_PREFIX,
+            ) {
                 Ok(artifacts) => Arc::new(artifacts),
                 Err(error) => return session_error(error),
             };

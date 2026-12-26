@@ -22,21 +22,23 @@ nara capture --offline --cook --trusted --out frame.png
 
 Check validates the manifests and asset sidecars. Register scene components in
 `register_game_components` in `src/lib.rs`. Schema refresh runs the headless exporter and updates
-`.nara/schema_cache.json`. Cook writes `.nara/game.npak` and refreshes that cache when trusted.
+`.nara/derived/schema/authoring.json`. Cook writes `.nara/derived/cook/game.npak` and refreshes
+that cache when trusted.
 The `source` feature includes the Baozi model importer. Use `--trusted` for projects whose Cargo
 and Rust code you trust to run.
 
 ## Export
 
 ```text
-nara build export --out ../my-game-desktop --trusted
-nara build export --target web --out ../my-game-web --trusted
+nara build export --trusted
+nara build export --target web --trusted
 ```
 
-For desktop, distribute `game.exe` (Windows) or `game` (macOS/Linux) beside `game.npak`. For web,
-install the `wasm32-unknown-unknown` Rust target and the `wasm-bindgen-cli` version reported by
-Export. Serve the output directory over HTTPS or localhost, for example with
-`python -m http.server --directory ../my-game-web`, and open it in a WebGPU-capable browser.
+By default exports land in `dist/host/`, `dist/web/`, or `dist/<preset>/` (pass `--out <dir>` to
+override). For desktop, distribute `game.exe` (Windows) or `game` (macOS/Linux) beside `game.npak`.
+For web, install the `wasm32-unknown-unknown` Rust target and the `wasm-bindgen-cli` version
+reported by Export. Serve the output directory over HTTPS or localhost, for example with
+`python -m http.server --directory dist/web`, and open it in a WebGPU-capable browser.
 Both exports disable Cargo defaults, so the game loads cooked assets without the source importer.
 
 Web export uses the `wasm-release` profile from `Cargo.toml` and runs `wasm-opt` when it is

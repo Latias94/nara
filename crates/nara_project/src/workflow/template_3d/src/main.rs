@@ -1,8 +1,6 @@
 use std::error::Error;
 
 use game_components::{Turntable, register_game_components};
-#[cfg(not(all(feature = "source", any(target_os = "linux", target_os = "macos", windows))))]
-use nara::scene::cooked::boot;
 use nara::{
     pbr_shader::PsoManifest,
     prelude::{
@@ -10,6 +8,7 @@ use nara::{
         Update, VirtualTime,
     },
     render3d::configure_pso_prewarm,
+    scene::cooked::boot,
 };
 
 #[cfg(all(feature = "editor-play", any(target_os = "linux", target_os = "macos", windows)))]
@@ -57,7 +56,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         (
             source,
             entry,
-            nara::render3d::read_pso_manifest(&project.join(".nara"))?,
+            nara::render3d::read_pso_manifest(&boot::project_cook_dir(&project))?,
         )
     };
     #[cfg(not(all(feature = "source", any(target_os = "linux", target_os = "macos", windows))))]

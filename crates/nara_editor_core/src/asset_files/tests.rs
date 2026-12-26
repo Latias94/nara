@@ -224,7 +224,7 @@ fn interrupted_move_rolls_back_and_project_open_recovers_the_same_snapshot() {
             return Ok(());
         }
         // Capture a real Committing journal after the destination appears, before retiring the source.
-        for folder in ["assets", "assets/sprites", ".nara/tx"] {
+        for folder in ["assets", "assets/sprites", ProjectWorkspaceLayout::TX_REL] {
             let dst = snapshot.join(folder);
             fs::create_dir_all(&dst)?;
             for entry in fs::read_dir(root.join(folder))? {
@@ -232,7 +232,7 @@ fn interrupted_move_rolls_back_and_project_open_recovers_the_same_snapshot() {
                 let target = dst.join(entry.file_name());
                 if entry.file_type()?.is_file() {
                     fs::copy(entry.path(), target)?;
-                } else if folder == ".nara/tx" {
+                } else if folder == ProjectWorkspaceLayout::TX_REL {
                     fs::create_dir(&target)?;
                     for backup in fs::read_dir(entry.path())? {
                         let backup = backup?;
@@ -327,7 +327,7 @@ fn custom_root_supports_binary_duplicate_rename_import_and_trash_without_editor_
         next
     );
     assert!(!assets.join(".nara-asset-edit.lock").exists());
-    assert!(root.join(".nara/tx.lock").exists());
+    assert!(ProjectWorkspaceLayout::new(root).tx_lock().exists());
     assert!(!root.join("assets").exists());
 }
 
@@ -374,8 +374,13 @@ fn busy_wal_preserves_originals_or_the_complete_trash_entry() {
     let root = temp.path();
     let path = "sprites/a.png";
     AssetImportDraft::load(root, path).unwrap().apply().unwrap();
-    let state = SafeDir::open_root(root).unwrap().open_dir(".nara").unwrap();
-    let lock = state.lock_file("tx.lock").unwrap();
+    let tx_dir = SafeDir::open_root(root)
+        .unwrap()
+        .open_nested_dir(ProjectWorkspaceLayout::TX_COMPONENTS)
+        .unwrap();
+    let lock = tx_dir
+        .lock_file(ProjectWorkspaceLayout::TX_LOCK_FILE)
+        .unwrap();
     lock.try_lock().unwrap();
     assert!(delete_project_asset(root, path, true).is_err());
     assert!(root.join("assets/sprites/a.png").exists());
@@ -391,7 +396,9 @@ fn busy_wal_preserves_originals_or_the_complete_trash_entry() {
     let dir = ProjectWorkspaceLayout::new(root)
         .trash_dir()
         .join(&item.key);
-    let lock = state.lock_file("tx.lock").unwrap();
+    let lock = tx_dir
+        .lock_file(ProjectWorkspaceLayout::TX_LOCK_FILE)
+        .unwrap();
     lock.try_lock().unwrap();
     assert!(restore_trashed_asset(root, &item.key).is_err());
     assert!(!root.join("assets/sprites/a.png").exists());
@@ -436,11 +443,13 @@ fn canonical_project_path_deletes_and_restores_trash_cleanly() {
     let meta = fs::read(canonical.join("assets").join("sprites").join("a.png.meta")).unwrap();
 
     // Exercise discard on a clean failure (busy lock) through the canonical path first.
-    let state = SafeDir::open_root(&canonical)
+    let tx_dir = SafeDir::open_root(&canonical)
         .unwrap()
-        .open_dir(".nara")
+        .open_nested_dir(ProjectWorkspaceLayout::TX_COMPONENTS)
         .unwrap();
-    let held = state.lock_file("tx.lock").unwrap();
+    let held = tx_dir
+        .lock_file(ProjectWorkspaceLayout::TX_LOCK_FILE)
+        .unwrap();
     held.try_lock().unwrap();
     assert!(delete_project_asset(&canonical, path, true).is_err());
     assert_eq!(
@@ -519,13 +528,17 @@ fn delete_retains_trash_backup_when_rollback_fails_on_conflict() {
         fs::read(backup_dir.join("asset.meta")).unwrap(),
         original_meta
     );
-    assert!(fs::read_dir(root.join(".nara/tx")).unwrap().any(|entry| {
-        entry
+    assert!(
+        fs::read_dir(ProjectWorkspaceLayout::new(root).tx_dir())
             .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .ends_with(".journal")
-    }));
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".journal")
+            })
+    );
 }
 
 #[test]
@@ -534,7 +547,7 @@ fn import_apply_distinguishes_pending_journal_recovery_from_disk_conflicts() {
     let root = temp.path();
     let path = "sprites/a.png";
     let mut draft = AssetImportDraft::load(root, path).unwrap();
-    let tx_dir = root.join(".nara/tx");
+    let tx_dir = ProjectWorkspaceLayout::new(root).tx_dir();
     fs::create_dir_all(&tx_dir).unwrap();
     fs::write(
         tx_dir.join("0193f100-2222-7000-8000-000000000099.journal"),

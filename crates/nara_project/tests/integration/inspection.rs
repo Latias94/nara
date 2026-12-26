@@ -255,7 +255,7 @@ Scene(version: 1, id: "{FIRST}", entities: [
         ),
     );
     let cache = root.join(SCHEMA_CACHE_PATH);
-    fs::create_dir(cache.parent().unwrap()).unwrap();
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
     let schema = ComponentSchema::new(
         ComponentTypeId::new("fixture.Known"),
         "Known",
@@ -566,12 +566,12 @@ fn project_inspection_rejects_symlinked_manifest_and_schema_cache() {
     }
     assert!(inspect_project(root1).is_err());
 
-    // 2. Symlinked .nara/schema_cache.json must be rejected.
+    // 2. Symlinked authoring schema cache must be rejected.
     let dir2 = tempfile::tempdir().unwrap();
     let root2 = dir2.path();
     project(root2);
     let cache = root2.join(SCHEMA_CACHE_PATH);
-    fs::create_dir(cache.parent().unwrap()).unwrap();
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
     assert!(try_symlink_file(&external_cache, &cache));
     let report = inspect_project(root2).unwrap();
     assert!(

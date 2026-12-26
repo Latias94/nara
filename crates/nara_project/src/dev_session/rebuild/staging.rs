@@ -3,7 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use nara_core::fs::{CanonicalPath, SafeDir, is_link_at};
+use nara_core::{
+    ProjectWorkspaceLayout,
+    fs::{CanonicalPath, SafeDir, is_link_at},
+};
 fn plain_dir(path: &Path) -> io::Result<()> {
     if is_link_at(path)? || CanonicalPath::resolve_existing(path)?.as_path() != path {
         return Err(io::Error::other("unsafe rebuild directory"));
@@ -12,7 +15,7 @@ fn plain_dir(path: &Path) -> io::Result<()> {
 }
 pub(super) fn root(project: &Path) -> io::Result<PathBuf> {
     let mut path = CanonicalPath::resolve_existing(project)?.into_path_buf();
-    for component in [".nara", "rebuild"] {
+    for component in ProjectWorkspaceLayout::REBUILD_COMPONENTS {
         path.push(component);
         if let Err(e) = fs::create_dir(&path)
             && e.kind() != io::ErrorKind::AlreadyExists

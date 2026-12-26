@@ -266,15 +266,16 @@ fn cook_rejects_a_remapped_material_with_a_missing_uv_set_on_cold_and_warm_cache
     let material = AssetProductRef::named(DONOR.parse().unwrap(), MATERIAL_SLOT).unwrap();
     write_model_settings(root, Some((MATERIAL_SLOT, material)), None);
 
+    let layout = nara_core::ProjectWorkspaceLayout::new(root);
     let assert_missing_uv = |error: DeliveryError| {
         assert!(
             matches!(&error, DeliveryError::Asset { path, message, .. }
             if path == GLTF && message.contains(&format!("mesh {mesh} lacks UV set 1 required by material {material}"))),
             "{error}"
         );
-        assert!(!root.join(".nara/game.npak").exists());
+        assert!(!layout.cook_archive().exists());
     };
-    assert!(!root.join(".nara/cache").exists());
+    assert!(!layout.import_cache_dir().exists());
     assert_missing_uv(cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err());
 
     // The second cook can only reach UV validation by resolving both bundles from NIC1.

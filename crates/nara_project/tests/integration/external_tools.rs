@@ -183,7 +183,7 @@ fn real_tool_cooks_caches_invalidates_and_cancels() {
     );
     drop(archive);
     assert!(
-        fs::read_dir(root.join(".nara/cache"))
+        fs::read_dir(nara_core::ProjectWorkspaceLayout::new(root).import_cache_dir())
             .unwrap()
             .flatten()
             .any(|entry| fs::read(entry.path()).is_ok_and(|b| b.starts_with(b"NIC1")))
