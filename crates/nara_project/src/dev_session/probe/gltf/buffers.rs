@@ -172,7 +172,9 @@ impl<'a> Buffers<'a> {
                         if is_unsafe_companion_uri(uri) {
                             return None;
                         }
-                        let candidate = nara_core::vfs::join_native_path(path.parent()?, uri);
+                        let joined = nara_core::vfs::join_native_path(path.parent()?, uri);
+                        let candidate = nara_core::fs::CanonicalPath::resolve(&joined)
+                            .map_or(joined, nara_core::fs::CanonicalPath::into_path_buf);
                         let p = nara_core::fs::CanonicalPath::resolve_existing(&candidate).ok()?;
                         if !nara_core::vfs::contains_path(root?, p.as_path()) || !p.is_file() {
                             return None;

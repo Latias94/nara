@@ -221,7 +221,9 @@ fn diagnostic(
 fn snippet(w: &mut impl io::Write, root: &Path, s: &DiagnosticSpan, arrow: &str) -> io::Result<()> {
     let col = s.column.unwrap_or(1).max(1);
     writeln!(w, "  {arrow} {}:{}:{col}", s.path, s.line.unwrap_or(1))?;
-    let path = nara_core::vfs::join_native_path(root, &s.path);
+    let joined = nara_core::vfs::join_native_path(root, &s.path);
+    let path = nara_core::fs::CanonicalPath::resolve(&joined)
+        .map_or(joined, nara_core::fs::CanonicalPath::into_path_buf);
     if let Some(n) = s.line.filter(|n| *n > 0)
         && let Ok(meta) = path.metadata()
         && meta.is_file()

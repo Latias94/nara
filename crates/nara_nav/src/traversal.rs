@@ -790,7 +790,7 @@ macro_rules! traversal {
                 let shifted = self.target.is_none() && self.path.is_some();
                 self.reset_route();
                 if shifted {
-                    self.outcome = $crate::repath::PathOutcome::Invalidated;
+                    self.outcome = self.outcome.invalidate();
                 }
                 false
             }
@@ -1152,7 +1152,7 @@ macro_rules! traversal {
                     return match Self::bind_crossing(span, query, &filter) {
                         Ok(allowed) => allowed,
                         Err(_) => {
-                            self.outcome = $crate::repath::PathOutcome::Invalidated;
+                            self.outcome = self.outcome.invalidate();
                             false
                         }
                     };
@@ -1177,7 +1177,7 @@ macro_rules! traversal {
                 {
                     if !span.bound && Self::bind_crossing(span, query, query.filter()).is_err() {
                         self.stop();
-                        self.outcome = $crate::repath::PathOutcome::Invalidated;
+                        self.outcome = self.outcome.invalidate();
                         return current;
                     }
                     span.pending_pose = false;

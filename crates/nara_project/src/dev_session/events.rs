@@ -194,7 +194,13 @@ impl EventSpool {
             {
                 let _ = file.flush();
                 state.file_bytes = state.file_bytes.saturating_add(line_len);
+            } else {
+                state.dropped_count = state.dropped_count.saturating_add(1);
             }
+        } else if state.file_path.is_some() && !state.read_only && !encoded.is_empty() {
+            // Disk persistence timed out or failed; account for the persistence drop so a later
+            // `reload_from_disk` never silently loses the event with zero drop accounting.
+            state.dropped_count = state.dropped_count.saturating_add(1);
         }
         record
     }
@@ -871,8 +877,9 @@ mod tests {
         let page = spool.query(0, 16, None, None);
         assert_eq!(page.events.len(), 2);
         assert_eq!(page.events[1].message, "in-memory-under-contention");
-        assert_eq!(page.dropped_count, 3);
-        assert_eq!(spool.dropped_count(), 3);
+        // 1 unpersisted push drop under contention + 3 explicit external drops.
+        assert_eq!(page.dropped_count, 4);
+        assert_eq!(spool.dropped_count(), 4);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "contended EventSpool operations must complete within bounded timeout (took {:?})",

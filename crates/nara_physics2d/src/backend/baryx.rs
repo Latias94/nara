@@ -3191,8 +3191,20 @@ impl BaryxWorld2d {
                         desc.friction = material.friction;
                         desc.restitution = material.restitution;
                         if self.world.replace_shape(mounted.id, desc).is_err() {
-                            for (prev_id, prev_desc) in replaced.into_iter().rev() {
-                                let _ = self.world.replace_shape(prev_id, prev_desc);
+                            for (prev_id, prev_desc) in replaced.iter().rev() {
+                                let _ = self.world.replace_shape(*prev_id, prev_desc.clone());
+                            }
+                            if body_type == BodyType::Dynamic && !replaced.is_empty() {
+                                let cached = &self.bodies[&entity];
+                                if cached.cached_mass > 0.0 {
+                                    let inv_ppm = 1.0 / self.pixels_per_meter;
+                                    let _ = self.world.set_body_mass_properties(
+                                        body_id,
+                                        cached.cached_mass,
+                                        to_bx_vec2(cached.cached_local_com * inv_ppm),
+                                        cached.cached_inertia * inv_ppm * inv_ppm,
+                                    );
+                                }
                             }
                             return Err(PhysicsError2d::InvalidCollider);
                         }
@@ -4998,43 +5010,55 @@ impl BaryxWorld2d {
             if let Some(axes) = &mut entry.parent_axes {
                 axes.translation = translate(entity, axes.translation);
             }
-            // Restore exact pre-rebase pose for origin-exempt entities (or when rebase differs),
-            // preserving sleep state and kinematic targets.
-            if let (Some(&(old_tf, was_awake)), Some(cur_tf)) = (
-                pre_poses.get(&entity),
-                self.world.body_transform(entry.body_id),
-            ) {
+            // Restore exact pre-rebase pose ONLY for bodies whose rebase differs from uniform
+            // `shift_origin` (origin-exempt or custom-translated bodies), avoiding 1-ULP `ppm`
+            // round-trip teleports on shifted bodies that would drop warm-starts and wake sleepers.
+            if let Some(&(old_tf, _was_awake)) = pre_poses.get(&entity) {
                 let old_scene = from_bx_vec2(old_tf.p) * ppm;
                 let desired_scene = translate(entity, old_scene);
-                let target_p = if desired_scene == old_scene {
-                    old_tf.p
-                } else {
-                    to_bx_vec2(desired_scene * inv_ppm)
-                };
-                if target_p != cur_tf.p {
-                    adjusted.push(entity);
-                    let _ = self.world.set_body_transform(
-                        entry.body_id,
-                        Transform2 {
-                            p: target_p,
-                            q: old_tf.q,
-                        },
-                    );
-                    if entry.motion == RigidBodyMode::KinematicPosition {
-                        let target_p_kin = to_bx_vec2(entry.world_target.translation * inv_ppm);
-                        let target_q_kin = to_bx_rot2(entry.world_target.rotation);
-                        if target_p_kin != target_p || target_q_kin != old_tf.q {
-                            let _ = self.world.set_kinematic_target(
-                                entry.body_id,
-                                target_p_kin,
-                                target_q_kin,
-                            );
+                let expected_shifted = old_scene - event.delta.truncate();
+                if desired_scene != expected_shifted {
+                    let target_p = if desired_scene == old_scene {
+                        old_tf.p
+                    } else {
+                        to_bx_vec2(desired_scene * inv_ppm)
+                    };
+                    if self
+                        .world
+                        .body_transform(entry.body_id)
+                        .is_some_and(|cur_tf| target_p != cur_tf.p)
+                    {
+                        adjusted.push(entity);
+                        let _ = self.world.set_body_transform(
+                            entry.body_id,
+                            Transform2 {
+                                p: target_p,
+                                q: old_tf.q,
+                            },
+                        );
+                        if entry.motion == RigidBodyMode::KinematicPosition {
+                            let target_p_kin = to_bx_vec2(entry.world_target.translation * inv_ppm);
+                            let target_q_kin = to_bx_rot2(entry.world_target.rotation);
+                            if target_p_kin != target_p || target_q_kin != old_tf.q {
+                                let _ = self.world.set_kinematic_target(
+                                    entry.body_id,
+                                    target_p_kin,
+                                    target_q_kin,
+                                );
+                            }
                         }
                     }
-                    if entry.motion == RigidBodyMode::Dynamic && !was_awake {
-                        let _ = self.world.set_body_sleeping(entry.body_id, true);
-                    }
                 }
+            }
+        }
+        // Restore pre-rebase sleep state AFTER all `set_body_transform` calls finish so later
+        // adjustments cannot re-wake earlier sleeping neighbors.
+        for (&entity, &(_, was_awake)) in &pre_poses {
+            if !was_awake
+                && let Some(entry) = self.bodies.get(&entity)
+                && entry.motion == RigidBodyMode::Dynamic
+            {
+                let _ = self.world.set_body_sleeping(entry.body_id, true);
             }
         }
         self.world.sync_queries();
@@ -5093,6 +5117,10 @@ impl BaryxWorld2d {
         let (Some(ca), Some(cb)) = (ea.collider.as_ref(), eb.collider.as_ref()) else {
             return false;
         };
+        // `baryx-2d` never tracks or emits sensor-sensor pairs.
+        if ca.sensor && cb.sensor {
+            return false;
+        }
         if (ca.groups.memberships.0 & cb.groups.filters.0) == 0
             || (cb.groups.memberships.0 & ca.groups.filters.0) == 0
         {
@@ -5130,6 +5158,7 @@ impl BaryxWorld2d {
         &self,
         a: Entity,
         b: Entity,
+        slop: f32,
     ) -> Option<(Vec2, Vec2, f32, Vec<ShapePairKey2d>)> {
         let (ea, eb) = (self.bodies.get(&a)?, self.bodies.get(&b)?);
         let (ca, cb) = (ea.collider.as_ref()?, eb.collider.as_ref()?);
@@ -5150,11 +5179,11 @@ impl BaryxWorld2d {
                     continue;
                 };
                 let wb = compose_tf2(tfb, db.local_transform);
-                let m = collide_shapes_2d(&da.shape, wa, &db.shape, wb, 0.0);
+                let m = collide_shapes_2d(&da.shape, wa, &db.shape, wb, slop);
                 if let Some(deepest) = m
                     .points()
                     .iter()
-                    .filter(|p| p.separation <= 0.0)
+                    .filter(|p| p.separation <= slop)
                     .min_by(|x, y| x.separation.total_cmp(&y.separation))
                 {
                     shape_pairs.push(canonical_shape_pair_2d(ma.id, mb.id));
@@ -5186,15 +5215,24 @@ impl BaryxWorld2d {
     }
 
     fn refresh_rebase_contacts(&mut self, adjusted: &[Entity]) {
-        // 1. Re-validate currently active contacts so separated exempt<->shifted pairs exit cleanly.
+        let adjusted_set: EntityHashSet = adjusted.iter().copied().collect();
+        let solid_slop = self.world.config().linear_slop;
+
+        // 1. Re-validate active contacts that changed relative domain (adjusted/exempt <-> shifted)
+        // or involve sensors. Uniformly shifted solid pairs keep their solver-managed resting state.
         let active_snapshot: Vec<ContactPair<Vec2>> =
             self.active_contacts.values().copied().collect();
         let mut stale = Vec::new();
         let mut updated_active = Vec::new();
         for pair in active_snapshot {
+            if !pair.is_sensor && !adjusted_set.contains(&pair.a) && !adjusted_set.contains(&pair.b)
+            {
+                continue;
+            }
             let still_allowed = self.pair_groups_and_joints_allow(pair.a, pair.b);
+            let slop = if pair.is_sensor { 0.0 } else { solid_slop };
             let still_overlapping = still_allowed
-                .then(|| self.collide_entity_pair(pair.a, pair.b))
+                .then(|| self.collide_entity_pair(pair.a, pair.b, slop))
                 .flatten();
             if let Some((point, normal, penetration, shape_pairs)) = still_overlapping {
                 updated_active.push((
@@ -5304,8 +5342,25 @@ impl BaryxWorld2d {
                 {
                     continue;
                 }
+                // Do not fabricate solid contacts against one-way platforms (their pass-through
+                // side depends on motion/approach direction tracked during stepping).
+                if !is_sensor
+                    && (self
+                        .bodies
+                        .get(&a)
+                        .and_then(|e| e.collider.as_ref())
+                        .is_some_and(|c| c.one_way.is_some())
+                        || self
+                            .bodies
+                            .get(&b)
+                            .and_then(|e| e.collider.as_ref())
+                            .is_some_and(|c| c.one_way.is_some()))
+                {
+                    continue;
+                }
+                let slop = if is_sensor { 0.0 } else { solid_slop };
                 if let Some((point, normal, penetration, shape_pairs)) =
-                    self.collide_entity_pair(a, b)
+                    self.collide_entity_pair(a, b, slop)
                 {
                     discovered.insert(
                         (a, b, is_sensor),
@@ -6101,6 +6156,10 @@ impl BaryxWorld2d {
         let (Some(ca), Some(cb)) = (ea.collider.as_ref(), eb.collider.as_ref()) else {
             return false;
         };
+        // `baryx-2d` never tracks or emits sensor-sensor pairs.
+        if ca.sensor && cb.sensor {
+            return false;
+        }
         let Some(tf_a) = self.world.body_transform(ea.body_id) else {
             return false;
         };

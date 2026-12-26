@@ -1,5 +1,5 @@
 use nara_app::{App, CoreStage, FixedTime, PluginError};
-use nara_core::{Affine3A, Vec2, Vec3};
+use nara_core::{Affine3A, Vec3};
 use nara_ecs::{
     bevy_ecs::{archetype::Archetype, entity_disabling::DefaultQueryFilters},
     prelude::{Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, SystemParam},
@@ -48,31 +48,46 @@ pub(crate) fn exclusion_distance_sq(
     let Some(half) = volume.half_extents() else {
         return f64::INFINITY;
     };
-    let local = inverse.transform_point3(reference);
+    if !reference.is_finite() {
+        return f64::INFINITY;
+    }
+    let ref64 = reference.as_dvec3();
+    let local = nara_core::Mat4::from(inverse)
+        .as_dmat4()
+        .transform_point3(ref64);
+    if !local.is_finite() {
+        return f64::INFINITY;
+    }
     let clamped = match volume.shape {
-        crate::WaterExclusionShape3d::Box { .. } => local.clamp(-half, half),
+        crate::WaterExclusionShape3d::Box { .. } => {
+            let h = half.as_dvec3();
+            local.clamp(-h, h)
+        }
         crate::WaterExclusionShape3d::Cylinder {
             radius,
             half_height,
         } => {
-            let xz = Vec2::new(local.x, local.z);
-            let len = xz.length();
-            let clamped_xz = if len > radius && len > 0.0 {
-                xz * (radius / len)
+            let r = f64::from(radius);
+            let hh = f64::from(half_height);
+            let len = local.x.hypot(local.z);
+            let (cx, cz) = if len > r && len > 0.0 {
+                let scale = r / len;
+                (local.x * scale, local.z * scale)
             } else {
-                xz
+                (local.x, local.z)
             };
-            Vec3::new(
-                clamped_xz.x,
-                local.y.clamp(-half_height, half_height),
-                clamped_xz.y,
-            )
+            local.with_x(cx).with_y(local.y.clamp(-hh, hh)).with_z(cz)
         }
     };
-    let closest_world = world_from_local.transform_point3(clamped);
-    closest_world
-        .as_dvec3()
-        .distance_squared(reference.as_dvec3())
+    let closest_world = nara_core::Mat4::from(world_from_local)
+        .as_dmat4()
+        .transform_point3(clamped);
+    let dist_sq = closest_world.distance_squared(ref64);
+    if dist_sq.is_finite() {
+        dist_sq
+    } else {
+        f64::INFINITY
+    }
 }
 
 impl Exclusions {
@@ -396,4 +411,22 @@ fn exclusion_prioritization_keeps_nearest_and_camera_enclosing_volumes() {
     // Enclosing volume has surface distance 0.0 and wins slot 0 ahead of nearby (distance 4.0).
     assert_eq!(exclusions.active[0].0, enclosing);
     assert_eq!(exclusions.active[1].0, nearby);
+}
+
+#[test]
+fn exclusion_distance_sq_sanitizes_extreme_overflow_without_nan() {
+    let cylinder = WaterExclusion3d {
+        shape: crate::WaterExclusionShape3d::Cylinder {
+            radius: 1.0,
+            half_height: 1.0,
+        },
+        ..Default::default()
+    };
+    let world_from_local = Affine3A::from_scale(Vec3::splat(1e-30));
+    let inverse = world_from_local.inverse();
+    let dist = exclusion_distance_sq(&cylinder, inverse, world_from_local, Vec3::splat(1e30));
+    assert!(!dist.is_nan());
+    assert!(dist >= 0.0);
+    let non_finite = exclusion_distance_sq(&cylinder, inverse, world_from_local, Vec3::NAN);
+    assert_eq!(non_finite, f64::INFINITY);
 }

@@ -2380,6 +2380,7 @@ pub(super) mod spring {
 
     #[derive(Default)]
     pub(in crate::pose) struct SpringWork {
+        last_restore_generation: u64,
         time: f64,
         removed: RemovedComponentReader<SpringBone3d>,
         histories: EntityHashMap<History>,
@@ -3427,6 +3428,14 @@ pub(super) mod spring {
         mut work: Local<SpringWork>,
     ) {
         let work = &mut *work;
+        let restore_gen = world
+            .get_resource::<nara_app::FixedRestoreGeneration>()
+            .map_or(0, |g| g.get());
+        if restore_gen != work.last_restore_generation {
+            work.last_restore_generation = restore_gen;
+            work.histories.clear();
+            work.time = 0.0;
+        }
         // Drop histories for removed SpringBone3d components.
         if let Some(component) = world.component_id::<SpringBone3d>()
             && let Some(removed) = world.removed_components().get(component)

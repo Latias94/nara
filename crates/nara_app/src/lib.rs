@@ -68,8 +68,8 @@ pub use clocks::{
 };
 pub use execution::{ExecutionProfile, ExecutionProfileError, IntoAppObserver};
 pub use fixed_checkpoint::{
-    FixedCheckpointError, FixedCheckpointRequirement, FixedEventLog, FixedSimulation,
-    FixedStateSnapshot, FixedTimelineSnapshot, RollbackAdmission,
+    FixedCheckpointError, FixedCheckpointRequirement, FixedEventLog, FixedRestoreGeneration,
+    FixedSimulation, FixedStateSnapshot, FixedTimelineSnapshot, RollbackAdmission,
 };
 pub use plugin::{
     AddPluginsError, PlannedPluginEntry, Plugin, PluginCategory, PluginCommitError,

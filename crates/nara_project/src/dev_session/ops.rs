@@ -78,6 +78,7 @@ struct ManagerState {
     reports: BTreeMap<String, StoredReport>,
     report_order: VecDeque<String>,
     active_workers: usize,
+    pending_spawns: usize,
     handles: Vec<thread::JoinHandle<()>>,
 }
 
@@ -132,6 +133,7 @@ impl BackgroundOpManager {
                 reports: BTreeMap::new(),
                 report_order: VecDeque::new(),
                 active_workers: 0,
+                pending_spawns: 0,
                 handles: Vec::new(),
             })),
             worker_done: Arc::new(Condvar::new()),
@@ -178,6 +180,7 @@ impl BackgroundOpManager {
             );
             state.op_order.push_back(op_id.clone());
             state.active_workers = state.active_workers.saturating_add(1);
+            state.pending_spawns = state.pending_spawns.saturating_add(1);
             evict_old_ops(&mut state);
             finished
         };
@@ -247,10 +250,14 @@ impl BackgroundOpManager {
             Ok(handle) => {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.handles.push(handle);
+                state.pending_spawns = state.pending_spawns.saturating_sub(1);
+                drop(state);
+                self.worker_done.notify_all();
             }
             Err(error) => {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.active_workers = state.active_workers.saturating_sub(1);
+                state.pending_spawns = state.pending_spawns.saturating_sub(1);
                 if let Some(entry) = state.ops.get_mut(&op_id) {
                     entry.status.state = BackgroundOpState::Failed;
                     entry.status.finished_ms = Some(now_epoch_ms());
@@ -276,7 +283,7 @@ impl BackgroundOpManager {
         let deadline = Instant::now() + timeout;
         let (all_exited, handles) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.active_workers > 0 {
+            while state.active_workers > 0 || state.pending_spawns > 0 {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     break;
                 };
@@ -289,7 +296,7 @@ impl BackgroundOpManager {
                     break;
                 }
             }
-            if state.active_workers == 0 {
+            if state.active_workers == 0 && state.pending_spawns == 0 {
                 (true, std::mem::take(&mut state.handles))
             } else {
                 (false, take_finished_handles(&mut state.handles))

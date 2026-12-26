@@ -236,7 +236,7 @@ impl NavAgent2d {
             }
         }
         match self.outcome {
-            PathOutcome::Invalidated => Invalidated,
+            PathOutcome::Invalidated { .. } => Invalidated,
             PathOutcome::Partial => Partial,
             PathOutcome::Complete | PathOutcome::Unreachable => {
                 if self.has_path() {
@@ -326,10 +326,10 @@ impl NavAgent2d {
                 && path.carve_changed(nav)
             {
                 if !nav.remaining_is_open(path, self.next, position, nav.filter()) {
-                    self.outcome = crate::repath::PathOutcome::Invalidated;
+                    self.outcome = self.outcome.invalidate();
                     break;
                 } else if self.outcome.is_invalidated() {
-                    self.outcome = crate::repath::PathOutcome::Complete;
+                    self.outcome = self.outcome.clear_invalidation();
                 }
             }
             if self.controller_owns_pose() && query.is_none() {
@@ -578,7 +578,7 @@ impl NavAgent2d {
                 }
                 self.reset_route();
                 if !replan {
-                    self.outcome = crate::repath::PathOutcome::Invalidated;
+                    self.outcome = self.outcome.invalidate();
                 }
             }
             let mut waiting_for_surface = false;
@@ -663,7 +663,7 @@ impl NavAgent2d {
             let allowed = Self::bind_crossing(active, nav, filter) == Ok(true);
             if allowed && active.kind != crate::NavTraversalKind::Linear {
                 if self.outcome.is_invalidated() {
-                    self.outcome = crate::repath::PathOutcome::Complete;
+                    self.outcome = self.outcome.clear_invalidation();
                 }
                 return None;
             }
@@ -674,12 +674,12 @@ impl NavAgent2d {
                     && active.kind != crate::NavTraversalKind::Linear
                 {
                     // Keep the validated launch for cancellation after closure or despawn.
-                    self.outcome = crate::repath::PathOutcome::Invalidated;
+                    self.outcome = self.outcome.invalidate();
                     return None;
                 }
                 if !active.bound || self.target.is_none() {
                     self.stop();
-                    self.outcome = crate::repath::PathOutcome::Invalidated;
+                    self.outcome = self.outcome.invalidate();
                     return None;
                 }
                 if self.committed_progress.is_some() {
@@ -711,7 +711,7 @@ impl NavAgent2d {
                         > nonnegative(self.max_snap_distance)
             {
                 self.plan = None;
-                self.outcome = crate::repath::PathOutcome::Invalidated;
+                self.outcome = self.outcome.invalidate();
                 return None;
             }
             // An explicit path has no search to refresh its filter stamp. Validate the
@@ -722,9 +722,9 @@ impl NavAgent2d {
                     || !Arc::ptr_eq(&plan.filter_revision, nav.filter_revision())
             }) {
                 self.outcome = if nav.remaining_is_open(path, self.next, position, filter) {
-                    crate::repath::PathOutcome::Complete
+                    self.outcome.clear_invalidation()
                 } else {
-                    crate::repath::PathOutcome::Invalidated
+                    self.outcome.invalidate()
                 };
                 self.plan = Some(Plan {
                     generation: Arc::clone(nav.generation()),
@@ -743,7 +743,7 @@ impl NavAgent2d {
         }
         self.consume_waypoints(position);
         if self.resumed.is_none() && self.link_entry().is_some() && !self.permits_link_step(nav) {
-            self.outcome = crate::repath::PathOutcome::Invalidated;
+            self.outcome = self.outcome.invalidate();
             return None;
         }
         if self.begin_traversal(nav) {

@@ -161,6 +161,25 @@ pub struct FixedTimelineSnapshot {
 #[derive(Resource)]
 pub struct FixedSimulation(());
 
+/// Monotonic counter incremented each time [`App::restore_fixed_timeline`] succeeds.
+///
+/// Presentation-only plugins that undo temporary visual transforms before simulation can compare
+/// this counter to discard stale presentation undo records after a rollback restore without
+/// skipping normal forward [`App::step_fixed_simulation`] restoration.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FixedRestoreGeneration(u64);
+
+impl FixedRestoreGeneration {
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) fn bump(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+    }
+}
+
 impl App {
     /// Runs after a successful fixed schedule and message commit, including each tick in a batch.
     pub fn on_fixed_commit(&mut self, commit: fn(&mut World)) {
@@ -385,6 +404,9 @@ impl App {
                 });
             }
         }
+        self.world
+            .get_resource_or_insert_with(FixedRestoreGeneration::default)
+            .bump();
         Ok(())
     }
 

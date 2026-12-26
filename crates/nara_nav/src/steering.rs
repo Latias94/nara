@@ -435,7 +435,7 @@ impl NavAgent3d {
             }
         }
         match self.outcome {
-            PathOutcome::Invalidated => Invalidated,
+            PathOutcome::Invalidated { .. } => Invalidated,
             PathOutcome::Partial => Partial,
             PathOutcome::Complete | PathOutcome::Unreachable => {
                 if self.has_path() {

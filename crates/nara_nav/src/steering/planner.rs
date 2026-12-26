@@ -71,7 +71,7 @@ impl NavAgent3d {
                 == Ok(true);
             if allowed && active.kind != crate::NavTraversalKind::Linear {
                 if self.outcome.is_invalidated() {
-                    self.outcome = PathOutcome::Complete;
+                    self.outcome = self.outcome.clear_invalidation();
                 }
                 return None;
             }
@@ -82,12 +82,12 @@ impl NavAgent3d {
                     && active.kind != crate::NavTraversalKind::Linear
                 {
                     // Keep the validated launch for cancellation after closure or despawn.
-                    self.outcome = PathOutcome::Invalidated;
+                    self.outcome = self.outcome.invalidate();
                     return None;
                 }
                 if !active.bound || self.target.is_none() {
                     self.stop();
-                    self.outcome = PathOutcome::Invalidated;
+                    self.outcome = self.outcome.invalidate();
                     return None;
                 }
                 if self.committed_progress.is_some() {
@@ -127,11 +127,11 @@ impl NavAgent3d {
                 )
             };
             if !open {
-                self.outcome = PathOutcome::Invalidated;
+                self.outcome = self.outcome.invalidate();
                 return None;
             }
             if self.outcome.is_invalidated() {
-                self.outcome = PathOutcome::Complete;
+                self.outcome = self.outcome.clear_invalidation();
             }
         }
         let position = self.precise_position(position);
@@ -145,7 +145,7 @@ impl NavAgent3d {
             && self.link_entry().is_some()
             && !self.permits_link_step(super::crossing_surface(nav, tiled))
         {
-            self.outcome = PathOutcome::Invalidated;
+            self.outcome = self.outcome.invalidate();
             return None;
         }
         if self.begin_traversal(super::crossing_surface(nav, tiled)) {
@@ -174,7 +174,7 @@ impl NavAgent3d {
             if self.target.is_some() {
                 self.invalidate_tiled_route();
             } else {
-                self.outcome = PathOutcome::Invalidated;
+                self.outcome = self.outcome.invalidate();
             }
             return None;
         }
@@ -374,7 +374,7 @@ impl NavAgent3d {
             }
             self.reset_route();
             if !replan {
-                self.outcome = PathOutcome::Invalidated;
+                self.outcome = self.outcome.invalidate();
             }
         }
         let mut waiting_for_surface = false;
@@ -487,7 +487,7 @@ impl NavAgent3d {
                 });
             }
             self.reset_route();
-            self.outcome = PathOutcome::Invalidated;
+            self.outcome = self.outcome.invalidate();
         }
         let watched_change = self.auto_repath
             && self.path.is_none()
@@ -540,7 +540,7 @@ impl NavAgent3d {
 
     pub(super) fn invalidate_tiled_route(&mut self) {
         self.reset_route();
-        self.outcome = PathOutcome::Invalidated;
+        self.outcome = self.outcome.invalidate();
         if let Some(PlanStamp::Tiled(plan)) = &mut self.plan {
             plan.needs_search = self.auto_repath;
         }

@@ -29,12 +29,26 @@ use nara_core::{DocumentId, EntityUuid, Quat, Vec3};
 pub use nara_core::paths::EDITOR_IPC_DIR_ENV;
 
 /// Resolves the runtime parent directory for an editor host (`NARA_EDITOR_IPC_DIR` ->
-/// `XDG_RUNTIME_DIR` -> `std::env::temp_dir()`), validating non-empty absolute paths consistently
-/// with [`nara_core::paths::editor_ipc_dir`].
+/// `XDG_RUNTIME_DIR` -> `std::env::temp_dir()`).
+///
+/// Non-empty relative values in `NARA_EDITOR_IPC_DIR` are preserved (matching
+/// [`explicit_client_runtime_dir`]) so host and lease callers reject them explicitly instead of
+/// silently falling back to `XDG_RUNTIME_DIR` or `temp_dir()`.
 #[cfg(any(unix, windows))]
 #[must_use]
 pub fn default_host_runtime_dir() -> std::path::PathBuf {
-    nara_core::paths::editor_ipc_dir().unwrap_or_else(std::env::temp_dir)
+    resolve_host_runtime_dir(
+        explicit_client_runtime_dir(None),
+        nara_core::paths::editor_ipc_dir(),
+    )
+}
+
+#[cfg(any(unix, windows))]
+fn resolve_host_runtime_dir(
+    explicit_env: Option<std::path::PathBuf>,
+    fallback: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    explicit_env.or(fallback).unwrap_or_else(std::env::temp_dir)
 }
 
 /// Resolves the runtime parent directory for an attaching client (such as `nara mcp serve`).
@@ -1079,6 +1093,14 @@ mod tests {
             Some(std::path::PathBuf::from("relative/ipc"))
         );
         let temp = std::env::temp_dir();
-        assert_eq!(explicit_client_runtime_dir(Some(&temp)), Some(temp));
+        assert_eq!(explicit_client_runtime_dir(Some(&temp)), Some(temp.clone()));
+        assert_eq!(
+            resolve_host_runtime_dir(
+                Some(std::path::PathBuf::from("relative/ipc")),
+                Some(temp.clone()),
+            ),
+            std::path::PathBuf::from("relative/ipc")
+        );
+        assert_eq!(resolve_host_runtime_dir(None, Some(temp.clone())), temp);
     }
 }

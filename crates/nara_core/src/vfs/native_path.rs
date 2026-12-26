@@ -28,26 +28,49 @@ pub fn encode_wide_nul(value: impl AsRef<OsStr>) -> io::Result<Vec<u16>> {
 }
 
 /// Joins a path that can contain portable separators to a native filesystem path.
-/// Windows verbatim paths require native separators, including in the joined suffix.
+/// Windows verbatim paths require native separators and reject literal `.` segments, so
+/// redundant `CurDir` segments are stripped while preserving `..` for safe canonical resolution.
 pub fn join_native_path(base: &Path, path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     #[cfg(windows)]
-    if path.as_os_str().as_encoded_bytes().contains(&b'/') {
+    {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
-        let units: Vec<_> = path
-            .as_os_str()
-            .encode_wide()
-            .map(|unit| {
-                if unit == u16::from(b'/') {
-                    u16::from(b'\\')
-                } else {
-                    unit
-                }
-            })
-            .collect();
-        return base.join(std::ffi::OsString::from_wide(&units));
+        use std::path::Component;
+
+        let normalized: Cow<'_, Path> = if path.as_os_str().as_encoded_bytes().contains(&b'/') {
+            let units: Vec<_> = path
+                .as_os_str()
+                .encode_wide()
+                .map(|unit| {
+                    if unit == u16::from(b'/') {
+                        u16::from(b'\\')
+                    } else {
+                        unit
+                    }
+                })
+                .collect();
+            Cow::Owned(PathBuf::from(std::ffi::OsString::from_wide(&units)))
+        } else {
+            Cow::Borrowed(path)
+        };
+        if normalized.is_absolute() {
+            return normalized.into_owned();
+        }
+        let mut joined = base.to_path_buf();
+        for component in normalized.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(part) => joined.push(part),
+                Component::ParentDir => joined.push(".."),
+                Component::RootDir | Component::Prefix(_) => joined.push(component.as_os_str()),
+            }
+        }
+        joined
     }
-    base.join(path)
+    #[cfg(not(windows))]
+    {
+        base.join(path)
+    }
 }
 
 /// Converts canonical Windows drive and UNC paths for tools and portable text formats.
@@ -457,6 +480,10 @@ fn drive_and_unc_verbatim_paths_convert_for_external_tools() {
     assert_eq!(
         join_native_path(drive, "content/assets"),
         Path::new(r"\\?\D:\engine\project\content\assets")
+    );
+    assert_eq!(
+        join_native_path(drive, "./buffers/./mesh.bin"),
+        Path::new(r"\\?\D:\engine\project\buffers\mesh.bin")
     );
     assert_eq!(
         strip_verbatim_prefix(drive),

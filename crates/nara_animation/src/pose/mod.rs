@@ -282,6 +282,7 @@ pub(crate) fn rebase_ik(world: &mut World) {
 
 #[derive(Resource, Default)]
 struct PoseState {
+    last_restore_generation: u64,
     rotations: EntityHashMap<SavedRotation>,
     translations: EntityHashMap<SavedTranslation>,
     look_at: BTreeMap<Entity, look_at::ReferencePose>,
@@ -340,6 +341,25 @@ impl PoseState {
         }
     }
 
+    // Discard stale presentation undo/damping caches ONLY when `App::restore_fixed_timeline`
+    // actually rewound the world (tracked by `FixedRestoreGeneration`), so forward
+    // `step_fixed_simulation` ticks after a presentation frame still restore `base` cleanly.
+    fn sync_restore_generation(&mut self, current: u64) -> bool {
+        if current == self.last_restore_generation {
+            return false;
+        }
+        self.last_restore_generation = current;
+        self.rotations.clear();
+        self.translations.clear();
+        self.look_at.clear();
+        self.bends.clear();
+        self.node_constraint_rests.clear();
+        self.hit_reactions.clear();
+        self.socket_poses = socket::SocketPoses::default();
+        self.hidden_sockets.clear();
+        true
+    }
+
     // Restore only rotations and motion-warped translations still owned by the previous pose
     // pass. Game and animation writes between frames survive cleanly.
     fn restore_rotations(&mut self, world: &mut World) -> bool {
@@ -365,17 +385,13 @@ impl PoseState {
 }
 
 fn restore_procedural_pose(world: &mut World) {
-    if world.contains_resource::<nara_app::FixedSimulation>() {
-        // Rollback and simulation-only fixed ticks run strictly on gameplay Transforms:
-        // never write back stale presentation undo entries, and clear them so a later
-        // presentation PreUpdate cannot mistake a resimulated Transform for old PostUpdate output.
-        if let Some(mut state) = world.get_resource_mut::<PoseState>() {
-            state.rotations.clear();
-            state.translations.clear();
-        }
-        return;
-    }
+    let restore_gen = world
+        .get_resource::<nara_app::FixedRestoreGeneration>()
+        .map_or(0, |g| g.get());
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
+        if state.sync_restore_generation(restore_gen) {
+            return;
+        }
         state.restore_rotations(world);
     });
 }
@@ -893,7 +909,7 @@ mod topology_tests {
             ))
             .id();
 
-        // Presentation frame populates PoseState::{rotations, translations} with PostUpdate outputs.
+        // 1. Presentation frame populates PoseState::{rotations, translations} with PostUpdate outputs.
         app.update_with_delta(Duration::from_millis(16)).unwrap();
         let post_look_tf = *app.world().get::<Transform>(look_entity).unwrap();
         let post_warp_tf = *app.world().get::<Transform>(warp_entity).unwrap();
@@ -902,9 +918,30 @@ mod topology_tests {
         assert!(!app.world().resource::<PoseState>().rotations.is_empty());
         assert!(!app.world().resource::<PoseState>().translations.is_empty());
 
-        // Simulate a rollback restoring tick-T gameplay Transforms that happen to equal the
-        // old PostUpdate outputs, then stepping fixed simulation. Neither the fixed step nor the
-        // following presentation PreUpdate may overwrite the gameplay Transforms with stale base.
+        // 2. A forward `step_fixed_simulation` tick (NO checkpoint restore) MUST restore `base`
+        // so gameplay and forward checkpoints never leak presentation `post` transforms!
+        app.step_fixed_simulation(Duration::from_millis(16))
+            .unwrap();
+        assert_eq!(
+            app.world().get::<Transform>(look_entity).unwrap().rotation,
+            base_rot
+        );
+        assert_eq!(
+            app.world()
+                .get::<Transform>(warp_entity)
+                .unwrap()
+                .translation,
+            base_pos
+        );
+
+        // 3. Re-run presentation to repopulate PoseState, capture a timeline snapshot whose
+        // restored Transform happens to match old PostUpdate output, restore the timeline
+        // (bumping FixedRestoreGeneration), and step replay: restored gameplay Transforms survive!
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(!app.world().resource::<PoseState>().rotations.is_empty());
+        assert!(!app.world().resource::<PoseState>().translations.is_empty());
+        let snapshot = app.capture_fixed_timeline().unwrap();
+        app.restore_fixed_timeline(&snapshot).unwrap();
         {
             let world = app.world_mut().unwrap();
             *world.get_mut::<Transform>(look_entity).unwrap() = post_look_tf;

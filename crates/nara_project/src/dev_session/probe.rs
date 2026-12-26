@@ -117,6 +117,11 @@ const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Hidden internal subcommand accepted by the `nara` CLI binary to act as the isolated probe worker.
 pub const PROBE_WORKER_SUBCOMMAND: &str = "__probe-worker";
 
+fn normalize_joined_path(base: &Path, rel: impl AsRef<Path>) -> PathBuf {
+    let joined = join_native_path(base, rel);
+    CanonicalPath::resolve(&joined).map_or(joined, CanonicalPath::into_path_buf)
+}
+
 /// Resolves a user-supplied asset probe target consistently across CLI and MCP:
 /// checks `<project>/<path>` first, then falls back to `<project>/<assets_dir>/<path>`
 /// for relative paths when not already found at the project root.
@@ -125,13 +130,13 @@ pub fn resolve_probe_target(project: &Path, path: &str, assets_dir: Option<&str>
     if candidate.is_absolute() {
         return candidate.to_path_buf();
     }
-    let direct = join_native_path(project, candidate);
+    let direct = normalize_joined_path(project, candidate);
     if direct.exists() {
         return direct;
     }
     if let Some(assets_dir) = assets_dir {
-        let assets_root = join_native_path(project, assets_dir);
-        let under_assets = join_native_path(&assets_root, candidate);
+        let assets_root = normalize_joined_path(project, assets_dir);
+        let under_assets = normalize_joined_path(&assets_root, candidate);
         if under_assets.exists() {
             return under_assets;
         }
@@ -1485,7 +1490,7 @@ fn probe_gltf_or_glb(
             ));
             continue;
         }
-        let candidate = join_native_path(base_dir, uri);
+        let candidate = normalize_joined_path(base_dir, uri);
         if let (Some(root), Ok(canon)) = (&root_canon, CanonicalPath::resolve_existing(&candidate))
             && !root.contains(&canon)
         {

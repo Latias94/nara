@@ -16,8 +16,23 @@ use fixtures::{ENTRY, IMPORTER, app, project};
 #[cfg(feature = "cook")]
 #[test]
 fn cached_mount_honors_the_configured_budget_on_shutdown() {
+    use std::time::{Duration, Instant};
+
     let (directory, _, _) = project(compound_registry(), b"first|auxiliary");
     let root = directory.path();
+    let count_bundles = || {
+        std::fs::read_dir(nara_core::ProjectWorkspaceLayout::new(root).import_cache_dir())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("bundle-")
+            })
+            .count()
+    };
     for (budget, expected) in [(u64::MAX, 1), (0, 0)] {
         let source = RuntimeAssetSource::from_project_dir_with_cache_budget(
             root,
@@ -34,20 +49,18 @@ fn cached_mount_honors_the_configured_budget_on_shutdown() {
                 .unwrap(),
             b"first"
         );
+        // Idle cache GC runs asynchronously after the idle burst interval so Drop never
+        // blocks the caller thread on synchronous disk pruning.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count_bundles() != expected {
+            assert!(
+                Instant::now() < deadline,
+                "idle cache GC never reached expected bundle count {expected} for budget {budget}"
+            );
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
         drop(source);
-        let bundles =
-            std::fs::read_dir(nara_core::ProjectWorkspaceLayout::new(root).import_cache_dir())
-                .unwrap()
-                .filter(|entry| {
-                    entry
-                        .as_ref()
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("bundle-")
-                })
-                .count();
-        assert_eq!(bundles, expected);
+        assert_eq!(count_bundles(), expected);
     }
 }
 

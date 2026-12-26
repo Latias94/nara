@@ -10,19 +10,40 @@ pub(crate) enum PathOutcome {
     #[default]
     Complete,
     Partial,
-    Invalidated,
+    Invalidated {
+        was_partial: bool,
+    },
     Unreachable,
 }
 
 impl PathOutcome {
     #[inline]
     pub(crate) const fn is_partial(self) -> bool {
-        matches!(self, Self::Partial)
+        matches!(
+            self,
+            Self::Partial | Self::Invalidated { was_partial: true }
+        )
     }
 
     #[inline]
     pub(crate) const fn is_invalidated(self) -> bool {
-        matches!(self, Self::Invalidated)
+        matches!(self, Self::Invalidated { .. })
+    }
+
+    #[inline]
+    pub(crate) const fn invalidate(self) -> Self {
+        Self::Invalidated {
+            was_partial: self.is_partial(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn clear_invalidation(self) -> Self {
+        match self {
+            Self::Invalidated { was_partial: true } => Self::Partial,
+            Self::Invalidated { was_partial: false } => Self::Complete,
+            other => other,
+        }
     }
 
     #[cfg(feature = "3d")]
@@ -37,8 +58,9 @@ impl PathOutcome {
         match self {
             Self::Complete => 0,
             Self::Partial => 1,
-            Self::Invalidated => 2,
-            Self::Unreachable => 3,
+            Self::Invalidated { was_partial: false } => 2,
+            Self::Invalidated { was_partial: true } => 3,
+            Self::Unreachable => 4,
         }
     }
 }
@@ -259,5 +281,28 @@ impl RepathRequest<'_> {
             .history
             .insert(self.entity, Priority::Serviced(tick, order));
         true
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::PathOutcome;
+
+    #[test]
+    fn partial_survives_temporary_invalidation_and_restores_cleanly() {
+        let partial = PathOutcome::Partial;
+        let invalidated = partial.invalidate();
+        assert!(invalidated.is_invalidated());
+        assert!(invalidated.is_partial());
+        assert_eq!(invalidated.clear_invalidation(), PathOutcome::Partial);
+
+        let complete = PathOutcome::Complete;
+        let invalidated_complete = complete.invalidate();
+        assert!(invalidated_complete.is_invalidated());
+        assert!(!invalidated_complete.is_partial());
+        assert_eq!(
+            invalidated_complete.clear_invalidation(),
+            PathOutcome::Complete
+        );
     }
 }

@@ -655,6 +655,7 @@ impl Drop for TextureLease {
             let mut idle = lock_pool(&cache);
             idle.active = idle.active.saturating_sub(1);
             if self.is_live()
+                && idle.max_active > 0
                 && let Some(remaining) = idle
                     .idle_budget_bytes
                     .checked_sub(texture.as_ref().unwrap().estimated_bytes)
@@ -700,15 +701,20 @@ fn reset_in<H: Send + 'static>(cache: &mut Arc<Mutex<TexturePool<H>>>) {
     let mut retired = Vec::new();
     let (budget, max_active) = {
         let mut pool = lock_pool(cache);
+        let limits = (pool.idle_budget_bytes, pool.max_active);
         retired.extend(pool.textures.drain(..));
-        (pool.idle_budget_bytes, pool.max_active)
+        // Close the old pool before releasing the lock so concurrent `TextureLease::drop`
+        // calls upgrading an old Weak cannot push textures back into the abandoned pool.
+        pool.idle_budget_bytes = 0;
+        pool.max_active = 0;
+        limits
     };
-    retire_cached_textures(retired);
     *cache = Arc::new(Mutex::new(TexturePool {
         idle_budget_bytes: budget,
         max_active,
         ..TexturePool::default()
     }));
+    retire_cached_textures(retired);
 }
 
 fn retire_cached_textures<H: Send + 'static>(mut retired: Vec<CachedTexture<H>>) {
