@@ -21,7 +21,7 @@ workflow APIs, and game code owns runtime configuration.
 
 Building or executing project Rust or Cargo code requires `--trusted` on the CLI or explicit
 project trust in the editor. Ordinary reads can use the last compatible `ComponentSchemaCatalog`
-in `.nara/schema_cache.json`. A trusted refresh builds and runs the project-owned `nara_schema`
+in `.nara/derived/schema/authoring.json`. A trusted refresh builds and runs the project-owned `nara_schema`
 exporter and publishes only bounded UTF-8 JSON after successful exit. Failure or cancellation
 keeps the previous catalog, and unknown components stay intact. See [inspection](ADR-008-agent-tooling-and-verification-contract.md).
 
@@ -44,8 +44,9 @@ cache so host and WebGPU products use distinct target keys where required.
   `RuntimeAssetSource::with_product_overrides`
   overlays cooked snapshot products by exact key on the watched project source, with an optional
   archive fallback for absent products. Live edits affect the running world.
-- List stable entry-scene IDs in `[delivery]`. Cook publishes `.nara/game.npak` and the segmented
-  build at `.nara/assets.manifest` plus `.nara/packs/`. A project lock serializes publication and a
+- List stable entry-scene IDs in `[delivery]`. Cook publishes `.nara/derived/cook/game.npak` and
+  the segmented build at `.nara/derived/cook/assets.manifest` plus `.nara/derived/cook/packs/`
+  (see [ADR-012](ADR-012-workspace-layout-and-caches.md)). A project lock serializes publication and a
   recovery record lets the next Cook repair a process abort between the two replacements. Unix
   syncs pack files and their directory before manifest replacement and syncs its parent afterward
   for crash durability. The two filenames have independent atomic replacements.

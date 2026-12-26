@@ -27,9 +27,9 @@ the last usable scene when an edit is incomplete or invalid.
   maps persistent `AssetProductRef` keys onto runtime slots identified by `AssetHandleId(u64)`.
   `Handle<T>::id()` returns that runtime ID. Importers emit a primary, auxiliary products, and
   exact product dependencies. Cook traverses dependencies across sources.
-- Delivery supports async segmented loading over `NPAK v1`. Cook emits `.nara/assets.manifest`
-  (`NMAN` v1), a small boot `NPAK v1` (fonts, boot UI, initial scene closure), and on-demand segment
-  `NPAK v1` packs. `RuntimeAssetBackend` provides
+- Delivery supports async segmented loading over `NPAK v1`. Cook emits
+  `.nara/derived/cook/assets.manifest` (`NMAN` v1), a small boot `NPAK v1` (fonts, boot UI, initial
+  scene closure), and on-demand segment `NPAK v1` packs under `.nara/derived/cook/packs/`. `RuntimeAssetBackend` provides
   deterministic `read_resident` (returning `NotResident` on uncached remote reads) and cancellable
   async `request` with plain HTTP `GET` streaming as the mandatory baseline (optional `206` Range
   under the same contract) bounded by explicit JS, WASM decode, output, and GPU staging budgets.
@@ -46,8 +46,10 @@ the last usable scene when an edit is incomplete or invalid.
 
 ### Dependency-tracked `NIC1` cache
 
-- Key `.nara/cache/` bundles by source bytes, sidecar bytes, importer version, delivery target,
-  cache codec and cooked product format versions, and logical path when path-dependent. A
+- Key `.nara/derived/import-cache/` bundles (L1, plus optional OS-level L2 Shared DDC under
+  [ADR-012](ADR-012-workspace-layout-and-caches.md)) by source bytes, sidecar bytes, importer
+  version, delivery target, cache codec and cooked product format versions, and logical path when
+  path-dependent. A
   root-scoped reader records companion paths, UUIDs, sidecar hashes, content lengths and hashes,
   and stem lookups with their candidate extensions and unique matches. Revalidate both file
   fingerprints and stem uniqueness before reuse. Importers with untracked inputs or unavailable

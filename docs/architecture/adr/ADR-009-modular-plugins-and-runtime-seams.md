@@ -18,7 +18,7 @@ contracts must be usable on hosts with different execution and transport capabil
   Link only the selected runtime plugins in desktop and WebGPU games. Authoring importers, editor
   adapters, and the development transport have their own feature boundaries.
 - Keep lossless `[plugins]` namespaces in `nara.toml` (`ProjectManifest.plugins`) and the
-  `plugins` map in `.nara.ron` (`Settings.plugins`). Core tables retain `deny_unknown_fields`.
+  `plugins` map in `.nara/local/editor-state.ron` (`Settings.plugins`). Core tables retain `deny_unknown_fields`.
   Plugins use namespaced `NpakEntryKind::Custom(u64)`, `ComponentSchema::attributes`, field
   attributes, and heterogeneous `DynamicMap` through [the data contract](ADR-004-schema-scene-prefab-and-cook.md).
 - Register `AssetImporter` adapters for UUID sidecars, hot reload, Cook, and verified `NIC1`

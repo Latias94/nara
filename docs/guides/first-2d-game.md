@@ -74,7 +74,7 @@ nara inspect schema refresh --trusted
 
 The game and the schema exporter call `register_game_components` in `src/lib.rs`. Register a new
 scene component there after deriving `Component` and `Schema`. `nara inspect schema refresh --trusted` updates
-`.nara/schema_cache.json`. Use `nara inspect schema` to read the cached catalog. `--trusted` runs the
+`.nara/derived/schema/authoring.json`. Use `nara inspect schema` to read the cached catalog. `--trusted` runs the
 project's Cargo and Rust code.
 
 ## Add movement and an action
@@ -197,7 +197,7 @@ nara build cook --trusted
 nara build export --out ../my-game-desktop --trusted
 ```
 
-Cook expands prefabs and writes `.nara/game.npak` and the segmented delivery files. Cook and Export
+Cook expands prefabs and writes `.nara/derived/cook/game.npak` and the segmented delivery files. Cook and Export
 read source assets and sidecars. `nara check --fix` creates missing sidecars for supported
 files and reports their UUIDs. Export builds with Cargo defaults disabled, the game binary's required
 features, and `--locked`. Commit `Cargo.lock` and update it when you change dependencies. Use

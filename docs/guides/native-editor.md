@@ -7,8 +7,9 @@ sibling checkouts required; `nara_editor` runs on `fret-host`, `dockspace`, and 
 cargo +1.100.0 run --locked -p nara_editor -- --project reference-game
 ```
 
-Start without `--project` to open Project Manager. The project folder contains `nara.toml`. The
-optional `.nara.ron` selects an entry scene relative to the project's asset directory.
+Start without `--project` to open Project Manager. The project folder contains `nara.toml`. Local
+editor session state lives in `.nara/local/editor-state.ron` (with an optional startup scene
+relative to the project's asset directory).
 
 ## Edit the scene
 
@@ -28,7 +29,7 @@ optional `.nara.ron` selects an entry scene relative to the project's asset dire
 4. Use **Undo**, **Redo**, or **Save** on the Scene View toolbar. The saved RON contains typed
    component values and stable entity UUIDs. Unknown components remain available for inspection
    and survive saves. **Remove** deletes a component from the selected entities that have it, and
-   Undo restores its value. Saved layouts live in `.nara/editor-layout.json` beside the Schema cache.
+   Undo restores its value. Saved layouts live in `.nara/local/editor-layout.json`.
    The editor accepts layout files up to 1 MiB and restores a floating window only when it contains
    an editor pane.
 
@@ -80,7 +81,7 @@ cargo +1.100.0 run --locked -p nara_editor -- --project reference-game --trusted
 It uses a temporary copy for scene saves, checks the zero-copy shared viewport, runs Schema edit /
 multi-select / Undo / Redo / Save / reload / Prefab / sprite placement checks, verifies 60 retained
 frames with 0 new GPU textures or buffers and one idle refresh, floats the Inspector and round-trips
-`.nara/editor-layout.json`, triggers GPU device-loss recovery while preserving document/selection/camera/Undo,
+`.nara/local/editor-layout.json`, triggers GPU device-loss recovery while preserving document/selection/camera/Undo,
 and launches Night Relay with 4 edited shields acknowledging Pause, single Step, Resume, and contained
 Stop. Success prints `Night Relay editor verification passed`.
 

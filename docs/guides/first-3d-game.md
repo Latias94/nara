@@ -115,7 +115,8 @@ nara build cook --trusted
 nara build export --out ../beacon-desktop --trusted
 ```
 
-Mount `.nara/game.npak` with `nara::scene::cooked::boot::open_scene_archive` to prefetch boot assets.
+Mount `.nara/derived/cook/game.npak` with `nara::scene::cooked::boot::project_cooked_archive` and
+`open_scene_archive` to prefetch boot assets.
 Install the cooked loaders in the app.
 Load the primary `ModelAsset` by UUID and attach `ModelScene3d` to spawn its mesh parts and rig.
 The spawned model exposes its cooked clips through `ModelAnimations::named`. Relay Vault's

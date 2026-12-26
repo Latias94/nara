@@ -61,7 +61,7 @@ the games need to stay usable independently of the editor shell.
 - `nara_editor` is a workspace member using `fret-host` for native windows, `fret-ui-assets`
   (`@fret_ui/studio`) for editor controls, and direct `dockspace` `0.11.1` integration for splits,
   tabs, drag previews, drop targets, tear-off floating windows, close confirmation, and atomic JSON
-  layout persistence at `.nara/editor-layout.json`. This workbench retired the Open-GPUI host.
+  layout persistence at `.nara/local/editor-layout.json`. This workbench retired the Open-GPUI host.
 - Nara owns cross-platform GPU epoch creation, callback arbitration (`NaraDeviceErrors` bridging
   `DeviceErrorState` to `GpuDeviceErrors`), and device recovery; `fret-host` negotiates shared
   adapter/device limits, delivers window/DPI/occlusion/focus/capture events, and atomically

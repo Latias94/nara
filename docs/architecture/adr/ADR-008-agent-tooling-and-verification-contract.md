@@ -19,7 +19,7 @@ to both fixed-step simulation and GPU rendering.
 - `nara inspect <project> [--scene <path|uuid> | --asset <path|uuid>] [--json]` reads manifests,
   scenes, asset inventory, and cached schemas. It reports missing sidecars and can inspect Baozi
   models in memory when the importer is enabled. Inspection performs zero writes to source files,
-  sidecars, or `.nara/cache/` and executes no project code.
+  sidecars, or `.nara/derived/import-cache/` and executes no project code.
 - Machine-readable `inspect`, `check`, `cook`, `export`, `shot`, `replay`, and `verify` share a versioned
   diagnostic envelope with `schema_version`, `ok`, and `diagnostics`, plus command-specific data.
   JSON mode reserves `stdout` for the JSON payload, sends progress and subprocess logs to

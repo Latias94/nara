@@ -242,7 +242,7 @@ JSON-RPC. `nara inspect schema` prints the raw catalog by default. `--json` wrap
 
 Install the optional GPU helper with `cargo install --locked --path tools/nara_shot --bin nara-shot`.
 Use `nara capture --offline <project> --out shot.png --json` to capture the first delivery scene from
-`.nara/game.npak`. Select another scene by path or UUID with `--scene`. Use `--archive` for a
+`.nara/derived/cook/game.npak`. Select another scene by path or UUID with `--scene`. Use `--archive` for a
 specific archive or `--cook` to bake one. `--cook --trusted` permits the project schema exporter to run.
 Set `NARA_SHOT_BIN` or pass `--helper` if the matching helper is installed separately. Capture
 reports include the resolved camera, time step, GPU adapter and file hashes. Use `--compare` with
@@ -380,8 +380,8 @@ skins, and clips from `game.npak` with `scene-cooked`.
 
 Cook writes NPAK v1 archives with v1 product formats, including `NMDL`, `NMSH`, `NMAT`, `NIMG`,
 `NTLS`, the cooked UI document (`NUID`), and the cooked UI atlas (`NUIA`). Cook publishes a
-segmented build at `.nara/assets.manifest` (`NMAN` v1), and Web Export publishes `assets.manifest`.
-The local `NIC1` cache stores import bundles and their input manifests. The
+segmented build at `.nara/derived/cook/assets.manifest` (`NMAN` v1), and Web Export publishes `assets.manifest`.
+The L1 `NIC1` cache in `.nara/derived/import-cache/` (backed by optional OS-level L2 Shared DDC) stores import bundles and their input manifests. The
 [integration notes](docs/architecture/baozi-and-fret-integration.md) cover Baozi import and Fret
 hosting.
 
@@ -423,7 +423,7 @@ other UUID to view the sphere array. `--verify-model` checks either model offscr
 
 ```text
 cargo run --locked --release -p nara_cli --features baozi-importer --bin nara -- build cook target/pbr-khronos-samples
-cargo run --locked --example pbr_demo --features render-3d,desktop-winit,scene-cooked -- --model c5190e73-3cda-41d2-9ea7-5e40c3b3d220 target/pbr-khronos-samples/.nara/game.npak
+cargo run --locked --example pbr_demo --features render-3d,desktop-winit,scene-cooked -- --model c5190e73-3cda-41d2-9ea7-5e40c3b3d220 target/pbr-khronos-samples/.nara/derived/cook/game.npak
 ```
 
 Attach an `EnvironmentMap` to a 3D camera for linear HDR image-based lighting from a panorama
