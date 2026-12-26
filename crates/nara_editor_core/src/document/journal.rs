@@ -9,6 +9,7 @@ use std::{
 };
 
 use nara_core::{
+    ProjectWorkspaceLayout,
     fs::SafeDir,
     vfs::{VfsPath, lock_file_exclusive_with_timeout, read_stream_bounded},
 };
@@ -21,7 +22,7 @@ use super::{
 };
 use crate::{AssetKind, EditorProject};
 
-const MANIFEST: &str = "pending.ron";
+const MANIFEST: &str = ProjectWorkspaceLayout::SAVE_JOURNAL_PENDING_FILE;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveRecoveryReport {
@@ -100,8 +101,7 @@ impl Journal {
     fn at_root(root: &Path) -> io::Result<Self> {
         Self::lock(
             SafeDir::open_root(root)?
-                .ensure_durable_dir(".nara")?
-                .ensure_durable_dir("save-journal")?,
+                .ensure_durable_nested_dir(ProjectWorkspaceLayout::SAVE_JOURNAL_COMPONENTS)?,
         )
     }
 
@@ -335,10 +335,7 @@ pub fn recover_pending_save_journals(
     assets: &Path,
 ) -> io::Result<SaveRecoveryReport> {
     let root = SafeDir::open_root(project)?;
-    let dir = match root
-        .open_dir(".nara")
-        .and_then(|dir| dir.open_dir("save-journal"))
-    {
+    let dir = match root.open_nested_dir(ProjectWorkspaceLayout::SAVE_JOURNAL_COMPONENTS) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(SaveRecoveryReport::Clean);
         }
@@ -502,7 +499,11 @@ mod tests {
         let summary = b.save_selected(&mut second, |_| Some(dirty_asset), 0, Some(dirty));
         assert!(summary.saved_documents.is_empty());
         assert!(!summary.failures.is_empty());
-        assert!(!root.join(".nara/save-journal/pending.ron").exists());
+        assert!(
+            !ProjectWorkspaceLayout::new(root)
+                .save_journal_pending()
+                .exists()
+        );
         let local = b.session(dirty).unwrap();
         assert!(local.is_dirty());
         assert_eq!(local.document().scene().entities[0].name, "B");
@@ -601,7 +602,11 @@ mod tests {
         );
         assert!(!blocked.failures.is_empty());
         assert!(blocked.saved_documents.is_empty());
-        assert!(root.join(".nara/save-journal/pending.ron").exists());
+        assert!(
+            ProjectWorkspaceLayout::new(root)
+                .save_journal_pending()
+                .exists()
+        );
         fs::write(&targets[1].1, before).unwrap();
         let mut project = EditorProject::open(root).unwrap();
         assert!(
@@ -641,7 +646,11 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(root.join(".nara/save-journal/pending.ron").exists());
+        assert!(
+            ProjectWorkspaceLayout::new(root)
+                .save_journal_pending()
+                .exists()
+        );
         drop(journal);
         let saved = ws.save_selected(
             &mut project,
@@ -706,9 +715,7 @@ mod tests {
         let files = ["one.prefab.ron", "two.scene.ron"];
         let dir = SafeDir::open_root(root)
             .unwrap()
-            .ensure_dir(".nara")
-            .unwrap()
-            .ensure_dir("save-journal")
+            .ensure_nested_dir(ProjectWorkspaceLayout::SAVE_JOURNAL_COMPONENTS)
             .unwrap();
         let journal = Journal::lock(dir).unwrap();
         for name in files {
@@ -749,7 +756,8 @@ mod tests {
         );
 
         // Crash after the final publish but before removing the manifest.
-        let dir = SafeDir::open_root(&root.join(".nara/save-journal")).unwrap();
+        let dir =
+            SafeDir::open_root(&ProjectWorkspaceLayout::new(root).save_journal_dir()).unwrap();
         let journal = Journal::lock(dir).unwrap();
         journal.stage(&assets, entries()).unwrap();
         for name in files {
@@ -763,6 +771,10 @@ mod tests {
         for name in files {
             assert_eq!(fs::read(assets.join(name)).unwrap(), b"after");
         }
-        assert!(!root.join(".nara/save-journal/pending.ron").exists());
+        assert!(
+            !ProjectWorkspaceLayout::new(root)
+                .save_journal_pending()
+                .exists()
+        );
     }
 }

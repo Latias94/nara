@@ -5,6 +5,7 @@ use std::{
 };
 
 use nara_core::{
+    ProjectWorkspaceLayout,
     fs::journal::{hash_file, remove_empty_directory},
     identity::try_uuid_v7,
 };
@@ -21,9 +22,7 @@ pub struct TrashedAsset {
 }
 
 fn bin(project: &Path) -> io::Result<SafeDir> {
-    SafeDir::open_root(project)?
-        .ensure_durable_dir(".nara")?
-        .ensure_durable_dir("trash")
+    SafeDir::open_root(project)?.ensure_durable_nested_dir(ProjectWorkspaceLayout::TRASH_COMPONENTS)
 }
 
 fn backup(dir: &SafeDir, name: &str, mut input: File) -> io::Result<[u8; 32]> {
@@ -52,7 +51,7 @@ fn discard(project: &Path, trash: &SafeDir, dir: SafeDir, key: &str) -> io::Resu
     remove_empty_directory(
         trash,
         key,
-        &nara_core::vfs::join_native_path(project, ".nara/trash").join(key),
+        &ProjectWorkspaceLayout::new(project).trash_dir().join(key),
     )
 }
 
@@ -220,9 +219,7 @@ fn read(dir: &SafeDir, key: &str) -> io::Result<TrashedAsset> {
 pub fn trashed_assets(project: &Path) -> Result<Vec<TrashedAsset>, AssetFileError> {
     let mut entries = Vec::new();
     let Some(mut trash) = optional(
-        SafeDir::open_root(project)?
-            .open_dir(".nara")
-            .and_then(|d| d.open_dir("trash")),
+        SafeDir::open_root(project)?.open_nested_dir(ProjectWorkspaceLayout::TRASH_COMPONENTS),
     )?
     else {
         return Ok(entries);

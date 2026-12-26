@@ -487,7 +487,10 @@ impl Workspace {
     fn report_tool_cache(&mut self) {
         let summary = &self.tool_status.cached_tools;
         if let Some(reason) = &self.tool_status.diagnostic {
-            self.warn(format!("Skipped .nara/tool_describe.json: {reason}"));
+            self.warn(format!(
+                "Skipped {}: {reason}",
+                nara_core::ProjectWorkspaceLayout::TOOL_DESCRIBE_REL
+            ));
         } else if summary.total == 0 {
             self.info("No cached project tools");
         } else {

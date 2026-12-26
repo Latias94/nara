@@ -139,12 +139,12 @@ pub fn scan_asset_references(
     let mut pending = vec![(String::new(), root)];
     let mut hits = Vec::new();
     let project = SafeDir::open_root(project_root)?;
-    for name in ["nara.toml", ".nara.ron"] {
-        if let Some(file) = optional(project.open_file(name))?
-            && references(read_stream_bounded(file, 1024 * 1024)?, false)?
-        {
-            hits.push(AssetReferenceHit { path: name.into() });
-        }
+    if let Some(file) = optional(project.open_file("nara.toml"))?
+        && references(read_stream_bounded(file, 1024 * 1024)?, false)?
+    {
+        hits.push(AssetReferenceHit {
+            path: "nara.toml".into(),
+        });
     }
     while let Some((prefix, mut directory)) = pending.pop() {
         for entry in directory.read_dir()? {

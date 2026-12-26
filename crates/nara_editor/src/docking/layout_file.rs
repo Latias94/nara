@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use nara_core::fs::SafeDir;
+use nara_core::{ProjectWorkspaceLayout, fs::SafeDir};
 
 pub(super) const MAX_LAYOUT_BYTES: usize = 1024 * 1024;
 
@@ -51,14 +51,33 @@ fn open_parent(path: &Path, create: bool) -> io::Result<Option<(SafeDir, &str)>>
     let directory = path
         .parent()
         .ok_or_else(|| invalid("missing layout directory"))?;
-    let directory_name = directory
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| invalid("missing layout directory name"))?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("missing layout filename"))?;
+    if let Some((root_path, components)) =
+        split_nested_parent(directory, ProjectWorkspaceLayout::LOCAL_COMPONENTS)
+    {
+        let root = match SafeDir::open_root(root_path) {
+            Ok(root) => root,
+            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let dir = if create {
+            root.ensure_durable_nested_dir(components)?
+        } else {
+            match root.open_nested_dir(components) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        };
+        return Ok(Some((dir, name)));
+    }
+    let directory_name = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("missing layout directory name"))?;
     let root_path = directory
         .parent()
         .filter(|root| !root.as_os_str().is_empty())
@@ -78,6 +97,26 @@ fn open_parent(path: &Path, create: bool) -> io::Result<Option<(SafeDir, &str)>>
         }
     };
     Ok(Some((dir, name)))
+}
+
+fn split_nested_parent<'a>(
+    directory: &'a Path,
+    components: &'static [&'static str],
+) -> Option<(&'a Path, &'static [&'static str])> {
+    let mut current = directory;
+    for expected in components.iter().rev() {
+        let actual = current.file_name()?.to_str()?;
+        if actual != *expected {
+            return None;
+        }
+        current = current.parent()?;
+    }
+    let root = if current.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        current
+    };
+    Some((root, components))
 }
 
 fn check_size(len: usize) -> Result<()> {

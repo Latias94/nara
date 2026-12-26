@@ -17,17 +17,21 @@ use std::fs;
 
 #[test]
 fn bad_tool_caches_warn_without_preventing_project_open() {
+    use nara_core::ProjectWorkspaceLayout;
+    use nara_project::workflow::project_tools::TOOL_DESCRIPTOR_CACHE_PATH;
+
     let project = copy_vault_project();
     let root = project.path();
-    fs::create_dir(root.join(".nara")).unwrap();
+    let cache = root.join(TOOL_DESCRIPTOR_CACHE_PATH);
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
     let wrong_identity = r#"{"protocol_major":1,"project_identity":"Other",
         "manifest":{"target":"desktop","purpose":"runtime","host":"desktop",
         "source":"game","schema_providers":[],"products":[],"tools":[]}}"#;
     for (text, expected) in [
-        ("{", "tool_describe.json"),
+        ("{", ProjectWorkspaceLayout::TOOL_DESCRIBE_REL),
         (wrong_identity, "identity mismatch"),
     ] {
-        fs::write(root.join(".nara/tool_describe.json"), text).unwrap();
+        fs::write(&cache, text).unwrap();
         let ws = Workspace::open(root, ProjectTrust::Untrusted, None).unwrap();
         assert_eq!(
             ws.tool_status.active_health,

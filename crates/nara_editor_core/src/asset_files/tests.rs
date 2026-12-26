@@ -1,6 +1,7 @@
 use std::{fs, sync::Arc};
 
 use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+use nara_core::ProjectWorkspaceLayout;
 
 use super::*;
 
@@ -379,10 +380,17 @@ fn busy_wal_preserves_originals_or_the_complete_trash_entry() {
     assert!(delete_project_asset(root, path, true).is_err());
     assert!(root.join("assets/sprites/a.png").exists());
     assert!(root.join("assets/sprites/a.png.meta").exists());
-    assert_eq!(fs::read_dir(root.join(".nara/trash")).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_dir(ProjectWorkspaceLayout::new(root).trash_dir())
+            .unwrap()
+            .count(),
+        0
+    );
     drop(lock);
     let item = delete_project_asset(root, path, true).unwrap();
-    let dir = root.join(".nara/trash").join(&item.key);
+    let dir = ProjectWorkspaceLayout::new(root)
+        .trash_dir()
+        .join(&item.key);
     let lock = state.lock_file("tx.lock").unwrap();
     lock.try_lock().unwrap();
     assert!(restore_trashed_asset(root, &item.key).is_err());
@@ -436,7 +444,7 @@ fn canonical_project_path_deletes_and_restores_trash_cleanly() {
     held.try_lock().unwrap();
     assert!(delete_project_asset(&canonical, path, true).is_err());
     assert_eq!(
-        fs::read_dir(canonical.join(".nara").join("trash"))
+        fs::read_dir(ProjectWorkspaceLayout::new(&canonical).trash_dir())
             .unwrap()
             .count(),
         0
@@ -465,7 +473,7 @@ fn canonical_project_path_deletes_and_restores_trash_cleanly() {
     );
     assert!(trashed_assets(&canonical).unwrap().is_empty());
     assert_eq!(
-        fs::read_dir(canonical.join(".nara").join("trash"))
+        fs::read_dir(ProjectWorkspaceLayout::new(&canonical).trash_dir())
             .unwrap()
             .count(),
         0
@@ -503,7 +511,9 @@ fn delete_retains_trash_backup_when_rollback_fails_on_conflict() {
         1,
         "backup must be preserved on rollback conflict"
     );
-    let backup_dir = root.join(".nara/trash").join(&trashed[0].key);
+    let backup_dir = ProjectWorkspaceLayout::new(root)
+        .trash_dir()
+        .join(&trashed[0].key);
     assert_eq!(fs::read(backup_dir.join("asset")).unwrap(), [21]);
     assert_eq!(
         fs::read(backup_dir.join("asset.meta")).unwrap(),

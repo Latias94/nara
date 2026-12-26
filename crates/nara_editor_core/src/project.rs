@@ -13,7 +13,8 @@ use nara_asset::{
     classify_authoring_filename, model::is_model_extension, source::SourceDirectory,
 };
 use nara_core::{
-    AssetId, DocumentId, UuidIdError,
+    AssetId, DocumentId, ProjectWorkspaceLayout, UuidIdError,
+    fs::SafeDir,
     vfs::{DirAssetSource, VfsPath, write_atomic},
 };
 use nara_manifest::{ManifestReadError, ProjectManifest, is_valid_plugin_id};
@@ -36,7 +37,6 @@ use crate::{
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::{EditorSession, document::stage_new_file};
 
-const SETTINGS: &str = ".nara.ron";
 const SMALL_FILE_LIMIT: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
@@ -49,9 +49,9 @@ pub enum ProjectError {
     Manifest(#[from] ManifestReadError),
     #[error("invalid project schema labels: {0}")]
     BitmaskLabels(#[from] nara_manifest::BitmaskLabelError),
-    #[error("invalid .nara.ron: {0}")]
+    #[error("invalid .nara/local/editor-state.ron: {0}")]
     Settings(#[from] ron::error::SpannedError),
-    #[error("could not serialize .nara.ron: {0}")]
+    #[error("could not serialize .nara/local/editor-state.ron: {0}")]
     Serialize(#[from] ron::Error),
     #[error("invalid plugin ID {0:?}. Use a nonempty key without whitespace or control characters")]
     InvalidPluginId(String),
@@ -318,7 +318,7 @@ impl EditorProject {
     /// Saved editor entry, or the delivery entry for a first launch without local settings.
     /// An explicit empty settings file preserves the user's choice to start untitled.
     pub fn startup_scene(&self) -> Option<VfsPath> {
-        if self.entry_scene.is_some() || self.directory.join(SETTINGS).exists() {
+        if self.entry_scene.is_some() || editor_state_exists(&self.directory) {
             return self.entry_scene.clone();
         }
         let entry = self.manifest.delivery.as_ref()?.scenes.first()?;
@@ -330,7 +330,7 @@ impl EditorProject {
             .then_some(path)
     }
 
-    /// Returns a plugin's raw project-local editor settings from `.nara.ron`.
+    /// Returns a plugin's raw project-local editor settings from `.nara/local/editor-state.ron`.
     pub fn plugin_settings_ron(&self, id: &str) -> Option<&str> {
         self.plugins.get(id).map(|value| value.get_ron())
     }
@@ -1013,24 +1013,50 @@ impl EditorProject {
         let mut text = ron::ser::to_string_pretty(&settings, config)?;
         text.push('\n');
         if text.len() as u64 > SMALL_FILE_LIMIT {
-            return Err(
-                io::Error::new(io::ErrorKind::FileTooLarge, ".nara.ron exceeds 64 KiB").into(),
-            );
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!(
+                    "{} exceeds 64 KiB",
+                    ProjectWorkspaceLayout::EDITOR_STATE_REL
+                ),
+            )
+            .into());
         }
         // A standalone raw value and the same value inside Settings use different recursion depths.
         let settings = parse_settings(&text)?;
-        write_atomic(&self.directory.join(SETTINGS), text.as_bytes())?;
+        let local = SafeDir::open_root(&self.directory)?
+            .ensure_durable_nested_dir(ProjectWorkspaceLayout::LOCAL_COMPONENTS)?;
+        local.write_atomic(
+            ProjectWorkspaceLayout::EDITOR_STATE_FILE,
+            text.as_bytes(),
+            false,
+        )?;
         self.plugins = settings.plugins;
         Ok(())
     }
 }
 
+fn editor_state_exists(directory: &Path) -> bool {
+    SafeDir::open_root(directory)
+        .and_then(|root| root.open_nested_dir(ProjectWorkspaceLayout::LOCAL_COMPONENTS))
+        .and_then(|local| local.file_entry(ProjectWorkspaceLayout::EDITOR_STATE_FILE))
+        .is_ok()
+}
+
 fn read_settings(directory: &Path) -> Result<Settings, ProjectError> {
-    match read_small(&directory.join(SETTINGS)) {
-        Ok(source) => Ok(parse_settings(&source)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
-        Err(error) => Err(error.into()),
-    }
+    let root = SafeDir::open_root(directory)?;
+    let local = match root.open_nested_dir(ProjectWorkspaceLayout::LOCAL_COMPONENTS) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(error) => return Err(error.into()),
+    };
+    let file = match local.open_file(ProjectWorkspaceLayout::EDITOR_STATE_FILE) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(error) => return Err(error.into()),
+    };
+    let source = read_small_file(file)?;
+    Ok(parse_settings(&source)?)
 }
 
 fn parse_settings(source: &str) -> Result<Settings, ron::error::SpannedError> {
@@ -1130,10 +1156,15 @@ fn read_small(path: &Path) -> io::Result<String> {
     if !path.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    read_small_file(File::open(path)?)
+}
+
+fn read_small_file(file: File) -> io::Result<String> {
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut text = String::new();
-    File::open(path)?
-        .take(SMALL_FILE_LIMIT + 1)
-        .read_to_string(&mut text)?;
+    file.take(SMALL_FILE_LIMIT + 1).read_to_string(&mut text)?;
     if text.len() as u64 > SMALL_FILE_LIMIT {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
