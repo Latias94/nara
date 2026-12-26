@@ -287,6 +287,7 @@ fn skinned_crowd_10000_agents_indirect_draws_and_visual_png() {
                 time_seconds: ((r * 7 + c * 3) % 32) as f64 * 0.03125,
                 world_position: pos,
                 min_tier: None,
+                agent_id: Some((r * cols + c) as u64),
             });
         }
     }
@@ -1032,4 +1033,294 @@ fn skinned_multi_capacity_guard_returns_typed_skin_palette_error() {
         "exceeding max_storage_buffer_binding_size must return Capacity(\"3D skin palette\"), got {:?}",
         result.err()
     );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn skinned_multi_visible_prefix_n_to_k_to_n_preserves_pose_bounds_winding_and_motion() {
+    struct VelocityProbe {
+        buffer: wgpu::Buffer,
+        row: u32,
+    }
+    impl PostProcessPass for VelocityProbe {
+        fn required_view_transients(&self) -> &[&'static str] {
+            &[Render3dShared::VELOCITY_LABEL]
+        }
+        fn record(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            graph: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            let velocity = graph.read(1)?.texture.unwrap();
+            context.encoder.copy_texture_to_buffer(
+                velocity.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        bytes_per_row: Some(self.row),
+                        ..Default::default()
+                    },
+                },
+                velocity.size(),
+            );
+            Ok(())
+        }
+    }
+
+    fn decode_f16(bits: u16) -> f32 {
+        let sign = ((bits >> 15) & 1) as u32;
+        let exp = ((bits >> 10) & 0x1f) as i32;
+        let frac = (bits & 0x3ff) as u32;
+        let f32_bits = if exp == 0 {
+            if frac == 0 {
+                sign << 31
+            } else {
+                let mut f = frac;
+                let mut e = -14i32;
+                while (f & 0x400) == 0 {
+                    f <<= 1;
+                    e -= 1;
+                }
+                (sign << 31) | (((e + 127) as u32) << 23) | ((f & 0x3ff) << 13)
+            }
+        } else if exp == 31 {
+            (sign << 31) | (0xff << 23) | (frac << 13)
+        } else {
+            (sign << 31) | (((exp - 15 + 127) as u32) << 23) | (frac << 13)
+        };
+        f32::from_bits(f32_bits)
+    }
+
+    let gpu = request_gpu();
+    let extent = Extent2d::new(128, 128).unwrap();
+    let row = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let vel_buf = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("w106_af3_prefix_vel"),
+        size: u64::from(row) * u64::from(extent.height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let mesh = build_skinned_character_mesh(4, 1);
+    let mat = Material3dAsset::new(Material3dDescriptor {
+        base_color: Color::rgb(0.95, 0.15, 0.10),
+        emissive: Color::rgb(0.85, 0.10, 0.05).into(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 4 instances (N=4): instance 0 root is OUTSIDE camera X=[-1.5, 1.5] at X=-3.6 (only visible
+    // when joint 2 reaches +3.5 X, proving BOTH pose AND expanded bounds stay active!).
+    // Instance 1 sits inside viewport with a reflected joint palette (proving winding stays active!).
+    // Instances 2..4 sit at +X outside the prefix K=2.
+    let instances = MultiMesh3dInstances::new(vec![
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(-3.6, -0.5, -5.0)),
+            ..Default::default()
+        },
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(0.8, -0.5, -5.0)),
+            ..Default::default()
+        },
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(6.0, -0.5, -5.0)),
+            ..Default::default()
+        },
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(8.0, -0.5, -5.0)),
+            ..Default::default()
+        },
+    ])
+    .unwrap();
+
+    let make_palettes = |arm_x: f32, inst1_x: f32| {
+        let mut p0 = vec![Mat4::IDENTITY; 4];
+        p0[2] = Mat4::from_translation(Vec3::new(arm_x, -0.5, 0.0));
+        let refl = Mat4::from_translation(Vec3::new(inst1_x, 0.0, 0.0))
+            * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let p1 = vec![refl; 4];
+        let mut all = Vec::with_capacity(8);
+        all.extend_from_slice(&p0);
+        all.extend_from_slice(&p1);
+        all
+    };
+
+    let mut skinned = SkinnedMultiMesh3d::new(4).unwrap();
+    // Full N=4 slot table kept throughout N -> K=2 -> N!
+    // Inst 0 root at X=-3.6 (arm local +0.32 => bind X=-3.28); +2.65 reaches X=-0.63 (left half).
+    skinned
+        .palettes
+        .set_shared_palettes(4, make_palettes(2.65, 0.0), vec![0, 1, 0, 1], Vec::new())
+        .unwrap();
+
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    let host = world
+        .spawn((
+            MultiMesh3d::from_mesh(mesh, instances),
+            StandardMaterial::from_asset(Arc::new(mat)),
+            skinned,
+            Transform::IDENTITY,
+        ))
+        .id();
+
+    register_spatial(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial);
+
+    let proj = CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 3.0,
+        near: 0.1,
+        far: 20.0,
+    };
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let cam = world
+        .spawn((
+            Camera::pbr_3d(),
+            HdrSettings::linear(),
+            MotionVectors3d::default(),
+        ))
+        .id();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        cam,
+        nara_render_core::RenderLayerMask::DEFAULT,
+        RenderTarget::Image(image.image()),
+        viewport,
+        proj.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
+        0,
+        Some(Color::BLACK),
+    );
+
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewPipelineId::RENDER_3D, Gpu3dPass::default())
+        .unwrap();
+    renderer
+        .passes_mut()
+        .register_post_process(
+            PassId("w106_af3.prefix_vel"),
+            PostProcessStage::BeforeToneMapping,
+            VelocityProbe {
+                buffer: vel_buf.clone(),
+                row,
+            },
+        )
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+
+    let read_velocity = |gpu: &GpuContext, buf: &wgpu::Buffer| -> Vec<[f32; 2]> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            tx.send(r).unwrap();
+        });
+        gpu.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        let data = buf.slice(..).get_mapped_range().unwrap();
+        let mut out = Vec::with_capacity((extent.width * extent.height) as usize);
+        for line in data.chunks_exact(row as usize) {
+            for px in line[..extent.width as usize * 4].as_chunks::<4>().0 {
+                out.push([
+                    decode_f16(u16::from_le_bytes([px[0], px[1]])),
+                    decode_f16(u16::from_le_bytes([px[2], px[3]])),
+                ]);
+            }
+        }
+        drop(data);
+        buf.unmap();
+        out
+    };
+
+    let mut frame = 0u64;
+    let mut step = |world: &mut World| {
+        spatial.run(world);
+        frame += 1;
+        let packet = make_frame(image, view, generation, frame, proj, Mat4::IDENTITY);
+        let input = RenderInput::capture(world, packet);
+        let (output, _) = renderer.render_to_image(world, &input).unwrap();
+        let pixels = read_image(&gpu, &output);
+        let sub = gpu.queue().submit([]);
+        wait_for_submission(&gpu, sub);
+        let vel = read_velocity(&gpu, &vel_buf);
+        (pixels, vel)
+    };
+
+    let count_red_half = |px: &[[u8; 4]], right_half: bool| -> usize {
+        let w = extent.width as usize;
+        let h = extent.height as usize;
+        let xs = if right_half { w / 2..w } else { 0..w / 2 };
+        (0..h)
+            .flat_map(|y| xs.clone().map(move |x| px[y * w + x]))
+            .filter(|p| p[0] > 120 && p[2] < 80)
+            .count()
+    };
+
+    // Frame 1 (N=4): both inst 0's extended arm (left half) and reflected inst 1 (right half) render.
+    let (px1, _) = step(&mut world);
+    assert!(count_red_half(&px1, false) > 20, "N=4 inst 0 arm visible");
+    assert!(
+        count_red_half(&px1, true) > 20,
+        "N=4 reflected inst 1 visible"
+    );
+
+    // Frame 2 (K=2 visible prefix with full N=4 palette table!): keep moving bones.
+    world.get_mut::<MultiMesh3d>(host).unwrap().visible_count = Some(2);
+    world
+        .get_mut::<SkinnedMultiMesh3d>(host)
+        .unwrap()
+        .palettes
+        .set_shared_palettes(4, make_palettes(2.80, -0.15), vec![0, 1, 0, 1], Vec::new())
+        .unwrap();
+    let (px2, _) = step(&mut world);
+    assert!(
+        count_red_half(&px2, false) > 20,
+        "K=2 visible prefix MUST keep inst 0 skinning + bounds active (not bind pose!)"
+    );
+    assert!(
+        count_red_half(&px2, true) > 20,
+        "K=2 visible prefix MUST keep reflected inst 1 winding active"
+    );
+
+    // Frame 3 (stay at K=2, advance bones again): verify non-zero skeletal motion vectors on prefix!
+    world
+        .get_mut::<SkinnedMultiMesh3d>(host)
+        .unwrap()
+        .palettes
+        .set_shared_palettes(4, make_palettes(3.05, -0.35), vec![0, 1, 0, 1], Vec::new())
+        .unwrap();
+    let (px3, vel3) = step(&mut world);
+    assert!(count_red_half(&px3, false) > 20);
+    assert!(count_red_half(&px3, true) > 20);
+    let moving_pixels = vel3.iter().filter(|v| v[0].abs() > 1e-3).count();
+    assert!(
+        moving_pixels > 20,
+        "K=2 visible prefix must emit active skeletal motion vectors (got {moving_pixels})"
+    );
+
+    // Frame 4 (restore N=4, visible_count = None): continues smoothly with active poses!
+    world.get_mut::<MultiMesh3d>(host).unwrap().visible_count = None;
+    world
+        .get_mut::<SkinnedMultiMesh3d>(host)
+        .unwrap()
+        .palettes
+        .set_shared_palettes(4, make_palettes(2.70, -0.1), vec![0, 1, 0, 1], Vec::new())
+        .unwrap();
+    let (px4, _) = step(&mut world);
+    assert!(
+        count_red_half(&px4, false) > 20,
+        "restored N=4 inst 0 visible"
+    );
+    assert!(
+        count_red_half(&px4, true) > 20,
+        "restored N=4 inst 1 visible"
+    );
+    renderer.check_errors().unwrap();
 }

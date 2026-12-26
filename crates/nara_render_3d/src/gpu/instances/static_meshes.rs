@@ -931,4 +931,59 @@ mod parity_tests {
         assert!(par.sync(&world, &LodViews::default()));
         assert_tables_byte_identical(&seq, &par);
     }
+
+    #[test]
+    fn parallel_static_mesh_threshold_updates_static_caster_revision() {
+        let mut world = World::new();
+        let mesh = unit_mesh();
+        let entities: Vec<_> = (0..300usize)
+            .map(|i| {
+                world
+                    .spawn((
+                        Mesh3d::from_mesh(Arc::clone(&mesh)),
+                        Transform::from_xyz((i % 20) as f32 * 2.0, 0.0, -((i / 20) as f32) * 2.0),
+                    ))
+                    .id()
+            })
+            .collect();
+        propagate(&mut world);
+
+        let mut table = InstanceTable::default();
+        table.begin_extraction();
+        assert!(table.sync(&world, &LodViews::default()));
+        let rev0 = table.static_caster_revision;
+        assert!(rev0 > 0);
+
+        // Unchanged second pass must NOT bump static_caster_revision.
+        table.begin_extraction();
+        assert!(table.sync(&world, &LodViews::default()));
+        assert_eq!(table.static_caster_revision, rev0);
+
+        // Moving one static caster in the >=256 parallel precompute table MUST bump static_caster_revision.
+        world
+            .get_mut::<Transform>(entities[150])
+            .unwrap()
+            .translation
+            .x += 1.25;
+        propagate(&mut world);
+        table.begin_extraction();
+        assert!(table.sync(&world, &LodViews::default()));
+        let rev1 = table.static_caster_revision;
+        assert!(
+            rev1 > rev0,
+            "moving a static caster above RIGID_EXTRACT_PAR_THRESHOLD must bump static_caster_revision"
+        );
+
+        // Switching mobility from Static -> Dynamic MUST bump static_caster_revision.
+        world
+            .entity_mut(entities[150])
+            .insert(crate::ShadowMobility3d::Dynamic);
+        table.begin_extraction();
+        assert!(table.sync(&world, &LodViews::default()));
+        let rev2 = table.static_caster_revision;
+        assert!(
+            rev2 > rev1,
+            "changing shadow mobility above RIGID_EXTRACT_PAR_THRESHOLD must bump static_caster_revision"
+        );
+    }
 }

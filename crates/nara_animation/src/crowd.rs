@@ -24,6 +24,14 @@ const EVAL_CHUNK_SIZE: usize = 64;
 /// Default cap on resident quantized LOD2 palette cache entries before stale eviction.
 const DEFAULT_MAX_SHARED_CACHE_ENTRIES: usize = 2048;
 
+/// Maximum palette joints supported by [`SkinnedCrowdEvaluator`], matching
+/// `nara_render_data_3d::MAX_SKINNED_MULTI_MESH_JOINTS` (`256`).
+const MAX_SKIN_JOINTS: usize = 256;
+
+/// Sentinel quantized frame reserved for the exact end pose (`seconds >= duration`) of a
+/// non-looping clip so it never collides with interior quantized frames.
+const NON_LOOPING_END_FRAME: i64 = i64::MAX;
+
 /// Precision tier for one crowd agent's skinning evaluation.
 ///
 /// Ordered from highest precision (`Full = 0`) to lowest (`SharedCache = 2`) so taking the
@@ -171,12 +179,15 @@ pub struct CrowdAgentAnimState {
     pub world_position: Vec3,
     /// Optional minimum required precision tier merged with active views via highest-precision.
     pub min_tier: Option<CrowdLodTier>,
+    /// Optional stable agent identity (e.g., ECS entity bits or crowd slot ID) validated against
+    /// LOD1 staggered history so swapping or recycling agents forces immediate re-evaluation.
+    pub agent_id: Option<u64>,
 }
 
-/// Strict 6-part key for LOD2 shared quantized skinning palettes.
+/// Strict 7-part key for LOD2 shared quantized skinning palettes.
 ///
 /// Guarantees shared palettes are never reused across mismatched layouts, clip bindings, active
-/// joint sets, scale inheritance policies, clips, or quantized animation frames.
+/// joint sets, scale inheritance policies, clips, quantized animation frames, or quantization FPS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SharedPaletteCacheKey {
     pub compiled_layout_id: u64,
@@ -185,13 +196,14 @@ pub struct SharedPaletteCacheKey {
     pub scale_inheritance: u8,
     pub clip_id: u64,
     pub quantized_frame: i64,
+    pub quantized_fps_bits: u64,
 }
 
 /// Errors from [`SkinnedCrowdEvaluator`] setup or batch evaluation.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CrowdEvalError {
-    #[error("compiled skin layout has zero palette joints or exceeds u32::MAX")]
+    #[error("compiled skin layout palette joint count must be in 1..={MAX_SKIN_JOINTS}")]
     InvalidPaletteLength,
     #[error(
         "agent {agent} references clip index {clip_index} out of {clip_count} registered clips"
@@ -264,6 +276,15 @@ struct CachedPaletteEntry {
     matrices: Box<[Mat4]>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StaggerHistoryMeta {
+    agent_id: Option<u64>,
+    clip_index: usize,
+    clip_id: u64,
+    active_set_id: u64,
+    scale_inheritance: u8,
+}
+
 #[derive(Clone, Copy)]
 enum EvalJob {
     Full {
@@ -298,7 +319,7 @@ pub struct SkinnedCrowdEvaluator {
     clips: Vec<RegisteredClip>,
     shared_cache: HashMap<SharedPaletteCacheKey, CachedPaletteEntry>,
     prev_agent_count: usize,
-    prev_agent_valid: Vec<bool>,
+    prev_agent_meta: Vec<Option<StaggerHistoryMeta>>,
     prev_agent_palettes: Vec<Mat4>,
     tick: u64,
 }
@@ -324,7 +345,7 @@ impl SkinnedCrowdEvaluator {
         policy: CrowdLodPolicy,
     ) -> Result<Self, CrowdEvalError> {
         let palette_len = layout.palette_len();
-        if palette_len == 0 || u32::try_from(palette_len).is_err() {
+        if palette_len == 0 || palette_len > MAX_SKIN_JOINTS {
             return Err(CrowdEvalError::InvalidPaletteLength);
         }
         let compiled_layout_id = hash_compiled_layout(&layout);
@@ -340,7 +361,7 @@ impl SkinnedCrowdEvaluator {
             clips: Vec::new(),
             shared_cache: HashMap::new(),
             prev_agent_count: 0,
-            prev_agent_valid: Vec::new(),
+            prev_agent_meta: Vec::new(),
             prev_agent_palettes: Vec::new(),
             tick: 0,
         })
@@ -400,8 +421,11 @@ impl SkinnedCrowdEvaluator {
         self.policy
     }
 
-    /// Updates the [`CrowdLodPolicy`], recompiling the fast lane if `lod1_active_bones` changed.
+    /// Updates the [`CrowdLodPolicy`], recompiling the fast lane if `lod1_active_bones` changed
+    /// and invalidating staggered LOD1 history whenever evaluation semantics change.
     pub fn set_policy(&mut self, policy: CrowdLodPolicy) -> Result<(), CrowdEvalError> {
+        let mut invalidate_stagger = policy.scale_inheritance != self.policy.scale_inheritance
+            || policy.resolved_stagger() != self.policy.resolved_stagger();
         if policy.lod1_active_bones != self.policy.lod1_active_bones {
             let active_count = policy
                 .lod1_active_bones
@@ -413,8 +437,13 @@ impl SkinnedCrowdEvaluator {
                 self.compiled_layout_id,
             )?;
             self.active_set_id = hash_u16_slice(self.fast_lane_template.active_joints());
+            invalidate_stagger = true;
+        }
+        if invalidate_stagger {
+            self.prev_agent_meta.fill(None);
         }
         self.policy = policy;
+        self.evict_shared_cache();
         Ok(())
     }
 
@@ -422,7 +451,7 @@ impl SkinnedCrowdEvaluator {
     pub fn reset(&mut self) {
         self.shared_cache.clear();
         self.prev_agent_count = 0;
-        self.prev_agent_valid.clear();
+        self.prev_agent_meta.clear();
         self.prev_agent_palettes.clear();
         self.tick = 0;
     }
@@ -455,6 +484,28 @@ impl SkinnedCrowdEvaluator {
         self.evaluate_internal(agents, view_origins, false)
     }
 
+    fn build_shared_cache_key(
+        &self,
+        clip: &RegisteredClip,
+        time_seconds: f64,
+    ) -> (SharedPaletteCacheKey, f64) {
+        let quantized_fps = self.policy.resolved_quantized_fps();
+        let (quantized_frame, quantized_seconds) =
+            quantize_clip_time(&clip.asset, time_seconds, quantized_fps);
+        (
+            SharedPaletteCacheKey {
+                compiled_layout_id: self.compiled_layout_id,
+                clip_binding_id: clip.clip_binding_id,
+                active_set_id: self.active_set_id,
+                scale_inheritance: scale_inheritance_tag(self.policy.scale_inheritance),
+                clip_id: clip.clip_id,
+                quantized_frame,
+                quantized_fps_bits: quantized_fps.to_bits(),
+            },
+            quantized_seconds,
+        )
+    }
+
     /// Computes the exact [`SharedPaletteCacheKey`] and quantized sample time for an agent.
     pub fn shared_cache_key(
         &self,
@@ -469,22 +520,38 @@ impl SkinnedCrowdEvaluator {
                 clip_index,
                 clip_count: self.clips.len(),
             })?;
-        let (quantized_frame, quantized_seconds) = quantize_clip_time(
-            &clip.asset,
-            time_seconds,
-            self.policy.resolved_quantized_fps(),
-        );
-        Ok((
-            SharedPaletteCacheKey {
-                compiled_layout_id: self.compiled_layout_id,
-                clip_binding_id: clip.clip_binding_id,
-                active_set_id: self.active_set_id,
-                scale_inheritance: scale_inheritance_tag(self.policy.scale_inheritance),
-                clip_id: clip.clip_id,
-                quantized_frame,
-            },
-            quantized_seconds,
-        ))
+        Ok(self.build_shared_cache_key(clip, time_seconds))
+    }
+
+    fn evict_shared_cache(&mut self) {
+        let max_entries = self.policy.max_shared_cache_entries;
+        if max_entries == 0 {
+            self.shared_cache.clear();
+            return;
+        }
+        if self.shared_cache.len() > max_entries {
+            let mut entries: Vec<(u64, SharedPaletteCacheKey)> = self
+                .shared_cache
+                .iter()
+                .map(|(&k, v)| (v.last_used_tick, k))
+                .collect();
+            entries.sort_unstable_by_key(|&(tick, key)| {
+                (
+                    tick,
+                    key.clip_id,
+                    key.quantized_frame,
+                    key.quantized_fps_bits,
+                    key.compiled_layout_id,
+                    key.clip_binding_id,
+                    key.active_set_id,
+                    key.scale_inheritance,
+                )
+            });
+            let remove_count = self.shared_cache.len() - max_entries;
+            for &(_, key) in entries.iter().take(remove_count) {
+                self.shared_cache.remove(&key);
+            }
+        }
     }
 
     fn evaluate_internal(
@@ -496,11 +563,11 @@ impl SkinnedCrowdEvaluator {
         let joints = self.layout.palette_len();
         let joints_u32 = u32::try_from(joints).map_err(|_| CrowdEvalError::InvalidPaletteLength)?;
         let current_tick = self.tick;
-        self.tick = self.tick.wrapping_add(1);
 
         if agents.is_empty() {
+            self.tick = current_tick.wrapping_add(1);
             self.prev_agent_count = 0;
-            self.prev_agent_valid.clear();
+            self.prev_agent_meta.clear();
             self.prev_agent_palettes.clear();
             return Ok(CrowdEvaluationOutput {
                 joints_per_instance: joints_u32,
@@ -515,17 +582,10 @@ impl SkinnedCrowdEvaluator {
             });
         }
 
-        if self.prev_agent_count != agents.len() {
-            self.prev_agent_count = agents.len();
-            self.prev_agent_valid.clear();
-            self.prev_agent_valid.resize(agents.len(), false);
-            self.prev_agent_palettes.clear();
-            self.prev_agent_palettes
-                .resize(agents.len() * joints, Mat4::IDENTITY);
-        }
-
+        // Validate all agent inputs before mutating any evaluator state (`tick`, stagger history,
+        // or shared cache timestamps) so a failed call leaves the evaluator unchanged.
+        let history_same_len = self.prev_agent_count == agents.len();
         let stagger_divisor = u64::from(self.policy.resolved_stagger());
-        let quantized_fps = self.policy.resolved_quantized_fps();
         let scale_tag = scale_inheritance_tag(self.policy.scale_inheritance);
 
         let mut tier_counts = [0usize; 3];
@@ -536,6 +596,7 @@ impl SkinnedCrowdEvaluator {
         // Deterministic shared slot assignment (in first-seen agent order).
         let mut shared_key_to_slot: HashMap<SharedPaletteCacheKey, usize> = HashMap::new();
         let mut shared_keys_order: Vec<SharedPaletteCacheKey> = Vec::new();
+        let mut shared_hit_keys: Vec<SharedPaletteCacheKey> = Vec::new();
         let mut shared_miss_specs: Vec<(usize, usize, f64, SharedPaletteCacheKey)> = Vec::new();
 
         // Per-agent assignment before combining `[shared_slots..., unique_slots...]`.
@@ -546,6 +607,7 @@ impl SkinnedCrowdEvaluator {
         let mut agent_refs: Vec<AgentSlotRef> = Vec::with_capacity(agents.len());
         let mut unique_jobs: Vec<(usize, CrowdLodTier, usize, f64, bool)> = Vec::new();
         let mut unique_agent_indices: Vec<usize> = Vec::new();
+        let mut unique_agent_metas: Vec<StaggerHistoryMeta> = Vec::new();
 
         for (agent_idx, agent) in agents.iter().enumerate() {
             let clip =
@@ -566,16 +628,8 @@ impl SkinnedCrowdEvaluator {
 
             match tier {
                 CrowdLodTier::SharedCache => {
-                    let (quantized_frame, quantized_seconds) =
-                        quantize_clip_time(&clip.asset, agent.time_seconds, quantized_fps);
-                    let key = SharedPaletteCacheKey {
-                        compiled_layout_id: self.compiled_layout_id,
-                        clip_binding_id: clip.clip_binding_id,
-                        active_set_id: self.active_set_id,
-                        scale_inheritance: scale_tag,
-                        clip_id: clip.clip_id,
-                        quantized_frame,
-                    };
+                    let (key, quantized_seconds) =
+                        self.build_shared_cache_key(clip, agent.time_seconds);
                     let shared_slot = if let Some(&existing) = shared_key_to_slot.get(&key) {
                         cache_hits += 1;
                         existing
@@ -583,8 +637,8 @@ impl SkinnedCrowdEvaluator {
                         let slot = shared_keys_order.len();
                         shared_key_to_slot.insert(key, slot);
                         shared_keys_order.push(key);
-                        if let Some(entry) = self.shared_cache.get_mut(&key) {
-                            entry.last_used_tick = current_tick;
+                        if self.shared_cache.contains_key(&key) {
+                            shared_hit_keys.push(key);
                             cache_hits += 1;
                         } else {
                             cache_misses += 1;
@@ -601,14 +655,27 @@ impl SkinnedCrowdEvaluator {
                 }
                 CrowdLodTier::Full | CrowdLodTier::FastLane => {
                     let unique_index = unique_agent_indices.len();
+                    let meta = StaggerHistoryMeta {
+                        agent_id: agent.agent_id,
+                        clip_index: agent.clip_index,
+                        clip_id: clip.clip_id,
+                        active_set_id: self.active_set_id,
+                        scale_inheritance: scale_tag,
+                    };
+                    let history_matches =
+                        history_same_len && self.prev_agent_meta[agent_idx] == Some(meta);
+                    let stagger_id = agent.agent_id.unwrap_or(agent_idx as u64);
                     let skip_for_stagger = tier == CrowdLodTier::FastLane
                         && stagger_divisor > 1
-                        && self.prev_agent_valid[agent_idx]
-                        && !(agent_idx as u64 + current_tick).is_multiple_of(stagger_divisor);
+                        && history_matches
+                        && !stagger_id
+                            .wrapping_add(current_tick)
+                            .is_multiple_of(stagger_divisor);
                     if skip_for_stagger {
                         staggered_reused_count += 1;
                     }
                     unique_agent_indices.push(agent_idx);
+                    unique_agent_metas.push(meta);
                     unique_jobs.push((
                         unique_index,
                         tier,
@@ -674,9 +741,10 @@ impl SkinnedCrowdEvaluator {
         }
 
         // Execute evaluation jobs through the shared deterministic chunk kernel.
+        // This is the final fallible step; commit state mutations only after it succeeds.
+        let mut job_outputs = Vec::new();
         if !jobs.is_empty() {
-            let job_count = jobs.len();
-            let mut job_outputs = vec![Mat4::IDENTITY; job_count * joints];
+            job_outputs.resize(jobs.len() * joints, Mat4::IDENTITY);
             evaluate_jobs(
                 &self.layout,
                 self.compiled_layout_id,
@@ -687,70 +755,68 @@ impl SkinnedCrowdEvaluator {
                 &mut job_outputs,
                 use_parallel,
             )?;
+        }
 
-            for (job_idx, &job) in jobs.iter().enumerate() {
-                let src = &job_outputs[job_idx * joints..(job_idx + 1) * joints];
-                let slot_index = match job {
-                    EvalJob::Full { slot_index, .. }
-                    | EvalJob::FastLane { slot_index, .. }
-                    | EvalJob::SharedMiss { slot_index, .. } => slot_index,
-                };
-                matrices[slot_index * joints..(slot_index + 1) * joints].copy_from_slice(src);
-                if let EvalJob::SharedMiss { key, .. } = job {
-                    self.shared_cache.insert(
-                        key,
-                        CachedPaletteEntry {
-                            last_used_tick: current_tick,
-                            matrices: src.to_vec().into_boxed_slice(),
-                        },
-                    );
-                }
+        // --- Infallible commit phase ---
+        self.tick = current_tick.wrapping_add(1);
+
+        for key in shared_hit_keys {
+            if let Some(entry) = self.shared_cache.get_mut(&key) {
+                entry.last_used_tick = current_tick;
+            }
+        }
+        for (job_idx, &job) in jobs.iter().enumerate() {
+            let src = &job_outputs[job_idx * joints..(job_idx + 1) * joints];
+            let slot_index = match job {
+                EvalJob::Full { slot_index, .. }
+                | EvalJob::FastLane { slot_index, .. }
+                | EvalJob::SharedMiss { slot_index, .. } => slot_index,
+            };
+            matrices[slot_index * joints..(slot_index + 1) * joints].copy_from_slice(src);
+            if let EvalJob::SharedMiss { key, .. } = job
+                && self.policy.max_shared_cache_entries > 0
+            {
+                self.shared_cache.insert(
+                    key,
+                    CachedPaletteEntry {
+                        last_used_tick: current_tick,
+                        matrices: src.to_vec().into_boxed_slice(),
+                    },
+                );
             }
         }
 
-        // Persist updated unique palettes for future staggered LOD1 reuse.
-        for (unique_idx, &agent_idx) in unique_agent_indices.iter().enumerate() {
+        if !history_same_len {
+            self.prev_agent_count = agents.len();
+            self.prev_agent_meta.clear();
+            self.prev_agent_meta.resize(agents.len(), None);
+            self.prev_agent_palettes.clear();
+            self.prev_agent_palettes
+                .resize(agents.len() * joints, Mat4::IDENTITY);
+        }
+
+        // Persist updated unique palettes and identity metadata for future staggered LOD1 reuse.
+        for (unique_idx, (&agent_idx, &meta)) in unique_agent_indices
+            .iter()
+            .zip(unique_agent_metas.iter())
+            .enumerate()
+        {
             let slot_index = shared_palette_count + unique_idx;
             let src = &matrices[slot_index * joints..(slot_index + 1) * joints];
             self.prev_agent_palettes[agent_idx * joints..(agent_idx + 1) * joints]
                 .copy_from_slice(src);
-            self.prev_agent_valid[agent_idx] = true;
+            self.prev_agent_meta[agent_idx] = Some(meta);
         }
         // Invalidate previous unique cache for agents currently in SharedCache so returning to
         // FastLane always evaluates fresh on the first tick back.
         for (agent_idx, slot_ref) in agent_refs.iter().enumerate() {
             if matches!(slot_ref, AgentSlotRef::Shared(_)) {
-                self.prev_agent_valid[agent_idx] = false;
+                self.prev_agent_meta[agent_idx] = None;
             }
         }
 
-        // Bound resident LOD2 cache memory deterministically by evicting oldest ticks first.
-        let max_entries = self
-            .policy
-            .max_shared_cache_entries
-            .max(shared_palette_count);
-        if self.shared_cache.len() > max_entries {
-            let mut entries: Vec<(u64, SharedPaletteCacheKey)> = self
-                .shared_cache
-                .iter()
-                .map(|(&k, v)| (v.last_used_tick, k))
-                .collect();
-            entries.sort_unstable_by_key(|&(tick, key)| {
-                (
-                    tick,
-                    key.clip_id,
-                    key.quantized_frame,
-                    key.compiled_layout_id,
-                    key.clip_binding_id,
-                    key.active_set_id,
-                    key.scale_inheritance,
-                )
-            });
-            let remove_count = self.shared_cache.len() - max_entries;
-            for &(_, key) in entries.iter().take(remove_count) {
-                self.shared_cache.remove(&key);
-            }
-        }
+        // Strictly enforce configured cross-frame cache capacity after building current output.
+        self.evict_shared_cache();
 
         let instance_palette_slots: Vec<u32> = agent_refs
             .into_iter()
@@ -972,10 +1038,19 @@ fn quantize_clip_time(clip: &SkeletalClipAsset, seconds: f64, fps: f64) -> (i64,
         let quantized_seconds = (frame as f64) / fps;
         (frame, quantized_seconds.min(duration))
     } else {
-        let clamped = seconds.clamp(0.0, duration);
-        let frame = (clamped * fps).round() as i64;
-        let quantized_seconds = ((frame as f64) / fps).clamp(0.0, duration);
-        (frame, quantized_seconds)
+        if seconds <= 0.0 {
+            return (0, 0.0);
+        }
+        if seconds >= duration {
+            return (NON_LOOPING_END_FRAME, duration);
+        }
+        let frame = (seconds * fps).round() as i64;
+        let quantized_seconds = (frame as f64) / fps;
+        if quantized_seconds >= duration {
+            (NON_LOOPING_END_FRAME, duration)
+        } else {
+            (frame, quantized_seconds.max(0.0))
+        }
     }
 }
 
@@ -1097,12 +1172,39 @@ pub fn build_uncompressed_skeletal_clip(
         return Err(CrowdEvalError::InvalidClipInput);
     }
 
+    let has_non_unit_scale = frames
+        .iter()
+        .any(|frame| frame.iter().any(|tr| tr.scale != Vec3::ONE));
+    let all_uniform_scale = frames.iter().all(|frame| {
+        frame
+            .iter()
+            .all(|tr| tr.scale.x == tr.scale.y && tr.scale.y == tr.scale.z)
+    });
+    let has_negative_scale = frames.iter().any(|frame| {
+        frame
+            .iter()
+            .any(|tr| tr.scale.x * tr.scale.y * tr.scale.z < 0.0)
+    });
+
     let full_mask = format::full_resident_mask(logical_frames as u8);
-    let req_features = if looping {
+    let mut req_features = if looping {
         format::required_features::LOOP_WRAP
     } else {
         0
     };
+    if has_non_unit_scale {
+        req_features |= format::required_features::HAS_ANIMATED_SCALE;
+    }
+    let mut opt_flags = if !has_non_unit_scale {
+        format::optional_flags::ALL_STORED_SCALES_UNIT | format::optional_flags::UNIFORM_SCALE_ONLY
+    } else if all_uniform_scale {
+        format::optional_flags::UNIFORM_SCALE_ONLY
+    } else {
+        0
+    };
+    if has_negative_scale {
+        opt_flags |= format::optional_flags::HAS_NEGATIVE_SCALE;
+    }
 
     let mut words: Vec<u32> = vec![0u32; format::FRONT_MATTER_WORDS];
     let mut sections = [(0u32, 0u32); format::SECTION_COUNT];
@@ -1110,7 +1212,8 @@ pub fn build_uncompressed_skeletal_clip(
     let sec0_off = words.len() as u32;
     let cw = joint_count.div_ceil(16);
     let groups = joint_count.div_ceil(32);
-    for _ch in 0..2 {
+    let animated_channels = if has_non_unit_scale { 3 } else { 2 };
+    for _ch in 0..animated_channels {
         for w_idx in 0..cw {
             let mut w = 0u32;
             for j in 0..16 {
@@ -1121,18 +1224,30 @@ pub fn build_uncompressed_skeletal_clip(
             words.push(w);
         }
     }
-    words.extend(std::iter::repeat_n(0u32, cw));
+    if !has_non_unit_scale {
+        words.extend(std::iter::repeat_n(0u32, cw));
+    }
     words.extend(std::iter::repeat_n(0u32, 3 * groups));
     for ch in 0..3 {
         for g in 0..groups {
-            let animated = if ch < 2 { (g * 32) as u32 } else { 0 };
+            let animated = if ch < animated_channels {
+                (g * 32) as u32
+            } else {
+                0
+            };
             words.push(animated << 16);
         }
     }
     sections[0] = (sec0_off, words.len() as u32 - sec0_off);
 
     let sec2_off = words.len() as u32;
-    let range_words = 2 * joint_count * 4 + 2 * joint_count * 3;
+    let range_words = 2 * joint_count * 4
+        + 2 * joint_count * 3
+        + if has_non_unit_scale {
+            2 * joint_count * 3
+        } else {
+            0
+        };
     words.extend(std::iter::repeat_n(0u32, range_words));
     sections[2] = (sec2_off, range_words as u32);
 
@@ -1142,9 +1257,12 @@ pub fn build_uncompressed_skeletal_clip(
 
     let sec4_off = words.len() as u32;
     let fmt_off = words.len() as u32;
-    let mut fmt_bytes = Vec::with_capacity(joint_count * 2);
+    let mut fmt_bytes = Vec::with_capacity(joint_count * animated_channels);
     fmt_bytes.extend(std::iter::repeat_n(format::WIDTH_QUAT_F32, joint_count));
     fmt_bytes.extend(std::iter::repeat_n(format::WIDTH_RAW, joint_count));
+    if has_non_unit_scale {
+        fmt_bytes.extend(std::iter::repeat_n(format::WIDTH_RAW, joint_count));
+    }
     for chunk in fmt_bytes.chunks(4) {
         let mut word = 0u32;
         for (i, &b) in chunk.iter().enumerate() {
@@ -1161,9 +1279,16 @@ pub fn build_uncompressed_skeletal_clip(
     for g in 0..joint_count.div_ceil(8) {
         words.push((rot_bits + g * 8 * 96) as u32);
     }
+    if has_non_unit_scale {
+        let rot_trans_bits = rot_bits + joint_count * 96;
+        for g in 0..joint_count.div_ceil(8) {
+            words.push((rot_trans_bits + g * 8 * 96) as u32);
+        }
+    }
 
     let anim_off = words.len() as u32;
-    let bits_per_frame = (joint_count as u32) * (128 + 96);
+    let bits_per_frame =
+        (joint_count as u32) * (128 + 96 + if has_non_unit_scale { 96 } else { 0 });
     for frame in frames {
         for tr in frame {
             for c in tr.orientation().normalize().to_array() {
@@ -1173,6 +1298,13 @@ pub fn build_uncompressed_skeletal_clip(
         for tr in frame {
             for c in tr.translation.to_array() {
                 words.push(c.to_bits());
+            }
+        }
+        if has_non_unit_scale {
+            for tr in frame {
+                for c in tr.scale.to_array() {
+                    words.push(c.to_bits());
+                }
             }
         }
     }
@@ -1197,7 +1329,7 @@ pub fn build_uncompressed_skeletal_clip(
     words[1] = u32::from(format::VERSION_MAJOR) | (u32::from(format::VERSION_MINOR) << 16);
     words[2] = total_words;
     words[3] = req_features;
-    words[4] = format::optional_flags::ALL_STORED_SCALES_UNIT;
+    words[4] = opt_flags;
     words[5] = joint_count as u32;
     words[6] = logical_frames;
     words[7] = fps;
@@ -1209,7 +1341,11 @@ pub fn build_uncompressed_skeletal_clip(
     words[11] = 0x1234_5678;
     words[12] = 0x9ABC_DEF0;
     words[13] = (joint_count as u32) | ((joint_count as u32) << 16);
-    words[14] = 0;
+    words[14] = if has_non_unit_scale {
+        joint_count as u32
+    } else {
+        0
+    };
     words[15] = 0;
 
     for (i, (off, len)) in sections.into_iter().enumerate() {
@@ -1445,18 +1581,21 @@ mod tests {
                 time_seconds: 0.1,
                 world_position: Vec3::new(0.0, 0.0, 5.0),
                 min_tier: None,
+                agent_id: Some(0),
             },
             CrowdAgentAnimState {
                 clip_index: clip_idx,
                 time_seconds: 0.1,
                 world_position: Vec3::new(0.0, 0.0, 30.0),
                 min_tier: None,
+                agent_id: Some(1),
             },
             CrowdAgentAnimState {
                 clip_index: clip_idx,
                 time_seconds: 0.1,
                 world_position: Vec3::new(0.0, 0.0, 35.0),
                 min_tier: None,
+                agent_id: Some(2),
             },
         ];
         for i in 0..100 {
@@ -1465,6 +1604,7 @@ mod tests {
                 time_seconds: (i % 3) as f64 * 0.1,
                 world_position: Vec3::new(0.0, 0.0, 90.0),
                 min_tier: None,
+                agent_id: Some(3 + i as u64),
             });
         }
 
@@ -1514,6 +1654,7 @@ mod tests {
             time_seconds: 0.1,
             world_position: Vec3::new(100.0, 0.0, 0.0),
             min_tier: None,
+            agent_id: Some(0),
         };
         // Far from view 0 (100m -> LOD2), near view 1 (4m -> LOD0) => must evaluate at LOD0.
         let out = eval
@@ -1627,6 +1768,7 @@ mod tests {
                 time_seconds: (i as f64) * 0.0073,
                 world_position: Vec3::new(0.0, 0.0, (i % 60) as f32),
                 min_tier: None,
+                agent_id: Some(i as u64),
             })
             .collect();
         let _ = c_seq;
@@ -1654,5 +1796,541 @@ mod tests {
                 "matrix mismatch at index {idx}"
             );
         }
+    }
+
+    #[test]
+    fn shared_cache_key_and_evaluation_distinguish_quantized_fps() {
+        let joint_count = 8;
+        let layout = build_chain_skeleton(joint_count);
+        // 5-frame clip at 20 fps (0.00, 0.05, 0.10, 0.15, 0.20s) with distinct poses at 0.05 vs 0.10s.
+        let mut frames = Vec::new();
+        for f in 0..5 {
+            let mut frame: Vec<nara_scene_data::spatial::Transform> = (0..joint_count)
+                .map(|i| nara_scene_data::spatial::Transform {
+                    translation: if i == 0 { Vec3::ZERO } else { Vec3::Y },
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                })
+                .collect();
+            frame[0].translation = Vec3::new(f as f32 * 3.0, 0.0, 0.0);
+            frame[1].rotation = Quat::from_rotation_z(f as f32 * 0.25);
+            frames.push(frame);
+        }
+        let clip = Arc::new(build_uncompressed_skeletal_clip(&frames, 20, true).unwrap());
+        let mut policy = CrowdLodPolicy {
+            lod1_distance: 10.0,
+            lod2_distance: 20.0,
+            lod1_active_bones: joint_count,
+            lod2_quantized_fps: 10.0,
+            ..Default::default()
+        };
+        let mut eval = SkinnedCrowdEvaluator::new(layout, policy).unwrap();
+        let clip_idx = eval.register_clip(clip).unwrap();
+
+        let (key_10, t_10) = eval.shared_cache_key(clip_idx, 0.10).unwrap();
+        assert_eq!(key_10.quantized_frame, 1);
+        assert!((t_10 - 0.10).abs() < 1e-9);
+
+        let agent_10 = CrowdAgentAnimState {
+            clip_index: clip_idx,
+            time_seconds: 0.10,
+            world_position: Vec3::new(0.0, 0.0, 50.0),
+            min_tier: None,
+            agent_id: Some(1),
+        };
+        let out_10 = eval.evaluate(&[agent_10], &[Vec3::ZERO]).unwrap();
+        assert_eq!(out_10.cache_misses, 1);
+        assert_eq!(out_10.cache_hits, 0);
+        // Frame 2 of 20fps clip (t=0.10s) translates root by +6.0 X.
+        assert!((out_10.matrices[0].w_axis.x - 6.0).abs() < 1e-4);
+
+        // Switch policy to 20fps and sample t=0.05s: quantized_frame is ALSO 1,
+        // but quantized_fps_bits differs so it must NOT hit the stale 10fps pose!
+        policy.lod2_quantized_fps = 20.0;
+        eval.set_policy(policy).unwrap();
+        let (key_20, t_20) = eval.shared_cache_key(clip_idx, 0.05).unwrap();
+        assert_eq!(key_20.quantized_frame, 1);
+        assert!((t_20 - 0.05).abs() < 1e-9);
+        assert_ne!(key_10, key_20);
+
+        let agent_20 = CrowdAgentAnimState {
+            time_seconds: 0.05,
+            ..agent_10
+        };
+        let out_20 = eval.evaluate(&[agent_20], &[Vec3::ZERO]).unwrap();
+        assert_eq!(out_20.cache_misses, 1);
+        assert_eq!(out_20.cache_hits, 0);
+        // Frame 1 of 20fps clip (t=0.05s) translates root by +3.0 X (NOT +6.0!).
+        assert!(
+            (out_20.matrices[0].w_axis.x - 3.0).abs() < 1e-4,
+            "expected t=0.05s root X=3.0, got {}",
+            out_20.matrices[0].w_axis.x
+        );
+    }
+
+    #[test]
+    fn build_uncompressed_skeletal_clip_round_trips_non_unit_non_uniform_and_negative_scales() {
+        use prepose::{format, types::LocalPose};
+
+        let unit_frames = vec![
+            vec![
+                nara_scene_data::spatial::Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)),
+                nara_scene_data::spatial::Transform::from_translation(Vec3::Y),
+            ],
+            vec![
+                nara_scene_data::spatial::Transform::from_translation(Vec3::new(4.0, 5.0, 6.0)),
+                nara_scene_data::spatial::Transform::from_translation(Vec3::Y * 2.0),
+            ],
+        ];
+        let unit_clip = build_uncompressed_skeletal_clip(&unit_frames, 30, false).unwrap();
+        let unit_view = prepose::ClipView::parse(unit_clip.as_bytes()).unwrap();
+        assert_ne!(
+            unit_view.header().optional_flags & format::optional_flags::ALL_STORED_SCALES_UNIT,
+            0
+        );
+        assert_eq!(
+            unit_view.header().required_features & format::required_features::HAS_ANIMATED_SCALE,
+            0
+        );
+
+        let scaled_frames = vec![
+            vec![
+                nara_scene_data::spatial::Transform {
+                    translation: Vec3::new(0.25, -0.5, 1.0),
+                    rotation: Quat::from_rotation_y(0.3).normalize(),
+                    scale: Vec3::splat(2.0),
+                },
+                nara_scene_data::spatial::Transform {
+                    translation: Vec3::Y,
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::new(0.5, 2.5, 1.25),
+                },
+                nara_scene_data::spatial::Transform {
+                    translation: Vec3::Y,
+                    rotation: Quat::from_rotation_x(-0.4).normalize(),
+                    scale: Vec3::new(-1.0, 1.5, 1.0),
+                },
+            ],
+            vec![
+                nara_scene_data::spatial::Transform {
+                    translation: Vec3::new(1.0, 0.0, -2.0),
+                    rotation: Quat::from_rotation_z(0.6).normalize(),
+                    scale: Vec3::new(-2.0, 0.75, 1.5),
+                },
+                nara_scene_data::spatial::Transform {
+                    translation: Vec3::Y * 1.5,
+                    rotation: Quat::from_rotation_y(-0.2).normalize(),
+                    scale: Vec3::ONE,
+                },
+                nara_scene_data::spatial::Transform {
+                    translation: Vec3::Y,
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::new(3.0, -0.5, 2.0),
+                },
+            ],
+        ];
+        let scaled_clip =
+            Arc::new(build_uncompressed_skeletal_clip(&scaled_frames, 10, false).unwrap());
+        let view = prepose::ClipView::parse(scaled_clip.as_bytes()).unwrap();
+        assert_eq!(
+            view.header().optional_flags & format::optional_flags::ALL_STORED_SCALES_UNIT,
+            0,
+            "non-unit scale clip must NOT declare ALL_STORED_SCALES_UNIT"
+        );
+        assert_ne!(
+            view.header().required_features & format::required_features::HAS_ANIMATED_SCALE,
+            0
+        );
+        assert_ne!(
+            view.header().optional_flags & format::optional_flags::HAS_NEGATIVE_SCALE,
+            0
+        );
+        assert_eq!(
+            view.header().optional_flags & format::optional_flags::UNIFORM_SCALE_ONLY,
+            0
+        );
+
+        let binding = ClipBindingRef::Identity { joint_count: 3 };
+        let mut pose = LocalPose::identity(3, true);
+        for (frame_idx, expected_frame) in scaled_frames.iter().enumerate() {
+            let t = frame_idx as f64 / 10.0;
+            let sample_time = scaled_clip.sample_time(t).unwrap();
+            view.sample_pose(sample_time, binding, None, &mut pose.as_mut())
+                .unwrap();
+            let pose_ref = pose.as_ref();
+            for (j, expected) in expected_frame.iter().enumerate() {
+                let sampled = pose_ref.transform(j);
+                assert!(
+                    (sampled.translation - expected.translation).length() < 1e-6,
+                    "frame {frame_idx} joint {j} translation mismatch"
+                );
+                assert!(
+                    (sampled.scale - expected.scale).length() < 1e-6,
+                    "frame {frame_idx} joint {j} scale mismatch: got {:?}, expected {:?}",
+                    sampled.scale,
+                    expected.scale
+                );
+                assert!(
+                    sampled
+                        .rotation
+                        .abs_diff_eq(expected.orientation().normalize(), 1e-5)
+                        || sampled
+                            .rotation
+                            .abs_diff_eq(-expected.orientation().normalize(), 1e-5),
+                    "frame {frame_idx} joint {j} rotation mismatch"
+                );
+            }
+        }
+
+        // Verify negative scale survives full SkinnedCrowdEvaluator FK and reflects determinant.
+        let layout = build_chain_skeleton(3);
+        let mut eval = SkinnedCrowdEvaluator::new(layout, CrowdLodPolicy::default()).unwrap();
+        let clip_idx = eval.register_clip(scaled_clip).unwrap();
+        let out = eval
+            .evaluate(
+                &[CrowdAgentAnimState {
+                    clip_index: clip_idx,
+                    time_seconds: 0.1,
+                    world_position: Vec3::ZERO,
+                    min_tier: Some(CrowdLodTier::Full),
+                    agent_id: Some(1),
+                }],
+                &[Vec3::ZERO],
+            )
+            .unwrap();
+        // Frame 1 joint 0 has scale (-2.0, 0.75, 1.5) -> determinant = -2.25.
+        assert!(
+            (out.matrices[0].determinant() - (-2.25)).abs() < 1e-4,
+            "expected reflected determinant -2.25, got {}",
+            out.matrices[0].determinant()
+        );
+    }
+
+    #[test]
+    fn lod1_stagger_invalidates_on_agent_swap_clip_change_and_policy_change() {
+        let joint_count = 20;
+        let layout = build_chain_skeleton(joint_count);
+
+        let make_clip = |x_offset: f32| {
+            let mut frames = Vec::new();
+            for f in 0..3 {
+                let mut frame: Vec<nara_scene_data::spatial::Transform> = (0..joint_count)
+                    .map(|i| nara_scene_data::spatial::Transform {
+                        translation: if i == 0 { Vec3::ZERO } else { Vec3::Y },
+                        rotation: Quat::IDENTITY,
+                        scale: Vec3::ONE,
+                    })
+                    .collect();
+                frame[0].translation = Vec3::new(x_offset + f as f32, 0.0, 0.0);
+                frames.push(frame);
+            }
+            Arc::new(build_uncompressed_skeletal_clip(&frames, 10, true).unwrap())
+        };
+        let clip_a = make_clip(0.0);
+        let clip_b = make_clip(100.0);
+
+        let mut policy = CrowdLodPolicy {
+            lod1_distance: 10.0,
+            lod2_distance: 80.0,
+            lod1_active_bones: 16,
+            lod1_stagger_divisor: 2,
+            ..Default::default()
+        };
+        let mut eval = SkinnedCrowdEvaluator::new(layout, policy).unwrap();
+        let c_a = eval.register_clip(clip_a).unwrap();
+        let c_b = eval.register_clip(clip_b).unwrap();
+
+        let agent_a = CrowdAgentAnimState {
+            clip_index: c_a,
+            time_seconds: 0.0,
+            world_position: Vec3::new(0.0, 0.0, 30.0),
+            min_tier: None,
+            agent_id: Some(100),
+        };
+        let agent_b = CrowdAgentAnimState {
+            clip_index: c_b,
+            time_seconds: 0.0,
+            world_position: Vec3::new(0.0, 0.0, 30.0),
+            min_tier: None,
+            agent_id: Some(201),
+        };
+
+        // Tick 0: cold evaluation of both LOD1 agents.
+        let out0 = eval.evaluate(&[agent_a, agent_b], &[Vec3::ZERO]).unwrap();
+        assert_eq!(out0.staggered_reused_count, 0);
+        assert!((out0.matrices[0].w_axis.x - 0.0).abs() < 1e-4);
+        assert!((out0.matrices[joint_count].w_axis.x - 100.0).abs() < 1e-4);
+
+        // Tick 1: swap agents keeping total count == 2 -> neither may reuse the other's history!
+        let out1 = eval.evaluate(&[agent_b, agent_a], &[Vec3::ZERO]).unwrap();
+        assert_eq!(
+            out1.staggered_reused_count, 0,
+            "swapped agents must force immediate re-evaluation"
+        );
+        assert!((out1.matrices[0].w_axis.x - 100.0).abs() < 1e-4);
+        assert!((out1.matrices[joint_count].w_axis.x - 0.0).abs() < 1e-4);
+
+        // Tick 2: steady order advances time -> exactly one agent (100 vs 201 parity) staggers.
+        let mut stable = [
+            CrowdAgentAnimState {
+                time_seconds: 0.1,
+                ..agent_b
+            },
+            CrowdAgentAnimState {
+                time_seconds: 0.1,
+                ..agent_a
+            },
+        ];
+        let out2 = eval.evaluate(&stable, &[Vec3::ZERO]).unwrap();
+        assert_eq!(out2.staggered_reused_count, 1);
+
+        // Tick 3: switch clips on both agents -> must force immediate re-evaluation (0 reused).
+        stable[0].clip_index = c_a;
+        stable[1].clip_index = c_b;
+        let out3 = eval.evaluate(&stable, &[Vec3::ZERO]).unwrap();
+        assert_eq!(
+            out3.staggered_reused_count, 0,
+            "changing clip_index must invalidate staggered history immediately"
+        );
+        assert!((out3.matrices[0].w_axis.x - 1.0).abs() < 1e-4);
+        assert!((out3.matrices[joint_count].w_axis.x - 101.0).abs() < 1e-4);
+
+        // Policy active-bone change invalidates staggered history.
+        policy.lod1_active_bones = 12;
+        eval.set_policy(policy).unwrap();
+        let out4 = eval.evaluate(&stable, &[Vec3::ZERO]).unwrap();
+        assert_eq!(out4.staggered_reused_count, 0);
+
+        // Policy scale-inheritance change invalidates staggered history.
+        policy.scale_inheritance = ScaleInheritance::IgnoreParentScale;
+        eval.set_policy(policy).unwrap();
+        let out5 = eval.evaluate(&stable, &[Vec3::ZERO]).unwrap();
+        assert_eq!(out5.staggered_reused_count, 0);
+    }
+
+    #[test]
+    fn non_looping_short_clip_reaches_exact_final_pose_at_duration() {
+        let joint_count = 6;
+        let layout = build_chain_skeleton(joint_count);
+        let rest: Vec<nara_scene_data::spatial::Transform> = (0..joint_count)
+            .map(|i| nara_scene_data::spatial::Transform {
+                translation: if i == 0 { Vec3::ZERO } else { Vec3::Y },
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            })
+            .collect();
+        let mut final_frame = rest.clone();
+        final_frame[0].translation = Vec3::new(7.5, 0.0, 0.0);
+        // 2-frame non-looping 60fps clip: duration = 1/60s (~0.01667s) < 0.5 / 15fps (~0.0333s)!
+        let short_clip =
+            Arc::new(build_uncompressed_skeletal_clip(&[rest, final_frame], 60, false).unwrap());
+        let duration = short_clip.duration_secs_f64();
+        assert!(duration < 0.5 / 15.0);
+
+        let policy = CrowdLodPolicy {
+            lod1_distance: 10.0,
+            lod2_distance: 20.0,
+            lod1_active_bones: joint_count,
+            lod2_quantized_fps: 15.0,
+            ..Default::default()
+        };
+        let mut eval = SkinnedCrowdEvaluator::new(layout, policy).unwrap();
+        let clip_idx = eval.register_clip(short_clip).unwrap();
+
+        let (key_start, t_start) = eval.shared_cache_key(clip_idx, 0.0).unwrap();
+        let (key_end, t_end) = eval.shared_cache_key(clip_idx, duration).unwrap();
+        let (key_past, t_past) = eval.shared_cache_key(clip_idx, duration + 2.0).unwrap();
+        assert_ne!(key_start, key_end);
+        assert_eq!(key_end, key_past);
+        assert_eq!(key_end.quantized_frame, NON_LOOPING_END_FRAME);
+        assert_eq!(t_start, 0.0);
+        assert_eq!(t_end, duration);
+        assert_eq!(t_past, duration);
+
+        let out = eval
+            .evaluate(
+                &[
+                    CrowdAgentAnimState {
+                        clip_index: clip_idx,
+                        time_seconds: 0.0,
+                        world_position: Vec3::new(0.0, 0.0, 50.0),
+                        min_tier: None,
+                        agent_id: Some(0),
+                    },
+                    CrowdAgentAnimState {
+                        clip_index: clip_idx,
+                        time_seconds: duration,
+                        world_position: Vec3::new(0.0, 0.0, 50.0),
+                        min_tier: None,
+                        agent_id: Some(1),
+                    },
+                    CrowdAgentAnimState {
+                        clip_index: clip_idx,
+                        time_seconds: duration + 5.0,
+                        world_position: Vec3::new(0.0, 0.0, 50.0),
+                        min_tier: None,
+                        agent_id: Some(2),
+                    },
+                ],
+                &[Vec3::ZERO],
+            )
+            .unwrap();
+        assert_eq!(out.shared_palette_count, 2);
+        let s0 = out.instance_palette_slots[0] as usize;
+        let s1 = out.instance_palette_slots[1] as usize;
+        let s2 = out.instance_palette_slots[2] as usize;
+        assert_ne!(s0, s1);
+        assert_eq!(s1, s2);
+        assert!((out.matrices[s0 * joint_count].w_axis.x - 0.0).abs() < 1e-4);
+        assert!((out.matrices[s1 * joint_count].w_axis.x - 7.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn shared_cache_strictly_enforces_max_entries_including_zero() {
+        let joint_count = 12;
+        let layout = build_chain_skeleton(joint_count);
+        let clip = build_test_pclip(&rest_chain_frames(joint_count), 10, true);
+
+        // Case 1: max_shared_cache_entries == 0 retains ZERO cross-frame entries while still
+        // deduplicating within the current frame.
+        let mut policy = CrowdLodPolicy {
+            lod1_distance: 10.0,
+            lod2_distance: 20.0,
+            lod2_quantized_fps: 10.0,
+            max_shared_cache_entries: 0,
+            ..Default::default()
+        };
+        let mut eval = SkinnedCrowdEvaluator::new(layout.clone(), policy).unwrap();
+        let clip_idx = eval.register_clip(clip.clone()).unwrap();
+        let agents: Vec<CrowdAgentAnimState> = (0..6)
+            .map(|i| CrowdAgentAnimState {
+                clip_index: clip_idx,
+                time_seconds: (i % 3) as f64 * 0.1,
+                world_position: Vec3::new(0.0, 0.0, 50.0),
+                min_tier: None,
+                agent_id: Some(i as u64),
+            })
+            .collect();
+        let out0 = eval.evaluate(&agents, &[Vec3::ZERO]).unwrap();
+        assert_eq!(out0.shared_palette_count, 3);
+        assert_eq!(out0.cache_misses, 3);
+        assert_eq!(out0.cache_hits, 3);
+        assert_eq!(eval.shared_cache_len(), 0);
+
+        let out1 = eval.evaluate(&agents, &[Vec3::ZERO]).unwrap();
+        assert_eq!(out1.cache_misses, 3);
+        assert_eq!(eval.shared_cache_len(), 0);
+
+        // Case 2: max_shared_cache_entries == 2 with 3 unique LOD2 frames in one tick returns
+        // all 3 palettes for the frame, then evicts down to 2 cross-frame!
+        policy.max_shared_cache_entries = 2;
+        eval.set_policy(policy).unwrap();
+        let out2 = eval.evaluate(&agents, &[Vec3::ZERO]).unwrap();
+        assert_eq!(out2.shared_palette_count, 3);
+        assert_eq!(out2.matrices.len(), 3 * joint_count);
+        assert_eq!(eval.shared_cache_len(), 2);
+
+        // Lowering max_shared_cache_entries via set_policy evicts immediately.
+        policy.max_shared_cache_entries = 1;
+        eval.set_policy(policy).unwrap();
+        assert_eq!(eval.shared_cache_len(), 1);
+    }
+
+    #[test]
+    fn evaluator_enforces_max_256_skin_joints() {
+        let layout_256 = build_chain_skeleton(256);
+        let eval_256 = SkinnedCrowdEvaluator::new(layout_256, CrowdLodPolicy::default());
+        assert!(eval_256.is_ok(), "256 joints must be accepted");
+
+        let layout_257 = build_chain_skeleton(257);
+        let err_257 = SkinnedCrowdEvaluator::new(layout_257, CrowdLodPolicy::default());
+        assert!(
+            matches!(err_257, Err(CrowdEvalError::InvalidPaletteLength)),
+            "257 joints must be rejected with InvalidPaletteLength"
+        );
+    }
+
+    #[test]
+    fn failed_evaluate_leaves_tick_and_stagger_history_unchanged() {
+        let joint_count = 16;
+        let layout = build_chain_skeleton(joint_count);
+        let clip = build_test_pclip(&rest_chain_frames(joint_count), 10, true);
+        let policy = CrowdLodPolicy {
+            lod1_distance: 10.0,
+            lod2_distance: 80.0,
+            lod1_stagger_divisor: 2,
+            ..Default::default()
+        };
+        let mut eval_err = SkinnedCrowdEvaluator::new(layout.clone(), policy).unwrap();
+        let mut eval_ref = SkinnedCrowdEvaluator::new(layout, policy).unwrap();
+        let c_err = eval_err.register_clip(clip.clone()).unwrap();
+        let c_ref = eval_ref.register_clip(clip).unwrap();
+        assert_eq!(c_err, c_ref);
+
+        let tick0 = [
+            CrowdAgentAnimState {
+                clip_index: c_err,
+                time_seconds: 0.0,
+                world_position: Vec3::new(0.0, 0.0, 30.0),
+                min_tier: None,
+                agent_id: Some(0),
+            },
+            CrowdAgentAnimState {
+                clip_index: c_err,
+                time_seconds: 0.0,
+                world_position: Vec3::new(0.0, 0.0, 35.0),
+                min_tier: None,
+                agent_id: Some(1),
+            },
+        ];
+        let _ = eval_err.evaluate(&tick0, &[Vec3::ZERO]).unwrap();
+        let _ = eval_ref.evaluate(&tick0, &[Vec3::ZERO]).unwrap();
+
+        // Failed call 1 (same length, out-of-range clip on agent 1).
+        let mut bad_same_len = tick0;
+        bad_same_len[1].clip_index = 99;
+        assert!(matches!(
+            eval_err.evaluate(&bad_same_len, &[Vec3::ZERO]),
+            Err(CrowdEvalError::ClipIndexOutOfRange {
+                agent: 1,
+                clip_index: 99,
+                clip_count: 1
+            })
+        ));
+
+        // Failed call 2 (different length, out-of-range clip on agent 3 -> must NOT wipe prev history!).
+        let bad_diff_len = [
+            tick0[0],
+            tick0[1],
+            tick0[0],
+            CrowdAgentAnimState {
+                clip_index: 42,
+                ..tick0[1]
+            },
+        ];
+        assert!(matches!(
+            eval_err.evaluate(&bad_diff_len, &[Vec3::ZERO]),
+            Err(CrowdEvalError::ClipIndexOutOfRange {
+                agent: 3,
+                clip_index: 42,
+                clip_count: 1
+            })
+        ));
+
+        // Corrected retry on tick 1 must match clean reference evaluator bit-for-bit!
+        let tick1 = [
+            CrowdAgentAnimState {
+                time_seconds: 0.1,
+                ..tick0[0]
+            },
+            CrowdAgentAnimState {
+                time_seconds: 0.1,
+                ..tick0[1]
+            },
+        ];
+        let out_err = eval_err.evaluate(&tick1, &[Vec3::ZERO]).unwrap();
+        let out_ref = eval_ref.evaluate(&tick1, &[Vec3::ZERO]).unwrap();
+        assert_eq!(out_err.staggered_reused_count, 1);
+        assert_eq!(out_err, out_ref);
     }
 }

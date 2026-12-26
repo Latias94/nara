@@ -78,3 +78,74 @@ fn cascade_depth_span_changes_without_widening_its_texels() {
         assert!((projected_depth - fit.inverse_depth_span).abs() < 1e-6);
     }
 }
+
+#[test]
+fn static_cascade_extreme_low_res_and_large_snap_keeps_all_corners_inside_uv_and_depth() {
+    let resolution = 32u32;
+    let snap_texels = 64u32;
+    let margin = projection_margin(0.6, 3.0, resolution);
+    let light_from_world = look_to_mat4(
+        Vec3::ZERO,
+        Vec3::new(0.45, -0.78, -0.43).normalize(),
+        Vec3::Y,
+    );
+    for guard_band in [0.0f32, 0.15, 0.5] {
+        for offset in [
+            Vec3::ZERO,
+            Vec3::new(0.49, -0.49, 0.13),
+            Vec3::new(-1.37, 2.83, -0.91),
+            Vec3::new(13.25, -7.75, 4.5),
+        ] {
+            let corners = [
+                [-2.0, -2.0, -4.0],
+                [-2.0, 2.0, -4.0],
+                [2.0, -2.0, -4.0],
+                [2.0, 2.0, -4.0],
+                [-2.0, -2.0, 0.0],
+                [-2.0, 2.0, 0.0],
+                [2.0, -2.0, 0.0],
+                [2.0, 2.0, 0.0],
+            ]
+            .map(|c| Vec3::from_array(c) + offset);
+            let center: Vec3 = corners.iter().map(|&c| c * 0.125).sum();
+            let raw_radius = corners
+                .iter()
+                .map(|c| c.distance(center))
+                .fold(0.0, f32::max);
+            let base_radius =
+                ((raw_radius * 16.0).ceil() / 16.0) / (1.0 - 2.0 * margin / resolution as f32);
+
+            let frozen = fit_static_cascade(
+                corners,
+                light_from_world,
+                &[],
+                resolution,
+                margin,
+                [123.45, -67.89, 12.34],
+                guard_band,
+                snap_texels,
+                Vec3::ZERO,
+                [0; 3],
+            )
+            .expect("fit_static_cascade must succeed at resolution=32, snap=64");
+
+            for (idx, &corner) in corners.iter().enumerate() {
+                let ndc = frozen.projection.relative.transform_point3(corner);
+                let uv = Vec2::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                assert!(
+                    uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0,
+                    "guard={guard_band} offset={offset:?} corner {idx} escaped UV [0,1]: uv={uv:?} ndc={ndc:?}"
+                );
+                assert!(
+                    ndc.z >= 0.0 && ndc.z <= 1.0,
+                    "guard={guard_band} offset={offset:?} corner {idx} escaped depth [0,1]: ndc.z={}",
+                    ndc.z
+                );
+            }
+            assert!(
+                frozen.contains(corners, Vec3::ZERO, &[], base_radius, [0; 3]),
+                "newly fitted static cascade must immediately contain its own receiver frustum (guard={guard_band}, offset={offset:?})"
+            );
+        }
+    }
+}

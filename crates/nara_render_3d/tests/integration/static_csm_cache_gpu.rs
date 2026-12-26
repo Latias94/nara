@@ -7,10 +7,11 @@ use nara_asset::model::{Material3dAsset, Material3dDescriptor};
 use nara_core::{Aabb3d, Affine3A, Color, Mat4, Quat, Vec3, camera::rh::view::look_at_mat4};
 use nara_ecs::{Schedule, World};
 use nara_render_3d::{
-    Camera, CameraProjection, CascadeRedraw, DirectionalLight, Gpu3dPass, GpuDrivenConfig,
-    GpuDrivenMode, Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster,
-    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView, ShadowConfig3d,
-    ShadowMobility3d, ShadowStability, StandardMaterial, geometry,
+    Camera, CameraOcclusionFade3d, CameraProjection, CascadeRedraw, DirectionalLight, Gpu3dPass,
+    GpuDrivenConfig, GpuDrivenMode, Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
+    NotShadowCaster, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
+    ShadowConfig3d, ShadowMobility3d, ShadowStability, StandardMaterial, ViewOcclusionFades3d,
+    geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameSourceGeneration,
@@ -661,5 +662,320 @@ fn static_csm_guard_band_camera_walk_reuses_all_three_cascades_and_matches_full_
         write_rgba8_png(&path, out_w as u32, h as u32, bytemuck::cast_slice(&strip)).unwrap();
     }
 
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn static_csm_parallel_static_mesh_threshold_invalidates_frozen_page() {
+    let gpu = request_gpu();
+    let backend = gpu.adapter().get_info().backend;
+
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: 256,
+        shadow_distance: 48.0,
+        static_cascade_cache: true,
+        static_cascade_guard_band: 0.20,
+        static_cascade_snap_texels: 4,
+        ..Default::default()
+    });
+    world.spawn((
+        DirectionalLight {
+            shadows_enabled: true,
+            intensity: 3.5,
+            ..Default::default()
+        },
+        Transform {
+            rotation: Quat::from_rotation_y(0.45) * Quat::from_rotation_x(-0.75),
+            ..Default::default()
+        },
+    ));
+
+    let floor_mat = Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgb(0.85, 0.85, 0.85),
+            roughness: 0.9,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(40.0, 0.2, 40.0)).unwrap()),
+        StandardMaterial::from_asset(floor_mat),
+        Transform::from_translation(Vec3::new(0.0, -0.1, -10.0)),
+    ));
+
+    // Spawn 280 (>= 256 RIGID_EXTRACT_PAR_THRESHOLD) identical-archetype static rigid meshes so
+    // `static_meshes.rs` executes its parallel precompute + commit path.
+    let cube_mesh = geometry::cuboid(Vec3::new(0.6, 2.2, 0.6)).unwrap();
+    let mut rigid_casters = Vec::with_capacity(280);
+    for i in 0..280usize {
+        let pos = if i == 0 {
+            Vec3::new(-2.0, 1.1, -10.0)
+        } else {
+            // Place remaining casters off to the side/back so hero caster 0 shadow is clearly visible.
+            Vec3::new(
+                20.0 + (i % 16) as f32 * 1.5,
+                0.5,
+                -25.0 - (i / 16) as f32 * 1.5,
+            )
+        };
+        rigid_casters.push(
+            world
+                .spawn((
+                    Mesh3d::from_mesh(Arc::clone(&cube_mesh)),
+                    Transform::from_translation(pos),
+                ))
+                .id(),
+        );
+    }
+
+    let proj = CameraProjection::Perspective {
+        fov_y: 0.85,
+        near: 0.25,
+        far: Some(80.0),
+    };
+    let cam_world = look_at_world(Vec3::new(0.0, 9.0, 3.0), Vec3::new(0.0, 0.0, -10.0));
+    let extent = Extent2d::new(192, 192).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let cam_entity = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        cam_entity,
+        nara_render_core::RenderLayerMask::DEFAULT,
+        RenderTarget::Image(image.image()),
+        viewport,
+        proj.view_mapping(cam_world, viewport).unwrap(),
+        0,
+        Some(Color::rgb(0.1, 0.15, 0.22)),
+    );
+
+    register_spatial(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial);
+
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewPipelineId::RENDER_3D, Gpu3dPass::default())
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut frame = 0u64;
+    let mut render = |world: &mut World| {
+        spatial.run(world);
+        frame += 1;
+        let packet = make_frame(image, view, generation, frame, proj, cam_world);
+        let input = RenderInput::capture(world, packet);
+        let (output, _) = renderer.render_to_image(world, &input).unwrap();
+        let pixels = read_image(&gpu, &output);
+        let stats = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .cascade_stats(view.id)
+            .unwrap();
+        (pixels, stats)
+    };
+
+    // Frame 1: Cold build; Frame 2: Warm static reuse.
+    let (px1, s1) = render(&mut world);
+    assert_eq!(s1.static_reasons, [Some(CascadeRedraw::Cold); 3]);
+    let (px2, s2) = render(&mut world);
+    assert_eq!(s2.static_reused_cascades, [1, 1, 1]);
+    assert_eq!(px1, px2);
+
+    // Frame 3: Move caster 0 (part of the >=256 parallel rigid table) inside the frozen projection!
+    world
+        .get_mut::<Transform>(rigid_casters[0])
+        .unwrap()
+        .translation
+        .x = 2.5;
+    let (px3, s3) = render(&mut world);
+    eprintln!(
+        "[{backend:?}] parallel static threshold move: static_reasons={:?}",
+        s3.static_reasons
+    );
+    assert_eq!(
+        s3.static_reasons,
+        [Some(CascadeRedraw::Casters); 3],
+        "moving a static caster in >=256 rigid table MUST invalidate static CSM pages"
+    );
+    assert_ne!(px3, px2, "moved caster shadow must visibly move on floor");
+
+    // Frame 4: Steady reuse resumes cleanly.
+    let (px4, s4) = render(&mut world);
+    assert_eq!(s4.static_reused_cascades, [1, 1, 1]);
+    assert_eq!(px4, px3);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn static_csm_camera_occlusion_fade_invalidates_enter_sustained_and_exit() {
+    let gpu = request_gpu();
+    let backend = gpu.adapter().get_info().backend;
+
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: 256,
+        shadow_distance: 48.0,
+        static_cascade_cache: true,
+        static_cascade_guard_band: 0.20,
+        static_cascade_snap_texels: 4,
+        ..Default::default()
+    });
+    world.spawn((
+        DirectionalLight {
+            shadows_enabled: true,
+            intensity: 3.5,
+            ..Default::default()
+        },
+        Transform {
+            rotation: Quat::from_rotation_y(0.42) * Quat::from_rotation_x(-0.78),
+            ..Default::default()
+        },
+    ));
+
+    let floor_mat = Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgb(0.85, 0.85, 0.85),
+            roughness: 0.9,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let pillar_mat = Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgb(0.35, 0.55, 0.78),
+            roughness: 0.6,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(36.0, 0.2, 36.0)).unwrap()),
+        StandardMaterial::from_asset(floor_mat),
+        Transform::from_translation(Vec3::new(0.0, -0.1, -10.0)),
+    ));
+    let pillar = world
+        .spawn((
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::new(2.0, 3.2, 2.0)).unwrap()),
+            StandardMaterial::from_asset(pillar_mat),
+            Transform::from_translation(Vec3::new(-1.5, 1.6, -10.0)),
+        ))
+        .id();
+
+    let proj = CameraProjection::Perspective {
+        fov_y: 0.85,
+        near: 0.25,
+        far: Some(80.0),
+    };
+    let cam_world = look_at_world(Vec3::new(0.0, 9.5, 4.0), Vec3::new(0.0, 0.0, -10.0));
+    let extent = Extent2d::new(192, 192).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let cam_entity = world
+        .spawn((
+            Camera::pbr_3d(),
+            HdrSettings::linear(),
+            CameraOcclusionFade3d::default().with_affect_shadows(true),
+        ))
+        .id();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        cam_entity,
+        nara_render_core::RenderLayerMask::DEFAULT,
+        RenderTarget::Image(image.image()),
+        viewport,
+        proj.view_mapping(cam_world, viewport).unwrap(),
+        0,
+        Some(Color::rgb(0.1, 0.15, 0.22)),
+    );
+
+    register_spatial(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial);
+
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewPipelineId::RENDER_3D, Gpu3dPass::default())
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut frame = 0u64;
+    let mut render = |world: &mut World| {
+        spatial.run(world);
+        frame += 1;
+        let packet = make_frame(image, view, generation, frame, proj, cam_world);
+        let input = RenderInput::capture(world, packet);
+        let (output, _) = renderer.render_to_image(world, &input).unwrap();
+        let pixels = read_image(&gpu, &output);
+        let stats = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .cascade_stats(view.id)
+            .unwrap();
+        eprintln!(
+            "[{backend:?}] occlusion-fade frame {frame}: static_reasons={:?} static_reused={:?} dyn_overlay={:?}",
+            stats.static_reasons, stats.static_reused_cascades, stats.dynamic_overlay_cascades
+        );
+        (pixels, stats)
+    };
+
+    // Frame 1 (Cold) + Frame 2 (Warm reuse): solid baseline shadow on static page.
+    let (baseline_solid, s1) = render(&mut world);
+    assert_eq!(s1.static_reasons, [Some(CascadeRedraw::Cold); 3]);
+    let (px2, s2) = render(&mut world);
+    assert_eq!(s2.static_reused_cascades, [1, 1, 1]);
+    assert_eq!(px2, baseline_solid);
+
+    // Frame 3 (Enter fade): pillar fades to near-invisible opacity=0.05 with affect_shadows=true.
+    // Static pages MUST invalidate (Casters) so the old solid shadow is removed from static_depth!
+    let mut fades = ViewOcclusionFades3d::default();
+    fades.set_camera_fade(cam_entity, pillar, 0.05);
+    world.insert_resource(fades);
+    let (px_enter, s3) = render(&mut world);
+    assert_eq!(s3.static_reasons, [Some(CascadeRedraw::Casters); 3]);
+    assert_eq!(s3.dynamic_overlay_cascades, [1, 1, 1]);
+    // Floor shadow area must visibly brighten once the solid shadow leaves static_depth.
+    let brightened_enter = px_enter
+        .iter()
+        .zip(&baseline_solid)
+        .filter(|(faded, solid)| faded[0].saturating_sub(solid[0]) > 20)
+        .count();
+    assert!(
+        brightened_enter > 50,
+        "faded static caster shadow must not remain baked into static_depth (brightened={brightened_enter})"
+    );
+
+    // Frame 4 (Sustained fade): stays invalidated while shadow-affecting fade is active.
+    world
+        .resource_mut::<ViewOcclusionFades3d>()
+        .set_camera_fade(cam_entity, pillar, 0.25);
+    let (_, s4) = render(&mut world);
+    assert_eq!(s4.static_reasons, [Some(CascadeRedraw::Casters); 3]);
+    assert_eq!(s4.dynamic_overlay_cascades, [1, 1, 1]);
+
+    // Frame 5 (Exit fade): clearing fades MUST invalidate static pages (Casters) to restore
+    // the pillar into static_depth and match `baseline_solid` pixel-for-pixel!
+    world.resource_mut::<ViewOcclusionFades3d>().clear();
+    let (px_exit, s5) = render(&mut world);
+    assert_eq!(s5.static_reasons, [Some(CascadeRedraw::Casters); 3]);
+    assert_eq!(s5.dynamic_overlay_cascades, [0, 0, 0]);
+    assert_eq!(
+        px_exit, baseline_solid,
+        "exiting occlusion fade must rebuild static_depth and match baseline_solid pixel-for-pixel"
+    );
+
+    // Frame 6 (Steady reuse after exit): all 3 cascades reuse static & final pages untouched!
+    let (px_reuse, s6) = render(&mut world);
+    assert_eq!(s6.static_reused_cascades, [1, 1, 1]);
+    assert_eq!(s6.reused_cascades, [1, 1, 1]);
+    assert_eq!(px_reuse, baseline_solid);
     renderer.check_errors().unwrap();
 }
