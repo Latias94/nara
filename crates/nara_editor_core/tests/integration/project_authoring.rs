@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, error::Error as _, fs, io::ErrorKind, path::Path};
 
-use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, ProjectWorkspaceLayout, vfs::VfsPath};
 use nara_editor_core::{
     AssetKind, DocumentWorkspace, EditorCommand, EditorDocument, EditorError, EditorProject,
     EditorRegistry, EditorSession, ProjectError, SelectionMode,
@@ -156,23 +156,29 @@ fn mixed_case_authoring_suffixes_open_and_save_with_the_correct_wrappers() {
     }
 }
 
+fn write_editor_state(root: &Path, contents: impl AsRef<[u8]>) -> std::path::PathBuf {
+    let path = ProjectWorkspaceLayout::new(root).editor_state();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, contents).unwrap();
+    path
+}
+
 #[test]
 fn entry_scene_rewrites_preserve_raw_plugin_settings() {
     let directory = project();
-    let path = directory.path().join(".nara.ron");
     let scene = VfsPath::new("available.scene.ron").unwrap();
     document(1)
         .write(directory.path().join("assets").join(scene.as_str()))
         .unwrap();
     let tool = "Tool(\n    // Keep authored syntax.\n    mode: Experimental(Some(0xFE)),\n    presets: {\"a\": Vec3(1.0, 2.0, 3.0)},\n)";
-    fs::write(
-        &path,
+    write_editor_state(
+        directory.path(),
         format!("(plugins: {{\"vendor.tool\": {tool}, \"vendor.other\": ()}})"),
-    )
-    .unwrap();
+    );
     let mut project = EditorProject::open(directory.path()).unwrap();
     assert_eq!(project.plugin_settings_ron("vendor.tool"), Some(tool));
     project.set_entry_scene(Some(scene.clone())).unwrap();
+    assert!(!directory.path().join(".nara.ron").exists());
     let mut reopened = EditorProject::open(directory.path()).unwrap();
     assert_eq!(reopened.entry_scene(), Some(&scene));
     assert_eq!(reopened.plugin_settings_ron("vendor.tool"), Some(tool));
@@ -197,6 +203,23 @@ fn entry_scene_rewrites_preserve_raw_plugin_settings() {
 }
 
 #[test]
+fn legacy_root_nara_ron_is_ignored_without_fallback() {
+    let directory = project();
+    let scene = VfsPath::new("available.scene.ron").unwrap();
+    document(1)
+        .write(directory.path().join("assets").join(scene.as_str()))
+        .unwrap();
+    fs::write(
+        directory.path().join(".nara.ron"),
+        r#"(scene: Some("available.scene.ron"), plugins: {"vendor.legacy": ()})"#,
+    )
+    .unwrap();
+    let project = EditorProject::open(directory.path()).unwrap();
+    assert_eq!(project.entry_scene(), None);
+    assert_eq!(project.plugin_settings_ron("vendor.legacy"), None);
+}
+
+#[test]
 fn editor_settings_reject_unknown_fields_and_invalid_plugin_keys() {
     let directory = project();
     for invalid in [
@@ -205,7 +228,7 @@ fn editor_settings_reject_unknown_fields_and_invalid_plugin_keys() {
         r#"(plugins: {"vendor tool": ()})"#,
         r#"(plugins: {"vendor\n.tool": ()})"#,
     ] {
-        fs::write(directory.path().join(".nara.ron"), invalid).unwrap();
+        write_editor_state(directory.path(), invalid);
         assert!(matches!(
             EditorProject::open(directory.path()),
             Err(ProjectError::Settings(_))
@@ -216,9 +239,8 @@ fn editor_settings_reject_unknown_fields_and_invalid_plugin_keys() {
 #[test]
 fn oversized_ron_recursion_does_not_replace_editor_settings() {
     let directory = project();
-    let path = directory.path().join(".nara.ron");
     let original = r#"(plugins: {"vendor.tool": (limit: 12)})"#;
-    fs::write(&path, original).unwrap();
+    let path = write_editor_state(directory.path(), original);
     let mut project = EditorProject::open(directory.path()).unwrap();
     let nested = format!("{}0{}", "[".repeat(64), "]".repeat(64));
     assert!(ron::value::RawValue::from_ron(&nested).is_ok());
@@ -244,11 +266,10 @@ fn oversized_ron_recursion_does_not_replace_editor_settings() {
 #[test]
 fn duplicate_editor_plugin_ids_are_rejected_by_name() {
     let directory = project();
-    fs::write(
-        directory.path().join(".nara.ron"),
+    write_editor_state(
+        directory.path(),
         r#"(plugins: {"vendor.tool": (), "vendor.tool": (enabled: true)})"#,
-    )
-    .unwrap();
+    );
 
     let Err(error @ ProjectError::Settings(_)) = EditorProject::open(directory.path()) else {
         panic!("duplicate plugin IDs should fail to load");
@@ -273,17 +294,15 @@ fn implicit_some_survives_entry_scene_and_plugin_setting_rewrites() {
     }
 
     let directory = project();
-    let path = directory.path().join(".nara.ron");
     let scene = VfsPath::new("available.scene.ron").unwrap();
     document(1)
         .write(directory.path().join("assets").join(scene.as_str()))
         .unwrap();
     let tool = "(limit: 12)";
-    fs::write(
-        &path,
+    let path = write_editor_state(
+        directory.path(),
         format!("#![enable(implicit_some)]\n(plugins: {{\"vendor.tool\": {tool}}})"),
-    )
-    .unwrap();
+    );
     let read_plugins = || {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("#![enable(implicit_some)]"));
@@ -326,11 +345,10 @@ fn a_configured_entry_id_must_resolve_to_a_scene() {
     for asset in ["piece.PREFAB.RON", "image.png", "marks.scene.ron"] {
         let path = VfsPath::new(asset).unwrap();
         let id = project.asset_reference(&path).unwrap().id;
-        fs::write(
-            directory.path().join(".nara.ron"),
+        write_editor_state(
+            directory.path(),
             format!("(scene: Some(\"available.scene.ron\"), scene_id: Some(\"{id}\"))"),
-        )
-        .unwrap();
+        );
         assert!(matches!(
             EditorProject::open(directory.path()),
             Err(ProjectError::InvalidEntryScene(invalid)) if invalid == id
@@ -1148,7 +1166,7 @@ fn prefab_publish_refuses_a_pending_project_transaction() {
     source.write(&path).unwrap();
     sidecar(&path, id, "nara.prefab");
     let project = EditorProject::open(directory.path()).unwrap();
-    let journal = directory.path().join(".nara/save-journal");
+    let journal = ProjectWorkspaceLayout::new(directory.path()).save_journal_dir();
     fs::create_dir_all(&journal).unwrap();
     let manifest = journal.join("pending.ron");
     fs::write(&manifest, "pending transaction").unwrap();

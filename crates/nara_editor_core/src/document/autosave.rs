@@ -4,6 +4,7 @@ use std::{
 };
 
 use nara_core::{
+    ProjectWorkspaceLayout,
     fs::SafeDir,
     vfs::{read_bounded, to_slash_path},
 };
@@ -82,8 +83,7 @@ impl AutosaveSnapshot {
             return Err(invalid("autosave header too large").into());
         }
         let dir = SafeDir::open_root(&self.root)?
-            .ensure_durable_dir(".nara")?
-            .ensure_durable_dir("autosave")?;
+            .ensure_durable_nested_dir(ProjectWorkspaceLayout::AUTOSAVE_COMPONENTS)?;
         let mut stage = dir.stage_file(false)?;
         writeln!(stage.file(), "{HEADER}{header}")?;
         stage.file().write_all(body.as_bytes())?;
@@ -173,9 +173,7 @@ fn filename(relative: &VfsPath) -> String {
 }
 
 fn directory(root: &Path) -> io::Result<SafeDir> {
-    SafeDir::open_root(root)?
-        .open_dir(".nara")?
-        .open_dir("autosave")
+    SafeDir::open_root(root)?.open_nested_dir(ProjectWorkspaceLayout::AUTOSAVE_COMPONENTS)
 }
 
 fn read(root: &Path, relative: &VfsPath) -> io::Result<(AutosaveRecovery, String)> {
@@ -424,7 +422,9 @@ mod tests {
         add(&mut session);
         assert!(session.write_autosave().unwrap());
         assert_eq!(
-            fs::read_dir(root.join(".nara/autosave")).unwrap().count(),
+            fs::read_dir(ProjectWorkspaceLayout::new(root).autosave_dir())
+                .unwrap()
+                .count(),
             1
         );
         let metadata = detect_autosave_recovery(root, SCENE).unwrap();
@@ -488,8 +488,8 @@ mod tests {
         add(&mut session);
         session.write_autosave().unwrap();
         drop(session);
-        let file = root
-            .join(".nara/autosave")
+        let file = ProjectWorkspaceLayout::new(root)
+            .autosave_dir()
             .join(filename(&VfsPath::new(SCENE).unwrap()));
         let mut bytes = fs::read(&file).unwrap();
         bytes.push(b' ');

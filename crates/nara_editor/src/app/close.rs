@@ -336,7 +336,9 @@ mod tests {
                 .contains("night-relay.scene.ron")
         );
         drop(ws);
-        std::fs::write(copy.path().join(".nara.ron"), "()").unwrap();
+        let editor_state = nara_core::ProjectWorkspaceLayout::new(copy.path()).editor_state();
+        std::fs::create_dir_all(editor_state.parent().unwrap()).unwrap();
+        std::fs::write(editor_state, "()").unwrap();
         let mut ws = Workspace::open(copy.path(), ProjectTrust::Untrusted, None).unwrap();
         assert!(ws.open_asset(&VfsPath::new("sector-2.scene.ron").unwrap()));
         let untitled = ws.tabs[0].id;

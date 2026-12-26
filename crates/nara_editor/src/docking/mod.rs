@@ -125,7 +125,7 @@ pub(crate) fn header_visual(action: HeaderActionId) -> DockHeaderActionVisual {
 }
 
 pub fn layout_path(project_dir: &Path) -> PathBuf {
-    project_dir.join(".nara").join("editor-layout.json")
+    nara_core::ProjectWorkspaceLayout::new(project_dir).editor_layout()
 }
 
 pub fn load_layout_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -239,7 +239,7 @@ pub(crate) fn workspace_policy() -> DockPolicy {
     }
 }
 
-/// Installs either a restored `.nara/editor-layout.json` workspace or the default 3-column DCC layout.
+/// Installs either a restored `.nara/local/editor-layout.json` workspace or the default 3-column DCC layout.
 pub fn install_workspace(
     host: &mut HostSession,
     saved_layout: Option<&[u8]>,
@@ -583,8 +583,13 @@ mod tests {
     fn layout_file_round_trips_atomically_inside_project_dir() {
         let dir = tempfile::tempdir().unwrap();
         let path = layout_path(dir.path());
+        assert_eq!(
+            path,
+            nara_core::ProjectWorkspaceLayout::new(dir.path()).editor_layout()
+        );
         assert!(load_layout_bytes(&path).unwrap().is_none());
         save_layout_bytes(&path, br#"{"version":1}"#).unwrap();
+        assert!(path.is_file());
         assert_eq!(
             load_layout_bytes(&path).unwrap().as_deref(),
             Some(b"{\"version\":1}".as_slice())

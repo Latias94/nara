@@ -40,7 +40,7 @@ fn untrusted_tool_inspection_updates_the_console_without_starting_a_worker() {
         let project = copy_vault_project();
         let root = project.path();
         let cache = root.join(TOOL_DESCRIPTOR_CACHE_PATH);
-        fs::create_dir(root.join(".nara")).unwrap();
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
         let valid = r#"{"protocol_major":1,"project_identity":"Relay Vault",
             "manifest":{"target":"desktop","purpose":"runtime","host":"desktop",
             "source":"vault","schema_providers":[],"products":[],
@@ -162,7 +162,9 @@ fn save_shortcut_and_project_switch_handle_clean_and_dirty_untitled_tabs() {
         let (other, destination) = fixture();
         let directory = destination.project.directory().to_owned();
         drop((ws, destination));
-        std::fs::write(source.path().join(".nara.ron"), "()").unwrap();
+        let editor_state = nara_core::ProjectWorkspaceLayout::new(source.path()).editor_state();
+        std::fs::create_dir_all(editor_state.parent().unwrap()).unwrap();
+        std::fs::write(editor_state, "()").unwrap();
         let mut editor = Workbench::new(source.path());
         let untitled = editor.workspace().active_tab().id;
         assert!(!editor.workspace().has_dirty_documents());

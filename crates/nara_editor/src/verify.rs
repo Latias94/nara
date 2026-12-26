@@ -487,7 +487,8 @@ impl VerifyDriver {
                         return true;
                     }
                     println!(
-                        "Inspector floated and .nara/editor-layout.json round-tripped cleanly"
+                        "Inspector floated and {} round-tripped cleanly",
+                        nara_core::ProjectWorkspaceLayout::EDITOR_LAYOUT_REL
                     );
                     commands.push(HostCommand::DockPane(INSPECTOR));
                     commands.push(HostCommand::Redraw(SCENE));
@@ -968,9 +969,7 @@ fn recent_console(workspace: &Workspace) -> String {
 pub fn copy_relay_project(root: &std::path::Path) -> Result<TempDir> {
     let scratch = tempfile::tempdir()?;
     std::fs::create_dir(scratch.path().join("assets"))?;
-    for name in ["nara.toml", ".nara.ron"] {
-        std::fs::copy(root.join(name), scratch.path().join(name))?;
-    }
+    std::fs::copy(root.join("nara.toml"), scratch.path().join("nara.toml"))?;
     for entry in std::fs::read_dir(root.join("assets"))? {
         let entry = entry?;
         if entry.file_type()?.is_file() {
