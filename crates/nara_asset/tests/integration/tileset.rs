@@ -2,10 +2,11 @@ use nara_asset::{
     image::{AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor},
     tilemap::{
         MAX_TILE_RULE_CANDIDATES, MAX_TILE_TERRAIN_NAME_BYTES, MAX_TILESET_RULES,
-        MAX_TILESET_TERRAINS, MAX_TILESET_TILES, TileAtlasLayout, TileAutotileRule, TileDefinition,
-        TileIndex, TileNeighborMatch, TileRuleCandidate, TileRuleNeighbors, TileSetAsset,
-        TileSetAssetError, TileTerrain, TileTerrainId, cardinal_autotile_mask,
-        resolve_cardinal_block_cell, resolve_cardinal_block_grid,
+        MAX_TILESET_TERRAINS, MAX_TILESET_TILES, TileAnimationFrame, TileAnimationSequence,
+        TileAtlasLayout, TileAutotileRule, TileDefinition, TileIndex, TileNeighborMatch,
+        TileRuleCandidate, TileRuleNeighbors, TileSetAsset, TileSetAssetError, TileSetMaps,
+        TileTerrain, TileTerrainId, cardinal_autotile_mask, resolve_cardinal_block_cell,
+        resolve_cardinal_block_grid,
     },
 };
 use nara_core::{AssetId, Vec2};
@@ -272,8 +273,8 @@ fn npak_v1_carries_tileset_tag_eight_alongside_existing_kinds() {
 #[test]
 fn runtime_loader_checks_image_metadata_without_fetching_image_bytes() {
     use nara_asset::{
-        AssetError, AssetLoadError, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
-        prepare_asset,
+        AssetError, AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetMode,
+        RuntimeAssetSource, prepare_asset,
         source::asset_id_path,
         tilemap::{TileSetLoader, TileSetLoaderError},
     };
@@ -293,7 +294,10 @@ fn runtime_loader_checks_image_metadata_without_fetching_image_bytes() {
     };
     let prepared = prepare_asset(&source(NpakEntryKind::Image), id, &TileSetLoader).unwrap();
     assert_eq!(prepared.value(), &asset);
-    assert!(prepared.dependencies().is_empty());
+    assert_eq!(
+        prepared.dependencies(),
+        &[AssetProductRef::primary(asset.image)]
+    );
 
     let result = prepare_asset(&source(NpakEntryKind::Raw), id, &TileSetLoader);
     let Err(AssetLoadError::Decode { source, .. }) = result else {
@@ -306,6 +310,59 @@ fn runtime_loader_checks_image_metadata_without_fetching_image_bytes() {
             expected: NpakEntryKind::Image,
             actual: NpakEntryKind::Raw,
         })) if *id == asset.image,
+    ));
+
+    // Companion surface maps are declared as image dependencies and validated by kind too.
+    let normal_id: AssetId = "0193a100-1111-7000-8000-000000000011".parse().unwrap();
+    let spec_id: AssetId = "0193a100-1111-7000-8000-000000000012".parse().unwrap();
+    let mask_id: AssetId = "0193a100-1111-7000-8000-000000000013".parse().unwrap();
+    let mut with_maps = fixture();
+    with_maps.maps = TileSetMaps {
+        normal_map: Some(normal_id),
+        specular_roughness_map: Some(spec_id),
+        mask_map: Some(mask_id),
+    };
+    let cooked_maps = with_maps.encode_cooked().unwrap();
+    let make_maps_source = |spec_kind| {
+        let mut files = MemoryAssetSource::new();
+        files
+            .insert(&asset_id_path(id), cooked_maps.clone())
+            .unwrap();
+        RuntimeAssetSource::from_memory_with_kinds(
+            RuntimeAssetMode::Cooked,
+            files,
+            [
+                (id, NpakEntryKind::TileSet),
+                (with_maps.image, NpakEntryKind::Image),
+                (normal_id, NpakEntryKind::Image),
+                (spec_id, spec_kind),
+                (mask_id, NpakEntryKind::Image),
+            ],
+        )
+    };
+    let prepared =
+        prepare_asset(&make_maps_source(NpakEntryKind::Image), id, &TileSetLoader).unwrap();
+    assert_eq!(prepared.value(), &with_maps);
+    assert_eq!(
+        prepared.dependencies(),
+        &[
+            AssetProductRef::primary(with_maps.image),
+            AssetProductRef::primary(normal_id),
+            AssetProductRef::primary(spec_id),
+            AssetProductRef::primary(mask_id),
+        ]
+    );
+    let bad = prepare_asset(&make_maps_source(NpakEntryKind::Raw), id, &TileSetLoader);
+    let Err(AssetLoadError::Decode { source, .. }) = bad else {
+        panic!("expected companion map wrong-kind error");
+    };
+    assert!(matches!(
+        source.downcast_ref::<TileSetLoaderError>(),
+        Some(TileSetLoaderError::ImageKind(AssetError::WrongRuntimeKind {
+            id,
+            expected: NpakEntryKind::Image,
+            actual: NpakEntryKind::Raw,
+        })) if *id == spec_id,
     ));
 }
 
@@ -894,4 +951,163 @@ fn halo_terrain_solve_matches_monolithic_grid_across_chunk_seams() {
         ),),
         Err(TileSetAssetError::UnknownTerrain(TileTerrainId(9)))
     ));
+}
+
+#[test]
+fn ntls_v1_surface_maps_cover_all_masks_empty_tiles_and_full_sections() {
+    let normal: AssetId = "0193a100-2222-7000-8000-000000000001".parse().unwrap();
+    let spec: AssetId = "0193a100-2222-7000-8000-000000000002".parse().unwrap();
+    let mask_id: AssetId = "0193a100-2222-7000-8000-000000000003".parse().unwrap();
+
+    // 1. All 7 non-zero 3-bit presence masks on static tileset.
+    for bits in 1u8..=7 {
+        let mut asset = fixture();
+        asset.maps = TileSetMaps {
+            normal_map: (bits & 1 != 0).then_some(normal),
+            specular_roughness_map: (bits & 2 != 0).then_some(spec),
+            mask_map: (bits & 4 != 0).then_some(mask_id),
+        };
+        let bytes = asset.encode_cooked().unwrap();
+        assert_eq!(bytes[11], asset.sampler.anisotropy_clamp.get() | 0x80);
+        assert_eq!(bytes[68 + 3 * 5], bits);
+        let decoded = TileSetAsset::from_cooked(&bytes).unwrap();
+        assert_eq!(decoded, asset);
+        assert_eq!(decoded.encode_cooked().unwrap(), bytes);
+    }
+
+    // 2. Empty tiles vector with valid non-empty atlas layout + companion maps.
+    let mut empty_tiles = fixture();
+    empty_tiles.tiles.clear();
+    empty_tiles.maps = TileSetMaps {
+        normal_map: Some(normal),
+        specular_roughness_map: None,
+        mask_map: Some(mask_id),
+    };
+    let empty_bytes = empty_tiles.encode_cooked().unwrap();
+    assert_eq!(empty_bytes[11] & 0x80, 0x80);
+    assert_eq!(empty_bytes[68], 0b101);
+    assert_eq!(empty_bytes.len(), 68 + 1 + 32);
+    assert_eq!(
+        TileSetAsset::from_cooked(&empty_bytes).unwrap(),
+        empty_tiles
+    );
+
+    // 3. Animated tileset + maps.
+    let mut animated = fixture();
+    animated.animations.push(TileAnimationSequence {
+        tile_id: 0,
+        frames: vec![
+            TileAnimationFrame {
+                tile_id: 0,
+                duration_ms: 100,
+            },
+            TileAnimationFrame {
+                tile_id: 1,
+                duration_ms: 150,
+            },
+        ],
+    });
+    animated.maps = TileSetMaps {
+        normal_map: Some(normal),
+        specular_roughness_map: Some(spec),
+        mask_map: None,
+    };
+    let anim_bytes = animated.encode_cooked().unwrap();
+    assert_eq!(TileSetAsset::from_cooked(&anim_bytes).unwrap(), animated);
+
+    // 4. Full combination: animations + maps + terrains + rules simultaneously.
+    let mut full = with_rules();
+    full.animations = animated.animations.clone();
+    full.maps = TileSetMaps {
+        normal_map: Some(normal),
+        specular_roughness_map: Some(spec),
+        mask_map: Some(mask_id),
+    };
+    let full_bytes = full.encode_cooked().unwrap();
+    let decoded_full = TileSetAsset::from_cooked(&full_bytes).unwrap();
+    assert_eq!(decoded_full.maps, full.maps);
+    assert_eq!(decoded_full.animations, full.animations);
+    assert_eq!(decoded_full.terrains, full.terrains);
+    assert_eq!(decoded_full.encode_cooked().unwrap(), full_bytes);
+
+    // 5. Truncation at every byte boundary & trailing byte rejected.
+    for len in 0..full_bytes.len() {
+        assert!(
+            TileSetAsset::from_cooked(&full_bytes[..len]).is_err(),
+            "truncated full payload at len {len}"
+        );
+    }
+    let mut trailing = full_bytes.clone();
+    trailing.push(0);
+    assert!(TileSetAsset::from_cooked(&trailing).is_err());
+}
+
+#[test]
+fn ntls_v1_surface_maps_reject_malformed_flags_masks_and_uuids() {
+    let normal: AssetId = "0193a100-2222-7000-8000-000000000001".parse().unwrap();
+    let mut asset = fixture();
+    asset.maps.normal_map = Some(normal);
+    let bytes = asset.encode_cooked().unwrap();
+    let mask_offset = 68 + 3 * 5;
+
+    // Invalid anisotropy combined with SURFACE_MAPS_FLAG (0, 17, high reserved bits).
+    for bad_byte_11 in [0x00u8, 17, 0x80, 0x80 | 17, 0x40 | 1, 0xC0 | 1] {
+        let mut damaged = bytes.clone();
+        damaged[11] = bad_byte_11;
+        assert!(
+            TileSetAsset::from_cooked(&damaged).is_err(),
+            "byte 11 = {bad_byte_11:#04x}"
+        );
+    }
+
+    // SURFACE_MAPS_FLAG set with mask == 0 or unknown mask bits (0x08, 0x10, 0x80, 0xff).
+    for bad_mask in [0x00u8, 0x08, 0x09, 0x10, 0x80, 0xff] {
+        let mut damaged = bytes.clone();
+        damaged[mask_offset] = bad_mask;
+        assert!(
+            TileSetAsset::from_cooked(&damaged).is_err(),
+            "mask = {bad_mask:#04x}"
+        );
+    }
+
+    // Nil UUID in companion map slot rejected.
+    let mut nil_uuid = bytes.clone();
+    nil_uuid[mask_offset + 1..mask_offset + 17].fill(0);
+    assert!(TileSetAsset::from_cooked(&nil_uuid).is_err());
+
+    // Truncation at every byte inside the surface maps section rejected.
+    for len in mask_offset..bytes.len() {
+        assert!(
+            TileSetAsset::from_cooked(&bytes[..len]).is_err(),
+            "truncated surface maps at len {len}"
+        );
+    }
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn tileset_ron_parses_companion_surface_maps_and_rejects_bad_uuids() {
+    let normal = "0193a100-3333-7000-8000-000000000001";
+    let spec = "0193a100-3333-7000-8000-000000000002";
+    let mask = "0193a100-3333-7000-8000-000000000003";
+    let authored = SOURCE.replace(
+        "layout:",
+        &format!(
+            r#"maps: (normal_map: Some("{normal}"), specular_roughness_map: Some("{spec}"), mask_map: Some("{mask}")), layout:"#
+        ),
+    );
+    let asset = TileSetAsset::from_ron(&authored).unwrap();
+    assert_eq!(asset.maps.normal_map, Some(normal.parse().unwrap()));
+    assert_eq!(
+        asset.maps.specular_roughness_map,
+        Some(spec.parse().unwrap())
+    );
+    assert_eq!(asset.maps.mask_map, Some(mask.parse().unwrap()));
+    assert_eq!(
+        TileSetAsset::from_cooked(&asset.encode_cooked().unwrap()).unwrap(),
+        asset
+    );
+
+    let nil_normal = authored.replace(normal, "00000000-0000-0000-0000-000000000000");
+    assert!(TileSetAsset::from_ron(&nil_normal).is_err());
 }

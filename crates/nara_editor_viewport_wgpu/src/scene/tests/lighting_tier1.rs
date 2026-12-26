@@ -443,3 +443,150 @@ fn cookie_and_surface_products_publish_and_reload_without_changing_authored_slot
         assert_eq!(resolve(&scene, id), None);
     }
 }
+
+#[test]
+fn preview_loads_and_binds_tileset_companion_surface_maps_from_ron_and_tiled() {
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("assets")).unwrap();
+
+    let albedo_id = asset_id(510);
+    let normal_id = asset_id(511);
+    let spec_id = asset_id(512);
+    let mask_id = asset_id(513);
+    let ron_ts_id = asset_id(514);
+    let tiled_ts_id = asset_id(515);
+
+    let write_img = |rel: &str, id: AssetId| {
+        fs::write(root.join(rel), PNG).unwrap();
+        fs::write(
+            root.join(format!("{rel}.meta")),
+            format!(r#"(id: "{id}", importer: "nara.image", settings: ())"#),
+        )
+        .unwrap();
+    };
+    write_img("assets/atlas.png", albedo_id);
+    write_img("assets/atlas_n.png", normal_id);
+    write_img("assets/atlas_sr.png", spec_id);
+    write_img("assets/atlas_m.png", mask_id);
+
+    fs::write(
+        root.join("assets/world.tileset.ron"),
+        format!(
+            r#"TileSet(
+                image: "{albedo_id}",
+                maps: (
+                    normal_map: Some("{normal_id}"),
+                    specular_roughness_map: Some("{spec_id}"),
+                    mask_map: Some("{mask_id}"),
+                ),
+                layout: (tile_size: (1.0, 1.0), columns: 1, rows: 1),
+                tiles: [()],
+            )"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets/world.tileset.ron.meta"),
+        format!(r#"(id: "{ron_ts_id}", importer: "nara.tileset", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("assets/map.tmj"),
+        r#"{
+            "orientation": "orthogonal",
+            "width": 1,
+            "height": 1,
+            "tilewidth": 1,
+            "tileheight": 1,
+            "tilesets": [{
+                "firstgid": 1,
+                "name": "ground",
+                "tilewidth": 1,
+                "tileheight": 1,
+                "columns": 1,
+                "tilecount": 1,
+                "image": "atlas.png",
+                "properties": [
+                    {"name": "normal_map", "type": "file", "value": "atlas_n.png"},
+                    {"name": "specular_roughness_map", "type": "string", "value": "atlas_sr.png"}
+                ]
+            }],
+            "layers": [{"name": "base", "type": "tilelayer", "data": [1]}]
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets/map.tmj.meta"),
+        format!(
+            r#"(
+                id: "{tiled_ts_id}",
+                importer: "nara.tiled",
+                settings: (maps: (mask_map: Some("atlas_m.png"))),
+            )"#
+        ),
+    )
+    .unwrap();
+
+    let source = DirAssetSource::new(root).unwrap();
+    let db = ProjectAssetDatabase::scan(
+        root,
+        &[nara_asset::AssetSourcePath::new("assets").unwrap()],
+        nara_asset::AssetScanMode::Discover,
+    )
+    .unwrap();
+
+    let mut ron_row = SceneEntity::new(entity_id(520), "RonMap");
+    ron_row
+        .set(&TilemapSource {
+            tileset: ron_ts_id,
+            tile_size: Vec2::ONE,
+            width: 1,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+            layer: 0,
+            cells: PackedU16(vec![1]),
+        })
+        .unwrap();
+    let mut tiled_row = SceneEntity::new(entity_id(521), "TiledMap");
+    tiled_row
+        .set(&TilemapSource {
+            tileset: tiled_ts_id,
+            tile_size: Vec2::ONE,
+            width: 1,
+            height: 1,
+            origin_x: 2,
+            origin_y: 0,
+            layer: 0,
+            cells: PackedU16(vec![1]),
+        })
+        .unwrap();
+    let doc = document(vec![ron_row, tiled_row]);
+    let assets = PreviewAssets::load(&doc, &source, &db, &PreviewAssets::default()).unwrap();
+    assert!(assets.errors.is_empty(), "{:?}", assets.errors);
+
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    let runtime_tilesets = scene.world().resource::<Assets<TileSet>>();
+    let runtime_images = scene.world().resource::<Assets<ImageAsset>>();
+    for eid in [entity_id(520), entity_id(521)] {
+        let map = scene.world().get::<Tilemap>(scene.entities[&eid]).unwrap();
+        let visual = map
+            .resolved_tileset(Some(runtime_tilesets))
+            .expect("resolved preview tileset");
+        assert_eq!(visual.maps().normal_map, Some(normal_id));
+        assert_eq!(visual.maps().specular_roughness_map, Some(spec_id));
+        assert_eq!(visual.maps().mask_map, Some(mask_id));
+        assert!(runtime_images.get(visual.normal_map().unwrap()).is_some());
+        assert!(
+            runtime_images
+                .get(visual.specular_roughness_map().unwrap())
+                .is_some()
+        );
+        assert!(runtime_images.get(visual.mask_map().unwrap()).is_some());
+    }
+}

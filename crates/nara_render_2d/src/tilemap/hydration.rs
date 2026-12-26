@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_asset::{AssetServer, AssetSlotRevision, AssetStates, Assets, Handle};
+use nara_asset::{
+    AssetLease, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates, Assets, Handle,
+};
 use nara_core::AssetId;
 use nara_ecs::{
     Commands, Component, DetectChanges, Entity, EntityWorldMut, Or, Query, Ref, Res, ResMut, With,
@@ -20,7 +22,10 @@ use nara_scene::{
 
 use nara_render_core::image::{IMAGE_PLUGIN_ID, ImageAsset};
 
-use super::{TileCell, TileCoord, TileIndex, TileLayer, TileSet, TileSetAsset, Tilemap};
+use super::{
+    TileCell, TileCoord, TileIndex, TileLayer, TileSet, TileSetAsset, TileSetMapHandles,
+    TileSetMaps, Tilemap,
+};
 
 const ID: PluginId = PluginId::new("nara.tilemap-source-hydration");
 const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime)
@@ -28,8 +33,9 @@ const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory
     .requires_plugins(&[SCENE_PLUGIN_ID, IMAGE_PLUGIN_ID]);
 
 /// Builds a renderable [`Tilemap`] from each authored [`TilemapSource`].
-/// A failed or pending replacement keeps the previous map until its assets are ready.
-/// Removing the source removes its generated map.
+/// A failed or pending replacement keeps the previous map and its leased images until
+/// every image required by the candidate tileset is resident. Removing the source removes
+/// its generated map and releases all held leases.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TilemapSourceHydrationPlugin;
 
@@ -63,9 +69,145 @@ impl Plugin for TilemapSourceHydrationPlugin {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PublishedImage {
+    id: AssetId,
+    handle: Handle<ImageAsset>,
+    revision: AssetSlotRevision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedVisualImages {
+    albedo: PublishedImage,
+    normal_map: Option<PublishedImage>,
+    specular_roughness_map: Option<PublishedImage>,
+    mask_map: Option<PublishedImage>,
+}
+
+impl ResolvedVisualImages {
+    fn map_handles(&self) -> TileSetMapHandles {
+        TileSetMapHandles {
+            normal_map: self.normal_map.map(|image| image.handle),
+            specular_roughness_map: self.specular_roughness_map.map(|image| image.handle),
+            mask_map: self.mask_map.map(|image| image.handle),
+        }
+    }
+
+    fn maps(&self) -> TileSetMaps {
+        TileSetMaps {
+            normal_map: self.normal_map.map(|image| image.id),
+            specular_roughness_map: self.specular_roughness_map.map(|image| image.id),
+            mask_map: self.mask_map.map(|image| image.id),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = PublishedImage> {
+        [
+            Some(self.albedo),
+            self.normal_map,
+            self.specular_roughness_map,
+            self.mask_map,
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+struct PublishedTileset {
+    tileset: Handle<TileSetAsset>,
+    tileset_revision: AssetSlotRevision,
+    images: ResolvedVisualImages,
+    /// Leases keeping the published tileset and every published image resident until
+    /// replaced atomically or removed with `HydratedTilemap`.
+    _leases: Vec<AssetLease>,
+}
+
+struct CandidateTileset {
+    tileset: Handle<TileSetAsset>,
+    tileset_revision: AssetSlotRevision,
+    albedo: ImageRequest,
+    normal_map: Option<ImageRequest>,
+    specular_roughness_map: Option<ImageRequest>,
+    mask_map: Option<ImageRequest>,
+}
+
+impl CandidateTileset {
+    fn new(
+        handle: Handle<TileSetAsset>,
+        revision: AssetSlotRevision,
+        asset: &TileSetAsset,
+    ) -> Self {
+        Self {
+            tileset: handle,
+            tileset_revision: revision,
+            albedo: ImageRequest::new(asset.image),
+            normal_map: asset.maps.normal_map.map(ImageRequest::new),
+            specular_roughness_map: asset.maps.specular_roughness_map.map(ImageRequest::new),
+            mask_map: asset.maps.mask_map.map(ImageRequest::new),
+        }
+    }
+
+    /// Updates target IDs while preserving existing requests for unchanged `AssetId`s.
+    fn sync_target(
+        &mut self,
+        handle: Handle<TileSetAsset>,
+        revision: AssetSlotRevision,
+        asset: &TileSetAsset,
+    ) {
+        self.tileset = handle;
+        self.tileset_revision = revision;
+        let existing: Vec<ImageRequest> = [
+            Some(&self.albedo),
+            self.normal_map.as_ref(),
+            self.specular_roughness_map.as_ref(),
+            self.mask_map.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+        self.albedo = reuse_request(&existing, asset.image);
+        self.normal_map = asset.maps.normal_map.map(|id| reuse_request(&existing, id));
+        self.specular_roughness_map = asset
+            .maps
+            .specular_roughness_map
+            .map(|id| reuse_request(&existing, id));
+        self.mask_map = asset.maps.mask_map.map(|id| reuse_request(&existing, id));
+    }
+}
+
+fn reuse_request(existing: &[ImageRequest], id: AssetId) -> ImageRequest {
+    existing
+        .iter()
+        .find(|req| req.id == id)
+        .cloned()
+        .unwrap_or_else(|| ImageRequest::new(id))
+}
+
+#[derive(Clone)]
+struct ImageRequest {
+    id: AssetId,
+    /// Reserved handle (distinct from resident readiness in `Assets<ImageAsset>`).
+    handle: Option<Handle<ImageAsset>>,
+    source_generation: u64,
+    attempted: bool,
+}
+
+impl ImageRequest {
+    const fn new(id: AssetId) -> Self {
+        Self {
+            id,
+            handle: None,
+            source_generation: 0,
+            attempted: false,
+        }
+    }
+}
+
 #[derive(Component, Default)]
 struct HydratedTilemap {
-    image: Option<ImageRequest>,
+    published: Option<PublishedTileset>,
+    candidate: Option<CandidateTileset>,
     applied: Option<(Handle<TileSetAsset>, AssetSlotRevision)>,
     rejected: Option<(Handle<TileSetAsset>, AssetSlotRevision)>,
     grid_changed: bool,
@@ -73,12 +215,6 @@ struct HydratedTilemap {
     intent_revision: Option<Tick>,
     source_revision: Option<Tick>,
     generated: Option<Arc<()>>,
-}
-
-struct ImageRequest {
-    id: AssetId,
-    handle: Option<Handle<ImageAsset>>,
-    source_generation: u64,
 }
 
 type Tilemaps<'w, 's> = Query<
@@ -119,37 +255,107 @@ fn hydrate_tilemaps(
             || map.is_none()
             || tracked.orientation_revision != orientation_revision
             || tracked.intent_revision != intent.as_ref().map(|plane| plane.last_changed());
+
         if let Some((handle, revision)) = asset.and_then(|asset| asset.ready(&source, &tilesets))
             && let Some(tileset) = tilesets.get(handle)
-            && let Some(image) = request_image(
-                &mut tracked.image,
-                tileset.image,
+        {
+            let revision = *revision;
+            let candidate = match &mut tracked.candidate {
+                Some(candidate) => {
+                    if candidate.tileset != handle
+                        || candidate.tileset_revision != revision
+                        || candidate.albedo.id != tileset.image
+                        || candidate.normal_map.as_ref().map(|req| req.id)
+                            != tileset.maps.normal_map
+                        || candidate.specular_roughness_map.as_ref().map(|req| req.id)
+                            != tileset.maps.specular_roughness_map
+                        || candidate.mask_map.as_ref().map(|req| req.id) != tileset.maps.mask_map
+                    {
+                        candidate.sync_target(handle, revision, tileset);
+                    }
+                    candidate
+                }
+                None => tracked
+                    .candidate
+                    .insert(CandidateTileset::new(handle, revision, tileset)),
+            };
+
+            // Initiate independent requests for albedo and every companion map immediately
+            // without short-circuiting so all maps load in parallel.
+            let albedo = request_image(
+                &mut candidate.albedo,
                 &mut server,
                 &states,
                 &images,
                 &mut commands,
                 entity,
-            )
-        {
-            let unchanged = tracked
-                .applied
-                .as_ref()
-                .is_some_and(|(id, old)| *id == handle && old == revision);
-            if !unchanged || tracked.grid_changed || map.is_none() {
-                let visual = TileSet::from_asset(image, tileset);
-                let new = new.take();
-                let revision = *revision;
-                let source_revision = source.last_changed();
-                commands.entity(entity).queue_handled(
-                    move |mut entity: EntityWorldMut| {
-                        if let Some(new) = new {
-                            entity.insert_if_new(new);
-                        }
-                        let visual = visual.map_err(BevyError::error)?;
-                        apply_hydration(entity, visual, handle, revision, source_revision)
-                    },
-                    warn,
-                );
+            );
+            let normal_map = candidate.normal_map.as_mut().map(|req| {
+                request_image(req, &mut server, &states, &images, &mut commands, entity)
+            });
+            let specular_roughness_map = candidate.specular_roughness_map.as_mut().map(|req| {
+                request_image(req, &mut server, &states, &images, &mut commands, entity)
+            });
+            let mask_map = candidate.mask_map.as_mut().map(|req| {
+                request_image(req, &mut server, &states, &images, &mut commands, entity)
+            });
+
+            let resolved = match (albedo, normal_map, specular_roughness_map, mask_map) {
+                (Some(albedo), Some(Some(n)), Some(Some(s)), Some(Some(m))) => {
+                    Some(ResolvedVisualImages {
+                        albedo,
+                        normal_map: Some(n),
+                        specular_roughness_map: Some(s),
+                        mask_map: Some(m),
+                    })
+                }
+                (Some(albedo), n, s, m)
+                    if !matches!(n, Some(None))
+                        && !matches!(s, Some(None))
+                        && !matches!(m, Some(None)) =>
+                {
+                    Some(ResolvedVisualImages {
+                        albedo,
+                        normal_map: n.flatten(),
+                        specular_roughness_map: s.flatten(),
+                        mask_map: m.flatten(),
+                    })
+                }
+                _ => None,
+            };
+
+            if let Some(resolved) = resolved {
+                let unchanged = tracked.published.as_ref().is_some_and(|published| {
+                    published.tileset == handle
+                        && published.tileset_revision == revision
+                        && published.images == resolved
+                });
+                if !unchanged || tracked.grid_changed || map.is_none() {
+                    let visual = TileSet::from_asset_with_maps(
+                        resolved.albedo.handle,
+                        tileset,
+                        resolved.map_handles(),
+                    );
+                    let new = new.take();
+                    let source_revision = source.last_changed();
+                    commands.entity(entity).queue_handled(
+                        move |mut entity: EntityWorldMut| {
+                            if let Some(new) = new {
+                                entity.insert_if_new(new);
+                            }
+                            let visual = visual.map_err(BevyError::error)?;
+                            apply_hydration(
+                                entity,
+                                visual,
+                                handle,
+                                revision,
+                                resolved,
+                                source_revision,
+                            )
+                        },
+                        warn,
+                    );
+                }
             }
         }
         if let Some(new) = new {
@@ -163,6 +369,7 @@ fn apply_hydration(
     visual: TileSet,
     handle: Handle<TileSetAsset>,
     revision: AssetSlotRevision,
+    resolved: ResolvedVisualImages,
     source_revision: Tick,
 ) -> Result<(), BevyError> {
     let Some(source) = entity
@@ -175,8 +382,10 @@ fn apply_hydration(
     let map = entity.get::<Tilemap>();
     let grid_changed = map.is_none() || tracked.is_none_or(|tracked| tracked.grid_changed);
     let tileset_changed = tracked
-        .and_then(|tracked| tracked.applied.as_ref())
-        .is_none_or(|(old, applied)| *old != handle || *applied != revision);
+        .and_then(|tracked| tracked.published.as_ref())
+        .is_none_or(|published| {
+            published.tileset != handle || published.tileset_revision != revision
+        });
     let tilesets = entity.world().resource::<Assets<TileSetAsset>>();
     if entity
         .get::<TilemapAsset>()
@@ -188,6 +397,21 @@ fn apply_hydration(
     let Some(tileset) = tilesets.get(handle) else {
         return Ok(());
     };
+    // Prevent a late-arriving stale hydration command from publishing outdated or evicted images.
+    if tileset.image != resolved.albedo.id || tileset.maps != resolved.maps() {
+        return Ok(());
+    }
+    {
+        let images = entity.world().resource::<Assets<ImageAsset>>();
+        let states = entity.world().resource::<AssetStates>();
+        if resolved.iter().any(|img| {
+            !is_image_resident(img.handle, states, images)
+                || images.slot_revision(img.handle) != img.revision
+        }) {
+            return Ok(());
+        }
+    }
+
     let intent = entity.get_ref::<TilemapTerrainIntent>();
     let intent_revision = intent.as_ref().map(|plane| plane.last_changed());
     let restore = tracked.and_then(|state| state.intent_revision) != intent_revision
@@ -195,7 +419,7 @@ fn apply_hydration(
             && (map.is_none()
                 || tracked.and_then(|state| state.source_revision) != Some(source_revision)));
     let grid_changed = grid_changed || restore;
-    // Validate and solve painted cells before changing the grid or its visual tileset.
+    // Validate and solve painted cells before changing the grid, visual tileset, or leases.
     let refresh = map
         .filter(|map| !restore && tileset_changed && !map.terrains.is_empty())
         .map(|map| map.prepare_terrain_refresh(tileset, map.terrain_seed))
@@ -221,6 +445,8 @@ fn apply_hydration(
     };
     let definitions = (tileset_changed || map.is_none_or(|map| map.tile_size != source.tile_size))
         .then(|| tileset.tiles.clone());
+    let tileset_source_id = source.tileset;
+    let lease_image_ids = tileset.image_dependencies();
     let plane = entity.get_ref::<TileOrientations>();
     let orientation_revision = plane.as_ref().map(|plane| plane.last_changed());
     let orientations = grid_changed.then(|| plane.as_deref().cloned()).flatten();
@@ -250,6 +476,19 @@ fn apply_hydration(
     } else {
         None
     };
+
+    // Acquire leases for the newly published tileset + all its images BEFORE releasing old leases
+    // so shared assets never dip to a zero lease count mid-swap.
+    let leases = {
+        let server = entity.world().resource::<AssetServer>();
+        let mut leases = Vec::with_capacity(1 + lease_image_ids.len());
+        leases.push(server.acquire_lease(AssetProductRef::primary(tileset_source_id)));
+        for image_id in lease_image_ids {
+            leases.push(server.acquire_lease(AssetProductRef::primary(image_id)));
+        }
+        leases
+    };
+
     let sync = |map: &mut Tilemap, source: &TilemapSource| {
         // Release old ownership before writing authored IDs and orientations. A tileset-only
         // reload instead refreshes the current runtime owners, including gameplay edits.
@@ -312,6 +551,12 @@ fn apply_hydration(
         tracked.intent_revision = intent_revision;
         tracked.source_revision = Some(source_revision);
         tracked.applied = Some((handle, revision));
+        tracked.published = Some(PublishedTileset {
+            tileset: handle,
+            tileset_revision: revision,
+            images: resolved,
+            _leases: leases,
+        });
         tracked.rejected = None;
         tracked.grid_changed = false;
     }
@@ -340,31 +585,57 @@ fn remove_generated_map(mut entity: EntityWorldMut<'_>) {
     entity.remove::<HydratedTilemap>();
 }
 
+fn is_image_resident(
+    handle: Handle<ImageAsset>,
+    states: &AssetStates,
+    images: &Assets<ImageAsset>,
+) -> bool {
+    if images.get(handle).is_none() {
+        return false;
+    }
+    states
+        .state(handle.id())
+        .is_none_or(|state| state.usable_version().is_some())
+}
+
 fn request_image(
-    request: &mut Option<ImageRequest>,
-    id: AssetId,
+    request: &mut ImageRequest,
     server: &mut AssetServer,
     states: &AssetStates,
     images: &Assets<ImageAsset>,
     commands: &mut Commands,
     entity: Entity,
-) -> Option<Handle<ImageAsset>> {
+) -> Option<PublishedImage> {
     let source_generation = server.runtime_source_generation();
-    if let Some(cached) = request.as_mut().filter(|request| request.id == id) {
-        if let Some(handle) = cached.handle.filter(|&handle| images.get(handle).is_some()) {
-            cached.source_generation = source_generation;
-            return Some(handle);
+    if let Some(handle) = request.handle {
+        if is_image_resident(handle, states, images) {
+            request.source_generation = source_generation;
+            return Some(PublishedImage {
+                id: request.id,
+                handle,
+                revision: images.slot_revision(handle),
+            });
         }
-        let evicted = cached
-            .handle
-            .is_some_and(|handle| states.missing_asset_load_version(handle.id()).is_some());
-        if cached.source_generation == source_generation && !evicted {
+        let evicted = states.missing_asset_load_version(handle.id()).is_some();
+        if request.source_generation == source_generation && !evicted {
             return None;
         }
+    } else if request.attempted && request.source_generation == source_generation {
+        return None;
     }
-    let handle = match server.load_id(id) {
-        Ok(handle) => Some(handle),
+    request.source_generation = source_generation;
+    request.attempted = true;
+    match server.load_id(request.id) {
+        Ok(handle) => {
+            request.handle = Some(handle);
+            is_image_resident(handle, states, images).then(|| PublishedImage {
+                id: request.id,
+                handle,
+                revision: images.slot_revision(handle),
+            })
+        }
         Err(error) => {
+            let id = request.id;
             commands.queue_handled(
                 move |_: &mut World| -> Result<(), BevyError> {
                     Err(BevyError::warning(format!(
@@ -375,13 +646,7 @@ fn request_image(
             );
             None
         }
-    };
-    *request = Some(ImageRequest {
-        id,
-        handle,
-        source_generation,
-    });
-    handle.filter(|&handle| images.get(handle).is_some())
+    }
 }
 
 fn sync_grid(map: &mut Tilemap, source: &TilemapSource, orientations: Option<&TileOrientations>) {

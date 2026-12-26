@@ -22,6 +22,7 @@ mod materials;
 mod raster;
 mod shadows;
 mod showcase;
+mod tileset_maps;
 
 const PIXEL_CENTER: Vec2 = Vec2::new(0.025, -0.025);
 const TOLERANCE: f32 = 0.004;

@@ -448,6 +448,7 @@ impl AssetLoadContext<'_> {
             Some(
                 Scene
                     | Material2d
+                    | TileSet
                     | Prefab
                     | AnimationGraph
                     | Timeline
@@ -469,7 +470,7 @@ impl AssetLoadContext<'_> {
             if !edge.kind.is_required() {
                 continue;
             }
-            if kind == Some(Material2d) {
+            if matches!(kind, Some(Material2d | TileSet)) {
                 // A slot edit invalidates the binding even before the linked image has a handle.
                 // Imported images already carry their own tracked input fingerprints.
                 if watched

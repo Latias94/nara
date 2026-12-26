@@ -130,6 +130,7 @@ fn queue_for_views(
 ) {
     queued.clear();
     queued.surfaces = extracted.surfaces.clone();
+    queued.tilemap_surfaces = extracted.tilemap_surfaces.clone();
     #[cfg(feature = "wgpu")]
     queued.canvas_order.first.clear();
     stats.invalid_texture_regions = 0;
@@ -223,7 +224,11 @@ fn queue_for_views(
         ) else {
             continue;
         };
-        if let Some(surface) = extracted.surfaces.get(&map.entity) {
+        if let Some(surface) = extracted
+            .tilemap_surfaces
+            .get(&map.entity)
+            .or_else(|| extracted.surfaces.get(&map.entity))
+        {
             material.normal_map = surface.normal_state(material.normal_map);
         }
         for view in views
@@ -463,6 +468,7 @@ pub(super) fn finish_batches(
     }
     let items = queued.as_slice();
     batches.surfaces = queued.surfaces.clone();
+    batches.tilemap_surfaces = queued.tilemap_surfaces.clone();
     if Arc::get_mut(&mut batches.batches).is_none() {
         batches.batches = Arc::new(Vec::with_capacity(batches.len()));
     }

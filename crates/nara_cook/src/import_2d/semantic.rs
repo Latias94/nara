@@ -101,6 +101,9 @@ pub struct MapImportSemanticConfig {
     pub intgrid_solid_values: Vec<i32>,
     /// Non-zero LDtk IntGrid values explicitly acknowledged as non-solid in strict mode.
     pub intgrid_ignored_values: Vec<i32>,
+    /// Optional relative paths to companion tileset surface maps (`normal_map`,
+    /// `specular_roughness_map`, `mask_map`). Overrides source-embedded map properties per slot.
+    pub maps: super::TilesetCompanionMapPaths,
 }
 
 impl MapImportSemanticConfig {
@@ -155,6 +158,12 @@ impl MapImportSemanticConfig {
         self
     }
 
+    #[must_use]
+    pub fn with_maps(mut self, maps: super::TilesetCompanionMapPaths) -> Self {
+        self.maps = maps;
+        self
+    }
+
     /// Reads semantic map import settings from an asset `.meta` sidecar.
     ///
     /// Sidecars with default `settings: ()` decode to [`Self::default`].
@@ -162,7 +171,9 @@ impl MapImportSemanticConfig {
         if meta.settings::<()>().is_ok() {
             return Ok(Self::default());
         }
-        meta.settings::<Self>().map_err(ImportError::adapter)
+        let config = meta.settings::<Self>().map_err(ImportError::adapter)?;
+        config.maps.validate().map_err(ImportError::adapter)?;
+        Ok(config)
     }
 
     /// Resolves the highest-precedence rule for `(layer_name, item_type)`.

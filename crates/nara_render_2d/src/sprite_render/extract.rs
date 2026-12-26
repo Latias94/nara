@@ -578,10 +578,45 @@ pub(crate) fn extract_sprites(
             scratch.stats.missing_tilesets = scratch.stats.missing_tilesets.saturating_add(1);
             continue;
         }
+        let tilemap_defaults =
+            tileset.map_or_else(super::surface::TileSetSurfaceDefaults::default, |set| {
+                super::surface::TileSetSurfaceDefaults {
+                    normal_map: set.normal_map(),
+                    specular_roughness_map: set.specular_roughness_map(),
+                    mask_map: set.mask_map(),
+                }
+            });
+        if !tilemap_defaults.is_empty() {
+            let captured = super::surface::CapturedSurface2d::capture_for_tilemap(
+                receiver,
+                surface,
+                emissive,
+                tilemap_defaults,
+                |slot| {
+                    scratch
+                        .sprites
+                        .pin_texture(
+                            &TextureRef::Image(slot.clone()),
+                            assets.server.as_deref(),
+                            capture_image,
+                        )
+                        .map_or(super::NormalMapState::Pending, |texture| match texture {
+                            PreparedTexture2d::Image(image)
+                            | PreparedTexture2d::Product(_, image) => {
+                                super::NormalMapState::Ready(image.resource().clone())
+                            }
+                            PreparedTexture2d::Inline(image) => super::NormalMapState::Ready(image),
+                            PreparedTexture2d::RenderTarget(_) => super::NormalMapState::Absent,
+                        })
+                },
+            );
+            Arc::make_mut(&mut scratch.sprites.tilemap_surfaces).insert(entity, captured);
+        }
+        let tilemap_has_normal_map = style.has_normal_map || tilemap_defaults.normal_map.is_some();
         let chunks =
             scratch
                 .tile_chunks
-                .capture(entity, tilemap, affine, tileset, style.has_normal_map);
+                .capture(entity, tilemap, affine, tileset, tilemap_has_normal_map);
         let value = tileset.map_or_else(SpriteMaterial::default, |tileset| {
             tileset.material().clone()
         });

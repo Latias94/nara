@@ -10,6 +10,7 @@ use crate::material::{AlphaMode, SamplerDescriptor};
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
+use nara_render_core::image::ImageAsset;
 use nara_scene::spatial::{GlobalTransform, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -27,8 +28,8 @@ pub use nara_asset::tilemap::{
     MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TileAtlasLayout, TileAtlasRegion,
     TileAutotileRule, TileDefinition, TileIndex, TileNeighborMatch, TileRect, TileRuleCandidate,
     TileRuleNeighbors, TileSetAsset, TileSetAssetError, TileSetLoader, TileSetLoaderError,
-    TileTerrain, TileTerrainId, TilemapConsumer, TilemapDirtyRegion, TilemapMutationLog,
-    TilemapSyncRevisions,
+    TileSetMaps, TileTerrain, TileTerrainId, TilemapConsumer, TilemapDirtyRegion,
+    TilemapMutationLog, TilemapSyncRevisions,
 };
 
 pub use nara_render_data::{
@@ -247,12 +248,33 @@ impl Default for TileLayer {
     }
 }
 
+/// Optional runtime image handles bound to a [`TileSet`]'s companion surface map slots.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TileSetMapHandles {
+    pub normal_map: Option<Handle<ImageAsset>>,
+    pub specular_roughness_map: Option<Handle<ImageAsset>>,
+    pub mask_map: Option<Handle<ImageAsset>>,
+}
+
+impl TileSetMapHandles {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.normal_map.is_none()
+            && self.specular_roughness_map.is_none()
+            && self.mask_map.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TileSet {
     tile_size: Vec2,
     material: TileSetMaterial,
     atlas: Option<TileAtlasLayout>,
     pub(crate) animations: Arc<TileAnimationTable>,
+    normal_map: Option<Handle<ImageAsset>>,
+    specular_roughness_map: Option<Handle<ImageAsset>>,
+    mask_map: Option<Handle<ImageAsset>>,
+    maps: TileSetMaps,
 }
 
 /// Per-view queue totals. CPU evaluation precedes fine culling. Only submitted
@@ -274,7 +296,18 @@ impl TileSet {
         image: impl Into<nara_asset::TextureRef>,
         asset: &TileSetAsset,
     ) -> Result<Self, TileSetAssetError> {
-        let mut set = Self::from_image(image, asset.layout.clone()).with_sampler(asset.sampler);
+        Self::from_asset_with_maps(image, asset, TileSetMapHandles::default())
+    }
+
+    pub fn from_asset_with_maps(
+        image: impl Into<nara_asset::TextureRef>,
+        asset: &TileSetAsset,
+        map_handles: TileSetMapHandles,
+    ) -> Result<Self, TileSetAssetError> {
+        let mut set = Self::from_image(image, asset.layout.clone())
+            .with_sampler(asset.sampler)
+            .with_surface_maps(map_handles)
+            .with_map_metadata(asset.maps);
         set.animations = Arc::new(nara_render_data::tile_animation_table(asset)?);
         Ok(set)
     }
@@ -286,6 +319,10 @@ impl TileSet {
             material: TileSetMaterial::default(),
             atlas: None,
             animations: Arc::default(),
+            normal_map: None,
+            specular_roughness_map: None,
+            mask_map: None,
+            maps: TileSetMaps::default(),
         }
     }
 
@@ -296,6 +333,10 @@ impl TileSet {
             material: TileSetMaterial::from_image(image),
             atlas: Some(atlas),
             animations: Arc::default(),
+            normal_map: None,
+            specular_roughness_map: None,
+            mask_map: None,
+            maps: TileSetMaps::default(),
         }
     }
 
@@ -327,6 +368,74 @@ impl TileSet {
     pub fn with_tint(mut self, tint: Color) -> Self {
         self.material.tint = tint;
         self
+    }
+
+    #[must_use]
+    pub const fn with_normal_map(mut self, image: Handle<ImageAsset>) -> Self {
+        self.normal_map = Some(image);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_specular_roughness_map(mut self, image: Handle<ImageAsset>) -> Self {
+        self.specular_roughness_map = Some(image);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_mask_map(mut self, image: Handle<ImageAsset>) -> Self {
+        self.mask_map = Some(image);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_surface_maps(mut self, handles: TileSetMapHandles) -> Self {
+        self.normal_map = handles.normal_map;
+        self.specular_roughness_map = handles.specular_roughness_map;
+        self.mask_map = handles.mask_map;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_map_metadata(mut self, maps: TileSetMaps) -> Self {
+        self.maps = maps;
+        self
+    }
+
+    #[must_use]
+    pub const fn normal_map(&self) -> Option<Handle<ImageAsset>> {
+        self.normal_map
+    }
+
+    #[must_use]
+    pub const fn specular_roughness_map(&self) -> Option<Handle<ImageAsset>> {
+        self.specular_roughness_map
+    }
+
+    #[must_use]
+    pub const fn mask_map(&self) -> Option<Handle<ImageAsset>> {
+        self.mask_map
+    }
+
+    #[must_use]
+    pub const fn surface_maps(&self) -> TileSetMapHandles {
+        TileSetMapHandles {
+            normal_map: self.normal_map,
+            specular_roughness_map: self.specular_roughness_map,
+            mask_map: self.mask_map,
+        }
+    }
+
+    #[must_use]
+    pub const fn maps(&self) -> TileSetMaps {
+        self.maps
+    }
+
+    #[must_use]
+    pub const fn has_surface_maps(&self) -> bool {
+        self.normal_map.is_some()
+            || self.specular_roughness_map.is_some()
+            || self.mask_map.is_some()
     }
 
     #[must_use]

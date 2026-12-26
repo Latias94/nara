@@ -38,6 +38,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+mod assembly;
 mod camera_foundation;
 mod cloud_authoring;
 mod culling_launch_criteria;

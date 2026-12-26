@@ -340,24 +340,28 @@ impl PreviewAssets {
                 match tilemap_products::load_tileset_product(source, database, &scope, map.tileset)
                 {
                     Ok(set) => {
-                        match load_image_diagnostic_fallback(
-                            &mut assets.images,
-                            &mut assets.errors,
-                            source,
-                            database,
-                            previous,
-                            same_root,
-                            set.image,
-                        ) {
-                            Ok(()) => {
-                                assets.tilesets.insert(map.tileset, set);
+                        let mut first_error = None;
+                        for image_id in set.image_dependencies() {
+                            if let Err(error) = load_image_diagnostic_fallback(
+                                &mut assets.images,
+                                &mut assets.errors,
+                                source,
+                                database,
+                                previous,
+                                same_root,
+                                image_id,
+                            ) && first_error.is_none()
+                            {
+                                first_error = Some(error);
                             }
-                            Err(error) => {
-                                assets
-                                    .errors
-                                    .entry(tileset_key)
-                                    .or_insert_with(|| Arc::new(error));
-                            }
+                        }
+                        if let Some(error) = first_error {
+                            assets
+                                .errors
+                                .entry(tileset_key)
+                                .or_insert_with(|| Arc::new(error));
+                        } else {
+                            assets.tilesets.insert(map.tileset, set);
                         }
                     }
                     Err(error) => {
@@ -618,12 +622,14 @@ fn retain_cached_tileset(
     let Some(prev_set) = previous.tilesets.get(&id) else {
         return;
     };
-    let Some(prev_image) = previous.images.get(&prev_set.image) else {
+    let deps = prev_set.image_dependencies();
+    if !deps.iter().all(|dep| previous.images.contains_key(dep)) {
         return;
-    };
-    images
-        .entry(prev_set.image)
-        .or_insert_with(|| prev_image.clone());
+    }
+    for dep in deps {
+        let prev_image = &previous.images[&dep];
+        images.entry(dep).or_insert_with(|| prev_image.clone());
+    }
     tilesets.insert(id, prev_set.clone());
 }
 

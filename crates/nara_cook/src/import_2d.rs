@@ -17,12 +17,12 @@
 
 use nara_asset::{
     image::SamplerDescriptor,
-    tilemap::{MAX_TILESET_TILES, TileAtlasLayout, TileDefinition, TileSetAsset},
+    tilemap::{MAX_TILESET_TILES, TileAtlasLayout, TileDefinition, TileSetAsset, TileSetMaps},
 };
 use nara_core::{AssetId, Vec2};
 use nara_sprite_anim::{ClipError, MAX_CLIPS, MAX_TOTAL_FRAMES};
 use serde::{
-    Deserialize,
+    Deserialize, Serialize,
     de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 use std::fmt;
@@ -277,6 +277,77 @@ fn cells(w: u32, h: u32) -> Result<usize, Import2dError> {
     Ok((w * h) as usize)
 }
 
+/// Optional relative image paths for a tileset's companion surface maps.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TilesetCompanionMapPaths {
+    pub normal_map: Option<String>,
+    pub specular_roughness_map: Option<String>,
+    pub mask_map: Option<String>,
+}
+
+impl TilesetCompanionMapPaths {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.normal_map.is_none()
+            && self.specular_roughness_map.is_none()
+            && self.mask_map.is_none()
+    }
+
+    /// Merges per-slot overrides (`overrides` wins per slot when `Some`).
+    #[must_use]
+    pub fn with_overrides(&self, overrides: &Self) -> Self {
+        Self {
+            normal_map: overrides
+                .normal_map
+                .clone()
+                .or_else(|| self.normal_map.clone()),
+            specular_roughness_map: overrides
+                .specular_roughness_map
+                .clone()
+                .or_else(|| self.specular_roughness_map.clone()),
+            mask_map: overrides.mask_map.clone().or_else(|| self.mask_map.clone()),
+        }
+    }
+
+    /// Validates that every configured relative path is non-empty.
+    pub fn validate(&self) -> Result<(), Import2dError> {
+        for path in self.iter() {
+            if path.trim().is_empty() {
+                return Err(Invalid("companion surface map path must be non-empty"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Iterates configured companion paths in deterministic slot order.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        [
+            self.normal_map.as_deref(),
+            self.specular_roughness_map.as_deref(),
+            self.mask_map.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Resolves every configured companion path into a [`TileSetMaps`].
+    pub fn resolve_maps<E>(
+        &self,
+        mut resolve: impl FnMut(&str) -> Result<AssetId, E>,
+    ) -> Result<TileSetMaps, E> {
+        Ok(TileSetMaps {
+            normal_map: self.normal_map.as_deref().map(&mut resolve).transpose()?,
+            specular_roughness_map: self
+                .specular_roughness_map
+                .as_deref()
+                .map(&mut resolve)
+                .transpose()?,
+            mask_map: self.mask_map.as_deref().map(&mut resolve).transpose()?,
+        })
+    }
+}
+
 /// Regular grid geometry shared by embedded Tiled and LDtk tilesets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TilesetGrid {
@@ -308,12 +379,16 @@ impl TilesetGrid {
             .ok_or(Invalid("invalid or oversized tile atlas"))?;
         Ok(layout)
     }
-    fn asset(&self, image: AssetId) -> Result<TileSetAsset, Import2dError> {
+    fn asset_with_maps(
+        &self,
+        image: AssetId,
+        maps: TileSetMaps,
+    ) -> Result<TileSetAsset, Import2dError> {
         let layout = self.layout()?;
         Ok(TileSetAsset {
             animations: Vec::new(),
             image,
-            maps: Default::default(),
+            maps,
             layout,
             sampler: SamplerDescriptor::NEAREST_CLAMP,
             tiles: vec![TileDefinition::default(); self.tile_count as usize],

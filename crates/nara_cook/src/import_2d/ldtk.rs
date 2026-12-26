@@ -1,5 +1,7 @@
-use super::{Import2dError, Invalid, TilesetGrid, cells, dimensions, parse};
-use nara_asset::tilemap::TileSetAsset;
+use super::{
+    Import2dError, Invalid, TilesetCompanionMapPaths, TilesetGrid, cells, dimensions, parse,
+};
+use nara_asset::tilemap::{TileSetAsset, TileSetMaps};
 use nara_core::AssetId;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,11 +26,44 @@ pub struct LdtkTilesetDef {
     pub uid: u32,
     pub rel_path: Option<String>,
     pub grid: TilesetGrid,
+    pub tags: Vec<String>,
 }
 
 impl LdtkTilesetDef {
+    /// Extracts optional `normal_map=<path>`, `specular_roughness_map=<path>`, and
+    /// `mask_map=<path>` companion map declarations from LDtk tileset tags.
+    pub fn companion_map_paths(&self) -> Result<TilesetCompanionMapPaths, Import2dError> {
+        let mut paths = TilesetCompanionMapPaths::default();
+        for tag in &self.tags {
+            let Some((key, value)) = tag.split_once('=') else {
+                continue;
+            };
+            let target = match key {
+                "normal_map" => &mut paths.normal_map,
+                "specular_roughness_map" => &mut paths.specular_roughness_map,
+                "mask_map" => &mut paths.mask_map,
+                _ => continue,
+            };
+            if value.trim().is_empty() {
+                return Err(Invalid("LDtk tileset companion map path must be non-empty"));
+            }
+            if target.replace(value.to_owned()).is_some() {
+                return Err(Invalid("duplicate LDtk tileset companion map tag"));
+            }
+        }
+        Ok(paths)
+    }
+
     pub fn to_tileset_asset(&self, image_id: AssetId) -> Result<TileSetAsset, Import2dError> {
-        self.grid.asset(image_id)
+        self.to_tileset_asset_with_maps(image_id, TileSetMaps::default())
+    }
+
+    pub fn to_tileset_asset_with_maps(
+        &self,
+        image_id: AssetId,
+        maps: TileSetMaps,
+    ) -> Result<TileSetAsset, Import2dError> {
+        self.grid.asset_with_maps(image_id, maps)
     }
 }
 
@@ -199,6 +234,8 @@ struct Tileset {
     padding: u32,
     #[serde(default)]
     spacing: u32,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 impl Tileset {
@@ -247,6 +284,7 @@ pub fn import_ldtk_json(bytes: &[u8]) -> Result<ImportedLdtkProject, Import2dErr
             identifier: t.identifier,
             rel_path: t.rel_path,
             grid,
+            tags: t.tags,
         });
     }
     {
