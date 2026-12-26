@@ -153,6 +153,104 @@ impl GeometryQueue {
         self.views.get(index).map_or(&[], |view| &view.draws)
     }
 
+    pub(super) fn for_each_view_texture(
+        &self,
+        frame: &RenderFramePacket,
+        mut visit: impl FnMut(
+            &nara_render_core::image::PreparedImageResource,
+            crate::material::SamplerDescriptor,
+            f32,
+        ),
+    ) {
+        use crate::material::SamplerDescriptor;
+
+        fn resolve_prepared(
+            tex: &PreparedTexture2d,
+        ) -> Option<&nara_render_core::image::PreparedImageResource> {
+            match tex {
+                PreparedTexture2d::Image(snap) | PreparedTexture2d::Product(_, snap) => {
+                    Some(snap.resource())
+                }
+                PreparedTexture2d::Inline(res) => Some(res),
+                PreparedTexture2d::RenderTarget(_) => None,
+            }
+        }
+
+        let views = frame.views();
+        for (view_index, view_draws) in self.views.iter().enumerate() {
+            let view = views.get(view_index);
+            let vp_w = view.map_or(512.0, |v| v.viewport.physical_width as f32 * 0.5);
+            let vp_h = view.map_or(512.0, |v| v.viewport.physical_height as f32 * 0.5);
+            let viewport_px = (vp_w * 2.0).max(vp_h * 2.0).max(1.0);
+            for draw in &view_draws.draws {
+                match draw.geometry {
+                    Geometry::Mesh { source, transform } => {
+                        let mesh = &self.mesh_sources[source];
+                        let size = mesh.geometry.bounds_max() - mesh.geometry.bounds_min();
+                        let sx =
+                            (transform.x[0] * size.x * vp_w).hypot(transform.x[1] * size.x * vp_h);
+                        let sy =
+                            (transform.y[0] * size.y * vp_w).hypot(transform.y[1] * size.y * vp_h);
+                        let raw_px = sx.max(sy);
+                        let screen_px = if raw_px.is_finite() && raw_px > 0.0 {
+                            raw_px
+                        } else {
+                            viewport_px
+                        };
+                        let sampler = SamplerDescriptor::LINEAR_CLAMP;
+                        if let Some(image) = mesh.image.as_ref().and_then(resolve_prepared) {
+                            visit(image, sampler, screen_px);
+                        }
+                        if let NormalMapState::Ready(normal) = &mesh.normal {
+                            visit(normal, sampler, screen_px);
+                        }
+                        if let Some(capture) = &mesh.capture {
+                            for (_, tex) in &capture.textures {
+                                if let Some(image) = resolve_prepared(tex) {
+                                    visit(image, sampler, screen_px);
+                                }
+                            }
+                        }
+                        if let Some(NormalMapState::Ready(normal)) = &mesh.surface.normal {
+                            visit(normal, sampler, screen_px);
+                        }
+                        if let Some(spec) = &mesh.surface.specular_map {
+                            visit(spec, sampler, screen_px);
+                        }
+                        if let Some(mask) = &mesh.surface.mask_map {
+                            visit(mask, sampler, screen_px);
+                        }
+                    }
+                    Geometry::MultiMesh { source, .. } => {
+                        let multi = &self.multi_mesh_sources[source];
+                        let sampler = SamplerDescriptor::LINEAR_CLAMP;
+                        if let Some(image) = multi.texture.as_ref().and_then(resolve_prepared) {
+                            visit(image, sampler, viewport_px);
+                        }
+                        if let NormalMapState::Ready(normal) = &multi.normal {
+                            visit(normal, sampler, viewport_px);
+                        }
+                        if let Some(NormalMapState::Ready(normal)) = &multi.surface.normal {
+                            visit(normal, sampler, viewport_px);
+                        }
+                        if let Some(spec) = &multi.surface.specular_map {
+                            visit(spec, sampler, viewport_px);
+                        }
+                        if let Some(mask) = &multi.surface.mask_map {
+                            visit(mask, sampler, viewport_px);
+                        }
+                    }
+                    Geometry::Particles { source, .. } => {
+                        let emitter = &self.particles[source];
+                        if let Some(Some(image)) = &emitter.image {
+                            visit(image, SamplerDescriptor::LINEAR_CLAMP, viewport_px);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn custom_meshes(&self, view: usize) -> impl Iterator<Item = &ExtractedMesh2d> {
         self.for_view(view).iter().filter_map(|draw| {
             let Geometry::Mesh { source, .. } = draw.geometry else {

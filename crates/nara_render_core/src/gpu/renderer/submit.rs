@@ -382,8 +382,23 @@ impl Renderer {
             Ok(0) => None,
             Ok(_) => Some(mip_upload_encoder.finish()),
             Err(error) => {
+                drop(mip_upload_encoder);
                 self.resources.images.rollback_pending_migrations();
-                self.resources.end_frame(context, owner, None, None);
+                // Retire any queued staging texture/buffer writes so they never leak into the
+                // next frame after an aborted migration pass.
+                let retired_submission = if work.issued_buffer_write_calls != 0
+                    || work.issued_texture_write_calls != 0
+                {
+                    context
+                        .submit_owned(owner, [], Vec::new())
+                        .ok()
+                        .map(|(ticket, _)| ticket)
+                } else {
+                    None
+                };
+                let _ = context.take_compute_buffer_creations();
+                self.resources
+                    .end_frame(context, owner, None, retired_submission.as_ref());
                 self.passes.abort_frame();
                 if invalidates_gpu_caches(&error) {
                     self.discard_caches();

@@ -2108,7 +2108,12 @@ fn rgba8_alpha_pixels(image: &ImageAsset) -> Option<AlphaPixels> {
     if extent.width == 0 || extent.height == 0 {
         return None;
     }
-    Some((extent.width, extent.height, Arc::from(image.pixels())))
+    if let Some(pixels) = image.try_resident_base_pixels() {
+        return Some((extent.width, extent.height, Arc::from(pixels)));
+    }
+    let base = image.materialize_base_rgba8().ok()?;
+    let pixels = base.try_resident_base_pixels()?;
+    Some((extent.width, extent.height, Arc::from(pixels)))
 }
 
 fn sprite_painter_order<'a>(

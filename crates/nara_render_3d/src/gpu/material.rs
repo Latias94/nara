@@ -458,6 +458,20 @@ impl ImageBindings {
             .clone())
     }
 
+    pub(super) fn view_with_residency(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        image: &ImageAsset,
+    ) -> Result<(wgpu::TextureView, GpuAllocationId, PhysicalImageRevision), WgpuRenderError> {
+        let hash = Some(image.content_hash());
+        let (view, id, rev) = Self::cache_view(&mut self.views, context, hash, Some(image))?;
+        Ok((
+            view.clone(),
+            id.expect("sampled image always produces a residency allocation ID"),
+            *rev,
+        ))
+    }
+
     fn cache_view<'a>(
         views: &'a mut HashMap<Option<ImageContentHash>, CachedImageView>,
         context: &mut RenderPassContext<'_>,

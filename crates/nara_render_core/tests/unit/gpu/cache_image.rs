@@ -1124,3 +1124,99 @@ fn image_uploads_rgba16f_directly_and_preserves_linear_hdr_values_above_one() {
         assert!((got - want).abs() < 1e-2, "channel {c}: {got} != {want}");
     }
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn pending_uploads_mip_streaming_full_res_view_replaces_in_progress_tail_staged_upload() {
+    use nara_asset::image::{
+        ImageFlags, ImageMipLoadError, ImageMipProvider, StreamableImageDescriptor,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SimpleProvider {
+        levels: Vec<Vec<u8>>,
+        mip0_calls: Arc<AtomicUsize>,
+    }
+    impl ImageMipProvider for SimpleProvider {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            if level == 0 {
+                self.mip0_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(self.levels[level as usize].clone())
+        }
+    }
+
+    let extent = ImageExtent::new(256, 256);
+    let mip_count = extent.mip_level_count(); // 9 mips
+    let tail_base = 2; // 64x64 tail
+    let mut levels = Vec::with_capacity(mip_count as usize);
+    for level in 0..mip_count {
+        let ext = extent.mip_extent(level).unwrap();
+        let px = if level == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        levels.push(px.repeat(ext.pixel_count() as usize));
+    }
+    let mut tail_pixels = Vec::new();
+    for bytes in &levels[tail_base as usize..] {
+        tail_pixels.extend_from_slice(bytes);
+    }
+    let mip0_calls = Arc::new(AtomicUsize::new(0));
+    let stable_id = ImageContentHash::for_streamable(
+        extent,
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        ImageFlags::empty(),
+        mip_count,
+        *blake3::hash(b"pending-tail-override").as_bytes(),
+        b"pending-tail-override",
+    );
+    let streamable = ImageAsset::from_streamable(
+        StreamableImageDescriptor::new(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            ImageFlags::empty(),
+            mip_count,
+            tail_base,
+            stable_id,
+            tail_pixels,
+            Arc::new(SimpleProvider {
+                levels,
+                mip0_calls: Arc::clone(&mip0_calls),
+            }),
+        )
+        .unwrap(),
+    );
+    let hash = streamable.content_hash();
+
+    let gpu = shared_gpu(None);
+    // 4 KiB per frame: fits one 256-pixel row (1 KiB) so tail 64x64 (16 KiB) stays partial in `pending`.
+    let mut cache =
+        GpuImageCache::new(&gpu, "pending tail override", 4).with_staging_bytes_per_frame(4 * 1024);
+    let mut work = WgpuNativeWorkStats::default();
+
+    // Frame 1: ordinary `view` creates a partial tail-mip `StagedImage` (base_mip == 2) in `pending`.
+    assert!(matches!(
+        cache.view(&gpu, &mut work, &streamable, 1),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    assert_eq!(cache.pending.len(), 1);
+    assert_eq!(
+        cache.pending.get(&UploadKey::Image(hash)).unwrap().base_mip,
+        tail_base
+    );
+
+    // Frame 2: `full_res_view` MUST drop the in-progress tail upload and start a fresh base_mip == 0
+    // upload rather than publishing a tail texture!
+    cache.set_staging_budget(Some(4 * 1024 * 1024));
+    let view = cache
+        .full_res_view(&gpu, &mut work, &streamable, 2)
+        .unwrap();
+    assert_eq!(cache.resident_base_mip(hash), Some(0));
+    assert_eq!(view.texture().width(), 256);
+    assert_eq!(view.texture().height(), 256);
+    assert_eq!(mip0_calls.load(Ordering::Relaxed), 1);
+}

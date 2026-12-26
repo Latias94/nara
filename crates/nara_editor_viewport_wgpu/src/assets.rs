@@ -86,7 +86,7 @@ pub fn decode_thumbnail_image(path: &str, bytes: &[u8]) -> Result<ImageAsset, io
             ));
         }
     };
-    image.decode_base_rgba8().map_err(io::Error::other)
+    image.materialize_base_rgba8().map_err(io::Error::other)
 }
 
 const MAX_MATERIAL_BYTES: u64 = 64 * 1024;

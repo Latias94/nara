@@ -189,13 +189,16 @@ pub(super) struct TerrainTextureCache {
 
 struct CachedArray {
     layers: Arc<[ImageAsset]>,
+    has_streamable: bool,
     resident: Option<(wgpu::TextureView, GpuAllocationId, PhysicalImageRevision)>,
 }
 
 impl CachedArray {
     fn new(layers: Arc<[ImageAsset]>) -> Self {
+        let has_streamable = layers.iter().any(ImageAsset::is_streamable);
         Self {
             layers,
+            has_streamable,
             resident: None,
         }
     }
@@ -309,11 +312,11 @@ impl TerrainTextureCache {
     pub(super) fn views(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        textures: Option<&TerrainTextures>,
+        textures: Option<(&TerrainTextures, &[TerrainLayer3d], f32)>,
     ) -> Result<([wgpu::TextureView; 3], [u32; MAX_LAYERS]), WgpuRenderError> {
         let mut views = std::array::from_fn(|_| self.fallback.clone());
         let mut masks = [0; MAX_LAYERS];
-        let Some(textures) = textures else {
+        let Some((textures, material_layers, px_per_local_unit)) = textures else {
             return Ok((views, masks));
         };
         let edge_limit = MAX_LAYER_EDGE.min(gpu.device().limits().max_texture_dimension_2d);
@@ -330,6 +333,28 @@ impl TerrainTextureCache {
                     entry.insert(CachedArray::new(layers))
                 }
             };
+            if cached.has_streamable
+                && let Some(first) = cached.layers.first()
+            {
+                let max_extent = first.extent().width.max(first.extent().height);
+                let max_mip = first.mip_level_count().saturating_sub(1);
+                let min_uv_scale = material_layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| array.key.layers.get(*i).is_some_and(Option::is_some))
+                    .map(|(_, layer)| {
+                        if layer.uv_scale.is_finite() && layer.uv_scale > 0.0 {
+                            layer.uv_scale
+                        } else {
+                            0.0
+                        }
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                let desired_mip =
+                    terrain_array_desired_mip(max_extent, max_mip, min_uv_scale, px_per_local_unit);
+                let priority = px_per_local_unit.clamp(1.0, 65_535.0) as u32;
+                gpu.submit_array_mip_demand(&cached.layers, desired_mip, false, priority);
+            }
             // Pending arrays keep their sampling bits clear so the shader uses neutral values.
             if let Some(view) = cached.view(gpu)? {
                 views[slot] = view;
@@ -339,6 +364,28 @@ impl TerrainTextureCache {
             }
         }
         Ok((views, masks))
+    }
+}
+
+pub(super) fn terrain_array_desired_mip(
+    max_extent: u32,
+    max_mip: u32,
+    min_uv_scale: f32,
+    px_per_local_unit: f32,
+) -> u32 {
+    if max_mip == 0
+        || !px_per_local_unit.is_finite()
+        || px_per_local_unit <= 0.0
+        || !min_uv_scale.is_finite()
+        || min_uv_scale <= 0.0
+    {
+        return 0;
+    }
+    let texels_per_pixel = (max_extent as f32 * min_uv_scale) / px_per_local_unit;
+    if texels_per_pixel <= 1.0 {
+        0
+    } else {
+        (texels_per_pixel.log2().floor() as u32).min(max_mip)
     }
 }
 
@@ -653,5 +700,16 @@ mod tests {
             );
             assert_eq!(pixel, expected);
         }
+    }
+
+    #[test]
+    fn terrain_array_desired_mip_maps_close_up_and_distant_footprints() {
+        // Close-up: 256px texture with uv_scale 0.03 = 7.68 texels/unit vs 13.7 px/unit -> mip 0.
+        assert_eq!(terrain_array_desired_mip(256, 8, 0.03, 13.714), 0);
+        // Far away: 256px texture with uv_scale 0.03 = 7.68 texels/unit vs 1.71 px/unit -> ~4.48 -> mip 2.
+        assert_eq!(terrain_array_desired_mip(256, 8, 0.03, 1.714), 2);
+        // Zero uv_scale (constant UV) or unbounded camera distance conservatively requests mip 0.
+        assert_eq!(terrain_array_desired_mip(256, 8, 0.0, 10.0), 0);
+        assert_eq!(terrain_array_desired_mip(256, 8, 0.25, f32::INFINITY), 0);
     }
 }

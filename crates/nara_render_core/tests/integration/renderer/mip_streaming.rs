@@ -700,3 +700,762 @@ fn mip_streaming_bc7_block_compressed_promote_and_demote_handles_1x1_tail() {
     );
     renderer.check_errors().unwrap();
 }
+
+fn build_streamable_rgba8(
+    extent: ImageExtent,
+    tail_base_mip: u32,
+    tag: &[u8],
+    colors: &[[u8; 4]],
+) -> (ImageAsset, Arc<[AtomicUsize; 10]>) {
+    let mip_count = extent.mip_level_count();
+    let (provider, calls) = CountingColorMipProvider::new(extent, colors);
+    let mut tail_pixels = Vec::new();
+    for level in tail_base_mip..mip_count {
+        tail_pixels.extend_from_slice(&provider.levels[level as usize]);
+    }
+    let stable_id = ImageContentHash::for_streamable(
+        extent,
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        ImageFlags::empty(),
+        mip_count,
+        *blake3::hash(tag).as_bytes(),
+        tag,
+    );
+    let desc = StreamableImageDescriptor::new(
+        extent,
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        ImageFlags::empty(),
+        mip_count,
+        tail_base_mip,
+        stable_id,
+        tail_pixels,
+        Arc::new(provider),
+    )
+    .unwrap();
+    (ImageAsset::from_streamable(desc), calls)
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mip_streaming_full_res_view_on_tail_resident_image_promotes_without_livelock() {
+    struct SwitchableFullResPass {
+        image: ImageAsset,
+        require_full_res: Arc<AtomicBool>,
+        pipeline: Option<wgpu::RenderPipeline>,
+    }
+
+    impl RenderPass for SwitchableFullResPass {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let view = if self.require_full_res.load(Ordering::Acquire) {
+                context.sampled_image_full_res(&self.image)?
+            } else {
+                context.sampled_image(&self.image)?
+            };
+            let pipeline = self.pipeline.get_or_insert_with(|| {
+                let shader = context
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("full_res_switch_sample"),
+                        source: wgpu::ShaderSource::Wgsl(
+                            r"
+                            @group(0) @binding(0) var tex: texture_2d<f32>;
+                            @vertex fn vs_fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                                return vec4f(array(vec2f(-1., -1.), vec2f(3., -1.), vec2f(-1., 3.))[i], 0., 1.);
+                            }
+                            @fragment fn fs_main() -> @location(0) vec4f {
+                                return textureLoad(tex, vec2i(0, 0), 0);
+                            }
+                            "
+                            .into(),
+                        ),
+                    });
+                RasterPipeline::fullscreen(
+                    "full_res_switch_sample",
+                    &shader,
+                    "fs_main",
+                    &[Some(context.target.format.into())],
+                )
+                .create(context.device)
+            });
+            let group = bind_group(
+                context.device,
+                "full_res_switch_group",
+                &pipeline.get_bind_group_layout(0),
+                &[texture_binding(0, &view)],
+            );
+            {
+                let mut pass = context.begin_color_pass("full_res_switch_draw", wgpu::LoadOp::Load);
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            context.record_draw_calls(1);
+            Ok(())
+        }
+
+        fn clear_caches(&mut self) {
+            self.pipeline = None;
+        }
+    }
+
+    let gpu_ctx = crate::gpu::isolated_gpu(None, Default::default());
+    let mut renderer = Renderer::new(gpu_ctx);
+    let (image, calls) = build_color_coded_10_mip_streamable(b"full-res-livelock", &MIP_COLORS);
+    let hash = image.content_hash();
+    let require_full_res = Arc::new(AtomicBool::new(false));
+    renderer
+        .passes_mut()
+        .register_overlay(
+            PassId("test.full_res_switch"),
+            SwitchableFullResPass {
+                image,
+                require_full_res: Arc::clone(&require_full_res),
+                pipeline: None,
+            },
+        )
+        .unwrap();
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let world = World::new();
+
+    // Frame 1: normal sampled_image mounts tail (mip 3 = Yellow).
+    let (out1, _) = renderer
+        .render_to_image(
+            &world,
+            &RenderInput::capture(&world, offscreen_packet(extent, 1)),
+        )
+        .unwrap();
+    let px1 = read(
+        renderer.context().device(),
+        renderer.context().queue(),
+        out1.native_texture().unwrap(),
+        extent,
+    )[0];
+    assert_eq!(px1, MIP_COLORS[3]);
+    assert_eq!(renderer.image_resident_base_mip(hash), Some(3));
+
+    // Frame 2: consumer switches to full_res_view on the tail-resident image -> returns TargetsBusy
+    // and records pinned demand without baking the tail mip.
+    require_full_res.store(true, Ordering::Release);
+    assert!(matches!(
+        renderer.render_to_image(
+            &world,
+            &RenderInput::capture(&world, offscreen_packet(extent, 2))
+        ),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    assert_eq!(renderer.image_resident_base_mip(hash), Some(3));
+
+    // Frame 3: stage_pending_migrations stages mip 0 ahead of consumer passes, full_res_view
+    // resolves the pending mip-0 view, and the frame SUCCEEDS sampling Red mip 0 (no livelock!).
+    let (out3, _) = renderer
+        .render_to_image(
+            &world,
+            &RenderInput::capture(&world, offscreen_packet(extent, 3)),
+        )
+        .unwrap();
+    let px3 = read(
+        renderer.context().device(),
+        renderer.context().queue(),
+        out3.native_texture().unwrap(),
+        extent,
+    )[0];
+    assert_eq!(
+        px3, MIP_COLORS[0],
+        "full_res_view must resolve pending mip-0 promotion and sample true mip-0 Red"
+    );
+    assert_eq!(renderer.image_resident_base_mip(hash), Some(0));
+    assert_eq!(calls[0].load(Ordering::Relaxed), 1);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mip_streaming_2048_rgba8_and_4layer_1024_d2_array_promote_under_16mib_and_8mib_staging_caps() {
+    struct ArraySamplePass {
+        image_desktop: ImageAsset,
+        image_wasm: Option<ImageAsset>,
+        array: Option<Arc<[ImageAsset]>>,
+        pipeline: Option<wgpu::RenderPipeline>,
+        array_pipeline: Option<wgpu::RenderPipeline>,
+    }
+
+    impl RenderPass for ArraySamplePass {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let view_a = context.sampled_image(&self.image_desktop)?;
+            let view_b = if let Some(img) = &self.image_wasm {
+                context.sampled_image(img)?
+            } else {
+                view_a.clone()
+            };
+            let pipeline = self.pipeline.get_or_insert_with(|| {
+                let shader = context
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("large_mip_sample"),
+                        source: wgpu::ShaderSource::Wgsl(
+                            r"
+                            @group(0) @binding(0) var tex_a: texture_2d<f32>;
+                            @group(0) @binding(1) var tex_b: texture_2d<f32>;
+                            @vertex fn vs_fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                                return vec4f(array(vec2f(-1., -1.), vec2f(3., -1.), vec2f(-1., 3.))[i], 0., 1.);
+                            }
+                            @fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+                                if pos.x < 4.0 {
+                                    return textureLoad(tex_a, vec2i(0, 0), 0);
+                                }
+                                return textureLoad(tex_b, vec2i(0, 0), 0);
+                            }
+                            "
+                            .into(),
+                        ),
+                    });
+                RasterPipeline::fullscreen(
+                    "large_mip_sample",
+                    &shader,
+                    "fs_main",
+                    &[Some(context.target.format.into())],
+                )
+                .create(context.device)
+            });
+            let group = bind_group(
+                context.device,
+                "large_mip_group",
+                &pipeline.get_bind_group_layout(0),
+                &[texture_binding(0, &view_a), texture_binding(1, &view_b)],
+            );
+            {
+                let mut pass = context.begin_color_pass("large_mip_draw", wgpu::LoadOp::Load);
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            if let Some(layers) = &self.array {
+                let array_view = context.sampled_image_array(layers)?;
+                let array_pipeline = self.array_pipeline.get_or_insert_with(|| {
+                    let shader = context
+                        .device
+                        .create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("large_array_sample"),
+                            source: wgpu::ShaderSource::Wgsl(
+                                r"
+                                @group(0) @binding(0) var arr: texture_2d_array<f32>;
+                                @vertex fn vs_fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                                    return vec4f(array(vec2f(-1., -1.), vec2f(3., -1.), vec2f(-1., 3.))[i], 0., 1.);
+                                }
+                                @fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+                                    if pos.y < 4.0 {
+                                        discard;
+                                    }
+                                    return textureLoad(arr, vec2i(0, 0), 0, 0);
+                                }
+                                "
+                                .into(),
+                            ),
+                        });
+                    RasterPipeline::fullscreen(
+                        "large_array_sample",
+                        &shader,
+                        "fs_main",
+                        &[Some(context.target.format.into())],
+                    )
+                    .create(context.device)
+                });
+                let arr_group = bind_group(
+                    context.device,
+                    "large_array_group",
+                    &array_pipeline.get_bind_group_layout(0),
+                    &[texture_binding(0, &array_view)],
+                );
+                let mut pass = context.begin_color_pass("large_array_draw", wgpu::LoadOp::Load);
+                pass.set_pipeline(array_pipeline);
+                pass.set_bind_group(0, &arr_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            context.record_draw_calls(1);
+            Ok(())
+        }
+
+        fn clear_caches(&mut self) {
+            self.pipeline = None;
+            self.array_pipeline = None;
+        }
+    }
+
+    let gpu_ctx = crate::gpu::isolated_gpu(None, Default::default());
+    let extent = Extent2d::new(8, 8).unwrap();
+
+    // (a1) 2048x2048 RGBA8 (tail mip 5 = 64x64; mips 0..5 = 21.3 MiB) promotes cleanly in 2 frames
+    // under desktop 16 MiB staging cap (frame 1: tail -> mip 1 [5.31 MiB], frame 2: mip 1 -> mip 0 [16 MiB]).
+    let (img_2048, _) = build_streamable_rgba8(
+        ImageExtent::new(2048, 2048),
+        5,
+        b"img-2048-16m",
+        &MIP_COLORS,
+    );
+    let hash_2048 = img_2048.content_hash();
+
+    // (b) 4-layer 1024x1024 RGBA8 D2Array (tail mip 4 = 64x64; mips 0..4 = 21.25 MiB) promotes
+    // cleanly in 2 frames under 16 MiB staging cap!
+    let array_layers: Arc<[ImageAsset]> = Arc::from([
+        build_streamable_rgba8(ImageExtent::new(1024, 1024), 4, b"arr-1024-l0", &MIP_COLORS).0,
+        build_streamable_rgba8(ImageExtent::new(1024, 1024), 4, b"arr-1024-l1", &MIP_COLORS).0,
+        build_streamable_rgba8(ImageExtent::new(1024, 1024), 4, b"arr-1024-l2", &MIP_COLORS).0,
+        build_streamable_rgba8(ImageExtent::new(1024, 1024), 4, b"arr-1024-l3", &MIP_COLORS).0,
+    ]);
+
+    let mut renderer = Renderer::new(gpu_ctx.clone());
+    renderer
+        .passes_mut()
+        .register_overlay(
+            PassId("test.large_16mib"),
+            ArraySamplePass {
+                image_desktop: img_2048,
+                image_wasm: None,
+                array: Some(Arc::clone(&array_layers)),
+                pipeline: None,
+                array_pipeline: None,
+            },
+        )
+        .unwrap();
+
+    let mut world = World::new();
+    world.insert_resource(RenderMemoryBudget {
+        staging_bytes_per_frame: Some(16 * 1024 * 1024),
+        sampled_image_budget_bytes: Some(256 * 1024 * 1024),
+        mip_streaming: MipStreamingConfig::desktop(),
+        ..RenderMemoryBudget::desktop()
+    });
+
+    let mut frame_idx = 1u64;
+    let mut render_px = |renderer: &mut Renderer, world: &World| {
+        let packet = offscreen_packet(extent, frame_idx);
+        frame_idx += 1;
+        let (out, _) = renderer
+            .render_to_image(world, &RenderInput::capture(world, packet))
+            .unwrap();
+        let px = read(
+            renderer.context().device(),
+            renderer.context().queue(),
+            out.native_texture().unwrap(),
+            extent,
+        );
+        renderer.poll_gpu().unwrap();
+        px
+    };
+
+    // Cold load: image at mip 5, array at mip 4.
+    let _ = render_px(&mut renderer, &world);
+    assert_eq!(renderer.image_resident_base_mip(hash_2048), Some(5));
+    assert_eq!(renderer.array_resident_base_mip(&array_layers), Some(4));
+
+    // Step 1 (16 MiB cap): 2048^2 steps tail(5) -> mip 1 (5.31 MiB), array steps tail(4) -> mip 1 (5.25 MiB).
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_2048, 0, 200));
+    renderer.submit_array_mip_demand(&array_layers, 0, false, 100);
+    let _ = render_px(&mut renderer, &world);
+    assert_eq!(renderer.image_resident_base_mip(hash_2048), Some(1));
+    assert_eq!(renderer.array_resident_base_mip(&array_layers), Some(1));
+
+    // Step 2 (16 MiB cap): 2048^2 promotes mip 1 -> mip 0 (16 MiB); array waits one frame for staging budget.
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_2048, 0, 200));
+    renderer.submit_array_mip_demand(&array_layers, 0, false, 100);
+    let _ = render_px(&mut renderer, &world);
+    assert_eq!(renderer.image_resident_base_mip(hash_2048), Some(0));
+
+    // Step 3 (16 MiB cap): 4-layer 1024^2 promotes mip 1 -> mip 0 (16 MiB).
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_2048, 0, 200));
+    renderer.submit_array_mip_demand(&array_layers, 0, false, 100);
+    let _ = render_px(&mut renderer, &world);
+    assert_eq!(renderer.array_resident_base_mip(&array_layers), Some(0));
+
+    // Readback proves both 2048^2 image (row 0) and 4-layer 1024^2 array (row 4) sample Red mip 0!
+    let px = render_px(&mut renderer, &world);
+    assert_eq!(px[0], MIP_COLORS[0]);
+    assert_eq!(px[4 * 8], MIP_COLORS[0]);
+    renderer.check_errors().unwrap();
+
+    // (a2) Under wasm_standard 8 MiB staging cap: 2048x2048 mip 0 alone is 16 MiB > 8 MiB!
+    // Must step tail(5) -> mip 1 (5.31 MiB <= 8 MiB), then allow one oversized single-level step to mip 0!
+    let (img_wasm, _) =
+        build_streamable_rgba8(ImageExtent::new(2048, 2048), 5, b"img-2048-8m", &MIP_COLORS);
+    let hash_wasm = img_wasm.content_hash();
+    let mut wasm_renderer = Renderer::new(gpu_ctx);
+    wasm_renderer
+        .passes_mut()
+        .register_overlay(
+            PassId("test.large_8mib"),
+            ArraySamplePass {
+                image_desktop: img_wasm,
+                image_wasm: None,
+                array: None,
+                pipeline: None,
+                array_pipeline: None,
+            },
+        )
+        .unwrap();
+    let mut wasm_world = World::new();
+    wasm_world.insert_resource(RenderMemoryBudget {
+        staging_bytes_per_frame: Some(8 * 1024 * 1024),
+        sampled_image_budget_bytes: Some(128 * 1024 * 1024),
+        mip_streaming: MipStreamingConfig::wasm_standard(),
+        ..RenderMemoryBudget::wasm_standard()
+    });
+    let _ = render_px(&mut wasm_renderer, &wasm_world);
+    assert_eq!(wasm_renderer.image_resident_base_mip(hash_wasm), Some(5));
+
+    wasm_renderer.submit_mip_demand(ImageMipDemand::new(hash_wasm, 0, 100));
+    let _ = render_px(&mut wasm_renderer, &wasm_world);
+    assert_eq!(wasm_renderer.image_resident_base_mip(hash_wasm), Some(1));
+
+    wasm_renderer.submit_mip_demand(ImageMipDemand::new(hash_wasm, 0, 100));
+    let _ = render_px(&mut wasm_renderer, &wasm_world);
+    assert_eq!(wasm_renderer.image_resident_base_mip(hash_wasm), Some(0));
+
+    let wasm_px = render_px(&mut wasm_renderer, &wasm_world);
+    assert_eq!(wasm_px[0], MIP_COLORS[0]);
+    wasm_renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mip_streaming_quarter_mip_hysteresis_holds_at_101_and_149_and_demotes_at_150() {
+    let gpu_ctx = crate::gpu::isolated_gpu(None, Default::default());
+    let mut renderer = Renderer::new(gpu_ctx);
+    let (image, _) = build_color_coded_10_mip_streamable(b"hysteresis-quarter", &MIP_COLORS);
+    let hash = image.content_hash();
+
+    renderer
+        .passes_mut()
+        .register_overlay(
+            PassId("test.hysteresis"),
+            MipDiagnosticPass::new(image, None),
+        )
+        .unwrap();
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let mut world = World::new();
+    world.insert_resource(RenderMemoryBudget {
+        mip_streaming: MipStreamingConfig {
+            enabled: true,
+            tail_max_extent: 64,
+            hysteresis_quarter_mips: 2, // 0.5 mip band => threshold at r=0 is (0+1)*4 + 2 = 6 (lod 1.50)
+            demote_grace_frames: 3,
+            unused_evict_frames: 32,
+            max_mip_transitions_per_frame: 4,
+            migration_headroom_bytes: 16 * 1024 * 1024,
+        },
+        ..RenderMemoryBudget::desktop()
+    });
+
+    let mut frame_idx = 1u64;
+    let mut step = |renderer: &mut Renderer| {
+        let packet = offscreen_packet(extent, frame_idx);
+        frame_idx += 1;
+        let _ = renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .unwrap();
+        renderer.poll_gpu().unwrap();
+    };
+
+    // Cold load + promote to mip 0.
+    step(&mut renderer);
+    renderer.submit_mip_demand(ImageMipDemand::new(hash, 0, 100));
+    step(&mut renderer);
+    assert_eq!(renderer.image_resident_base_mip(hash), Some(0));
+
+    // lod = 1.01 (quarter = 4) and lod = 1.49 (quarter = 5) MUST stay at mip 0 with 0 demotions.
+    for _ in 0..5 {
+        renderer.submit_mip_demand(ImageMipDemand::from_lod(hash, 1.01, 9, 100));
+        step(&mut renderer);
+        assert_eq!(renderer.image_resident_base_mip(hash), Some(0));
+    }
+    for _ in 0..5 {
+        renderer.submit_mip_demand(ImageMipDemand::from_lod(hash, 1.49, 9, 100));
+        step(&mut renderer);
+        assert_eq!(renderer.image_resident_base_mip(hash), Some(0));
+    }
+    assert_eq!(renderer.mip_residency_stats().demotions, 0);
+
+    // lod = 1.50 (quarter = 6) meets threshold and demotes cleanly after demote_grace_frames (3).
+    for _ in 0..3 {
+        renderer.submit_mip_demand(ImageMipDemand::from_lod(hash, 1.50, 9, 100));
+        step(&mut renderer);
+    }
+    assert_eq!(renderer.image_resident_base_mip(hash), Some(1));
+    assert_eq!(renderer.mip_residency_stats().demotions, 1);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mip_streaming_budget_victims_does_not_double_count_natural_demotion_savings() {
+    let gpu_ctx = crate::gpu::isolated_gpu(None, Default::default());
+    let mut renderer = Renderer::new(gpu_ctx);
+    let (img_a, _) = build_color_coded_10_mip_streamable(b"double-count-a", &MIP_COLORS);
+    let (img_b, _) = build_color_coded_10_mip_streamable(b"double-count-b", &MIP_COLORS);
+    let hash_a = img_a.content_hash();
+    let hash_b = img_b.content_hash();
+
+    renderer
+        .passes_mut()
+        .register_overlay(
+            PassId("test.budget_nodouble"),
+            MipDiagnosticPass::new(img_a, Some(img_b)),
+        )
+        .unwrap();
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let mut world = World::new();
+    world.insert_resource(RenderMemoryBudget::desktop());
+
+    let mut frame_idx = 1u64;
+    let mut step = |renderer: &mut Renderer, world: &World| {
+        let packet = offscreen_packet(extent, frame_idx);
+        frame_idx += 1;
+        let _ = renderer
+            .render_to_image(world, &RenderInput::capture(world, packet))
+            .unwrap();
+        renderer.poll_gpu().unwrap();
+    };
+
+    // Cold load both + promote both to mip 0 (~1.398 MiB each).
+    step(&mut renderer, &world);
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_a, 0, 200));
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_b, 0, 50));
+    step(&mut renderer, &world);
+    assert_eq!(renderer.image_resident_base_mip(hash_a), Some(0));
+    assert_eq!(renderer.image_resident_base_mip(hash_b), Some(0));
+
+    // Tighten budget to 1.45 MiB AND simultaneously submit a natural demotion for B -> mip 1 (~350 KiB).
+    // A (1.398 MiB) + B@mip1 (0.350 MiB) = 1.748 MiB > 1.45 MiB; budget_victims must compute
+    // incremental savings relative to B@mip1 and push B all the way to tail mip 3 (22 KiB) in 1 frame!
+    let tight_budget = 1_450_000u64;
+    world.insert_resource(RenderMemoryBudget {
+        sampled_image_budget_bytes: Some(tight_budget),
+        mip_streaming: MipStreamingConfig {
+            hysteresis_quarter_mips: 0,
+            demote_grace_frames: 1,
+            ..MipStreamingConfig::minimal_test()
+        },
+        ..RenderMemoryBudget::desktop()
+    });
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_a, 0, 200));
+    renderer.submit_mip_demand(ImageMipDemand::new(hash_b, 1, 50));
+    step(&mut renderer, &world);
+
+    assert_eq!(renderer.image_resident_base_mip(hash_a), Some(0));
+    assert_eq!(
+        renderer.image_resident_base_mip(hash_b),
+        Some(3),
+        "budget_victims must not double-count natural demotion savings and must push B to tail mip 3"
+    );
+    assert!(
+        renderer.mip_residency_stats().active_bytes <= tight_budget,
+        "active_bytes {} must fit within tight budget {tight_budget}",
+        renderer.mip_residency_stats().active_bytes
+    );
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mip_streaming_failing_provider_isolates_error_and_allows_healthy_sibling_promotion() {
+    struct FailingMipProvider;
+    impl ImageMipProvider for FailingMipProvider {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            Err(ImageMipLoadError::Decode {
+                level,
+                message: "simulated corrupt mip payload".into(),
+            })
+        }
+    }
+
+    let extent_tex = ImageExtent::new(512, 512);
+    let mip_count = extent_tex.mip_level_count();
+    let tail_base = 3;
+    let mut tail_pixels = Vec::new();
+    for level in tail_base..mip_count {
+        let ext = extent_tex.mip_extent(level).unwrap();
+        tail_pixels.extend_from_slice(&MIP_COLORS[3].repeat(ext.pixel_count() as usize));
+    }
+    let broken_id = ImageContentHash::for_streamable(
+        extent_tex,
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        ImageFlags::empty(),
+        mip_count,
+        *blake3::hash(b"broken-sibling").as_bytes(),
+        b"broken-sibling",
+    );
+    let broken_img = ImageAsset::from_streamable(
+        StreamableImageDescriptor::new(
+            extent_tex,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            ImageFlags::empty(),
+            mip_count,
+            tail_base,
+            broken_id,
+            tail_pixels,
+            Arc::new(FailingMipProvider),
+        )
+        .unwrap(),
+    );
+    let broken_hash = broken_img.content_hash();
+
+    let (healthy_img, _) = build_color_coded_10_mip_streamable(b"healthy-sibling", &MIP_COLORS);
+    let healthy_hash = healthy_img.content_hash();
+
+    let gpu_ctx = crate::gpu::isolated_gpu(None, Default::default());
+    let mut renderer = Renderer::new(gpu_ctx);
+    renderer
+        .passes_mut()
+        .register_overlay(
+            PassId("test.error_isolation"),
+            MipDiagnosticPass::new(broken_img, Some(healthy_img)),
+        )
+        .unwrap();
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let world = World::new();
+
+    // Frame 1: both cold-load tail Yellow.
+    let (out1, _) = renderer
+        .render_to_image(
+            &world,
+            &RenderInput::capture(&world, offscreen_packet(extent, 1)),
+        )
+        .unwrap();
+    let px1 = read(
+        renderer.context().device(),
+        renderer.context().queue(),
+        out1.native_texture().unwrap(),
+        extent,
+    );
+    assert_eq!((px1[0], px1[6]), (MIP_COLORS[3], MIP_COLORS[3]));
+
+    // Frame 2: demand mip 0 for BOTH broken (higher priority so evaluated first!) and healthy.
+    // Broken provider Decode error MUST be isolated; healthy sibling promotes cleanly!
+    renderer.submit_mip_demand(ImageMipDemand::new(broken_hash, 0, 500));
+    renderer.submit_mip_demand(ImageMipDemand::new(healthy_hash, 0, 100));
+    let _ = renderer
+        .render_to_image(
+            &world,
+            &RenderInput::capture(&world, offscreen_packet(extent, 2)),
+        )
+        .expect("non-fatal decode error on one candidate must not abort the frame");
+    assert_eq!(renderer.image_resident_base_mip(broken_hash), Some(3));
+    assert_eq!(renderer.image_resident_base_mip(healthy_hash), Some(0));
+
+    // Frame 3: left half keeps broken image's live Yellow tail; right half renders healthy Red mip 0!
+    let (out3, _) = renderer
+        .render_to_image(
+            &world,
+            &RenderInput::capture(&world, offscreen_packet(extent, 3)),
+        )
+        .unwrap();
+    let px3 = read(
+        renderer.context().device(),
+        renderer.context().queue(),
+        out3.native_texture().unwrap(),
+        extent,
+    );
+    assert_eq!(px3[0], MIP_COLORS[3]);
+    assert_eq!(px3[6], MIP_COLORS[0]);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mip_streaming_d2_array_unused_eviction_and_budget_victims_demote_to_tail() {
+    struct ArrayTouchPass {
+        layers: Arc<[ImageAsset]>,
+        pin_img: ImageAsset,
+    }
+    impl RenderPass for ArrayTouchPass {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let _ = context.sampled_image_array(&self.layers)?;
+            let _ = context.sampled_image(&self.pin_img)?;
+            Ok(())
+        }
+    }
+
+    let gpu_ctx = crate::gpu::isolated_gpu(None, Default::default());
+    let mut renderer = Renderer::new(gpu_ctx);
+    let layers: Arc<[ImageAsset]> = Arc::from([
+        build_color_coded_10_mip_streamable(b"arr-evict-l0", &MIP_COLORS).0,
+        build_color_coded_10_mip_streamable(b"arr-evict-l1", &MIP_COLORS).0,
+    ]);
+    let (pin_img, _) = build_color_coded_10_mip_streamable(b"arr-evict-pin", &MIP_COLORS);
+    let pin_hash = pin_img.content_hash();
+
+    renderer
+        .passes_mut()
+        .register_overlay(
+            PassId("test.arr_evict"),
+            ArrayTouchPass {
+                layers: Arc::clone(&layers),
+                pin_img,
+            },
+        )
+        .unwrap();
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let mut world = World::new();
+    world.insert_resource(RenderMemoryBudget {
+        mip_streaming: MipStreamingConfig {
+            unused_evict_frames: 3,
+            ..MipStreamingConfig::minimal_test()
+        },
+        ..RenderMemoryBudget::desktop()
+    });
+
+    let mut frame_idx = 1u64;
+    let mut step = |renderer: &mut Renderer, world: &World| {
+        let packet = offscreen_packet(extent, frame_idx);
+        frame_idx += 1;
+        let _ = renderer
+            .render_to_image(world, &RenderInput::capture(world, packet))
+            .unwrap();
+        renderer.poll_gpu().unwrap();
+    };
+
+    // Cold load + promote array to mip 0 (~2.796 MiB).
+    step(&mut renderer, &world);
+    assert_eq!(renderer.array_resident_base_mip(&layers), Some(3));
+    renderer.submit_array_mip_demand(&layers, 0, false, 100);
+    step(&mut renderer, &world);
+    assert_eq!(renderer.array_resident_base_mip(&layers), Some(0));
+
+    // Stop demanding array for `unused_evict_frames` (3) frames -> demotes to tail mip 3!
+    for _ in 0..3 {
+        step(&mut renderer, &world);
+    }
+    assert_eq!(renderer.array_resident_base_mip(&layers), Some(3));
+    assert!(renderer.mip_residency_stats().demotions >= 1);
+
+    // Re-promote BOTH array (lower priority = 20) and single image (higher priority = 200) to mip 0,
+    // then tighten sampled_image_budget_bytes to 1.6 MiB -> budget_victims must demote the array!
+    renderer.submit_array_mip_demand(&layers, 0, false, 20);
+    renderer.submit_mip_demand(ImageMipDemand::new(pin_hash, 0, 200));
+    step(&mut renderer, &world);
+    assert_eq!(renderer.array_resident_base_mip(&layers), Some(0));
+    assert_eq!(renderer.image_resident_base_mip(pin_hash), Some(0));
+
+    let tight_budget = 1_450_000u64;
+    world.insert_resource(RenderMemoryBudget {
+        sampled_image_budget_bytes: Some(tight_budget),
+        mip_streaming: MipStreamingConfig::minimal_test(),
+        ..RenderMemoryBudget::desktop()
+    });
+    renderer.submit_array_mip_demand(&layers, 0, false, 20);
+    renderer.submit_mip_demand(ImageMipDemand::new(pin_hash, 0, 200));
+    step(&mut renderer, &world);
+
+    assert_eq!(renderer.image_resident_base_mip(pin_hash), Some(0));
+    assert_eq!(renderer.array_resident_base_mip(&layers), Some(3));
+    assert!(renderer.mip_residency_stats().active_bytes <= tight_budget);
+    renderer.check_errors().unwrap();
+}

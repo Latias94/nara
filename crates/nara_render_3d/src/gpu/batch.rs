@@ -379,31 +379,31 @@ impl ViewDraws {
                 batches.has_unlit |= route.unlit;
                 batches.has_pbr |= route.pbr;
                 batches.has_visible_pbr |= route.pbr && in_frustum;
+                let dense_bounds = (count > 1)
+                    .then(|| scene.instances.dense_bounds(draw))
+                    .flatten();
                 // GPU-driven indirect draws skip CPU frustum tests in `BatchScratch` (`in_frustum`
                 // stays `false`), so check frustum visibility explicitly before emitting mip demands.
                 let mip_visible = in_frustum
                     || (indirect
-                        && if count > 1 {
-                            scene.instances.dense_bounds(draw).map_or_else(
-                                || {
-                                    draw.effective_bounds(clip, camera.forward)
-                                        .is_none_or(|bounds| frustum.intersects_aabb(bounds))
-                                },
-                                |all| {
-                                    all.iter().any(|bounds| {
-                                        bounds
-                                            .aabb()
-                                            .is_some_and(|aabb| frustum.intersects_aabb(aabb))
-                                    })
-                                },
-                            )
-                        } else {
-                            draw.effective_bounds(clip, camera.forward)
-                                .is_none_or(|bounds| frustum.intersects_aabb(bounds))
-                        });
+                        && dense_bounds.map_or_else(
+                            || {
+                                draw.effective_bounds(clip, camera.forward)
+                                    .is_none_or(|bounds| frustum.intersects_aabb(bounds))
+                            },
+                            |all| {
+                                all.iter().any(|bounds| {
+                                    bounds
+                                        .aabb()
+                                        .is_some_and(|aabb| frustum.intersects_aabb(aabb))
+                                })
+                            },
+                        ));
                 if mip_visible {
                     record_draw_mip_demands(
                         draw,
+                        dense_bounds,
+                        &frustum,
                         scene.instances.materials.get(draw.material),
                         view_clip,
                         camera.forward,
@@ -1161,12 +1161,13 @@ fn projected_screen_extent_px(bounds: Aabb3d, clip: Mat4, viewport: [f32; 2]) ->
                 let z = if iz == 0 { min.z } else { max.z };
                 let p = clip * Vec3::new(x, y, z).extend(1.0);
                 if !p.w.is_finite() || p.w <= 1e-4 {
-                    // Straddling or behind the near plane: conservatively request full screen.
-                    return max_vp;
+                    // Straddling or behind the near plane: conservatively request full resolution
+                    // without clamping close-up 4K surfaces to a single viewport width.
+                    return max_vp * 16.0;
                 }
                 let inv_w = p.w.recip();
-                let nx = (p.x * inv_w).clamp(-1.0, 1.0);
-                let ny = (p.y * inv_w).clamp(-1.0, 1.0);
+                let nx = (p.x * inv_w).clamp(-16.0, 16.0);
+                let ny = (p.y * inv_w).clamp(-16.0, 16.0);
                 ndc_min[0] = ndc_min[0].min(nx);
                 ndc_min[1] = ndc_min[1].min(ny);
                 ndc_max[0] = ndc_max[0].max(nx);
@@ -1207,18 +1208,53 @@ fn material_slot_uv_scale(material: &Material, slot_index: usize) -> f32 {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_draw_mip_demands(
     draw: &Draw,
+    dense_bounds: Option<&[super::gpu_driven::InstanceBounds]>,
+    frustum: &Frustum,
     material: &Material,
     clip: Mat4,
     camera_forward: Vec3,
     viewport: [f32; 2],
     demands: &mut HashMap<ImageContentHash, ImageMipDemand>,
 ) {
-    let screen_px = draw.effective_bounds(clip, camera_forward).map_or_else(
-        || viewport[0].max(viewport[1]).max(1.0),
-        |bounds| projected_screen_extent_px(bounds, clip, viewport),
-    );
+    let fallback_px = viewport[0].max(viewport[1]).max(1.0);
+    let screen_px = if let Some(all) = dense_bounds {
+        let mut max_px = 0.0f32;
+        for bounds in all {
+            match bounds.aabb() {
+                Some(aabb) => {
+                    let eff = super::instances::screen_outline_bounds(
+                        aabb,
+                        clip,
+                        camera_forward,
+                        draw.route.screen_outline_width,
+                    )
+                    .unwrap_or(aabb);
+                    if frustum.intersects_aabb(eff) {
+                        max_px = max_px.max(projected_screen_extent_px(eff, clip, viewport));
+                    }
+                }
+                None => {
+                    max_px = max_px.max(fallback_px);
+                }
+            }
+        }
+        if max_px > 0.0 {
+            max_px
+        } else {
+            draw.effective_bounds(clip, camera_forward)
+                .map_or(fallback_px, |bounds| {
+                    projected_screen_extent_px(bounds, clip, viewport)
+                })
+        }
+    } else {
+        draw.effective_bounds(clip, camera_forward)
+            .map_or(fallback_px, |bounds| {
+                projected_screen_extent_px(bounds, clip, viewport)
+            })
+    };
     let tier = material.tier();
     let priority = screen_px.clamp(1.0, 65_535.0) as u32;
     for (slot_index, slot) in material.images.slots.iter().enumerate() {
@@ -1250,6 +1286,56 @@ fn record_draw_mip_demands(
             .entry(hash)
             .and_modify(|existing| *existing = existing.merge(demand))
             .or_insert(demand);
+    }
+    if let Some(custom) = material.custom.as_ref() {
+        for entry in custom.resource_layout().bindings() {
+            let Some(resource) = custom.resource(entry.binding) else {
+                continue;
+            };
+            let base_only_sampler = matches!(
+                custom.resource(entry.binding.saturating_add(1)),
+                Some(crate::material::CustomResource::Sampler(s))
+                    if s.mipmap_filter == MipmapFilterMode::BaseOnly
+            );
+            let mut push_custom = |image: &nara_asset::image::ImageAsset| {
+                let hash = image.content_hash();
+                let demand = if base_only_sampler || image.mip_level_count() <= 1 {
+                    ImageMipDemand::pinned(hash)
+                } else {
+                    let tex_extent = image.extent().width.max(image.extent().height) as f32;
+                    let lod = (tex_extent / screen_px).max(1.0).log2().max(0.0);
+                    ImageMipDemand::from_lod(
+                        hash,
+                        lod,
+                        image.mip_level_count().saturating_sub(1),
+                        priority,
+                    )
+                };
+                demands
+                    .entry(hash)
+                    .and_modify(|existing| *existing = existing.merge(demand))
+                    .or_insert(demand);
+            };
+            match resource {
+                crate::material::CustomResource::Texture { source, resident } => {
+                    if let nara_asset::TextureRef::Image(slot) = source
+                        && let Some(image) = slot
+                            .inline_asset()
+                            .map(std::sync::Arc::as_ref)
+                            .or(resident.as_ref())
+                    {
+                        push_custom(image);
+                    }
+                }
+                crate::material::CustomResource::ImageArray(layers) => {
+                    for layer in layers.iter() {
+                        push_custom(layer);
+                    }
+                }
+                crate::material::CustomResource::Storage { .. }
+                | crate::material::CustomResource::Sampler(_) => {}
+            }
+        }
     }
 }
 

@@ -93,6 +93,60 @@ fn cache_identity_includes_layer_order_and_pixels() {
     assert!(key(&forward) != key(&forward[..1]));
 }
 
+#[test]
+fn gl_six_layer_non_square_array_walks_finer_from_square_1x1_tail() {
+    use super::super::mip_streaming::resolve_array_mip_plan;
+
+    // 128x64 non-square array has 8 mips: mip 6 = 2x1 (non-square), mip 7 = 1x1 (square!).
+    let non_square = rgba(
+        ImageExtent::new(128, 64),
+        ImageColorSpace::Linear,
+        &[10, 20, 30, 40, 50, 60, 70, 80],
+    );
+    let plan = resolve_array_mip_plan(
+        &non_square,
+        wgpu::Features::empty(),
+        wgpu::Backend::Gl,
+        6,
+        7,
+        true,
+    )
+    .expect("non-square 6-layer array must walk finer from 1x1 to 2x1 on GL");
+    assert_eq!(plan.base_mip, 6);
+    assert_eq!(plan.physical_extent, ImageExtent::new(2, 1));
+
+    // A square 6-layer array (64x64) is ambiguous at every mip on GL and must be rejected.
+    let square = rgba(
+        ImageExtent::new(64, 64),
+        ImageColorSpace::Linear,
+        &[10, 20, 30, 40, 50, 60, 70],
+    );
+    assert!(
+        resolve_array_mip_plan(
+            &square,
+            wgpu::Features::empty(),
+            wgpu::Backend::Gl,
+            6,
+            6,
+            true,
+        )
+        .is_none()
+    );
+
+    // A single-layer array is always ambiguous on GL regardless of aspect ratio.
+    assert!(
+        resolve_array_mip_plan(
+            &non_square,
+            wgpu::Features::empty(),
+            wgpu::Backend::Gl,
+            1,
+            0,
+            true,
+        )
+        .is_none()
+    );
+}
+
 #[cfg(not(target_family = "wasm"))]
 mod native {
     use std::{sync::mpsc, time::Duration};

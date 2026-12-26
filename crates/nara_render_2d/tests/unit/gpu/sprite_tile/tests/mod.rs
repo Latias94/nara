@@ -519,5 +519,177 @@ fn material_fallback_reapplies_current_overrides_to_the_validated_sprite_layout(
     assert_eq!(restored.uniform_bytes(), base.uniform_bytes());
 }
 
+#[test]
+fn collect_2d_mip_demands_includes_captured_surfaces_and_auxiliary_meshes() {
+    use crate::mesh2d::{
+        Mesh2d, Mesh2dAsset, Mesh2dVertex,
+        extract::{ExtractedMesh2d, ExtractedMeshes2d},
+    };
+    use crate::sprite::PainterOrder;
+    use crate::sprite_render::{
+        NormalMapState, PreparedTexture2d,
+        scene::ExtractedScene2d,
+        subtrees::{ExtractedMultiMesh2d, ExtractedSubtrees},
+        surface::CapturedSurface2d,
+    };
+    use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImagePacket,
+        build_image_render_frame_packet, image::PreparedImageResource,
+    };
+    use nara_render_data::{MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, RenderLayers};
+
+    let make_prepared = |seed: u8| -> PreparedImageResource {
+        let extent = ImageExtent::new(64, 64);
+        let mips = extent.mip_level_count();
+        let mut bytes = Vec::new();
+        for level in 0..mips {
+            let ext = extent.mip_extent(level).unwrap();
+            bytes.extend_from_slice(&[seed, 42, 84, 255].repeat(ext.pixel_count() as usize));
+        }
+        let img = ImageAsset::with_mips(
+            extent,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            mips,
+            bytes,
+        )
+        .unwrap();
+        PreparedImageResource::from_image(&img)
+    };
+
+    let sprite_spec = make_prepared(11);
+    let sprite_mask = make_prepared(22);
+    let mesh_albedo = make_prepared(33);
+    let mesh_spec = make_prepared(44);
+    let multi_albedo = make_prepared(55);
+    let multi_mask = make_prepared(66);
+
+    let mut world = World::new();
+    let owner = world.spawn_empty().id();
+    let mesh_entity = world.spawn_empty().id();
+    let multi_entity = world.spawn_empty().id();
+
+    let extent = Extent2d::new(128, 128).unwrap();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let target = RenderImagePacket::new(image, extent).unwrap();
+    let v = view(
+        RenderTarget::Image(image),
+        0,
+        0,
+        ViewLoadOp::Clear(Color::BLACK),
+    );
+    let mut views = ExtractedViews::default();
+    views.push(v);
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        target,
+    )
+    .unwrap()
+    .unwrap();
+
+    // 1. Sprite batch with companion CapturedSurface2d specular_map + mask_map.
+    let mut batches = SpriteBatches::default();
+    batches.replace(vec![batch(&v, 0, Color::WHITE, None)]);
+    batches.owners = Some(Arc::from([owner]));
+    Arc::make_mut(&mut batches.surfaces).insert(
+        owner,
+        CapturedSurface2d {
+            authored: true,
+            specular_map: Some(sprite_spec.clone()),
+            mask_map: Some(sprite_mask.clone()),
+            ..Default::default()
+        },
+    );
+    world.insert_resource(batches);
+
+    // 2. Auxiliary Mesh2d with texture + companion specular_map.
+    let vertices = [
+        Vec2::new(-0.5, -0.5),
+        Vec2::new(0.5, -0.5),
+        Vec2::new(0.5, 0.5),
+        Vec2::new(-0.5, 0.5),
+    ]
+    .map(|position| Mesh2dVertex {
+        position,
+        uv: Vec2::ZERO,
+        color: [1.0; 4],
+    });
+    let geometry = Mesh2dAsset::new(vertices.to_vec(), vec![0, 1, 2, 0, 2, 3]).unwrap();
+    let mesh_handle = nara_asset::allocate_anonymous_handle().unwrap();
+    world.insert_resource(ExtractedMeshes2d(vec![ExtractedMesh2d {
+        entity: mesh_entity,
+        instance: Mesh2d::new(mesh_handle),
+        material: None,
+        capture: None,
+        geometry,
+        revision: nara_asset::Assets::default().slot_revision(mesh_handle),
+        image: Some(PreparedTexture2d::Inline(mesh_albedo.clone())),
+        affine: nara_core::Affine2::IDENTITY,
+        order: PainterOrder::default(),
+        sort_offset: None,
+        layers: RenderLayers::DEFAULT,
+        unlit: false,
+        pickable: false,
+        palette: None,
+        normal: NormalMapState::Absent,
+        normal_scale: 1.0,
+        surface: CapturedSurface2d {
+            authored: true,
+            specular_map: Some(mesh_spec.clone()),
+            ..Default::default()
+        },
+    }]));
+
+    // 3. Auxiliary MultiMesh2d with texture + companion mask_map.
+    let multi_mesh = MultiMesh2d {
+        instances: MultiMesh2dInstances::new(vec![MultiMesh2dInstance::default()]).unwrap(),
+        ..Default::default()
+    };
+    world.insert_resource(ExtractedSubtrees {
+        multi_meshes: vec![ExtractedMultiMesh2d {
+            entity: multi_entity,
+            mesh: multi_mesh,
+            affine: nara_core::Affine2::IDENTITY,
+            order: PainterOrder::default(),
+            sort_offset: None,
+            layers: RenderLayers::DEFAULT,
+            unlit: false,
+            texture: Some(PreparedTexture2d::Inline(multi_albedo.clone())),
+            normal: NormalMapState::Absent,
+            surface: CapturedSurface2d {
+                authored: true,
+                mask_map: Some(multi_mask.clone()),
+                ..Default::default()
+            },
+        }],
+        ..Default::default()
+    });
+    world.init_resource::<ExtractedScene2d>();
+
+    let mut pass = SpriteTilePass::default();
+    pass.begin_frame_extraction(&world, &[&packet], true);
+    pass.extract(&world, &packet, &|_, _| false);
+    let mut demands = Vec::new();
+    pass.collect_mip_demands(&mut demands);
+    let hashes: std::collections::HashSet<_> = demands.iter().map(|d| d.hash).collect();
+
+    for (label, res) in [
+        ("sprite specular_map", &sprite_spec),
+        ("sprite mask_map", &sprite_mask),
+        ("auxiliary Mesh2d image", &mesh_albedo),
+        ("auxiliary Mesh2d specular_map", &mesh_spec),
+        ("auxiliary MultiMesh2d texture", &multi_albedo),
+        ("auxiliary MultiMesh2d mask_map", &multi_mask),
+    ] {
+        assert!(
+            hashes.contains(&res.content_hash()),
+            "collect_2d_mip_demands must include {label}"
+        );
+    }
+}
+
 #[path = "../../../../fixtures/material.rs"]
 mod fixture;

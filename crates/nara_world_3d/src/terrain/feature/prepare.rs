@@ -1,5 +1,54 @@
 use super::*;
 
+fn terrain_pixels_per_local_unit(
+    view: &RenderFeature3dView<'_>,
+    surface: &crate::gpu::Surface<Arc<Terrain3d>>,
+) -> f32 {
+    let clip = view.raster_relative_world_to_clip;
+    let row0 = clip.row(0);
+    let row1 = clip.row(1);
+    let row3 = clip.row(3);
+    let sx = Vec3::new(row0.x, row0.y, row0.z).length();
+    let sy = Vec3::new(row1.x, row1.y, row1.z).length();
+    let vp_w = view.viewport.physical_width as f32;
+    let vp_h = view.viewport.physical_height as f32;
+    let scale_px = (0.5 * vp_w * sx).max(0.5 * vp_h * sy);
+    if !scale_px.is_finite() || scale_px <= 0.0 {
+        return f32::INFINITY;
+    }
+    let world_scale = surface
+        .world_from_local
+        .matrix3
+        .x_axis
+        .length()
+        .max(surface.world_from_local.matrix3.y_axis.length())
+        .max(surface.world_from_local.matrix3.z_axis.length());
+    let world_scale = if world_scale.is_finite() && world_scale > 1e-4 {
+        world_scale
+    } else {
+        1.0
+    };
+    let is_perspective = Vec3::new(row3.x, row3.y, row3.z).length() > 1e-5;
+    let w_eff = if let Some(bounds) = terrain_bounds(surface) {
+        let eye = surface.local_eye(view.raster_origin());
+        let local_eye = Vec3::new(eye[0] as f32, eye[1] as f32, eye[2] as f32);
+        let nearest_local = local_eye.clamp(bounds.min(), bounds.max());
+        let nearest_world_rel =
+            surface.world_from_local.transform_point3(nearest_local) - view.raster_origin();
+        let p_clip = clip * nearest_world_rel.extend(1.0);
+        if is_perspective {
+            nearest_world_rel.length().max(p_clip.w).max(1e-4)
+        } else {
+            p_clip.w.abs().max(1e-4)
+        }
+    } else if is_perspective {
+        return f32::INFINITY;
+    } else {
+        row3.w.abs().max(1e-4)
+    };
+    (scale_px / w_eff) * world_scale
+}
+
 fn terrain_accumulation<'a>(
     board: &'a ViewBlackboard<'_, '_>,
     mask: RenderLayers,
@@ -102,9 +151,14 @@ impl TerrainFeature3d {
         for (index, tiles) in surfaces {
             let index = *index;
             let surface = &self.extraction.surfaces[index];
-            let (textures, texture_masks) = state
-                .textures
-                .views(gpu, shade.then_some(&self.textures[index]))?;
+            let texture_request = shade.then(|| {
+                (
+                    &self.textures[index],
+                    surface.component.material_layers(),
+                    terrain_pixels_per_local_unit(view, surface),
+                )
+            });
+            let (textures, texture_masks) = state.textures.views(gpu, texture_request)?;
             let uniform = TerrainUniform::build(
                 view,
                 view_uniform,

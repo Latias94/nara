@@ -31,7 +31,9 @@ mod mesh;
 pub use mesh::{GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload};
 mod mip_streaming;
 
-use mip_streaming::{MipStreamingState, resolve_mip_plan, texture_mip_chain_bytes};
+use mip_streaming::{
+    MipStreamingState, resolve_array_mip_plan, resolve_mip_plan, texture_mip_chain_bytes,
+};
 
 const DEFAULT_STAGING_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
 
@@ -109,6 +111,7 @@ pub(super) struct ResidentArray {
     pub(super) resident_base_mip: u32,
     pub(super) resident_bytes: u64,
     pub(super) streamable: bool,
+    pub(super) unused_frames: u32,
     pub(super) last_demanded_frame: u64,
 }
 
@@ -298,14 +301,28 @@ impl GpuImageCache {
             if entry.resident_base_mip == 0 {
                 return Ok(entry.view);
             }
+            if let Some(pending_view) = self.pending_full_res_view(hash) {
+                return Ok(pending_view);
+            }
             if let Some(waker) = context.callbacks().redraw_waker() {
                 waker.wake_by_ref();
             }
             return Err(WgpuRenderError::TargetsBusy);
         }
         let layers = std::slice::from_ref(image);
-        self.upload_image(context, work, hash, layers, frame, true)
-            .map(|(view, _, _)| view)
+        match self.upload_entry(context, work, UploadKey::Image(hash), layers, frame, true)? {
+            PublishedEntry::Image(entry) => {
+                debug_assert_eq!(entry.resident_base_mip, 0);
+                if entry.resident_base_mip != 0 {
+                    if let Some(waker) = context.callbacks().redraw_waker() {
+                        waker.wake_by_ref();
+                    }
+                    return Err(WgpuRenderError::TargetsBusy);
+                }
+                Ok(entry.view)
+            }
+            PublishedEntry::Array(_) => unreachable!("image upload returned array entry"),
+        }
     }
 
     fn upload_image(
@@ -358,27 +375,32 @@ impl GpuImageCache {
                 .max()
                 .unwrap_or(0)
         };
-        let plan = resolve_mip_plan(
-            first,
-            context.device().features(),
-            requested_base,
-            any_streamable,
-        );
-        if matches!(key, UploadKey::Array(_))
-            && context.adapter().get_info().backend == wgpu::Backend::Gl
-            && array::is_gl_cube_ambiguous_d2_array(
-                plan.physical_extent.width,
-                plan.physical_extent.height,
+        let plan = match key {
+            UploadKey::Image(_) => resolve_mip_plan(
+                first,
+                context.device().features(),
+                requested_base,
+                any_streamable,
+            ),
+            UploadKey::Array(_) => resolve_array_mip_plan(
+                first,
+                context.device().features(),
+                context.adapter().get_info().backend,
                 layers.len() as u32,
+                requested_base,
+                any_streamable,
             )
-        {
-            return Err(WgpuRenderError::InvalidTarget(
+            .ok_or(WgpuRenderError::InvalidTarget(
                 "wgpu's OpenGL backend cannot sample single-layer or cube-compatible 2D arrays",
-            ));
-        }
+            ))?,
+        };
         let pitch = self.start_upload_budget(first, plan.physical_extent, plan.format, frame)?;
+        let existing_pending = self
+            .pending
+            .remove(&key)
+            .filter(|s| !force_full_res || s.base_mip == 0);
         let (texture, mut progress, saved, base_mip, physical_extent, streamable, decoded_prefix) =
-            if let Some(s) = self.pending.remove(&key) {
+            if let Some(s) = existing_pending {
                 (
                     s.texture,
                     s.progress,
@@ -542,6 +564,7 @@ impl GpuImageCache {
                         resident_base_mip: base_mip,
                         resident_bytes,
                         streamable,
+                        unused_frames: 0,
                         last_demanded_frame: frame,
                     })
                 })
