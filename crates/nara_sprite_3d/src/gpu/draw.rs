@@ -118,6 +118,7 @@ impl Resources {
         }
         let pipeline = self.pipes.as_mut()?.pipeline(
             gpu.device(),
+            gpu.pipeline_cache(),
             Pass::OccludedSilhouette,
             view.color_format,
             view.sample_count,
@@ -196,6 +197,7 @@ impl Resources {
         };
         draws.pipeline = Some(pipes.pipeline(
             gpu.device(),
+            gpu.pipeline_cache(),
             kind,
             view.color_format,
             samples,

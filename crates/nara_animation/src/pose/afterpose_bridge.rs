@@ -19,9 +19,10 @@ use afterpose::{
         apply_two_bone_ik,
     },
     spring_bone::{
-        ColliderShape, ExternalForceInput, ExternalSpringCollider, SimSpace, SpringChainConfig,
-        SpringNodeConfig, SpringRigBuilder, SpringRigConfig, SpringRigState, StiffnessModel,
-        SubstepConfig, TargetPoseSource, step_spring_bones,
+        ColliderShape, ExternalForceInput, ExternalSpringCollider, ResolvedCollider, SimSpace,
+        SpringChainConfig, SpringColliderConfig, SpringNodeConfig, SpringRigBuilder,
+        SpringRigConfig, SpringRigState, StiffnessModel, SubstepConfig, TargetPoseSource,
+        step_spring_bones,
     },
     warping::{
         OrientationWarpConfig, OrientationWarpInput, solve_orientation_warp, warp_root_transform,
@@ -2293,6 +2294,7 @@ pub(super) mod spring {
     #[derive(Clone, PartialEq)]
     struct RigSignature {
         joints: Vec<Entity>,
+        skeleton_entities: Vec<Entity>,
         offsets: Vec<[u32; 3]>,
         stiffness_bits: u32,
         drag_bits: u32,
@@ -2304,6 +2306,7 @@ pub(super) mod spring {
     pub(super) struct CachedSpring {
         signature: RigSignature,
         skeleton: Skeleton,
+        joint_bone_ids: Vec<BoneId>,
         config: SpringRigConfig,
         state: SpringRigState,
         pose: Pose,
@@ -2330,8 +2333,13 @@ pub(super) mod spring {
         pub(super) path: Vec<Entity>,
         pub(super) offsets: Vec<Vec3>,
         pub(super) locals: Vec<Transform>,
+        pub(super) relays: Vec<Affine3A>,
+        pub(super) relay_scratch: Vec<Entity>,
+        pub(super) skeleton_bones: Vec<(Entity, Transform)>,
+        pub(super) joint_bone_ids: Vec<BoneId>,
         pub(super) targets: Vec<Vec3>,
         pub(super) colliders: Vec<ExternalSpringCollider>,
+        pub(super) resolved_colliders: Vec<ResolvedCollider>,
         pub(super) rotations: Vec<Quat>,
     }
 
@@ -2414,145 +2422,373 @@ pub(super) mod spring {
         dir * speed + side * (speed * turb)
     }
 
-    /// Evaluates the minimum signed clearance from `point` (with `hit_radius`) to all colliders.
-    fn min_collider_clearance(
-        point: Vec3,
-        hit_radius: f32,
-        colliders: &[ExternalSpringCollider],
-    ) -> f32 {
+    #[inline]
+    fn has_nonzero_direction(v: Vec3) -> bool {
+        if !v.is_finite() {
+            return false;
+        }
+        let len_sq = v.length_squared();
+        len_sq.is_infinite() || len_sq > EPS * EPS
+    }
+
+    fn is_valid_collider_shape(shape: &ColliderShape) -> bool {
+        let radius_ok = |r: f32| r.is_finite() && r >= 0.0;
+        match *shape {
+            ColliderShape::Sphere { offset, radius, .. } => offset.is_finite() && radius_ok(radius),
+            ColliderShape::Capsule {
+                head, tail, radius, ..
+            } => head.is_finite() && tail.is_finite() && radius_ok(radius),
+            ColliderShape::TaperedCapsule {
+                head,
+                tail,
+                radius0,
+                radius1,
+            } => head.is_finite() && tail.is_finite() && radius_ok(radius0) && radius_ok(radius1),
+            ColliderShape::Obb {
+                offset,
+                rotation,
+                half_extents,
+            } => {
+                let norm = rotation.length_squared();
+                offset.is_finite()
+                    && norm.is_finite()
+                    && norm > EPS * EPS
+                    && half_extents.is_finite()
+                    && half_extents.min_element() >= 0.0
+            }
+            ColliderShape::HalfSpacePlane { offset, normal } => {
+                offset.is_finite() && has_nonzero_direction(normal)
+            }
+        }
+    }
+
+    /// Resolves external colliders into world/simulation space using `afterpose 0.3.0`'s exact
+    /// [`SpringColliderConfig::resolve`] geometry (minimum-stretch / Gershgorin scale for
+    /// containment shapes and inverse-transpose normalized normals for oblique planes, cleanly
+    /// skipping singular or non-finite transforms without producing NaN).
+    fn resolve_external_colliders(
+        external: &[ExternalSpringCollider],
+        out: &mut Vec<ResolvedCollider>,
+    ) {
+        out.clear();
+        for c in external {
+            if !c.world_transform.is_finite() || !is_valid_collider_shape(&c.shape) {
+                continue;
+            }
+            let resolved = SpringColliderConfig {
+                bone: BoneId(0),
+                shape: c.shape,
+            }
+            .resolve(c.world_transform);
+            if is_valid_collider_shape(&resolved.shape) {
+                out.push(resolved);
+            }
+        }
+    }
+
+    /// Evaluates the signed clearance from `point` (with `hit_radius`) to one resolved collider.
+    #[inline]
+    fn single_collider_clearance(point: Vec3, hit_radius: f32, collider: &ResolvedCollider) -> f32 {
+        let hit = hit_radius.max(0.0);
+        match collider.shape {
+            ColliderShape::Sphere {
+                offset,
+                radius,
+                inside,
+            } => {
+                let dist = point.distance(offset);
+                if inside {
+                    (radius - hit) - dist
+                } else {
+                    dist - (radius + hit)
+                }
+            }
+            ColliderShape::Capsule {
+                head,
+                tail,
+                radius,
+                inside,
+            } => {
+                let ab = tail - head;
+                let ab_len_sq = ab.length_squared();
+                let t = if ab_len_sq > 1e-12 {
+                    ((point - head).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dist = point.distance(head + ab * t);
+                if inside {
+                    (radius - hit) - dist
+                } else {
+                    dist - (radius + hit)
+                }
+            }
+            ColliderShape::HalfSpacePlane { offset, normal } => (point - offset).dot(normal) - hit,
+            _ => {
+                let pushed = collider.resolve_point(point, hit, Vec3::Y);
+                let delta = pushed - point;
+                let len = delta.length();
+                if len > EPS { -len } else { 0.0 }
+            }
+        }
+    }
+
+    /// Evaluates the minimum signed clearance from `point` (with `hit_radius`) to all resolved
+    /// colliders.
+    fn min_collider_clearance(point: Vec3, hit_radius: f32, colliders: &[ResolvedCollider]) -> f32 {
         colliders
             .iter()
-            .map(|c| match c.shape {
-                ColliderShape::Sphere {
-                    offset,
-                    radius,
-                    inside,
-                } => {
-                    let center = c.world_transform.transform_point3(offset);
-                    if inside {
-                        (radius - hit_radius) - point.distance(center)
-                    } else {
-                        point.distance(center) - (radius + hit_radius)
-                    }
-                }
-                ColliderShape::Capsule {
-                    head,
-                    tail,
-                    radius,
-                    inside,
-                } => {
-                    let a = c.world_transform.transform_point3(head);
-                    let b = c.world_transform.transform_point3(tail);
-                    let ab = b - a;
-                    let ab_len_sq = ab.length_squared();
-                    let t = if ab_len_sq > 1e-12 {
-                        ((point - a).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let dist = point.distance(a + ab * t);
-                    if inside {
-                        (radius - hit_radius) - dist
-                    } else {
-                        dist - (radius + hit_radius)
-                    }
-                }
-                ColliderShape::HalfSpacePlane { offset, normal } => {
-                    let plane_p = c.world_transform.transform_point3(offset);
-                    let n = (c.world_transform.matrix3 * normal).normalize_or_zero();
-                    (point - plane_p).dot(n) - hit_radius
-                }
-                _ => f32::INFINITY,
-            })
+            .map(|c| single_collider_clearance(point, hit_radius, c))
             .fold(f32::INFINITY, f32::min)
     }
 
-    /// Pushes `point` out of any penetrating external collider once.
-    fn push_point_out_of_colliders(
-        mut point: Vec3,
-        fallback_dir: Vec3,
+    /// Numerically stable angle in `[0, PI]` between two unit directions, avoiding cosine
+    /// precision loss for zero and near-zero cone angles.
+    #[inline]
+    fn unit_angle_between(a: Vec3, b: Vec3) -> f32 {
+        2.0 * (0.5 * (a - b).length()).clamp(0.0, 1.0).asin()
+    }
+
+    #[inline]
+    fn clamp_to_cone(dir: Vec3, rest_dir: Vec3, max_angle: f32) -> Vec3 {
+        if max_angle >= PI - 1e-4 {
+            return dir;
+        }
+        if max_angle <= 1e-6 {
+            return rest_dir;
+        }
+        if unit_angle_between(dir, rest_dir) <= max_angle {
+            return dir;
+        }
+        let tangent = dir - rest_dir * dir.dot(rest_dir);
+        let side = tangent
+            .try_normalize()
+            .unwrap_or_else(|| perpendicular(rest_dir));
+        let (s, c) = max_angle.sin_cos();
+        (rest_dir * c + side * s).normalize()
+    }
+
+    #[inline]
+    fn is_better_candidate(
+        cand_clear: f32,
+        cand_align: f32,
+        best_clear: f32,
+        best_align: f32,
+    ) -> bool {
+        let cand_ok = cand_clear >= -1e-6;
+        let best_ok = best_clear >= -1e-6;
+        if cand_ok && !best_ok {
+            true
+        } else if !cand_ok && best_ok {
+            false
+        } else if cand_ok {
+            cand_align > best_align + 1e-7
+                || ((cand_align - best_align).abs() <= 1e-7 && cand_clear > best_clear)
+        } else {
+            cand_clear > best_clear + 1e-7
+                || ((cand_clear - best_clear).abs() <= 1e-7 && cand_align > best_align)
+        }
+    }
+
+    /// Moves `dir` on the parent-space length sphere to clear a single resolved collider using
+    /// pulled-back gradient marching + bisection (matching `afterpose`'s `lock_contact`), with
+    /// full 4-axis orthogonal tangent escape whenever the push normal is zero or collinear.
+    #[allow(clippy::too_many_arguments)]
+    fn lock_single_collider(
+        dir: Vec3,
+        tip_dir: Vec3,
+        rest_dir: Vec3,
+        max_angle: f32,
+        joint_pivot: Affine3A,
+        length: f32,
         hit_radius: f32,
-        colliders: &[ExternalSpringCollider],
+        collider: &ResolvedCollider,
     ) -> Vec3 {
-        let hit = hit_radius.max(0.0);
-        for c in colliders {
-            match c.shape {
-                ColliderShape::Sphere {
-                    offset,
-                    radius,
-                    inside,
-                } => {
-                    let center = c.world_transform.transform_point3(offset);
-                    let delta = point - center;
-                    let dist = delta.length();
-                    if inside {
-                        let limit = (radius - hit).max(0.0);
-                        if dist > limit && dist > EPS {
-                            point = center + delta * (limit / dist);
-                        }
-                    } else {
-                        let min_dist = radius + hit;
-                        if dist < min_dist {
-                            let normal = if dist > EPS {
-                                delta / dist
-                            } else {
-                                fallback_dir.try_normalize().unwrap_or(Vec3::Y)
-                            };
-                            point = center + normal * min_dist;
+        let clearance = |d: Vec3| -> f32 {
+            let p = joint_pivot.transform_point3(d * length);
+            single_collider_clearance(p, hit_radius, collider)
+        };
+        let c0 = clearance(dir);
+        if c0 >= -1e-6 {
+            return dir;
+        }
+        let p = joint_pivot.transform_point3(dir * length);
+        let fallback = joint_pivot.transform_vector3(dir);
+        let push = collider.resolve_point(p, hit_radius, fallback) - p;
+        let push_len = push.length();
+        let gradient = if push_len > EPS {
+            joint_pivot.matrix3.transpose() * (push / push_len)
+        } else {
+            Vec3::ZERO
+        };
+        let tangent = gradient - dir * dir.dot(gradient);
+        let tangent_len = tangent.length();
+        let has_gradient = tangent_len > EPS;
+        let basis = if has_gradient {
+            tangent / tangent_len
+        } else {
+            perpendicular(dir)
+        };
+        let cross = dir
+            .cross(basis)
+            .try_normalize()
+            .unwrap_or_else(|| perpendicular(basis));
+        let has_cone = max_angle < PI - 1e-4;
+        let in_cone = |d: Vec3| !has_cone || unit_angle_between(d, rest_dir) <= max_angle + 1e-6;
+
+        let mut best_dir = dir;
+        let mut best_clear = c0;
+        let mut best_in_cone = in_cone(dir);
+        let mut best_align = dir.dot(tip_dir);
+
+        let initial_hi = if has_gradient {
+            (push_len / (length * tangent_len).max(EPS)).clamp(0.001, 0.25)
+        } else {
+            0.125
+        };
+
+        for (idx, axis) in [basis, cross, -basis, -cross].into_iter().enumerate() {
+            let at = |theta: f32| -> Vec3 {
+                let (s, c) = theta.sin_cos();
+                (dir * c + axis * s).normalize()
+            };
+            let mut lo = 0.0_f32;
+            let mut hi = initial_hi;
+            let mut axis_best_dir = dir;
+            let mut axis_best_clear = c0;
+            let mut found_clear = false;
+            loop {
+                let trial = at(hi);
+                let c = clearance(trial);
+                if c >= -1e-6 {
+                    let target = c.min(0.0);
+                    for _ in 0..17 {
+                        let mid = 0.5 * (lo + hi);
+                        if clearance(at(mid)) >= target {
+                            hi = mid;
+                        } else {
+                            lo = mid;
                         }
                     }
+                    axis_best_dir = at(hi);
+                    axis_best_clear = clearance(axis_best_dir);
+                    found_clear = true;
+                    break;
                 }
-                ColliderShape::Capsule {
-                    head,
-                    tail,
-                    radius,
-                    inside,
-                } => {
-                    let a = c.world_transform.transform_point3(head);
-                    let b = c.world_transform.transform_point3(tail);
-                    let ab = b - a;
-                    let ab_len_sq = ab.length_squared();
-                    let t = if ab_len_sq > 1e-12 {
-                        ((point - a).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let closest = a + ab * t;
-                    let delta = point - closest;
-                    let dist = delta.length();
-                    if inside {
-                        let limit = (radius - hit).max(0.0);
-                        if dist > limit && dist > EPS {
-                            point = closest + delta * (limit / dist);
-                        }
-                    } else {
-                        let min_dist = radius + hit;
-                        if dist < min_dist {
-                            let normal = if dist > EPS {
-                                delta / dist
-                            } else {
-                                fallback_dir.try_normalize().unwrap_or(Vec3::Y)
-                            };
-                            point = closest + normal * min_dist;
-                        }
-                    }
+                if c > axis_best_clear {
+                    axis_best_clear = c;
+                    axis_best_dir = trial;
                 }
-                ColliderShape::HalfSpacePlane { offset, normal } => {
-                    let plane_p = c.world_transform.transform_point3(offset);
-                    let n = (c.world_transform.matrix3 * normal).normalize_or_zero();
-                    let dist = (point - plane_p).dot(n);
-                    if dist < hit {
-                        point += n * (hit - dist);
-                    }
+                if hi >= PI {
+                    break;
                 }
-                _ => {}
+                lo = hi;
+                hi = (hi + hi.min(0.25)).min(PI);
+            }
+            if has_gradient && idx == 0 && found_clear {
+                return axis_best_dir;
+            }
+            let cand_in_cone = in_cone(axis_best_dir);
+            let cand_align = axis_best_dir.dot(tip_dir);
+            let cand_ok = axis_best_clear >= -1e-6;
+            let best_ok = best_clear >= -1e-6;
+            let better = if cand_ok && !best_ok {
+                true
+            } else if !cand_ok && best_ok {
+                false
+            } else if cand_ok {
+                (cand_in_cone && !best_in_cone)
+                    || (cand_in_cone == best_in_cone && cand_align > best_align + 1e-7)
+            } else {
+                axis_best_clear > best_clear + 1e-7
+            };
+            if better {
+                best_dir = axis_best_dir;
+                best_clear = axis_best_clear;
+                best_in_cone = cand_in_cone;
+                best_align = cand_align;
             }
         }
-        point
+        best_dir
+    }
+
+    /// Escapes a stalled/collinear multi-collider fixed point by searching all four orthogonal
+    /// tangent great-circle directions on the length sphere against combined clearance.
+    #[allow(clippy::too_many_arguments)]
+    fn escape_stalled_direction(
+        dir: Vec3,
+        tip_dir: Vec3,
+        rest_dir: Vec3,
+        max_angle: f32,
+        joint_pivot: Affine3A,
+        length: f32,
+        hit_radius: f32,
+        colliders: &[ResolvedCollider],
+    ) -> Vec3 {
+        let has_cone = max_angle < PI - 1e-4;
+        let eval = |d: Vec3| -> (Vec3, f32) {
+            let clamped = if has_cone {
+                clamp_to_cone(d, rest_dir, max_angle)
+            } else {
+                d
+            };
+            let p = joint_pivot.transform_point3(clamped * length);
+            (clamped, min_collider_clearance(p, hit_radius, colliders))
+        };
+        let (mut best_dir, mut best_clear) = eval(dir);
+        let mut best_align = best_dir.dot(tip_dir);
+        let u = perpendicular(dir);
+        let v = dir
+            .cross(u)
+            .try_normalize()
+            .unwrap_or_else(|| perpendicular(u));
+        for axis in [u, v, -u, -v] {
+            let at = |theta: f32| -> Vec3 {
+                let (s, c) = theta.sin_cos();
+                (dir * c + axis * s).normalize()
+            };
+            let mut lo = 0.0_f32;
+            let mut hi = 0.125_f32;
+            loop {
+                let (trial, c) = eval(at(hi));
+                if c >= -1e-6 {
+                    let target = c.min(0.0);
+                    for _ in 0..17 {
+                        let mid = 0.5 * (lo + hi);
+                        if eval(at(mid)).1 >= target {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    let (refined, rc) = eval(at(hi));
+                    let ralign = refined.dot(tip_dir);
+                    if is_better_candidate(rc, ralign, best_clear, best_align) {
+                        best_dir = refined;
+                        best_clear = rc;
+                        best_align = ralign;
+                    }
+                    break;
+                }
+                let align = trial.dot(tip_dir);
+                if is_better_candidate(c, align, best_clear, best_align) {
+                    best_dir = trial;
+                    best_clear = c;
+                    best_align = align;
+                }
+                if hi >= PI {
+                    break;
+                }
+                lo = hi;
+                hi = (hi + hi.min(0.25)).min(PI);
+            }
+        }
+        best_dir
     }
 
     /// Resolves tip direction into the feasible intersection of the bone cone limit and
-    /// external sphere/capsule/plane contacts around the link's actual pivot `joint_pivot`.
+    /// resolved external sphere/capsule/plane contacts around the link's actual pivot
+    /// `joint_pivot`.
     fn enforce_cone_and_contact(
         tip_dir: Vec3,
         rest_dir: Vec3,
@@ -2560,10 +2796,12 @@ pub(super) mod spring {
         joint_pivot: Affine3A,
         length: f32,
         hit_radius: f32,
-        colliders: &[ExternalSpringCollider],
+        colliders: &[ResolvedCollider],
     ) -> Vec3 {
+        if max_angle <= 1e-6 {
+            return rest_dir;
+        }
         let has_cone = max_angle < PI - 1e-4;
-        let cos_lim = max_angle.cos();
         let min_clearance = |d: Vec3| -> f32 {
             if colliders.is_empty() {
                 return f32::INFINITY;
@@ -2572,92 +2810,119 @@ pub(super) mod spring {
             min_collider_clearance(p, hit_radius, colliders)
         };
 
-        let in_cone = !has_cone || tip_dir.dot(rest_dir) >= cos_lim - 1e-5;
+        let in_cone = !has_cone || unit_angle_between(tip_dir, rest_dir) <= max_angle + 1e-6;
         if in_cone && min_clearance(tip_dir) >= -1e-6 {
             return tip_dir;
         }
 
-        // First, try projecting the endpoint out of penetrating colliders on the length sphere.
-        // If that stays inside the cone (or there is no cone limit), it is the exact interior
-        // contact solution without snapping artificially to the cone rim.
-        let mut candidate = tip_dir;
-        if !colliders.is_empty() && min_clearance(candidate) < -1e-6 {
-            let inv_pivot = joint_pivot.inverse();
-            if inv_pivot.is_finite() {
-                for _ in 0..8 {
-                    let p = joint_pivot.transform_point3(candidate * length);
-                    if min_collider_clearance(p, hit_radius, colliders) >= -1e-6 {
-                        break;
-                    }
-                    let fallback = joint_pivot.transform_vector3(candidate);
-                    let pushed = push_point_out_of_colliders(p, fallback, hit_radius, colliders);
-                    let local_pushed = inv_pivot.transform_point3(pushed);
-                    if let Some(next) = local_pushed.try_normalize() {
-                        candidate = next;
-                    } else {
-                        break;
-                    }
+        // Start from the closest in-cone direction to `tip_dir`. If it is already clear of all
+        // colliders, it is the globally optimal feasible direction.
+        let start = clamp_to_cone(tip_dir, rest_dir, max_angle);
+        if colliders.is_empty() {
+            return start;
+        }
+        let mut best_dir = start;
+        let mut best_clear = min_clearance(start);
+        let mut best_align = start.dot(tip_dir);
+        if best_clear >= -1e-6 {
+            return start;
+        }
+
+        // Phase 1: Alternating length-sphere contact projections (exact tangent-angle bisection
+        // per collider + cone projection), tracking the best in-cone interior candidate.
+        let mut cur = start;
+        for _ in 0..32 {
+            let prev = cur;
+            for collider in colliders {
+                cur = lock_single_collider(
+                    cur,
+                    tip_dir,
+                    rest_dir,
+                    max_angle,
+                    joint_pivot,
+                    length,
+                    hit_radius,
+                    collider,
+                );
+            }
+            if has_cone {
+                cur = clamp_to_cone(cur, rest_dir, max_angle);
+            }
+            let c = min_clearance(cur);
+            let align = cur.dot(tip_dir);
+            if is_better_candidate(c, align, best_clear, best_align) {
+                best_dir = cur;
+                best_clear = c;
+                best_align = align;
+            }
+            if c >= -1e-6 {
+                break;
+            }
+            if (cur - prev).length_squared() <= 1e-12 {
+                let escaped = escape_stalled_direction(
+                    cur,
+                    tip_dir,
+                    rest_dir,
+                    max_angle,
+                    joint_pivot,
+                    length,
+                    hit_radius,
+                    colliders,
+                );
+                let ec = min_clearance(escaped);
+                let ealign = escaped.dot(tip_dir);
+                if is_better_candidate(ec, ealign, best_clear, best_align) {
+                    best_dir = escaped;
+                    best_clear = ec;
+                    best_align = ealign;
                 }
+                break;
             }
         }
 
-        if (!has_cone || candidate.dot(rest_dir) >= cos_lim - 1e-5)
-            && min_clearance(candidate) >= -1e-6
-        {
-            return candidate;
-        }
         if !has_cone {
-            return candidate;
+            return best_dir;
         }
 
-        // Parameterize the cone rim circle: rest_dir * cos_lim + (u*cos(t) + v*sin(t)) * sin_lim.
-        let sin_lim = max_angle.sin();
+        // Phase 2: Global cone-rim search (64 coarse samples + 16-step local ternary refinement).
+        // Never overwrite a strictly better interior solution with a worse cone-rim direction.
+        let (sin_lim, cos_lim) = max_angle.sin_cos();
         let u = perpendicular(rest_dir);
         let v = rest_dir.cross(u).normalize();
-        let mut best_dir = tip_dir;
-        let mut best_clear = f32::NEG_INFINITY;
-        let mut best_dot = f32::NEG_INFINITY;
-        let mut best_angle = 0.0_f32;
+        let rim_dir = |theta: f32| -> Vec3 {
+            let (s, c) = theta.sin_cos();
+            (rest_dir * cos_lim + (u * c + v * s) * sin_lim).normalize()
+        };
+        let mut rim_best_dir = rim_dir(0.0);
+        let mut rim_best_clear = f32::NEG_INFINITY;
+        let mut rim_best_align = f32::NEG_INFINITY;
+        let mut rim_best_angle = 0.0_f32;
         const SAMPLES: usize = 64;
         for i in 0..SAMPLES {
             let theta = TAU * (i as f32) / (SAMPLES as f32);
-            let d =
-                (rest_dir * cos_lim + (u * theta.cos() + v * theta.sin()) * sin_lim).normalize();
+            let d = rim_dir(theta);
             let c = min_clearance(d);
             let align = d.dot(tip_dir);
-            if c >= -1e-6 {
-                if best_clear < -1e-6 || align > best_dot {
-                    best_clear = c;
-                    best_dot = align;
-                    best_dir = d;
-                    best_angle = theta;
-                }
-            } else if best_clear < -1e-6 && c > best_clear {
-                best_clear = c;
-                best_dir = d;
-                best_angle = theta;
+            if is_better_candidate(c, align, rim_best_clear, rim_best_align) {
+                rim_best_clear = c;
+                rim_best_align = align;
+                rim_best_dir = d;
+                rim_best_angle = theta;
             }
         }
-        // Local golden/ternary refinement around the best cone-rim sample for narrow feasible arcs.
         let mut step = TAU / (SAMPLES as f32);
-        let mut center_angle = best_angle;
+        let mut center_angle = rim_best_angle;
         for _ in 0..16 {
             let mut improved = false;
             for delta in [-step * 0.5, step * 0.5] {
                 let theta = center_angle + delta;
-                let d = (rest_dir * cos_lim + (u * theta.cos() + v * theta.sin()) * sin_lim)
-                    .normalize();
+                let d = rim_dir(theta);
                 let c = min_clearance(d);
                 let align = d.dot(tip_dir);
-                let better = if best_clear < 0.0 {
-                    c > best_clear
-                } else {
-                    c >= 0.0 && align > best_dot
-                };
-                if better {
-                    best_clear = c;
-                    best_dot = align;
-                    best_dir = d;
+                if is_better_candidate(c, align, rim_best_clear, rim_best_align) {
+                    rim_best_clear = c;
+                    rim_best_align = align;
+                    rim_best_dir = d;
                     center_angle = theta;
                     improved = true;
                 }
@@ -2665,6 +2930,9 @@ pub(super) mod spring {
             if !improved {
                 step *= 0.5;
             }
+        }
+        if is_better_candidate(rim_best_clear, rim_best_align, best_clear, best_align) {
+            best_dir = rim_best_dir;
         }
         best_dir
     }
@@ -2727,6 +2995,9 @@ pub(super) mod spring {
         let link_count = work.joints.len() - 1;
         work.offsets.clear();
         work.locals.clear();
+        work.relays.clear();
+        work.skeleton_bones.clear();
+        work.joint_bone_ids.clear();
         work.targets.clear();
 
         // Validate every link (reject socket-owned tips or relays without allocating in steady state).
@@ -2735,18 +3006,40 @@ pub(super) mod spring {
         for idx in 0..link_count {
             let p_ent = work.joints[idx];
             let c_ent = work.joints[idx + 1];
+            if p_ent == c_ent {
+                return None;
+            }
             let p_local = *world.get::<Transform>(p_ent)?;
             if !p_local.rotation.is_finite() || !p_local.affine().is_finite() {
                 return None;
             }
-            // Walk from child up to parent without allocating.
+            // Walk from child up to parent without allocating, separating `c_ent`'s own
+            // transform from strictly intermediate relay entities `(p_ent, c_ent)`.
+            work.relay_scratch.clear();
             let mut cur = c_ent;
+            if socket::owns_pose(world, cur) {
+                return None;
+            }
+            let child_affine = if let Some(tf) = world.get::<Transform>(cur) {
+                if !tf.rotation.is_finite() || !tf.affine().is_finite() {
+                    return None;
+                }
+                tf.affine()
+            } else {
+                Affine3A::IDENTITY
+            };
             let mut hops = 0usize;
             let mut tip_in_parent = Vec3::ZERO;
+            let mut relay_affine = Affine3A::IDENTITY;
             let mut found = false;
-            // Accumulate transform from `cur` up to `p_ent`.
-            let mut rel_affine = Affine3A::IDENTITY;
+            let mut next = world.get::<ChildOf>(cur)?.parent();
             while hops < MAX_CHAIN_HOPS {
+                if next == p_ent {
+                    tip_in_parent = Vec3::from((relay_affine * child_affine).translation);
+                    found = true;
+                    break;
+                }
+                cur = next;
                 if socket::owns_pose(world, cur) {
                     return None;
                 }
@@ -2754,18 +3047,19 @@ pub(super) mod spring {
                     if !tf.rotation.is_finite() || !tf.affine().is_finite() {
                         return None;
                     }
-                    rel_affine = tf.affine() * rel_affine;
+                    relay_affine = tf.affine() * relay_affine;
+                    if idx + 1 < link_count {
+                        work.relay_scratch.push(cur);
+                    }
                 }
-                let next = world.get::<ChildOf>(cur)?.parent();
-                if next == p_ent {
-                    tip_in_parent = Vec3::from(rel_affine.translation);
-                    found = true;
-                    break;
-                }
-                cur = next;
+                next = world.get::<ChildOf>(cur)?.parent();
                 hops += 1;
             }
-            if !found || !tip_in_parent.is_finite() || tip_in_parent.length_squared() <= 1e-12 {
+            if !found
+                || !relay_affine.is_finite()
+                || !tip_in_parent.is_finite()
+                || tip_in_parent.length_squared() <= 1e-12
+            {
                 return None;
             }
             let mut local = p_local;
@@ -2779,10 +3073,20 @@ pub(super) mod spring {
             }
             let seg_len = f64::from(Vec3::from(model.translation).distance(target_tip));
             max_chain_reach += seg_len;
+            let bone_id = BoneId(u16::try_from(work.skeleton_bones.len()).ok()?);
+            work.joint_bone_ids.push(bone_id);
+            work.skeleton_bones.push((p_ent, local));
+            for &relay_ent in work.relay_scratch.iter().rev() {
+                if let Some(&tf) = world.get::<Transform>(relay_ent) {
+                    let _ = u16::try_from(work.skeleton_bones.len()).ok()?;
+                    work.skeleton_bones.push((relay_ent, tf));
+                }
+            }
             work.locals.push(local);
             work.offsets.push(tip_in_parent);
+            work.relays.push(relay_affine);
             work.targets.push(target_tip);
-            animated_parent = model;
+            animated_parent = model * relay_affine;
         }
 
         // Check if cached afterpose rig matches current topology & parameters (ZERO alloc on match!).
@@ -2794,6 +3098,12 @@ pub(super) mod spring {
 
         let matches_cache = history.cached.as_ref().is_some_and(|c| {
             c.signature.joints == work.joints
+                && c.signature.skeleton_entities.len() == work.skeleton_bones.len()
+                && c.signature
+                    .skeleton_entities
+                    .iter()
+                    .zip(&work.skeleton_bones)
+                    .all(|(a, (b, _))| a == b)
                 && c.signature.stiffness_bits == stiffness_bits
                 && c.signature.drag_bits == drag_bits
                 && c.signature.radius_bits == radius_bits
@@ -2809,20 +3119,19 @@ pub(super) mod spring {
 
         if !matches_cache {
             let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
-            for idx in 0..link_count {
-                let p = idx.checked_sub(1).map(|p| p as u16);
-                let rest = if idx == 0 {
-                    nara_to_afterpose_transform(work.locals[0])
-                } else {
-                    AfterTransform::new(
-                        work.offsets[idx - 1],
-                        work.locals[idx].orientation(),
-                        work.locals[idx].scale,
-                    )
-                };
-                builder.add_bone(p, rest);
+            for (bone_idx, &(_, local)) in work.skeleton_bones.iter().enumerate() {
+                let p = bone_idx.checked_sub(1).map(|p| p as u16);
+                builder.add_bone(p, nara_to_afterpose_transform(local));
             }
-            let (skeleton, _) = builder.build().ok()?;
+            let (skeleton, remap) = builder.build().ok()?;
+            for (bone_idx, &mapped) in remap.old_to_new.iter().enumerate() {
+                debug_assert_eq!(mapped, BoneId(bone_idx as u16));
+            }
+            let joint_bone_ids: Vec<BoneId> = work
+                .joint_bone_ids
+                .iter()
+                .map(|b| remap.old_to_new[b.index()])
+                .collect();
             let mut rig_builder = SpringRigBuilder::new(&skeleton);
             rig_builder.substep = SubstepConfig {
                 fixed_dt: FIXED_DT,
@@ -2849,8 +3158,11 @@ pub(super) mod spring {
             };
             let mut nodes = Vec::with_capacity(link_count);
             for (idx, &offset) in work.offsets.iter().enumerate().take(link_count) {
-                let mut node =
-                    SpringNodeConfig::new(BoneId(idx as u16), idx.checked_sub(1), offset);
+                let bone_id = joint_bone_ids[idx];
+                let parent_node = idx
+                    .checked_sub(1)
+                    .filter(|&prev| skeleton.parent(bone_id) == Some(joint_bone_ids[prev]));
+                let mut node = SpringNodeConfig::new(bone_id, parent_node, offset);
                 node.drag = step_drag;
                 node.force_response = 1.0;
                 // Directional stiffness pulls along each link's rest axis (matching VRM 1.0 and
@@ -2871,6 +3183,7 @@ pub(super) mod spring {
             let pose = Pose::from_rest(&skeleton);
             let signature = RigSignature {
                 joints: work.joints.clone(),
+                skeleton_entities: work.skeleton_bones.iter().map(|&(e, _)| e).collect(),
                 offsets: work
                     .offsets
                     .iter()
@@ -2885,6 +3198,7 @@ pub(super) mod spring {
             history.cached = Some(CachedSpring {
                 signature,
                 skeleton,
+                joint_bone_ids,
                 config,
                 state,
                 pose,
@@ -2936,19 +3250,14 @@ pub(super) mod spring {
         cached.last_targets.clear();
         cached.last_targets.extend_from_slice(&work.targets);
 
-        // Populate `cached.pose` with animated locals in anchor-relative frame (zero alloc!).
+        // Populate `cached.pose` with animated locals (including any intermediate relays) in
+        // anchor-relative frame (zero alloc!).
         cached.pose.set_root(parent_a);
-        for idx in 0..link_count {
-            let local = work.locals[idx];
-            let t = if idx == 0 {
-                Vec3::ZERO
-            } else {
-                work.offsets[idx - 1]
-            };
+        for (bone_idx, &(_, local)) in work.skeleton_bones.iter().enumerate() {
             cached.pose.set_local(
                 &cached.skeleton,
-                BoneId(idx as u16),
-                AfterTransform::new(t, local.orientation(), local.scale),
+                BoneId(bone_idx as u16),
+                nara_to_afterpose_transform(local),
             );
         }
         cached.pose.refresh_all(&cached.skeleton);
@@ -3013,29 +3322,25 @@ pub(super) mod spring {
             &mut NoopDebugSink,
         );
 
+        // Pre-resolve active colliders once per chain into `work.resolved_colliders` (zero alloc
+        // in steady state) using `afterpose 0.3.0`'s exact scale and oblique plane math.
+        resolve_external_colliders(&work.colliders, &mut work.resolved_colliders);
+
         // Extract rotations, enforcing per-link cone limits and collider clearance around each
-        // link's live world pivot so parent cone/contact adjustments never push child links into
-        // colliders.
+        // link's live world pivot (preserving full intermediate relay affines) so parent
+        // cone/contact adjustments never push child links into colliders.
         work.rotations.clear();
         let max_angle = spring.max_angle.clamp(0.0, PI);
         let hit_radius = spring.radius.max(0.0);
         let mut link_parent = parent_a;
         for idx in 0..link_count {
-            let mut rot = cached.pose.local(BoneId(idx as u16)).rotation.normalize();
+            let bone_id = cached.joint_bone_ids[idx];
+            let mut rot = cached.pose.local(bone_id).rotation.normalize();
             let local = work.locals[idx];
-            let pivot_translation = if idx == 0 {
-                Vec3::ZERO
-            } else {
-                work.offsets[idx - 1]
-            };
-            let joint_pivot = if idx == 0 {
-                link_parent
-            } else {
-                link_parent * Affine3A::from_translation(pivot_translation)
-            };
+            let joint_pivot = link_parent * Affine3A::from_translation(local.translation);
             let scaled = local.scale * work.offsets[idx];
             let seg_len = scaled.length();
-            if seg_len > EPS && (max_angle < PI - 1e-4 || !work.colliders.is_empty()) {
+            if seg_len > EPS && (max_angle < PI - 1e-4 || !work.resolved_colliders.is_empty()) {
                 let rest_dir = (local.orientation() * scaled) / seg_len;
                 let solved_dir = (rot * scaled) / seg_len;
                 let refined = enforce_cone_and_contact(
@@ -3045,22 +3350,27 @@ pub(super) mod spring {
                     joint_pivot,
                     seg_len,
                     hit_radius,
-                    &work.colliders,
+                    &work.resolved_colliders,
                 );
-                if refined.dot(solved_dir) < 1.0 - 1e-7 {
+                if (refined - solved_dir).length_squared() > 1e-12 {
                     let arc = Quat::from_rotation_arc(solved_dir, refined);
-                    rot = (arc * rot).normalize();
+                    let mapped = arc * solved_dir;
+                    let cross = mapped.cross(refined);
+                    let residual =
+                        Quat::from_xyzw(cross.x, cross.y, cross.z, 1.0 + mapped.dot(refined))
+                            .normalize();
+                    rot = (residual * arc * rot).normalize();
                 }
             }
             if !rot.is_finite() {
                 return None;
             }
             let solved_local = Transform {
-                translation: pivot_translation,
+                translation: local.translation,
                 rotation: rot,
                 scale: local.scale,
             };
-            link_parent *= solved_local.affine();
+            link_parent = link_parent * solved_local.affine() * work.relays[idx];
             work.rotations.push(rot);
         }
         Some(())
@@ -3181,5 +3491,397 @@ pub(super) mod spring {
     #[cfg(test)]
     mod allocation_tests {
         include!("../../tests/unit/pose/spring_allocations.rs");
+    }
+
+    #[cfg(test)]
+    mod spring_regression_tests {
+        use std::time::Duration;
+
+        use nara_ecs::{IntoSystem, bevy_ecs::system::System as _};
+        use nara_scene::spatial::{propagate_spatial, register_spatial};
+
+        use super::*;
+        use crate::pose::{capture_references, restore_procedural_pose};
+
+        #[test]
+        fn p1_5_narrow_feasible_cone_interior_converges_and_is_not_overwritten_by_rim() {
+            let n = Vec3::new(1.0, 1.0, 0.0).normalize();
+            let external = [ExternalSpringCollider {
+                shape: ColliderShape::HalfSpacePlane {
+                    offset: n * 0.9,
+                    normal: n,
+                },
+                world_transform: Affine3A::IDENTITY,
+            }];
+            let mut resolved = Vec::new();
+            resolve_external_colliders(&external, &mut resolved);
+
+            let dir = enforce_cone_and_contact(
+                Vec3::X,
+                Vec3::X,
+                FRAC_PI_2,
+                Affine3A::IDENTITY,
+                1.0,
+                0.0,
+                &resolved,
+            );
+            assert!(dir.is_finite());
+            let angle = unit_angle_between(dir, Vec3::X);
+            assert!(
+                angle <= FRAC_PI_2 + 1e-4,
+                "refined direction {dir:?} exceeded PI/2 cone: angle={angle}"
+            );
+            let clearance = min_collider_clearance(dir, 0.0, &resolved);
+            assert!(
+                clearance >= -1e-4,
+                "narrow feasible cone interior must clear plane (dot >= 0.9), got dir={dir:?}, dot={}, clearance={clearance}",
+                dir.dot(n)
+            );
+            // Verify we found the optimal interior contact (~0.9446 alignment with +X)
+            // rather than snapping to the infeasible cone rim (dot 0.707107).
+            assert!(
+                dir.x > 0.9,
+                "expected interior solution close to +X, got {dir:?}"
+            );
+        }
+
+        #[test]
+        fn p1_6_resolved_colliders_match_afterpose_scale_and_inverse_transpose_plane_normals() {
+            // 1) Scaled InsideSphere: local r=1, uniform scale=2 -> world radius 2.0.
+            //    And non-uniform scale=(3, 2, 4) -> min-stretch world radius 2.0.
+            let mut resolved = Vec::new();
+            resolve_external_colliders(
+                &[ExternalSpringCollider {
+                    shape: ColliderShape::Sphere {
+                        offset: Vec3::ZERO,
+                        radius: 1.0,
+                        inside: true,
+                    },
+                    world_transform: Affine3A::from_scale(Vec3::splat(2.0)),
+                }],
+                &mut resolved,
+            );
+            assert_eq!(resolved.len(), 1);
+            let clear_inside = min_collider_clearance(Vec3::new(1.5, 0.0, 0.0), 0.0, &resolved);
+            assert!(
+                (clear_inside - 0.5).abs() < 1e-5,
+                "uniform 2x InsideSphere clearance at x=1.5 should be +0.5, got {clear_inside}"
+            );
+
+            resolve_external_colliders(
+                &[ExternalSpringCollider {
+                    shape: ColliderShape::Sphere {
+                        offset: Vec3::ZERO,
+                        radius: 1.0,
+                        inside: true,
+                    },
+                    world_transform: Affine3A::from_scale(Vec3::new(3.0, 2.0, 4.0)),
+                }],
+                &mut resolved,
+            );
+            let clear_nonuniform = min_collider_clearance(Vec3::new(1.5, 0.0, 0.0), 0.0, &resolved);
+            assert!(
+                (clear_nonuniform - 0.5).abs() < 1e-5,
+                "non-uniform (3,2,4) InsideSphere min-stretch radius=2.0 clearance at x=1.5 should be +0.5, got {clear_nonuniform}"
+            );
+
+            // 2) Scaled InsideCapsule: local head=(0,-1,0), tail=(0,1,0), r=0.5, scale=(2,3,2)
+            //    -> world segment (0,-3,0)..(0,3,0), min-stretch radius = 0.5 * 2 = 1.0.
+            resolve_external_colliders(
+                &[ExternalSpringCollider {
+                    shape: ColliderShape::Capsule {
+                        head: Vec3::new(0.0, -1.0, 0.0),
+                        tail: Vec3::new(0.0, 1.0, 0.0),
+                        radius: 0.5,
+                        inside: true,
+                    },
+                    world_transform: Affine3A::from_scale(Vec3::new(2.0, 3.0, 2.0)),
+                }],
+                &mut resolved,
+            );
+            let cap_clear = min_collider_clearance(Vec3::new(0.75, 2.5, 0.0), 0.0, &resolved);
+            assert!(
+                (cap_clear - 0.25).abs() < 1e-5,
+                "scaled InsideCapsule clearance at (0.75, 2.5, 0) should be +0.25, got {cap_clear}"
+            );
+
+            // 3) Non-uniformly scaled oblique HalfSpacePlane:
+            //    Local plane x + y = 0 (normal = (1, 1, 0).normalize()).
+            //    Under scale (2, 1, 1), point (2, -1, 0) lies ON the transformed plane
+            //    (inverse of (2, -1, 0) is (1, -1, 0) where x + y = 0!).
+            //    The true world normal is (M^-1)^T * (1, 1, 0) = (0.5, 1.0, 0.0).normalize().
+            //    Wrong matrix3 * normal = (2, 1, 0).normalize() would falsely give dot > 0 at (2, -1, 0)!
+            let local_n = Vec3::new(1.0, 1.0, 0.0).normalize();
+            resolve_external_colliders(
+                &[ExternalSpringCollider {
+                    shape: ColliderShape::HalfSpacePlane {
+                        offset: Vec3::ZERO,
+                        normal: local_n,
+                    },
+                    world_transform: Affine3A::from_scale(Vec3::new(2.0, 1.0, 1.0)),
+                }],
+                &mut resolved,
+            );
+            assert_eq!(resolved.len(), 1);
+            let on_plane = min_collider_clearance(Vec3::new(2.0, -1.0, 0.0), 0.0, &resolved);
+            assert!(
+                on_plane.abs() < 1e-5,
+                "point (2,-1,0) lies exactly on scale(2,1,1)-transformed x+y=0 plane, got clearance={on_plane}"
+            );
+            let expected_n = Vec3::new(0.5, 1.0, 0.0).normalize();
+            let probe = Vec3::new(1.0, 0.0, 0.0);
+            let probe_clear = min_collider_clearance(probe, 0.0, &resolved);
+            assert!(
+                (probe_clear - probe.dot(expected_n)).abs() < 1e-5,
+                "expected inverse-transpose plane clearance {}, got {probe_clear}",
+                probe.dot(expected_n)
+            );
+
+            // 4) Singular transform on HalfSpacePlane must be skipped cleanly without NaN.
+            resolve_external_colliders(
+                &[ExternalSpringCollider {
+                    shape: ColliderShape::HalfSpacePlane {
+                        offset: Vec3::ZERO,
+                        normal: Vec3::Y,
+                    },
+                    world_transform: Affine3A::from_scale(Vec3::new(1.0, 0.0, 1.0)),
+                }],
+                &mut resolved,
+            );
+            assert!(
+                resolved.is_empty(),
+                "singular HalfSpacePlane transform should be skipped safely"
+            );
+        }
+
+        #[test]
+        fn p2_2_collinear_sphere_center_and_capsule_axis_escape_laterally() {
+            // Sphere center coincides with bone tip (1, 0, 0), max_angle = PI.
+            let mut resolved = Vec::new();
+            resolve_external_colliders(
+                &[ExternalSpringCollider {
+                    shape: ColliderShape::Sphere {
+                        offset: Vec3::X,
+                        radius: 0.5,
+                        inside: false,
+                    },
+                    world_transform: Affine3A::IDENTITY,
+                }],
+                &mut resolved,
+            );
+            let escaped = enforce_cone_and_contact(
+                Vec3::X,
+                Vec3::X,
+                PI,
+                Affine3A::IDENTITY,
+                1.0,
+                0.0,
+                &resolved,
+            );
+            assert!(escaped.is_finite());
+            let clearance = min_collider_clearance(escaped, 0.0, &resolved);
+            assert!(
+                clearance >= -1e-4,
+                "coincident sphere center must escape laterally, got dir={escaped:?}, clearance={clearance}"
+            );
+
+            // Capsule axis coincides with bone tip (1, 0, 0), max_angle = PI.
+            resolve_external_colliders(
+                &[ExternalSpringCollider {
+                    shape: ColliderShape::Capsule {
+                        head: Vec3::new(1.0, -1.0, 0.0),
+                        tail: Vec3::new(1.0, 1.0, 0.0),
+                        radius: 0.4,
+                        inside: false,
+                    },
+                    world_transform: Affine3A::IDENTITY,
+                }],
+                &mut resolved,
+            );
+            let escaped_cap = enforce_cone_and_contact(
+                Vec3::X,
+                Vec3::X,
+                PI,
+                Affine3A::IDENTITY,
+                1.0,
+                0.0,
+                &resolved,
+            );
+            assert!(escaped_cap.is_finite());
+            let cap_clearance = min_collider_clearance(escaped_cap, 0.0, &resolved);
+            assert!(
+                cap_clearance >= -1e-4,
+                "coincident capsule axis must escape laterally, got dir={escaped_cap:?}, clearance={cap_clearance}"
+            );
+        }
+
+        #[test]
+        fn p2_3_intermediate_relay_rotation_and_nonuniform_scale_preserve_collider_clearance() {
+            let mut world = World::new();
+            register_spatial(&mut world);
+            world.init_resource::<PoseState>();
+            world.insert_resource(VirtualTime {
+                delta: Duration::from_millis(16),
+                ..Default::default()
+            });
+
+            // Multi-link spring chain: root -> relay (rot_y(90 deg) + scale(2, 1, 1)) -> mid -> tip.
+            // At rest:
+            //   root at (0, 0, 0)
+            //   relay at local (1, 0, 0), rot_y(+PI/2), scale(2, 1, 1)
+            //   mid at relay-local (0, 0, 0) => world (1, 0, 0)
+            //   tip at mid-local (1, 0, 0) => relay scales to (2, 0, 0) then rot_y(+PI/2) => (0, 0, -2)
+            //   so rest world tip is at (1, 0, -2)!
+            let root = world.spawn(Transform::IDENTITY).id();
+            let relay = world
+                .spawn((
+                    Transform {
+                        translation: Vec3::X,
+                        rotation: Quat::from_rotation_y(FRAC_PI_2),
+                        scale: Vec3::new(2.0, 1.0, 1.0),
+                    },
+                    ChildOf(root),
+                ))
+                .id();
+            let mid = world.spawn((Transform::IDENTITY, ChildOf(relay))).id();
+            let tip = world
+                .spawn((Transform::from_translation(Vec3::X), ChildOf(mid)))
+                .id();
+
+            // Place a world half-space plane requiring z >= -1.0 (which the rest tip at z = -2.0
+            // deeply penetrates!). If the relay's 90 deg rotation & 2x scale were dropped, the
+            // solver would place tip near (2, 0, 0) where z = 0 >= -1.0 and leave it unpushed!
+            let plane = world
+                .spawn((
+                    Transform::from_translation(Vec3::new(0.0, 0.0, -1.0)),
+                    SpringCollider3d::Plane {
+                        offset: Vec3::ZERO,
+                        normal: Vec3::Z,
+                    },
+                ))
+                .id();
+
+            let mut spring = SpringBone3d::new([root, mid, tip]);
+            spring.gravity = Vec3::new(0.0, 0.0, -15.0);
+            spring.stiffness = 0.2;
+            spring.radius = 0.05;
+            spring.colliders = vec![plane.into()];
+            world.spawn(spring);
+
+            let mut system = IntoSystem::<(), (), _>::into_system(solve);
+            system.initialize(&mut world);
+
+            for _ in 0..10 {
+                restore_procedural_pose(&mut world);
+                capture_references(&mut world);
+                world.run_system_cached(propagate_spatial).unwrap();
+                system
+                    .run_without_applying_deferred((), &mut world)
+                    .unwrap();
+                world.run_system_cached(propagate_spatial).unwrap();
+            }
+
+            let tip_world = world.get::<GlobalTransform>(tip).unwrap().translation();
+            let mid_world = world.get::<GlobalTransform>(mid).unwrap().translation();
+            // Plane requires z >= -1.0 + hit_radius (0.05) = -0.95.
+            assert!(
+                tip_world.z >= -0.95 - 1e-3,
+                "tip through rotated+nonuniformly-scaled relay violated world plane z >= -0.95: tip={tip_world:?}, mid={mid_world:?}"
+            );
+            assert!(
+                tip_world.is_finite() && mid_world.is_finite(),
+                "transforms must remain finite"
+            );
+        }
+
+        #[test]
+        fn p2_4_zero_cone_locks_tightly_and_micro_contact_correction_writes_back() {
+            // 1) max_angle = 0.0 must reject a 0.003 rad deflection (where cos(0.003) = 0.9999955
+            //    previously slipped past `cos_lim - 1e-5`!).
+            let deflected = Quat::from_rotation_z(0.003) * Vec3::X;
+            let locked = enforce_cone_and_contact(
+                deflected,
+                Vec3::X,
+                0.0,
+                Affine3A::IDENTITY,
+                1.0,
+                0.0,
+                &[],
+            );
+            assert!(
+                unit_angle_between(locked, Vec3::X) <= 1e-6,
+                "max_angle=0.0 must lock tightly to rest_dir without 0.003 rad drift, got angle={}",
+                unit_angle_between(locked, Vec3::X)
+            );
+
+            // 2) Tiny cone limit (0.001 rad) must also clamp a 0.003 rad deflection accurately.
+            let tight = enforce_cone_and_contact(
+                deflected,
+                Vec3::X,
+                0.001,
+                Affine3A::IDENTITY,
+                1.0,
+                0.0,
+                &[],
+            );
+            let tight_angle = unit_angle_between(tight, Vec3::X);
+            assert!(
+                (tight_angle - 0.001).abs() < 1e-5,
+                "expected 0.001 rad cone clamp, got {tight_angle}"
+            );
+
+            // 3) Micro contact correction (~2e-4 rad, where dot = 1 - 2e-8 > 1 - 1e-7) must be
+            //    written back to the joint rotation in `simulate` rather than dropped!
+            let mut world = World::new();
+            register_spatial(&mut world);
+            let root = world.spawn(Transform::IDENTITY).id();
+            let tip = world
+                .spawn((Transform::from_translation(Vec3::X), ChildOf(root)))
+                .id();
+            // Plane at y = 2e-4 requires tip.y >= 2e-4 (~0.0002 rad upward lift from +X).
+            let plane = world
+                .spawn((
+                    Transform::from_translation(Vec3::new(0.0, 2e-4, 0.0)),
+                    SpringCollider3d::Plane {
+                        offset: Vec3::ZERO,
+                        normal: Vec3::Y,
+                    },
+                ))
+                .id();
+            world.run_system_cached(propagate_spatial).unwrap();
+            let mut path = Vec::new();
+            let origin = socket::precise_point(&world, plane, Vec3::ZERO, &mut path).unwrap();
+            let global = world.get::<GlobalTransform>(plane).unwrap();
+            let shape = *world.get::<SpringCollider3d>(plane).unwrap();
+            let colliders = [(
+                plane,
+                ColliderWorld::from_world(origin, shape, global).unwrap(),
+            )];
+            let frame = Frame {
+                dt: 1.0 / 120.0,
+                time: 0.0,
+                wind: None,
+                colliders: &colliders,
+            };
+            let mut spring = SpringBone3d::new([root, tip]);
+            spring.gravity = Vec3::ZERO;
+            spring.stiffness = 1.0;
+            spring.colliders = vec![plane.into()];
+            let mut work = ChainWork::default();
+            simulate(
+                &world,
+                root,
+                &spring,
+                frame,
+                &mut History::default(),
+                &mut work,
+            )
+            .unwrap();
+            let solved_tip = work.rotations[0] * Vec3::X;
+            assert!(
+                solved_tip.y >= 2e-4 - 1e-5,
+                "micro contact lift of 2e-4 rad must write back into rotation, got tip={solved_tip:?}"
+            );
+        }
     }
 }

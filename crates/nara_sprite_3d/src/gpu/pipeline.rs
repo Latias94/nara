@@ -185,6 +185,7 @@ impl Pipelines {
     pub fn pipeline(
         &mut self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         kind: Pass,
         attachment: Format,
         samples: u32,
@@ -252,6 +253,7 @@ impl Pipelines {
                     },
                     depth: Some(depth),
                     samples,
+                    cache,
                     ..RasterPipeline::fullscreen(
                         LABEL,
                         &self.shader,

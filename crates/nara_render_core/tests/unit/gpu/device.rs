@@ -325,3 +325,19 @@ fn compute_storage_texture_budget_respects_device_limits_and_tier() {
         }
     }
 }
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn install_pipeline_cache_rejects_disabled_wrapper_without_populating_slot() {
+    let slot = OnceLock::new();
+    let disabled = PersistentPipelineCache::disabled_for_test();
+    assert!(disabled.pipeline_cache().is_none());
+    assert!(
+        !try_store_managed_pipeline_cache(&slot, disabled, PathBuf::from("unused.nplc")),
+        "unsupported/disabled PersistentPipelineCache must return false instead of populating OnceLock"
+    );
+    assert!(
+        slot.get().is_none(),
+        "OnceLock must remain empty so persistent_pipeline_cache() and pipeline_cache_path() stay None"
+    );
+}

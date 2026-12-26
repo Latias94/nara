@@ -217,6 +217,7 @@ impl DeviceKernel {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let pipeline_cache = context.pipeline_cache();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_camera_post"),
             source: wgpu::ShaderSource::Wgsl(crate::builtin::CAMERA_POST().into()),
@@ -225,6 +226,7 @@ impl DeviceKernel {
             RasterPipeline {
                 vertex: (&shader, "vs_main"),
                 layout: Some(&pipeline_layout),
+                cache: pipeline_cache,
                 ..RasterPipeline::fullscreen(entry, &shader, entry, &[Some(format.into())])
             }
             .create(device)
@@ -254,13 +256,14 @@ impl DeviceKernel {
                     RasterPipeline {
                         vertex: (&shader, "vs_main"),
                         layout: Some(&pipeline_layout),
+                        cache: pipeline_cache,
                         ..RasterPipeline::fullscreen(entry, &shader, entry, &targets[..count])
                     }
                     .create(device)
                 })
             }),
             bindings: BindingCache::default(),
-            ssr: matches!(kind, Kernel::Ssr).then(|| ssr::SsrKernel::new(device)),
+            ssr: matches!(kind, Kernel::Ssr).then(|| ssr::SsrKernel::new(device, pipeline_cache)),
         }
     }
 }

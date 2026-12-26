@@ -30,7 +30,7 @@ pub(super) fn ssr_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 }
 
 impl SsrKernel {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_ssr_layout"),
             entries: &ssr_layout_entries(),
@@ -52,7 +52,7 @@ impl SsrKernel {
                 layout: Some(&pipeline_layout),
                 entry_point: Some("cs_ssr"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             },
         );
         Self {
