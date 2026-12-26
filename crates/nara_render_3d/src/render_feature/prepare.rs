@@ -63,6 +63,12 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
         self.context.gpu_context()
     }
 
+    /// Returns the active driver pipeline cache handle for descriptors created on this device.
+    #[must_use]
+    pub fn pipeline_cache(&self) -> Option<&'frame wgpu::PipelineCache> {
+        self.context.pipeline_cache()
+    }
+
     pub fn device(&self) -> &'frame wgpu::Device {
         self.context.device
     }

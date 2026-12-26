@@ -20,6 +20,7 @@ pub const fn multisampled_color_descriptor(
 
 pub struct MsaaPipelines {
     shader: wgpu::ShaderModule,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     color: RenderPipelineCache<(wgpu::TextureFormat, u32)>,
     clear_color: RenderPipelineCache<(wgpu::TextureFormat, u32, bool)>,
     resolve_depth: Option<wgpu::RenderPipeline>,
@@ -28,12 +29,13 @@ pub struct MsaaPipelines {
 }
 
 impl MsaaPipelines {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         Self {
             shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("nara_3d_msaa"),
                 source: wgpu::ShaderSource::Wgsl(MSAA_DEPTH.into()),
             }),
+            pipeline_cache: cache.cloned(),
             color: RenderPipelineCache::new(device, 4),
             clear_color: RenderPipelineCache::new(device, 8),
             resolve_depth: None,
@@ -51,6 +53,7 @@ impl MsaaPipelines {
         color: Color,
         frame: u64,
     ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroup), WgpuRenderError> {
+        let cache = self.pipeline_cache.as_ref().or(context.pipeline_cache());
         let (pipeline, ()) =
             self.clear_color
                 .get_or_try_create((format, samples, with_depth), frame, |device| {
@@ -62,6 +65,7 @@ impl MsaaPipelines {
                             Some(format),
                             samples,
                             with_depth.then_some(false),
+                            cache,
                         ),
                         (),
                     ))
@@ -122,6 +126,7 @@ impl MsaaPipelines {
         samples: u32,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
+        let cache = self.pipeline_cache.as_ref().or(context.pipeline_cache());
         let (pipeline, ()) =
             self.color
                 .get_or_try_create((color.format, samples), frame, |device| {
@@ -133,6 +138,7 @@ impl MsaaPipelines {
                             Some(color.format),
                             samples,
                             None,
+                            cache,
                         ),
                         (),
                     ))
@@ -165,6 +171,7 @@ impl MsaaPipelines {
         preserve: bool,
     ) {
         let viewport = context.active_view().map(|view| view.viewport);
+        let cache = self.pipeline_cache.as_ref().or(context.pipeline_cache());
         let pipeline = self.resolve_depth.get_or_insert_with(|| {
             create_pipeline(
                 context.device,
@@ -173,6 +180,7 @@ impl MsaaPipelines {
                 None,
                 1,
                 Some(true),
+                cache,
             )
         });
         let binding = source_binding(context.device, pipeline, 1, depth.view);
@@ -198,6 +206,7 @@ impl MsaaPipelines {
     }
 
     pub fn depth_clear(&mut self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        let cache = self.pipeline_cache.as_ref();
         self.clear_depth.get_or_insert_with(|| {
             create_pipeline(
                 device,
@@ -206,6 +215,7 @@ impl MsaaPipelines {
                 None,
                 1,
                 Some(true),
+                cache,
             )
         })
     }
@@ -217,6 +227,7 @@ impl MsaaPipelines {
         target: RenderTargetView<'_>,
         viewport: ViewportRect,
     ) {
+        let cache = self.pipeline_cache.as_ref().or(context.pipeline_cache());
         let pipeline = self.clear_outline.get_or_insert_with(|| {
             create_pipeline(
                 context.device,
@@ -225,6 +236,7 @@ impl MsaaPipelines {
                 Some(wgpu::TextureFormat::Rgba8Unorm),
                 1,
                 None,
+                cache,
             )
         });
         let mut pass = begin_color_pass(
@@ -262,6 +274,7 @@ fn create_pipeline(
     color: Option<wgpu::TextureFormat>,
     samples: u32,
     depth_write: Option<bool>,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     let targets = color.map(|format| Some(format.into()));
     RasterPipeline {
@@ -273,6 +286,7 @@ fn create_pipeline(
             )
         }),
         samples,
+        cache,
         ..RasterPipeline::fullscreen(label, shader, fragment, targets.as_slice())
     }
     .create(device)

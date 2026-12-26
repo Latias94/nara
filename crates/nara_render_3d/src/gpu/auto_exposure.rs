@@ -90,7 +90,7 @@ impl Exposure {
     pub(super) fn begin_frame(&mut self) {
         self.groups.prune(self.clock.advance());
     }
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -132,7 +132,7 @@ impl Exposure {
             source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::AUTO_EXPOSURE().into()),
         });
         let pipeline =
-            |entry| nara_render_core::gpu::compute_pipeline(device, &shader, &layout, entry);
+            |entry| nara_render_core::gpu::compute_pipeline(device, &shader, &layout, entry, cache);
         Self {
             build: pipeline("build_histogram"),
             adapt: pipeline("adapt_exposure"),

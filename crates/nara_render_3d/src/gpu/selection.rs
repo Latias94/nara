@@ -261,6 +261,7 @@ impl Pipeline {
                 true,
                 wgpu::CompareFunction::GreaterEqual,
             )),
+            cache: ctx.pipeline_cache(),
             ..RasterPipeline::fullscreen(LABEL, &shader, fragment, &targets)
         }
         .create(ctx.device);

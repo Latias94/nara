@@ -131,7 +131,7 @@ fn webgpu_core_ocean_layout() {
 }
 
 impl OceanCompute {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(OCEAN_LABEL),
             entries: &layout_entries(),
@@ -142,7 +142,8 @@ impl OceanCompute {
             immediate_size: 0,
         });
         let shader = shader_module(device, OCEAN_LABEL, FFT_OCEAN_3D());
-        let pipeline = |entry| compute_pipeline(device, &shader, Some(&pipeline_layout), entry);
+        let pipeline =
+            |entry| compute_pipeline(device, cache, &shader, Some(&pipeline_layout), entry);
         Self {
             layout,
             init: pipeline("init_h0"),

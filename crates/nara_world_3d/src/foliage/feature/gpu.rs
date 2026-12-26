@@ -600,6 +600,7 @@ pub(super) struct FoliageGpu {
     pipeline_layout: Option<wgpu::PipelineLayout>,
     depth_layout: wgpu::PipelineLayout,
     pub(super) lighting: crate::gpu::WorldLighting,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     pipelines: HashMap<(Option<wgpu::TextureFormat>, u32, bool), wgpu::RenderPipeline>,
     heightfield_buffers: SharedHeightfieldBuffers,
     fields: HashMap<HeightfieldKey, HeightfieldBuffers>,
@@ -690,6 +691,7 @@ impl FoliageGpu {
                 immediate_size: 0,
             });
         let cull_shader = shader(device, "nara_foliage3d_cull", FOLIAGE_CULL_3D());
+        let pipeline_cache = gpu.pipeline_cache();
         let compute = ["cs_count", "cs_scan", "cs_main"].map(|entry| {
             nara_render_core::gpu::create_compute_pipeline(
                 device,
@@ -699,7 +701,7 @@ impl FoliageGpu {
                     module: &cull_shader,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: pipeline_cache,
                 },
             )
         });
@@ -738,6 +740,7 @@ impl FoliageGpu {
             motion_layout,
             wind_sampler,
             motion: HashMap::new(),
+            pipeline_cache: pipeline_cache.cloned(),
             pipelines: HashMap::new(),
             heightfield_buffers,
             fields: HashMap::new(),
@@ -1081,7 +1084,7 @@ impl FoliageGpu {
                             targets: std::slice::from_ref(&targets),
                         }),
                         multiview_mask: None,
-                        cache: None,
+                        cache: self.pipeline_cache.as_ref(),
                     },
                 )
             })

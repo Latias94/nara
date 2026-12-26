@@ -78,6 +78,7 @@ mod shader {
 
 fn compute_pipeline(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     label: &str,
     source: &str,
     entries: &[wgpu::BindGroupLayoutEntry],
@@ -103,7 +104,7 @@ fn compute_pipeline(
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         },
     )
 }

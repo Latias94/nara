@@ -18,7 +18,12 @@ struct Composite {
 }
 
 impl Composite {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        format: wgpu::TextureFormat,
+        samples: u32,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(LABEL),
             source: wgpu::ShaderSource::Wgsl(nara_pbr_shader::builtin::OIT_COMPOSITE().into()),
@@ -30,6 +35,7 @@ impl Composite {
         })];
         let pipeline = RasterPipeline {
             samples,
+            cache,
             ..RasterPipeline::fullscreen(LABEL, &shader, "fs_composite", &targets)
         }
         .create(device);
@@ -62,7 +68,9 @@ impl OitComposite {
         let composite = self
             .pipelines
             .entry((color.format, samples))
-            .or_insert_with(|| Composite::new(device, color.format, samples));
+            .or_insert_with(|| {
+                Composite::new(device, context.pipeline_cache(), color.format, samples)
+            });
         let create = || {
             bind_group_with_kind(
                 device,

@@ -334,7 +334,7 @@ impl ComputePipelineSpec<'_> {
                     module: &module,
                     entry_point: Some(self.entry_point),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: gpu.pipeline_cache(),
                 },
             );
             let groups = bindings

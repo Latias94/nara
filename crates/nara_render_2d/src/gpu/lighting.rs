@@ -350,7 +350,7 @@ impl LightPass2d {
         let pipelines = self
             .pipelines
             .entry(tier)
-            .or_insert_with(|| Pipelines::new(context.device, tier));
+            .or_insert_with(|| Pipelines::new(context.device, context.pipeline_cache(), tier));
         if tier == LightingTier::Tiled {
             pipelines.bin(context, capture, rect)?;
         }

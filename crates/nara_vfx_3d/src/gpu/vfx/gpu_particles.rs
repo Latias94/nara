@@ -559,10 +559,14 @@ impl RenderFeature3d for GpuParticles {
                 blend: emitter.settings.blend,
                 geometry,
             };
-            let pipeline = gpu
-                .draws
-                .entry(key)
-                .or_insert_with(|| key.pipeline(device, &gpu.shader, &gpu.draw_layout));
+            let pipeline = gpu.draws.entry(key).or_insert_with(|| {
+                key.pipeline(
+                    device,
+                    &gpu.shader,
+                    &gpu.draw_layout,
+                    gpu.pipeline_cache.as_ref(),
+                )
+            });
             self.draws.push(Draw {
                 pipeline: pipeline.clone(),
                 binding: binding.draw.clone(),
@@ -665,6 +669,7 @@ fn upload_selected_indices(
 
 struct DeviceParticles {
     device: wgpu::Device,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     shader: wgpu::ShaderModule,
     compute_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
@@ -726,6 +731,7 @@ impl DeviceParticles {
             entries: &draw_entries,
         });
         let layout = pipeline_layout(device, &compute_layout);
+        let pipeline_cache = context.pipeline_cache();
         let compute = [
             "cs_begin",
             "cs_rank_dead",
@@ -744,12 +750,13 @@ impl DeviceParticles {
                     module: &shader,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: pipeline_cache,
                 },
             )
         });
         Self {
             device: device.clone(),
+            pipeline_cache: pipeline_cache.cloned(),
             shader,
             compute_layout,
             draw_layout,
@@ -865,6 +872,7 @@ impl DrawKey {
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         group: &wgpu::BindGroupLayout,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> wgpu::RenderPipeline {
         let (vertex, fragment, buffers): (_, _, &[_]) = match self.geometry {
             DrawGeometry::Billboard => ("vs_quad", "fs_billboard", &[]),
@@ -881,6 +889,7 @@ impl DrawKey {
                 wgpu::CompareFunction::GreaterEqual,
             )),
             samples: self.samples,
+            cache,
             ..RasterPipeline::fullscreen(
                 LABEL,
                 shader,

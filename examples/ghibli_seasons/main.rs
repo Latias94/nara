@@ -727,5 +727,5 @@ fn ghibli_seasons_schedules_have_no_ambiguities() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "../shared/pbr_policy.rs"]
+#[path = "../common/pbr_policy.rs"]
 mod pbr_policy;

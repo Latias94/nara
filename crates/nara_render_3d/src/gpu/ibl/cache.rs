@@ -580,7 +580,9 @@ impl IblCache {
             ))?
             .texture;
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
-        let baker = self.baker.get_or_insert_with(|| Baker::new(context.device));
+        let baker = self
+            .baker
+            .get_or_insert_with(|| Baker::new(context.device, context.pipeline_cache()));
         baker.bake(context, source, &sampler, radiance, (specular, &maps))?;
         let atmosphere = match source {
             IblSource::Atmospheric(sky) => Some(BakedAtmosphere {

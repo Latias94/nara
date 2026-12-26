@@ -460,7 +460,7 @@ pub(super) struct ShadowCullPipeline {
 }
 
 impl ShadowCullPipeline {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         use super::{BufferBindingType::Uniform, READ, WRITE, cull_buffer};
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_shadow_culling"),
@@ -479,9 +479,9 @@ impl ShadowCullPipeline {
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PBR_SHADOW_CULL())),
         });
         Self {
-            clear: compute_pipeline(device, &shader, &layout, "clear_shadow_args"),
-            cull: compute_pipeline(device, &shader, &layout, "cull_shadow"),
-            finalize: compute_pipeline(device, &shader, &layout, "finalize_shadow_args"),
+            clear: compute_pipeline(device, &shader, &layout, "clear_shadow_args", cache),
+            cull: compute_pipeline(device, &shader, &layout, "cull_shadow", cache),
+            finalize: compute_pipeline(device, &shader, &layout, "finalize_shadow_args", cache),
             layout,
         }
     }

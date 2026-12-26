@@ -86,7 +86,13 @@ impl RenderPass for DebugDrawPass {
         let pipeline = self
             .pipelines
             .entry(context.target.format)
-            .or_insert_with(|| create_pipeline(context.device, context.target.format));
+            .or_insert_with(|| {
+                create_pipeline(
+                    context.device,
+                    context.target.format,
+                    context.pipeline_cache(),
+                )
+            });
         let mut pass = context.begin_color_pass("nara_debug_draw", wgpu::LoadOp::Load);
         pass.set_pipeline(pipeline);
         pass.set_vertex_buffer(0, buffer.slice(..));
@@ -196,7 +202,11 @@ fn project_lines<Point: Copy>(
     }
 }
 
-fn create_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+fn create_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara_debug_draw_shader"),
         source: wgpu::ShaderSource::Wgsl(DEBUG_LINES.into()),
@@ -231,6 +241,6 @@ fn create_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::
             })],
         }),
         multiview_mask: None,
-        cache: None,
+        cache,
     })
 }

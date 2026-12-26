@@ -324,6 +324,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             },
         ));
         let pipeline_key = PipelineKey::from(view);
+        let pipeline_cache = gpu.pipeline_cache();
         pipelines.composites.entry(pipeline_key).or_insert_with(|| {
             pipeline_key.create(
                 device,
@@ -332,6 +333,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 if variant == 0 { "fs_main" } else { "fs_msaa" },
                 composite_layout,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                pipeline_cache,
             )
         });
 
@@ -559,8 +561,9 @@ impl FogGpu {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         lighting: &wgpu::BindGroupLayout,
     ) -> Result<Self, WgpuRenderError> {
+        let white = gpu.white_image()?;
         Ok(Self {
-            pipelines: FogPipelines::new(gpu.device(), lighting, gpu.white_image()?),
+            pipelines: FogPipelines::new(gpu.device(), gpu.pipeline_cache(), lighting, white),
             views: Default::default(),
             upload: Vec::new(),
         })
@@ -796,6 +799,7 @@ fn webgpu_core_froxel_layouts() {
 impl FogPipelines {
     fn new(
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         lighting: &wgpu::BindGroupLayout,
         white: wgpu::TextureView,
     ) -> Self {
@@ -819,7 +823,7 @@ impl FogPipelines {
         let compute = |label, source, bindings| {
             let shader = shader_module(device, label, source);
             let layout = pipeline_layout(label, &[Some(bindings)]);
-            compute_pipeline(device, &shader, Some(&layout), "cs_main")
+            compute_pipeline(device, cache, &shader, Some(&layout), "cs_main")
         };
         let inject = compute("froxel injection", FROXEL_INJECT(), &inject_layout);
         let integrate = compute(
@@ -856,7 +860,7 @@ impl FogPipelines {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             },
         );
         let apply = [false, true].map(|multisampled| {

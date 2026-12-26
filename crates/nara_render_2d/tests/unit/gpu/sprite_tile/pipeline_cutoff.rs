@@ -148,6 +148,7 @@ fn normal_coverage_replay_uses_the_flat_cutoff_without_lighting() {
     draw.normal_mapped = true;
     let pipeline = create_pipeline(
         device,
+        gpu.pipeline_cache(),
         PipelineKey {
             target: draw.targets().1.unwrap(),
             alpha: draw.alpha.into(),

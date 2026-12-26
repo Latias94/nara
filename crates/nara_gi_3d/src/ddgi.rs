@@ -272,12 +272,14 @@ impl RenderFeature3d for DiffuseProbes {
         let pipelines = self.gpu.get_or_insert_with(|| Pipelines {
             update: super::compute_pipeline(
                 gpu.device(),
+                gpu.pipeline_cache(),
                 UPDATE,
                 shader::DDGI_UPDATE(),
                 &UPDATE_ENTRIES,
             ),
             resolve: super::compute_pipeline(
                 gpu.device(),
+                gpu.pipeline_cache(),
                 RESOLVE,
                 shader::DDGI_RESOLVE(),
                 &RESOLVE_ENTRIES,

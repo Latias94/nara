@@ -69,7 +69,57 @@ fn read_payload(mut reader: impl Read, file_len: u64, identity: blake3::Hash) ->
 
 pub(super) fn write(path: &Path, identity: blake3::Hash, payload: &[u8]) -> io::Result<()> {
     nara_core::vfs::reject_link_components(path)?;
-    nara_core::vfs::write_atomic_ephemeral(path, &encode(identity, payload)?)
+    let encoded = encode(identity, payload)?;
+    write_encoded(path, &encoded)
+}
+
+pub(super) fn write_creating_dir(
+    path: &Path,
+    identity: blake3::Hash,
+    payload: &[u8],
+) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        nara_core::vfs::reject_link_components(parent)?;
+        fs::create_dir_all(parent)?;
+        nara_core::vfs::reject_link_components(parent)?;
+    }
+    write(path, identity, payload)
+}
+
+fn write_encoded(path: &Path, encoded: &[u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const MAX_ATTEMPTS: usize = 4;
+        for attempt in 0..MAX_ATTEMPTS {
+            match nara_core::vfs::write_atomic_ephemeral(path, encoded) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt + 1 < MAX_ATTEMPTS
+                        && is_transient_windows_replace_error(path, &error) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2 << attempt));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("atomic pipeline cache write loop returns on the final attempt")
+    }
+    #[cfg(not(windows))]
+    {
+        nara_core::vfs::write_atomic_ephemeral(path, encoded)
+    }
+}
+
+#[cfg(windows)]
+fn is_transient_windows_replace_error(path: &Path, error: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let is_dir = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    !is_dir
+        && (error.kind() == io::ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
 }
 
 fn encode(identity: blake3::Hash, payload: &[u8]) -> io::Result<Vec<u8>> {

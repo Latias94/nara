@@ -90,6 +90,7 @@ fn charlie_sheen_lut_stays_below_saturation_at_every_angle_and_roughness() {
     });
     let bake = BakePass::new(
         device,
+        gpu.pipeline_cache(),
         &bake_shader(device),
         "integrate_brdf",
         IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE,

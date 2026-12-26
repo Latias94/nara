@@ -153,6 +153,7 @@ impl DeviceData {
             };
             RasterPipeline {
                 vertex: (&shader, "vs_main"),
+                cache: context.pipeline_cache(),
                 ..RasterPipeline::fullscreen(LABEL, &shader, fragment, &targets[..count])
             }
             .create(device)

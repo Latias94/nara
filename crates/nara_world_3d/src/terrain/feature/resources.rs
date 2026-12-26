@@ -54,6 +54,7 @@ impl TerrainGpu {
         let lighting = WorldLighting::with_directional_cookies(gpu.device());
         let pipeline = SurfacePipeline::new(
             gpu.device(),
+            gpu.pipeline_cache(),
             TERRAIN_LABEL,
             TERRAIN_3D(),
             &layout_entries(),

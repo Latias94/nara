@@ -30,6 +30,7 @@ impl PipelineKey {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create(
         self,
         device: &wgpu::Device,
@@ -38,6 +39,7 @@ impl PipelineKey {
         fragment: &str,
         bindings: &wgpu::PipelineLayout,
         blend: Option<wgpu::BlendState>,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> wgpu::RenderPipeline {
         let targets = self.color.map(|format| wgpu::ColorTargetState {
             format,
@@ -86,7 +88,7 @@ impl PipelineKey {
                     targets: std::slice::from_ref(&targets),
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             },
         )
     }
@@ -99,6 +101,7 @@ pub(crate) struct SurfacePipeline {
     scene_lighting_layout: Option<wgpu::PipelineLayout>,
     depth_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     blend: Option<wgpu::BlendState>,
 }
@@ -106,6 +109,7 @@ pub(crate) struct SurfacePipeline {
 impl SurfacePipeline {
     pub(crate) fn new(
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         label: &str,
         shader: &'static str,
         entries: &[wgpu::BindGroupLayoutEntry],
@@ -113,6 +117,7 @@ impl SurfacePipeline {
     ) -> Self {
         Self::with_blend(
             device,
+            cache,
             label,
             shader_module(device, label, shader),
             entries,
@@ -123,6 +128,7 @@ impl SurfacePipeline {
 
     pub(super) fn with_blend(
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         label: &str,
         shader: wgpu::ShaderModule,
         entries: &[wgpu::BindGroupLayoutEntry],
@@ -150,6 +156,7 @@ impl SurfacePipeline {
             scene_lighting_layout: None,
             depth_layout,
             shader,
+            pipeline_cache: cache.cloned(),
             pipelines: HashMap::new(),
             blend,
         }
@@ -200,9 +207,20 @@ impl SurfacePipeline {
         };
         let shader = &self.shader;
         let blend = self.blend;
+        let pipeline_cache = self.pipeline_cache.as_ref();
         self.pipelines
             .entry(key)
-            .or_insert_with(|| key.create(device, label, shader, "fs_main", layout, blend))
+            .or_insert_with(|| {
+                key.create(
+                    device,
+                    label,
+                    shader,
+                    "fs_main",
+                    layout,
+                    blend,
+                    pipeline_cache,
+                )
+            })
             .clone()
     }
 }
@@ -220,6 +238,7 @@ pub(crate) fn shader_module(
 
 pub(crate) fn compute_pipeline(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     shader: &wgpu::ShaderModule,
     layout: Option<&wgpu::PipelineLayout>,
     entry: &'static str,
@@ -232,7 +251,7 @@ pub(crate) fn compute_pipeline(
             module: shader,
             entry_point: Some(entry),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         },
     )
 }

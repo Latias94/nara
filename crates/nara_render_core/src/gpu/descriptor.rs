@@ -30,8 +30,15 @@ impl<'a> RasterPipeline<'a> {
             depth: None,
             samples: 1,
             layout: None,
-            cache: None,
+            cache: Default::default(),
         }
+    }
+
+    /// Attaches an optional driver pipeline cache handle to this descriptor.
+    #[must_use]
+    pub const fn with_cache(mut self, cache: Option<&'a wgpu::PipelineCache>) -> Self {
+        self.cache = cache;
+        self
     }
 
     pub fn create(self, device: &wgpu::Device) -> wgpu::RenderPipeline {
@@ -247,6 +254,7 @@ pub fn compute_pipeline(
     module: &wgpu::ShaderModule,
     layout: &wgpu::BindGroupLayout,
     entry: &str,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::ComputePipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(entry),
@@ -261,7 +269,7 @@ pub fn compute_pipeline(
             module,
             entry_point: Some(entry),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         },
     )
 }

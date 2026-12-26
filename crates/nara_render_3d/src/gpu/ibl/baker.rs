@@ -31,9 +31,9 @@ pub(crate) struct Baker {
 }
 
 impl Baker {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = bake_shader(device);
-        let pass = |name, workgroup| BakePass::new(device, &shader, name, workgroup);
+        let pass = |name, workgroup| BakePass::new(device, cache, &shader, name, workgroup);
         Self {
             project_hdr: pass("project_hdr", IBL_BAKE_PROJECT_HDR_WORKGROUP_SIZE),
             project_ldr: pass("project_ldr", IBL_BAKE_PROJECT_LDR_WORKGROUP_SIZE),
@@ -109,6 +109,7 @@ impl Baker {
                     });
                     BakePass::new(
                         device,
+                        context.pipeline_cache(),
                         &shader,
                         "project_atmospheric_sky",
                         IBL_ATMOSPHERIC_PROJECT_PROJECT_ATMOSPHERIC_SKY_WORKGROUP_SIZE,
@@ -202,6 +203,7 @@ pub(crate) fn bake_lut(context: &mut RenderPassContext<'_>) -> wgpu::Buffer {
     let shader = bake_shader(context.device);
     BakePass::new(
         context.device,
+        context.pipeline_cache(),
         &shader,
         "integrate_brdf",
         IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE,
@@ -220,6 +222,7 @@ pub(crate) struct BakePass {
 impl BakePass {
     pub(crate) fn new(
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         shader: &wgpu::ShaderModule,
         label: &'static str,
         workgroup: [u32; 3],
@@ -232,7 +235,7 @@ impl BakePass {
                 module: shader,
                 entry_point: Some(label),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             },
         );
         let layout = pipeline.get_bind_group_layout(0);

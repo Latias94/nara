@@ -198,7 +198,7 @@ pub struct HizPipelines {
 }
 
 impl HizPipelines {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_3d_hiz"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(DEPTH_PYRAMID)),
@@ -236,6 +236,7 @@ impl HizPipelines {
                 &shader,
                 &layout,
                 if msaa { "seed_msaa" } else { "seed" },
+                cache,
             );
             Seed { layout, pipeline }
         });
@@ -250,7 +251,7 @@ impl HizPipelines {
                 output,
             ],
         });
-        let reduce = compute_pipeline(device, &shader, &reduce_layout, "reduce");
+        let reduce = compute_pipeline(device, &shader, &reduce_layout, "reduce", cache);
         Self {
             seed,
             reduce_layout,

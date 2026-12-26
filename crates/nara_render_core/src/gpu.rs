@@ -109,7 +109,11 @@ pub use pass::{
     ViewTarget, ViewTemporalCamera, ViewTemporalContext, ViewTemporalCuts, begin_color_pass,
     sampler_layout_entry, texture_layout_entry,
 };
-pub use pipeline_cache::PersistentPipelineCache;
+pub use pipeline_cache::{
+    PersistentPipelineCache, PipelineCacheConfig, PipelineCacheStats,
+    default_pipeline_cache_fingerprint, mix_pipeline_cache_fingerprint, pipeline_cache_filename,
+    sanitize_app_key,
+};
 pub use post_process::{
     BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
     FxaaSettings, HdrSettings, LutDomain, PostProcessInvocation, PostProcessPass,

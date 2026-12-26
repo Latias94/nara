@@ -83,7 +83,7 @@ fn webgpu_core_foam_layout() {
 }
 
 impl FoamCompute {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(FOAM_LABEL),
             entries: &layout_entries(),
@@ -96,7 +96,13 @@ impl FoamCompute {
         let shader = shader_module(device, FOAM_LABEL, FFT_OCEAN_3D());
         Self {
             layout,
-            pipeline: compute_pipeline(device, &shader, Some(&pipeline_layout), "update_foam"),
+            pipeline: compute_pipeline(
+                device,
+                cache,
+                &shader,
+                Some(&pipeline_layout),
+                "update_foam",
+            ),
         }
     }
 

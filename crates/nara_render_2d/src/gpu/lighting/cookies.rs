@@ -292,7 +292,8 @@ impl CookieAtlas {
                 });
             self.target = Some((plan.size, view));
         }
-        let pipelines = pipelines.get_or_insert_with(|| CookiePipelines::new(ctx.device));
+        let pipelines =
+            pipelines.get_or_insert_with(|| CookiePipelines::new(ctx.device, ctx.pipeline_cache()));
         let mut tiles = Vec::with_capacity(plan.tiles.len() - self.ready.len());
         for tile in plan
             .tiles
@@ -378,17 +379,19 @@ pub(super) fn atlas_format(gpu: &nara_render_core::gpu::GpuContext) -> Option<wg
 
 pub(super) struct CookiePipelines {
     shader: wgpu::ShaderModule,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     cache: RenderPipelineCache<(wgpu::TextureFormat, bool), wgpu::BindGroupLayout>,
 }
 
 impl CookiePipelines {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, pipeline_cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(LABEL),
             source: wgpu::ShaderSource::Wgsl(LIGHT_COOKIE_2D().into()),
         });
         Self {
             shader,
+            pipeline_cache: pipeline_cache.cloned(),
             cache: RenderPipelineCache::new(device, 4),
         }
     }
@@ -399,6 +402,7 @@ impl CookiePipelines {
         premultiplied: bool,
         frame: u64,
     ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroupLayout), WgpuRenderError> {
+        let pipeline_cache = self.pipeline_cache.as_ref();
         self.cache
             .get_or_try_create((format, premultiplied), frame, |device| {
                 let targets = [Some(wgpu::ColorTargetState {
@@ -413,6 +417,7 @@ impl CookiePipelines {
                 };
                 let mut raster = RasterPipeline::fullscreen(LABEL, &self.shader, entry, &targets);
                 raster.vertex = (&self.shader, "vs_main");
+                raster.cache = pipeline_cache;
                 let pipeline = raster.create(device);
                 let layout = pipeline.get_bind_group_layout(0);
                 Ok((pipeline, layout))

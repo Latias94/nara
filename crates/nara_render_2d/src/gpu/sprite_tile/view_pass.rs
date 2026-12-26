@@ -713,7 +713,13 @@ impl RenderViewPass for SpriteTilePass {
                             key.premultiplied_texture = true;
                             draw.pipeline = native
                                 .pipelines
-                                .stock(ctx.device, &native.textures.layout, key, self.frame)?
+                                .stock(
+                                    ctx.device,
+                                    ctx.pipeline_cache(),
+                                    &native.textures.layout,
+                                    key,
+                                    self.frame,
+                                )?
                                 .color;
                         }
                     }

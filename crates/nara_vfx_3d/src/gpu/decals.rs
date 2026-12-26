@@ -323,9 +323,9 @@ impl GpuDecals {
         {
             self.clear_caches();
         }
-        let gpu = self
-            .gpu
-            .get_or_insert_with(|| DecalPipelines::new(context.device, context.adapter));
+        let gpu = self.gpu.get_or_insert_with(|| {
+            DecalPipelines::new(context.device, context.adapter, context.pipeline_cache())
+        });
         let (pipeline, bind_group_layout) = gpu.get(color.format, samples, frame)?;
         let (buffer, buffer_alloc) = context.upload_buffer_with_allocation(
             "nara_3d_decal_frame",
@@ -635,11 +635,16 @@ fn begin_pass<'a>(
 struct DecalPipelines {
     sample_shading: bool,
     shader: wgpu::ShaderModule,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     pipelines: RenderPipelineCache<(wgpu::TextureFormat, u32), wgpu::BindGroupLayout>,
 }
 
 impl DecalPipelines {
-    fn new(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        adapter: &wgpu::Adapter,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let sample_shading = adapter
             .get_downlevel_capabilities()
             .flags
@@ -655,6 +660,7 @@ impl DecalPipelines {
                 label: Some(LABEL),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             }),
+            pipeline_cache: cache.cloned(),
             pipelines: RenderPipelineCache::new(device, 8),
         }
     }
@@ -672,6 +678,7 @@ impl DecalPipelines {
             ));
         }
         let shader = &self.shader;
+        let pipeline_cache = self.pipeline_cache.as_ref();
         self.pipelines
             .get_or_try_create((format, count), frame, |device| {
                 let pipeline = RasterPipeline {
@@ -684,6 +691,7 @@ impl DecalPipelines {
                         },
                     ),
                     samples: count,
+                    cache: pipeline_cache,
                     ..RasterPipeline::fullscreen(
                         LABEL,
                         shader,

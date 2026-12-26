@@ -332,8 +332,13 @@ impl NativeScene {
         let (pipelines, material) = match self.mesh_material(ctx, mesh, key, uniform)? {
             Some((pipelines, group)) => (pipelines, Some(group)),
             None => (
-                self.pipelines
-                    .stock(ctx.device, &self.textures.layout, key, self.frame)?,
+                self.pipelines.stock(
+                    ctx.device,
+                    ctx.pipeline_cache(),
+                    &self.textures.layout,
+                    key,
+                    self.frame,
+                )?,
                 None,
             ),
         };

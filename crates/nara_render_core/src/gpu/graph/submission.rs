@@ -249,6 +249,12 @@ impl<'a> SubmissionPassContext<'a> {
         self.gpu
     }
 
+    /// Returns the active driver pipeline cache handle for descriptors created on this device.
+    #[must_use]
+    pub fn pipeline_cache(&self) -> Option<&'a wgpu::PipelineCache> {
+        self.gpu.pipeline_cache()
+    }
+
     pub fn device(&self) -> &'a wgpu::Device {
         self.gpu.device()
     }

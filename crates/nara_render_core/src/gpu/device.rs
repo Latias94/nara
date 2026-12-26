@@ -1,12 +1,16 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use nara_window::backend::{WindowPresentationStamp, WindowSurfaceLease};
 
 use super::{
-    GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission, WgpuImageOutput, WgpuRenderError,
+    GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission, PersistentPipelineCache, PipelineCacheConfig,
+    WgpuImageOutput, WgpuRenderError,
     work::{GpuBoundary, GpuEvent},
 };
 
@@ -121,6 +125,11 @@ impl GpuCapabilitiesSummary {
     }
 }
 
+struct ManagedPipelineCache {
+    cache: PersistentPipelineCache,
+    path: PathBuf,
+}
+
 struct DeviceBinding {
     capabilities: GpuCapabilitiesSummary,
     queue: wgpu::Queue,
@@ -130,6 +139,7 @@ struct DeviceBinding {
     hub: Arc<GpuCallbackHub>,
     shared: Option<SharedSignals>,
     compute_buffer_creations: AtomicU64,
+    pipeline_cache: OnceLock<ManagedPipelineCache>,
 }
 
 /// The device, queue, and error callbacks used by a renderer for its entire lifetime.
@@ -163,6 +173,8 @@ pub struct GpuDeviceRequirements {
     /// Allocator hint passed to `wgpu::DeviceDescriptor`. When left at `Performance` on native,
     /// `NARA_WGPU_MEMORY_SAVING=1` upgrades it to `MemoryUsage` to shrink suballocation slabs.
     pub memory_hints: wgpu::MemoryHints,
+    /// Optional desktop GPU pipeline cache (`NPLC v1`) loaded when opening the device.
+    pub pipeline_cache: Option<PipelineCacheConfig>,
 }
 
 #[cfg(any(test, target_family = "wasm"))]
@@ -249,6 +261,7 @@ impl GpuContext {
                 queue,
                 hub,
                 compute_buffer_creations: AtomicU64::new(0),
+                pipeline_cache: OnceLock::new(),
                 shared: Some(SharedSignals {
                     source: errors,
                     _loss_observer: loss_observer,
@@ -451,6 +464,7 @@ impl GpuContext {
             hub: Arc::new(GpuCallbackHub::new(epoch)),
             shared: None,
             compute_buffer_creations: AtomicU64::new(0),
+            pipeline_cache: OnceLock::new(),
         });
         binding.hub.set_wake_hook(wake);
         let hub = Arc::downgrade(&binding.hub.ingress);
@@ -468,7 +482,11 @@ impl GpuContext {
                 }
             }));
 
-        Ok(Self { binding })
+        let context = Self { binding };
+        if let Some(config) = requirements.pipeline_cache.as_ref() {
+            context.install_pipeline_cache(config);
+        }
+        Ok(context)
     }
 
     pub fn capabilities(&self) -> GpuCapabilitiesSummary {
@@ -504,6 +522,98 @@ impl GpuContext {
 
     pub fn queue(&self) -> &wgpu::Queue {
         &self.binding.queue
+    }
+
+    /// Loads and attaches a managed [`PersistentPipelineCache`] once for this device.
+    ///
+    /// Returns `true` if a cache configuration was installed, or `false` if disabled,
+    /// unsupported on the current target (such as Wasm), or already installed.
+    pub fn install_pipeline_cache(&self, config: &PipelineCacheConfig) -> bool {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = config;
+            false
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let Some(path) = config.cache_path() else {
+                return false;
+            };
+            if self.binding.pipeline_cache.get().is_some() {
+                return false;
+            }
+            // SAFETY: `self.adapter()` created `self.device()`. The caller supplies a trusted
+            // local cache directory through `PipelineCacheConfig`, and `PersistentPipelineCache`
+            // verifies the NPLC v1 magic/version, adapter+shader identity, size, and digest.
+            let cache = unsafe {
+                PersistentPipelineCache::load_or_create(
+                    self.device(),
+                    self.adapter(),
+                    &path,
+                    config.shader_fingerprint,
+                )
+            };
+            self.binding
+                .pipeline_cache
+                .set(ManagedPipelineCache { cache, path })
+                .is_ok()
+        }
+    }
+
+    /// Returns the active driver pipeline cache handle for descriptors created on this device.
+    #[must_use]
+    pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.binding
+            .pipeline_cache
+            .get()
+            .and_then(|managed| managed.cache.pipeline_cache())
+    }
+
+    /// Returns the managed persistent pipeline cache wrapper when installed on this device.
+    #[must_use]
+    pub fn persistent_pipeline_cache(&self) -> Option<&PersistentPipelineCache> {
+        self.binding
+            .pipeline_cache
+            .get()
+            .map(|managed| &managed.cache)
+    }
+
+    /// Returns the target `.nplc` file path associated with the installed persistent cache.
+    #[must_use]
+    pub fn pipeline_cache_path(&self) -> Option<&Path> {
+        self.binding
+            .pipeline_cache
+            .get()
+            .map(|managed| managed.path.as_path())
+    }
+
+    /// Safely creates any missing parent cache directory and atomically flushes the driver
+    /// pipeline cache to disk on desktop targets. No-op returning `Ok(())` on Wasm or when disabled.
+    pub fn flush_pipeline_cache(&self) -> std::io::Result<()> {
+        #[cfg(any(
+            windows,
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "linux"
+        ))]
+        if let Some(managed) = self.binding.pipeline_cache.get()
+            && managed.cache.pipeline_cache().is_some()
+        {
+            return managed.cache.flush_to_path_creating_dir(&managed.path);
+        }
+        Ok(())
+    }
+
+    /// Best-effort pipeline cache flush that emits a warning diagnostic on error instead of failing.
+    pub fn flush_pipeline_cache_best_effort(&self, host_label: &str) {
+        if let Err(error) = self.flush_pipeline_cache() {
+            nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
+                code: Some("nara.render.pipeline_cache.flush_failed".into()),
+                location: None,
+                severity: nara_core::DiagnosticSeverity::Warning,
+                message: format!("{host_label}: failed to flush GPU pipeline cache: {error}"),
+            });
+        }
     }
 
     pub(super) fn record_compute_buffer_creation(&self) {

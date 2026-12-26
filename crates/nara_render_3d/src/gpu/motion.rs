@@ -857,11 +857,20 @@ impl MotionPipelines {
             .retain(|_, poses| frame.saturating_sub(poses.used) <= 3);
     }
 
-    pub(super) fn prewarm_surface(&mut self, device: &wgpu::Device) {
-        self.prepare_fullscreen(device, Fullscreen::Surface);
+    pub(super) fn prewarm_surface(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) {
+        self.prepare_fullscreen(device, cache, Fullscreen::Surface);
     }
 
-    fn prepare_fullscreen(&mut self, device: &wgpu::Device, mode: Fullscreen) {
+    fn prepare_fullscreen(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        mode: Fullscreen,
+    ) {
         self.fullscreen[mode as usize].get_or_insert_with(|| {
             let shader = self.shader.get_or_insert_with(|| {
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -871,7 +880,7 @@ impl MotionPipelines {
                     ),
                 })
             });
-            let pipeline = fullscreen_pipeline(device, shader, mode);
+            let pipeline = fullscreen_pipeline(device, cache, shader, mode);
             let layout = pipeline.get_bind_group_layout(0);
             (pipeline, layout)
         });
@@ -884,7 +893,7 @@ impl MotionPipelines {
         entries: &[wgpu::BindGroupEntry<'_>],
         residency: Residency,
     ) -> (wgpu::RenderPipeline, wgpu::BindGroup) {
-        self.prepare_fullscreen(context.device, mode);
+        self.prepare_fullscreen(context.device, context.pipeline_cache(), mode);
         let (pipeline, layout) = self.fullscreen[mode as usize]
             .as_ref()
             .expect("prepared fullscreen pipeline");
@@ -1149,6 +1158,7 @@ fn draw_fullscreen(
 
 fn fullscreen_pipeline(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     shader: &wgpu::ShaderModule,
     mode: Fullscreen,
 ) -> wgpu::RenderPipeline {
@@ -1167,6 +1177,7 @@ fn fullscreen_pipeline(
         vertex: (shader, vertex),
         depth: samples.map(|_| depth_state(DEPTH_FORMAT, false, wgpu::CompareFunction::Always)),
         samples: samples.unwrap_or(MsaaSamples::Off).count(),
+        cache,
         ..RasterPipeline::fullscreen(
             "nara_3d_motion_fullscreen",
             shader,

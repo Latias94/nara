@@ -24,6 +24,7 @@ pub(super) struct Pipelines {
     shader: wgpu::ShaderModule,
     variants: [Variant; 2],
     image: wgpu::BindGroupLayout,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     cache: RenderPipelineCache<PipelineKey>,
 }
 
@@ -48,7 +49,7 @@ impl Variant {
 }
 
 impl Pipelines {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let image = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_vfx_image"),
             entries: &image_layout(),
@@ -60,6 +61,7 @@ impl Pipelines {
             }),
             variants: [false, true].map(|msaa| Variant::new(device, &image, msaa)),
             image,
+            pipeline_cache: cache.cloned(),
             cache: RenderPipelineCache::new(device, 16),
         }
     }
@@ -71,6 +73,7 @@ impl Pipelines {
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
         let msaa = key.samples > 1;
         let variant = &self.variants[usize::from(msaa)];
+        let pipeline_cache = self.pipeline_cache.as_ref();
         self.cache
             .get_or_try_create(key, frame, |device| {
                 let buffers = [Some(Instance::LAYOUT), Some(Vertex::LAYOUT)];
@@ -94,6 +97,7 @@ impl Pipelines {
                         wgpu::CompareFunction::GreaterEqual,
                     )),
                     samples: key.samples,
+                    cache: pipeline_cache,
                     ..RasterPipeline::fullscreen(
                         "nara_3d_vfx",
                         &self.shader,

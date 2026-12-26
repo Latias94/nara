@@ -58,6 +58,7 @@ impl NormalPipelines {
                 fragment,
                 &targets[usize::from(!normal)..1 + usize::from(velocity)],
             )
+            .with_cache(context.pipeline_cache())
             .create(context.device);
             let layout = pipeline.get_bind_group_layout(0);
             (pipeline, layout)

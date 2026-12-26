@@ -447,6 +447,7 @@ impl Pipelines {
             let (view, vertex) = (view.cloned(), vertex.cloned());
             let texture = texture_layout.clone();
             let material = material.clone();
+            let pipeline_cache = gpu.pipeline_cache().cloned();
             let create = move |device: &wgpu::Device| {
                 let source = mesh_source.as_deref().unwrap_or_else(|| {
                     if draw.normal_mapped {
@@ -473,6 +474,7 @@ impl Pipelines {
                 let create = |target| {
                     create_pipeline(
                         device,
+                        pipeline_cache.as_ref(),
                         PipelineKey {
                             target,
                             alpha: draw.alpha.into(),
@@ -595,6 +597,7 @@ impl Pipelines {
     pub(super) fn stock(
         &mut self,
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         texture_layout: &wgpu::BindGroupLayout,
         draw: DrawPipelineKey,
         frame: u64,
@@ -669,7 +672,7 @@ impl Pipelines {
                 view.as_ref(),
                 normal.as_ref(),
             );
-            let pipeline = create_pipeline(device, key, &layout, &shader, vertex.as_ref());
+            let pipeline = create_pipeline(device, cache, key, &layout, &shader, vertex.as_ref());
             entries.insert(cache_key, pipeline.clone(), frame);
             pipeline
         };
@@ -942,6 +945,7 @@ impl CutoffMode {
 
 fn create_pipeline(
     device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
     key: PipelineKey,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
@@ -1043,7 +1047,7 @@ fn create_pipeline(
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         },
     )
 }

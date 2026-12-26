@@ -99,6 +99,7 @@ impl SceneColorMips {
                 (&shader, "vs_main"),
                 (&shader, "fs_downsample"),
                 format.into(),
+                context.pipeline_cache(),
             )
         });
         let chain = self.chains.entry(texture.clone()).or_insert_with(|| {
