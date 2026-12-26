@@ -251,9 +251,7 @@ pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
     pass.register_feature(TerrainFeature3d::with_heightfield_buffers(
         heightfield_buffers.clone(),
     ));
-    pass.register_feature(FoliageFeature3d::with_heightfield_buffers(
-        heightfield_buffers,
-    ));
+    FoliageFeature3d::with_heightfield_buffers(heightfield_buffers).register(pass);
     pass.register_feature(WaterFeature3d::default());
     pass.register_feature(HydrologyFeature3d::default());
     pass.register_feature(VolumetricCloudsFeature3d::default());
