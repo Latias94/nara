@@ -130,6 +130,7 @@ fn native_workspace_services_ipc_on_request_wakes_only() {
         "{reply}"
     );
     ws.shutdown();
+    assert!(ws.retirements.wait(std::time::Duration::from_secs(5)));
     assert!(!path.exists());
 }
 

@@ -133,6 +133,22 @@ struct Queue<T> {
     changed: Condvar,
 }
 
+struct ActiveJobGuard<'a, T> {
+    queue: &'a Queue<T>,
+    request_id: u64,
+    completed: bool,
+}
+
+impl<T> Drop for ActiveJobGuard<'_, T> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut state = self.queue.lock();
+            state.active.remove(&self.request_id);
+            self.queue.changed.notify_all();
+        }
+    }
+}
+
 impl<T> Queue<T> {
     fn lock(&self) -> std::sync::MutexGuard<'_, State<T>> {
         self.state
@@ -158,14 +174,27 @@ impl<T> Queue<T> {
                 }
             };
             let context = task.entry.context;
-            let mut result = (!context.cancelled()).then(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    (task.work)(context.clone())
-                }))
-            });
+            let mut active_guard = ActiveJobGuard {
+                queue: self,
+                request_id: context.request_id,
+                completed: false,
+            };
+            let work = task.work;
+            let mut result = if context.cancelled() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    drop(work);
+                }));
+                None
+            } else {
+                let run_context = context.clone();
+                Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    move || work(run_context),
+                )))
+            };
             let wake = {
                 let mut state = self.lock();
                 state.active.remove(&context.request_id);
+                active_guard.completed = true;
                 self.changed.notify_all();
                 if state.generation == context.project_generation {
                     if !context.cancelled()
@@ -179,7 +208,9 @@ impl<T> Queue<T> {
                     None
                 }
             };
-            drop(result);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                drop(result);
+            }));
             if let Some(wake) = wake {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
             }
@@ -682,5 +713,78 @@ mod shutdown_tests {
                 .submit(JobLane::IoBounded, None, "late", |_| unreachable!())
                 .cancelled()
         );
+    }
+
+    #[test]
+    fn cancelled_capture_and_result_panicking_on_drop_preserve_lane_and_scope() {
+        struct PanicOnDrop(bool);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    panic!("capture drop panicked");
+                }
+            }
+        }
+
+        let scheduler =
+            EditorJobScheduler::<PanicOnDrop>::with_lanes([JobLane::ExclusiveProcess]).unwrap();
+        let submitter = scheduler.submitter();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        // 1. Block the single lane worker so the next task is dequeued already cancelled.
+        submitter.submit(
+            JobLane::ExclusiveProcess,
+            Some("scope".into()),
+            "blocker",
+            move |_| {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                PanicOnDrop(false)
+            },
+        );
+        started_rx.recv().unwrap();
+
+        let captured = PanicOnDrop(true);
+        let doomed = submitter.submit(
+            JobLane::ExclusiveProcess,
+            Some("scope".into()),
+            "cancelled-capture",
+            move |_| {
+                let _keep = captured;
+                PanicOnDrop(false)
+            },
+        );
+        // Flip the cancellation flag directly (leaving the task queued until the blocker releases)
+        // so Queue::run hits the cancelled-before-run branch and drops `task.work`.
+        doomed.cancellation.store(true, Ordering::Release);
+
+        // 2. Also test a task whose result value panics on drop when cancelled mid-execution.
+        submitter.submit(
+            JobLane::ExclusiveProcess,
+            Some("scope".into()),
+            "cancelled-result",
+            move |ctx| {
+                ctx.cancellation.store(true, Ordering::Release);
+                PanicOnDrop(true)
+            },
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        submitter.submit(
+            JobLane::ExclusiveProcess,
+            Some("scope".into()),
+            "survivor",
+            move |_| {
+                done_tx.send(()).unwrap();
+                PanicOnDrop(false)
+            },
+        );
+
+        drop(release_tx);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("lane worker must survive panic-on-drop captures and results");
+        scheduler.wait_for_lane(JobLane::ExclusiveProcess);
     }
 }

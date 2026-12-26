@@ -71,7 +71,7 @@ impl CollisionModels {
         let previous = self
             .0
             .lock()
-            .expect("model cache")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .find(|(key, _)| *key == reference)
             .map(|(_, v)| Arc::clone(v));
@@ -82,10 +82,30 @@ impl CollisionModels {
             &AssetPathScope::under(root),
             previous.as_ref(),
         )?;
-        let mut cache = self.0.lock().expect("model cache");
-        cache.retain(|(key, _)| *key != reference);
-        cache.push_front((reference, Arc::clone(&model)));
-        cache.truncate(4);
+        let mut evicted = Vec::new();
+        {
+            let mut cache = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut index = 0;
+            while index < cache.len() {
+                if cache[index].0 == reference {
+                    if let Some((_, old)) = cache.remove(index) {
+                        evicted.push(old);
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            cache.push_front((reference, Arc::clone(&model)));
+            while cache.len() > 4 {
+                if let Some((_, old)) = cache.pop_back() {
+                    evicted.push(old);
+                }
+            }
+        }
+        drop(evicted);
         Ok(model)
     }
 }

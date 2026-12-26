@@ -221,14 +221,14 @@ fn diagnostic(
 fn snippet(w: &mut impl io::Write, root: &Path, s: &DiagnosticSpan, arrow: &str) -> io::Result<()> {
     let col = s.column.unwrap_or(1).max(1);
     writeln!(w, "  {arrow} {}:{}:{col}", s.path, s.line.unwrap_or(1))?;
-    let path = root.join(&s.path);
+    let path = nara_core::vfs::join_native_path(root, &s.path);
     if let Some(n) = s.line.filter(|n| *n > 0)
         && let Ok(meta) = path.metadata()
         && meta.is_file()
         && meta.len() <= 4 * 1024 * 1024
-        && let Ok(path) = path.canonicalize()
-        && root.canonicalize().is_ok_and(|dir| path.starts_with(dir))
-        && let Ok(source) = fs::read_to_string(path)
+        && let Ok(path) = nara_core::fs::CanonicalPath::resolve_existing(&path)
+        && nara_core::fs::CanonicalPath::resolve_existing(root).is_ok_and(|dir| dir.contains(&path))
+        && let Ok(source) = fs::read_to_string(path.as_path())
         && let Some(line) = source.lines().nth(n - 1)
     {
         let pad: String = line
@@ -253,4 +253,32 @@ fn snippet(w: &mut impl io::Write, root: &Path, s: &DiagnosticSpan, arrow: &str)
         writeln!(w, "  = note: {label}")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippet_reads_nested_portable_path_under_canonical_verbatim_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("assets").join("scenes");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("main.scene.ron"), "line1\nlet broken = 1;\n").unwrap();
+
+        let canonical_root = nara_core::fs::CanonicalPath::resolve_existing(dir.path()).unwrap();
+        let span = DiagnosticSpan {
+            path: "assets/scenes/main.scene.ron".into(),
+            line: Some(2),
+            column: Some(5),
+            end_line: Some(2),
+            end_column: Some(11),
+            label: Some("here".into()),
+        };
+        let mut buf = Vec::new();
+        snippet(&mut buf, canonical_root.as_path(), &span, "-->").unwrap();
+        let rendered = String::from_utf8(buf).unwrap();
+        assert!(rendered.contains("2 | let broken = 1;"), "{rendered}");
+        assert!(rendered.contains("^^^^^^ here"), "{rendered}");
+    }
 }

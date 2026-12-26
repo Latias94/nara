@@ -89,9 +89,13 @@ fn cancellation_notification_targets_the_matching_request() {
         {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n\
         {\"jsonrpc\":\"2.0\",\"id\":\"next\",\"method\":\"tools/call\"}\n\
         {\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n");
-    read_calls(input, send, &AtomicBool::new(false), |_, _| {
-        panic!("unexpected rejected request")
-    })
+    read_calls(
+        input,
+        send,
+        &AtomicBool::new(false),
+        &AtomicBool::new(false),
+        |_, _| panic!("unexpected rejected request"),
+    )
     .unwrap();
     let received: Vec<_> = receive.into_iter().collect();
     assert_eq!(received.len(), 2);
@@ -119,9 +123,13 @@ fn cancellation_passes_a_saturated_request_queue() {
     let (done, result) = mpsc::channel();
     let reader = thread::spawn(move || {
         let mut output = Vec::new();
-        read_calls(input, send, &AtomicBool::new(false), |id, error| {
-            rpc::send_error(&mut output, &id, error)
-        })
+        read_calls(
+            input,
+            send,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            |id, error| rpc::send_error(&mut output, &id, error),
+        )
         .unwrap();
         done.send(output).unwrap();
     });
@@ -163,7 +171,7 @@ fn already_cancelled_check_never_writes_a_sidecar() {
         {\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n");
     let (send, receive) = mpsc::sync_channel(1);
     let shutdown = AtomicBool::new(false);
-    read_calls(input, send, &shutdown, |_, _| {
+    read_calls(input, send, &shutdown, &AtomicBool::new(false), |_, _| {
         panic!("unexpected rejected request")
     })
     .unwrap();
@@ -1122,4 +1130,76 @@ fn mcp_inspect_asset_probes_hdr_and_exr_assets() {
     assert_eq!(value["image"]["format"], "hdr", "{value}");
     assert_eq!(value["image"]["width"], 4, "{value}");
     assert_eq!(value["image"]["height"], 2, "{value}");
+}
+
+#[test]
+fn session_drop_waits_for_cancelled_background_ops_to_finish_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = McpOptions::default();
+    let (started_tx, started_rx) = mpsc::channel();
+    let cleaned_up = Arc::new(AtomicBool::new(false));
+    let cleaned_worker = Arc::clone(&cleaned_up);
+
+    {
+        let session = Session::new(dir.path(), &options, None);
+        session.background("cleanup-test", EventChannel::Lifecycle, move |control| {
+            started_tx.send(()).unwrap();
+            while !control.stop() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(25));
+            cleaned_worker.store(true, Ordering::Release);
+            ToolOutput::report(&json!({"cleaned": true}), &[])
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!cleaned_up.load(Ordering::Acquire));
+    }
+    // Session::drop must have signalled cancellation AND waited for worker teardown.
+    assert!(cleaned_up.load(Ordering::Acquire));
+}
+
+#[test]
+fn non_eof_shutdown_returns_without_hanging_on_blocked_stdin() {
+    struct BlockingInput {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl io::Read for BlockingInput {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+            Ok(0)
+        }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_shutdown = Arc::clone(&shutdown);
+    let (done_tx, done_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || {
+        let result = serve_io_with_shutdown(
+            Path::new("."),
+            &McpOptions::default(),
+            None,
+            BufReader::new(BlockingInput {
+                entered: entered_tx,
+                release: release_rx,
+            }),
+            Vec::<u8>::new(),
+            server_shutdown,
+        );
+        let _ = done_tx.send(result);
+    });
+
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    shutdown.store(true, Ordering::Release);
+    let outcome = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("serve_io must not hang on blocked stdin during non-EOF shutdown");
+    assert!(outcome.is_ok(), "{outcome:?}");
+    drop(release_tx);
+    server.join().unwrap();
 }

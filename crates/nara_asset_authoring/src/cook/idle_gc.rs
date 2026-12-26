@@ -64,12 +64,7 @@ fn sweep_when_idle(cache: &ImportCache, requests: Receiver<()>, idle: Duration) 
         loop {
             match requests.recv_timeout(idle) {
                 Ok(()) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    // Flush one non-blocking sweep on shutdown so uncontended caches prune
-                    // expired entries without ever stalling drop on a contended lock.
-                    let _ = cache.try_prune(policy);
-                    return;
-                }
+                Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {
                     if !matches!(cache.try_prune(policy), Ok(None)) {
                         break;
@@ -77,5 +72,42 @@ fn sweep_when_idle(cache: &ImportCache, requests: Receiver<()>, idle: Duration) 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::Instant;
+
+    #[test]
+    fn drop_returns_immediately_without_launching_disk_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ImportCache::new(dir.path())
+            .unwrap()
+            .with_max_cache_bytes(1);
+        let cache_dir = nara_core::ProjectWorkspaceLayout::new(dir.path()).import_cache_dir();
+        fs::create_dir_all(&cache_dir).unwrap();
+        let artifact = cache_dir.join(format!("bundle-{}.bin", "0".repeat(64)));
+        fs::write(&artifact, vec![0xAB; 64]).unwrap();
+
+        let gc = IdleCacheGc::default();
+        gc.request(&cache);
+        let started = Instant::now();
+        drop(gc);
+
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "IdleCacheGc::drop must exit promptly without running a disk sweep"
+        );
+        assert!(
+            artifact.exists(),
+            "Drop must not kick off a new prune sweep on shutdown"
+        );
+        // Confirm the fixture actually triggers pruning when explicitly swept.
+        let report = cache.try_prune(cache.gc_policy()).unwrap().unwrap();
+        assert_eq!(report.removed_entries, 1);
+        assert!(!artifact.exists());
     }
 }

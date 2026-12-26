@@ -239,3 +239,59 @@ fn pending_predicate_can_query_and_update_the_watcher() {
         snapshot.kind == ChangeKind::Content
     }));
 }
+
+#[test]
+fn watch_matches_portable_nested_dirs_and_mixed_verbatim_casing() {
+    let root = tempfile::tempdir().unwrap();
+    let canonical_project = nara_core::fs::CanonicalPath::resolve_existing(root.path()).unwrap();
+    let nested_assets = canonical_project.join_portable("assets/models");
+    let watcher = AssetWatcher::under(canonical_project.as_path(), &nested_assets).unwrap();
+    assert!(nara_core::vfs::same_path(watcher.root(), &nested_assets));
+
+    #[cfg(windows)]
+    {
+        let ordinary_project = nara_core::vfs::strip_verbatim_prefix(canonical_project.as_path())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let ordinary_assets = PathBuf::from(&ordinary_project)
+            .join("ASSETS")
+            .join("MODELS");
+        let file_event = notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Content,
+        )))
+        .add_path(ordinary_assets.join("hero.glb"));
+        let change = relevant_change(
+            Ok(file_event),
+            watcher.root(),
+            Some(canonical_project.as_path()),
+            |_, _| false,
+        )
+        .expect("mixed verbatim/ordinary cased asset change must match");
+        assert_eq!(change.kind, ChangeKind::Content);
+        assert_eq!(change.paths.len(), 1);
+
+        let ignore_event = notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Content,
+        )))
+        .add_path(PathBuf::from(&ordinary_project).join(crate::ASSET_IGNORE_FILENAME));
+        let ignore_change = relevant_change(
+            Ok(ignore_event),
+            watcher.root(),
+            Some(canonical_project.as_path()),
+            |_, _| false,
+        )
+        .expect("mixed verbatim/ordinary cased .naraignore change must match");
+        assert_eq!(ignore_change.kind, ChangeKind::Catalogue);
+
+        let remount_event =
+            notify::Event::new(EventKind::Create(CreateKind::Folder)).add_path(ordinary_assets);
+        let remount = relevant_change(
+            Ok(remount_event),
+            watcher.root(),
+            Some(canonical_project.as_path()),
+            |_, _| false,
+        )
+        .expect("mixed verbatim/ordinary cased ancestor create must trigger remount");
+        assert_eq!(remount.kind, ChangeKind::Remount);
+    }
+}

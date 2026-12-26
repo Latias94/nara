@@ -564,7 +564,10 @@ impl Tracer {
         }
         coefficients[0] = limit(coefficients[0]);
         for coefficient in &mut coefficients[1..] {
-            *coefficient = coefficient.clamp(Vec3::splat(-65_504.0), Vec3::splat(65_504.0));
+            *coefficient = coefficient.clamp(
+                Vec3::splat(-nara_core::MAX_HALF_FLOAT),
+                Vec3::splat(nara_core::MAX_HALF_FLOAT),
+            );
         }
         Ok(TexelLighting {
             coefficients,

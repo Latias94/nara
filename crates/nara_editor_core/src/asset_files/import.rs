@@ -31,6 +31,14 @@ pub enum ContainerCompression {
     Zstd,
 }
 
+/// Mutually exclusive color/usage intent for an authored image import sidecar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageColorUsage {
+    Srgb { premultiplied_alpha: bool },
+    Linear { premultiplied_alpha: bool },
+    NormalMap,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename = "ImageImportSettings")]
 pub struct ImageSettings {
@@ -41,6 +49,62 @@ pub struct ImageSettings {
     pub normal_map: bool,
     pub premultiplied_alpha: bool,
     pub container_compression: ContainerCompression,
+}
+
+impl ImageSettings {
+    /// Validates mutually exclusive color/normal-map/alpha combinations before persisting.
+    pub const fn validate(&self) -> Result<(), &'static str> {
+        if self.normal_map && self.srgb {
+            return Err("Normal maps require linear color");
+        }
+        if self.normal_map && self.premultiplied_alpha {
+            return Err("Normal maps cannot use premultiplied alpha");
+        }
+        Ok(())
+    }
+
+    /// Projects the wire fields into a closed color/usage intent enum.
+    pub const fn usage(&self) -> Result<ImageColorUsage, &'static str> {
+        if let Err(error) = self.validate() {
+            return Err(error);
+        }
+        Ok(if self.normal_map {
+            ImageColorUsage::NormalMap
+        } else if self.srgb {
+            ImageColorUsage::Srgb {
+                premultiplied_alpha: self.premultiplied_alpha,
+            }
+        } else {
+            ImageColorUsage::Linear {
+                premultiplied_alpha: self.premultiplied_alpha,
+            }
+        })
+    }
+
+    /// Updates `srgb`, `normal_map`, and `premultiplied_alpha` atomically to a valid usage.
+    pub fn set_usage(&mut self, usage: ImageColorUsage) {
+        match usage {
+            ImageColorUsage::Srgb {
+                premultiplied_alpha,
+            } => {
+                self.srgb = true;
+                self.normal_map = false;
+                self.premultiplied_alpha = premultiplied_alpha;
+            }
+            ImageColorUsage::Linear {
+                premultiplied_alpha,
+            } => {
+                self.srgb = false;
+                self.normal_map = false;
+                self.premultiplied_alpha = premultiplied_alpha;
+            }
+            ImageColorUsage::NormalMap => {
+                self.srgb = false;
+                self.normal_map = true;
+                self.premultiplied_alpha = false;
+            }
+        }
+    }
 }
 
 impl Default for ImageSettings {
@@ -171,16 +235,16 @@ impl AssetImportDraft {
             return Ok(());
         }
         let meta = match self.image {
-            Some(settings) if settings.normal_map && settings.srgb => {
-                return Err(AssetFileError::Settings(
-                    "Normal maps require linear color".into(),
-                ));
+            Some(settings) => {
+                settings
+                    .validate()
+                    .map_err(|message| AssetFileError::Settings(message.into()))?;
+                encode(Sidecar {
+                    id: self.meta.id(),
+                    importer: self.meta.importer(),
+                    settings,
+                })?
             }
-            Some(settings) => encode(Sidecar {
-                id: self.meta.id(),
-                importer: self.meta.importer(),
-                settings,
-            })?,
             None => self.meta.clone(),
         };
         if project_path(&self.project, &self.path)? != self.asset_path {

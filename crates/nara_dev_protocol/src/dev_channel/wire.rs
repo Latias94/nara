@@ -13,7 +13,7 @@ pub const TOPIC_EVENTS: &str = "nara.events";
 
 const MAX_TOPIC_BYTES: usize = 128;
 const FRAME_FIELDS_BYTES: usize = 12;
-const IO_CHUNK_BYTES: usize = 64 * 1024;
+use crate::local_ipc::IO_CHUNK_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]

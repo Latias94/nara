@@ -7,6 +7,7 @@ pub(super) enum PendingClose {
 
 impl Drop for EditorApp {
     fn drop(&mut self) {
+        self.assets_panel.retire(&self.retirements);
         if let Some(workspace) = self.workspace.as_mut() {
             workspace.shutdown();
         }

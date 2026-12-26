@@ -190,6 +190,19 @@ fn expired_bundle(root: &Path) -> std::path::PathBuf {
     path
 }
 
+fn wait_until_pruned(expired: &Path) {
+    let mut delay = Duration::from_millis(1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while expired.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "preview never swept after the import burst"
+        );
+        thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = Duration::from_millis(2);
+    }
+}
+
 #[test]
 fn cook_and_preview_cross_warm_the_host_cache_in_both_directions() {
     let cook_first = fixture();
@@ -220,6 +233,7 @@ fn cook_and_preview_cross_warm_the_host_cache_in_both_directions() {
     let preview = cached_mount(preview_first.path(), importers);
     let preview_products = read_products(&preview);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
+    wait_until_pruned(&expired);
     drop(preview);
     assert!(!expired.exists());
     assert_eq!(preview_products.len(), products.len());
@@ -246,17 +260,7 @@ fn preview_sweeps_after_later_publications_in_the_same_burst() {
         .unwrap();
     let expired = expired_bundle(root);
     black_box(read_products(&preview));
-
-    let mut delay = Duration::from_millis(1);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while expired.is_file() {
-        assert!(
-            Instant::now() < deadline,
-            "preview never swept after the import burst"
-        );
-        thread::park_timeout(delay.min(deadline.saturating_duration_since(Instant::now())));
-        delay = Duration::from_millis(2);
-    }
+    wait_until_pruned(&expired);
 }
 
 #[test]

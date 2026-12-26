@@ -156,7 +156,7 @@ impl Drop for DevChannelHost {
         if let Some(mut token) = self.token.take() {
             zeroize_bytes(&mut token);
         }
-        self.cancel_accept.store(true, Ordering::Relaxed);
+        self.cancel_accept.store(true, Ordering::Release);
         if let Some(worker) = self.accept_worker.take() {
             worker.thread().unpark();
             let _ = worker.join();
@@ -425,7 +425,7 @@ struct Link {
 
 impl Link {
     fn close(&self) {
-        if !self.closed.swap(true, Ordering::Relaxed) {
+        if !self.closed.swap(true, Ordering::Release) {
             let _ = self.stream.shutdown(Shutdown::Both);
         }
     }
@@ -467,7 +467,7 @@ fn write_outgoing(
     order: Receiver<Lane>,
     link: &Link,
 ) {
-    while !link.closed.load(Ordering::Relaxed) {
+    while !link.closed.load(Ordering::Acquire) {
         let lane = match order.recv_timeout(POLL_INTERVAL) {
             Ok(lane) => lane,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,

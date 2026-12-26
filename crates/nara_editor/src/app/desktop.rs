@@ -1,13 +1,74 @@
 //! Desktop implementations for the provider traits in fret-host.
 use fret_host::services::*;
 use std::{
+    io::Read,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
+
+const MAX_DIALOG_OUTPUT_BYTES: u64 = 64 * 1024;
+const CANCEL_WAIT_BUDGET: Duration = Duration::from_millis(25);
+
+#[derive(Debug)]
+struct PendingDesktopDialog {
+    id: FileDialogRequestId,
+    child: Child,
+    rx: Receiver<FileDialogOutcome>,
+    reader: JoinHandle<()>,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct DesktopDialogs {
-    pending: Option<(FileDialogRequestId, Child, Receiver<FileDialogOutcome>)>,
+    pending: Option<PendingDesktopDialog>,
+}
+
+fn read_dialog_output(reader: impl Read) -> FileDialogOutcome {
+    let mut bytes = Vec::new();
+    match reader
+        .take(MAX_DIALOG_OUTPUT_BYTES + 1)
+        .read_to_end(&mut bytes)
+    {
+        Err(error) => FileDialogOutcome::Error(error.to_string()),
+        Ok(_) if bytes.len() as u64 > MAX_DIALOG_OUTPUT_BYTES => {
+            FileDialogOutcome::Error("System picker output exceeded size limit.".into())
+        }
+        Ok(_) => match String::from_utf8(bytes) {
+            Err(error) => FileDialogOutcome::Error(error.to_string()),
+            Ok(text) => match text.trim_end_matches(['\r', '\n']) {
+                "" => FileDialogOutcome::Cancelled,
+                path => FileDialogOutcome::Selected(vec![path.into()]),
+            },
+        },
+    }
+}
+
+fn reap_dialog_child(mut child: Child, reader: JoinHandle<()>) {
+    let _ = child.kill();
+    let deadline = Instant::now() + CANCEL_WAIT_BUDGET;
+    let mut reaped = false;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                reaped = true;
+                break;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    if reaped && reader.is_finished() {
+        let _ = reader.join();
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("nara-dialog-reap".into())
+        .spawn(move || {
+            if !reaped {
+                let _ = child.wait();
+            }
+            let _ = reader.join();
+        });
 }
 
 impl FileDialogProvider for DesktopDialogs {
@@ -15,7 +76,6 @@ impl FileDialogProvider for DesktopDialogs {
         kind != FileDialogKind::OpenMultiple
     }
     fn open(&mut self, id: FileDialogRequestId, request: &FileDialogRequest) -> bool {
-        use std::io::Read as _;
         if self.pending.is_some() {
             return false;
         }
@@ -26,39 +86,42 @@ impl FileDialogProvider for DesktopDialogs {
         else {
             return false;
         };
-        let mut output = child.stdout.take().expect("piped dialog output");
+        let output = child.stdout.take().expect("piped dialog output");
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let result = match output.read_to_string(&mut text) {
-                Err(error) => FileDialogOutcome::Error(error.to_string()),
-                Ok(_) => match text.trim_end_matches(['\r', '\n']) {
-                    "" => FileDialogOutcome::Cancelled,
-                    path => FileDialogOutcome::Selected(vec![path.into()]),
-                },
-            };
-            let _ = tx.send(result);
+        let Ok(reader) = thread::Builder::new()
+            .name("nara-dialog-read".into())
+            .spawn(move || {
+                let _ = tx.send(read_dialog_output(output));
+            })
+        else {
+            let _ = child.kill();
+            let _ = child.try_wait();
+            return false;
+        };
+        self.pending = Some(PendingDesktopDialog {
+            id,
+            child,
+            rx,
+            reader,
         });
-        self.pending = Some((id, child, rx));
         true
     }
     fn cancel(&mut self, id: FileDialogRequestId) {
-        if self.pending.as_ref().is_some_and(|p| p.0 == id)
-            && let Some((_, mut child, _)) = self.pending.take()
+        if self.pending.as_ref().is_some_and(|p| p.id == id)
+            && let Some(pending) = self.pending.take()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            reap_dialog_child(pending.child, pending.reader);
         }
     }
     fn poll_completed(&mut self) -> Vec<(FileDialogRequestId, FileDialogOutcome)> {
-        let Some((_, child, rx)) = &mut self.pending else {
+        let Some(pending) = &mut self.pending else {
             return vec![];
         };
-        let status = match child.try_wait() {
+        let status = match pending.child.try_wait() {
             Ok(None) => return vec![],
             result => result,
         };
-        let outcome = match rx.try_recv() {
+        let outcome = match pending.rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return vec![],
             Ok(outcome)
                 if status.is_ok_and(|s| {
@@ -71,16 +134,27 @@ impl FileDialogProvider for DesktopDialogs {
             }
             _ => FileDialogOutcome::Error("System picker failed. Enter a path below.".into()),
         };
-        let (id, _, _) = self.pending.take().unwrap();
-        vec![(id, outcome)]
+        let pending = self.pending.take().unwrap();
+        let _ = pending.reader.join();
+        vec![(pending.id, outcome)]
     }
 }
 impl Drop for DesktopDialogs {
     fn drop(&mut self) {
-        if let Some((id, _, _)) = &self.pending {
-            self.cancel(*id);
+        if let Some(pending) = self.pending.take() {
+            reap_dialog_child(pending.child, pending.reader);
         }
     }
+}
+
+#[cfg(windows)]
+fn dialog_initial_dir(path: Option<&std::path::Path>) -> std::ffi::OsString {
+    path.map(|path| {
+        nara_core::vfs::strip_verbatim_prefix(path)
+            .into_owned()
+            .into_os_string()
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -114,7 +188,7 @@ if ($dialog.ShowDialog() -eq 'OK') {
     if ($folder) { [Console]::Write($dialog.SelectedPath) } else { [Console]::Write($dialog.FileName) }
 }
 $dialog.Dispose()
-"#]).env("NARA_KIND",format!("{:?}",request.kind())).env("NARA_TITLE",request.title().unwrap_or_default()).env("NARA_NAME",request.default_name().unwrap_or_default()).env("NARA_DIR",request.default_directory().unwrap_or(std::path::Path::new("")).as_os_str().to_string_lossy().trim_start_matches(r"\\?\"));
+"#]).env("NARA_KIND",format!("{:?}",request.kind())).env("NARA_TITLE",request.title().unwrap_or_default()).env("NARA_NAME",request.default_name().unwrap_or_default()).env("NARA_DIR",dialog_initial_dir(request.default_directory()));
     cmd
 }
 
@@ -156,4 +230,42 @@ fn picker(request: &FileDialogRequest) -> Command {
         ),
     ]);
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_dialog_reader_decodes_paths_and_rejects_oversized_stdout() {
+        assert_eq!(
+            read_dialog_output(&b"C:\\proj\\main.scene.ron\r\n"[..]),
+            FileDialogOutcome::Selected(vec![std::path::PathBuf::from("C:\\proj\\main.scene.ron")])
+        );
+        assert_eq!(
+            read_dialog_output(&b"\r\n"[..]),
+            FileDialogOutcome::Cancelled
+        );
+        let huge = vec![b'a'; (MAX_DIALOG_OUTPUT_BYTES + 1) as usize];
+        assert!(matches!(
+            read_dialog_output(huge.as_slice()),
+            FileDialogOutcome::Error(_)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dialog_initial_dir_strips_verbatim_prefixes_preserving_unc() {
+        use std::path::Path;
+
+        assert_eq!(
+            dialog_initial_dir(Some(Path::new(r"\\?\D:\engine\project"))),
+            std::ffi::OsStr::new(r"D:\engine\project")
+        );
+        assert_eq!(
+            dialog_initial_dir(Some(Path::new(r"\\?\UNC\server\share\project"))),
+            std::ffi::OsStr::new(r"\\server\share\project")
+        );
+        assert_eq!(dialog_initial_dir(None), std::ffi::OsStr::new(""));
+    }
 }

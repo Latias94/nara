@@ -5,10 +5,14 @@ use std::{
     error::Error,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
+use nara_core::{
+    fs::CanonicalPath,
+    vfs::{contains_path, join_native_path, same_path},
+};
 use nara_ecs::Resource;
 pub use notify::Error as WatchError;
 use notify::{
@@ -68,14 +72,10 @@ impl AssetWatcher {
         let directory = std::path::absolute(directory).map_err(notify::Error::io)?;
         let mut anchor = directory.parent().unwrap_or(&directory);
         loop {
-            match fs::canonicalize(anchor) {
+            match CanonicalPath::resolve_existing(anchor) {
                 Ok(canonical) => {
-                    return Self::start(
-                        canonical,
-                        directory_suffix(&directory, anchor)?,
-                        false,
-                        |_, _| false,
-                    );
+                    let suffix = directory_suffix(&directory, anchor)?;
+                    return Self::start(canonical.into_path_buf(), &suffix, false, |_, _| false);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     anchor = anchor.parent().ok_or_else(|| notify::Error::io(error))?;
@@ -104,9 +104,9 @@ impl AssetWatcher {
             )
             .add_path(directory.to_owned()));
         }
-        let anchor = fs::canonicalize(project_root)
+        let anchor = CanonicalPath::resolve_existing(project_root)
             .map_err(|error| notify::Error::io(error).add_path(project_root.to_owned()))?;
-        Self::start(anchor, suffix, true, ignored)
+        Self::start(anchor.into_path_buf(), &suffix, true, ignored)
     }
 
     fn start(
@@ -115,7 +115,7 @@ impl AssetWatcher {
         watch_ignore_files: bool,
         ignored: impl Fn(&Path, bool) -> bool + Send + 'static,
     ) -> notify::Result<Self> {
-        let root = anchor.join(suffix);
+        let root = join_native_path(&anchor, suffix);
         let changes = Arc::new(Mutex::new(PendingChange::default()));
         let signal = Arc::clone(&changes);
         let target = root.clone();
@@ -124,12 +124,15 @@ impl AssetWatcher {
             move |event| {
                 if let Some(change) = relevant_change(event, &target, project.as_deref(), &ignored)
                 {
-                    signal.lock().unwrap().record(Instant::now(), change);
+                    signal
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .record(Instant::now(), change);
                 }
             },
             Config::default().with_follow_symlinks(false),
         )?;
-        let mode = if root == anchor {
+        let mode = if same_path(&root, &anchor) {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
@@ -150,7 +153,10 @@ impl AssetWatcher {
 
     /// Checks for a ready batch without consuming it or touching the filesystem.
     pub fn change_is_ready(&self) -> bool {
-        self.changes.lock().unwrap().ready(Instant::now())
+        self.changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ready(Instant::now())
     }
 
     /// Takes one ready batch. Notifications received after the take form the next batch.
@@ -175,23 +181,38 @@ impl AssetWatcher {
     }
 
     pub fn record_change(&self, at: Instant, change: AssetChange) {
-        self.changes.lock().unwrap().record(at, change);
+        self.changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(at, change);
     }
 
     pub fn pending_matches(&self, matches: impl FnOnce(&AssetChange) -> bool) -> bool {
-        let batch = self.changes.lock().unwrap().batch.clone();
+        let batch = self
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .batch
+            .clone();
         batch.is_some_and(|batch| matches(&batch.change))
     }
 
     pub fn take_change(&self) -> notify::Result<Option<AssetChange>> {
         let mut watches = self.watches.lock()?;
-        let change = self.changes.lock().unwrap().take(Instant::now());
+        let change = self
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(Instant::now());
         if change
             .as_ref()
             .is_some_and(|change| change.kind == ChangeKind::Remount)
             && let Err(error) = watches.remount(&self.root)
         {
-            self.changes.lock().unwrap().retry_remount(Instant::now());
+            self.changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retry_remount(Instant::now());
             return Err(error);
         }
         Ok(change)
@@ -323,7 +344,7 @@ fn relevant_change(
     let mut change = AssetChange::from(ChangeKind::Content);
     let mut ignore_changed = false;
     for path in paths {
-        if topology && root.starts_with(&path) {
+        if topology && contains_path(&path, root) {
             return Some(ChangeKind::Remount.into());
         }
         if let Some(project) = project
@@ -332,11 +353,11 @@ fn relevant_change(
                 .is_some_and(|name| name == crate::ASSET_IGNORE_FILENAME)
             && path
                 .parent()
-                .is_some_and(|parent| parent == project || parent == root)
+                .is_some_and(|parent| same_path(parent, project) || same_path(parent, root))
         {
             ignore_changed = true;
         }
-        if let Ok(relative) = path.strip_prefix(root)
+        if let Some(relative) = relative_under(root, &path)
             && !relative.as_os_str().is_empty()
             && relative
                 .components()
@@ -377,7 +398,7 @@ impl DirectoryWatches {
             if !watchable_directory(&path)? {
                 break;
             }
-            let mode = if path == root {
+            let mode = if same_path(&path, root) {
                 RecursiveMode::Recursive
             } else {
                 RecursiveMode::NonRecursive
@@ -394,10 +415,32 @@ impl DirectoryWatches {
     }
 }
 
-fn directory_suffix<'a>(directory: &'a Path, anchor: &Path) -> notify::Result<&'a Path> {
-    directory
-        .strip_prefix(anchor)
-        .ok()
+fn relative_under(base: &Path, candidate: &Path) -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        candidate.strip_prefix(base).ok().map(Path::to_path_buf)
+    }
+    #[cfg(windows)]
+    {
+        let base = nara_core::vfs::strip_verbatim_prefix(base);
+        let candidate = nara_core::vfs::strip_verbatim_prefix(candidate);
+        let mut base_components = base.components();
+        let mut candidate_components = candidate.components();
+        for expected in &mut base_components {
+            let actual = candidate_components.next()?;
+            if !expected
+                .as_os_str()
+                .eq_ignore_ascii_case(actual.as_os_str())
+            {
+                return None;
+            }
+        }
+        Some(candidate_components.as_path().to_path_buf())
+    }
+}
+
+fn directory_suffix(directory: &Path, anchor: &Path) -> notify::Result<PathBuf> {
+    relative_under(anchor, directory)
         .filter(|suffix| {
             suffix
                 .components()

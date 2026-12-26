@@ -10,7 +10,7 @@ use nara_render_data_3d::{AreaLight3d, LightCookie3d};
 
 use super::texture::{rgb, sample};
 
-const MAX_RADIANCE: f32 = 65_504.0;
+const MAX_RADIANCE: f32 = nara_core::MAX_HALF_FLOAT;
 
 pub(super) struct Light {
     rgb: Vec3,

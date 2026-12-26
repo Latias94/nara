@@ -276,7 +276,7 @@ pub struct InspectorFieldState {
 #[derive(Debug, Clone)]
 pub struct InspectorField {
     pub schema: ComponentFieldSchema,
-    /// Authoring value summary used by the legacy Inspector.
+    /// Aggregated authoring value summary across the inspected targets.
     pub value: InspectorValue,
     /// Whether the desktop inspector can open a general value draft.
     pub editable: bool,
@@ -379,7 +379,7 @@ impl CookDiagnostic {
 pub struct InspectorModel {
     pub cook_diagnostics: Vec<CookDiagnostic>,
     pub targets: Vec<EntityUuid>,
-    /// Components present on every selected target, as used by the legacy Inspector.
+    /// Components present on every selected target.
     pub components: Vec<InspectorComponent>,
     pub partial_components: Vec<InspectorComponent>,
 }

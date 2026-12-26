@@ -1109,3 +1109,47 @@ fn reload_removes_deleted_range_anchor() {
     assert_eq!(selection.entities(), [id(2)]);
     assert_eq!(selection.anchor(), Some(id(2)));
 }
+
+#[test]
+fn close_document_prunes_sources_before_notifying_closed() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct PanicOnClosed {
+        expected: DocumentId,
+        saw_closed: Arc<AtomicBool>,
+    }
+
+    impl DocumentWorkspaceObserver for PanicOnClosed {
+        fn workspace_changed(&mut self, change: DocumentWorkspaceChange<'_>) {
+            if matches!(change, DocumentWorkspaceChange::Closed(id) if id == self.expected) {
+                self.saw_closed.store(true, Ordering::Release);
+                panic!("observer abort inside Closed notification");
+            }
+        }
+    }
+
+    let prefab = session(doc(50), None);
+    let doc_id = prefab.document().scene().id;
+    let saw_closed = Arc::new(AtomicBool::new(false));
+    let mut workspace = DocumentWorkspace::with_observer(PanicOnClosed {
+        expected: doc_id,
+        saw_closed: Arc::clone(&saw_closed),
+    });
+    let asset = AssetId::try_from_uuid(id(50).as_uuid()).unwrap();
+    let opened = workspace.open_prefab(asset, prefab).unwrap();
+    assert_eq!(opened, doc_id);
+    assert_eq!(workspace.sources.get(&asset), Some(&doc_id));
+
+    // If `sources.retain` ran after `notify(Closed)`, unwinding from the observer would leave
+    // the closed prefab dangling in `workspace.sources`.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = workspace.close_document(doc_id);
+    }));
+    assert!(result.is_err());
+    assert!(saw_closed.load(Ordering::Acquire));
+    assert!(!workspace.sources.contains_key(&asset));
+    assert!(workspace.sources.values().all(|&id| id != doc_id));
+}

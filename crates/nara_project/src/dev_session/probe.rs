@@ -18,6 +18,7 @@ use std::{
 
 use nara_asset_core::{SuffixClassification, classify_authoring_filename};
 use nara_cook::process::{IsolatedBreach, ProcessLimits, exchange_isolated};
+use nara_core::{fs::CanonicalPath, vfs::join_native_path};
 pub use nara_dev_protocol::probe::{
     PROBE_PROTOCOL_VERSION, ProbeAnimationFacts, ProbeAudioFacts, ProbeDiagnostic, ProbeImageFacts,
     ProbeJointNode, ProbeLimitBreach, ProbeLimitKind, ProbeLimits, ProbeRequest,
@@ -124,12 +125,13 @@ pub fn resolve_probe_target(project: &Path, path: &str, assets_dir: Option<&str>
     if candidate.is_absolute() {
         return candidate.to_path_buf();
     }
-    let direct = project.join(candidate);
+    let direct = join_native_path(project, candidate);
     if direct.exists() {
         return direct;
     }
     if let Some(assets_dir) = assets_dir {
-        let under_assets = project.join(assets_dir).join(candidate);
+        let assets_root = join_native_path(project, assets_dir);
+        let under_assets = join_native_path(&assets_root, candidate);
         if under_assets.exists() {
             return under_assets;
         }
@@ -244,6 +246,7 @@ pub fn run_isolated_probe(
         max_stderr_bytes: MAX_STDERR_BYTES,
     };
     let work_dir = root
+        .map(CanonicalPath::into_path_buf)
         .or_else(|| {
             target_path
                 .parent()
@@ -456,12 +459,12 @@ fn write_report_bounded(report: &ProbeReport, max_bytes: usize) -> io::Result<()
     stdout.flush()
 }
 
-fn project_root(request: &ProbeRequest) -> io::Result<Option<PathBuf>> {
+fn project_root(request: &ProbeRequest) -> io::Result<Option<CanonicalPath>> {
     request
         .project_root
         .as_deref()
         .map(|root| {
-            let path = Path::new(root).canonicalize()?;
+            let path = CanonicalPath::resolve_existing(Path::new(root))?;
             if !path.is_dir() {
                 return Err(io::ErrorKind::NotADirectory.into());
             }
@@ -506,9 +509,7 @@ pub fn probe_asset_in_process(request: &ProbeRequest) -> ProbeReport {
         return invalid_root(report);
     };
     if let Some(root) = &root
-        && !target
-            .canonicalize()
-            .is_ok_and(|path| path.starts_with(root))
+        && !CanonicalPath::resolve_existing(&target).is_ok_and(|path| root.contains(&path))
     {
         report.status = ProbeStatus::InvalidInput;
         report.diagnostics.push(diag(
@@ -599,7 +600,7 @@ fn resolve_target_path(request: &ProbeRequest) -> PathBuf {
     if raw.is_absolute() {
         raw
     } else if let Some(root) = &request.project_root {
-        Path::new(root).join(raw)
+        join_native_path(Path::new(root), raw)
     } else {
         raw
     }
@@ -1213,7 +1214,7 @@ fn invalid_glb(mut report: ProbeReport, reason: impl Into<String>) -> ProbeRepor
 fn probe_gltf_or_glb(
     path: &Path,
     request: &ProbeRequest,
-    root: Option<PathBuf>,
+    root: Option<CanonicalPath>,
     mut report: ProbeReport,
 ) -> ProbeReport {
     let limits = &request.limits;
@@ -1432,7 +1433,12 @@ fn probe_gltf_or_glb(
 
     // Check companion closure (external buffers & images) strictly inside root.
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let root_canon = root.or_else(|| path.canonicalize().ok()?.parent().map(Path::to_path_buf));
+    let root_canon = root.or_else(|| {
+        CanonicalPath::resolve_existing(path)
+            .ok()?
+            .parent()
+            .and_then(|parent| CanonicalPath::resolve_existing(parent).ok())
+    });
     let mut seen_companions = BTreeSet::new();
     let mut decoded_buffer_bytes = 0u64;
     if let Some(buffers) = buffers {
@@ -1479,9 +1485,9 @@ fn probe_gltf_or_glb(
             ));
             continue;
         }
-        let candidate = base_dir.join(uri);
-        if let (Some(root), Ok(canon)) = (&root_canon, candidate.canonicalize())
-            && !canon.starts_with(root)
+        let candidate = join_native_path(base_dir, uri);
+        if let (Some(root), Ok(canon)) = (&root_canon, CanonicalPath::resolve_existing(&candidate))
+            && !root.contains(&canon)
         {
             report.diagnostics.push(diag(
                 "nara.probe.unsafe_companion_uri",
@@ -2574,5 +2580,135 @@ mod tests {
             bomb_report.limit_breach.as_ref().map(|b| b.kind),
             Some(ProbeLimitKind::ImageDimension)
         );
+    }
+
+    #[test]
+    fn canonical_verbatim_root_resolves_nested_targets_and_gltf_companions() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("assets").join("models");
+        let textures = models.join("textures");
+        let buffers = models.join("buffers");
+        fs::create_dir_all(&textures).unwrap();
+        fs::create_dir_all(&buffers).unwrap();
+
+        // Write a tiny valid 1x1 PNG companion and a 3-vertex binary buffer (36 bytes)
+        // plus a 2-keyframe translation animation buffer (24 + 8 = 32 bytes) so Buffers::read
+        // exercises external nested URI loading under a CanonicalPath verbatim root.
+        let mut buffer_bytes = Vec::new();
+        for pos in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in pos {
+                buffer_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for t in [0.0f32, 1.0] {
+            buffer_bytes.extend_from_slice(&t.to_le_bytes());
+        }
+        for tr in [[0.0f32, 0.0, 0.0], [0.0, 2.0, 0.0]] {
+            for c in tr {
+                buffer_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let bin_path = buffers.join("mesh.bin");
+        fs::write(&bin_path, &buffer_bytes).unwrap();
+        let tex_path = textures.join("albedo.png");
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        fs::write(&tex_path, &png_bytes).unwrap();
+
+        let gltf_json = json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "uri": "buffers/mesh.bin", "byteLength": buffer_bytes.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": 36, "byteLength": 8 },
+                { "buffer": 0, "byteOffset": 44, "byteLength": 24 }
+            ],
+            "accessors": [
+                {
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [1.0, 1.0, 0.0]
+                },
+                {
+                    "bufferView": 1,
+                    "componentType": 5126,
+                    "count": 2,
+                    "type": "SCALAR",
+                    "min": [0.0],
+                    "max": [1.0]
+                },
+                {
+                    "bufferView": 2,
+                    "componentType": 5126,
+                    "count": 2,
+                    "type": "VEC3"
+                }
+            ],
+            "images": [{ "uri": "textures/albedo.png" }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "nodes": [{ "name": "Root", "mesh": 0 }],
+            "skins": [{ "joints": [0] }],
+            "animations": [{
+                "name": "Move",
+                "samplers": [{ "input": 1, "output": 2 }],
+                "channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }]
+            }]
+        });
+        let gltf_path = models.join("hero.gltf");
+        fs::write(&gltf_path, serde_json::to_vec(&gltf_json).unwrap()).unwrap();
+        let glb_path = models.join("hero.glb");
+        fs::write(&glb_path, b"glTF").unwrap();
+
+        let canonical_root = CanonicalPath::resolve_existing(dir.path()).unwrap();
+        let resolved_glb =
+            resolve_probe_target(canonical_root.as_path(), "models/hero.glb", Some("assets"));
+        assert!(
+            CanonicalPath::resolve_existing(&resolved_glb)
+                .unwrap()
+                .same_as(&CanonicalPath::resolve_existing(&glb_path).unwrap())
+        );
+
+        let resolved_gltf =
+            resolve_probe_target(canonical_root.as_path(), "models/hero.gltf", Some("assets"));
+        let canonical_gltf = CanonicalPath::resolve_existing(&resolved_gltf).unwrap();
+        let report = probe_asset_in_process(&ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: canonical_gltf.as_path().to_string_lossy().into_owned(),
+            project_root: Some(canonical_root.as_path().to_string_lossy().into_owned()),
+            limits: ProbeLimits::DEFAULT,
+        });
+        assert_eq!(report.status, ProbeStatus::Ok, "{:?}", report.diagnostics);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "nara.probe.unsafe_companion_uri"),
+            "{:?}",
+            report.diagnostics
+        );
+        // Main .gltf + buffers/mesh.bin + textures/albedo.png = 3 files in closure.
+        assert_eq!(report.closure_files, 3);
+        let model = report.model.expect("model facts");
+        assert_eq!(model.vertex_count, 3);
+        assert_eq!(model.clips.len(), 1);
+        assert!((model.clips[0].duration_secs - 1.0).abs() < 1e-4);
+        assert!(model.clips[0].has_root_motion);
+
+        // Relative request.path against a verbatim project_root must also succeed.
+        let relative_report = probe_asset_in_process(&ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: "assets/models/hero.gltf".into(),
+            project_root: Some(canonical_root.as_path().to_string_lossy().into_owned()),
+            limits: ProbeLimits::DEFAULT,
+        });
+        assert_eq!(
+            relative_report.status,
+            ProbeStatus::Ok,
+            "{:?}",
+            relative_report.diagnostics
+        );
+        assert_eq!(relative_report.closure_files, 3);
     }
 }

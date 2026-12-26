@@ -131,7 +131,11 @@ fn direct_and_ambient_are_opt_in_and_probe_matches_the_surface() {
                 samples: 8,
                 bounces: 0,
                 atlas_size: 64,
-                include_direct: include,
+                mode: if include {
+                    BakeLightingMode::Static
+                } else {
+                    BakeLightingMode::Indirect
+                },
                 ..Default::default()
             },
         ));
@@ -210,7 +214,7 @@ fn direct_bake_rejects_a_light_with_an_uncovered_render_layer() {
         let report = run(
             root,
             BakeLightingOptions {
-                include_direct: true,
+                mode: BakeLightingMode::Static,
                 dry_run,
                 ..options.clone()
             },

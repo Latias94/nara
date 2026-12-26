@@ -142,21 +142,35 @@ struct ReadArgs {
 }
 
 impl<'a> Session<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         project: &'a Path,
         options: &'a McpOptions,
         editor_ipc_dir: Option<&'a Path>,
+    ) -> Self {
+        Self::with_shutdown(
+            project,
+            options,
+            editor_ipc_dir,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub(super) fn with_shutdown(
+        project: &'a Path,
+        options: &'a McpOptions,
+        editor_ipc_dir: Option<&'a Path>,
+        shutdown: Arc<AtomicBool>,
     ) -> Self {
         let layout = nara_core::ProjectWorkspaceLayout::new(project);
         let path = layout.session_events();
         let capacity = DEFAULT_EVENT_SPOOL_CAPACITY;
         let readable = fs::metadata(&path)
             .is_ok_and(|meta| meta.is_file() && meta.len() <= 8 * 1024 * 1024)
-            && path
-                .canonicalize()
+            && nara_core::fs::CanonicalPath::resolve_existing(&path)
                 .ok()
-                .zip(project.canonicalize().ok())
-                .is_some_and(|(path, root)| path.starts_with(root));
+                .zip(nara_core::fs::CanonicalPath::resolve_existing(project).ok())
+                .is_some_and(|(path, root)| root.contains(&path));
         let writable_path = project.is_dir()
             && [
                 layout.state_dir(),
@@ -188,6 +202,7 @@ impl<'a> Session<'a> {
             spool,
             workers: Arc::default(),
             worker_cancel: None,
+            shutdown,
             managed: Managed {
                 session_gen: 1,
                 ..Default::default()
@@ -401,12 +416,12 @@ impl<'a> Session<'a> {
             let project = self.project.to_path_buf();
             let options = *self.options;
             let editor_dir = self.editor_ipc_dir.map(Path::to_path_buf);
+            let shutdown = Arc::clone(&self.shutdown);
             let (send, receive) = mpsc::sync_channel(1);
             let _ = thread::Builder::new()
                 .name("nara-mcp-editor-status".into())
                 .spawn(move || {
-                    let cancelled = AtomicBool::new(false);
-                    let control = ToolControl::new(&cancelled, TOOL_TIMEOUT);
+                    let control = ToolControl::new(&shutdown, TOOL_TIMEOUT);
                     let status = Tool::Observe.execute(
                         &project,
                         &options,
@@ -545,10 +560,17 @@ impl<'a> Session<'a> {
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
         self.ops.cancel_all();
+        if let Some((_, receiver)) = self.managed.pending.take()
+            && let Ok(game) = receiver.try_recv()
+        {
+            let _ = game.host().stop();
+        }
         if let Some(game) = self.managed.active.take() {
             let _ = game.host().stop();
         }
+        let _ = self.ops.wait_all(Duration::from_secs(5));
     }
 }
 

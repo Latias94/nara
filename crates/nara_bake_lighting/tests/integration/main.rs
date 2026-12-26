@@ -66,7 +66,7 @@ fn cornell_box_bakes_deterministic_hdr_atlas_and_directional_sh() {
         scene: Some("assets/box.scene.ron".into()),
         samples: 64,
         bounces: 2,
-        include_direct: true,
+        mode: BakeLightingMode::Static,
         atlas_size: 64,
         output_dir: Some("assets/baked".into()),
         ..Default::default()
@@ -129,7 +129,7 @@ fn cornell_box_bakes_deterministic_hdr_atlas_and_directional_sh() {
         BakeLightingOptions {
             samples: 64,
             bounces: 0,
-            include_direct: true,
+            mode: BakeLightingMode::Static,
             atlas_size: 64,
             output_dir: Some("direct".into()),
             ..Default::default()

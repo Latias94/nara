@@ -230,7 +230,11 @@ fn rectangular_lights_bake_direct_and_bounced_light_into_atlases_and_sh() {
                     atlas_size: 64,
                     samples: 32,
                     bounces,
-                    include_direct,
+                    mode: if include_direct {
+                        BakeLightingMode::Static
+                    } else {
+                        BakeLightingMode::Indirect
+                    },
                     ..Default::default()
                 },
             )),
@@ -283,7 +287,7 @@ fn bake_direct(root: &Path) -> Vec<u8> {
                 atlas_size: 64,
                 samples: 16,
                 bounces: 0,
-                include_direct: true,
+                mode: BakeLightingMode::Static,
                 ..Default::default()
             },
         )),
@@ -563,7 +567,11 @@ fn baked_atlas(root: &Path, bounces: u32, include_direct: bool) -> LightmapAtlas
             samples: 32,
             bounces,
             atlas_size: 64,
-            include_direct,
+            mode: if include_direct {
+                BakeLightingMode::Static
+            } else {
+                BakeLightingMode::Indirect
+            },
             ..Default::default()
         },
     ));

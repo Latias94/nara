@@ -3,7 +3,7 @@ use std::{
     io,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -349,7 +349,13 @@ impl Job {
                 }
             }
         }
-        let logs = std::mem::take(&mut *self.output.logs.lock().unwrap());
+        let logs = std::mem::take(
+            &mut *self
+                .output
+                .logs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         (status, logs)
     }
     pub fn stop(&self) {
@@ -383,7 +389,11 @@ impl MessageSink {
         }
     }
     fn log(&self, line: Diagnostic) {
-        self.output.logs.lock().unwrap().push(line);
+        self.output
+            .logs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line);
         self.notify();
     }
     fn notify(&self) {
@@ -481,10 +491,13 @@ impl RetirementTracker {
         finish: impl FnOnce() + Send + 'static,
     ) {
         let draining = self.draining.clone();
-        draining.lock().unwrap().push((root.clone(), gate.clone()));
+        draining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((root.clone(), gate.clone()));
         self.reap(move || {
             gate.synchronize();
-            let mut pending = draining.lock().unwrap();
+            let mut pending = draining.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(index) = pending.iter().position(|(path, _)| path == &root) {
                 pending.swap_remove(index);
             }
@@ -495,7 +508,11 @@ impl RetirementTracker {
 
     pub(super) fn before_open(&self, root: &std::path::Path) -> io::Result<()> {
         let root = nara_core::fs::CanonicalPath::resolve_existing(root)?;
-        let pending = self.draining.lock().unwrap().clone();
+        let pending = self
+            .draining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         for (path, gate) in pending {
             if nara_core::vfs::same_path(&root, &path) {
                 gate.synchronize();
@@ -504,28 +521,35 @@ impl RetirementTracker {
         Ok(())
     }
 
-    pub(super) fn reap(&self, finish: impl FnOnce() + Send + 'static) {
-        // Retain the closure if the OS refuses a new thread. In that exceptional
-        // case finish synchronously so a supervised process is never orphaned.
-        let work = Arc::new(Mutex::new(Some(finish)));
-        let worker = work.clone();
+    pub(crate) fn reap(&self, finish: impl FnOnce() + Send + 'static) {
+        // Transfer the closure only after thread creation succeeds. If the OS refuses a new
+        // thread, finish synchronously so a supervised process is never orphaned.
+        let (tx, rx) = mpsc::sync_channel::<Box<dyn FnOnce() + Send + 'static>>(1);
         match thread::Builder::new()
             .name("nara-editor-retire".into())
             .spawn(move || {
-                let finish = worker.lock().unwrap().take().unwrap();
-                finish();
+                if let Ok(finish) = rx.recv() {
+                    finish();
+                }
             }) {
-            Ok(handle) => self.handles.lock().unwrap().push(handle),
+            Ok(handle) => {
+                if let Err(mpsc::SendError(finish)) = tx.send(Box::new(finish)) {
+                    finish();
+                }
+                self.handles
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(handle);
+            }
             Err(error) => {
                 eprintln!("Could not start editor retirement thread: {error}");
-                let finish = work.lock().unwrap().take().unwrap();
                 finish();
             }
         }
     }
 
     pub(crate) fn reap_finished(&self) -> bool {
-        let mut handles = self.handles.lock().unwrap();
+        let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
         let mut index = 0;
         while index < handles.len() {
             if handles[index].is_finished() {
@@ -743,5 +767,35 @@ mod tests {
             assert!(tracker.wait(timeout));
             assert!(rx.try_recv().unwrap());
         }
+    }
+
+    #[test]
+    fn poisoned_retirement_tracker_completes_shutdown_without_aborting() {
+        let tracker = RetirementTracker::default();
+        let handles = tracker.handles.clone();
+        let draining = tracker.draining.clone();
+        let _ = thread::spawn(move || {
+            let _guard = handles.lock().unwrap();
+            panic!("poison handles mutex");
+        })
+        .join();
+        let _ = thread::spawn(move || {
+            let _guard = draining.lock().unwrap();
+            panic!("poison draining mutex");
+        })
+        .join();
+        assert!(tracker.handles.is_poisoned());
+        assert!(tracker.draining.is_poisoned());
+
+        let dir = tempfile::tempdir().unwrap();
+        let gate = nara_core::fs::PublishGate::default();
+        gate.revoke();
+        let (tx, rx) = mpsc::channel();
+        tracker.retire_project(dir.path().to_path_buf(), gate, move || {
+            tx.send(()).unwrap();
+        });
+        tracker.before_open(dir.path()).unwrap();
+        assert!(tracker.wait(Duration::from_secs(2)));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 }

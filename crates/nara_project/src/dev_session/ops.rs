@@ -4,11 +4,11 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,8 @@ struct ManagerState {
     op_order: VecDeque<String>,
     reports: BTreeMap<String, StoredReport>,
     report_order: VecDeque<String>,
+    active_workers: usize,
+    handles: Vec<thread::JoinHandle<()>>,
 }
 
 /// Coordinates non-blocking slow operations (`build`, `sync`, `capture`, `verify`) and
@@ -86,6 +88,21 @@ pub struct BackgroundOpManager {
     session_tag: Arc<str>,
     seq: Arc<AtomicU64>,
     state: Arc<Mutex<ManagerState>>,
+    worker_done: Arc<Condvar>,
+}
+
+struct WorkerDoneGuard {
+    state: Arc<Mutex<ManagerState>>,
+    worker_done: Arc<Condvar>,
+}
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_workers = state.active_workers.saturating_sub(1);
+        drop(state);
+        self.worker_done.notify_all();
+    }
 }
 
 impl Default for BackgroundOpManager {
@@ -114,7 +131,10 @@ impl BackgroundOpManager {
                 op_order: VecDeque::new(),
                 reports: BTreeMap::new(),
                 report_order: VecDeque::new(),
+                active_workers: 0,
+                handles: Vec::new(),
             })),
+            worker_done: Arc::new(Condvar::new()),
         }
     }
 
@@ -145,8 +165,9 @@ impl BackgroundOpManager {
             report_unavailable_reason: None,
             summary: None,
         };
-        {
+        let finished_handles = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let finished = take_finished_handles(&mut state.handles);
             state.ops.insert(
                 op_id.clone(),
                 OpEntry {
@@ -156,13 +177,22 @@ impl BackgroundOpManager {
                 },
             );
             state.op_order.push_back(op_id.clone());
+            state.active_workers = state.active_workers.saturating_add(1);
             evict_old_ops(&mut state);
+            finished
+        };
+        for handle in finished_handles {
+            let _ = handle.join();
         }
         let manager = self.clone();
         let worker_op_id = op_id.clone();
         let spawn_result = thread::Builder::new()
             .name(format!("nara-bg-{id_num}"))
             .spawn(move || {
+                let _done_guard = WorkerDoneGuard {
+                    state: Arc::clone(&manager.state),
+                    worker_done: Arc::clone(&manager.worker_done),
+                };
                 let outcome = match catch_unwind(AssertUnwindSafe(|| work(Arc::clone(&cancel)))) {
                     Ok(result) => result,
                     Err(_) => Err(json!({
@@ -213,18 +243,62 @@ impl BackgroundOpManager {
                 }
             });
 
-        if let Err(error) = spawn_result {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = state.ops.get_mut(&op_id) {
-                entry.status.state = BackgroundOpState::Failed;
-                entry.status.finished_ms = Some(now_epoch_ms());
-                entry.status.summary = Some(format!("failed to spawn background worker: {error}"));
-                entry.status.report_unavailable_reason =
-                    Some("worker thread creation failed".to_owned());
-                return entry.status.clone();
+        match spawn_result {
+            Ok(handle) => {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.handles.push(handle);
+            }
+            Err(error) => {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.active_workers = state.active_workers.saturating_sub(1);
+                if let Some(entry) = state.ops.get_mut(&op_id) {
+                    entry.status.state = BackgroundOpState::Failed;
+                    entry.status.finished_ms = Some(now_epoch_ms());
+                    entry.status.summary =
+                        Some(format!("failed to spawn background worker: {error}"));
+                    entry.status.report_unavailable_reason =
+                        Some("worker thread creation failed".to_owned());
+                    let failed = entry.status.clone();
+                    drop(state);
+                    self.worker_done.notify_all();
+                    return failed;
+                }
+                drop(state);
+                self.worker_done.notify_all();
             }
         }
         status
+    }
+
+    /// Waits up to `timeout` for all spawned background workers to exit and joins finished handles.
+    /// Returns `true` when every worker exited cleanly before the deadline.
+    pub fn wait_all(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (all_exited, handles) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.active_workers > 0 {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (guard, result) = self
+                    .worker_done
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                if result.timed_out() {
+                    break;
+                }
+            }
+            if state.active_workers == 0 {
+                (true, std::mem::take(&mut state.handles))
+            } else {
+                (false, take_finished_handles(&mut state.handles))
+            }
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+        all_exited
     }
 
     pub fn cancel(&self, op_id: &str) -> Option<BackgroundOpStatus> {
@@ -414,6 +488,19 @@ fn evict_old_reports(state: &mut ManagerState) {
             }
         }
     }
+}
+
+fn take_finished_handles(handles: &mut Vec<thread::JoinHandle<()>>) -> Vec<thread::JoinHandle<()>> {
+    let mut finished = Vec::new();
+    let mut index = 0;
+    while index < handles.len() {
+        if handles[index].is_finished() {
+            finished.push(handles.swap_remove(index));
+        } else {
+            index += 1;
+        }
+    }
+    finished
 }
 
 fn now_epoch_ms() -> u64 {

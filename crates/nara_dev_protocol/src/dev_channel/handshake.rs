@@ -26,7 +26,7 @@ pub(super) fn accept_peer(
     cancelled: &AtomicBool,
 ) -> io::Result<TcpStream> {
     let mut pending = VecDeque::with_capacity(PENDING_CAPACITY);
-    while !cancelled.load(Ordering::Relaxed) {
+    while !cancelled.load(Ordering::Acquire) {
         for _ in 0..pending.len() {
             let Some(peer) = pending.pop_front() else {
                 break;

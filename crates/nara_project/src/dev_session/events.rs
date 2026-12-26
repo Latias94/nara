@@ -7,11 +7,12 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use nara_core::fs::{
-    CanonicalPath, SafeDir, is_link, is_link_at, open_nofollow_options, same_file,
+use nara_core::{
+    fs::{CanonicalPath, SafeDir, is_link, is_link_at, open_nofollow_options, same_file},
+    vfs::{lock_file_exclusive_with_timeout, lock_file_shared_with_timeout},
 };
 
 use super::DevSession;
@@ -22,6 +23,8 @@ pub use nara_dev_protocol::events::{
 
 /// Maximum on-disk spool size before rotation (`8 MiB`) to prevent runaway log growth.
 const MAX_SPOOL_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Bounded timeout for cross-process event spool OS file locks so stalled peers cannot hang calls.
+const SPOOL_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Default)]
 pub struct EventStamp {
@@ -42,6 +45,7 @@ struct SpoolState {
     read_only: bool,
     file_bytes: u64,
     header: Vec<u8>,
+    lock_timeout: Duration,
 }
 
 /// Thread-safe, bounded event spool supporting live cursor reads and post-crash disk recovery.
@@ -75,7 +79,7 @@ impl EventSpool {
     /// Recover history into an independent in-memory spool without writing to the source.
     pub fn snapshot(path: &Path, capacity: usize) -> io::Result<Self> {
         let spool = Self::in_memory(capacity);
-        let _lock = reader_lock(path)?;
+        let _lock = reader_lock(path, SPOOL_LOCK_TIMEOUT)?;
         let mut state = spool.inner.lock().unwrap_or_else(|e| e.into_inner());
         reload_from_disk(&mut state, path)?;
         // Retain the immutable crash snapshot independently of the bounded live ring.
@@ -93,7 +97,7 @@ impl EventSpool {
         state.read_only = true;
         if let Some(file) = open_spool_read(&path)? {
             drop(file);
-            let _lock = reader_lock(&path)?;
+            let _lock = reader_lock(&path, state.lock_timeout)?;
             reload_from_disk(&mut state, &path)?;
         }
         Ok(Self {
@@ -105,6 +109,14 @@ impl EventSpool {
     /// Opens or creates a durable newline-delimited JSON spool file so events remain readable
     /// even after a hard session crash and stay coordinated across multiple writers.
     pub fn with_file(path: impl Into<PathBuf>, capacity: usize) -> io::Result<Self> {
+        Self::with_file_timeout(path, capacity, SPOOL_LOCK_TIMEOUT)
+    }
+
+    fn with_file_timeout(
+        path: impl Into<PathBuf>,
+        capacity: usize,
+        lock_timeout: Duration,
+    ) -> io::Result<Self> {
         let path = path.into();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -113,8 +125,9 @@ impl EventSpool {
         }
         let mut state = SpoolState::new(capacity);
         state.file_path = Some(path.clone());
+        state.lock_timeout = lock_timeout;
         let lock = open_lock_file(&path)?;
-        lock.lock()?;
+        lock_file_exclusive_with_timeout(&lock, lock_timeout, || false)?;
         if let Some(file) = open_spool_read(&path)? {
             drop(file);
             finish_torn_tail(&path)?;
@@ -446,6 +459,7 @@ impl SpoolState {
             read_only: false,
             file_bytes: 0,
             header: Vec::new(),
+            lock_timeout: SPOOL_LOCK_TIMEOUT,
         }
     }
     fn changed(&self, path: &Path) -> io::Result<bool> {
@@ -468,7 +482,7 @@ fn lock_writer(state: &mut SpoolState) -> io::Result<Option<(PathBuf, File)>> {
         return Ok(None);
     };
     let lock = open_lock_file(&path)?;
-    lock.lock()?;
+    lock_file_exclusive_with_timeout(&lock, state.lock_timeout, || false)?;
     match state.changed(&path) {
         Ok(true) => {
             finish_torn_tail(&path)?;
@@ -481,7 +495,7 @@ fn lock_writer(state: &mut SpoolState) -> io::Result<Option<(PathBuf, File)>> {
     Ok(Some((path, lock)))
 }
 
-fn reader_lock(path: &Path) -> io::Result<Option<File>> {
+fn reader_lock(path: &Path, timeout: Duration) -> io::Result<Option<File>> {
     let (parent, name) = split_parent_and_name(path)?;
     let dir = match SafeDir::open_canonical_root(parent) {
         Ok(dir) => dir,
@@ -490,7 +504,7 @@ fn reader_lock(path: &Path) -> io::Result<Option<File>> {
     };
     match dir.open_file(&lock_file_name(name)) {
         Ok(file) => {
-            file.lock_shared()?;
+            lock_file_shared_with_timeout(&file, timeout, || false)?;
             Ok(Some(file))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -500,7 +514,7 @@ fn reader_lock(path: &Path) -> io::Result<Option<File>> {
 
 fn refresh_reader(state: &mut SpoolState) {
     if let Some(path) = state.file_path.clone()
-        && let Ok(_lock) = reader_lock(&path)
+        && let Ok(_lock) = reader_lock(&path, state.lock_timeout)
         && state.changed(&path).unwrap_or(false)
     {
         let _ = reload_from_disk(state, &path);
@@ -817,5 +831,53 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
         }
+    }
+
+    #[test]
+    fn event_spool_lock_contention_times_out_and_degrades_gracefully() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool_path = tmp.path().join("events.jsonl");
+        let spool =
+            EventSpool::with_file_timeout(&spool_path, 8, Duration::from_millis(40)).unwrap();
+        spool.push(
+            EventChannel::Runtime,
+            EventLevel::Info,
+            &EventStamp::default(),
+            None,
+            "persisted-before-lock",
+            None,
+        );
+
+        let held_lock = open_lock_file(&spool_path).unwrap();
+        held_lock.try_lock().unwrap();
+
+        let started = std::time::Instant::now();
+        let open_err = EventSpool::with_file_timeout(&spool_path, 8, Duration::from_millis(40))
+            .err()
+            .expect("contended with_file must time out");
+        assert_eq!(open_err.kind(), io::ErrorKind::TimedOut);
+
+        let record = spool.push(
+            EventChannel::Runtime,
+            EventLevel::Warning,
+            &EventStamp::default(),
+            None,
+            "in-memory-under-contention",
+            None,
+        );
+        assert_eq!(record.seq, 2);
+
+        spool.record_external_drops(3);
+        let page = spool.query(0, 16, None, None);
+        assert_eq!(page.events.len(), 2);
+        assert_eq!(page.events[1].message, "in-memory-under-contention");
+        assert_eq!(page.dropped_count, 3);
+        assert_eq!(spool.dropped_count(), 3);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "contended EventSpool operations must complete within bounded timeout (took {:?})",
+            started.elapsed()
+        );
+        drop(held_lock);
     }
 }

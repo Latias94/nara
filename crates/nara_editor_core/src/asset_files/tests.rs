@@ -30,6 +30,16 @@ fn import_preserves_id_and_rejects_external_edits_and_creation_races() {
     image.normal_map = true;
     assert!(matches!(other.apply(), Err(AssetFileError::Settings(_))));
     other.image_mut().unwrap().srgb = false;
+    other.image_mut().unwrap().premultiplied_alpha = true;
+    assert!(matches!(other.apply(), Err(AssetFileError::Settings(_))));
+    other
+        .image_mut()
+        .unwrap()
+        .set_usage(ImageColorUsage::NormalMap);
+    assert_eq!(
+        other.image().unwrap().usage(),
+        Ok(ImageColorUsage::NormalMap)
+    );
     other.image_mut().unwrap().container_compression = ContainerCompression::Zstd;
     other.apply().unwrap();
     let loaded = AssetImportDraft::load(root, path).unwrap();

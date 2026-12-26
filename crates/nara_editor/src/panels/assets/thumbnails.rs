@@ -18,7 +18,7 @@ use nara_editor_core::{AssetThumbnail, AssetThumbnailCache, DocumentStamp, Edito
 use nara_scene::components::{Sprite3dSource, SpriteAnimatorSource, SpriteSource};
 
 use super::{AssetsPanel, Workspace};
-use crate::workspace::jobs::WakeCallback;
+use crate::workspace::jobs::{RetirementTracker, WakeCallback};
 use worker::{Completion, Preview, ThumbJob, Worker};
 
 mod worker;
@@ -37,6 +37,7 @@ struct Tile {
 pub(super) struct Thumbnails {
     cache: AssetThumbnailCache,
     worker: Option<Worker>,
+    retirements: Option<RetirementTracker>,
     retries: u8,
     generation: Arc<AtomicU64>,
     wake: Arc<OnceLock<WakeCallback>>,
@@ -50,7 +51,25 @@ pub(super) struct Thumbnails {
     changed: bool,
 }
 
+impl Drop for Thumbnails {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.pending.clear();
+        if let (Some(worker), Some(retirements)) = (self.worker.take(), self.retirements.as_ref()) {
+            worker.retire(retirements);
+        }
+    }
+}
+
 impl Thumbnails {
+    pub(super) fn retire(&mut self, retirements: &RetirementTracker) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.pending.clear();
+        if let Some(worker) = self.worker.take() {
+            worker.retire(retirements);
+        }
+    }
+
     pub(super) fn cancel(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.retries = 0;
@@ -324,18 +343,25 @@ impl AssetsPanel {
     pub fn reset_project(&mut self) {
         let state = &mut self.thumbnails;
         state.cancel();
-        let thumbnails = Thumbnails {
-            generation: Arc::clone(&state.generation),
-            worker: state.worker.take(),
-            wake: Arc::clone(&state.wake),
-            uploaded: std::mem::take(&mut state.uploaded),
-            changed: true,
-            ..Default::default()
-        };
+        let mut thumbnails = Thumbnails::default();
+        thumbnails.generation = Arc::clone(&state.generation);
+        thumbnails.worker = state.worker.take();
+        thumbnails.retirements = state.retirements.clone();
+        thumbnails.wake = Arc::clone(&state.wake);
+        thumbnails.uploaded = std::mem::take(&mut state.uploaded);
+        thumbnails.changed = true;
         *self = Self {
             thumbnails,
             ..Default::default()
         };
+    }
+
+    pub(crate) fn set_retirements(&mut self, retirements: RetirementTracker) {
+        self.thumbnails.retirements = Some(retirements);
+    }
+
+    pub(crate) fn retire(&mut self, retirements: &RetirementTracker) {
+        self.thumbnails.retire(retirements);
     }
 
     pub(crate) fn set_thumbnail_wake(&self, wake: WakeCallback) {
@@ -528,6 +554,64 @@ mod recovery_tests {
         assert!(!state.tiles[0].loading);
         state.cancel();
         assert_eq!(state.retries, 0);
+    }
+
+    #[test]
+    fn retire_stops_worker_without_draining_queued_jobs_or_blocking_ui() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let rendered = Arc::new(AtomicUsize::new(0));
+
+        let mut state = Thumbnails::default();
+        for slot in 0..8 {
+            let path = format!("item_{slot}.png");
+            state.tiles.push(Tile {
+                path: path.clone(),
+                row: slot,
+                image: None,
+                loading: true,
+            });
+            let count = Arc::clone(&rendered);
+            let entered = entered_tx.clone();
+            let release = Arc::clone(&release_rx);
+            state.pending.push_back(ThumbJob {
+                root: dir.path().into(),
+                request: state.cache.request(&path),
+                preview: Preview::Hook(Arc::new(move || {
+                    if count.fetch_add(1, Ordering::AcqRel) == 0 {
+                        let _ = entered.send(());
+                        let _ = release.lock().unwrap().recv();
+                    }
+                })),
+                generation: 0,
+                slot,
+            });
+        }
+        state.submit();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let retirements = RetirementTracker::default();
+        let started = Instant::now();
+        state.retire(&retirements);
+        // Must return immediately without waiting for the in-flight render or remaining 7 jobs.
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert!(!retirements.wait(Duration::ZERO));
+
+        drop(release_tx);
+        assert!(retirements.wait(Duration::from_secs(2)));
+        assert_eq!(
+            rendered.load(Ordering::Acquire),
+            1,
+            "queued jobs must be skipped once stop is signaled"
+        );
     }
 }
 
