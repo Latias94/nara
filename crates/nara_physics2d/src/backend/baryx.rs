@@ -11,10 +11,10 @@ use std::{
 use baryx_2d::{
     Aabb2, BodyDesc2d, BodyId, BodyType, Box2d, Capsule2d, Circle2d, CollisionFilter,
     ContactContext2d, ContactEventKind, ConvexPolygon2d, DigestMode, InlineScheduler,
-    JointDesc2d as BxJointDesc2d, JointId, JointKind2d as BxJointKind2d, PhysicsHooks2d,
-    QueryFilter2d, Ray2d, Rot2, Segment2d, SensorMode, Shape2d, ShapeCastStatus2d, ShapeDesc2d,
-    ShapeId, SimdMode, SolverConfig, SolverContact2d, Transform2, Vec2 as BxVec2, World2d,
-    World2dSnapshot, WorldShapeCastHit2d,
+    JointDesc2d as BxJointDesc2d, JointDrive2d, JointId, JointKind2d as BxJointKind2d,
+    PhysicsHooks2d, QueryFilter2d, Ray2d, Rot2, Segment2d, SensorMode, Shape2d, ShapeCastStatus2d,
+    ShapeDesc2d, ShapeId, SimdMode, SolverConfig, SolverContact2d, Transform2, Vec2 as BxVec2,
+    World2d, World2dSnapshot, WorldShapeCastHit2d,
     geom::{
         cast_shape_2d, collide_shapes_2d, point_in_shape_2d, project_point_2d, raycast_shape_2d,
     },
@@ -30,8 +30,9 @@ use nara_ecs::{
 };
 use nara_physics::{
     AreaOverlaps, AreaProperty, CharacterPush, ContactManifold, ContactPair, ContactPoint,
-    FluidEffects, PhysicsBodySample, PhysicsInterpolation, PhysicsInterpolationSettings,
-    PhysicsMaterial, RigidBodyMode, parented_collider_rotation_2d, point_acceleration,
+    FluidEffects, GRAVITY_METERS_PER_SECOND_SQUARED, GROUND_DOT, GROUND_PREDICTION,
+    PhysicsBodySample, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial,
+    RigidBodyMode, baryx_equivalent_damping, parented_collider_rotation_2d, point_acceleration,
     submerged_fraction,
 };
 use nara_scene::{
@@ -63,14 +64,10 @@ use crate::{
     },
 };
 
-const GRAVITY_METERS_PER_SECOND_SQUARED: f32 = 9.81;
-const GROUND_DOT: f32 = 1.0e-3;
-const GROUND_PREDICTION: f32 = 0.05;
-const ONE_WAY_EPSILON: f32 = 1.0e-5;
-const NORMAL_NUDGE: f32 = 1.0e-4;
-const SWEEP_MIN_STEP: f32 = 1.0e-5;
-const SLOPE_EPSILON: f32 = 1.0e-5;
-const MAX_SWEEP_ITERS: usize = 20;
+use crate::platformer::{
+    MAX_SWEEP_ITERS, NORMAL_NUDGE, ONE_WAY_EPSILON, SLOPE_EPSILON, SWEEP_MIN_STEP,
+};
+
 const MAX_POLYGON_VERTICES: usize = 8;
 const SEGMENT_CAST_SKIN: f32 = 0.0025;
 
@@ -129,24 +126,6 @@ fn scale_platformer_config(config: PlatformerConfig, factor: f32) -> PlatformerC
             include_dynamic_bodies: a.include_dynamic_bodies,
         }),
         ..config
-    }
-}
-
-/// Convert a single-step Nara damping coefficient (`v' = v / (1 + d * dt)`) into the
-/// equivalent per-substep Baryx rate (`v' = v / (1 + d_sub * dt / N)^N`).
-#[inline]
-fn baryx_equivalent_damping(damping: f32, dt: f32, substeps: u32) -> f32 {
-    if damping <= 0.0 || dt <= 0.0 || substeps <= 1 || !damping.is_finite() || !dt.is_finite() {
-        return damping;
-    }
-    let n = f64::from(substeps);
-    let dt64 = f64::from(dt);
-    let d64 = f64::from(damping);
-    let per_substep = (n / dt64) * ((1.0 + d64 * dt64).powf(1.0 / n) - 1.0);
-    if per_substep.is_finite() && per_substep >= 0.0 {
-        per_substep as f32
-    } else {
-        damping
     }
 }
 
@@ -1043,6 +1022,37 @@ struct BaryxAreaState {
     errors: BTreeMap<Entity, PhysicsError2d>,
 }
 
+/// Verified in-memory checkpoint for [`BaryxWorld2d`].
+pub(crate) struct BaryxCheckpoint2d {
+    snapshot: World2dSnapshot,
+    expected_digest: [u8; 32],
+    posture_residuals: EntityHashMap<[f64; 2]>,
+    pending_pushes: Vec<BaryxPendingPush>,
+    identity: Arc<()>,
+    configured: bool,
+    custom_gravity: bool,
+    pixels_per_meter: f32,
+    gravity: Vec2,
+    areas: BaryxAreaState,
+    bodies: EntityHashMap<BaryxBodyEntry>,
+    retired_order: EntityHashMap<BodyOrder>,
+    shape_entities: HashMap<ShapeId, Entity>,
+    body_entities: HashMap<BodyId, Entity>,
+    zero_mask_entities: EntityHashSet,
+    active_contacts: nara_physics::ContactLifecycle<Vec2>,
+    active_shape_pairs: BTreeMap<(Entity, Entity, bool), BTreeSet<ShapePairKey2d>>,
+    pending_rebase_contacts: Vec<(ContactPair<Vec2>, bool)>,
+    visual_bodies: Vec<Entity>,
+    moving_bodies: Vec<Entity>,
+    committed_tick: u64,
+    errors: EntityHashMap<PhysicsError2d>,
+    joints: EntityHashMap<BaryxJointEntry>,
+    joint_errors: EntityHashMap<PhysicsError2d>,
+    one_way_passages: BTreeMap<Entity, BTreeMap<Entity, BaryxCharPassage>>,
+    one_way_exits: BTreeSet<(Entity, Entity)>,
+    solver_passages: BTreeSet<(Entity, Entity)>,
+}
+
 /// Complete `baryx-2d` simulation world owned by [`crate::PhysicsWorld2d`].
 pub(crate) struct BaryxWorld2d {
     world: World2d,
@@ -1469,20 +1479,19 @@ impl BaryxWorld2d {
         });
     }
 
-    pub(crate) fn checkpoint_copy(&self) -> Self {
+    pub(crate) fn try_capture_checkpoint(&self) -> Result<BaryxCheckpoint2d, PhysicsError2d> {
         let mut snapshot = World2dSnapshot::default();
         self.world.capture_snapshot(&mut snapshot);
-        let mut world =
-            World2d::try_with_config(self.to_world_vec(self.gravity), SolverConfig::default())
-                .unwrap_or_else(|_| World2d::new());
-        let _ = world.restore_snapshot(&snapshot);
-        world.sync_queries();
-        Self {
-            world,
+        let expected_digest = self
+            .world
+            .canonical_digest(DigestMode::ExactInternal)
+            .map_err(|_| PhysicsError2d::CheckpointFailed)?;
+        Ok(BaryxCheckpoint2d {
+            snapshot,
+            expected_digest,
             posture_residuals: self.posture_residuals.clone(),
             pending_pushes: self.pending_pushes.clone(),
             identity: self.identity.clone(),
-            synchronized: false,
             configured: self.configured,
             custom_gravity: self.custom_gravity,
             pixels_per_meter: self.pixels_per_meter,
@@ -1505,7 +1514,79 @@ impl BaryxWorld2d {
             one_way_passages: self.one_way_passages.clone(),
             one_way_exits: self.one_way_exits.clone(),
             solver_passages: self.solver_passages.clone(),
+        })
+    }
+
+    pub(crate) fn try_restore_checkpoint(
+        &mut self,
+        cp: &BaryxCheckpoint2d,
+    ) -> Result<(), PhysicsError2d> {
+        if !positive_finite(cp.pixels_per_meter) || !cp.gravity.is_finite() {
+            return Err(PhysicsError2d::CheckpointFailed);
         }
+        let world_gravity = to_bx_vec2(cp.gravity * (1.0 / cp.pixels_per_meter));
+        let mut staged = World2d::try_with_config(world_gravity, SolverConfig::default())
+            .map_err(|_| PhysicsError2d::CheckpointFailed)?;
+        staged
+            .restore_snapshot(&cp.snapshot)
+            .map_err(|_| PhysicsError2d::CheckpointFailed)?;
+        staged.sync_queries();
+        let restored_digest = staged
+            .canonical_digest(DigestMode::ExactInternal)
+            .map_err(|_| PhysicsError2d::CheckpointFailed)?;
+        if restored_digest != cp.expected_digest {
+            return Err(PhysicsError2d::CheckpointFailed);
+        }
+        for entry in cp.bodies.values() {
+            if staged.body_transform(entry.body_id).is_none() {
+                return Err(PhysicsError2d::CheckpointFailed);
+            }
+        }
+        for &sid in cp.shape_entities.keys() {
+            if staged.shape(sid).is_none() {
+                return Err(PhysicsError2d::CheckpointFailed);
+            }
+        }
+        for entry in cp.joints.values() {
+            if staged.joint_desc(entry.joint_id).is_none() {
+                return Err(PhysicsError2d::CheckpointFailed);
+            }
+        }
+
+        // All verification checks passed: commit atomically.
+        self.world = staged;
+        self.posture_residuals = cp.posture_residuals.clone();
+        self.pending_pushes = cp.pending_pushes.clone();
+        self.identity = cp.identity.clone();
+        self.synchronized = false;
+        self.configured = cp.configured;
+        self.custom_gravity = cp.custom_gravity;
+        self.pixels_per_meter = cp.pixels_per_meter;
+        self.gravity = cp.gravity;
+        self.areas = cp.areas.clone();
+        self.bodies = cp.bodies.clone();
+        self.retired_order = cp.retired_order.clone();
+        self.shape_entities = cp.shape_entities.clone();
+        self.body_entities = cp.body_entities.clone();
+        self.zero_mask_entities = cp.zero_mask_entities.clone();
+        self.active_contacts = cp.active_contacts.clone();
+        self.active_shape_pairs = cp.active_shape_pairs.clone();
+        self.pending_rebase_contacts = cp.pending_rebase_contacts.clone();
+        self.visual_bodies = cp.visual_bodies.clone();
+        self.moving_bodies = cp.moving_bodies.clone();
+        self.committed_tick = cp.committed_tick;
+        self.errors = cp.errors.clone();
+        self.joints = cp.joints.clone();
+        self.joint_errors = cp.joint_errors.clone();
+        self.one_way_passages = cp.one_way_passages.clone();
+        self.one_way_exits = cp.one_way_exits.clone();
+        self.solver_passages = cp.solver_passages.clone();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_checkpoint_for_test(cp: &mut BaryxCheckpoint2d) {
+        cp.expected_digest[0] ^= 0xFF;
     }
 
     pub(crate) fn state_digest(&self) -> Result<[u8; 32], PhysicsError2d> {
@@ -1553,18 +1634,40 @@ impl BaryxWorld2d {
         out.flag(self.configured);
         out.flag(self.custom_gravity);
 
-        // Pending character pushes (filtered to tracked entities, sorted canonically).
-        let mut pushes: Vec<(u64, &BaryxPendingPush)> = self
+        let canon_f32 = |v: f32| {
+            if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        let canon_vec2 = |v: Vec2| [canon_f32(v.x), canon_f32(v.y)];
+
+        // Pending character pushes (filtered to tracked entities, sorted canonically with full tie-break).
+        let mut pushes: Vec<_> = self
             .pending_pushes
             .iter()
             .filter_map(|p| {
                 let ord = out.order(p.target_entity);
-                (ord != u64::MAX).then_some((ord, p))
+                (ord != u64::MAX).then_some((
+                    (
+                        ord,
+                        canon_vec2(p.local_point),
+                        canon_vec2(p.direction),
+                        canon_vec2(p.velocity),
+                        p.push.push_dynamic_bodies,
+                        canon_f32(p.push.character_mass),
+                        p.push.max_push_mass.map(canon_f32),
+                        canon_f32(p.push.push_impulse_scale),
+                    ),
+                    ord,
+                    p,
+                ))
             })
             .collect();
-        pushes.sort_unstable_by_key(|(ord, _)| *ord);
+        pushes.sort_unstable_by_key(|(key, ..)| *key);
         out.len_prefix(pushes.len());
-        for (ord, pending) in pushes {
+        for (_, ord, pending) in pushes {
             out.u64(ord);
             out.floats(pending.local_point.to_array());
             out.floats(pending.direction.to_array());
@@ -1572,12 +1675,15 @@ impl BaryxWorld2d {
             pending.push.encode_settings(out);
         }
 
-        // Pending rebase contacts (filtered to tracked entities, preserving deterministic order).
-        let rebase_contacts: Vec<_> = self
+        // Pending rebase contacts (filtered to tracked entities, canonically sorted while preserving
+        // per-(a, b, is_sensor) enter/exit sequence).
+        let mut rebase_contacts: Vec<_> = self
             .pending_rebase_contacts
             .iter()
             .filter(|(pair, _)| out.order(pair.a) != u64::MAX && out.order(pair.b) != u64::MAX)
             .collect();
+        rebase_contacts
+            .sort_by_key(|(pair, _)| (out.order(pair.a), out.order(pair.b), pair.is_sensor));
         out.len_prefix(rebase_contacts.len());
         for (pair, started) in rebase_contacts {
             out.entity(pair.a);
@@ -3075,19 +3181,26 @@ impl BaryxWorld2d {
             };
             let needs_replace = old_sensor != input.sensor || old_groups != groups;
             if needs_replace {
-                if old_sensor != input.sensor {
-                    self.close_contacts_for_category(entity, old_sensor);
-                }
+                let mut replaced: Vec<(ShapeId, ShapeDesc2d)> =
+                    Vec::with_capacity(mounted_shapes.len());
                 for mounted in &mounted_shapes {
-                    if let Some(mut desc) = self.world.shape(mounted.id) {
+                    if let Some(old_desc) = self.world.shape(mounted.id) {
+                        let mut desc = old_desc.clone();
                         desc.is_sensor = input.sensor;
                         desc.filter = to_bx_filter(groups);
                         desc.friction = material.friction;
                         desc.restitution = material.restitution;
-                        self.world
-                            .replace_shape(mounted.id, desc)
-                            .map_err(|_| PhysicsError2d::InvalidCollider)?;
+                        if self.world.replace_shape(mounted.id, desc).is_err() {
+                            for (prev_id, prev_desc) in replaced.into_iter().rev() {
+                                let _ = self.world.replace_shape(prev_id, prev_desc);
+                            }
+                            return Err(PhysicsError2d::InvalidCollider);
+                        }
+                        replaced.push((mounted.id, old_desc));
                     }
+                }
+                if old_sensor != input.sensor {
+                    self.close_contacts_for_category(entity, old_sensor);
                 }
                 let col = self
                     .bodies
@@ -3429,42 +3542,79 @@ impl BaryxWorld2d {
             let motor = motor.copied();
             let order = EntityOrderKey::new(owner, identity);
 
-            // Recreate whenever endpoint bodies were rebuilt (BodyId/generation changed),
-            // spring endpoint masses changed, or active position/damping motors need dynamic updates.
-            let needs_recreate = if let Some(entry) = self.joints.get_mut(&owner) {
+            // Update live joints in place when endpoints and geometry match (preserving solver
+            // warm-start impulses across motor drive updates, spring mass changes, and contact toggles).
+            let mut update_collide: Option<(JointId, bool)> = None;
+            let mut update_spring: Option<(JointId, f32, f32, u64, u64)> = None;
+            let mut update_drive: Option<(JointId, JointDrive2d)> = None;
+            let needs_recreate = if let Some(entry) = self.joints.get(&owner) {
                 let live_a = self.bodies.get(&joint.first).filter(|b| !b.parked);
                 let live_b = self.bodies.get(&joint.second).filter(|b| !b.parked);
-                let endpoints_ok = match (live_a, live_b) {
-                    (Some(ba), Some(bb)) => {
-                        let same_bodies = entry.body_a == ba.body_id && entry.body_b == bb.body_id;
-                        let spring_mass_ok = !matches!(joint.kind, JointKind2d::Spring { .. })
-                            || (entry.mass_ver_a == ba.mass_version
-                                && entry.mass_ver_b == bb.mass_version);
-                        same_bodies && spring_mass_ok
-                    }
-                    _ => false,
-                };
-                if endpoints_ok
-                    && entry.spec == joint
-                    && entry.motor == motor
-                    && motor.is_none_or(|m| m.stiffness == 0.0 && m.damping == 0.0)
-                {
-                    entry.order = order;
-                    false
-                } else if endpoints_ok
+                if let (Some(ba), Some(bb)) = (live_a, live_b)
+                    && entry.body_a == ba.body_id
+                    && entry.body_b == bb.body_id
                     && entry.spec.first == joint.first
                     && entry.spec.second == joint.second
                     && entry.spec.first_frame == joint.first_frame
                     && entry.spec.second_frame == joint.second_frame
                     && entry.spec.kind == joint.kind
                     && entry.motor == motor
-                    && entry.spec.contacts_enabled != joint.contacts_enabled
                 {
-                    let _ = self
-                        .world
-                        .set_joint_collide_connected(entry.joint_id, joint.contacts_enabled);
-                    entry.spec.contacts_enabled = joint.contacts_enabled;
-                    entry.order = order;
+                    if entry.spec.contacts_enabled != joint.contacts_enabled {
+                        update_collide = Some((entry.joint_id, joint.contacts_enabled));
+                    }
+                    if let JointKind2d::Spring {
+                        stiffness, damping, ..
+                    } = joint.kind
+                        && (entry.mass_ver_a != ba.mass_version
+                            || entry.mass_ver_b != bb.mass_version)
+                    {
+                        let (hertz, damping_ratio) =
+                            self.compute_spring_softness(ba, bb, stiffness, damping);
+                        update_spring = Some((
+                            entry.joint_id,
+                            hertz,
+                            damping_ratio,
+                            ba.mass_version,
+                            bb.mass_version,
+                        ));
+                    }
+                    if let Some(m) = motor
+                        && matches!(
+                            joint.kind,
+                            JointKind2d::Revolute { .. } | JointKind2d::Prismatic { .. }
+                        )
+                        && let Some(desc) = self.world.joint_desc(entry.joint_id).copied()
+                    {
+                        let drive =
+                            self.compute_axis_motor_drive(joint, desc.body_a, desc.body_b, m);
+                        if let Some(drive) = drive {
+                            let current = match desc.kind {
+                                BxJointKind2d::Revolute {
+                                    enable_motor: true,
+                                    motor_speed,
+                                    max_motor_torque,
+                                    ..
+                                } => Some(JointDrive2d {
+                                    speed: motor_speed,
+                                    max_effort: max_motor_torque,
+                                }),
+                                BxJointKind2d::Prismatic {
+                                    enable_motor: true,
+                                    motor_speed,
+                                    max_motor_force,
+                                    ..
+                                } => Some(JointDrive2d {
+                                    speed: motor_speed,
+                                    max_effort: max_motor_force,
+                                }),
+                                _ => None,
+                            };
+                            if current != Some(drive) {
+                                update_drive = Some((entry.joint_id, drive));
+                            }
+                        }
+                    }
                     false
                 } else {
                     true
@@ -3473,6 +3623,27 @@ impl BaryxWorld2d {
                 true
             };
             if !needs_recreate {
+                if let Some((jid, contacts_enabled)) = update_collide {
+                    let _ = self
+                        .world
+                        .set_joint_collide_connected(jid, contacts_enabled);
+                    if let Some(entry) = self.joints.get_mut(&owner) {
+                        entry.spec.contacts_enabled = contacts_enabled;
+                    }
+                }
+                if let Some((jid, hertz, damping_ratio, ver_a, ver_b)) = update_spring {
+                    let _ = self.world.set_joint_softness(jid, hertz, damping_ratio);
+                    if let Some(entry) = self.joints.get_mut(&owner) {
+                        entry.mass_ver_a = ver_a;
+                        entry.mass_ver_b = ver_b;
+                    }
+                }
+                if let Some((jid, drive)) = update_drive {
+                    let _ = self.world.set_joint_drive(jid, Some(drive));
+                }
+                if let Some(entry) = self.joints.get_mut(&owner) {
+                    entry.order = order;
+                }
                 continue;
             }
             if let Some(old) = self.joints.remove(&owner) {
@@ -3486,6 +3657,111 @@ impl BaryxWorld2d {
                     self.joint_errors.insert(owner, error);
                 }
             }
+        }
+    }
+
+    fn compute_spring_softness(
+        &self,
+        entry_a: &BaryxBodyEntry,
+        entry_b: &BaryxBodyEntry,
+        stiffness: f32,
+        damping: f32,
+    ) -> (f32, f32) {
+        let inv_mass = |entry: &BaryxBodyEntry| {
+            if entry.motion == RigidBodyMode::Dynamic && entry.cached_mass > 0.0 {
+                1.0 / entry.cached_mass
+            } else {
+                0.0
+            }
+        };
+        let inv_sum = inv_mass(entry_a) + inv_mass(entry_b);
+        let eff_mass = if inv_sum > 0.0 {
+            (1.0 / inv_sum).max(1.0e-3)
+        } else {
+            1.0
+        };
+        let omega = (stiffness / eff_mass).sqrt();
+        let hertz = (omega / TAU).clamp(0.01, 120.0);
+        let damping_ratio = (damping / (2.0 * (stiffness * eff_mass).sqrt())).clamp(0.0, 10.0);
+        (hertz, damping_ratio)
+    }
+
+    fn compute_axis_motor_drive(
+        &self,
+        joint: Joint2d,
+        body_a: BodyId,
+        body_b: BodyId,
+        m: JointMotor2d,
+    ) -> Option<JointDrive2d> {
+        let f1 = self.to_world_tf(joint.first_frame).ok()?;
+        let f2 = self.to_world_tf(joint.second_frame).ok()?;
+        let ref_angle = joint.first_frame.rotation - joint.second_frame.rotation;
+        let inv_ppm = self.inv_ppm();
+        let inv_ppm2 = inv_ppm * inv_ppm;
+        match joint.kind {
+            JointKind2d::Revolute { .. } => {
+                let (speed, max_effort) = if m.stiffness > 0.0 {
+                    let qa = self
+                        .world
+                        .body_transform(body_a)
+                        .map(|t| from_bx_rot2(t.q))
+                        .unwrap_or(0.0);
+                    let qb = self
+                        .world
+                        .body_transform(body_b)
+                        .map(|t| from_bx_rot2(t.q))
+                        .unwrap_or(0.0);
+                    let current = qb - qa - ref_angle;
+                    let mut err = (m.target_pos - current) % TAU;
+                    if err > PI {
+                        err -= TAU;
+                    } else if err < -PI {
+                        err += TAU;
+                    }
+                    let speed = m.target_vel + err * (m.stiffness / m.damping.max(1.0)).min(60.0);
+                    (speed, m.max_force * inv_ppm2)
+                } else if m.damping > 0.0 {
+                    let wa = self.world.body_velocity(body_a).map_or(0.0, |(_, w)| w);
+                    let wb = self.world.body_velocity(body_b).map_or(0.0, |(_, w)| w);
+                    let effort = (m.damping * (m.target_vel - (wb - wa)).abs()).min(m.max_force);
+                    (m.target_vel, effort * inv_ppm2)
+                } else {
+                    (m.target_vel, m.max_force * inv_ppm2)
+                };
+                Some(JointDrive2d { speed, max_effort })
+            }
+            JointKind2d::Prismatic { .. } => {
+                let axis_a = f1.q.rotate(BxVec2::X);
+                let ta = self.world.body_transform(body_a).unwrap_or_default();
+                let tb = self.world.body_transform(body_b).unwrap_or_default();
+                let pa = ta.p + ta.q.rotate(f1.p);
+                let pb = tb.p + tb.q.rotate(f2.p);
+                let world_axis = ta.q.rotate(axis_a);
+                let (speed, max_effort) = if m.stiffness > 0.0 {
+                    let current = (pb - pa).dot(world_axis);
+                    let err = m.target_pos * inv_ppm - current;
+                    let speed =
+                        m.target_vel * inv_ppm + err * (m.stiffness / m.damping.max(1.0)).min(60.0);
+                    (speed, m.max_force * inv_ppm)
+                } else if m.damping > 0.0 {
+                    let va = self
+                        .world
+                        .velocity_at_point(body_a, pa)
+                        .unwrap_or(BxVec2::ZERO);
+                    let vb = self
+                        .world
+                        .velocity_at_point(body_b, pb)
+                        .unwrap_or(BxVec2::ZERO);
+                    let rel_vel_scene = (vb - va).dot(world_axis) * self.pixels_per_meter;
+                    let effort =
+                        (m.damping * (m.target_vel - rel_vel_scene).abs()).min(m.max_force);
+                    (m.target_vel * inv_ppm, effort * inv_ppm)
+                } else {
+                    (m.target_vel * inv_ppm, m.max_force * inv_ppm)
+                };
+                Some(JointDrive2d { speed, max_effort })
+            }
+            _ => None,
         }
     }
 
@@ -3761,6 +4037,9 @@ impl BaryxWorld2d {
     fn park_body(&mut self, entity: Entity) {
         self.close_contacts_for(entity);
         self.zero_mask_entities.remove(&entity);
+        self.one_way_passages.remove(&entity);
+        self.solver_passages.retain(|&(owner, _)| owner != entity);
+        self.retire_one_way_platform(entity);
         if let Some(entry) = self.bodies.get_mut(&entity) {
             entry.parked = true;
             entry.user_force = Vec2::ZERO;
@@ -3814,6 +4093,7 @@ impl BaryxWorld2d {
         self.zero_mask_entities.remove(&entity);
         self.posture_residuals.remove(&entity);
         self.one_way_passages.remove(&entity);
+        self.solver_passages.retain(|&(owner, _)| owner != entity);
         self.retire_one_way_platform(entity);
         if let Some(entry) = self.bodies.remove(&entity) {
             self.retired_order.insert(entity, entry.order);
@@ -4661,15 +4941,17 @@ impl BaryxWorld2d {
             }
         };
 
-        // Save exact pre-rebase poses BEFORE `shift_origin` so origin-exempt entities keep
-        // bit-exact positions instead of suffering round-trip f32 cancellation.
+        // Save exact pre-rebase poses and sleep state BEFORE `shift_origin` so origin-exempt
+        // entities keep bit-exact positions and sleeping bodies stay asleep across rounding.
         let ppm = self.pixels_per_meter;
         let inv_ppm = self.inv_ppm();
-        let pre_poses: EntityHashMap<Transform2> = self
+        let pre_poses: EntityHashMap<(Transform2, bool)> = self
             .bodies
             .iter()
             .filter_map(|(&entity, entry)| {
-                Some((entity, self.world.body_transform(entry.body_id)?))
+                let tf = self.world.body_transform(entry.body_id)?;
+                let awake = self.world.is_body_awake(entry.body_id).unwrap_or(false);
+                Some((entity, (tf, awake)))
             })
             .collect();
         let _ = self
@@ -4678,6 +4960,7 @@ impl BaryxWorld2d {
 
         let mut entities: Vec<Entity> = self.bodies.keys().copied().collect();
         entities.sort_unstable_by_key(|&e| (self.body_order_key(e), e));
+        let mut adjusted = Vec::new();
         for entity in entities {
             let Some(entry) = self.bodies.get_mut(&entity) else {
                 continue;
@@ -4715,8 +4998,9 @@ impl BaryxWorld2d {
             if let Some(axes) = &mut entry.parent_axes {
                 axes.translation = translate(entity, axes.translation);
             }
-            // Restore exact pre-rebase pose for origin-exempt entities (or when rebase differs).
-            if let (Some(&old_tf), Some(cur_tf)) = (
+            // Restore exact pre-rebase pose for origin-exempt entities (or when rebase differs),
+            // preserving sleep state and kinematic targets.
+            if let (Some(&(old_tf, was_awake)), Some(cur_tf)) = (
                 pre_poses.get(&entity),
                 self.world.body_transform(entry.body_id),
             ) {
@@ -4728,6 +5012,7 @@ impl BaryxWorld2d {
                     to_bx_vec2(desired_scene * inv_ppm)
                 };
                 if target_p != cur_tf.p {
+                    adjusted.push(entity);
                     let _ = self.world.set_body_transform(
                         entry.body_id,
                         Transform2 {
@@ -4735,6 +5020,20 @@ impl BaryxWorld2d {
                             q: old_tf.q,
                         },
                     );
+                    if entry.motion == RigidBodyMode::KinematicPosition {
+                        let target_p_kin = to_bx_vec2(entry.world_target.translation * inv_ppm);
+                        let target_q_kin = to_bx_rot2(entry.world_target.rotation);
+                        if target_p_kin != target_p || target_q_kin != old_tf.q {
+                            let _ = self.world.set_kinematic_target(
+                                entry.body_id,
+                                target_p_kin,
+                                target_q_kin,
+                            );
+                        }
+                    }
+                    if entry.motion == RigidBodyMode::Dynamic && !was_awake {
+                        let _ = self.world.set_body_sleeping(entry.body_id, true);
+                    }
                 }
             }
         }
@@ -4764,6 +5063,284 @@ impl BaryxWorld2d {
                 impulse.point = point;
             }
         }
+        self.refresh_rebase_contacts(&adjusted);
+    }
+
+    fn body_native_aabb(&self, entry: &BaryxBodyEntry) -> Option<Aabb2> {
+        let tf = self.world.body_transform(entry.body_id)?;
+        let col = entry.collider.as_ref()?;
+        let mut min = BxVec2::new(f32::INFINITY, f32::INFINITY);
+        let mut max = BxVec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for mounted in &col.shapes {
+            if let Some(desc) = self.world.shape(mounted.id) {
+                let b = desc
+                    .shape
+                    .compute_aabb(compose_tf2(tf, desc.local_transform));
+                min = BxVec2::new(min.x.min(b.min.x), min.y.min(b.min.y));
+                max = BxVec2::new(max.x.max(b.max.x), max.y.max(b.max.y));
+            }
+        }
+        min.is_finite().then_some(Aabb2 { min, max })
+    }
+
+    fn pair_groups_and_joints_allow(&self, a: Entity, b: Entity) -> bool {
+        let (Some(ea), Some(eb)) = (self.bodies.get(&a), self.bodies.get(&b)) else {
+            return false;
+        };
+        if ea.parked || eb.parked {
+            return false;
+        }
+        let (Some(ca), Some(cb)) = (ea.collider.as_ref(), eb.collider.as_ref()) else {
+            return false;
+        };
+        if (ca.groups.memberships.0 & cb.groups.filters.0) == 0
+            || (cb.groups.memberships.0 & ca.groups.filters.0) == 0
+        {
+            return false;
+        }
+        let is_sensor = ca.sensor || cb.sensor;
+        if !is_sensor {
+            let disabled_by_joint = self.joints.values().any(|j| {
+                !j.spec.contacts_enabled
+                    && ((j.spec.first == a && j.spec.second == b)
+                        || (j.spec.first == b && j.spec.second == a))
+            });
+            if disabled_by_joint {
+                return false;
+            }
+            if self.solver_passages.contains(&(a, b))
+                || self.solver_passages.contains(&(b, a))
+                || self
+                    .one_way_passages
+                    .get(&a)
+                    .is_some_and(|m| m.contains_key(&b))
+                || self
+                    .one_way_passages
+                    .get(&b)
+                    .is_some_and(|m| m.contains_key(&a))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn collide_entity_pair(
+        &self,
+        a: Entity,
+        b: Entity,
+    ) -> Option<(Vec2, Vec2, f32, Vec<ShapePairKey2d>)> {
+        let (ea, eb) = (self.bodies.get(&a)?, self.bodies.get(&b)?);
+        let (ca, cb) = (ea.collider.as_ref()?, eb.collider.as_ref()?);
+        let (tfa, tfb) = (
+            self.world.body_transform(ea.body_id)?,
+            self.world.body_transform(eb.body_id)?,
+        );
+        let ppm = self.pixels_per_meter;
+        let mut shape_pairs = Vec::new();
+        let mut best: Option<(Vec2, Vec2, f32)> = None;
+        for ma in &ca.shapes {
+            let Some(da) = self.world.shape(ma.id) else {
+                continue;
+            };
+            let wa = compose_tf2(tfa, da.local_transform);
+            for mb in &cb.shapes {
+                let Some(db) = self.world.shape(mb.id) else {
+                    continue;
+                };
+                let wb = compose_tf2(tfb, db.local_transform);
+                let m = collide_shapes_2d(&da.shape, wa, &db.shape, wb, 0.0);
+                if let Some(deepest) = m
+                    .points()
+                    .iter()
+                    .filter(|p| p.separation <= 0.0)
+                    .min_by(|x, y| x.separation.total_cmp(&y.separation))
+                {
+                    shape_pairs.push(canonical_shape_pair_2d(ma.id, mb.id));
+                    let point = from_bx_vec2(deepest.point) * ppm;
+                    let normal = from_bx_vec2(m.normal);
+                    let penetration = (-deepest.separation).max(0.0) * ppm;
+                    if best.is_none_or(|(_, _, prev)| penetration > prev) {
+                        best = Some((point, normal, penetration));
+                    }
+                }
+            }
+        }
+        best.map(|(point, normal, penetration)| (point, normal, penetration, shape_pairs))
+    }
+
+    fn sort_pending_rebase_contacts(&mut self) {
+        let bodies = &self.bodies;
+        let retired = &self.retired_order;
+        let order = |e: Entity| {
+            bodies
+                .get(&e)
+                .map(|b| b.order)
+                .or_else(|| retired.get(&e).copied())
+                .unwrap_or((EntityOrderKey::Runtime(e), None))
+        };
+        // Stable sort preserves per-(a, b, is_sensor) chronological enter/exit sequence.
+        self.pending_rebase_contacts
+            .sort_by_key(|(pair, _)| (order(pair.a), order(pair.b), pair.is_sensor));
+    }
+
+    fn refresh_rebase_contacts(&mut self, adjusted: &[Entity]) {
+        // 1. Re-validate currently active contacts so separated exempt<->shifted pairs exit cleanly.
+        let active_snapshot: Vec<ContactPair<Vec2>> =
+            self.active_contacts.values().copied().collect();
+        let mut stale = Vec::new();
+        let mut updated_active = Vec::new();
+        for pair in active_snapshot {
+            let still_allowed = self.pair_groups_and_joints_allow(pair.a, pair.b);
+            let still_overlapping = still_allowed
+                .then(|| self.collide_entity_pair(pair.a, pair.b))
+                .flatten();
+            if let Some((point, normal, penetration, shape_pairs)) = still_overlapping {
+                updated_active.push((
+                    ContactPair {
+                        a: pair.a,
+                        b: pair.b,
+                        point,
+                        normal,
+                        penetration,
+                        is_sensor: pair.is_sensor,
+                    },
+                    shape_pairs,
+                ));
+            } else {
+                stale.push(pair);
+            }
+        }
+        for (pair, shape_pairs) in updated_active {
+            self.active_shape_pairs.insert(
+                (pair.a, pair.b, pair.is_sensor),
+                shape_pairs.into_iter().collect(),
+            );
+            self.pending_rebase_contacts
+                .extend(self.active_contacts.transition(pair, true));
+        }
+        stale.sort_unstable_by_key(|pair| {
+            (
+                self.body_order_key(pair.a),
+                self.body_order_key(pair.b),
+                pair.is_sensor,
+            )
+        });
+        for pair in stale {
+            self.active_shape_pairs
+                .remove(&(pair.a, pair.b, pair.is_sensor));
+            self.pending_rebase_contacts
+                .extend(self.active_contacts.transition(pair, false));
+        }
+
+        // 2. Discover newly formed overlaps involving adjusted/exempt bodies, sensors, or kinematics.
+        let mut probe_entities: EntityHashSet = adjusted.iter().copied().collect();
+        for (&entity, entry) in &self.bodies {
+            if entry.parked {
+                continue;
+            }
+            if entry.collider.as_ref().is_some_and(|c| c.sensor)
+                || matches!(
+                    entry.motion,
+                    RigidBodyMode::KinematicPosition | RigidBodyMode::KinematicVelocity
+                )
+            {
+                probe_entities.insert(entity);
+            }
+        }
+        type RebaseOverlapMap =
+            HashMap<(Entity, Entity, bool), (ContactPair<Vec2>, Vec<ShapePairKey2d>)>;
+        let mut discovered: RebaseOverlapMap = HashMap::new();
+        for entity in probe_entities {
+            let Some(entry) = self.bodies.get(&entity) else {
+                continue;
+            };
+            if entry.parked {
+                continue;
+            }
+            let Some(col) = entry.collider.as_ref() else {
+                continue;
+            };
+            let Some(bounds) = self.body_native_aabb(entry) else {
+                continue;
+            };
+            let qf = QueryFilter2d {
+                collision: to_bx_filter(col.groups),
+                exclude_body: Some(entry.body_id),
+                sensor_mode: SensorMode::Include,
+                ..QueryFilter2d::ALL
+            };
+            let mut candidates = Vec::new();
+            self.world.query_aabb(bounds, qf, &mut candidates);
+            let mut visited = EntityHashSet::default();
+            for sid in candidates {
+                let Some(&other) = self.shape_entities.get(&sid) else {
+                    continue;
+                };
+                if other == entity || !visited.insert(other) {
+                    continue;
+                }
+                let Some(other_entry) = self.bodies.get(&other) else {
+                    continue;
+                };
+                if other_entry.parked {
+                    continue;
+                }
+                // Static-static pairs do not emit contact or sensor events.
+                if entry.motion == RigidBodyMode::Static
+                    && other_entry.motion == RigidBodyMode::Static
+                {
+                    continue;
+                }
+                let (a, b) = if self.body_order_key(entity) <= self.body_order_key(other) {
+                    (entity, other)
+                } else {
+                    (other, entity)
+                };
+                let is_sensor = self.is_sensor_entity(a) || self.is_sensor_entity(b);
+                if discovered.contains_key(&(a, b, is_sensor))
+                    || !self.pair_groups_and_joints_allow(a, b)
+                {
+                    continue;
+                }
+                if let Some((point, normal, penetration, shape_pairs)) =
+                    self.collide_entity_pair(a, b)
+                {
+                    discovered.insert(
+                        (a, b, is_sensor),
+                        (
+                            ContactPair {
+                                a,
+                                b,
+                                point,
+                                normal,
+                                penetration,
+                                is_sensor,
+                            },
+                            shape_pairs,
+                        ),
+                    );
+                }
+            }
+        }
+        let mut ordered_new: Vec<_> = discovered.into_values().collect();
+        ordered_new.sort_unstable_by_key(|(pair, _)| {
+            (
+                self.body_order_key(pair.a),
+                self.body_order_key(pair.b),
+                pair.is_sensor,
+            )
+        });
+        for (pair, shape_pairs) in ordered_new {
+            self.active_shape_pairs.insert(
+                (pair.a, pair.b, pair.is_sensor),
+                shape_pairs.into_iter().collect(),
+            );
+            self.pending_rebase_contacts
+                .extend(self.active_contacts.transition(pair, true));
+        }
+        self.sort_pending_rebase_contacts();
     }
 
     // ---- Queries ----
@@ -7984,4 +8561,467 @@ fn parse_baryx_2d_binary_internals(bytes: &[u8]) -> Option<BaryxNativeInternals2
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod w107b_debt_tests {
+    use super::*;
+    use crate::{
+        CollisionEvent2d, Physics2dPlugin, PhysicsWorld2d, RigidBody2d, Sensor2d, SensorEvent2d,
+    };
+    use nara_app::App;
+    use nara_ecs::Disabled;
+    use nara_scene::spatial::{
+        FloatingOrigin3d, FloatingOriginSettings3d, OriginExempt, SpatialPlugin,
+    };
+
+    const STEP: Duration = Duration::from_nanos(16_666_667);
+
+    fn baryx_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((SpatialPlugin, Physics2dPlugin::baryx()))
+            .unwrap();
+        app
+    }
+
+    fn baryx_ref(world: &PhysicsWorld2d) -> &BaryxWorld2d {
+        match &world.inner {
+            crate::backend::WorldInner2d::Baryx(b) => b,
+            #[cfg(feature = "rapier")]
+            _ => panic!("expected Baryx 2D backend"),
+        }
+    }
+
+    fn baryx_mut(world: &mut PhysicsWorld2d) -> &mut BaryxWorld2d {
+        match &mut world.inner {
+            crate::backend::WorldInner2d::Baryx(b) => b,
+            #[cfg(feature = "rapier")]
+            _ => panic!("expected Baryx 2D backend"),
+        }
+    }
+
+    #[test]
+    fn baryx_2d_rebase_refreshes_contacts_preserves_sleep_and_resyncs_kinematic_target() {
+        let mut app = baryx_app();
+        {
+            let world = app.world_mut().unwrap();
+            world.insert_resource(Physics2dConfig::with_pixels_per_meter(32.0).unwrap());
+            world.insert_resource(FloatingOriginSettings3d {
+                enabled: true,
+                rebase_threshold: 500.0,
+                ..FloatingOriginSettings3d::default()
+            });
+            world
+                .resource_mut::<PhysicsWorld2d>()
+                .set_gravity(Vec2::ZERO)
+                .unwrap();
+        }
+
+        let world = app.world_mut().unwrap();
+        let anchor = world
+            .spawn((FloatingOrigin3d, Transform::from_xyz(0.0, 0.0, 0.0)))
+            .id();
+
+        // 1. Exempt sensor overlapping a shifted body at origin (will SEPARATE on rebase),
+        //    and a second shifted body at x=+1000 (will NEWLY OVERLAP exempt sensor on rebase).
+        let exempt_sensor = world
+            .spawn((
+                OriginExempt,
+                RigidBody2d::Static,
+                Collider2d::Box {
+                    half_extents: Vec2::splat(20.0),
+                },
+                Sensor2d,
+                Transform::from_xyz(0.0, 0.0, 0.0),
+            ))
+            .id();
+        let separating_visitor = world
+            .spawn((
+                RigidBody2d::KinematicPosition,
+                Collider2d::Box {
+                    half_extents: Vec2::splat(16.0),
+                },
+                Transform::from_xyz(0.0, 0.0, 0.0),
+            ))
+            .id();
+        let entering_visitor = world
+            .spawn((
+                RigidBody2d::KinematicPosition,
+                Collider2d::Box {
+                    half_extents: Vec2::splat(16.0),
+                },
+                Transform::from_xyz(1000.0, 0.0, 0.0),
+            ))
+            .id();
+
+        // 2. Sleeping dynamic body far from origin (ppm = 32.0 introduces non-trivial scaling).
+        let sleeper = world
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::Circle { radius: 8.0 },
+                Transform::from_xyz(333.3, 444.7, 0.0),
+            ))
+            .id();
+
+        // 3. Exempt KinematicPosition body with an active target.
+        let exempt_kin = world
+            .spawn((
+                OriginExempt,
+                RigidBody2d::KinematicPosition,
+                Collider2d::Box {
+                    half_extents: Vec2::splat(8.0),
+                },
+                Transform::from_xyz(200.0, 200.0, 0.0),
+            ))
+            .id();
+
+        app.step_fixed(STEP).unwrap();
+        {
+            let world = app.world_mut().unwrap();
+            let mut physics = world.resource_mut::<PhysicsWorld2d>();
+            let b = baryx_mut(&mut physics);
+            let sleeper_id = b.bodies[&sleeper].body_id;
+            b.world.set_body_sleeping(sleeper_id, true).unwrap();
+            assert!(!b.world.is_body_awake(sleeper_id).unwrap());
+            let committed = physics.committed_contacts();
+            assert!(
+                committed.iter().any(|p| p.is_sensor
+                    && ((p.a == exempt_sensor && p.b == separating_visitor)
+                        || (p.b == exempt_sensor && p.a == separating_visitor))),
+                "expected initial overlap with separating_visitor: {committed:?}"
+            );
+            assert!(
+                !committed
+                    .iter()
+                    .any(|p| (p.a == exempt_sensor && p.b == entering_visitor)
+                        || (p.b == exempt_sensor && p.a == entering_visitor))
+            );
+            world.resource_mut::<Messages<SensorEvent2d>>().clear();
+            world.resource_mut::<Messages<CollisionEvent2d>>().clear();
+        }
+
+        // Move exempt_kin so it has an active kinematic target, and move anchor to trigger +1000 X rebase.
+        {
+            let world = app.world_mut().unwrap();
+            world
+                .get_mut::<Transform>(exempt_kin)
+                .unwrap()
+                .translation
+                .x = 210.0;
+            world.get_mut::<Transform>(anchor).unwrap().translation.x = 1000.0;
+        }
+        app.step_fixed(STEP).unwrap();
+
+        let world = app.world();
+        let physics = world.resource::<PhysicsWorld2d>();
+        let b = baryx_ref(physics);
+        // Sleeping dynamic body must remain asleep across rebase even with ppm != 1.0.
+        let sleeper_id = b.bodies[&sleeper].body_id;
+        assert!(
+            !b.world.is_body_awake(sleeper_id).unwrap(),
+            "sleeping dynamic body must not wake on WorldOriginRebase"
+        );
+        // Committed contacts must reflect the separated pair exiting and the newly overlapping pair entering!
+        let committed = physics.committed_contacts();
+        assert!(
+            !committed
+                .iter()
+                .any(|p| (p.a == exempt_sensor && p.b == separating_visitor)
+                    || (p.b == exempt_sensor && p.a == separating_visitor)),
+            "separated exempt/shifted sensor contact should have exited: {committed:?}"
+        );
+        assert!(
+            committed.iter().any(|p| p.is_sensor
+                && ((p.a == exempt_sensor && p.b == entering_visitor)
+                    || (p.b == exempt_sensor && p.a == entering_visitor))),
+            "newly overlapping exempt/shifted sensor contact should have entered: {committed:?}"
+        );
+        // Exempt kinematic body must reach its target (210, 200) cleanly without jumping.
+        let kin_pose = physics.body_pose(exempt_kin).unwrap();
+        assert!(
+            (kin_pose.translation - Vec2::new(210.0, 200.0)).length() < 1e-2,
+            "exempt kinematic body should keep moving to target: {:?}",
+            kin_pose.translation
+        );
+        // Next step publishes the queued rebase transitions cleanly.
+        app.step_fixed(STEP).unwrap();
+        let events: Vec<_> = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<Messages<SensorEvent2d>>()
+            .drain()
+            .collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SensorEvent2d::Exited { a, b }
+                if (*a == exempt_sensor && *b == separating_visitor)
+                    || (*b == exempt_sensor && *a == separating_visitor)
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SensorEvent2d::Entered { a, b }
+                if (*a == exempt_sensor && *b == entering_visitor)
+                    || (*b == exempt_sensor && *a == entering_visitor)
+        )));
+    }
+
+    #[test]
+    fn baryx_2d_corrupted_checkpoint_fails_cleanly_leaving_world_intact() {
+        let mut app = baryx_app();
+        let ball = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::Circle { radius: 0.5 },
+                Transform::from_xyz(1.0, 2.0, 0.0),
+                Velocity2d {
+                    linear: Vec2::new(2.0, -1.0),
+                    angular: 0.5,
+                },
+            ))
+            .id();
+        for _ in 0..4 {
+            app.step_fixed(STEP).unwrap();
+        }
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+        let before_pose = physics.body_pose(ball).unwrap();
+        let before_digest = baryx_ref(&physics).state_digest().unwrap();
+        let mut cp = baryx_ref(&physics).try_capture_checkpoint().unwrap();
+        BaryxWorld2d::corrupt_checkpoint_for_test(&mut cp);
+        assert_eq!(
+            baryx_mut(&mut physics).try_restore_checkpoint(&cp),
+            Err(PhysicsError2d::CheckpointFailed)
+        );
+        assert_eq!(baryx_ref(&physics).state_digest(), Ok(before_digest));
+        assert_eq!(physics.body_pose(ball), Some(before_pose));
+    }
+
+    #[test]
+    #[should_panic(expected = "restore_checkpoint")]
+    fn baryx_2d_restore_checkpoint_panics_on_corrupted_checkpoint() {
+        let mut app = baryx_app();
+        app.world_mut().unwrap().spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::Circle { radius: 0.5 },
+            Transform::IDENTITY,
+        ));
+        app.step_fixed(STEP).unwrap();
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+        let mut cp = baryx_ref(&physics).try_capture_checkpoint().unwrap();
+        BaryxWorld2d::corrupt_checkpoint_for_test(&mut cp);
+        // Verify PhysicsWorld2d::restore_checkpoint panics instead of swallowing CheckpointFailed.
+        let wrapped = crate::PhysicsCheckpoint2d::from_baryx_for_test(cp);
+        physics.restore_checkpoint(&wrapped);
+    }
+
+    #[test]
+    fn baryx_2d_encode_solver_state_is_deterministic_for_same_target_pushes_and_rebase_contacts() {
+        let mut world = World::new();
+        let e1 = world.spawn_empty().id();
+        let e2 = world.spawn_empty().id();
+        let untracked = world.spawn_empty().id();
+        let tracked = [e1, e2];
+
+        let push_a = BaryxPendingPush {
+            target_entity: e1,
+            local_point: Vec2::new(1.0, 2.0),
+            direction: Vec2::X,
+            velocity: Vec2::new(3.0, 0.0),
+            push: CharacterPush::default(),
+        };
+        let push_b = BaryxPendingPush {
+            target_entity: e1,
+            local_point: Vec2::new(-1.0, 0.5),
+            direction: Vec2::Y,
+            velocity: Vec2::new(0.0, 4.0),
+            push: CharacterPush::default(),
+        };
+        let push_untracked = BaryxPendingPush {
+            target_entity: untracked,
+            local_point: Vec2::ZERO,
+            direction: Vec2::X,
+            velocity: Vec2::ONE,
+            push: CharacterPush::default(),
+        };
+        let pair_1 = ContactPair {
+            a: e1,
+            b: e2,
+            point: Vec2::ZERO,
+            normal: Vec2::Y,
+            penetration: 0.1,
+            is_sensor: false,
+        };
+        let pair_2 = ContactPair {
+            a: e1,
+            b: e2,
+            point: Vec2::ONE,
+            normal: Vec2::X,
+            penetration: 0.2,
+            is_sensor: true,
+        };
+        let pair_untracked = ContactPair {
+            a: e1,
+            b: untracked,
+            point: Vec2::ZERO,
+            normal: Vec2::Y,
+            penetration: 0.3,
+            is_sensor: false,
+        };
+
+        let encode = |pushes: Vec<BaryxPendingPush>, contacts: Vec<(ContactPair<Vec2>, bool)>| {
+            let mut b = BaryxWorld2d::new();
+            b.pending_pushes = pushes;
+            b.pending_rebase_contacts = contacts;
+            let order = |e: Entity| tracked.iter().position(|&t| t == e).map(|i| i as u64);
+            let mut out = FixedBytes::new(&order);
+            b.encode_solver_state(&tracked, &mut out);
+            out.try_finish().unwrap()
+        };
+
+        let bytes_ab = encode(
+            vec![push_a.clone(), push_b.clone(), push_untracked],
+            vec![(pair_1, true), (pair_2, false), (pair_untracked, true)],
+        );
+        let bytes_ba = encode(vec![push_b, push_a], vec![(pair_2, false), (pair_1, true)]);
+        assert_eq!(bytes_ab, bytes_ba);
+    }
+
+    #[test]
+    fn baryx_2d_park_and_retire_clean_one_way_passages_and_match_rapier_sleep_velocity() {
+        let mut app = baryx_app();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<PhysicsWorld2d>()
+            .set_gravity(Vec2::ZERO)
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let mover = world
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::Circle { radius: 0.5 },
+                Transform::from_xyz(0.0, 0.0, 0.0),
+                PhysicsDisablePolicy2d::Sleep,
+            ))
+            .id();
+        let platform = world
+            .spawn((
+                RigidBody2d::Static,
+                Collider2d::Box {
+                    half_extents: Vec2::new(5.0, 0.5),
+                },
+                OneWayCollider2d::default(),
+                Transform::from_xyz(0.0, -2.0, 0.0),
+            ))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        // Seed velocity and one-way passage caches before parking.
+        {
+            let world = app.world_mut().unwrap();
+            let mut physics = world.resource_mut::<PhysicsWorld2d>();
+            let b = baryx_mut(&mut physics);
+            let body_id = b.bodies[&mover].body_id;
+            b.world
+                .set_body_velocity(body_id, BxVec2::new(4.0, 0.0), 0.25)
+                .unwrap();
+            b.solver_passages.insert((mover, platform));
+            b.one_way_passages.entry(mover).or_default().insert(
+                platform,
+                BaryxCharPassage {
+                    explicit: true,
+                    natural: BTreeSet::new(),
+                },
+            );
+        }
+        // Disable (park) mover -> clears passage caches and sleeps at zero velocity (matching Rapier).
+        app.world_mut().unwrap().entity_mut(mover).insert(Disabled);
+        app.step_fixed(STEP).unwrap();
+        {
+            let b = baryx_ref(app.world().resource::<PhysicsWorld2d>());
+            assert!(!b.one_way_passages.contains_key(&mover));
+            assert!(!b.solver_passages.contains(&(mover, platform)));
+            let (lin, ang) = b.world.body_velocity(b.bodies[&mover].body_id).unwrap();
+            assert_eq!(lin, BxVec2::ZERO);
+            assert_eq!(ang, 0.0);
+        }
+        // Re-enable mover, then retire passage owner -> removes (mover, platform) from solver_passages too.
+        app.world_mut()
+            .unwrap()
+            .entity_mut(mover)
+            .remove::<Disabled>();
+        app.step_fixed(STEP).unwrap();
+        {
+            let world = app.world_mut().unwrap();
+            let mut physics = world.resource_mut::<PhysicsWorld2d>();
+            let b = baryx_mut(&mut physics);
+            b.solver_passages.insert((mover, platform));
+        }
+        app.world_mut().unwrap().despawn(mover);
+        app.step_fixed(STEP).unwrap();
+        assert!(
+            !baryx_ref(app.world().resource::<PhysicsWorld2d>())
+                .solver_passages
+                .contains(&(mover, platform))
+        );
+    }
+
+    #[test]
+    fn baryx_2d_motorized_joint_updates_in_place_without_recreation_including_contact_toggle() {
+        let mut app = baryx_app();
+        let world = app.world_mut().unwrap();
+        let anchor = world
+            .spawn((
+                RigidBody2d::Static,
+                Collider2d::Circle { radius: 0.2 },
+                Transform::IDENTITY,
+            ))
+            .id();
+        let arm = world
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::Box {
+                    half_extents: Vec2::new(1.0, 0.1),
+                },
+                Transform::from_xyz(1.0, 0.0, 0.0),
+            ))
+            .id();
+        let joint = world
+            .spawn((
+                Joint2d {
+                    first: anchor,
+                    second: arm,
+                    first_frame: PhysicsPose2d::IDENTITY,
+                    second_frame: PhysicsPose2d::new(Vec2::new(-1.0, 0.0), 0.0),
+                    kind: JointKind2d::Revolute { limits: None },
+                    contacts_enabled: false,
+                },
+                JointMotor2d {
+                    target_pos: 1.0,
+                    target_vel: 0.0,
+                    stiffness: 20.0,
+                    damping: 2.0,
+                    max_force: 100.0,
+                },
+            ))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        let initial_jid =
+            baryx_ref(app.world().resource::<PhysicsWorld2d>()).joints[&joint].joint_id;
+        app.step_fixed(STEP).unwrap();
+        assert_eq!(
+            baryx_ref(app.world().resource::<PhysicsWorld2d>()).joints[&joint].joint_id,
+            initial_jid,
+            "motorized joint must update drive in place instead of recreating every tick"
+        );
+        // Toggling contacts_enabled on a motorized joint must ALSO update in place and keep drive synced.
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Joint2d>(joint)
+            .unwrap()
+            .contacts_enabled = true;
+        app.step_fixed(STEP).unwrap();
+        let b = baryx_ref(app.world().resource::<PhysicsWorld2d>());
+        assert_eq!(b.joints[&joint].joint_id, initial_jid);
+        assert!(b.world.joint_desc(initial_jid).unwrap().collide_connected);
+    }
 }

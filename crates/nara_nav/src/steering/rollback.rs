@@ -55,15 +55,10 @@ impl NavAgent3d {
         digest.push_u64(self.area_mask.0);
         digest.push_u8(self.avoidance_priority);
         write_mode(digest, self.motion_mode);
-        for value in [
-            self.enabled,
-            self.auto_repath,
-            self.partial,
-            self.unreachable,
-            self.invalidated,
-        ] {
+        for value in [self.enabled, self.auto_repath] {
             digest.push_bool(value);
         }
+        digest.push_u8(self.outcome.digest_tag());
         digest.push_u64(self.next as u64);
         optional(digest, self.current_face, |digest, id| {
             digest.push_u32(id);

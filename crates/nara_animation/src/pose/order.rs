@@ -19,6 +19,17 @@ pub(super) enum Operation {
 }
 
 impl Operation {
+    const fn kind_rank(&self) -> u8 {
+        match self {
+            Self::Socket(_) => 0,
+            Self::LookAt(_) => 1,
+            Self::TwoBone(_) => 2,
+            Self::Fabrik(_) => 3,
+            Self::NodeConstraint(_) => 4,
+            Self::MotionWarp(_) => 5,
+        }
+    }
+
     fn writes(&self, owner: Entity) -> Vec<Entity> {
         match self {
             Self::LookAt(_) | Self::Socket(_) => vec![owner],
@@ -231,7 +242,13 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
 
     // Resolve write ownership before data dependencies. A shallower chain keeps its joints even
     // if a target dependency moves it later in the execution order.
-    candidates.sort_by_key(|candidate| (candidate.depth, candidate.entity));
+    candidates.sort_unstable_by_key(|candidate| {
+        (
+            candidate.depth,
+            candidate.entity,
+            candidate.operation.kind_rank(),
+        )
+    });
     let mut producers = BTreeMap::new();
     let mut accepted = Vec::with_capacity(candidates.len());
     for candidate in candidates {

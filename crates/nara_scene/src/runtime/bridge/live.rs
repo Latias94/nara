@@ -1091,6 +1091,8 @@ fn write_batch(
                         mutated |= changed;
                         if let Some((key, pre)) = field {
                             entry.committed(world, key, pre);
+                        } else {
+                            entry.incomplete = true;
                         }
                     }
                     Err(error) => {
@@ -1110,6 +1112,9 @@ fn write_batch(
                 .iter()
                 .filter_map(|write| FieldVersionKey::before_write(world, &write.operation))
                 .collect();
+            if before.len() != count {
+                entry.incomplete = true;
+            }
             match check(world)
                 .map_err(|error| FailedWrite { index: 0, error })
                 .and_then(|()| atomic::commit(world, payload.operations))

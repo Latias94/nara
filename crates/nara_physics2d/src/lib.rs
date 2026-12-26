@@ -711,6 +711,8 @@ pub enum PhysicsError2d {
         world: PhysicsBackend,
         checkpoint: PhysicsBackend,
     },
+    #[error("failed to capture or verify physics checkpoint")]
+    CheckpointFailed,
     #[error("dominance group {0} is not supported by the active 2D physics backend")]
     UnsupportedDominance(i8),
     #[error("restitution above 1.0 is not supported by the active 2D physics backend")]

@@ -263,7 +263,10 @@ impl EventHandler for Collector {
         } else {
             ContactGeometry::default()
         };
-        self.collisions.lock().unwrap().push((event, geometry));
+        self.collisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((event, geometry));
     }
 
     fn handle_contact_force_event(
@@ -277,7 +280,10 @@ impl EventHandler for Collector {
         let force =
             RapierContactForceEvent::from_contact_pair(dt, contact_pair, total_force_magnitude);
         let impact = SolvedImpact::read(colliders, contact_pair);
-        self.forces.lock().unwrap().push((force, impact));
+        self.forces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((force, impact));
     }
 
     fn handle_soft_body_tear_event(&self, _: &SoftBodySet, _: &SoftBodyTearEvent) {}
@@ -296,7 +302,13 @@ impl RapierEvents {
     }
 
     fn collect_contacts(&mut self, physics: &mut RapierWorld3d) {
-        for (event, geometry) in self.collector.collisions.get_mut().unwrap().drain(..) {
+        for (event, geometry) in self
+            .collector
+            .collisions
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+        {
             let is_sensor = event.sensor();
             let Some(pair) =
                 physics.contact_pair(event.collider1(), event.collider2(), is_sensor, geometry)
@@ -329,7 +341,7 @@ impl RapierEvents {
             self.collector
                 .forces
                 .get_mut()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .drain(..)
                 .enumerate()
                 .filter_map(|(index, (force, mut impact))| {

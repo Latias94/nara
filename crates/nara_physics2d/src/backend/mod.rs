@@ -69,15 +69,6 @@ impl WorldInner2d {
             Self::Baryx(_) => crate::BARYX_PHYSICS_PROVENANCE,
         }
     }
-
-    pub(crate) fn checkpoint_copy(&self) -> Self {
-        match self {
-            #[cfg(feature = "rapier")]
-            Self::Rapier(world) => Self::Rapier(world.checkpoint_copy()),
-            #[cfg(feature = "baryx")]
-            Self::Baryx(world) => Self::Baryx(world.checkpoint_copy()),
-        }
-    }
 }
 
 /// Backend-encapsulated validated 2D shape.

@@ -4,6 +4,45 @@ use nara_ecs::{Entity, Res, ResMut};
 
 use crate::NavAreaMask;
 
+/// Algebraic outcome state for an agent's active route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PathOutcome {
+    #[default]
+    Complete,
+    Partial,
+    Invalidated,
+    Unreachable,
+}
+
+impl PathOutcome {
+    #[inline]
+    pub(crate) const fn is_partial(self) -> bool {
+        matches!(self, Self::Partial)
+    }
+
+    #[inline]
+    pub(crate) const fn is_invalidated(self) -> bool {
+        matches!(self, Self::Invalidated)
+    }
+
+    #[cfg(feature = "3d")]
+    #[inline]
+    pub(crate) const fn is_unreachable(self) -> bool {
+        matches!(self, Self::Unreachable)
+    }
+
+    #[cfg(feature = "rollback")]
+    #[inline]
+    pub(crate) const fn digest_tag(self) -> u8 {
+        match self {
+            Self::Complete => 0,
+            Self::Partial => 1,
+            Self::Invalidated => 2,
+            Self::Unreachable => 3,
+        }
+    }
+}
+
 /// Maximum path searches per fixed tick, independently for each navigation dimension.
 /// Changes take effect on the next tick. Zero still admits one search to ensure progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, nara_ecs::Resource)]

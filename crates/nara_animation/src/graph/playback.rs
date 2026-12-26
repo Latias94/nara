@@ -407,6 +407,12 @@ pub(crate) struct TickScratch {
     last_play_id: u64,
     samples: Vec<(usize, KeyframeValue)>,
     deferred_restores: Vec<usize>,
+    #[cfg(feature = "skeletal-3d")]
+    skeletal_mask_entity: Option<Entity>,
+    #[cfg(feature = "skeletal-3d")]
+    skeletal_mask_lookup: nara_ecs::bevy_ecs::entity::EntityHashMap<usize>,
+    #[cfg(feature = "skeletal-3d")]
+    skeletal_mask_weights: Vec<f32>,
 }
 
 struct QueuedEvent<T> {

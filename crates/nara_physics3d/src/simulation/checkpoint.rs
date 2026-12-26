@@ -32,6 +32,11 @@ impl PhysicsCheckpoint3d {
             CheckpointInner3d::Baryx(_) => PhysicsBackend::Baryx,
         }
     }
+
+    #[cfg(all(test, feature = "baryx"))]
+    pub(crate) fn from_baryx_for_test(cp: crate::backend::baryx::BaryxCheckpoint3d) -> Self {
+        Self(CheckpointInner3d::Baryx(Box::new(cp)))
+    }
 }
 
 impl PhysicsWorld3d {
@@ -90,11 +95,17 @@ impl PhysicsWorld3d {
     }
 
     /// Restores `checkpoint`, replacing the active backend atomically when both backends are
-    /// compiled and the checkpoint belongs to the other backend (matching 2D rollback behavior).
-    /// Prefer [`Self::try_restore_checkpoint`] to reject cross-backend restores with a typed error.
+    /// compiled and the checkpoint belongs to the other backend.
+    ///
+    /// # Panics
+    ///
+    /// Panics if checkpoint verification or restoration fails. Prefer
+    /// [`Self::try_restore_checkpoint`] to handle backend mismatches or corrupt checkpoints
+    /// fallibly.
     pub fn restore_checkpoint(&mut self, checkpoint: &PhysicsCheckpoint3d) {
         if self.backend() == checkpoint.backend() {
-            let _ = self.try_restore_checkpoint(checkpoint);
+            self.try_restore_checkpoint(checkpoint)
+                .expect("PhysicsWorld3d::restore_checkpoint failed to restore checkpoint");
         } else {
             #[cfg(all(feature = "rapier", feature = "baryx"))]
             match &checkpoint.0 {
@@ -105,9 +116,10 @@ impl PhysicsWorld3d {
                 }
                 CheckpointInner3d::Baryx(saved) => {
                     let mut staged = crate::backend::baryx::BaryxWorld3d::default();
-                    if staged.try_restore_checkpoint(saved).is_ok() {
-                        self.inner = WorldInner3d::Baryx(staged);
-                    }
+                    staged.try_restore_checkpoint(saved).expect(
+                        "PhysicsWorld3d::restore_checkpoint failed to restore Baryx checkpoint",
+                    );
+                    self.inner = WorldInner3d::Baryx(staged);
                 }
             }
         }

@@ -129,28 +129,58 @@ fn pose(out: &mut FixedBytes<'_>, value: PhysicsPose2d) {
     out.f32(value.rotation);
 }
 
+enum CheckpointInner2d {
+    #[cfg(feature = "rapier")]
+    Rapier(Box<crate::backend::rapier::RapierWorld2d>),
+    #[cfg(feature = "baryx")]
+    Baryx(Box<crate::backend::baryx::BaryxCheckpoint2d>),
+}
+
 /// In-memory solver and synchronization state captured at a completed fixed tick.
 /// Entity handles belong to the originating world. Restore the matching ECS components
 /// (including character motor inputs and outputs) before stepping simulation again.
-pub struct PhysicsCheckpoint2d(Box<PhysicsWorld2d>);
+pub struct PhysicsCheckpoint2d(CheckpointInner2d);
 
 impl PhysicsCheckpoint2d {
     /// Returns which solver backend produced this checkpoint.
     #[must_use]
     pub fn backend(&self) -> PhysicsBackend {
-        self.0.backend()
+        match &self.0 {
+            #[cfg(feature = "rapier")]
+            CheckpointInner2d::Rapier(_) => PhysicsBackend::Rapier,
+            #[cfg(feature = "baryx")]
+            CheckpointInner2d::Baryx(_) => PhysicsBackend::Baryx,
+        }
+    }
+
+    #[cfg(all(test, feature = "baryx"))]
+    pub(crate) fn from_baryx_for_test(cp: crate::backend::baryx::BaryxCheckpoint2d) -> Self {
+        Self(CheckpointInner2d::Baryx(Box::new(cp)))
     }
 }
 
 impl PhysicsWorld2d {
-    pub fn capture_checkpoint(&self) -> PhysicsCheckpoint2d {
-        PhysicsCheckpoint2d(Box::new(PhysicsWorld2d {
-            inner: self.inner.checkpoint_copy(),
+    /// Fallibly captures an in-memory solver checkpoint.
+    pub fn try_capture_checkpoint(&self) -> Result<PhysicsCheckpoint2d, PhysicsError2d> {
+        Ok(PhysicsCheckpoint2d(match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(world) => {
+                CheckpointInner2d::Rapier(Box::new(world.checkpoint_copy()))
+            }
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(world) => {
+                CheckpointInner2d::Baryx(Box::new(world.try_capture_checkpoint()?))
+            }
         }))
     }
 
+    pub fn capture_checkpoint(&self) -> PhysicsCheckpoint2d {
+        self.try_capture_checkpoint()
+            .expect("failed to capture committed PhysicsCheckpoint2d")
+    }
+
     /// Restores solver state from `checkpoint`, returning [`PhysicsError2d::BackendMismatch`]
-    /// without mutating this world when the checkpoint was captured from a different backend.
+    /// or [`PhysicsError2d::CheckpointFailed`] without mutating this world on failure.
     pub fn try_restore_checkpoint(
         &mut self,
         checkpoint: &PhysicsCheckpoint2d,
@@ -163,19 +193,33 @@ impl PhysicsWorld2d {
                 checkpoint: saved,
             });
         }
-        self.inner = checkpoint.0.inner.checkpoint_copy();
-        Ok(())
+        match (&mut self.inner, &checkpoint.0) {
+            #[cfg(feature = "rapier")]
+            (WorldInner2d::Rapier(world), CheckpointInner2d::Rapier(saved)) => {
+                *world = saved.checkpoint_copy();
+                Ok(())
+            }
+            #[cfg(feature = "baryx")]
+            (WorldInner2d::Baryx(world), CheckpointInner2d::Baryx(saved)) => {
+                world.try_restore_checkpoint(saved)
+            }
+            #[cfg(all(feature = "rapier", feature = "baryx"))]
+            _ => Err(PhysicsError2d::BackendMismatch {
+                world,
+                checkpoint: saved,
+            }),
+        }
     }
 
     /// Restores solver state from a checkpoint captured from the same [`PhysicsBackend`].
     ///
     /// # Panics
     ///
-    /// Panics if `checkpoint.backend() != self.backend()`. Use [`Self::try_restore_checkpoint`]
-    /// to handle cross-backend mismatches fallibly.
+    /// Panics if `checkpoint.backend() != self.backend()` or checkpoint verification fails.
+    /// Use [`Self::try_restore_checkpoint`] to handle errors fallibly.
     pub fn restore_checkpoint(&mut self, checkpoint: &PhysicsCheckpoint2d) {
         self.try_restore_checkpoint(checkpoint)
-            .expect("PhysicsWorld2d::restore_checkpoint requires a matching PhysicsBackend");
+            .expect("PhysicsWorld2d::restore_checkpoint failed to restore checkpoint");
     }
 
     /// Committed body state ordered by durable identity whenever one is present.

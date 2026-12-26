@@ -135,6 +135,10 @@ impl<'a, 's> Evaluation<'a, 's> {
         skip_pose_eval: bool,
         scratch: &'s mut TickScratch,
     ) -> Self {
+        #[cfg(feature = "skeletal-3d")]
+        {
+            scratch.skeletal_mask_entity = None;
+        }
         Self {
             world,
             assets: world.resource::<Assets<PropertyAnimationClip>>(),
@@ -551,26 +555,25 @@ impl<'a, 's> Evaluation<'a, 's> {
                     .root
                     .filter(RootMotionContext::keeps_owner_plane)
                     .map(|_| self.entity);
-                let fields = self
-                    .bindings
-                    .with_pending(&self.scratch.pending_bindings)
-                    .with_world(self.world, planar_owner);
                 #[cfg(feature = "skeletal-3d")]
-                let skeletal_mask_buf = match (mask.as_ref(), overlay.skeletal.as_ref()) {
+                let skeletal_mask_scalar = match (mask.as_ref(), overlay.skeletal.as_ref()) {
                     (Some(mask), Some(upper)) => {
                         Some(self.resolve_skeletal_mask(mask, upper.locals.len())?)
                     }
                     _ => None,
                 };
+                let fields = self
+                    .bindings
+                    .with_pending(&self.scratch.pending_bindings)
+                    .with_world(self.world, planar_owner);
                 base.layer_with_skeletal_mask(
                     &mut overlay,
                     *mode,
                     weight,
                     mask.as_ref(),
                     #[cfg(feature = "skeletal-3d")]
-                    skeletal_mask_buf
-                        .as_ref()
-                        .map(|(joints, scalar)| (joints.as_slice(), *scalar)),
+                    skeletal_mask_scalar
+                        .map(|scalar| (self.scratch.skeletal_mask_weights.as_slice(), scalar)),
                     fields,
                 )?;
                 self.scratch.poses.fold_axes(&mut base, fields)?;
@@ -1034,56 +1037,64 @@ impl<'a, 's> Evaluation<'a, 's> {
 
     #[cfg(feature = "skeletal-3d")]
     fn resolve_skeletal_mask(
-        &self,
+        &mut self,
         mask: &BoneMask,
         joint_count: usize,
-    ) -> Result<(Vec<f32>, f32), EvalError> {
-        let mut weights = vec![0.0_f32; joint_count];
+    ) -> Result<f32, EvalError> {
+        self.scratch.skeletal_mask_weights.clear();
+        self.scratch.skeletal_mask_weights.resize(joint_count, 0.0);
         let scalar_weight = mask.weight(None).clamp(0.0, 1.0);
         if mask.joints.is_empty() {
-            return Ok((weights, scalar_weight));
+            return Ok(scalar_weight);
         }
-        let buf = self.world.get::<crate::SkinPoseBuffer3d>(self.entity);
-        let skin = self.world.get::<crate::MeshSkin3d>(self.entity);
-        let scene_entities = buf.and_then(crate::SkinPoseBuffer3d::scene_entities);
-        if skin.is_none() && scene_entities.is_none() {
-            return Err(AnimationGraphError::SkeletalSample(
-                "skeletal layer BoneMask requires MeshSkin3d or SkinPoseBuffer3d scene bindings on the player entity".into(),
-            )
-            .into());
+        if self.scratch.skeletal_mask_entity != Some(self.entity) {
+            let buf = self.world.get::<crate::SkinPoseBuffer3d>(self.entity);
+            let skin = self.world.get::<crate::MeshSkin3d>(self.entity);
+            let scene_entities = buf.and_then(crate::SkinPoseBuffer3d::scene_entities);
+            if skin.is_none() && scene_entities.is_none() {
+                return Err(AnimationGraphError::SkeletalSample(
+                    "skeletal layer BoneMask requires MeshSkin3d or SkinPoseBuffer3d scene bindings on the player entity".into(),
+                )
+                .into());
+            }
+            let layout = buf
+                .map(crate::SkinPoseBuffer3d::layout)
+                .or_else(|| skin.and_then(crate::MeshSkin3d::compiled_layout));
+            let joints = skin.map_or(&[][..], crate::MeshSkin3d::joints);
+            self.scratch.skeletal_mask_lookup.clear();
+            if let Some(entities) = scene_entities {
+                for (dfs_idx, slot) in entities.iter().enumerate() {
+                    if let Some(entity) = *slot {
+                        self.scratch
+                            .skeletal_mask_lookup
+                            .entry(entity)
+                            .or_insert(dfs_idx);
+                    }
+                }
+            }
+            for (palette_idx, &entity) in joints.iter().enumerate() {
+                let dfs_idx = layout
+                    .and_then(|l| l.palette_bones().get(palette_idx).map(|b| b.index()))
+                    .unwrap_or(palette_idx);
+                self.scratch
+                    .skeletal_mask_lookup
+                    .entry(entity)
+                    .or_insert(dfs_idx);
+            }
+            self.scratch.skeletal_mask_entity = Some(self.entity);
         }
-        let layout = buf
-            .map(crate::SkinPoseBuffer3d::layout)
-            .or_else(|| skin.and_then(crate::MeshSkin3d::compiled_layout));
-        let joints = skin.map_or(&[][..], crate::MeshSkin3d::joints);
         for (&authored_uuid, &raw_weight) in &mask.joints {
             let Ok((_, target_entity)) = scene_target(self.world, self.entity, authored_uuid)
             else {
                 continue;
             };
-            let dfs_idx = scene_entities
-                .and_then(|entities| {
-                    entities
-                        .iter()
-                        .position(|&slot| slot == Some(target_entity))
-                })
-                .or_else(|| {
-                    joints
-                        .iter()
-                        .position(|&e| e == target_entity)
-                        .map(|palette_idx| {
-                            layout
-                                .and_then(|l| l.palette_bones().get(palette_idx).map(|b| b.index()))
-                                .unwrap_or(palette_idx)
-                        })
-                });
-            if let Some(dfs_idx) = dfs_idx
-                && let Some(slot_w) = weights.get_mut(dfs_idx)
+            if let Some(&dfs_idx) = self.scratch.skeletal_mask_lookup.get(&target_entity)
+                && let Some(slot_w) = self.scratch.skeletal_mask_weights.get_mut(dfs_idx)
             {
                 *slot_w = slot_w.max(raw_weight.clamp(0.0, 1.0));
             }
         }
-        Ok((weights, scalar_weight))
+        Ok(scalar_weight)
     }
 
     #[cfg(feature = "skeletal-3d")]

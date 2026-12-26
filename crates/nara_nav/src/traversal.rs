@@ -700,7 +700,7 @@ macro_rules! traversal {
             /// Active request, including an uncommitted boarding opportunity at zero progress.
             #[must_use]
             pub fn traversal_request(&self) -> Option<$crate::NavTraversalRequest<$vec>> {
-                if self.invalidated {
+                if self.outcome.is_invalidated() {
                     return None;
                 }
                 let (link, kind) = if let Some(span) = &self.resumed {
@@ -789,7 +789,9 @@ macro_rules! traversal {
                 }
                 let shifted = self.target.is_none() && self.path.is_some();
                 self.reset_route();
-                self.invalidated = shifted;
+                if shifted {
+                    self.outcome = $crate::repath::PathOutcome::Invalidated;
+                }
                 false
             }
 
@@ -910,7 +912,7 @@ macro_rules! traversal {
             /// at takeoff has not yet entered the link.
             #[must_use]
             pub fn active_off_mesh_link(&self) -> Option<$active> {
-                if self.invalidated {
+                if self.outcome.is_invalidated() {
                     return None;
                 }
                 let progress = self.committed_progress?;
@@ -1150,7 +1152,7 @@ macro_rules! traversal {
                     return match Self::bind_crossing(span, query, &filter) {
                         Ok(allowed) => allowed,
                         Err(_) => {
-                            self.invalidated = true;
+                            self.outcome = $crate::repath::PathOutcome::Invalidated;
                             false
                         }
                     };
@@ -1175,7 +1177,7 @@ macro_rules! traversal {
                 {
                     if !span.bound && Self::bind_crossing(span, query, query.filter()).is_err() {
                         self.stop();
-                        self.invalidated = true;
+                        self.outcome = $crate::repath::PathOutcome::Invalidated;
                         return current;
                     }
                     span.pending_pose = false;

@@ -113,9 +113,7 @@ pub struct NavAgent3d {
     plan: Option<PlanStamp>,
     corridor: CorridorCursor,
     external_step: Option<(Vec3, CorridorCursor)>,
-    partial: bool,
-    unreachable: bool,
-    invalidated: bool,
+    outcome: crate::repath::PathOutcome,
     // Last safe anchor when a crossing is interrupted outside the mesh's snap range.
     retreat: Option<Retreat<DVec3>>,
     velocity: Vec3,
@@ -307,9 +305,7 @@ impl Default for NavAgent3d {
             plan: None,
             corridor: CorridorCursor::default(),
             external_step: None,
-            partial: false,
-            unreachable: false,
-            invalidated: false,
+            outcome: crate::repath::PathOutcome::Complete,
             retreat: None,
             velocity: Vec3::ZERO,
             desired_velocity: Vec3::ZERO,
@@ -418,11 +414,12 @@ impl NavAgent3d {
 
     #[must_use]
     pub fn is_partial(&self) -> bool {
-        self.partial
+        self.outcome.is_partial()
     }
 
     #[must_use]
     pub fn path_status(&self) -> NavPathStatus {
+        use crate::repath::PathOutcome;
         use NavPathStatus::*;
         if self.target.is_some() && self.path.is_none() && self.resumed.is_none() {
             match &self.plan {
@@ -437,25 +434,27 @@ impl NavAgent3d {
                 _ => {}
             }
         }
-        if self.invalidated {
-            Invalidated
-        } else if self.partial {
-            Partial
-        } else if self.has_path() {
-            Following
-        } else if self.path.is_some() {
-            Arrived
-        } else if self.target.is_some() {
-            Unreachable
-        } else {
-            Idle
+        match self.outcome {
+            PathOutcome::Invalidated => Invalidated,
+            PathOutcome::Partial => Partial,
+            PathOutcome::Complete | PathOutcome::Unreachable => {
+                if self.has_path() {
+                    Following
+                } else if self.path.is_some() {
+                    Arrived
+                } else if self.target.is_some() {
+                    Unreachable
+                } else {
+                    Idle
+                }
+            }
         }
     }
 
     /// Whether the last tiled plan found the target unreachable on the published mesh.
     #[must_use]
     pub fn is_unreachable(&self) -> bool {
-        self.unreachable
+        self.outcome.is_unreachable()
     }
 
     #[must_use]
@@ -489,9 +488,7 @@ impl NavAgent3d {
         self.committed_progress = None;
         self.resumed = None;
         self.next = 0;
-        self.partial = false;
-        self.unreachable = false;
-        self.invalidated = false;
+        self.outcome = crate::repath::PathOutcome::Complete;
     }
 
     fn precise_position(&self, position: Vec3) -> DVec3 {

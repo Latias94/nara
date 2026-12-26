@@ -626,6 +626,10 @@ impl PreparedImpact {
                     report_failure(world, scene, *instance, reason.clone());
                 }
                 HotReloadInstanceDecision::Apply { instance, .. } => {
+                    // `ReloadSyncCoordinator` tracks pre-reload consumer IDs registered by
+                    // `reload_consumers()` before activation, and `SceneHotReloadImpactPlan`
+                    // retains original instance IDs. `coordinator.replaced` already cleared
+                    // `deferred` for replaced instances; this also clears `RefreshProductsOnly`.
                     report_outcome(world, *instance, self.event.reference, None, None);
                     world
                         .resource_mut::<SceneHotReloadCoordinator>()

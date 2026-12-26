@@ -50,7 +50,7 @@ pub(crate) use interpolation::{
 mod origin;
 pub(crate) use origin::{RebaseInputs, rebase_physics};
 
-const GRAVITY_METERS_PER_SECOND_SQUARED: f32 = 9.81;
+use nara_physics::GRAVITY_METERS_PER_SECOND_SQUARED;
 
 pub(crate) type AreaInputs<'w, 's> = Query<'w, 's, (Entity, &'static crate::PhysicsArea2d)>;
 

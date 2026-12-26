@@ -39,19 +39,12 @@ use crate::{
 };
 
 #[cfg(feature = "rapier")]
-const GROUND_DOT: f32 = 1.0e-3;
-#[cfg(feature = "rapier")]
-const GROUND_PREDICTION: f32 = 0.05;
-#[cfg(feature = "rapier")]
-const ONE_WAY_EPSILON: f32 = 1.0e-5;
-#[cfg(feature = "rapier")]
-const NORMAL_NUDGE: f32 = 1.0e-4;
-#[cfg(feature = "rapier")]
-const SWEEP_MIN_STEP: f32 = 1.0e-5;
-#[cfg(feature = "rapier")]
-const SLOPE_EPSILON: f32 = 1.0e-5;
-#[cfg(feature = "rapier")]
-const MAX_SWEEP_ITERS: usize = 20;
+use nara_physics::{GROUND_DOT, GROUND_PREDICTION};
+pub(crate) const ONE_WAY_EPSILON: f32 = 1.0e-5;
+pub(crate) const NORMAL_NUDGE: f32 = 1.0e-4;
+pub(crate) const SWEEP_MIN_STEP: f32 = 1.0e-5;
+pub(crate) const SLOPE_EPSILON: f32 = 1.0e-5;
+pub(crate) const MAX_SWEEP_ITERS: usize = 20;
 
 /// Optional automatic traversal of small steps.
 #[derive(Clone, Copy, Debug, PartialEq)]

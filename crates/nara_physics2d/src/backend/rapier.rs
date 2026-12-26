@@ -45,7 +45,7 @@ use crate::{
     validate_shape_pose,
 };
 
-const GRAVITY_METERS_PER_SECOND_SQUARED: f32 = 9.81;
+use nara_physics::GRAVITY_METERS_PER_SECOND_SQUARED;
 
 #[derive(Default)]
 pub(crate) struct RapierWorld2d {

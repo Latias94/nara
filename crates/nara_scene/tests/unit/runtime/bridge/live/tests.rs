@@ -1536,3 +1536,63 @@ fn revert_keeps_write_only_values_private_and_rechecks_current_grants() {
         LiveBridgeResponse::Error(LiveBridgeError::ReadFailed(LiveWriteError::Unauthorized))
     );
 }
+
+#[test]
+fn mixed_batch_with_non_field_op_marks_journal_incomplete_and_refuses_partial_revert() {
+    use crate::RegisterSceneComponent;
+
+    #[derive(nara_ecs::Component, Schema)]
+    #[schema(crate = "nara_reflect", id = "probe.TagMarker", version = 1)]
+    struct TagMarker {
+        rank: u32,
+    }
+
+    let mut f = Fixture::new(Default::default());
+    f.app.register_scene_component::<TagMarker>().unwrap();
+    f.app
+        .register_runtime_access::<TagMarker>(RuntimeComponentPermissions::full())
+        .unwrap();
+    let encoded = TagMarker { rank: 7 }.encode_component().unwrap();
+    let batch = f.batch(
+        1,
+        Default::default(),
+        vec![
+            f.write(9.0, None),
+            FencedWrite {
+                operation: RuntimeOp::InsertComponent {
+                    target: f.target,
+                    component: ComponentTypeId::new(TagMarker::COMPONENT_ID),
+                    value: encoded,
+                },
+                expected_value: None,
+                expected_field_version: None,
+            },
+        ],
+    );
+    let receipt = f.receipt(batch);
+    assert_eq!(receipt.committed_prefix, 2);
+    assert!(receipt.failed_op.is_none());
+
+    let world = f.app.world_mut().unwrap();
+    let entity = resolve(world, f.target).unwrap();
+    assert_eq!(world.get::<TagMarker>(entity).unwrap().rank, 7);
+
+    let revert_key = OperationKey {
+        op_id: 2,
+        ..receipt.key
+    };
+    // Because the batch committed a non-field InsertComponent alongside WriteField,
+    // no partial revert record may be offered (receipt exists, journal entry absent -> Expired).
+    assert_eq!(
+        revert_live_bridge_operation(
+            world,
+            f.stamp,
+            true,
+            revert_key,
+            receipt.key,
+            Default::default(),
+        ),
+        Err(FieldRevertError::Expired)
+    );
+    assert_eq!(f.position(), 9.0);
+}

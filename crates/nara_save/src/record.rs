@@ -13,7 +13,7 @@ use super::{
 const MAGIC: &[u8; 4] = b"NSAC";
 const VERSION: u16 = 1;
 const PREFIX_BYTES: usize = 32;
-const DIGEST_BYTES: usize = 32;
+const DIGEST_BYTES: usize = blake3::OUT_LEN;
 const RECEIPT_BYTES: usize = 25;
 pub(crate) const RECEIPT_LIMIT: usize = 16;
 

@@ -53,8 +53,7 @@ pub struct NavAgent2d {
     next: usize,
     target: Option<Vec2>,
     plan: Option<Plan>,
-    partial: bool,
-    invalidated: bool,
+    outcome: crate::repath::PathOutcome,
     retreat: Option<Retreat<Vec2>>,
     velocity: Vec2,
     desired_velocity: Vec2,
@@ -115,8 +114,7 @@ impl Default for NavAgent2d {
             next: 0,
             target: None,
             plan: None,
-            partial: false,
-            invalidated: false,
+            outcome: crate::repath::PathOutcome::Complete,
             retreat: None,
             velocity: Vec2::ZERO,
             desired_velocity: Vec2::ZERO,
@@ -223,11 +221,12 @@ impl NavAgent2d {
 
     #[must_use]
     pub fn is_partial(&self) -> bool {
-        self.partial
+        self.outcome.is_partial()
     }
 
     #[must_use]
     pub fn path_status(&self) -> NavPathStatus {
+        use crate::repath::PathOutcome;
         use NavPathStatus::*;
         if self.target.is_some() && self.path.is_none() && self.resumed.is_none() {
             match &self.plan {
@@ -236,18 +235,20 @@ impl NavAgent2d {
                 _ => {}
             }
         }
-        if self.invalidated {
-            Invalidated
-        } else if self.partial {
-            Partial
-        } else if self.has_path() {
-            Following
-        } else if self.path.is_some() {
-            Arrived
-        } else if self.target.is_some() {
-            Unreachable
-        } else {
-            Idle
+        match self.outcome {
+            PathOutcome::Invalidated => Invalidated,
+            PathOutcome::Partial => Partial,
+            PathOutcome::Complete | PathOutcome::Unreachable => {
+                if self.has_path() {
+                    Following
+                } else if self.path.is_some() {
+                    Arrived
+                } else if self.target.is_some() {
+                    Unreachable
+                } else {
+                    Idle
+                }
+            }
         }
     }
 
@@ -324,9 +325,11 @@ impl NavAgent2d {
                 && self.committed_progress.is_none()
                 && path.carve_changed(nav)
             {
-                self.invalidated = !nav.remaining_is_open(path, self.next, position, nav.filter());
-                if self.invalidated {
+                if !nav.remaining_is_open(path, self.next, position, nav.filter()) {
+                    self.outcome = crate::repath::PathOutcome::Invalidated;
                     break;
+                } else if self.outcome.is_invalidated() {
+                    self.outcome = crate::repath::PathOutcome::Complete;
                 }
             }
             if self.controller_owns_pose() && query.is_none() {
@@ -417,8 +420,7 @@ impl NavAgent2d {
         self.committed_progress = None;
         self.resumed = None;
         self.next = 0;
-        self.partial = false;
-        self.invalidated = false;
+        self.outcome = crate::repath::PathOutcome::Complete;
     }
 
     fn next_waypoint(&self) -> Option<DVec2> {
@@ -530,7 +532,7 @@ impl NavAgent2d {
             surface_changed
                 || !nav.remaining_links_open(path, self.next, self.committed_progress.is_some())
                 || (check_snap
-                    && ((!self.partial
+                    && ((!self.outcome.is_partial()
                         && path
                             .points()
                             .last()
@@ -552,7 +554,7 @@ impl NavAgent2d {
                 Invalidation {
                     previous: plan.map(|p| p.policy),
                     surface_changed: revised
-                        || (edited && (self.partial || self.path.is_none()))
+                        || (edited && (self.outcome.is_partial() || self.path.is_none()))
                         || (carved
                             && self.remaining().len() > 1
                             && plan.and_then(|p| p.blocked_direct).is_some_and(|start| {
@@ -575,7 +577,9 @@ impl NavAgent2d {
                     });
                 }
                 self.reset_route();
-                self.invalidated = !replan;
+                if !replan {
+                    self.outcome = crate::repath::PathOutcome::Invalidated;
+                }
             }
             let mut waiting_for_surface = false;
             if replan {
@@ -594,15 +598,20 @@ impl NavAgent2d {
                 let can_keep = self.has_path() && !check_snap;
                 if let Some(result) = nav.find_path_with_options(start, target, snap, filter, true)
                 {
-                    if !result.is_partial || self.partial || !can_keep {
+                    if !result.is_partial || self.outcome.is_partial() || !can_keep {
                         self.reset_route();
                         self.path = Some(result.path);
-                        self.partial = result.is_partial;
+                        if result.is_partial {
+                            self.outcome = crate::repath::PathOutcome::Partial;
+                        }
                     }
                 } else {
                     waiting_for_surface = !nav.can_project_start(start, snap, filter);
                     if waiting_for_surface || !can_keep {
                         self.reset_route();
+                        if !waiting_for_surface {
+                            self.outcome = crate::repath::PathOutcome::Unreachable;
+                        }
                     }
                 }
             }
@@ -653,7 +662,9 @@ impl NavAgent2d {
         if let Some(active) = &mut self.resumed {
             let allowed = Self::bind_crossing(active, nav, filter) == Ok(true);
             if allowed && active.kind != crate::NavTraversalKind::Linear {
-                self.invalidated = false;
+                if self.outcome.is_invalidated() {
+                    self.outcome = crate::repath::PathOutcome::Complete;
+                }
                 return None;
             }
             if !allowed {
@@ -663,12 +674,12 @@ impl NavAgent2d {
                     && active.kind != crate::NavTraversalKind::Linear
                 {
                     // Keep the validated launch for cancellation after closure or despawn.
-                    self.invalidated = true;
+                    self.outcome = crate::repath::PathOutcome::Invalidated;
                     return None;
                 }
                 if !active.bound || self.target.is_none() {
                     self.stop();
-                    self.invalidated = true;
+                    self.outcome = crate::repath::PathOutcome::Invalidated;
                     return None;
                 }
                 if self.committed_progress.is_some() {
@@ -700,7 +711,7 @@ impl NavAgent2d {
                         > nonnegative(self.max_snap_distance)
             {
                 self.plan = None;
-                self.invalidated = true;
+                self.outcome = crate::repath::PathOutcome::Invalidated;
                 return None;
             }
             // An explicit path has no search to refresh its filter stamp. Validate the
@@ -710,7 +721,11 @@ impl NavAgent2d {
                     || plan.effective_mask != filter.area_mask
                     || !Arc::ptr_eq(&plan.filter_revision, nav.filter_revision())
             }) {
-                self.invalidated = !nav.remaining_is_open(path, self.next, position, filter);
+                self.outcome = if nav.remaining_is_open(path, self.next, position, filter) {
+                    crate::repath::PathOutcome::Complete
+                } else {
+                    crate::repath::PathOutcome::Invalidated
+                };
                 self.plan = Some(Plan {
                     generation: Arc::clone(nav.generation()),
                     publication: nav.publication().clone(),
@@ -722,13 +737,13 @@ impl NavAgent2d {
                     blocked_direct: None,
                 });
             }
-            if self.invalidated {
+            if self.outcome.is_invalidated() {
                 return None;
             }
         }
         self.consume_waypoints(position);
         if self.resumed.is_none() && self.link_entry().is_some() && !self.permits_link_step(nav) {
-            self.invalidated = true;
+            self.outcome = crate::repath::PathOutcome::Invalidated;
             return None;
         }
         if self.begin_traversal(nav) {

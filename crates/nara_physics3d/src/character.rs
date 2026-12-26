@@ -373,8 +373,7 @@ mod rapier_impl {
         }
     }
 
-    const GROUND_DOT: f32 = 1.0e-3;
-    const GROUND_PREDICTION: f32 = 0.05;
+    use nara_physics::{GROUND_DOT, GROUND_PREDICTION};
 
     #[derive(Clone, Copy)]
     struct GroundHit {

@@ -649,12 +649,18 @@ impl SceneManager {
         entry.entities = entities;
     }
 
-    fn remove_uuid_candidates(&mut self, entities: &BTreeMap<EntityUuid, Entity>) {
-        for (&uuid, live) in entities {
+    fn remove_uuid_candidates(
+        &mut self,
+        instance: SceneInstanceId,
+        entities: impl IntoIterator<Item = (EntityUuid, Entity)>,
+    ) {
+        for (uuid, live) in entities {
             if let std::collections::hash_map::Entry::Occupied(mut entry) =
                 self.uuid_candidates.entry(uuid)
             {
-                entry.get_mut().remove(live);
+                if entry.get().get(&live) == Some(&instance) {
+                    entry.get_mut().remove(&live);
+                }
                 if entry.get().is_empty() {
                     entry.remove();
                 }
@@ -1361,8 +1367,6 @@ fn retire(world: &mut World, instance: SceneInstanceId, mut initial: Option<Reti
             if manager.unfinished_retirements.contains_key(&instance) {
                 continue;
             }
-            #[cfg(feature = "serde")]
-            super::bridge::live::retire_instance(world, instance);
             RetirementJob {
                 notify_unloaded: !matches!(entry.state, SceneLoadState::Failed(_)),
                 entry,
@@ -1370,11 +1374,36 @@ fn retire(world: &mut World, instance: SceneInstanceId, mut initial: Option<Reti
         } else {
             continue;
         };
+        #[cfg(feature = "serde")]
+        super::bridge::live::retire_instance(world, instance);
         let (dependents, complete) =
             despawn_members(world, instance, &job.entry, &mut newly_retiring);
         pending.extend(dependents.into_iter().rev());
+        let retired_candidates: Vec<_> = if complete {
+            job.entry
+                .entities
+                .iter()
+                .map(|(&uuid, &live)| (uuid, live))
+                .collect()
+        } else {
+            job.entry
+                .entities
+                .iter()
+                .filter(|&(&uuid, &live)| {
+                    !has_live_identity(
+                        world,
+                        LiveEntityAddress {
+                            instance,
+                            entity: uuid,
+                        },
+                        live,
+                    )
+                })
+                .map(|(&uuid, &live)| (uuid, live))
+                .collect()
+        };
         let mut manager = world.resource_mut::<SceneManager>();
-        manager.remove_uuid_candidates(&job.entry.entities);
+        manager.remove_uuid_candidates(instance, retired_candidates);
         if !complete {
             manager.unfinished_retirements.insert(instance, job);
         } else if job.notify_unloaded {
@@ -1668,4 +1697,344 @@ fn member_index_tracks_backfill_transfers_and_hook_spawns() {
     let spawned = scene_members(&world, first).next().unwrap();
     world.entity_mut(spawned).remove::<SceneMember>();
     assert!(world.resource::<SceneMemberIndex>().0.is_empty());
+}
+
+#[test]
+fn incomplete_retirement_retains_still_live_uuid_candidates_until_completed() {
+    #[derive(Component)]
+    struct PersistentSpawnHook;
+
+    #[derive(Resource, Default)]
+    struct RemainingSpawns(usize);
+
+    let mut world = World::new();
+    world.init_resource::<SceneManager>();
+    world.init_resource::<Messages<SceneEvent>>();
+    world.insert_resource(RemainingSpawns(10));
+
+    let instance = SceneInstanceId::from_raw(41);
+    let scene_id: AssetId = "0193f100-2222-7000-8000-000000000140".parse().unwrap();
+    let kept_uuid: EntityUuid = "0193f100-2222-7000-8000-000000000141".parse().unwrap();
+    let gone_uuid: EntityUuid = "0193f100-2222-7000-8000-000000000142".parse().unwrap();
+    let stubborn_uuid: EntityUuid = "0193f100-2222-7000-8000-000000000143".parse().unwrap();
+
+    world
+        .register_component_hooks::<PersistentSpawnHook>()
+        .on_remove(|mut world, _| {
+            let remaining = &mut world.resource_mut::<RemainingSpawns>().0;
+            if *remaining > 0 {
+                *remaining -= 1;
+                world.commands().spawn((
+                    SceneMember(SceneInstanceId::from_raw(41)),
+                    PersistentSpawnHook,
+                ));
+            }
+        });
+
+    let kept = world
+        .spawn((
+            SceneMember(instance),
+            SceneEntityIdentity(LiveEntityAddress {
+                instance,
+                entity: kept_uuid,
+            }),
+            PersistentSpawnHook,
+        ))
+        .id();
+    let gone = world
+        .spawn((
+            SceneMember(instance),
+            SceneEntityIdentity(LiveEntityAddress {
+                instance,
+                entity: gone_uuid,
+            }),
+        ))
+        .id();
+    let mut entry = Instance::loading(scene_id);
+    entry.state = SceneLoadState::Ready;
+    entry.entities.insert(kept_uuid, kept);
+    entry.entities.insert(gone_uuid, gone);
+    let mut manager = world.resource_mut::<SceneManager>();
+    manager.instances.insert(instance, entry);
+    manager
+        .uuid_candidates
+        .entry(kept_uuid)
+        .or_default()
+        .insert(kept, instance);
+    manager
+        .uuid_candidates
+        .entry(gone_uuid)
+        .or_default()
+        .insert(gone, instance);
+
+    let other = SceneInstanceId::from_raw(42);
+    let mut other_entry = Instance::loading(scene_id);
+    other_entry.state = SceneLoadState::Ready;
+    world
+        .resource_mut::<SceneManager>()
+        .instances
+        .insert(other, other_entry);
+
+    unload(&mut world, instance);
+    assert!(
+        world
+            .resource::<SceneManager>()
+            .unfinished_retirements
+            .contains_key(&instance)
+    );
+    assert!(
+        !world
+            .resource::<SceneManager>()
+            .uuid_candidates
+            .contains_key(&gone_uuid)
+    );
+
+    // Transferred or still-live candidates owned by a sibling instance must never be evicted
+    // when this instance completes its unfinished retirement.
+    let stubborn = world
+        .spawn((
+            SceneMember(other),
+            SceneEntityIdentity(LiveEntityAddress {
+                instance: other,
+                entity: stubborn_uuid,
+            }),
+        ))
+        .id();
+    world
+        .resource_mut::<SceneManager>()
+        .uuid_candidates
+        .entry(stubborn_uuid)
+        .or_default()
+        .insert(stubborn, other);
+    world
+        .resource_mut::<SceneManager>()
+        .unfinished_retirements
+        .get_mut(&instance)
+        .unwrap()
+        .entry
+        .entities
+        .insert(stubborn_uuid, stubborn);
+
+    // Add a still-live entity for `instance` and verify an incomplete retry preserves its candidate.
+    world.resource_mut::<RemainingSpawns>().0 = 24;
+    let live_member = world
+        .spawn((
+            SceneMember(instance),
+            SceneEntityIdentity(LiveEntityAddress {
+                instance,
+                entity: kept_uuid,
+            }),
+            PersistentSpawnHook,
+        ))
+        .id();
+    world
+        .resource_mut::<SceneManager>()
+        .uuid_candidates
+        .entry(kept_uuid)
+        .or_default()
+        .insert(live_member, instance);
+    // Keep a second live entity under `kept_uuid` that survives the first pass by holding another
+    // entity reference in `unfinished_retirements` while `other` owns `stubborn`.
+    let job = world
+        .resource_mut::<SceneManager>()
+        .unfinished_retirements
+        .remove(&instance)
+        .unwrap();
+    retire(&mut world, instance, Some(job));
+    assert!(
+        world
+            .resource::<SceneManager>()
+            .unfinished_retirements
+            .contains_key(&instance)
+    );
+    assert!(
+        world
+            .resource::<SceneManager>()
+            .uuid_in_use(&world, stubborn_uuid, None)
+    );
+
+    // Now allow cleanup to finish and verify retirement completes while keeping `other`'s UUID live.
+    world.resource_mut::<RemainingSpawns>().0 = 0;
+    let job = world
+        .resource_mut::<SceneManager>()
+        .unfinished_retirements
+        .remove(&instance)
+        .unwrap();
+    retire(&mut world, instance, Some(job));
+    assert!(
+        !world
+            .resource::<SceneManager>()
+            .unfinished_retirements
+            .contains_key(&instance)
+    );
+    assert!(
+        world
+            .resource::<SceneManager>()
+            .uuid_in_use(&world, stubborn_uuid, None)
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn rollback_staging_retires_live_bridge_field_versions() {
+    use super::bridge::{
+        RuntimeBridgeLimits, RuntimeBridgeSession, RuntimeOp,
+        live::{
+            FencedWrite, LiveBridgeRequest, LiveBridgeResponse, LiveReceiptLimits, LiveSampleStamp,
+            LiveWriteAtomicity, OperationKey, ReliableWriteBatch, ReliableWritePayload,
+            SamplePhase, execute_live_bridge,
+        },
+    };
+    use crate::{ScenePlugin, spatial::Transform};
+    use nara_app::App;
+    use nara_asset::AssetPlugin;
+    use nara_reflect::{
+        ComponentFieldPath, ComponentRegistryPlugin, ComponentTypeId, ComponentValue,
+        RegisterRuntimeAccess, RuntimeComponentPermissions, Schema,
+    };
+
+    let mut app = App::new();
+    app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+        .unwrap();
+    app.register_runtime_access::<Transform>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+    let world = app.world_mut().unwrap();
+
+    let instance = SceneInstanceId::from_raw(77);
+    let scene_id: AssetId = "0193f100-2222-7000-8000-000000000176".parse().unwrap();
+    let uuid: EntityUuid = "0193f100-2222-7000-8000-000000000177".parse().unwrap();
+    let entity = world
+        .spawn((
+            SceneMember(instance),
+            SceneEntityIdentity(LiveEntityAddress {
+                instance,
+                entity: uuid,
+            }),
+            Transform::IDENTITY,
+        ))
+        .id();
+    let mut entry = Instance::loading(scene_id);
+    entry.state = SceneLoadState::Ready;
+    entry.entities.insert(uuid, entity);
+    let world_id = world.id();
+    let mut manager = world.resource_mut::<SceneManager>();
+    manager.world = Some(world_id);
+    manager.instances.insert(instance, entry);
+
+    RuntimeBridgeSession::open_live(
+        world,
+        1,
+        RuntimeBridgeLimits::default(),
+        LiveReceiptLimits::default(),
+    )
+    .unwrap();
+    let payload = ReliableWritePayload {
+        fence: Default::default(),
+        expected_revision: None,
+        atomicity: LiveWriteAtomicity::Batch,
+        operations: vec![FencedWrite {
+            operation: RuntimeOp::WriteField {
+                target: LiveEntityAddress {
+                    instance,
+                    entity: uuid,
+                },
+                component: ComponentTypeId::new(Transform::COMPONENT_ID),
+                path: "translation.x".parse::<ComponentFieldPath>().unwrap(),
+                value: ComponentValue::f64(3.0).unwrap(),
+            },
+            expected_value: None,
+            expected_field_version: None,
+        }],
+    };
+    let key = OperationKey {
+        session_epoch: 1,
+        caller_id: 1,
+        op_id: 1,
+        request_digest: payload.digest().unwrap(),
+    };
+    let stamp = LiveSampleStamp {
+        session_epoch: 1,
+        control_gen: 0,
+        fixed_tick: 1,
+        sample_phase: SamplePhase::PostFixed,
+    };
+    let write_resp = execute_live_bridge(
+        world,
+        stamp,
+        LiveBridgeRequest::ReliableWrite(ReliableWriteBatch { key, payload }),
+    );
+    assert!(
+        matches!(
+            write_resp,
+            LiveBridgeResponse::Receipt(receipt) if receipt.committed_prefix == 1
+        ),
+        "unexpected write response: {write_resp:?}"
+    );
+    let before = execute_live_bridge(
+        world,
+        stamp,
+        LiveBridgeRequest::ReadField {
+            session_epoch: 1,
+            target: LiveEntityAddress {
+                instance,
+                entity: uuid,
+            },
+            component: ComponentTypeId::new(Transform::COMPONENT_ID),
+            path: "translation.x".parse().unwrap(),
+        },
+    );
+    assert!(
+        matches!(
+            before,
+            LiveBridgeResponse::Field {
+                field_version: 1,
+                ..
+            }
+        ),
+        "unexpected pre-rollback read: {before:?}"
+    );
+
+    rollback_staging(world, instance, false);
+
+    // Recreate an entity at the same address; its field version must have been cleared by rollback_staging.
+    let revived = world
+        .spawn((
+            SceneMember(instance),
+            SceneEntityIdentity(LiveEntityAddress {
+                instance,
+                entity: uuid,
+            }),
+            Transform::IDENTITY,
+        ))
+        .id();
+    let mut entry = Instance::loading(scene_id);
+    entry.state = SceneLoadState::Ready;
+    entry.entities.insert(uuid, revived);
+    world
+        .resource_mut::<SceneManager>()
+        .instances
+        .insert(instance, entry);
+    let after = execute_live_bridge(
+        world,
+        stamp,
+        LiveBridgeRequest::ReadField {
+            session_epoch: 1,
+            target: LiveEntityAddress {
+                instance,
+                entity: uuid,
+            },
+            component: ComponentTypeId::new(Transform::COMPONENT_ID),
+            path: "translation.x".parse().unwrap(),
+        },
+    );
+    assert!(
+        matches!(
+            after,
+            LiveBridgeResponse::Field {
+                field_version: 0,
+                ..
+            }
+        ),
+        "expected cleared field version after rollback_staging, got: {after:?}"
+    );
 }

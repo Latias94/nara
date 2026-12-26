@@ -7,7 +7,7 @@ use nara_core::Vec3;
 
 use crate::{
     MotionMode, NavMesh3dQuery, NavQueryFilter, TiledNavMesh3d,
-    repath::{Invalidation, RepathPolicy, RepathRequest, Retreat},
+    repath::{Invalidation, PathOutcome, RepathPolicy, RepathRequest, Retreat},
 };
 
 use crate::tiled::query::{CorridorCursor, SearchWatch};
@@ -70,7 +70,9 @@ impl NavAgent3d {
             let allowed = Self::bind_crossing(active, super::crossing_surface(nav, tiled), filter)
                 == Ok(true);
             if allowed && active.kind != crate::NavTraversalKind::Linear {
-                self.invalidated = false;
+                if self.outcome.is_invalidated() {
+                    self.outcome = PathOutcome::Complete;
+                }
                 return None;
             }
             if !allowed {
@@ -80,12 +82,12 @@ impl NavAgent3d {
                     && active.kind != crate::NavTraversalKind::Linear
                 {
                     // Keep the validated launch for cancellation after closure or despawn.
-                    self.invalidated = true;
+                    self.outcome = PathOutcome::Invalidated;
                     return None;
                 }
                 if !active.bound || self.target.is_none() {
                     self.stop();
-                    self.invalidated = true;
+                    self.outcome = PathOutcome::Invalidated;
                     return None;
                 }
                 if self.committed_progress.is_some() {
@@ -125,10 +127,12 @@ impl NavAgent3d {
                 )
             };
             if !open {
-                self.invalidated = true;
+                self.outcome = PathOutcome::Invalidated;
                 return None;
             }
-            self.invalidated = false;
+            if self.outcome.is_invalidated() {
+                self.outcome = PathOutcome::Complete;
+            }
         }
         let position = self.precise_position(position);
         if self.has_path()
@@ -141,7 +145,7 @@ impl NavAgent3d {
             && self.link_entry().is_some()
             && !self.permits_link_step(super::crossing_surface(nav, tiled))
         {
-            self.invalidated = true;
+            self.outcome = PathOutcome::Invalidated;
             return None;
         }
         if self.begin_traversal(super::crossing_surface(nav, tiled)) {
@@ -170,7 +174,7 @@ impl NavAgent3d {
             if self.target.is_some() {
                 self.invalidate_tiled_route();
             } else {
-                self.invalidated = true;
+                self.outcome = PathOutcome::Invalidated;
             }
             return None;
         }
@@ -223,7 +227,7 @@ impl NavAgent3d {
             && path
                 .waypoint(0)
                 .is_some_and(|p| p.distance(position) > snap))
-            || (!self.partial
+            || (!self.outcome.is_partial()
                 && path
                     .waypoint(path.points().len() - 1)
                     .is_some_and(|p| p.distance(goal) > snap))
@@ -313,7 +317,7 @@ impl NavAgent3d {
             !Arc::ptr_eq(&p.revision, nav.revision())
                 || (removed
                     && !nav.only_removed_since(&p.removal_revision)
-                    && (self.partial
+                    && (self.outcome.is_partial()
                         || !self
                             .path
                             .as_ref()
@@ -353,7 +357,7 @@ impl NavAgent3d {
                 Invalidation {
                     previous,
                     surface_changed: revised
-                        || (carve_changed && (self.partial || self.path.is_none())),
+                        || (carve_changed && (self.outcome.is_partial() || self.path.is_none())),
                     invalid,
                     waiting,
                 },
@@ -369,7 +373,9 @@ impl NavAgent3d {
                 });
             }
             self.reset_route();
-            self.invalidated = !replan;
+            if !replan {
+                self.outcome = PathOutcome::Invalidated;
+            }
         }
         let mut waiting_for_surface = false;
         if replan {
@@ -390,11 +396,13 @@ impl NavAgent3d {
             if let Some(result) =
                 nav.find_path_precise(start, goal, self.max_snap_distance, filter, true)
             {
-                if !result.is_partial || self.partial || !can_keep {
+                if !result.is_partial || self.outcome.is_partial() || !can_keep {
                     self.reset_route();
                     self.current_face = result.path.first_face();
                     self.path = Some(result.path);
-                    self.partial = result.is_partial;
+                    if result.is_partial {
+                        self.outcome = PathOutcome::Partial;
+                    }
                 }
             } else {
                 waiting_for_surface = !nav.can_project_start(start, self.max_snap_distance, filter);
@@ -479,7 +487,7 @@ impl NavAgent3d {
                 });
             }
             self.reset_route();
-            self.invalidated = true;
+            self.outcome = PathOutcome::Invalidated;
         }
         let watched_change = self.auto_repath
             && self.path.is_none()
@@ -517,7 +525,9 @@ impl NavAgent3d {
             if path.is_some() || !self.has_path() || plan.waiting_for_surface || check_snap {
                 self.reset_route();
                 self.path = path;
-                self.unreachable = self.path.is_none();
+                if self.path.is_none() {
+                    self.outcome = PathOutcome::Unreachable;
+                }
             }
         }
         plan.identity = Arc::clone(nav.identity());
@@ -530,7 +540,7 @@ impl NavAgent3d {
 
     pub(super) fn invalidate_tiled_route(&mut self) {
         self.reset_route();
-        self.invalidated = true;
+        self.outcome = PathOutcome::Invalidated;
         if let Some(PlanStamp::Tiled(plan)) = &mut self.plan {
             plan.needs_search = self.auto_repath;
         }

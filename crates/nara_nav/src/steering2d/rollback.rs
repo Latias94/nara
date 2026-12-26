@@ -45,14 +45,10 @@ impl NavAgent2d {
         digest.push_u64(self.area_mask.0);
         digest.push_u8(self.avoidance_priority);
         write_mode(digest, self.motion_mode);
-        for value in [
-            self.auto_repath,
-            self.enabled,
-            self.partial,
-            self.invalidated,
-        ] {
+        for value in [self.auto_repath, self.enabled] {
             digest.push_bool(value);
         }
+        digest.push_u8(self.outcome.digest_tag());
         digest.push_u64(self.next as u64);
         optional(digest, self.committed_progress, CanonicalDigest::push_f32)?;
         optional(digest, self.resumed.as_deref(), |digest, resume| {

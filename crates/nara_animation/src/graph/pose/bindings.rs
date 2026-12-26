@@ -410,7 +410,7 @@ impl Bindings {
     }
     pub(in crate::graph) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
         let mut orders: Vec<_> = self.orders.iter().collect();
-        orders.sort_by_key(|(entity, _)| out.order(**entity));
+        orders.sort_unstable_by_key(|(entity, _)| out.order(**entity));
         out.len_prefix(orders.len());
         for (&entity, order) in orders {
             out.entity(entity);
@@ -422,7 +422,7 @@ impl Bindings {
             });
         }
         let mut three: Vec<_> = self.transforms.iter().collect();
-        three.sort_by_key(|(e, _)| out.order(**e));
+        three.sort_unstable_by_key(|(e, _)| out.order(**e));
         out.len_prefix(three.len());
         for (&e, t) in three {
             out.entity(e);

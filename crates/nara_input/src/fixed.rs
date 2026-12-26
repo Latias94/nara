@@ -689,4 +689,42 @@ mod steady_tests {
         assert_eq!(fixed.snapshot(), *steady);
         assert!(Arc::ptr_eq(&steady, &live.take_fixed_input().unwrap()));
     }
+
+    #[test]
+    fn pending_fixed_input_overflow_preserves_held_actions_and_future_edges() {
+        let seat = InputSeatId::PRIMARY;
+        let gameplay = ActionContext::gameplay();
+        let run = ActionId::try_from("run").unwrap();
+        let pulse = ActionId::try_from("dash").unwrap();
+        let snapshot = RecordedActions::from_parts(
+            [(seat, run.clone(), gameplay.clone(), ActionValue::pressed())],
+            [],
+            [],
+        )
+        .unwrap();
+        let mut live = ActionState::default();
+        live.load_recorded(&snapshot);
+        live.track_fixed_input(true);
+
+        for _ in 0..=MAX_FIXED_EDGES {
+            assert!(live.pulse(VirtualActionPulse::new(seat, pulse.clone())));
+        }
+
+        let mut fixed = FixedActionState::default();
+        assert!(matches!(
+            fixed.capture_live(&mut live, 1),
+            Err(PendingInputLimitExceeded(1))
+        ));
+        // Live held state and fixed-edge tracking must survive overflow without a full reset.
+        assert!(live.value_in(&gameplay, "run").is_some());
+
+        fixed.capture_live(&mut live, 2).unwrap();
+        assert!(fixed.pressed("run"));
+        assert!(!fixed.just_pressed("dash"));
+
+        assert!(live.pulse(VirtualActionPulse::new(seat, pulse)));
+        fixed.capture_live(&mut live, 3).unwrap();
+        assert!(fixed.pressed("run"));
+        assert!(fixed.just_pressed("dash"));
+    }
 }

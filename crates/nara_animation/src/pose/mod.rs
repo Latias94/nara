@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Resource, SystemSet, World,
+    Component, Disabled, Entity, IntoScheduleConfigs, Resource, SystemSet, World,
     bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader},
     error::BevyError,
     query_including_disabled,
@@ -21,7 +21,7 @@ use nara_ecs::{
 use nara_scene::spatial::hierarchy_into;
 use nara_scene::spatial::{
     ChildOf, GlobalTransform, OriginRebaseHandlerSet, OriginRebaseRefreshAttachments,
-    SPATIAL_PLUGIN_ID, SpatialFixedSet, SpatialRestoreSet, SpatialSet, Transform,
+    SPATIAL_PLUGIN_ID, SpatialFixedSet, SpatialRestoreSet, SpatialSet, Transform, is_origin_exempt,
     propagate_spatial,
 };
 use nara_scene::{WorldOriginRebase, WorldOriginRebaseEvent};
@@ -79,7 +79,7 @@ impl Plugin for PosePostProcessPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(POSE_POST_PROCESS_PLUGIN_ID, PluginCategory::Runtime)
-                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                 .requires_plugins(&[SPATIAL_PLUGIN_ID]);
         &DECLARATION
     }
@@ -188,29 +188,71 @@ pub(crate) fn rebase_ik(world: &mut World) {
         Some(IkPole3d::WorldPosition(position)) => Some(IkPole3d::WorldPosition(position - delta)),
         _ => None,
     };
-    for mut settings in query_including_disabled::<&mut TwoBoneIk3d, ()>(world).iter_mut(world) {
-        if settings.target_entity.is_none() {
-            settings.target -= delta;
-        }
-        if let Some(pole) = rebase_pole(settings.pole) {
-            settings.pole = Some(pole);
+    let two_bone_entities: Vec<Entity> =
+        query_including_disabled::<(Entity, &TwoBoneIk3d), ()>(world)
+            .iter(world)
+            .filter(|&(entity, settings)| {
+                !is_origin_exempt(world, entity)
+                    && !settings
+                        .root
+                        .resolve(world, entity)
+                        .is_some_and(|root| is_origin_exempt(world, root))
+            })
+            .map(|(entity, _)| entity)
+            .collect();
+    for entity in two_bone_entities {
+        if let Some(mut settings) = world.get_mut::<TwoBoneIk3d>(entity) {
+            if settings.target_entity.is_none() {
+                settings.target -= delta;
+            }
+            if let Some(pole) = rebase_pole(settings.pole) {
+                settings.pole = Some(pole);
+            }
         }
     }
-    for mut settings in query_including_disabled::<&mut FabrikIk3d, ()>(world).iter_mut(world) {
-        if settings.target_entity.is_none() {
-            settings.target -= delta;
-        }
-        if let Some(pole) = rebase_pole(settings.pole) {
-            settings.pole = Some(pole);
+    let fabrik_entities: Vec<Entity> = query_including_disabled::<(Entity, &FabrikIk3d), ()>(world)
+        .iter(world)
+        .filter(|&(entity, settings)| {
+            !is_origin_exempt(world, entity)
+                && !settings
+                    .joints
+                    .first()
+                    .and_then(|root| root.resolve(world, entity))
+                    .is_some_and(|root| is_origin_exempt(world, root))
+        })
+        .map(|(entity, _)| entity)
+        .collect();
+    for entity in fabrik_entities {
+        if let Some(mut settings) = world.get_mut::<FabrikIk3d>(entity) {
+            if settings.target_entity.is_none() {
+                settings.target -= delta;
+            }
+            if let Some(pole) = rebase_pole(settings.pole) {
+                settings.pole = Some(pole);
+            }
         }
     }
-    for mut settings in query_including_disabled::<&mut LookAtIk3d, ()>(world).iter_mut(world) {
-        if settings.target_entity.is_none() {
+    let look_at_entities: Vec<Entity> =
+        query_including_disabled::<Entity, nara_ecs::With<LookAtIk3d>>(world)
+            .iter(world)
+            .filter(|&entity| !is_origin_exempt(world, entity))
+            .collect();
+    for entity in look_at_entities {
+        if let Some(mut settings) = world.get_mut::<LookAtIk3d>(entity)
+            && settings.target_entity.is_none()
+        {
             settings.target -= delta;
         }
     }
-    for mut warp in query_including_disabled::<&mut MotionWarp3d, ()>(world).iter_mut(world) {
-        if warp.warp_root {
+    let warp_entities: Vec<Entity> =
+        query_including_disabled::<Entity, nara_ecs::With<MotionWarp3d>>(world)
+            .iter(world)
+            .filter(|&entity| !is_origin_exempt(world, entity))
+            .collect();
+    for entity in warp_entities {
+        if let Some(mut warp) = world.get_mut::<MotionWarp3d>(entity)
+            && warp.warp_root
+        {
             warp.target_position -= delta;
             warp.authored_end_translation -= delta;
         }
@@ -222,7 +264,9 @@ pub(crate) fn rebase_ik(world: &mut World) {
                 .translations
                 .keys()
                 .copied()
-                .filter(|&entity| world.get::<ChildOf>(entity).is_none())
+                .filter(|&entity| {
+                    world.get::<ChildOf>(entity).is_none() && !is_origin_exempt(world, entity)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -244,7 +288,9 @@ struct PoseState {
     removed_look_at: RemovedComponentReader<LookAtIk3d>,
     bends: BTreeMap<Entity, two_bone::BendFrame>,
     node_constraint_rests: BTreeMap<Entity, node_constraint::NodeConstraintRest>,
+    removed_node_constraint: RemovedComponentReader<NodeConstraint3d>,
     hit_reactions: BTreeMap<Entity, hit_reaction::HitReactionEntry>,
+    removed_hit_reaction: RemovedComponentReader<HitReaction3d>,
     operations: Vec<order::PreparedOperation>,
     topology_statuses: order::Statuses,
     evaluated_statuses: EntityHashMap<PoseConstraintStatus>,
@@ -319,12 +365,25 @@ impl PoseState {
 }
 
 fn restore_procedural_pose(world: &mut World) {
+    if world.contains_resource::<nara_app::FixedSimulation>() {
+        // Rollback and simulation-only fixed ticks run strictly on gameplay Transforms:
+        // never write back stale presentation undo entries, and clear them so a later
+        // presentation PreUpdate cannot mistake a resimulated Transform for old PostUpdate output.
+        if let Some(mut state) = world.get_resource_mut::<PoseState>() {
+            state.rotations.clear();
+            state.translations.clear();
+        }
+        return;
+    }
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
         state.restore_rotations(world);
     });
 }
 
 fn capture_references(world: &mut World) {
+    if world.contains_resource::<nara_app::FixedSimulation>() {
+        return;
+    }
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
         look_at::capture_references(world, &mut state);
         node_constraint::capture_references(world, &mut state);
@@ -353,13 +412,15 @@ fn prepare(world: &mut World) -> Result<(), BevyError> {
         node_constraint::capture_references(world, &mut state);
         state.springs_changed = false;
         state.bends.retain(|&entity, _| {
-            world
-                .get::<TwoBoneIk3d>(entity)
-                .is_some_and(|solver| solver.enabled && solver.weight > 0.0)
+            world.get::<Disabled>(entity).is_none()
+                && world
+                    .get::<TwoBoneIk3d>(entity)
+                    .is_some_and(|solver| solver.enabled && solver.weight > 0.0)
         });
-        state
-            .node_constraint_rests
-            .retain(|&entity, _| world.get::<NodeConstraint3d>(entity).is_some());
+        state.node_constraint_rests.retain(|&entity, _| {
+            world.get::<Disabled>(entity).is_none()
+                && world.get::<NodeConstraint3d>(entity).is_some()
+        });
         refresh_topology(world, &mut state)
     })
 }
@@ -793,5 +854,384 @@ mod topology_tests {
         assert_eq!(builds(&app), initial_builds + 2);
         assert_eq!(status(&app, target), PoseConstraintStatus::Disabled);
         assert_eq!(status(&app, root), PoseConstraintStatus::Ready);
+    }
+
+    #[test]
+    fn pose_post_process_is_presentation_only_and_never_corrupts_rollback_transforms() {
+        assert_eq!(
+            PosePostProcessPlugin::declaration().rollback_compatibility,
+            nara_app::RollbackCompatibility::PresentationOnly
+        );
+
+        let mut app = App::new();
+        app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let base_rot = Quat::IDENTITY;
+        let base_pos = Vec3::new(0.0, 0.0, 0.0);
+        let warp = MotionWarp3d {
+            window_start: 0.0,
+            window_end: 1.0,
+            current_time: 0.5,
+            authored_end_translation: Vec3::new(1.0, 0.0, 0.0),
+            authored_end_rotation: Quat::IDENTITY,
+            target_position: Vec3::new(5.0, 0.0, 0.0),
+            target_yaw_rad: 0.0,
+            warp_root: true,
+            ..MotionWarp3d::default()
+        };
+        let look_entity = world
+            .spawn((
+                Transform::from_translation(base_pos).with_rotation(base_rot),
+                LookAtIk3d::new(Vec3::new(3.0, 1.0, -2.0)),
+            ))
+            .id();
+        let warp_entity = world
+            .spawn((
+                Transform::from_translation(base_pos).with_rotation(base_rot),
+                warp,
+            ))
+            .id();
+
+        // Presentation frame populates PoseState::{rotations, translations} with PostUpdate outputs.
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        let post_look_tf = *app.world().get::<Transform>(look_entity).unwrap();
+        let post_warp_tf = *app.world().get::<Transform>(warp_entity).unwrap();
+        assert_ne!(post_look_tf.rotation, base_rot);
+        assert_ne!(post_warp_tf.translation, base_pos);
+        assert!(!app.world().resource::<PoseState>().rotations.is_empty());
+        assert!(!app.world().resource::<PoseState>().translations.is_empty());
+
+        // Simulate a rollback restoring tick-T gameplay Transforms that happen to equal the
+        // old PostUpdate outputs, then stepping fixed simulation. Neither the fixed step nor the
+        // following presentation PreUpdate may overwrite the gameplay Transforms with stale base.
+        {
+            let world = app.world_mut().unwrap();
+            *world.get_mut::<Transform>(look_entity).unwrap() = post_look_tf;
+            *world.get_mut::<Transform>(warp_entity).unwrap() = post_warp_tf;
+        }
+        app.step_fixed_simulation(Duration::from_millis(16))
+            .unwrap();
+        assert_eq!(
+            *app.world().get::<Transform>(look_entity).unwrap(),
+            post_look_tf
+        );
+        assert_eq!(
+            *app.world().get::<Transform>(warp_entity).unwrap(),
+            post_warp_tf
+        );
+        assert!(app.world().resource::<PoseState>().rotations.is_empty());
+        assert!(app.world().resource::<PoseState>().translations.is_empty());
+
+        // Disable procedural constraints before the next presentation frame so we observe PreUpdate
+        // directly without re-solving IK/MotionWarp.
+        let world = app.world_mut().unwrap();
+        world.get_mut::<LookAtIk3d>(look_entity).unwrap().enabled = false;
+        world.get_mut::<MotionWarp3d>(warp_entity).unwrap().enabled = false;
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert_eq!(
+            *app.world().get::<Transform>(look_entity).unwrap(),
+            post_look_tf
+        );
+        assert_eq!(
+            *app.world().get::<Transform>(warp_entity).unwrap(),
+            post_warp_tf
+        );
+    }
+
+    #[test]
+    fn origin_exempt_ik_motion_warp_and_springs_are_not_corrupted_by_origin_rebase() {
+        use nara_scene::spatial::{FloatingOrigin3d, FloatingOriginSettings3d, OriginExempt};
+
+        let mut app = App::new();
+        app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(FloatingOriginSettings3d {
+            enabled: true,
+            rebase_threshold: 100.0,
+            ..FloatingOriginSettings3d::default()
+        });
+        let anchor = world
+            .spawn((FloatingOrigin3d, Transform::from_xyz(0.0, 0.0, 0.0)))
+            .id();
+
+        let exempt_root = world
+            .spawn((OriginExempt, Transform::from_xyz(1.0, 0.0, 0.0)))
+            .id();
+        let exempt_mid = world
+            .spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(exempt_root)))
+            .id();
+        let exempt_tip = world
+            .spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(exempt_mid)))
+            .id();
+        let exempt_two_bone_target = Vec3::new(2.0, 1.5, 0.0);
+        let exempt_pole = IkPole3d::WorldPosition(Vec3::new(0.0, 1.0, 2.0));
+        let exempt_look_target = Vec3::new(5.0, 2.0, -3.0);
+        let exempt_warp_target = Vec3::new(6.0, 0.0, 0.0);
+        let exempt_warp_end = Vec3::new(2.0, 0.0, 0.0);
+        let exempt_ik_owner = world
+            .spawn((
+                OriginExempt,
+                Transform::from_xyz(0.5, 0.0, 0.0),
+                TwoBoneIk3d::new(exempt_root, exempt_mid, exempt_tip, exempt_two_bone_target)
+                    .with_pole(exempt_pole),
+                FabrikIk3d {
+                    pole: Some(exempt_pole),
+                    ..FabrikIk3d::new(
+                        [exempt_root, exempt_mid, exempt_tip],
+                        exempt_two_bone_target,
+                    )
+                },
+                LookAtIk3d::new(exempt_look_target),
+                MotionWarp3d {
+                    window_start: 0.0,
+                    window_end: 1.0,
+                    current_time: 0.5,
+                    authored_end_translation: exempt_warp_end,
+                    authored_end_rotation: Quat::IDENTITY,
+                    target_position: exempt_warp_target,
+                    target_yaw_rad: 0.0,
+                    warp_root: true,
+                    ..MotionWarp3d::default()
+                },
+            ))
+            .id();
+
+        // Exempt spring chain driven by gravity.
+        let spring_root = world
+            .spawn((OriginExempt, Transform::from_xyz(0.0, 2.0, 0.0)))
+            .id();
+        let spring_tip = world
+            .spawn((Transform::from_xyz(0.0, 0.0, 1.0), ChildOf(spring_root)))
+            .id();
+        let mut spring = SpringBone3d::new([spring_root, spring_tip]);
+        spring.gravity = Vec3::new(0.0, -9.81, 0.0);
+        spring.stiffness = 1.0;
+        spring.drag = 0.05;
+        spring.teleport_distance = 5.0;
+        world.entity_mut(spring_root).insert(spring);
+
+        // Non-exempt LookAt control to verify normal entities still shift by -delta.
+        let shifted_look = world
+            .spawn((
+                Transform::from_xyz(50.0, 0.0, 0.0),
+                LookAtIk3d::new(Vec3::new(60.0, 0.0, 0.0)),
+            ))
+            .id();
+
+        // Step several frames so the spring builds noticeable droop/momentum and motion warp caches translation.
+        for _ in 0..8 {
+            app.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+        let spring_rot_before = app.world().get::<Transform>(spring_root).unwrap().rotation;
+        assert!(
+            spring_rot_before.angle_between(Quat::IDENTITY) > 0.02,
+            "spring should have non-trivial gravity droop before rebase"
+        );
+
+        // Trigger a large world origin rebase (+1000 X).
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform>(anchor)
+            .unwrap()
+            .translation = Vec3::new(1000.0, 0.0, 0.0);
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+
+        let world = app.world();
+        let tb = world.get::<TwoBoneIk3d>(exempt_ik_owner).unwrap();
+        assert_eq!(tb.target, exempt_two_bone_target);
+        assert_eq!(tb.pole, Some(exempt_pole));
+        let fk = world.get::<FabrikIk3d>(exempt_ik_owner).unwrap();
+        assert_eq!(fk.target, exempt_two_bone_target);
+        assert_eq!(fk.pole, Some(exempt_pole));
+        assert_eq!(
+            world.get::<LookAtIk3d>(exempt_ik_owner).unwrap().target,
+            exempt_look_target
+        );
+        let mw = world.get::<MotionWarp3d>(exempt_ik_owner).unwrap();
+        assert_eq!(mw.target_position, exempt_warp_target);
+        assert_eq!(mw.authored_end_translation, exempt_warp_end);
+
+        // Shifted entity's world target must still rebase by -delta.
+        assert!(
+            (world.get::<LookAtIk3d>(shifted_look).unwrap().target.x - (60.0 - 1000.0)).abs()
+                < 1e-3
+        );
+
+        // Exempt spring must NOT have teleport-reset back to Quat::IDENTITY on rebase.
+        let spring_rot_after = world.get::<Transform>(spring_root).unwrap().rotation;
+        assert!(
+            spring_rot_after.angle_between(Quat::IDENTITY) > 0.02,
+            "exempt spring momentum should survive WorldOriginRebase without false teleport reset"
+        );
+
+        // Disabling exempt MotionWarp next frame must cleanly restore base translation (0.5, 0, 0).
+        app.world_mut()
+            .unwrap()
+            .get_mut::<MotionWarp3d>(exempt_ik_owner)
+            .unwrap()
+            .enabled = false;
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(
+            (app.world()
+                .get::<Transform>(exempt_ik_owner)
+                .unwrap()
+                .translation
+                - Vec3::new(0.5, 0.0, 0.0))
+            .length()
+                < 1e-4
+        );
+    }
+
+    #[test]
+    fn afterpose_caches_evict_disabled_same_frame_reinserts_and_invalid_hit_chains() {
+        let mut app = App::new();
+        app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+
+        // 1. NodeConstraint3d same-frame remove + reinsert refreshes captured rest pose.
+        let src = world
+            .spawn(Transform::from_rotation(Quat::from_rotation_y(0.4)))
+            .id();
+        let dst = world.spawn(Transform::IDENTITY).id();
+        let constraint_owner = world.spawn(NodeConstraint3d::rotation(src, dst, 1.0)).id();
+
+        // 2. HitReaction3d Disabled eviction + same-frame remove/reinsert + invalid chain eviction.
+        let hit_bone = world.spawn(Transform::IDENTITY).id();
+        let hit_owner = world.spawn(HitReaction3d::new([hit_bone])).id();
+
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(
+            app.world()
+                .resource::<PoseState>()
+                .node_constraint_rests
+                .contains_key(&constraint_owner)
+        );
+
+        // Disable constraint_owner -> cache entry must be evicted!
+        app.world_mut()
+            .unwrap()
+            .entity_mut(constraint_owner)
+            .insert(Disabled);
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(
+            !app.world()
+                .resource::<PoseState>()
+                .node_constraint_rests
+                .contains_key(&constraint_owner)
+        );
+
+        // Re-enable, rotate src, and perform same-frame remove + reinsert of NodeConstraint3d.
+        {
+            let world = app.world_mut().unwrap();
+            world.entity_mut(constraint_owner).remove::<Disabled>();
+        }
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        let new_src_rot = Quat::from_rotation_y(1.1);
+        {
+            let world = app.world_mut().unwrap();
+            world.get_mut::<Transform>(src).unwrap().rotation = new_src_rot;
+            let mut e = world.entity_mut(constraint_owner);
+            e.remove::<NodeConstraint3d>();
+            e.insert(NodeConstraint3d::rotation(src, dst, 1.0));
+        }
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        // Because src_rest was recaptured at new_src_rot, delta rotation is ~0 so dst stays near IDENTITY.
+        assert!(
+            app.world()
+                .get::<Transform>(dst)
+                .unwrap()
+                .rotation
+                .angle_between(Quat::IDENTITY)
+                < 1e-3
+        );
+
+        // Apply impulse to hit_owner, verify cache populated, then disable -> evicted.
+        app.world_mut()
+            .unwrap()
+            .get_mut::<HitReaction3d>(hit_owner)
+            .unwrap()
+            .apply_impulse(hit_bone, Vec3::new(0.0, 8.0, 0.0));
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(
+            app.world()
+                .resource::<PoseState>()
+                .hit_reactions
+                .contains_key(&hit_owner)
+        );
+        app.world_mut()
+            .unwrap()
+            .entity_mut(hit_owner)
+            .insert(Disabled);
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(
+            !app.world()
+                .resource::<PoseState>()
+                .hit_reactions
+                .contains_key(&hit_owner)
+        );
+
+        // Re-enable, trigger impulse, then same-frame remove+reinsert -> stale angular velocity cleared!
+        app.world_mut()
+            .unwrap()
+            .entity_mut(hit_owner)
+            .remove::<Disabled>();
+        app.world_mut()
+            .unwrap()
+            .get_mut::<HitReaction3d>(hit_owner)
+            .unwrap()
+            .apply_impulse(hit_bone, Vec3::new(0.0, 8.0, 0.0));
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(
+            app.world()
+                .get::<Transform>(hit_bone)
+                .unwrap()
+                .rotation
+                .angle_between(Quat::IDENTITY)
+                > 1e-2
+        );
+        {
+            let world = app.world_mut().unwrap();
+            let mut e = world.entity_mut(hit_owner);
+            e.remove::<HitReaction3d>();
+            e.insert(HitReaction3d::new([hit_bone]));
+        }
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(
+            app.world()
+                .get::<Transform>(hit_bone)
+                .unwrap()
+                .rotation
+                .angle_between(Quat::IDENTITY)
+                < 1e-4
+        );
+
+        // Trigger impulse again, then break the chain with an invalid joint -> cache entry evicted!
+        app.world_mut()
+            .unwrap()
+            .get_mut::<HitReaction3d>(hit_owner)
+            .unwrap()
+            .apply_impulse(hit_bone, Vec3::new(0.0, 8.0, 0.0));
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(
+            app.world()
+                .resource::<PoseState>()
+                .hit_reactions
+                .contains_key(&hit_owner)
+        );
+        app.world_mut()
+            .unwrap()
+            .get_mut::<HitReaction3d>(hit_owner)
+            .unwrap()
+            .joints = vec![crate::PoseEntity3d::default()];
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(
+            !app.world()
+                .resource::<PoseState>()
+                .hit_reactions
+                .contains_key(&hit_owner)
+        );
     }
 }

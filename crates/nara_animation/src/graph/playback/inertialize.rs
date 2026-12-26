@@ -292,7 +292,7 @@ impl GraphInertializer {
         if ordered.is_empty() {
             return;
         }
-        ordered.sort_by_key(|(_, slots)| slots.first_binding);
+        ordered.sort_unstable_by_key(|(_, slots)| slots.first_binding);
         let entities: Vec<Entity> = ordered.iter().map(|(entity, _)| *entity).collect();
 
         let mut dst_locals = Vec::with_capacity(ordered.len());
@@ -342,6 +342,17 @@ impl GraphInertializer {
                 ..InertializerConfig::default()
             };
             let mut state = InertializerState::new(&skeleton, TransitionMode::Spring);
+            let prev_index: nara_ecs::bevy_ecs::entity::EntityHashMap<usize> = self
+                .property
+                .as_ref()
+                .map(|prev| {
+                    prev.entities
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &entity)| (entity, idx))
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut seed_locals = Vec::with_capacity(ordered.len());
             let mut seed_vels = Vec::with_capacity(ordered.len());
             let mut has_seed = false;
@@ -350,7 +361,7 @@ impl GraphInertializer {
                 let mut tr = nara_transform_to_afterpose(live);
                 let mut vel = afterpose::JointVelocity::default();
                 if let Some(prev) = &self.property
-                    && let Some(pos) = prev.entities.iter().position(|&e| e == entity)
+                    && let Some(&pos) = prev_index.get(&entity)
                     && let Some(&prev_tr) = prev.last_output.get(pos)
                 {
                     tr = prev_tr;

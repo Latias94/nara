@@ -348,7 +348,7 @@ impl ActionState {
     pub(crate) fn take_fixed_input(&mut self) -> Option<Arc<RecordedActions>> {
         let pending = self.edges.pending.get_or_insert_default();
         if pending.overflowed {
-            *self = Self::default();
+            *pending = PendingFixedInput::default();
             return None;
         }
         if pending.events.is_empty() && pending.buffer_discards.is_empty() {
@@ -359,6 +359,7 @@ impl ActionState {
         let buffer_discards = std::mem::take(&mut pending.buffer_discards)
             .into_iter()
             .collect();
+        pending.relative_tail_open = false;
         let mut actions = BTreeMap::new();
         let mut continuous = Vec::new();
         for (key, held) in &self.held {
@@ -467,7 +468,9 @@ impl ActionState {
         }
         snapshot.continuous = (continuous != snapshot.held).then_some(continuous);
         if !snapshot.within_limits() {
-            *self = Self::default();
+            if let Some(pending) = &mut self.edges.pending {
+                *pending = PendingFixedInput::default();
+            }
             return None;
         }
         Some(Arc::new(snapshot))
@@ -524,7 +527,6 @@ impl ActionState {
             ..RecordedActions::default()
         };
         if !snapshot.within_limits() {
-            *self = Self::default();
             return None;
         }
         Some(Arc::clone(self.edges.steady.insert(Arc::new(snapshot))))

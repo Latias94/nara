@@ -69,28 +69,10 @@ use crate::{
     vehicle::{Support, VehicleBodySnapshot, VehicleInputs, VehiclePhysicsBackend, VehicleStep},
 };
 
-const MIN_BARYX_HALF_EXTENT: f32 = 0.0025;
-const GROUND_DOT: f32 = 1.0e-3;
-const GROUND_PREDICTION: f32 = 0.05;
-const DEFAULT_BARYX_SUBSTEPS: u32 = 4;
+use nara_physics::{GROUND_DOT, GROUND_PREDICTION, baryx_equivalent_damping};
 
-/// Convert a single-step Nara damping coefficient (`v' = v / (1 + d * dt)`) into the
-/// equivalent per-substep Baryx rate (`v' = v / (1 + d_sub * dt / N)^N`).
-#[inline]
-fn baryx_equivalent_damping(damping: f32, dt: f32, substeps: u32) -> f32 {
-    if damping <= 0.0 || dt <= 0.0 || substeps <= 1 || !damping.is_finite() || !dt.is_finite() {
-        return damping;
-    }
-    let n = f64::from(substeps);
-    let dt64 = f64::from(dt);
-    let d64 = f64::from(damping);
-    let per_substep = (n / dt64) * ((1.0 + d64 * dt64).powf(1.0 / n) - 1.0);
-    if per_substep.is_finite() && per_substep >= 0.0 {
-        per_substep as f32
-    } else {
-        damping
-    }
-}
+const MIN_BARYX_HALF_EXTENT: f32 = 0.0025;
+const DEFAULT_BARYX_SUBSTEPS: u32 = 4;
 
 fn thin_box_trimesh(he: Vec3) -> Result<Shape3d, PhysicsError3d> {
     let (x, y, z) = (he.x, he.y, he.z);
@@ -1299,8 +1281,38 @@ impl BaryxWorld3d {
         out.flag(self.initialized);
         out.f32(self.last_step_dt);
 
-        out.len_prefix(self.pending_pushes.len());
-        for push in &self.pending_pushes {
+        let canon_f32 = |v: f32| {
+            if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        let canon_vec3 = |v: Vec3| [canon_f32(v.x), canon_f32(v.y), canon_f32(v.z)];
+
+        let mut pushes: Vec<_> = self
+            .pending_pushes
+            .iter()
+            .filter_map(|push| {
+                let ord = out.order(push.target_entity);
+                (ord != u64::MAX).then_some((
+                    (
+                        ord,
+                        canon_vec3(push.local_point),
+                        canon_vec3(push.direction),
+                        canon_vec3(push.velocity),
+                        push.push.push_dynamic_bodies,
+                        canon_f32(push.push.character_mass),
+                        push.push.max_push_mass.map(canon_f32),
+                        canon_f32(push.push.push_impulse_scale),
+                    ),
+                    push,
+                ))
+            })
+            .collect();
+        pushes.sort_unstable_by_key(|(key, _)| *key);
+        out.len_prefix(pushes.len());
+        for (_, push) in pushes {
             out.entity(push.target_entity);
             out.floats(push.local_point.to_array());
             out.floats(push.direction.to_array());
@@ -1308,10 +1320,14 @@ impl BaryxWorld3d {
             push.push.encode_settings(out);
         }
 
-        let mut rebase_events = self.pending_rebase_contacts.clone();
+        let mut rebase_events: Vec<_> = self
+            .pending_rebase_contacts
+            .iter()
+            .filter(|(p, _)| out.order(p.a) != u64::MAX && out.order(p.b) != u64::MAX)
+            .collect();
         rebase_events.sort_by_key(|(p, _)| (out.order(p.a), out.order(p.b), p.is_sensor));
         out.len_prefix(rebase_events.len());
-        for (p, started) in &rebase_events {
+        for (p, started) in rebase_events {
             out.entity(p.a);
             out.entity(p.b);
             out.flag(*started);
@@ -7340,5 +7356,97 @@ mod unit_tests {
             .try_restore_checkpoint(&cp)
             .expect("restore heightfield checkpoint");
         assert_eq!(restored.state_digest(), baryx.state_digest());
+    }
+
+    #[test]
+    #[should_panic(expected = "restore_checkpoint")]
+    fn baryx_3d_restore_checkpoint_panics_on_corrupted_checkpoint_instead_of_swallowing() {
+        let mut app = baryx_app();
+        app.world_mut().unwrap().spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::Sphere { radius: 0.5 },
+            Transform::IDENTITY,
+        ));
+        app.step_fixed(STEP).unwrap();
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+        let mut cp = baryx_ref(&physics).try_capture_checkpoint().unwrap();
+        BaryxWorld3d::corrupt_checkpoint_for_test(&mut cp);
+        let wrapped = crate::PhysicsCheckpoint3d::from_baryx_for_test(cp);
+        physics.restore_checkpoint(&wrapped);
+    }
+
+    #[test]
+    fn baryx_3d_encode_solver_state_is_deterministic_for_same_target_pushes_and_untracked_entries()
+    {
+        let mut world = nara_ecs::World::new();
+        let e1 = world.spawn_empty().id();
+        let e2 = world.spawn_empty().id();
+        let untracked = world.spawn_empty().id();
+        let tracked = [e1, e2];
+
+        let push_a = BaryxPendingPush {
+            target_entity: e1,
+            local_point: Vec3::new(1.0, 2.0, 3.0),
+            direction: Vec3::X,
+            velocity: Vec3::new(3.0, 0.0, 0.0),
+            push: CharacterPush::default(),
+        };
+        let push_b = BaryxPendingPush {
+            target_entity: e1,
+            local_point: Vec3::new(-1.0, 0.5, 0.0),
+            direction: Vec3::Y,
+            velocity: Vec3::new(0.0, 4.0, 0.0),
+            push: CharacterPush::default(),
+        };
+        let push_untracked = BaryxPendingPush {
+            target_entity: untracked,
+            local_point: Vec3::ZERO,
+            direction: Vec3::X,
+            velocity: Vec3::ONE,
+            push: CharacterPush::default(),
+        };
+        let pair_1 = ContactPair {
+            a: e1,
+            b: e2,
+            point: Vec3::ZERO,
+            normal: Vec3::Y,
+            penetration: 0.1,
+            is_sensor: false,
+        };
+        let pair_2 = ContactPair {
+            a: e1,
+            b: e2,
+            point: Vec3::ONE,
+            normal: Vec3::X,
+            penetration: 0.2,
+            is_sensor: true,
+        };
+        let pair_untracked = ContactPair {
+            a: e1,
+            b: untracked,
+            point: Vec3::ZERO,
+            normal: Vec3::Y,
+            penetration: 0.3,
+            is_sensor: false,
+        };
+
+        let encode = |pushes: Vec<BaryxPendingPush>, contacts: Vec<(ContactPair<Vec3>, bool)>| {
+            let b = BaryxWorld3d {
+                pending_pushes: pushes,
+                pending_rebase_contacts: contacts,
+                ..BaryxWorld3d::default()
+            };
+            let order = |e: Entity| tracked.iter().position(|&t| t == e).map(|i| i as u64);
+            let mut out = FixedBytes::new(&order);
+            b.encode_solver_state(&tracked, &mut out);
+            out.try_finish().unwrap()
+        };
+
+        let bytes_ab = encode(
+            vec![push_a.clone(), push_b.clone(), push_untracked],
+            vec![(pair_1, true), (pair_2, false), (pair_untracked, true)],
+        );
+        let bytes_ba = encode(vec![push_b, push_a], vec![(pair_2, false), (pair_1, true)]);
+        assert_eq!(bytes_ab, bytes_ba);
     }
 }

@@ -31,12 +31,12 @@ use afterpose::{
 use nara_app::{SpatialDiscontinuity, VirtualTime};
 use nara_core::{Affine3A, Mat3, Quat, Vec2, Vec3};
 use nara_ecs::{
-    Entity, Local, QueryState, World,
+    Disabled, Entity, Local, QueryState, World,
     bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader},
     error::BevyError,
 };
 use nara_scene::WorldWind3d;
-use nara_scene::spatial::{ChildOf, GlobalTransform, Transform};
+use nara_scene::spatial::{ChildOf, GlobalTransform, OriginExempt, Transform};
 
 use super::{
     PoseConstraintStatus, PoseState, hierarchy_into, hierarchy_path, joint, parent_affine,
@@ -1175,7 +1175,9 @@ pub(super) mod look_at {
             }
         }
         state.look_at.retain(|&entity, _| {
-            world.get::<LookAtIk3d>(entity).is_some() && world.get::<Transform>(entity).is_some()
+            world.get::<Disabled>(entity).is_none()
+                && world.get::<LookAtIk3d>(entity).is_some()
+                && world.get::<Transform>(entity).is_some()
         });
         for (entity, _, local, parent) in world
             .query::<(Entity, &LookAtIk3d, &Transform, Option<&ChildOf>)>()
@@ -1536,6 +1538,19 @@ pub(super) mod node_constraint {
     }
 
     pub(in crate::pose) fn capture_references(world: &mut World, state: &mut PoseState) {
+        if let Some(component) = world.component_id::<NodeConstraint3d>()
+            && let Some(removed) = world.removed_components().get(component)
+        {
+            if state.removed_node_constraint.missed_messages(removed) != 0 {
+                state.node_constraint_rests.clear();
+            }
+            for removal in state.removed_node_constraint.read(removed).cloned() {
+                state.node_constraint_rests.remove(&Entity::from(removal));
+            }
+        }
+        state.node_constraint_rests.retain(|&owner, _| {
+            world.get::<Disabled>(owner).is_none() && world.get::<NodeConstraint3d>(owner).is_some()
+        });
         let mut query = world.query::<(Entity, &NodeConstraint3d)>();
         let entries: Vec<_> = query
             .iter(world)
@@ -1903,6 +1918,8 @@ pub(super) mod hit_reaction {
         joints: Vec<Entity>,
         parent_entities: Vec<Option<Entity>>,
         root_indices: Vec<usize>,
+        joint_indices: EntityHashMap<usize>,
+        is_root: Vec<bool>,
         skeleton: Skeleton,
         ids: Vec<BoneId>,
         state: HitReactionState,
@@ -1921,9 +1938,21 @@ pub(super) mod hit_reaction {
             .collect();
 
         world.resource_scope(|world, mut pose_state: nara_ecs::Mut<PoseState>| {
-            pose_state
-                .hit_reactions
-                .retain(|&owner, _| world.get::<HitReaction3d>(owner).is_some());
+            let pose_state = &mut *pose_state;
+            if let Some(component) = world.component_id::<HitReaction3d>()
+                && let Some(removed) = world.removed_components().get(component)
+            {
+                if pose_state.removed_hit_reaction.missed_messages(removed) != 0 {
+                    pose_state.hit_reactions.clear();
+                }
+                for removal in pose_state.removed_hit_reaction.read(removed).cloned() {
+                    pose_state.hit_reactions.remove(&Entity::from(removal));
+                }
+            }
+            pose_state.hit_reactions.retain(|&owner, _| {
+                world.get::<Disabled>(owner).is_none()
+                    && world.get::<HitReaction3d>(owner).is_some()
+            });
 
             for owner in owners {
                 let Some(component) = world.get::<HitReaction3d>(owner).cloned() else {
@@ -1951,6 +1980,7 @@ pub(super) mod hit_reaction {
                     }
                 }
                 if !valid || resolved_joints.is_empty() {
+                    pose_state.hit_reactions.remove(&owner);
                     continue;
                 }
 
@@ -1971,6 +2001,8 @@ pub(super) mod hit_reaction {
                 if needs_rebuild {
                     let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
                     let mut root_indices = Vec::new();
+                    let mut joint_indices = EntityHashMap::with_capacity(resolved_joints.len());
+                    let mut is_root = vec![false; resolved_joints.len()];
                     let mut topology_valid = true;
                     for (idx, &entity) in resolved_joints.iter().enumerate() {
                         // Walk ancestors so intermediate relays between listed joints are detected.
@@ -1978,8 +2010,7 @@ pub(super) mod hit_reaction {
                         let mut cursor = parent_entities[idx];
                         let mut has_intermediate_relay = false;
                         while let Some(anc) = cursor {
-                            if let Some(pos) = resolved_joints[..idx].iter().position(|&e| e == anc)
-                            {
+                            if let Some(&pos) = joint_indices.get(&anc) {
                                 parent_idx = Some(pos as u16);
                                 break;
                             }
@@ -1992,7 +2023,9 @@ pub(super) mod hit_reaction {
                         }
                         if parent_idx.is_none() {
                             root_indices.push(idx);
+                            is_root[idx] = true;
                         }
+                        joint_indices.entry(entity).or_insert(idx);
                         let local = *world.get::<Transform>(entity).unwrap();
                         builder.add_bone(parent_idx, nara_to_afterpose_transform(local));
                     }
@@ -2014,6 +2047,8 @@ pub(super) mod hit_reaction {
                             joints: resolved_joints.clone(),
                             parent_entities: parent_entities.clone(),
                             root_indices,
+                            joint_indices,
+                            is_root,
                             skeleton,
                             ids,
                             state,
@@ -2036,7 +2071,7 @@ pub(super) mod hit_reaction {
                 for (idx, (&entity, &bone)) in resolved_joints.iter().zip(&entry.ids).enumerate() {
                     let local = *world.get::<Transform>(entity).unwrap();
                     base_rots.push(local.rotation);
-                    if idx > 0 && entry.root_indices.contains(&idx) {
+                    if idx > 0 && entry.is_root[idx] {
                         let own_parent = parent_affine(world, entity).unwrap_or(Affine3A::IDENTITY);
                         let rel = if socket::invertible(root_parent) {
                             root_parent.inverse() * own_parent * local.affine()
@@ -2060,7 +2095,7 @@ pub(super) mod hit_reaction {
 
                 for impulse in pending {
                     if let Some(target_e) = impulse.bone.resolve(world, owner)
-                        && let Some(pos) = resolved_joints.iter().position(|&e| e == target_e)
+                        && let Some(&pos) = entry.joint_indices.get(&target_e)
                     {
                         apply_hit_impulse(
                             &entry.skeleton,
@@ -2087,7 +2122,7 @@ pub(super) mod hit_reaction {
                     {
                         let mut solved = pose.local(bone).rotation.normalize();
                         if idx > 0
-                            && roots_to_propagate.contains(&idx)
+                            && entry.is_root[idx]
                             && let Some(own_parent) = parent_affine(world, entity)
                         {
                             let rp_rot =
@@ -2109,7 +2144,7 @@ pub(super) mod hit_reaction {
                     }
                     if changed {
                         for root_idx in roots_to_propagate {
-                            propagate_pose(world, &mut pose_state, resolved_joints[root_idx])?;
+                            propagate_pose(world, pose_state, resolved_joints[root_idx])?;
                         }
                     }
                 }
@@ -2976,11 +3011,19 @@ pub(super) mod spring {
             return None;
         }
         let position = position.to_array();
-        let origin_offset = world
-            .get_resource::<nara_scene::WorldOriginOffset3d>()
-            .copied()
-            .unwrap_or_default()
-            .accumulated_offset;
+        let origin_exempt = work
+            .path
+            .iter()
+            .any(|&entity| world.get::<OriginExempt>(entity).is_some());
+        let origin_offset = if origin_exempt {
+            [0.0; 3]
+        } else {
+            world
+                .get_resource::<nara_scene::WorldOriginOffset3d>()
+                .copied()
+                .unwrap_or_default()
+                .accumulated_offset
+        };
         let absolute_position = [
             position[0] + origin_offset[0],
             position[1] + origin_offset[1],
@@ -3428,9 +3471,10 @@ pub(super) mod spring {
         // Clear history when a spring is removed, disabled, or invalid (< 2 joints) so
         // re-enabling starts cleanly without inheriting stale momentum.
         work.histories.retain(|&owner, _| {
-            world
-                .get::<SpringBone3d>(owner)
-                .is_some_and(|spring| spring.enabled && spring.joints.len() >= 2)
+            world.get::<Disabled>(owner).is_none()
+                && world
+                    .get::<SpringBone3d>(owner)
+                    .is_some_and(|spring| spring.enabled && spring.joints.len() >= 2)
         });
 
         if work.owners.is_empty() {

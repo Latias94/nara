@@ -193,7 +193,7 @@ impl Activations {
                 ))
             })
             .collect();
-        entries.sort_by_key(|row| row.0);
+        entries.sort_unstable_by_key(|row| row.0);
         out.len_prefix(entries.len());
         for (i, target, original, claim) in entries {
             out.u64(i);
