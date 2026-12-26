@@ -421,7 +421,7 @@ fn animated_glb_cache_reimports_the_transform_binding_and_reuses_the_new_bundle(
     previous
         .register_adapter(
             crate::IMPORTER_ID,
-            "nara.baozi.v3+baozi-0.2.2",
+            "nara.baozi.v0+baozi-0.2.2",
             move |bytes, ctx| {
                 let bundle = crate::BaoziImporter.import(bytes, ctx)?;
                 let mut products = bundle.subproducts().to_vec();
