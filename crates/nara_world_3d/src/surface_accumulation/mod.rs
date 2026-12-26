@@ -181,7 +181,7 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
             .flat_map(|f| f.views().iter().map(move |v| (*f, v)))
             .filter(|(_, v)| v.mapping_3d().is_some())
             .collect();
-        views.sort_by_key(|(_, v)| (v.camera_entity, v.id));
+        views.sort_unstable_by_key(|(_, v)| (v.camera_entity, v.id));
         let config = self.config.first_enabled(world, valid_accumulation);
         let explicit_anchor = config.and_then(|(entity, _)| position(world, entity));
         let origin = world

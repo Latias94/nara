@@ -13,10 +13,9 @@ use nara::{
 use crate::{
     DemoResult,
     runner::{
-        GPU_TIMEOUT, VERIFY_FRAMES, WARMUP_FRAMES, offscreen_scene, save_capture, verify_image,
+        VERIFY_FRAMES, WARMUP_FRAMES, gpu_timeout, offscreen_scene, save_capture, verify_image,
     },
     scene::{self, Ocean, Preset, REBASE_METRES, SceneHandles},
-    showcase_verify::submission_timeout,
     trace::PerfettoProbe,
 };
 
@@ -43,7 +42,7 @@ fn capture(
     Ok(readback.read_image(
         gpu,
         image,
-        submission_timeout(gpu.adapter().get_info().device_type, GPU_TIMEOUT),
+        gpu_timeout(gpu.adapter().get_info().device_type),
     )?)
 }
 

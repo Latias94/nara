@@ -8,7 +8,6 @@ use super::{
 
 const HEADER_BYTES: usize = 12;
 const ROW_BYTES: usize = 69;
-const DIGEST_BYTES: usize = 32;
 const DOUBLE_SIDED: u8 = 1 << 0;
 const SCENE_COLOR: u8 = 1 << 1;
 const CUSTOM_SHADER: u8 = 1 << 2;
@@ -16,14 +15,15 @@ const SHADER_DIGEST: u8 = 1 << 3;
 const KNOWN_FLAGS: u8 = DOUBLE_SIDED | SCENE_COLOR | CUSTOM_SHADER | SHADER_DIGEST;
 
 pub const MAX_PSO_MANIFEST_COOKED_BYTES: usize =
-    HEADER_BYTES + MAX_ENTRIES * ROW_BYTES + DIGEST_BYTES;
+    HEADER_BYTES + MAX_ENTRIES * ROW_BYTES + blake3::OUT_LEN;
 
 impl PsoManifest {
     /// Encodes the canonical manifest for runtime prewarming.
     #[must_use]
     pub fn encode_cooked(&self) -> Vec<u8> {
         let entries = self.entries();
-        let mut bytes = Vec::with_capacity(HEADER_BYTES + entries.len() * ROW_BYTES + DIGEST_BYTES);
+        let mut bytes =
+            Vec::with_capacity(HEADER_BYTES + entries.len() * ROW_BYTES + blake3::OUT_LEN);
         bytes.extend_from_slice(b"NPSO");
         bytes.extend_from_slice(&VERSION.to_le_bytes());
         bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
@@ -65,7 +65,7 @@ impl PsoManifest {
             return Err(Error::Limit);
         }
         let (body, digest) = bytes
-            .split_last_chunk::<DIGEST_BYTES>()
+            .split_last_chunk::<{ blake3::OUT_LEN }>()
             .ok_or(Error::Format("length"))?;
         let (header, rows) = body
             .split_first_chunk::<HEADER_BYTES>()

@@ -21,7 +21,7 @@ use super::{
 
 /// Maximum finite linear radiance representable in binary16 (`ImageFormat::Rgba16Float`).
 #[cfg(feature = "hdr-import")]
-pub const MAX_HDR_RADIANCE: f32 = 65_504.0;
+pub const MAX_HDR_RADIANCE: f32 = nara_core::MAX_HALF_FLOAT;
 
 #[cfg(feature = "hdr-import")]
 const RADIANCE_MAGIC: &[u8; 10] = b"#?RADIANCE";

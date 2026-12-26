@@ -158,6 +158,17 @@ pub struct FoliageFeature3d {
     gpu: Option<FoliageGpu>,
 }
 
+impl FoliageFeature3d {
+    /// Submitted vs applied foliage trail interactors across fields extracted in the latest frame.
+    #[must_use]
+    pub fn trail_interactor_stats(&self) -> nara_render_data_3d::WorldBudgetCount3d {
+        self.trail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .interactor_stats()
+    }
+}
+
 impl RenderFeature3d for FoliageFeature3d {
     fn prepare_device(
         &mut self,

@@ -1,13 +1,26 @@
-use crate::{LiveEntityAddress, SomDrawKind, SomEntityKey};
+#[cfg(any(feature = "2d", feature = "3d"))]
+use crate::LiveEntityAddress;
+use crate::{SomDrawKind, SomEntityKey};
+#[cfg(any(feature = "2d", feature = "3d"))]
 use nara_asset::{
     AlphaMode, TextureRef,
     image::{ImageAsset, ImageColorSpace, ImageFormat, SamplerDescriptor, f16_to_f32},
 };
-use nara_core::{Color, Mat4, Vec2, Vec3, Vec4};
+#[cfg(not(any(feature = "2d", feature = "3d")))]
+use nara_asset::{
+    AlphaMode,
+    image::{ImageAsset, SamplerDescriptor},
+};
+#[cfg(any(feature = "2d", feature = "3d"))]
+use nara_core::Color;
+use nara_core::{Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
+#[cfg(any(feature = "2d", feature = "3d"))]
 use nara_render_data::RenderLayers;
+use nara_scene::SceneManager;
+#[cfg(any(feature = "2d", feature = "3d"))]
 use nara_scene::{
-    EntityIdentity, Name, SceneManager, SceneMember,
+    EntityIdentity, Name, SceneMember,
     spatial::{ChildOf, GlobalTransform, InheritedVisibility, Visibility},
 };
 use std::{
@@ -38,6 +51,7 @@ pub(crate) struct Surface {
     pub max_alpha: f32,
 }
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 fn decode_surface_rgba8(asset: &ImageAsset) -> Option<ImageAsset> {
     if asset.format().is_hdr() {
         let mut rgba = Vec::with_capacity(asset.extent().pixel_count() as usize * 4);
@@ -73,9 +87,12 @@ fn decode_surface_rgba8(asset: &ImageAsset) -> Option<ImageAsset> {
 }
 
 // Decode and scan a shared atlas once, independent of sprite and camera counts.
+#[cfg(any(feature = "2d", feature = "3d"))]
 type CachedImage = (Option<Arc<ImageAsset>>, f32);
+#[cfg(any(feature = "2d", feature = "3d"))]
 #[derive(Default)]
 struct Images(std::collections::HashMap<nara_asset::image::ImageContentHash, CachedImage>);
+#[cfg(any(feature = "2d", feature = "3d"))]
 impl Images {
     fn surface(
         &mut self,
@@ -132,12 +149,14 @@ impl Surface {
 pub(crate) struct Geometry {
     vertices: Arc<[Vertex]>,
     indices: Arc<[[u32; 3]]>,
+    #[cfg(any(feature = "2d", feature = "3d"))]
     bounds: [Vec3; 2],
     model: Mat4,
     color: Vec4,
     reflected: bool,
 }
 impl Geometry {
+    #[cfg(any(feature = "2d", feature = "3d"))]
     fn new(vertices: Vec<Vertex>, indices: Vec<[u32; 3]>) -> Option<Self> {
         if indices.is_empty()
             || vertices.iter().any(|v| {
@@ -232,6 +251,7 @@ impl Draw {
     }
 }
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 struct Source<'a> {
     world: &'a World,
     entity: Entity,
@@ -239,6 +259,7 @@ struct Source<'a> {
     epoch: u64,
     address_of: &'a dyn Fn(Entity) -> Option<nara_scene::LiveEntityAddress>,
 }
+#[cfg(any(feature = "2d", feature = "3d"))]
 impl Source<'_> {
     fn draw(&self, kind: SomDrawKind, geometry: Geometry, surface: Surface) -> Draw {
         let world = self.world;
@@ -305,6 +326,7 @@ impl Source<'_> {
         }
     }
 }
+#[cfg(any(feature = "2d", feature = "3d"))]
 fn rgba(c: Color) -> Vec4 {
     Vec4::new(c.r, c.g, c.b, c.a)
 }
@@ -321,6 +343,7 @@ struct Skipped {
     layers: u64,
     instances: u32,
 }
+#[cfg(any(feature = "2d", feature = "3d"))]
 impl Source<'_> {
     fn visible(&self) -> bool {
         match self
@@ -388,26 +411,31 @@ impl FrozenCaptureSnapshot {
         session_epoch: u64,
         address_of: impl Fn(Entity) -> Option<nara_scene::LiveEntityAddress>,
     ) -> Self {
+        #[cfg(not(any(feature = "2d", feature = "3d")))]
+        let _ = (world, session_epoch, &address_of);
         let mut snapshot = Self::default();
-        let poses = world.get_resource::<nara_render_data::CameraPresentationPoses>();
-        let mut images = Images::default();
-        for entity in world.iter_entities() {
-            let model = poses
-                .and_then(|p| p.get(entity.id()))
-                .map(Mat4::from)
-                .or_else(|| entity.get::<GlobalTransform>().map(|t| t.matrix()))
-                .unwrap_or(Mat4::ZERO);
-            let source = Source {
-                world,
-                entity: entity.id(),
-                model,
-                epoch: session_epoch,
-                address_of: &address_of,
-            };
-            #[cfg(feature = "2d")]
-            source.flat(&mut snapshot, &mut images);
-            #[cfg(feature = "3d")]
-            source.meshes(&mut snapshot, &mut images);
+        #[cfg(any(feature = "2d", feature = "3d"))]
+        {
+            let poses = world.get_resource::<nara_render_data::CameraPresentationPoses>();
+            let mut images = Images::default();
+            for entity in world.iter_entities() {
+                let model = poses
+                    .and_then(|p| p.get(entity.id()))
+                    .map(Mat4::from)
+                    .or_else(|| entity.get::<GlobalTransform>().map(|t| t.matrix()))
+                    .unwrap_or(Mat4::ZERO);
+                let source = Source {
+                    world,
+                    entity: entity.id(),
+                    model,
+                    epoch: session_epoch,
+                    address_of: &address_of,
+                };
+                #[cfg(feature = "2d")]
+                source.flat(&mut snapshot, &mut images);
+                #[cfg(feature = "3d")]
+                source.meshes(&mut snapshot, &mut images);
+            }
         }
         let draws = &mut snapshot.draws;
         let keys: BTreeSet<_> = draws.iter().filter_map(|d| d.key.clone()).collect();
@@ -452,7 +480,7 @@ impl FrozenCaptureSnapshot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "2d", feature = "3d")))]
 mod hdr_snapshot_tests {
     use super::*;
     use nara_asset::image::{ImageExtent, f32_to_f16};

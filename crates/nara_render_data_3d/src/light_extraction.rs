@@ -391,7 +391,9 @@ impl SceneLights {
                             .normal
                             .extend(if light.two_sided { 1.0 } else { 0.0 })
                             .to_array(),
-                        radiance: radiance.min(Vec3::splat(65_504.0)).to_array(),
+                        radiance: radiance
+                            .min(Vec3::splat(nara_core::MAX_HALF_FLOAT))
+                            .to_array(),
                         kind: LightData::AREA,
                         projector_right: rect.right.extend(rect.quarter_area).to_array(),
                         projector_up: rect.up.extend(rect.cluster_radius).to_array(),

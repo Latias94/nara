@@ -22,7 +22,6 @@ const CLOUD: u8 = 1;
 const WIND: u8 = 2;
 const HISTORY: u8 = 4;
 const MAX_BYTES: usize = 1024 * 1024;
-const DIGEST_BYTES: usize = 32;
 const VERTEX: u8 = 1 << 0;
 const SURFACE: u8 = 1 << 1;
 const LIGHTING: u8 = 1 << 2;
@@ -129,7 +128,7 @@ impl Shader3dAsset {
             return Err(Error::Limit);
         }
         let (body, digest) = bytes
-            .split_last_chunk::<DIGEST_BYTES>()
+            .split_last_chunk::<{ blake3::OUT_LEN }>()
             .ok_or(Error::Format)?;
         let mut input = Reader(ByteReader::new(body));
         if input.read::<4>()? != MAGIC {
@@ -188,7 +187,7 @@ impl Shader3dAsset {
             || hooks == Material3dHooks::default()
             || (tier == MaterialLayoutTier::UnlitCustom
                 && (hooks.direct_light_custom || hooks.indirect_light_custom))
-            || input.read::<DIGEST_BYTES>()? != *blake3::hash(base.as_bytes()).as_bytes()
+            || input.read::<{ blake3::OUT_LEN }>()? != *blake3::hash(base.as_bytes()).as_bytes()
         {
             return Err(Error::Metadata);
         }
@@ -196,8 +195,8 @@ impl Shader3dAsset {
             return Err(ShaderCompileError::InvalidVertexBoundsPadding.into());
         }
         let metadata = &body[..body.len() - input.0.remaining()];
-        let interface = input.read::<DIGEST_BYTES>()?;
-        let digest = input.read::<DIGEST_BYTES>()?;
+        let interface = input.read::<{ blake3::OUT_LEN }>()?;
+        let digest = input.read::<{ blake3::OUT_LEN }>()?;
         let suffix = str::from_utf8(input.take(source_len)?)?;
         if !input.0.is_empty() {
             return Err(Error::Format);

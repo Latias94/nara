@@ -1,5 +1,55 @@
 use super::*;
 
+pub(super) const PLAN_CACHE_MIN_CAPACITY: usize = 32;
+
+/// LRU cache of compiled frame plans sized for active multi-target working sets.
+pub(super) struct FramePlanCache<T> {
+    entries: Vec<Arc<T>>,
+    capacity: usize,
+}
+
+impl<T> Default for FramePlanCache<T> {
+    fn default() -> Self {
+        Self::with_capacity(PLAN_CACHE_MIN_CAPACITY)
+    }
+}
+
+impl<T> FramePlanCache<T> {
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub(super) fn ensure_capacity(&mut self, active_targets: usize) {
+        self.capacity = self
+            .capacity
+            .max(active_targets.max(PLAN_CACHE_MIN_CAPACITY));
+    }
+
+    pub(super) fn get(&mut self, mut matches: impl FnMut(&T) -> bool) -> Option<Arc<T>> {
+        let index = self.entries.iter().position(|entry| matches(entry))?;
+        // Promote the hit to MRU (back) so eviction drops the least-recently-used plan.
+        if index + 1 < self.entries.len() {
+            self.entries[index..].rotate_left(1);
+        }
+        self.entries.last().map(Arc::clone)
+    }
+
+    pub(super) fn insert(&mut self, plan: Arc<T>) {
+        while self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+        }
+        self.entries.push(plan);
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 impl Renderer {
     /// Resolves image-target dependency order when re-driving redraws on an existing frame.
     pub fn redraw_packets(
@@ -77,24 +127,15 @@ impl Renderer {
             submission,
             requirements,
         )?;
-        if let Some(plan) = self
-            .plans
-            .iter()
-            .find(|plan| plan.declaration == declaration)
-        {
-            return Ok(TargetPlan {
-                frame: Arc::clone(plan),
-            });
+        if let Some(plan) = self.plans.get(|plan| plan.declaration == declaration) {
+            return Ok(TargetPlan { frame: plan });
         }
         let plan = declaration.compile()?;
         for slot in plan.graph.slot_descriptors() {
             slot.validate_on(&self.context)?;
         }
         let plan = Arc::new(plan);
-        if self.plans.len() == 8 {
-            self.plans.remove(0);
-        }
-        self.plans.push(Arc::clone(&plan));
+        self.plans.insert(Arc::clone(&plan));
         Ok(TargetPlan { frame: plan })
     }
 

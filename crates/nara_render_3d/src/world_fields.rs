@@ -27,7 +27,7 @@ impl WorldFieldShared {
         GraphResourceKey::new("nara.world_3d", "hydrology_field");
 
     /// Sentinel stored in channel 0 (`water_surface_y`) of [`Self::HYDROLOGY`] for dry texels.
-    pub const HYDROLOGY_DRY_HEIGHT: f32 = -65504.0;
+    pub const HYDROLOGY_DRY_HEIGHT: f32 = -nara_core::MAX_HALF_FLOAT;
 
     /// Lowest valid channel-0 height for wet texels in [`Self::HYDROLOGY`].
     pub const HYDROLOGY_MIN_VALID_HEIGHT: f32 = -65472.0;

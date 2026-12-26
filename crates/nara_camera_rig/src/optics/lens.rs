@@ -301,9 +301,7 @@ pub(crate) fn sync_lens_dof(
     let cameras_iter = &mut cameras;
     #[cfg(not(feature = "3d"))]
     let cameras_iter = &cameras;
-    for (entity, camera, global, visibility, brain, dof, binding) in cameras_iter {
-        #[cfg(not(feature = "3d"))]
-        let _ = dof;
+    for (entity, camera, global, visibility, brain, _dof, binding) in cameras_iter {
         if camera.pbr().is_none() || !camera.is_active(binding, Some(visibility), false) {
             continue;
         }
@@ -316,7 +314,7 @@ pub(crate) fn sync_lens_dof(
             map.0.insert(entity, lens);
         }
         #[cfg(feature = "3d")]
-        if let Some(mut dof) = dof {
+        if let Some(mut dof) = _dof {
             if let Some(lens) = lens {
                 baselines.entry(entity).or_insert(*dof);
                 let settings = lens.dof(*dof);

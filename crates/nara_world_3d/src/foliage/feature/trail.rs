@@ -20,6 +20,7 @@ use nara_render_core::{
     },
 };
 use nara_render_data::RenderLayers;
+use nara_render_data_3d::WorldBudgetCount3d;
 use nara_scene::{WorldOriginOffset3d, spatial::is_origin_exempt};
 
 use crate::{
@@ -506,6 +507,12 @@ impl TrailEncodeTarget for RenderFeature3dPrepare<'_, '_> {
     }
 }
 
+struct RankedInteractor {
+    dist_sq: f64,
+    entity: Entity,
+    row: TrailInteractor,
+}
+
 #[derive(Default)]
 pub(super) struct FoliageTrailShared {
     storage_unavailable: bool,
@@ -516,12 +523,18 @@ pub(super) struct FoliageTrailShared {
     plans: HashMap<TrailRingKey, TrailSubmissionPlan>,
     view_sources: HashMap<RenderViewId, TrailViewSource>,
     pending_retirements: HashSet<TrailRingKey>,
+    ranked_interactors: Vec<RankedInteractor>,
+    interactor_stats: WorldBudgetCount3d,
     fallback: Option<TrailFallbackTexture>,
     gpu: Option<TrailGpuState>,
     next_generation: u64,
 }
 
 impl FoliageTrailShared {
+    pub(super) const fn interactor_stats(&self) -> WorldBudgetCount3d {
+        self.interactor_stats
+    }
+
     fn allocate_generation(&mut self) -> u64 {
         self.next_generation = self.next_generation.saturating_add(1).max(1);
         self.next_generation
@@ -550,6 +563,8 @@ impl FoliageTrailShared {
         self.plans.clear();
         self.view_sources.clear();
         self.pending_retirements.clear();
+        self.ranked_interactors.clear();
+        self.interactor_stats = WorldBudgetCount3d::default();
         self.last_stamp = None;
         self.finished_submission = None;
     }
@@ -650,6 +665,7 @@ impl FoliageTrailShared {
         self.begin_submission(stamp);
         self.plans.clear();
         self.view_sources.clear();
+        self.interactor_stats = WorldBudgetCount3d::default();
         if self.storage_unavailable {
             return;
         }
@@ -678,7 +694,7 @@ impl FoliageTrailShared {
             .flat_map(|frame| frame.views().iter().map(move |view| (*frame, view)))
             .filter(|(_, view)| view.dimension() == ViewDimension::ThreeD)
             .collect();
-        ordered_views.sort_by_key(|(_, view)| view.id);
+        ordered_views.sort_unstable_by_key(|(_, view)| view.id);
 
         for &(frame, view) in &ordered_views {
             if reflections.contains(&view.id) {
@@ -697,7 +713,7 @@ impl FoliageTrailShared {
             if visible_trail_fields.is_empty() {
                 continue;
             }
-            visible_trail_fields.sort_by_key(|field| field.surface.entity);
+            visible_trail_fields.sort_unstable_by_key(|field| field.surface.entity);
 
             let origin_exempt = is_origin_exempt(world, view.camera_entity);
             primary_view_exempt.insert(view.id, origin_exempt);
@@ -766,7 +782,7 @@ impl FoliageTrailShared {
                 );
 
                 let interactors = if step.stamp_live {
-                    collect_trail_interactors(
+                    let (interactors, stats) = collect_trail_interactors(
                         &active_samples,
                         field,
                         mask.layers(),
@@ -775,7 +791,10 @@ impl FoliageTrailShared {
                         extent_m,
                         world_eye,
                         step.next_ref_y,
-                    )
+                        &mut self.ranked_interactors,
+                    );
+                    self.interactor_stats.record(stats.submitted, stats.applied);
+                    interactors
                 } else {
                     Vec::new()
                 };
@@ -864,7 +883,7 @@ impl FoliageTrailShared {
         }
         let submission = self.submission;
         let mut ring_keys: Vec<TrailRingKey> = self.plans.keys().copied().collect();
-        ring_keys.sort_by_key(|key| (key.view, key.field, key.origin_exempt));
+        ring_keys.sort_unstable_by_key(|key| (key.view, key.field, key.origin_exempt));
 
         for key in ring_keys {
             let needs_new_ring = !self
@@ -1420,14 +1439,9 @@ fn collect_trail_interactors(
     extent_m: f32,
     world_eye: [f64; 3],
     trail_ref_y: f64,
-) -> Vec<TrailInteractor> {
-    struct RankedInteractor {
-        dist_sq: f64,
-        entity: Entity,
-        row: TrailInteractor,
-    }
-
-    let mut ranked: Vec<RankedInteractor> = Vec::new();
+    ranked: &mut Vec<RankedInteractor>,
+) -> (Vec<TrailInteractor>, WorldBudgetCount3d) {
+    ranked.clear();
     let extent_f64 = f64::from(extent_m);
 
     for &(sample, exempt) in samples {
@@ -1513,13 +1527,22 @@ fn collect_trail_interactors(
         });
     }
 
-    ranked.sort_by(|a, b| {
+    let submitted = ranked.len();
+    let cmp = |a: &RankedInteractor, b: &RankedInteractor| {
         a.dist_sq
             .total_cmp(&b.dist_sq)
             .then_with(|| a.entity.cmp(&b.entity))
-    });
-    ranked.truncate(MAX_TRAIL_INTERACTORS);
-    ranked.into_iter().map(|entry| entry.row).collect()
+    };
+    if submitted > MAX_TRAIL_INTERACTORS {
+        ranked.select_nth_unstable_by(MAX_TRAIL_INTERACTORS, cmp);
+        ranked.truncate(MAX_TRAIL_INTERACTORS);
+    }
+    ranked.sort_unstable_by(cmp);
+    let applied = ranked.len();
+    (
+        ranked.drain(..).map(|entry| entry.row).collect(),
+        WorldBudgetCount3d::new(submitted, applied),
+    )
 }
 
 fn field_vertical_contact(
@@ -2498,5 +2521,69 @@ mod tests {
         assert!(shared.debug_view_source(view_id).is_none());
         assert!(!shared.debug_has_compute_gpu());
         assert!(!shared.debug_has_fallback_texture());
+    }
+
+    #[test]
+    fn trail_interactor_overflow_keeps_nearest_in_order_and_tracks_dropped() {
+        use crate::{FoliageField3d, FoliageSettings3d, GpuWorldInteractor3d};
+
+        let hf = Arc::new(Heightfield3dAsset::flat(5, 5, Vec2::splat(64.0), 0.0).unwrap());
+        let field = FoliageField3d::new(hf).with_settings(FoliageSettings3d {
+            trail_enabled: true,
+            trail_extent_m: 64.0,
+            ..Default::default()
+        });
+        let extracted = ExtractedField {
+            surface: crate::gpu::Surface::new(
+                Entity::from_bits(1),
+                field,
+                nara_core::Affine3A::IDENTITY,
+            )
+            .unwrap(),
+            layers: RenderLayers::DEFAULT,
+            terrain: None,
+        };
+        let total = MAX_TRAIL_INTERACTORS + 9;
+        let samples: Vec<(WorldInteractorSample, bool)> = (0..total)
+            .map(|i| {
+                // Reverse distance order so closest interactors sit at the end of the slice.
+                let x = (total - 1 - i) as f32 * 0.08;
+                (
+                    WorldInteractorSample {
+                        entity: Entity::from_bits((i + 10) as u64),
+                        render_layers: Some(RenderLayers::DEFAULT),
+                        row: GpuWorldInteractor3d {
+                            position_radius: [x, 0.25, 0.0, 0.5],
+                            axis_half_height: [0.0, 1.0, 0.0, 0.0],
+                            velocity_strength: [0.0, 0.0, 0.0, 1.0],
+                            params: [0.25, 0.0, 0.0, 0.0],
+                        },
+                    },
+                    false,
+                )
+            })
+            .collect();
+
+        let mut scratch = Vec::new();
+        let (rows, stats) = collect_trail_interactors(
+            &samples,
+            &extracted,
+            RenderLayers::DEFAULT,
+            [0.0; 3],
+            [-32.0, -32.0],
+            64.0,
+            [0.0, 0.0, 0.0],
+            0.0,
+            &mut scratch,
+        );
+        assert_eq!(rows.len(), MAX_TRAIL_INTERACTORS);
+        assert_eq!(stats, WorldBudgetCount3d::new(total, MAX_TRAIL_INTERACTORS));
+        assert_eq!(stats.dropped(), 9);
+        // Nearest interactors (world x = 0.0, 0.08, ...) map to rel_x = 32.0, 32.08, ...
+        assert!((rows[0].pos_radius[0] - 32.0).abs() < 1.0e-4);
+        assert!((rows[1].pos_radius[0] - 32.08).abs() < 1.0e-4);
+        for pair in rows.windows(2) {
+            assert!(pair[0].pos_radius[0] <= pair[1].pos_radius[0]);
+        }
     }
 }

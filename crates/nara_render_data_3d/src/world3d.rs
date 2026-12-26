@@ -21,9 +21,9 @@ fn finite(value: f32, fallback: f32) -> f32 {
 }
 fn sanitized_tint(color: Color) -> Color {
     Color::rgba(
-        finite(color.r, 0.0).clamp(0.0, 65_504.0),
-        finite(color.g, 0.0).clamp(0.0, 65_504.0),
-        finite(color.b, 0.0).clamp(0.0, 65_504.0),
+        finite(color.r, 0.0).clamp(0.0, nara_core::MAX_HALF_FLOAT),
+        finite(color.g, 0.0).clamp(0.0, nara_core::MAX_HALF_FLOAT),
+        finite(color.b, 0.0).clamp(0.0, nara_core::MAX_HALF_FLOAT),
         finite(color.a, 1.0).clamp(0.0, 1.0),
     )
 }

@@ -56,6 +56,7 @@ pub(super) struct QueuedGeometry {
     geometry: Geometry,
     pub(super) order: PainterOrder,
     pub(super) entity: Entity,
+    capture_index: u32,
     pub(super) unlit: bool,
     pub(super) alpha_mode: AlphaMode,
     pub(super) normal_candidate: bool,
@@ -235,10 +236,12 @@ impl GeometryQueue {
                     affine,
                     ..mesh.clone()
                 });
+                let capture_index = u32::try_from(queued.draws.len()).unwrap_or(u32::MAX);
                 queued.draws.push(QueuedGeometry {
                     geometry: Geometry::Mesh { source, transform },
                     entity: mesh.entity,
                     order,
+                    capture_index,
                     unlit: mesh.unlit,
                     alpha_mode: mesh.instance.alpha_mode,
                     normal_candidate: !mesh.unlit && !matches!(mesh.normal, NormalMapState::Absent),
@@ -279,10 +282,12 @@ impl GeometryQueue {
                 }
                 let source = self.multi_mesh_sources.len();
                 self.multi_mesh_sources.push(mesh.clone());
+                let capture_index = u32::try_from(queued.draws.len()).unwrap_or(u32::MAX);
                 queued.draws.push(QueuedGeometry {
                     geometry: Geometry::MultiMesh { source, uniform },
                     entity: mesh.entity,
                     order,
+                    capture_index,
                     unlit: mesh.unlit,
                     alpha_mode: mesh.mesh.alpha_mode,
                     normal_candidate: !mesh.unlit && !matches!(mesh.normal, NormalMapState::Absent),
@@ -324,10 +329,12 @@ impl GeometryQueue {
                 if let Some(canvas) = &mut canvas {
                     canvas.draw(emitter.entity);
                 }
+                let capture_index = u32::try_from(queued.draws.len()).unwrap_or(u32::MAX);
                 queued.draws.push(QueuedGeometry {
                     geometry: Geometry::Particles { source, uniform },
                     order,
                     entity: emitter.entity,
+                    capture_index,
                     unlit: true,
                     alpha_mode: emitter.settings.alpha_mode,
                     normal_candidate: false,
@@ -337,10 +344,11 @@ impl GeometryQueue {
                     lighting_offset: None,
                 });
             }
-            queued.draws.sort_by(|left, right| {
+            queued.draws.sort_unstable_by(|left, right| {
                 left.order
                     .compare(&right.order)
                     .then_with(|| source_order(left.entity).cmp(&source_order(right.entity)))
+                    .then_with(|| left.capture_index.cmp(&right.capture_index))
             });
         }
         if self.is_empty() {

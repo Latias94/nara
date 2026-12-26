@@ -1,9 +1,10 @@
 use nara_app::{App, CoreStage, FixedTime, PluginError};
+use nara_core::{Affine3A, Vec2, Vec3};
 use nara_ecs::{
     bevy_ecs::{archetype::Archetype, entity_disabling::DefaultQueryFilters},
     prelude::{Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, SystemParam},
 };
-use nara_render_data_3d::HydrologyWaterBody3d;
+use nara_render_data_3d::{HydrologyWaterBody3d, WorldBudgetCount3d};
 use nara_scene::{
     EnvironmentFrame3d, EnvironmentHistory3d, WindPhase3d, WorldOriginOffset3d, WorldOriginRebase,
     WorldWind3d,
@@ -33,11 +34,51 @@ pub(crate) type ExclusionQuery<'a> = (
 
 #[derive(Default)]
 pub(crate) struct Exclusions {
-    pub(crate) active: Vec<(Entity, WaterExclusion3d, nara_core::Affine3A)>,
+    pub(crate) active: Vec<(Entity, WaterExclusion3d, Affine3A, Affine3A)>,
+    pub(crate) stats: WorldBudgetCount3d,
+}
+
+/// Squared world-space distance from `reference` to the closest point on `volume` (`0.0` inside).
+pub(crate) fn exclusion_distance_sq(
+    volume: &WaterExclusion3d,
+    inverse: Affine3A,
+    world_from_local: Affine3A,
+    reference: Vec3,
+) -> f64 {
+    let Some(half) = volume.half_extents() else {
+        return f64::INFINITY;
+    };
+    let local = inverse.transform_point3(reference);
+    let clamped = match volume.shape {
+        crate::WaterExclusionShape3d::Box { .. } => local.clamp(-half, half),
+        crate::WaterExclusionShape3d::Cylinder {
+            radius,
+            half_height,
+        } => {
+            let xz = Vec2::new(local.x, local.z);
+            let len = xz.length();
+            let clamped_xz = if len > radius && len > 0.0 {
+                xz * (radius / len)
+            } else {
+                xz
+            };
+            Vec3::new(
+                clamped_xz.x,
+                local.y.clamp(-half_height, half_height),
+                clamped_xz.y,
+            )
+        }
+    };
+    let closest_world = world_from_local.transform_point3(clamped);
+    closest_world
+        .as_dvec3()
+        .distance_squared(reference.as_dvec3())
 }
 
 impl Exclusions {
-    pub(crate) fn capture<'a>(
+    /// Captures all valid, visible exclusions without truncating so per-view renderers can
+    /// filter by render layers and prioritize exclusions nearest the camera.
+    pub(crate) fn capture_all<'a>(
         &mut self,
         volumes: impl Iterator<Item = ExclusionQuery<'a>>,
         presentation: Option<&nara_render_data::CameraPresentationPoses>,
@@ -63,14 +104,52 @@ impl Exclusions {
                 let inverse = transform.inverse();
                 let det = inverse.matrix3.determinant();
                 (inverse.is_finite() && det.is_finite() && det != 0.0)
-                    .then_some((entity, *volume, inverse))
+                    .then_some((entity, *volume, inverse, transform))
             },
         ));
-        if self.active.len() > MAX_WATER_EXCLUSIONS {
-            self.active
-                .sort_unstable_by_key(|(entity, ..)| entity.index());
-            self.active.truncate(MAX_WATER_EXCLUSIONS);
+        self.stats = WorldBudgetCount3d::new(self.active.len(), self.active.len());
+    }
+
+    pub(crate) fn capture<'a>(
+        &mut self,
+        volumes: impl Iterator<Item = ExclusionQuery<'a>>,
+        presentation: Option<&nara_render_data::CameraPresentationPoses>,
+    ) {
+        self.capture_prioritized(volumes, presentation, None);
+    }
+
+    pub(crate) fn capture_prioritized<'a>(
+        &mut self,
+        volumes: impl Iterator<Item = ExclusionQuery<'a>>,
+        presentation: Option<&nara_render_data::CameraPresentationPoses>,
+        reference: Option<Vec3>,
+    ) {
+        self.capture_all(volumes, presentation);
+        let submitted = self.active.len();
+        if submitted > MAX_WATER_EXCLUSIONS {
+            if let Some(reference) = reference {
+                let cmp =
+                    |a: &(Entity, WaterExclusion3d, Affine3A, Affine3A),
+                     b: &(Entity, WaterExclusion3d, Affine3A, Affine3A)| {
+                        exclusion_distance_sq(&a.1, a.2, a.3, reference)
+                            .total_cmp(&exclusion_distance_sq(&b.1, b.2, b.3, reference))
+                            .then_with(|| a.0.index().cmp(&b.0.index()))
+                    };
+                self.active
+                    .select_nth_unstable_by(MAX_WATER_EXCLUSIONS, cmp);
+                self.active.truncate(MAX_WATER_EXCLUSIONS);
+                self.active.sort_unstable_by(cmp);
+            } else {
+                self.active
+                    .select_nth_unstable_by_key(MAX_WATER_EXCLUSIONS, |(entity, ..)| {
+                        entity.index()
+                    });
+                self.active.truncate(MAX_WATER_EXCLUSIONS);
+                self.active
+                    .sort_unstable_by_key(|(entity, ..)| entity.index());
+            }
         }
+        self.stats = WorldBudgetCount3d::new(submitted, self.active.len());
     }
 }
 
@@ -190,12 +269,13 @@ impl HydrologyInputs<'_, '_> {
                 .map(|(_, volume)| volume),
             None,
         );
-        self.field.set_exclusions(
+        self.field.set_exclusions_with_stats(
             origin_offset,
             self.exclusions
                 .active
                 .iter()
-                .map(|&(_, volume, inverse)| (volume, inverse)),
+                .map(|&(_, volume, inverse, _)| (volume, inverse)),
+            self.exclusions.stats,
         );
         frame
     }
@@ -227,6 +307,17 @@ fn exclusion_selection_tracks_visibility_motion_and_capacity() {
     assert!(!wet(&app, 0.0));
     let last = MAX_WATER_EXCLUSIONS as f64 * 4.0;
     assert!(wet(&app, last));
+    assert_eq!(
+        app.world().resource::<HydrologyField3d>().exclusion_stats(),
+        WorldBudgetCount3d::new(MAX_WATER_EXCLUSIONS + 1, MAX_WATER_EXCLUSIONS)
+    );
+    assert_eq!(
+        app.world()
+            .resource::<HydrologyField3d>()
+            .exclusion_stats()
+            .dropped(),
+        1
+    );
     app.world_mut()
         .unwrap()
         .entity_mut(first)
@@ -234,6 +325,13 @@ fn exclusion_selection_tracks_visibility_motion_and_capacity() {
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     assert!(wet(&app, 0.0));
     assert!(!wet(&app, last));
+    assert_eq!(
+        app.world()
+            .resource::<HydrologyField3d>()
+            .exclusion_stats()
+            .dropped(),
+        0
+    );
     app.world_mut()
         .unwrap()
         .entity_mut(first)
@@ -247,4 +345,55 @@ fn exclusion_selection_tracks_visibility_motion_and_capacity() {
         .enabled = false;
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     assert!(wet(&app, -4.0));
+}
+
+#[test]
+fn exclusion_prioritization_keeps_nearest_and_camera_enclosing_volumes() {
+    use nara_scene::spatial::Transform;
+
+    let mut world = nara_ecs::World::new();
+    // Spawn MAX_WATER_EXCLUSIONS far volumes first (lower entity indices).
+    for i in 0..MAX_WATER_EXCLUSIONS {
+        world.spawn((
+            WaterExclusion3d::default(),
+            GlobalTransform::from(Transform::from_xyz(100.0 + i as f32 * 4.0, 0.0, 0.0)),
+            InheritedVisibility::VISIBLE,
+            Visibility::Visible,
+        ));
+    }
+    // Spawn two higher-index volumes near and enclosing the camera at x = 0.
+    let enclosing = world
+        .spawn((
+            WaterExclusion3d {
+                shape: crate::WaterExclusionShape3d::Box {
+                    half_extents: Vec3::splat(20.0),
+                },
+                ..Default::default()
+            },
+            GlobalTransform::from(Transform::from_xyz(15.0, 0.0, 0.0)),
+            InheritedVisibility::VISIBLE,
+            Visibility::Visible,
+        ))
+        .id();
+    let nearby = world
+        .spawn((
+            WaterExclusion3d::default(),
+            GlobalTransform::from(Transform::from_xyz(5.0, 0.0, 0.0)),
+            InheritedVisibility::VISIBLE,
+            Visibility::Visible,
+        ))
+        .id();
+
+    let mut exclusions = Exclusions::default();
+    let mut query = world.query::<ExclusionQuery>();
+    exclusions.capture_prioritized(query.iter(&world), None, Some(Vec3::ZERO));
+    assert_eq!(exclusions.active.len(), MAX_WATER_EXCLUSIONS);
+    assert_eq!(
+        exclusions.stats,
+        WorldBudgetCount3d::new(MAX_WATER_EXCLUSIONS + 2, MAX_WATER_EXCLUSIONS)
+    );
+    assert_eq!(exclusions.stats.dropped(), 2);
+    // Enclosing volume has surface distance 0.0 and wins slot 0 ahead of nearby (distance 4.0).
+    assert_eq!(exclusions.active[0].0, enclosing);
+    assert_eq!(exclusions.active[1].0, nearby);
 }

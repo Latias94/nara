@@ -54,3 +54,41 @@ fn camera_view_returns_the_matching_extracted_identity_even_with_multiple_camera
     assert_eq!(view.id.downcast_ref::<RenderViewId>(), Some(&ids[1]));
     assert_eq!(view.viewport, viewport);
 }
+
+#[test]
+fn output_status_uses_typed_error_classification_instead_of_prose_sniffing() {
+    let output = DesktopOutput::default();
+    let mut world = World::new();
+
+    // IncompleteImage must set renderer_fallback even though its Display text never says "fallback".
+    let missing = RenderImage2d::allocate_handle().unwrap();
+    record_wgpu_error(&mut world, &WgpuRenderError::IncompleteImage(missing));
+    let status = output.output_status(&world);
+    assert!(status.renderer_fallback);
+    assert!(!status.device_lost);
+
+    // DeviceLost sets device_lost without falsely marking renderer_fallback.
+    record_wgpu_error(&mut world, &WgpuRenderError::DeviceLost);
+    let status = output.output_status(&world);
+    assert!(status.device_lost);
+    assert!(!status.renderer_fallback);
+
+    // Unrelated error prose mentioning "fallback" and "device lost" must NOT trip either flag.
+    record_wgpu_error(
+        &mut world,
+        &WgpuRenderError::InvalidTarget("surface fallback after device lost"),
+    );
+    let status = output.output_status(&world);
+    assert!(!status.renderer_fallback);
+    assert!(!status.device_lost);
+    assert_eq!(
+        world.resource::<DesktopPresentation>().last_error(),
+        Some("invalid render target: surface fallback after device lost")
+    );
+
+    // Clearing the error resets typed flags cleanly.
+    world.resource_mut::<DesktopPresentation>().set_error(None);
+    let status = output.output_status(&world);
+    assert!(!status.renderer_fallback);
+    assert!(!status.device_lost);
+}

@@ -10,7 +10,6 @@ use nara_pbr_shader::{
 
 const HEADER_BYTES: usize = 12;
 const ROW_BYTES: usize = 69;
-const DIGEST_BYTES: usize = 32;
 
 fn stock() -> PsoManifestEntry {
     PsoManifestEntry {
@@ -84,7 +83,7 @@ fn cooked_round_trips_optional_references_and_digests() {
 }
 
 fn resign(bytes: &mut [u8]) {
-    let (body, digest) = bytes.split_at_mut(bytes.len() - DIGEST_BYTES);
+    let (body, digest) = bytes.split_at_mut(bytes.len() - blake3::OUT_LEN);
     digest.copy_from_slice(blake3::hash(body).as_bytes());
 }
 

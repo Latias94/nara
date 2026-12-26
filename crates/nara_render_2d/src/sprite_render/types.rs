@@ -604,10 +604,9 @@ impl QueuedSpriteItems {
             }
             compare_queued_sprite_items(a, b)
         };
-        // Stable sorting large records allocates scratch even for an ordered run.
-        if !self.items.is_sorted_by(|a, b| !compare(a, b).is_gt()) {
-            self.items.sort_by(compare);
-        }
+        // `source_order` makes `compare` a strict total order, so unstable sort preserves
+        // exact ordering without allocating per-frame scratch memory on large scenes.
+        self.items.sort_unstable_by(compare);
     }
 
     #[must_use]

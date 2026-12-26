@@ -151,6 +151,7 @@ struct TerrainSnapshot {
 
 #[derive(Default)]
 struct TerrainView {
+    target: Option<(RenderTarget, RenderTarget, RenderPresentationStamp)>,
     world_origin: [f64; 3],
     snow: Option<SnowRevision>,
     untracked_snow: bool,
@@ -290,8 +291,15 @@ impl RenderFeature3d for TerrainFeature3d {
         }
     }
 
-    fn retire_targets(&mut self, _: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
-        self.clear_views();
+    fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
+        self.views
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, view| {
+                view.target.is_none_or(|(logical, temporal, stamp)| {
+                    !retired(logical, stamp) && !retired(temporal, stamp)
+                })
+            });
     }
 
     fn finish_frame_extraction(&mut self, _submitted: bool) {
@@ -360,6 +368,11 @@ impl RenderFeature3d for TerrainFeature3d {
                     views.insert(
                         view.id,
                         TerrainView {
+                            target: Some((
+                                frame.target().logical_id(),
+                                frame.temporal_target(),
+                                frame.presentation_stamp(),
+                            )),
                             world_origin: frame.world_origin_offset(),
                             ..Default::default()
                         },
@@ -734,4 +747,62 @@ fn cascade_revision_tracks_snow_displacement_and_terrain_geometry() {
     feature.extract(&world, &[&frame]);
     feature.publish_view_metadata(view, &mut metadata);
     assert_ne!(bare, revision(&feature));
+}
+
+#[test]
+fn retire_targets_preserves_unrelated_active_views() {
+    use nara_asset::Handle;
+    use nara_core::{Extent2d, ViewMapping3d};
+    use nara_render_core::{
+        ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
+        RenderImage2d, RenderImagePacket, ViewLoadOp, ViewportRect,
+    };
+    use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
+
+    let mut world = World::new();
+    world.spawn((
+        Terrain3d::new(crate::Heightfield3dAsset::flat(5, 5, Vec2::splat(4.0), 0.0).unwrap()),
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    let cam_a = world.spawn_empty().id();
+    let cam_b = world.spawn_empty().id();
+    let extent = Extent2d::new(16, 16).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let img_a: Handle<RenderImage2d> = RenderImage2d::allocate_handle().unwrap();
+    let img_b: Handle<RenderImage2d> = RenderImage2d::allocate_handle().unwrap();
+    let view_a = RenderViewId::try_acquire().unwrap();
+    let view_b = RenderViewId::try_acquire().unwrap();
+    let mut views = ExtractedViews::default();
+    for (id, camera_entity, image) in [(view_a, cam_a, img_a), (view_b, cam_b, img_b)] {
+        views.push(ExtractedView {
+            view_layers: Default::default(),
+            id,
+            camera_entity,
+            target: RenderTarget::Image(image),
+            order: 0,
+            viewport,
+            mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
+            load: ViewLoadOp::Clear(nara_core::Color::BLACK),
+        });
+    }
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_image(RenderImagePacket::new(img_a, extent).unwrap());
+    builder.add_image(RenderImagePacket::new(img_b, extent).unwrap());
+    let batch = builder.build().unwrap();
+    let packets: Vec<&RenderFramePacket> = batch.packets().iter().collect();
+
+    let mut feature = TerrainFeature3d::default();
+    feature.extract(&world, &packets);
+    assert_eq!(feature.views.get_mut().unwrap().len(), 2);
+
+    let retired_target = RenderTarget::Image(img_a);
+    feature.retire_targets(&|target, _| target == retired_target);
+    let remaining = feature.views.get_mut().unwrap();
+    assert!(!remaining.contains_key(&view_a));
+    assert!(remaining.contains_key(&view_b));
 }

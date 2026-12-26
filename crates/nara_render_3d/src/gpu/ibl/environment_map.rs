@@ -8,7 +8,7 @@ use nara_ecs::{Component, World};
 
 const MAX_ENV_MAP_DIMENSION: u32 = 8_192;
 const MAX_TEXELS: u64 = 16_777_216;
-const MAX_RADIANCE: f32 = 65_504.0;
+const MAX_RADIANCE: f32 = nara_core::MAX_HALF_FLOAT;
 
 pub use nara_render_data_3d::EnvironmentSettings3d;
 

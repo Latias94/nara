@@ -442,3 +442,78 @@ fn poisoned_pool_reconciles_counters_before_reuse() {
     assert_eq!(cache.residency(), (0, 2));
     assert_eq!(cache.0.lock().unwrap().created, 2);
 }
+
+#[test]
+fn budget_and_reset_retire_evicted_textures_and_update_residency() {
+    use std::{sync::mpsc, thread::ThreadId, time::Duration};
+
+    struct DropProbe {
+        id: u32,
+        tx: mpsc::Sender<(u32, ThreadId)>,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            let _ = self.tx.send((self.id, std::thread::current().id()));
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let caller = std::thread::current().id();
+    let descriptor = target();
+    let mut pool_arc = Arc::new(Mutex::new(TexturePool {
+        idle_budget_bytes: 300,
+        max_active: 8,
+        ..TexturePool::default()
+    }));
+    {
+        let mut pool = pool_arc.lock().unwrap();
+        for id in 0..3 {
+            let allocation = OnceLock::new();
+            let _ = allocation.set(GpuAllocation::default());
+            pool.textures.push_back(CachedTexture {
+                handle: DropProbe { id, tx: tx.clone() },
+                allocation,
+                descriptor,
+                estimated_bytes: 100,
+                last_used_frame: u64::from(id),
+            });
+        }
+        assert_eq!(pool.estimated_idle_bytes(), 300);
+    }
+
+    set_idle_budget_bytes_in(&pool_arc, 100);
+    {
+        let pool = pool_arc.lock().unwrap();
+        assert_eq!(pool.textures.len(), 1);
+        assert_eq!(pool.estimated_idle_bytes(), 100);
+    }
+    let mut evicted = Vec::new();
+    for _ in 0..2 {
+        let (id, thread_id) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_ne!(
+            thread_id, caller,
+            "evicted textures from set_idle_budget_bytes must drop on the retirement worker"
+        );
+        evicted.push(id);
+    }
+    assert_eq!(evicted, vec![0, 1]);
+    assert!(rx.try_recv().is_err());
+
+    reset_in(&mut pool_arc);
+    {
+        let pool = pool_arc.lock().unwrap();
+        assert_eq!(pool.textures.len(), 0);
+        assert_eq!(pool.estimated_idle_bytes(), 0);
+        assert_eq!(pool.idle_budget_bytes, 100);
+        assert_eq!(pool.max_active, 8);
+    }
+    let (id, thread_id) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_ne!(
+        thread_id, caller,
+        "evicted textures from reset must drop on the retirement worker"
+    );
+    assert_eq!(id, 2);
+}

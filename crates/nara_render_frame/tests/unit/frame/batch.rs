@@ -240,6 +240,32 @@ fn retained_image_targets_skip_empty_packets_until_released() {
 }
 
 #[test]
+fn dormant_target_cannot_transition_to_retained_with_dead_registration() {
+    let mut targets = RenderImageTargets::default();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let packet = RenderImagePacket::new(image, Extent2d::new(16, 16).unwrap()).unwrap();
+    targets.insert(packet);
+    targets.set_state(image, ImageTargetState::Dormant);
+    assert_eq!(targets.state(image), ImageTargetState::Dormant);
+    assert!(!targets.registration(packet).unwrap().is_live());
+
+    targets.set_state(image, ImageTargetState::Retained);
+    assert_eq!(targets.state(image), ImageTargetState::Dormant);
+    assert!(!targets.is_retained_target(RenderTarget::Image(image)));
+
+    targets.retain_target(image);
+    assert_eq!(targets.state(image), ImageTargetState::Dormant);
+    assert!(!targets.is_retained_target(RenderTarget::Image(image)));
+
+    // Reactivating renews the live registration, allowing Retained again.
+    targets.set_state(image, ImageTargetState::Active);
+    targets.retain_target(image);
+    assert_eq!(targets.state(image), ImageTargetState::Retained);
+    assert!(targets.is_retained_target(RenderTarget::Image(image)));
+    assert!(targets.registration(packet).unwrap().is_live());
+}
+
+#[test]
 fn packet_index_tracks_skipped_targets_and_reactivation() {
     let mut targets = RenderImageTargets::default();
     let extent = Extent2d::new(8, 8).unwrap();

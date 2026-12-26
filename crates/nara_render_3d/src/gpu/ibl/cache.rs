@@ -485,6 +485,22 @@ impl IblCache {
         }
     }
 
+    pub(in crate::gpu) fn discard_matching(
+        &mut self,
+        mut predicate: impl FnMut(RenderTarget) -> bool,
+    ) {
+        while self
+            .staged
+            .back()
+            .is_some_and(|pending| predicate(pending.stamp.0))
+        {
+            if let Some(pending) = self.staged.pop_back() {
+                self.recorded = pending.before;
+                self.captured.retain(|(owner, _)| *owner != pending.stamp);
+            }
+        }
+    }
+
     pub(crate) fn target_stamp(frame: &RenderFramePacket) -> TargetStamp {
         (frame.target().logical_id(), frame.presentation_stamp())
     }

@@ -570,7 +570,8 @@ impl ParticleViewUniform {
             return None;
         }
         let rgba = |color: Color| {
-            [color.r, color.g, color.b, color.a].map(|value| nonnegative(value).min(65_504.0))
+            [color.r, color.g, color.b, color.a]
+                .map(|value| nonnegative(value).min(nara_core::MAX_HALF_FLOAT))
         };
         let uv = settings.uv_rect;
         let uv_max = uv.max();

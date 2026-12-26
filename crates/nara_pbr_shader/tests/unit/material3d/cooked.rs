@@ -118,7 +118,7 @@ fn round_trips_raw_matrix_uniform_and_revalidates_binding_metadata() {
         },]
     );
 
-    let mut generated = bytes[..bytes.len() - DIGEST_BYTES].to_vec();
+    let mut generated = bytes[..bytes.len() - blake3::OUT_LEN].to_vec();
     generated[FLAGS_OFFSET] |= GENERATED_PARAMETERS;
     sign(&mut generated);
     assert!(matches!(
@@ -126,7 +126,7 @@ fn round_trips_raw_matrix_uniform_and_revalidates_binding_metadata() {
         Err(Shader3dAssetError::Format)
     ));
 
-    let mut wrong_size = bytes[..bytes.len() - DIGEST_BYTES].to_vec();
+    let mut wrong_size = bytes[..bytes.len() - blake3::OUT_LEN].to_vec();
     let size_offset = PARAMETER_COUNT_OFFSET + 1 + 1 + 4 + 1;
     wrong_size[size_offset..size_offset + 8].copy_from_slice(&16u64.to_le_bytes());
     sign(&mut wrong_size);
@@ -152,7 +152,7 @@ fn rejects_invalid_envelopes_and_resigned_metadata() {
         Shader3dAsset::from_cooked(&vec![0; MAX_BYTES + 1]),
         Err(Error::Limit)
     ));
-    let (body, digest) = bytes.split_last_chunk::<DIGEST_BYTES>().unwrap();
+    let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>().unwrap();
     let mut corrupted = bytes.clone();
     corrupted[body.len() - 1] ^= 1;
     assert_ne!(
@@ -208,7 +208,7 @@ fn replace_authored(shader: &Shader3dAsset, authored: &str) -> Vec<u8> {
     let mut bytes = shader.encode_cooked().unwrap();
     let compiled = shader.compiled();
     bytes.truncate(
-        bytes.len() - DIGEST_BYTES - (compiled.source().len() - compiled.authored_offset),
+        bytes.len() - blake3::OUT_LEN - (compiled.source().len() - compiled.authored_offset),
     );
     bytes.extend_from_slice(authored.as_bytes());
     let source_len = (compiled.authored_offset - compiled.options.shader_base(compiled.hooks).len()

@@ -136,12 +136,20 @@ pub struct DesktopPresentedFrame {
     pub work: WgpuNativeWorkStats,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopErrorKind {
+    Other,
+    DeviceLost,
+    RendererFallback,
+}
+
 /// The last completed native presentation. A skipped frame leaves this observation intact.
 #[derive(Debug, Default, Resource)]
 pub struct DesktopPresentation {
     latest: Option<DesktopPresentedFrame>,
     windows: BTreeMap<WindowId, DesktopPresentedFrame>,
     last_error: Option<String>,
+    last_error_kind: Option<DesktopErrorKind>,
 }
 
 impl DesktopPresentation {
@@ -153,8 +161,32 @@ impl DesktopPresentation {
         self.last_error.as_deref()
     }
 
+    pub const fn is_device_lost(&self) -> bool {
+        matches!(self.last_error_kind, Some(DesktopErrorKind::DeviceLost))
+    }
+
+    pub const fn is_renderer_fallback(&self) -> bool {
+        matches!(
+            self.last_error_kind,
+            Some(DesktopErrorKind::RendererFallback)
+        )
+    }
+
     pub fn presented_in(&self, window: WindowId) -> Option<DesktopPresentedFrame> {
         self.windows.get(&window).copied()
+    }
+
+    fn set_error(&mut self, error: Option<(String, DesktopErrorKind)>) {
+        match error {
+            Some((message, kind)) => {
+                self.last_error = Some(message);
+                self.last_error_kind = Some(kind);
+            }
+            None => {
+                self.last_error = None;
+                self.last_error_kind = None;
+            }
+        }
     }
 }
 
@@ -350,7 +382,7 @@ pub struct DesktopPresentationDriver {
     windows: Option<QueryState<&'static Window>>,
     last_frame: Option<u64>,
     publication: TargetPublication,
-    pending_registration_error: Option<String>,
+    pending_registration_error: Option<(String, DesktopErrorKind)>,
     #[cfg(not(target_family = "wasm"))]
     pipeline_cache: Option<PipelineCacheConfig>,
     #[cfg(not(target_family = "wasm"))]
@@ -711,7 +743,7 @@ impl DesktopPresentationDriver {
             {
                 Some(Ok(packets)) => packets,
                 Some(Err(error)) => {
-                    record_error(world, error);
+                    record_wgpu_error(world, &error);
                     None
                 }
                 None => None,
@@ -752,7 +784,7 @@ impl DesktopPresentationDriver {
                 match DesktopSurface::new(&instance, handles, id) {
                     Ok(surface) => slot.surface = Some(surface),
                     Err(error) => {
-                        record_error(world, error);
+                        record_surface_error(world, &error);
                         slot.retry = handles.surface_lifecycle(id).and_then(|current| {
                             (current.resolution == target.resolution)
                                 .then(|| SurfaceRetry::after_attempt(current.stamp, now))
@@ -835,7 +867,7 @@ impl DesktopPresentationDriver {
                 Err(SurfaceError::Gpu(WgpuRenderError::GpuBoundaryBusy)) => busy.push(id),
                 Err(SurfaceError::Gpu(error)) => return Err(desktop_error(error)),
                 Err(error) => {
-                    record_error(world, error);
+                    record_surface_error(world, &error);
                     detached.push(id);
                     slot.retry = SurfaceRetry::after_attempt(stamp, now);
                 }
@@ -894,7 +926,8 @@ impl DesktopPresentationDriver {
                             }
                             Err(SurfaceError::Gpu(error)) => return Err(desktop_error(error)),
                             Err(error) => {
-                                acquire_errors.push(error.to_string());
+                                acquire_errors
+                                    .push((error.to_string(), classify_surface_error(&error)));
                                 slot.retry = SurfaceRetry::after_attempt(stamp, now);
                                 detached.push(id);
                             }
@@ -905,8 +938,8 @@ impl DesktopPresentationDriver {
             )?;
             Some(submission)
         };
-        for error in acquire_errors {
-            record_error(world, error);
+        for (error, kind) in acquire_errors {
+            record_error(world, error, kind);
         }
         let (rendered, acquired, prewarm) = match submission {
             Some(submission) => (submission.output, submission.acquired, submission.prewarm),
@@ -1012,7 +1045,7 @@ impl DesktopPresentationDriver {
                         work: output.report.work,
                     };
                     let mut observation = world.get_resource_or_init::<DesktopPresentation>();
-                    observation.last_error = self.pending_registration_error.take();
+                    observation.set_error(self.pending_registration_error.take());
                     observation.latest = Some(frame);
                     observation.windows.insert(id, frame);
                     successes.push(RenderTarget::Window(id));
@@ -1061,7 +1094,7 @@ impl DesktopPresentationDriver {
                 if let Some(packet) = frame.packets().first() {
                     packet.finish_submission(world, false);
                 }
-                record_error(world, error);
+                record_wgpu_error(world, &error);
             }
             (None, acquired) => {
                 reconfigure.extend(acquired.into_iter().map(|(id, _, _)| id));
@@ -1261,8 +1294,9 @@ impl DesktopPresentationDriver {
             // Reject the pending batch as a unit. The active registry can still render the frame.
             world.remove_non_send::<RenderPassRegistry>();
             let message = error.to_string();
-            record_error(world, &message);
-            self.pending_registration_error = Some(message);
+            let kind = classify_wgpu_error(&error);
+            record_error(world, &message, kind);
+            self.pending_registration_error = Some((message, kind));
         }
     }
 
@@ -1412,7 +1446,7 @@ impl DesktopPresentationDriver {
         self.cache_flush.clear();
         context.retire().map_err(desktop_error)?;
         self.device.retire(epoch);
-        record_error(world, WgpuRenderError::DeviceLost);
+        record_wgpu_error(world, &WgpuRenderError::DeviceLost);
         let windows: Vec<_> = self.surfaces.keys().copied().collect();
         for window in windows {
             self.clear_display(world, handles, window);
@@ -1673,10 +1707,33 @@ fn new_instance() -> wgpu::Instance {
     wgpu::Instance::new(descriptor)
 }
 
-fn record_error(world: &mut World, error: impl Display) {
+fn classify_wgpu_error(error: &WgpuRenderError) -> DesktopErrorKind {
+    match error {
+        WgpuRenderError::DeviceLost => DesktopErrorKind::DeviceLost,
+        WgpuRenderError::IncompleteImage(_) => DesktopErrorKind::RendererFallback,
+        _ => DesktopErrorKind::Other,
+    }
+}
+
+fn classify_surface_error(error: &SurfaceError) -> DesktopErrorKind {
+    match error {
+        SurfaceError::Gpu(error) => classify_wgpu_error(error),
+        _ => DesktopErrorKind::Other,
+    }
+}
+
+fn record_error(world: &mut World, error: impl Display, kind: DesktopErrorKind) {
     world
         .get_resource_or_init::<DesktopPresentation>()
-        .last_error = Some(error.to_string());
+        .set_error(Some((error.to_string(), kind)));
+}
+
+fn record_wgpu_error(world: &mut World, error: &WgpuRenderError) {
+    record_error(world, error, classify_wgpu_error(error));
+}
+
+fn record_surface_error(world: &mut World, error: &SurfaceError) {
+    record_error(world, error, classify_surface_error(error));
 }
 
 fn publish_ime(world: &mut World, handles: &BackendWindowHandles, stamp: WindowPresentationStamp) {

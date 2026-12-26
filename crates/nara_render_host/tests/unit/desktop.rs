@@ -617,7 +617,11 @@ fn duplicate_late_registration_preserves_the_active_desktop_registry() {
     driver.adopt_late_passes(&mut world);
     // A retry sees no pending registrations because the first attempt rejected the batch.
     driver.adopt_late_passes(&mut world);
-    let error = driver.pending_registration_error.as_deref().unwrap();
+    let error = driver
+        .pending_registration_error
+        .as_ref()
+        .map(|(message, _)| message.as_str())
+        .unwrap();
     assert!(error.contains(id.0));
     assert_eq!(
         world.resource::<DesktopPresentation>().last_error(),

@@ -161,17 +161,31 @@ impl RenderImageTargets {
 
     /// Retained images keep their GPU caches. Dormant images keep only their registration.
     /// Reactivating a removed target requires a fresh registration via insert.
+    /// Transitioning a dead or dormant registration directly to `Retained` is ignored;
+    /// reactivate via `Active` first so its registration is live.
     pub fn set_state(&mut self, image: Handle<RenderImage2d>, state: ImageTargetState) {
         if state == ImageTargetState::Removed {
             self.remove(image);
         } else if let Some(&index) = self.indices.get(&image) {
             let entry = &mut self.images[index];
-            if state == ImageTargetState::Dormant {
-                entry.retire();
-            } else if state == ImageTargetState::Active && !entry.registration.is_live() {
-                *entry = RegisteredImage::new(entry.packet);
+            match state {
+                ImageTargetState::Dormant => {
+                    entry.retire();
+                    entry.state = ImageTargetState::Dormant;
+                }
+                ImageTargetState::Active => {
+                    if !entry.registration.is_live() {
+                        *entry = RegisteredImage::new(entry.packet);
+                    }
+                    entry.state = ImageTargetState::Active;
+                }
+                ImageTargetState::Retained => {
+                    if entry.registration.is_live() {
+                        entry.state = ImageTargetState::Retained;
+                    }
+                }
+                ImageTargetState::Removed => unreachable!(),
             }
-            entry.state = state;
         }
     }
 
