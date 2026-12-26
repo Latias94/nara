@@ -100,6 +100,9 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
     struct TargetOnlyWrapper(Gpu3dPass);
 
     impl RenderViewPass for TargetOnlyWrapper {
+        fn prepare_device(&mut self, gpu: &GpuContext) {
+            self.0.prepare_device(gpu);
+        }
         fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {
             self.0.begin_frame(world, frames);
         }

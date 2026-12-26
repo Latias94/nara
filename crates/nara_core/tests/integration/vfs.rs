@@ -445,15 +445,31 @@ mod native {
         // Clean path under `linked_proj` must pass even though `linked_mount` is a link.
         reject_link_components_under(&linked_proj, &linked_proj.join("out/new_file.txt")).unwrap();
 
-        // Verbatim canonical base + ordinary target spelling must also work cleanly on Windows.
+        // Verbatim canonical base + ordinary target spelling (including 8.3/alias spellings)
+        // must work cleanly while still rejecting interior links beneath the aliased base.
         let canonical_proj = canonical_path(&proj).unwrap();
         reject_link_components_under(&canonical_proj, &proj.join("out/new_file.txt")).unwrap();
+        reject_link_components_under(&canonical_proj, &linked_proj.join("out/new_file.txt"))
+            .unwrap();
 
-        // Interior live link and dangling link beneath `base` must be rejected.
+        // Interior live link, dangling link, and self-loop link beneath `base` must be rejected.
         create_dir_link(&real_sub, &proj.join("interior_link"));
         create_dir_link(&proj.join("missing_dir"), &proj.join("dangling_link"));
+        create_dir_link(&proj, &proj.join("loop_to_base"));
         assert_eq!(
             reject_link_components_under(&linked_proj, &linked_proj.join("interior_link/out"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            reject_link_components_under(&canonical_proj, &linked_proj.join("interior_link/out"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            reject_link_components_under(&canonical_proj, &linked_proj.join("loop_to_base/out"))
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidInput

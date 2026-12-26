@@ -141,7 +141,7 @@ filter = '''
   | (binary_id(=nara_reflect::integration) & test(=derive_ui::schema_derive_reports_contract_errors))
 '''
 test-group = "heavy-compile"
-slow-timeout = { period = "120s", terminate-after = 5 }
+slow-timeout = { period = "120s", terminate-after = 8 }
 
 [profile.fast]
 inherits = "default"

@@ -70,10 +70,16 @@ pub(super) fn probe_asset(
     Ok(report)
 }
 
+#[cfg(feature = "delivery")]
 use nara_cook::sprite_tools::SpriteToolError;
-use nara_core::fs::{CanonicalPath, is_link_at};
-use std::path::{Component, PathBuf};
+use nara_core::fs::CanonicalPath;
+#[cfg(feature = "delivery")]
+use nara_core::fs::is_link_at;
+use std::path::Component;
+#[cfg(feature = "delivery")]
+use std::path::PathBuf;
 
+#[cfg(feature = "delivery")]
 fn sprite_failure(error: &SpriteToolError) -> FailureKind {
     match error {
         SpriteToolError::InvalidRequest(_) => FailureKind::Usage,
@@ -82,12 +88,14 @@ fn sprite_failure(error: &SpriteToolError) -> FailureKind {
     }
 }
 
+#[cfg(feature = "delivery")]
 fn invalid_sprite_path() -> SpriteToolError {
     SpriteToolError::InvalidRequest(
         "expected UTF-8 paths inside the project without links or traversal".into(),
     )
 }
 
+#[cfg(feature = "delivery")]
 fn sprite_paths(
     project: &Path,
     source: &Path,
@@ -184,6 +192,7 @@ fn sprite_paths(
     Ok((source, output))
 }
 
+#[cfg(feature = "delivery")]
 pub(super) fn run_sprite_action(
     project: &Path,
     action: &str,
@@ -370,6 +379,19 @@ pub(super) fn run_sprite_action(
             ))
         }
     }
+}
+
+#[cfg(not(feature = "delivery"))]
+pub(super) fn run_sprite_action(
+    _project: &Path,
+    action: &str,
+    _options: args::SpriteOptions,
+) -> Outcome {
+    Ok(Report::error(
+        FailureKind::Tool,
+        "nara.cli.unavailable",
+        format!("{action} requires the delivery feature"),
+    ))
 }
 
 pub(super) fn explain(code: &str) -> Outcome {

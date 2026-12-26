@@ -16,6 +16,10 @@ struct SceneColorGraphProbe {
 }
 
 impl RenderViewPass for SceneColorGraphProbe {
+    fn prepare_device(&mut self, gpu: &GpuContext) {
+        self.renderer.prepare_device(gpu);
+    }
+
     fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.renderer.begin_frame(world, frames);
         self.snapshot = None;

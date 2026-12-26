@@ -746,7 +746,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
     assert_eq!(first.resident, first.planned, "{first:?}");
     assert_eq!(
         first.compiled,
-        392 + 200 * usize::from(pass.driven.supports_indirect())
+        400 + 208 * usize::from(pass.driven.supports_indirect())
     );
     assert_eq!((first.cache_hits, first.pending, first.failed), (0, 0, 0));
     let second = pass

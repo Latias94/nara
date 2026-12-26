@@ -44,6 +44,10 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     }
 
     impl RenderViewPass for Probe {
+        fn prepare_device(&mut self, gpu: &GpuContext) {
+            self.pass.prepare_device(gpu);
+        }
+
         fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {
             self.pass.begin_frame(world, frames);
         }

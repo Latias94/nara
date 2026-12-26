@@ -285,6 +285,9 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         BoneSocket,
         FabrikIk3d,
         SpringBone3d,
+        MotionWarp3d,
+        HitReaction3d,
+        NodeConstraint3d,
         AnimationRetargetMap,
         AudioOcclusionProbe3d,
         Lightmap3dSource,
@@ -326,7 +329,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 147);
+    assert_eq!(ids.len(), 150);
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {

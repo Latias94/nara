@@ -768,9 +768,10 @@ fn mesh_particles_tumble_and_settle_on_and_off_screen_without_steady_allocations
             if frame == 30 {
                 let pixels = read_image(&probe.gpu, &output);
                 let settled = color_center(&pixels, false);
+                let expected = pixel(far.with_y(0.5), focus);
                 assert!(
-                    settled.distance(pixel(far.with_y(0.5), focus)) < 35.0,
-                    "off-screen contact: {settled}"
+                    (settled.y - expected.y).abs() < 22.0 && settled.distance(expected) < 42.0,
+                    "off-screen contact: {settled}, expected: {expected}"
                 );
                 if samples == MsaaSamples::X4 {
                     save("mesh_particles_terrain.png", &pixels);

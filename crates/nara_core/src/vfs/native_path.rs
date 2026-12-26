@@ -325,13 +325,16 @@ pub fn reject_link_components_under(base: &Path, target: &Path) -> io::Result<()
 
     let base = std::path::absolute(base)?;
     let target = std::path::absolute(target)?;
-    let relative = strip_prefix_under(&base, &target).ok_or_else(|| {
-        io::Error::new(
+    let (mut current, relative) = if let Some(relative) = strip_prefix_under(&base, &target) {
+        (base, relative)
+    } else if let Some((prefix, relative)) = strip_canonical_base_prefix(&base, &target)? {
+        (prefix, relative)
+    } else {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "target path is outside the trusted base directory",
-        )
-    })?;
-    let mut current = base;
+        ));
+    };
     let mut depth = 0usize;
     for component in relative.components() {
         match component {
@@ -371,6 +374,32 @@ pub fn reject_link_components_under(base: &Path, target: &Path) -> io::Result<()
         }
     }
     Ok(())
+}
+
+fn strip_canonical_base_prefix(
+    base: &Path,
+    target: &Path,
+) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let canonical_base = match fs::canonicalize(base) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // Match the shallowest existing ancestor of `target` that resolves to `canonical_base`
+    // (handles Windows 8.3 short paths such as `RUNNER~1` vs `runneradmin` and aliased mounts)
+    // so any interior link or self-looping link beneath `base` remains in `relative` and is rejected.
+    let ancestors: Vec<&Path> = target.ancestors().collect();
+    for &prefix in ancestors.iter().rev() {
+        let Ok(canonical_prefix) = fs::canonicalize(prefix) else {
+            continue;
+        };
+        if same_path(&canonical_base, &canonical_prefix)
+            && let Ok(relative) = target.strip_prefix(prefix)
+        {
+            return Ok(Some((prefix.to_path_buf(), relative.to_path_buf())));
+        }
+    }
+    Ok(None)
 }
 
 fn strip_prefix_under(base: &Path, target: &Path) -> Option<PathBuf> {

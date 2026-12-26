@@ -95,19 +95,19 @@ impl PhysicsWorld3d {
     pub fn restore_checkpoint(&mut self, checkpoint: &PhysicsCheckpoint3d) {
         if self.backend() == checkpoint.backend() {
             let _ = self.try_restore_checkpoint(checkpoint);
-            return;
-        }
-        #[cfg(all(feature = "rapier", feature = "baryx"))]
-        match &checkpoint.0 {
-            CheckpointInner3d::Rapier(saved) => {
-                let mut restored = saved.checkpoint_copy();
-                restored.reconcile_ecs = true;
-                self.inner = WorldInner3d::Rapier(restored);
-            }
-            CheckpointInner3d::Baryx(saved) => {
-                let mut staged = crate::backend::baryx::BaryxWorld3d::default();
-                if staged.try_restore_checkpoint(saved).is_ok() {
-                    self.inner = WorldInner3d::Baryx(staged);
+        } else {
+            #[cfg(all(feature = "rapier", feature = "baryx"))]
+            match &checkpoint.0 {
+                CheckpointInner3d::Rapier(saved) => {
+                    let mut restored = saved.checkpoint_copy();
+                    restored.reconcile_ecs = true;
+                    self.inner = WorldInner3d::Rapier(restored);
+                }
+                CheckpointInner3d::Baryx(saved) => {
+                    let mut staged = crate::backend::baryx::BaryxWorld3d::default();
+                    if staged.try_restore_checkpoint(saved).is_ok() {
+                        self.inner = WorldInner3d::Baryx(staged);
+                    }
                 }
             }
         }

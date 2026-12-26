@@ -70,10 +70,10 @@ fn taa_resolve_saturates_half_float_after_karis_clipping() {
         ..Default::default()
     });
 
-    // CameraPost's three matrices are unused by TAA. The last four rows supply the viewport,
-    // sampling bounds, blend settings, and valid history on an unjittered grid.
-    let mut camera = [[0.0_f32; 4]; 16];
-    camera[12..].copy_from_slice(&[
+    // CameraPost's three matrices are unused by TAA. Rows 12..16 supply the viewport,
+    // sampling bounds, blend settings, and valid history on an unjittered grid (row 16 is tilt).
+    let mut camera = [[0.0_f32; 4]; 17];
+    camera[12..16].copy_from_slice(&[
         [0.0, 0.0, 3.0, 3.0],
         [0.5 / 3.0, 0.5 / 3.0, 2.5 / 3.0, 2.5 / 3.0],
         [0.9, 4.0, 0.0, 0.0],
