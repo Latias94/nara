@@ -9,6 +9,8 @@ extern crate self as nara_animation;
 mod clip;
 mod material;
 pub use material::*;
+#[cfg(feature = "skeletal-3d")]
+pub mod crowd;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod graph;
 #[cfg(feature = "skeletal-3d")]
@@ -30,6 +32,11 @@ mod skin3d;
 #[cfg(feature = "runtime")]
 mod targets;
 pub mod timeline;
+#[cfg(feature = "skeletal-3d")]
+pub use crowd::{
+    CrowdAgentAnimState, CrowdEvalError, CrowdEvaluationOutput, CrowdLodPolicy, CrowdLodTier,
+    SharedPaletteCacheKey, SkinnedCrowdEvaluator, build_uncompressed_skeletal_clip,
+};
 #[cfg(feature = "skeletal-3d")]
 pub use model_instance::ModelInstance3d;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
@@ -146,11 +153,13 @@ pub mod prelude {
     #[cfg(feature = "skeletal-3d")]
     pub use crate::{
         AnimationRetargetMap, BoneRetargetRule, BoneSocket, BoneSocketTarget,
-        CompiledSceneSkeleton, CompiledSkinLayout, FabrikIk3d, HitImpulse3d, HitReaction3d,
-        HumanoidBone, IkPole3d, LookAtIk3d, MeshSkin3d, MeshSkinError, ModelInstance3d,
-        MotionWarp3d, NodeConstraint3d, NodeConstraintKind3d, PoseDatabaseAsset, PoseEntity3d,
-        RetargetRootMotion, RetargetTwist, SkeletalClipAsset, SkeletalLodFastLane,
-        SkeletalSampleTier, SkinPoseBuffer3d, SpringBone3d, SpringCollider3d, TwoBoneIk3d,
+        CompiledSceneSkeleton, CompiledSkinLayout, CrowdAgentAnimState, CrowdEvalError,
+        CrowdEvaluationOutput, CrowdLodPolicy, CrowdLodTier, FabrikIk3d, HitImpulse3d,
+        HitReaction3d, HumanoidBone, IkPole3d, LookAtIk3d, MeshSkin3d, MeshSkinError,
+        ModelInstance3d, MotionWarp3d, NodeConstraint3d, NodeConstraintKind3d, PoseDatabaseAsset,
+        PoseEntity3d, RetargetRootMotion, RetargetTwist, SharedPaletteCacheKey, SkeletalClipAsset,
+        SkeletalLodFastLane, SkeletalSampleTier, SkinPoseBuffer3d, SkinnedCrowdEvaluator,
+        SpringBone3d, SpringCollider3d, TwoBoneIk3d,
     };
     #[cfg(any(feature = "authoring", feature = "cooked"))]
     pub use crate::{

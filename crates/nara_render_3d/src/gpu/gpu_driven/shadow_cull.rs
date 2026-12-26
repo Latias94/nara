@@ -218,10 +218,14 @@ impl UploadCache {
         }
         // Skip clean blocks in bulk. Within dirty blocks compare aligned words
         // bytewise, preserving signed zeros and NaN payloads across record boundaries.
+        // Fall back to a single tail upload if a bulk animated crowd exceeds the sparse
+        // write budget so we never emit tens of thousands of tiny `queue.write_buffer` calls.
         const WORD: usize = wgpu::COPY_BUFFER_ALIGNMENT as usize;
         const BLOCK: usize = 64 * WORD;
+        const MAX_SPARSE_WRITES: usize = 32;
         debug_assert!(size_of::<T>().is_multiple_of(WORD));
         let mut offset = 0;
+        let mut writes = 0usize;
         while offset < bytes.len() {
             let end = (offset + BLOCK).min(bytes.len());
             if self.bytes[offset..end] == bytes[offset..end] {
@@ -236,8 +240,14 @@ impl UploadCache {
                     offset += WORD;
                 }
                 if offset > first {
+                    if writes >= MAX_SPARSE_WRITES {
+                        write(first as u64, &bytes[first..]);
+                        self.bytes[first..].copy_from_slice(&bytes[first..]);
+                        return;
+                    }
                     write(first as u64, &bytes[first..offset]);
                     self.bytes[first..offset].copy_from_slice(&bytes[first..offset]);
+                    writes += 1;
                 }
                 offset += WORD;
             }
@@ -551,7 +561,9 @@ impl<'a> ShadowIndirectView<'a> {
         let mut cascade_work = [[0; 3]; 3];
         for layer in layers {
             if let Some(work) = cascade_work.get_mut(layer.source_layer as usize) {
-                *work = [command_count, instance_count, command_count];
+                work[0] += command_count;
+                work[1] += instance_count;
+                work[2] += command_count;
             }
         }
         Self {

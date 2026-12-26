@@ -2,12 +2,13 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::gpu::gpu_driven::{InstanceBounds, instance_bounds};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
-use nara_render_data_3d::{MultiMesh3d, MultiMeshLod3d};
+use nara_render_data_3d::{MultiMesh3d, MultiMeshLod3d, SkinnedMultiMesh3d};
 
 use super::{
     CachedQuery, Deformation, DrawRequest, DrawSource, Entity, EntityRef, GlobalTransform,
     InheritedVisibility, InstanceTable, MeshKey, MultiMesh3dInstance, RenderLayers, World,
     caster_geometry as is_caster_geometry, coverage_alpha, has_deformation,
+    skinned_multi::{PreparedSkinnedMulti, SkinnedMultiFingerprint, merge_sorted_spans},
 };
 
 #[derive(Clone, Copy)]
@@ -47,6 +48,7 @@ pub(super) struct CachedHost {
     fingerprint: Fingerprint,
     revision: u64,
     geometry_revision: u64,
+    palette_revision: u64,
     // The order slice is the stable ordinal -> dense slot mapping. Compaction repairs
     // it in place. A shifted prefix or a rejected transform forces a full rebuild.
     start: Option<usize>,
@@ -65,6 +67,7 @@ struct Fingerprint {
     proxy: Option<MeshKey>,
     transform: Affine3A,
     deformation: Option<Deformation>,
+    skinned_multi: SkinnedMultiFingerprint,
     layers: RenderLayers,
     padding: f32,
     history: (usize, usize, u64),
@@ -183,16 +186,24 @@ impl MultiExtractor {
                 continue;
             };
             let mut bounds = mesh.bounds();
+            let skinned_companion = entity.get::<SkinnedMultiMesh3d>().filter(|_| {
+                mesh.attributes().skin.is_some() && mesh.default_morph_weights().is_empty()
+            });
             let mut levels = [None, None];
-            if !has_deformation(&mesh) && MultiMeshLod3d::valid_levels(&multi.lods) {
+            let allow_lods = (!has_deformation(&mesh) || skinned_companion.is_some())
+                && MultiMeshLod3d::valid_levels(&multi.lods);
+            if allow_lods {
                 for (slot, level) in levels.iter_mut().zip(&multi.lods) {
                     let Some(lod) =
                         table
                             .mesh_snapshots
                             .resolve(world, &level.mesh)
                             .filter(|lod| {
-                                !has_deformation(lod)
-                                    && !lod.indices().is_empty()
+                                (if skinned_companion.is_some() {
+                                    lod.default_morph_weights().is_empty()
+                                } else {
+                                    !has_deformation(lod)
+                                }) && !lod.indices().is_empty()
                                     && lod.topology() == mesh.topology()
                                     && lod.aux().is_some() == mesh.aux().is_some()
                             })
@@ -245,8 +256,21 @@ impl MultiExtractor {
                     || transform.affine(),
                     |poses| poses.resolve(entity.id(), transform),
                 );
-            // Each record places the same completed host-local pose.
-            let deformation = if has_deformation(&mesh) {
+            // Companion SkinnedMultiMesh3d supplies per-instance skinning palettes; otherwise
+            // each record places the same completed host-local pose.
+            let prepared_skinned = if let Some(skinned) = skinned_companion {
+                Some(PreparedSkinnedMulti::prepare(
+                    table,
+                    &mesh,
+                    &levels,
+                    skinned,
+                    records.len(),
+                    bounds,
+                )?)
+            } else {
+                None
+            };
+            let deformation = if prepared_skinned.is_none() && has_deformation(&mesh) {
                 Some(table.prepare_deformation(
                     world,
                     entity,
@@ -256,6 +280,13 @@ impl MultiExtractor {
             } else {
                 None
             };
+            let skinned_multi_fp = prepared_skinned.as_ref().map_or_else(
+                SkinnedMultiFingerprint::default,
+                PreparedSkinnedMulti::fingerprint,
+            );
+            let palette_revision = prepared_skinned
+                .as_ref()
+                .map_or(0, PreparedSkinnedMulti::palette_revision);
             let history = (
                 multi.instances.as_slice().len(),
                 records.len(),
@@ -283,6 +314,7 @@ impl MultiExtractor {
                     }
                     pose
                 }),
+                skinned_multi: skinned_multi_fp,
                 layers,
                 padding,
                 history,
@@ -290,6 +322,13 @@ impl MultiExtractor {
             };
             let start = table.live;
             let previous = self.hosts.remove(&entity.id());
+            let content_unchanged = previous.as_ref().is_some_and(|cached| {
+                cached.count == records.len()
+                    && cached.fingerprint == fingerprint
+                    && cached.revision == multi.instances.revision()
+                    && cached.geometry_revision == multi.instances.geometry_revision()
+                    && cached.palette_revision == palette_revision
+            });
             let (mut compatible, recycled_dense) = match previous {
                 Some(cached)
                     if cached.start == Some(start)
@@ -300,20 +339,44 @@ impl MultiExtractor {
                 }
                 other => (None, other.and_then(|cached| cached.dense)),
             };
+            let palette_dirty = compatible
+                .as_ref()
+                .zip(skinned_companion)
+                .map(|(cached, skinned)| {
+                    if cached.palette_revision != palette_revision {
+                        skinned.palettes.dirty_spans_since(cached.palette_revision)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .unwrap_or_default();
+            let palette_changed = compatible
+                .as_ref()
+                .is_none_or(|cached| cached.palette_revision != palette_revision)
+                && prepared_skinned.is_some();
             let dirty_spans = compatible.as_ref().map_or_else(
                 || std::iter::once(0..records.len()).collect(),
-                |cached| multi.instances.dirty_spans_since(cached.revision),
+                |cached| {
+                    merge_sorted_spans(
+                        multi.instances.dirty_spans_since(cached.revision),
+                        palette_dirty.clone(),
+                    )
+                },
             );
             let geometry = compatible
                 .as_ref()
                 .map(|cached| {
-                    multi
-                        .instances
-                        .geometry_spans_since(cached.geometry_revision)
+                    merge_sorted_spans(
+                        multi
+                            .instances
+                            .geometry_spans_since(cached.geometry_revision),
+                        palette_dirty,
+                    )
                 })
                 .unwrap_or_default();
             let had_geometry_edits = !geometry.is_empty();
-            // Pack rigid bounds once. Sparse geometry updates only touch their own slots.
+            // Pack bounds once for rigid or skinned-crowd multi-meshes (motion.rs forbids skinned
+            // batches from entering rigid dense_run). Sparse geometry/pose updates refresh slots.
             let mut dense = match &mut compatible {
                 Some(host) => host.dense.take(),
                 None if deformation.is_none() && records.len() > 1 => {
@@ -325,6 +388,12 @@ impl MultiExtractor {
                 }
                 None => None,
             };
+            let is_static_host = table.is_static_multi_host(
+                &fingerprint.host,
+                &fingerprint.mesh,
+                material.as_ref(),
+                prepared_skinned.is_some(),
+            );
             let mut geometry = geometry.as_slice();
             let coverage = compatible
                 .as_ref()
@@ -355,11 +424,13 @@ impl MultiExtractor {
                         let slot = table.order[table.live];
                         let appearance = super::DrawAppearance::new(record.custom, record.color);
                         let old = table.appearances[slot];
-                        table.caster_changed |= match coverage {
+                        let coverage_changed = match coverage {
                             Coverage::None => false,
                             Coverage::Mask => old.instance_color[3] != record.color.w,
                             Coverage::Custom => old != appearance,
                         };
+                        table.caster_changed |= coverage_changed;
+                        table.static_caster_changed |= coverage_changed && is_static_host;
                         if geometry.first().is_none_or(|span| ordinal < span.start) {
                             self.work.appearance_only_slots +=
                                 usize::from(table.update_appearance(slot, appearance));
@@ -379,6 +450,31 @@ impl MultiExtractor {
                     };
                     let order = table.live;
                     let prior = compatible.as_ref().map(|_| caster_geometry(table, order));
+                    let skinned_instance_pose = prepared_skinned.as_ref().map(|skinned| {
+                        skinned.instance_deformation(ordinal, record.bounds, padding)
+                    });
+                    let instance_deformation = skinned_instance_pose
+                        .as_ref()
+                        .map(|(pose, _)| pose)
+                        .or(deformation.as_ref());
+                    let local_bounds = if let Some((_, skinned_bounds)) = skinned_instance_pose {
+                        skinned_bounds
+                    } else if let Some(pose) = &deformation {
+                        pose.bounds.and_then(|deformed| {
+                            let combined = union_bounds(bounds, deformed);
+                            let combined = record
+                                .bounds
+                                .map_or(combined, |custom| union_bounds(combined, custom));
+                            super::pad_vertex_bounds(combined, padding)
+                        })
+                    } else if padding > 0.0 || has_lods {
+                        let bounds = record
+                            .bounds
+                            .map_or(bounds, |custom| union_bounds(bounds, custom));
+                        super::pad_vertex_bounds(bounds, padding)
+                    } else {
+                        record.bounds
+                    };
                     table.extract_draw(
                         world,
                         DrawSource {
@@ -398,28 +494,12 @@ impl MultiExtractor {
                                     ordinal,
                                     lod_arguments,
                                     lod_count,
-                                    local_bounds: if let Some(pose) = &deformation {
-                                        pose.bounds.and_then(|deformed| {
-                                            let combined = union_bounds(bounds, deformed);
-                                            let combined =
-                                                record.bounds.map_or(combined, |custom| {
-                                                    union_bounds(combined, custom)
-                                                });
-                                            super::pad_vertex_bounds(combined, padding)
-                                        })
-                                    } else if padding > 0.0 || has_lods {
-                                        let bounds = record
-                                            .bounds
-                                            .map_or(bounds, |custom| union_bounds(bounds, custom));
-                                        super::pad_vertex_bounds(bounds, padding)
-                                    } else {
-                                        record.bounds
-                                    },
+                                    local_bounds,
                                     history,
-                                    skinned: false,
+                                    skinned: prepared_skinned.is_some(),
                                 },
                                 record,
-                                deformation: deformation.as_ref(),
+                                deformation: instance_deformation,
                                 translation_low,
                             }),
                         },
@@ -481,8 +561,13 @@ impl MultiExtractor {
             let cached = compatible.filter(|_| stable);
             // Material and per-instance coverage changes are handled separately.
             // An incompatible fingerprint may also have replaced a proxy or LOD.
+            // A pure `table.live` prefix shift (when an unrelated dynamic entity spawns earlier)
+            // keeps `content_unchanged == true` and must NOT invalidate static shadow pages.
             let changed = cached.is_none() || !dirty_chunks.is_empty();
-            table.caster_changed |= changed && !fingerprint.host.no_shadow_caster;
+            let content_changed = !content_unchanged || !dirty_chunks.is_empty();
+            table.caster_changed |=
+                (changed || palette_changed) && !fingerprint.host.no_shadow_caster;
+            table.static_caster_changed |= content_changed && is_static_host;
             let mut spatial = cached.map(|host| host.spatial).unwrap_or_default();
             if changed {
                 spatial.update(
@@ -499,6 +584,7 @@ impl MultiExtractor {
                     fingerprint,
                     revision: multi.instances.revision(),
                     geometry_revision: multi.instances.geometry_revision(),
+                    palette_revision,
                     start: stable.then_some(start),
                     count: table.live - start,
                     dense,

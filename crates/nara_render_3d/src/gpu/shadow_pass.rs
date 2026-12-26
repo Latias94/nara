@@ -13,7 +13,7 @@ use crate::{
 use super::{
     DeviceData, DrawCommand, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord,
     batch::too_small_projected,
-    begin_depth_pass,
+    begin_depth_pass, begin_depth_pass_with_load,
     frame::{PbrViewGroups, ShadowCamera},
     gpu_driven::{
         GpuDriven, INDIRECT_INSTANCE_STRIDE, ShadowDrawTemplate, ShadowHostGroup,
@@ -21,8 +21,15 @@ use super::{
     },
     local_shadows,
     schedule::texture,
-    set_viewport, shadows,
+    set_viewport,
+    shadows::{self, CascadeAction},
 };
+
+// Packed mobility filter flags shared with `shaders/shadow_cull.wesl`.
+const SHADOW_LAYER_FILTER_STATIC: u32 = 1 << 8;
+const SHADOW_LAYER_FILTER_DYNAMIC: u32 = 2 << 8;
+const SHADOW_LAYER_FREEZE_LOD: u32 = 1 << 10;
+const SHADOW_GROUP_STATIC_BIT: u32 = 1 << 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct IndirectShadowKey {
@@ -34,11 +41,13 @@ pub(super) struct IndirectShadowKey {
     reflected: bool,
     double_sided: bool,
     has_aux: bool,
+    is_static: bool,
 }
 
 pub(super) struct PendingIndirectGroup {
     sample_draw: usize,
     instance_count: u32,
+    is_static: bool,
 }
 
 pub(super) struct IndirectShadowGroup {
@@ -50,6 +59,26 @@ pub(super) struct IndirectShadowGroup {
     lod_submeshes: [u32; 4],
     lod_slot_bases: [u32; 4],
     instance_count: u32,
+    is_static: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ShadowPassMode {
+    Combined {
+        dirty: u64,
+        csm: bool,
+    },
+    SplitCsm {
+        static_dirty: u64,
+        dynamic_dirty: u64,
+        anchor_eyes: [nara_core::Vec3; shadows::CASCADE_COUNT],
+    },
+}
+
+#[derive(Default)]
+struct PreparedShadowLayers {
+    static_compact: [Option<u32>; shadows::CASCADE_COUNT],
+    dynamic_compact: [Option<u32>; shadows::CASCADE_COUNT],
 }
 
 impl IndirectShadowGroup {
@@ -155,11 +184,34 @@ impl DeviceData {
         let dirty = cache
             .as_ref()
             .map_or(u64::MAX, |cache| dirty_mask(cache.stats.redrawn_cascades));
-        self.prepare_shadow_commands(
+        let mode = match cache.as_ref() {
+            Some(c) if c.static_mode => {
+                let mut static_dirty = 0u64;
+                let mut dynamic_dirty = 0u64;
+                for (i, &action) in c.actions.iter().enumerate() {
+                    if action.needs_static_redraw() {
+                        static_dirty |= 1 << i;
+                    }
+                    if action.needs_dynamic_overlay() {
+                        dynamic_dirty |= 1 << i;
+                    }
+                }
+                ShadowPassMode::SplitCsm {
+                    static_dirty,
+                    dynamic_dirty,
+                    anchor_eyes: c.anchor_eyes(record.batches.shadows.eye()),
+                }
+            }
+            _ => ShadowPassMode::Combined {
+                dirty,
+                csm: layout.is_none(),
+            },
+        };
+        let prepared_layers = self.prepare_shadow_commands(
             context,
             record,
             driven,
-            (cameras, dirty, layout.is_none()),
+            (cameras, mode),
             resolution,
             lod,
         )?;
@@ -193,26 +245,40 @@ impl DeviceData {
         }
         let scene = record.scene;
         let mut draws = 0;
-        let mut draw_layer =
-            |pass: &mut wgpu::RenderPass<'_>, i: usize| -> Result<(), WgpuRenderError> {
-                let offset = cameras[i].offset;
-                let commands = &self.commands;
-                let groups = &self.indirect_shadow_groups;
-                pass.set_bind_group(1, &record.data.geometry, &[]);
-                if let Some(args) = indirect {
-                    let layer = (
-                        compact_layer(dirty, i),
-                        lod(i) as usize,
-                        layout.is_none() && i == 2,
-                    );
-                    draws += record_indirect_shadow_groups(
-                        pass, commands, groups, &views, offset, args, layer,
-                    )?;
-                }
-                let spans = &self.shadow_commands;
-                draws += record_spans(pass, scene, commands, spans, &views, offset, (i, bias))?;
-                Ok(())
-            };
+        let mut draw_layer = |pass: &mut wgpu::RenderPass<'_>,
+                              i: usize,
+                              compact: Option<u32>,
+                              pass_static: Option<bool>|
+         -> Result<(), WgpuRenderError> {
+            let offset = cameras[i].offset;
+            let commands = &self.commands;
+            let groups = &self.indirect_shadow_groups;
+            pass.set_bind_group(1, &record.data.geometry, &[]);
+            if let (Some(args), Some(compact_idx)) = (indirect, compact) {
+                let layer = (compact_idx, lod(i) as usize, layout.is_none() && i == 2);
+                draws += record_indirect_shadow_groups(
+                    pass,
+                    commands,
+                    groups,
+                    &views,
+                    offset,
+                    args,
+                    layer,
+                    pass_static,
+                )?;
+            }
+            let spans = &self.shadow_commands;
+            draws += record_spans(
+                pass,
+                scene,
+                commands,
+                spans,
+                &views,
+                offset,
+                (i, bias, pass_static),
+            )?;
+            Ok(())
+        };
         #[cfg(feature = "debug-draw")]
         for camera in cameras {
             let color = if layout.is_some() {
@@ -248,7 +314,7 @@ impl DeviceData {
                 let tile = tile(i);
                 let viewport = layout.tile(i as u32);
                 set_viewport(&mut pass, viewport);
-                draw_layer(&mut pass, i)?;
+                draw_layer(&mut pass, i, Some(compact_layer(dirty, i)), None)?;
                 for (index, f) in shadow_features(features, active) {
                     set_viewport(&mut pass, viewport);
                     let mut board =
@@ -258,43 +324,147 @@ impl DeviceData {
             }
         } else {
             let cache = cache.expect("directional shadow history");
-            for i in 0..cameras.len() {
-                if dirty & (1 << i) == 0 {
-                    continue;
-                }
-                const CASCADE_LABELS: [&str; 4] = [
-                    "3d.csm.cascade_0",
-                    "3d.csm.cascade_1",
-                    "3d.csm.cascade_2",
-                    "3d.csm.cascade_3",
-                ];
-                context.insert_debug_marker(CASCADE_LABELS[i]);
-                let cascade = cascade(i);
-                let enabled =
-                    |slot: usize| cache.features[i][slot] != crate::ShadowStability::Inactive;
-                let mut gpu = super::record::feature_prepare(context);
-                for (slot, (index, f)) in shadow_features(features, |_| true).enumerate() {
-                    if !enabled(slot) {
+            const CASCADE_LABELS: [&str; 4] = [
+                "3d.csm.cascade_0",
+                "3d.csm.cascade_1",
+                "3d.csm.cascade_2",
+                "3d.csm.cascade_3",
+            ];
+            if cache.static_mode {
+                let static_depth = cache
+                    .static_depth
+                    .as_ref()
+                    .expect("static CSM depth texture");
+                for i in 0..cameras.len() {
+                    let action = cache.actions[i];
+                    if action == CascadeAction::ReuseFinal {
                         continue;
                     }
-                    let hook = FeatureHook::ShadowPrepare;
-                    let mut board =
-                        crate::ViewBlackboard::new(metadata, graph, &camera, f, index, hook);
-                    f.prepare_shadow_cascade(&cascade, &mut gpu, &mut board)?;
+                    context.insert_debug_marker(CASCADE_LABELS[i]);
+                    let cascade = cascade(i);
+                    if action.needs_static_redraw() {
+                        let static_feature = |slot: usize| {
+                            matches!(
+                                cache.features[i][slot],
+                                crate::ShadowStability::Stable { .. }
+                            )
+                        };
+                        let mut gpu = super::record::feature_prepare(context);
+                        for (slot, (index, f)) in shadow_features(features, |_| true).enumerate() {
+                            if !static_feature(slot) {
+                                continue;
+                            }
+                            let hook = FeatureHook::ShadowPrepare;
+                            let mut board = crate::ViewBlackboard::new(
+                                metadata, graph, &camera, f, index, hook,
+                            );
+                            f.prepare_shadow_cascade(&cascade, &mut gpu, &mut board)?;
+                        }
+                        let depth = &static_depth.layers[i];
+                        let mut pass = begin_depth_pass(
+                            context.encoder,
+                            "nara_3d_shadow_cascade_static",
+                            depth,
+                        );
+                        draw_layer(&mut pass, i, prepared_layers.static_compact[i], Some(true))?;
+                        for (slot, (index, f)) in shadow_features(features, |_| true).enumerate() {
+                            if !static_feature(slot) {
+                                continue;
+                            }
+                            pass.set_viewport(0., 0., side as f32, side as f32, 0., 1.);
+                            pass.set_scissor_rect(0, 0, side, side);
+                            let hook = FeatureHook::ShadowDraw;
+                            let mut board = crate::ViewBlackboard::new(
+                                metadata, graph, &camera, f, index, hook,
+                            );
+                            f.shadow_cascade(&cascade, &mut pass, &mut board)?;
+                        }
+                    }
+                    if action.needs_copy() {
+                        shadows::copy_cascade_layer(
+                            context.encoder,
+                            static_depth.view.texture(),
+                            cache.depth.view.texture(),
+                            i as u32,
+                            side,
+                        );
+                    }
+                    if action.needs_dynamic_overlay() {
+                        let dynamic_feature = |slot: usize| {
+                            cache.features[i][slot] == crate::ShadowStability::Dynamic
+                        };
+                        let mut gpu = super::record::feature_prepare(context);
+                        for (slot, (index, f)) in shadow_features(features, |_| true).enumerate() {
+                            if !dynamic_feature(slot) {
+                                continue;
+                            }
+                            let hook = FeatureHook::ShadowPrepare;
+                            let mut board = crate::ViewBlackboard::new(
+                                metadata, graph, &camera, f, index, hook,
+                            );
+                            f.prepare_shadow_cascade(&cascade, &mut gpu, &mut board)?;
+                        }
+                        let depth = &cache.depth.layers[i];
+                        let mut pass = begin_depth_pass_with_load(
+                            context.encoder,
+                            "nara_3d_shadow_cascade_dynamic",
+                            depth,
+                            wgpu::LoadOp::Load,
+                        );
+                        draw_layer(
+                            &mut pass,
+                            i,
+                            prepared_layers.dynamic_compact[i],
+                            Some(false),
+                        )?;
+                        for (slot, (index, f)) in shadow_features(features, |_| true).enumerate() {
+                            if !dynamic_feature(slot) {
+                                continue;
+                            }
+                            pass.set_viewport(0., 0., side as f32, side as f32, 0., 1.);
+                            pass.set_scissor_rect(0, 0, side, side);
+                            let hook = FeatureHook::ShadowDraw;
+                            let mut board = crate::ViewBlackboard::new(
+                                metadata, graph, &camera, f, index, hook,
+                            );
+                            f.shadow_cascade(&cascade, &mut pass, &mut board)?;
+                        }
+                    }
                 }
-                let depth = &cache.depth.layers[i];
-                let mut pass = begin_depth_pass(context.encoder, "nara_3d_shadow_cascade", depth);
-                draw_layer(&mut pass, i)?;
-                for (slot, (index, f)) in shadow_features(features, |_| true).enumerate() {
-                    if !enabled(slot) {
+            } else {
+                for i in 0..cameras.len() {
+                    if dirty & (1 << i) == 0 {
                         continue;
                     }
-                    pass.set_viewport(0., 0., side as f32, side as f32, 0., 1.);
-                    pass.set_scissor_rect(0, 0, side, side);
-                    let hook = FeatureHook::ShadowDraw;
-                    let mut board =
-                        crate::ViewBlackboard::new(metadata, graph, &camera, f, index, hook);
-                    f.shadow_cascade(&cascade, &mut pass, &mut board)?;
+                    context.insert_debug_marker(CASCADE_LABELS[i]);
+                    let cascade = cascade(i);
+                    let enabled =
+                        |slot: usize| cache.features[i][slot] != crate::ShadowStability::Inactive;
+                    let mut gpu = super::record::feature_prepare(context);
+                    for (slot, (index, f)) in shadow_features(features, |_| true).enumerate() {
+                        if !enabled(slot) {
+                            continue;
+                        }
+                        let hook = FeatureHook::ShadowPrepare;
+                        let mut board =
+                            crate::ViewBlackboard::new(metadata, graph, &camera, f, index, hook);
+                        f.prepare_shadow_cascade(&cascade, &mut gpu, &mut board)?;
+                    }
+                    let depth = &cache.depth.layers[i];
+                    let mut pass =
+                        begin_depth_pass(context.encoder, "nara_3d_shadow_cascade", depth);
+                    draw_layer(&mut pass, i, Some(compact_layer(dirty, i)), None)?;
+                    for (slot, (index, f)) in shadow_features(features, |_| true).enumerate() {
+                        if !enabled(slot) {
+                            continue;
+                        }
+                        pass.set_viewport(0., 0., side as f32, side as f32, 0., 1.);
+                        pass.set_scissor_rect(0, 0, side, side);
+                        let hook = FeatureHook::ShadowDraw;
+                        let mut board =
+                            crate::ViewBlackboard::new(metadata, graph, &camera, f, index, hook);
+                        f.shadow_cascade(&cascade, &mut pass, &mut board)?;
+                    }
                 }
             }
             if graph.has_write(texture::CSM) {
@@ -322,10 +492,10 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         driven: &mut GpuDriven,
-        (cameras, dirty, csm): (&[ShadowCamera], u64, bool),
+        (cameras, mode): (&[ShadowCamera], ShadowPassMode),
         resolution_for: impl Fn(usize) -> [f32; 2],
         lod_bias_for: impl Fn(usize) -> u32,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<PreparedShadowLayers, WgpuRenderError> {
         self.commands.clear();
         self.shadow_commands.clear();
         self.indirect_shadow_map.clear();
@@ -335,11 +505,33 @@ impl DeviceData {
         driven.shadow_scratch.bounds.clear();
         driven.shadow_scratch.slots_per_layer = 0;
 
+        let mut prepared_layers = PreparedShadowLayers::default();
+        let (csm, combined_dirty, static_dirty, dynamic_dirty, split_anchors) = match mode {
+            ShadowPassMode::Combined { dirty, csm } => (csm, dirty, 0, 0, None),
+            ShadowPassMode::SplitCsm {
+                static_dirty,
+                dynamic_dirty,
+                anchor_eyes,
+            } => {
+                if static_dirty == 0 && dynamic_dirty == 0 {
+                    return Ok(prepared_layers);
+                }
+                (
+                    true,
+                    static_dirty | dynamic_dirty,
+                    static_dirty,
+                    dynamic_dirty,
+                    Some(anchor_eyes),
+                )
+            }
+        };
+        let split_csm = split_anchors.is_some();
+
         let min_texels = driven.config.resolved_shadow_min_texels();
         let limits = driven.shadow_limits().filter(|_| !cameras.is_empty());
         // Keep admission constant when a layer is reused. Only the dispatched
         // stream shrinks, so overflow cannot promote more instances on warm frames.
-        let layers = cameras.len().max(1) as u64;
+        let layers = (cameras.len() * if split_csm { 2 } else { 1 }).max(1) as u64;
         let bytes = limits.map_or(0, |l| l.max_storage_bytes);
         let capacity = |stride: u64, cap: u32| (bytes / stride).min(u64::from(cap)) as u32;
         let args = size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
@@ -348,7 +540,7 @@ impl DeviceData {
         let mut remaining_bounds = capacity(size_of::<ShadowInstanceBounds>() as u64, u32::MAX / 2);
         let mut remaining_groups = capacity(size_of::<ShadowHostGroup>() as u64, u32::MAX / 2);
         let mut host = HostCommands::default();
-        let far = csm && dirty & 4 != 0;
+        let far = csm && combined_dirty & 4 != 0;
         let mut indirect_host = HostCommands::default();
         let mesh_ctx = super::draw::MeshDrawContext::new(
             record.scene,
@@ -367,14 +559,31 @@ impl DeviceData {
             {
                 continue;
             }
+            let is_static = split_csm && shadows::is_static_shadow_caster(record.scene, draw);
+            let active_dirty = if split_csm {
+                if is_static {
+                    if static_dirty == 0 {
+                        continue;
+                    }
+                    static_dirty
+                } else {
+                    if dynamic_dirty == 0 {
+                        continue;
+                    }
+                    dynamic_dirty
+                }
+            } else {
+                combined_dirty
+            };
             let material = record.scene.instances.materials.get(draw.material);
             let mesh = &draw.mesh.0;
             let alpha = shadows::coverage_alpha(material.alpha, draw.route.stock_transmission);
-            // Custom displacement, live render targets and deforming meshes
-            // can change without an ECS transform edit.
+            // Custom displacement, live render targets and host-wide deforming meshes
+            // can change without an ECS transform edit; SkinnedMultiMesh3d crowds use
+            // per-instance palettes and qualify for GPU-driven indirect shadows.
             let live_targets = material.images.targets().next().is_some();
             let eligible_indirect = limits.is_some_and(|limits| {
-                mesh.attributes().skin.is_none()
+                (mesh.attributes().skin.is_none() || draw.multi.is_some_and(|m| m.skinned))
                     && mesh.morph_targets().is_empty()
                     && !mesh.indices().is_empty()
                     && !live_targets
@@ -389,7 +598,9 @@ impl DeviceData {
                 .filter(|_| csm)
                 .and_then(|_| record.scene.instances.shadow_proxy(draw.entity));
             let lod_count = 1 + draw.multi.map_or(0, |m| m.lod_count) + u32::from(proxy.is_some());
-            let padding = proxy.filter(|_| far).map_or(0.0, |proxy| proxy.padding);
+            let padding = proxy
+                .filter(|_| csm && active_dirty & 4 != 0)
+                .map_or(0.0, |proxy| proxy.padding);
             let template_cost = || {
                 index_ranges(mesh).count() as u32
                     + draw.multi.map_or(0, |m| m.lod_arguments as u32)
@@ -410,6 +621,7 @@ impl DeviceData {
                 self.pending_shadow_groups.push(PendingIndirectGroup {
                     sample_draw: slots[0],
                     instance_count: count,
+                    is_static,
                 });
                 driven
                     .shadow_scratch
@@ -435,6 +647,7 @@ impl DeviceData {
                         reflected: draw.reflected,
                         double_sided: draw.double_sided,
                         has_aux: mesh.aux().is_some(),
+                        is_static,
                     };
                     let cached = draw.multi.map(|_| {
                         indirect_host.slot(draw.entity, draw.reflected, draw.double_sided)
@@ -460,6 +673,7 @@ impl DeviceData {
                                 self.pending_shadow_groups.push(PendingIndirectGroup {
                                     sample_draw: index,
                                     instance_count: 0,
+                                    is_static,
                                 });
                                 if let Some(slot) = cached {
                                     *slot = Some(group_index as u32);
@@ -485,14 +699,29 @@ impl DeviceData {
 
                 let visible_in = shadow_mask(
                     cameras,
-                    dirty,
+                    active_dirty,
                     draw.bounds,
                     padding,
                     &resolution_for,
                     min_texels,
                 );
                 if visible_in != 0 {
-                    let base_lod = record.batches.shadows.lod(record.scene, draw);
+                    let base_lod = if is_static && let Some(anchors) = split_anchors {
+                        // Anchor direct static MultiMesh LOD to the frozen cascade origin.
+                        let first_layer = visible_in.trailing_zeros().min(2) as usize;
+                        distance_lod(
+                            draw.bounds,
+                            anchors[first_layer],
+                            record.scene.shadow_config.lod_distance_scale,
+                            record
+                                .scene
+                                .instances
+                                .multi_lods(draw.entity)
+                                .map(|lod| lod.transition[0]),
+                        )
+                    } else {
+                        record.batches.shadows.lod(record.scene, draw)
+                    };
                     let slot = u32::try_from(index)
                         .ok()
                         .and_then(|slot| slot.checked_add(1).map(|end| slot..end))
@@ -523,10 +752,11 @@ impl DeviceData {
                         }
                         command
                     };
+                    let packed_lod = pack_span_lod(base_lod, is_static);
                     if let Some(previous) = self.shadow_commands.last_mut()
                         && previous.command == command
                         && previous.visible_in == visible_in
-                        && previous.base_lod == base_lod
+                        && previous.base_lod == packed_lod
                         && previous.slots.end == slot.start
                     {
                         previous.slots.end = slot.end;
@@ -537,7 +767,7 @@ impl DeviceData {
                         self.shadow_commands.push(ShadowCommand {
                             command,
                             visible_in,
-                            base_lod,
+                            base_lod: packed_lod,
                             slots: slot,
                         });
                     }
@@ -568,6 +798,7 @@ impl DeviceData {
             for pending_index in 0..group_count {
                 let sample_draw = self.pending_shadow_groups[pending_index].sample_draw;
                 let instance_count = self.pending_shadow_groups[pending_index].instance_count;
+                let is_static = self.pending_shadow_groups[pending_index].is_static;
                 let command_index =
                     u32::try_from(self.commands.len()).map_err(|_| SHADOW_CAPACITY)?;
                 self.commands.try_reserve(1).map_err(|_| SHADOW_CAPACITY)?;
@@ -597,11 +828,18 @@ impl DeviceData {
                 }
                 let levels = (0..lod_count).chain(prepared.has_proxy().then_some(3));
                 let (_, first, base) = prepared.lod_mesh_offsets(record.scene, 0);
+                let packed_lod_meta = ((lod_count - 1) as u32)
+                    | if is_static {
+                        SHADOW_GROUP_STATIC_BIT
+                    } else {
+                        0
+                    };
                 // Admission already accounts for masks, limits and material changes.
                 // Reuse only the identical prefix: all slot and argument bases depend on it.
                 if let Some(old) = self.indirect_shadow_groups.get_mut(pending_index) {
                     if old.instance_count == instance_count
                         && old.lod_count == lod_count
+                        && old.is_static == is_static
                         && old.meshes[3].is_some() == prepared.has_proxy()
                         && old.offsets == (first, base)
                         && levels.clone().all(|level| {
@@ -613,6 +851,7 @@ impl DeviceData {
                     {
                         old.command = command_index;
                         let group = &mut scratch.groups[pending_index];
+                        group.lod_commands[3] = packed_lod_meta;
                         group.lod_thresholds = thresholds;
                         group.proxy_padding = proxy_padding;
                         slot_cursor += instance_count * levels.count() as u32;
@@ -650,7 +889,7 @@ impl DeviceData {
                         lod_commands[0],
                         lod_commands[1],
                         lod_commands[2],
-                        (lod_count - 1) as u32,
+                        packed_lod_meta,
                     ],
                     lod_slot_bases,
                     lod_thresholds: thresholds,
@@ -667,24 +906,56 @@ impl DeviceData {
                     lod_submeshes,
                     lod_slot_bases,
                     instance_count,
+                    is_static,
                 });
             }
             scratch.slots_per_layer = slot_cursor;
-            for (index, camera) in cameras.iter().enumerate() {
-                if dirty & (1 << index) == 0 {
-                    continue;
+            if split_csm {
+                for (index, camera) in cameras.iter().enumerate() {
+                    if static_dirty & (1 << index) != 0 {
+                        prepared_layers.static_compact[index] = Some(scratch.layers.len() as u32);
+                        scratch.layers.push(ShadowLayerCamera::new(
+                            index as u32,
+                            camera.relative_clip,
+                            camera.origin,
+                            resolution_for(index),
+                            min_texels,
+                            lod_bias_for(index)
+                                | SHADOW_LAYER_FILTER_STATIC
+                                | SHADOW_LAYER_FREEZE_LOD,
+                        ));
+                    }
                 }
-                scratch.layers.push(ShadowLayerCamera::new(
-                    index as u32,
-                    camera.relative_clip,
-                    camera.origin,
-                    resolution_for(index),
-                    min_texels,
-                    lod_bias_for(index),
-                ));
+                for (index, camera) in cameras.iter().enumerate() {
+                    if dynamic_dirty & (1 << index) != 0 {
+                        prepared_layers.dynamic_compact[index] = Some(scratch.layers.len() as u32);
+                        scratch.layers.push(ShadowLayerCamera::new(
+                            index as u32,
+                            camera.relative_clip,
+                            camera.origin,
+                            resolution_for(index),
+                            min_texels,
+                            lod_bias_for(index) | SHADOW_LAYER_FILTER_DYNAMIC,
+                        ));
+                    }
+                }
+            } else {
+                for (index, camera) in cameras.iter().enumerate() {
+                    if combined_dirty & (1 << index) == 0 {
+                        continue;
+                    }
+                    scratch.layers.push(ShadowLayerCamera::new(
+                        index as u32,
+                        camera.relative_clip,
+                        camera.origin,
+                        resolution_for(index),
+                        min_texels,
+                        lod_bias_for(index),
+                    ));
+                }
             }
         }
-        Ok(())
+        Ok(prepared_layers)
     }
 }
 
@@ -711,6 +982,23 @@ impl HostCommands {
     }
 }
 
+const STATIC_SPAN_BIT: u8 = 0x80;
+
+#[inline]
+fn pack_span_lod(base_lod: u8, is_static: bool) -> u8 {
+    (base_lod & 0x7f) | if is_static { STATIC_SPAN_BIT } else { 0 }
+}
+
+#[inline]
+fn span_is_static(base_lod: u8) -> bool {
+    (base_lod & STATIC_SPAN_BIT) != 0
+}
+
+#[inline]
+fn unpack_span_lod(base_lod: u8) -> u8 {
+    base_lod & 0x7f
+}
+
 /// A lightweight span into the pass's shared draw command array.
 pub(super) struct ShadowCommand {
     command: u32,
@@ -719,6 +1007,7 @@ pub(super) struct ShadowCommand {
     slots: Range<u32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_indirect_shadow_groups(
     pass: &mut wgpu::RenderPass<'_>,
     commands: &[DrawCommand],
@@ -727,11 +1016,15 @@ fn record_indirect_shadow_groups(
     offset: u32,
     indirect: ShadowIndirectView<'_>,
     (layer, min_lod_bias, far): (u32, usize, bool),
+    pass_static: Option<bool>,
 ) -> Result<usize, WgpuRenderError> {
     let mut state = crate::gpu::draw::DrawState::default();
     let mut bound_view = None;
     let mut draws = 0;
     for group in groups {
+        if pass_static.is_some_and(|want| group.is_static != want) {
+            continue;
+        }
         let draw = &commands[group.command as usize];
         if bound_view != Some(draw.view) {
             pass.set_bind_group(0, views.get(draw.view)?, &[offset]);
@@ -761,19 +1054,36 @@ fn record_indirect_shadow_groups(
     Ok(draws)
 }
 
+#[cfg(test)]
 fn layer_spans(
     spans: &[ShadowCommand],
     layer: usize,
     bias: bool,
     effective: impl Fn(u32, usize) -> usize,
 ) -> impl Iterator<Item = (u32, usize, Range<u32>)> {
+    layer_spans_filtered(spans, layer, bias, None, effective)
+}
+
+fn layer_spans_filtered(
+    spans: &[ShadowCommand],
+    layer: usize,
+    bias: bool,
+    pass_static: Option<bool>,
+    effective: impl Fn(u32, usize) -> usize,
+) -> impl Iterator<Item = (u32, usize, Range<u32>)> {
     let mut visible = spans
         .iter()
-        .filter(move |span| span.visible_in & (1 << layer) != 0)
+        .filter(move |span| {
+            span.visible_in & (1 << layer) != 0
+                && pass_static.is_none_or(|want| span_is_static(span.base_lod) == want)
+        })
         .map(move |span| {
             (
                 span.command,
-                effective(span.command, cascade_lod(span.base_lod, layer, bias)),
+                effective(
+                    span.command,
+                    cascade_lod(unpack_span_lod(span.base_lod), layer, bias),
+                ),
                 span.slots.clone(),
             )
         })
@@ -796,13 +1106,13 @@ fn record_spans(
     spans: &[ShadowCommand],
     views: &PbrViewGroups,
     offset: u32,
-    (layer, bias): (usize, bool),
+    (layer, bias, pass_static): (usize, bool, Option<bool>),
 ) -> Result<usize, WgpuRenderError> {
     let mut state = crate::gpu::draw::DrawState::default();
     let mut bound_view = None;
     let mut bound = None;
     let mut draws = 0;
-    for (command, lod, slots) in layer_spans(spans, layer, bias, |id, lod| {
+    for (command, lod, slots) in layer_spans_filtered(spans, layer, bias, pass_static, |id, lod| {
         commands[id as usize].effective_lod(lod, layer)
     }) {
         let draw = &commands[command as usize];

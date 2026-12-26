@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_animation::MeshSkin3d;
 use nara_asset::{
     Asset, AssetServer, AssetSlotRevision, AssetSnapshots, AssetStates, Assets,
-    model::{Material3dAsset, MeshAsset, MeshTopology, ShadingModel3d},
+    model::{AlphaMode, Material3dAsset, MeshAsset, MeshTopology, ShadingModel3d},
 };
 use nara_core::{Aabb3d, Affine3A, Color, Mat4, Vec3, Vec4};
 use nara_ecs::{
@@ -23,7 +23,8 @@ use nara_render_core::{RenderViewId, gpu::mesh_asset::MeshKey};
 use nara_render_data::{CameraPresentationPoses, RenderLayers};
 use nara_render_data_3d::{
     DetailLayer3d, LodGroup3d, MaterialInstanceData3d, Mesh3d, MultiMesh3dInstance,
-    NotDecalReceiver, NotShadowCaster, NotShadowReceiver, Outline3d, SkinnedMesh, StandardMaterial,
+    NotDecalReceiver, NotShadowCaster, NotShadowReceiver, Outline3d, ShadowMobility3d, SkinnedMesh,
+    StandardMaterial,
     model_scene::ModelMorphWeights,
     skinning::{SkinWinding, skin_joint_range, skinned_bounds},
 };
@@ -42,6 +43,7 @@ mod lightmap;
 mod materials;
 mod multi;
 mod occlusion;
+mod skinned_multi;
 mod static_meshes;
 
 pub(super) use lightmap::DrawLightmap;
@@ -186,6 +188,7 @@ pub(super) struct Draw {
     pub(super) route: MaterialRoute,
     pub(super) layers: RenderLayers,
     pub(super) no_shadow_caster: bool,
+    pub(super) shadow_mobility: Option<ShadowMobility3d>,
     pub(super) no_decal_receiver: bool,
     pub(super) transform: Affine3A,
     pub(super) lightmap: Option<DrawLightmap>,
@@ -295,12 +298,14 @@ struct DrawSource<'a> {
 #[derive(PartialEq)]
 struct Host {
     material: materials::MaterialKey,
+    has_custom_shader: bool,
     detail_tier: MaterialLayoutTier,
     route: MaterialRoute,
     lightmap: Option<DrawLightmap>,
     unresolved_lightmap: bool,
     teleport_generation: u64,
     no_shadow_caster: bool,
+    shadow_mobility: Option<ShadowMobility3d>,
     no_shadow_receiver: bool,
     no_decal_receiver: bool,
 }
@@ -348,7 +353,10 @@ pub(super) struct InstanceTable {
     pub(super) order: Vec<usize>,
     pub(super) dirty: BTreeSet<usize>,
     pub(super) caster_revision: u64,
+    pub(super) static_caster_revision: u64,
     caster_changed: bool,
+    static_caster_changed: bool,
+    mobility_query: Option<nara_ecs::QueryState<(Entity, Ref<'static, ShadowMobility3d>)>>,
     pub(super) pose_revisions: Vec<u64>,
     pub(super) materials: MaterialTable,
     pub(super) live_materials: LiveMaterialSnapshots,
@@ -390,6 +398,86 @@ impl InstanceTable {
     /// Shared eligibility for shadow submission and per-view fade invalidation.
     pub(super) fn casts_shadow(&self, draw: &Draw) -> bool {
         caster_geometry(draw) && self.materials.get(draw.material).alpha.blend().is_none()
+    }
+
+    /// Returns whether `draw` qualifies for cached static directional shadow cascade pages.
+    pub(super) fn is_static_shadow_caster(&self, draw: &Draw) -> bool {
+        if !self.casts_shadow(draw) {
+            return false;
+        }
+        if draw.shadow_mobility == Some(ShadowMobility3d::Dynamic) {
+            return false;
+        }
+        if draw.dithered
+            || draw.lod_group
+            || draw.mesh.0.attributes().skin.is_some()
+            || !draw.mesh.0.morph_targets().is_empty()
+            || draw.multi.is_some_and(|m| m.skinned)
+        {
+            return false;
+        }
+        let material = self.materials.get(draw.material);
+        let alpha = coverage_alpha(material.alpha, draw.route.stock_transmission);
+        let live_targets = material.images.targets().next().is_some()
+            || material
+                .custom
+                .as_ref()
+                .is_some_and(|custom| custom.textures().any(|img| img.target().is_some()));
+        if live_targets || material.has_animated_mtoon_uv() {
+            return false;
+        }
+        if draw.shadow_mobility == Some(ShadowMobility3d::Static) {
+            return true;
+        }
+        material.custom.is_none() && alpha == PsoAlphaMode::Opaque
+    }
+
+    /// Pre-material-resolution static eligibility check for a MultiMesh host.
+    fn is_static_multi_host(
+        &self,
+        host: &Host,
+        mesh: &MeshKey,
+        base: Option<&Arc<Material3dAsset>>,
+        skinned_multi: bool,
+    ) -> bool {
+        self.is_static_candidate(host, &mesh.0, base, false, false, skinned_multi)
+    }
+
+    fn is_static_candidate(
+        &self,
+        host: &Host,
+        mesh: &MeshAsset,
+        base: Option<&Arc<Material3dAsset>>,
+        dithered: bool,
+        lod_group: bool,
+        skinned_multi: bool,
+    ) -> bool {
+        if host.no_shadow_caster
+            || mesh.topology() != MeshTopology::TriangleList
+            || host.shadow_mobility == Some(ShadowMobility3d::Dynamic)
+            || dithered
+            || lod_group
+            || mesh.attributes().skin.is_some()
+            || !mesh.morph_targets().is_empty()
+            || skinned_multi
+        {
+            return false;
+        }
+        let base_alpha = base.map_or(PsoAlphaMode::Opaque, |asset| {
+            match asset.descriptor().alpha_mode {
+                AlphaMode::Opaque => PsoAlphaMode::Opaque,
+                AlphaMode::Mask { .. } => PsoAlphaMode::Mask,
+                AlphaMode::Blend(mode) => PsoAlphaMode::Blend(mode),
+            }
+        });
+        if base_alpha.blend().is_some() {
+            return false;
+        }
+        if host.shadow_mobility == Some(ShadowMobility3d::Static) {
+            return true;
+        }
+        let alpha = coverage_alpha(base_alpha, host.route.stock_transmission);
+        !host.has_custom_shader && alpha == PsoAlphaMode::Opaque
     }
 
     /// Filter an extraction-ordered stream without hashing individual instances.
@@ -583,6 +671,7 @@ impl InstanceTable {
             || ticks.into_iter().flatten().any(|t| touched(t.changed));
         self.catalog = present;
         self.caster_changed = self.materials.refresh_images(world, inspect, &self.draws);
+        self.static_caster_changed = self.caster_changed;
         meshes.extract(world, since, inspect, self)?;
         let mut lods = std::mem::take(&mut self.lods);
         lods.begin();
@@ -631,6 +720,33 @@ impl InstanceTable {
         self.multi = multi;
         result?;
 
+        // Catch in-place `ShadowMobility3d` edits on cached static-mesh entities without requiring
+        // modifications to `static_meshes.rs`.
+        if let Some(since_tick) = since {
+            let mut mobility_query = self.mobility_query.take();
+            if mobility_query.is_none() {
+                mobility_query = nara_ecs::QueryState::try_new(world);
+            }
+            if let Some(query) = mobility_query.as_mut() {
+                for (entity, mobility) in query.iter(world) {
+                    let tick = nara_ecs::bevy_ecs::change_detection::DetectChanges::last_changed(
+                        &mobility,
+                    );
+                    if (tick == since_tick || tick.is_newer_than(since_tick, now))
+                        && let Some(&slot) =
+                            self.slots
+                                .get(&InstanceKey(entity, Variant::Authored, None))
+                        && self.draws[slot].shadow_mobility != Some(*mobility)
+                    {
+                        self.draws[slot].shadow_mobility = Some(*mobility);
+                        self.caster_changed = true;
+                        self.static_caster_changed = true;
+                    }
+                }
+            }
+            self.mobility_query = mobility_query;
+        }
+
         self.order.truncate(self.live);
         // Every live key occurs once. Only a missing key can require the compaction scan.
         if self.live != self.draws.len() {
@@ -650,6 +766,11 @@ impl InstanceTable {
             use std::sync::atomic::{AtomicU64, Ordering};
             static REVISION: AtomicU64 = AtomicU64::new(1);
             self.caster_revision = REVISION.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.static_caster_changed {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static STATIC_REVISION: AtomicU64 = AtomicU64::new(1);
+            self.static_caster_revision = STATIC_REVISION.fetch_add(1, Ordering::Relaxed);
         }
         self.finish_materials(world)?;
         self.mesh_snapshots.prune();
@@ -673,6 +794,7 @@ impl InstanceTable {
             .get::<nara_app::SpatialDiscontinuity>()
             .map_or(0, nara_app::SpatialDiscontinuity::generation);
         let no_shadow_caster = !cast || entity.contains::<NotShadowCaster>();
+        let shadow_mobility = entity.get::<ShadowMobility3d>().copied();
         let no_shadow_receiver = entity.contains::<NotShadowReceiver>() || !receive;
         let no_decal_receiver = entity.contains::<NotDecalReceiver>();
         let base = override_material.cloned().or_else(|| {
@@ -697,6 +819,7 @@ impl InstanceTable {
         (
             Host {
                 material: material.key(),
+                has_custom_shader: shader.is_some(),
                 detail_tier: shader.map_or_else(
                     || {
                         if base.as_ref().is_some_and(|asset| {
@@ -714,6 +837,7 @@ impl InstanceTable {
                 unresolved_lightmap,
                 teleport_generation,
                 no_shadow_caster,
+                shadow_mobility,
                 no_shadow_receiver,
                 no_decal_receiver,
             },
@@ -758,6 +882,7 @@ impl InstanceTable {
             unresolved_lightmap,
             teleport_generation,
             no_shadow_caster,
+            shadow_mobility,
             no_shadow_receiver,
             no_decal_receiver,
             ..
@@ -793,10 +918,19 @@ impl InstanceTable {
                 != local_bounds;
         let material_changed =
             previous.is_none_or(|draw| host.material != self.materials.get(draw.material).key);
-        // MultiMesh compares the final world bounds after extraction. A different
-        // local bound can round to the same world box.
-        self.caster_changed |= previous.is_none_or(|old| {
+        let mobility_changed = previous.is_none_or(|draw| draw.shadow_mobility != shadow_mobility);
+        let was_static = previous.is_some_and(|old| self.is_static_shadow_caster(old));
+        let becomes_static = self.is_static_candidate(
+            host,
+            mesh,
+            base,
+            request.fade != 0.0,
+            lod_group,
+            multi.is_some_and(|m| m.skinned),
+        );
+        let draw_caster_edited = previous.is_none_or(|old| {
             old.no_shadow_caster != no_shadow_caster
+                || mobility_changed
                 || (!no_shadow_caster
                     && (transform_changed
                         || mesh_changed
@@ -805,6 +939,11 @@ impl InstanceTable {
                         || old.route != route
                         || old.teleport_generation != teleport_generation))
         });
+        // MultiMesh compares the final world bounds after extraction. A different
+        // local bound can round to the same world box.
+        self.caster_changed |= draw_caster_edited;
+        self.static_caster_changed |= (was_static != becomes_static)
+            || ((was_static || becomes_static) && draw_caster_edited);
         if self.live == self.order.len() {
             self.order.try_reserve(1).map_err(|_| CAPACITY)?;
         }
@@ -834,6 +973,7 @@ impl InstanceTable {
             draw.dithered = request.fade != 0.0;
             draw.layers = layers;
             draw.no_shadow_caster = no_shadow_caster;
+            draw.shadow_mobility = shadow_mobility;
             draw.no_decal_receiver = no_decal_receiver;
             draw.lightmap = lightmap;
             draw.unresolved_lightmap = unresolved_lightmap;
@@ -930,6 +1070,7 @@ impl InstanceTable {
             route,
             layers,
             no_shadow_caster,
+            shadow_mobility,
             no_decal_receiver,
             transform,
             lightmap,
@@ -1012,10 +1153,12 @@ impl InstanceTable {
     }
 
     fn remove(&mut self, slot: usize) {
+        let was_static = self.is_static_shadow_caster(&self.draws[slot]);
         let removed = self.draws.swap_remove(slot);
         let removed_data = self.data.swap_remove(slot);
         let removed_appearance = self.appearances.swap_remove(slot);
         self.caster_changed |= !removed.no_shadow_caster;
+        self.static_caster_changed |= was_static;
         self.slots.remove(&removed.key());
         self.materials.release(removed.material);
         self.dirty.remove(&self.draws.len());

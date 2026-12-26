@@ -369,10 +369,15 @@ impl FrameData {
                     .map_err(|_| WgpuRenderError::Capacity("3D shadow cascade cameras"))?;
                 let first = shadow_views.len();
                 for matrix in cascades.matrices {
+                    let shadow_origin = if scene.shadow_config.static_cascade_cache {
+                        matrix.origin
+                    } else {
+                        origin
+                    };
                     shadow_views.push(ShadowCamera::append(
                         bytes,
                         matrix,
-                        origin,
+                        shadow_origin,
                         cascades.toward_light().extend(0.0),
                         uniform_alignment,
                         "3D shadow cascade requires a valid light frustum",
@@ -417,6 +422,11 @@ impl FrameData {
             );
         }
 
+        if std::mem::size_of_val(scene.instances.joints.as_slice()) as u64
+            > limits.max_storage_buffer_binding_size
+        {
+            return Err(WgpuRenderError::Capacity("3D skin palette"));
+        }
         let mut storage = |data: &[u8]| append_storage(bytes, data, &limits);
         let joints = storage(nonempty(&scene.instances.joints, &[[0.0f32; 4]; 4]))?;
         let instances = storage(nonempty(&view_draws.instances, &0))?;

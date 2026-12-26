@@ -517,7 +517,10 @@ impl MotionFrame {
                 }
                 if displaced {
                     appearance_slots = appearance_slots.max(index as usize + 1);
-                } else if let Some(run) = table.dense_run(index, &indices[position..]) {
+                } else if data.skin_count == 0
+                    && draw.multi.is_none_or(|m| !m.skinned)
+                    && let Some(run) = table.dense_run(index, &indices[position..])
+                {
                     let count = run.len();
                     let slots = &indices[position..position + count];
                     let start = index as usize;

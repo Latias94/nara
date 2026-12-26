@@ -126,23 +126,20 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
     if slot >= params.instance_count { return; }
     let aabb = bounds[slot];
     let group = groups[aabb.group_index];
-    let max_lod = group.lod_commands.w;
+    let max_lod = group.lod_commands.w & 0xffu;
+    let is_static = (group.lod_commands.w & 0x100u) != 0u;
+    let group_bit = select(2u, 1u, is_static);
 
-    var base_lod = 0u;
-    if max_lod > 0u && params.lod_distance_scale > 0.0 {
-        let center = aabb.minimum * 0.5 + aabb.maximum * 0.5;
-        let half_size = aabb.maximum * 0.5 - aabb.minimum * 0.5;
-        let dist = max(distance(params.camera_origin, center) - length(half_size), 0.0) * params.lod_distance_scale;
-        if dist >= group.lod_thresholds.x {
-            base_lod = 1u;
-            if max_lod > 1u && dist >= group.lod_thresholds.y {
-                base_lod = 2u;
-            }
-        }
-    }
+    let center = aabb.minimum * 0.5 + aabb.maximum * 0.5;
+    let half_size = aabb.maximum * 0.5 - aabb.minimum * 0.5;
+    let radius = length(half_size);
 
     for (var layer_index = 0u; layer_index < params.layer_count; layer_index++) {
         let layer = layers[layer_index];
+        let filter_mask = (layer.lod_bias >> 8u) & 3u;
+        if filter_mask != 0u && (filter_mask & group_bit) == 0u {
+            continue;
+        }
         let proxy = layer.source_layer == 2u && group.proxy_command != 0u;
         let padding = vec3f(select(0.0, group.proxy_padding, proxy));
         let rel_min = (aabb.minimum - padding) - layer.origin;
@@ -152,7 +149,20 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
         {
             continue;
         }
-        let effective_lod = select(min(max(base_lod, layer.lod_bias), max_lod), 3u, proxy);
+        var base_lod = 0u;
+        if max_lod > 0u && params.lod_distance_scale > 0.0 {
+            let freeze_lod = (layer.lod_bias & 0x400u) != 0u;
+            let lod_eye = select(params.camera_origin, layer.origin, freeze_lod);
+            let dist = max(distance(lod_eye, center) - radius, 0.0) * params.lod_distance_scale;
+            if dist >= group.lod_thresholds.x {
+                base_lod = 1u;
+                if max_lod > 1u && dist >= group.lod_thresholds.y {
+                    base_lod = 2u;
+                }
+            }
+        }
+        let layer_lod_bias = layer.lod_bias & 0xffu;
+        let effective_lod = select(min(max(base_lod, layer_lod_bias), max_lod), 3u, proxy);
         let cmd = select(group.lod_commands[effective_lod], group.proxy_command, proxy);
         let flat_cmd = layer_index * params.command_count + cmd;
         let local_idx = atomicAdd(&indirect[flat_cmd * 5u + 1u], 1u);

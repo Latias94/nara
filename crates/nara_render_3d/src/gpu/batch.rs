@@ -374,6 +374,7 @@ impl ViewDraws {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn plan_shadows(
         &mut self,
         scene: &Scene,
@@ -381,6 +382,18 @@ impl ViewDraws {
         stages: [&[Box<dyn RenderFeature3d>]; 4],
         limit: u32,
         publish: impl Fn(&ExtractedView) -> bool,
+    ) -> bool {
+        self.plan_shadows_with_static_cache(scene, views, stages, limit, publish, |_| (None, None))
+    }
+
+    pub(super) fn plan_shadows_with_static_cache(
+        &mut self,
+        scene: &Scene,
+        views: &[ExtractedView],
+        stages: [&[Box<dyn RenderFeature3d>]; 4],
+        limit: u32,
+        publish: impl Fn(&ExtractedView) -> bool,
+        static_hint: impl Fn(&ExtractedView) -> (Option<super::shadows::StaticPlanHint>, Option<u64>),
     ) -> bool {
         use crate::FeatureFlags as F;
         let mut changed = false;
@@ -428,16 +441,25 @@ impl ViewDraws {
                 || requested.intersects(
                     F::SCENE_LIGHTING | F::SHADOW_CASCADES | F::REQUIRE_SHADOW_CASCADES,
                 );
+            let mut raw_lighting_cut = None;
             let cascades = projection
                 .filter(|_| want && (casts || b.shadow_casters))
                 .and_then(|projection| {
-                    Cascades::new(
+                    let (hint, lighting_cut) = static_hint(view);
+                    raw_lighting_cut = lighting_cut;
+                    let hint = scene
+                        .shadow_config
+                        .static_cascade_cache
+                        .then_some(hint)
+                        .flatten();
+                    Cascades::new_with_cache(
                         scene,
                         b.camera,
                         projection,
                         &b.visibility,
                         resolution,
                         &demand.bounds,
+                        hint.as_ref(),
                     )
                 });
             if cascades.is_some() {
@@ -478,6 +500,7 @@ impl ViewDraws {
                 eye,
                 feature_lighting,
                 feature_local,
+                raw_lighting_cut,
             };
             changed = true;
         }
@@ -696,6 +719,7 @@ pub(super) struct ShadowPlan {
     pub(super) feature_lighting: bool,
     feature_local: bool,
     eye: nara_core::Vec3,
+    pub(super) raw_lighting_cut: Option<u64>,
 }
 impl ShadowPlan {
     pub(super) fn lod(&self, scene: &Scene, draw: &Draw) -> u8 {
