@@ -215,7 +215,7 @@ mod tests {
             generation: 2,
             previous_session_epoch: Some("epoch-a".into()),
             active_session_epoch: Some("epoch-b".into()),
-            candidate_binary: Some(".nara/rebuild/gen-2/game.exe".into()),
+            candidate_binary: Some(".nara/derived/rebuild/gen-2/game.exe".into()),
             candidate_binary_digest: Some("ab".repeat(32)),
             status: RebuildHandoverStatus::Switched,
             stages: vec![StageTimingMs {
