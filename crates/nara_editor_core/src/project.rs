@@ -8,8 +8,8 @@ use std::{
 
 use nara_asset::{
     AssetDatabaseError, AssetMeta, AssetMetaError, AssetRecord, AssetScanError, AssetScanMode,
-    AssetSourceKind, AssetSourcePath, IMAGE_IMPORTER, MODEL_IMPORTER, PREFAB_IMPORTER,
-    ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER, SuffixClassification,
+    AssetSourceKind, AssetSourcePath, HDR_IMAGE_IMPORTER, IMAGE_IMPORTER, MODEL_IMPORTER,
+    PREFAB_IMPORTER, ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER, SuffixClassification,
     classify_authoring_filename, model::is_model_extension, source::SourceDirectory,
 };
 use nara_core::{
@@ -1200,9 +1200,10 @@ impl AssetKind {
                 ..
             }) => Self::Prefab,
             Some(SuffixClassification::Importer {
-                importer: IMAGE_IMPORTER,
+                importer: IMAGE_IMPORTER | HDR_IMAGE_IMPORTER,
                 ..
-            }) => Self::Image,
+            })
+            | Some(SuffixClassification::UnsupportedDiscovery { suffix: "ktx2" }) => Self::Image,
             _ => Self::File,
         }
     }
