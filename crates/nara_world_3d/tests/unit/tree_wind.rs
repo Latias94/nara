@@ -57,6 +57,7 @@ fn builtin_tree_wind_shader_loads_with_typed_phenology() {
             vertex_displace: true,
             surface_override: true,
             direct_light_custom: true,
+            shadow_coverage: true,
             ..Default::default()
         },
     );
@@ -106,4 +107,25 @@ fn builtin_tree_wind_shader_matches_dynamic_compilation() {
         builtin.encode_cooked().unwrap(),
         dynamic.encode_cooked().unwrap()
     );
+}
+
+#[test]
+fn seasonal_shadow_coverage_validates_in_nonuniform_fragment_flow() {
+    use nara_render_core::shader::wgsl::{parse_wgsl, validate_wgsl};
+
+    let shader = ProceduralTree3d::wind_sway_shader().unwrap();
+    let mut source = shader.compiled().source().to_owned();
+    source.push_str(
+        r#"
+        @fragment fn check_seasonal_shadow_coverage(@location(0) uv: vec2f) -> @location(0) f32 {
+            var input: ShadowCoverageInput;
+            input.uv0 = uv;
+            input.uv1 = vec2f(10.5, 4.0625);
+            input.base_color_alpha = 1.0;
+            if uv.x > 0.0 { return shadow_coverage(input); }
+            return 0.0;
+        }
+        "#,
+    );
+    validate_wgsl(&parse_wgsl(&source).unwrap(), &source).unwrap();
 }

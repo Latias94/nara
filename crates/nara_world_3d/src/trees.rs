@@ -34,7 +34,7 @@ use nara_render_3d::{
 };
 use nara_render_data_3d::{LodGroup3d, LodLevel3d, MaterialInstanceData3d};
 #[cfg(feature = "render")]
-use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstances, MultiMeshLod3d};
+use nara_render_data_3d::{LodSettings3d, MultiMesh3d, MultiMesh3dInstances, MultiMeshLod3d};
 #[cfg(feature = "render")]
 use nara_scene::spatial::Transform;
 #[cfg(feature = "render")]
@@ -525,6 +525,7 @@ impl GeneratedTreeLods {
         if !cutoffs.into_iter().flatten().all(f32::is_finite) || near >= middle || middle >= far {
             return Err(TreeGenerationError::InvalidScreenCoverage);
         }
+        let default_hysteresis = (near * 0.05).min((middle - near) * 0.25).max(0.0);
         let [bark, canopy] = self.mesh_products.map(|products| LodGroup3d {
             levels: products
                 .into_iter()
@@ -535,7 +536,7 @@ impl GeneratedTreeLods {
                     material: None,
                 })
                 .collect(),
-            hysteresis: 0.0,
+            hysteresis: default_hysteresis,
         });
         Ok((bark, canopy))
     }
@@ -566,6 +567,10 @@ pub struct TreeSpawnOptions {
     pub wind_flutter: Option<f32>,
     /// Descending coverage fractions. Defaults to `[0.13, 0.041, 0.0]`.
     pub lod_coverages: Option<[f32; 3]>,
+    /// World-space LOD hysteresis deadband in meters. Defaults to ~5% of the near cutoff; set `Some(0.0)` to opt out.
+    pub lod_hysteresis: Option<f32>,
+    /// World-space screen-door LOD cross-fade width in meters. Defaults to ~10% of the near cutoff; set `Some(0.0)` to opt out.
+    pub lod_transition_width: Option<f32>,
     /// Adds a static cylinder around the lower trunk. Requires the `physics` feature.
     pub trunk_collider: bool,
 }
@@ -813,9 +818,40 @@ impl PreparedTreeAssets<'_> {
             return Err(TreeSpawnError::WrongWorld);
         }
         let lods = self.lods;
-        let (bark_lods, canopy_lods) = match options.lod_coverages {
+        let (mut bark_lods, mut canopy_lods) = match options.lod_coverages {
             Some(coverages) => lods.to_lod_groups(coverages)?,
             None => self.default_lods.clone(),
+        };
+        if let Some(hysteresis) = options.lod_hysteresis {
+            let hysteresis = if hysteresis.is_finite() {
+                hysteresis.max(0.0)
+            } else {
+                0.0
+            };
+            bark_lods.hysteresis = hysteresis;
+            canopy_lods.hysteresis = hysteresis;
+        }
+        let near_cutoff = bark_lods
+            .levels
+            .first()
+            .and_then(|level| level.max_distance)
+            .unwrap_or(0.0);
+        let mid_cutoff = bark_lods
+            .levels
+            .get(1)
+            .and_then(|level| level.max_distance)
+            .unwrap_or(f32::INFINITY);
+        let default_transition_width = (near_cutoff * 0.10)
+            .min((mid_cutoff - near_cutoff) * 0.5)
+            .max(0.0);
+        let transition_width = match options.lod_transition_width {
+            Some(width) if width.is_finite() => width.max(0.0),
+            Some(_) => 0.0,
+            None => default_transition_width,
+        };
+        let lod_settings = LodSettings3d {
+            transition_width,
+            ..Default::default()
         };
         let wind = lods.wind_sway_instance(
             options.wind_phase.unwrap_or(0.0),
@@ -843,6 +879,7 @@ impl PreparedTreeAssets<'_> {
                 Mesh3d::from(Arc::clone(&lods.bark[0])),
                 lods.bark_material(),
                 bark_lods,
+                lod_settings,
                 self.wind_hook.clone(),
                 wind,
             ))
@@ -853,6 +890,7 @@ impl PreparedTreeAssets<'_> {
                 Mesh3d::from(Arc::clone(&lods.canopy[0])),
                 lods.canopy_material(),
                 canopy_lods,
+                lod_settings,
                 self.wind_hook.clone(),
                 wind,
             ))
@@ -876,6 +914,8 @@ impl PreparedTreeAssets<'_> {
         if !(middle > 0.0 && far > middle && far.is_finite()) {
             return Err(TreeSpawnError::InvalidGroveLodDistances);
         }
+        let default_hysteresis = (middle * 0.05).min((far - middle) * 0.25).max(0.0);
+        let default_transition_width = (middle * 0.12).min((far - middle) * 0.5).max(0.0);
         let batch = |meshes: &[Arc<MeshAsset>; 3], shadow_proxy: &Arc<MeshAsset>, instances| {
             let [near, middle, far] = meshes;
             let mut batch = MultiMesh3d::from_mesh(Arc::clone(near), instances);
@@ -888,6 +928,8 @@ impl PreparedTreeAssets<'_> {
                     max_screen_fraction: None,
                 })
                 .collect();
+            batch.lod_hysteresis = default_hysteresis;
+            batch.lod_transition_width = default_transition_width;
             batch.shadow_proxy = Some(Arc::clone(shadow_proxy).into());
             batch.displacement_margin = WIND_BOUNDS_PADDING;
             batch

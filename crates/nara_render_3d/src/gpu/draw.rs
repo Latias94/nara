@@ -38,6 +38,25 @@ impl<'a> MeshDrawContext<'a> {
     }
 }
 
+pub(super) fn uses_indirect_lod_dither(
+    scene: &Scene,
+    draw: &super::instances::Draw,
+    pass: DrawPass,
+    indirect: bool,
+) -> bool {
+    indirect
+        && draw.multi.is_some_and(|multi| multi.lod_count > 0)
+        && !matches!(
+            pass,
+            DrawPass::Shadow
+                | DrawPass::Probe
+                | DrawPass::Wireframe(..)
+                | DrawPass::Outline(..)
+                | DrawPass::Oit
+        )
+        && scene.instances.multi_lod_params(draw.entity).1 > 0.0
+}
+
 impl DeviceData {
     pub(super) fn command(
         &mut self,
@@ -62,10 +81,13 @@ impl DeviceData {
         } else {
             material.alpha
         };
-        let key = MeshPipeline {
+        let mut key = MeshPipeline {
             indirect,
             ..MeshPipeline::for_draw(draw, alpha).for_view(view_reflected)
         };
+        if uses_indirect_lod_dither(scene, draw, pass, indirect) {
+            key.dithered = true;
+        }
         let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
         let layer = DrawLayer::for_material(
             key.alpha,

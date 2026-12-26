@@ -1122,6 +1122,14 @@ struct Probe {
     frame: u64,
 }
 
+struct CullReadback {
+    final_args: Vec<DrawIndexedIndirectArgs>,
+    recover_args: Vec<DrawIndexedIndirectArgs>,
+    main_slots: Vec<[u32; 4]>,
+    recover_slots: Vec<[u32; 4]>,
+    lod_history: Vec<u32>,
+}
+
 impl Probe {
     fn new() -> Self {
         let gpu = GpuContext::request(
@@ -1233,6 +1241,76 @@ impl Probe {
         assert!(stats.hiz_pass1_active && stats.hiz_pass2_active);
         assert!(stats.pool_pages > 0 && stats.pool_bytes > 0);
         stats
+    }
+
+    fn readback_cull_state(&mut self, view: ExtractedView) -> CullReadback {
+        let buffers = self
+            .renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .driven
+            .cull_slot_buffers(view.target, view.id)
+            .expect("view has culling buffers");
+        let args_bytes = 2 * buffers.args_per_region * size_of::<DrawIndexedIndirectArgs>();
+        let flags_bytes = buffers.instance_count * size_of::<u32>();
+        let slots_bytes = 2 * buffers.slot_stride * size_of::<[u32; 4]>();
+        let history_bytes = buffers.instance_count * size_of::<u32>();
+        let total = args_bytes + flags_bytes + slots_bytes + history_bytes;
+        let readback = self.gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nara_3d_cull_lod_test_readback"),
+            size: total as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .gpu
+            .device()
+            .create_command_encoder(&Default::default());
+        let mut offset = 0u64;
+        encoder.copy_buffer_to_buffer(buffers.args, 0, &readback, offset, args_bytes as u64);
+        offset += args_bytes as u64;
+        encoder.copy_buffer_to_buffer(buffers.flags, 0, &readback, offset, flags_bytes as u64);
+        offset += flags_bytes as u64;
+        encoder.copy_buffer_to_buffer(buffers.slots, 0, &readback, offset, slots_bytes as u64);
+        offset += slots_bytes as u64;
+        encoder.copy_buffer_to_buffer(
+            buffers.lod_history,
+            0,
+            &readback,
+            offset,
+            history_bytes as u64,
+        );
+        let submission = self.gpu.queue().submit([encoder.finish()]);
+        let (mapped, received) = mpsc::channel();
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            mapped.send(result).unwrap()
+        });
+        wait_for_submission(&self.gpu, submission);
+        received
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let (args_raw, rest) = data.split_at(args_bytes);
+        let (_flags_raw, rest) = rest.split_at(flags_bytes);
+        let (slots_raw, history_raw) = rest.split_at(slots_bytes);
+        let all_args = bytemuck::cast_slice::<u8, DrawIndexedIndirectArgs>(args_raw);
+        let (final_args, recover_args) = all_args.split_at(buffers.args_per_region);
+        let all_slots = bytemuck::cast_slice::<u8, [u32; 4]>(slots_raw);
+        let (main_slots, recover_slots) = all_slots.split_at(buffers.slot_stride);
+        let result = CullReadback {
+            final_args: final_args.to_vec(),
+            recover_args: recover_args.to_vec(),
+            main_slots: main_slots.to_vec(),
+            recover_slots: recover_slots.to_vec(),
+            lod_history: bytemuck::cast_slice::<u8, u32>(history_raw).to_vec(),
+        };
+        drop(data);
+        readback.unmap();
+        self.renderer.check_errors().unwrap();
+        result
     }
 
     #[track_caller]
@@ -1397,4 +1475,350 @@ fn pso_off_frustum_masked_caster_is_warmed_for_the_local_shadow_atlas() {
     assert!(stats.prewarm_creations_by_pass["shadow"] >= 2);
     assert_eq!(stats.prewarm_creations_by_pass["mesh"], 1);
     probe.finish(output);
+}
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn multi_mesh_gpu_lod_cross_fade_hysteresis_recovery_and_reset() {
+    let mut probe = Probe::new();
+    let image = image_target(96, 96);
+    let readback = ImageReadback::new(&probe.gpu, image.extent());
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+
+    let mesh_lod0 = geometry::quad(Vec2::splat(2.4)).unwrap();
+    let mesh_lod1 = geometry::quad(Vec2::splat(2.4)).unwrap();
+    let mesh_lod2 = geometry::quad(Vec2::splat(2.4)).unwrap();
+    let make_records = |z: f32| {
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(0.0, 0.0, z)),
+            color: Vec4::ONE,
+            ..Default::default()
+        }])
+        .unwrap()
+    };
+    let mut multi = MultiMesh3d::from_mesh(Arc::clone(&mesh_lod0), make_records(-3.0));
+    multi.lods = vec![
+        MultiMeshLod3d {
+            mesh: Arc::clone(&mesh_lod1).into(),
+            min_distance: 6.0,
+            max_screen_fraction: None,
+        },
+        MultiMeshLod3d {
+            mesh: Arc::clone(&mesh_lod2).into(),
+            min_distance: 14.0,
+            max_screen_fraction: None,
+        },
+    ];
+    multi.lod_hysteresis = 0.8;
+    multi.lod_transition_width = 2.0;
+    let entity = world.spawn((multi, unlit(GREEN))).id();
+    let view = spawn_view(&mut world, image);
+    propagate_scene(&mut world);
+
+    let set_z = |world: &mut World, z: f32| {
+        world
+            .get_mut::<MultiMesh3d>(entity)
+            .unwrap()
+            .instances
+            .set_transform_if_changed(0, Affine3A::from_translation(Vec3::new(0.0, 0.0, z)))
+            .unwrap();
+    };
+
+    // 1. Outside transition band (d = 3.0 < 5.0): single LOD0 bucket, fade == 0.0.
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    let state = probe.readback_cull_state(view);
+    assert_eq!(state.final_args.len(), 3);
+    assert_eq!(
+        [
+            state.final_args[0].instance_count,
+            state.final_args[1].instance_count,
+            state.final_args[2].instance_count
+        ],
+        [1, 0, 0]
+    );
+    assert_eq!(f32::from_bits(state.main_slots[0][2]), 0.0);
+    assert!((f32::from_bits(state.lod_history[0]) - 3.0).abs() < 1e-3);
+
+    // 2. Exact transition endpoint (d = 5.0 == start1): single bucket collapse, zero degenerate overdraw.
+    set_z(&mut world, -5.0);
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    // Push past hysteresis deadband by cutting camera so filtered_d == 5.0 exactly.
+    world
+        .entity_mut(view.camera_entity)
+        .insert(crate::CameraCut3d::default());
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    let state = probe.readback_cull_state(view);
+    assert_eq!(
+        [
+            state.final_args[0].instance_count,
+            state.final_args[1].instance_count,
+            state.final_args[2].instance_count
+        ],
+        [1, 0, 0],
+        "endpoint start1 must collapse to a single bucket"
+    );
+    assert_eq!(f32::from_bits(state.main_slots[0][2]), 0.0);
+
+    // 3. Midpoint of LOD0->LOD1 transition (d = 6.0 in [5.0, 7.0]): BOTH LOD0 (+0.5) & LOD1 (-0.5)!
+    set_z(&mut world, -6.0);
+    world
+        .entity_mut(view.camera_entity)
+        .insert(crate::CameraCut3d::default());
+    let mid_pixels = probe.render_pixels(&world, image, view, &readback);
+    let state = probe.readback_cull_state(view);
+    assert_eq!(
+        [
+            state.final_args[0].instance_count,
+            state.final_args[1].instance_count,
+            state.final_args[2].instance_count
+        ],
+        [1, 1, 0],
+        "transition midpoint must emit both outgoing LOD0 and incoming LOD1"
+    );
+    let fade_out = f32::from_bits(state.main_slots[0][2]);
+    let fade_in = f32::from_bits(state.main_slots[1][2]);
+    assert!(
+        (fade_out - 0.5).abs() < 1e-3 && (fade_in + 0.5).abs() < 1e-3,
+        "expected complementary ±0.5 fade, got ({fade_out}, {fade_in})"
+    );
+    assert!((fade_out + fade_in).abs() < 1e-6);
+    assert!((f32::from_bits(state.lod_history[0]) - 6.0).abs() < 1e-3);
+    // Complementary screen-door mask must leave zero background holes at the center of the quad.
+    for dy in -4..=4 {
+        for dx in -4..=4 {
+            let x = (image.extent().width as i32 / 2 + dx) as usize;
+            let y = (image.extent().height as i32 / 2 + dy) as usize;
+            assert_eq!(
+                mid_pixels[y * image.extent().width as usize + x],
+                [0, 255, 0, 255],
+                "complementary cross-fade must produce solid coverage without holes"
+            );
+        }
+    }
+
+    // 4. Hysteresis reversal stability within ±0.8 deadband around filtered_d = 6.0.
+    for jitter_z in [-6.5, -5.5, -6.4, -5.6] {
+        set_z(&mut world, jitter_z);
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+        let state = probe.readback_cull_state(view);
+        assert_eq!(
+            [
+                state.final_args[0].instance_count,
+                state.final_args[1].instance_count,
+                state.final_args[2].instance_count
+            ],
+            [1, 1, 0]
+        );
+        assert!(
+            (f32::from_bits(state.lod_history[0]) - 6.0).abs() < 1e-3,
+            "jitter to {jitter_z} must hold filtered_d at 6.0 inside ±0.8 deadband"
+        );
+        assert!((f32::from_bits(state.main_slots[0][2]) - 0.5).abs() < 1e-3);
+    }
+
+    // 5. CameraCut3d immediately resets lod_history (snapping filtered_d to 6.5 -> fade 0.75).
+    set_z(&mut world, -6.5);
+    world
+        .entity_mut(view.camera_entity)
+        .insert(crate::CameraCut3d::default());
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    let state = probe.readback_cull_state(view);
+    assert!((f32::from_bits(state.lod_history[0]) - 6.5).abs() < 1e-3);
+    assert!((f32::from_bits(state.main_slots[0][2]) - 0.75).abs() < 1e-3);
+
+    // 6. Host replace_all invalidates layout signature and resets lod_history cleanly.
+    world
+        .get_mut::<MultiMesh3d>(entity)
+        .unwrap()
+        .instances
+        .replace_all(vec![MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(0.0, 0.0, -6.2)),
+            color: Vec4::ONE,
+            ..Default::default()
+        }])
+        .unwrap();
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    let state = probe.readback_cull_state(view);
+    assert!(
+        (f32::from_bits(state.lod_history[0]) - 6.2).abs() < 1e-3,
+        "replace_all must reset lod_history instead of holding 6.5 across deadband"
+    );
+
+    // 7. Steady-state zero GPU allocations with cross-fade active.
+    for frame in 0..4 {
+        let output = probe.render(&world, [(image, view)]);
+        assert_eq!(output.report.work.created_buffer_calls, 0, "frame {frame}");
+        assert_eq!(output.report.work.created_texture_calls, 0, "frame {frame}");
+        assert_eq!(
+            output.report.work.created_pipeline_calls, 0,
+            "frame {frame}"
+        );
+        probe.finish(output);
+    }
+
+    // 8. Hi-Z recovery while in transition: occlude full viewport on pass 1, move occluder away, verify both LODs recover!
+    let occluder = spawn_quad(&mut world, Vec2::splat(7.0), Vec3::new(0.0, 0.0, -2.0), RED);
+    set_z(&mut world, -6.0);
+    propagate_scene(&mut world);
+    for _ in 0..2 {
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+    }
+    // Slide occluder out of the way so the transitioning MultiMesh disoccludes in Pass 2.
+    world.get_mut::<Transform>(occluder).unwrap().translation = Vec3::new(15.0, 0.0, -2.0);
+    propagate_scene(&mut world);
+    let recovered_pixels = probe.render_pixels(&world, image, view, &readback);
+    let state = probe.readback_cull_state(view);
+    // Batch 0 is the occluder (1 arg), MultiMesh LOD0/1/2 follow.
+    let multi_recover_total: u32 = state.recover_args.iter().map(|a| a.instance_count).sum();
+    assert_eq!(
+        multi_recover_total, 2,
+        "both outgoing and incoming LODs must recover in Hi-Z pass 2: args={:?} recover={:?}",
+        state.final_args, state.recover_args
+    );
+    let mut recovered_fades: Vec<f32> = state
+        .recover_slots
+        .iter()
+        .map(|slot| f32::from_bits(slot[2]))
+        .filter(|&f| f != 0.0)
+        .collect();
+    recovered_fades.sort_by(f32::total_cmp);
+    assert_eq!(recovered_fades.len(), 2);
+    assert!((recovered_fades[0] + recovered_fades[1]).abs() < 1e-6);
+    assert_pixel(&recovered_pixels, view, Vec3::new(0.0, 0.0, -6.0), GREEN);
+
+    // 9. CPU direct fallback renders cleanly even with lod_transition_width > 0.
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
+    let cpu_pixels = probe.render_pixels(&world, image, view, &readback);
+    assert_pixel(&cpu_pixels, view, Vec3::new(0.0, 0.0, -6.0), GREEN);
+}
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn multi_mesh_gpu_lod_clamps_overlapping_and_equal_cutoffs_and_respects_zero_width() {
+    let mut probe = Probe::new();
+    let image = image_target(64, 64);
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+
+    let q0 = geometry::quad(Vec2::splat(1.2)).unwrap();
+    let q1 = geometry::quad(Vec2::splat(1.2)).unwrap();
+    let q2 = geometry::quad(Vec2::splat(1.2)).unwrap();
+    let make_multi =
+        |d1: f32, d2: f32, f1: Option<f32>, f2: Option<f32>, hyst: f32, width: f32, z: f32| {
+            let mut multi = MultiMesh3d::from_mesh(
+                Arc::clone(&q0),
+                MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(Vec3::new(0.0, 0.0, z)),
+                    ..Default::default()
+                }])
+                .unwrap(),
+            );
+            multi.lods = vec![
+                MultiMeshLod3d {
+                    mesh: Arc::clone(&q1).into(),
+                    min_distance: d1,
+                    max_screen_fraction: f1,
+                },
+                MultiMeshLod3d {
+                    mesh: Arc::clone(&q2).into(),
+                    min_distance: d2,
+                    max_screen_fraction: f2,
+                },
+            ];
+            multi.lod_hysteresis = hyst;
+            multi.lod_transition_width = width;
+            multi
+        };
+
+    // A. Overlapping transition windows: cutoffs [6.0, 7.0] with width = 4.0 must clamp at midpoint 6.5 (never emit 3 LODs!).
+    let entity = world
+        .spawn((
+            make_multi(6.0, 7.0, None, None, 0.0, 4.0, -6.5),
+            unlit(BLUE),
+        ))
+        .id();
+    let view = spawn_view(&mut world, image);
+    propagate_scene(&mut world);
+    for z in [-4.5, -5.5, -6.0, -6.5, -7.0, -7.5, -8.5] {
+        world
+            .get_mut::<MultiMesh3d>(entity)
+            .unwrap()
+            .instances
+            .set_transform_if_changed(0, Affine3A::from_translation(Vec3::new(0.0, 0.0, z)))
+            .unwrap();
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+        let state = probe.readback_cull_state(view);
+        let emitted: u32 = state.final_args.iter().map(|a| a.instance_count).sum();
+        assert!(
+            emitted == 1 || emitted == 2,
+            "clamped transition at z={z} must emit 1 or 2 LODs, never 3: {:?}",
+            state.final_args
+        );
+    }
+
+    // B. Equal-distance degenerate cutoffs [6.0, 6.0] (valid via descending screen fractions satisfied
+    // by the 1.2m quad's ~0.283 ortho footprint) with width = 2.0 transition directly 0 -> 2.
+    world
+        .entity_mut(entity)
+        .insert(make_multi(6.0, 6.0, Some(0.9), Some(0.5), 0.0, 2.0, -6.0));
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    let state = probe.readback_cull_state(view);
+    assert_eq!(
+        [
+            state.final_args[0].instance_count,
+            state.final_args[1].instance_count,
+            state.final_args[2].instance_count
+        ],
+        [1, 0, 1],
+        "equal cutoffs [6.0, 6.0] must transition directly from LOD0 to LOD2"
+    );
+    assert!((f32::from_bits(state.main_slots[0][2]) - 0.5).abs() < 1e-3);
+    assert!((f32::from_bits(state.main_slots[2][2]) + 0.5).abs() < 1e-3);
+
+    // C. Zero transition width with discrete hysteresis = 0.8 holds previous LOD across reversals.
+    world
+        .entity_mut(entity)
+        .insert(make_multi(6.0, 14.0, None, None, 0.8, 0.0, -7.2));
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    let state = probe.readback_cull_state(view);
+    assert_eq!(
+        [
+            state.final_args[0].instance_count,
+            state.final_args[1].instance_count,
+            state.final_args[2].instance_count
+        ],
+        [0, 1, 0]
+    );
+    assert_eq!(state.lod_history[0], 1);
+    // Move back to 5.5 (inside [6.0 - 0.8, 6.0]): must stay LOD1!
+    world
+        .get_mut::<MultiMesh3d>(entity)
+        .unwrap()
+        .instances
+        .set_transform_if_changed(0, Affine3A::from_translation(Vec3::new(0.0, 0.0, -5.5)))
+        .unwrap();
+    let output = probe.render(&world, [(image, view)]);
+    probe.finish(output);
+    let state = probe.readback_cull_state(view);
+    assert_eq!(
+        [
+            state.final_args[0].instance_count,
+            state.final_args[1].instance_count,
+            state.final_args[2].instance_count
+        ],
+        [0, 1, 0],
+        "discrete hysteresis must hold LOD1 at d=5.5 (>= 6.0 - 0.8)"
+    );
+    assert_eq!(state.lod_history[0], 1);
 }

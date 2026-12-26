@@ -501,12 +501,18 @@ pub(super) fn build(
     Ok((bark, canopy))
 }
 
+const UV1_Y_BIAS: f32 = 0.0625;
+const UV1_Y_ACCUM_SCALE: f32 = 0.75;
+
 fn coverage_payload(aux: &MeshAuxVertex) -> Vec2 {
     // The cluster is constant on each triangle; the fractional thickness can interpolate.
+    // Bias uv1.y strictly inside [part + 0.0625, part + 0.8125] so perspective-correct
+    // interpolation on lower-crown cards (accumulation_weight == 0) never underflows
+    // across an integer part_flags boundary or wraps fract(uv1.y) to ~1.0.
     let cluster = (aux.cluster_id >> 20) as f32;
     Vec2::new(
         cluster + 0.25 + aux.thickness * 0.5,
-        aux.part_flags as f32 + aux.accumulation_weight * 0.75,
+        aux.part_flags as f32 + UV1_Y_BIAS + aux.accumulation_weight * UV1_Y_ACCUM_SCALE,
     )
 }
 

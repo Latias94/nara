@@ -1,3 +1,7 @@
+fn ghibli_tree_direction(v: vec3f) -> vec3f {
+    return v * inverseSqrt(max(dot(v, v), 1e-8));
+}
+
 // Surface controls: snow, moss, wet darkening, roof lift. Tint.w marks the mill race.
 // Forest draws use (wind phase, phenology offset, species, trunk height) in custom.
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
@@ -8,13 +12,27 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     if tree.w > 0.0 {
         // The generator stores its transferred ellipsoid normal separately from the card.
         let rows = draws[input.instance_index].local_from_world_rows;
-        normal = normalize((rows * input.aux_normal_thickness.xyz).xyz);
-        let gust = input.wind_motion.x * 6.283185 + tree.x;
-        let ripple = sin(11.0 * input.time_seconds + weights.z * 6.283185 + tree.x);
+        normal = ghibli_tree_direction((rows * input.aux_normal_thickness.xyz).xyz);
         let wind = input.wind_direction_speed;
-        let amount = clamp(wind.z * 0.28, 0.0, 1.0);
-        let sway = (0.07 + 0.18 * sin(gust)) * weights.x;
-        offset = amount * (vec3f(wind.x, 0.0, wind.y) * sway + vec3f(-wind.y, 0.25, wind.x) * (0.047 * weights.y * ripple));
+        if wind.z > 1e-5 {
+            let height = max(tree.w, 0.5);
+            let h = clamp(input.local_position.y / height, 0.0, 1.0);
+            let response = min(wind.z * 0.25, 1.0);
+            let field = textureSampleLevel(world_wind_noise, world_wind_sampler, input.wind_uv, 0.0) * 2.0 - 1.0;
+            let turbulence = input.wind_motion.w;
+            let gust = 0.75 * field.x + 0.25 * field.y;
+            let base_phase = fract(clamp(tree.x, -1000000.0, 1000000.0) * 0.15915494) * 6.283185307;
+            let phase = input.wind_motion.x * 6.283185307 + base_phase + 0.35 * gust * wind.w;
+            // Match seasonal.3d.wesl bark sway (sway = 0.24, flutter = 0.04) so forest canopies stay locked to trunks.
+            let sway = 0.24 * response * (0.25 + (0.5 + 0.25 * wind.w) * sin(phase));
+            let direction = wind.xy + field.zw * (0.35 * turbulence);
+            let along = ghibli_tree_direction(vec3f(direction.x, 0.0, direction.y));
+            let flutter_phase = weights.z * 6.283185307 + input.time_seconds * (10.0 + 12.0 * turbulence) + base_phase * 1.73
+                + dot(input.local_position, vec3f(2.4, 1.6, -1.9)) + field.y;
+            let flutter = 0.04 * response * (0.4 + 0.6 * turbulence) * weights.y;
+            let lateral = vec3f(-along.z * 0.96, 0.28, along.x * 0.96);
+            offset = along * (sway * weights.x) + lateral * (flutter * sin(flutter_phase) * h);
+        }
     }
     return VertexDisplacement(offset, normal, input.world_tangent);
 }
@@ -47,32 +65,49 @@ fn crown_weights(tree: vec4f) -> vec4f {
     return 1.0 - smoothstep(vec4f(0.0), vec4f(1.0), min(d, 4.0 - d));
 }
 
-fn crown_alpha(uv0: vec2f, uv1: vec2f, tree: vec4f, base_alpha: f32, w: vec4f) -> f32 {
+fn ghibli_screen_ign(world_pos: vec3f) -> f32 {
+    let rel = world_pos - view.camera_world_origin.xyz;
+    let clip = view.world_to_clip * vec4f(rel, 1.0);
+    let ndc = clip.xy / max(abs(clip.w), 1e-5);
+    let inv = max(view.attachment_inverse_size.xy, vec2f(1.0 / 4096.0));
+    let pixel = (ndc * vec2f(0.5, -0.5) + 0.5) / inv;
+    return blossom_noise(floor(pixel));
+}
+
+fn crown_alpha(world_pos: vec3f, uv0: vec2f, uv1: vec2f, tree: vec4f, base_alpha: f32, w: vec4f) -> f32 {
     let evergreen = tree.z > 1.5;
-    let flower = (u32(uv1.y) & 4u) != 0u;
+    let flower = (u32(max(uv1.y, 0.0)) & 4u) != 0u;
     let cluster = floor(uv1.x) / 4096.0;
     let density = select(1.0 - w.w - select(0.0, w.x * 0.84, tree.z < 0.5), 1.0, evergreen);
     let coverage = select(density, w.x, flower);
     let shape_alpha = select(base_alpha, blossom_coverage(uv0, cluster), flower);
     if coverage <= 0.0 { return 0.0; }
     if coverage >= 1.0 { return shape_alpha; }
-    // The same UV cells erode in the camera and shadow passes.
-    let micro = blossom_noise(floor(uv0 * 88.0) + cluster * 29.0);
-    let threshold = clamp(cluster + (micro - 0.5) * 0.22, 0.002, 0.998);
-    let fade = smoothstep(threshold - 0.08, threshold + 0.08, coverage);
+    // Distance-adaptive UV + IGN micro-erosion keeps depth, color, and shadow coverage identical
+    // while preventing limb-sized LOD2 cards from popping on season transitions.
+    let dist = distance(world_pos, view.eye.xyz);
+    let far = smoothstep(26.0, 92.0, dist);
+    let uv_micro = blossom_noise(floor(uv0 * 88.0) + cluster * 29.0);
+    let ign = ghibli_screen_ign(world_pos);
+    let micro = mix(uv_micro, ign, far);
+    let cluster_term = mix(cluster, 0.5, far * 0.42);
+    let spread = mix(0.22, 0.62, far);
+    let threshold = clamp(cluster_term + (micro - 0.5) * spread, 0.002, 0.998);
+    let feather = mix(0.08, 0.14, far);
+    let fade = smoothstep(threshold - feather, threshold + feather, coverage);
     return shape_alpha * fade;
 }
 
 fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
     if input.instance_custom.w <= 0.0 { return input.base_color_alpha; }
-    return crown_alpha(input.uv0, input.uv1, input.instance_custom, input.base_color_alpha, crown_weights(input.instance_custom));
+    return crown_alpha(input.world_position, input.uv0, input.uv1, input.instance_custom, input.base_color_alpha, crown_weights(input.instance_custom));
 }
 
 fn crown(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     let tree = input.instance_custom;
     let w = crown_weights(tree);
     let evergreen = tree.z > 1.5;
-    let flower = (u32(input.uv1.y) & 4u) != 0u;
+    let flower = (u32(max(input.uv1.y, 0.0)) & 4u) != 0u;
     let gold = smoothstep(-0.14, 0.17, tree.y);
     let maple = mix(vec3f(0.94, 0.046, 0.015), vec3f(1.0, 0.46, 0.028), gold);
     let summer = select(vec3f(0.063, 0.35, 0.085), vec3f(0.04, 0.165, 0.093), evergreen);
@@ -81,9 +116,10 @@ fn crown(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         tint = vec3f(0.35, 0.62, 0.08) * w.x + summer * w.y + maple * w.z;
     }
     let cluster = floor(input.uv1.x) / 4096.0;
-    let alpha = crown_alpha(input.uv0, input.uv1, tree, input.base_color.a, w);
+    let alpha = crown_alpha(input.world_position, input.uv0, input.uv1, tree, input.base_color.a, w);
     let pink = mix(vec3f(1.0, 0.28, 0.41), vec3f(1.0, 0.73, 0.77), cluster);
-    let snow = smoothstep(0.16, 0.59, fract(input.uv1.y) * view.globals.surface_targets.x);
+    let receptive = clamp((fract(input.uv1.y) - 0.0625) / 0.75, 0.0, 1.0);
+    let snow = smoothstep(0.16, 0.59, receptive * 0.75 * view.globals.surface_targets.x);
     let color = mix(select(input.base_color.rgb * tint, pink, flower), vec3f(0.84, 0.92, 1.0), snow);
     // Double-sided cards flip input.world_normal on backfaces; restore the ellipsoid proxy normal.
     let normal = input.world_normal * select(-1.0, 1.0, input.front_facing);

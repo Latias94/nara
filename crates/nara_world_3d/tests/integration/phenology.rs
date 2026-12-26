@@ -584,3 +584,115 @@ fn spawn_grove_attaches_valid_bark_and_canopy_shadow_proxies() {
         lods.canopy_shadow_proxy()
     ));
 }
+
+#[test]
+fn canopy_uv1_y_stays_strictly_above_integer_part_boundary_on_lower_crown() {
+    for species in [
+        TreeSpecies3d::Yamazakura,
+        TreeSpecies3d::Momiji,
+        TreeSpecies3d::Sugi,
+        TreeSpecies3d::Oak,
+        TreeSpecies3d::Pine,
+    ] {
+        let tree = ProceduralTree3d::generate(&TreeParams::from_species(species, 1717)).unwrap();
+        let mut saw_lower_crown = false;
+        let mut saw_lower_blossom = false;
+        for mesh in tree
+            .canopy()
+            .iter()
+            .chain(std::iter::once(tree.canopy_shadow_proxy()))
+            .chain(tree.bark().iter())
+        {
+            let aux = mesh.aux().unwrap();
+            let uv1 = mesh.attributes().tex_coords_1.as_ref().unwrap();
+            for (row, uv) in aux.iter().zip(uv1) {
+                let frac = uv.y.fract();
+                assert!(
+                    (0.0624..=0.8126).contains(&frac),
+                    "{species:?}: uv1.y={} (fract={frac}) must stay strictly off integer boundary",
+                    uv.y
+                );
+                assert_eq!(uv.y.floor() as u32, row.part_flags);
+                // Even worst-case perspective interpolation underflow cannot flip part_flags.
+                assert_eq!((uv.y - 0.01).floor() as u32, row.part_flags);
+                let decoded_receptive = ((frac - 0.0625) / 0.75).clamp(0.0, 1.0);
+                assert!((decoded_receptive - row.accumulation_weight).abs() < 1e-4);
+                if row.geo_normal[1] < 0.0 {
+                    saw_lower_crown = true;
+                    assert_eq!(row.accumulation_weight, 0.0);
+                    assert_eq!(decoded_receptive, 0.0);
+                    if row.part_flags == PART_BLOSSOM {
+                        saw_lower_blossom = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_lower_crown, "{species:?} should have lower-crown cards");
+        if species == TreeSpecies3d::Yamazakura {
+            assert!(
+                saw_lower_blossom,
+                "Yamazakura should have lower-crown blossoms"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn spawn_and_spawn_grove_configure_default_lod_hysteresis_and_cross_fade_with_opt_out() {
+    use nara_asset::AssetServer;
+    use nara_ecs::World;
+    use nara_render_data_3d::{
+        LodGroup3d, LodSettings3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
+    };
+    use nara_scene::spatial::Transform;
+    use nara_world_3d::TreeSpawnOptions;
+
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    let tree =
+        ProceduralTree3d::new(&TreeParams::from_species(TreeSpecies3d::Yamazakura, 1717)).unwrap();
+    let prepared = tree.prepare(&mut world).unwrap();
+
+    // Default single-tree spawn configures positive hysteresis and screen-door transition width.
+    let default_tree = prepared
+        .spawn(&mut world, Transform::IDENTITY, TreeSpawnOptions::default())
+        .unwrap();
+    for entity in [default_tree.bark, default_tree.canopy] {
+        let group = world.get::<LodGroup3d>(entity).unwrap();
+        let settings = world.get::<LodSettings3d>(entity).unwrap();
+        assert!(group.hysteresis > 0.0);
+        assert!(settings.transition_width > 0.0);
+    }
+
+    // Explicit opt-out via Some(0.0).
+    let opt_out = prepared
+        .spawn(
+            &mut world,
+            Transform::IDENTITY,
+            TreeSpawnOptions {
+                lod_hysteresis: Some(0.0),
+                lod_transition_width: Some(0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for entity in [opt_out.bark, opt_out.canopy] {
+        assert_eq!(world.get::<LodGroup3d>(entity).unwrap().hysteresis, 0.0);
+        assert_eq!(
+            world.get::<LodSettings3d>(entity).unwrap().transition_width,
+            0.0
+        );
+    }
+
+    // Instanced grove wires MultiMesh3d hysteresis and cross-fade transition width.
+    let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap();
+    let grove = prepared
+        .spawn_grove(&mut world, instances, [38.0, 85.0])
+        .unwrap();
+    for entity in [grove.bark, grove.canopy] {
+        let multi = world.get::<MultiMesh3d>(entity).unwrap();
+        assert!(multi.lod_hysteresis > 0.0 && multi.lod_hysteresis < 5.0);
+        assert!(multi.lod_transition_width > 0.0 && multi.lod_transition_width <= 23.5);
+    }
+}

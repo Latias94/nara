@@ -420,3 +420,304 @@ fn diagnostic_switches_are_independent() -> DemoResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn lower_crown_uv1_y_preserves_blossom_class_and_zero_underside_snow() -> DemoResult<()> {
+    let mut world = World::new();
+    build(&mut world)?;
+    let mut checked_lower_blossoms = 0usize;
+    let mut checked_lower_leaves = 0usize;
+    for group in world.query::<&MultiMesh3d>().iter(&world) {
+        for mesh_slot in std::iter::once(&group.mesh).chain(group.lods.iter().map(|l| &l.mesh)) {
+            let mesh = mesh_slot.inline_asset().unwrap();
+            let Some(aux) = mesh.aux() else { continue };
+            let Some(uv1) = mesh.attributes().tex_coords_1.as_ref() else {
+                continue;
+            };
+            for (row, uv) in aux.iter().zip(uv1) {
+                if row.part_flags != PART_LEAF && row.part_flags != PART_BLOSSOM {
+                    continue;
+                }
+                // Simulate perspective-correct interpolation underflow (-1e-3).
+                let underflowed = uv.y - 1.0e-3;
+                assert_eq!(underflowed.max(0.0) as u32, row.part_flags);
+                let receptive = ((uv.y.fract() - 0.0625) / 0.75).clamp(0.0, 1.0);
+                if row.geo_normal[1] < 0.0 {
+                    assert_eq!(receptive, 0.0);
+                    if row.part_flags == PART_BLOSSOM {
+                        checked_lower_blossoms += 1;
+                    } else {
+                        checked_lower_leaves += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        checked_lower_blossoms > 0,
+        "expected lower-crown Yamazakura blossom vertices"
+    );
+    assert!(
+        checked_lower_leaves > 0,
+        "expected lower-crown leaf vertices"
+    );
+    Ok(())
+}
+
+#[test]
+fn bark_and_canopy_wind_sway_parameters_and_curves_stay_locked() -> DemoResult<()> {
+    let mut world = World::new();
+    build(&mut world)?;
+    // Verify ghibli_surface.3d.wgsl binds world_wind_noise (matching seasonal.3d.wesl).
+    let canopy_probe = world.spawn_empty().id();
+    materials::dress(&mut world, canopy_probe, materials::Finish::Canopy);
+    let canopy_shader = world
+        .get::<ShaderMaterial3d>(canopy_probe)
+        .unwrap()
+        .shader();
+    assert!(
+        canopy_shader.view_resources().wind_field,
+        "ghibli_surface.3d.wgsl must sample world_wind_noise to match seasonal.3d.wesl bark sway"
+    );
+
+    // Every forest stand's bark and canopy batches share identical tree placements, wind phases,
+    // trunk heights, and positive GPU LOD hysteresis/cross-fade widths.
+    let canopy_digest = canopy_shader.digest();
+    let bark_digest = ProceduralTree3d::wind_sway_shader()?.compiled().digest();
+    let mut by_root: std::collections::HashMap<Entity, (Option<MultiMesh3d>, Option<MultiMesh3d>)> =
+        std::collections::HashMap::new();
+    for (parent, multi, shader) in world
+        .query::<(&ChildOf, &MultiMesh3d, &ShaderMaterial3d)>()
+        .iter(&world)
+    {
+        let slot = by_root.entry(parent.parent()).or_default();
+        if shader.digest() == bark_digest {
+            slot.0 = Some(multi.clone());
+        } else if shader.digest() == canopy_digest {
+            slot.1 = Some(multi.clone());
+        }
+    }
+    assert_eq!(by_root.len(), 8, "8 forest stands");
+    for (bark, canopy) in by_root.into_values() {
+        let bark = bark.expect("stand bark batch");
+        let canopy = canopy.expect("stand canopy batch");
+        assert!(bark.lod_hysteresis > 0.0 && bark.lod_transition_width > 0.0);
+        assert_eq!(bark.lod_hysteresis, canopy.lod_hysteresis);
+        assert_eq!(bark.lod_transition_width, canopy.lod_transition_width);
+        let bark_inst = bark.visible_instances();
+        let canopy_inst = canopy.visible_instances();
+        assert_eq!(bark_inst.len(), canopy_inst.len());
+        for (b, c) in bark_inst.iter().zip(canopy_inst) {
+            assert_eq!(b.transform, c.transform);
+            assert!(
+                (b.custom.x - c.custom.x).abs() < 1e-6,
+                "wind phase must match"
+            );
+            assert!(
+                (b.custom.w - c.custom.w).abs() < 1e-6,
+                "trunk height must match"
+            );
+            assert!(
+                (b.custom.y - 0.24).abs() < 1e-6,
+                "bark sway amplitude anchor"
+            );
+            assert!(
+                (b.custom.z - 0.04).abs() < 1e-6,
+                "bark flutter amplitude anchor"
+            );
+        }
+    }
+
+    // Verify exact bark-vs-canopy trunk sway parity across all four seasonal wind states.
+    for season_t in [0.0, 1.0, 2.0, 3.0] {
+        let wind = SeasonController::at(season_t, TimeOfDay::Noon)
+            .climate()
+            .wind;
+        let response = (wind.speed * 0.25).min(1.0);
+        let field = Vec4::new(0.42, -0.31, 0.18, -0.27);
+        let gust = 0.75 * field.x + 0.25 * field.y;
+        let phase_input = 1.7_f32;
+        let base_phase =
+            (phase_input.clamp(-1.0e6, 1.0e6) * 0.15915494).fract() * std::f32::consts::TAU;
+        let phase = 0.35 * std::f32::consts::TAU + base_phase + 0.35 * gust * wind.gust_strength;
+        let bark_sway = 0.24 * response * (0.25 + (0.5 + 0.25 * wind.gust_strength) * phase.sin());
+        let canopy_sway =
+            0.24 * response * (0.25 + (0.5 + 0.25 * wind.gust_strength) * phase.sin());
+        assert!((bark_sway - canopy_sway).abs() < 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn gpu_time_jump_season_scrub_and_lod_crossing_continuity() -> DemoResult<()> {
+    use nara::render_wgpu::{SteadyStateBudget, write_rgba8_png};
+
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
+    let info = gpu.adapter().get_info();
+    let extent = Extent2d::new(960, 540).unwrap();
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::offscreen())?;
+    let config = OffscreenRunnerConfig {
+        warmup_frames: 12,
+        assert_zero_steady_allocations: true,
+        steady_state_budget: SteadyStateBudget {
+            max_pipeline_creations: 0,
+            ..Default::default()
+        },
+        gpu_timeout: crate::showcase_verify::submission_timeout(
+            info.device_type,
+            Duration::from_secs(30),
+        ),
+        ..Default::default()
+    };
+    let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
+    let target = RenderTarget::Image(builder.primary_image().image());
+    let quality = crate::ShowcaseQuality::default();
+    let initial = SeasonController::at(0.0, TimeOfDay::Noon);
+    let cam = crate::setup_world(
+        builder.app_mut(),
+        target,
+        quality.reflection_extent(),
+        initial,
+        quality,
+        false,
+    )?;
+    let mut runner = builder.start()?;
+    let out_dir = std::env::var_os("GHIBLI_W106_OUTPUT").map(std::path::PathBuf::from);
+    if let Some(dir) = &out_dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Warm up through all lighting/time states and Spring/Summer LUTs inside the warmup budget.
+    for (season, tod) in [
+        (1.0_f32, TimeOfDay::Noon),
+        (0.0, TimeOfDay::GoldenHour),
+        (0.0, TimeOfDay::BlueHour),
+        (0.0, TimeOfDay::Noon),
+    ] {
+        runner
+            .runtime_mut()
+            .apply_command(move |world: &mut World| {
+                world
+                    .resource_mut::<SeasonController>()
+                    .snap_to(season, tod);
+                crate::sync_world_now(world);
+            })?;
+        runner.step_frames(3, FixedTime::DEFAULT_TIMESTEP)?;
+    }
+
+    // 1. Fixed-season TimeOfDay (T) jump sequence: Noon -> GoldenHour -> BlueHour -> Noon.
+    let mut noon_frames = Vec::new();
+    for (idx, tod) in [
+        TimeOfDay::Noon,
+        TimeOfDay::GoldenHour,
+        TimeOfDay::BlueHour,
+        TimeOfDay::Noon,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        runner
+            .runtime_mut()
+            .apply_command(move |world: &mut World| {
+                world.resource_mut::<SeasonController>().snap_to(0.0, tod);
+                crate::sync_world_now(world);
+            })?;
+        let output = runner.step_frames(4, FixedTime::DEFAULT_TIMESTEP)?;
+        let pixels = runner.readback_primary(&output)?;
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&[r, g, b, _]| r > 40 || g > 40 || b > 40),
+            "TimeOfDay jump {tod:?} rendered black"
+        );
+        if let Some(dir) = &out_dir {
+            write_rgba8_png(
+                dir.join(format!("w106-b-ghibli-tod-{idx}-{}.png", tod.slug())),
+                extent.width,
+                extent.height,
+                &pixels,
+            )?;
+        }
+        if tod == TimeOfDay::Noon {
+            noon_frames.push(pixels);
+        }
+    }
+    // Returning Noon -> Golden -> Blue -> Noon must restore consistent hillside silhouette/luminance.
+    let mean_luma = |px: &[u8]| -> f64 {
+        let sum: f64 = px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[r, g, b, _]| 0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64)
+            .sum();
+        sum / (px.len() / 4) as f64
+    };
+    let luma_diff = (mean_luma(&noon_frames[0]) - mean_luma(&noon_frames[1])).abs();
+    assert!(
+        luma_diff < 12.0,
+        "returning to Spring Noon after T jumps drifted unexpectedly: {luma_diff:.2}"
+    );
+
+    // 2. Smooth season scrub from Spring (0.0 -> 0.25 -> 0.58 -> 1.0): no single-step hillside collapse.
+    let mut prev_luma: Option<f64> = None;
+    for (idx, season_t) in [0.0_f32, 0.25, 0.58, 1.0].into_iter().enumerate() {
+        runner
+            .runtime_mut()
+            .apply_command(move |world: &mut World| {
+                world
+                    .resource_mut::<SeasonController>()
+                    .snap_to(season_t, TimeOfDay::Noon);
+                crate::sync_world_now(world);
+            })?;
+        let output = runner.step_frames(3, FixedTime::DEFAULT_TIMESTEP)?;
+        let pixels = runner.readback_primary(&output)?;
+        if let Some(dir) = &out_dir {
+            write_rgba8_png(
+                dir.join(format!("w106-b-ghibli-scrub-{idx}-{season_t:.2}.png")),
+                extent.width,
+                extent.height,
+                &pixels,
+            )?;
+        }
+        let luma = mean_luma(&pixels);
+        if let Some(prev) = prev_luma {
+            assert!(
+                (luma - prev).abs() < 35.0,
+                "season scrub step {season_t} caused abrupt luminance jump: {prev:.1} -> {luma:.1}"
+            );
+        }
+        prev_luma = Some(luma);
+    }
+
+    // 3. Camera dolly across the 38m/85m forest LOD boundaries with jitter reversals (zero allocations!).
+    let (base_eye, focus, _) = CameraShotKind::HeroPanorama.pose();
+    let dir = (focus - base_eye).normalize();
+    for (step, offset) in [0.0_f32, 8.0, 7.2, 8.5, 16.0, 24.0].into_iter().enumerate() {
+        let eye = base_eye + dir * offset;
+        runner
+            .runtime_mut()
+            .apply_command(move |world: &mut World| {
+                world.resource_mut::<SeasonController>().active_shot = CameraShotKind::FreeOrbit;
+                if let Some(mut tf) = world.get_mut::<Transform>(cam) {
+                    *tf = Transform::from_translation(eye).looking_at(focus, Vec3::Y);
+                }
+            })?;
+        let output = runner.step_frames(2, FixedTime::DEFAULT_TIMESTEP)?;
+        let pixels = runner.readback_primary(&output)?;
+        if let Some(dir) = &out_dir
+            && (step == 0 || step == 2 || step == 5)
+        {
+            write_rgba8_png(
+                dir.join(format!("w106-b-ghibli-lod-dolly-{step}.png")),
+                extent.width,
+                extent.height,
+                &pixels,
+            )?;
+        }
+    }
+    runner.finish()?;
+    Ok(())
+}

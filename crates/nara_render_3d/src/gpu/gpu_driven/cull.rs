@@ -40,6 +40,7 @@ impl Params {
         viewport: ViewportRect,
         clip: Mat4,
         previous_clip: Option<Mat4>,
+        lod_history_valid: bool,
         camera_origin: Vec3,
         min_screen_pixels: f32,
         (instance_count, argument_count, slot_stride): (u32, u32, u32),
@@ -56,7 +57,8 @@ impl Params {
                 viewport.physical_width as f32,
                 viewport.physical_height as f32,
             ],
-            previous_valid: u32::from(previous_clip.is_some()),
+            previous_valid: u32::from(previous_clip.is_some())
+                | (u32::from(lod_history_valid) << 1),
             slot_stride,
         }
     }
@@ -117,8 +119,8 @@ struct DrawTemplate {
     view_instance_base: u32,
     lod_level: u32,
     lod_count: u32,
-    _pad0: u32,
-    _pad1: u32,
+    lod_hysteresis: f32,
+    lod_transition_width: f32,
     lod1_transition: [f32; 2],
     lod2_transition: [f32; 2],
 }
@@ -128,6 +130,16 @@ pub(in crate::gpu) struct CullScratch {
     pub(in crate::gpu) bounds: Vec<InstanceBounds>,
     templates: Vec<DrawTemplate>,
     pub(in crate::gpu) slot_stride: u32,
+    pub(in crate::gpu) layout_signature: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct LodTemplateConfig {
+    pub(in crate::gpu) level: u32,
+    pub(in crate::gpu) count: u32,
+    pub(in crate::gpu) transitions: [[f32; 2]; 2],
+    pub(in crate::gpu) hysteresis: f32,
+    pub(in crate::gpu) transition_width: f32,
 }
 
 impl CullScratch {
@@ -151,7 +163,7 @@ impl CullScratch {
         bounds_base: u32,
         instances: std::ops::Range<u32>,
         (base, vertex): (u32, i32),
-        (lod_level, lod_count, transitions): (u32, u32, [[f32; 2]; 2]),
+        lod: LodTemplateConfig,
     ) {
         let submeshes = index_ranges(mesh).count();
         let start = id.argument as usize;
@@ -169,12 +181,12 @@ impl CullScratch {
                 instance_count: instances.len() as u32,
                 submesh_count: if index == 0 { submeshes as u32 } else { 0 },
                 view_instance_base: instances.start,
-                lod_level,
-                lod_count,
-                _pad0: 0,
-                _pad1: 0,
-                lod1_transition: transitions[0],
-                lod2_transition: transitions[1],
+                lod_level: lod.level,
+                lod_count: lod.count,
+                lod_hysteresis: lod.hysteresis,
+                lod_transition_width: lod.transition_width,
+                lod1_transition: lod.transitions[0],
+                lod2_transition: lod.transitions[1],
             };
         }
     }
@@ -256,6 +268,7 @@ pub(super) struct CullBuffers {
     pub(super) arguments: wgpu::Buffer,
     pub(super) flags: wgpu::Buffer,
     pub(super) slots: wgpu::Buffer,
+    pub(super) lod_history: wgpu::Buffer,
     bounds_upload: UploadCache,
     templates_upload: UploadCache,
     params_upload: UploadCache,
@@ -274,7 +287,7 @@ impl CullBuffers {
         instances: u32,
         slots: u32,
         arguments: u32,
-    ) -> Result<&'a mut Self, WgpuRenderError> {
+    ) -> Result<(&'a mut Self, bool), WgpuRenderError> {
         let old = slot
             .as_ref()
             .map_or(Capacities::default(), |buffers| buffers.capacities);
@@ -282,7 +295,7 @@ impl CullBuffers {
             && u64::from(slots) <= old.slots
             && u64::from(arguments) <= old.arguments
         {
-            return slot.as_mut().ok_or(missing_cull_data());
+            return Ok((slot.as_mut().ok_or(missing_cull_data())?, false));
         }
         let limits = context.device.limits();
         let capacity = old.grow(
@@ -312,6 +325,7 @@ impl CullBuffers {
                         upload,
                     ),
                     make("nara_3d_cull_candidates", capacity.instances * 4, output),
+                    make("nara_3d_cull_lod_history", capacity.instances * 4, output),
                 )
             };
         let slot_buffer =
@@ -337,9 +351,10 @@ impl CullBuffers {
                     ),
                 )
             };
+        let history_reset = slot.is_none() || capacity.instances != old.instances;
         if let Some(buffers) = slot {
             if capacity.instances != old.instances {
-                (buffers.bounds, buffers.flags) = instance_buffers(&mut make);
+                (buffers.bounds, buffers.flags, buffers.lod_history) = instance_buffers(&mut make);
                 buffers.bounds_upload.bytes.clear();
             }
             if capacity.slots != old.slots {
@@ -352,7 +367,7 @@ impl CullBuffers {
             buffers.capacities = capacity;
             buffers.bind_group = None;
         } else {
-            let (bounds, flags) = instance_buffers(&mut make);
+            let (bounds, flags, lod_history) = instance_buffers(&mut make);
             let slots = slot_buffer(&mut make);
             let (templates, arguments) = command_buffers(&mut make);
             *slot = Some(Self {
@@ -360,6 +375,7 @@ impl CullBuffers {
                 bounds,
                 flags,
                 slots,
+                lod_history,
                 templates,
                 arguments,
                 params: make(
@@ -373,7 +389,7 @@ impl CullBuffers {
                 bind_group: None,
             });
         }
-        slot.as_mut().ok_or(missing_cull_data())
+        Ok((slot.as_mut().ok_or(missing_cull_data())?, history_reset))
     }
 
     pub(super) fn upload(
@@ -419,6 +435,7 @@ impl CullBuffers {
                 binding(4, self.flags.as_entire_binding()),
                 binding(5, wgpu::BindingResource::TextureView(pyramid)),
                 binding(6, self.slots.as_entire_binding()),
+                binding(7, self.lod_history.as_entire_binding()),
             ],
         );
         self.bind_group = Some((pyramid.clone(), group));
@@ -450,6 +467,7 @@ impl CullPipeline {
                     false,
                 ),
                 cull_buffer(6, WRITE, super::INDIRECT_INSTANCE_STRIDE),
+                cull_buffer(7, WRITE, size_of::<u32>() as u64),
             ],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

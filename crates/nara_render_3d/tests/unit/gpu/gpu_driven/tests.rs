@@ -47,7 +47,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
         ),
         GpuDrivenMode::Indirect
     );
-    limits.max_storage_buffers_per_shader_stage = 4;
+    limits.max_storage_buffers_per_shader_stage = 5;
     assert_eq!(
         active_mode(
             GpuDrivenMode::Auto,
@@ -55,6 +55,94 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
         ),
         GpuDrivenMode::CpuDirect
     );
+    limits.max_storage_buffers_per_shader_stage = 6;
+    assert_eq!(
+        active_mode(
+            GpuDrivenMode::Auto,
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+        ),
+        GpuDrivenMode::Indirect
+    );
+    limits.max_bindings_per_bind_group = 7;
+    assert_eq!(
+        active_mode(
+            GpuDrivenMode::Indirect,
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+        ),
+        GpuDrivenMode::CpuDirect
+    );
+    limits.max_bindings_per_bind_group = 8;
+    assert_eq!(
+        active_mode(
+            GpuDrivenMode::Indirect,
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+        ),
+        GpuDrivenMode::Indirect
+    );
+}
+
+#[test]
+fn lod_history_tracks_layout_publish_discard_abort_and_target_isolation() {
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let extent = Extent2d {
+        width: 7,
+        height: 9,
+    };
+    let key = HistoryKey {
+        source,
+        camera: Entity::PLACEHOLDER,
+        viewport: ViewportRect::from_extent(extent).unwrap(),
+        extent,
+        multisampled: false,
+    };
+    let stamp1 = RenderPresentationStamp {
+        source_generation: source,
+        frame_index: 1,
+        submission_id: None,
+    };
+    let stamp2 = RenderPresentationStamp {
+        frame_index: 2,
+        ..stamp1
+    };
+    let target_a = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    let target_b = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    let id = RenderViewId::try_acquire().unwrap();
+    let mut driven = GpuDriven::default();
+    for (target, sig) in [(target_a, 111u64), (target_b, 222u64)] {
+        let entry = driven
+            .views
+            .prepare((target, id), stamp1, |_| true, CullView::default);
+        entry.lod_history.pending = Some((stamp1, key, sig));
+        assert!(!entry.lod_history.is_valid(key, sig));
+        driven.publish(&cull_frame(target, id, stamp1), (0, 0));
+    }
+    assert!(driven.views[&(target_a, id)].lod_history.is_valid(key, 111));
+    assert!(
+        !driven.views[&(target_a, id)].lod_history.is_valid(key, 999),
+        "layout signature change must invalidate LOD history"
+    );
+    assert!(driven.views[&(target_b, id)].lod_history.is_valid(key, 222));
+
+    // Aborted frame clears pending without invalidating already-published GPU history.
+    driven
+        .views
+        .get_mut(&(target_a, id))
+        .unwrap()
+        .lod_history
+        .pending = Some((stamp2, key, 111));
+    driven.abort_frame();
+    assert!(driven.views[&(target_a, id)].lod_history.is_valid(key, 111));
+
+    // Discarded (submitted-but-unpresented) target conservatively resets published history on that target only.
+    driven.discard(&cull_frame(target_a, id, stamp2));
+    assert!(!driven.views[&(target_a, id)].lod_history.is_valid(key, 111));
+    assert!(driven.views[&(target_b, id)].lod_history.is_valid(key, 222));
+
+    // Explicit reset_history and target retirement isolate target_b cleanly.
+    driven.reset_history(target_b, id);
+    assert!(!driven.views[&(target_b, id)].lod_history.is_valid(key, 222));
+    assert!(driven.retire_target(target_b, Some(stamp1)));
+    assert!(!driven.has_view(target_b, id));
 }
 
 fn cull_frame(
