@@ -28,7 +28,7 @@ use super::{
     resolve, revision, wire,
 };
 
-pub const LIVE_BRIDGE_PROTOCOL_VERSION: u32 = 5;
+pub const LIVE_BRIDGE_PROTOCOL_VERSION: u32 = 1;
 const MAX_CALLERS: usize = 64;
 // Postcard stores numbers in binary and strings without JSON escaping.
 const MAX_CANONICAL_BYTES: usize = 16 * MAX_RUNTIME_BRIDGE_REQUEST_BYTES;

@@ -1,7 +1,7 @@
 # Nara wire formats
 
-NSAN, NSMT and NM3S were consolidated at v1 before the first v0.1.0 release.
-After v0.1.0, incompatible changes require a new version or format kind.
+Internal wire formats, session protocols, and authoring snapshots were consolidated at v1 before
+the first v0.1.0 release. After v0.1.0, incompatible changes require a new version or format kind.
 
 Fixed-width scalars use little-endian order unless the
 codec specifies otherwise. UUIDs use network byte order. A product key is a source UUID followed
@@ -117,13 +117,13 @@ their owner's codecs. NPAK kind tags and payload magics are separate namespaces.
 | `NRBK` | nara_net rollback Postcard message with magic, version, session, seat and tick data, inputs, acknowledgments and optional confirmed checksum. |
 | `NDC1` | nara_dev_protocol local development handshake followed by length-prefixed frames with sequence, flags, topic and up to 4 MiB of payload. |
 
-[Runtime batch v2 and live bridge v5](adr/ADR-009-modular-plugins-and-runtime-seams.md#runtime-batch-v2-and-live-bridge-v5)
+[Runtime batch v1 and live bridge v1](adr/ADR-009-modular-plugins-and-runtime-seams.md#runtime-batch-v1-and-live-bridge-v1)
 pack local `nara.Transform` as ten-float TRS rows or two-float XY rows. XY requires separate
 `translation.x` and `translation.y` grants and preserves Z, rotation and scale.
-Live v5 appends `translation_origin` (an optional triple of `f64` values) after `field_version`
+Live v1 appends `translation_origin` (an optional triple of `f64` values) after `field_version`
 and then an optional spatial_parent (root, same-instance ancestor UUID, or unresolved).
 Translation reads include the nearest Transform parent. Only movable roots carry an origin.
 Review projects authored values into runtime f32 coordinates before comparing. Write guards
 use raw runtime values and versions. Missing JSON
-origins default to absent. Postcard peers must negotiate v5 before reading the new layout.
+origins default to absent. Postcard peers must negotiate v1 before reading the layout.
 Session protocols require matching peers and carry no save migration guarantee.

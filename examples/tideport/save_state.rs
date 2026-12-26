@@ -2,55 +2,14 @@ use nara::prelude::*;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::DemoResult;
-use crate::{
-    sim_lod::{self, ResidentRecord},
-    simulation::TideportSimulation,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::sim_lod;
+use crate::{sim_lod::ResidentRecord, simulation::TideportSimulation};
 
 const SLOT: &str = "level1";
 
-// The v1 roster predates both route origins and committed bridge spans.
-#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
-pub struct ResidentRecordV1 {
-    pub id: u32,
-    pub position: Vec3,
-    pub destination: Vec3,
-    pub home_bank: u8,
-    pub state: u8,
-    pub tier: u8,
-    pub route_progress: f32,
-}
-
-impl SnapshotRecord for ResidentRecordV1 {
-    type Id = u32;
-
-    fn snapshot_id(&self) -> Self::Id {
-        self.id
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Schema)]
 #[schema(crate = "nara_reflect", id = "tideport.Level1Snapshot", version = 1)]
-pub struct TideportSnapshotV1 {
-    pub sim_seconds: f32,
-    pub tide_height: f32,
-    pub bridge_target: f32,
-    pub lift_progress: f32,
-    pub quality_tier: RenderQualityTier,
-    pub train_spline_distance: f32,
-    pub train_status: u8,
-    pub ferry_spline_distance: f32,
-    pub ferry_status: u8,
-    pub evacuated: u32,
-    pub stranded: u32,
-    pub lod_focus_bank: u8,
-    pub promotions: u32,
-    pub demotions: u32,
-    pub residents: SnapshotRecords<ResidentRecordV1>,
-}
-
-#[derive(Clone, Debug, PartialEq, Schema)]
-#[schema(crate = "nara_reflect", id = "tideport.Level1Snapshot", version = 2)]
 pub struct TideportSnapshot {
     pub sim_seconds: f32,
     pub time_scale: f32,
@@ -80,65 +39,6 @@ impl SnapshotRecord for ResidentRecord {
     }
 }
 
-fn migrate_v1(old: TideportSnapshotV1) -> Result<TideportSnapshot, SaveError> {
-    let mut residents = sim_lod::initial_residents();
-    if old.residents.len() != residents.len() {
-        return Err(SaveError::Migration(
-            "invalid Tideport roster length".into(),
-        ));
-    }
-    for (record, saved) in residents.iter_mut().zip(old.residents.into_vec()) {
-        if record.id != saved.id {
-            return Err(SaveError::Migration("invalid Tideport resident ID".into()));
-        }
-        if !saved.position.is_finite() || !saved.destination.is_finite() {
-            return Err(SaveError::Migration("invalid Tideport route".into()));
-        }
-        // Keep the fixed spawn by ID. A v1 label cannot prove a committed crossing.
-        // v1 interpolated from the previous position each step. Its elapsed
-        // fraction overstated distance travelled, even on the last step.
-        if sim_lod::ResidentState::from_u8(saved.state) == sim_lod::ResidentState::Evacuated {
-            record.position = saved.destination;
-            record.route_progress = 1.0;
-        } else {
-            let origin = record.origin.as_dvec3();
-            let route = saved.destination.as_dvec3() - origin;
-            let length_squared = route.length_squared();
-            record.position = saved.position;
-            record.route_progress = if length_squared > 0.0 {
-                let distance = (saved.position.as_dvec3() - origin).dot(route);
-                (distance / length_squared).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-        }
-        record.destination = saved.destination;
-        record.home_bank = saved.home_bank;
-        record.state = saved.state;
-        record.tier = saved.tier;
-    }
-    Ok(TideportSnapshot {
-        sim_seconds: old.sim_seconds,
-        time_scale: 1.0,
-        camera_preset: 0,
-        tide_height: old.tide_height,
-        bridge_target: old.bridge_target,
-        lift_progress: old.lift_progress,
-        quality_tier: old.quality_tier,
-        train_spline_distance: old.train_spline_distance,
-        train_status: old.train_status,
-        ferry_spline_distance: old.ferry_spline_distance,
-        ferry_status: old.ferry_status,
-        evacuated: old.evacuated,
-        stranded: old.stranded,
-        lod_focus_bank: old.lod_focus_bank,
-        lod_accumulator: 0.0,
-        promotions: old.promotions,
-        demotions: old.demotions,
-        residents: SnapshotRecords::from_sorted(residents)?,
-    })
-}
-
 pub fn load_level<B: SaveBackend>(
     store: &SaveStore<B>,
 ) -> Result<Option<TideportSnapshot>, SaveError> {
@@ -146,17 +46,12 @@ pub fn load_level<B: SaveBackend>(
     match store.load::<TideportSnapshot>(SLOT) {
         Ok(snapshot) => Ok(Some(snapshot)),
         Err(SaveError::NotFound(_)) => Ok(None),
-        // Only a successful blocking load records the revision used by F5.
-        Err(SaveError::SchemaVersionMismatch { found: 1, .. }) => {
-            migrate_v1(store.load::<TideportSnapshotV1>(SLOT)?).map(Some)
-        }
         Err(error) => Err(error),
     }
     #[cfg(not(any(unix, windows)))]
     {
         let key = SaveSlotKey::new(SLOT)?;
-        let loaded =
-            nara::tasks::block_on(store.load_with_typed_migration_async(&key, migrate_v1))?;
+        let loaded = nara::tasks::block_on(store.load_async::<TideportSnapshot>(&key))?;
         Ok(loaded.value)
     }
 }

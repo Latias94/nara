@@ -77,7 +77,7 @@ HD-2D, and 3D games—without leaking development tooling into shipping profiles
   `nara check --fix` (`MachineApplicable` only), and Git/NIC1-backed duplicate-UUID and rename hints.
 - Execute trusted project extensions (custom importers, post-import plan rules, custom `verify`
   rules, explicit `nara codegen`) via a project host helper over versioned `ExternalImporterBridge`
-  v2 bound to actual helper binary BLAKE3 digests; untrusted reads never execute project code, and
+  v1 bound to actual helper binary BLAKE3 digests; untrusted reads never execute project code, and
   watchers never reverse-invoke `codegen`.
 - Stage Windows rebuild candidates as immutable executables with bound content/digests, verify
   Job exit before promotion, and support dual-mode (`regression` / `reconstruction`) resumable

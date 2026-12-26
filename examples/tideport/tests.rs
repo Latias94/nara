@@ -131,38 +131,21 @@ fn music_starts_silent_and_changes_mix_at_the_next_bar() {
     assert_eq!(advance(&mut app, 3000), [0.0; 4]);
 }
 
-fn v1_fixture() -> save_state::TideportSnapshotV1 {
-    use save_state::{ResidentRecordV1, TideportSnapshotV1};
-
+fn v1_snapshot_fixture() -> save_state::TideportSnapshot {
     let mut residents = sim_lod::initial_residents();
+    residents[0].position = residents[0].destination;
+    residents[0].route_progress = 1.0;
+    residents[0].state = sim_lod::ResidentState::Evacuated.as_u8();
+    residents[1].route_progress = 0.25;
+    residents[1].position = residents[1]
+        .origin
+        .lerp(residents[1].destination, residents[1].route_progress);
     residents[2].destination = residents[2].origin;
-    for record in &mut residents {
-        // Replay v1's two-second steps, including its terminal position error.
-        let delta = 2.0;
-        let steps = if record.id == 0 { 91 } else { 45 };
-        for _ in 0..steps {
-            record.route_progress = (record.route_progress + delta / 180.0).min(1.0);
-            record.position = record.position.lerp(record.destination, delta / 180.0);
-            if record.route_progress >= 1.0 {
-                record.state = sim_lod::ResidentState::Evacuated.as_u8();
-                break;
-            }
-        }
-    }
-    let records = residents
-        .iter()
-        .map(|record| ResidentRecordV1 {
-            id: record.id,
-            position: record.position,
-            destination: record.destination,
-            home_bank: record.home_bank,
-            state: record.state,
-            tier: record.tier,
-            route_progress: record.route_progress,
-        })
-        .collect();
-    TideportSnapshotV1 {
+    residents[2].route_progress = 0.0;
+    save_state::TideportSnapshot {
         sim_seconds: 555.0,
+        time_scale: 1.5,
+        camera_preset: 2,
         tide_height: 555.0 / 720.0,
         bridge_target: 1.0,
         lift_progress: 0.625,
@@ -174,66 +157,36 @@ fn v1_fixture() -> save_state::TideportSnapshotV1 {
         evacuated: 1,
         stranded: 0,
         lod_focus_bank: 1,
+        lod_accumulator: 0.125,
         promotions: 256,
         demotions: 128,
-        residents: SnapshotRecords::from_sorted(records).unwrap(),
+        residents: SnapshotRecords::from_sorted(residents).unwrap(),
     }
 }
 
 #[test]
-fn v1_snapshot_migrates_cleanly_to_v2() {
+fn v1_snapshot_round_trips_and_validates_restored_state() {
     use nara::save::{MemorySaveBackend, SaveOperationId};
 
-    let old = v1_fixture();
+    assert_eq!(
+        save_state::TideportSnapshot::type_schema()
+            .unwrap()
+            .version
+            .0,
+        1
+    );
+
+    let fixture = v1_snapshot_fixture();
     let store = SaveStore::with_backend(MemorySaveBackend::default());
+    assert_eq!(save_state::load_level(&store).unwrap(), None);
+
     let key = SaveSlotKey::new("level1").unwrap();
-    let bytes = SaveStore::<MemorySaveBackend>::encode_snapshot(&old).unwrap();
+    let bytes = SaveStore::<MemorySaveBackend>::encode_snapshot(&fixture).unwrap();
     nara::tasks::block_on(store.import_async(&key, None, SaveOperationId(1), bytes.clone()))
         .unwrap();
-    let migrated = save_state::load_level(&store).unwrap().unwrap();
-    assert_eq!(migrated.residents.len(), 512);
-    let arrived = migrated.residents[0];
-    assert_ne!(old.residents[0].position, arrived.destination);
-    assert_eq!(arrived.position, arrived.destination);
-    assert_eq!(arrived.route_progress, 1.0);
-    assert_eq!(migrated.residents[2].route_progress, 0.0);
-    let expected_progress = 1.0 - (1.0_f32 - 2.0 / 180.0).powi(45);
-    for (record, initial) in migrated.residents.iter().zip(sim_lod::initial_residents()) {
-        let saved = old.residents[record.id as usize];
-        assert_eq!(record.origin, initial.origin);
-        assert_eq!(record.destination, saved.destination);
-        assert_eq!(record.state, saved.state);
-        assert_eq!(record.home_bank, saved.home_bank);
-        assert_eq!(record.tier, saved.tier);
-        assert_eq!(record.crossing, None);
-        if record.id != 0 && record.id != 2 {
-            assert_eq!(record.position, saved.position);
-            assert!((record.route_progress - expected_progress).abs() < 2e-5);
-        }
-    }
-    assert_eq!(
-        migrated,
-        save_state::TideportSnapshot {
-            sim_seconds: old.sim_seconds,
-            time_scale: 1.0,
-            camera_preset: 0,
-            tide_height: old.tide_height,
-            bridge_target: old.bridge_target,
-            lift_progress: old.lift_progress,
-            quality_tier: old.quality_tier,
-            train_spline_distance: old.train_spline_distance,
-            train_status: old.train_status,
-            ferry_spline_distance: old.ferry_spline_distance,
-            ferry_status: old.ferry_status,
-            evacuated: old.evacuated,
-            stranded: old.stranded,
-            lod_focus_bank: old.lod_focus_bank,
-            lod_accumulator: 0.0,
-            promotions: old.promotions,
-            demotions: old.demotions,
-            residents: migrated.residents.clone(),
-        }
-    );
+    let loaded = save_state::load_level(&store).unwrap().unwrap();
+    assert_eq!(loaded, fixture);
+    assert_eq!(loaded.residents.len(), RESIDENT_COUNT);
     assert_eq!(
         nara::tasks::block_on(store.export_async(&key)).unwrap(),
         Some(bytes)
@@ -242,31 +195,55 @@ fn v1_snapshot_migrates_cleanly_to_v2() {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut world = level();
-        save_state::restore_world(&mut world, migrated).unwrap();
+        let mut invalid_clock = loaded.clone();
+        invalid_clock.time_scale = 0.0;
+        assert!(save_state::restore_world(&mut world, invalid_clock).is_err());
+
+        let mut invalid_accumulator = loaded.clone();
+        invalid_accumulator.lod_accumulator = f32::NAN;
+        assert!(save_state::restore_world(&mut world, invalid_accumulator).is_err());
+
+        let mut invalid_residents = loaded.residents.clone().into_vec();
+        invalid_residents[1].route_progress = 1.5;
+        let mut invalid_route = loaded.clone();
+        invalid_route.residents = SnapshotRecords::from_sorted(invalid_residents).unwrap();
+        assert!(save_state::restore_world(&mut world, invalid_route).is_err());
+
+        let expected_origin_pos = loaded.residents[1].position;
+        let expected_arrived = loaded.residents[0];
+        save_state::restore_world(&mut world, loaded).unwrap();
+        {
+            let sim = world.resource::<TideportSimulation>();
+            assert_eq!(sim.sim_seconds, fixture.sim_seconds);
+            assert_eq!(sim.time_scale, fixture.time_scale);
+            assert_eq!(sim.camera_preset, fixture.camera_preset);
+            assert_eq!(sim.quality_tier, fixture.quality_tier);
+            assert_eq!(sim.lod_accumulator, fixture.lod_accumulator);
+        }
         simulation::update_residents(&mut world, 1.0);
         let residents = &world.resource::<TideportSimulation>().residents;
         let route = residents[1].destination - residents[1].origin;
-        let next = old.residents[1].position + route / 180.0;
+        let next = expected_origin_pos + route / 180.0;
         assert!(residents[1].position.distance(next) < 1e-4);
-        assert_eq!(residents[0], arrived);
+        assert_eq!(residents[0], expected_arrived);
     }
 }
 
 #[cfg(any(unix, windows))]
 #[test]
-fn migrated_save_rejects_a_concurrent_write() {
+fn loaded_save_rejects_a_concurrent_write() {
     use nara::save::MemorySaveBackend;
 
     let backend = MemorySaveBackend::default();
     let writer = SaveStore::with_backend(backend.clone());
     let reader = SaveStore::with_backend(backend);
-    writer.save("level1", &v1_fixture()).unwrap();
-    let migrated = save_state::load_level(&reader).unwrap().unwrap();
-    let mut newer = migrated.clone();
+    writer.save("level1", &v1_snapshot_fixture()).unwrap();
+    let loaded = save_state::load_level(&reader).unwrap().unwrap();
+    let mut newer = loaded.clone();
     newer.sim_seconds += 1.0;
     let receipt = writer.save("level1", &newer).unwrap();
     assert!(matches!(
-        reader.overwrite("level1", &migrated),
+        reader.overwrite("level1", &loaded),
         Err(SaveError::Conflict { current_revision: Some(r) }) if r == receipt.revision
     ));
     assert_eq!(save_state::load_level(&reader).unwrap(), Some(newer));

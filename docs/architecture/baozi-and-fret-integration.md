@@ -135,7 +135,7 @@ mesh and primitive ordinal. The report also carries Baozi's warning codes and so
 When a re-export removes a referenced product, Cook identifies the source and the scene or
 asset that references it.
 
-The cache key includes the adapter version `nara.baozi.v6+baozi-0.3.1` and the cooked product format version.
+The cache key includes the adapter version `nara.baozi.v1+baozi-0.3.1` and the cooked product format version.
 The primary model ID comes from its source sidecar. The adapter retains typed Baozi errors with
 their reported path and error code.
 [Baozi source-ordinal change](https://github.com/Latias94/baozi/commit/447bb53f)

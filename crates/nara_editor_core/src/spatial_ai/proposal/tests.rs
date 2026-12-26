@@ -96,9 +96,10 @@ fn unified_pose_rejects_invalid_quaternions_and_nonfinite_vectors_before_admissi
 }
 
 #[test]
-fn snapshot_v2_and_preview_budgets_charge_affine_and_order_row_capacity() {
+fn snapshot_v1_and_preview_budgets_charge_affine_and_order_row_capacity() {
     let (session, _) = session();
     let mut snapshot = session.authoring_snapshot();
+    assert_eq!(snapshot.snapshot_version, 1);
     snapshot.entities[0].local_render_order_2d = Some(Default::default());
     snapshot.entities[0].world_render_order_2d = Some(Default::default());
     let rows = Vec::new();

@@ -499,7 +499,7 @@ fn exercise_foreign_host(execute: ExecuteBatch) {
     assert_eq!(batch.error, None);
     assert_eq!(
         (batch.protocol_version, batch.session, batch.revision),
-        (2, session, revision)
+        (1, session, revision)
     );
     let [
         RuntimeOpResult::Capabilities {
@@ -1105,7 +1105,7 @@ fn bad_envelopes_reject_all_mutations_and_pages_are_bounded() {
         (
             bad_version,
             RuntimeBridgeError::UnsupportedProtocol {
-                expected: 2,
+                expected: 1,
                 received: 99,
             },
         ),

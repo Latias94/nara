@@ -25,7 +25,7 @@ fn session_transform(session: &EditorSession, id: EntityUuid) -> Transform {
 
 fn assert_snapshot_pose(scene: &PreviewScene, session: &EditorSession, id: EntityUuid) {
     let snapshot = session.authoring_snapshot();
-    assert_eq!(snapshot.snapshot_version, 2);
+    assert_eq!(snapshot.snapshot_version, 1);
     let expected = snapshot.entity(id).unwrap().world_affine.unwrap();
     let actual = scene.world_3d(id).unwrap();
     assert!(

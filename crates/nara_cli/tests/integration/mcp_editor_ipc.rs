@@ -250,7 +250,7 @@ fn loopback_submit_status_and_fenced_snapshot_use_shared_wire_types() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     let (listener, endpoint) = host(root);
-    assert_eq!(endpoint.protocol_version, 2);
+    assert_eq!(endpoint.protocol_version, 1);
     let target = "00000000-0000-4000-8000-000000000002";
     let peer = thread::spawn(move || {
         let mut stream = accept(&listener);

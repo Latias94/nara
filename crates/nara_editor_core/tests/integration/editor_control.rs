@@ -252,7 +252,7 @@ fn unified_pose_proposal_preserves_painter_order_and_round_trips_undo() {
 }
 
 #[test]
-fn snapshot_v2_preserves_world_shear_and_separate_painter_order_revisions() {
+fn snapshot_v1_preserves_world_shear_and_separate_painter_order_revisions() {
     use nara_reflect::runtime_wire::{decode_json, encode_json};
 
     #[derive(serde::Deserialize)]
@@ -284,7 +284,7 @@ fn snapshot_v2_preserves_world_shear_and_separate_painter_order_revisions() {
     }
     let (mut workspace, document) = open(ProposalWorkspace::new(), scene);
     let before = workspace.authoring_snapshot(document).unwrap();
-    assert_eq!(before.snapshot_version, 2);
+    assert_eq!(before.snapshot_version, 1);
     let world = parent.affine() * child.affine();
     assert!(Transform::try_from_affine(world).is_none());
     let row = before.entity(entity(2)).unwrap();
@@ -296,7 +296,7 @@ fn snapshot_v2_preserves_world_shear_and_separate_painter_order_revisions() {
     let roundtrip: AuthoringSpatialSnapshot = decode_json(&encoded).unwrap();
     assert_eq!(roundtrip, before);
     let wire_snapshot: AffineSnapshot = decode_json(&encoded).unwrap();
-    assert_eq!(wire_snapshot.snapshot_version, 2);
+    assert_eq!(wire_snapshot.snapshot_version, 1);
     assert_eq!(
         wire_snapshot
             .entities
@@ -487,8 +487,8 @@ fn editor_endpoint_mixed_versions_preserve_the_newest_boot_epoch() {
     let host = Host::new();
     let discovery_path = host.server.discovery_path().to_owned();
     let mut record: Discovery = decode_json(&std::fs::read(&discovery_path).unwrap()).unwrap();
-    assert_eq!(record.endpoint.protocol_version, 2);
-    record.endpoint.protocol_version = 1;
+    assert_eq!(record.endpoint.protocol_version, 1);
+    record.endpoint.protocol_version = 2;
     let published = encode_json(&record).unwrap();
     std::fs::write(&discovery_path, &published).unwrap();
     assert_eq!(
@@ -507,7 +507,7 @@ fn editor_endpoint_mixed_versions_preserve_the_newest_boot_epoch() {
     );
     assert_eq!(std::fs::read(&discovery_path).unwrap(), published);
     let newer = EditorControlServer::bind(host.runtime.path(), &host.workspace_root, 14).unwrap();
-    assert_eq!(newer.endpoint().protocol_version, 2);
+    assert_eq!(newer.endpoint().protocol_version, 1);
     assert_eq!(newer.endpoint().boot_epoch, 14);
     drop(host.server);
     assert_eq!(

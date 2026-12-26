@@ -231,7 +231,7 @@ mod tests {
             .id();
         let scope = EntityScope::collect(&world, vec![entity]).unwrap();
         let digest = |world: &World| {
-            let mut digest = CanonicalDigest::new("nara.net.rollback.v2");
+            let mut digest = CanonicalDigest::new("nara.net.rollback.v1");
             write_digest(world, &scope, &mut digest)?;
             Ok::<_, NetError>(digest.finish())
         };

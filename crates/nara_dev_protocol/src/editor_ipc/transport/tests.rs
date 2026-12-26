@@ -77,7 +77,7 @@ fn accept_handshake(server: &ControlTransport) -> Stream {
         }
     };
     let hello: EditorIpcHandshake = receive(&mut stream, AUTH_FRAME_BYTES, deadline).unwrap();
-    assert_eq!(hello.protocol_version, 2);
+    assert_eq!(hello.protocol_version, 1);
     server.publication.info.verify_handshake(&hello).unwrap();
     stream
 }
@@ -231,20 +231,20 @@ fn older_boot_epoch_cannot_replace_the_published_endpoint() {
 }
 
 #[test]
-fn discovery_rejects_v1_and_publication_respects_its_boot_epoch() {
+fn discovery_rejects_unsupported_version_and_publication_respects_its_boot_epoch() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let server = bind(root, 7);
     let path = server.discovery_path();
     let mut record: Discovery = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(record.endpoint.protocol_version, 2);
+    assert_eq!(record.endpoint.protocol_version, 1);
     assert_eq!(
         DiscoveredEndpoint::discover(root, root).unwrap().record(),
         &record.endpoint
     );
-    record.endpoint.protocol_version = 1;
-    let v1_record = serde_json::to_vec(&record).unwrap();
-    fs::write(path, &v1_record).unwrap();
+    record.endpoint.protocol_version = 0;
+    let unsupported_record = serde_json::to_vec(&record).unwrap();
+    fs::write(path, &unsupported_record).unwrap();
     assert_eq!(
         DiscoveredEndpoint::discover(root, root)
             .map(drop)
@@ -259,11 +259,11 @@ fn discovery_rejects_v1_and_publication_respects_its_boot_epoch() {
             .code,
         EditorIpcErrorCode::Conflict
     );
-    assert_eq!(fs::read(path).unwrap(), v1_record);
+    assert_eq!(fs::read(path).unwrap(), unsupported_record);
     let newer = bind(root, 8);
     let discovered = DiscoveredEndpoint::discover(root, root).unwrap();
     assert_eq!(discovered.record(), newer.record());
-    assert_eq!(discovered.record().protocol_version, 2);
+    assert_eq!(discovered.record().protocol_version, 1);
     assert_eq!(discovered.record().boot_epoch, 8);
 }
 
@@ -291,7 +291,7 @@ fn discovery_ignores_unversioned_records_even_after_shutdown() {
     let path = server.discovery_path().to_owned();
     assert_eq!(
         path.file_name().unwrap(),
-        format!("{hash}.v2.json").as_str()
+        format!("{hash}.v1.json").as_str()
     );
     let directory = discovery::open_directory(root, false).unwrap();
     let mut record: Discovery = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -371,7 +371,7 @@ fn rejects_wrong_client_version_identity_and_token_without_replying() {
     let root = root.path();
     let mut server = bind(root, 3);
     for field in [
-        "v1",
+        "v0",
         "future version",
         "workspace",
         "owner",
@@ -381,7 +381,7 @@ fn rejects_wrong_client_version_identity_and_token_without_replying() {
         let mut stream = wire(&server, root);
         let mut hello = server.publication.info.handshake();
         match field {
-            "v1" => hello.protocol_version = 1,
+            "v0" => hello.protocol_version = 0,
             "future version" => hello.protocol_version += 1,
             "workspace" => hello.workspace_hash.push('0'),
             "owner" => hello.owner_nonce.clear(),
@@ -410,7 +410,7 @@ fn client_rejects_bad_server_acknowledgments() {
     let root = root.path();
     let server = bind(root, 7);
     for field in [
-        "v1",
+        "v0",
         "future version",
         "workspace",
         "owner",
@@ -419,7 +419,7 @@ fn client_rejects_bad_server_acknowledgments() {
     ] {
         let mut ack = server.publication.info.acknowledgment();
         match field {
-            "v1" => ack.protocol_version = 1,
+            "v0" => ack.protocol_version = 0,
             "future version" => ack.protocol_version += 1,
             "workspace" => ack.workspace_hash.push('0'),
             "owner" => ack.owner_nonce.clear(),
@@ -434,7 +434,7 @@ fn client_rejects_bad_server_acknowledgments() {
             let mut stream = accept_handshake(&server);
             send(&mut stream, &ack);
             let error = client.join().unwrap().unwrap_err();
-            let code = if matches!(field, "v1" | "future version") {
+            let code = if matches!(field, "v0" | "future version") {
                 EditorIpcErrorCode::ProtocolMismatch
             } else {
                 EditorIpcErrorCode::AuthFailed
@@ -503,7 +503,7 @@ fn client_reuses_the_connection_after_rejecting_unsent_proposals() {
         });
         let mut stream = accept_handshake(&server);
         let ack = server.publication.info.acknowledgment();
-        assert_eq!(ack.protocol_version, 2);
+        assert_eq!(ack.protocol_version, 1);
         send(&mut stream, &ack);
         let request: EditorControlEnvelope =
             receive(&mut stream, AUTH_FRAME_BYTES, Instant::now() + AUTH_TIMEOUT).unwrap();
