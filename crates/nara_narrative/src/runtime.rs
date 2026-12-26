@@ -1,0 +1,832 @@
+//! Rollback-safe narrative runtime plugin, async cooked asset loaders, and confirmed effects.
+//!
+//! ## Honest Rollback Separation
+//! - **Asset loading** (`DialogueGraphLoader`, `QuestCatalogLoader`, `sync_narrative_assets`) runs
+//!   outside fixed-step simulation (`CoreStage::TaskUpdate`, guarded against `FixedSimulation`).
+//! - **Fixed simulation state** (`NarrativeState`) is automatically captured, restored, and
+//!   canonically digested via `nara_app::FixedCheckpoint` (`NarrativePlugin` declares
+//!   `RollbackCompatibility::Checkpointable`).
+//! - **Irreversible commands & quest rewards** route through `ConfirmedEffectQueue`
+//!   (`NarrativeConfirmedEffects`), which stays outside rollback snapshots so speculative effects
+//!   from rolled-back ticks are discarded (`rollback_from`) and confirmed effects deliver once
+//!   (`confirm_through`).
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use nara_app::{
+    App, ConfirmedEffectQueue, CoreStage, FixedBytes, FixedCheckpoint, FixedRestore,
+    FixedSimulation, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    RollbackCompatibility,
+};
+use nara_asset::{
+    ASSET_PLUGIN_ID, AssetAppExt, AssetLoadContext, AssetLoadSet, AssetLoader, AssetProductRef,
+    AssetServer, Assets, Handle, NpakEntryKind, RuntimeAssetMode,
+};
+use nara_ecs::{
+    Component, Entity, IntoScheduleConfigs, Message, MessageWriter, Res, ResMut, Resource, World,
+    not, resource_exists,
+};
+use thiserror::Error;
+
+use crate::{
+    blackboard::{NarrativeBlackboard, NarrativeCommand, NarrativeValue},
+    dialogue::{
+        DialogueGraphAsset, DialogueSession, DialogueStepOutcome, DialogueWaitState,
+        NarrativeStepError,
+    },
+    digest::ContentDigest,
+    quest::{QuestCatalogAsset, QuestError, QuestEvent, QuestState, QuestTracker},
+    snapshot::{
+        ContentMismatchPolicy, NarrativeRestoreError, NarrativeSnapshot, NarrativeSnapshotError,
+        QuestCatalogRecord,
+    },
+    wire::NarrativeCodecError,
+};
+
+/// Stable plugin identifier for [`NarrativePlugin`].
+pub const NARRATIVE_PLUGIN_ID: PluginId = PluginId::new("nara.narrative");
+
+const DECLARATION: PluginDeclaration =
+    PluginDeclaration::new(NARRATIVE_PLUGIN_ID, PluginCategory::Runtime)
+        .with_rollback_compatibility(RollbackCompatibility::Checkpointable);
+
+/// Errors returned by [`DialogueGraphLoader`] and [`QuestCatalogLoader`].
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum NarrativeAssetLoaderError {
+    #[error(transparent)]
+    Cooked(#[from] NarrativeCodecError),
+    #[cfg(feature = "authoring")]
+    #[error(transparent)]
+    Source(#[from] crate::authoring::NarrativeSourceError),
+    #[cfg(not(feature = "authoring"))]
+    #[error("loading authored narrative source files requires the 'authoring' feature")]
+    SourceDisabled,
+}
+
+/// Async asset loader for cooked `NDLG v1` (and optionally authored `.dialogue.ron`) dialogue graphs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DialogueGraphLoader;
+
+impl AssetLoader for DialogueGraphLoader {
+    type Asset = DialogueGraphAsset;
+    type Error = NarrativeAssetLoaderError;
+
+    fn cooked_kind(&self) -> Option<NpakEntryKind> {
+        Some(NpakEntryKind::Dialogue)
+    }
+
+    fn load(
+        &self,
+        bytes: &[u8],
+        context: &mut AssetLoadContext<'_>,
+    ) -> Result<Self::Asset, Self::Error> {
+        match context.mode() {
+            RuntimeAssetMode::Cooked => Ok(DialogueGraphAsset::from_cooked(bytes)?),
+            #[cfg(feature = "authoring")]
+            RuntimeAssetMode::Source => {
+                Ok(crate::authoring::DialogueGraphSource::from_bytes(bytes)?.into_asset())
+            }
+            #[cfg(not(feature = "authoring"))]
+            RuntimeAssetMode::Source => Err(NarrativeAssetLoaderError::SourceDisabled),
+        }
+    }
+
+    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
+        previous.content_digest() == candidate.content_digest()
+    }
+}
+
+/// Async asset loader for cooked `NQST v1` (and optionally authored `.quest.ron`) quest catalogs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QuestCatalogLoader;
+
+impl AssetLoader for QuestCatalogLoader {
+    type Asset = QuestCatalogAsset;
+    type Error = NarrativeAssetLoaderError;
+
+    fn cooked_kind(&self) -> Option<NpakEntryKind> {
+        Some(NpakEntryKind::Quest)
+    }
+
+    fn load(
+        &self,
+        bytes: &[u8],
+        context: &mut AssetLoadContext<'_>,
+    ) -> Result<Self::Asset, Self::Error> {
+        match context.mode() {
+            RuntimeAssetMode::Cooked => Ok(QuestCatalogAsset::from_cooked(bytes)?),
+            #[cfg(feature = "authoring")]
+            RuntimeAssetMode::Source => {
+                Ok(crate::authoring::QuestCatalogSource::from_bytes(bytes)?.into_asset())
+            }
+            #[cfg(not(feature = "authoring"))]
+            RuntimeAssetMode::Source => Err(NarrativeAssetLoaderError::SourceDisabled),
+        }
+    }
+
+    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
+        previous.content_digest() == candidate.content_digest()
+    }
+}
+
+/// Deterministic read-only library of resident narrative assets keyed by stable [`AssetProductRef`].
+///
+/// Outside fixed simulation, mounted handles from `Assets<DialogueGraphAsset>` /
+/// `Assets<QuestCatalogAsset>` sync into this library on `CoreStage::TaskUpdate`. Headless and
+/// rollback fixtures can populate this library directly before starting fixed ticks.
+#[derive(Debug, Default, Resource)]
+pub struct NarrativeAssetLibrary {
+    dialogues: BTreeMap<AssetProductRef, Arc<DialogueGraphAsset>>,
+    quests: BTreeMap<AssetProductRef, Arc<QuestCatalogAsset>>,
+    mounted_dialogues: BTreeMap<AssetProductRef, Handle<DialogueGraphAsset>>,
+    mounted_quests: BTreeMap<AssetProductRef, Handle<QuestCatalogAsset>>,
+}
+
+impl NarrativeAssetLibrary {
+    pub fn insert_dialogue(&mut self, product: AssetProductRef, graph: DialogueGraphAsset) {
+        self.dialogues.insert(product, Arc::new(graph));
+    }
+
+    pub fn insert_quest_catalog(&mut self, product: AssetProductRef, catalog: QuestCatalogAsset) {
+        self.quests.insert(product, Arc::new(catalog));
+    }
+
+    pub fn mount_dialogue(&mut self, product: AssetProductRef, handle: Handle<DialogueGraphAsset>) {
+        self.mounted_dialogues.insert(product, handle);
+    }
+
+    pub fn mount_quest_catalog(
+        &mut self,
+        product: AssetProductRef,
+        handle: Handle<QuestCatalogAsset>,
+    ) {
+        self.mounted_quests.insert(product, handle);
+    }
+
+    #[must_use]
+    pub fn dialogue(&self, product: AssetProductRef) -> Option<&DialogueGraphAsset> {
+        self.dialogues.get(&product).map(Arc::as_ref)
+    }
+
+    #[must_use]
+    pub fn quest_catalog(&self, product: AssetProductRef) -> Option<&QuestCatalogAsset> {
+        self.quests.get(&product).map(Arc::as_ref)
+    }
+
+    #[must_use]
+    pub fn quest_catalog_by_id(
+        &self,
+        catalog_id: &str,
+    ) -> Option<(AssetProductRef, &QuestCatalogAsset)> {
+        self.quests
+            .iter()
+            .find(|(_, catalog)| catalog.catalog_id() == catalog_id)
+            .map(|(&product, catalog)| (product, catalog.as_ref()))
+    }
+
+    pub fn quest_catalogs(&self) -> impl Iterator<Item = (AssetProductRef, &QuestCatalogAsset)> {
+        self.quests
+            .iter()
+            .map(|(&product, catalog)| (product, catalog.as_ref()))
+    }
+}
+
+/// Provenance of an emitted narrative effect or command.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NarrativeEffectSource {
+    DialogueCommand {
+        graph: AssetProductRef,
+        node_id: String,
+    },
+    QuestReward {
+        quest_id: String,
+    },
+}
+
+/// Stable deduplication key for [`NarrativeConfirmedEffects`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NarrativeEffectKey {
+    pub source: NarrativeEffectSource,
+    pub sequence: u64,
+    pub command_id: String,
+}
+
+/// Irreversible narrative effect deferred until tick confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrativeEffect {
+    pub source: NarrativeEffectSource,
+    pub sequence: u64,
+    pub command: NarrativeCommand,
+}
+
+/// Resource holding speculative narrative effects outside rollback snapshots.
+///
+/// On rollback to tick `T`, call `rollback_from(T)`. On confirmation through tick `C`, call
+/// `confirm_through(C)` to deliver each irreversible effect exactly once.
+pub type NarrativeConfirmedEffects = ConfirmedEffectQueue<NarrativeEffect, NarrativeEffectKey>;
+
+/// Rollback-safe fixed message published whenever a dialogue command or quest reward fires.
+/// Read by tick through `nara_app::FixedEventLog<NarrativeCommandEvent>`.
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+pub struct NarrativeCommandEvent {
+    pub tick: u64,
+    pub source: NarrativeEffectSource,
+    pub sequence: u64,
+    pub command: NarrativeCommand,
+}
+
+/// Deterministic, checkpointable fixed-step narrative simulation state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Resource)]
+pub struct NarrativeState {
+    pub blackboard: NarrativeBlackboard,
+    pub active_dialogue: Option<DialogueSession>,
+    pub quests: QuestTracker,
+    pub quest_catalog_digests: BTreeMap<String, (AssetProductRef, ContentDigest)>,
+    pub committed_effect_sequence: u64,
+    pub last_step_outcome: Option<DialogueStepOutcome>,
+}
+
+impl NarrativeState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Captures an in-memory rollback checkpoint of this resource.
+    #[must_use]
+    pub fn capture_checkpoint(&self) -> Self {
+        self.clone()
+    }
+
+    /// Restores this resource from a captured rollback checkpoint.
+    pub fn restore_checkpoint(&mut self, saved: &Self) {
+        if self != saved {
+            self.clone_from(saved);
+        }
+    }
+
+    /// Enqueues an irreversible effect onto `queue` at speculative `tick`, assigning a
+    /// deterministic monotonic sequence number from this simulation state.
+    pub fn enqueue_effect(
+        &mut self,
+        tick: u64,
+        source: NarrativeEffectSource,
+        command: NarrativeCommand,
+        queue: &mut NarrativeConfirmedEffects,
+    ) -> u64 {
+        self.committed_effect_sequence = self
+            .committed_effect_sequence
+            .checked_add(1)
+            .expect("narrative effect sequence exhausted");
+        let sequence = self.committed_effect_sequence;
+        let key = NarrativeEffectKey {
+            source: source.clone(),
+            sequence,
+            command_id: command.id.clone(),
+        };
+        queue.enqueue(
+            tick,
+            key,
+            NarrativeEffect {
+                source,
+                sequence,
+                command,
+            },
+        );
+        sequence
+    }
+
+    /// Starts a new active dialogue session at `graph.entry_node()`.
+    pub fn start_dialogue(&mut self, graph_ref: AssetProductRef, graph: &DialogueGraphAsset) {
+        self.active_dialogue = Some(DialogueSession::start(graph_ref, graph));
+        self.last_step_outcome = None;
+    }
+
+    /// Advances the active dialogue session by one step. Any emitted `Command` node is routed
+    /// through `effects` (speculative at `tick`) and optionally published to `command_events`.
+    pub fn step_dialogue(
+        &mut self,
+        tick: u64,
+        graph: &DialogueGraphAsset,
+        effects: &mut NarrativeConfirmedEffects,
+        command_events: Option<&mut MessageWriter<NarrativeCommandEvent>>,
+    ) -> Result<DialogueStepOutcome, NarrativeStepError> {
+        let Some(session) = &mut self.active_dialogue else {
+            return Err(NarrativeStepError::SessionFinished);
+        };
+        let graph_ref = session.graph_ref();
+        let outcome = session.step(graph, &mut self.blackboard)?;
+        if let DialogueStepOutcome::Command {
+            node_id,
+            sequence: _,
+            command,
+        } = &outcome
+        {
+            let source = NarrativeEffectSource::DialogueCommand {
+                graph: graph_ref,
+                node_id: node_id.clone(),
+            };
+            let effect_seq = self.enqueue_effect(tick, source.clone(), command.clone(), effects);
+            if let Some(writer) = command_events {
+                writer.write(NarrativeCommandEvent {
+                    tick,
+                    source,
+                    sequence: effect_seq,
+                    command: command.clone(),
+                });
+            }
+        }
+        self.last_step_outcome = Some(outcome.clone());
+        Ok(outcome)
+    }
+
+    /// Commits a player choice on the active dialogue session.
+    pub fn select_dialogue_choice(
+        &mut self,
+        graph: &DialogueGraphAsset,
+        choice_id: &str,
+    ) -> Result<(), NarrativeStepError> {
+        let Some(session) = &mut self.active_dialogue else {
+            return Err(NarrativeStepError::NotAwaitingChoice);
+        };
+        session.select_choice(graph, choice_id)
+    }
+
+    /// Acknowledges a pending command on the active dialogue session.
+    pub fn ack_dialogue_command(
+        &mut self,
+        sequence: u64,
+    ) -> Result<NarrativeCommand, NarrativeStepError> {
+        let Some(session) = &mut self.active_dialogue else {
+            return Err(NarrativeStepError::NotAwaitingCommandAck);
+        };
+        session.ack_command(sequence)
+    }
+
+    /// Records the active catalog's `(AssetProductRef, ContentDigest)` for save snapshots.
+    pub fn register_quest_catalog(
+        &mut self,
+        catalog_ref: AssetProductRef,
+        catalog: &QuestCatalogAsset,
+    ) {
+        self.quest_catalog_digests.insert(
+            catalog.catalog_id().to_owned(),
+            (catalog_ref, catalog.content_digest()),
+        );
+    }
+
+    /// Explicitly starts a quest and optionally emits its [`QuestEvent`]s.
+    pub fn start_quest(
+        &mut self,
+        catalog_ref: AssetProductRef,
+        catalog: &QuestCatalogAsset,
+        quest_id: &str,
+        quest_events: Option<&mut MessageWriter<QuestEvent>>,
+    ) -> Result<Vec<QuestEvent>, QuestError> {
+        self.register_quest_catalog(catalog_ref, catalog);
+        let events = self
+            .quests
+            .start_quest(catalog, quest_id, &mut self.blackboard)?;
+        if let Some(writer) = quest_events {
+            writer.write_batch(events.iter().cloned());
+        }
+        Ok(events)
+    }
+
+    /// Records incremental objective progress on an active quest.
+    pub fn record_quest_progress(
+        &mut self,
+        catalog: &QuestCatalogAsset,
+        quest_id: &str,
+        objective_id: &str,
+        delta: i64,
+        quest_events: Option<&mut MessageWriter<QuestEvent>>,
+    ) -> Result<Option<QuestEvent>, QuestError> {
+        let event = self
+            .quests
+            .record_progress(catalog, quest_id, objective_id, delta)?;
+        if let (Some(writer), Some(ev)) = (quest_events, &event) {
+            writer.write(ev.clone());
+        }
+        Ok(event)
+    }
+
+    /// Evaluates quest progression cascades against `self.blackboard`, routing every quest
+    /// completion reward command through `effects` (speculative at `tick`).
+    pub fn evaluate_quests(
+        &mut self,
+        tick: u64,
+        catalog_ref: AssetProductRef,
+        catalog: &QuestCatalogAsset,
+        effects: &mut NarrativeConfirmedEffects,
+        mut command_events: Option<&mut MessageWriter<NarrativeCommandEvent>>,
+        quest_events: Option<&mut MessageWriter<QuestEvent>>,
+    ) -> Result<Vec<QuestEvent>, QuestError> {
+        self.register_quest_catalog(catalog_ref, catalog);
+        let events = self.quests.evaluate(catalog, &mut self.blackboard)?;
+        for event in &events {
+            if let QuestEvent::Completed {
+                quest_id,
+                reward_commands,
+            } = event
+            {
+                for command in reward_commands {
+                    let source = NarrativeEffectSource::QuestReward {
+                        quest_id: quest_id.clone(),
+                    };
+                    let effect_seq =
+                        self.enqueue_effect(tick, source.clone(), command.clone(), effects);
+                    if let Some(writer) = command_events.as_deref_mut() {
+                        writer.write(NarrativeCommandEvent {
+                            tick,
+                            source,
+                            sequence: effect_seq,
+                            command: command.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(writer) = quest_events {
+            writer.write_batch(events.iter().cloned());
+        }
+        Ok(events)
+    }
+
+    /// Captures a persistent `NSAV v1`-compatible [`NarrativeSnapshot`].
+    pub fn capture_snapshot(&self) -> Result<NarrativeSnapshot, NarrativeSnapshotError> {
+        let catalogs = self
+            .quest_catalog_digests
+            .iter()
+            .map(
+                |(catalog_id, &(catalog, content_digest))| QuestCatalogRecord {
+                    catalog_id: catalog_id.clone(),
+                    catalog,
+                    content_digest,
+                },
+            )
+            .collect();
+        NarrativeSnapshot::capture(
+            &self.blackboard,
+            self.active_dialogue.as_ref(),
+            &self.quests,
+            catalogs,
+        )
+    }
+
+    /// Restores live runtime state from a [`NarrativeSnapshot`] under `policy`.
+    pub fn restore_snapshot(
+        &mut self,
+        snapshot: &NarrativeSnapshot,
+        dialogue_graph: Option<&DialogueGraphAsset>,
+        quest_catalogs: &[&QuestCatalogAsset],
+        policy: ContentMismatchPolicy,
+    ) -> Result<(), NarrativeRestoreError> {
+        snapshot.validate()?;
+        let active_dialogue = match (&snapshot.active_dialogue, dialogue_graph) {
+            (Some(_), Some(graph)) => snapshot
+                .restore_dialogue(graph, policy)?
+                .map(|(session, _)| session),
+            (Some(saved), None) => {
+                return Err(NarrativeRestoreError::MissingResumeNode {
+                    node_id: saved.current_node_id.clone(),
+                });
+            }
+            (None, _) => None,
+        };
+        let (quests, _) = snapshot.restore_quest_tracker(quest_catalogs, policy)?;
+
+        let mut digests = BTreeMap::new();
+        for record in &snapshot.quest_catalogs {
+            digests.insert(
+                record.catalog_id.clone(),
+                (record.catalog, record.content_digest),
+            );
+        }
+        for &catalog in quest_catalogs {
+            if let Some((product_ref, _)) = digests.get(catalog.catalog_id()).copied() {
+                digests.insert(
+                    catalog.catalog_id().to_owned(),
+                    (product_ref, catalog.content_digest()),
+                );
+            }
+        }
+
+        self.blackboard = snapshot.blackboard.clone();
+        self.active_dialogue = active_dialogue;
+        self.quests = quests;
+        self.quest_catalog_digests = digests;
+        self.last_step_outcome = None;
+        Ok(())
+    }
+
+    /// Writes a canonical, deterministic representation into `FixedBytes` for rollback digests.
+    pub fn encode_canonical(&self, out: &mut FixedBytes<'_>) {
+        // 1. Blackboard (canonical BTreeMap order)
+        out.len_prefix(self.blackboard.len());
+        for (key, value) in self.blackboard.iter() {
+            out.text(key);
+            encode_value(out, value);
+        }
+
+        // 2. Active dialogue session
+        out.option(self.active_dialogue.as_ref(), |out, session| {
+            out.bytes(&session.graph_ref().to_bytes());
+            out.bytes(session.content_digest().as_bytes());
+            out.text(session.current_node_id());
+            encode_wait_state(out, session.wait_state());
+            out.u64(session.sequence());
+            out.len_prefix(session.pending_commands().len());
+            for pending in session.pending_commands() {
+                out.u64(pending.sequence);
+                encode_command(out, &pending.command);
+            }
+        });
+
+        // 3. Quest tracker (canonical BTreeMap order)
+        out.len_prefix(self.quests.states().len());
+        for (quest_id, state) in self.quests.states() {
+            out.text(quest_id);
+            match state {
+                QuestState::Inactive => out.tag(0),
+                QuestState::Active { stage_id, progress } => {
+                    out.tag(1);
+                    out.text(stage_id);
+                    out.len_prefix(progress.len());
+                    for (obj_id, &count) in progress {
+                        out.text(obj_id);
+                        out.u64(count as u64);
+                    }
+                }
+                QuestState::Completed => out.tag(2),
+                QuestState::Failed => out.tag(3),
+            }
+        }
+
+        // 4. Quest catalog digest bindings
+        out.len_prefix(self.quest_catalog_digests.len());
+        for (catalog_id, (product_ref, digest)) in &self.quest_catalog_digests {
+            out.text(catalog_id);
+            out.bytes(&product_ref.to_bytes());
+            out.bytes(digest.as_bytes());
+        }
+
+        // 5. Committed effect sequence
+        out.u64(self.committed_effect_sequence);
+
+        // 6. Last step outcome
+        out.option(
+            self.last_step_outcome.as_ref(),
+            |out, outcome| match outcome {
+                DialogueStepOutcome::Line {
+                    node_id,
+                    speaker_key,
+                    text_key,
+                    resolved_args,
+                    plural_count,
+                } => {
+                    out.tag(0);
+                    out.text(node_id);
+                    out.option(speaker_key.as_deref(), FixedBytes::text);
+                    out.text(text_key);
+                    encode_value_map(out, resolved_args);
+                    out.option(*plural_count, |out, n| out.u64(n as u64));
+                }
+                DialogueStepOutcome::Choices {
+                    node_id,
+                    prompt_key,
+                    prompt_args,
+                    prompt_plural_count,
+                    options,
+                } => {
+                    out.tag(1);
+                    out.text(node_id);
+                    out.option(prompt_key.as_deref(), FixedBytes::text);
+                    encode_value_map(out, prompt_args);
+                    out.option(*prompt_plural_count, |out, n| out.u64(n as u64));
+                    out.len_prefix(options.len());
+                    for opt in options {
+                        out.text(&opt.choice_id);
+                        out.text(&opt.text_key);
+                        encode_value_map(out, &opt.resolved_args);
+                        out.option(opt.plural_count, |out, n| out.u64(n as u64));
+                    }
+                }
+                DialogueStepOutcome::Command {
+                    node_id,
+                    sequence,
+                    command,
+                } => {
+                    out.tag(2);
+                    out.text(node_id);
+                    out.u64(*sequence);
+                    encode_command(out, command);
+                }
+                DialogueStepOutcome::Finished { node_id } => {
+                    out.tag(3);
+                    out.text(node_id);
+                }
+            },
+        );
+    }
+
+    /// Returns the deterministic canonical byte encoding of this state.
+    #[must_use]
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = FixedBytes::new(&|_| None);
+        self.encode_canonical(&mut out);
+        out.finish()
+    }
+
+    /// Returns the canonical BLAKE3 digest of this state for cross-peer rollback comparison.
+    #[must_use]
+    pub fn canonical_digest(&self) -> ContentDigest {
+        ContentDigest::blake3(&self.canonical_bytes())
+    }
+}
+
+fn encode_value(out: &mut FixedBytes<'_>, value: &NarrativeValue) {
+    out.tag(value.wire_tag());
+    match value {
+        NarrativeValue::Bool(v) => out.flag(*v),
+        NarrativeValue::Int(v) => out.u64(*v as u64),
+        NarrativeValue::Text(v) => out.text(v),
+    }
+}
+
+fn encode_value_map(out: &mut FixedBytes<'_>, map: &BTreeMap<String, NarrativeValue>) {
+    out.len_prefix(map.len());
+    for (k, v) in map {
+        out.text(k);
+        encode_value(out, v);
+    }
+}
+
+fn encode_command(out: &mut FixedBytes<'_>, command: &NarrativeCommand) {
+    out.text(&command.id);
+    encode_value_map(out, &command.args);
+}
+
+fn encode_wait_state(out: &mut FixedBytes<'_>, state: &DialogueWaitState) {
+    match state {
+        DialogueWaitState::Ready => out.tag(0),
+        DialogueWaitState::WaitingChoice {
+            available_choice_ids,
+        } => {
+            out.tag(1);
+            out.len_prefix(available_choice_ids.len());
+            for id in available_choice_ids {
+                out.text(id);
+            }
+        }
+        DialogueWaitState::WaitingCommandAck { sequence } => {
+            out.tag(2);
+            out.u64(*sequence);
+        }
+        DialogueWaitState::Finished => out.tag(3),
+    }
+}
+
+/// Internal `FixedCheckpoint` carrier that automatically snapshots, restores, and canonically
+/// digests [`NarrativeState`] alongside `App::capture_fixed_timeline` and `RollbackWorldRunner`,
+/// while keeping [`NarrativeConfirmedEffects`] outside rollback snapshots.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+struct NarrativeCheckpointHook;
+
+impl FixedCheckpoint for NarrativeCheckpointHook {
+    const KEY: &'static str = "nara.narrative.state.v1";
+
+    fn encode(&self, _world: &World, _owner: Entity, _out: &mut FixedBytes<'_>) {}
+
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self == saved
+    }
+
+    fn capture_related(world: &World, _owners: &[Entity]) -> FixedRestore {
+        let saved = world.get_resource::<NarrativeState>().cloned();
+        Box::new(move |world| match &saved {
+            Some(saved) => {
+                if world.get_resource::<NarrativeState>() != Some(saved) {
+                    world.insert_resource(saved.clone());
+                }
+            }
+            None => {
+                world.remove_resource::<NarrativeState>();
+            }
+        })
+    }
+
+    fn encode_shared(world: &World, out: &mut FixedBytes<'_>) {
+        out.option(world.get_resource::<NarrativeState>(), |out, state| {
+            state.encode_canonical(out);
+        });
+    }
+}
+
+/// Installs checkpointable narrative simulation state, rollback-safe messages, confirmed effect
+/// queue, and (when `AssetPlugin` is present) cooked dialogue/quest asset loaders.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NarrativePlugin;
+
+impl Plugin for NarrativePlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.init_resource::<NarrativeState>()?
+            .init_resource::<NarrativeAssetLibrary>()?
+            .init_resource::<NarrativeConfirmedEffects>()?
+            .add_rollback_message::<NarrativeCommandEvent>()?
+            .add_rollback_message::<QuestEvent>()?
+            .register_fixed_checkpoint::<NarrativeCheckpointHook>()
+            .map_err(|error| PluginError::SetupFailed {
+                plugin: NARRATIVE_PLUGIN_ID,
+                message: error.to_string(),
+            })?;
+        register_loaders_and_sync(app)?;
+        Ok(())
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        register_loaders_and_sync(app)?;
+        Ok(())
+    }
+}
+
+#[derive(Resource)]
+struct NarrativeAssetSyncInstalled;
+
+fn register_loaders_and_sync(app: &mut App) -> Result<(), PluginError> {
+    if !app.has_plugin(ASSET_PLUGIN_ID) {
+        return Ok(());
+    }
+    ensure_loader(app, DialogueGraphLoader)?;
+    ensure_loader(app, QuestCatalogLoader)?;
+    if !app
+        .world()
+        .contains_resource::<NarrativeAssetSyncInstalled>()
+    {
+        app.insert_resource(NarrativeAssetSyncInstalled)?;
+        app.add_systems(
+            CoreStage::TaskUpdate,
+            sync_narrative_assets
+                .in_set(AssetLoadSet::Refresh)
+                .run_if(not(resource_exists::<FixedSimulation>)),
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_loader<L: AssetLoader>(app: &mut App, loader: L) -> Result<(), PluginError> {
+    if !app
+        .world()
+        .get_resource::<AssetServer>()
+        .is_some_and(|server| server.loader_registry().contains::<L::Asset>())
+    {
+        app.register_asset_loader(loader)?;
+    }
+    Ok(())
+}
+
+fn sync_narrative_assets(
+    dialogues: Option<Res<Assets<DialogueGraphAsset>>>,
+    quests: Option<Res<Assets<QuestCatalogAsset>>>,
+    mut library: ResMut<NarrativeAssetLibrary>,
+) {
+    if let Some(assets) = dialogues {
+        let updates: Vec<_> = library
+            .mounted_dialogues
+            .iter()
+            .filter_map(|(&product, &handle)| {
+                let asset = assets.get(handle)?;
+                let unchanged = library
+                    .dialogues
+                    .get(&product)
+                    .is_some_and(|existing| existing.content_digest() == asset.content_digest());
+                (!unchanged).then(|| (product, Arc::new(asset.clone())))
+            })
+            .collect();
+        for (product, asset) in updates {
+            library.dialogues.insert(product, asset);
+        }
+    }
+    if let Some(assets) = quests {
+        let updates: Vec<_> = library
+            .mounted_quests
+            .iter()
+            .filter_map(|(&product, &handle)| {
+                let asset = assets.get(handle)?;
+                let unchanged = library
+                    .quests
+                    .get(&product)
+                    .is_some_and(|existing| existing.content_digest() == asset.content_digest());
+                (!unchanged).then(|| (product, Arc::new(asset.clone())))
+            })
+            .collect();
+        for (product, asset) in updates {
+            library.quests.insert(product, asset);
+        }
+    }
+}

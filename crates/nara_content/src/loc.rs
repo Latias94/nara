@@ -50,7 +50,10 @@ pub use source::{
     LocEntrySource, LocalizationCatalogSource, LocalizationSourceError,
     MAX_LOCALIZATION_SOURCE_BYTES, MissingPluralOther, audit_source_catalogs,
 };
-pub use template::{FormatError, LocArg, MAX_FORMATTED_OUTPUT_BYTES};
+pub use template::{
+    FormatError, LocArg, MAX_FORMATTED_OUTPUT_BYTES, PlaceholderCheck, TemplateValidationError,
+    extract_placeholders, validate_placeholders, validate_template,
+};
 
 /// Sidecar `settings` for `importer: "nara.csv-loc"` or `importer: "nara.po-loc"`.
 #[cfg(feature = "authoring")]
