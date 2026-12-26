@@ -41,7 +41,7 @@ const SUFFIXES: &[&[&str]] = &[
     FRET_SHADER_EXTENSIONS,
     RAW_EXTENSIONS,
     &[
-        "po", "csv", "ron", "meta", "mp3", "flac", "fbx", "blend", "psd", "aseprite",
+        "po", "csv", "ron", "meta", "ktx2", "mp3", "flac", "fbx", "blend", "psd", "aseprite",
     ],
 ];
 
@@ -66,12 +66,6 @@ fn describe(ext: &str) -> Option<Value> {
                 "import-only"
             });
             match importer {
-                IMAGE_IMPORTER if ext == "ktx2" => {
-                    item["builtin_decoder"] = json!(false);
-                    item["note"] = json!(
-                        "Image classification and editor preview only. Supply a custom KTX2 importer for Cook. The built-in image importer decodes PNG, JPEG, and WebP."
-                    );
-                }
                 MODEL_IMPORTER => item["requires_feature"] = json!("nara_cook/baozi-importer"),
                 SHADER_LIB_IMPORTER => {
                     item["note"] = json!(
@@ -86,8 +80,14 @@ fn describe(ext: &str) -> Option<Value> {
             item["delivery"] = json!("explicit-meta");
             item["note"] = json!(format!("{reason}. Choose an importer in a .meta sidecar."));
         }
-        SuffixClassification::UnsupportedDiscovery { .. } => {
-            item["delivery"] = json!("unsupported")
+        SuffixClassification::UnsupportedDiscovery { suffix } => {
+            item["delivery"] = json!("unsupported");
+            if suffix == "ktx2" {
+                item["builtin_decoder"] = json!(false);
+                item["note"] = json!(
+                    "Editor preview only. Supply a custom KTX2 importer and explicit .meta sidecar for Cook. The built-in image importer decodes PNG, JPEG, and WebP."
+                );
+            }
         }
     }
     Some(item)

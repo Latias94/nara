@@ -104,8 +104,8 @@ use PrimaryProduct::{Direct, Imported, NoProduct};
 
 suffix_table! {
     importers {
-        IMAGE_IMPORTER = "nara.image", IMAGE_EXTENSIONS = &["png", "jpg", "jpeg", "webp", "ktx2"], Direct(Image), RequireCooked;
-        HDR_IMAGE_IMPORTER = "nara.hdr-image", HDR_IMAGE_EXTENSIONS = &["hdr", "exr"], Imported(Image), RequireCooked;
+        IMAGE_IMPORTER = "nara.image", IMAGE_EXTENSIONS = &["png", "jpg", "jpeg", "webp"], Direct(Image), RequireCooked;
+        HDR_IMAGE_IMPORTER = "nara.hdr-image", HDR_IMAGE_EXTENSIONS = &["hdr", "exr"], Direct(Image), RequireCooked;
         AUDIO_IMPORTER = "nara.audio", AUDIO_EXTENSIONS = &["ogg", "opus", "wav"], Direct(Audio), Inherit;
         AUDIO_MIX_IMPORTER = "nara.audio-mix", AUDIO_MIX_EXTENSIONS = &["audiomix.ron"], Imported(AudioMix), RequireCooked;
         FONT_IMPORTER = "nara.font", FONT_EXTENSIONS = &["ttf", "otf", "ttc"], Direct(Font), Inherit;
@@ -144,7 +144,7 @@ suffix_table! {
         "po" => "PO catalogs require an explicit import policy",
         "csv" => "CSV files can contain data tables, localization catalogs, or raw data",
     }
-    explicit &["ron", "meta", "mp3", "flac", "fbx", "blend", "psd", "aseprite"]
+    explicit &["ron", "meta", "ktx2", "mp3", "flac", "fbx", "blend", "psd", "aseprite"]
 }
 
 /// Returns the most specific built-in authoring rule, ignoring ASCII case.

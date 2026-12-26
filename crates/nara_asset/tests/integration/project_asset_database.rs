@@ -288,7 +288,6 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
         ("jpg", "nara.image", Some(Image)),
         ("jpeg", "nara.image", Some(Image)),
         ("webp", "nara.image", Some(Image)),
-        ("ktx2", "nara.image", Some(Image)),
         ("hdr", "nara.hdr-image", Some(Image)),
         ("exr", "nara.hdr-image", Some(Image)),
         ("ogg", "nara.audio", Some(Audio)),
@@ -395,7 +394,7 @@ fn raw_cook_guard_protects_known_authoring_formats_but_allows_explicit_raw_ron()
         ("assets/custom.RON", false),
         ("assets/a.META", true),
         ("assets/a.PNG", true),
-        ("assets/a.KTX2", true),
+        ("assets/a.KTX2", false),
         ("assets/hook.2D.WESL", true),
         ("assets/hook.POST.WGSL", true),
         ("assets/module.WGSL", true),
@@ -456,6 +455,7 @@ fn discovery_reports_unsupported_sources_and_preserves_explicit_raw_admission() 
     let root = root.path();
     let unsupported = [
         "settings.ron",
+        "texture.KTX2",
         "photo.PSD",
         "model.fbx",
         "song.flac",

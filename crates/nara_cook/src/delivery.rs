@@ -686,7 +686,10 @@ pub(crate) fn portable_bake_importer(importer: &dyn nara_asset::AssetImporter) -
     // These stock geometry, material, and image adapters ignore ImportContext::target().
     matches!(
         importer.id(),
-        nara_asset::MODEL_IMPORTER | nara_asset::MATERIAL_3D_IMPORTER | nara_asset::IMAGE_IMPORTER
+        nara_asset::MODEL_IMPORTER
+            | nara_asset::MATERIAL_3D_IMPORTER
+            | nara_asset::IMAGE_IMPORTER
+            | nara_asset::HDR_IMAGE_IMPORTER
     ) && stock_importers()
         .ok()
         .and_then(|registry| registry.get(importer.id()))
@@ -915,6 +918,7 @@ fn cook_with_policy(
             &manifest.paths.assets,
             Some(profile),
             cooker.catalog_fingerprint(),
+            cooker.external_importer_fingerprints(),
             inputs,
         )?,
         &mut stop,

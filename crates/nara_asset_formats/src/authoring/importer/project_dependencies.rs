@@ -146,6 +146,11 @@ impl ImportDependencyIo {
         &self.source.entry
     }
 
+    /// Iterates the registered project-relative paths in this scoped catalogue.
+    pub fn catalog_paths(&self) -> impl Iterator<Item = &AssetSourcePath> {
+        self.source.database.records().map(AssetRecord::path)
+    }
+
     /// Reads a registered source at a normalized asset-root-relative path. This accepts paths
     /// already resolved by a parser relative to any of its opened files. Reads are limited to
     /// `limit` bytes and at most 256 MiB per file.

@@ -25,6 +25,14 @@ use super::{
     import_tiled_json, tile_scene,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "2d"), allow(dead_code))]
+pub(crate) enum CompanionImageRole {
+    Albedo,
+    NormalMap,
+    LinearSurfaceMap,
+}
+
 #[derive(Clone)]
 pub(crate) struct Format {
     id: &'static str,
@@ -104,9 +112,9 @@ impl Format {
         entry: &str,
         #[cfg(feature = "2d")] meta: Option<&nara_asset::AssetMeta>,
         #[cfg(not(feature = "2d"))] _meta: Option<&nara_asset::AssetMeta>,
-    ) -> Result<Vec<AssetSourcePath>, ImportError> {
+    ) -> Result<Vec<(AssetSourcePath, CompanionImageRole)>, ImportError> {
         let source = (self.parse)(bytes).map_err(ImportError::adapter)?;
-        let mut paths = vec![source.image_path(entry)?];
+        let mut paths = vec![(source.image_path(entry)?, CompanionImageRole::Albedo)];
         #[cfg(feature = "2d")]
         {
             let config = meta
@@ -130,11 +138,23 @@ impl Format {
                     .map_err(ImportError::adapter)?
                     .with_overrides(&config.maps),
             };
-            for rel in extra.iter() {
-                let resolved =
-                    super::resolve_image_path(entry, rel).map_err(ImportError::adapter)?;
-                if !paths.contains(&resolved) {
-                    paths.push(resolved);
+            for (rel, role) in [
+                (extra.normal_map.as_deref(), CompanionImageRole::NormalMap),
+                (
+                    extra.specular_roughness_map.as_deref(),
+                    CompanionImageRole::LinearSurfaceMap,
+                ),
+                (
+                    extra.mask_map.as_deref(),
+                    CompanionImageRole::LinearSurfaceMap,
+                ),
+            ] {
+                if let Some(rel) = rel {
+                    let resolved =
+                        super::resolve_image_path(entry, rel).map_err(ImportError::adapter)?;
+                    if !paths.contains(&(resolved.clone(), role)) {
+                        paths.push((resolved, role));
+                    }
                 }
             }
         }

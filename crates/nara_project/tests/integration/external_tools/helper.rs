@@ -66,6 +66,17 @@ fn main() -> io::Result<()> {
             std::thread::sleep(Duration::from_millis(35));
             fs::write(log.join("assets/words.bin"), b"mutated-during-import")?;
         }
+        "mutate_companion_fast" => {
+            // Zero sleep + identical byte length ("initial" -> "changed"): tests pre-spawn digest
+            // comparison even inside the exact same coarse filesystem mtime tick!
+            fs::write(log.join("assets/words.bin"), b"changed")?;
+        }
+        "mutate_companion_meta" => {
+            // Mutate companion .meta bytes (comment change preserving UUID) with zero sleep.
+            let meta_path = log.join("assets/words.bin.meta");
+            let current = fs::read_to_string(&meta_path)?;
+            fs::write(&meta_path, format!("{current}\n// mutated\n"))?;
+        }
         _ => {}
     }
     let mut request = Vec::new();

@@ -236,6 +236,10 @@ impl CookInputs {
         project: &Path,
         root: &AssetSourcePath,
         options: &AssetScanOptions,
+        external_importers: &BTreeMap<
+            String,
+            crate::external_importer::ExternalImporterFingerprint,
+        >,
     ) -> io::Result<()> {
         if let Some(path) = &self.incomplete {
             return Err(invalid(format!(
@@ -252,6 +256,21 @@ impl CookInputs {
         let source = ProjectAssetSource::new(&directory, &scan.database);
         for (path, expected) in &self.files {
             expected.verify(&scan.database, &source, path, expected.content.as_ref())?;
+        }
+        for (&id, observed) in &self.imports {
+            if let Some(meta) = scan
+                .database
+                .record_for_stable_id(id)
+                .and_then(nara_asset::AssetRecord::meta)
+                && let Some(expected_tool) = external_importers.get(meta.importer())
+                && observed.version != expected_tool.cache_fingerprint
+            {
+                return Err(invalid(format!(
+                    "external importer '{}' fingerprint changed for '{}'",
+                    meta.importer(),
+                    observed.entry
+                )));
+            }
         }
         verify_stems(
             &scan.database,
@@ -368,6 +387,8 @@ pub(super) struct CookReceipt {
     delivery: Option<ProjectDelivery>,
     #[serde(default)]
     compatibility: Option<CookCompatibility>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    external_importers: BTreeMap<String, crate::external_importer::ExternalImporterFingerprint>,
     inputs: CookInputs,
 }
 
@@ -391,6 +412,7 @@ impl CookReceipt {
         asset_root: &str,
         delivery: Option<&ProjectDelivery>,
         schema_fingerprint: CatalogFingerprint,
+        external_importers: BTreeMap<String, crate::external_importer::ExternalImporterFingerprint>,
         inputs: CookInputs,
     ) -> io::Result<Self> {
         Ok(Self {
@@ -400,6 +422,7 @@ impl CookReceipt {
                 abi: COOK_ABI.to_owned(),
                 schema_fingerprint,
             }),
+            external_importers,
             inputs,
         })
     }
@@ -429,10 +452,37 @@ impl CookReceipt {
         Ok(staged)
     }
 
+    fn verify_external_importers(
+        &self,
+        project: &Path,
+        manifest: &nara_manifest::ProjectManifest,
+    ) -> io::Result<BTreeMap<String, crate::external_importer::ExternalImporterFingerprint>> {
+        let current = match manifest.plugins.get("external_importers") {
+            Some(table) => crate::external_importer::fingerprint_manifest_specs(project, table)
+                .map_err(|error| {
+                    invalid(format!(
+                        "external importer configuration or binary changed since Cook ({error})"
+                    ))
+                })?,
+            None => BTreeMap::new(),
+        };
+        if self.external_importers != current {
+            return Err(invalid(
+                "external importer configuration or binary changed since Cook",
+            ));
+        }
+        Ok(current)
+    }
+
     pub(super) fn verify_inputs(&self, project: &Path) -> io::Result<()> {
         let manifest = crate::project::read_manifest_config(project).map_err(io::Error::other)?;
-        self.inputs
-            .verify(project, &self.asset_root, &(&manifest.paths).into())
+        let external_importers = self.verify_external_importers(project, &manifest)?;
+        self.inputs.verify(
+            project,
+            &self.asset_root,
+            &(&manifest.paths).into(),
+            &external_importers,
+        )
     }
 
     pub(super) fn verify_delivery(&self, project: &Path) -> io::Result<()> {
@@ -442,8 +492,13 @@ impl CookReceipt {
                 "the delivery profile changed since Cook or is absent from the receipt",
             ));
         }
-        self.inputs
-            .verify(project, &self.asset_root, &(&manifest.paths).into())
+        let external_importers = self.verify_external_importers(project, &manifest)?;
+        self.inputs.verify(
+            project,
+            &self.asset_root,
+            &(&manifest.paths).into(),
+            &external_importers,
+        )
     }
 
     pub(super) fn record_bake_dependencies(

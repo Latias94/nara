@@ -12,9 +12,9 @@ use crate::{
 };
 use nara_animation::{PropertyAnimationClip, graph::CookedAnimationGraph, timeline::TimelineAsset};
 use nara_asset::{
-    AssetImporter, AssetProductRef, Heightfield3dAsset, ImportContext, ImportDependencyIo,
-    ImportError, ImportedBundle, ImportedProduct, ImporterRegistry, NpakEntryKind,
-    ProductCompression,
+    AssetImporter, AssetMeta, AssetProductRef, Heightfield3dAsset, ImportContext,
+    ImportDependencyIo, ImportError, ImportedBundle, ImportedProduct, ImporterRegistry,
+    MAX_META_BYTES, NpakEntryKind, ProductCompression,
     convex_hull::{ConvexHullSetAsset, convex_collision_kind},
     cook::hash,
     fret::{FretAtlasAsset, FretDocumentAsset},
@@ -25,7 +25,7 @@ use nara_asset::{
 use nara_audio::{AudioMixAsset, validate_cooked_audio};
 use nara_content::{loc::LocalizationCatalog, table::DataTableAsset};
 use nara_core::{
-    fs::{CanonicalPath, LinkedEntry, SafeDir, is_link, is_link_at, single_link},
+    fs::{CanonicalPath, FileIdentity, LinkedEntry, SafeDir, is_link, single_link},
     vfs::{VfsPath, read_bounded},
 };
 use nara_dev_protocol::external_tool::{
@@ -37,7 +37,7 @@ use nara_render_data::{Material2dData, mesh2d::Mesh2dAsset};
 use nara_render_frame::shader::PostProcessShaderAsset;
 use nara_scene::cooked::{CookedPrefab, CookedScene};
 use nara_sprite_anim::SpriteAnimationSet;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -53,6 +53,17 @@ use std::{
 
 const MAX_BUNDLE: usize = 256 * 1024 * 1024;
 const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PRE_SNAPSHOT_FILES: usize = 256;
+const MAX_PRE_SNAPSHOT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PRE_SNAPSHOT_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalImporterFingerprint {
+    pub(crate) cache_fingerprint: String,
+    pub(crate) binary_blake3: String,
+    pub(crate) spec: ExternalToolSpec,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExternalToolError {
@@ -183,21 +194,60 @@ fn is_verified_macos_system_symlink(path: &Path) -> bool {
     fs::canonicalize(path).is_ok_and(|canon| canon == expected)
 }
 
-fn reject_link_component(path: &Path) -> Result<(), ExternalToolError> {
+fn open_dir_step(stack: &mut Vec<SafeDir>, name: &str) -> Result<(), ExternalToolError> {
     #[cfg(target_os = "macos")]
-    if is_verified_macos_system_symlink(path) {
-        return Ok(());
+    if stack.len() == 1 && matches!(name, "var" | "tmp" | "etc") {
+        let root_link = Path::new("/").join(name);
+        if is_verified_macos_system_symlink(&root_link) {
+            let private = stack[0].open_dir("private").map_err(map_link_io_error)?;
+            let target = private.open_dir(name).map_err(map_link_io_error)?;
+            stack.push(private);
+            stack.push(target);
+            return Ok(());
+        }
     }
-    match is_link_at(path) {
-        Ok(true) => Err(ExternalToolError::Invalid(
-            "external importer executable path traverses a link".into(),
-        )),
-        Ok(false) => Ok(()),
-        Err(error) => Err(ExternalToolError::Io(error)),
-    }
+    let next = stack
+        .last()
+        .expect("root SafeDir always on stack")
+        .open_dir(name)
+        .map_err(map_link_io_error)?;
+    stack.push(next);
+    Ok(())
 }
 
-/// Opens the configured executable as a regular file without following any link or reparse point.
+fn open_dir_chain_from_root(path: &Path) -> Result<Vec<SafeDir>, ExternalToolError> {
+    let mut root_path = PathBuf::new();
+    let mut normals = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => root_path.push(prefix.as_os_str()),
+            Component::RootDir => root_path.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => normals.push(part),
+            Component::ParentDir => {
+                return Err(ExternalToolError::Invalid(
+                    "canonical project root unexpectedly contained parent traversal".into(),
+                ));
+            }
+        }
+    }
+    if root_path.as_os_str().is_empty() {
+        return Err(ExternalToolError::Invalid(
+            "external importer executable root path is empty".into(),
+        ));
+    }
+    let mut stack = vec![SafeDir::open_for_lookup(&root_path).map_err(map_link_io_error)?];
+    for part in normals {
+        let name = part.to_str().ok_or_else(|| {
+            ExternalToolError::Invalid("non-UTF-8 executable path component".into())
+        })?;
+        open_dir_step(&mut stack, name)?;
+    }
+    Ok(stack)
+}
+
+/// Opens the configured executable as a regular file by walking every directory component through
+/// chained [`SafeDir`] handles without following any symlink, NTFS junction, or reparse point.
 fn open_verified_executable(
     project_root: &CanonicalPath,
     configured: &Path,
@@ -251,63 +301,155 @@ fn open_verified_executable(
         }
     }
 
-    // General path (absolute or containing `..`): walk raw components BEFORE collapsing `..`
-    // or canonicalizing so intermediate symlinks/junctions are always caught.
-    let mut current = if configured.is_absolute() {
-        PathBuf::new()
+    // General path (absolute or containing `..`): walk raw components through chained `SafeDir`
+    // handles BEFORE collapsing `..` so every intermediate link/junction is rejected with zero
+    // path-string re-resolution TOCTOU window.
+    let (mut stack, tail) = if configured.is_absolute() {
+        let mut root_path = PathBuf::new();
+        let mut tail = Vec::new();
+        for component in configured.components() {
+            match component {
+                Component::Prefix(prefix) if tail.is_empty() => {
+                    root_path.push(prefix.as_os_str());
+                }
+                Component::RootDir if tail.is_empty() => {
+                    root_path.push(component.as_os_str());
+                }
+                Component::CurDir => {}
+                other => tail.push(other),
+            }
+        }
+        if root_path.as_os_str().is_empty() {
+            return Err(ExternalToolError::Invalid(
+                "external importer executable path has no root".into(),
+            ));
+        }
+        let root = SafeDir::open_for_lookup(&root_path).map_err(map_link_io_error)?;
+        (vec![root], tail)
     } else {
-        project_root.as_path().to_path_buf()
+        let mut tail = Vec::new();
+        for component in configured.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir => {
+                    return Err(ExternalToolError::Invalid(
+                        "external importer executable path must be absolute or project-relative"
+                            .into(),
+                    ));
+                }
+                Component::CurDir => {}
+                other => tail.push(other),
+            }
+        }
+        (open_dir_chain_from_root(project_root.as_path())?, tail)
     };
-    let mut saw_normal = false;
-    for component in configured.components() {
+
+    let Some((Component::Normal(final_part), parents)) = tail.split_last() else {
+        return Err(ExternalToolError::Invalid(
+            "external importer executable path has no filename".into(),
+        ));
+    };
+    let final_name = final_part
+        .to_str()
+        .ok_or_else(|| ExternalToolError::Invalid("non-UTF-8 executable filename".into()))?;
+
+    for component in parents {
         match component {
-            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
-            Component::RootDir => current.push(component.as_os_str()),
-            Component::CurDir => {}
+            Component::Normal(part) => {
+                let name = part.to_str().ok_or_else(|| {
+                    ExternalToolError::Invalid("non-UTF-8 executable path component".into())
+                })?;
+                open_dir_step(&mut stack, name)?;
+            }
             Component::ParentDir => {
-                if !current.pop() {
+                if stack.len() <= 1 {
                     return Err(ExternalToolError::Invalid(
                         "external importer executable path is invalid".into(),
                     ));
                 }
-                reject_link_component(&current)?;
+                stack.pop();
             }
-            Component::Normal(part) => {
-                saw_normal = true;
-                current.push(part);
-                reject_link_component(&current)?;
+            _ => {
+                return Err(ExternalToolError::Invalid(
+                    "external importer executable path is invalid".into(),
+                ));
             }
         }
-    }
-    if !saw_normal {
-        return Err(ExternalToolError::Invalid(
-            "external importer executable path has no filename".into(),
-        ));
     }
 
-    #[cfg(windows)]
-    let file = nara_core::vfs::open_regular(&current).map_err(|error| {
-        if is_link_at(&current).unwrap_or(false) {
-            ExternalToolError::Invalid("external importer executable path traverses a link".into())
-        } else {
-            ExternalToolError::Io(error)
+    stack
+        .last()
+        .expect("root SafeDir always on stack")
+        .open_file(final_name)
+        .map_err(map_link_io_error)
+}
+
+/// Computes the BLAKE3 digest of a configured external importer executable read-only without
+/// creating any snapshot or spawning any subprocess.
+fn hash_verified_executable(
+    project_root: &CanonicalPath,
+    spec: &ExternalToolSpec,
+) -> Result<String, ExternalToolError> {
+    let mut src = open_verified_executable(project_root, &spec.executable)?;
+    let metadata = src.metadata()?;
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(ExternalToolError::Invalid(
+            "external importer executable must be a regular file".into(),
+        ));
+    }
+    if metadata.len() > MAX_EXECUTABLE_BYTES {
+        return Err(ExternalToolError::Invalid(
+            "external importer executable exceeds maximum snapshot size".into(),
+        ));
+    }
+    let mut hasher = hash::Hasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let count = src.read(&mut buffer)?;
+        if count == 0 {
+            break;
         }
-    })?;
-    #[cfg(unix)]
-    let file = {
-        let file = nara_core::fs::open_nofollow_options()
-            .read(true)
-            .open(&current)
-            .map_err(map_link_io_error)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || is_link(&metadata) {
+        read_total = read_total.saturating_add(count as u64);
+        if read_total > MAX_EXECUTABLE_BYTES {
             return Err(ExternalToolError::Invalid(
-                "external importer executable must be a regular file".into(),
+                "external importer executable exceeds maximum snapshot size".into(),
             ));
         }
-        file
-    };
-    Ok(file)
+        hasher.update(&buffer[..count]);
+    }
+    let actual_binary_blake3 = hasher.finalize().to_hex().to_string();
+    if let Some(expected) = &spec.content_digest
+        && actual_binary_blake3 != *expected
+    {
+        return Err(ExternalToolError::BinaryDigestMismatch {
+            tool_id: spec.tool_id.clone(),
+            expected: expected.clone(),
+            actual: actual_binary_blake3,
+        });
+    }
+    Ok(actual_binary_blake3)
+}
+
+pub(crate) fn fingerprint_manifest_specs(
+    project: &Path,
+    table: &toml::Table,
+) -> Result<BTreeMap<String, ExternalImporterFingerprint>, ExternalToolError> {
+    let specs = parse_manifest_specs(table)?;
+    let project_root = CanonicalPath::resolve_existing(project)?;
+    let mut fingerprints = BTreeMap::new();
+    for spec in specs {
+        let binary_blake3 = hash_verified_executable(&project_root, &spec)?;
+        let cache_fingerprint = compute_cache_fingerprint(&spec, &binary_blake3);
+        fingerprints.insert(
+            spec.tool_id.clone(),
+            ExternalImporterFingerprint {
+                cache_fingerprint,
+                binary_blake3,
+                spec,
+            },
+        );
+    }
+    Ok(fingerprints)
 }
 
 /// Host-managed private snapshot of an external importer's verified executable bytes.
@@ -414,6 +556,7 @@ impl VerifiedExecutableSnapshot {
 pub(crate) struct ToolRun {
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) ids: BTreeSet<String>,
+    pub(crate) fingerprints: BTreeMap<String, ExternalImporterFingerprint>,
     diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
 }
 impl ToolRun {
@@ -445,28 +588,40 @@ impl ExternalImporterBridge {
         spec: &ExternalToolSpec,
         trust: ProjectTrust,
     ) -> Result<Self, ExternalToolError> {
+        Self::new_with_scratch_dir(project, spec, trust, None)
+    }
+
+    /// Creates a verified, snapshot-pinned external importer bridge, placing both the frozen
+    /// executable snapshot and per-import staging directories under `scratch_dir` when set.
+    pub fn new_with_scratch_dir(
+        project: &Path,
+        spec: &ExternalToolSpec,
+        trust: ProjectTrust,
+        scratch_dir: Option<&Path>,
+    ) -> Result<Self, ExternalToolError> {
         if trust != ProjectTrust::Trusted {
             return Err(ExternalToolError::UntrustedExternalTool);
         }
-        Self::prepare(project, spec.clone(), ToolRun::default())
+        Self::prepare(project, spec.clone(), ToolRun::default(), scratch_dir)
     }
 
     fn prepare(
         project: &Path,
-        mut spec: ExternalToolSpec,
+        spec: ExternalToolSpec,
         run: ToolRun,
+        scratch_dir: Option<&Path>,
     ) -> Result<Self, ExternalToolError> {
         spec.validate()
             .map_err(|e| ExternalToolError::Invalid(format!("{}: {e}", spec.tool_id)))?;
         let project_root = CanonicalPath::resolve_existing(project)?;
-        let snapshot = VerifiedExecutableSnapshot::create(&project_root, &spec, None)?;
+        let snapshot = VerifiedExecutableSnapshot::create(&project_root, &spec, scratch_dir)?;
         let fingerprint = compute_cache_fingerprint(&spec, &snapshot.binary_blake3);
-        let extensions = intern_extensions(std::mem::take(&mut spec.extensions))?;
+        let extensions = intern_extensions(spec.extensions.clone())?;
         Ok(Self {
             project_root,
             spec,
             snapshot: Arc::new(snapshot),
-            scratch_dir: None,
+            scratch_dir: scratch_dir.map(Path::to_path_buf),
             fingerprint,
             extensions,
             run,
@@ -475,6 +630,7 @@ impl ExternalImporterBridge {
 
     /// Selects the parent for private per-import directories. Without an override,
     /// Cook uses NARA_COOK_SCRATCH_DIR, then the system temporary directory.
+    /// Use [`Self::new_with_scratch_dir`] to place the executable snapshot there as well.
     #[must_use]
     pub fn with_scratch_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.scratch_dir = Some(directory.into());
@@ -564,6 +720,10 @@ impl ExternalImporterBridge {
             return Err(ExternalToolError::Invalid("request frame too large".into()));
         }
         let args = spec.args.iter().map(OsString::from).collect::<Vec<_>>();
+        let pre_snapshot = ctx
+            .dependency_io()
+            .map(|dep_io| capture_pre_spawn_companions(&self.project_root, &dep_io))
+            .unwrap_or_default();
         let exec_started = SystemTime::now();
         let (status, stdout, stderr) = exchange_tool_frame(
             work.path(),
@@ -584,7 +744,7 @@ impl ExternalImporterBridge {
             });
         }
         let response: ExternalImporterResponse = serde_json::from_slice(&stdout)?;
-        self.collect(ctx, root, response, exec_started)
+        self.collect(ctx, root, response, exec_started, &pre_snapshot)
     }
 
     fn collect(
@@ -593,6 +753,7 @@ impl ExternalImporterBridge {
         root: SafeDir,
         response: ExternalImporterResponse,
         exec_started: SystemTime,
+        pre_snapshot: &BTreeMap<String, PreSpawnCompanionSnapshot>,
     ) -> Result<ImportedBundle, ExternalToolError> {
         let invalid = |message: &str| ExternalToolError::Invalid(message.into());
         if response.protocol_version != EXTERNAL_IMPORTER_PROTOCOL_VERSION {
@@ -657,17 +818,28 @@ impl ExternalImporterBridge {
                 continue;
             }
             let id = ctx.resolve_relative_path(dep_str)?;
-            let bytes = ctx.read_dependency_source(id, companion_bytes)?;
+            let (bytes, observed_meta) =
+                ctx.read_dependency_source_with_meta(id, companion_bytes)?;
             companion_bytes = companion_bytes.saturating_sub(bytes.len());
             if let (Some(safe_root), Some(dep_io)) = (&project_safe_root, ctx.dependency_io()) {
                 let project_rel = resolve_companion_project_path(&dep_io, dep_str)
                     .ok_or_else(|| invalid("companion path escapes project asset root"))?;
-                verify_companion_stability(safe_root, &project_rel, &bytes, exec_started, &dep_io)?;
+                verify_companion_stability(
+                    safe_root,
+                    &project_rel,
+                    &bytes,
+                    &observed_meta,
+                    pre_snapshot.get(project_rel.as_str()),
+                    exec_started,
+                    &dep_io,
+                )?;
             }
         }
 
         let mut primary = None;
         let mut others = Vec::new();
+        let mut embedded_deps_by_product: BTreeMap<AssetProductRef, Vec<AssetProductRef>> =
+            BTreeMap::new();
         let mut remaining = MAX_BUNDLE;
         for product in response.products {
             let path_str = product
@@ -707,13 +879,17 @@ impl ExternalImporterBridge {
 
             // Validate built-in payloads BEFORE returning `ImportedBundle` so corrupt products
             // from external helpers can never poison NIC1 caches.
-            validate_product_payload(reference, kind, &bytes)?;
+            let embedded_deps =
+                validate_product_payload(reference, kind, &bytes, &product.product_dependencies)?;
 
-            if product.product_dependencies.contains(&reference) {
+            if product.product_dependencies.contains(&reference)
+                || embedded_deps.contains(&reference)
+            {
                 return Err(ExternalToolError::Invalid(format!(
                     "product {reference} cannot depend on itself"
                 )));
             }
+            embedded_deps_by_product.insert(reference, embedded_deps);
             let imported =
                 ImportedProduct::new(reference, kind, bytes, product.product_dependencies)
                     .with_compression(map_compression(product.compression));
@@ -726,7 +902,7 @@ impl ExternalImporterBridge {
 
         let bundle =
             ImportedBundle::new(primary.ok_or_else(|| invalid("missing primary"))?, others)?;
-        validate_bundle_internal_graph(&bundle)?;
+        validate_bundle_internal_graph(&bundle, &embedded_deps_by_product)?;
 
         let mut diagnostics = self
             .run
@@ -779,10 +955,85 @@ fn open_safe_project_file(root: &SafeDir, rel: &str) -> io::Result<fs::File> {
     dir.as_ref().unwrap_or(root).open_file(name)
 }
 
+struct PreSpawnCompanionSnapshot {
+    identity: FileIdentity,
+    len: u64,
+    mtime: Option<SystemTime>,
+    content_hash: Option<hash::Hash>,
+    sidecar_identity: FileIdentity,
+    sidecar_mtime: Option<SystemTime>,
+    sidecar_hash: hash::Hash,
+}
+
+fn capture_pre_spawn_companions(
+    project_root: &CanonicalPath,
+    dep_io: &ImportDependencyIo,
+) -> BTreeMap<String, PreSpawnCompanionSnapshot> {
+    let Ok(safe_root) = SafeDir::open_for_lookup(project_root.as_path()) else {
+        return BTreeMap::new();
+    };
+    let mut snapshots = BTreeMap::new();
+    let mut remaining_bytes = MAX_PRE_SNAPSHOT_TOTAL_BYTES;
+    for path in dep_io.catalog_paths().take(MAX_PRE_SNAPSHOT_FILES) {
+        let rel = path.as_str();
+        let Ok(mut file) = open_safe_project_file(&safe_root, rel) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || is_link(&meta) {
+            continue;
+        }
+        let Ok(identity) = FileIdentity::of(&file) else {
+            continue;
+        };
+        let Ok(mut sidecar) = open_safe_project_file(&safe_root, &format!("{rel}.meta")) else {
+            continue;
+        };
+        let Ok(sidecar_meta) = sidecar.metadata() else {
+            continue;
+        };
+        if !sidecar_meta.is_file() || is_link(&sidecar_meta) {
+            continue;
+        }
+        let Ok(sidecar_identity) = FileIdentity::of(&sidecar) else {
+            continue;
+        };
+        let Ok(sidecar_bytes) = read_bounded(&mut sidecar, MAX_META_BYTES) else {
+            continue;
+        };
+        let len = meta.len();
+        let content_hash = if len <= MAX_PRE_SNAPSHOT_FILE_BYTES && len <= remaining_bytes {
+            read_bounded(&mut file, len as usize).ok().map(|bytes| {
+                remaining_bytes = remaining_bytes.saturating_sub(bytes.len() as u64);
+                hash::hash_bytes(&bytes)
+            })
+        } else {
+            None
+        };
+        snapshots.insert(
+            rel.to_owned(),
+            PreSpawnCompanionSnapshot {
+                identity,
+                len,
+                mtime: meta.modified().ok(),
+                content_hash,
+                sidecar_identity,
+                sidecar_mtime: sidecar_meta.modified().ok(),
+                sidecar_hash: hash::hash_bytes(&sidecar_bytes),
+            },
+        );
+    }
+    snapshots
+}
+
 fn verify_companion_stability(
     root: &SafeDir,
     project_rel: &str,
     observed_bytes: &[u8],
+    observed_meta: &AssetMeta,
+    pre_snapshot: Option<&PreSpawnCompanionSnapshot>,
     exec_started: SystemTime,
     dep_io: &ImportDependencyIo,
 ) -> Result<(), ExternalToolError> {
@@ -798,7 +1049,7 @@ fn verify_companion_stability(
             "companion dependency changed during import".into(),
         ));
     }
-    let sidecar = open_safe_project_file(root, &format!("{project_rel}.meta"))?;
+    let mut sidecar = open_safe_project_file(root, &format!("{project_rel}.meta"))?;
     let sidecar_meta = sidecar.metadata()?;
     if !sidecar_meta.is_file() || is_link(&sidecar_meta) {
         return Err(ExternalToolError::Invalid(
@@ -806,23 +1057,43 @@ fn verify_companion_stability(
         ));
     }
     let rechecked = read_bounded(&mut file, observed_bytes.len())?;
-    if hash::hash_bytes(&rechecked) != hash::hash_bytes(observed_bytes) {
+    let observed_hash = hash::hash_bytes(observed_bytes);
+    if hash::hash_bytes(&rechecked) != observed_hash {
         return Err(ExternalToolError::Invalid(
             "companion dependency changed during import".into(),
         ));
     }
-    let companion_modified = meta
-        .modified()
-        .ok()
-        .is_some_and(|mtime| mtime > exec_started);
-    let sidecar_modified = sidecar_meta
-        .modified()
-        .ok()
-        .is_some_and(|mtime| mtime > exec_started);
-    if companion_modified || sidecar_modified {
-        // The companion or its sidecar was modified after the external tool launched, so the
-        // helper may have observed different bytes than the host hashed afterward. Refuse NIC1
-        // cache publication for this run (ADR-005).
+    let sidecar_bytes = read_bounded(&mut sidecar, MAX_META_BYTES)?;
+    let observed_meta_hash = hash::hash_bytes(observed_meta.as_ron().as_bytes());
+    if hash::hash_bytes(&sidecar_bytes) != observed_meta_hash {
+        return Err(ExternalToolError::Invalid(
+            "companion sidecar changed during import".into(),
+        ));
+    }
+    // Fail closed if the filesystem cannot report mtime, and treat `mtime >= exec_started`
+    // (inclusive) as potentially concurrent with tool execution under coarse mtime ticks.
+    let companion_mtime = meta.modified().ok();
+    let sidecar_mtime = sidecar_meta.modified().ok();
+    let companion_modified = companion_mtime.is_none_or(|mtime| mtime >= exec_started);
+    let sidecar_modified = sidecar_mtime.is_none_or(|mtime| mtime >= exec_started);
+    let pre_snapshot_changed = match pre_snapshot {
+        Some(pre) => {
+            let file_id = FileIdentity::of(&file).ok();
+            let sidecar_id = FileIdentity::of(&sidecar).ok();
+            file_id != Some(pre.identity)
+                || meta.len() != pre.len
+                || companion_mtime != pre.mtime
+                || pre.content_hash.is_some_and(|prev| prev != observed_hash)
+                || sidecar_id != Some(pre.sidecar_identity)
+                || sidecar_mtime != pre.sidecar_mtime
+                || observed_meta_hash != pre.sidecar_hash
+        }
+        None => false,
+    };
+    if companion_modified || sidecar_modified || pre_snapshot_changed {
+        // The companion or its sidecar changed (or cannot be proven unchanged) during tool
+        // execution, so the helper may have observed different bytes than the host hashed
+        // afterward. Refuse NIC1 cache publication for this run (ADR-005).
         dep_io.invalidate_observations();
     }
     Ok(())
@@ -883,19 +1154,25 @@ fn validate_product_payload(
     product: AssetProductRef,
     kind: NpakEntryKind,
     bytes: &[u8],
-) -> Result<(), ExternalToolError> {
+    product_dependencies: &[AssetProductRef],
+) -> Result<Vec<AssetProductRef>, ExternalToolError> {
     let invalid = |error: &dyn std::fmt::Display| ExternalToolError::InvalidProductPayload {
         kind,
         product,
         reason: error.to_string(),
     };
+    let mut embedded = Vec::new();
     match kind {
         NpakEntryKind::Raw => {}
         NpakEntryKind::Scene => {
-            CookedScene::parse(bytes).map_err(|e| invalid(&e))?;
+            let scene = CookedScene::parse(bytes).map_err(|e| invalid(&e))?;
+            embedded.extend_from_slice(scene.asset_dependencies());
+            embedded.extend_from_slice(scene.deferred_asset_dependencies());
         }
         NpakEntryKind::Prefab => {
-            CookedPrefab::parse(bytes).map_err(|e| invalid(&e))?;
+            let prefab = CookedPrefab::parse(bytes).map_err(|e| invalid(&e))?;
+            embedded.extend_from_slice(prefab.asset_dependencies());
+            embedded.extend_from_slice(prefab.deferred_asset_dependencies());
         }
         NpakEntryKind::Image => {
             ImageAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
@@ -915,7 +1192,14 @@ fn validate_product_payload(
             });
         }
         NpakEntryKind::Material2d => {
-            Material2dData::decode_descriptor(bytes).map_err(|e| invalid(&e))?;
+            let material = Material2dData::decode_descriptor(bytes).map_err(|e| invalid(&e))?;
+            embedded.push(AssetProductRef::primary(material.shader()));
+            embedded.extend(
+                material
+                    .textures()
+                    .values()
+                    .map(|&id| AssetProductRef::primary(id)),
+            );
         }
         NpakEntryKind::Audio => {
             validate_cooked_audio(bytes).map_err(|e| invalid(&e))?;
@@ -924,7 +1208,13 @@ fn validate_product_payload(
             nara_ui::FontFace::validate_bytes(bytes, 0).map_err(|e| invalid(&e))?;
         }
         NpakEntryKind::TileSet => {
-            TileSetAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            let tileset = TileSetAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            embedded.extend(
+                tileset
+                    .image_dependencies()
+                    .into_iter()
+                    .map(AssetProductRef::primary),
+            );
         }
         NpakEntryKind::SpriteAnimation => {
             SpriteAnimationSet::from_cooked(bytes).map_err(|e| invalid(&e))?;
@@ -953,10 +1243,21 @@ fn validate_product_payload(
             SkeletonAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
         }
         NpakEntryKind::Material3d => {
-            Material3dAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            let material = Material3dAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            embedded.extend(material.dependencies().map(|(target, _)| target));
         }
         NpakEntryKind::Model => {
-            ModelAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            let model = ModelAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            embedded.extend(model.dependencies().map(|(target, _)| target));
+            for node in model.nodes() {
+                for primitive in &node.primitives {
+                    for lod in primitive.lods(&model) {
+                        if lod.mesh != primitive.mesh {
+                            embedded.push(lod.mesh);
+                        }
+                    }
+                }
+            }
         }
         NpakEntryKind::PostProcessShader => {
             let wgsl = std::str::from_utf8(bytes).map_err(|e| invalid(&e))?;
@@ -965,9 +1266,11 @@ fn validate_product_payload(
         NpakEntryKind::FretBundle => {
             let document = FretDocumentAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
             nara_ui::load_fret_bundle(&document).map_err(|e| invalid(&e))?;
+            embedded.extend(document.dependencies().map(|(target, _)| target));
         }
         NpakEntryKind::FretAtlas => {
-            FretAtlasAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            let atlas = FretAtlasAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            embedded.extend(atlas.dependencies().map(|(target, _)| target));
         }
         NpakEntryKind::FretShader => {
             let wgsl = std::str::from_utf8(bytes).map_err(|e| invalid(&e))?;
@@ -985,7 +1288,8 @@ fn validate_product_payload(
             });
         }
         NpakEntryKind::AnimationGraph => {
-            CookedAnimationGraph::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            let graph = CookedAnimationGraph::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            embedded.extend_from_slice(graph.clip_dependencies());
         }
         #[cfg(feature = "3d")]
         NpakEntryKind::Shader3d => {
@@ -1002,7 +1306,8 @@ fn validate_product_payload(
             LocalizationCatalog::from_cooked(bytes).map_err(|e| invalid(&e))?;
         }
         NpakEntryKind::DataTable => {
-            DataTableAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            let table = DataTableAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            embedded.extend_from_slice(table.asset_dependencies());
         }
         NpakEntryKind::Timeline => {
             let timeline = TimelineAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
@@ -1013,6 +1318,7 @@ fn validate_product_payload(
                     reason: "timeline targets a retired spatial field or camera binding".into(),
                 });
             }
+            embedded.extend_from_slice(timeline.asset_dependencies());
         }
         NpakEntryKind::Mesh2d => {
             Mesh2dAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
@@ -1047,10 +1353,48 @@ fn validate_product_payload(
         }
         #[cfg(feature = "3d")]
         NpakEntryKind::PoseDatabase => {
-            nara_animation::PoseDatabaseAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            let parsed =
+                nara_animation::PoseDatabaseAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            let expected_clips = parsed.clip_count() as usize;
+            let hot_clips: Vec<AssetProductRef> = if !parsed.hot_clips().is_empty() {
+                if !product_dependencies.is_empty() && product_dependencies != parsed.hot_clips() {
+                    return Err(ExternalToolError::InvalidProductPayload {
+                        kind,
+                        product,
+                        reason: format!(
+                            "pose database {product} product dependencies do not match embedded NPDB hot clip table"
+                        ),
+                    });
+                }
+                parsed.hot_clips().to_vec()
+            } else {
+                if product_dependencies.len() != expected_clips {
+                    return Err(ExternalToolError::InvalidProductPayload {
+                        kind,
+                        product,
+                        reason: format!(
+                            "pose database {product} declares {expected_clips} clips but lists {} hot clip dependencies",
+                            product_dependencies.len()
+                        ),
+                    });
+                }
+                product_dependencies.to_vec()
+            };
+            if hot_clips.len() != expected_clips {
+                return Err(ExternalToolError::InvalidProductPayload {
+                    kind,
+                    product,
+                    reason: format!(
+                        "pose database {product} declares {expected_clips} clips but binds {} hot clips",
+                        hot_clips.len()
+                    ),
+                });
+            }
+            embedded.extend(hot_clips);
         }
         #[cfg(not(feature = "3d"))]
         NpakEntryKind::PoseDatabase => {
+            let _ = product_dependencies;
             return Err(ExternalToolError::InvalidProductKind {
                 kind: kind.to_string(),
                 reason: "built-in 3D product kind requires the `3d` Cook feature",
@@ -1071,19 +1415,29 @@ fn validate_product_payload(
             }
         }
     }
-    Ok(())
+    Ok(embedded)
 }
 
-/// Rejects same-bundle product dependency cycles before the bundle can enter NIC1.
-fn validate_bundle_internal_graph(bundle: &ImportedBundle) -> Result<(), ExternalToolError> {
+/// Rejects same-bundle product dependency cycles (including embedded payload links) before the
+/// bundle can enter NIC1.
+fn validate_bundle_internal_graph(
+    bundle: &ImportedBundle,
+    embedded_deps: &BTreeMap<AssetProductRef, Vec<AssetProductRef>>,
+) -> Result<(), ExternalToolError> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Visit {
         Visiting,
         Visited,
     }
-    let graph: BTreeMap<AssetProductRef, &[AssetProductRef]> = bundle
+    let graph: BTreeMap<AssetProductRef, Vec<AssetProductRef>> = bundle
         .products()
-        .map(|product| (product.reference, product.dependencies.as_slice()))
+        .map(|product| {
+            let mut edges = product.dependencies.clone();
+            if let Some(embedded) = embedded_deps.get(&product.reference) {
+                edges.extend_from_slice(embedded);
+            }
+            (product.reference, edges)
+        })
         .collect();
     let mut state: BTreeMap<AssetProductRef, Visit> = BTreeMap::new();
     let mut path = Vec::new();
@@ -1096,7 +1450,7 @@ fn validate_bundle_internal_graph(bundle: &ImportedBundle) -> Result<(), Externa
         path.push(start);
         stack.push((start, 0usize));
         while let Some((node, next_index)) = stack.last_mut() {
-            let neighbors = graph[node];
+            let neighbors = &graph[node];
             if *next_index < neighbors.len() {
                 let target = neighbors[*next_index];
                 *next_index += 1;
@@ -1190,8 +1544,18 @@ pub(crate) fn register(
     let specs = parse_manifest_specs(table)?;
     let mut run = ToolRun::default();
     for spec in specs {
-        run.ids.insert(spec.tool_id.clone());
-        registry.register(ExternalImporterBridge::prepare(project, spec, run.clone())?)?;
+        let tool_id = spec.tool_id.clone();
+        run.ids.insert(tool_id.clone());
+        let bridge = ExternalImporterBridge::prepare(project, spec.clone(), run.clone(), None)?;
+        run.fingerprints.insert(
+            tool_id,
+            ExternalImporterFingerprint {
+                cache_fingerprint: bridge.fingerprint.clone(),
+                binary_blake3: bridge.snapshot.binary_blake3.clone(),
+                spec,
+            },
+        );
+        registry.register(bridge)?;
     }
     Ok(run)
 }
@@ -1450,7 +1814,7 @@ mod tests {
         let product =
             AssetProductRef::primary("0193a100-1111-7000-8000-000000000001".parse().unwrap());
         assert!(matches!(
-            validate_product_payload(product, NpakEntryKind::Image, b"not-a-valid-nimg"),
+            validate_product_payload(product, NpakEntryKind::Image, b"not-a-valid-nimg", &[]),
             Err(ExternalToolError::InvalidProductPayload {
                 kind: NpakEntryKind::Image,
                 ..
@@ -1468,6 +1832,196 @@ mod tests {
         .unwrap()
         .encode_cooked()
         .unwrap();
-        validate_product_payload(product, NpakEntryKind::Image, &valid_nimg).unwrap();
+        validate_product_payload(product, NpakEntryKind::Image, &valid_nimg, &[]).unwrap();
+    }
+
+    #[test]
+    fn new_with_scratch_dir_places_executable_snapshot_inside_scratch_dir() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("tool"), b"tool-bytes").unwrap();
+        let spec = test_spec("tool");
+        let scratch = root.path().join("custom-scratch");
+        let bridge = ExternalImporterBridge::new_with_scratch_dir(
+            root.path(),
+            &spec,
+            ProjectTrust::Trusted,
+            Some(&scratch),
+        )
+        .unwrap();
+        let bin_snapshot = bridge.snapshot_executable().to_path_buf();
+        assert!(bin_snapshot.is_file());
+        assert_eq!(
+            bin_snapshot
+                .parent()
+                .and_then(Path::parent)
+                .and_then(|p| p.canonicalize().ok()),
+            scratch.canonicalize().ok(),
+            "executable snapshot must live inside scratch_dir: {}",
+            bin_snapshot.display()
+        );
+        let work = bridge.stage("story.txt", b"hello").unwrap();
+        assert_eq!(
+            work.path().parent().and_then(|p| p.canonicalize().ok()),
+            scratch.canonicalize().ok()
+        );
+        drop(work);
+        drop(bridge);
+        assert!(!bin_snapshot.exists());
+    }
+
+    #[test]
+    fn open_verified_executable_walks_absolute_and_parent_relative_paths_via_safedir() {
+        let outer = tempfile::tempdir().unwrap();
+        let project = outer.path().join("proj");
+        let sibling = outer.path().join("tools");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let tool_path = sibling.join("helper.bin");
+        fs::write(&tool_path, b"verified-tool-body").unwrap();
+        let expected_hash = blake3::hash(b"verified-tool-body").to_hex().to_string();
+
+        // Parent-relative path (`../tools/helper.bin`).
+        let rel_spec = test_spec("../tools/helper.bin");
+        let rel_bridge =
+            ExternalImporterBridge::new(&project, &rel_spec, ProjectTrust::Trusted).unwrap();
+        assert_eq!(rel_bridge.binary_blake3(), expected_hash);
+
+        // Absolute non-canonical path.
+        let mut abs_spec = test_spec("unused");
+        abs_spec.executable = tool_path.clone();
+        let abs_bridge =
+            ExternalImporterBridge::new(&project, &abs_spec, ProjectTrust::Trusted).unwrap();
+        assert_eq!(abs_bridge.binary_blake3(), expected_hash);
+
+        // Absolute canonical/verbatim path.
+        let mut canon_spec = test_spec("unused");
+        canon_spec.executable = tool_path.canonicalize().unwrap();
+        let canon_bridge =
+            ExternalImporterBridge::new(&project, &canon_spec, ProjectTrust::Trusted).unwrap();
+        assert_eq!(canon_bridge.binary_blake3(), expected_hash);
+    }
+
+    #[test]
+    fn embedded_dependencies_reject_self_loop_and_intra_bundle_cycle_before_nic1() {
+        use nara_content::table::DataTableSource;
+
+        let id: nara_core::AssetId = "0193a100-1111-7000-8000-000000000051".parse().unwrap();
+        let primary = AssetProductRef::primary(id);
+        let sub = AssetProductRef::named(id, "sub").unwrap();
+
+        // Embedded self-loop: DataTable referencing its own primary UUID.
+        let self_table = DataTableSource::from_ron(&format!(
+            r#"(
+                version: 1,
+                table_id: "self_loop",
+                primary_key: "id",
+                columns: [(name: "id", kind: String), (name: "target", kind: AssetRef)],
+                rows: [{{"id": "r1", "target": "{id}"}}],
+            )"#
+        ))
+        .unwrap()
+        .into_table()
+        .encode_cooked()
+        .unwrap();
+        let embedded =
+            validate_product_payload(primary, NpakEntryKind::DataTable, &self_table, &[]).unwrap();
+        assert!(embedded.contains(&primary));
+
+        // Intra-bundle cycle via embedded Material2d -> A#sub (wait: Material2d uses primary IDs,
+        // so test with Model -> A#sub (embedded mesh) and A#sub -> A (explicit product_dependencies)).
+        let model_bytes = ModelAsset::new(vec![nara_asset::model::ModelNode {
+            id: "0193a100-1111-7000-8000-000000000052".parse().unwrap(),
+            name: "root".into(),
+            parent: None,
+            local_transform: nara_core::Affine3A::IDENTITY,
+            primitives: vec![nara_asset::model::ModelPrimitive {
+                mesh: sub,
+                material: None,
+            }],
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        }])
+        .unwrap()
+        .encode_cooked()
+        .unwrap();
+        let model_embedded =
+            validate_product_payload(primary, NpakEntryKind::Model, &model_bytes, &[]).unwrap();
+        assert!(model_embedded.contains(&sub));
+        let bundle = ImportedBundle::new(
+            ImportedProduct::new(primary, NpakEntryKind::Model, model_bytes, vec![]),
+            vec![ImportedProduct::new(
+                sub,
+                NpakEntryKind::Raw,
+                b"sub".to_vec(),
+                vec![primary],
+            )],
+        )
+        .unwrap();
+        let mut embedded_map = BTreeMap::new();
+        embedded_map.insert(primary, model_embedded);
+        let err = validate_bundle_internal_graph(&bundle, &embedded_map).unwrap_err();
+        assert!(
+            matches!(err, ExternalToolError::Invalid(ref msg) if msg.contains("product dependency cycle")),
+            "expected intra-bundle embedded cycle error, got {err:?}"
+        );
+    }
+
+    #[cfg(feature = "baozi-importer")]
+    #[test]
+    fn validate_product_payload_checks_pose_database_clip_count_and_hot_clips() {
+        let id: nara_core::AssetId = "0193a100-1111-7000-8000-000000000061".parse().unwrap();
+        let db_ref = AssetProductRef::primary(id);
+        let hot_a = AssetProductRef::named(id, "hot_a").unwrap();
+        let hot_b = AssetProductRef::named(id, "hot_b").unwrap();
+
+        let glb = include_bytes!("../tests/fixtures/baozi_extended/RiggedSimple/RiggedSimple.glb");
+        let meta = AssetMeta::from_ron(format!(
+            r#"AssetMeta(id: "{id}", importer: "nara.baozi", settings: ())"#
+        ))
+        .unwrap();
+        let path = nara_asset::AssetSourcePath::new("assets/rigged.glb").unwrap();
+        let ctx = ImportContext::new(&meta, "test").with_source_path(&path);
+        let cooked_pose = nara_import_baozi::cook_pose_database(glb, &ctx, None).unwrap();
+        let raw_pdb0 = cooked_pose.database_product.bytes;
+        let npdb = nara_animation::PoseDatabaseAsset::from_cooked(&raw_pdb0)
+            .unwrap()
+            .with_hot_clips(vec![hot_a])
+            .unwrap()
+            .encode_cooked()
+            .unwrap();
+
+        // Bare PDB0 with missing hot clip dependency is rejected before NIC1.
+        assert!(matches!(
+            validate_product_payload(db_ref, NpakEntryKind::PoseDatabase, &raw_pdb0, &[]),
+            Err(ExternalToolError::InvalidProductPayload {
+                kind: NpakEntryKind::PoseDatabase,
+                ..
+            })
+        ));
+        // Bare PDB0 with matching hot clip dependency succeeds and returns it.
+        assert_eq!(
+            validate_product_payload(db_ref, NpakEntryKind::PoseDatabase, &raw_pdb0, &[hot_a])
+                .unwrap(),
+            vec![hot_a]
+        );
+        // NPDB with conflicting product_dependencies is rejected before NIC1.
+        assert!(matches!(
+            validate_product_payload(db_ref, NpakEntryKind::PoseDatabase, &npdb, &[hot_b]),
+            Err(ExternalToolError::InvalidProductPayload {
+                kind: NpakEntryKind::PoseDatabase,
+                ..
+            })
+        ));
+        // NPDB with empty or matching product_dependencies succeeds and extracts hot_clips.
+        assert_eq!(
+            validate_product_payload(db_ref, NpakEntryKind::PoseDatabase, &npdb, &[]).unwrap(),
+            vec![hot_a]
+        );
+        assert_eq!(
+            validate_product_payload(db_ref, NpakEntryKind::PoseDatabase, &npdb, &[hot_a]).unwrap(),
+            vec![hot_a]
+        );
     }
 }
