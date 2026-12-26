@@ -44,7 +44,7 @@ impl AssetImporter for Shader3dImporter {
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "nara.material3d.nm3s.v1-r3.abi{MATERIAL_3D_HOOK_ABI_VERSION}.uniformity{UNIFORMITY_RULES_VERSION}.{}.{}",
+                "nara.material3d.nm3s.v1.abi{MATERIAL_3D_HOOK_ABI_VERSION}.uniformity{UNIFORMITY_RULES_VERSION}.{}.{}",
                 wesl_library_fingerprint_with(NARA_MODULES),
                 material_3d_bases_fingerprint(),
             )

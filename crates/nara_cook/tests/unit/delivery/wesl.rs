@@ -330,7 +330,7 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     );
     assert_eq!(
         registry.get(SHADER_2D_IMPORTER).unwrap().version(),
-        format!("nara.shader-2d.wgsl.v3.{}", wesl_library_fingerprint())
+        format!("nara.shader-2d.wgsl.v1.{}", wesl_library_fingerprint())
     );
     assert_eq!(
         registry
@@ -338,7 +338,7 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
             .unwrap()
             .version(),
         format!(
-            "nara.post-process.wgsl.v2.uniformity1.{}",
+            "nara.post-process.wgsl.v1.uniformity1.{}",
             wesl_library_fingerprint()
         )
     );

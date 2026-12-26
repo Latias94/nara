@@ -30,7 +30,7 @@ impl AssetImporter for Shader2dImporter {
 
     fn version(&self) -> &str {
         static SPRITE: LazyLock<String> =
-            LazyLock::new(|| format!("nara.shader-2d.wgsl.v3.{}", wesl_library_fingerprint()));
+            LazyLock::new(|| format!("nara.shader-2d.wgsl.v1.{}", wesl_library_fingerprint()));
         &SPRITE
     }
 

@@ -51,9 +51,9 @@ fn archive_verification_requires_the_current_cook_abi_and_schema_catalog() {
     let path = root.join(RECEIPT);
     let bytes = fs::read(&path).unwrap();
     let current: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(current["version"], 2);
+    assert_eq!(current["version"], 1);
     let mut legacy = current.clone();
-    legacy["version"] = 1.into();
+    legacy["version"] = 0.into();
     legacy["cook"]
         .as_object_mut()
         .unwrap()
