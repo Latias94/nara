@@ -57,7 +57,7 @@ macro_rules! capture_components {
 
 #[cfg(feature = "physics-2d")]
 mod two_d {
-    use nara_physics2d::{TilemapColliderCheckpoint2d, prelude::*};
+    use nara_physics2d::{PhysicsCheckpoint2d, TilemapColliderCheckpoint2d, prelude::*};
 
     use super::*;
 
@@ -146,32 +146,51 @@ mod two_d {
                 .get_resource::<PhysicsWorld2d>()
                 .map(PhysicsWorld2d::capture_checkpoint);
             SavedWorld::custom(Vec::new(), move |world| {
-                if let Some(checkpoint) = &checkpoint {
-                    let needs_recreate = world
-                        .get_resource::<PhysicsWorld2d>()
-                        .is_none_or(|physics| physics.backend() != checkpoint.backend());
-                    if needs_recreate {
-                        let rebuilt = PhysicsWorld2d::try_with_backend(checkpoint.backend())
-                            .map_err(|_| {
-                                NetError::InvalidConfig(
-                                    "2D physics rollback checkpoint requires an uncompiled backend",
-                                )
-                            })?;
-                        world.insert_resource(rebuilt);
-                    }
-                    world
-                        .resource_mut::<PhysicsWorld2d>()
-                        .bypass_change_detection()
-                        .try_restore_checkpoint(checkpoint)
-                        .map_err(|_| {
-                            NetError::InvalidConfig("failed to restore 2D physics checkpoint")
-                        })?;
-                } else {
-                    world.remove_resource::<PhysicsWorld2d>();
-                }
-                Ok(())
+                restore_physics_world_2d(world, checkpoint.as_ref())
             })
         });
+    }
+
+    fn restore_physics_world_2d(
+        world: &mut World,
+        checkpoint: Option<&PhysicsCheckpoint2d>,
+    ) -> Result<(), NetError> {
+        restore_physics_world_2d_with(world, checkpoint, PhysicsWorld2d::try_restore_checkpoint)
+    }
+
+    pub(super) fn restore_physics_world_2d_with(
+        world: &mut World,
+        checkpoint: Option<&PhysicsCheckpoint2d>,
+        restore: impl FnOnce(&mut PhysicsWorld2d, &PhysicsCheckpoint2d) -> Result<(), PhysicsError2d>,
+    ) -> Result<(), NetError> {
+        if let Some(checkpoint) = checkpoint {
+            let needs_recreate = world
+                .get_resource::<PhysicsWorld2d>()
+                .is_none_or(|physics| physics.backend() != checkpoint.backend());
+            if needs_recreate {
+                let mut rebuilt =
+                    PhysicsWorld2d::try_with_backend(checkpoint.backend()).map_err(|_| {
+                        NetError::InvalidConfig(
+                            "2D physics rollback checkpoint requires an uncompiled backend",
+                        )
+                    })?;
+                restore(&mut rebuilt, checkpoint).map_err(|_| {
+                    NetError::InvalidConfig("failed to restore 2D physics checkpoint")
+                })?;
+                world.insert_resource(rebuilt);
+            } else {
+                restore(
+                    world
+                        .resource_mut::<PhysicsWorld2d>()
+                        .bypass_change_detection(),
+                    checkpoint,
+                )
+                .map_err(|_| NetError::InvalidConfig("failed to restore 2D physics checkpoint"))?;
+            }
+        } else {
+            world.remove_resource::<PhysicsWorld2d>();
+        }
+        Ok(())
     }
 
     pub(super) fn digest(
@@ -260,7 +279,7 @@ mod two_d {
 
 #[cfg(feature = "physics-3d")]
 mod three_d {
-    use nara_physics3d::{AuthoredCollider, prelude::*};
+    use nara_physics3d::{AuthoredCollider, PhysicsCheckpoint3d, prelude::*};
     use nara_scene_data::components::{Collider3dSource, MeshCollider3d, ModelScene3dSource};
 
     use super::*;
@@ -382,32 +401,51 @@ mod three_d {
                 .get_resource::<PhysicsWorld3d>()
                 .map(PhysicsWorld3d::capture_checkpoint);
             SavedWorld::custom(Vec::new(), move |world| {
-                if let Some(checkpoint) = &checkpoint {
-                    let needs_recreate = world
-                        .get_resource::<PhysicsWorld3d>()
-                        .is_none_or(|physics| physics.backend() != checkpoint.backend());
-                    if needs_recreate {
-                        let rebuilt = PhysicsWorld3d::try_with_backend(checkpoint.backend())
-                            .map_err(|_| {
-                                NetError::InvalidConfig(
-                                    "3D physics rollback checkpoint requires an uncompiled backend",
-                                )
-                            })?;
-                        world.insert_resource(rebuilt);
-                    }
-                    world
-                        .resource_mut::<PhysicsWorld3d>()
-                        .bypass_change_detection()
-                        .try_restore_checkpoint(checkpoint)
-                        .map_err(|_| {
-                            NetError::InvalidConfig("failed to restore 3D physics checkpoint")
-                        })?;
-                } else {
-                    world.remove_resource::<PhysicsWorld3d>();
-                }
-                Ok(())
+                restore_physics_world_3d(world, checkpoint.as_ref())
             })
         });
+    }
+
+    fn restore_physics_world_3d(
+        world: &mut World,
+        checkpoint: Option<&PhysicsCheckpoint3d>,
+    ) -> Result<(), NetError> {
+        restore_physics_world_3d_with(world, checkpoint, PhysicsWorld3d::try_restore_checkpoint)
+    }
+
+    pub(super) fn restore_physics_world_3d_with(
+        world: &mut World,
+        checkpoint: Option<&PhysicsCheckpoint3d>,
+        restore: impl FnOnce(&mut PhysicsWorld3d, &PhysicsCheckpoint3d) -> Result<(), PhysicsError3d>,
+    ) -> Result<(), NetError> {
+        if let Some(checkpoint) = checkpoint {
+            let needs_recreate = world
+                .get_resource::<PhysicsWorld3d>()
+                .is_none_or(|physics| physics.backend() != checkpoint.backend());
+            if needs_recreate {
+                let mut rebuilt =
+                    PhysicsWorld3d::try_with_backend(checkpoint.backend()).map_err(|_| {
+                        NetError::InvalidConfig(
+                            "3D physics rollback checkpoint requires an uncompiled backend",
+                        )
+                    })?;
+                restore(&mut rebuilt, checkpoint).map_err(|_| {
+                    NetError::InvalidConfig("failed to restore 3D physics checkpoint")
+                })?;
+                world.insert_resource(rebuilt);
+            } else {
+                restore(
+                    world
+                        .resource_mut::<PhysicsWorld3d>()
+                        .bypass_change_detection(),
+                    checkpoint,
+                )
+                .map_err(|_| NetError::InvalidConfig("failed to restore 3D physics checkpoint"))?;
+            }
+        } else {
+            world.remove_resource::<PhysicsWorld3d>();
+        }
+        Ok(())
     }
 
     pub(super) fn digest(
@@ -479,5 +517,87 @@ mod three_d {
             digest.push_f32(contact.penetration)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "physics-2d")]
+    #[test]
+    fn failed_cross_backend_2d_restore_preserves_original_live_world() {
+        use nara_core::Vec2;
+        use nara_physics2d::{PhysicsBackend, PhysicsError2d, PhysicsWorld2d};
+
+        let mut world = World::new();
+        let mut live = PhysicsWorld2d::try_with_backend(PhysicsBackend::Rapier).unwrap();
+        live.set_gravity(Vec2::new(0.0, -42.0)).unwrap();
+        world.insert_resource(live);
+
+        if let Ok(other) = PhysicsWorld2d::try_with_backend(PhysicsBackend::Baryx) {
+            let other_cp = other.capture_checkpoint();
+            let err = two_d::restore_physics_world_2d_with(&mut world, Some(&other_cp), |_, _| {
+                Err(PhysicsError2d::BackendMismatch {
+                    world: PhysicsBackend::Baryx,
+                    checkpoint: PhysicsBackend::Rapier,
+                })
+            })
+            .unwrap_err();
+            assert!(matches!(err, NetError::InvalidConfig(_)));
+
+            let intact = world.resource::<PhysicsWorld2d>();
+            assert_eq!(intact.backend(), PhysicsBackend::Rapier);
+            assert_eq!(intact.gravity(), Vec2::new(0.0, -42.0));
+        }
+
+        // Also exercise `needs_recreate` when the resource is absent: a failed restore must not
+        // publish an uninitialized PhysicsWorld2d resource.
+        let cp = world.resource::<PhysicsWorld2d>().capture_checkpoint();
+        let mut empty = World::new();
+        let err = two_d::restore_physics_world_2d_with(&mut empty, Some(&cp), |_, _| {
+            Err(PhysicsError2d::BackendMismatch {
+                world: PhysicsBackend::Rapier,
+                checkpoint: PhysicsBackend::Baryx,
+            })
+        })
+        .unwrap_err();
+        assert!(matches!(err, NetError::InvalidConfig(_)));
+        assert!(empty.get_resource::<PhysicsWorld2d>().is_none());
+    }
+
+    #[cfg(feature = "physics-3d")]
+    #[test]
+    fn failed_cross_backend_3d_restore_preserves_original_live_world() {
+        use nara_core::Vec3;
+        use nara_physics3d::{PhysicsBackend, PhysicsError3d, PhysicsWorld3d};
+
+        let mut world = World::new();
+        let mut live = PhysicsWorld3d::try_with_backend(PhysicsBackend::Rapier).unwrap();
+        live.set_gravity(Vec3::new(0.0, -25.0, 0.0)).unwrap();
+        world.insert_resource(live);
+
+        if let Ok(other) = PhysicsWorld3d::try_with_backend(PhysicsBackend::Baryx) {
+            let other_cp = other.capture_checkpoint();
+            let err =
+                three_d::restore_physics_world_3d_with(&mut world, Some(&other_cp), |_, _| {
+                    Err(PhysicsError3d::CheckpointFailed)
+                })
+                .unwrap_err();
+            assert!(matches!(err, NetError::InvalidConfig(_)));
+
+            let intact = world.resource::<PhysicsWorld3d>();
+            assert_eq!(intact.backend(), PhysicsBackend::Rapier);
+            assert_eq!(intact.gravity(), Vec3::new(0.0, -25.0, 0.0));
+        }
+
+        let cp = world.resource::<PhysicsWorld3d>().capture_checkpoint();
+        let mut empty = World::new();
+        let err = three_d::restore_physics_world_3d_with(&mut empty, Some(&cp), |_, _| {
+            Err(PhysicsError3d::CheckpointFailed)
+        })
+        .unwrap_err();
+        assert!(matches!(err, NetError::InvalidConfig(_)));
+        assert!(empty.get_resource::<PhysicsWorld3d>().is_none());
     }
 }

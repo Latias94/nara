@@ -186,36 +186,50 @@ pub enum ModelTypedClipHandle {
     PoseDatabase(Handle<PoseDatabaseAsset>),
 }
 
+type PoseDatabaseHotClipsEntry = (
+    AssetProductRef,
+    Handle<PoseDatabaseAsset>,
+    Arc<[Handle<SkeletalClipAsset>]>,
+);
+
 /// Cooked typed skeletal clips (`PCLIP`), pose databases (`PDB0`), and typed property animations
 /// linked by a [`ModelScene3d`] root entity in their authored order.
 #[derive(Debug, Clone, PartialEq, Eq, Component)]
-pub struct ModelSkeletalClips3d(Arc<[(AssetProductRef, ModelTypedClipHandle)]>);
+pub struct ModelSkeletalClips3d {
+    entries: Arc<[(AssetProductRef, ModelTypedClipHandle)]>,
+    pose_database_hot_clips: Arc<[PoseDatabaseHotClipsEntry]>,
+}
 
 impl ModelSkeletalClips3d {
     /// Looks up a uniquely named cooked `PCLIP` skeletal clip matching Baozi's
     /// `skeletal_clip:name:<name>` product naming convention.
+    ///
+    /// Returns `None` if no clip matches or if two or more clips across any source IDs share the
+    /// same authored name (use [`Self::product`] for unambiguous lookup).
     #[must_use]
     pub fn named_skeletal(&self, name: &str) -> Option<Handle<SkeletalClipAsset>> {
         if name.is_empty() {
             return None;
         }
-        self.0.iter().find_map(|&(reference, handle)| match handle {
-            ModelTypedClipHandle::SkeletalClip(clip)
-                if AssetProductRef::named(
-                    reference.source_id(),
-                    &format!("skeletal_clip:name:{name}"),
-                ) == Some(reference) =>
+        let key = format!("skeletal_clip:name:{name}");
+        let mut matched = None;
+        for &(reference, handle) in self.entries.iter() {
+            if let ModelTypedClipHandle::SkeletalClip(clip) = handle
+                && AssetProductRef::named(reference.source_id(), &key) == Some(reference)
             {
-                Some(clip)
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(clip);
             }
-            _ => None,
-        })
+        }
+        matched
     }
 
     /// Looks up any resolved typed handle by its exact product reference.
     #[must_use]
     pub fn product(&self, reference: AssetProductRef) -> Option<ModelTypedClipHandle> {
-        self.0
+        self.entries
             .iter()
             .find_map(|&(entry, handle)| (entry == reference).then_some(handle))
     }
@@ -223,12 +237,12 @@ impl ModelSkeletalClips3d {
     /// All resolved typed entries in authored order.
     #[must_use]
     pub fn entries(&self) -> &[(AssetProductRef, ModelTypedClipHandle)] {
-        &self.0
+        &self.entries
     }
 
     /// Iterates over all cooked `PCLIP` [`SkeletalClipAsset`] handles in authored order.
     pub fn skeletal_clips(&self) -> impl Iterator<Item = Handle<SkeletalClipAsset>> + '_ {
-        self.0.iter().filter_map(|&(_, handle)| match handle {
+        self.entries.iter().filter_map(|&(_, handle)| match handle {
             ModelTypedClipHandle::SkeletalClip(clip) => Some(clip),
             _ => None,
         })
@@ -236,15 +250,39 @@ impl ModelSkeletalClips3d {
 
     /// Iterates over all cooked `PDB0` [`PoseDatabaseAsset`] handles in authored order.
     pub fn pose_databases(&self) -> impl Iterator<Item = Handle<PoseDatabaseAsset>> + '_ {
-        self.0.iter().filter_map(|&(_, handle)| match handle {
+        self.entries.iter().filter_map(|&(_, handle)| match handle {
             ModelTypedClipHandle::PoseDatabase(db) => Some(db),
             _ => None,
         })
     }
 
+    /// Returns the ordered hot fallback `PCLIP` handles (`0..db.clip_count()`) resolved for
+    /// `database`.
+    #[must_use]
+    pub fn pose_database_hot_clips(
+        &self,
+        database: Handle<PoseDatabaseAsset>,
+    ) -> Option<&[Handle<SkeletalClipAsset>]> {
+        self.pose_database_hot_clips
+            .iter()
+            .find_map(|(_, handle, clips)| (*handle == database).then_some(clips.as_ref()))
+    }
+
+    /// Returns the ordered hot fallback `PCLIP` handles (`0..db.clip_count()`) resolved for the
+    /// pose database product `reference`.
+    #[must_use]
+    pub fn pose_database_hot_clips_by_product(
+        &self,
+        reference: AssetProductRef,
+    ) -> Option<&[Handle<SkeletalClipAsset>]> {
+        self.pose_database_hot_clips
+            .iter()
+            .find_map(|(entry, _, clips)| (*entry == reference).then_some(clips.as_ref()))
+    }
+
     /// Iterates over all typed [`PropertyAnimationClip`] handles in authored order.
     pub fn property_clips(&self) -> impl Iterator<Item = Handle<PropertyAnimationClip>> + '_ {
-        self.0.iter().filter_map(|&(_, handle)| match handle {
+        self.entries.iter().filter_map(|&(_, handle)| match handle {
             ModelTypedClipHandle::PropertyAnimation(clip) => Some(clip),
             _ => None,
         })
@@ -253,13 +291,13 @@ impl ModelSkeletalClips3d {
     /// Returns the number of typed clip entries linked to this model.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.entries.len()
     }
 
     /// Returns `true` if no typed clip entries are linked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
     }
 }
 
@@ -320,6 +358,17 @@ pub enum ModelSceneError {
     },
     #[error("3D product {0:?} is not resident")]
     MissingProduct(nara_asset::AssetHandleId),
+    #[error("character rig {product} does not match model: {source}")]
+    CharacterRig {
+        product: AssetProductRef,
+        #[source]
+        source: nara_asset::model::CharacterRigError,
+    },
+    #[error("pose database {product} failed validation: {message}")]
+    PoseDatabase {
+        product: AssetProductRef,
+        message: String,
+    },
     #[error(transparent)]
     Load(#[from] AssetLoadError),
     #[error(transparent)]
@@ -441,6 +490,7 @@ struct OwnedModelHierarchy {
     nodes: Vec<Entity>,
     roots: Vec<Entity>,
     owns_root_animation_binding: bool,
+    owned_pose_buffer: Option<(Entity, Arc<nara_animation::CompiledSkinLayout>)>,
     root_properties: RootRenderProperties,
     propagated: Vec<PropagatedEntity>,
 }
@@ -643,6 +693,54 @@ fn plan_update(
     })
 }
 
+fn sync_owned_pose_buffer(
+    world: &mut World,
+    animation_root: Option<Entity>,
+    nodes: &[Entity],
+    prev_owned: Option<(Entity, Arc<nara_animation::CompiledSkinLayout>)>,
+    next_layout: Option<Arc<nara_animation::CompiledSkinLayout>>,
+) -> Option<(Entity, Arc<nara_animation::CompiledSkinLayout>)> {
+    let still_owned = prev_owned.as_ref().is_some_and(|(entity, prev_layout)| {
+        world
+            .get::<nara_animation::SkinPoseBuffer3d>(*entity)
+            .is_some_and(|buf| Arc::ptr_eq(buf.layout_arc(), prev_layout))
+    });
+    match next_layout {
+        Some(layout) => {
+            let target = animation_root?;
+            if still_owned {
+                let (prev_entity, prev_layout) = prev_owned.expect("still_owned implies Some");
+                if prev_entity == target {
+                    // Topology is unchanged during patch; keep the live pose buffer intact.
+                    return Some((prev_entity, prev_layout));
+                }
+                world
+                    .entity_mut(prev_entity)
+                    .remove::<nara_animation::SkinPoseBuffer3d>();
+            }
+            if world
+                .get::<nara_animation::SkinPoseBuffer3d>(target)
+                .is_none()
+            {
+                let buffer = nara_animation::SkinPoseBuffer3d::from_layout(Arc::clone(&layout))
+                    .with_scene_entities(nodes);
+                world.entity_mut(target).insert(buffer);
+                Some((target, layout))
+            } else {
+                None
+            }
+        }
+        None => {
+            if still_owned && let Some((prev_entity, _)) = prev_owned {
+                world
+                    .entity_mut(prev_entity)
+                    .remove::<nara_animation::SkinPoseBuffer3d>();
+            }
+            None
+        }
+    }
+}
+
 fn publish(
     world: &mut World,
     root: Entity,
@@ -654,11 +752,21 @@ fn publish(
     let request = attempt.request.clone();
     let assets = Arc::clone(&attempt.assets);
     if plan.patch {
-        model.patch(world, root);
+        let next_pose_layout = model.patch(world, root);
+        let animation_root = world
+            .get::<ModelInstance3d>(root)
+            .map(ModelInstance3d::animation_root);
+        let (nodes, prev_owned) = {
+            let live = world.get::<OwnedModelHierarchy>(root).unwrap();
+            (live.nodes.clone(), live.owned_pose_buffer.clone())
+        };
+        let next_owned =
+            sync_owned_pose_buffer(world, animation_root, &nodes, prev_owned, next_pose_layout);
         let mut live = world.get_mut::<OwnedModelHierarchy>(root).unwrap();
         live.source = source;
         live.request = request;
         live.assets = assets;
+        live.owned_pose_buffer = next_owned;
         world
             .entity_mut(root)
             .insert((attempt, plan.diff))
@@ -676,6 +784,7 @@ fn publish(
         animations,
         character_rig,
         skeletal_clips,
+        scene_pose_layout,
         root_properties,
         propagated,
     } = model.spawn(world, root);
@@ -685,6 +794,18 @@ fn publish(
         ));
     }
     let animation_root = instance.animation_root();
+    let owned_pose_buffer = if let Some(layout) = scene_pose_layout
+        && world
+            .get::<nara_animation::SkinPoseBuffer3d>(animation_root)
+            .is_none()
+    {
+        let buffer = nara_animation::SkinPoseBuffer3d::from_layout(Arc::clone(&layout))
+            .with_scene_entities(instance.nodes());
+        world.entity_mut(animation_root).insert(buffer);
+        Some((animation_root, layout))
+    } else {
+        None
+    };
     let ownership = OwnedModelHierarchy {
         source,
         request,
@@ -692,6 +813,7 @@ fn publish(
         nodes: instance.nodes().to_vec(),
         roots: instance.roots().to_vec(),
         owns_root_animation_binding: animation_root == root,
+        owned_pose_buffer,
         root_properties,
         propagated,
     };
@@ -862,8 +984,11 @@ fn sync_render_properties(world: &mut World, changes: &mut PropertyChanges) {
 }
 
 fn retire(world: &mut World, root: Entity) {
-    let mut entity = world.entity_mut(root);
-    if let Some(ownership) = entity.take::<OwnedModelHierarchy>() {
+    let ownership = {
+        let mut entity = world.entity_mut(root);
+        let Some(ownership) = entity.take::<OwnedModelHierarchy>() else {
+            return;
+        };
         entity.remove::<(
             ModelInstance3d,
             ModelAnimations,
@@ -874,8 +999,18 @@ fn retire(world: &mut World, root: Entity) {
         if ownership.owns_root_animation_binding {
             entity.remove::<AnimationTargetEntities>();
         }
-        for child in ownership.roots {
-            world.despawn(child);
-        }
+        ownership
+    };
+    if let Some((pose_entity, layout)) = ownership.owned_pose_buffer
+        && world
+            .get::<nara_animation::SkinPoseBuffer3d>(pose_entity)
+            .is_some_and(|buf| Arc::ptr_eq(buf.layout_arc(), &layout))
+    {
+        world
+            .entity_mut(pose_entity)
+            .remove::<nara_animation::SkinPoseBuffer3d>();
+    }
+    for child in ownership.roots {
+        world.despawn(child);
     }
 }

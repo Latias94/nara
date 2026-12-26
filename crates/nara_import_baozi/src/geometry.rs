@@ -240,6 +240,8 @@ pub(super) struct EncodedGeometry {
     pub(super) mesh_bounds: HashMap<AssetProductRef, nara_core::Aabb3d>,
     pub(super) lods: Vec<Vec<ModelPrimitiveLod>>,
     pub(super) nodes: Vec<ModelNode>,
+    /// Maps each source `baozi::scene::NodeId::index()` to its DFS preorder index in `nodes`.
+    pub(super) node_to_model: Vec<u32>,
     pub(super) instance_nodes: Vec<usize>,
 }
 
@@ -267,17 +269,37 @@ pub(super) fn encode(
         } else {
             (Vec::new(), HashMap::new(), HashMap::new())
         };
-    let mut nodes = Vec::with_capacity(scene.nodes.len());
-    for (index, node) in scene.nodes_iter() {
+    // Emit ModelNodes in exact `scene.nodes_preorder()` DFS order (matching `prepose-baozi` PCLIP
+    // and `afterpose-baozi` NCHR v1 bone order 1-to-1, preserving non-ascending sibling order).
+    // Any unreachable nodes are appended deterministically so no scene row is dropped.
+    let mut ordered_nodes = scene.nodes_preorder();
+    let mut node_to_model = vec![u32::MAX; scene.nodes.len()];
+    for (model_idx, &orig_id) in ordered_nodes.iter().enumerate() {
+        node_to_model[orig_id.index()] = node_index(model_idx)?;
+    }
+    if ordered_nodes.len() < scene.nodes.len() {
+        for (orig_id, _) in scene.nodes_iter() {
+            if node_to_model[orig_id.index()] == u32::MAX {
+                let model_idx = ordered_nodes.len();
+                node_to_model[orig_id.index()] = node_index(model_idx)?;
+                ordered_nodes.push(orig_id);
+            }
+        }
+    }
+
+    let mut nodes = Vec::with_capacity(ordered_nodes.len());
+    for &orig_id in &ordered_nodes {
+        let node = &scene[orig_id];
         let identity = node_identities
-            .get(index.index())
+            .get(orig_id.index())
             .copied()
             .unwrap_or_default();
         let id = match identity {
             NodeIdentity::Named(id) => id,
-            _ => ordinal_node_id(scene, ctx, format, index)?,
+            _ => ordinal_node_id(scene, ctx, format, orig_id)?,
         };
-        if let (Some(ordinal), Some(name)) = (node_source_index(scene, index), node.name.as_ref()) {
+        if let (Some(ordinal), Some(name)) = (node_source_index(scene, orig_id), node.name.as_ref())
+        {
             match identity {
                 NodeIdentity::Duplicate(count) => {
                     warnings.push(ModelImportWarning::DuplicateNodeName {
@@ -301,7 +323,7 @@ pub(super) fn encode(
         nodes.push(ModelNode {
             id,
             name: node.name.clone().unwrap_or_default(),
-            parent: node.parent.map(|parent| parent.0),
+            parent: node.parent.map(|parent| node_to_model[parent.index()]),
             local_transform: affine(node.transform.to_matrix())?,
             primitives: Vec::new(),
             skin: None,
@@ -337,7 +359,14 @@ pub(super) fn encode(
                         },
                         Ok,
                     )?;
-                entry.insert(skin::encode(scene, source, reference, &nodes, &mut staged)?)
+                entry.insert(skin::encode(
+                    scene,
+                    source,
+                    reference,
+                    &nodes,
+                    &node_to_model,
+                    &mut staged,
+                )?)
             }
         };
         // Validating against the shortest palette checks every numeric joint slot for all
@@ -365,7 +394,8 @@ pub(super) fn encode(
                 "GPU mesh instancing",
             )));
         }
-        let index = instance.node.index();
+        let model_node = node_to_model[instance.node.index()];
+        let index = model_node as usize;
         let skin = instance.skin.map(|id| &skins[&id]);
         let mesh = &scene[instance.mesh];
         let source_index = mesh_source_index(scene, instance.mesh);
@@ -521,7 +551,7 @@ pub(super) fn encode(
             nodes.push(ModelNode {
                 id: super::node_id(ctx, &key)?,
                 name: mesh.name.clone().unwrap_or_default(),
-                parent: Some(instance.node.0),
+                parent: Some(model_node),
                 local_transform: Affine3A::IDENTITY,
                 primitives: primitives.clone(),
                 skin,
@@ -536,6 +566,7 @@ pub(super) fn encode(
         mesh_bounds,
         lods,
         nodes,
+        node_to_model,
         instance_nodes,
     })
 }

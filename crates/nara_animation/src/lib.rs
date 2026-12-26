@@ -42,6 +42,8 @@ pub use pose3d::{
     MotionWarp3d, NodeConstraint3d, NodeConstraintKind3d, PoseEntity3d, SpringBone3d,
     SpringCollider3d, TwoBoneIk3d,
 };
+#[cfg(feature = "skeletal-3d")]
+pub use prepose::SampleTier as SkeletalSampleTier;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
 pub use retarget::{
     ANIMATION_RETARGET_PLUGIN_ID, AnimationRetarget3d, AnimationRetargetBindFailed,
@@ -66,7 +68,9 @@ pub use skeletal_clip::{
     register_skeletal_asset_loaders,
 };
 #[cfg(feature = "skeletal-3d")]
-pub use skin3d::{CompiledSkinLayout, MeshSkin3d, MeshSkinError, SkinPoseBuffer3d};
+pub use skin3d::{
+    CompiledSceneSkeleton, CompiledSkinLayout, MeshSkin3d, MeshSkinError, SkinPoseBuffer3d,
+};
 
 /// The authored skeleton and procedural pose component schemas.
 #[cfg(feature = "skeletal-3d")]
@@ -141,11 +145,12 @@ pub mod prelude {
     };
     #[cfg(feature = "skeletal-3d")]
     pub use crate::{
-        AnimationRetargetMap, BoneRetargetRule, BoneSocket, BoneSocketTarget, CompiledSkinLayout,
-        FabrikIk3d, HitImpulse3d, HitReaction3d, HumanoidBone, IkPole3d, LookAtIk3d, MeshSkin3d,
-        MeshSkinError, ModelInstance3d, MotionWarp3d, NodeConstraint3d, NodeConstraintKind3d,
-        PoseDatabaseAsset, PoseEntity3d, RetargetRootMotion, RetargetTwist, SkeletalClipAsset,
-        SkeletalLodFastLane, SkinPoseBuffer3d, SpringBone3d, SpringCollider3d, TwoBoneIk3d,
+        AnimationRetargetMap, BoneRetargetRule, BoneSocket, BoneSocketTarget,
+        CompiledSceneSkeleton, CompiledSkinLayout, FabrikIk3d, HitImpulse3d, HitReaction3d,
+        HumanoidBone, IkPole3d, LookAtIk3d, MeshSkin3d, MeshSkinError, ModelInstance3d,
+        MotionWarp3d, NodeConstraint3d, NodeConstraintKind3d, PoseDatabaseAsset, PoseEntity3d,
+        RetargetRootMotion, RetargetTwist, SkeletalClipAsset, SkeletalLodFastLane,
+        SkeletalSampleTier, SkinPoseBuffer3d, SpringBone3d, SpringCollider3d, TwoBoneIk3d,
     };
     #[cfg(any(feature = "authoring", feature = "cooked"))]
     pub use crate::{

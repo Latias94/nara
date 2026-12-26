@@ -575,7 +575,13 @@ fn build_vrm_fixture() -> VrmFixture {
     let db_frames = vec![rest_frame.clone(); 5];
     let hot_bytes = build_pclip_bytes(&db_frames, 30, false, Some(0b10001));
     let hot_clip = SkeletalClipAsset::from_bytes(hot_bytes.clone()).unwrap();
-    let db_bytes = build_pdb0_bytes(&hot_clip, &db_frames);
+    let raw_db_bytes = build_pdb0_bytes(&hot_clip, &db_frames);
+    let db_bytes = PoseDatabaseAsset::from_bytes(raw_db_bytes)
+        .unwrap()
+        .with_hot_clips(vec![hot_ref])
+        .unwrap()
+        .encode_cooked()
+        .unwrap();
 
     let products = [
         (
@@ -857,7 +863,7 @@ fn vrm_character_npak_instantiates_character_rig_skeletal_clips_mtoon_and_unifie
             original_nodes
         );
 
-        let updated_db = PoseDatabaseAsset::from_bytes(fixture.db_bytes.clone()).unwrap();
+        let updated_db = PoseDatabaseAsset::from_cooked(&fixture.db_bytes).unwrap();
         app.world_mut()
             .unwrap()
             .resource_mut::<Assets<PoseDatabaseAsset>>()
@@ -1034,4 +1040,687 @@ fn immediate_instantiate_and_missing_wave104_products_never_hit_missing_kind_loa
     }
 
     assert!(app.world().get::<ModelCharacterRig3d>(sync_root).is_some());
+}
+
+#[test]
+fn animation_root_auto_installs_shared_skin_pose_buffer_and_preserves_caller_owned() {
+    use nara_animation::prelude::{
+        AnimationGraph, AnimationGraphPlayer, AnimationNode, AnimationPlugin, ClipNode,
+        CompiledSkinLayout,
+    };
+
+    let fixture = build_vrm_fixture();
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        ModelScene3dPlugin,
+        AnimationPlugin,
+    ))
+    .unwrap();
+    app.register_asset_loader(ImageAssetLoader).unwrap();
+    app.set_asset_source(fixture.source).unwrap();
+
+    let (root, model_handle) = {
+        let world = app.world_mut().unwrap();
+        let model_handle = world
+            .resource_mut::<AssetServer>()
+            .load_product::<ModelAsset>(fixture.model_ref)
+            .unwrap();
+        let root = world.spawn(ModelScene3d::new(model_handle)).id();
+        (root, model_handle)
+    };
+
+    update_until(&mut app, |world| {
+        assert!(world.get::<ModelSceneFailure>(root).is_none());
+        world.get::<ModelInstance3d>(root).is_some()
+    });
+
+    // Attach AnimationGraphPlayer directly to instance.animation_root() WITHOUT manually creating
+    // SkinPoseBuffer3d: ModelScene3d must have installed and bound it automatically.
+    let (animation_root, nodes) = {
+        let world = app.world_mut().unwrap();
+        let instance = world.get::<ModelInstance3d>(root).unwrap();
+        let animation_root = instance.animation_root();
+        let nodes = instance.nodes().to_vec();
+        let installed = world
+            .get::<SkinPoseBuffer3d>(animation_root)
+            .expect("ModelScene3d must install shared SkinPoseBuffer3d on animation_root");
+        assert_eq!(installed.layout().bone_count(), 3);
+        assert_eq!(installed.scene_entities().unwrap().len(), 3);
+
+        let walk_handle = world
+            .get::<ModelSkeletalClips3d>(root)
+            .unwrap()
+            .named_skeletal("Walk")
+            .unwrap();
+        let graph =
+            AnimationGraph::new_skeletal(AnimationNode::Clip(ClipNode::skeletal(walk_handle)), [])
+                .unwrap();
+        let graph_handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_anonymous::<AnimationGraph>()
+            .unwrap();
+        world
+            .resource_mut::<Assets<AnimationGraph>>()
+            .insert(graph_handle, graph);
+        world
+            .entity_mut(animation_root)
+            .insert(AnimationGraphPlayer::new(graph_handle));
+        (animation_root, nodes)
+    };
+
+    // Advance >= 100ms across two updates so 60 Hz FixedUpdate reaches the 0.1s Once clip end.
+    for _ in 0..2 {
+        app.update_with_delta(Duration::from_millis(60)).unwrap();
+    }
+    {
+        let world = app.world();
+        // Non-joint ancestor Avatar (node 0) moved from (0, 1, 0) to (0, 2, 0).
+        let avatar_tf = world.get::<Transform>(nodes[0]).unwrap();
+        assert!(
+            (avatar_tf.translation - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-3,
+            "non-joint ancestor Avatar should animate via shared SkinPoseBuffer3d, got {:?}",
+            avatar_tf.translation
+        );
+        // Palette joint Hips (node 1) rotated +90 deg around Y.
+        let hips_tf = world.get::<Transform>(nodes[1]).unwrap();
+        assert!(
+            hips_tf.rotation.dot(Quat::from_rotation_y(FRAC_PI_2)).abs() > 0.999,
+            "palette joint Hips should animate via shared SkinPoseBuffer3d, got {:?}",
+            hips_tf.rotation
+        );
+        // Palette joint Spine (node 2) translated to (0, 0.75, 0.25).
+        let spine_tf = world.get::<Transform>(nodes[2]).unwrap();
+        assert!(
+            (spine_tf.translation - Vec3::new(0.0, 0.75, 0.25)).length() < 1e-3,
+            "palette joint Spine should animate via shared SkinPoseBuffer3d, got {:?}",
+            spine_tf.translation
+        );
+    }
+
+    // Retiring ModelScene3d cleanly removes the model-owned SkinPoseBuffer3d.
+    app.world_mut()
+        .unwrap()
+        .entity_mut(root)
+        .remove::<ModelScene3d>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        app.world()
+            .get::<SkinPoseBuffer3d>(animation_root)
+            .is_none(),
+        "retire must remove model-owned SkinPoseBuffer3d"
+    );
+
+    // Caller-owned SkinPoseBuffer3d inserted before ModelScene3d is preserved across publish/patch/retire.
+    let (caller_root, caller_layout) = {
+        let world = app.world_mut().unwrap();
+        let custom_skel = SkeletonAsset::new(vec![SkeletonJoint {
+            name: "Custom".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            inverse_bind: Affine3A::IDENTITY,
+        }])
+        .unwrap();
+        let custom_layout = Arc::new(CompiledSkinLayout::try_from_skeleton(&custom_skel).unwrap());
+        let custom_buffer = SkinPoseBuffer3d::from_layout(Arc::clone(&custom_layout));
+        let caller_root = world
+            .spawn((custom_buffer, ModelScene3d::new(model_handle)))
+            .id();
+        (caller_root, custom_layout)
+    };
+    update_until(&mut app, |world| {
+        world.get::<ModelInstance3d>(caller_root).is_some()
+    });
+    assert!(Arc::ptr_eq(
+        app.world()
+            .get::<SkinPoseBuffer3d>(caller_root)
+            .unwrap()
+            .layout_arc(),
+        &caller_layout
+    ));
+    app.world_mut()
+        .unwrap()
+        .entity_mut(caller_root)
+        .remove::<ModelScene3d>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        Arc::ptr_eq(
+            app.world()
+                .get::<SkinPoseBuffer3d>(caller_root)
+                .unwrap()
+                .layout_arc(),
+            &caller_layout
+        ),
+        "retire must preserve caller-owned SkinPoseBuffer3d"
+    );
+}
+
+#[test]
+fn multi_skin_model_shares_one_compiled_scene_skeleton_across_skins_and_animation_root() {
+    let source_id: AssetId = SOURCE_ID.parse().unwrap();
+    let model_ref = AssetProductRef::primary(source_id);
+    let mesh_a = AssetProductRef::named(source_id, "mesh:a").unwrap();
+    let mesh_b = AssetProductRef::named(source_id, "mesh:b").unwrap();
+    let skel_ref = AssetProductRef::named(source_id, "skeleton:shared").unwrap();
+
+    let avatar_id: EntityUuid = AVATAR_NODE.parse().unwrap();
+    let hips_id: EntityUuid = HIPS_NODE.parse().unwrap();
+    let spine_id: EntityUuid = SPINE_NODE.parse().unwrap();
+
+    let model = ModelAsset::new(vec![
+        ModelNode {
+            id: avatar_id,
+            name: "Avatar".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            primitives: Vec::new(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+        ModelNode {
+            id: hips_id,
+            name: "Hips".into(),
+            parent: Some(0),
+            local_transform: Affine3A::IDENTITY,
+            primitives: vec![ModelPrimitive {
+                mesh: mesh_a,
+                material: None,
+            }],
+            skin: Some(ModelSkin {
+                skeleton: skel_ref,
+                joints: vec![1, 2],
+            }),
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+        ModelNode {
+            id: spine_id,
+            name: "Spine".into(),
+            parent: Some(1),
+            local_transform: Affine3A::IDENTITY,
+            primitives: vec![ModelPrimitive {
+                mesh: mesh_b,
+                material: None,
+            }],
+            skin: Some(ModelSkin {
+                skeleton: skel_ref,
+                joints: vec![1, 2],
+            }),
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+    ])
+    .unwrap();
+
+    let mesh = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        vec![0, 1, 2],
+        MeshAttributes {
+            skin: Some(vec![
+                VertexSkin {
+                    joints: [0, 1, 0, 0],
+                    weights: [0.5, 0.5, 0.0, 0.0],
+                };
+                3
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let skeleton = SkeletonAsset::new(vec![
+        SkeletonJoint {
+            name: "Hips".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            inverse_bind: Affine3A::IDENTITY,
+        },
+        SkeletonJoint {
+            name: "Spine".into(),
+            parent: Some(0),
+            local_transform: Affine3A::IDENTITY,
+            inverse_bind: Affine3A::IDENTITY,
+        },
+    ])
+    .unwrap();
+    let archive = NpakArchive::from_bytes(
+        encode_npak(&[
+            NpakInput::for_product(
+                model_ref,
+                NpakEntryKind::Model,
+                &model.encode_cooked().unwrap(),
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                mesh_a,
+                NpakEntryKind::Mesh,
+                &mesh.encode_cooked().unwrap(),
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                mesh_b,
+                NpakEntryKind::Mesh,
+                &mesh.encode_cooked().unwrap(),
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                skel_ref,
+                NpakEntryKind::Skeleton,
+                &skeleton.encode_cooked().unwrap(),
+                NpakCompression::None,
+            ),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut app = model_scene_only_app(RuntimeAssetSource::from_npak_archive(Arc::new(archive)));
+    let world = app.world_mut().unwrap();
+    let model_handle = nara_asset::load_asset_product_sync::<ModelAsset>(world, model_ref).unwrap();
+    let root = world.spawn_empty().id();
+    ModelScene3d::new(model_handle)
+        .instantiate(world, root)
+        .unwrap();
+
+    let instance = world.get::<ModelInstance3d>(root).unwrap();
+    let skins: Vec<_> = instance
+        .skin_entities()
+        .filter_map(|e| world.get::<MeshSkin3d>(e))
+        .collect();
+    assert_eq!(skins.len(), 2);
+    let scene_a = skins[0].compiled_layout().unwrap().scene_skeleton();
+    let scene_b = skins[1].compiled_layout().unwrap().scene_skeleton();
+    let root_buf_scene = world
+        .get::<SkinPoseBuffer3d>(instance.animation_root())
+        .unwrap()
+        .layout()
+        .scene_skeleton();
+    assert!(Arc::ptr_eq(scene_a, scene_b));
+    assert!(Arc::ptr_eq(scene_a, root_buf_scene));
+}
+
+#[test]
+fn pdb0_only_model_loads_hot_clips_samples_without_pbck_tracks_reload_and_rejects_mismatch() {
+    let source_id: AssetId = SOURCE_ID.parse().unwrap();
+    let model_ref = AssetProductRef::primary(source_id);
+    let db_ref = AssetProductRef::named(source_id, "pose_database:only").unwrap();
+    let hot_ref = AssetProductRef::named(source_id, "pose_database:hot:0").unwrap();
+    let wrong_clip_ref = AssetProductRef::named(source_id, "skeletal_clip:wrong").unwrap();
+    let bad_db_ref = AssetProductRef::named(source_id, "pose_database:bad_pair").unwrap();
+
+    let avatar_id: EntityUuid = AVATAR_NODE.parse().unwrap();
+    let hips_id: EntityUuid = HIPS_NODE.parse().unwrap();
+    let nodes = vec![
+        ModelNode {
+            id: avatar_id,
+            name: "Avatar".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            primitives: Vec::new(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+        ModelNode {
+            id: hips_id,
+            name: "Hips".into(),
+            parent: Some(0),
+            local_transform: Affine3A::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            primitives: Vec::new(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        },
+    ];
+    // Model lists ONLY the PoseDatabase (does NOT list hot_ref in typed_clips!).
+    let pdb_only_model = ModelAsset::new(nodes.clone())
+        .unwrap()
+        .with_typed_clips(vec![ModelTypedClip {
+            product: db_ref,
+            kind: ModelClipKind::PoseDatabase,
+        }])
+        .unwrap();
+
+    let f0 = vec![
+        (Vec3::ZERO, Quat::IDENTITY),
+        (Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY),
+    ];
+    let f1 = vec![
+        (Vec3::ZERO, Quat::IDENTITY),
+        (Vec3::new(0.0, 3.0, 0.0), Quat::IDENTITY),
+    ];
+    let db_frames = vec![f0.clone(), f0.clone(), f0.clone(), f0.clone(), f1];
+    let hot_bytes = build_pclip_bytes(&db_frames, 30, false, Some(0b10001));
+    let hot_clip = SkeletalClipAsset::from_bytes(hot_bytes.clone()).unwrap();
+    let raw_db = build_pdb0_bytes(&hot_clip, &db_frames);
+    let cooked_db = PoseDatabaseAsset::from_bytes(raw_db.clone())
+        .unwrap()
+        .with_hot_clips(vec![hot_ref])
+        .unwrap()
+        .encode_cooked()
+        .unwrap();
+    let bad_cooked_db = PoseDatabaseAsset::from_bytes(raw_db)
+        .unwrap()
+        .with_hot_clips(vec![wrong_clip_ref])
+        .unwrap()
+        .encode_cooked()
+        .unwrap();
+    let wrong_bytes = build_pclip_bytes(&[f0], 10, false, None);
+
+    let archive = NpakArchive::from_bytes(
+        encode_npak(&[
+            NpakInput::for_product(
+                model_ref,
+                NpakEntryKind::Model,
+                &pdb_only_model.encode_cooked().unwrap(),
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                db_ref,
+                NpakEntryKind::PoseDatabase,
+                &cooked_db,
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                hot_ref,
+                NpakEntryKind::SkeletalClip,
+                &hot_bytes,
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                bad_db_ref,
+                NpakEntryKind::PoseDatabase,
+                &bad_cooked_db,
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                wrong_clip_ref,
+                NpakEntryKind::SkeletalClip,
+                &wrong_bytes,
+                NpakCompression::None,
+            ),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut app = model_scene_only_app(RuntimeAssetSource::from_npak_archive(Arc::new(archive)));
+    let root = {
+        let world = app.world_mut().unwrap();
+        let model_handle = world
+            .resource_mut::<AssetServer>()
+            .load_product::<ModelAsset>(model_ref)
+            .unwrap();
+        world.spawn(ModelScene3d::new(model_handle)).id()
+    };
+
+    update_until(&mut app, |world| {
+        assert!(
+            world.get::<ModelSceneFailure>(root).is_none(),
+            "unexpected failure: {:?}",
+            world.get::<ModelSceneFailure>(root)
+        );
+        world.get::<ModelInstance3d>(root).is_some()
+    });
+
+    // Sample the PDB0 with ZERO PBCK chunks mounted using the auto-loaded hot fallback handle
+    // and the auto-installed SkinPoseBuffer3d on animation_root!
+    let (hot_handle, original_nodes) = {
+        let world = app.world_mut().unwrap();
+        let clips = world.get::<ModelSkeletalClips3d>(root).unwrap().clone();
+        assert_eq!(clips.len(), 1);
+        let db_handle = clips.pose_databases().next().unwrap();
+        let hot_handles = clips.pose_database_hot_clips(db_handle).unwrap();
+        assert_eq!(hot_handles.len(), 1);
+        assert_eq!(
+            clips.pose_database_hot_clips_by_product(db_ref),
+            Some(hot_handles)
+        );
+        let hot_handle = hot_handles[0];
+        let db = world
+            .resource::<Assets<PoseDatabaseAsset>>()
+            .get(db_handle)
+            .unwrap()
+            .clone();
+        let hot = world
+            .resource::<Assets<SkeletalClipAsset>>()
+            .get(hot_handle)
+            .unwrap()
+            .clone();
+        let instance = world.get::<ModelInstance3d>(root).unwrap();
+        let anim_root = instance.animation_root();
+        let original_nodes = instance.nodes().to_vec();
+        let mut buffer = world.get::<SkinPoseBuffer3d>(anim_root).unwrap().clone();
+        let layout = Arc::clone(buffer.layout_arc());
+        let binding = layout.resolve_clip_binding(hot.joint_count()).unwrap();
+        let tier = buffer
+            .sample_pose_database(&db, 0, &hot, 4.0 / 30.0, binding, &())
+            .unwrap();
+        assert_eq!(tier, nara_animation::SkeletalSampleTier::HotFallback);
+        buffer.sync_scene_entities_only(world);
+        assert!(
+            (world
+                .get::<Transform>(original_nodes[1])
+                .unwrap()
+                .translation
+                - Vec3::new(0.0, 3.0, 0.0))
+            .length()
+                < 1e-3
+        );
+        (hot_handle, original_nodes)
+    };
+
+    // Hot-clip reload is tracked in ModelReimportDiff without despawning live nodes.
+    let updated_hot = SkeletalClipAsset::from_bytes(hot_bytes).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<SkeletalClipAsset>>()
+        .insert(hot_handle, updated_hot);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    {
+        let world = app.world();
+        assert!(
+            world
+                .get::<ModelReimportDiff>(root)
+                .unwrap()
+                .animation_clip_changes
+                .contains(&ProductChange::Resident(hot_handle.id()))
+        );
+        assert_eq!(
+            world.get::<ModelInstance3d>(root).unwrap().nodes(),
+            original_nodes
+        );
+    }
+
+    // Mismatched hot clip pairing is rejected before publish with ModelSceneError::PoseDatabase.
+    let bad_root = {
+        let world = app.world_mut().unwrap();
+        let bad_model = ModelAsset::new(nodes)
+            .unwrap()
+            .with_typed_clips(vec![ModelTypedClip {
+                product: bad_db_ref,
+                kind: ModelClipKind::PoseDatabase,
+            }])
+            .unwrap();
+        let handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_anonymous::<ModelAsset>()
+            .unwrap();
+        world
+            .resource_mut::<Assets<ModelAsset>>()
+            .insert(handle, bad_model);
+        world.spawn(ModelScene3d::new(handle)).id()
+    };
+    update_until(&mut app, |world| {
+        world.get::<ModelSceneFailure>(bad_root).is_some()
+    });
+    assert!(
+        matches!(
+            app.world().get::<ModelSceneFailure>(bad_root),
+            Some(ModelSceneFailure(ModelSceneError::PoseDatabase { .. }))
+        ),
+        "expected PoseDatabase pairing mismatch error, got {:?}",
+        app.world().get::<ModelSceneFailure>(bad_root)
+    );
+    assert!(app.world().get::<ModelInstance3d>(bad_root).is_none());
+}
+
+#[test]
+fn mismatched_character_rig_is_rejected_before_publish_and_named_skeletal_rejects_duplicates() {
+    let fixture = build_vrm_fixture();
+    let source_a: AssetId = SOURCE_ID.parse().unwrap();
+    let source_b: AssetId = "0193f601-2200-7000-8000-000000000002".parse().unwrap();
+    let walk_a = AssetProductRef::named(source_a, "skeletal_clip:name:Walk").unwrap();
+    let walk_b = AssetProductRef::named(source_b, "skeletal_clip:name:Walk").unwrap();
+    let idle_a = AssetProductRef::named(source_a, "skeletal_clip:name:Idle").unwrap();
+
+    // 1. Mismatched NCHR paired with a different ModelAsset fails ModelScene3d before publish.
+    let mut app = model_scene_only_app(fixture.source);
+    let bad_rig_root = {
+        let world = app.world_mut().unwrap();
+        let mismatched_model = ModelAsset::new(vec![ModelNode {
+            id: "0193f601-2200-7000-8000-000000000099".parse().unwrap(),
+            name: "Unrelated".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            primitives: Vec::new(),
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        }])
+        .unwrap()
+        .with_character_rig(fixture.rig_ref)
+        .unwrap();
+        let handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_anonymous::<ModelAsset>()
+            .unwrap();
+        world
+            .resource_mut::<Assets<ModelAsset>>()
+            .insert(handle, mismatched_model);
+        world.spawn(ModelScene3d::new(handle)).id()
+    };
+    update_until(&mut app, |world| {
+        world.get::<ModelSceneFailure>(bad_rig_root).is_some()
+    });
+    assert!(
+        matches!(
+            app.world().get::<ModelSceneFailure>(bad_rig_root),
+            Some(ModelSceneFailure(ModelSceneError::CharacterRig { product, .. }))
+                if *product == fixture.rig_ref
+        ),
+        "expected CharacterRig mismatch error, got {:?}",
+        app.world().get::<ModelSceneFailure>(bad_rig_root)
+    );
+    assert!(app.world().get::<ModelInstance3d>(bad_rig_root).is_none());
+
+    // 2. Duplicate named skeletal clips across distinct source IDs return None regardless of order.
+    let model_ref_ab = AssetProductRef::primary(source_a);
+    let model_ref_ba = AssetProductRef::primary(source_b);
+    let node_row = ModelNode {
+        id: AVATAR_NODE.parse().unwrap(),
+        name: "Avatar".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        primitives: Vec::new(),
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    };
+    let model_ab = ModelAsset::new(vec![node_row.clone()])
+        .unwrap()
+        .with_typed_clips(vec![
+            ModelTypedClip {
+                product: walk_a,
+                kind: ModelClipKind::SkeletalClip,
+            },
+            ModelTypedClip {
+                product: walk_b,
+                kind: ModelClipKind::SkeletalClip,
+            },
+            ModelTypedClip {
+                product: idle_a,
+                kind: ModelClipKind::SkeletalClip,
+            },
+        ])
+        .unwrap();
+    let model_ba = ModelAsset::new(vec![node_row])
+        .unwrap()
+        .with_typed_clips(vec![
+            ModelTypedClip {
+                product: walk_b,
+                kind: ModelClipKind::SkeletalClip,
+            },
+            ModelTypedClip {
+                product: walk_a,
+                kind: ModelClipKind::SkeletalClip,
+            },
+            ModelTypedClip {
+                product: idle_a,
+                kind: ModelClipKind::SkeletalClip,
+            },
+        ])
+        .unwrap();
+    let dup_archive = NpakArchive::from_bytes(
+        encode_npak(&[
+            NpakInput::for_product(
+                model_ref_ab,
+                NpakEntryKind::Model,
+                &model_ab.encode_cooked().unwrap(),
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                model_ref_ba,
+                NpakEntryKind::Model,
+                &model_ba.encode_cooked().unwrap(),
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                walk_a,
+                NpakEntryKind::SkeletalClip,
+                &fixture.walk_bytes,
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                walk_b,
+                NpakEntryKind::SkeletalClip,
+                &fixture.walk_bytes,
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                idle_a,
+                NpakEntryKind::SkeletalClip,
+                &fixture.walk_bytes,
+                NpakCompression::None,
+            ),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let mut dup_app =
+        model_scene_only_app(RuntimeAssetSource::from_npak_archive(Arc::new(dup_archive)));
+    for model_ref in [model_ref_ab, model_ref_ba] {
+        let world = dup_app.world_mut().unwrap();
+        let handle = nara_asset::load_asset_product_sync::<ModelAsset>(world, model_ref).unwrap();
+        let root = world.spawn_empty().id();
+        ModelScene3d::new(handle).instantiate(world, root).unwrap();
+        let clips = world.get::<ModelSkeletalClips3d>(root).unwrap();
+        assert_eq!(
+            clips.named_skeletal("Walk"),
+            None,
+            "duplicate cross-source skeletal clip name must return None"
+        );
+        assert!(clips.named_skeletal("Idle").is_some());
+        let a_handle = clips.product(walk_a).unwrap();
+        let b_handle = clips.product(walk_b).unwrap();
+        assert_ne!(a_handle, b_handle);
+    }
 }

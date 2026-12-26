@@ -278,6 +278,7 @@ pub(super) fn encode(
     scene: &Scene,
     ctx: &ImportContext<'_>,
     nodes: &[ModelNode],
+    node_to_model: &[u32],
     instance_nodes: &[usize],
     bounds: &crate::bounds::ModelBounds,
     lenient: bool,
@@ -321,7 +322,7 @@ pub(super) fn encode(
     let mut animations = Vec::with_capacity(scene.animations.len());
     let mut typed_clips = Vec::new();
     for (id, clip) in scene.animations_iter() {
-        let animation = encode_clip(clip, nodes, instance_nodes)?;
+        let animation = encode_clip(clip, nodes, node_to_model, instance_nodes)?;
         let source_index = animation_source_index(scene, id);
         let name = if source_index.is_some() {
             unique_animation_name(scene, id)
@@ -874,6 +875,7 @@ fn push_cook_diagnostics(
 fn encode_clip(
     clip: &AnimationClip,
     nodes: &[ModelNode],
+    node_to_model: &[u32],
     instance_nodes: &[usize],
 ) -> Result<PropertyAnimationClip, ImportError> {
     let duration = time(clip.duration)?.max(Duration::from_nanos(1));
@@ -914,7 +916,14 @@ fn encode_clip(
             }
         }
         let timing = ChannelTiming::new(channel, clip.duration)?;
-        append_tracks(channel, &timing, nodes, instance_nodes, &mut tracks)?;
+        append_tracks(
+            channel,
+            &timing,
+            nodes,
+            node_to_model,
+            instance_nodes,
+            &mut tracks,
+        )?;
     }
     let mut markers = Vec::with_capacity(clip.markers.len());
     for marker in &clip.markers {
@@ -935,6 +944,7 @@ fn append_tracks(
     channel: &AnimationChannel,
     timing: &ChannelTiming,
     nodes: &[ModelNode],
+    node_to_model: &[u32],
     instance_nodes: &[usize],
     tracks: &mut Vec<PropertyTrack>,
 ) -> Result<(), ImportError> {
@@ -951,7 +961,7 @@ fn append_tracks(
             };
             timing.check_samples(1, values.len())?;
             tracks.push(timing.track(
-                node_target(nodes, *node)?,
+                node_target(nodes, node_to_model, *node)?,
                 TrackField::Transform(field),
                 |sample, _| Ok(KeyframeValue::Vec3(Vec3::from_array(values[sample]))),
             )?);
@@ -959,7 +969,7 @@ fn append_tracks(
         (NodeRotation(node), AnimationValues::Quat(values)) => {
             timing.check_samples(1, values.len())?;
             tracks.push(timing.track(
-                node_target(nodes, *node)?,
+                node_target(nodes, node_to_model, *node)?,
                 TrackField::Transform("rotation"),
                 |sample, derivative| {
                     let value = values[sample];
@@ -1036,9 +1046,14 @@ fn append_tracks(
     Ok(())
 }
 
-fn node_target(nodes: &[ModelNode], id: NodeId) -> Result<EntityUuid, ImportError> {
-    nodes
+fn node_target(
+    nodes: &[ModelNode],
+    node_to_model: &[u32],
+    id: NodeId,
+) -> Result<EntityUuid, ImportError> {
+    node_to_model
         .get(id.index())
+        .and_then(|&model_idx| nodes.get(model_idx as usize))
         .map(|node| node.id)
         .ok_or_else(|| ImportError::adapter(AnimationError::MissingNode(id)))
 }
@@ -1224,7 +1239,7 @@ fn cubic_rotation_targets_unified_transform_and_keeps_raw_derivatives() {
         vec![0.0],
         AnimationValues::Quat(vec![incoming, [0.0, 0.0, 0.0, -1.0], outgoing]),
     );
-    let clip = encode_clip(&AnimationClip::new(1.0, vec![channel]), &[node], &[]).unwrap();
+    let clip = encode_clip(&AnimationClip::new(1.0, vec![channel]), &[node], &[0], &[]).unwrap();
     let [track] = clip.tracks() else {
         panic!("expected one rotation track")
     };
@@ -1293,7 +1308,7 @@ mod v03_tests {
             sub_ns_collision,
         ];
 
-        let encoded = encode_clip(&raw_clip, &[node], &[]).unwrap();
+        let encoded = encode_clip(&raw_clip, &[node], &[0], &[]).unwrap();
         let cooked = encoded.encode_cooked().unwrap();
         let decoded = PropertyAnimationClip::from_cooked(&cooked).unwrap();
         assert_eq!(
@@ -1339,6 +1354,7 @@ mod v03_tests {
         let euler_err = encode_clip(
             &AnimationClip::new(1.0, vec![euler_channel]),
             std::slice::from_ref(&node),
+            &[0],
             &[],
         )
         .unwrap_err()
@@ -1365,6 +1381,7 @@ mod v03_tests {
         let bezier_err = encode_clip(
             &AnimationClip::new(1.0, vec![bezier_channel]),
             std::slice::from_ref(&node),
+            &[0],
             &[],
         )
         .unwrap_err()
@@ -1381,9 +1398,14 @@ mod v03_tests {
             vec![0.0, 0.25e-9],
             AnimationValues::Vec3(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
         );
-        let collision_err = encode_clip(&AnimationClip::new(1.0, vec![colliding]), &[node], &[])
-            .unwrap_err()
-            .to_string();
+        let collision_err = encode_clip(
+            &AnimationClip::new(1.0, vec![colliding]),
+            &[node],
+            &[0],
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             collision_err.contains("translation keyframe 1 rounds to the same nanosecond"),
             "expected nanosecond collision error, got: {collision_err}"
@@ -1444,7 +1466,7 @@ mod v03_tests {
                 .all(|ch| ch.interpolation != AnimationInterpolation::Bezier),
             "Bezier channel should be lowered to CubicSpline"
         );
-        let encoded = encode_clip(conditioned, &[test_node()], &[]).unwrap();
+        let encoded = encode_clip(conditioned, &[test_node()], &[0], &[]).unwrap();
         assert_eq!(encoded.tracks().len(), 2);
         assert_eq!(encoded.markers().len(), 1);
         assert_eq!(encoded.markers()[0].name, "Apex");
@@ -1480,9 +1502,14 @@ mod v03_tests {
             )),
             "expected BakeEulerRotations warning, got: {unbaked_warnings:?}"
         );
-        let err = encode_clip(&prepared_unbaked.scene.animations[0], &[test_node()], &[])
-            .unwrap_err()
-            .to_string();
+        let err = encode_clip(
+            &prepared_unbaked.scene.animations[0],
+            &[test_node()],
+            &[0],
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("unbaked Euler rotation"), "{err}");
     }
 
@@ -2482,6 +2509,147 @@ mod v03_tests {
             (posed[child_joint].translation - Vec3::new(0.0, 3.0, 0.0)).length() < 1e-2,
             "expected ChildJoint at (0, 3, 0), got {:?}",
             posed[child_joint].translation
+        );
+    }
+
+    #[test]
+    fn non_ascending_sibling_children_preserve_scene_preorder_in_model_and_pclip() {
+        use nara_animation::{CompiledSkinLayout, SkeletalClipAsset, SkinPoseBuffer3d};
+        use nara_asset::{AssetSourcePath, model::ModelAsset};
+
+        // Reproduces RiggedSimple.glb's non-ascending child order:
+        // node 0: Root -> [1 (Armature)]
+        // node 1: Armature -> [3 (Bone), 2 (Mesh)]  (non-ascending!)
+        // node 2: Mesh (skinned with joints [3, 4])
+        // node 3: Bone -> [4 (Bone.001)]
+        // node 4: Bone.001 (ONLY node animated, translating +4m on +Y)
+        // `scene.nodes_preorder()` is [0, 1, 3, 4, 2] so PCLIP track 3 is Bone.001 (NOT Bone!).
+        let mut bin = Vec::new();
+        for v in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in v {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        for n in [[0.0_f32, 0.0, 1.0]; 3] {
+            for f in n {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        for j in [[0u8, 1, 0, 0]; 3] {
+            bin.extend(j);
+        }
+        for w in [[0.5_f32, 0.5, 0.0, 0.0]; 3] {
+            for f in w {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        let identity_mat: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        for _ in 0..2 {
+            for f in identity_mat {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        for t in [0.0_f32, 1.0] {
+            bin.extend(t.to_le_bytes());
+        }
+        for p in [[0.0_f32, 1.0, 0.0], [0.0, 5.0, 0.0]] {
+            for f in p {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        assert_eq!(bin.len(), 292);
+
+        let json = br#"{
+          "asset":{"version":"2.0"},
+          "scene":0,
+          "scenes":[{"nodes":[0]}],
+          "nodes":[
+            {"name":"Root","children":[1]},
+            {"name":"Armature","children":[3,2]},
+            {"name":"Mesh","mesh":0,"skin":0},
+            {"name":"Bone","children":[4],"translation":[0,0.5,0]},
+            {"name":"Bone.001","translation":[0,1,0]}
+          ],
+          "meshes":[{
+            "name":"SimpleMesh",
+            "primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}}]
+          }],
+          "skins":[{"joints":[3,4],"inverseBindMatrices":4}],
+          "animations":[{
+            "name":"LiftTip",
+            "samplers":[{"input":5,"interpolation":"LINEAR","output":6}],
+            "channels":[{"sampler":0,"target":{"node":4,"path":"translation"}}]
+          }],
+          "buffers":[{"byteLength":292}],
+          "bufferViews":[
+            {"buffer":0,"byteOffset":0,"byteLength":36},
+            {"buffer":0,"byteOffset":36,"byteLength":36},
+            {"buffer":0,"byteOffset":72,"byteLength":12,"byteStride":4},
+            {"buffer":0,"byteOffset":84,"byteLength":48},
+            {"buffer":0,"byteOffset":132,"byteLength":128},
+            {"buffer":0,"byteOffset":260,"byteLength":8},
+            {"buffer":0,"byteOffset":268,"byteLength":24}
+          ],
+          "accessors":[
+            {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},
+            {"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"},
+            {"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"},
+            {"bufferView":4,"componentType":5126,"count":2,"type":"MAT4"},
+            {"bufferView":5,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+            {"bufferView":6,"componentType":5126,"count":2,"type":"VEC3"}
+          ]
+        }"#;
+        let bytes = glb(json, bin);
+        let meta = test_meta();
+        let path = AssetSourcePath::new("characters/non_ascending_siblings.glb").unwrap();
+        let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+
+        let report = crate::import_with_report(&bytes, &ctx).unwrap();
+        let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+        let names: Vec<&str> = model.nodes().iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["Root", "Armature", "Bone", "Bone.001", "Mesh"]);
+        assert_eq!(model.nodes()[2].parent, Some(1));
+        assert_eq!(model.nodes()[3].parent, Some(2));
+        assert_eq!(model.nodes()[4].parent, Some(1));
+
+        let mesh_skin = model.nodes()[4].skin.as_ref().unwrap();
+        assert_eq!(mesh_skin.joints, [2, 3]);
+        let skeleton = nara_asset::model::SkeletonAsset::from_cooked(
+            &report.bundle.get(mesh_skin.skeleton).unwrap().bytes,
+        )
+        .unwrap();
+        let pclip_ref = model.typed_clips()[0].product;
+        let pclip =
+            SkeletalClipAsset::from_bytes(report.bundle.get(pclip_ref).unwrap().bytes.clone())
+                .unwrap();
+
+        let layout = std::sync::Arc::new(
+            CompiledSkinLayout::try_from_model_skin(&model, 0, &skeleton).unwrap(),
+        );
+        assert_eq!(layout.bone_count(), 5);
+        for i in 0..5 {
+            assert_eq!(layout.scene_node_to_dfs(i).unwrap().index(), i);
+        }
+
+        // Sample PCLIP into SkinPoseBuffer3d and verify Bone.001 (NOT Bone) moves.
+        let mut buffer = SkinPoseBuffer3d::from_layout(std::sync::Arc::clone(&layout));
+        let binding = layout.resolve_clip_binding(pclip.joint_count()).unwrap();
+        buffer.sample_pclip(&pclip, 1.0, binding).unwrap();
+
+        let bone_dfs = layout.scene_node_to_dfs(2).unwrap();
+        let tip_dfs = layout.scene_node_to_dfs(3).unwrap();
+        let bone_pos = buffer.pose().local(bone_dfs).translation;
+        let tip_pos = buffer.pose().local(tip_dfs).translation;
+        assert!(
+            (bone_pos - Vec3::new(0.0, 0.5, 0.0)).length() < 1e-3,
+            "Bone must remain at rest (0, 0.5, 0), got {bone_pos:?}"
+        );
+        assert!(
+            (tip_pos - Vec3::new(0.0, 5.0, 0.0)).length() < 1e-2,
+            "Bone.001 must receive animated translation (0, 5, 0), got {tip_pos:?}"
         );
     }
 }

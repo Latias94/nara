@@ -1117,10 +1117,44 @@ impl BaryxWorld3d {
         })
     }
 
-    pub(crate) fn try_restore_checkpoint(
-        &mut self,
-        cp: &BaryxCheckpoint3d,
-    ) -> Result<(), PhysicsError3d> {
+    fn checkpoint_binary_limits(cp: &BaryxCheckpoint3d) -> BinaryLimits {
+        // Legal 4096x4096-cell heightfields contain 4097x4097 = 16,785,409 vertex samples,
+        // slightly exceeding `BinaryLimits::default().max_vertices` (1 << 24 = 16,777,216).
+        const MAX_LEGAL_HEIGHTFIELD_SAMPLES: usize = 4097 * 4097;
+        const MAX_LEGAL_HEIGHTFIELD_TRIANGLES: usize = 4096 * 4096 * 2;
+
+        fn accumulate_collider_limits(
+            collider: &Collider3d,
+            max_vertices: &mut usize,
+            max_triangles: &mut usize,
+        ) {
+            match collider {
+                Collider3d::ConvexHull { points } => {
+                    *max_vertices = (*max_vertices).max(points.len());
+                }
+                Collider3d::TriMesh { vertices, indices } => {
+                    *max_vertices = (*max_vertices).max(vertices.len());
+                    *max_triangles = (*max_triangles).max(indices.len());
+                }
+                Collider3d::Heightfield {
+                    rows,
+                    columns,
+                    heights,
+                    ..
+                } => {
+                    let cells = rows
+                        .saturating_sub(1)
+                        .saturating_mul(columns.saturating_sub(1));
+                    *max_vertices = (*max_vertices).max(heights.len());
+                    *max_triangles = (*max_triangles).max(cells.saturating_mul(2));
+                }
+                Collider3d::Cuboid { .. }
+                | Collider3d::Sphere { .. }
+                | Collider3d::CapsuleY { .. }
+                | Collider3d::CylinderY { .. } => {}
+            }
+        }
+
         let mut limits = BinaryLimits::default();
         limits.max_total_bytes = limits.max_total_bytes.max(cp.binary_state.len());
         limits.max_bodies = limits
@@ -1132,6 +1166,39 @@ impl BaryxWorld3d {
         limits.max_joints = limits
             .max_joints
             .max(cp.joints.len().saturating_mul(2).max(1024));
+        limits.max_vertices = limits.max_vertices.max(MAX_LEGAL_HEIGHTFIELD_SAMPLES);
+        limits.max_triangles = limits.max_triangles.max(MAX_LEGAL_HEIGHTFIELD_TRIANGLES);
+
+        for entry in cp.bodies.values() {
+            if let Some(collider) = &entry.collider {
+                match &collider.spec {
+                    ColliderSpec::Primitive(prim) => {
+                        accumulate_collider_limits(
+                            prim,
+                            &mut limits.max_vertices,
+                            &mut limits.max_triangles,
+                        );
+                    }
+                    ColliderSpec::Compound(compound) => {
+                        for (_, part) in compound.parts() {
+                            accumulate_collider_limits(
+                                part,
+                                &mut limits.max_vertices,
+                                &mut limits.max_triangles,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        limits
+    }
+
+    pub(crate) fn try_restore_checkpoint(
+        &mut self,
+        cp: &BaryxCheckpoint3d,
+    ) -> Result<(), PhysicsError3d> {
+        let limits = Self::checkpoint_binary_limits(cp);
 
         // Decode and verify into a fresh temporary world before mutating `self`.
         let mut staged = World3d::new();
@@ -7238,5 +7305,40 @@ mod unit_tests {
             "failed compound mount must not leak ShapeIds: {:?}",
             baryx.shape_entities
         );
+    }
+
+    #[test]
+    fn baryx_checkpoint_limits_accommodate_max_legal_heightfield_and_captured_meshes() {
+        let mut app = baryx_app();
+        let world = app.world_mut().unwrap();
+        world.spawn((
+            RigidBody3d::Static,
+            Collider3d::Heightfield {
+                rows: 4,
+                columns: 4,
+                heights: Arc::from([0.0_f32; 16]),
+                scale: Vec3::new(4.0, 1.0, 4.0),
+            },
+            Transform::IDENTITY,
+        ));
+        app.step_fixed(STEP).unwrap();
+        let baryx = baryx_ref(app.world().resource::<PhysicsWorld3d>());
+        let cp = baryx.try_capture_checkpoint().expect("capture heightfield");
+        let limits = BaryxWorld3d::checkpoint_binary_limits(&cp);
+        assert!(
+            limits.max_vertices >= 4097 * 4097,
+            "checkpoint max_vertices {} must accommodate 4097x4097 legal heightfields",
+            limits.max_vertices
+        );
+        assert!(
+            limits.max_triangles >= 4096 * 4096 * 2,
+            "checkpoint max_triangles {} must accommodate 4096x4096 heightfield triangles",
+            limits.max_triangles
+        );
+        let mut restored = BaryxWorld3d::default();
+        restored
+            .try_restore_checkpoint(&cp)
+            .expect("restore heightfield checkpoint");
+        assert_eq!(restored.state_digest(), baryx.state_digest());
     }
 }

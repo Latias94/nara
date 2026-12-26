@@ -266,7 +266,11 @@ impl AssetSnapshot {
                     products.link(world, reference, ModelAssetHandle::SkeletalClip)?;
                 }
                 NpakEntryKind::PoseDatabase => {
-                    products.link(world, reference, ModelAssetHandle::PoseDatabase)?;
+                    if let Some(db) =
+                        products.link(world, reference, ModelAssetHandle::PoseDatabase)?
+                    {
+                        products.pose_database_hot_clips(world, db)?;
+                    }
                 }
                 NpakEntryKind::Material3d => {
                     if overrides.material.is_none()
@@ -359,6 +363,19 @@ impl ProductLoads<'_> {
         let images: Vec<_> = material.dependencies().map(|(image, _)| image).collect();
         for image in images {
             self.link(world, image, ModelAssetHandle::Image)?;
+        }
+        Ok(())
+    }
+
+    fn pose_database_hot_clips(
+        &mut self,
+        world: &mut World,
+        handle: Handle<PoseDatabaseAsset>,
+    ) -> Result<(), ModelSceneError> {
+        let db = value(world, handle).ok_or(ModelSceneError::MissingProduct(handle.id()))?;
+        let hot_clips: Vec<_> = db.hot_clips().to_vec();
+        for hot_clip in hot_clips {
+            self.link(world, hot_clip, ModelAssetHandle::SkeletalClip)?;
         }
         Ok(())
     }

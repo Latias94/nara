@@ -356,6 +356,7 @@ fn toon_texture(
 pub(crate) fn encode_character_rig_product(
     scene: &Scene,
     nodes: &[ModelNode],
+    node_to_model: &[u32],
     ctx: &ImportContext<'_>,
     lenient: bool,
     products: &mut Vec<ImportedProduct>,
@@ -457,14 +458,19 @@ pub(crate) fn encode_character_rig_product(
             .parent(BoneId(bone_index))
             .map(|parent| parent.0);
         debug_assert!(parent_bone.is_none_or(|p| p < bone_index));
-        let model_node = nodes.get(node_id.index()).ok_or_else(|| {
+        let model_node_index = *node_to_model.get(node_id.index()).ok_or_else(|| {
             ImportError::adapter(format!(
-                "VRM node {node_id} missing from cooked model nodes"
+                "VRM node {node_id} missing from model node remapping table"
+            ))
+        })?;
+        let model_node = nodes.get(model_node_index as usize).ok_or_else(|| {
+            ImportError::adapter(format!(
+                "VRM node {node_id} (model index {model_node_index}) missing from cooked model nodes"
             ))
         })?;
         skeleton.push(VrmSkeletonBone {
             bone_index,
-            node_index: node_id.0,
+            node_index: model_node_index,
             entity_id: model_node.id,
             name: scene_node.name.clone().unwrap_or_default(),
             parent_bone,

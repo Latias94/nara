@@ -20,6 +20,7 @@ pub(super) fn encode(
     skin: &Skin,
     reference: AssetProductRef,
     nodes: &[ModelNode],
+    node_to_model: &[u32],
     products: &mut Vec<ImportedProduct>,
 ) -> Result<EncodedSkin, ImportError> {
     if !(1..=MAX_SKELETON_JOINTS).contains(&skin.joints.len()) {
@@ -28,7 +29,11 @@ pub(super) fn encode(
             skin.joints.len()
         )));
     }
-    let joints: Vec<_> = skin.joints.iter().map(|id| id.0).collect();
+    let joints: Vec<u32> = skin
+        .joints
+        .iter()
+        .map(|id| node_to_model[id.index()])
+        .collect();
     let mut palette_slots = HashMap::new();
     for (slot, &joint) in joints.iter().enumerate() {
         if palette_slots.insert(joint, node_index(slot)?).is_some() {
@@ -49,7 +54,8 @@ pub(super) fn encode(
         .zip(&palette_parents)
         .zip(&skin.inverse_bind_matrices)
     {
-        let node = &nodes[joint_id.index()];
+        let joint_model_idx = node_to_model[joint_id.index()];
+        let node = &nodes[joint_model_idx as usize];
         let parent = palette_parent.map(node_index).transpose()?;
         let expected_parent_node = palette_parent.map(|slot| skin.joints[slot]);
         let local_transform = if scene[joint_id].parent == expected_parent_node {
@@ -64,7 +70,10 @@ pub(super) fn encode(
                     break identity;
                 };
                 if palette_slots.contains_key(&ancestor) {
-                    debug_assert_eq!(expected_parent_node.map(|id| id.0), Some(ancestor));
+                    debug_assert_eq!(
+                        expected_parent_node.map(|id| node_to_model[id.index()]),
+                        Some(ancestor)
+                    );
                     break identity;
                 }
                 if let Some(&cached) = collapsed_ancestors.get(&ancestor) {

@@ -109,6 +109,7 @@ impl<'a> ModelBounds<'a> {
     pub fn new(
         scene: &'a Scene,
         nodes: &[ModelNode],
+        node_to_model: &[u32],
         instance_nodes: &[usize],
         meshes: &HashMap<AssetProductRef, Aabb3d>,
         authored_joints: &HashSet<baozi::scene::NodeId>,
@@ -155,7 +156,7 @@ impl<'a> ModelBounds<'a> {
                 let skin = &scene[id];
                 for (joint, bind) in skin.joints.iter().zip(&skin.inverse_bind_matrices) {
                     joints.push((
-                        joint.index(),
+                        node_to_model[joint.index()] as usize,
                         Affine3A::from_mat4(Mat4::from_cols_array_2d(&bind.columns)),
                     ));
                 }
@@ -193,7 +194,7 @@ impl<'a> ModelBounds<'a> {
             } = node.transform
             {
                 authored.insert(
-                    id.index(),
+                    node_to_model[id.index()] as usize,
                     (
                         Vec3::from_array(scale.to_array()),
                         Quat::from_array(rotation.normalize_or_identity().to_array()),
@@ -208,10 +209,13 @@ impl<'a> ModelBounds<'a> {
             scene
                 .skins
                 .iter()
-                .flat_map(|s| s.joints.iter().map(|id| id.index()))
+                .flat_map(|s| s.joints.iter().map(|id| node_to_model[id.index()] as usize))
                 .collect()
         } else {
-            authored_joints.iter().map(|id| id.index()).collect()
+            authored_joints
+                .iter()
+                .map(|id| node_to_model[id.index()] as usize)
+                .collect()
         };
         let mut has_joint_parent = vec![false; nodes.len()];
         for &i in &order {
@@ -223,7 +227,7 @@ impl<'a> ModelBounds<'a> {
             }
         }
         if let Some(hips) = scene.vrm.as_ref().and_then(|vrm| vrm.human_bone("hips")) {
-            roots.insert(hips.index());
+            roots.insert(node_to_model[hips.index()] as usize);
         }
         Ok(Self {
             rest,

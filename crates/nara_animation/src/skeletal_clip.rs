@@ -795,10 +795,18 @@ impl ChunkProvider for MountedChunkProvider {
     }
 }
 
-/// Validated `PDB0` streaming pose database directory backed by `prepose 0.3.0`.
+/// Four-byte magic for Nara's cooked pose-database envelope (`NPDB` v1) carrying ordered hot
+/// fallback `PCLIP` product references alongside the validated `PDB0` directory payload.
+pub const POSE_DATABASE_COOKED_MAGIC: &[u8; 4] = b"NPDB";
+/// Current cooked pose-database envelope format version.
+pub const POSE_DATABASE_COOKED_VERSION: u16 = 1;
+
+/// Validated `PDB0` streaming pose database directory backed by `prepose 0.3.0`, optionally paired
+/// with its ordered cooked hot fallback `PCLIP` product references (`NPDB` v1).
 #[derive(Clone, Debug)]
 pub struct PoseDatabaseAsset {
     bytes: Arc<[u8]>,
+    hot_clips: Arc<[nara_asset::AssetProductRef]>,
     limits: DatabaseLimits,
     clip_count: u32,
     chunk_count: u32,
@@ -808,6 +816,7 @@ pub struct PoseDatabaseAsset {
 impl PartialEq for PoseDatabaseAsset {
     fn eq(&self, other: &Self) -> bool {
         self.bytes == other.bytes
+            && self.hot_clips == other.hot_clips
             && self.clip_count == other.clip_count
             && self.chunk_count == other.chunk_count
             && self.content_hash == other.content_hash
@@ -817,25 +826,31 @@ impl PartialEq for PoseDatabaseAsset {
 impl Eq for PoseDatabaseAsset {}
 
 impl PoseDatabaseAsset {
-    /// Zero-copy validation of a `PDB0` directory byte slice using default limits.
+    /// Zero-copy validation of either a cooked `NPDB` v1 envelope or a raw `PDB0` directory using
+    /// default limits.
     pub fn validate_bytes(bytes: &[u8]) -> Result<(), DatabaseError> {
         Self::validate_bytes_with_limits(bytes, DatabaseLimits::default())
     }
 
-    /// Zero-copy validation of a `PDB0` directory byte slice under explicit resource limits.
+    /// Zero-copy validation of either a cooked `NPDB` v1 envelope or a raw `PDB0` directory under
+    /// explicit resource limits.
     pub fn validate_bytes_with_limits(
         bytes: &[u8],
         limits: DatabaseLimits,
     ) -> Result<(), DatabaseError> {
-        DatabaseView::parse_with_limits(bytes, limits).map(|_| ())
+        if bytes.starts_with(POSE_DATABASE_COOKED_MAGIC) {
+            Self::decode_cooked_parts(bytes, limits).map(|_| ())
+        } else {
+            DatabaseView::parse_with_limits(bytes, limits).map(|_| ())
+        }
     }
 
-    /// Parses and validates an owned `PDB0` directory using default limits.
+    /// Parses and validates an owned raw `PDB0` directory using default limits.
     pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, DatabaseError> {
         Self::from_bytes_with_limits(bytes, DatabaseLimits::default())
     }
 
-    /// Parses and validates an owned `PDB0` directory under explicit limits.
+    /// Parses and validates an owned raw `PDB0` directory under explicit limits.
     pub fn from_bytes_with_limits(
         bytes: impl Into<Arc<[u8]>>,
         limits: DatabaseLimits,
@@ -846,12 +861,198 @@ impl PoseDatabaseAsset {
             clip_count: view.clip_count(),
             chunk_count: view.chunk_count(),
             content_hash: view.content_hash(),
+            hot_clips: Arc::from([]),
             limits: DatabaseLimits {
                 verify_checksum: false,
                 ..limits
             },
             bytes,
         })
+    }
+
+    /// Parses either a cooked `NPDB` v1 envelope (carrying ordered hot fallback `PCLIP` product
+    /// references) or a legacy raw `PDB0` directory using default limits.
+    pub fn from_cooked(bytes: &[u8]) -> Result<Self, DatabaseError> {
+        Self::from_cooked_with_limits(bytes, DatabaseLimits::default())
+    }
+
+    /// Parses either a cooked `NPDB` v1 envelope or a legacy raw `PDB0` directory under explicit
+    /// resource limits.
+    pub fn from_cooked_with_limits(
+        bytes: &[u8],
+        limits: DatabaseLimits,
+    ) -> Result<Self, DatabaseError> {
+        if !bytes.starts_with(POSE_DATABASE_COOKED_MAGIC) {
+            return Self::from_bytes_with_limits(bytes.to_vec(), limits);
+        }
+        let (hot_clips, pdb0_slice) = Self::decode_cooked_parts(bytes, limits)?;
+        let db = Self::from_bytes_with_limits(pdb0_slice.to_vec(), limits)?;
+        db.with_hot_clips(hot_clips)
+    }
+
+    fn decode_cooked_parts(
+        bytes: &[u8],
+        limits: DatabaseLimits,
+    ) -> Result<(Vec<nara_asset::AssetProductRef>, &[u8]), DatabaseError> {
+        if bytes.len() > limits.max_bytes {
+            return Err(DatabaseError::LimitExceeded);
+        }
+        // Header: magic (4) + version (2) + hot_clip_count (4) + pdb0_len (4) = 14 bytes minimum.
+        if bytes.len() < 14 {
+            return Err(DatabaseError::InvalidLength);
+        }
+        if &bytes[..4] != POSE_DATABASE_COOKED_MAGIC {
+            return Err(DatabaseError::InvalidMagic);
+        }
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if version != POSE_DATABASE_COOKED_VERSION {
+            return Err(DatabaseError::UnsupportedVersion);
+        }
+        let hot_count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+        if hot_count > limits.max_clips {
+            return Err(DatabaseError::LimitExceeded);
+        }
+        let hot_bytes_len = (hot_count as usize)
+            .checked_mul(32)
+            .ok_or(DatabaseError::InvalidLength)?;
+        let pdb0_len_offset = 10_usize
+            .checked_add(hot_bytes_len)
+            .ok_or(DatabaseError::InvalidLength)?;
+        let pdb0_offset = pdb0_len_offset
+            .checked_add(4)
+            .ok_or(DatabaseError::InvalidLength)?;
+        if pdb0_offset > bytes.len() {
+            return Err(DatabaseError::InvalidLength);
+        }
+        let mut hot_clips = Vec::with_capacity(hot_count as usize);
+        for i in 0..(hot_count as usize) {
+            let start = 10 + i * 32;
+            let raw: [u8; 32] = bytes[start..start + 32]
+                .try_into()
+                .map_err(|_| DatabaseError::InvalidLength)?;
+            let product = nara_asset::AssetProductRef::from_bytes(raw)
+                .map_err(|_| DatabaseError::InvalidLayout)?;
+            hot_clips.push(product);
+        }
+        let pdb0_len = u32::from_le_bytes([
+            bytes[pdb0_len_offset],
+            bytes[pdb0_len_offset + 1],
+            bytes[pdb0_len_offset + 2],
+            bytes[pdb0_len_offset + 3],
+        ]) as usize;
+        let expected_total = pdb0_offset
+            .checked_add(pdb0_len)
+            .ok_or(DatabaseError::InvalidLength)?;
+        if expected_total != bytes.len() {
+            return Err(DatabaseError::InvalidLength);
+        }
+        let pdb0_slice = &bytes[pdb0_offset..expected_total];
+        let view = DatabaseView::parse_with_limits(pdb0_slice, limits)?;
+        if view.clip_count() != hot_count {
+            return Err(DatabaseError::InvalidLayout);
+        }
+        Ok((hot_clips, pdb0_slice))
+    }
+
+    /// Attaches the ordered hot fallback `PCLIP` product references (`0..clip_count()`) to this
+    /// pose database. Returns [`DatabaseError::InvalidLayout`] if the count does not match
+    /// [`Self::clip_count`].
+    pub fn with_hot_clips(
+        mut self,
+        hot_clips: impl Into<Arc<[nara_asset::AssetProductRef]>>,
+    ) -> Result<Self, DatabaseError> {
+        let hot_clips = hot_clips.into();
+        if hot_clips.len() != self.clip_count as usize {
+            return Err(DatabaseError::InvalidLayout);
+        }
+        self.hot_clips = hot_clips;
+        Ok(self)
+    }
+
+    /// Encodes this pose database and its ordered hot fallback `PCLIP` product references as an
+    /// `NPDB` v1 cooked payload. Requires `self.hot_clips().len() == self.clip_count() as usize`.
+    pub fn encode_cooked(&self) -> Result<Vec<u8>, DatabaseError> {
+        if self.hot_clips.len() != self.clip_count as usize {
+            return Err(DatabaseError::InvalidLayout);
+        }
+        let pdb0_len = u32::try_from(self.bytes.len()).map_err(|_| DatabaseError::LimitExceeded)?;
+        let total = 14_usize
+            .checked_add(self.hot_clips.len().saturating_mul(32))
+            .and_then(|n| n.checked_add(self.bytes.len()))
+            .ok_or(DatabaseError::LimitExceeded)?;
+        if total > self.limits.max_bytes {
+            return Err(DatabaseError::LimitExceeded);
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(POSE_DATABASE_COOKED_MAGIC);
+        out.extend_from_slice(&POSE_DATABASE_COOKED_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.clip_count.to_le_bytes());
+        for product in self.hot_clips.iter() {
+            out.extend_from_slice(&product.to_bytes());
+        }
+        out.extend_from_slice(&pdb0_len.to_le_bytes());
+        out.extend_from_slice(&self.bytes);
+        Ok(out)
+    }
+
+    /// Ordered hot fallback `PCLIP` product references indexed by `clip_id` (`0..clip_count()`).
+    /// Empty for bare raw `PDB0` assets decoded without an `NPDB` envelope.
+    #[inline]
+    #[must_use]
+    pub fn hot_clips(&self) -> &[nara_asset::AssetProductRef] {
+        &self.hot_clips
+    }
+
+    /// Expected `PCLIP` header `content_hash` stored in the `PDB0` clip table for `clip_id`.
+    #[inline]
+    #[must_use]
+    pub fn clip_content_hash(&self, clip_id: u32) -> Option<u32> {
+        if clip_id >= self.clip_count {
+            return None;
+        }
+        let word_offset = (16 + clip_id as usize * 4) * 4;
+        Some(u32::from_le_bytes(
+            self.bytes
+                .get(word_offset..word_offset + 4)?
+                .try_into()
+                .ok()?,
+        ))
+    }
+
+    /// Expected `PCLIP` `segment_count` stored in the `PDB0` clip table for `clip_id`.
+    #[inline]
+    #[must_use]
+    pub fn clip_segment_count(&self, clip_id: u32) -> Option<u32> {
+        if clip_id >= self.clip_count {
+            return None;
+        }
+        let word_offset = (16 + clip_id as usize * 4 + 2) * 4;
+        Some(u32::from_le_bytes(
+            self.bytes
+                .get(word_offset..word_offset + 4)?
+                .try_into()
+                .ok()?,
+        ))
+    }
+
+    /// Verifies that `hot_clip` matches the `PDB0` directory entry (`content_hash` and
+    /// `segment_count`) for `clip_id`, matching `prepose::DatabaseView`'s runtime binding contract.
+    pub fn validate_hot_clip(
+        &self,
+        clip_id: u32,
+        hot_clip: &SkeletalClipAsset,
+    ) -> Result<(), SampleError> {
+        let Some(expected_hash) = self.clip_content_hash(clip_id) else {
+            return Err(SampleError::IncompatibleBinding);
+        };
+        let Some(expected_segments) = self.clip_segment_count(clip_id) else {
+            return Err(SampleError::IncompatibleBinding);
+        };
+        let header = hot_clip.header();
+        if header.content_hash != expected_hash || header.segment_count != expected_segments {
+            return Err(SampleError::IncompatibleBinding);
+        }
+        Ok(())
     }
 
     /// Borrows a zero-copy validated [`prepose::DatabaseView`].
@@ -1032,7 +1233,11 @@ impl nara_asset::AssetLoader for PoseDatabaseLoader {
     ) -> Result<Self::Asset, Self::Error> {
         match context.mode() {
             nara_asset::RuntimeAssetMode::Cooked => {
-                Ok(PoseDatabaseAsset::from_bytes(bytes.to_vec())?)
+                let db = PoseDatabaseAsset::from_cooked(bytes)?;
+                for &hot_clip in db.hot_clips() {
+                    context.depend_on_product(hot_clip, nara_asset::NpakEntryKind::SkeletalClip)?;
+                }
+                Ok(db)
             }
             nara_asset::RuntimeAssetMode::Source => Err(PoseDatabaseLoaderError::SourceUnsupported),
         }
@@ -1051,6 +1256,8 @@ pub enum PoseDatabaseLoaderError {
     SourceUnsupported,
     #[error(transparent)]
     Database(#[from] DatabaseError),
+    #[error(transparent)]
+    Dependency(#[from] nara_asset::AssetError),
 }
 
 /// Registers both [`SkeletalClipLoader`] (`NpakEntryKind::SkeletalClip`) and [`PoseDatabaseLoader`]

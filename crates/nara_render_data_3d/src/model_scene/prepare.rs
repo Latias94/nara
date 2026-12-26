@@ -4,8 +4,8 @@ use std::{
 };
 
 use nara_animation::{
-    CompiledSkinLayout, MeshSkin3d, ModelInstance3d, PoseDatabaseAsset, PropertyAnimationClip,
-    SkeletalClipAsset,
+    CompiledSceneSkeleton, CompiledSkinLayout, MeshSkin3d, ModelInstance3d, PoseDatabaseAsset,
+    PropertyAnimationClip, SkeletalClipAsset,
 };
 use nara_asset::{
     Asset, AssetProductRef,
@@ -62,6 +62,7 @@ pub(super) struct PreparedModel {
     animations: ModelAnimations,
     character_rig: Option<ModelCharacterRig3d>,
     skeletal_clips: Option<ModelSkeletalClips3d>,
+    scene_pose_layout: Option<Arc<CompiledSkinLayout>>,
     animation_root: Option<EntityUuid>,
     collider: Option<MeshColliderMode>,
 }
@@ -71,6 +72,7 @@ pub(super) struct SpawnedModel {
     pub(super) animations: ModelAnimations,
     pub(super) character_rig: Option<ModelCharacterRig3d>,
     pub(super) skeletal_clips: Option<ModelSkeletalClips3d>,
+    pub(super) scene_pose_layout: Option<Arc<CompiledSkinLayout>>,
     pub(super) root_properties: RootRenderProperties,
     pub(super) propagated: Vec<PropagatedEntity>,
 }
@@ -96,13 +98,20 @@ impl PreparedModel {
         let character_rig = source
             .character_rig()
             .map(|reference| {
-                Ok::<_, ModelSceneError>(ModelCharacterRig3d(linked_handle::<CharacterRigAsset>(
-                    world, reference,
-                )?))
+                let handle = linked_handle::<CharacterRigAsset>(world, reference)?;
+                let rig = share(world, handle)?;
+                rig.validate_against_model(&source).map_err(|source| {
+                    ModelSceneError::CharacterRig {
+                        product: reference,
+                        source,
+                    }
+                })?;
+                Ok::<_, ModelSceneError>(ModelCharacterRig3d(handle))
             })
             .transpose()?;
         let skeletal_clips = (!source.typed_clips().is_empty())
             .then(|| {
+                let mut pose_database_hot_clips = Vec::new();
                 let entries = source
                     .typed_clips()
                     .iter()
@@ -124,17 +133,50 @@ impl PreparedModel {
                                 )?)
                             }
                             ModelClipKind::PoseDatabase => {
-                                ModelTypedClipHandle::PoseDatabase(linked_handle::<
-                                    PoseDatabaseAsset,
-                                >(
-                                    world, clip.product
-                                )?)
+                                let db_handle =
+                                    linked_handle::<PoseDatabaseAsset>(world, clip.product)?;
+                                let db = share(world, db_handle)?;
+                                let hot_refs = db.hot_clips();
+                                if hot_refs.len() != db.clip_count() as usize {
+                                    return Err(ModelSceneError::PoseDatabase {
+                                        product: clip.product,
+                                        message: format!(
+                                            "pose database declares {} clips but embeds {} hot clip references",
+                                            db.clip_count(),
+                                            hot_refs.len()
+                                        ),
+                                    });
+                                }
+                                let mut hot_handles = Vec::with_capacity(hot_refs.len());
+                                for (clip_id, &hot_ref) in hot_refs.iter().enumerate() {
+                                    let hot_handle =
+                                        linked_handle::<SkeletalClipAsset>(world, hot_ref)?;
+                                    let hot_clip = share(world, hot_handle)?;
+                                    db.validate_hot_clip(clip_id as u32, &hot_clip).map_err(
+                                        |_| ModelSceneError::PoseDatabase {
+                                            product: clip.product,
+                                            message: format!(
+                                                "hot fallback clip {clip_id} ({hot_ref}) does not match PDB0 header"
+                                            ),
+                                        },
+                                    )?;
+                                    hot_handles.push(hot_handle);
+                                }
+                                pose_database_hot_clips.push((
+                                    clip.product,
+                                    db_handle,
+                                    hot_handles.into(),
+                                ));
+                                ModelTypedClipHandle::PoseDatabase(db_handle)
                             }
                         };
                         Ok((clip.product, handle))
                     })
                     .collect::<Result<Arc<[_]>, ModelSceneError>>()?;
-                Ok::<_, ModelSceneError>(ModelSkeletalClips3d(entries))
+                Ok::<_, ModelSceneError>(ModelSkeletalClips3d {
+                    entries,
+                    pose_database_hot_clips: pose_database_hot_clips.into(),
+                })
             })
             .transpose()?;
         let default_material = Arc::new(Material3dAsset::default());
@@ -148,8 +190,17 @@ impl PreparedModel {
         let mut material_cache = HashMap::<_, Arc<Material3dAsset>>::new();
         let mut meshes = HashMap::<_, Arc<MeshAsset>>::new();
         let mut skeletons = HashMap::<_, Arc<SkeletonAsset>>::new();
+        let has_skins = source.nodes().iter().any(|row| row.skin.is_some());
+        let has_skeletal_clips = source.typed_clips().iter().any(|clip| {
+            matches!(
+                clip.kind,
+                ModelClipKind::SkeletalClip | ModelClipKind::PoseDatabase
+            )
+        });
+        let shared_scene_skeleton = (has_skins || has_skeletal_clips)
+            .then(|| CompiledSceneSkeleton::try_from_model(&source).map(Arc::new))
+            .flatten();
         let mut nodes = Vec::with_capacity(source.nodes().len());
-        let mut skin_index = 0usize;
         for row in source.nodes() {
             let pose = Transform::try_from_affine(row.local_transform)
                 .ok_or(ModelSceneError::LocalTransform(row.id))?;
@@ -162,10 +213,16 @@ impl PreparedModel {
                     }
                     .into());
                 }
-                let compiled_layout =
-                    CompiledSkinLayout::try_from_model_skin(&source, skin_index, &skeleton)
-                        .map(Arc::new);
-                skin_index += 1;
+                let compiled_layout = shared_scene_skeleton
+                    .as_ref()
+                    .and_then(|shared| {
+                        CompiledSkinLayout::from_shared_scene_skeleton(
+                            Arc::clone(shared),
+                            &skin.joints,
+                            &skeleton,
+                        )
+                    })
+                    .map(Arc::new);
                 Some(PreparedSkin {
                     skeleton,
                     joints: skin.joints.clone(),
@@ -257,12 +314,15 @@ impl PreparedModel {
                 attachments,
             });
         }
+        let scene_pose_layout = shared_scene_skeleton
+            .map(|shared| Arc::new(CompiledSkinLayout::from_scene_skeleton_only(shared)));
         Ok(Self {
             source,
             nodes,
             animations: ModelAnimations(animations),
             character_rig,
             skeletal_clips,
+            scene_pose_layout,
             animation_root: overrides.animation_root,
             collider: overrides.collider,
         })
@@ -346,7 +406,7 @@ impl PreparedModel {
         }
     }
 
-    pub(super) fn patch(self, world: &mut World, root: Entity) {
+    pub(super) fn patch(self, world: &mut World, root: Entity) -> Option<Arc<CompiledSkinLayout>> {
         let draws: Vec<_> = world
             .get::<super::OwnedModelHierarchy>(root)
             .unwrap()
@@ -381,6 +441,7 @@ impl PreparedModel {
         } else {
             root_entity.remove::<ModelSkeletalClips3d>();
         }
+        self.scene_pose_layout
     }
 
     pub(super) fn spawn(self, world: &mut World, root: Entity) -> SpawnedModel {
@@ -512,6 +573,7 @@ impl PreparedModel {
             animations: self.animations,
             character_rig: self.character_rig,
             skeletal_clips: self.skeletal_clips,
+            scene_pose_layout: self.scene_pose_layout,
             root_properties,
             propagated,
         }

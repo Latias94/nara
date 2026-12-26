@@ -156,6 +156,7 @@ pub fn import_with_report(
     let geometry::EncodedGeometry {
         lods,
         nodes,
+        node_to_model,
         instance_nodes,
         mesh_bounds,
     } = geometry::encode(
@@ -170,6 +171,7 @@ pub fn import_with_report(
     let (vrm, character_rig) = match vrm::encode_character_rig_product(
         &prepared.scene,
         &nodes,
+        &node_to_model,
         ctx,
         vrm_lenient,
         &mut products,
@@ -181,6 +183,7 @@ pub fn import_with_report(
     let bounds = bounds::ModelBounds::new(
         &prepared.scene,
         &nodes,
+        &node_to_model,
         &instance_nodes,
         &mesh_bounds,
         &prepared.authored_joints,
@@ -190,6 +193,7 @@ pub fn import_with_report(
         &prepared.scene,
         ctx,
         &nodes,
+        &node_to_model,
         &instance_nodes,
         &bounds,
         vrm_lenient,

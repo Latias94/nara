@@ -77,8 +77,11 @@ fn encode_scene(prepared: &PreparedScene, format: &str) -> (ModelAsset, Vec<Impo
     )
     .unwrap();
     assert!(nodes.len() >= scene.nodes.len());
-    for ((_, source), node) in scene.nodes_iter().zip(&nodes) {
-        assert_eq!(node.name, source.name.as_deref().unwrap_or_default());
+    for (orig_id, node) in scene.nodes_preorder().into_iter().zip(&nodes) {
+        assert_eq!(
+            node.name,
+            scene[orig_id].name.as_deref().unwrap_or_default()
+        );
     }
     (ModelAsset::new(nodes).unwrap(), products)
 }
@@ -894,7 +897,16 @@ fn skin_encode_folds_non_direct_ancestors_under_preserve_and_external_root() {
         .collect();
     let mut products = Vec::new();
     let reference = ctx.named_subproduct("skeleton:preserve").unwrap();
-    let encoded = skin::encode(&scene, &skin, reference, &nodes, &mut products).unwrap();
+    let node_to_model: Vec<u32> = (0..nodes.len() as u32).collect();
+    let encoded = skin::encode(
+        &scene,
+        &skin,
+        reference,
+        &nodes,
+        &node_to_model,
+        &mut products,
+    )
+    .unwrap();
     let [j_root, j_tip] = encoded.asset.joints() else {
         panic!("expected two joints");
     };

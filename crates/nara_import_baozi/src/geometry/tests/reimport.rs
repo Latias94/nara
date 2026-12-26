@@ -515,7 +515,7 @@ fn gltf_ambiguous_ancestor_disqualifies_unique_descendant_paths() {
     let meta = meta();
     let ctx = ImportContext::new(&meta, "test");
     let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
-    let expected = [
+    let by_ordinal = [
         named_node_id(source, &["Root"]).unwrap(),
         crate::node_id(&ctx, "node:gltf:1").unwrap(),
         crate::node_id(&ctx, "node:gltf:2").unwrap(),
@@ -524,14 +524,25 @@ fn gltf_ambiguous_ancestor_disqualifies_unique_descendant_paths() {
         crate::node_id(&ctx, "node:gltf:5").unwrap(),
         crate::node_id(&ctx, "node:gltf:6").unwrap(),
     ];
+    // ModelNode rows follow `scene.nodes_preorder()` ([0, 1, 3, 2, 4, 6, 5]) while keeping
+    // stable glTF ordinal UUIDs unchanged.
+    let expected_preorder = [
+        by_ordinal[0],
+        by_ordinal[1],
+        by_ordinal[3],
+        by_ordinal[2],
+        by_ordinal[4],
+        by_ordinal[6],
+        by_ordinal[5],
+    ];
     let actual: Vec<_> = model.nodes().iter().map(|node| node.id).collect();
-    assert_eq!(actual, expected);
+    assert_eq!(actual, expected_preorder);
     assert_ne!(
-        actual[3],
+        actual[2],
         named_node_id(source, &["Root", "Bone", "Leaf"]).unwrap()
     );
     assert_ne!(
-        actual[6],
+        actual[5],
         named_node_id(source, &["Twin", "Child"]).unwrap()
     );
     let fallbacks: Vec<_> = report
@@ -545,8 +556,8 @@ fn gltf_ambiguous_ancestor_disqualifies_unique_descendant_paths() {
             ModelImportWarning::NodePathFallback {
                 name: name.to_owned(),
                 ordinal,
-                node: expected[ordinal as usize],
-                ancestor: expected[ancestor],
+                node: by_ordinal[ordinal as usize],
+                ancestor: by_ordinal[ancestor],
             }
         })
     );

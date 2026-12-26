@@ -747,9 +747,15 @@ class EditorDependencyTests(unittest.TestCase):
             with patch.object(check_boundaries, "packages", side_effect=fake_packages):
                 check_boundaries.check_physics_backend_isolation()
 
+        # Cross-dimensional `baryx-character` (with `--features 2d`) is allowed in 2D physics;
+        # enabling its 3D feature pulls `baryx-3d`/`baryx-geom3d`, which `BARYX_3D` rejects.
+        run_with("nara_physics2d", "baryx-character")
+        run_with("nara_physics3d", "baryx-character")
+        self.assertIsNone(re.match(rf"^(?:{check_boundaries.BARYX_3D})$", "baryx-character"))
+
         for pkg, extras in (
-            ("nara_physics2d", ("rapier2d", "parry2d", "baryx-3d", "baryx-vhacd")),
-            ("nara_physics3d", ("rapier3d", "parry3d", "baryx-2d")),
+            ("nara_physics2d", ("rapier2d", "parry2d", "baryx-3d", "baryx-geom3d", "baryx-vehicle", "baryx-vhacd")),
+            ("nara_physics3d", ("rapier3d", "parry3d", "baryx-2d", "baryx-geom2d")),
         ):
             for forbidden in extras:
                 with self.subTest(package=pkg, baryx_forbidden=forbidden):

@@ -7,7 +7,7 @@ use nara_asset::{
     cooked::NpakEntryKind,
     fret::FretAtlasPage,
     image::ImageExtent,
-    model::{MeshAsset, MeshTopology, ModelAsset, SkeletonAsset},
+    model::{CharacterRigAsset, MeshAsset, MeshTopology, ModelAsset, SkeletonAsset},
     tilemap::TileSetAsset,
 };
 use nara_audio::AudioCodec;
@@ -68,6 +68,11 @@ pub(super) struct ProductLinks {
     pub(super) model_material_overrides:
         BTreeMap<(AssetProductRef, AssetProductRef), AssetProductRef>,
     pub(super) model_colliders: BTreeMap<AssetProductRef, BTreeSet<AssetProductRef>>,
+    pub(super) optional_model_lods:
+        Vec<(AssetProductRef, AssetProductRef, Option<AssetProductRef>)>,
+    pub(super) character_rigs: Vec<(AssetProductRef, AssetProductRef)>,
+    #[cfg(feature = "3d")]
+    pub(super) pose_databases: Vec<(AssetProductRef, nara_animation::PoseDatabaseAsset)>,
     detail_uv_sets: Vec<(AssetProductRef, EntityUuid, AssetProductRef, usize)>,
     pub(super) mesh_uv_sets: BTreeMap<AssetProductRef, [bool; 2]>,
     pub(super) material_uv_sets: BTreeMap<AssetProductRef, [bool; 2]>,
@@ -120,6 +125,22 @@ impl ProductLinks {
                         owner,
                         reference,
                         expected,
+                        actual,
+                    },
+                    reference,
+                );
+            }
+        }
+        for &(owner, reference, _) in &self.optional_model_lods {
+            check_stop(stop)?;
+            if let Some(&actual) = inspected.get(&reference)
+                && actual != NpakEntryKind::Mesh
+            {
+                report(
+                    DeliveryError::WrongProductKind {
+                        owner,
+                        reference,
+                        expected: NpakEntryKind::Mesh,
                         actual,
                     },
                     reference,
@@ -193,6 +214,72 @@ impl ProductLinks {
                 && !payload.dependencies.contains(&reference)
             {
                 payload.dependencies.push(reference);
+            }
+        }
+        for (model_ref, lod_mesh, material) in self.optional_model_lods {
+            check_stop(stop)?;
+            let Some(payload) = pack.get(&lod_mesh) else {
+                continue;
+            };
+            if payload.kind != NpakEntryKind::Mesh {
+                return Err(DeliveryError::WrongProductKind {
+                    owner: model_ref,
+                    reference: lod_mesh,
+                    expected: NpakEntryKind::Mesh,
+                    actual: payload.kind,
+                });
+            }
+            self.models
+                .entry(model_ref)
+                .or_default()
+                .insert((lod_mesh, material));
+            if let Some(material) = material {
+                self.mesh_materials
+                    .entry((lod_mesh, material))
+                    .or_insert(model_ref);
+            }
+        }
+        for (model_ref, rig_ref) in self.character_rigs {
+            check_stop(stop)?;
+            let asset = cooker.asset(model_ref.source_id())?;
+            let model_payload = pack
+                .get(&model_ref)
+                .ok_or_else(|| cooker.missing_product(model_ref, None))?;
+            let rig_payload = pack
+                .get(&rig_ref)
+                .ok_or_else(|| cooker.missing_product(rig_ref, Some(model_ref)))?;
+            let model = ModelAsset::from_cooked(&model_payload.bytes)
+                .map_err(|error| asset.error(error))?;
+            let rig = CharacterRigAsset::from_cooked(&rig_payload.bytes)
+                .map_err(|error| asset.error(error))?;
+            rig.validate_against_model(&model).map_err(|error| {
+                asset.error(format!(
+                    "character rig {rig_ref} does not match model {model_ref}: {error}"
+                ))
+            })?;
+        }
+        #[cfg(feature = "3d")]
+        for (db_ref, db) in self.pose_databases {
+            check_stop(stop)?;
+            let asset = cooker.asset(db_ref.source_id())?;
+            for (clip_id, &hot_ref) in db.hot_clips().iter().enumerate() {
+                check_stop(stop)?;
+                let hot_payload = pack
+                    .get(&hot_ref)
+                    .ok_or_else(|| cooker.missing_product(hot_ref, Some(db_ref)))?;
+                let hot_clip =
+                    nara_animation::SkeletalClipAsset::from_bytes(hot_payload.bytes.clone())
+                        .map_err(|error| {
+                            asset.error(format!(
+                                "pose database {db_ref} hot clip {clip_id} ({hot_ref}) failed validation: {error}"
+                            ))
+                        })?;
+                db.validate_hot_clip(clip_id as u32, &hot_clip)
+                    .map_err(|_| {
+                        asset.error(format!(
+                            "pose database {db_ref} clip {clip_id} hot clip {hot_ref} does not match PDB0 header"
+                        ))
+                    })?;
             }
         }
         for ((model, material), owner) in self.model_material_overrides {

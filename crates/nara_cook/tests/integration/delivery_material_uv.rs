@@ -1241,3 +1241,766 @@ fn cook_validates_skeletal_clip_pose_database_and_character_rig_products() {
         );
     }
 }
+
+#[test]
+fn cook_validates_pose_database_hot_clips_character_rig_model_match_and_primitive_lods() {
+    use nara_asset::model::ModelPrimitiveLod;
+
+    let project = project();
+    let root = project.path();
+    let model = primary(MODEL);
+    let rig_ref = named(model, "rig");
+    let lod0 = named(model, "lod0-uv1");
+    let lod1_no_uv1 = named(model, "lod1-no-uv1");
+    let lod1_uv1 = named(model, "lod1-uv1");
+    let lod1_wrong_kind = named(model, "lod1-raw");
+    let mtoon_uv1 = named(model, "mtoon-shade-uv1");
+    let plain_mat = named(model, "plain-mat");
+    let image = primary(IMAGE);
+    let image_bytes = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255; 4],
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    let mtoon_desc = Material3dDescriptor {
+        shading_model: ShadingModel3d::MToon,
+        mtoon: Some(Box::new(MToonDescriptor {
+            shade_color_texture: Some(TextureBinding3d {
+                texture: image.into(),
+                sampler: SamplerDescriptor::LINEAR_CLAMP,
+                uv_set: TextureUvSet::Uv1,
+                uv_transform: Default::default(),
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+
+    let make_lod_mesh = |reference: AssetProductRef, has_uv1: bool, triangles: usize| {
+        let mut vertices = Vec::with_capacity(triangles * 3);
+        let mut indices = Vec::with_capacity(triangles * 3);
+        let mut uv0 = Vec::with_capacity(triangles * 3);
+        let mut uv1 = Vec::with_capacity(triangles * 3);
+        for t in 0..triangles {
+            let base = (t * 3) as u32;
+            let x = t as f32;
+            vertices.extend([
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(x + 1.0, 0.0, 0.0),
+                Vec3::new(x, 1.0, 0.0),
+            ]);
+            indices.extend([base, base + 1, base + 2]);
+            uv0.extend([Vec2::ZERO, Vec2::X, Vec2::Y]);
+            uv1.extend([Vec2::ZERO, Vec2::X, Vec2::Y]);
+        }
+        let bytes = MeshAsset::from_streams(
+            vertices,
+            Indices::U32(indices),
+            MeshAttributes {
+                tex_coords_0: Some(uv0),
+                tex_coords_1: has_uv1.then_some(uv1),
+                ..Default::default()
+            },
+            MeshTopology::TriangleList,
+            Vec::new(),
+        )
+        .unwrap()
+        .encode_cooked()
+        .unwrap();
+        ImportedProduct::new(reference, NpakEntryKind::Mesh, bytes, vec![])
+    };
+
+    let write_model_scene = |override_mat: Option<AssetProductRef>| {
+        let mut scene_row = row();
+        let mut src = model_source(model, "none");
+        src.material = override_mat;
+        scene_row.set(&src).unwrap();
+        write_scene(root, scene_row);
+    };
+
+    // 1. P2-3: LOD0 has UV1 for MToon shade_color_texture, embedded primitive LOD1 lacks UV1 -> rejected.
+    {
+        let mut importers = default_importers().unwrap();
+        add_bundle(
+            root,
+            &mut importers,
+            "img",
+            "1",
+            ImportedBundle::primary_only(
+                image.source_id(),
+                NpakEntryKind::Image,
+                image_bytes.clone(),
+                vec![],
+            ),
+        );
+        let model_asset = ModelAsset::new(vec![ModelNode {
+            id: entity(1),
+            name: "MeshNode".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            primitives: vec![ModelPrimitive {
+                mesh: lod0,
+                material: Some(mtoon_uv1),
+            }],
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        }])
+        .unwrap()
+        .with_primitive_lods(vec![vec![
+            ModelPrimitiveLod {
+                mesh: lod0,
+                triangle_count: 2,
+                geometric_error: 0.0,
+                max_distance: Some(10.0),
+                bounds: None,
+            },
+            ModelPrimitiveLod {
+                mesh: lod1_no_uv1,
+                triangle_count: 1,
+                geometric_error: 0.1,
+                max_distance: None,
+                bounds: None,
+            },
+        ]])
+        .unwrap();
+        let primary_prod = ImportedProduct::new(
+            model,
+            NpakEntryKind::Model,
+            model_asset.encode_cooked().unwrap(),
+            model_asset.dependencies().map(|(r, _)| r).collect(),
+        );
+        add_bundle(
+            root,
+            &mut importers,
+            "model",
+            "lod-bad-uv",
+            ImportedBundle::new(
+                primary_prod,
+                vec![
+                    make_lod_mesh(lod0, true, 2),
+                    make_lod_mesh(lod1_no_uv1, false, 1),
+                    material_product(mtoon_uv1, mtoon_desc.clone()),
+                ],
+            )
+            .unwrap(),
+        );
+        write_model_scene(None);
+        let error = cook(root, importers).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "mesh {lod1_no_uv1} lacks UV set 1 required by material {mtoon_uv1}"
+            )),
+            "expected LOD1 UV1 rejection, got: {error}"
+        );
+    }
+
+    // 2. P2-3: Embedded LOD1 with wrong product kind rejected; override material UV1 rejected;
+    // valid LOD1 with UV1 succeeds while staying out of model.dependencies() (lazy loading intact).
+    {
+        let mut importers = default_importers().unwrap();
+        add_bundle(
+            root,
+            &mut importers,
+            "img",
+            "2",
+            ImportedBundle::primary_only(
+                image.source_id(),
+                NpakEntryKind::Image,
+                image_bytes.clone(),
+                vec![],
+            ),
+        );
+        let bad_kind_model = ModelAsset::new(vec![ModelNode {
+            id: entity(1),
+            name: "MeshNode".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            primitives: vec![ModelPrimitive {
+                mesh: lod0,
+                material: Some(plain_mat),
+            }],
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        }])
+        .unwrap()
+        .with_primitive_lods(vec![vec![
+            ModelPrimitiveLod {
+                mesh: lod0,
+                triangle_count: 2,
+                geometric_error: 0.0,
+                max_distance: Some(10.0),
+                bounds: None,
+            },
+            ModelPrimitiveLod {
+                mesh: lod1_wrong_kind,
+                triangle_count: 1,
+                geometric_error: 0.1,
+                max_distance: None,
+                bounds: None,
+            },
+        ]])
+        .unwrap();
+        add_bundle(
+            root,
+            &mut importers,
+            "model",
+            "lod-bad-kind",
+            ImportedBundle::new(
+                ImportedProduct::new(
+                    model,
+                    NpakEntryKind::Model,
+                    bad_kind_model.encode_cooked().unwrap(),
+                    bad_kind_model.dependencies().map(|(r, _)| r).collect(),
+                ),
+                vec![
+                    make_lod_mesh(lod0, true, 2),
+                    ImportedProduct::new(lod1_wrong_kind, NpakEntryKind::Raw, vec![1], vec![]),
+                    material_product(plain_mat, Material3dDescriptor::default()),
+                ],
+            )
+            .unwrap(),
+        );
+        write_model_scene(None);
+        let error = cook(root, importers).unwrap_err();
+        assert!(
+            matches!(
+                error.root_error(),
+                DeliveryError::WrongProductKind {
+                    owner,
+                    reference,
+                    expected: NpakEntryKind::Mesh,
+                    actual: NpakEntryKind::Raw,
+                } if *owner == model && *reference == lod1_wrong_kind
+            ),
+            "expected LOD1 WrongProductKind, got: {error}"
+        );
+
+        // Override material requiring UV1 also validates embedded LOD1.
+        let mut override_importers = default_importers().unwrap();
+        add_bundle(
+            root,
+            &mut override_importers,
+            "img",
+            "3",
+            ImportedBundle::primary_only(
+                image.source_id(),
+                NpakEntryKind::Image,
+                image_bytes.clone(),
+                vec![],
+            ),
+        );
+        let plain_model_with_lod1 = ModelAsset::new(vec![ModelNode {
+            id: entity(1),
+            name: "MeshNode".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            primitives: vec![ModelPrimitive {
+                mesh: lod0,
+                material: Some(plain_mat),
+            }],
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        }])
+        .unwrap()
+        .with_primitive_lods(vec![vec![
+            ModelPrimitiveLod {
+                mesh: lod0,
+                triangle_count: 2,
+                geometric_error: 0.0,
+                max_distance: Some(10.0),
+                bounds: None,
+            },
+            ModelPrimitiveLod {
+                mesh: lod1_no_uv1,
+                triangle_count: 1,
+                geometric_error: 0.1,
+                max_distance: None,
+                bounds: None,
+            },
+        ]])
+        .unwrap();
+        add_bundle(
+            root,
+            &mut override_importers,
+            "model",
+            "lod-override",
+            ImportedBundle::new(
+                ImportedProduct::new(
+                    model,
+                    NpakEntryKind::Model,
+                    plain_model_with_lod1.encode_cooked().unwrap(),
+                    plain_model_with_lod1
+                        .dependencies()
+                        .map(|(r, _)| r)
+                        .collect(),
+                ),
+                vec![
+                    make_lod_mesh(lod0, true, 2),
+                    make_lod_mesh(lod1_no_uv1, false, 1),
+                    material_product(plain_mat, Material3dDescriptor::default()),
+                    material_product(mtoon_uv1, mtoon_desc.clone()),
+                ],
+            )
+            .unwrap(),
+        );
+        write_model_scene(Some(mtoon_uv1));
+        let error = cook(root, override_importers).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "mesh {lod1_no_uv1} lacks UV set 1 required by material {mtoon_uv1}"
+            )),
+            "expected override LOD1 UV1 rejection, got: {error}"
+        );
+
+        // Valid LOD1 with UV1 succeeds and remains optional/lazy (not in model.dependencies()).
+        let mut ok_importers = default_importers().unwrap();
+        add_bundle(
+            root,
+            &mut ok_importers,
+            "img",
+            "4",
+            ImportedBundle::primary_only(
+                image.source_id(),
+                NpakEntryKind::Image,
+                image_bytes,
+                vec![],
+            ),
+        );
+        let ok_model = ModelAsset::new(vec![ModelNode {
+            id: entity(1),
+            name: "MeshNode".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            primitives: vec![ModelPrimitive {
+                mesh: lod0,
+                material: Some(mtoon_uv1),
+            }],
+            skin: None,
+            morph_weights: None,
+            camera: None,
+            light: None,
+        }])
+        .unwrap()
+        .with_primitive_lods(vec![vec![
+            ModelPrimitiveLod {
+                mesh: lod0,
+                triangle_count: 2,
+                geometric_error: 0.0,
+                max_distance: Some(10.0),
+                bounds: None,
+            },
+            ModelPrimitiveLod {
+                mesh: lod1_uv1,
+                triangle_count: 1,
+                geometric_error: 0.1,
+                max_distance: None,
+                bounds: None,
+            },
+        ]])
+        .unwrap();
+        assert!(!ok_model.dependencies().any(|(r, _)| r == lod1_uv1));
+        add_bundle(
+            root,
+            &mut ok_importers,
+            "model",
+            "lod-ok",
+            ImportedBundle::new(
+                ImportedProduct::new(
+                    model,
+                    NpakEntryKind::Model,
+                    ok_model.encode_cooked().unwrap(),
+                    ok_model.dependencies().map(|(r, _)| r).collect(),
+                ),
+                vec![
+                    make_lod_mesh(lod0, true, 2),
+                    make_lod_mesh(lod1_uv1, true, 1),
+                    material_product(mtoon_uv1, mtoon_desc),
+                ],
+            )
+            .unwrap(),
+        );
+        write_model_scene(None);
+        let report = cook(root, ok_importers).unwrap();
+        let archive = NpakArchive::open(&report.archive).unwrap();
+        archive
+            .read_product_kind(lod1_uv1, NpakEntryKind::Mesh)
+            .unwrap();
+    }
+
+    // 3. P2-2: Valid NCHR paired with mismatched ModelAsset (wrong entity UUID) rejected by Cook.
+    {
+        let mut importers = default_importers().unwrap();
+        let mismatched_rig = CharacterRigAsset {
+            spec_version: CharacterRigSpecVersion::Vrm1,
+            skeleton: vec![CharacterSkeletonBone {
+                bone_index: 0,
+                node_index: 0,
+                entity_id: entity(99),
+                name: "WrongEntity".into(),
+                parent_bone: None,
+            }],
+            humanoid_bones: std::collections::BTreeMap::from([("hips".into(), 0)]),
+            spring_bone: None,
+            node_constraints: Vec::new(),
+            look_at: None,
+            expressions: None,
+        }
+        .encode_cooked()
+        .unwrap();
+        let model_asset = ModelAsset::new(vec![node(1, &[])])
+            .unwrap()
+            .with_character_rig(rig_ref)
+            .unwrap();
+        add_bundle(
+            root,
+            &mut importers,
+            "model",
+            "rig-mismatch",
+            ImportedBundle::new(
+                ImportedProduct::new(
+                    model,
+                    NpakEntryKind::Model,
+                    model_asset.encode_cooked().unwrap(),
+                    model_asset.dependencies().map(|(r, _)| r).collect(),
+                ),
+                vec![ImportedProduct::new(
+                    rig_ref,
+                    NpakEntryKind::CharacterRig,
+                    mismatched_rig,
+                    vec![],
+                )],
+            )
+            .unwrap(),
+        );
+        write_model_scene(None);
+        let error = cook(root, importers).unwrap_err();
+        assert!(
+            error.to_string().contains("does not match model"),
+            "expected NCHR/Model mismatch rejection in Cook, got: {error}"
+        );
+    }
+
+    // 4. P1-3: PoseDatabase wrong dependency kind, count mismatch, and pairing mismatch rejected by Cook.
+    #[cfg(feature = "baozi-importer")]
+    {
+        use nara_asset::{AssetMeta, AssetSourcePath, ImportContext};
+
+        let glb = include_bytes!("../fixtures/baozi_extended/RiggedSimple/RiggedSimple.glb");
+        let meta = AssetMeta::from_ron(format!(
+            r#"AssetMeta(id: "{MODEL}", importer: "nara.baozi", settings: ())"#
+        ))
+        .unwrap();
+        let path = AssetSourcePath::new("assets/rigged.glb").unwrap();
+        let ctx = ImportContext::new(&meta, "test").with_source_path(&path);
+        let imported = nara_import_baozi::import_with_report(glb, &ctx).unwrap();
+        let standalone_clip_ref = imported
+            .animations
+            .iter()
+            .find_map(|anim| anim.skeletal_clip)
+            .unwrap();
+        let standalone_clip_bytes = imported
+            .bundle
+            .get(standalone_clip_ref)
+            .unwrap()
+            .bytes
+            .clone();
+        let pose_db = nara_import_baozi::cook_pose_database(glb, &ctx, None).unwrap();
+        let raw_db_bytes = pose_db.database_product.bytes;
+        let hot_bytes = pose_db.hot_clip_products[0].bytes.clone();
+
+        let db_ref = named(model, "pdb-only");
+        let hot_ref = named(model, "pdb-hot-0");
+        let wrong_kind_ref = named(model, "pdb-hot-raw");
+        let wrong_pclip_ref = named(model, "pdb-hot-wrong");
+
+        let make_db_bundle = |db_deps: Vec<AssetProductRef>, extra: Vec<ImportedProduct>| {
+            let model_asset = ModelAsset::new(vec![node(1, &[])])
+                .unwrap()
+                .with_typed_clips(vec![ModelTypedClip {
+                    product: db_ref,
+                    kind: ModelClipKind::PoseDatabase,
+                }])
+                .unwrap();
+            let mut subs = vec![ImportedProduct::new(
+                db_ref,
+                NpakEntryKind::PoseDatabase,
+                raw_db_bytes.clone(),
+                db_deps,
+            )];
+            subs.extend(extra);
+            ImportedBundle::new(
+                ImportedProduct::new(
+                    model,
+                    NpakEntryKind::Model,
+                    model_asset.encode_cooked().unwrap(),
+                    model_asset.dependencies().map(|(r, _)| r).collect(),
+                ),
+                subs,
+            )
+            .unwrap()
+        };
+
+        // 4a. Valid PDB0-only cook persists NPDB hot clip table in NPAK.
+        let mut ok_importers = default_importers().unwrap();
+        add_bundle(
+            root,
+            &mut ok_importers,
+            "model",
+            "pdb-ok",
+            make_db_bundle(
+                vec![hot_ref],
+                vec![ImportedProduct::new(
+                    hot_ref,
+                    NpakEntryKind::SkeletalClip,
+                    hot_bytes.clone(),
+                    vec![],
+                )],
+            ),
+        );
+        write_model_scene(None);
+        let report = cook(root, ok_importers).unwrap();
+        let archive = NpakArchive::open(&report.archive).unwrap();
+        let cooked_db_bytes = archive
+            .read_product_kind(db_ref, NpakEntryKind::PoseDatabase)
+            .unwrap();
+        let decoded_db = nara_animation::PoseDatabaseAsset::from_cooked(&cooked_db_bytes).unwrap();
+        assert_eq!(decoded_db.hot_clips(), &[hot_ref]);
+        drop(archive);
+
+        // 4b. Wrong dependency kind (Raw instead of SkeletalClip) -> WrongProductKind.
+        let mut wrong_kind_importers = default_importers().unwrap();
+        add_bundle(
+            root,
+            &mut wrong_kind_importers,
+            "model",
+            "pdb-wrong-kind",
+            make_db_bundle(
+                vec![wrong_kind_ref],
+                vec![ImportedProduct::new(
+                    wrong_kind_ref,
+                    NpakEntryKind::Raw,
+                    vec![0],
+                    vec![],
+                )],
+            ),
+        );
+        let error = cook(root, wrong_kind_importers).unwrap_err();
+        assert!(
+            matches!(
+                error.root_error(),
+                DeliveryError::WrongProductKind {
+                    owner,
+                    reference,
+                    expected: NpakEntryKind::SkeletalClip,
+                    actual: NpakEntryKind::Raw,
+                } if *owner == db_ref && *reference == wrong_kind_ref
+            ),
+            "expected WrongProductKind for PoseDatabase hot dep, got: {error}"
+        );
+
+        // 4c. Hot-clip count mismatch (0 deps for 1-clip PDB0) -> rejected.
+        let mut bad_count_importers = default_importers().unwrap();
+        add_bundle(
+            root,
+            &mut bad_count_importers,
+            "model",
+            "pdb-bad-count",
+            make_db_bundle(vec![], vec![]),
+        );
+        let error = cook(root, bad_count_importers).unwrap_err();
+        assert!(
+            error.to_string().contains("hot clip dependencies"),
+            "expected hot clip count mismatch, got: {error}"
+        );
+
+        // 4d. Pairing mismatch (valid PCLIP with different content_hash) -> rejected.
+        let mut bad_pair_importers = default_importers().unwrap();
+        add_bundle(
+            root,
+            &mut bad_pair_importers,
+            "model",
+            "pdb-bad-pair",
+            make_db_bundle(
+                vec![wrong_pclip_ref],
+                vec![ImportedProduct::new(
+                    wrong_pclip_ref,
+                    NpakEntryKind::SkeletalClip,
+                    standalone_clip_bytes,
+                    vec![],
+                )],
+            ),
+        );
+        let error = cook(root, bad_pair_importers).unwrap_err();
+        assert!(
+            error.to_string().contains("does not match PDB0 header"),
+            "expected PDB0 pairing mismatch rejection, got: {error}"
+        );
+    }
+}
+
+#[cfg(feature = "baozi-importer")]
+#[test]
+fn rigged_simple_glb_preserves_non_ascending_preorder_into_animation_graph_player() {
+    use nara_animation::prelude::{
+        AnimationGraph, AnimationGraphPlayer, AnimationNode, AnimationPlugin, ClipNode,
+        CompiledSkinLayout, SkeletalClipAsset, SkinPoseBuffer3d,
+    };
+    use nara_app::App;
+    use nara_asset::{AssetMeta, AssetPlugin, AssetServer, AssetSourcePath, Assets, ImportContext};
+    use nara_scene::spatial::{SpatialPlugin, Transform};
+    use std::time::Duration;
+
+    let glb = include_bytes!("../fixtures/baozi_extended/RiggedSimple/RiggedSimple.glb");
+    let meta = AssetMeta::from_ron(format!(
+        r#"AssetMeta(id: "{MODEL}", importer: "nara.baozi", settings: ())"#
+    ))
+    .unwrap();
+    let path = AssetSourcePath::new("assets/RiggedSimple.glb").unwrap();
+    let ctx = ImportContext::new(&meta, "test").with_source_path(&path);
+
+    let imported = nara_import_baozi::import_with_report(glb, &ctx).unwrap();
+    let model = ModelAsset::from_cooked(&imported.bundle.primary().bytes).unwrap();
+
+    // RiggedSimple has Armature.children = [3 (Bone), 2 (Cylinder)] — non-ascending!
+    // Exact scene.nodes_preorder() puts Bone & Bone.001 BEFORE the mesh node.
+    let names: Vec<&str> = model.nodes().iter().map(|n| n.name.as_str()).collect();
+    let bone_idx = names.iter().position(|&n| n == "Bone").expect("Bone node");
+    let bone_001_idx = names
+        .iter()
+        .position(|&n| n == "Bone.001")
+        .expect("Bone.001 node");
+    assert_eq!(model.nodes()[bone_001_idx].parent, Some(bone_idx as u32));
+    assert!(
+        bone_idx < bone_001_idx,
+        "parent Bone must precede child Bone.001: {names:?}"
+    );
+    let mesh_node_idx = model
+        .nodes()
+        .iter()
+        .position(|n| n.skin.is_some())
+        .expect("skinned mesh node");
+    assert!(
+        bone_001_idx < mesh_node_idx,
+        "non-ascending Armature.children = [3, 2] must place Bone.001 ({bone_001_idx}) before skinned mesh ({mesh_node_idx}): {names:?}"
+    );
+
+    let skin = model.nodes()[mesh_node_idx].skin.as_ref().unwrap();
+    let skeleton = nara_asset::model::SkeletonAsset::from_cooked(
+        &imported.bundle.get(skin.skeleton).unwrap().bytes,
+    )
+    .unwrap();
+    let pclip_ref = imported
+        .animations
+        .iter()
+        .find_map(|a| a.skeletal_clip)
+        .expect("RiggedSimple PCLIP");
+    let pclip =
+        SkeletalClipAsset::from_bytes(imported.bundle.get(pclip_ref).unwrap().bytes.clone())
+            .unwrap();
+    let prop_clip_ref = imported.animations[0].clip;
+    let prop_clip = nara_animation::PropertyAnimationClip::from_cooked(
+        &imported.bundle.get(prop_clip_ref).unwrap().bytes,
+    )
+    .unwrap();
+
+    let layout =
+        std::sync::Arc::new(CompiledSkinLayout::try_from_model_skin(&model, 0, &skeleton).unwrap());
+    assert_eq!(layout.bone_count(), model.nodes().len());
+    for i in 0..model.nodes().len() {
+        assert_eq!(layout.scene_node_to_dfs(i).unwrap().index(), i);
+    }
+
+    // Play PCLIP through AnimationGraphPlayer + SkinPoseBuffer3d at t = 0.5s.
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, AnimationPlugin))
+        .unwrap();
+    let (bone_entity, bone_001_entity) = {
+        let world = app.world_mut().unwrap();
+        let entities: Vec<_> = model
+            .nodes()
+            .iter()
+            .map(|n| {
+                world
+                    .spawn(Transform::try_from_affine(n.local_transform).unwrap())
+                    .id()
+            })
+            .collect();
+        let clip_handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_anonymous::<SkeletalClipAsset>()
+            .unwrap();
+        world
+            .resource_mut::<Assets<SkeletalClipAsset>>()
+            .insert(clip_handle, pclip);
+        let graph =
+            AnimationGraph::new_skeletal(AnimationNode::Clip(ClipNode::skeletal(clip_handle)), [])
+                .unwrap();
+        let graph_handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_anonymous::<AnimationGraph>()
+            .unwrap();
+        world
+            .resource_mut::<Assets<AnimationGraph>>()
+            .insert(graph_handle, graph);
+        let buffer = SkinPoseBuffer3d::from_layout(layout).with_scene_entities(&entities);
+        world.spawn((AnimationGraphPlayer::new(graph_handle), buffer));
+        (entities[bone_idx], entities[bone_001_idx])
+    };
+
+    // Play PCLIP through AnimationGraphPlayer + SkinPoseBuffer3d across 20 x 50ms = 1.0s
+    // (avoiding single-frame max_delta clamping).
+    for _ in 0..20 {
+        app.update_with_delta(Duration::from_millis(50)).unwrap();
+    }
+    let sample_at = Duration::from_secs(1);
+    let world = app.world();
+    let bone_rest = Transform::try_from_affine(model.nodes()[bone_idx].local_transform).unwrap();
+    let bone_001_rest =
+        Transform::try_from_affine(model.nodes()[bone_001_idx].local_transform).unwrap();
+    let bone_live = *world.get::<Transform>(bone_entity).unwrap();
+    let bone_001_live = *world.get::<Transform>(bone_001_entity).unwrap();
+
+    // Cross-check against ground-truth PropertyAnimationClip tracks for Bone and Bone.001.
+    let bone_001_uuid = model.nodes()[bone_001_idx].id;
+    let prop_rot_track = prop_clip
+        .tracks()
+        .iter()
+        .find(|t| t.target_child == Some(bone_001_uuid) && t.path.to_string() == "rotation")
+        .expect("Bone.001 rotation track in RiggedSimple");
+    let expected_rot = match prop_rot_track.sample(sample_at).as_ref() {
+        nara_animation::KeyframeValue::Quat(q) => *q,
+        other => panic!("unexpected rotation sample: {other:?}"),
+    };
+
+    // Bone.001 must have moved significantly away from rest and match the property clip rotation,
+    // while un-animated Bone must remain at its rest rotation!
+    assert!(
+        bone_001_live.rotation.dot(bone_001_rest.rotation).abs() < 0.99,
+        "Bone.001 must receive RiggedSimple animation rotation (live {:?}, rest {:?}, expected {:?})",
+        bone_001_live.rotation,
+        bone_001_rest.rotation,
+        expected_rot
+    );
+    assert!(
+        bone_001_live.rotation.dot(expected_rot).abs() > 0.995,
+        "Bone.001 PCLIP rotation {:?} must match PropertyAnimationClip {:?}",
+        bone_001_live.rotation,
+        expected_rot
+    );
+    assert!(
+        bone_live.rotation.dot(bone_rest.rotation).abs() > 0.999,
+        "Bone must NOT receive Bone.001's animation (got {:?}, rest {:?})",
+        bone_live.rotation,
+        bone_rest.rotation
+    );
+}

@@ -417,6 +417,32 @@ pub enum CharacterRigError {
     ColliderGroupOutOfRange { chain: usize, group: u32 },
     #[error("spring chain {chain} must contain at least one joint")]
     EmptySpringChain { chain: usize },
+    #[error(
+        "character rig bone {bone} references out-of-range model node {node_index} ({model_nodes} nodes)"
+    )]
+    ModelNodeOutOfRange {
+        bone: u16,
+        node_index: u32,
+        model_nodes: usize,
+    },
+    #[error(
+        "character rig bone {bone} entity {rig_entity} does not match model node {node_index} entity {model_entity}"
+    )]
+    ModelNodeEntityMismatch {
+        bone: u16,
+        node_index: u32,
+        rig_entity: EntityUuid,
+        model_entity: EntityUuid,
+    },
+    #[error(
+        "character rig bone {bone} parent {rig_parent:?} does not match model node {node_index} parent {model_parent:?}"
+    )]
+    ModelParentMismatch {
+        bone: u16,
+        node_index: u32,
+        rig_parent: Option<u32>,
+        model_parent: Option<u32>,
+    },
 }
 
 /// Binary encode/decode failure for `NCHR` v1 payloads.
@@ -523,6 +549,45 @@ impl CharacterRigAsset {
             validate_expressions(expressions, &check_bone)?;
         }
 
+        Ok(())
+    }
+
+    /// Validates that every bone in this character rig binds to an in-bounds node of `model` with
+    /// matching [`EntityUuid`] and parent hierarchy.
+    pub fn validate_against_model(
+        &self,
+        model: &super::ModelAsset,
+    ) -> Result<(), CharacterRigError> {
+        self.validate()?;
+        let nodes = model.nodes();
+        for bone in &self.skeleton {
+            let Some(model_node) = nodes.get(bone.node_index as usize) else {
+                return Err(CharacterRigError::ModelNodeOutOfRange {
+                    bone: bone.bone_index,
+                    node_index: bone.node_index,
+                    model_nodes: nodes.len(),
+                });
+            };
+            if model_node.id != bone.entity_id {
+                return Err(CharacterRigError::ModelNodeEntityMismatch {
+                    bone: bone.bone_index,
+                    node_index: bone.node_index,
+                    rig_entity: bone.entity_id,
+                    model_entity: model_node.id,
+                });
+            }
+            let expected_parent = bone
+                .parent_bone
+                .map(|parent_bone| self.skeleton[usize::from(parent_bone)].node_index);
+            if model_node.parent != expected_parent {
+                return Err(CharacterRigError::ModelParentMismatch {
+                    bone: bone.bone_index,
+                    node_index: bone.node_index,
+                    rig_parent: expected_parent,
+                    model_parent: model_node.parent,
+                });
+            }
+        }
         Ok(())
     }
 

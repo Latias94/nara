@@ -324,6 +324,15 @@ impl Cooker {
                                 .entry((primitive.mesh, material))
                                 .or_insert(reference);
                         }
+                        for lod in primitive.lods(&model) {
+                            if lod.mesh != primitive.mesh {
+                                links.optional_model_lods.push((
+                                    reference,
+                                    lod.mesh,
+                                    primitive.material,
+                                ));
+                            }
+                        }
                         if let Some(skin) = &node.skin {
                             links
                                 .skins
@@ -337,6 +346,9 @@ impl Cooker {
                                 .or_insert((reference, node.id));
                         }
                     }
+                }
+                if let Some(rig_ref) = model.character_rig() {
+                    links.character_rigs.push((reference, rig_ref));
                 }
                 linked.extend(model.dependencies());
             }
@@ -419,8 +431,43 @@ impl Cooker {
             }
             #[cfg(feature = "3d")]
             NpakEntryKind::PoseDatabase => {
-                nara_animation::PoseDatabaseAsset::validate_bytes(&bytes)
+                let parsed = nara_animation::PoseDatabaseAsset::from_cooked(&bytes)
                     .map_err(|error| asset.error(error))?;
+                let expected_clips = parsed.clip_count() as usize;
+                let hot_clips: Vec<AssetProductRef> = if !parsed.hot_clips().is_empty() {
+                    if !dependencies.is_empty() && dependencies.as_slice() != parsed.hot_clips() {
+                        return Err(asset.error(format!(
+                            "pose database {reference} product dependencies do not match embedded NPDB hot clip table"
+                        )));
+                    }
+                    parsed.hot_clips().to_vec()
+                } else {
+                    if dependencies.len() != expected_clips {
+                        return Err(asset.error(format!(
+                            "pose database {reference} declares {expected_clips} clips but lists {} hot clip dependencies",
+                            dependencies.len()
+                        )));
+                    }
+                    dependencies.clone()
+                };
+                if hot_clips.len() != expected_clips {
+                    return Err(asset.error(format!(
+                        "pose database {reference} declares {expected_clips} clips but binds {} hot clips",
+                        hot_clips.len()
+                    )));
+                }
+                let cooked_db = parsed
+                    .with_hot_clips(hot_clips.clone())
+                    .map_err(|error| asset.error(error))?;
+                bytes = cooked_db
+                    .encode_cooked()
+                    .map_err(|error| asset.error(error))?;
+                compress = bytes.len() >= 1_024;
+                dependencies.clear();
+                for &hot_ref in &hot_clips {
+                    linked.push((hot_ref, NpakEntryKind::SkeletalClip));
+                }
+                links.pose_databases.push((reference, cooked_db));
             }
             #[cfg(not(feature = "3d"))]
             NpakEntryKind::PoseDatabase => {

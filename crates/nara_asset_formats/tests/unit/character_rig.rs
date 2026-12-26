@@ -478,3 +478,92 @@ fn nmdl_v1_character_rig_and_typed_clips_flags_preserve_legacy_bytes() {
             .is_err()
     );
 }
+
+#[test]
+fn character_rig_validate_against_model_checks_bounds_ids_and_parents() {
+    use crate::model::{ModelAsset, ModelNode};
+    use nara_core::Affine3A;
+
+    let make_model = |nodes: Vec<(u16, Option<u32>)>| {
+        ModelAsset::new(
+            nodes
+                .into_iter()
+                .map(|(seed, parent)| ModelNode {
+                    id: bone_id(seed),
+                    name: format!("Node{seed}"),
+                    parent,
+                    local_transform: Affine3A::IDENTITY,
+                    primitives: Vec::new(),
+                    skin: None,
+                    morph_weights: None,
+                    camera: None,
+                    light: None,
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+
+    let rig = CharacterRigAsset {
+        spec_version: CharacterRigSpecVersion::Vrm1,
+        skeleton: vec![
+            CharacterSkeletonBone {
+                bone_index: 0,
+                node_index: 0,
+                entity_id: bone_id(0),
+                name: "Root".into(),
+                parent_bone: None,
+            },
+            CharacterSkeletonBone {
+                bone_index: 1,
+                node_index: 1,
+                entity_id: bone_id(1),
+                name: "Child".into(),
+                parent_bone: Some(0),
+            },
+        ],
+        humanoid_bones: BTreeMap::from([("hips".into(), 0)]),
+        spring_bone: None,
+        node_constraints: Vec::new(),
+        look_at: None,
+        expressions: None,
+    };
+
+    // Exact match passes.
+    let valid_model = make_model(vec![(0, None), (1, Some(0))]);
+    rig.validate_against_model(&valid_model).unwrap();
+
+    // Model with fewer nodes fails ModelNodeOutOfRange.
+    let short_model = make_model(vec![(0, None)]);
+    assert!(matches!(
+        rig.validate_against_model(&short_model),
+        Err(CharacterRigError::ModelNodeOutOfRange {
+            bone: 1,
+            node_index: 1,
+            model_nodes: 1,
+        })
+    ));
+
+    // Mismatched entity UUID fails ModelNodeEntityMismatch.
+    let wrong_id_model = make_model(vec![(0, None), (99, Some(0))]);
+    assert!(matches!(
+        rig.validate_against_model(&wrong_id_model),
+        Err(CharacterRigError::ModelNodeEntityMismatch {
+            bone: 1,
+            node_index: 1,
+            ..
+        })
+    ));
+
+    // Mismatched parent hierarchy fails ModelParentMismatch.
+    let wrong_parent_model = make_model(vec![(0, None), (1, None)]);
+    assert!(matches!(
+        rig.validate_against_model(&wrong_parent_model),
+        Err(CharacterRigError::ModelParentMismatch {
+            bone: 1,
+            node_index: 1,
+            rig_parent: Some(0),
+            model_parent: None,
+        })
+    ));
+}
