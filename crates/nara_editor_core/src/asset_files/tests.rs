@@ -576,3 +576,62 @@ fn import_apply_distinguishes_pending_journal_recovery_from_disk_conflicts() {
     assert!(matches!(disk_err, AssetFileError::Conflict(_)));
     assert!(disk_err.to_string().contains("changed on disk"));
 }
+
+#[test]
+fn delete_blocks_entry_scene_referenced_by_editor_state_and_keeps_project_openable() {
+    use crate::EditorProject;
+    use nara_scene::authoring::SceneDocument;
+
+    let temp = project();
+    let root = temp.path();
+    write_manifest(root, "assets");
+    let scene_rel = "levels/intro.scene.ron";
+    fs::create_dir_all(root.join("assets/levels")).unwrap();
+    let doc = SceneDocument::new("0193f100-3333-7000-8000-000000000001".parse().unwrap());
+    doc.write(root.join("assets").join(scene_rel)).unwrap();
+    AssetImportDraft::load(root, scene_rel)
+        .unwrap()
+        .apply()
+        .unwrap();
+
+    let scene_vfs = VfsPath::new(scene_rel).unwrap();
+    let mut editor_project = EditorProject::open(root).unwrap();
+    editor_project
+        .set_entry_scene(Some(scene_vfs.clone()))
+        .unwrap();
+
+    // Non-forced delete must reject because `.nara/local/editor-state.ron` references the scene.
+    let hits = scan_asset_references(root, scene_rel).unwrap();
+    assert_eq!(
+        hits,
+        vec![AssetReferenceHit {
+            path: ProjectWorkspaceLayout::EDITOR_STATE_REL.into()
+        }]
+    );
+    assert!(matches!(
+        delete_project_asset(root, scene_rel, false),
+        Err(AssetFileError::Referenced(found)) if found == hits
+    ));
+
+    // Reopening the project must still succeed with the intact entry scene.
+    let reopened = EditorProject::open(root).unwrap();
+    assert_eq!(reopened.entry_scene(), Some(&scene_vfs));
+
+    // Even when `scene` is absent and only `scene_id` remains in editor-state.ron, deletion
+    // must still be blocked by UUID match.
+    let scene_id = AssetImportDraft::load(root, scene_rel).unwrap().meta().id();
+    fs::write(
+        ProjectWorkspaceLayout::new(root).editor_state(),
+        format!("(scene_id: Some(\"{scene_id}\"))\n"),
+    )
+    .unwrap();
+    assert!(matches!(
+        delete_project_asset(root, scene_rel, false),
+        Err(AssetFileError::Referenced(found)) if found == hits
+    ));
+
+    // Clearing the entry scene allows clean non-forced deletion.
+    editor_project.set_entry_scene(None).unwrap();
+    delete_project_asset(root, scene_rel, false).unwrap();
+    assert!(!root.join("assets").join(scene_rel).exists());
+}

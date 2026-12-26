@@ -330,13 +330,13 @@ fn clean_locked_subdir(
     };
     let child_path = parent_path.join(child_name);
     let mut guards = Vec::with_capacity(lock_files.len());
-    let mut present_locks = Vec::with_capacity(lock_files.len());
+    let mut has_preserved_lock = false;
     for &lock_name in lock_files {
         match probe_lock(&dir, lock_name)? {
             LockProbe::Absent => {}
             LockProbe::Acquired(file) => {
                 guards.push(file);
-                present_locks.push(lock_name);
+                has_preserved_lock = true;
             }
             LockProbe::Busy => {
                 summary.record_skipped(
@@ -359,7 +359,7 @@ fn clean_locked_subdir(
         }
     }
 
-    let mut stats = clean_dir_entries(
+    let stats = clean_dir_entries(
         &mut dir,
         &child_path,
         display_path,
@@ -370,37 +370,120 @@ fn clean_locked_subdir(
         0,
         summary,
     )?;
-    // Release lock handles before unlinking lockfiles and removing the directory on Windows.
+    // Keep long-lived coordination lockfiles and their enclosing directory in place so
+    // cooperating processes waiting on the same path never serialize against an unlinked inode.
     drop(guards);
-    for lock_name in present_locks {
-        let lock_path = child_path.join(lock_name);
-        if let Ok(meta) = fs::symlink_metadata(&lock_path)
+    drop(dir);
+    if !dry_run && !has_preserved_lock && !stats.had_skipped {
+        remove_dir_if_empty(&child_path)?;
+    }
+    if stats.files > 0 || (!has_preserved_lock && !stats.had_skipped) {
+        summary.record_cleaned(scope, display_path.to_owned(), stats.bytes, stats.files);
+    }
+    Ok(stats.had_skipped)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_leased_dir(
+    parent: &SafeDir,
+    child_name: &str,
+    child_path: &Path,
+    child_display: &str,
+    scope: &'static str,
+    lease_busy_detail: &str,
+    dry_run: bool,
+    allow_busy_skip: bool,
+    summary: &mut CleanSummary,
+) -> io::Result<WalkStats> {
+    let mut slot = match open_child_safe(parent, child_name)? {
+        OpenChild::Present(dir) => dir,
+        OpenChild::Missing => return Ok(WalkStats::default()),
+        OpenChild::Symlink => {
+            summary.record_skipped(
+                scope,
+                child_display.to_owned(),
+                "symlink",
+                format!("refusing to traverse symlinked {scope} directory"),
+            );
+            return Ok(WalkStats {
+                had_skipped: true,
+                ..Default::default()
+            });
+        }
+        OpenChild::NotDir => {
+            return Ok(WalkStats {
+                had_skipped: true,
+                ..Default::default()
+            });
+        }
+    };
+    let lease = match probe_lock(&slot, ".active")? {
+        LockProbe::Absent => None,
+        LockProbe::Acquired(file) => Some(file),
+        LockProbe::Busy => {
+            summary.record_skipped(
+                scope,
+                child_display.to_owned(),
+                "active_lock",
+                lease_busy_detail,
+            );
+            return Ok(WalkStats {
+                had_skipped: true,
+                ..Default::default()
+            });
+        }
+        LockProbe::Symlink => {
+            summary.record_skipped(
+                scope,
+                format!("{child_display}/.active"),
+                "symlink",
+                "refusing to follow symlinked .active lease",
+            );
+            return Ok(WalkStats {
+                had_skipped: true,
+                ..Default::default()
+            });
+        }
+    };
+    let mut stats = clean_dir_entries(
+        &mut slot,
+        child_path,
+        child_display,
+        scope,
+        dry_run,
+        allow_busy_skip,
+        &[".active"],
+        0,
+        summary,
+    )?;
+    let had_lease = lease.is_some();
+    drop(lease);
+    if had_lease && !stats.had_skipped {
+        let lease_path = child_path.join(".active");
+        if let Ok(meta) = fs::symlink_metadata(&lease_path)
             && !is_link(&meta)
             && meta.is_file()
         {
             let len = meta.len();
-            if dry_run || remove_file_checked(&lock_path, true)? {
+            if dry_run || remove_file_checked(&lease_path, true)? {
                 stats.bytes = stats.bytes.saturating_add(len);
                 stats.files = stats.files.saturating_add(1);
             } else {
                 summary.record_skipped(
                     scope,
-                    format!("{display_path}/{lock_name}"),
+                    format!("{child_display}/.active"),
                     "active_lock",
-                    format!("{lock_name} became busy during cleanup"),
+                    format!("{lease_busy_detail} (became busy during cleanup)"),
                 );
                 stats.had_skipped = true;
             }
         }
     }
-    drop(dir);
+    drop(slot);
     if !dry_run && !stats.had_skipped {
-        remove_dir_if_empty(&child_path)?;
+        remove_dir_if_empty(child_path)?;
     }
-    if stats.files > 0 || !stats.had_skipped {
-        summary.record_cleaned(scope, display_path.to_owned(), stats.bytes, stats.files);
-    }
-    Ok(stats.had_skipped)
+    Ok(stats)
 }
 
 fn clean_rebuild_dir(
@@ -462,86 +545,17 @@ fn clean_rebuild_dir(
             Ok(false) => {}
         }
         if entry.is_dir {
-            let mut slot = match open_child_safe(&rebuild_dir, name)? {
-                OpenChild::Present(dir) => dir,
-                OpenChild::Missing => continue,
-                OpenChild::Symlink => {
-                    summary.record_skipped(
-                        "rebuild",
-                        child_display,
-                        "symlink",
-                        "refusing to traverse symlinked rebuild generation",
-                    );
-                    any_skipped = true;
-                    continue;
-                }
-                OpenChild::NotDir => {
-                    any_skipped = true;
-                    continue;
-                }
-            };
-            let lease = match probe_lock(&slot, ".active")? {
-                LockProbe::Absent => None,
-                LockProbe::Acquired(file) => Some(file),
-                LockProbe::Busy => {
-                    summary.record_skipped(
-                        "rebuild",
-                        child_display,
-                        "active_lock",
-                        "rebuild generation has an active .active lease",
-                    );
-                    any_skipped = true;
-                    continue;
-                }
-                LockProbe::Symlink => {
-                    summary.record_skipped(
-                        "rebuild",
-                        format!("{child_display}/.active"),
-                        "symlink",
-                        "refusing to follow symlinked .active lease",
-                    );
-                    any_skipped = true;
-                    continue;
-                }
-            };
-            let mut stats = clean_dir_entries(
-                &mut slot,
+            let stats = clean_leased_dir(
+                &rebuild_dir,
+                name,
                 &child_path,
                 &child_display,
                 "rebuild",
+                "rebuild generation has an active .active lease",
                 dry_run,
                 false,
-                &[".active"],
-                0,
                 summary,
             )?;
-            let had_lease = lease.is_some();
-            drop(lease);
-            if had_lease {
-                let lease_path = child_path.join(".active");
-                if let Ok(meta) = fs::symlink_metadata(&lease_path)
-                    && !is_link(&meta)
-                    && meta.is_file()
-                {
-                    let len = meta.len();
-                    if dry_run || remove_file_checked(&lease_path, true)? {
-                        stats.bytes = stats.bytes.saturating_add(len);
-                        stats.files = stats.files.saturating_add(1);
-                    } else {
-                        summary.record_skipped(
-                            "rebuild",
-                            format!("{child_display}/.active"),
-                            "active_lock",
-                            "rebuild generation lease became busy during cleanup",
-                        );
-                        stats.had_skipped = true;
-                    }
-                }
-            }
-            drop(slot);
-            if !dry_run && !stats.had_skipped {
-                remove_dir_if_empty(&child_path)?;
-            }
             any_skipped |= stats.had_skipped;
             if stats.files > 0 || !stats.had_skipped {
                 total_bytes = total_bytes.saturating_add(stats.bytes);
@@ -692,6 +706,22 @@ fn clean_run_tier(
             any_skipped |= clean_run_locks(&run_dir, &run_path, dry_run, summary)?;
         } else if name == ProjectWorkspaceLayout::SESSION_DIR && entry.is_dir {
             any_skipped |= clean_run_session(&run_dir, &run_path, dry_run, summary)?;
+        } else if name.starts_with(ProjectWorkspaceLayout::MCP_PLAY_DIR_PREFIX) && entry.is_dir {
+            let stats = clean_leased_dir(
+                &run_dir,
+                name,
+                &child_path,
+                &child_display,
+                "run",
+                "MCP play staging directory has an active .active lease",
+                dry_run,
+                true,
+                summary,
+            )?;
+            any_skipped |= stats.had_skipped;
+            if stats.files > 0 || !stats.had_skipped {
+                summary.record_cleaned("run", child_display, stats.bytes, stats.files);
+            }
         } else if entry.is_dir {
             match open_child_safe(&run_dir, name)? {
                 OpenChild::Present(mut sub) => {
@@ -774,6 +804,7 @@ fn clean_run_locks(
     };
     let locks_path = run_path.join(ProjectWorkspaceLayout::LOCKS_DIR);
     let mut any_skipped = false;
+    let mut preserved_locks = false;
     let mut bytes = 0u64;
     let mut files = 0u64;
 
@@ -826,28 +857,35 @@ fn clean_run_locks(
                 continue;
             }
             LockProbe::Acquired(file) => {
-                let len = file.metadata()?.len();
-                drop(file);
-                if dry_run || remove_file_checked(&child_path, true)? {
-                    bytes = bytes.saturating_add(len);
-                    files = files.saturating_add(1);
+                if name.ends_with(".lock") {
+                    // Long-lived coordination lockfiles (tools.lock, bake-lighting.lock,
+                    // doc-*.lock) must stay in place to preserve cross-process inode locking.
+                    drop(file);
+                    preserved_locks = true;
                 } else {
-                    summary.record_skipped(
-                        "run",
-                        child_display,
-                        "active_lock",
-                        format!("{name} became busy during cleanup"),
-                    );
-                    any_skipped = true;
+                    let len = file.metadata()?.len();
+                    drop(file);
+                    if dry_run || remove_file_checked(&child_path, true)? {
+                        bytes = bytes.saturating_add(len);
+                        files = files.saturating_add(1);
+                    } else {
+                        summary.record_skipped(
+                            "run",
+                            child_display,
+                            "active_lock",
+                            format!("{name} became busy during cleanup"),
+                        );
+                        any_skipped = true;
+                    }
                 }
             }
         }
     }
     drop(locks_dir);
-    if !dry_run && !any_skipped {
+    if !dry_run && !preserved_locks && !any_skipped {
         remove_dir_if_empty(&locks_path)?;
     }
-    if files > 0 || !any_skipped {
+    if files > 0 || (!preserved_locks && !any_skipped) {
         summary.record_cleaned(
             "run",
             ProjectWorkspaceLayout::LOCKS_REL.to_owned(),
@@ -963,7 +1001,7 @@ fn clean_save_journal_dir(
         );
         return Ok(true);
     }
-    let mut stats = clean_dir_entries(
+    let stats = clean_dir_entries(
         &mut dir,
         &journal_path,
         ProjectWorkspaceLayout::SAVE_JOURNAL_REL,
@@ -974,28 +1012,14 @@ fn clean_save_journal_dir(
         0,
         summary,
     )?;
-    let had_lock = lock.is_some();
+    // Keep transaction.lock in place to preserve cross-process inode locking.
+    let has_lock = lock.is_some();
     drop(lock);
-    if had_lock {
-        let lock_path = journal_path.join("transaction.lock");
-        if let Ok(meta) = fs::symlink_metadata(&lock_path)
-            && !is_link(&meta)
-            && meta.is_file()
-        {
-            let len = meta.len();
-            if dry_run || remove_file_checked(&lock_path, true)? {
-                stats.bytes = stats.bytes.saturating_add(len);
-                stats.files = stats.files.saturating_add(1);
-            } else {
-                stats.had_skipped = true;
-            }
-        }
-    }
     drop(dir);
-    if !dry_run && !stats.had_skipped {
+    if !dry_run && !has_lock && !stats.had_skipped {
         remove_dir_if_empty(&journal_path)?;
     }
-    if stats.files > 0 || !stats.had_skipped {
+    if stats.files > 0 || (!has_lock && !stats.had_skipped) {
         summary.record_cleaned(
             "local",
             ProjectWorkspaceLayout::SAVE_JOURNAL_REL.to_owned(),
@@ -1066,49 +1090,17 @@ fn clean_tx_dir(
         );
         return Ok(true);
     }
-    let mut bytes = 0u64;
-    let mut files = 0u64;
-    let mut had_skipped = false;
-    let had_lock = lock.is_some();
+    // Keep tx.lock in place to preserve cross-process authoring transaction locking.
+    let has_lock = lock.is_some();
     drop(lock);
-    if had_lock {
-        let lock_path = tx_path.join(ProjectWorkspaceLayout::TX_LOCK_FILE);
-        if let Ok(meta) = fs::symlink_metadata(&lock_path)
-            && !is_link(&meta)
-            && meta.is_file()
-        {
-            let len = meta.len();
-            if dry_run || remove_file_checked(&lock_path, true)? {
-                bytes = bytes.saturating_add(len);
-                files = files.saturating_add(1);
-            } else {
-                summary.record_skipped(
-                    "local",
-                    format!(
-                        "{}/{}",
-                        ProjectWorkspaceLayout::TX_REL,
-                        ProjectWorkspaceLayout::TX_LOCK_FILE
-                    ),
-                    "active_lock",
-                    "tx.lock became busy during cleanup",
-                );
-                had_skipped = true;
-            }
-        }
-    }
     drop(dir);
-    if !dry_run && !had_skipped {
+    if !dry_run && !has_lock {
         remove_dir_if_empty(&tx_path)?;
     }
-    if files > 0 || !had_skipped {
-        summary.record_cleaned(
-            "local",
-            ProjectWorkspaceLayout::TX_REL.to_owned(),
-            bytes,
-            files,
-        );
+    if !has_lock {
+        summary.record_cleaned("local", ProjectWorkspaceLayout::TX_REL.to_owned(), 0, 0);
     }
-    Ok(had_skipped)
+    Ok(false)
 }
 
 fn clean_local_tier(
@@ -1212,10 +1204,90 @@ fn clean_local_tier(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OsCacheKind {
+    SharedNic1,
+    GpuNplc,
+}
+
+enum OsCacheFileMatch {
+    Owned,
+    OwnedStaging,
+    Unowned,
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn is_nic1_bundle_filename(name: &str) -> bool {
+    name.strip_prefix("bundle-")
+        .and_then(|rest| rest.strip_suffix(".bin"))
+        .is_some_and(|hex| hex.len() == 64 && is_lower_hex(hex))
+}
+
+fn is_nic1_staging_filename(name: &str) -> bool {
+    name.strip_prefix(".nara-cache-")
+        .is_some_and(|suffix| suffix.len() == 32 && is_lower_hex(suffix))
+}
+
+fn is_safe_dir_staging_filename(name: &str) -> bool {
+    name.strip_prefix(".stage-")
+        .is_some_and(|suffix| suffix.len() == 32 && is_lower_hex(suffix))
+}
+
+fn is_ephemeral_tmp_filename(name: &str) -> bool {
+    name.strip_suffix(".tmp")
+        .is_some_and(|stem| stem.len() == 8 && is_lower_hex(stem))
+}
+
+fn has_magic(file: &mut File, magic: &[u8; 4]) -> io::Result<bool> {
+    use std::io::Read as _;
+    let mut header = [0u8; 4];
+    match file.read_exact(&mut header) {
+        Ok(()) => Ok(&header == magic),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn classify_os_cache_file(
+    kind: OsCacheKind,
+    name: &str,
+    file: &mut File,
+) -> io::Result<OsCacheFileMatch> {
+    match kind {
+        OsCacheKind::SharedNic1 => {
+            if is_nic1_bundle_filename(name) && has_magic(file, b"NIC1")? {
+                Ok(OsCacheFileMatch::Owned)
+            } else if is_nic1_staging_filename(name) {
+                Ok(OsCacheFileMatch::OwnedStaging)
+            } else {
+                Ok(OsCacheFileMatch::Unowned)
+            }
+        }
+        OsCacheKind::GpuNplc => {
+            if name.ends_with(".nplc") && has_magic(file, b"NPLC")? {
+                Ok(OsCacheFileMatch::Owned)
+            } else if name.contains(".nplc.tmp")
+                || is_safe_dir_staging_filename(name)
+                || ((name.starts_with(".stage-") || is_ephemeral_tmp_filename(name))
+                    && has_magic(file, b"NPLC")?)
+            {
+                Ok(OsCacheFileMatch::OwnedStaging)
+            } else {
+                Ok(OsCacheFileMatch::Unowned)
+            }
+        }
+    }
+}
+
 fn clean_os_cache(
     dir_opt: Option<PathBuf>,
     scope: &'static str,
-    lock_file: Option<&str>,
+    kind: OsCacheKind,
     dry_run: bool,
     summary: &mut CleanSummary,
 ) -> io::Result<()> {
@@ -1257,11 +1329,16 @@ fn clean_os_cache(
         }
         Err(error) => return Err(error),
     };
-    let mut lock_guard = None;
-    if let Some(lock_name) = lock_file {
+    let lock_file = match kind {
+        OsCacheKind::SharedNic1 => Some(ProjectWorkspaceLayout::IMPORT_CACHE_GC_LOCK_FILE),
+        OsCacheKind::GpuNplc => None,
+    };
+    // Hold `.gc.lock` across cleanup and keep it in place so concurrent workers never lock an
+    // unlinked inode.
+    let _lock_guard = if let Some(lock_name) = lock_file {
         match probe_lock(&root, lock_name)? {
-            LockProbe::Absent => {}
-            LockProbe::Acquired(file) => lock_guard = Some((lock_name, file)),
+            LockProbe::Absent => None,
+            LockProbe::Acquired(file) => Some(file),
             LockProbe::Busy => {
                 summary.record_skipped(
                     scope,
@@ -1281,44 +1358,127 @@ fn clean_os_cache(
                 return Ok(());
             }
         }
-    }
-    let skip_names: Vec<&str> = lock_file.into_iter().collect();
-    let mut stats = clean_dir_entries(
-        &mut root,
-        &dir_path,
-        &display,
-        scope,
-        dry_run,
-        true,
-        &skip_names,
-        0,
-        summary,
-    )?;
-    if let Some((lock_name, file)) = lock_guard {
-        drop(file);
-        let lock_path = dir_path.join(lock_name);
-        if let Ok(meta) = fs::symlink_metadata(&lock_path)
-            && !is_link(&meta)
-            && meta.is_file()
-        {
-            let len = meta.len();
-            if dry_run || remove_file_checked(&lock_path, true)? {
-                stats.bytes = stats.bytes.saturating_add(len);
-                stats.files = stats.files.saturating_add(1);
-            } else {
+    } else {
+        None
+    };
+
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    for entry in root.read_dir()? {
+        let Some(name) = entry.name.to_str() else {
+            summary.record_skipped(
+                scope,
+                format!("{display}/{}", entry.name.to_string_lossy()),
+                "unowned",
+                format!("preserved non-UTF-8 entry in {scope} directory"),
+            );
+            continue;
+        };
+        if lock_file == Some(name) {
+            continue;
+        }
+        let child_path = dir_path.join(name);
+        let child_display = format!("{display}/{name}");
+        match is_link_at(&child_path) {
+            Ok(true) => {
                 summary.record_skipped(
                     scope,
-                    format!("{display}/{lock_name}"),
-                    "active_lock",
-                    format!("{lock_name} became busy during cleanup"),
+                    child_display,
+                    "symlink",
+                    "refusing to follow or remove symbolic link or junction",
                 );
-                stats.had_skipped = true;
+                continue;
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+            Ok(false) => {}
+        }
+        if entry.is_dir {
+            // Never recurse into or delete subdirectories inside a shared OS cache directory.
+            summary.record_skipped(
+                scope,
+                child_display,
+                "unowned",
+                format!("preserved subdirectory not owned by {scope}"),
+            );
+            continue;
+        }
+        let mut file = match root.open_file(name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if is_link_io_error(&error) => {
+                summary.record_skipped(
+                    scope,
+                    child_display,
+                    "symlink",
+                    "refusing to follow or remove symbolic link",
+                );
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                summary.record_skipped(
+                    scope,
+                    child_display,
+                    "unowned",
+                    format!("preserved non-regular entry in {scope} directory"),
+                );
+                continue;
+            }
+            Err(error) if is_busy_error(&error) => {
+                summary.record_skipped(
+                    scope,
+                    child_display,
+                    "active_lock",
+                    "file is currently held open by another process",
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let classification = classify_os_cache_file(kind, name, &mut file)?;
+        match classification {
+            OsCacheFileMatch::Unowned => {
+                summary.record_skipped(
+                    scope,
+                    child_display,
+                    "unowned",
+                    format!("preserved file not owned by {scope}"),
+                );
+                continue;
+            }
+            OsCacheFileMatch::OwnedStaging => match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    summary.record_skipped(
+                        scope,
+                        child_display,
+                        "active_lock",
+                        "staging file is currently held by another process",
+                    );
+                    continue;
+                }
+                Err(TryLockError::Error(error)) => return Err(error),
+            },
+            OsCacheFileMatch::Owned => {}
+        }
+        let len = file.metadata()?.len();
+        drop(file);
+        if dry_run || remove_file_checked(&child_path, true)? {
+            bytes = bytes.saturating_add(len);
+            files = files.saturating_add(1);
+        } else {
+            summary.record_skipped(
+                scope,
+                child_display,
+                "active_lock",
+                "file is currently held open by another process",
+            );
         }
     }
+    drop(_lock_guard);
     drop(root);
-    if stats.files > 0 {
-        summary.record_cleaned(scope, display, stats.bytes, stats.files);
+    if files > 0 {
+        summary.record_cleaned(scope, display, bytes, files);
     }
     Ok(())
 }
@@ -1574,7 +1734,7 @@ pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
         clean_os_cache(
             shared_ddc_dir(),
             "shared-cache",
-            Some(ProjectWorkspaceLayout::IMPORT_CACHE_GC_LOCK_FILE),
+            OsCacheKind::SharedNic1,
             options.dry_run,
             &mut summary,
         )?;
@@ -1584,7 +1744,7 @@ pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
         clean_os_cache(
             pipeline_cache_dir(),
             "gpu-cache",
-            None,
+            OsCacheKind::GpuNplc,
             options.dry_run,
             &mut summary,
         )?;

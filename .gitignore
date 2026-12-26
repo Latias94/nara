@@ -1,5 +1,5 @@
 target/
-/dist/
+**/dist/
 repo-ref/
 .worktrees/
 .nara-supervised-play-canary-*/

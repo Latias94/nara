@@ -82,10 +82,24 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
         assert!(gitignore.lines().any(|entry| entry == line), "{gitignore}");
     }
     let gitattributes = fs::read_to_string(project.join(".gitattributes")).unwrap();
-    for ext in ["rs", "toml", "ron", "wesl", "wgsl", "fret", "json", "md"] {
+    for ext in [
+        "rs", "toml", "ron", "meta", "wesl", "wgsl", "fret", "json", "md",
+    ] {
         assert!(
             gitattributes.contains(&format!("*.{ext} text eol=lf")),
             "{ext}: {gitattributes}"
+        );
+    }
+    for meta_rel in [
+        "assets/main.scene.ron.meta",
+        "assets/sprite.prefab.ron.meta",
+        "assets/white.png.meta",
+    ] {
+        let bytes = fs::read(project.join(meta_rel)).unwrap();
+        assert!(bytes.contains(&b'\n'), "{meta_rel} should contain LF");
+        assert!(
+            !bytes.contains(&b'\r'),
+            "{meta_rel} must use LF line endings, not CRLF"
         );
     }
     for ext in ["glb", "vrm", "png", "ktx2", "opus", "wav", "ttf"] {
@@ -335,7 +349,21 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     }
     let gitattributes = read(".gitattributes");
     assert!(gitattributes.contains("*.rs text eol=lf"));
+    assert!(gitattributes.contains("*.meta text eol=lf"));
     assert!(gitattributes.contains("# *.glb filter=lfs diff=lfs merge=lfs -text"));
+    for meta_rel in [
+        "assets/main.scene.ron.meta",
+        "assets/beacon.prefab.ron.meta",
+        "assets/beacon.gltf.meta",
+        "assets/floor.gltf.meta",
+    ] {
+        let bytes = fs::read(project.join(meta_rel)).unwrap();
+        assert!(bytes.contains(&b'\n'), "{meta_rel} should contain LF");
+        assert!(
+            !bytes.contains(&b'\r'),
+            "{meta_rel} must use LF line endings, not CRLF"
+        );
+    }
     assert_eq!(features("desktop"), ["nara/full-3d", "nara/asset-cooked"]);
 
     assert!(read("src/lib.rs").contains("id = \"game.Turntable\", version = 1"));

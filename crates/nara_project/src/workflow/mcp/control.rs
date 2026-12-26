@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -52,12 +52,46 @@ impl Managed {
     }
 }
 
+/// Owns an MCP play staging directory together with an exclusive `.active` lease so
+/// `nara clean --run` / `nara clean --all` skips the directory while the build or session
+/// is live (including across `SessionOp::Restart` reuse).
+pub(super) struct PlayArtifacts {
+    // Release the `.active` handle before `TempDir` removes the staging directory on Windows.
+    _lease: fs::File,
+    dir: tempfile::TempDir,
+}
+
+impl PlayArtifacts {
+    pub(super) fn create_in(run_dir: &Path) -> io::Result<Self> {
+        let dir = nara_cook::process::private_tempdir_in(
+            run_dir,
+            nara_core::ProjectWorkspaceLayout::MCP_PLAY_DIR_PREFIX,
+        )?;
+        Self::with_lease(dir)
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_temp() -> io::Result<Self> {
+        Self::with_lease(tempfile::tempdir()?)
+    }
+
+    fn with_lease(dir: tempfile::TempDir) -> io::Result<Self> {
+        let lease = fs::File::create_new(dir.path().join(".active"))?;
+        lease.try_lock()?;
+        Ok(Self { _lease: lease, dir })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
 pub(super) struct Game {
     host: Arc<std::sync::Mutex<DevSession>>,
     spool: EventSpool,
     mode: DevLaunchMode,
     executable: PathBuf,
-    artifacts: Arc<tempfile::TempDir>,
+    artifacts: Arc<PlayArtifacts>,
     paused: bool,
 }
 
@@ -546,7 +580,7 @@ fn is_terminal_session_error(error: &DevSessionError) -> bool {
 fn launch(
     project: PathBuf,
     mode: DevLaunchMode,
-    existing: Option<(PathBuf, Arc<tempfile::TempDir>)>,
+    existing: Option<(PathBuf, Arc<PlayArtifacts>)>,
     control: &ToolControl<'_>,
     send: &mpsc::SyncSender<Game>,
 ) -> ToolOutput {
@@ -566,10 +600,7 @@ fn launch(
             }) {
                 return session_error(error);
             }
-            let artifacts = match nara_cook::process::private_tempdir_in(
-                &run_dir,
-                nara_core::ProjectWorkspaceLayout::MCP_PLAY_DIR_PREFIX,
-            ) {
+            let artifacts = match PlayArtifacts::create_in(&run_dir) {
                 Ok(artifacts) => Arc::new(artifacts),
                 Err(error) => return session_error(error),
             };
