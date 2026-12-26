@@ -2,7 +2,7 @@ use crate::{AssetLoadContext, AssetLoader, NpakEntryKind, RuntimeAssetMode};
 
 use super::ImageAsset;
 
-/// Loads NIMG or source PNG images according to the runtime byte source's mode.
+/// Loads NIMG or source raster images according to the runtime byte source's mode.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ImageAssetLoader;
 
@@ -32,9 +32,16 @@ impl AssetLoader for ImageAssetLoader {
             (RuntimeAssetMode::Source, bytes) => {
                 #[cfg(all(feature = "authoring", not(target_family = "wasm")))]
                 if let Some(meta) = context.meta() {
-                    return Ok(super::decode_png_source(bytes, &meta)?);
+                    #[cfg(feature = "hdr-import")]
+                    if meta.importer() == crate::HDR_IMAGE_IMPORTER {
+                        return Ok(super::decode_hdr_source(bytes, &meta)?);
+                    }
+                    return Ok(super::decode_image_source(bytes, &meta)?);
                 }
-                Ok(ImageAsset::from_png(bytes, super::ImageColorSpace::Srgb)?)
+                Ok(ImageAsset::from_encoded(
+                    bytes,
+                    super::ImageColorSpace::Srgb,
+                )?)
             }
             #[cfg(not(feature = "image-import"))]
             (RuntimeAssetMode::Source, _) => Err(ImageAssetLoaderError::SourceDisabled),
@@ -49,7 +56,7 @@ pub enum ImageAssetLoaderError {
     #[error("loading NIMG images requires the 'cooked-portable' or 'cooked' feature")]
     CookedDisabled,
     #[cfg(not(feature = "image-import"))]
-    #[error("loading source PNG images requires the 'image-import' feature")]
+    #[error("loading source raster images requires the 'image-import' feature")]
     SourceDisabled,
     #[cfg(feature = "cooked-portable")]
     #[error(transparent)]
@@ -64,6 +71,13 @@ pub enum ImageAssetLoaderError {
     ))]
     #[error(transparent)]
     Import(#[from] super::ImageImportError),
+    #[cfg(all(
+        feature = "hdr-import",
+        feature = "authoring",
+        not(target_family = "wasm")
+    ))]
+    #[error(transparent)]
+    HdrImport(#[from] super::HdrImageImportError),
 }
 
 #[cfg(all(

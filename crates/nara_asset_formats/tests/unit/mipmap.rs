@@ -149,3 +149,29 @@ fn assert_bc_round_trip(extent: ImageExtent, pixels: &[[u8; 4]], block_count: us
         }
     }
 }
+
+#[test]
+fn odd_hdr_box_footprint_averages_linear_radiance_above_one() {
+    let mut pixels = Vec::with_capacity(5 * 3 * 8);
+    for idx in 0..15 {
+        let px = match idx {
+            12 => [0.0_f32, 15.0, 0.0, 1.0],
+            14 => [30.0_f32, 0.0, 0.0, 1.0],
+            _ => [0.0_f32, 0.0, 0.0, 0.0],
+        };
+        for lane in px {
+            pixels.extend_from_slice(&f32_to_f16(lane).to_le_bytes());
+        }
+    }
+    let mip = downsample_rgba16f(ImageExtent::new(5, 3), &pixels).unwrap();
+    assert_eq!(mip.len(), 2 * 8);
+    let unpack = |chunk: &[u8]| -> [f32; 4] {
+        std::array::from_fn(|c| f16_to_f32(u16::from_le_bytes([chunk[c * 2], chunk[c * 2 + 1]])))
+    };
+    let left = unpack(&mip[0..8]);
+    let right = unpack(&mip[8..16]);
+    assert!((left[1] - 1.0).abs() < 0.01, "left: {left:?}");
+    assert!((right[0] - 4.0).abs() < 0.02, "right: {right:?}");
+    assert!((right[1] - 1.0).abs() < 0.01, "right: {right:?}");
+    assert!((right[3] - 0.2).abs() < 0.01, "right alpha: {right:?}");
+}

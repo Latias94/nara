@@ -3,8 +3,8 @@ use serde::Deserialize;
 use crate::{AssetMeta, IMAGE_IMPORTER};
 
 use super::{
-    ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageDecodeError, ImageExtent, ImageFlags,
-    ImageFormat, ImageMipFilter,
+    ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageContainerCompression,
+    ImageDecodeError, ImageExtent, ImageFlags, ImageFormat, ImageMipFilter,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -30,29 +30,7 @@ pub enum ImageImportCompression {
     Auto,
 }
 
-/// Storage compression inside the cooked image, applied independently to each mip.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub enum ImageContainerCompression {
-    #[default]
-    Auto,
-    None,
-    Lz4,
-    Zstd,
-}
-
-#[cfg(feature = "cooked-portable")]
-impl From<ImageContainerCompression> for super::NimgCompression {
-    fn from(value: ImageContainerCompression) -> Self {
-        match value {
-            ImageContainerCompression::Auto => Self::Auto,
-            ImageContainerCompression::None => Self::Raw,
-            ImageContainerCompression::Lz4 => Self::Lz4,
-            ImageContainerCompression::Zstd => Self::Zstd,
-        }
-    }
-}
-
-/// Source settings for PNG images. `()` selects the defaults.
+/// Source settings for raster images (PNG, JPEG, WebP). `()` selects the defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ImageImportSettings {
@@ -164,16 +142,18 @@ pub enum ImageImportError {
     Encode(#[from] super::CookedImageError),
 }
 
-/// Interprets a PNG using its `nara.image` sidecar, shared by authoring and Cook.
-pub fn decode_png_source(bytes: &[u8], meta: &AssetMeta) -> Result<ImageAsset, ImageImportError> {
-    decode_png_with_settings(bytes, ImageImportSettings::from_meta(meta)?)
+/// Interprets a raster image using its `nara.image` sidecar, shared by authoring and Cook.
+pub fn decode_image_source(bytes: &[u8], meta: &AssetMeta) -> Result<ImageAsset, ImageImportError> {
+    decode_image_with_settings(bytes, ImageImportSettings::from_meta(meta)?)
 }
 
-pub fn decode_png_with_settings(
+/// Decodes a static raster image (PNG, and JPEG/WebP when `image-import-raster` is enabled)
+/// using explicit import settings.
+pub fn decode_image_with_settings(
     bytes: &[u8],
     settings: ImageImportSettings,
 ) -> Result<ImageAsset, ImageImportError> {
-    let mut image = ImageAsset::from_png(bytes, settings.color_space())?;
+    let mut image = ImageAsset::from_encoded(bytes, settings.color_space())?;
     let format = settings.pixel_format(image.extent());
     if settings.mipmaps {
         let filter = if settings.normal_map {
@@ -192,4 +172,16 @@ pub fn decode_png_with_settings(
         return Err(ImageImportError::CompressionUnavailable(format));
     }
     Ok(image.with_flags(settings.flags()))
+}
+
+/// Interprets a raster image using its `nara.image` sidecar, shared by authoring and Cook.
+pub fn decode_png_source(bytes: &[u8], meta: &AssetMeta) -> Result<ImageAsset, ImageImportError> {
+    decode_image_source(bytes, meta)
+}
+
+pub fn decode_png_with_settings(
+    bytes: &[u8],
+    settings: ImageImportSettings,
+) -> Result<ImageAsset, ImageImportError> {
+    decode_image_with_settings(bytes, settings)
 }

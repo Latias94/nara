@@ -117,3 +117,71 @@ fn rejects_overflow_in_packed_mip_chain() {
         Err(ImageAssetCreateError::ByteLengthOverflow { .. })
     ));
 }
+
+#[test]
+fn nimg_v1_rgba16f_round_trips_all_codecs_and_rejects_corrupt_hdr_lanes() {
+    use crate::image::{f16_to_f32, f32_to_f16};
+
+    let extent = ImageExtent::new(8, 4);
+    let mut base = Vec::with_capacity(extent.pixel_count() as usize * 8);
+    for idx in 0..extent.pixel_count() as usize {
+        let px = if idx % 2 == 0 {
+            [12.5_f32, 4.0, 0.25, 1.0]
+        } else {
+            [0.125_f32, 0.5, 2.0, 0.5]
+        };
+        for lane in px {
+            base.extend_from_slice(&f32_to_f16(lane).to_le_bytes());
+        }
+    }
+    let image = ImageAsset::new(
+        extent,
+        ImageFormat::Rgba16Float,
+        ImageColorSpace::Linear,
+        base,
+    )
+    .unwrap();
+    for compression in [
+        NimgCompression::Raw,
+        NimgCompression::Lz4,
+        NimgCompression::Zstd,
+        NimgCompression::Auto,
+    ] {
+        let encoded = image
+            .encode_cooked_with(NimgEncodeOptions {
+                compression,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(encoded[6], 15);
+        assert_eq!(encoded[7], 2);
+        let decoded = ImageAsset::from_cooked(&encoded).unwrap();
+        assert_eq!(decoded, image);
+        let mip0 = ImageAsset::decode_cooked_mip(&encoded, 0).unwrap();
+        assert_eq!(mip0, image.pixels());
+        let first_r = f16_to_f32(u16::from_le_bytes([mip0[0], mip0[1]]));
+        assert!((first_r - 12.5).abs() < 1e-3);
+    }
+
+    // Corrupt a raw NIMG v1 RGBA16F pixel to NaN (0x7E00) and verify both from_cooked and decode_cooked_mip reject it.
+    let mut raw = image
+        .encode_cooked_with(NimgEncodeOptions {
+            compression: NimgCompression::Raw,
+            ..Default::default()
+        })
+        .unwrap();
+    let payload_start = HEADER_BYTES + MIP_ENTRY_BYTES;
+    raw[payload_start..payload_start + 2].copy_from_slice(&0x7E00_u16.to_le_bytes());
+    assert!(matches!(
+        ImageAsset::from_cooked(&raw),
+        Err(CookedImageError::InvalidImage(
+            ImageAssetCreateError::InvalidHdrPixel
+        ))
+    ));
+    assert!(matches!(
+        ImageAsset::decode_cooked_mip(&raw, 0),
+        Err(CookedImageError::InvalidImage(
+            ImageAssetCreateError::InvalidHdrPixel
+        ))
+    ));
+}

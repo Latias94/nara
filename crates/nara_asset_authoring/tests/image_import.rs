@@ -1,14 +1,20 @@
 #![cfg(all(feature = "cook", any(unix, windows)))]
 
-use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use image::{
+    ExtendedColorType, ImageEncoder, codecs::jpeg::JpegEncoder, codecs::png::PngEncoder,
+    codecs::webp::WebPEncoder,
+};
 use nara_asset_authoring::{
     AssetMeta, ImportContext, ImporterRegistry,
-    cook::{IMAGE_IMPORTER_VERSION, cook_png, register_png_importer},
+    cook::{
+        HDR_IMAGE_IMPORTER_VERSION, IMAGE_IMPORTER_VERSION, cook_hdr, cook_image, cook_png,
+        register_hdr_image_importer, register_image_importer, register_png_importer,
+    },
 };
-use nara_asset_core::ProductCompression;
+use nara_asset_core::{HDR_IMAGE_IMPORTER, ProductCompression};
 use nara_asset_formats::image::{
-    ImageAsset, ImageAssetCreateError, ImageFlags, ImageFormat, ImageImportError, NimgPayloadCodec,
-    decode_png_source,
+    ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageFlags, ImageFormat, ImageImportError,
+    NimgPayloadCodec, decode_png_source, encode_rgb32f_hdr, encode_rgba32f_exr, f16_to_f32,
 };
 
 fn sidecar(settings: &str) -> AssetMeta {
@@ -160,5 +166,122 @@ fn importer_sets_archive_compression_from_the_mip_directory() {
             header.mip(0).unwrap().is_compressed(),
             expected == ProductCompression::None
         );
+    }
+}
+
+#[test]
+fn raster_importer_cooks_jpeg_and_webp_while_leaving_ktx2_unclaimed() {
+    let mut registry = ImporterRegistry::default();
+    register_image_importer(&mut registry).unwrap();
+
+    // Verify extension ownership: png/jpg/jpeg/webp claimed by nara.image, ktx2 stays unclaimed
+    // so custom KTX2 importers can register on "ktx2" without conflict.
+    for file in ["a.png", "a.jpg", "a.jpeg", "a.webp"] {
+        let path = nara_asset_core::AssetSourcePath::new(file).unwrap();
+        assert_eq!(registry.importer_for_path(&path), Some("nara.image"));
+    }
+    registry
+        .register_limited_path_independent_adapter_with_extensions(
+            "custom.ktx2",
+            "v1",
+            1024,
+            &["ktx2"],
+            |_, ctx| {
+                nara_asset_authoring::ImportedBundle::new(
+                    nara_asset_authoring::ImportedProduct::new(
+                        nara_asset_core::AssetProductRef::primary(ctx.source_id()),
+                        nara_asset_core::NpakEntryKind::Image,
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                    Vec::new(),
+                )
+            },
+        )
+        .expect("ktx2 must stay unclaimed for custom KTX2 decoders");
+    assert_eq!(
+        registry.importer_for_path(&nara_asset_core::AssetSourcePath::new("a.ktx2").unwrap()),
+        Some("custom.ktx2")
+    );
+
+    // JPEG import + NIMG round-trip.
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 95)
+        .write_image(&[230, 30, 50].repeat(16), 4, 4, ExtendedColorType::Rgb8)
+        .unwrap();
+    let meta = sidecar("(mipmaps: true)");
+    let bundle = registry
+        .import(&jpeg, &ImportContext::new(&meta, "test"))
+        .unwrap();
+    let cooked_jpeg = ImageAsset::from_cooked(&bundle.primary().bytes).unwrap();
+    assert_eq!(cooked_jpeg.format(), ImageFormat::Rgba8);
+    assert_eq!(cooked_jpeg.mip_level_count(), 3);
+    assert_eq!(
+        cooked_jpeg,
+        ImageAsset::from_cooked(&cook_image(&jpeg, &meta).unwrap()).unwrap()
+    );
+
+    // WebP lossless import + NIMG round-trip.
+    let webp_pixels = [10, 200, 100, 255].repeat(16);
+    let mut webp = Vec::new();
+    WebPEncoder::new_lossless(&mut webp)
+        .write_image(&webp_pixels, 4, 4, ExtendedColorType::Rgba8)
+        .unwrap();
+    let bundle = registry
+        .import(&webp, &ImportContext::new(&meta, "test"))
+        .unwrap();
+    let cooked_webp = ImageAsset::from_cooked(&bundle.primary().bytes).unwrap();
+    assert_eq!(cooked_webp.pixels(), webp_pixels);
+
+    // KTX2 payload explicitly rejected by built-in raster importer.
+    let ktx2 = b"\xabKTX 20\xbb\r\n\x1a\n0000000000000000";
+    assert!(
+        registry
+            .import(ktx2, &ImportContext::new(&meta, "test"))
+            .is_err()
+    );
+}
+
+#[test]
+fn hdr_importer_registers_hdr_and_exr_and_cooks_linear_rgba16f_nimg() {
+    let mut registry = ImporterRegistry::default();
+    register_hdr_image_importer(&mut registry).unwrap();
+    assert_eq!(
+        registry.importer_for_path(&nara_asset_core::AssetSourcePath::new("sky.hdr").unwrap()),
+        Some(HDR_IMAGE_IMPORTER)
+    );
+    assert_eq!(
+        registry.importer_for_path(&nara_asset_core::AssetSourcePath::new("sky.exr").unwrap()),
+        Some(HDR_IMAGE_IMPORTER)
+    );
+
+    let hdr_meta = AssetMeta::from_ron(
+        r#"AssetMeta(id:"0193a100-1111-7000-8000-000000000009",importer:"nara.hdr-image",settings:(mipmaps: true, panorama: true))"#,
+    )
+    .unwrap();
+    assert_eq!(
+        registry.resolve(&hdr_meta).unwrap().version(),
+        HDR_IMAGE_IMPORTER_VERSION
+    );
+
+    let hdr = encode_rgb32f_hdr(8, 4, &[[12.0, 4.0, 0.5]; 32]).unwrap();
+    let exr = encode_rgba32f_exr(8, 4, &[[12.0, 4.0, 0.5, 1.0]; 32]).unwrap();
+    for (label, source) in [("hdr", hdr), ("exr", exr)] {
+        let bundle = registry
+            .import(&source, &ImportContext::new(&hdr_meta, "test"))
+            .unwrap();
+        assert_eq!(
+            bundle.primary().bytes,
+            cook_hdr(&source, &hdr_meta).unwrap()
+        );
+        let decoded = ImageAsset::from_cooked(&bundle.primary().bytes).unwrap();
+        assert_eq!(decoded.format(), ImageFormat::Rgba16Float, "{label}");
+        assert_eq!(decoded.color_space(), ImageColorSpace::Linear, "{label}");
+        assert_eq!(decoded.mip_level_count(), 4, "{label}");
+        let r = f16_to_f32(u16::from_le_bytes([
+            decoded.pixels()[0],
+            decoded.pixels()[1],
+        ]));
+        assert!((r - 12.0).abs() < 0.25, "{label} r={r}");
     }
 }

@@ -1,7 +1,7 @@
 use crate::{LiveEntityAddress, SomDrawKind, SomEntityKey};
 use nara_asset::{
     AlphaMode, TextureRef,
-    image::{ImageAsset, SamplerDescriptor},
+    image::{ImageAsset, ImageColorSpace, ImageFormat, SamplerDescriptor, f16_to_f32},
 };
 use nara_core::{Color, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
@@ -38,6 +38,40 @@ pub(crate) struct Surface {
     pub max_alpha: f32,
 }
 
+fn decode_surface_rgba8(asset: &ImageAsset) -> Option<ImageAsset> {
+    if asset.format().is_hdr() {
+        let mut rgba = Vec::with_capacity(asset.extent().pixel_count() as usize * 4);
+        for pixel in asset.pixels().as_chunks::<8>().0 {
+            let r = f16_to_f32(u16::from_le_bytes([pixel[0], pixel[1]])).max(0.0);
+            let g = f16_to_f32(u16::from_le_bytes([pixel[2], pixel[3]])).max(0.0);
+            let b = f16_to_f32(u16::from_le_bytes([pixel[4], pixel[5]])).max(0.0);
+            let a = f16_to_f32(u16::from_le_bytes([pixel[6], pixel[7]])).clamp(0.0, 1.0);
+            let tonemap = |v: f32| {
+                let mapped = if v.is_finite() && v > 0.0 {
+                    v / (1.0 + v)
+                } else {
+                    0.0
+                };
+                (mapped.clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+            rgba.extend_from_slice(&[
+                tonemap(r),
+                tonemap(g),
+                tonemap(b),
+                (a * 255.0).round() as u8,
+            ]);
+        }
+        return ImageAsset::new(
+            asset.extent(),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            rgba,
+        )
+        .ok();
+    }
+    asset.clone().decode_base_rgba8().ok()
+}
+
 // Decode and scan a shared atlas once, independent of sprite and camera counts.
 type CachedImage = (Option<Arc<ImageAsset>>, f32);
 #[derive(Default)]
@@ -57,7 +91,7 @@ impl Images {
                 self.0
                     .entry(asset.content_hash())
                     .or_insert_with(|| {
-                        let image = asset.clone().decode_base_rgba8().ok().map(Arc::new);
+                        let image = decode_surface_rgba8(asset).map(Arc::new);
                         let alpha = image.as_ref().map_or(1., |i| {
                             i.pixels()
                                 .as_chunks::<4>()
@@ -415,5 +449,41 @@ impl FrozenCaptureSnapshot {
     }
     pub fn ids(&self) -> &BTreeMap<SomEntityKey, u32> {
         &self.ids
+    }
+}
+
+#[cfg(test)]
+mod hdr_snapshot_tests {
+    use super::*;
+    use nara_asset::image::{ImageExtent, f32_to_f16};
+
+    #[test]
+    fn hdr_rgba16f_surface_tonemaps_to_rgba8_and_preserves_max_alpha() {
+        let pixels: Vec<u8> = [12.0_f32, 0.0, 1.0, 0.25]
+            .into_iter()
+            .flat_map(|v| f32_to_f16(v).to_le_bytes())
+            .collect();
+        let hdr = ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba16Float,
+            ImageColorSpace::Linear,
+            pixels,
+        )
+        .unwrap();
+        let world = World::new();
+        let texture = TextureRef::inline(hdr);
+        let mut images = Images::default();
+        let surface = images.surface(
+            &world,
+            Some(&texture),
+            SamplerDescriptor::LINEAR_CLAMP,
+            AlphaMode::Opaque,
+            false,
+        );
+        assert!(!surface.missing);
+        let rgba8 = surface.image.as_ref().unwrap();
+        assert_eq!(rgba8.format(), ImageFormat::Rgba8);
+        assert!(rgba8.pixels()[0] > 230 && rgba8.pixels()[1] == 0);
+        assert!((surface.max_alpha - 0.25).abs() < 0.02);
     }
 }

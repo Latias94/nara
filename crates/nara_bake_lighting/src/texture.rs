@@ -1,4 +1,7 @@
-use nara_asset::image::{AddressMode, FilterMode, ImageAsset, ImageColorSpace, SamplerDescriptor};
+use nara_asset::image::{
+    AddressMode, FilterMode, ImageAsset, ImageColorSpace, ImageFormat, SamplerDescriptor,
+    f16_to_f32,
+};
 use nara_core::{Color, Vec2, Vec3, Vec4};
 
 pub(super) fn rgb(color: Color) -> Vec3 {
@@ -22,11 +25,20 @@ pub(super) fn sample(image: &ImageAsset, uv: Vec2, sampler: SamplerDescriptor) -
             i.clamp(0, size - 1) as usize
         }
     };
+    let is_hdr = image.format() == ImageFormat::Rgba16Float;
     let texel = |x: i32, y: i32| {
         let x = address(x, extent.width, sampler.address_mode_u);
         let y = address(y, extent.height, sampler.address_mode_v);
-        let index = (y * extent.width as usize + x) * 4;
         let bytes = image.pixels();
+        if is_hdr {
+            let index = (y * extent.width as usize + x) * 8;
+            let r = f16_to_f32(u16::from_le_bytes([bytes[index], bytes[index + 1]]));
+            let g = f16_to_f32(u16::from_le_bytes([bytes[index + 2], bytes[index + 3]]));
+            let b = f16_to_f32(u16::from_le_bytes([bytes[index + 4], bytes[index + 5]]));
+            let a = f16_to_f32(u16::from_le_bytes([bytes[index + 6], bytes[index + 7]]));
+            return Vec4::new(r, g, b, a);
+        }
+        let index = (y * extent.width as usize + x) * 4;
         if image.color_space() == ImageColorSpace::Srgb {
             let color = Color::from_srgb_u8(
                 bytes[index],

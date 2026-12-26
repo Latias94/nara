@@ -1010,3 +1010,117 @@ fn pending_uploads_use_their_own_image_or_array_ceiling() {
     );
     assert_eq!(work.created_texture_calls, 3);
 }
+
+#[test]
+#[ignore = "requires a native WGPU compute adapter"]
+fn image_uploads_rgba16f_directly_and_preserves_linear_hdr_values_above_one() {
+    use nara_asset::image::f32_to_f16;
+
+    let gpu = shared_gpu(None);
+    let device = gpu.device();
+    let _scopes = lock_error_scopes();
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let extent = ImageExtent::new(4, 2);
+    let expected = [12.5_f32, 3.25, 0.125, 0.75];
+    let mut base = Vec::with_capacity(extent.pixel_count() as usize * 8);
+    for _ in 0..extent.pixel_count() {
+        for lane in expected {
+            base.extend_from_slice(&f32_to_f16(lane).to_le_bytes());
+        }
+    }
+    let image = ImageAsset::new(
+        extent,
+        ImageFormat::Rgba16Float,
+        ImageColorSpace::Linear,
+        base,
+    )
+    .unwrap();
+    let mut cache = GpuImageCache::new(&gpu, "HDR upload test", 2);
+    let mut stats = WgpuNativeWorkStats::default();
+    let view = cache.view(&gpu, &mut stats, &image, 1).unwrap();
+    assert_eq!(view.texture().format(), wgpu::TextureFormat::Rgba16Float);
+    assert_eq!(stats.created_texture_calls, 1);
+    assert_eq!(stats.issued_texture_write_calls, 1);
+    // Steady-state cache hit causes zero texture creations or writes.
+    let cached = cache.view(&gpu, &mut stats, &image, 2).unwrap();
+    assert_eq!(cached, view);
+    assert_eq!(stats.created_texture_calls, 1);
+    assert_eq!(stats.issued_texture_write_calls, 1);
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(
+            r"
+            @group(0) @binding(0) var image: texture_2d<f32>;
+            @group(0) @binding(1) var<storage, read_write> out: vec4f;
+
+            @compute @workgroup_size(1)
+            fn main() {
+                out = textureLoad(image, vec2i(2, 1), 0);
+            }
+            "
+            .into(),
+        ),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let storage = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: storage.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&storage, 0, &readback, 0, Some(16));
+    let submission = gpu.queue().submit([encoder.finish()]);
+    let (tx, rx) = mpsc::channel();
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(10)),
+        })
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+    assert!(pollster::block_on(scope.pop()).is_none());
+    let mapped = readback.slice(..).get_mapped_range().unwrap();
+    let actual: &[f32] = bytemuck::cast_slice(&mapped);
+    for (c, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+        assert!((got - want).abs() < 1e-2, "channel {c}: {got} != {want}");
+    }
+}

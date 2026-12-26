@@ -44,7 +44,7 @@ impl ImageSourceDirectory {
                     ImageLoadError::Io(error)
                 }
             })?;
-        Ok(ImageAsset::from_png(&bytes, color_space)?)
+        Ok(ImageAsset::from_encoded(&bytes, color_space)?)
     }
 }
 
@@ -60,10 +60,12 @@ pub enum ImageLoadError {
     Asset(#[from] AddAssetError),
 }
 
-/// Loads an sRGB PNG synchronously and reuses the handle for repeated loads of the same path.
+/// Loads an sRGB raster image synchronously and reuses the handle for repeated loads of the same
+/// path.
 ///
 /// `path` is relative to [`ImageSourceDirectory`]. Reads and failed decodes leave the current
-/// image store unchanged. For embedded bytes use [`ImageAsset::from_png`] and [`crate::add_asset`].
+/// image store unchanged. For embedded bytes use [`ImageAsset::from_encoded`] and
+/// [`crate::add_asset`].
 pub fn load_image(
     world: &mut World,
     path: impl AsRef<str>,

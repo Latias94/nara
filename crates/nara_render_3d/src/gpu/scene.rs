@@ -260,9 +260,16 @@ impl Background {
             runtime_environment
                 .and_then(|map| map.image(world))
                 .or_else(|| {
-                    environment.and_then(|source| resolve_image_product(world, source.image))
+                    environment
+                        .and_then(|source| resolve_image_product(world, source.image))
+                        .filter(|image| EnvironmentMap::is_valid_image(image))
                 })
-                .or_else(|| sky?.image.as_ref()?.resolve(world))
+                .or_else(|| {
+                    sky?.image
+                        .as_ref()?
+                        .resolve(world)
+                        .filter(|image| EnvironmentMap::is_valid_image(image))
+                })
                 .cloned()
         } else {
             None

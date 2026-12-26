@@ -548,3 +548,32 @@ fn cookie_taps(index: u32, source: u32, destination: u32) -> impl Iterator<Item 
         (tap as usize, overlap as f32 / source as f32)
     })
 }
+
+#[cfg(test)]
+mod hdr_cookie_tests {
+    use super::*;
+    use nara_asset::image::{ImageColorSpace, f32_to_f16};
+
+    #[test]
+    fn cookie_pixels_and_resolve_reject_rgba16f_hdr_images() {
+        let pixels: Vec<u8> = [6.0_f32, 2.0, 1.0, 1.0]
+            .into_iter()
+            .flat_map(|v| f32_to_f16(v).to_le_bytes())
+            .collect();
+        let hdr = ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba16Float,
+            ImageColorSpace::Linear,
+            pixels,
+        )
+        .unwrap();
+        assert!(!is_cookie_image(&hdr));
+        assert!(CookiePixels::new(&hdr).is_none());
+        #[cfg(feature = "runtime")]
+        {
+            let world = nara_ecs::World::new();
+            let cookie = LightCookie3d::from_image(hdr);
+            assert!(cookie.resolve(&world).is_none());
+        }
+    }
+}

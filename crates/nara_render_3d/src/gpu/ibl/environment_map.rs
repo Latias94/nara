@@ -45,10 +45,20 @@ impl EnvironmentMap {
         }
     }
 
+    /// Returns `true` when `image` has a valid 2:1 equirectangular extent within the GPU IBL
+    /// limits (`width <= 8192`, `width * height <= 16_777_216`).
+    #[must_use]
+    pub fn is_valid_image(image: &ImageAsset) -> bool {
+        let ImageExtent { width, height } = image.extent();
+        width > 0
+            && width <= MAX_ENV_MAP_DIMENSION
+            && height.checked_mul(2) == Some(width)
+            && image.extent().pixel_count() <= MAX_TEXELS
+    }
+
     pub fn image<'a>(&'a self, world: &'a World) -> Option<&'a ImageAsset> {
         let image = AssetResolver::resolve(world, self.image_slot()).value?;
-        let ImageExtent { width, height } = image.extent();
-        (width <= MAX_ENV_MAP_DIMENSION && height.checked_mul(2) == Some(width)).then_some(image)
+        Self::is_valid_image(image).then_some(image)
     }
 
     pub fn radiance(&self) -> Option<&RadianceMap> {
@@ -254,5 +264,40 @@ mod tests {
                 Err(EnvironmentMapError::InvalidRadiance { layer: 0, texel: 1 })
             ));
         }
+    }
+
+    #[test]
+    fn validates_image_environment_panorama_aspect_and_texel_limits() {
+        use nara_asset::image::{ImageColorSpace, ImageFormat, f32_to_f16};
+
+        let mut hdr_bytes = Vec::with_capacity(8 * 4 * 8);
+        for _ in 0..32 {
+            for lane in [12.0_f32, 3.0, 0.5, 1.0] {
+                hdr_bytes.extend_from_slice(&f32_to_f16(lane).to_le_bytes());
+            }
+        }
+        let valid_hdr = ImageAsset::new(
+            ImageExtent::new(8, 4),
+            ImageFormat::Rgba16Float,
+            ImageColorSpace::Linear,
+            hdr_bytes,
+        )
+        .unwrap();
+        assert!(EnvironmentMap::is_valid_image(&valid_hdr));
+
+        let non_panorama = ImageAsset::new(
+            ImageExtent::new(4, 4),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255; 64],
+        )
+        .unwrap();
+        assert!(!EnvironmentMap::is_valid_image(&non_panorama));
+
+        let world = World::new();
+        let valid_map = EnvironmentMap::from_image(valid_hdr);
+        assert!(valid_map.image(&world).is_some());
+        let invalid_map = EnvironmentMap::from_image(non_panorama);
+        assert!(invalid_map.image(&world).is_none());
     }
 }

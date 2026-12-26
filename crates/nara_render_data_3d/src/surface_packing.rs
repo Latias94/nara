@@ -156,6 +156,17 @@ impl ScalarPage {
     }
 }
 
+/// Rejections when packing material scalar channels into the normalized `[0, 1]` R32 atlas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ScalarPackingError {
+    #[error(
+        "material scalar slot {slot} received HDR image format {format:?}; scalar packing requires normalized LDR channels"
+    )]
+    UnsupportedHdrFormat { slot: usize, format: ImageFormat },
+    #[error("material scalar atlas word addressing overflowed u32")]
+    AddressOverflow,
+}
+
 pub struct ScalarLayout {
     groups: [Option<usize>; SCALAR_COUNT],
     pub pages: Vec<ScalarPage>,
@@ -191,10 +202,20 @@ impl ScalarLayout {
         ))
     }
 
-    pub fn new(slots: &[SampledSlot; IMAGE_SLOTS]) -> Self {
+    /// Validates all scalar slots and computes atlas page ranges, rejecting HDR images explicitly.
+    pub fn try_new(slots: &[SampledSlot; IMAGE_SLOTS]) -> Result<Self, ScalarPackingError> {
         let mut pages: Vec<ScalarPage> = Vec::new();
-        let groups = SCALAR_MAPS.map(|(slot, channels)| {
-            let image = slots[slot].image.as_ref()?;
+        let mut groups = [None; SCALAR_COUNT];
+        for (group_index, &(slot, channels)) in SCALAR_MAPS.iter().enumerate() {
+            let Some(image) = slots[slot].image.as_ref() else {
+                continue;
+            };
+            if image.format().is_hdr() {
+                return Err(ScalarPackingError::UnsupportedHdrFormat {
+                    slot,
+                    format: image.format(),
+                });
+            }
             let hash = image.content_hash();
             let index = pages
                 .iter()
@@ -215,27 +236,30 @@ impl ScalarLayout {
                     pages.len() - 1
                 });
             pages[index].channels |= channels;
-            Some(index)
-        });
-        let words = pages.iter_mut().try_fold(0, |offset, page| {
-            page.first_word = offset;
-            page.visit_mips(|_| {})
-        });
-        // Propagate capacity failure to atlas_size before allocation or upload. Descriptors
-        // for an invalid layout must never alias a truncated address.
-        if let Some(words) = words {
-            Self {
-                groups,
-                pages,
-                words: u64::from(words),
-            }
-        } else {
-            Self {
-                groups: [None; SCALAR_COUNT],
-                pages: Vec::new(),
-                words: u64::MAX,
-            }
+            groups[group_index] = Some(index);
         }
+        let words = pages
+            .iter_mut()
+            .try_fold(0, |offset, page| {
+                page.first_word = offset;
+                page.visit_mips(|_| {})
+            })
+            .ok_or(ScalarPackingError::AddressOverflow)?;
+        Ok(Self {
+            groups,
+            pages,
+            words: u64::from(words),
+        })
+    }
+
+    pub fn new(slots: &[SampledSlot; IMAGE_SLOTS]) -> Self {
+        // Propagate capacity or format rejection to atlas_size before allocation or upload.
+        // Descriptors for an invalid layout must never alias a truncated address or pack HDR.
+        Self::try_new(slots).unwrap_or(Self {
+            groups: [None; SCALAR_COUNT],
+            pages: Vec::new(),
+            words: u64::MAX,
+        })
     }
 }
 const MATERIAL_UNLIT: u32 = 1 << 0;
@@ -280,7 +304,9 @@ impl DetailSnapshot {
                 .and_then(|texture| texture.resolve(world))
                 .cloned()
         });
-        if images[..3].iter().all(Option::is_none) || (layer.mask.is_some() && images[3].is_none())
+        if images[..3].iter().all(Option::is_none)
+            || (layer.mask.is_some() && images[3].is_none())
+            || images.iter().flatten().any(|image| image.format().is_hdr())
         {
             return None;
         }
@@ -715,6 +741,40 @@ mod tests {
             rgba.to_vec(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn scalar_layout_and_detail_snapshot_reject_hdr_images() {
+        let hdr = ImageAsset::new(
+            nara_asset::image::ImageExtent::new(1, 1),
+            ImageFormat::Rgba16Float,
+            ImageColorSpace::Linear,
+            [0x3C00_u16; 4]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        )
+        .unwrap();
+        let mut images = MaterialImages::default();
+        images.slots[5].image = Some(hdr.clone());
+        assert_eq!(
+            ScalarLayout::try_new(&images.slots).err(),
+            Some(ScalarPackingError::UnsupportedHdrFormat {
+                slot: 5,
+                format: ImageFormat::Rgba16Float,
+            })
+        );
+        let fallback = ScalarLayout::new(&images.slots);
+        assert!(fallback.pages.is_empty());
+        assert_eq!(fallback.atlas_size(2048, 256), None);
+
+        let world = World::new();
+        let detail = DetailLayer3d {
+            albedo: Some(TextureRef::inline(hdr)),
+            strength: 1.0,
+            ..Default::default()
+        };
+        assert!(DetailSnapshot::capture(&world, &detail).is_none());
     }
 
     #[test]

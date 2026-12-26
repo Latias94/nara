@@ -54,6 +54,7 @@ pub(super) struct Products<'a> {
     meshes: BTreeMap<AssetProductRef, Arc<MeshAsset>>,
     materials: BTreeMap<AssetProductRef, Arc<Material3dAsset>>,
     images: BTreeMap<AssetProductRef, Arc<ImageAsset>>,
+    environment_images: BTreeMap<AssetProductRef, Arc<ImageAsset>>,
     cookie_images: BTreeMap<AssetProductRef, Option<Arc<ImageAsset>>>,
 }
 
@@ -71,6 +72,7 @@ impl<'a> Products<'a> {
             meshes: BTreeMap::new(),
             materials: BTreeMap::new(),
             images: BTreeMap::new(),
+            environment_images: BTreeMap::new(),
             cookie_images: BTreeMap::new(),
         }
     }
@@ -201,6 +203,29 @@ impl<'a> Products<'a> {
                 .map_err(invalid)
         })?;
         self.images.insert(reference, Arc::clone(&image));
+        Ok(image)
+    }
+
+    /// Loads an environment panorama for CPU lighting bake, preserving linear `Rgba16Float`
+    /// radiance directly while expanding block-compressed LDR formats to `Rgba8`.
+    pub(super) fn environment_image(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<Arc<ImageAsset>, BakeError> {
+        if let Some(image) = self.environment_images.get(&reference) {
+            self.used_sources.insert(reference.source_id());
+            return Ok(Arc::clone(image));
+        }
+        let image = self.product(reference, NpakEntryKind::Image, |bytes| {
+            let image = ImageAsset::from_cooked(bytes).map_err(invalid)?;
+            if image.format() == ImageFormat::Rgba16Float {
+                Ok(Arc::new(image))
+            } else {
+                image.decode_base_rgba8().map(Arc::new).map_err(invalid)
+            }
+        })?;
+        self.environment_images
+            .insert(reference, Arc::clone(&image));
         Ok(image)
     }
 

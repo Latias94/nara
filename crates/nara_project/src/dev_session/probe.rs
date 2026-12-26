@@ -1,8 +1,8 @@
 //! Isolated untrusted asset probe worker & parent supervisor (ADR-011 §4).
 //!
 //! Performs layered header-first inspection of `.glb`/`.gltf`, `.flipbook.ron`, `.aseprite.json`,
-//! `.animgraph.ron`, `.anim.ron`, `.timeline.ron`, images (`.png`/`.ktx2`/`.jpg`/`.webp`), and
-//! audio (`.wav`/`.ogg`/`.opus`) inside a short-lived read-only worker subprocess bounded by OS
+//! `.animgraph.ron`, `.anim.ron`, `.timeline.ron`, images (`.png`/`.ktx2`/`.jpg`/`.webp`/`.hdr`/`.exr`),
+//! and audio (`.wav`/`.ogg`/`.opus`) inside a short-lived read-only worker subprocess bounded by OS
 //! Job Object / `setrlimit` caps (`512 MiB` RAM, `3s` CPU, `5s` wallclock, `64 MiB` main file,
 //! `128 MiB` closure, `1 MiB` report).
 
@@ -158,6 +158,8 @@ pub fn is_probable_media_path(path: &str) -> bool {
         ".jpg",
         ".jpeg",
         ".webp",
+        ".hdr",
+        ".exr",
         ".wav",
         ".ogg",
         ".opus",
@@ -565,6 +567,8 @@ pub fn probe_asset_in_process(request: &ProbeRequest) -> ProbeReport {
         || lower.ends_with(".jpg")
         || lower.ends_with(".jpeg")
         || lower.ends_with(".webp")
+        || lower.ends_with(".hdr")
+        || lower.ends_with(".exr")
     {
         return probe_image(&target, &request.limits, report);
     }
@@ -698,16 +702,26 @@ fn probe_image(path: &Path, limits: &ProbeLimits, mut report: ProbeReport) -> Pr
     if let Some(facts) = parsed.clone() {
         report.image = Some(facts);
     }
-    if report.file_bytes > limits.max_image_bytes {
+    let is_hdr = matches!(
+        parsed.as_ref().map(|facts| facts.format.as_str()),
+        Some("hdr" | "exr")
+    ) || report.path.to_ascii_lowercase().ends_with(".hdr")
+        || report.path.to_ascii_lowercase().ends_with(".exr");
+    let image_byte_cap = if is_hdr && limits.max_image_bytes == ProbeLimits::DEFAULT.max_image_bytes
+    {
+        limits.max_main_file_bytes
+    } else {
+        limits.max_image_bytes
+    };
+    if report.file_bytes > image_byte_cap {
         let observed = report.file_bytes;
         return fail_limit(
             report,
             ProbeLimitKind::ImageBytes,
-            limits.max_image_bytes,
+            image_byte_cap,
             Some(observed),
             format!(
-                "Image file size ({observed} bytes) exceeds image cap ({} bytes)",
-                limits.max_image_bytes
+                "Image file size ({observed} bytes) exceeds image cap ({image_byte_cap} bytes)"
             ),
         );
     }
@@ -716,7 +730,7 @@ fn probe_image(path: &Path, limits: &ProbeLimits, mut report: ProbeReport) -> Pr
         report.diagnostics.push(diag(
             "nara.probe.invalid_image_header",
             "error",
-            "Could not parse image container header (PNG/KTX2/JPEG/WebP)",
+            "Could not parse image container header (PNG/KTX2/JPEG/WebP/HDR/EXR)",
             Some(&report.path),
         ));
         return report;
@@ -897,6 +911,124 @@ fn parse_image_header(bytes: &[u8]) -> Option<ProbeImageFacts> {
             }
             i += seg_len;
         }
+    }
+    // Radiance HDR: "#?RADIANCE" or "#?RGBE", header attributes until blank line, then "-Y H +X W".
+    if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
+        let mut pos = 0usize;
+        let next_line = |pos: &mut usize| -> Option<&[u8]> {
+            if *pos >= bytes.len() {
+                return None;
+            }
+            let start = *pos;
+            let rel = bytes[start..].iter().position(|&b| b == b'\n')?;
+            *pos = start + rel + 1;
+            let mut line = &bytes[start..start + rel];
+            if line.ends_with(b"\r") {
+                line = &line[..line.len() - 1];
+            }
+            Some(line)
+        };
+        let _sig = next_line(&mut pos)?;
+        loop {
+            let line = next_line(&mut pos)?;
+            if line.is_empty() {
+                break;
+            }
+        }
+        let dims = std::str::from_utf8(next_line(&mut pos)?).ok()?;
+        let mut parts = dims.split_whitespace();
+        let tag1 = parts.next()?;
+        let val1: u32 = parts.next()?.parse().ok()?;
+        let tag2 = parts.next()?;
+        let val2: u32 = parts.next()?.parse().ok()?;
+        let (width, height) = match (tag1, tag2) {
+            ("-Y" | "+Y", "+X" | "-X") => (val2, val1),
+            ("+X" | "-X", "-Y" | "+Y") => (val1, val2),
+            _ => return None,
+        };
+        return Some(ProbeImageFacts {
+            format: "hdr".into(),
+            width,
+            height,
+            texels: u64::from(width) * u64::from(height),
+            channels: Some(4),
+            bit_depth: Some(16),
+            mip_levels: Some(1),
+        });
+    }
+    // OpenEXR: magic 76 2F 31 01 + version u32 LE + null-terminated attributes containing displayWindow/dataWindow.
+    if bytes.len() >= 8 && bytes[0..4] == [0x76, 0x2F, 0x31, 0x01] {
+        let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        if (version & 0xFF) != 2 || (version & 0x800) != 0 {
+            return None;
+        }
+        let mut pos = 8usize;
+        let mut display_dims: Option<(u32, u32)> = None;
+        let mut data_dims: Option<(u32, u32)> = None;
+        let parse_box2i = |payload: &[u8]| -> Option<(u32, u32)> {
+            if payload.len() != 16 {
+                return None;
+            }
+            let x_min = i32::from_le_bytes(payload[0..4].try_into().ok()?);
+            let y_min = i32::from_le_bytes(payload[4..8].try_into().ok()?);
+            let x_max = i32::from_le_bytes(payload[8..12].try_into().ok()?);
+            let y_max = i32::from_le_bytes(payload[12..16].try_into().ok()?);
+            let w = i64::from(x_max)
+                .checked_sub(i64::from(x_min))?
+                .checked_add(1)?;
+            let h = i64::from(y_max)
+                .checked_sub(i64::from(y_min))?
+                .checked_add(1)?;
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            Some((
+                u32::try_from(w).unwrap_or(u32::MAX),
+                u32::try_from(h).unwrap_or(u32::MAX),
+            ))
+        };
+        while pos < bytes.len() {
+            if bytes[pos] == 0 {
+                break;
+            }
+            let name_end = pos + bytes[pos..].iter().position(|&b| b == 0)?;
+            let name = &bytes[pos..name_end];
+            pos = name_end + 1;
+            let type_end = pos + bytes[pos..].iter().position(|&b| b == 0)?;
+            let attr_type = &bytes[pos..type_end];
+            pos = type_end + 1;
+            if pos + 4 > bytes.len() {
+                return None;
+            }
+            let len =
+                usize::try_from(i32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?)).ok()?;
+            pos += 4;
+            let payload_end = pos.checked_add(len)?;
+            if payload_end > bytes.len() {
+                return None;
+            }
+            let payload = &bytes[pos..payload_end];
+            pos = payload_end;
+            if name == b"displayWindow" && attr_type == b"box2i" {
+                display_dims = Some(parse_box2i(payload)?);
+            } else if name == b"dataWindow" && attr_type == b"box2i" {
+                data_dims = Some(parse_box2i(payload)?);
+            }
+        }
+        let (dw, dh) = display_dims?;
+        let (width, height) = match data_dims {
+            Some((w, h)) => (dw.max(w), dh.max(h)),
+            None => (dw, dh),
+        };
+        return Some(ProbeImageFacts {
+            format: "exr".into(),
+            width,
+            height,
+            texels: u64::from(width).saturating_mul(u64::from(height)),
+            channels: Some(4),
+            bit_depth: Some(16),
+            mip_levels: Some(1),
+        });
     }
     None
 }
@@ -2361,6 +2493,86 @@ mod tests {
         assert_eq!(
             bomb_report.limit_breach.as_ref().map(|b| b.kind),
             Some(ProbeLimitKind::GltfVertices)
+        );
+    }
+
+    #[test]
+    fn probes_radiance_hdr_and_openexr_headers_and_catches_dimension_bombs() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(is_probable_media_path("sky.hdr"));
+        assert!(is_probable_media_path("studio.exr"));
+
+        let hdr_path = dir.path().join("sky.hdr");
+        fs::write(
+            &hdr_path,
+            b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 512 +X 1024\n",
+        )
+        .unwrap();
+        let hdr_report = probe_asset_in_process(&ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: hdr_path.to_string_lossy().into_owned(),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            limits: ProbeLimits::DEFAULT,
+        });
+        assert_eq!(hdr_report.status, ProbeStatus::Ok);
+        assert_eq!(hdr_report.detected_kind, "nara.hdr-image");
+        let hdr_facts = hdr_report.image.unwrap();
+        assert_eq!(hdr_facts.format, "hdr");
+        assert_eq!((hdr_facts.width, hdr_facts.height), (1024, 512));
+
+        let mut exr = vec![0x76, 0x2F, 0x31, 0x01];
+        exr.extend_from_slice(&2u32.to_le_bytes());
+        exr.extend_from_slice(b"displayWindow\0box2i\0");
+        exr.extend_from_slice(&16i32.to_le_bytes());
+        for v in [0i32, 0, 511, 255] {
+            exr.extend_from_slice(&v.to_le_bytes());
+        }
+        exr.extend_from_slice(b"dataWindow\0box2i\0");
+        exr.extend_from_slice(&16i32.to_le_bytes());
+        for v in [0i32, 0, 511, 255] {
+            exr.extend_from_slice(&v.to_le_bytes());
+        }
+        exr.push(0);
+        let exr_path = dir.path().join("studio.exr");
+        fs::write(&exr_path, &exr).unwrap();
+        let exr_report = probe_asset_in_process(&ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: exr_path.to_string_lossy().into_owned(),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            limits: ProbeLimits::DEFAULT,
+        });
+        assert_eq!(exr_report.status, ProbeStatus::Ok);
+        assert_eq!(exr_report.detected_kind, "nara.hdr-image");
+        let exr_facts = exr_report.image.unwrap();
+        assert_eq!(exr_facts.format, "exr");
+        assert_eq!((exr_facts.width, exr_facts.height), (512, 256));
+
+        // Oversized dataWindow EXR triggers ResourceLimit.
+        let mut exr_bomb = vec![0x76, 0x2F, 0x31, 0x01];
+        exr_bomb.extend_from_slice(&2u32.to_le_bytes());
+        exr_bomb.extend_from_slice(b"displayWindow\0box2i\0");
+        exr_bomb.extend_from_slice(&16i32.to_le_bytes());
+        for v in [0i32, 0, 7, 3] {
+            exr_bomb.extend_from_slice(&v.to_le_bytes());
+        }
+        exr_bomb.extend_from_slice(b"dataWindow\0box2i\0");
+        exr_bomb.extend_from_slice(&16i32.to_le_bytes());
+        for v in [0i32, 0, 20_000, 10_000] {
+            exr_bomb.extend_from_slice(&v.to_le_bytes());
+        }
+        exr_bomb.push(0);
+        let bomb_path = dir.path().join("bomb.exr");
+        fs::write(&bomb_path, &exr_bomb).unwrap();
+        let bomb_report = probe_asset_in_process(&ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: bomb_path.to_string_lossy().into_owned(),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            limits: ProbeLimits::DEFAULT,
+        });
+        assert_eq!(bomb_report.status, ProbeStatus::ResourceLimit);
+        assert_eq!(
+            bomb_report.limit_breach.as_ref().map(|b| b.kind),
+            Some(ProbeLimitKind::ImageDimension)
         );
     }
 }

@@ -246,7 +246,7 @@ fn partial_blocks_replicate_the_last_texel_before_cropping() {
 
 #[test]
 fn encoding_rejects_invalid_formats_buffer_lengths_and_resource_limits() {
-    for format in [Rgba8, Bc4, Bc7, Astc6x6Unorm, Astc8x8UnormSrgb] {
+    for format in [Rgba8, Rgba16Float, Bc4, Bc7, Astc6x6Unorm, Astc8x8UnormSrgb] {
         let unsupported = Error::UnsupportedBlockCodec { format };
         assert_eq!(
             encode_mobile_block_rgba8(format, &[0; 64], &mut [0; 16]),

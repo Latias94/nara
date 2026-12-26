@@ -565,3 +565,48 @@ fn radiance(color: Color, intensity: f32) -> Option<Vec3> {
 #[cfg(test)]
 #[path = "../tests/unit/light_extraction.rs"]
 mod tests;
+
+#[cfg(test)]
+mod hdr_cookie_guard_tests {
+    use super::*;
+    use nara_asset::image::{ImageColorSpace, ImageExtent, f32_to_f16};
+    use std::sync::Mutex;
+
+    #[test]
+    fn light_cookie_rejects_rgba16f_hdr_images_with_warning() {
+        let mut pixels = Vec::with_capacity(8);
+        for lane in [8.0_f32, 4.0, 2.0, 1.0] {
+            pixels.extend_from_slice(&f32_to_f16(lane).to_le_bytes());
+        }
+        let hdr = ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba16Float,
+            ImageColorSpace::Linear,
+            pixels,
+        )
+        .unwrap();
+        let mut world = World::new();
+        world.spawn((
+            DirectionalLight::default(),
+            LightCookie3d::from_image(hdr),
+            GlobalTransform::IDENTITY,
+        ));
+        let diagnostics = Mutex::new(Vec::new());
+        let mut lights = SceneLights::default();
+        lights.capture(
+            &world,
+            ShadowConfig3d::default(),
+            |diag| diagnostics.lock().unwrap().push(diag.clone()),
+            |_, _| [0; 4],
+        );
+        let view = lights.for_layers(RenderLayers::DEFAULT);
+        assert_eq!(view.visible_cookies(|_, _| true).count(), 0);
+        let warned = diagnostics.into_inner().unwrap();
+        assert_eq!(warned.len(), 1);
+        assert_eq!(
+            warned[0].code.as_deref(),
+            Some("render3d.light_cookie.image_format")
+        );
+        assert!(warned[0].message.contains("Rgba16Float"));
+    }
+}

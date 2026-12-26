@@ -134,7 +134,7 @@ impl Views {
                 }
                 Environment::Runtime
             }
-            Source::Image(reference, settings) => match products.image(reference) {
+            Source::Image(reference, settings) => match products.environment_image(reference) {
                 Ok(image) => Environment::Panorama(image, settings),
                 Err(error @ BakeError::Archive(_)) => return Err(error),
                 Err(error) => {

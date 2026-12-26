@@ -70,3 +70,30 @@ fn png_import_accepts_mipmapped_assets_without_changing_base_pixels() {
         image
     );
 }
+
+#[cfg(all(feature = "hdr-import", feature = "cook"))]
+#[test]
+fn hdr_and_exr_import_round_trip_through_cooked_nimg_v1() {
+    use nara_asset::image::{
+        ImageAsset, ImageFormat, decode_hdr_source, encode_rgb32f_hdr, encode_rgba32f_exr,
+        f16_to_f32,
+    };
+
+    let meta = sidecar("nara.hdr-image", "(mipmaps: true, panorama: true)");
+    let hdr = encode_rgb32f_hdr(8, 4, &[[14.0, 2.5, 0.5]; 32]).unwrap();
+    let exr = encode_rgba32f_exr(8, 4, &[[14.0, 2.5, 0.5, 1.0]; 32]).unwrap();
+    for source in [hdr, exr] {
+        let imported = decode_hdr_source(&source, &meta).unwrap();
+        assert_eq!(imported.format(), ImageFormat::Rgba16Float);
+        assert_eq!(imported.color_space(), ImageColorSpace::Linear);
+        assert_eq!(imported.mip_level_count(), 4);
+        let cooked = nara_asset::cook::cook_hdr(&source, &meta).unwrap();
+        let decoded = ImageAsset::from_cooked(&cooked).unwrap();
+        assert_eq!(decoded, imported);
+        let r = f16_to_f32(u16::from_le_bytes([
+            decoded.pixels()[0],
+            decoded.pixels()[1],
+        ]));
+        assert!((r - 14.0).abs() < 0.25);
+    }
+}

@@ -35,3 +35,115 @@ fn project_png_uses_the_sidecar_color_space() {
     assert_eq!(image.color_space(), ImageColorSpace::Linear);
     assert_eq!(image.pixels(), pixels);
 }
+
+#[cfg(feature = "image-import-raster")]
+#[test]
+fn project_jpeg_and_webp_load_in_source_mode() {
+    const JPG_ID: &str = "0193a100-1111-7000-8000-000000000002";
+    const WEBP_ID: &str = "0193a100-1111-7000-8000-000000000003";
+    // Minimal 1x1 lossless WebP (VP8L) encoding RGBA [12, 78, 134, 255] via RIFF header,
+    // plus minimal valid 1x1 baseline JPEG.
+    let project = tempfile::tempdir().unwrap();
+    let assets = project.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+
+    // Write valid 1x1 JPEG (standard JFIF baseline 1x1 solid pixel).
+    let jpeg: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0xFF,
+        0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00,
+        0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08,
+        0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x7F, 0xFF, 0xD9,
+    ];
+    // Minimal 1x1 lossless WebP (VP8L).
+    let webp: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x1A, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4C, 0x0D, 0x00, 0x00, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x11, 0x11, 0x88,
+        0x88, 0xFE, 0x07, 0x00,
+    ];
+    fs::write(assets.join("photo.jpg"), jpeg).unwrap();
+    fs::write(
+        assets.join("photo.jpg.meta"),
+        format!(r#"(id: "{JPG_ID}", importer: "nara.image", settings: (srgb: true))"#),
+    )
+    .unwrap();
+    fs::write(assets.join("sprite.webp"), webp).unwrap();
+    fs::write(
+        assets.join("sprite.webp.meta"),
+        format!(r#"(id: "{WEBP_ID}", importer: "nara.image", settings: (srgb: false))"#),
+    )
+    .unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, ImagePlugin)).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_project_dir(project.path(), "assets").unwrap())
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let jpg_handle = load_asset_sync::<ImageAsset>(world, JPG_ID.parse().unwrap()).unwrap();
+    let jpg_img = world
+        .resource::<Assets<ImageAsset>>()
+        .get(jpg_handle)
+        .unwrap();
+    assert_eq!(jpg_img.color_space(), ImageColorSpace::Srgb);
+    assert_eq!(jpg_img.extent().width, 1);
+    assert_eq!(jpg_img.extent().height, 1);
+
+    let webp_handle = load_asset_sync::<ImageAsset>(world, WEBP_ID.parse().unwrap()).unwrap();
+    let webp_img = world
+        .resource::<Assets<ImageAsset>>()
+        .get(webp_handle)
+        .unwrap();
+    assert_eq!(webp_img.color_space(), ImageColorSpace::Linear);
+    assert_eq!(webp_img.extent().width, 1);
+    assert_eq!(webp_img.extent().height, 1);
+}
+
+#[cfg(feature = "cooked-portable")]
+#[test]
+fn cooked_rgba16f_nimg_loads_through_runtime_image_loader() {
+    use crate::NpakEntryKind;
+    use crate::cooked::{NpakCompression, NpakInput, encode_npak};
+    use crate::image::{ImageExtent, ImageFormat, f16_to_f32, f32_to_f16};
+
+    let id: nara_asset_core::AssetId = "0193a100-1111-7000-8000-000000000004".parse().unwrap();
+    let mut pixels = Vec::with_capacity(2 * 8);
+    for px in [[12.0_f32, 3.0, 0.25, 1.0], [0.2, 0.4, 0.8, 1.0]] {
+        for lane in px {
+            pixels.extend_from_slice(&f32_to_f16(lane).to_le_bytes());
+        }
+    }
+    let hdr = ImageAsset::new(
+        ImageExtent::new(2, 1),
+        ImageFormat::Rgba16Float,
+        ImageColorSpace::Linear,
+        pixels,
+    )
+    .unwrap();
+    let cooked = hdr.encode_cooked().unwrap();
+    let npak = encode_npak(&[NpakInput::new(
+        id,
+        NpakEntryKind::Image,
+        &cooked,
+        NpakCompression::None,
+    )])
+    .unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, ImagePlugin)).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_npak_bytes(npak).unwrap())
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<ImageAsset>(world, id).unwrap();
+    let loaded = world.resource::<Assets<ImageAsset>>().get(handle).unwrap();
+    assert_eq!(loaded.format(), ImageFormat::Rgba16Float);
+    assert_eq!(loaded.color_space(), ImageColorSpace::Linear);
+    assert_eq!(loaded, &hdr);
+    let r = f16_to_f32(u16::from_le_bytes([loaded.pixels()[0], loaded.pixels()[1]]));
+    assert!((r - 12.0).abs() < 1e-3);
+}

@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use nara_asset::image::{ImageAsset, ImageFormat};
+use nara_asset::image::{ImageAsset, ImageFormat, f16_to_f32};
 use nara_core::{Ray3d, Vec2, Vec3};
 use nara_ecs::{Entity, Resource};
 use nara_render_frame::RenderViewId;
@@ -12,9 +12,10 @@ use nara_render_data::RenderLayers;
 /// Local quad UV `(u, v)` in `[0, 1]^2` maps to:
 /// `center + (2.0 * u - 1.0) * right_half + (1.0 - 2.0 * v) * up_half`.
 ///
-/// Alpha-test picking reads uncompressed `Rgba8` pixel data directly and matches GPU atlas
-/// half-texel clamping and optional pixel outlines. GPU-compressed formats (`BC*`, `ETC2`,
-/// `ASTC`) do not perform CPU block decoding and fall back to quad-bounds intersection.
+/// Alpha-test picking reads uncompressed `Rgba8` and `Rgba16Float` pixel data directly and
+/// matches GPU atlas half-texel clamping and optional pixel outlines. GPU-compressed formats
+/// (`BC*`, `ETC2`, `ASTC`) do not perform CPU block decoding and fall back to quad-bounds
+/// intersection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sprite3dPickQuad {
     pub entity: Entity,
@@ -134,7 +135,7 @@ impl Sprite3dPickQuad {
     }
 
     fn sample_coverage_passes(&self, image: &ImageAsset, uv: Vec2) -> bool {
-        if image.format() != ImageFormat::Rgba8 {
+        if !image.format().is_uncompressed() {
             return true;
         }
         let extent = image.extent();
@@ -143,7 +144,7 @@ impl Sprite3dPickQuad {
         }
         let cutoff = self.alpha_cutoff;
         let clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, extent);
-        let alpha = sample_rgba8_alpha(image, clamped, self.sharp_bilinear);
+        let alpha = sample_uncompressed_alpha(image, clamped, self.sharp_bilinear);
         if alpha >= cutoff {
             return true;
         }
@@ -169,7 +170,7 @@ impl Sprite3dPickQuad {
                     continue;
                 }
                 let sample_uv = clamp_uv_inside_region(candidate, self.uv_min, self.uv_max, extent);
-                if sample_rgba8_alpha(image, sample_uv, false) >= cutoff {
+                if sample_uncompressed_alpha(image, sample_uv, false) >= cutoff {
                     return true;
                 }
             }
@@ -202,25 +203,39 @@ fn clamp_uv_inside_region(
     Vec2::new(x, y)
 }
 
-fn rgba8_texel_alpha(image: &ImageAsset, x: u32, y: u32) -> f32 {
+fn uncompressed_texel_alpha(image: &ImageAsset, x: u32, y: u32) -> f32 {
     let extent = image.extent();
     let cx = x.min(extent.width - 1);
     let cy = y.min(extent.height - 1);
-    let index = (cy as usize * extent.width as usize + cx as usize) * 4 + 3;
-    image
-        .pixels()
-        .get(index)
-        .map_or(1.0, |&alpha_u8| f32::from(alpha_u8) / 255.0)
+    let texel = cy as usize * extent.width as usize + cx as usize;
+    match image.format() {
+        ImageFormat::Rgba8 => image
+            .pixels()
+            .get(texel * 4 + 3)
+            .map_or(1.0, |&alpha_u8| f32::from(alpha_u8) / 255.0),
+        ImageFormat::Rgba16Float => {
+            let offset = texel * 8 + 6;
+            image.pixels().get(offset..offset + 2).map_or(1.0, |pair| {
+                let value = f16_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+                if value.is_finite() {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+        }
+        _ => 1.0,
+    }
 }
 
-fn sample_rgba8_alpha(image: &ImageAsset, uv: Vec2, nearest: bool) -> f32 {
+fn sample_uncompressed_alpha(image: &ImageAsset, uv: Vec2, nearest: bool) -> f32 {
     let extent = image.extent();
     let u = uv.x.clamp(0.0, 1.0);
     let v = uv.y.clamp(0.0, 1.0);
     if nearest {
         let x = ((u * extent.width as f32).floor() as u32).min(extent.width - 1);
         let y = ((v * extent.height as f32).floor() as u32).min(extent.height - 1);
-        return rgba8_texel_alpha(image, x, y);
+        return uncompressed_texel_alpha(image, x, y);
     }
     let fx = (u * extent.width as f32 - 0.5).clamp(0.0, (extent.width - 1) as f32);
     let fy = (v * extent.height as f32 - 0.5).clamp(0.0, (extent.height - 1) as f32);
@@ -230,10 +245,10 @@ fn sample_rgba8_alpha(image: &ImageAsset, uv: Vec2, nearest: bool) -> f32 {
     let y1 = (y0 + 1).min(extent.height - 1);
     let tx = fx - x0 as f32;
     let ty = fy - y0 as f32;
-    let a00 = rgba8_texel_alpha(image, x0, y0);
-    let a10 = rgba8_texel_alpha(image, x1, y0);
-    let a01 = rgba8_texel_alpha(image, x0, y1);
-    let a11 = rgba8_texel_alpha(image, x1, y1);
+    let a00 = uncompressed_texel_alpha(image, x0, y0);
+    let a10 = uncompressed_texel_alpha(image, x1, y0);
+    let a01 = uncompressed_texel_alpha(image, x0, y1);
+    let a11 = uncompressed_texel_alpha(image, x1, y1);
     let top = a00 + (a10 - a00) * tx;
     let bottom = a01 + (a11 - a01) * tx;
     top + (bottom - top) * ty
@@ -296,5 +311,53 @@ impl Sprite3dPickSnapshot {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.fallback.is_empty() && self.views.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod hdr_pick_tests {
+    use super::*;
+    use nara_asset::image::{ImageColorSpace, ImageExtent, f32_to_f16};
+
+    #[test]
+    fn sprite3d_pick_samples_rgba16f_alpha_instead_of_always_passing() {
+        // Left texel alpha = 0.0 (transparent), right texel alpha = 1.0 (opaque), bright HDR RGB.
+        let mut pixels = Vec::with_capacity(2 * 8);
+        for px in [[12.0_f32, 4.0, 1.0, 0.0], [12.0, 4.0, 1.0, 1.0]] {
+            for lane in px {
+                pixels.extend_from_slice(&f32_to_f16(lane).to_le_bytes());
+            }
+        }
+        let image = Arc::new(
+            ImageAsset::new(
+                ImageExtent::new(2, 1),
+                ImageFormat::Rgba16Float,
+                ImageColorSpace::Linear,
+                pixels,
+            )
+            .unwrap(),
+        );
+        let quad = Sprite3dPickQuad {
+            entity: Entity::PLACEHOLDER,
+            render_layers: RenderLayers::DEFAULT,
+            center: Vec3::ZERO,
+            right_half: Vec3::X,
+            up_half: Vec3::Y,
+            uv_min: Vec2::ZERO,
+            uv_max: Vec2::ONE,
+            flip_x: false,
+            flip_y: false,
+            alpha_cutoff: 0.5,
+            double_sided: true,
+            sharp_bilinear: true,
+            outline_alpha: 0.0,
+            outline_width_texels: 0.0,
+            sort_key: 0.0,
+            image: Some(image),
+        };
+        let left_ray = Ray3d::new(Vec3::new(-0.5, 0.0, 2.0), Vec3::NEG_Z).unwrap();
+        let right_ray = Ray3d::new(Vec3::new(0.5, 0.0, 2.0), Vec3::NEG_Z).unwrap();
+        assert!(quad.intersect_ray(left_ray, 10.0).is_none());
+        assert!(quad.intersect_ray(right_ray, 10.0).is_some());
     }
 }

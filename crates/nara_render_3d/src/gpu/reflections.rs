@@ -552,6 +552,7 @@ impl ReflectionExtractor {
                     views.clone(),
                     || {
                         resolve_image_product(world, probe.image)
+                            .filter(|image| crate::EnvironmentMap::is_valid_image(image))
                             .cloned()
                             .map(ProbeImage::Ldr)
                     },

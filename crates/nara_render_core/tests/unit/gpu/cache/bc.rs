@@ -126,4 +126,12 @@ fn mobile_strips_crop_partial_blocks_with_one_row_per_frame() {
             .decode(ImageFormat::Astc4x4Unorm, invalid, 0, ROW_ALIGNMENT)
             .is_err()
     );
+    let hdr_mip = ImageMip {
+        extent: ImageExtent::new(1, 1),
+        bytes: &[0; 8],
+    };
+    assert!(matches!(
+        decoder.decode(ImageFormat::Rgba16Float, hdr_mip, 0, ROW_ALIGNMENT),
+        Err(WgpuRenderError::InvalidTarget("expected compressed blocks"))
+    ));
 }

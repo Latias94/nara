@@ -2,7 +2,7 @@
 
 use nara_asset::{
     AssetServer, AssetSlot, Assets, TextureRef,
-    image::{ImageAsset, ImageFormat},
+    image::{ImageAsset, ImageFormat, f16_to_f32},
 };
 use nara_core::{Affine2, Vec2};
 use nara_ecs::{Component, Entity, Resource, With, World};
@@ -1393,17 +1393,18 @@ fn sprite_alpha_passes(
     let Some(image) = image else {
         return true;
     };
-    if image.format() != ImageFormat::Rgba8 {
+    if !image.format().is_uncompressed() {
         return true;
     }
     let extent = image.extent();
     if extent.width == 0 || extent.height == 0 {
         return true;
     }
+    let bytes_per_pixel = usize::from(image.format().bytes_per_block() as u8);
     let pixels = image.pixels();
     let expected = (extent.width as usize)
         .checked_mul(extent.height as usize)
-        .and_then(|count| count.checked_mul(4));
+        .and_then(|count| count.checked_mul(bytes_per_pixel));
     if expected.is_none_or(|len| pixels.len() < len) {
         return true;
     }
@@ -1416,7 +1417,20 @@ fn sprite_alpha_passes(
         ((u * extent.width as f32).floor() as i64).clamp(0, i64::from(extent.width) - 1) as usize;
     let py =
         ((v * extent.height as f32).floor() as i64).clamp(0, i64::from(extent.height) - 1) as usize;
-    let texel_alpha = f32::from(pixels[(py * extent.width as usize + px) * 4 + 3]) / 255.0;
+    let texel = py * extent.width as usize + px;
+    let texel_alpha = match image.format() {
+        ImageFormat::Rgba8 => f32::from(pixels[texel * 4 + 3]) / 255.0,
+        ImageFormat::Rgba16Float => {
+            let offset = texel * 8 + 6;
+            let value = f16_to_f32(u16::from_le_bytes([pixels[offset], pixels[offset + 1]]));
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        _ => 1.0,
+    };
     let effective_alpha = texel_alpha * sprite.material.tint.a.clamp(0.0, 1.0);
     effective_alpha >= threshold
 }
@@ -1459,4 +1473,50 @@ pub(crate) fn hierarchy_order(
     let mut path = Vec::new();
     let root = index.root(world, entity, &mut path);
     (root, path)
+}
+
+#[cfg(test)]
+mod hdr_alpha_pick_tests {
+    use super::*;
+    use nara_asset::image::{ImageColorSpace, ImageExtent, f32_to_f16};
+
+    #[test]
+    fn strict_2d_picking_honors_rgba16f_alpha_channel() {
+        let mut pixels = Vec::with_capacity(2 * 8);
+        for px in [[10.0_f32, 2.0, 1.0, 0.0], [10.0, 2.0, 1.0, 1.0]] {
+            for lane in px {
+                pixels.extend_from_slice(&f32_to_f16(lane).to_le_bytes());
+            }
+        }
+        let image = ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba16Float,
+            ImageColorSpace::Linear,
+            pixels,
+        )
+        .unwrap();
+        let sprite = Sprite::from_image(TextureRef::inline(image), Vec2::new(20.0, 10.0));
+        let mut world = World::new();
+        let entity = world
+            .spawn((sprite, GlobalTransform::IDENTITY, Pickable2d))
+            .id();
+        assert_eq!(
+            pick_2d_with_policy(
+                &world,
+                Vec2::new(-5.0, 0.0),
+                RenderLayers::DEFAULT,
+                Pick2dPolicy::strict()
+            ),
+            None
+        );
+        assert_eq!(
+            pick_2d_with_policy(
+                &world,
+                Vec2::new(5.0, 0.0),
+                RenderLayers::DEFAULT,
+                Pick2dPolicy::strict()
+            ),
+            Some(entity)
+        );
+    }
 }

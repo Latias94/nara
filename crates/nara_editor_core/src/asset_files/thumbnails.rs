@@ -3,7 +3,8 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use nara_asset::{
-    image::{ImageAsset, ImageExtent, ImageFormat, MAX_PNG_BYTES},
+    HDR_IMAGE_IMPORTER,
+    image::{ImageAsset, ImageExtent, ImageFormat, MAX_HDR_BYTES, MAX_PNG_BYTES, f16_to_f32},
     source::content_digest,
 };
 use nara_core::fs::FileEntry;
@@ -160,17 +161,24 @@ impl AssetThumbnailRequest {
         decode: impl FnOnce(&[u8]) -> io::Result<ImageAsset>,
     ) -> Result<AssetThumbnailEntry, AssetFileError> {
         let (file, version) = open_source(assets, &self.path)?;
-        if version.bytes > MAX_PNG_BYTES as u64 {
+        let max_bytes = match classify_authoring_filename(&self.path) {
+            Some(nara_asset::SuffixClassification::Importer {
+                importer: HDR_IMAGE_IMPORTER,
+                ..
+            }) => MAX_HDR_BYTES,
+            _ => MAX_PNG_BYTES,
+        };
+        if version.bytes > max_bytes as u64 {
             return Err(io::Error::from(io::ErrorKind::FileTooLarge).into());
         }
-        let bytes = read_stream_bounded(file, MAX_PNG_BYTES)?;
+        let bytes = read_stream_bounded(file, max_bytes)?;
         let digest = content_digest(&bytes);
         let key = CacheKey::Image(digest);
         if let Some(hit) = self.hit(&version, &key) {
             return Ok(hit);
         }
         let image = decode(&bytes)?;
-        if image.format() != ImageFormat::Rgba8 {
+        if !image.format().is_uncompressed() {
             return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
         let source = image.extent();
@@ -187,19 +195,40 @@ impl AssetThumbnailRequest {
         let center = |index: u32, input: u32, output: u32| {
             (u64::from(2 * index + 1) * u64::from(input) / u64::from(2 * output)) as usize
         };
+        let is_hdr = image.format().is_hdr();
         for y in 0..extent.height {
             let row = center(y, source.height, extent.height);
             for x in 0..extent.width {
                 let column = center(x, source.width, extent.width);
-                let offset = (row * source.width as usize + column) * 4;
-                rgba.extend_from_slice(&image.pixels()[offset..offset + 4]);
+                if is_hdr {
+                    let offset = (row * source.width as usize + column) * 8;
+                    let pixel = &image.pixels()[offset..offset + 8];
+                    let r = f16_to_f32(u16::from_le_bytes([pixel[0], pixel[1]])).max(0.0);
+                    let g = f16_to_f32(u16::from_le_bytes([pixel[2], pixel[3]])).max(0.0);
+                    let b = f16_to_f32(u16::from_le_bytes([pixel[4], pixel[5]])).max(0.0);
+                    let a = f16_to_f32(u16::from_le_bytes([pixel[6], pixel[7]])).clamp(0.0, 1.0);
+                    rgba.extend_from_slice(&[
+                        reinhard_srgb_u8(r),
+                        reinhard_srgb_u8(g),
+                        reinhard_srgb_u8(b),
+                        (a * 255.0).round() as u8,
+                    ]);
+                } else {
+                    let offset = (row * source.width as usize + column) * 4;
+                    rgba.extend_from_slice(&image.pixels()[offset..offset + 4]);
+                }
             }
         }
+        let caption = if is_hdr {
+            format!("{}×{} HDR", source.width, source.height)
+        } else {
+            format!("{}×{}", source.width, source.height)
+        };
         let thumbnail = Arc::new(AssetThumbnail {
             source,
             extent,
             rgba,
-            caption: format!("{}×{}", source.width, source.height),
+            caption,
         });
         Ok(self.finish(version, key, thumbnail))
     }
@@ -256,6 +285,20 @@ impl AssetThumbnailRequest {
             thumbnail,
         }
     }
+}
+
+fn reinhard_srgb_u8(linear: f32) -> u8 {
+    let mapped = if linear.is_finite() && linear > 0.0 {
+        linear / (1.0 + linear)
+    } else {
+        0.0
+    };
+    let srgb = if mapped <= 0.003_130_8 {
+        mapped * 12.92
+    } else {
+        1.055 * mapped.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 fn open_source(root: &SafeDir, path: &str) -> Result<(std::fs::File, FileEntry), AssetFileError> {
@@ -361,5 +404,44 @@ mod tests {
             })
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &fallback));
+    }
+
+    #[test]
+    fn hdr_rgba16f_thumbnail_tonemaps_cleanly_without_4byte_misread() {
+        use nara_asset::image::{ImageColorSpace, f32_to_f16};
+
+        let temp = tempfile::tempdir().unwrap();
+        let assets_dir = temp.path().join("assets");
+        std::fs::create_dir(&assets_dir).unwrap();
+        std::fs::write(assets_dir.join("sky.hdr"), b"stub-hdr").unwrap();
+        let assets = SafeDir::open_root(&assets_dir).unwrap();
+        let mut cache = AssetThumbnailCache::default();
+        let thumb = cache
+            .get_or_decode_in(&assets, "sky.hdr", |_| {
+                let mut pixels = Vec::with_capacity(8 * 4 * 8);
+                for x in 0..32 {
+                    let px = if x % 2 == 0 {
+                        [12.0_f32, 0.0, 0.0, 1.0]
+                    } else {
+                        [0.0_f32, 0.0, 0.25, 0.5]
+                    };
+                    for lane in px {
+                        pixels.extend_from_slice(&f32_to_f16(lane).to_le_bytes());
+                    }
+                }
+                Ok(ImageAsset::new(
+                    ImageExtent::new(8, 4),
+                    ImageFormat::Rgba16Float,
+                    ImageColorSpace::Linear,
+                    pixels,
+                )
+                .unwrap())
+            })
+            .unwrap();
+        assert_eq!(thumb.extent, ImageExtent::new(8, 4));
+        assert_eq!(thumb.caption, "8×4 HDR");
+        assert_eq!(thumb.rgba.len(), 8 * 4 * 4);
+        assert!(thumb.rgba[0] > 230 && thumb.rgba[1] == 0 && thumb.rgba[3] == 255);
+        assert!(thumb.rgba[6] > 100 && thumb.rgba[7] == 128);
     }
 }

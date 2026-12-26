@@ -796,3 +796,31 @@ nara_reflect::__schema_postcard_methods! {
         }
     }
 }
+
+#[cfg(test)]
+mod hdr_guard_tests {
+    use super::*;
+    use nara_asset::image::f32_to_f16;
+
+    #[test]
+    fn from_images_rejects_rgba16f_instead_of_misreading_as_rgba8() {
+        let pixels: Vec<u8> = [4.0_f32, 2.0, 1.0, 1.0]
+            .into_iter()
+            .flat_map(|v| f32_to_f16(v).to_le_bytes())
+            .collect();
+        let hdr = ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba16Float,
+            ImageColorSpace::Linear,
+            pixels,
+        )
+        .unwrap();
+        assert_eq!(
+            LightmapAtlas3d::from_images([hdr]).unwrap_err(),
+            LightmapAtlasError::UnsupportedFormat {
+                layer: 0,
+                format: ImageFormat::Rgba16Float,
+            }
+        );
+    }
+}

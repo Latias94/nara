@@ -7,7 +7,10 @@ use block_compression::{
 
 #[cfg(feature = "mip-bake")]
 use super::ImageFormat;
-use super::{ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags};
+use super::{
+    ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags, f16_to_f32,
+    f32_to_f16,
+};
 
 #[cfg(test)]
 #[path = "../../tests/unit/mipmap.rs"]
@@ -154,6 +157,54 @@ pub(super) fn downsample_rgba8(
                 rgb.map(|value| value.round() as u8)
             };
             result.extend_from_slice(&[red, green, blue, (alpha / area).round() as u8]);
+        }
+    }
+    Ok(result)
+}
+
+/// Resamples a validated linear RGBA16F level to its floor-halved successor with an area-weighted
+/// linear `f64` box filter, clamping RGB to `[0.0, 65504.0]` and alpha to `[0.0, 1.0]`.
+pub(super) fn downsample_rgba16f(
+    extent: ImageExtent,
+    pixels: &[u8],
+) -> Result<Vec<u8>, ImageAssetCreateError> {
+    const MAX_HDR_HALF: f64 = 65_504.0;
+    let width = (extent.width / 2).max(1);
+    let height = (extent.height / 2).max(1);
+    let source_width = extent.width as usize;
+    let (pixels, remainder) = pixels.as_chunks::<8>();
+    if !remainder.is_empty() || pixels.len() != extent.pixel_count() as usize {
+        return Err(ImageAssetCreateError::InvalidHdrPixel);
+    }
+    let area = f64::from(extent.width) * f64::from(extent.height);
+    let mut result = pixel_buffer(width as usize * height as usize * 8)?;
+
+    for dst_y in 0..height {
+        for dst_x in 0..width {
+            let mut sum = [0.0_f64; 4];
+            for (src_y, weight_y) in box_taps(dst_y, extent.height, height) {
+                for (src_x, weight_x) in box_taps(dst_x, extent.width, width) {
+                    let pixel = pixels[src_y * source_width + src_x];
+                    let weight = (weight_x * weight_y) as f64;
+                    for channel in 0..4 {
+                        let bits = u16::from_le_bytes([pixel[channel * 2], pixel[channel * 2 + 1]]);
+                        let value = f64::from(f16_to_f32(bits));
+                        if !value.is_finite() {
+                            return Err(ImageAssetCreateError::InvalidHdrPixel);
+                        }
+                        sum[channel] += value * weight;
+                    }
+                }
+            }
+            for (channel, total) in sum.into_iter().enumerate() {
+                let avg = total / area;
+                if !avg.is_finite() {
+                    return Err(ImageAssetCreateError::InvalidHdrPixel);
+                }
+                let limit = if channel < 3 { MAX_HDR_HALF } else { 1.0 };
+                let clamped = avg.clamp(0.0, limit) as f32;
+                result.extend_from_slice(&f32_to_f16(clamped).to_le_bytes());
+            }
         }
     }
     Ok(result)

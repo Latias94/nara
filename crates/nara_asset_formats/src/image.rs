@@ -4,22 +4,31 @@ use std::{fmt, sync::Arc};
 
 #[cfg(feature = "cooked-portable")]
 mod cooked;
+#[cfg(any(feature = "image-import", feature = "heightfield-import"))]
+mod decode;
+#[cfg(any(feature = "authoring", feature = "hdr-import"))]
+mod hdr;
+#[cfg(any(feature = "image-import", feature = "mip-bake"))]
+mod mipmap;
 mod mobile;
 #[cfg(all(feature = "authoring", feature = "image-import"))]
 mod source_import;
+
+#[cfg(feature = "hdr-import")]
+pub use hdr::{HdrDecodeError, MAX_HDR_RADIANCE, encode_rgb32f_hdr, encode_rgba32f_exr};
+#[cfg(feature = "authoring")]
+pub use hdr::{HdrImageImportError, HdrImageImportSettings};
+#[cfg(all(feature = "authoring", feature = "hdr-import"))]
+pub use hdr::{decode_hdr_source, decode_hdr_with_settings};
 pub use mobile::{
     decode_block_compressed_to_rgba8, decode_mobile_block_rgba8, encode_mobile_block_rgba8,
     encode_rgba8_to_mobile_mip,
 };
 #[cfg(all(feature = "authoring", feature = "image-import"))]
 pub use source_import::{
-    ImageContainerCompression, ImageImportCompression, ImageImportError, ImageImportFilter,
-    ImageImportSettings, decode_png_source, decode_png_with_settings,
+    ImageImportCompression, ImageImportError, ImageImportFilter, ImageImportSettings,
+    decode_image_source, decode_image_with_settings, decode_png_source, decode_png_with_settings,
 };
-#[cfg(any(feature = "image-import", feature = "heightfield-import"))]
-mod decode;
-#[cfg(any(feature = "image-import", feature = "mip-bake"))]
-mod mipmap;
 
 #[cfg(feature = "cooked-portable")]
 pub use cooked::{
@@ -28,6 +37,29 @@ pub use cooked::{
 };
 #[cfg(any(feature = "image-import", feature = "heightfield-import"))]
 pub use decode::{ImageDecodeError, ImageEncodeError, encode_rgba8_png};
+
+/// Storage compression inside the cooked image, applied independently to each mip.
+#[cfg(feature = "authoring")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub enum ImageContainerCompression {
+    #[default]
+    Auto,
+    None,
+    Lz4,
+    Zstd,
+}
+
+#[cfg(all(feature = "authoring", feature = "cooked-portable"))]
+impl From<ImageContainerCompression> for NimgCompression {
+    fn from(value: ImageContainerCompression) -> Self {
+        match value {
+            ImageContainerCompression::Auto => Self::Auto,
+            ImageContainerCompression::None => Self::Raw,
+            ImageContainerCompression::Lz4 => Self::Lz4,
+            ImageContainerCompression::Zstd => Self::Zstd,
+        }
+    }
+}
 
 pub const MAX_IMPORT_DIMENSION: u32 = 16_384;
 pub const MAX_IMPORT_PIXELS: u64 = 16_777_216;
@@ -682,11 +714,56 @@ impl ImageAsset {
 
     #[cfg(any(feature = "image-import", feature = "mip-bake"))]
     pub fn generate_mips(self, filter: ImageMipFilter) -> Result<Self, ImageAssetCreateError> {
+        if self.format.is_hdr() {
+            return match filter {
+                ImageMipFilter::Color => self.generate_hdr_mips(),
+                ImageMipFilter::Normal | ImageMipFilter::AlphaCoverage { .. } => {
+                    Err(ImageAssetCreateError::InvalidMipSource)
+                }
+            };
+        }
         match filter {
             ImageMipFilter::Color => self.generate_rgba8_mips(mipmap::Rgba8Filter::Color),
             ImageMipFilter::Normal => self.generate_rgba8_mips(mipmap::Rgba8Filter::Normal),
             ImageMipFilter::AlphaCoverage { cutoff } => self.generate_alpha_coverage_mips(cutoff),
         }
+    }
+
+    #[cfg(any(feature = "image-import", feature = "mip-bake"))]
+    fn generate_hdr_mips(self) -> Result<Self, ImageAssetCreateError> {
+        if self.format != ImageFormat::Rgba16Float
+            || self.color_space != ImageColorSpace::Linear
+            || self.flags != ImageFlags::empty()
+        {
+            return Err(ImageAssetCreateError::InvalidMipSource);
+        }
+        self.validate_bake_extent()?;
+        let count = self.extent.mip_level_count();
+        if count == 1 {
+            return Ok(self);
+        }
+        let mut bytes = mipmap::pixel_buffer(payload_byte_len(
+            self.extent,
+            self.format,
+            self.color_space,
+            count,
+        )?)?;
+        bytes.extend_from_slice(self.pixels());
+        let mut previous = 0;
+        for level in 0..count - 1 {
+            let extent = self.extent.mip_extent(level).expect("validated mip count");
+            let mip = mipmap::downsample_rgba16f(extent, &bytes[previous..])?;
+            previous = bytes.len();
+            bytes.extend_from_slice(&mip);
+        }
+        Self::with_mips_and_flags(
+            self.extent,
+            self.format,
+            self.color_space,
+            self.flags,
+            count,
+            bytes,
+        )
     }
 
     #[cfg(any(feature = "image-import", feature = "mip-bake"))]
@@ -911,3 +988,7 @@ pub enum ImageAssetCreateError {
     #[error("HDR image contains non-finite, negative, or out-of-range binary16 pixels")]
     InvalidHdrPixel,
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/image_hdr.rs"]
+mod hdr_tests;
