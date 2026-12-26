@@ -22,6 +22,7 @@ pub use contracts::{
 #[cfg(feature = "baozi-importer")]
 pub use freshness::import_bake_model;
 pub use inspection::{PackInspectionError, inspect_manifest_metadata, inspect_pack_metadata};
+pub use nara_asset::cook::{ImportCacheStats, SharedDdcConfig, SharedDdcMode};
 pub use segments::with_cook_snapshot;
 
 use nara_asset::cook::hash;
@@ -38,7 +39,7 @@ use nara_asset::{
     AssetProductRef, AssetScanError, ImportError, ImporterRegistry,
     cooked::{AssetBuildManifestError, NpakArchive, NpakError},
 };
-use nara_core::AssetId;
+use nara_core::{AssetId, ProjectWorkspaceLayout};
 #[cfg(feature = "3d")]
 use nara_pbr_shader::PsoManifestError;
 use nara_reflect::{ComponentCodecError, ComponentRegistryError, ComponentSchemaCatalog};
@@ -59,9 +60,7 @@ use crate::{
         cargo_executable, rustc_version, workspace_metadata,
     },
     process::ProjectTrust,
-    project::{
-        AuthoringSession, CargoPackage, PROJECT_STATE, ProjectCheckError, read_manifest_config,
-    },
+    project::{AuthoringSession, CargoPackage, ProjectCheckError, read_manifest_config},
     schema::{
         SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, produce_schema, read_at,
         read_schema_cache, scene_schemas,
@@ -193,12 +192,68 @@ fn open_receipted_archive(
     }))
 }
 
-#[derive(Clone, Copy)]
+/// Explicit options controlling Cook payload limits, cache usage, and L2 Shared DDC.
+#[derive(Debug, Clone)]
+pub struct CookOptions {
+    pub limits: CookPackLimits,
+    pub shared_ddc: Option<SharedDdcConfig>,
+    pub use_import_cache: bool,
+}
+
+impl Default for CookOptions {
+    fn default() -> Self {
+        Self {
+            limits: CookPackLimits::default(),
+            shared_ddc: None,
+            use_import_cache: true,
+        }
+    }
+}
+
+impl CookOptions {
+    /// Configures an explicit L2 Shared DDC for this Cook invocation.
+    #[must_use]
+    pub fn with_shared_ddc(mut self, config: SharedDdcConfig) -> Self {
+        self.shared_ddc = Some(config);
+        self
+    }
+
+    /// Configures an optional L2 Shared DDC for this Cook invocation.
+    #[must_use]
+    pub fn with_optional_shared_ddc(mut self, config: Option<SharedDdcConfig>) -> Self {
+        self.shared_ddc = config;
+        self
+    }
+
+    /// Configures L2 Shared DDC from environment variables (`SharedDdcConfig::from_env()`).
+    #[must_use]
+    pub fn with_env_shared_ddc(mut self) -> Self {
+        self.shared_ddc = SharedDdcConfig::from_env();
+        self
+    }
+
+    /// Overrides Cook pack payload limits.
+    #[must_use]
+    pub fn with_limits(mut self, limits: CookPackLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Disables reading from or writing to the L1/L2 import cache when `true`.
+    #[must_use]
+    pub fn with_bypass_cache(mut self, bypass: bool) -> Self {
+        self.use_import_cache = !bypass;
+        self
+    }
+}
+
+#[derive(Clone)]
 struct CookPolicy {
     limits: CookPackLimits,
     trust: ProjectTrust,
     lockfile: LockfilePolicy,
     use_import_cache: bool,
+    shared_ddc: Option<SharedDdcConfig>,
     schema_publication: SchemaPublication,
 }
 
@@ -216,6 +271,7 @@ impl From<ProjectTrust> for CookPolicy {
             limits: CookPackLimits::default(),
             lockfile: LockfilePolicy::Unlocked,
             use_import_cache: true,
+            shared_ddc: None,
             schema_publication: SchemaPublication::DeliveryAndAuthoring,
         }
     }
@@ -563,7 +619,7 @@ pub enum DeliveryError {
     #[error(transparent)]
     Archive(#[from] NpakError),
     #[error(
-        "recook required for .nara/game.npak ({0}). Run `nara cook` with the project's importers"
+        "recook required for .nara/derived/cook/game.npak ({0}). Run `nara build cook` with the project's importers"
     )]
     RecookRequired(#[source] io::Error),
     #[error(transparent)]
@@ -685,8 +741,9 @@ impl DeliveryError {
     }
 }
 
-/// Bakes entry scenes and dependencies into `.nara/game.npak`, `.nara/assets.manifest`, packs,
-/// `.nara/pso_manifest.json`, and `.nara/pso_manifest.npso`.
+/// Bakes entry scenes and dependencies into `.nara/derived/cook/game.npak`,
+/// `.nara/derived/cook/assets.manifest`, packs, `.nara/derived/cook/pso_manifest.json`, and
+/// `.nara/derived/cook/pso_manifest.npso`.
 /// Cook reads existing sidecars and writes derived project state. Trusted Cook may also
 /// build and run the project's Schema exporter.
 pub fn cook_project(
@@ -716,6 +773,7 @@ pub fn cook_project_with_limits(
         stop,
         emit,
     )
+    .map(|(report, _)| report)
 }
 
 /// Bakes a project with the supplied stock and project-specific source importers.
@@ -726,7 +784,43 @@ pub fn cook_project_with_importers(
     stop: impl FnMut() -> bool,
     emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
-    cook_with_policy(project, trust.into(), importers.into(), stop, emit)
+    cook_with_policy(project, trust.into(), importers.into(), stop, emit).map(|(report, _)| report)
+}
+
+/// Bakes a project with explicit [`CookOptions`] (including optional L2 Shared DDC) and importers.
+pub fn cook_project_with_options(
+    project: &Path,
+    trust: ProjectTrust,
+    options: CookOptions,
+    importers: impl Into<DeliveryImporters>,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    cook_project_with_cache_stats(project, trust, options, importers, stop, emit)
+        .map(|(report, _)| report)
+}
+
+/// Like [`cook_project_with_options`], also returning L1/L2 [`ImportCacheStats`] telemetry.
+pub fn cook_project_with_cache_stats(
+    project: &Path,
+    trust: ProjectTrust,
+    options: CookOptions,
+    importers: impl Into<DeliveryImporters>,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<(DeliveryReport, ImportCacheStats), DeliveryError> {
+    cook_with_policy(
+        project,
+        CookPolicy {
+            limits: options.limits,
+            use_import_cache: options.use_import_cache,
+            shared_ddc: options.shared_ddc,
+            ..trust.into()
+        },
+        importers.into(),
+        stop,
+        emit,
+    )
 }
 
 /// Builds one capture archive without publishing delivery products or caches.
@@ -753,6 +847,7 @@ pub fn cook_capture_archive(
             limits: CookPackLimits::default(),
             lockfile: LockfilePolicy::Unlocked,
             use_import_cache: false,
+            shared_ddc: None,
             schema_publication: SchemaPublication::None,
         },
         &mut stop,
@@ -785,7 +880,7 @@ fn cook_with_policy(
     importers: DeliveryImporters,
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
-) -> Result<DeliveryReport, DeliveryError> {
+) -> Result<(DeliveryReport, ImportCacheStats), DeliveryError> {
     let project = project.canonicalize()?;
     check_stop(&mut stop)?;
     let session = AuthoringSession::with_policy(
@@ -809,7 +904,7 @@ fn cook_with_policy(
         Some(&mut inputs),
         &mut stop,
     )?;
-    let state = project.join(PROJECT_STATE);
+    let state = ProjectWorkspaceLayout::new(&project).cook_dir();
     let archive = project_archive(&project);
     let (packs, bytes) = segments::cook(
         &pack,
@@ -824,9 +919,10 @@ fn cook_with_policy(
         )?,
         &mut stop,
     )?;
+    let cache_stats = cooker.cache_stats();
     let mut report = cooker.report(archive, None, bytes, pack.len());
     report.segmented = Some(packs.report(&state));
-    Ok(report)
+    Ok((report, cache_stats))
 }
 
 /// Builds and publishes a release for the host or for a static WebGPU site.
@@ -890,6 +986,32 @@ pub fn export_project_for_target_with_limits(
             ..trust.into()
         },
         default_importers()?.into(),
+        stop,
+        emit,
+    )
+}
+
+/// Exports a host executable or static WebGPU site with explicit optional L2 Shared DDC.
+#[allow(clippy::too_many_arguments)]
+pub fn export_project_with_shared_ddc(
+    project: &Path,
+    output: &Path,
+    options: ExportOptions,
+    shared_ddc: Option<SharedDdcConfig>,
+    trust: ProjectTrust,
+    importers: impl Into<DeliveryImporters>,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    export_with_policy(
+        project,
+        output,
+        options,
+        CookPolicy {
+            shared_ddc,
+            ..trust.into()
+        },
+        importers.into(),
         stop,
         emit,
     )
@@ -1157,7 +1279,7 @@ fn prepare(
         (ExportTarget::Host, &profile.features)
     };
     let project_schemas = if profile_uses_project_schemas(profile) {
-        load_schemas(project, features, target, policy, stop, emit)?
+        load_schemas(project, features, target, &policy, stop, emit)?
     } else {
         ComponentSchemaCatalog::default()
     };
@@ -1181,7 +1303,7 @@ fn active_cook_schema_fingerprint(
             project,
             &profile.features,
             ExportTarget::Host,
-            ProjectTrust::Untrusted.into(),
+            &ProjectTrust::Untrusted.into(),
             &mut || false,
             &mut |_| {},
         )?;
@@ -1193,7 +1315,7 @@ fn load_schemas(
     project: &Path,
     selected_features: &[String],
     target: ExportTarget,
-    policy: CookPolicy,
+    policy: &CookPolicy,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<ComponentSchemaCatalog, DeliveryError> {
@@ -1263,10 +1385,7 @@ fn schema_cache_path(target: ExportTarget, package: &str, game: &str, features: 
         digest.update(&(piece.len() as u64).to_le_bytes());
         digest.update(piece.as_bytes());
     }
-    format!(
-        "{PROJECT_STATE}/delivery-schema-{}.json",
-        digest.finalize().to_hex()
-    )
+    ProjectWorkspaceLayout::delivery_schema_rel(&digest.finalize().to_hex())
 }
 
 fn build_features<'a>(

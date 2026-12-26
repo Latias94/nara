@@ -109,6 +109,18 @@ pub fn entry_scene(
     Ok(entry)
 }
 
+/// Returns the canonical Cook state directory (`<project>/.nara/derived/cook`).
+#[must_use]
+pub fn project_cook_dir(project: &std::path::Path) -> std::path::PathBuf {
+    nara_core::ProjectWorkspaceLayout::new(project).cook_dir()
+}
+
+/// Returns the canonical Cook archive path (`<project>/.nara/derived/cook/game.npak`).
+#[must_use]
+pub fn project_cooked_archive(project: &std::path::Path) -> std::path::PathBuf {
+    nara_core::ProjectWorkspaceLayout::new(project).cook_archive()
+}
+
 /// Opens a desktop scene archive and reads its startup products before mounting it. Other
 /// products remain file-backed. Works with archives that declare no startup products.
 #[cfg(all(feature = "runtime", any(unix, windows)))]
@@ -178,13 +190,15 @@ pub fn with_scene_archive_snapshot<T, E: From<std::io::Error>>(
     const COOK_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
     let directory = path.parent().unwrap_or_else(|| Path::new(""));
-    let cook_state = directory
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case(".nara"));
-    let _lock = match File::open(directory.join("cook.lock")) {
+    let cook_state = nara_core::ProjectWorkspaceLayout::is_cook_state_dir(directory);
+    let _lock = match File::open(directory.join(nara_core::ProjectWorkspaceLayout::COOK_LOCK_FILE))
+    {
         Ok(lock) => {
             nara_core::vfs::lock_file_shared_with_timeout(&lock, COOK_LOCK_TIMEOUT, || false)?;
-            if directory.join("cook-pending").try_exists()? {
+            if directory
+                .join(nara_core::ProjectWorkspaceLayout::COOK_PENDING_FILE)
+                .try_exists()?
+            {
                 return Err(io::Error::other("an interrupted Cook needs recovery").into());
             }
             Some(lock)
@@ -228,4 +242,46 @@ pub async fn open_web_scene_archive()
     use nara_asset::{RuntimeAssetSource, SegmentBudgetConfig};
 
     RuntimeAssetSource::preload_web_source(SegmentBudgetConfig::default()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn project_cook_helpers_return_canonical_three_tier_paths() {
+        let project = Path::new("my-game");
+        assert_eq!(
+            project_cook_dir(project),
+            project.join(".nara/derived/cook")
+        );
+        assert_eq!(
+            project_cooked_archive(project),
+            project.join(".nara/derived/cook/game.npak")
+        );
+    }
+
+    #[cfg(all(feature = "runtime", any(unix, windows)))]
+    #[test]
+    fn snapshot_reader_requires_cook_lock_only_in_canonical_cook_tier() {
+        let temp = tempfile::tempdir().unwrap();
+        let cook_archive = project_cooked_archive(temp.path());
+        std::fs::create_dir_all(cook_archive.parent().unwrap()).unwrap();
+        std::fs::write(&cook_archive, b"archive").unwrap();
+        // Missing cook.lock inside `.nara/derived/cook` must be rejected.
+        let error = with_scene_archive_snapshot(&cook_archive, |_| Ok::<(), std::io::Error>(()))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+        // Standalone export directory without cook.lock succeeds.
+        let export_archive = temp.path().join("dist/host/game.npak");
+        std::fs::create_dir_all(export_archive.parent().unwrap()).unwrap();
+        std::fs::write(&export_archive, b"archive").unwrap();
+        with_scene_archive_snapshot(&export_archive, |dir| {
+            assert_eq!(dir, export_archive.parent().unwrap());
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap();
+    }
 }

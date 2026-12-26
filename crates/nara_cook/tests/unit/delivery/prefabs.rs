@@ -131,8 +131,7 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
     fixture(temp.path());
     let builtins = nara_scene::authoring::builtin_component_schemas().unwrap();
     let catalog = ComponentSchemaCatalog::from_components(builtins).unwrap();
-    let state = temp.path().join(PROJECT_STATE);
-    fs::create_dir(&state).unwrap();
+    fs::create_dir_all(ProjectWorkspaceLayout::new(temp.path()).schema_dir()).unwrap();
     fs::write(
         temp.path().join(SCHEMA_CACHE_PATH),
         catalog.to_json_string().unwrap(),

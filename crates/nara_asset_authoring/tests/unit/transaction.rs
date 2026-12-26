@@ -35,6 +35,14 @@ fn fixture() -> (tempfile::TempDir, AuthoringTransaction) {
     }
     (tmp, tx)
 }
+fn tx_entries(root: &Path) -> Vec<fs::DirEntry> {
+    fs::read_dir(ProjectWorkspaceLayout::new(root).tx_dir())
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_name() != ProjectWorkspaceLayout::TX_LOCK_FILE)
+        .collect()
+}
+
 fn snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     let mut result = std::collections::BTreeMap::new();
     let mut todo = vec![root.to_owned()];
@@ -48,7 +56,7 @@ fn snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
                     .to_str()
                     .unwrap()
                     .replace('\\', "/");
-                if name != ".nara" && name != ".nara/tx" {
+                if name != ".nara" && name != ".nara/local" && name != ".nara/local/tx" {
                     result.insert(format!("{name}/"), vec![]);
                 }
                 todo.push(file);
@@ -59,7 +67,7 @@ fn snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
                     .to_str()
                     .unwrap()
                     .replace('\\', "/");
-                if name != ".nara/tx.lock" {
+                if name != ".nara/local/tx/tx.lock" {
                     result.insert(name, fs::read(file).unwrap());
                 }
             }
@@ -106,7 +114,7 @@ fn crash_at_each_boundary_restores_whole_generation() {
             assert_eq!(report.rolled_back + report.cleaned_orphans, 1);
         }
         assert_eq!(snapshot(root), expected, "{point:?}");
-        assert_eq!(fs::read_dir(root.join(".nara/tx")).unwrap().count(), 0);
+        assert_eq!(tx_entries(root).len(), 0);
         assert_eq!(
             recover_pending_transactions(root).unwrap(),
             TxRecoveryReport::default()
@@ -118,7 +126,7 @@ fn corrupt_backup_blocks_entire_rollback() {
     let (tmp, tx) = fixture();
     FAULT.set(Some(DuringApplyAt(5)));
     tx.commit().unwrap_err();
-    let dir = fs::read_dir(tmp.path().join(".nara/tx"))
+    let dir = fs::read_dir(ProjectWorkspaceLayout::new(tmp.path()).tx_dir())
         .unwrap()
         .flatten()
         .find(|e| e.path().is_dir())
@@ -201,10 +209,7 @@ fn ordinary_failures_undo_every_applied_file_before_returning() {
         IO_FAILURE.set(Some(point));
         assert!(matches!(tx.commit(), Err(TxError::Io(_))), "{point:?}");
         assert_eq!(snapshot(tmp.path()), expected, "{point:?}");
-        assert_eq!(
-            fs::read_dir(tmp.path().join(".nara/tx")).unwrap().count(),
-            0
-        );
+        assert_eq!(tx_entries(tmp.path()).len(), 0);
     }
 }
 #[test]
@@ -233,7 +238,7 @@ fn interrupted_cleanup_collects_unreferenced_stages_without_undoing_commit() {
     let (tmp, tx) = fixture();
     FAULT.set(Some(AfterJournalRemoval));
     assert!(matches!(tx.commit(), Err(TxError::CommittedCleanup { .. })));
-    let dir = tmp.path().join(".nara/tx");
+    let dir = ProjectWorkspaceLayout::new(tmp.path()).tx_dir();
     fs::write(
         dir.join(".nara-tx-0123456789abcdef0123456789abcdef"),
         b"partial journal",
@@ -245,7 +250,7 @@ fn interrupted_cleanup_collects_unreferenced_stages_without_undoing_commit() {
             .cleaned_orphans,
         2
     );
-    assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    assert_eq!(tx_entries(tmp.path()).len(), 0);
     assert_eq!(fs::read(tmp.path().join("assets/b/y")).unwrap(), b"asset");
     assert!(!tmp.path().join("src/delete").exists());
 }
@@ -421,7 +426,7 @@ fn hook_cannot_replace_an_overwrite_target_or_edit_an_earlier_publish() {
             b"user edit"
         );
         if edit_first {
-            assert_eq!(fs::read_dir(root.join(".nara/tx")).unwrap().count(), 2);
+            assert_eq!(tx_entries(root).len(), 2);
         } else {
             assert!(!root.join("a").exists());
         }

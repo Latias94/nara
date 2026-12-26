@@ -1,12 +1,15 @@
 use std::{
     fs::TryLockError,
     io,
+    path::Path,
     time::{Duration, SystemTime},
 };
 
-use crate::source::directory::CacheEntry;
+use crate::source::{SourceDirectory, directory::CacheEntry};
 
-use super::{ImportCache, LOCK_FILE, STAGING_PREFIX, coordination_file, missing_as_none};
+use super::{
+    ImportCache, LOCK_FILE, STAGING_PREFIX, coordination_file, missing_as_none, open_shared_ddc_dir,
+};
 
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -58,53 +61,73 @@ impl ImportCache {
         &self,
         policy: ImportCacheGcPolicy,
     ) -> io::Result<Option<ImportCacheGcReport>> {
-        let mut report = ImportCacheGcReport::default();
-        let Some(mut directory) = missing_as_none(self.directory(false))? else {
-            return Ok(Some(report));
+        let Some(directory) = missing_as_none(self.directory(false))? else {
+            return Ok(Some(ImportCacheGcReport::default()));
         };
-        let lock = coordination_file(&directory)?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(error)) => return Err(error),
+        try_prune_directory(directory, policy)
+    }
+}
+
+/// Runs a bounded LRU GC sweep over an OS-level L2 Shared DDC directory using `.gc.lock`.
+/// Returns an empty report when the directory does not exist or another operation holds the
+/// coordination lock.
+pub fn prune_shared_ddc(
+    dir: &Path,
+    policy: ImportCacheGcPolicy,
+) -> io::Result<ImportCacheGcReport> {
+    let Some(directory) = open_shared_ddc_dir(dir, false)? else {
+        return Ok(ImportCacheGcReport::default());
+    };
+    Ok(try_prune_directory(directory, policy)?.unwrap_or_default())
+}
+
+fn try_prune_directory(
+    mut directory: SourceDirectory,
+    policy: ImportCacheGcPolicy,
+) -> io::Result<Option<ImportCacheGcReport>> {
+    let mut report = ImportCacheGcReport::default();
+    let lock = coordination_file(&directory)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    let mut candidates = Vec::new();
+    for entry in directory.read_dir()? {
+        if entry.name == LOCK_FILE {
+            continue;
         }
-        let mut candidates = Vec::new();
-        for entry in directory.read_dir()? {
-            if entry.name == LOCK_FILE {
+        report.scanned_entries += 1;
+        let name = match entry.name.into_string() {
+            Ok(name) if !entry.is_dir => name,
+            _ => {
+                report.skipped_entries += 1;
                 continue;
             }
-            report.scanned_entries += 1;
-            let name = match entry.name.into_string() {
-                Ok(name) if !entry.is_dir => name,
-                _ => {
-                    report.skipped_entries += 1;
-                    continue;
-                }
-            };
-            let staging = is_staging_filename(&name);
-            if (staging || is_bundle_filename(&name))
-                && let Ok(entry) = directory.file_entry(&name)
-            {
-                candidates.push(Candidate {
-                    name,
-                    entry,
-                    staging,
-                });
-            } else {
-                report.skipped_entries += 1;
-            }
+        };
+        let staging = is_staging_filename(&name);
+        if (staging || is_bundle_filename(&name))
+            && let Ok(entry) = directory.file_entry(&name)
+        {
+            candidates.push(Candidate {
+                name,
+                entry,
+                staging,
+            });
+        } else {
+            report.skipped_entries += 1;
         }
-        sweep(
-            &mut candidates,
-            policy,
-            SystemTime::now(),
-            &mut report,
-            |candidate| {
-                directory.remove_file_entry(&candidate.name, candidate.entry, candidate.staging)
-            },
-        );
-        Ok(Some(report))
     }
+    sweep(
+        &mut candidates,
+        policy,
+        SystemTime::now(),
+        &mut report,
+        |candidate| {
+            directory.remove_file_entry(&candidate.name, candidate.entry, candidate.staging)
+        },
+    );
+    Ok(Some(report))
 }
 
 fn sweep(

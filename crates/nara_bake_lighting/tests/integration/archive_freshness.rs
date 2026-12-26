@@ -29,8 +29,8 @@ const MESH: &str = "0193a100-1111-7000-8000-000000000902";
 const COMPANION: &str = "0193a100-1111-7000-8000-000000000903";
 const ENTITY: &str = "0193a100-1111-7000-8000-000000000904";
 const OTHER: &str = "0193a100-1111-7000-8000-000000000905";
-const ARCHIVE: &str = ".nara/game.npak";
-const RECEIPT: &str = ".nara/game.npak.receipt.json";
+const ARCHIVE: &str = nara_core::ProjectWorkspaceLayout::COOK_ARCHIVE_REL;
+const RECEIPT: &str = ".nara/derived/cook/game.npak.receipt.json";
 
 #[test]
 fn archive_verification_requires_the_current_cook_abi_and_schema_catalog() {
@@ -84,11 +84,9 @@ fn archive_verification_requires_the_current_cook_abi_and_schema_catalog() {
         ComponentSchemaVersion::ONE,
     );
     let changed = ComponentSchemaCatalog::from_components([added]).unwrap();
-    fs::write(
-        root.join(SCHEMA_CACHE_PATH),
-        changed.to_json_string().unwrap(),
-    )
-    .unwrap();
+    let schema_cache = root.join(SCHEMA_CACHE_PATH);
+    fs::create_dir_all(schema_cache.parent().unwrap()).unwrap();
+    fs::write(schema_cache, changed.to_json_string().unwrap()).unwrap();
     assert_stale("Cook Schema catalog changed");
     cook(root);
     assert!(verify().unwrap().is_some());

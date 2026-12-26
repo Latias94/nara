@@ -22,9 +22,13 @@ use nara_asset::{
     watch::ProjectImportWatchPlugin,
 };
 use nara_cook::{
-    delivery::{DeliveryError, DeliveryReport, cook_project, default_importers},
+    delivery::{
+        CookOptions, DeliveryError, DeliveryReport, SharedDdcConfig, cook_project,
+        cook_project_with_cache_stats, default_importers,
+    },
     process::ProjectTrust,
 };
+use nara_core::ProjectWorkspaceLayout;
 use nara_ecs::Resource;
 use nara_render_frame::shader::{PostProcessShaderAsset, PostProcessShaderLoader};
 
@@ -176,7 +180,7 @@ fn cook(root: &Path) -> DeliveryReport {
 }
 
 fn expired_bundle(root: &Path) -> std::path::PathBuf {
-    let directory = root.join(".nara/cache");
+    let directory = ProjectWorkspaceLayout::new(root).import_cache_dir();
     fs::create_dir_all(&directory).unwrap();
     let path = directory.join(format!("bundle-{}.bin", "e".repeat(64)));
     File::create(&path)
@@ -261,7 +265,7 @@ fn cook_keeps_products_when_cache_publication_is_unavailable() {
     let root = fixture.path();
     let cold = cook(root);
     let expected = fs::read(&cold.archive).unwrap();
-    let directory = root.join(".nara/cache");
+    let directory = ProjectWorkspaceLayout::new(root).import_cache_dir();
     let mut obstructed = 0;
     for entry in fs::read_dir(&directory).unwrap() {
         let entry = entry.unwrap();
@@ -426,7 +430,11 @@ fn nic1_preview_cache_timings() {
         let fixture = fixture();
         let root = fixture.path();
         let (importers, calls) = counted_importers();
-        assert!(!root.join(".nara/cache").exists());
+        assert!(
+            !ProjectWorkspaceLayout::new(root)
+                .import_cache_dir()
+                .exists()
+        );
         let start = Instant::now();
         let first = cached_mount(root, importers.clone());
         let products = black_box(read_products(&first));
@@ -481,5 +489,119 @@ fn nic1_preview_cache_timings() {
     assert!(
         repeat <= baseline.mul_f64(1.1),
         "RAM repeat is slower than the memory-only baseline beyond the noise budget"
+    );
+}
+
+#[test]
+fn cook_with_shared_ddc_hits_across_projects_promotes_to_l1_and_respects_modes_and_bypass() {
+    let shared_root = tempfile::tempdir().unwrap();
+    let ddc_dir = shared_root.path().join("ddc/nic1");
+    let ddc_rw = SharedDdcConfig::read_write(ddc_dir.clone());
+    let ddc_ro = SharedDdcConfig::read_only(ddc_dir.clone());
+    let ddc_off = SharedDdcConfig::off(ddc_dir.clone());
+
+    let project_a = fixture();
+    let project_b = fixture();
+    let project_c = fixture();
+
+    // Project A cooks cold with RW L2 -> 3 misses, populates L1 and L2.
+    let (importers_a, calls_a) = counted_importers();
+    let (report_a, stats_a) = cook_project_with_cache_stats(
+        project_a.path(),
+        ProjectTrust::Untrusted,
+        CookOptions::default().with_shared_ddc(ddc_rw.clone()),
+        importers_a,
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!((report_a.cache_hits, report_a.cache_misses), (0, 3));
+    assert_eq!(calls_a.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        (
+            stats_a.l1_hits,
+            stats_a.l2_hits,
+            stats_a.misses,
+            stats_a.l2_writes
+        ),
+        (0, 0, 3, 3)
+    );
+
+    // Project B (empty L1) cooks with RO L2 -> hits L2 for all 3 without running importers,
+    // promotes all 3 into Project B's L1, and never writes back to L2.
+    let (importers_b, calls_b) = counted_importers();
+    let (report_b, stats_b) = cook_project_with_cache_stats(
+        project_b.path(),
+        ProjectTrust::Untrusted,
+        CookOptions::default().with_shared_ddc(ddc_ro),
+        importers_b.clone(),
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!((report_b.cache_hits, report_b.cache_misses), (3, 0));
+    assert_eq!(calls_b.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        (
+            stats_b.l1_hits,
+            stats_b.l2_hits,
+            stats_b.l2_promotions,
+            stats_b.l2_writes
+        ),
+        (0, 3, 3, 0)
+    );
+    assert_eq!(
+        fs::read(&report_b.archive).unwrap(),
+        fs::read(&report_a.archive).unwrap()
+    );
+
+    // Project B's second cook hits its own promoted L1 directly (even after removing L2).
+    let (report_b2, stats_b2) = cook_project_with_cache_stats(
+        project_b.path(),
+        ProjectTrust::Untrusted,
+        CookOptions::default().with_shared_ddc(ddc_rw.clone()),
+        importers_b.clone(),
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!((report_b2.cache_hits, report_b2.cache_misses), (3, 0));
+    assert_eq!((stats_b2.l1_hits, stats_b2.l2_hits), (3, 0));
+
+    // Bypassing cache skips both L1 and L2 and re-runs all 3 importers.
+    let (report_bypass, stats_bypass) = cook_project_with_cache_stats(
+        project_b.path(),
+        ProjectTrust::Untrusted,
+        CookOptions::default()
+            .with_shared_ddc(ddc_rw)
+            .with_bypass_cache(true),
+        importers_b,
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        (report_bypass.cache_hits, report_bypass.cache_misses),
+        (0, 3)
+    );
+    assert_eq!(calls_b.load(Ordering::Relaxed), 3);
+    assert_eq!(stats_bypass.total_hits(), 0);
+
+    // Project C with SharedDdcMode::Off ignores the warm L2 completely.
+    let (importers_c, calls_c) = counted_importers();
+    let (report_c, stats_c) = cook_project_with_cache_stats(
+        project_c.path(),
+        ProjectTrust::Untrusted,
+        CookOptions::default().with_shared_ddc(ddc_off),
+        importers_c,
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!((report_c.cache_hits, report_c.cache_misses), (0, 3));
+    assert_eq!(calls_c.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        (stats_c.l1_hits, stats_c.l2_hits, stats_c.l2_writes),
+        (0, 0, 0)
     );
 }

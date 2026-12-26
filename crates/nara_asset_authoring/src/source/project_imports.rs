@@ -193,11 +193,8 @@ impl ProjectImports {
         {
             const DEV_CACHE_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
             let deadline = Instant::now() + DEV_CACHE_LOCK_TIMEOUT;
-            let mut options = ImportCacheOptions {
-                max_bytes: usize::MAX,
-                max_entries: usize::MAX,
-                stop: &mut || Instant::now() >= deadline,
-            };
+            let mut stop = || Instant::now() >= deadline;
+            let mut options = ImportCacheOptions::new(&mut stop);
             match cache.get_or_import_bundle_observed_with_options(
                 &self.registry,
                 bytes,

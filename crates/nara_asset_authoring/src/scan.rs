@@ -56,7 +56,7 @@ pub enum AssetScanError {
         source: io::Error,
     },
     #[error(
-        "asset '{path}' is missing its '.meta' sidecar. Run 'nara check --fix-sidecars' or add the pattern to .naraignore"
+        "asset '{path}' is missing its '.meta' sidecar. Run 'nara check --fix' or add the pattern to .naraignore"
     )]
     MissingSidecar { path: AssetSourcePath },
     #[error(

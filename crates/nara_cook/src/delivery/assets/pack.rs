@@ -301,11 +301,7 @@ impl Cooker {
                     let (bundle, hit) = self.cook_asset(
                         source,
                         inputs.as_deref_mut(),
-                        &mut ImportCacheOptions {
-                            max_bytes: budget.bytes,
-                            max_entries: budget.entries,
-                            stop,
-                        },
+                        &mut ImportCacheOptions::bounded(budget.bytes, budget.entries, stop),
                     )?;
                     check_stop(stop)?;
                     for product in bundle.products() {

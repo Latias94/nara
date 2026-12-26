@@ -9,7 +9,7 @@ use nara_asset::{
     AssetId, AssetPathScope, AssetRecord, AssetScanError, AssetSourcePath, ProjectAssetDatabase,
     source::SourceDirectory,
 };
-use nara_core::vfs::DirAssetSource;
+use nara_core::{ProjectWorkspaceLayout, vfs::DirAssetSource};
 use nara_manifest::{
     DeliveryAsset, ManifestReadError, ProjectDelivery, ProjectManifest, ProjectPaths,
 };
@@ -18,12 +18,11 @@ use thiserror::Error;
 
 pub const GAME_BINARY: &str = "game";
 /// Cooked archive placed beside the host executable.
-pub const GAME_ARCHIVE: &str = "game.npak";
-pub(crate) const PROJECT_STATE: &str = ".nara";
+pub const GAME_ARCHIVE: &str = ProjectWorkspaceLayout::GAME_ARCHIVE_FILE;
 
-/// Returns the path to the project's Cook archive.
+/// Returns the path to the project's Cook archive (`.nara/derived/cook/game.npak`).
 pub fn project_archive(project: &Path) -> PathBuf {
-    project.join(PROJECT_STATE).join(GAME_ARCHIVE)
+    ProjectWorkspaceLayout::new(project).cook_archive()
 }
 
 #[derive(Debug, Error)]
@@ -53,7 +52,7 @@ pub enum ProjectCheckError {
     #[error(transparent)]
     Import(#[from] nara_asset::ImportError),
     #[error(
-        "[delivery] {field} refers to unknown asset '{reference}'. Check the path or UUID and register missing sidecars with `nara check --fix-sidecars`"
+        "[delivery] {field} refers to unknown asset '{reference}'. Check the path or UUID and register missing sidecars with `nara check --fix`"
     )]
     UnknownDeliveryAsset {
         field: &'static str,

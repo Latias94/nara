@@ -10,6 +10,7 @@ use nara_asset::{
     ImportedBundle, NpakEntryKind,
     cook::{ImportCache, ImportCacheGcPolicy, ImportCacheGcReport, ImportCacheKey},
 };
+use nara_core::ProjectWorkspaceLayout;
 
 fn entry(directory: &Path, hex: char) -> PathBuf {
     directory.join(format!("bundle-{}.bin", hex.to_string().repeat(64)))
@@ -29,7 +30,7 @@ fn configured_budget_controls_maintenance_and_survives_clone() {
     let root = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(root.path()).unwrap();
     assert_eq!(cache.gc_policy().max_bytes, 512 * 1024 * 1024);
-    let directory = root.path().join(".nara/cache");
+    let directory = ProjectWorkspaceLayout::new(root.path()).import_cache_dir();
     for name in ['a', 'b'] {
         fs::write(entry(&directory, name), [0; 5]).unwrap();
     }
@@ -50,7 +51,7 @@ fn configured_budget_controls_maintenance_and_survives_clone() {
 fn age_then_capacity_collect_oldest_bundles_with_filename_ties() {
     let root = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(root.path()).unwrap();
-    let directory = root.path().join(".nara/cache");
+    let directory = ProjectWorkspaceLayout::new(root.path()).import_cache_dir();
     let now = SystemTime::now();
     for (name, age) in [('f', 180), ('c', 50), ('b', 50), ('a', 10)] {
         let path = entry(&directory, name);
@@ -119,7 +120,7 @@ fn verified_hits_refresh_old_entries_and_throttle_the_next_touch() {
     cache
         .get_or_insert_bundle_with(key, || Ok::<_, Infallible>(bundle.clone()))
         .unwrap();
-    let directory = root.path().join(".nara/cache");
+    let directory = ProjectWorkspaceLayout::new(root.path()).import_cache_dir();
     let hot = fs::read_dir(&directory)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -169,7 +170,7 @@ fn verified_hits_leave_hardlinked_alias_timestamps_untouched() {
     cache
         .get_or_insert_bundle_with(key, || Ok::<_, Infallible>(bundle.clone()))
         .unwrap();
-    let cached = fs::read_dir(root.path().join(".nara/cache"))
+    let cached = fs::read_dir(ProjectWorkspaceLayout::new(root.path()).import_cache_dir())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| {
@@ -191,7 +192,7 @@ fn verified_hits_leave_hardlinked_alias_timestamps_untouched() {
 fn prune_defers_for_readers_and_reclaims_only_inactive_old_staging() {
     let root = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(root.path()).unwrap();
-    let directory = root.path().join(".nara/cache");
+    let directory = ProjectWorkspaceLayout::new(root.path()).import_cache_dir();
     let names = [
         "a".repeat(32),
         "b".repeat(32),
@@ -241,7 +242,7 @@ fn sharing_violation_leaves_bytes_counted_and_gc_continues() {
 
     let root = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(root.path()).unwrap();
-    let directory = root.path().join(".nara/cache");
+    let directory = ProjectWorkspaceLayout::new(root.path()).import_cache_dir();
     let locked = entry(&directory, 'a');
     let eligible = entry(&directory, 'b');
     fs::write(&locked, b"locked").unwrap();
@@ -276,8 +277,10 @@ fn prune_rejects_linked_cache_roots_and_skips_linked_entries() {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(root.path()).unwrap();
-    let state = root.path().join(".nara");
-    let directory = state.join("cache");
+    let layout = ProjectWorkspaceLayout::new(root.path());
+    let state = layout.state_dir();
+    let derived = layout.derived_dir();
+    let directory = layout.import_cache_dir();
     let target = entry(outside.path(), 'a');
     fs::write(&target, b"outside").unwrap();
     let linked_entry = entry(&directory, 'b');
@@ -293,10 +296,16 @@ fn prune_rejects_linked_cache_roots_and_skips_linked_entries() {
     let report = cache.prune(policy).unwrap();
     assert_eq!(report.skipped_entries, 1);
     assert_eq!(report.removed_entries, 0);
-    assert!(fs::symlink_metadata(&linked_entry).unwrap().is_symlink());
+    assert!(nara_core::fs::is_link_at(&linked_entry).unwrap());
 
-    fs::rename(&directory, state.join("original")).unwrap();
+    fs::rename(&directory, derived.join("original")).unwrap();
     symlink_dir(outside.path(), &directory).unwrap();
+    assert_eq!(
+        cache.prune(policy).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    fs::rename(&derived, state.join("original-derived")).unwrap();
+    symlink_dir(outside.path(), &derived).unwrap();
     assert_eq!(
         cache.prune(policy).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
@@ -317,7 +326,10 @@ fn prune_skips_special_files_without_opening_them() {
 
     let root = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(root.path()).unwrap();
-    let fifo = entry(&root.path().join(".nara/cache"), 'f');
+    let fifo = entry(
+        &ProjectWorkspaceLayout::new(root.path()).import_cache_dir(),
+        'f',
+    );
     mkfifoat(CWD, &fifo, Mode::RUSR).unwrap();
     let report = cache
         .prune(ImportCacheGcPolicy {

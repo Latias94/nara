@@ -1,4 +1,5 @@
 use nara_core::{
+    ProjectWorkspaceLayout,
     fs::{SafeDir, single_link},
     vfs::read_stream_bounded,
 };
@@ -12,8 +13,8 @@ use std::{
 pub const PROJECT_TOOLS_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 pub const MAX_DESCRIPTOR_ITEMS: usize = 1024;
-const CACHE_FILE: &str = "tool_describe.json";
-pub const TOOL_DESCRIPTOR_CACHE_PATH: &str = ".nara/tool_describe.json";
+const CACHE_FILE: &str = ProjectWorkspaceLayout::TOOL_DESCRIBE_FILE;
+pub const TOOL_DESCRIPTOR_CACHE_PATH: &str = ProjectWorkspaceLayout::TOOL_DESCRIBE_REL;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolCacheError {
@@ -83,7 +84,7 @@ impl ToolDescriptorCache {
     pub fn read(project: &Path, identity: &str) -> Result<ToolDescribeReport, ToolCacheError> {
         let root = SafeDir::open_root(project)?;
         let file = match root
-            .open_dir(".nara")
+            .open_nested_dir(ProjectWorkspaceLayout::TOOLS_COMPONENTS)
             .and_then(|dir| dir.open_file(CACHE_FILE))
         {
             Ok(file) => file,
@@ -122,11 +123,13 @@ impl ToolDescriptorCache {
             return Err(ToolCacheError::Budget);
         }
         let root = SafeDir::open_root(project)?;
-        let directory = root.ensure_dir(".nara")?;
+        let directory = root.ensure_nested_dir(ProjectWorkspaceLayout::TOOLS_COMPONENTS)?;
         let mut staged = directory.stage_file(false)?;
         staged.file().write_all(&bytes)?;
         staged.file().sync_all()?;
-        if !directory.is_same_directory(&root.open_dir(".nara")?)? {
+        if !directory
+            .is_same_directory(&root.open_nested_dir(ProjectWorkspaceLayout::TOOLS_COMPONENTS)?)?
+        {
             return Err(io::Error::other("tool cache directory changed").into());
         }
         staged.publish(CACHE_FILE, true)?;

@@ -130,7 +130,9 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
         if !seen.contains("--json") {
             return Err("--budget requires --json".into());
         }
-        archive.get_or_insert_with(|| PathBuf::from(".nara/game.npak"));
+        archive.get_or_insert_with(|| {
+            PathBuf::from(nara_core::ProjectWorkspaceLayout::COOK_ARCHIVE_REL)
+        });
     }
     let options = Box::new(Options {
         archive: archive.ok_or("capture requires --archive <path.npak>")?,

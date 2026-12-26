@@ -101,8 +101,10 @@ fn cache_io_stays_on_the_open_directory_after_its_path_is_replaced() {
     let project = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(project.path()).unwrap();
     let mut directory = cache.directory(false).unwrap();
-    let path = project.path().join(".nara/cache");
-    let opened = project.path().join(".nara/original");
+    let path = ProjectWorkspaceLayout::new(project.path()).import_cache_dir();
+    let opened = ProjectWorkspaceLayout::new(project.path())
+        .derived_dir()
+        .join("original");
     fs::rename(&path, &opened).unwrap();
     fs::create_dir(&path).unwrap();
 
@@ -133,7 +135,9 @@ fn cache_io_stays_on_the_open_directory_after_its_path_is_replaced() {
         .publish(&name, true)
         .unwrap();
     assert_eq!(
-        cache.read_explicit(&directory, key, &mut options).unwrap(),
+        cache
+            .read_explicit(&directory, key, Duration::ZERO, &mut options)
+            .unwrap(),
         Some(expected)
     );
     drop(lock);
@@ -173,7 +177,9 @@ fn corrupt_checksum_is_rejected_before_visiting_dependencies_or_decoding() {
     .unwrap()
     .publish(&name, false)
     .unwrap();
-    let path = project.path().join(".nara/cache").join(name);
+    let path = ProjectWorkspaceLayout::new(project.path())
+        .import_cache_dir()
+        .join(name);
     let valid = fs::read(&path).unwrap();
     let mut stop = || false;
     let mut options = ImportCacheOptions::unbounded(&mut stop);
@@ -214,7 +220,9 @@ fn an_explicit_producer_can_republish_if_the_winner_disappears() {
     let mut stop = || false;
     let mut options = ImportCacheOptions::unbounded(&mut stop);
     assert_eq!(
-        cache.read_explicit(&directory, key, &mut options).unwrap(),
+        cache
+            .read_explicit(&directory, key, Duration::ZERO, &mut options)
+            .unwrap(),
         None
     );
     assert_eq!(
@@ -230,7 +238,9 @@ fn an_explicit_producer_can_republish_if_the_winner_disappears() {
 fn full_cache_storage_sweeps_then_retries_once() {
     let project = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(project.path()).unwrap().best_effort();
-    let path = project.path().join(".nara/cache").join(key().filename());
+    let path = ProjectWorkspaceLayout::new(project.path())
+        .import_cache_dir()
+        .join(key().filename());
     fs::write(&path, b"evictable").unwrap();
     let mut attempts = 0;
     let result = cache
@@ -288,11 +298,8 @@ fn bounded_decode_rejects_a_product_before_reading_its_payload() {
     for (max_bytes, max_entries, expected) in
         [(4095, 1, "payload byte budget"), (4096, 0, "entry budget")]
     {
-        let mut options = ImportCacheOptions {
-            max_bytes,
-            max_entries,
-            stop: &mut || false,
-        };
+        let mut stop = || false;
+        let mut options = ImportCacheOptions::bounded(max_bytes, max_entries, &mut stop);
         let mut header = &encoded[..product_header_end];
         let mut input = PayloadReader::new(&mut header, encoded.len() as u64);
         let error = bundle::read(&mut input, &mut options).unwrap_err();
@@ -305,11 +312,8 @@ fn bounded_decode_rejects_a_product_before_reading_its_payload() {
 fn best_effort_cache_keeps_budget_errors_from_cached_and_fresh_bundles() {
     let project = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(project.path()).unwrap().best_effort();
-    let mut options = ImportCacheOptions {
-        max_bytes: 3,
-        max_entries: 1,
-        stop: &mut || false,
-    };
+    let mut stop = || false;
+    let mut options = ImportCacheOptions::bounded(3, 1, &mut stop);
     let produce = || Ok::<_, io::Error>(bundle(b"data"));
     let error = cache
         .get_or_insert_bundle_bounded(key(), produce, &mut options)
@@ -342,11 +346,8 @@ fn dependency_only_products_are_charged_before_allocation() {
     // Advertise the dependencies but supply only the header. The budget must fail before I/O.
     let mut header = encoded.as_slice();
     let mut input = PayloadReader::new(&mut header, encoded.len() as u64 + u64::from(count) * 32);
-    let mut options = ImportCacheOptions {
-        max_bytes: 4096,
-        max_entries: 1,
-        stop: &mut || false,
-    };
+    let mut stop = || false;
+    let mut options = ImportCacheOptions::bounded(4096, 1, &mut stop);
     assert_eq!(
         bundle::read(&mut input, &mut options).unwrap_err().kind(),
         io::ErrorKind::FileTooLarge

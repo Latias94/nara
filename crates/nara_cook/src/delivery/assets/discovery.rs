@@ -1,5 +1,5 @@
 //! Targeted sidecar creation for dropped sprites and maps. General discovery belongs
-//! to check --fix-sidecars. Inspection and capture must remain read-only.
+//! to check --fix. Inspection and capture must remain read-only.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

@@ -270,7 +270,7 @@ fn export_includes_indexed_flipbooks_without_admitting_new_sources() {
     );
     fs::write(assets.join("old.flipbook.ron.meta"), &sidecar).unwrap();
     fs::write(assets.join("new.flipbook.ron"), source).unwrap();
-    let report = cook_with_policy(
+    let (report, _) = cook_with_policy(
         root,
         CookPolicy {
             schema_publication: SchemaPublication::Delivery,

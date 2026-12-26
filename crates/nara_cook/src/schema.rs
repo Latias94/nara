@@ -6,7 +6,7 @@ use std::{
     sync::OnceLock,
 };
 
-use nara_core::fs::SafeDir;
+use nara_core::{ProjectWorkspaceLayout, fs::SafeDir};
 use nara_reflect::{
     ComponentCatalogFileError, ComponentCatalogFileLimits, ComponentCodecError,
     ComponentRegistryError, ComponentSchema, ComponentSchemaCatalog,
@@ -24,7 +24,7 @@ use crate::{
 };
 
 pub const SCHEMA_BINARY: &str = "nara_schema";
-pub const SCHEMA_CACHE_PATH: &str = ".nara/schema_cache.json";
+pub const SCHEMA_CACHE_PATH: &str = ProjectWorkspaceLayout::AUTHORING_SCHEMA_REL;
 
 /// Returns the subsystem schemas available to Cook and the editor.
 pub fn builtin_subsystem_schemas() -> Result<Vec<ComponentSchema>, ComponentCodecError> {
@@ -326,14 +326,16 @@ fn publish_schema(
 ) -> Result<(), SchemaCacheError> {
     let name = cache_filename(cache)?;
     let root = SafeDir::open_root(project_dir)?;
-    let directory = root.ensure_dir(".nara")?;
+    let directory = root.ensure_nested_dir(ProjectWorkspaceLayout::SCHEMA_COMPONENTS)?;
     let mut staged = directory.stage_file(false)?;
     staged.file().write_all(bytes)?;
     staged.file().sync_all()?;
     if interrupted() {
         return Err(SchemaCacheError::Interrupted);
     }
-    if !directory.is_same_directory(&root.open_dir(".nara")?)? {
+    if !directory
+        .is_same_directory(&root.open_nested_dir(ProjectWorkspaceLayout::SCHEMA_COMPONENTS)?)?
+    {
         return Err(io::Error::other("Schema cache directory changed during publication").into());
     }
     staged.publish(name, true)?;
@@ -343,18 +345,24 @@ fn publish_schema(
 }
 
 fn cache_filename(cache: &str) -> io::Result<&str> {
-    cache.strip_prefix(".nara/").ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the Schema cache path must live under .nara/",
-        )
-    })
+    cache
+        .strip_prefix(ProjectWorkspaceLayout::SCHEMA_DIR_REL)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the Schema cache path must live under {}/",
+                    ProjectWorkspaceLayout::SCHEMA_DIR_REL
+                ),
+            )
+        })
 }
 
 fn open_cache(project_dir: &Path, cache: &str) -> io::Result<File> {
     let filename = cache_filename(cache)?;
     SafeDir::open_root(project_dir)?
-        .open_dir(".nara")?
+        .open_nested_dir(ProjectWorkspaceLayout::SCHEMA_COMPONENTS)?
         .open_file(filename)
 }
 
@@ -401,10 +409,19 @@ mod tests {
     fn publication_rejects_nested_paths_and_cleans_up_staging() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path();
+        assert!(
+            publish_schema(
+                project,
+                ".nara/derived/schema/../outside",
+                b"invalid",
+                || false
+            )
+            .is_err()
+        );
         assert!(publish_schema(project, ".nara/../outside", b"invalid", || false).is_err());
         assert!(!project.join("outside").exists());
         assert!(
-            fs::read_dir(project.join(".nara"))
+            fs::read_dir(ProjectWorkspaceLayout::new(project).schema_dir())
                 .unwrap()
                 .next()
                 .is_none()
@@ -416,7 +433,7 @@ mod tests {
     fn publication_rejects_a_replaced_cache_directory() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path();
-        let cache = project.join(".nara");
+        let cache = ProjectWorkspaceLayout::new(project).schema_dir();
         let moved = project.join("moved");
         publish_schema(project, SCHEMA_CACHE_PATH, b"original", || false).unwrap();
         let result = publish_schema(project, SCHEMA_CACHE_PATH, b"updated", || {
@@ -426,7 +443,7 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(
-            fs::read(moved.join("schema_cache.json")).unwrap(),
+            fs::read(moved.join(ProjectWorkspaceLayout::AUTHORING_SCHEMA_FILE)).unwrap(),
             b"original"
         );
         assert!(fs::read_dir(cache).unwrap().next().is_none());

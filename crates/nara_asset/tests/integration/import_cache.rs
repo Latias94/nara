@@ -14,11 +14,13 @@ use nara_asset::{
     ImportedProduct, ImportedProductId, ImporterRegistry, NpakEntryKind, ProductCompression,
     ProjectAssetDatabase,
     cook::{
-        ContentFingerprint, DependencyFingerprint, ImportCache, ImportCacheError, ImportCacheKey,
+        CacheHitTier, ContentFingerprint, DependencyFingerprint, ImportCache, ImportCacheError,
+        ImportCacheKey, ImportCacheOptions, RenameEvidence, SharedDdcConfig, SharedDdcMode,
+        prune_shared_ddc,
     },
     source::{MemoryAssetSource, ProjectAssetSource, asset_id_path},
 };
-use nara_core::{AssetId, vfs::DirAssetSource};
+use nara_core::{AssetId, ProjectWorkspaceLayout, vfs::DirAssetSource};
 
 const SOURCE_ID: &str = "0193a100-1111-7000-8000-000000000001";
 const DEPENDENCY_ID: &str = "0193a100-1111-7000-8000-000000000002";
@@ -36,7 +38,7 @@ fn cache_entry(root: &Path) -> PathBuf {
 }
 
 fn cache_entries(root: &Path) -> impl Iterator<Item = PathBuf> {
-    fs::read_dir(root.join(".nara/cache"))
+    fs::read_dir(ProjectWorkspaceLayout::new(root).import_cache_dir())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.file_name().unwrap() != ".gc.lock")
@@ -962,4 +964,677 @@ fn a_concurrent_publish_with_older_inputs_is_revalidated_before_reuse() {
         assert_eq!(import().unwrap(), (newer.clone(), false));
         assert_eq!(import().unwrap(), (newer, true));
     });
+}
+
+fn ddc_entries(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("bundle-"))
+        })
+        .collect()
+}
+
+fn counted_compound_registry(calls: Arc<std::sync::atomic::AtomicUsize>) -> ImporterRegistry {
+    let mut registry = ImporterRegistry::new();
+    registry
+        .register_adapter(COMPOUND, "1", move |bytes, ctx| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let companion = ctx
+                .dependency_io()
+                .unwrap()
+                .read_path("ship.mtl", 64)
+                .map_err(ImportError::adapter)?;
+            let mut combined = bytes.to_vec();
+            combined.push(b'|');
+            combined.extend_from_slice(&companion);
+            Ok(ImportedBundle::primary_only(
+                ctx.source_id(),
+                NpakEntryKind::Raw,
+                combined,
+                vec![],
+            ))
+        })
+        .unwrap();
+    registry
+}
+
+#[test]
+fn shared_ddc_hits_across_projects_and_promotes_to_l1() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let l2 = tempfile::tempdir().unwrap();
+    let ddc_dir = l2.path().join("ddc/nic1");
+    let ddc = SharedDdcConfig::read_write(ddc_dir.clone());
+
+    let project_a = tempfile::tempdir().unwrap();
+    let project_b = tempfile::tempdir().unwrap();
+    for root in [project_a.path(), project_b.path()] {
+        add_source(root, "assets/ship.obj", SOURCE_ID, COMPOUND, b"mesh-v1");
+        add_source(
+            root,
+            "assets/ship.mtl",
+            DEPENDENCY_ID,
+            "nara.raw",
+            b"mat-v1",
+        );
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = counted_compound_registry(Arc::clone(&calls));
+    let meta = sidecar(COMPOUND);
+
+    // Project A misses L1 & L2, runs importer, populates L1 and L2.
+    let cache_a = ImportCache::new(project_a.path())
+        .unwrap()
+        .with_shared_ddc(ddc.clone());
+    let dir_a = DirAssetSource::new(project_a.path()).unwrap();
+    let db_a = scan(project_a.path());
+    let src_a = ProjectAssetSource::new(&dir_a, &db_a);
+    let mut stop = || false;
+    let mut opts_a = ImportCacheOptions::new(&mut stop);
+    let (bundle_a, _, hit_a) = cache_a
+        .get_or_import_bundle_bounded(&registry, b"mesh-v1", &context(&meta, &src_a), &mut opts_a)
+        .unwrap();
+    assert!(!hit_a);
+    assert_eq!(opts_a.last_hit_tier, Some(CacheHitTier::Miss));
+    assert_eq!(bundle_a.primary().bytes, b"mesh-v1|mat-v1");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(cache_a.stats().misses, 1);
+    assert_eq!(cache_a.stats().l2_writes, 1);
+    assert_eq!(ddc_entries(&ddc_dir).len(), 1);
+
+    // Project B has empty L1 -> hits L2 without calling importer -> promotes into Project B's L1.
+    let cache_b = ImportCache::new(project_b.path()).unwrap();
+    assert_eq!(cache_entries(project_b.path()).count(), 0);
+    let dir_b = DirAssetSource::new(project_b.path()).unwrap();
+    let db_b = scan(project_b.path());
+    let src_b = ProjectAssetSource::new(&dir_b, &db_b);
+    let mut stop = || false;
+    let mut opts_b = ImportCacheOptions::new(&mut stop).with_shared_ddc(ddc.clone());
+    let (bundle_b, _, hit_b) = cache_b
+        .get_or_import_bundle_bounded(&registry, b"mesh-v1", &context(&meta, &src_b), &mut opts_b)
+        .unwrap();
+    assert!(hit_b);
+    assert_eq!(opts_b.last_hit_tier, Some(CacheHitTier::L2));
+    assert_eq!(bundle_b, bundle_a);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(cache_b.stats().l1_hits, 0);
+    assert_eq!(cache_b.stats().l2_hits, 1);
+    assert_eq!(cache_b.stats().l2_promotions, 1);
+    assert_eq!(cache_entries(project_b.path()).count(), 1);
+
+    // Subsequent run in Project B hits L1 directly (even with L2 removed).
+    fs::remove_dir_all(&ddc_dir).unwrap();
+    let mut stop = || false;
+    let mut opts_b2 = ImportCacheOptions::new(&mut stop).with_shared_ddc(ddc);
+    let (bundle_b2, _, hit_b2) = cache_b
+        .get_or_import_bundle_bounded(&registry, b"mesh-v1", &context(&meta, &src_b), &mut opts_b2)
+        .unwrap();
+    assert!(hit_b2);
+    assert_eq!(opts_b2.last_hit_tier, Some(CacheHitTier::L1));
+    assert_eq!(bundle_b2, bundle_a);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(cache_b.stats().l1_hits, 1);
+    assert_eq!(cache_b.stats().l2_hits, 1);
+}
+
+#[test]
+fn shared_ddc_read_only_reads_without_writing_or_touching_l2() {
+    use std::sync::atomic::AtomicUsize;
+
+    let l2 = tempfile::tempdir().unwrap();
+    let ddc_dir = l2.path().join("ro-ddc");
+    let project_a = tempfile::tempdir().unwrap();
+    let project_b = tempfile::tempdir().unwrap();
+    for root in [project_a.path(), project_b.path()] {
+        add_source(root, "assets/ship.obj", SOURCE_ID, COMPOUND, b"ro-mesh");
+        add_source(
+            root,
+            "assets/ship.mtl",
+            DEPENDENCY_ID,
+            "nara.raw",
+            b"ro-mat",
+        );
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = counted_compound_registry(Arc::clone(&calls));
+    let meta = sidecar(COMPOUND);
+
+    // ReadOnly on empty L2 misses and does NOT create L2 dir or write entries.
+    let cache_a = ImportCache::new(project_a.path())
+        .unwrap()
+        .with_shared_ddc(SharedDdcConfig::read_only(ddc_dir.clone()));
+    let dir_a = DirAssetSource::new(project_a.path()).unwrap();
+    let db_a = scan(project_a.path());
+    let src_a = ProjectAssetSource::new(&dir_a, &db_a);
+    let (bundle_a, hit) = cache_a
+        .get_or_import_bundle(&registry, b"ro-mesh", &context(&meta, &src_a))
+        .unwrap();
+    assert!(!hit);
+    assert!(!ddc_dir.exists());
+    assert_eq!(cache_a.stats().l2_writes, 0);
+
+    // Populate L2 via ReadWrite, then remove `.gc.lock` and backdate entry to prove ReadOnly
+    // neither creates `.gc.lock` nor modifies L2 timestamps or writes new entries.
+    fs::remove_dir_all(ProjectWorkspaceLayout::new(project_a.path()).import_cache_dir()).unwrap();
+    let cache_rw = ImportCache::new(project_a.path())
+        .unwrap()
+        .with_shared_ddc(SharedDdcConfig::read_write(ddc_dir.clone()));
+    let (_, hit) = cache_rw
+        .get_or_import_bundle(&registry, b"ro-mesh", &context(&meta, &src_a))
+        .unwrap();
+    assert!(!hit);
+    let _ = fs::remove_file(ddc_dir.join(".gc.lock"));
+    let [l2_file] = <[PathBuf; 1]>::try_from(ddc_entries(&ddc_dir)).unwrap();
+    let old_time = std::time::SystemTime::now() - Duration::from_hours(4);
+    fs::File::options()
+        .write(true)
+        .open(&l2_file)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    let recorded_mtime = fs::metadata(&l2_file).unwrap().modified().unwrap();
+
+    let cache_b = ImportCache::new(project_b.path())
+        .unwrap()
+        .with_min_touch_interval(Duration::ZERO)
+        .with_shared_ddc(SharedDdcConfig::read_only(ddc_dir.clone()));
+    let dir_b = DirAssetSource::new(project_b.path()).unwrap();
+    let db_b = scan(project_b.path());
+    let src_b = ProjectAssetSource::new(&dir_b, &db_b);
+    let (bundle_b, hit) = cache_b
+        .get_or_import_bundle(&registry, b"ro-mesh", &context(&meta, &src_b))
+        .unwrap();
+    assert!(hit);
+    assert_eq!(bundle_b, bundle_a);
+    assert_eq!(cache_b.stats().l2_hits, 1);
+    assert!(!ddc_dir.join(".gc.lock").exists());
+    assert_eq!(
+        fs::metadata(&l2_file).unwrap().modified().unwrap(),
+        recorded_mtime
+    );
+
+    // Miss on a different asset under ReadOnly must NOT write a second entry into L2.
+    let key2 = ImportCacheKey::new(b"other", b"meta", "v1", "pc");
+    cache_b
+        .get_or_insert_bundle_with(key2, || Ok::<_, Infallible>(bundle_a.clone()))
+        .unwrap();
+    assert_eq!(ddc_entries(&ddc_dir).len(), 1);
+}
+
+#[test]
+fn shared_ddc_off_ignores_l2_completely() {
+    let l2 = tempfile::tempdir().unwrap();
+    let ddc_dir = l2.path().join("off-ddc");
+    let project_a = tempfile::tempdir().unwrap();
+    let project_b = tempfile::tempdir().unwrap();
+    let key = ImportCacheKey::new(b"off-src", b"meta", "v1", "pc");
+    let expected = ImportedBundle::primary_only(
+        SOURCE_ID.parse().unwrap(),
+        NpakEntryKind::Raw,
+        b"payload".to_vec(),
+        vec![],
+    );
+
+    // Populating with Off must not write to L2.
+    let cache_off = ImportCache::new(project_a.path())
+        .unwrap()
+        .with_shared_ddc(SharedDdcConfig::off(ddc_dir.clone()));
+    cache_off
+        .get_or_insert_bundle_with(key, || Ok::<_, Infallible>(expected.clone()))
+        .unwrap();
+    assert!(!ddc_dir.exists());
+
+    // Populate L2 via ReadWrite.
+    fs::remove_dir_all(ProjectWorkspaceLayout::new(project_a.path()).import_cache_dir()).unwrap();
+    ImportCache::new(project_a.path())
+        .unwrap()
+        .with_shared_ddc(SharedDdcConfig::read_write(ddc_dir.clone()))
+        .get_or_insert_bundle_with(key, || Ok::<_, Infallible>(expected.clone()))
+        .unwrap();
+    assert_eq!(ddc_entries(&ddc_dir).len(), 1);
+
+    // Project B with Off must miss L2 and invoke producer (and per-call Off overrides handle RW).
+    let cache_b = ImportCache::new(project_b.path())
+        .unwrap()
+        .with_shared_ddc(SharedDdcConfig::read_write(ddc_dir.clone()));
+    let mut produced = false;
+    let mut stop = || false;
+    let mut options =
+        ImportCacheOptions::new(&mut stop).with_shared_ddc(SharedDdcConfig::off(ddc_dir));
+    cache_b
+        .get_or_insert_bundle_bounded(
+            key,
+            || {
+                produced = true;
+                Ok::<_, Infallible>(expected.clone())
+            },
+            &mut options,
+        )
+        .unwrap();
+    assert!(produced);
+    assert_eq!(options.last_hit_tier, Some(CacheHitTier::Miss));
+    assert_eq!(cache_b.stats().l2_hits, 0);
+}
+
+#[test]
+fn shared_ddc_rejects_corrupt_l2_bundle_and_falls_back_to_fresh_import() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let l2 = tempfile::tempdir().unwrap();
+    let ddc = SharedDdcConfig::read_write(l2.path().join("ddc"));
+    let project_a = tempfile::tempdir().unwrap();
+    let project_b = tempfile::tempdir().unwrap();
+    for root in [project_a.path(), project_b.path()] {
+        add_source(root, "assets/ship.obj", SOURCE_ID, COMPOUND, b"mesh");
+        add_source(root, "assets/ship.mtl", DEPENDENCY_ID, "nara.raw", b"mat");
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = counted_compound_registry(Arc::clone(&calls));
+    let meta = sidecar(COMPOUND);
+
+    let cache_a = ImportCache::new(project_a.path())
+        .unwrap()
+        .with_shared_ddc(ddc.clone());
+    let dir_a = DirAssetSource::new(project_a.path()).unwrap();
+    let db_a = scan(project_a.path());
+    let src_a = ProjectAssetSource::new(&dir_a, &db_a);
+    let (expected, hit) = cache_a
+        .get_or_import_bundle(&registry, b"mesh", &context(&meta, &src_a))
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Tamper with L2 payload byte.
+    let [l2_file] = <[PathBuf; 1]>::try_from(ddc_entries(&ddc.dir)).unwrap();
+    let mut tampered = fs::read(&l2_file).unwrap();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    fs::write(&l2_file, &tampered).unwrap();
+
+    // Project B rejects the corrupted L2 entry, runs fresh import, and repairs L2.
+    let cache_b = ImportCache::new(project_b.path())
+        .unwrap()
+        .with_shared_ddc(ddc.clone());
+    let dir_b = DirAssetSource::new(project_b.path()).unwrap();
+    let db_b = scan(project_b.path());
+    let src_b = ProjectAssetSource::new(&dir_b, &db_b);
+    let (rebuilt, hit) = cache_b
+        .get_or_import_bundle(&registry, b"mesh", &context(&meta, &src_b))
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(rebuilt, expected);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(cache_b.stats().l2_hits, 0);
+    assert_eq!(cache_b.stats().l2_writes, 1);
+
+    // Project C now hits the repaired L2 bundle.
+    let project_c = tempfile::tempdir().unwrap();
+    add_source(
+        project_c.path(),
+        "assets/ship.obj",
+        SOURCE_ID,
+        COMPOUND,
+        b"mesh",
+    );
+    add_source(
+        project_c.path(),
+        "assets/ship.mtl",
+        DEPENDENCY_ID,
+        "nara.raw",
+        b"mat",
+    );
+    let cache_c = ImportCache::new(project_c.path())
+        .unwrap()
+        .with_shared_ddc(ddc);
+    let dir_c = DirAssetSource::new(project_c.path()).unwrap();
+    let db_c = scan(project_c.path());
+    let src_c = ProjectAssetSource::new(&dir_c, &db_c);
+    let (from_l2, hit) = cache_c
+        .get_or_import_bundle(&registry, b"mesh", &context(&meta, &src_c))
+        .unwrap();
+    assert!(hit);
+    assert_eq!(from_l2, expected);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(cache_c.stats().l2_hits, 1);
+}
+
+#[test]
+fn shared_ddc_rejects_mismatched_companion_dependency_manifest() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let l2 = tempfile::tempdir().unwrap();
+    let ddc = SharedDdcConfig::read_write(l2.path().join("ddc"));
+    let project_a = tempfile::tempdir().unwrap();
+    let project_b = tempfile::tempdir().unwrap();
+    // Identical primary source + meta, DIFFERENT companion file in Project B.
+    add_source(
+        project_a.path(),
+        "assets/ship.obj",
+        SOURCE_ID,
+        COMPOUND,
+        b"same",
+    );
+    add_source(
+        project_a.path(),
+        "assets/ship.mtl",
+        DEPENDENCY_ID,
+        "nara.raw",
+        b"companion-A",
+    );
+    add_source(
+        project_b.path(),
+        "assets/ship.obj",
+        SOURCE_ID,
+        COMPOUND,
+        b"same",
+    );
+    add_source(
+        project_b.path(),
+        "assets/ship.mtl",
+        DEPENDENCY_ID,
+        "nara.raw",
+        b"companion-B",
+    );
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = counted_compound_registry(Arc::clone(&calls));
+    let meta = sidecar(COMPOUND);
+
+    let cache_a = ImportCache::new(project_a.path())
+        .unwrap()
+        .with_shared_ddc(ddc.clone());
+    let dir_a = DirAssetSource::new(project_a.path()).unwrap();
+    let db_a = scan(project_a.path());
+    let src_a = ProjectAssetSource::new(&dir_a, &db_a);
+    let (bundle_a, hit_a) = cache_a
+        .get_or_import_bundle(&registry, b"same", &context(&meta, &src_a))
+        .unwrap();
+    assert!(!hit_a);
+    assert_eq!(bundle_a.primary().bytes, b"same|companion-A");
+
+    let cache_b = ImportCache::new(project_b.path())
+        .unwrap()
+        .with_shared_ddc(ddc);
+    let dir_b = DirAssetSource::new(project_b.path()).unwrap();
+    let db_b = scan(project_b.path());
+    let src_b = ProjectAssetSource::new(&dir_b, &db_b);
+    let (bundle_b, hit_b) = cache_b
+        .get_or_import_bundle(&registry, b"same", &context(&meta, &src_b))
+        .unwrap();
+    assert!(!hit_b);
+    assert_eq!(bundle_b.primary().bytes, b"same|companion-B");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(cache_b.stats().l2_hits, 0);
+}
+
+#[test]
+fn shared_ddc_write_failure_does_not_fail_import() {
+    let l2 = tempfile::tempdir().unwrap();
+    let blocked = l2.path().join("not-a-directory");
+    fs::write(&blocked, b"regular file blocking L2").unwrap();
+    let ddc = SharedDdcConfig::read_write(blocked.clone());
+
+    let project = tempfile::tempdir().unwrap();
+    add_source(
+        project.path(),
+        "assets/ship.obj",
+        SOURCE_ID,
+        COMPOUND,
+        b"mesh",
+    );
+    add_source(
+        project.path(),
+        "assets/ship.mtl",
+        DEPENDENCY_ID,
+        "nara.raw",
+        b"mat",
+    );
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let registry = counted_compound_registry(calls);
+    let meta = sidecar(COMPOUND);
+    let cache = ImportCache::new(project.path())
+        .unwrap()
+        .with_shared_ddc(ddc);
+    let dir = DirAssetSource::new(project.path()).unwrap();
+    let db = scan(project.path());
+    let src = ProjectAssetSource::new(&dir, &db);
+
+    let (bundle, hit) = cache
+        .get_or_import_bundle(&registry, b"mesh", &context(&meta, &src))
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(bundle.primary().bytes, b"mesh|mat");
+    assert_eq!(cache.stats().l2_writes, 0);
+    assert_eq!(fs::read(&blocked).unwrap(), b"regular file blocking L2");
+    // L1 was still populated cleanly.
+    assert_eq!(cache_entries(project.path()).count(), 1);
+}
+
+#[test]
+fn shared_ddc_bypass_cache_skips_both_l1_and_l2() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let l2 = tempfile::tempdir().unwrap();
+    let ddc = SharedDdcConfig::read_write(l2.path().join("ddc"));
+    let project = tempfile::tempdir().unwrap();
+    add_source(
+        project.path(),
+        "assets/ship.obj",
+        SOURCE_ID,
+        COMPOUND,
+        b"mesh",
+    );
+    add_source(
+        project.path(),
+        "assets/ship.mtl",
+        DEPENDENCY_ID,
+        "nara.raw",
+        b"mat",
+    );
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = counted_compound_registry(Arc::clone(&calls));
+    let meta = sidecar(COMPOUND);
+    let cache = ImportCache::new(project.path())
+        .unwrap()
+        .with_shared_ddc(ddc.clone());
+    let dir = DirAssetSource::new(project.path()).unwrap();
+    let db = scan(project.path());
+    let src = ProjectAssetSource::new(&dir, &db);
+
+    // Warm both L1 and L2.
+    let (_, hit) = cache
+        .get_or_import_bundle(&registry, b"mesh", &context(&meta, &src))
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Bypass skips both L1 and L2 and invokes importer again.
+    let mut stop = || false;
+    let mut bypass = ImportCacheOptions::new(&mut stop).with_bypass_cache(true);
+    let (_, _, hit) = cache
+        .get_or_import_bundle_bounded(&registry, b"mesh", &context(&meta, &src), &mut bypass)
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(bypass.last_hit_tier, Some(CacheHitTier::Miss));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    // Explicit key bypass also skips both L1 and L2 and replaces the cached value.
+    let key = ImportCacheKey::new(b"k", b"m", "v1", "pc");
+    let v1 = ImportedBundle::primary_only(
+        SOURCE_ID.parse().unwrap(),
+        NpakEntryKind::Raw,
+        b"v1".to_vec(),
+        vec![],
+    );
+    let v2 = ImportedBundle::primary_only(
+        SOURCE_ID.parse().unwrap(),
+        NpakEntryKind::Raw,
+        b"v2".to_vec(),
+        vec![],
+    );
+    cache
+        .get_or_insert_bundle_with(key, || Ok::<_, Infallible>(v1.clone()))
+        .unwrap();
+    let mut stop = || false;
+    let mut bypass = ImportCacheOptions::new(&mut stop).with_bypass_cache(true);
+    let updated = cache
+        .get_or_insert_bundle_bounded(key, || Ok::<_, Infallible>(v2.clone()), &mut bypass)
+        .unwrap();
+    assert_eq!(updated, v2);
+    assert_eq!(bypass.last_hit_tier, Some(CacheHitTier::Miss));
+    assert_eq!(cache.read_bundle(key).unwrap(), Some(v2));
+}
+
+#[test]
+fn rename_evidence_reads_only_l1_and_never_touches_l2() {
+    let l2 = tempfile::tempdir().unwrap();
+    let ddc = SharedDdcConfig::read_write(l2.path().join("ddc"));
+    let project_a = tempfile::tempdir().unwrap();
+    let project_b = tempfile::tempdir().unwrap();
+    add_source(
+        project_a.path(),
+        "assets/ship.obj",
+        SOURCE_ID,
+        COMPOUND,
+        b"mesh",
+    );
+    add_source(
+        project_a.path(),
+        "assets/ship.mtl",
+        DEPENDENCY_ID,
+        "nara.raw",
+        b"mat",
+    );
+    add_source(
+        project_b.path(),
+        "assets/ship.obj",
+        SOURCE_ID,
+        COMPOUND,
+        b"mesh",
+    );
+    add_source(
+        project_b.path(),
+        "assets/ship.mtl",
+        DEPENDENCY_ID,
+        "nara.raw",
+        b"mat",
+    );
+
+    let registry = counted_compound_registry(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let meta = sidecar(COMPOUND);
+
+    // Populate L1 of Project A and L2.
+    let cache_a = ImportCache::new(project_a.path())
+        .unwrap()
+        .with_shared_ddc(ddc);
+    let dir_a = DirAssetSource::new(project_a.path()).unwrap();
+    let db_a = scan(project_a.path());
+    let src_a = ProjectAssetSource::new(&dir_a, &db_a);
+    cache_a
+        .get_or_import_bundle(&registry, b"mesh", &context(&meta, &src_a))
+        .unwrap();
+
+    let path = AssetSourcePath::new("assets/ship.obj").unwrap();
+    let digest = blake3::hash(b"mesh");
+    // Project A's L1 has the bundle -> RenameEvidence matches.
+    let evidence_a = RenameEvidence::read(project_a.path(), &mut || false).unwrap();
+    assert!(evidence_a.matches(&path, b"mesh", digest, &context(&meta, &src_a), &registry));
+
+    // Project B has NO L1 entries (only L2 has it) -> RenameEvidence MUST NOT match.
+    let dir_b = DirAssetSource::new(project_b.path()).unwrap();
+    let db_b = scan(project_b.path());
+    let src_b = ProjectAssetSource::new(&dir_b, &db_b);
+    let evidence_b = RenameEvidence::read(project_b.path(), &mut || false).unwrap();
+    assert!(!evidence_b.matches(&path, b"mesh", digest, &context(&meta, &src_b), &registry));
+}
+
+#[test]
+fn shared_ddc_gc_enforces_max_bytes_budget() {
+    let l2 = tempfile::tempdir().unwrap();
+    let ddc_dir = l2.path().join("gc-ddc");
+    let project = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(project.path())
+        .unwrap()
+        .with_shared_ddc(SharedDdcConfig::read_write(ddc_dir.clone()));
+
+    let now = std::time::SystemTime::now();
+    for (idx, payload_byte) in [1u8, 2, 3].into_iter().enumerate() {
+        let key = ImportCacheKey::new(&[payload_byte; 64], b"meta", "v1", "pc");
+        let bundle = ImportedBundle::primary_only(
+            SOURCE_ID.parse().unwrap(),
+            NpakEntryKind::Raw,
+            vec![payload_byte; 256],
+            vec![],
+        );
+        cache
+            .get_or_insert_bundle_with(key, || Ok::<_, Infallible>(bundle))
+            .unwrap();
+        let path = ddc_dir.join(format!("bundle-{}.bin", {
+            let mut entries = ddc_entries(&ddc_dir);
+            entries.sort();
+            entries
+                .into_iter()
+                .find(|p| fs::read(p).unwrap().ends_with(&[payload_byte; 8]))
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("bundle-")
+                .unwrap()
+                .strip_suffix(".bin")
+                .unwrap()
+                .to_owned()
+        }));
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(100 * (3 - idx as u64)))
+            .unwrap();
+    }
+    let entries_before = ddc_entries(&ddc_dir);
+    assert_eq!(entries_before.len(), 3);
+    let single_size = fs::metadata(&entries_before[0]).unwrap().len();
+
+    // Enforce budget of 1.5 entries -> must evict 2 oldest, retaining 1.
+    let bounded = SharedDdcConfig::new(
+        ddc_dir.clone(),
+        SharedDdcMode::ReadWrite,
+        single_size + single_size / 2,
+    );
+    let report = bounded.prune().unwrap();
+    assert_eq!(report.removed_entries, 2);
+    assert_eq!(report.retained_bytes, single_size);
+    assert_eq!(ddc_entries(&ddc_dir).len(), 1);
+
+    // ReadOnly config prune is a no-op.
+    let ro = SharedDdcConfig::new(ddc_dir.clone(), SharedDdcMode::ReadOnly, 1);
+    assert_eq!(ro.prune().unwrap().removed_entries, 0);
+    assert_eq!(ddc_entries(&ddc_dir).len(), 1);
+
+    // Direct prune_shared_ddc with max_bytes = 0 removes the final entry.
+    let final_report = prune_shared_ddc(
+        &ddc_dir,
+        nara_asset::cook::ImportCacheGcPolicy {
+            max_bytes: 0,
+            max_age: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(final_report.removed_entries, 1);
+    assert_eq!(final_report.retained_bytes, 0);
+    assert!(ddc_entries(&ddc_dir).is_empty());
 }
