@@ -262,11 +262,7 @@ impl PipelineCompiler {
             indirect.then_some(wgpu::VertexBufferLayout {
                 array_stride: crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE,
                 step_mode: wgpu::VertexStepMode::Instance,
-                attributes: if kind.uses_motion() {
-                    &wgpu::vertex_attr_array![8 => Uint32x2]
-                } else {
-                    &wgpu::vertex_attr_array![8 => Uint32]
-                },
+                attributes: &wgpu::vertex_attr_array![8 => Uint32x3],
             }),
             has_aux.then_some(AuxVertex::LAYOUT),
         ];

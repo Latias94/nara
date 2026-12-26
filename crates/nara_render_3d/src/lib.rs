@@ -151,10 +151,11 @@ pub use nara_render_data_3d::{
     MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError, MultiMeshLod3d,
     OcclusionFadeViewPolicy, OutlineSettings3d, PortalLink3d, PortalRoom3d, PortalRoomId,
     PortalVisibilityCamera3d, PortalVisibilityConfig, ReflectionCapture3d, ReflectionCaptureError,
-    ReflectionCaptureMode, SoftwareOccluder3d, SoftwareOccluderConfig, Sprite3dPickHit,
-    Sprite3dPickQuad, Sprite3dPickSnapshot, SsilSettings, SsrSettings, StandardMaterial,
-    SurfaceMapping3d, TaaSettings, TemporalJitter3d, ViewOcclusionFades3d,
-    builtin_render_data_3d_schemas, register_visibility_schemas,
+    ReflectionCaptureMode, ShadowMobility3d, SkinnedMultiMesh3d, SkinnedPaletteBuffer3d,
+    SoftwareOccluder3d, SoftwareOccluderConfig, Sprite3dPickHit, Sprite3dPickQuad,
+    Sprite3dPickSnapshot, SsilSettings, SsrSettings, StandardMaterial, SurfaceMapping3d,
+    TaaSettings, TemporalJitter3d, ViewOcclusionFades3d, builtin_render_data_3d_schemas,
+    register_visibility_schemas,
 };
 #[cfg(feature = "wgpu")]
 pub use nara_scene::components::MeshColliderMode;
@@ -208,10 +209,10 @@ pub mod prelude {
         RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
         RenderFeature3dStage, RenderFeature3dView, RenderLayers, RenderQualityTier,
         SELECTION_OUTLINE_3D_PASS_ID, Shader3dAsset, ShaderMaterial3d, ShadowBias3d,
-        ShadowConfig3d, ShadowFilterMode, ShadowLodPolicy, ShadowStability, SkinnedMesh, Skybox,
-        SpotLight, TemporalJitter3d, TextureRef, TransparencyMode, ViewBlackboard,
-        ViewFrameContext3d, ViewMetadata, ViewTemporalContext, WindField3d, geometry,
-        set_weight_by_name,
+        ShadowConfig3d, ShadowFilterMode, ShadowLodPolicy, ShadowMobility3d, ShadowStability,
+        SkinnedMesh, SkinnedMultiMesh3d, SkinnedPaletteBuffer3d, Skybox, SpotLight,
+        TemporalJitter3d, TextureRef, TransparencyMode, ViewBlackboard, ViewFrameContext3d,
+        ViewMetadata, ViewTemporalContext, WindField3d, geometry, set_weight_by_name,
     };
     #[cfg(feature = "runtime")]
     pub use crate::{
@@ -227,7 +228,9 @@ pub mod prelude {
         ColorGradingLut, ColorGradingSettings, FxaaSettings, HdrSettings, SharpenSettings,
     };
     #[cfg(feature = "runtime")]
-    pub use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform, Visibility};
+    pub use nara_scene::spatial::{
+        GlobalTransform, InheritedVisibility, StaticTransform, Transform, Visibility,
+    };
 }
 
 #[doc(hidden)]

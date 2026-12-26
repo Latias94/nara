@@ -444,7 +444,7 @@ pub mod prelude {
         prelude::*,
         spatial::{
             GlobalRenderOrder2d, GlobalTransform, InheritedVisibility, OriginExempt, RenderOrder2d,
-            SpatialPlugin, SpatialSet, Transform,
+            SpatialPlugin, SpatialSet, StaticTransform, Transform,
         },
         spline::CatmullRomKind,
     };

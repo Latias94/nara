@@ -17,7 +17,7 @@ pub use crate::render_assets::{Mesh3d, StandardMaterial};
 use crate::spatial::MorphWeights3d;
 pub use crate::spatial::{
     AudioListener3d, AudioReverbZone3d, AudioVelocity3d, OriginExempt, RenderOrder2d,
-    SpatialAudio3d, Transform, Visibility,
+    SpatialAudio3d, StaticTransform, Transform, Visibility,
 };
 mod asset_links;
 mod camera;
@@ -823,6 +823,7 @@ macro_rules! builtin_components {
             Spline2d => native,
             Spline3d => native,
             Transform => native,
+            StaticTransform => native,
             RenderOrder2d => native,
             OriginExempt => native,
             crate::spatial::FloatingOrigin3d => initial,

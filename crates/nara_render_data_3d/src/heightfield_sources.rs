@@ -322,6 +322,147 @@ pub struct FoliageField3dSource {
     pub settings: FoliageSettings3d,
 }
 
+/// Procedural ground-cover species selected per blade in a [`FoliageField3dSource`] field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, SchemaValue)]
+pub enum FoliageSpeciesKind3d {
+    #[default]
+    #[schema(discriminant = 0)]
+    Grass,
+    #[schema(discriminant = 1)]
+    Wildflower,
+    #[schema(discriminant = 2)]
+    Clover,
+    #[schema(discriminant = 3)]
+    Fern,
+    #[schema(discriminant = 4)]
+    Reed,
+}
+
+/// Per-species distribution weight and morphological overrides in [`FoliageSpeciesMix3d`].
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub struct FoliageSpeciesWeight3d {
+    #[schema(default)]
+    pub kind: FoliageSpeciesKind3d,
+    /// Relative probability weight (`0.0` disables this slot).
+    #[schema(default)]
+    pub weight: f32,
+    #[schema(default = 1.0)]
+    pub height_scale: f32,
+    #[schema(default = 1.0)]
+    pub width_scale: f32,
+    /// Petal, blossom, seed-head, or frond accent tint in linear RGB.
+    #[schema(default = Color::WHITE)]
+    pub accent_color: Color,
+}
+
+impl Default for FoliageSpeciesWeight3d {
+    fn default() -> Self {
+        Self {
+            kind: FoliageSpeciesKind3d::Grass,
+            weight: 0.0,
+            height_scale: 1.0,
+            width_scale: 1.0,
+            accent_color: Color::WHITE,
+        }
+    }
+}
+
+/// Five-slot procedural ground-cover mix keeping [`FoliageSettings3d`] `Copy` and inspector-friendly.
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub struct FoliageSpeciesMix3d {
+    #[schema(default = FoliageSpeciesMix3d::default_grass())]
+    pub grass: FoliageSpeciesWeight3d,
+    #[schema(default = FoliageSpeciesMix3d::default_wildflower())]
+    pub wildflower: FoliageSpeciesWeight3d,
+    #[schema(default = FoliageSpeciesMix3d::default_clover())]
+    pub clover: FoliageSpeciesWeight3d,
+    #[schema(default = FoliageSpeciesMix3d::default_fern())]
+    pub fern: FoliageSpeciesWeight3d,
+    #[schema(default = FoliageSpeciesMix3d::default_reed())]
+    pub reed: FoliageSpeciesWeight3d,
+}
+
+impl FoliageSpeciesMix3d {
+    #[must_use]
+    pub const fn default_grass() -> FoliageSpeciesWeight3d {
+        FoliageSpeciesWeight3d {
+            kind: FoliageSpeciesKind3d::Grass,
+            weight: 1.0,
+            height_scale: 1.0,
+            width_scale: 1.0,
+            accent_color: Color::WHITE,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_wildflower() -> FoliageSpeciesWeight3d {
+        FoliageSpeciesWeight3d {
+            kind: FoliageSpeciesKind3d::Wildflower,
+            weight: 0.0,
+            height_scale: 0.9,
+            width_scale: 1.4,
+            accent_color: Color::rgb(0.95, 0.85, 0.35),
+        }
+    }
+
+    #[must_use]
+    pub const fn default_clover() -> FoliageSpeciesWeight3d {
+        FoliageSpeciesWeight3d {
+            kind: FoliageSpeciesKind3d::Clover,
+            weight: 0.0,
+            height_scale: 0.45,
+            width_scale: 1.8,
+            accent_color: Color::rgb(0.18, 0.44, 0.14),
+        }
+    }
+
+    #[must_use]
+    pub const fn default_fern() -> FoliageSpeciesWeight3d {
+        FoliageSpeciesWeight3d {
+            kind: FoliageSpeciesKind3d::Fern,
+            weight: 0.0,
+            height_scale: 1.15,
+            width_scale: 2.1,
+            accent_color: Color::rgb(0.12, 0.36, 0.10),
+        }
+    }
+
+    #[must_use]
+    pub const fn default_reed() -> FoliageSpeciesWeight3d {
+        FoliageSpeciesWeight3d {
+            kind: FoliageSpeciesKind3d::Reed,
+            weight: 0.0,
+            height_scale: 1.65,
+            width_scale: 0.85,
+            accent_color: Color::rgb(0.55, 0.42, 0.22),
+        }
+    }
+
+    /// Returns all five slots in canonical order `[Grass, Wildflower, Clover, Fern, Reed]`.
+    #[must_use]
+    pub const fn as_array(&self) -> [FoliageSpeciesWeight3d; 5] {
+        [
+            self.grass,
+            self.wildflower,
+            self.clover,
+            self.fern,
+            self.reed,
+        ]
+    }
+}
+
+impl Default for FoliageSpeciesMix3d {
+    fn default() -> Self {
+        Self {
+            grass: Self::default_grass(),
+            wildflower: Self::default_wildflower(),
+            clover: Self::default_clover(),
+            fern: Self::default_fern(),
+            reed: Self::default_reed(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
 pub struct FoliageSettings3d {
     /// Requested visible blades per view. Zero disables this field. The renderer limits
@@ -377,6 +518,33 @@ pub struct FoliageSettings3d {
     /// Steps wind phase/displacement at discrete intervals (`0.0` = continuous).
     #[schema(default)]
     pub sway_quantize_steps: f32,
+    /// Voronoi macro-clump world cell size in meters (`0.0` disables clumping).
+    #[schema(default)]
+    pub clump_scale: f32,
+    /// Modulation strength of Voronoi clump height and tint variation (`0.0..=1.0`).
+    #[schema(default)]
+    pub clump_strength: f32,
+    /// Coherence of blade lean direction within each Voronoi clump (`0.0..=1.0`).
+    #[schema(default = 0.55)]
+    pub clump_lean_coherence: f32,
+    /// Blends blade root albedo toward the underlying terrain surface color (`0.0..=1.0`).
+    #[schema(default)]
+    pub terrain_root_blend: f32,
+    /// Weight blending terrain normal into the blade root normal (`0.0..=1.0`).
+    #[schema(default = 0.36)]
+    pub terrain_normal_blend: f32,
+    /// Enables the camera-following persistent GPU grass trampling trail map.
+    #[schema(default)]
+    pub trail_enabled: bool,
+    /// World-space side length covered by the persistent grass trail ring buffer in meters.
+    #[schema(default = 48.0)]
+    pub trail_extent_m: f32,
+    /// Seconds for a trampled grass trail to recover to 5% residual crush (`exp(-2.995732 * dt / s)`).
+    #[schema(default = 4.5)]
+    pub trail_recovery_seconds: f32,
+    /// Five-slot procedural ground-cover species mix (`Grass`, `Wildflower`, `Clover`, `Fern`, `Reed`).
+    #[schema(default)]
+    pub species_mix: FoliageSpeciesMix3d,
 }
 
 impl Default for FoliageSettings3d {
@@ -411,6 +579,15 @@ impl Default for FoliageSettings3d {
             pixel_card_mode: false,
             lighting_bands: 0,
             sway_quantize_steps: 0.0,
+            clump_scale: 0.0,
+            clump_strength: 0.0,
+            clump_lean_coherence: 0.55,
+            terrain_root_blend: 0.0,
+            terrain_normal_blend: 0.36,
+            trail_enabled: false,
+            trail_extent_m: 48.0,
+            trail_recovery_seconds: 4.5,
+            species_mix: FoliageSpeciesMix3d::default(),
         }
     }
 }
@@ -451,6 +628,15 @@ fn foliage_settings_decode_scenes_without_shadow_or_reflection_controls() {
         "shadow_max_cascade",
         "shadow_distance",
         "reflection_distance_scale",
+        "clump_scale",
+        "clump_strength",
+        "clump_lean_coherence",
+        "terrain_root_blend",
+        "terrain_normal_blend",
+        "trail_enabled",
+        "trail_extent_m",
+        "trail_recovery_seconds",
+        "species_mix",
     ] {
         assert!(settings.remove(name).is_some());
     }

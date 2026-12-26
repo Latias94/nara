@@ -17,6 +17,7 @@ pub(in crate::gpu) struct MultiDraw {
     pub(super) ordinal: usize,
     pub(super) local_bounds: Option<Aabb3d>,
     pub(in crate::gpu) history: (usize, usize, u64),
+    pub(in crate::gpu) skinned: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -415,6 +416,7 @@ impl MultiExtractor {
                                         record.bounds
                                     },
                                     history,
+                                    skinned: false,
                                 },
                                 record,
                                 deformation: deformation.as_ref(),

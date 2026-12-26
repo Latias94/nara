@@ -7,6 +7,26 @@ use super::InheritedVisibility;
 #[path = "transform_value.rs"]
 mod schema_value;
 
+/// Archetype partitioning hint for entities whose local transform rarely moves.
+///
+/// Keeping static entities in separate Bevy tables prevents dynamic sibling updates from
+/// invalidating their table `summary_tick`. Local edits, ancestor movement, reparenting,
+/// dynamic insertion/removal, and rollback restore all still propagate normally.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "schema",
+    derive(nara_reflect::Schema),
+    schema(
+        crate = "nara_reflect",
+        id = "nara.StaticTransform",
+        version = 1,
+        default,
+        authoring_initial,
+        component_capabilities(scene, inspect, edit)
+    )
+)]
+pub struct StaticTransform;
+
 /// A local transform relative to its parent, or to world space on a root.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(

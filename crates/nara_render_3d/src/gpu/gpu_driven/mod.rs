@@ -47,8 +47,8 @@ pub(super) use shadow_cull::{
 #[path = "../../../tests/unit/gpu/gpu_driven/tests.rs"]
 mod tests;
 
-/// Byte stride of one packed indirect instance entry (`[draw_slot, view_instance]`).
-pub(super) const INDIRECT_INSTANCE_STRIDE: u64 = size_of::<[u32; 2]>() as u64;
+/// Byte stride of one packed indirect instance entry (`[draw_slot, view_instance, lod_fade_bits, _pad]`).
+pub(super) const INDIRECT_INSTANCE_STRIDE: u64 = size_of::<[u32; 4]>() as u64;
 
 const READ: BufferBindingType = BufferBindingType::Storage { read_only: true };
 const WRITE: BufferBindingType = BufferBindingType::Storage { read_only: false };
@@ -872,7 +872,9 @@ pub(super) fn standalone_indirect(scene: &Scene, draw: &Draw) -> bool {
             .get(draw.material)
             .custom
             .is_some()
-        || draw.multi.is_some_and(|m| m.lod_arguments != 0)
+        || draw
+            .multi
+            .is_some_and(|m| m.lod_arguments != 0 || m.skinned)
 }
 
 pub(super) fn record_counts(

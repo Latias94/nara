@@ -24,6 +24,7 @@ struct Varyings {
     // A custom storage binding can fill the eighth fragment slot. Fetch both values in the vertex stage.
     @location(9) @interpolate(flat) instance_custom: vec4f,
     @location(10) @interpolate(flat) instance_color: vec4f,
+    @location(11) @interpolate(flat) indirect_lod_fade: f32,
 };
 
 fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: mat4x4f, origin: vec3f, aux: AuxVertex, has_aux: bool) -> Varyings {
@@ -69,6 +70,6 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let displaced_relative = relative + displaced.world_offset;
     return Varyings(
         projection * vec4f(displaced_relative, 1.0), world + displaced.world_offset, displaced.world_normal,
-        displaced.world_tangent, vec4f(vertex.uv0, vertex.uv1), vertex.color, draw_index, displaced_relative, appearance.custom, appearance.instance_color,
+        displaced.world_tangent, vec4f(vertex.uv0, vertex.uv1), vertex.color, draw_index, displaced_relative, appearance.custom, appearance.instance_color, 0.0,
     );
 }

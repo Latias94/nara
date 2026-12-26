@@ -202,7 +202,8 @@ impl BatchScratch {
                         && if standalone_indirect(scene, draw) {
                             draw.multi.is_some()
                                 && !draw.no_decal_receiver
-                                && mesh.attributes().skin.is_none()
+                                && (mesh.attributes().skin.is_none()
+                                    || draw.multi.is_some_and(|m| m.skinned))
                                 && mesh.morph_targets().is_empty()
                                 && !mesh.indices().is_empty()
                                 && admission
@@ -369,7 +370,8 @@ impl BatchScratch {
                     let draw = &scene.instances.draws[index];
                     let material = scene.instances.materials.get(draw.material);
                     let key = (layer < DrawLayer::TransmissionOpaque
-                        && draw.mesh.0.attributes().skin.is_none())
+                        && (draw.mesh.0.attributes().skin.is_none()
+                            || draw.multi.is_some_and(|m| m.skinned)))
                     .then(|| BatchKey {
                         mesh: Arc::as_ptr(&draw.mesh.0) as usize,
                         surface: material.surface_binding(),

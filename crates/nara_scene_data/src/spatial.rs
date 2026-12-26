@@ -39,7 +39,7 @@ pub use propagation::{
     local_affine, propagate_dirty_entities, propagate_spatial, register_spatial,
 };
 pub use render_order::{GlobalRenderOrder2d, RenderOrder2d};
-pub use transform::{GlobalTransform, Transform};
+pub use transform::{GlobalTransform, StaticTransform, Transform};
 pub use wind3d::{
     EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d, WindPhase3d,
     WorldWind3d,

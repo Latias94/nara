@@ -49,7 +49,7 @@ runtime = [
 wgpu = [
     "runtime", "dep:bitflags", "dep:blake3", "dep:bytemuck", "dep:nara_animation", "dep:nara_pbr_shader", "dep:nara_post_process",
     "dep:nara_render_settings", "dep:nara_render_shaders", "dep:nara_shader_build", "dep:wesl", "dep:wgpu", "dep:js-sys", "dep:wasm-bindgen",
-    "nara_app/diagnostics", "nara_asset/cooked", "nara_render_core/wgpu", "nara_render_core/image-runtime",
+    "nara_app/diagnostics", "nara_app/tasks", "nara_asset/cooked", "nara_render_core/wgpu", "nara_render_core/image-runtime",
     "nara_render_data_3d/model-scene", "nara_render_data_3d/material-animation",
 ]
 debug-draw = ["nara_render_core?/debug-draw"]

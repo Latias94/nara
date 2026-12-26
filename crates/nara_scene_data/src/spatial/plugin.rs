@@ -208,6 +208,7 @@ fn register_schemas(app: &mut App) -> Result<(), PluginError> {
 
     if component_registry(app.world()).is_some() {
         app.ensure_schema::<super::Transform>()
+            .and_then(|app| app.ensure_schema::<super::StaticTransform>())
             .and_then(|app| app.ensure_schema::<super::RenderOrder2d>())
             .and_then(|app| app.ensure_schema::<super::OriginExempt>())
             .and_then(|app| app.ensure_schema::<super::FloatingOrigin3d>())

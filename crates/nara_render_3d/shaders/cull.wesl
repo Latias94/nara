@@ -53,7 +53,7 @@ const RECOVERED: u32 = 4u;
 @group(0) @binding(3) var<storage, read_write> indirect: array<DrawIndexedIndirectArgs>;
 @group(0) @binding(4) var<storage, read_write> flags: array<u32>;
 @group(0) @binding(5) var hiz: texture_2d<f32>;
-@group(0) @binding(6) var<storage, read_write> draw_slots: array<vec2u>;
+@group(0) @binding(6) var<storage, read_write> draw_slots: array<vec4u>;
 
 var<workgroup> batch_info: vec4u;
 var<workgroup> batch_meta: vec2u;
@@ -239,8 +239,8 @@ fn compact(argument: u32, lane: u32, recover: bool) {
         }
         let prefix = counts + scan[lane];
         if visible.x != 0u {
-            // Keep the original view instance index for the motion history lookup.
-            let draw_instance = vec2u(bounds[slot].draw_slot, batch.w + member);
+            // Keep the original view instance index for the motion history lookup and reserve .z for LOD cross-fade.
+            let draw_instance = vec4u(bounds[slot].draw_slot, batch.w + member, 0u, 0u);
             draw_slots[lod_info.x + prefix.x - 1u] = draw_instance;
             if visible.y != 0u {
                 draw_slots[params.slot_stride + lod_info.x + prefix.y - 1u] = draw_instance;

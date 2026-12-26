@@ -57,7 +57,7 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
                 let TypeInner::Struct { members, .. } = &module.types[output.ty].inner else {
                     panic!()
                 };
-                assert_eq!(members.len(), 10);
+                assert_eq!(members.len(), 11);
                 assert_eq!(
                     members[0].binding,
                     Some(Binding::BuiltIn(BuiltIn::Position { invariant: true }))

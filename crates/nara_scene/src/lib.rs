@@ -94,7 +94,8 @@ pub mod prelude {
     pub use crate::pool::{EntityPool, EntityPoolConfig, PoolKey, PoolStats};
     pub use crate::reparent::*;
     pub use crate::spatial::{
-        GlobalRenderOrder2d, GlobalTransform, OriginExempt, RenderOrder2d, SpatialPlugin, Transform,
+        GlobalRenderOrder2d, GlobalTransform, OriginExempt, RenderOrder2d, SpatialPlugin,
+        StaticTransform, Transform,
     };
     pub use crate::{DespawnAfter, EntityIdentity, Name, SpatialDiscontinuity, Tags, Visibility};
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]

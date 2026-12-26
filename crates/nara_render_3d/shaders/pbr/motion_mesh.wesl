@@ -20,6 +20,7 @@ struct nara_motion_varyings {
     @location(6) relative: vec3f,
     @location(9) @interpolate(flat) instance_custom: vec4f,
     @location(10) @interpolate(flat) instance_color: vec4f,
+    @location(11) @interpolate(flat) indirect_lod_fade: f32,
     @if(MOTION_SAMPLE) @location(7) @interpolate(perspective, sample) current_clip: vec4f,
     @else @location(7) current_clip: vec4f,
     @if(MOTION_SAMPLE) @location(8) @interpolate(perspective, sample) previous_clip: vec4f,
@@ -104,25 +105,25 @@ fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw
 
 @vertex
 fn nara_motion_vs(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> nara_motion_varyings {
-    return nara_motion_vertex(base, vertex_index, instance_draws[instance], instance, AuxVertex(), false);
+    return nara_motion_vertex(base, vertex_index, instance_draws[instance], instance, 0.0, AuxVertex(), false);
 }
 
 @vertex
 fn nara_motion_vs_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> nara_motion_varyings {
-    return nara_motion_vertex(base, vertex_index, instance_draws[instance], instance, aux, true);
+    return nara_motion_vertex(base, vertex_index, instance_draws[instance], instance, 0.0, aux, true);
 }
 
 @vertex
-fn nara_motion_vs_indirect(base: Vertex, @location(8) draw_instance: vec2u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
-    return nara_motion_vertex(base, vertex_index, draw_instance.x, draw_instance.y, AuxVertex(), false);
+fn nara_motion_vs_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
+    return nara_motion_vertex(base, vertex_index, slot_data.x, slot_data.y, bitcast<f32>(slot_data.z), AuxVertex(), false);
 }
 
 @vertex
-fn nara_motion_vs_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) draw_instance: vec2u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
-    return nara_motion_vertex(base, vertex_index, draw_instance.x, draw_instance.y, aux, true);
+fn nara_motion_vs_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
+    return nara_motion_vertex(base, vertex_index, slot_data.x, slot_data.y, bitcast<f32>(slot_data.z), aux, true);
 }
 
-fn nara_motion_vertex(base: Vertex, vertex_index: u32, draw_slot: u32, instance: u32, aux: AuxVertex, has_aux: bool) -> nara_motion_varyings {
+fn nara_motion_vertex(base: Vertex, vertex_index: u32, draw_slot: u32, instance: u32, indirect_lod_fade: f32, aux: AuxVertex, has_aux: bool) -> nara_motion_varyings {
     let current = mesh_varyings(base, vertex_index, draw_slot, view.world_to_clip, view.camera_world_origin.xyz, aux, has_aux);
     var previous_clip = vec4f(0.0);
     if nara_motion_view.first_instance_and_reset.y == 0u {
@@ -132,6 +133,7 @@ fn nara_motion_vertex(base: Vertex, vertex_index: u32, draw_slot: u32, instance:
     return nara_motion_varyings(
         current.position, current.world, current.normal, current.tangent, current.uv,
         current.color, current.draw_index, current.relative, current.instance_custom, current.instance_color,
+        indirect_lod_fade,
         nara_motion_view.current_clip * vec4f(current.relative, 1.0),
         previous_clip,
     );
@@ -139,7 +141,8 @@ fn nara_motion_vertex(base: Vertex, vertex_index: u32, draw_slot: u32, instance:
 
 fn nara_motion_coverage(input: nara_motion_varyings) -> Varyings {
     return Varyings(input.position, input.world, input.normal, input.tangent, input.uv,
-        input.color, input.draw_index, input.relative, input.instance_custom, input.instance_color);
+        input.color, input.draw_index, input.relative, input.instance_custom, input.instance_color,
+        input.indirect_lod_fade);
 }
 
 fn nara_motion_velocity(input: nara_motion_varyings) -> vec2f {

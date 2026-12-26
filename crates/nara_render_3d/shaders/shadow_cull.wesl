@@ -48,7 +48,7 @@ struct ShadowDrawTemplate {
 // 5 u32 words per DrawIndexedIndirectArgs: [index_count, instance_count, first_index, base_vertex, first_instance].
 // Second region (starting at layer_count * command_count * 5) holds native multi-draw counts at +0.
 @group(0) @binding(5) var<storage, read_write> indirect: array<atomic<u32>>;
-@group(0) @binding(6) var<storage, read_write> draw_slots: array<vec2u>;
+@group(0) @binding(6) var<storage, read_write> draw_slots: array<vec4u>;
 
 fn row(matrix: mat4x4f, index: u32) -> vec4f {
     return vec4f(matrix[0][index], matrix[1][index], matrix[2][index], matrix[3][index]);
@@ -157,7 +157,7 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
         let flat_cmd = layer_index * params.command_count + cmd;
         let local_idx = atomicAdd(&indirect[flat_cmd * 5u + 1u], 1u);
         let out_slot = layer_index * params.slots_per_layer + group.lod_slot_bases[effective_lod] + local_idx;
-        draw_slots[out_slot] = vec2u(aabb.draw_slot, 0u);
+        draw_slots[out_slot] = vec4u(aabb.draw_slot, 0u, 0u, 0u);
     }
 }
 

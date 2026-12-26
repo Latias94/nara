@@ -49,6 +49,7 @@ mod post_process3d;
 mod reflection_capture3d;
 #[cfg(feature = "runtime")]
 pub mod render_assets3d;
+mod skinned_multi_mesh;
 pub mod skinning;
 pub mod software_occluder;
 mod sprite3d_pick;
@@ -71,7 +72,7 @@ pub use auto_exposure3d::AutoExposure3d;
 pub use components3d::{
     EnvironmentSettings3d, GtaoSettings, LodGroup3d, LodLevel3d, LodSettings3d,
     MaterialInstanceData3d, NotDecalReceiver, NotShadowCaster, NotShadowReceiver, Outline3d,
-    Pickable3d, ProceduralSky, ShadowLodPolicy,
+    Pickable3d, ProceduralSky, ShadowLodPolicy, ShadowMobility3d,
 };
 pub use detail_layer::{DetailLayer3d, SurfaceMapping3d};
 pub use gi3d::{
@@ -83,7 +84,8 @@ pub use gpu_particles3d::{
     GpuParticleSpawnShape3d, GpuParticleWorldInteraction3d, VfxBlendMode,
 };
 pub use heightfield_sources::{
-    FoliageField3dSource, FoliageSettings3d, Terrain3dSource, TerrainLayer3d, TerrainMaterialSet3d,
+    FoliageField3dSource, FoliageSettings3d, FoliageSpeciesKind3d, FoliageSpeciesMix3d,
+    FoliageSpeciesWeight3d, Terrain3dSource, TerrainLayer3d, TerrainMaterialSet3d,
     TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d,
 };
 pub use hydrology3d::{
@@ -129,6 +131,10 @@ pub use post_process3d::{
 };
 pub use reflection_capture3d::{
     ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode,
+};
+pub use skinned_multi_mesh::{
+    MAX_SKINNED_MULTI_MESH_JOINTS, SkinnedMultiMesh3d, SkinnedMultiMeshError,
+    SkinnedPaletteBuffer3d,
 };
 pub use software_occluder::{SoftwareDepthBuffer, SoftwareOccluder3d, SoftwareOccluderConfig};
 pub use sprite3d_pick::{Sprite3dPickHit, Sprite3dPickQuad, Sprite3dPickSnapshot};
@@ -177,6 +183,8 @@ macro_rules! render_components_3d {
             DetailLayer3d,
             NotShadowCaster,
             NotShadowReceiver,
+            ShadowMobility3d,
+            SkinnedMultiMesh3d,
             Pickable3d,
             LodGroup3d,
             LodSettings3d,
@@ -377,10 +385,10 @@ impl nara_app::Plugin for RenderData3dPlugin {
 #[cfg(test)]
 mod catalog_tests {
     #[test]
-    fn builtin_render_data_3d_schemas_contain_exact_55_components_disjoint_from_shared_2d() {
+    fn builtin_render_data_3d_schemas_contain_exact_57_components_disjoint_from_shared_2d() {
         let schemas_3d = super::builtin_render_data_3d_schemas().unwrap();
         let schemas_2d = nara_render_data::builtin_render_data_schemas().unwrap();
-        assert_eq!(schemas_3d.len(), 55);
+        assert_eq!(schemas_3d.len(), 57);
         assert_eq!(schemas_2d.len(), 41);
         for schema in &schemas_3d {
             assert!(

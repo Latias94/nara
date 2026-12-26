@@ -25,6 +25,12 @@ pub struct ShadowConfig3d {
     pub normal_bias: f32,
     /// Radius of the soft shadow filter, in shadow texels.
     pub softness: f32,
+    /// Caches static directional shadow cascade pages separately from moving dynamic casters.
+    pub static_cascade_cache: bool,
+    /// Fractional XY overscan margin around cached static directional cascades (`0.0..=0.5`).
+    pub static_cascade_guard_band: f32,
+    /// Coarse world-space texel-grid step used when anchoring cached static cascade origins (`1..=64`).
+    pub static_cascade_snap_texels: u32,
 }
 
 impl Default for ShadowConfig3d {
@@ -40,6 +46,9 @@ impl Default for ShadowConfig3d {
             depth_bias: 1.0,
             normal_bias: 1.0,
             softness: 1.4,
+            static_cascade_cache: false,
+            static_cascade_guard_band: 0.15,
+            static_cascade_snap_texels: 4,
         }
     }
 }
@@ -100,6 +109,27 @@ impl ShadowConfig3d {
         self
     }
 
+    #[must_use]
+    pub const fn with_static_cascade_cache(mut self, static_cascade_cache: bool) -> Self {
+        self.static_cascade_cache = static_cascade_cache;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_static_cascade_guard_band(mut self, static_cascade_guard_band: f32) -> Self {
+        self.static_cascade_guard_band = static_cascade_guard_band;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_static_cascade_snap_texels(
+        mut self,
+        static_cascade_snap_texels: u32,
+    ) -> Self {
+        self.static_cascade_snap_texels = static_cascade_snap_texels;
+        self
+    }
+
     /// Resolves invalid distances and filter parameters against the renderer defaults.
     #[must_use]
     pub fn resolved(mut self) -> Self {
@@ -110,6 +140,12 @@ impl ShadowConfig3d {
         self.depth_bias = nonnegative(self.depth_bias, defaults.depth_bias);
         self.normal_bias = nonnegative(self.normal_bias, defaults.normal_bias);
         self.softness = nonnegative(self.softness, defaults.softness);
+        self.static_cascade_guard_band = nonnegative(
+            self.static_cascade_guard_band,
+            defaults.static_cascade_guard_band,
+        )
+        .min(0.5);
+        self.static_cascade_snap_texels = self.static_cascade_snap_texels.clamp(1, 64);
         self
     }
 }

@@ -39,6 +39,29 @@ pub struct NotShadowCaster;
 )]
 pub struct NotShadowReceiver;
 
+/// Declares whether a shadow caster is eligible for cached static directional shadow cascade pages.
+///
+/// Rigid opaque meshes without skinning, morphs, or animated custom materials can already qualify
+/// automatically; custom-material or masked meshes can opt into [`Self::Static`] when their shadow
+/// depth stays invariant across frames.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Component, Schema)]
+#[schema(
+    id = "nara.ShadowMobility3d",
+    version = 1,
+    group = "Lighting",
+    default,
+    authoring_initial
+)]
+pub enum ShadowMobility3d {
+    /// Always rasterize in the dynamic overlay pass (`LoadOp::Load`).
+    #[default]
+    #[schema(discriminant = 0)]
+    Dynamic,
+    /// Eligible for cached static cascade pages when no dynamic deformation or transform edit occurs.
+    #[schema(discriminant = 1)]
+    Static,
+}
+
 /// Suppresses decal projection onto the visible opaque or alpha-masked fragments of a mesh.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component, Schema)]
 #[schema(

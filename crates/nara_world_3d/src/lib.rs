@@ -55,10 +55,11 @@ pub use nara_render_data_3d::{
 };
 pub use nara_render_data_3d::{
     DepthOfFieldSettings, FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d,
-    FoliageField3dSource, FoliageSettings3d, MotionBlurSettings, OceanSpectrumConfig, SsrSettings,
-    TaaSettings, Terrain3dSource, TerrainLayer3d, TerrainSettings3d, VolumetricClouds3d,
-    VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterExclusion3d, WaterExclusionShape3d,
-    WaterFloater3d, WaterSurfaceSample, WaterWaveModel,
+    FoliageField3dSource, FoliageSettings3d, FoliageSpeciesKind3d, FoliageSpeciesMix3d,
+    FoliageSpeciesWeight3d, MotionBlurSettings, OceanSpectrumConfig, SsrSettings, TaaSettings,
+    Terrain3dSource, TerrainLayer3d, TerrainSettings3d, VolumetricClouds3d, VolumetricFog3d,
+    VolumetricGodrays3d, Water3d, WaterExclusion3d, WaterExclusionShape3d, WaterFloater3d,
+    WaterSurfaceSample, WaterWaveModel,
 };
 pub use nara_render_data_3d::{
     HydrologyField3d, HydrologySample3d, River3d, RiverControlPoint3d, SurfaceAccumulation3d,
@@ -108,9 +109,10 @@ pub mod prelude {
     pub use crate::{
         BranchSkeleton, CanopyCluster, FogGridDimensions, FogVolume3d, FogVolumeBlend3d,
         FogVolumeShape3d, FoliageField3d, FoliageField3dSource, FoliageSettings3d,
-        GeneratedTreeLods, Heightfield3dAsset, Heightfield3dLoader, HeightfieldError,
-        HydrologyField3d, HydrologySample3d, InteractorShape3d, OceanSpectrumConfig, PART_BARK,
-        PART_BLOSSOM, PART_LEAF, PhenologyCurve, PhenologyState3d, ProceduralTree3d, River3d,
+        FoliageSpeciesKind3d, FoliageSpeciesMix3d, FoliageSpeciesWeight3d, GeneratedTreeLods,
+        Heightfield3dAsset, Heightfield3dLoader, HeightfieldError, HydrologyField3d,
+        HydrologySample3d, InteractorShape3d, OceanSpectrumConfig, PART_BARK, PART_BLOSSOM,
+        PART_LEAF, PhenologyCurve, PhenologyState3d, ProceduralTree3d, River3d,
         RiverControlPoint3d, SurfaceAccumulation3d, SurfaceAccumulationOverrides3d,
         SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d, Terrain3d, Terrain3dSource,
         TerrainLayer3d, TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSettings3d,

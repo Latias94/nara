@@ -554,6 +554,12 @@ pub struct MultiMesh3d {
     /// Optional LOD transitions for indirect main draws and shadow passes.
     #[schema(default)]
     pub lods: Vec<MultiMeshLod3d>,
+    /// Nonnegative world-space hysteresis deadband guarding indirect LOD threshold reversals.
+    #[schema(default)]
+    pub lod_hysteresis: f32,
+    /// Nonnegative world-space screen-door cross-fade width centered on indirect LOD cutoffs.
+    #[schema(default)]
+    pub lod_transition_width: f32,
     /// Optional rigid indexed replacement for the far directional shadow cascade.
     /// Missing or incompatible publications fall back to the ordinary shadow LOD.
     #[schema(default)]
@@ -598,6 +604,8 @@ impl MultiMesh3d {
         with_cast_shadows(cast_shadows: bool),
         with_receive_shadows(receive_shadows: bool),
         with_displacement_margin(displacement_margin: f32),
+        with_lod_hysteresis(lod_hysteresis: f32),
+        with_lod_transition_width(lod_transition_width: f32),
     );
 
     /// Sets the batch mask. An ECS `RenderLayers` component on the entity overrides this mask.
@@ -653,6 +661,18 @@ impl MultiMesh3d {
                 "a finite nonnegative mesh-local margin",
             ));
         }
+        if !self.lod_hysteresis.is_finite() || self.lod_hysteresis < 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "lod_hysteresis",
+                "a finite nonnegative hysteresis distance",
+            ));
+        }
+        if !self.lod_transition_width.is_finite() || self.lod_transition_width < 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "lod_transition_width",
+                "a finite nonnegative cross-fade transition width",
+            ));
+        }
         Ok(())
     }
 
@@ -671,6 +691,8 @@ impl MultiMesh3d {
             mesh: mesh.into(),
             instances,
             lods: Vec::new(),
+            lod_hysteresis: 0.0,
+            lod_transition_width: 0.0,
             shadow_proxy: None,
             displacement_margin: 0.0,
             material: None,

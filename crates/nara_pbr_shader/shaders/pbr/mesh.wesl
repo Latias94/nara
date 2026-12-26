@@ -78,8 +78,10 @@ fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(inst
 }
 
 @vertex
-fn vs_mesh_indirect(base: Vertex, @location(8) draw_slot: u32, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, draw_slot, view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false);
+fn vs_mesh_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+    var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false);
+    out.indirect_lod_fade = bitcast<f32>(slot_data.z);
+    return out;
 }
 
 @vertex
@@ -88,8 +90,10 @@ fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(in
 }
 
 @vertex
-fn vs_shadow_indirect(base: Vertex, @location(8) draw_slot: u32, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, draw_slot, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false);
+fn vs_shadow_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false);
+    out.indirect_lod_fade = bitcast<f32>(slot_data.z);
+    return out;
 }
 
 // Auxiliary vertex entry points share the same hooks and fragment stages as the base stream.
@@ -99,8 +103,10 @@ fn vs_mesh_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index
 }
 
 @vertex
-fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) draw_slot: u32, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, draw_slot, view.world_to_clip, view.camera_world_origin.xyz, aux, true);
+fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+    var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, aux, true);
+    out.indirect_lod_fade = bitcast<f32>(slot_data.z);
+    return out;
 }
 
 @vertex
@@ -109,8 +115,10 @@ fn vs_shadow_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_ind
 }
 
 @vertex
-fn vs_shadow_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) draw_slot: u32, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, draw_slot, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true);
+fn vs_shadow_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true);
+    out.indirect_lod_fade = bitcast<f32>(slot_data.z);
+    return out;
 }
 
 @if(PBR_LIT && (!PBR_TRANSMISSION || CUSTOM_MATERIAL))
@@ -529,7 +537,7 @@ fn coverage_threshold(pixel: vec2f) -> f32 {
 // Both levels use the same pixel mask. Depth, color and outline keep identical coverage.
 fn clip_lod(input: Varyings) {
     let draw = draws[input.draw_index];
-    let t = bitcast<f32>(draw.morph.w);
+    let t = select(bitcast<f32>(draw.morph.w), input.indirect_lod_fade, input.indirect_lod_fade != 0.0);
     if t != 0.0 && ((coverage_threshold(input.position.xy) < abs(t)) == (t > 0.0)) {
         discard;
     }
