@@ -1408,9 +1408,12 @@ fn validate_product_payload(
             nara_narrative::validate_cooked_dialogue(bytes).map_err(|e| invalid(&e))?;
         }
         NpakEntryKind::AiBundle => {
+            #[cfg(feature = "ai")]
+            crate::ai::validate_shipping(bytes).map_err(|e| invalid(&e))?;
+            #[cfg(not(feature = "ai"))]
             return Err(ExternalToolError::InvalidProductKind {
                 kind: kind.to_string(),
-                reason: "AI bundle validation is not supported yet",
+                reason: "AI bundles require the ai Cook feature",
             });
         }
         NpakEntryKind::Quest => {
@@ -1870,6 +1873,22 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "ai")]
+    #[test]
+    fn external_ai_products_never_admit_dev_symbols() {
+        use crate::ai::{AiCookMode, FIXTURE, compile};
+        let product =
+            AssetProductRef::primary("0193a100-1111-7000-8000-000000000001".parse().unwrap());
+        let validate = |mode| {
+            let (bytes, _) = compile(FIXTURE, mode).unwrap();
+            validate_product_payload(product, NpakEntryKind::AiBundle, &bytes, &[])
+        };
+        assert!(validate(AiCookMode::Shipping).unwrap().is_empty());
+        assert!(
+            matches!(validate(AiCookMode::DevelopmentWithSymbols),Err(ExternalToolError::InvalidProductPayload{reason,..}) if reason.contains("DEBUG_SYMBOLS"))
+        );
+    }
+
     #[test]
     fn ai_bundle_requires_validation_before_external_delivery() {
         let product =
@@ -1878,7 +1897,8 @@ mod tests {
         assert_eq!(kind, NpakEntryKind::AiBundle);
         assert!(matches!(
             validate_product_payload(product, kind, b"invalid", &[]),
-            Err(ExternalToolError::InvalidProductKind { .. })
+            Err(ExternalToolError::InvalidProductKind { .. }
+                | ExternalToolError::InvalidProductPayload { .. })
         ));
     }
 

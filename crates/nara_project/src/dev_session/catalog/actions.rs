@@ -46,7 +46,9 @@ pub(super) fn items() -> Vec<Value> {
             "required":["mode","out"],
             "options":["scene","archive","cook","helper","timeout_secs","width","height","steps","frames","fixed_dt_ms","camera_2d","camera_3d","cameras","aovs","probes","default_light","require_gi","strict","color_conversion","backend","compare","channel_tolerance","max_channel_diff","max_mean_abs_error","max_outlier_ratio","async"]
         }),
-        json!({"name":"nara_observe", "owner":"nara_dev_protocol", "views":["route_clearance","sightline"],
+        json!({"name":"nara_observe", "owner":"nara_dev_protocol", "views":["route_clearance","sightline","ai"],
+            "ai":"Managed Play only. Modes include summary, decision, spatial, htn and crowd.",
+            "example":r#"nara_observe(view="ai", filter={"ai": {"mode": "decision", "agent_id": 1, "limit": 16}})"#,
             "filter":{"route_clearance":{"waypoints":[[0,0,0],[0,0,1]]},"sightline":{"target_entity":"UUID","landmark_entities":[]}},
             "offline":"nara inspect space --query with kind route_clearance or camera_sightline"}),
         json!({"name":"nara_run", "owner":"nara_dev_protocol", "ops":["step_fixed","step_until","host_frame","input","action"],

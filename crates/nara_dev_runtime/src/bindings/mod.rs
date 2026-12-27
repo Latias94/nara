@@ -1,6 +1,6 @@
 use crate::DevRuntimeProviders;
 #[cfg(feature = "ai")]
-use nara_ai as _;
+mod ai;
 #[cfg(all(
     feature = "render-data-3d",
     not(any(feature = "scene", feature = "animation", feature = "picking-3d"))
@@ -29,6 +29,8 @@ mod sync;
 #[cfg(feature = "ui-inspect")]
 mod ui;
 pub(crate) fn install(p: &mut DevRuntimeProviders) {
+    #[cfg(feature = "ai")]
+    ai::install(p);
     p.input_handler
         .get_or_insert_with(|| Arc::new(input::inject));
     #[cfg(feature = "scene")]

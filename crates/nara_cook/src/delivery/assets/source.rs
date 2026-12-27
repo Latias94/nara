@@ -116,6 +116,12 @@ impl Cooker {
         ) {
             return Err(asset.error("graph importers require the 3d Cook feature"));
         }
+        #[cfg(not(feature = "ai"))]
+        if importer == nara_asset::AI_IMPORTER {
+            return Err(asset.import_error(ImportError::UnknownImporter(
+                "nara.ai requires the ai Cook feature".into(),
+            )));
+        }
         // Scene documents need the project Schema catalog and prefab graph before wire encoding.
         if importer == SCENE_IMPORTER {
             let (bytes, hit) = self.cook_scene(asset, inputs.as_deref_mut(), options)?;
@@ -204,6 +210,17 @@ impl Cooker {
         } else {
             import(options)?
         };
+        #[cfg(feature = "ai")]
+        if importer == nara_asset::AI_IMPORTER {
+            let warnings = crate::ai::diagnose(&bytes)
+                .map_err(|e| asset.import_error(ImportError::adapter(e)))?;
+            self.ai_warnings
+                .borrow_mut()
+                .extend(warnings.into_iter().map(|mut d| {
+                    d.asset_id = Some(asset.id);
+                    d.at_path(asset.record.path().to_string())
+                }));
+        }
         if let Some(inputs) = inputs
             && importer != BAKED_SCENE_IMPORTER
         {
@@ -390,6 +407,7 @@ impl Source<'_> {
             nara_asset::HEIGHTFIELD_IMPORTER
                 | nara_asset::SHADER_GRAPH_IMPORTER
                 | nara_asset::VFX_GRAPH_IMPORTER
+                | nara_asset::AI_IMPORTER
         ) || crate::diagnostics::import_tool_error(&source)
         {
             DeliveryError::AssetImport {

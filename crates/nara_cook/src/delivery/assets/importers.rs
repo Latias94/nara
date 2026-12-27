@@ -29,6 +29,8 @@ mod tabular;
 
 pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     let mut importers = ImporterRegistry::new();
+    #[cfg(all(not(target_family = "wasm"), feature = "ai"))]
+    crate::ai::register(&mut importers, crate::ai::AiCookMode::Shipping)?;
     register_image_importer(&mut importers)?;
     register_hdr_image_importer(&mut importers)?;
     crate::import_2d::cook::register(&mut importers)?;

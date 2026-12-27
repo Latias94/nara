@@ -742,6 +742,12 @@ mod model;
 /// Extracts every structured diagnostic from an [`ImportError`], expanding multi-diagnostic
 /// compiler failures (such as Fret single-pass checks) instead of collapsing them to one message.
 pub fn extract_import_diagnostics(error: &ImportError) -> Vec<Diagnostic> {
+    #[cfg(all(not(target_family = "wasm"), feature = "ai"))]
+    if let ImportError::Adapter(source) = error
+        && let Some(report) = source.downcast_ref::<crate::ai::AiDiagnostics>()
+    {
+        return report.0.clone();
+    }
     #[cfg(feature = "delivery")]
     if let ImportError::Adapter(source) = error
         && let Some(fret) = source.downcast_ref::<nara_ui::authoring::FretCompileDiagnosticsError>()

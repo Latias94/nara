@@ -20,6 +20,7 @@ use nara_editor_gizmo::{
 use nara_scene::authoring::SceneDocument;
 
 use crate::{PreviewScene, PreviewStamp};
+mod ai;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewportMode {
@@ -249,6 +250,7 @@ impl PreviewScene {
             grid: settings.show_grid.then(OverlayGrid::default),
             primitives: Vec::new(),
         };
+        ai::append_2d(self.ai, &self.ai_overlay, &mut frame);
         if settings.show_colliders {
             self.append_colliders(
                 &mut frame,
@@ -429,6 +431,7 @@ impl PreviewScene {
                 depth,
             });
         }
+        ai::append_3d(self.ai, &self.ai_overlay, &mut frame);
         if !settings.debug.is_empty() {
             let debug_depth = DepthMode3d::DepthDimmed {
                 occluded_alpha_scale: 0.35,
