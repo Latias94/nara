@@ -424,10 +424,7 @@ impl DeviceData {
             return Ok(bindings);
         }
         let fog = graph.read(AtmosphereLut::TEXTURE)?;
-        if bindings.fog.0 != *fog.target.view {
-            bindings.fog = (fog.target.view.clone(), fog.allocation_id);
-            bindings.groups = PbrViewGroups::default();
-        }
+        bindings.set_fog(fog);
         Ok(bindings)
     }
 
@@ -1115,6 +1112,31 @@ pub(super) struct ColorBindings {
 }
 
 impl ColorBindings {
+    pub(super) fn set_fog(&mut self, fog: nara_render_core::gpu::GraphTexture<'_>) {
+        if self.fog.0 != *fog.target.view || self.fog.1 != fog.allocation_id {
+            self.fog = (fog.target.view.clone(), fog.allocation_id);
+            self.groups = PbrViewGroups::default();
+        }
+    }
+    pub(super) fn ensure_lit(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        pipelines: &Pipelines,
+        data: &super::frame::FrameData,
+        id: nara_render_core::RenderViewId,
+    ) -> Result<(), WgpuRenderError> {
+        self.groups.prepare([PbrViewLayoutKey::LIT], |key| {
+            data.material_view(
+                context,
+                pipelines,
+                id,
+                key,
+                (&self.fog.0, self.fog.1),
+                (self.lighting.as_ref(), None),
+            )
+        })
+    }
+
     pub(super) fn prepare(
         &mut self,
         context: &mut RenderPassContext<'_>,

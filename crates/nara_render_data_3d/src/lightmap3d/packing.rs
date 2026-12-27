@@ -38,14 +38,88 @@ pub fn pack(
     layers: u32,
     texels: u64,
 ) -> ([u32; 3], Vec<Placement>) {
-    let mut best_size = [1, 1, 0];
+    pack_prioritized(
+        requests,
+        requests.len(),
+        dimension,
+        layers,
+        texels,
+        |_, _, n| n,
+    )
+}
+
+/// Freeze the primary prefix's admission before considering optional textures.
+/// The physical layer count must be monotonic in the logical count.
+pub fn pack_prioritized(
+    requests: &[Footprint],
+    primary: usize,
+    dimension: u32,
+    layers: u32,
+    texels: u64,
+    physical: impl Fn(u32, u32, u32) -> u32,
+) -> ([u32; 3], Vec<Placement>) {
+    let baseline = &requests[..primary];
+    let mut candidates = shapes(baseline, dimension, layers, texels);
+    let choose = |requests: &[Footprint], shapes: &[(u32, u32)], required: &[Placement]| {
+        let mut best_size = [1, 1, 0];
+        let mut best = vec![None; requests.len()];
+        let mut best_area = 0;
+        for &(width, height) in shapes {
+            let layer_area = u64::from(width) * u64::from(height);
+            let limit = (texels / layer_area).min(u64::from(layers)) as u32;
+            // Charge GL padding before admission, including cube avoidance.
+            let mut capacity = limit;
+            while capacity != 0 && physical(width, height, capacity) > limit {
+                capacity -= 1;
+            }
+            if capacity == 0 || (layer_area > best_area && best.iter().all(Option::is_some)) {
+                continue;
+            }
+            let mut packer = Packer {
+                width,
+                height,
+                capacity,
+                used: 0,
+                free: Vec::new(),
+            };
+            let placements: Vec<_> = requests.iter().map(|&size| packer.place(size)).collect();
+            if required
+                .iter()
+                .zip(&placements)
+                .any(|(base, next)| base.is_some() && next.is_none())
+            {
+                continue;
+            }
+            let ordering = placements
+                .iter()
+                .map(Option::is_some)
+                .cmp(best.iter().map(Option::is_some));
+            let cost = layer_area * u64::from(physical(width, height, packer.used));
+            if ordering.is_gt() || ordering.is_eq() && cost < best_area {
+                best = placements;
+                best_size = [width, height, packer.used];
+                best_area = cost;
+            }
+        }
+        (best_size, best)
+    };
+    let base = choose(baseline, &candidates, &[]);
+    if primary == requests.len() {
+        return base;
+    }
+    candidates.extend(shapes(requests, dimension, layers, texels));
+    candidates.sort_unstable();
+    candidates.dedup();
+    choose(requests, &candidates, &base.1)
+}
+fn shapes(requests: &[Footprint], dimension: u32, layers: u32, texels: u64) -> Vec<(u32, u32)> {
     let fits_alone = |size: &&Footprint| {
         size.extent.width.max(size.extent.height) <= dimension
             && size.layers <= layers
             && (1..=texels).contains(&size.texels())
     };
     let Some(&first) = requests.iter().find(fits_alone) else {
-        return (best_size, vec![None; requests.len()]);
+        return vec![];
     };
     let (max_width, max_height, area) =
         requests
@@ -86,36 +160,38 @@ pub fn pack(
     };
     let widths = candidates(max_width, |extent| extent.width);
     let heights = candidates(max_height, |extent| extent.height);
-    let mut best = vec![None; requests.len()];
-    let mut best_area = 0;
-    for width in widths {
-        for &height in &heights {
-            let layer_area = u64::from(width) * u64::from(height);
-            let capacity = (texels / layer_area).min(u64::from(layers)) as u32;
-            if capacity == 0 || (layer_area > best_area && best.iter().all(Option::is_some)) {
-                continue;
+    widths
+        .into_iter()
+        .flat_map(|w| heights.iter().map(move |&h| (w, h)))
+        .collect()
+}
+
+#[test]
+fn decal_cannot_displace_probe_pages_by_changing_candidate_shapes() {
+    let requests = [3584, 2560, 2560, 4096].map(|side| Footprint {
+        extent: ImageExtent::new(side, side),
+        layers: 1,
+    });
+    for gl in [false, true] {
+        let physical = |w, h, n: u32| {
+            if gl && n > 0 {
+                n.max(2) + u32::from(w == h && n.is_multiple_of(6))
+            } else {
+                n
             }
-            let mut packer = Packer {
-                width,
-                height,
-                capacity,
-                used: 0,
-                free: Vec::new(),
-            };
-            let placements: Vec<_> = requests.iter().map(|&size| packer.place(size)).collect();
-            let ordering = placements
-                .iter()
-                .map(Option::is_some)
-                .cmp(best.iter().map(Option::is_some));
-            let cost = layer_area * u64::from(packer.used);
-            if ordering.is_gt() || ordering.is_eq() && cost < best_area {
-                best = placements;
-                best_size = [width, height, packer.used];
-                best_area = cost;
-            }
+        };
+        let pack = |r: &[Footprint]| pack_prioritized(r, 3, 8192, 256, 32 << 20, physical);
+        let base = pack(&requests[..3]);
+        let full = pack(&requests);
+        if !gl {
+            assert!(base.1.iter().all(Option::is_some));
         }
+        assert_eq!(
+            base.1.iter().map(Option::is_some).collect::<Vec<_>>(),
+            full.1[..3].iter().map(Option::is_some).collect::<Vec<_>>()
+        );
+        assert!(full.1[3].is_none());
     }
-    (best_size, best)
 }
 
 struct Rect {

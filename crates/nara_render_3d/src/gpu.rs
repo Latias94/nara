@@ -359,8 +359,12 @@ impl Gpu3dPass {
             if demand.is_none_or(|view| view.mrt.velocity) {
                 gpu.motion.prewarm_surface(context.device(), pipeline_cache);
             }
-            gpu.gtao
+            let gtao = gpu
+                .gtao
                 .get_or_insert_with(|| GtaoPipelines::new(context.device(), pipeline_cache));
+            for i in 0..3 {
+                gtao.prewarm(context.device(), i);
+            }
         }
         Ok(indirect)
     }
@@ -388,7 +392,7 @@ impl Gpu3dPass {
 
     /// Derives a driver-cache fingerprint from the stock shaders and a cooked shader inventory.
     #[must_use]
-    pub fn pso_shader_fingerprint(manifest: &PsoManifest) -> blake3::Hash {
+    pub fn pso_shader_fingerprint(&self, manifest: &PsoManifest) -> blake3::Hash {
         use nara_pbr_shader::builtin::{
             MTOON, MTOON_NO_CLOUD, MTOON_OUTLINE, MTOON_OUTLINE_NO_CLOUD, PBR, PBR_FALLBACK_FULL,
             PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_LEAN, PBR_LEAN_NO_CLOUD,
@@ -432,6 +436,16 @@ impl Gpu3dPass {
             .filter_map(|entry| entry.shader_digest)
         {
             fingerprint.update(&digest);
+        }
+        if let Some(owner) = &self.effects {
+            fingerprint.update(&owner.pso_shader_fingerprint());
+        }
+        for feature in self
+            .pre_visibility
+            .iter()
+            .chain(self.features.iter().flatten())
+        {
+            fingerprint.update(&feature.pso_shader_fingerprint());
         }
         fingerprint.finalize()
     }

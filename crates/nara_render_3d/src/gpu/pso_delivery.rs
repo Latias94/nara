@@ -72,7 +72,24 @@ impl From<PsoManifestEntry> for WarmMaterial {
     }
 }
 
-type WarmKey = (MaterialPipelineKey, PassPipeline);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Auxiliary {
+    Driven(usize),
+    Gtao(usize),
+    Motion,
+    Scalar,
+}
+
+enum PrewarmKey3d {
+    Auxiliary(Auxiliary),
+    Mesh(MaterialPipelineKey, PassPipeline),
+    Effect(crate::EffectPsoRecipeKey3d),
+}
+impl From<(MaterialPipelineKey, PassPipeline)> for PrewarmKey3d {
+    fn from((key, pass): (MaterialPipelineKey, PassPipeline)) -> Self {
+        Self::Mesh(key, pass)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Priority {
@@ -85,8 +102,12 @@ enum Priority {
 struct Lane {
     target: RefCell<Planned>,
     capacity: WarmCapacity,
-    queue: PsoPrewarmQueue<WarmKey>,
-    validating: HashSet<PipelineKey>,
+    queue: PsoPrewarmQueue<PrewarmKey3d>,
+    recipes: RefCell<Vec<crate::EffectPsoRecipeKey3d>>,
+    scratch: RefCell<Vec<crate::EffectPsoRecipeKey3d>>,
+    auxiliary: RefCell<BTreeSet<Auxiliary>>,
+    scheduled_auxiliary: BTreeSet<Auxiliary>,
+    scheduled: HashSet<crate::EffectPsoRecipeKey3d>,
     report: PsoPrewarmReport,
 }
 
@@ -96,7 +117,9 @@ impl Lane {
         self.capacity.recover(&mut recovered);
         let count = recovered.len();
         if count != 0 {
-            self.queue.begin().append(&mut recovered);
+            self.queue
+                .begin()
+                .extend(recovered.into_iter().map(PrewarmKey3d::from));
         }
         count
     }
@@ -104,7 +127,8 @@ impl Lane {
     fn reset_epoch(&mut self) {
         self.capacity = Default::default();
         self.queue = Default::default();
-        self.validating.clear();
+        self.scheduled.clear();
+        self.scheduled_auxiliary.clear();
         self.report = Default::default();
         let target = self.target.get_mut();
         target.pending.clone_from(&target.seen);
@@ -114,6 +138,7 @@ impl Lane {
 #[derive(Default)]
 pub(super) struct StartupPrewarm {
     policy: super::PbrSpecializationPolicy,
+    pub(super) manifest: PsoManifest,
     inventory: HashMap<WarmMaterial, Vec<PsoManifestEntry>>,
     source: Option<RuntimeAssetSource>,
     unresolved: HashSet<(AssetProductRef, [u8; 32])>,
@@ -143,7 +168,12 @@ impl StartupPrewarm {
             .filter_map(|row| row.shader);
         let pending = [&self.critical, &self.background]
             .into_iter()
-            .flat_map(|lane| lane.queue.pending().filter_map(|(key, _)| key.digest()));
+            .flat_map(|lane| {
+                lane.queue.pending().filter_map(|item| match item {
+                    PrewarmKey3d::Mesh(key, _) => key.digest(),
+                    PrewarmKey3d::Effect(_) | PrewarmKey3d::Auxiliary(_) => None,
+                })
+            });
         inventory.chain(pending).map(|digest| {
             let layout = self
                 .shaders
@@ -294,6 +324,7 @@ impl Gpu3dPass {
         self.clear_prewarming();
         let mut warm = StartupPrewarm {
             policy: self.specialization_policy,
+            manifest: manifest.clone(),
             source,
             ..Default::default()
         };
@@ -353,7 +384,9 @@ impl Gpu3dPass {
             .critical;
         for key in &keys {
             if lane.capacity.insert(key.clone()) {
-                lane.queue.begin().push_back((key.1.clone(), key.0));
+                lane.queue
+                    .begin()
+                    .push_back(PrewarmKey3d::Mesh(key.1.clone(), key.0));
             }
         }
         // WebGPU scopes resolve asynchronously. Resume on the next host slice, before
@@ -402,6 +435,73 @@ impl Gpu3dPass {
         }
     }
 
+    // These pipelines have fixed attachment formats and are shared across cameras.
+    pub(super) fn plan_auxiliary(
+        &self,
+        batches: &super::batch::ViewBatches,
+        gtao: bool,
+        history: bool,
+        velocity: bool,
+    ) {
+        let Some(warm) = &self.startup_prewarm else {
+            return;
+        };
+        let mut keys = warm.critical.auxiliary.borrow_mut();
+        if batches.indirect_arguments != 0 {
+            keys.extend((0..7).map(Auxiliary::Driven));
+        }
+        if gtao {
+            keys.extend([Auxiliary::Gtao(0), Auxiliary::Gtao(1)]);
+        }
+        if history {
+            keys.insert(Auxiliary::Gtao(2));
+        }
+        if velocity {
+            keys.insert(Auxiliary::Motion);
+        }
+        if batches.has_pbr {
+            keys.insert(Auxiliary::Scalar);
+        }
+    }
+
+    pub(super) fn plan_effects(
+        &self,
+        format: wgpu::TextureFormat,
+        samples: MsaaSamples,
+        background: bool,
+    ) {
+        let Some(warm) = &self.startup_prewarm else {
+            return;
+        };
+        let view = crate::EffectPsoView3d {
+            color_format: format,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+            sample_count: samples.count(),
+        };
+        let lane = if background {
+            &warm.background
+        } else {
+            &warm.critical
+        };
+        let mut recipes = lane.scratch.borrow_mut();
+        if let Some(owner) = &self.effects {
+            owner.collect_pso_recipes(&view, &mut recipes);
+        }
+        for feature in self
+            .pre_visibility
+            .iter()
+            .chain(self.features.iter().flatten())
+        {
+            feature.collect_pso_recipes(&view, &mut recipes);
+        }
+        let mut requested = lane.recipes.borrow_mut();
+        for recipe in recipes.drain(..) {
+            if !requested.contains(&recipe) {
+                requested.push(recipe);
+            }
+        }
+    }
+
     /// Declare an unconsumed future view. Only explicit background slices dispatch this work.
     pub fn queue_background_pso_view(
         &self,
@@ -409,6 +509,7 @@ impl Gpu3dPass {
         samples: MsaaSamples,
         demand: PsoPrewarmDemand,
     ) {
+        self.plan_effects(format, samples, true);
         if let Some(warm) = &self.startup_prewarm {
             for &material in warm.inventory.keys() {
                 warm.plan_for(&warm.background, format, samples, demand, material);
@@ -422,9 +523,6 @@ impl Gpu3dPass {
         gpu: &GpuContext,
         budget: usize,
     ) -> Result<Option<PsoPrewarmReport>, WgpuRenderError> {
-        if budget == 0 {
-            return Ok(None);
-        }
         self.advance_prewarm(gpu, Priority::BackgroundLazy, Some(budget))
     }
 
@@ -450,6 +548,7 @@ impl Gpu3dPass {
         }
 
         self.device_data(gpu)?;
+        self.driven.prepare_device(gpu);
         let prewarm = self
             .startup_prewarm
             .as_mut()
@@ -507,9 +606,23 @@ impl Gpu3dPass {
                 if device.pipelines.is_resident(key, self.frame) {
                     return true;
                 }
-                lane.queue.requeue_resident((key.1.clone(), key.0), hit);
+                lane.queue
+                    .requeue_resident(PrewarmKey3d::Mesh(key.1.clone(), key.0), hit);
                 false
             });
+        }
+        for &key in lane.auxiliary.get_mut().iter() {
+            if lane.scheduled_auxiliary.insert(key)
+                && (key != Auxiliary::Scalar
+                    || gpu.capabilities().supports_compute_storage_textures())
+            {
+                lane.queue.begin().push_back(PrewarmKey3d::Auxiliary(key));
+            }
+        }
+        for &recipe in lane.recipes.get_mut().iter() {
+            if lane.scheduled.insert(recipe) {
+                lane.queue.begin().push_back(PrewarmKey3d::Effect(recipe));
+            }
         }
         if lane.target.get_mut().pending.is_empty() && lane.queue.is_idle() && lane.recover() == 0 {
             return Ok(None);
@@ -527,12 +640,13 @@ impl Gpu3dPass {
                 &mut prewarm.critical
             };
             let target = lane.target.get_mut();
-            if !target.pending.is_empty() {
+            let target_was_idle = target.pending.is_empty();
+            if !target_was_idle {
                 #[cfg(test)]
                 {
                     prewarm.runs += 1;
                 }
-                let queue = lane.queue.begin();
+                let mut queue = std::collections::VecDeque::new();
                 let mut plan = super::pipeline::WarmPlan::new(self.specialization_policy);
                 for (&view, rows) in &target.pending {
                     let (format, samples, demand) = view;
@@ -545,8 +659,7 @@ impl Gpu3dPass {
                     {
                         prewarm.rows_processed += entries.len();
                     }
-                    let indirect =
-                        self.prepare_prewarm(gpu, &entries, &prewarm_target, Some(demand))?;
+                    let indirect = self.driven.supports_indirect();
                     plan.collect(
                         &entries,
                         &prewarm_target,
@@ -555,7 +668,7 @@ impl Gpu3dPass {
                                 if prewarm.failed.contains(&(reference, digest)) {
                                     Outcome::Failed
                                 } else if prewarm.unresolved.contains(&(reference, digest)) {
-                                    Outcome::Pending
+                                    Outcome::WaitingAssets
                                 } else {
                                     Outcome::Unsupported
                                 }
@@ -565,21 +678,98 @@ impl Gpu3dPass {
                         Some(demand),
                     );
                 }
-                self.device_data(gpu)?
-                    .pipelines
-                    .enqueue_prewarm(plan, &mut lane.capacity, queue);
+                self.device_data(gpu)?.pipelines.enqueue_prewarm(
+                    plan,
+                    &mut lane.capacity,
+                    &mut queue,
+                );
+                lane.queue
+                    .begin()
+                    .extend(queue.into_iter().map(PrewarmKey3d::from));
                 target.pending.clear();
             }
-            let pipelines = &mut self.device_data(gpu)?.pipelines;
+            let device = self.gpu.as_mut().expect("prewarm initialized");
+            let pipelines = &mut device.pipelines;
             lane.recover();
             pipelines.ensure_prewarm_capacity(&lane.capacity);
-            let mut validating = HashSet::new();
-            let mut report = lane.queue.step(budget, |(key, pass)| {
+            let mut report = lane.queue.step_phased(budget, |item, allow_dispatch| {
+                let (key, pass) = match item {
+                    PrewarmKey3d::Mesh(key, pass) => (key, pass),
+                    PrewarmKey3d::Auxiliary(key) => {
+                        // Internal synchronous pipelines never enter the validation list.
+                        if !allow_dispatch {
+                            return Outcome::Failed;
+                        }
+                        let cache = device.pipeline_cache.as_ref().or(gpu.pipeline_cache());
+                        let start = nara_app::profiling::TraceInstant::now();
+                        let d = gpu.device();
+                        let (name, cache_hit) = match *key {
+                            Auxiliary::Driven(i) => {
+                                ("gpu_driven", self.driven.prewarm_variant(d, cache, i))
+                            }
+                            Auxiliary::Gtao(i) => (
+                                "gtao",
+                                device
+                                    .gtao
+                                    .get_or_insert_with(|| super::GtaoPipelines::new(d, cache))
+                                    .prewarm(d, i),
+                            ),
+                            Auxiliary::Motion => {
+                                ("motion_surface", device.motion.prewarm_surface(d, cache))
+                            }
+                            Auxiliary::Scalar => (
+                                "scalar_packer",
+                                device.images.prewarm_scalar_packer(d, cache),
+                            ),
+                        };
+                        let outcome = Outcome::Resident { cache_hit };
+                        pipelines.effect_outcome(name, true, outcome, start.elapsed().as_nanos());
+                        return outcome;
+                    }
+                    PrewarmKey3d::Effect(recipe) => {
+                        let ctx = crate::EffectPsoContext3d {
+                            device: gpu.device(),
+                            scene_lighting_layout: Some(
+                                pipelines.view_layout(super::pipeline::PbrViewLayoutKey::LIT),
+                            ),
+                            pipeline_cache: device.pipeline_cache.as_ref().or(gpu.pipeline_cache()),
+                            allow_dispatch,
+                        };
+                        let start = nara_app::profiling::TraceInstant::now();
+                        let mut outcome =
+                            self.effects.as_mut().map_or(Outcome::Unsupported, |owner| {
+                                owner.prewarm_pso(&ctx, recipe)
+                            });
+                        for feature in self
+                            .pre_visibility
+                            .iter_mut()
+                            .chain(self.features.iter_mut().flatten())
+                        {
+                            if outcome != Outcome::Unsupported {
+                                break;
+                            }
+                            outcome = feature.prewarm_pso(&ctx, recipe);
+                        }
+                        pipelines.effect_outcome(
+                            recipe.owner.0,
+                            allow_dispatch,
+                            outcome,
+                            start.elapsed().as_nanos(),
+                        );
+                        return outcome;
+                    }
+                };
                 let physical = PipelineKey(*pass, key.clone());
-                // A newly published validation belongs to the original cold dispatch.
-                if lane.validating.contains(&physical) && pipelines.is_resident(&physical, frame) {
-                    lane.capacity.resident.insert(physical, false);
-                    return Outcome::Resident { cache_hit: false };
+                if !allow_dispatch {
+                    if pipelines.is_resident(&physical, frame) {
+                        lane.capacity.resident.insert(physical, false);
+                        return Outcome::Resident { cache_hit: false };
+                    }
+                    if !pipelines.prewarm_pending(&physical, frame) {
+                        lane.capacity.reject(physical);
+                        return Outcome::Failed;
+                    }
+                    return Outcome::Pending;
                 }
                 let shader = key
                     .digest()
@@ -594,23 +784,26 @@ impl Gpu3dPass {
                 );
                 match result {
                     Outcome::Failed | Outcome::Unsupported => lane.capacity.reject(physical),
-                    Outcome::Pending => {
-                        validating.insert(physical);
-                    }
+                    Outcome::Pending | Outcome::WaitingAssets => {}
                     Outcome::Resident { cache_hit } => {
                         lane.capacity.resident.insert(physical, cache_hit);
                     }
                 }
                 result
             });
-            lane.validating = validating;
             report.enqueue(lane.recover());
             lane.capacity.add_unavailable(&mut report);
             if background {
                 report.blocking = 0;
             }
             lane.report = report;
-            Ok((priority != Priority::DrawRequired && report.planned > 0).then_some(report))
+            Ok((priority != Priority::DrawRequired
+                && report.planned > 0
+                && (report.waiting_assets == 0
+                    || report.queued + report.validating > 0
+                    || report.settled > 0
+                    || !target_was_idle))
+                .then_some(report))
         })();
         self.startup_prewarm = Some(prewarm);
         result
@@ -623,18 +816,25 @@ pub fn configure_pso_prewarm(
     manifest: Option<PsoManifest>,
     source: &RuntimeAssetSource,
 ) -> Result<(), WgpuRenderError> {
-    if let Some(manifest) = manifest {
-        world
-            .get_non_send_mut::<RenderPassRegistry>()
-            .and_then(|passes| {
-                passes
-                    .into_inner()
-                    .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
-            })
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D startup prewarm requires the registered 3D pass",
-            ))?
-            .set_pso_manifest(manifest, source);
+    let pass = world
+        .get_non_send_mut::<RenderPassRegistry>()
+        .and_then(|passes| {
+            passes
+                .into_inner()
+                .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        });
+    if let Some(pass) = pass {
+        if manifest.is_some()
+            || pass.effects.is_some()
+            || !pass.pre_visibility.is_empty()
+            || pass.features.iter().any(|stage| !stage.is_empty())
+        {
+            pass.set_pso_manifest(manifest.unwrap_or_default(), source);
+        }
+    } else if manifest.is_some() {
+        return Err(WgpuRenderError::InvalidTarget(
+            "3D startup prewarm requires the registered 3D pass",
+        ));
     }
     Ok(())
 }

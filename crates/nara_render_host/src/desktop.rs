@@ -1176,6 +1176,14 @@ impl DesktopPresentationDriver {
                     .unwrap_or_else(|| desktop_pipeline_cache_config(world)),
             );
         }
+        if let Some(passes) = self
+            .recovery_passes
+            .as_ref()
+            .or_else(|| world.get_non_send::<RenderPassRegistry>())
+            && let Some(config) = &mut requirements.pipeline_cache
+        {
+            crate::include_pass_shaders(config, passes);
+        }
         requirements
     }
 

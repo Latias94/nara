@@ -1817,3 +1817,94 @@ fn model_scene_and_baked_draws_share_mask4_visibility_and_shadow_flag_semantics(
         .collect();
     assert_eq!(updated_summary, vec![(true, false, mask1, false, true)]);
 }
+
+#[test]
+fn descriptor_shader_resolves_live_product_and_ecs_takes_precedence() {
+    use crate::Shader3dAsset;
+    use nara_asset::{
+        AssetProductRef,
+        model::{CustomShaderBinding3d, CustomShaderParamValue3d, CustomShaderTexture3d},
+    };
+    let mut world = World::new();
+    let mut server = AssetServer::default();
+    let product = AssetProductRef::primary("77777777-0000-4000-a000-000000000001".parse().unwrap());
+    let image = AssetProductRef::primary("77777777-0000-4000-a000-000000000002".parse().unwrap());
+    let handle = server.reserve_product::<Shader3dAsset>(product).unwrap();
+    world.insert_resource(server);
+    world.init_resource::<Assets<Shader3dAsset>>();
+    let binding = CustomShaderBinding3d {
+        shader: product,
+        interface_digest: None,
+        parameters: [("tint".to_owned(), CustomShaderParamValue3d::Vec4([0.75; 4]))].into(),
+        textures: vec![CustomShaderTexture3d {
+            slot: 0,
+            texture: image.into(),
+            sampler: Default::default(),
+        }],
+    };
+    let asset = Material3dAsset::new(Material3dDescriptor {
+        custom_shader: Some(Box::new(binding)),
+        ..Default::default()
+    })
+    .unwrap();
+    let entity = world
+        .spawn((
+            Mesh3d::from_mesh(triangle(Default::default())),
+            StandardMaterial::from_asset(Arc::new(asset)),
+        ))
+        .id();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    assert!(
+        table
+            .materials
+            .get(table.draws[0].material)
+            .custom
+            .is_none()
+    );
+    let cooked =
+        Shader3dAsset::from_cooked(include_bytes!("../../../../fixtures/tint.nm3s")).unwrap();
+    world
+        .resource_mut::<Assets<Shader3dAsset>>()
+        .insert(handle, cooked.clone());
+    refresh(&mut table, &world);
+    let shader = table
+        .materials
+        .get(table.draws[0].material)
+        .custom
+        .as_ref()
+        .unwrap();
+    assert_eq!(shader.shader_asset(), Some(handle));
+    assert_eq!(
+        shader.uniform_data().unwrap().as_ref(),
+        bytemuck::bytes_of(&[0.75f32; 4])
+    );
+    assert!(shader.resource(4).is_some() && shader.resource(5).is_some());
+    world
+        .entity_mut(entity)
+        .insert(ShaderMaterial3d::from_cooked(&cooked));
+    refresh(&mut table, &world);
+    assert!(
+        table
+            .materials
+            .get(table.draws[0].material)
+            .custom
+            .as_ref()
+            .unwrap()
+            .shader_asset()
+            .is_none()
+    );
+    world.entity_mut(entity).remove::<ShaderMaterial3d>();
+    refresh(&mut table, &world);
+    assert_eq!(
+        table
+            .materials
+            .get(table.draws[0].material)
+            .custom
+            .as_ref()
+            .unwrap()
+            .shader_asset(),
+        Some(handle)
+    );
+}

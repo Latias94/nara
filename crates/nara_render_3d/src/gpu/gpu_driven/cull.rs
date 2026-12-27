@@ -455,10 +455,9 @@ impl CullBuffers {
 
 pub(super) struct CullPipeline {
     layout: wgpu::BindGroupLayout,
-    main: wgpu::ComputePipeline,
-    recover: wgpu::ComputePipeline,
-    compact: wgpu::ComputePipeline,
-    compact_recovered: wgpu::ComputePipeline,
+    shader: wgpu::ShaderModule,
+    cache: Option<wgpu::PipelineCache>,
+    variants: [std::sync::OnceLock<wgpu::ComputePipeline>; 4],
 }
 
 impl CullPipeline {
@@ -485,18 +484,32 @@ impl CullPipeline {
             label: Some("nara_3d_culling"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PBR_CULL())),
         });
-        let main = compute_pipeline(device, &shader, &layout, "cull_main", cache);
-        let recover = compute_pipeline(device, &shader, &layout, "cull_recover", cache);
-        let compact = compute_pipeline(device, &shader, &layout, "compact_main", cache);
-        let compact_recovered =
-            compute_pipeline(device, &shader, &layout, "compact_recovered", cache);
         Self {
             layout,
-            main,
-            recover,
-            compact,
-            compact_recovered,
+            shader,
+            cache: cache.cloned(),
+            variants: Default::default(),
         }
+    }
+    pub(super) fn pipeline(&self, device: &wgpu::Device, index: usize) -> &wgpu::ComputePipeline {
+        let entry = [
+            "cull_main",
+            "cull_recover",
+            "compact_main",
+            "compact_recovered",
+        ][index];
+        self.variants[index].get_or_init(|| {
+            compute_pipeline(
+                device,
+                &self.shader,
+                &self.layout,
+                entry,
+                self.cache.as_ref(),
+            )
+        })
+    }
+    pub(super) fn resident(&self, index: usize) -> bool {
+        self.variants[index].get().is_some()
     }
 
     pub(super) fn dispatch(
@@ -507,11 +520,8 @@ impl CullPipeline {
         recover: bool,
     ) -> Result<(), WgpuRenderError> {
         let (_, group) = buffers.bind_group.as_ref().ok_or(missing_cull_data())?;
-        let (classify, compact) = if recover {
-            (&self.recover, &self.compact_recovered)
-        } else {
-            (&self.main, &self.compact)
-        };
+        let classify = self.pipeline(context.device, usize::from(recover));
+        let compact = self.pipeline(context.device, 2 + usize::from(recover));
         let max_groups = context.device.limits().max_compute_workgroups_per_dimension;
         let mut dispatch = |pipeline, workgroups: u32| {
             let x = workgroups.min(max_groups);

@@ -1,3 +1,4 @@
+@if(PBR_LIT) import package::pbr::decals::apply_clustered_decals;
 @if(PBR_LIT) import package::pbr::view_lighting::shadow_rotation;
 @if(PBR_LIT) import package::pbr::view_lighting::cloud_shadow_visibility;
 @if(PBR_LIT) import package::pbr::bindings::DIRECTIONAL;
@@ -65,6 +66,14 @@ fn material_varyings(input: Varyings, surface_index: u32, g: MaterialGradients, 
             select(-view.forward.xyz, -input.relative, view.eye.w != 0.0));
     }
     return input;
+}
+
+fn lit_material_surface(input: Varyings, raw_uv: vec4f, surface_index: u32, g: MaterialGradients, front: bool) -> SurfaceOverrideOutput {
+    let surface = material_surface(input, raw_uv, surface_index, g, front);
+    @if(PBR_LIT) if (surfaces[surface_index].flags.w & MATERIAL_UNLIT) == 0u {
+        return apply_clustered_decals(input, g, surface);
+    }
+    return surface;
 }
 
 fn mesh_fog(shaded: vec3f, relative: vec3f) -> vec3f {
@@ -482,7 +491,7 @@ fn opaque_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let draw = draws[input.draw_index];
     let surface_index = draw.surface_index;
     let mapped = material_varyings(input, surface_index, g, front);
-    let surface = material_surface(mapped, input.uv, surface_index, g, front);
+    let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     return vec4(shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);
 }
 
@@ -490,7 +499,7 @@ fn masked_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let draw = draws[input.draw_index];
     let surface_index = draw.surface_index;
     let mapped = material_varyings(input, surface_index, g, front);
-    let surface = material_surface(mapped, input.uv, surface_index, g, front);
+    let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     clip_alpha(surface);
     let shaded = shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u);
     return vec4(shaded, 1.0);

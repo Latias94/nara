@@ -1,3 +1,4 @@
+import package::pbr::cluster_grid::cluster_table_start;
 import package::core::math::{PI, unit};
 import package::pbr::bindings::Light;
 import package::pbr::brdf::{direct_brdf, fresnel};
@@ -566,10 +567,10 @@ fn water_reflection(ray: vec3f, roughness: f32, pixel: vec2f, relative: vec3f) -
     } else if pbr_view.counts.y == 2u {
         fallback *= pbr_view.environment.x;
     }
-    if probes.header.reflection_count == 0u {
+    if probes.header.reflection_count == 0u || pbr_view.reflection_view.y == 0u {
         return fallback;
     }
-    let start = pbr_view.reflection_view.y;
+    let start = cluster_table_start(pbr_view.reflection_view.y);
     let cell = start + scene_cluster_cell(pixel, relative);
     let first = start + cluster_words[cell];
     let end = start + cluster_words[cell + 1u];

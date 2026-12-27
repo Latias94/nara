@@ -467,6 +467,20 @@ impl OffscreenRunner {
         Self::request_gpu_with_requirements(backends, requirements)
     }
 
+    /// Includes all view owners registered before offscreen device creation.
+    pub fn request_gpu_for_passes(
+        backends: Option<wgpu::Backends>,
+        requirements: Option<GpuDeviceRequirements>,
+        passes: &RenderPassRegistry,
+    ) -> Result<GpuContext, WgpuRenderError> {
+        let mut requirements = requirements.unwrap_or_default();
+        let config = requirements
+            .pipeline_cache
+            .get_or_insert_with(|| crate::default_pipeline_cache_config(None, "offscreen"));
+        crate::include_pass_shaders(config, passes);
+        Self::request_gpu_with_requirements(backends, requirements)
+    }
+
     /// Requests an adapter without a surface using an explicit [`PipelineCacheConfig`].
     pub fn request_gpu_with_pipeline_cache(
         backends: Option<wgpu::Backends>,

@@ -284,6 +284,10 @@ impl Gpu3dPass {
             self.draws
                 .prepare(&self.scene, frame, culling, min_screen_pixels);
         }
+        self.draws.effect_lighting = self
+            .effects
+            .as_ref()
+            .is_some_and(|e| e.needs_scene_lighting());
         let changed = self.draws.plan_shadows_with_static_cache(
             &self.scene,
             frame.views(),
@@ -414,11 +418,29 @@ impl Gpu3dPass {
             };
             effects.extract(world, target, layers, &eligible, &mut receivers);
             effects.select_target(target);
+            // Owners may discover lit emitters during extraction. Refresh only the
+            // shadow demand on the already captured target when that happens.
+            if effects.needs_scene_lighting() != self.draws.effect_lighting {
+                self.capture_draws(world, frame, has_consumer);
+                self.scene.capture_probes(world, &self.draws);
+            }
         }
     }
 }
 
 impl RenderViewPass for Gpu3dPass {
+    fn pipeline_cache_fingerprint(&self) -> Option<[u8; 32]> {
+        let empty = Default::default();
+        Some(
+            self.pso_shader_fingerprint(
+                self.startup_prewarm
+                    .as_ref()
+                    .map_or(&empty, |warm| &warm.manifest),
+            )
+            .into(),
+        )
+    }
+
     fn collect_telemetry(&self, telemetry: &mut GpuTelemetry, errors: &mut RenderShaderErrors) {
         telemetry
             .gpu_driven_stats
@@ -569,6 +591,9 @@ impl RenderViewPass for Gpu3dPass {
             }
             if let Some(gtao) = &mut gpu.gtao {
                 gtao.begin_frame();
+            }
+            if let Some(msaa) = &mut gpu.msaa {
+                msaa.begin_frame();
             }
             gpu.normal.begin_frame();
             gpu.prune_surface_resolve_groups(self.frame);

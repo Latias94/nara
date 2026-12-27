@@ -234,13 +234,30 @@ impl Pipelines {
         options: &mut HashMap<Entity, Material3dOptions>,
     ) {
         self.promotions.retain(|entity, state| {
-            world
-                .get::<ShaderMaterial3d>(*entity)
-                .is_some_and(|authored| {
-                    state.promotion.active.as_ref().is_none_or(|active| {
-                        active.material.matches_resident_shader(authored, world)
-                    })
+            if let Some(authored) = world.get::<ShaderMaterial3d>(*entity) {
+                return state
+                    .promotion
+                    .active
+                    .as_ref()
+                    .is_none_or(|active| active.material.matches_resident_shader(authored, world));
+            }
+            let slot = world
+                .get::<crate::MultiMesh3d>(*entity)
+                .and_then(|batch| batch.material.as_ref())
+                .or_else(|| world.get::<crate::StandardMaterial>(*entity).map(|m| &m.0));
+            let product = slot.and_then(|s| {
+                nara_render_data_3d::render_assets3d::material_custom_shader(world, s)
+            });
+            product.is_some_and(|id| {
+                let slot = nara_asset::AssetSlot::<crate::Shader3dAsset>::product(id);
+                let handle = nara_asset::AssetResolver::resolve(world, Some(&slot)).handle;
+                state.promotion.active.as_ref().is_none_or(|active| {
+                    active.material.shader_asset() == handle
+                        && active
+                            .material
+                            .matches_resident_shader(&active.material, world)
                 })
+            })
         });
         options.extend(self.promotions.iter().filter_map(|(&entity, state)| {
             Some((entity, state.promotion.active.as_ref()?.material.options()))

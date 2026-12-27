@@ -553,7 +553,7 @@ impl Gpu3dPass {
             } else {
                 None
             };
-            return raster::record_feature_stage(
+            raster::record_feature_stage(
                 context,
                 pass,
                 raster::FeatureStageRecord {
@@ -571,7 +571,26 @@ impl Gpu3dPass {
                 feature_base,
                 features,
                 &mut shared_plan.metadata,
-            );
+            )?;
+            // Prepare only after the producing pass is closed. Later consumers may have
+            // no mesh batches of their own to trigger a material layout change.
+            if step == schedule::OPAQUE_COMPOSITE
+                && pass.has_write(crate::AtmosphereLut::TEXTURE)
+                && let Some(bindings) = gpu.color_bindings.as_mut()
+            {
+                bindings.set_fog(pass.write(crate::AtmosphereLut::TEXTURE)?);
+                if batches.shadows.feature_lighting {
+                    bindings.ensure_lit(
+                        context,
+                        &gpu.pipelines,
+                        self.uploaded
+                            .as_ref()
+                            .ok_or(WgpuRenderError::InvalidTarget("missing atmosphere view"))?,
+                        view.id,
+                    )?;
+                }
+            }
+            return Ok(());
         }
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
 
@@ -711,7 +730,7 @@ impl Gpu3dPass {
             schedule::DEPTH_RESOLVE | schedule::DEPTH_RESOLVE_LOAD => {
                 gpu.raster_msaa(context.device).resolve_depth(
                     context,
-                    pass.read(texture::DEPTH)?.target,
+                    pass.read(texture::DEPTH)?,
                     pass.write(texture::DEPTH)?.target,
                     step == schedule::DEPTH_RESOLVE_LOAD,
                 );
@@ -814,7 +833,14 @@ impl Gpu3dPass {
             self.uploaded = Some(FrameData::upload(
                 context,
                 &gpu.pipelines,
-                (&self.scene, &gpu.lightmaps, &gpu.ibl),
+                (
+                    &self.scene,
+                    &gpu.lightmaps,
+                    &gpu.ibl,
+                    self.effects
+                        .as_ref()
+                        .map_or(&[][..], |e| e.lit_decals_snapshot()),
+                ),
                 &self.draws,
                 &mut self.light_clusters,
                 &mut self.upload_bytes,
@@ -972,11 +998,22 @@ impl Gpu3dPass {
                     && effects.has_transparency(&batches.visibility)
                 {
                     let depth = pass.read(texture::DEPTH)?;
+                    let key = super::pipeline::PbrViewLayoutKey::LIT;
+                    let group =
+                        if effects.needs_scene_lighting() {
+                            let bindings = gpu.color_bindings.as_mut().ok_or(
+                                WgpuRenderError::InvalidTarget("missing transparent lighting"),
+                            )?;
+                            bindings.ensure_lit(context, &gpu.pipelines, data, view.id)?;
+                            Some(bindings.groups.get(key)?)
+                        } else {
+                            None
+                        };
                     effects.prepare_transparency(
                         context,
                         EffectView3d {
-                            scene_lighting_layout: None,
-                            scene_lighting_group: None,
+                            scene_lighting_layout: group.map(|_| gpu.pipelines.view_layout(key)),
+                            scene_lighting_group: group,
                             view,
                             visibility: &batches.visibility,
                             jitter,

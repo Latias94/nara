@@ -9,6 +9,7 @@ use nara_render_data_3d::{CookieAtlasRegion, CookiePixels, LightmapAtlas3d, Ligh
 use nara_scene::SceneInstanceId;
 
 use super::instances::{DrawLightmap, InstanceTable};
+use nara_render_data_3d::{DecalPixels, DecalTextureRole3d, LitDecalItem3d};
 
 use nara_render_data_3d::lightmap_packing as packing;
 
@@ -27,8 +28,15 @@ const SHRINK_HYSTERESIS_FRAMES: u32 = 60;
 /// A baked page or cookie image competing for the shared light atlas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LightAtlasSource {
-    Lightmap { generation: u64, layer: u32 },
+    Lightmap {
+        generation: u64,
+        layer: u32,
+    },
     Cookie(ImageContentHash),
+    Decal {
+        hash: ImageContentHash,
+        linear_data: bool,
+    },
 }
 
 impl LightAtlasSource {
@@ -42,6 +50,7 @@ impl LightAtlasSource {
     fn order(self) -> (u64, u32, [u8; 32]) {
         match self {
             Self::Lightmap { generation, layer } => (generation, layer, [0; 32]),
+            Self::Decal { hash, linear_data } => (0, 1 + u32::from(linear_data), hash.as_bytes()),
             Self::Cookie(hash) => (0, 0, hash.as_bytes()),
         }
     }
@@ -69,6 +78,7 @@ pub enum LightAtlasFallback {
     OmitBakedContribution,
     /// The light retains its authored color and intensity without cookie modulation.
     UnmodulatedLight,
+    OmitDecalTexture,
 }
 
 /// A requested source and the fallback used by one affected mesh or light.
@@ -92,6 +102,7 @@ pub struct LightAtlasAdmission {
 #[derive(Default)]
 pub(super) struct LightmapViews {
     draws: HashMap<usize, bool>,
+    decals: HashMap<LightAtlasSource, (ImageAsset, DecalTextureRole3d, Vec<Entity>)>,
     cookies: HashMap<ImageContentHash, CookieRequest>,
 }
 
@@ -101,7 +112,39 @@ struct CookieRequest {
     entities: Vec<Entity>,
 }
 
+pub(super) fn decal_images(
+    item: &LitDecalItem3d,
+) -> [Option<(LightAtlasSource, &ImageAsset, DecalTextureRole3d)>; 3] {
+    use DecalTextureRole3d::*;
+    [
+        (item.albedo_texture.as_ref(), Albedo),
+        (item.normal_texture.as_ref(), Normal),
+        (item.orm_texture.as_ref(), Orm),
+    ]
+    .map(|(image, role)| {
+        image.map(|image| {
+            (
+                LightAtlasSource::Decal {
+                    hash: image.content_hash(),
+                    linear_data: role != Albedo,
+                },
+                image,
+                role,
+            )
+        })
+    })
+}
 impl LightmapViews {
+    pub(super) fn add_decal(&mut self, item: &LitDecalItem3d) {
+        for (source, image, role) in decal_images(item).into_iter().flatten() {
+            self.decals
+                .entry(source)
+                .or_insert_with(|| (image.clone(), role, Vec::new()))
+                .2
+                .push(item.entity);
+        }
+    }
+
     pub(super) fn add_draw(&mut self, index: usize, camera: bool) {
         *self.draws.entry(index).or_default() |= camera;
     }
@@ -128,6 +171,7 @@ impl LightmapViews {
     pub(super) fn clear(&mut self) {
         self.draws.clear();
         self.cookies.clear();
+        self.decals.clear();
     }
 }
 
@@ -210,8 +254,19 @@ impl LightmapCache {
                 },
             ));
         }
+        let primary = requests.len();
+        for (&source, (image, _, _)) in &views.decals {
+            let extent = image.extent();
+            requests.push((
+                (false, 3, None),
+                source,
+                extent,
+                packing::Footprint { extent, layers: 1 },
+            ));
+        }
         requests.sort_unstable_by_key(|&(priority, source, _, size)| {
             (
+                matches!(source, LightAtlasSource::Decal { .. }),
                 priority,
                 std::cmp::Reverse(size.extent.pixel_count() * u64::from(size.layers)),
                 source.order(),
@@ -223,6 +278,7 @@ impl LightmapCache {
                 .iter()
                 .map(|&(_, _, _, size)| size)
                 .collect::<Vec<_>>(),
+            primary,
             &limits,
             context.adapter.get_info().backend,
         );
@@ -239,6 +295,7 @@ impl LightmapCache {
             }
         }
         self.prepare_array(context, size);
+        let mut failed = Vec::new();
         if let Some(array) = &mut self.resident {
             for (&source, &region) in &self.regions {
                 if array.regions.get(&source) == Some(&region) {
@@ -260,6 +317,34 @@ impl LightmapCache {
                             );
                         }
                     }
+                    LightAtlasSource::Decal { .. } => {
+                        let (image, role, _) = &views.decals[&source];
+                        let Ok(pixels) = DecalPixels::new(image, *role) else {
+                            failed.push(source);
+                            continue;
+                        };
+                        let [x, y, width, height] = region.rect;
+                        context.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                origin: wgpu::Origin3d {
+                                    x,
+                                    y,
+                                    z: region.layer,
+                                },
+                                ..array.texture.as_image_copy()
+                            },
+                            bytemuck::cast_slice(&pixels.pixels),
+                            wgpu::TexelCopyBufferLayout {
+                                bytes_per_row: Some(width * 8),
+                                ..Default::default()
+                            },
+                            wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
                     LightAtlasSource::Cookie(hash) => {
                         let pixels = CookiePixels::new(&views.cookies[&hash].image)
                             .expect("validated light cookie");
@@ -272,6 +357,9 @@ impl LightmapCache {
                         );
                     }
                 }
+            }
+            for source in failed {
+                self.regions.remove(&source);
             }
             array.regions.clone_from(&self.regions);
         }
@@ -341,6 +429,15 @@ impl LightmapCache {
                 }));
             }
         }
+        for (&source, (_, _, entities)) in &views.decals {
+            if !self.regions.contains_key(&source) {
+                dropped.extend(entities.iter().map(|&entity| LightAtlasDrop {
+                    source,
+                    entity,
+                    fallback: LightAtlasFallback::OmitDecalTexture,
+                }));
+            }
+        }
         dropped.sort_unstable_by_key(|item| (item.fallback, item.source.order(), item.entity));
         dropped.dedup();
         if !dropped.is_empty() && dropped != self.report.dropped {
@@ -348,7 +445,7 @@ impl LightmapCache {
                 severity: DiagnosticSeverity::Warning,
                 code: Some("render3d.light_atlas.admission".into()),
                 message: format!(
-                    "Shared light atlas omitted {} mesh or light bindings. Missing IBL-replacing pages contribute zero diffuse irradiance, additive pages omit their baked term, and lights with missing cookies are unmodulated.",
+                    "Shared light atlas omitted {} mesh, light or decal bindings. Missing decal textures are omitted. Missing IBL-replacing pages contribute zero diffuse irradiance, additive pages omit their baked term, and lights with missing cookies are unmodulated.",
                     dropped.len()
                 ),
                 location: None,
@@ -403,6 +500,20 @@ impl LightmapCache {
         }
     }
 
+    pub(super) fn decal_region(&self, source: LightAtlasSource) -> Option<([f32; 4], u32)> {
+        let region = self.regions.get(&source)?;
+        let size = self.resident.as_ref()?.texture.size();
+        let [x, y, w, h] = region.rect.map(|v| v as f32);
+        Some((
+            [
+                x / size.width as f32,
+                y / size.height as f32,
+                w / size.width as f32,
+                h / size.height as f32,
+            ],
+            region.layer,
+        ))
+    }
     pub(super) fn cookie_region(&self, key: ImageContentHash) -> Option<CookieAtlasRegion> {
         self.regions.get(&LightAtlasSource::Cookie(key)).copied()
     }
@@ -477,27 +588,20 @@ fn array_bytes(size: wgpu::Extent3d) -> u64 {
 
 fn pack_array(
     requests: &[packing::Footprint],
+    primary: usize,
     limits: &wgpu::Limits,
     backend: wgpu::Backend,
 ) -> (wgpu::Extent3d, Vec<packing::Placement>) {
     let budget = MAX_LIGHTMAP_ARRAY_BYTES / BYTES_PER_TEXEL;
-    let pack = |layers, texels| {
-        let ([width, height, layers], placements) =
-            packing::pack(requests, limits.max_texture_dimension_2d, layers, texels);
-        (array_size(backend, width, height, layers), placements)
-    };
-    let (size, placements) = pack(limits.max_texture_array_layers, budget);
-    if size.depth_or_array_layers > limits.max_texture_array_layers
-        || array_bytes(size) > MAX_LIGHTMAP_ARRAY_BYTES
-    {
-        // Only GL padding can exceed the logical budget. Reserve space for at most one
-        // extra layer, even if repacking changes the shape to a single page.
-        return pack(
-            limits.max_texture_array_layers.saturating_sub(1),
-            budget / 2,
-        );
-    }
-    (size, placements)
+    let ([width, height, layers], placements) = packing::pack_prioritized(
+        requests,
+        primary,
+        limits.max_texture_dimension_2d,
+        limits.max_texture_array_layers,
+        budget,
+        |w, h, n| array_size(backend, w, h, n).depth_or_array_layers,
+    );
+    (array_size(backend, width, height, layers), placements)
 }
 
 fn array_size(backend: wgpu::Backend, width: u32, height: u32, layers: u32) -> wgpu::Extent3d {
@@ -575,12 +679,21 @@ fn lightmap_gl_arrays_preserve_idle_state_and_logical_placements() {
         extent: nara_asset::image::ImageExtent::new(4, 4),
         layers: 6,
     };
-    let (size, placements) = pack_array(&[footprint], &wgpu::Limits::default(), Gl);
+    let (size, placements) = pack_array(&[footprint], 1, &wgpu::Limits::default(), Gl);
     assert_eq!(size.depth_or_array_layers, 7);
     assert_eq!(placements, [Some((0, [0; 2]))]);
     let limits = wgpu::Limits {
         max_texture_array_layers: 6,
         ..Default::default()
     };
-    assert_eq!(pack_array(&[footprint], &limits, Gl).1, [None]);
+    // A rectangular layer avoids GL cube-map padding when there is room.
+    let (extent, placements) = pack_array(&[footprint], 1, &limits, Gl);
+    assert_ne!(extent.width, extent.height);
+    assert_eq!(extent.depth_or_array_layers, 6);
+    assert_eq!(placements, [Some((0, [0; 2]))]);
+    let square_only = wgpu::Limits {
+        max_texture_dimension_2d: 4,
+        ..limits
+    };
+    assert_eq!(pack_array(&[footprint], 1, &square_only, Gl).1, [None]);
 }

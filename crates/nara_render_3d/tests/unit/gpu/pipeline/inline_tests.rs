@@ -226,6 +226,25 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
                 entry.name,
             );
             assert_pbr_entry_budget(&module, entry, entry_info);
+            if source == PBR_FALLBACK_UNLIT()
+                || ["fs_shadow", "fs_depth", "fs_outline"]
+                    .iter()
+                    .any(|prefix| entry.name.starts_with(prefix))
+            {
+                for (handle, var) in module.global_variables.iter() {
+                    if var
+                        .binding
+                        .as_ref()
+                        .is_some_and(|b| b.group == 0 && matches!(b.binding, 13 | 15))
+                    {
+                        assert!(
+                            entry_info[handle].is_empty(),
+                            "{} reads decal bindings",
+                            entry.name
+                        );
+                    }
+                }
+            }
             if matches!(
                 entry.name.as_str(),
                 "vs_mesh"
@@ -274,6 +293,22 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
             .into_iter()
             .chain(stock)
         {
+            for (prefix, extension) in [
+                ("nara_surface_", crate::shader::builtin::normal_material()),
+                ("nara_motion_", crate::shader::builtin::motion_material()),
+                ("nara_motion_", crate::shader::builtin::mrt_both()),
+                (
+                    "nara_surface_",
+                    crate::shader::builtin::transparent_material(),
+                ),
+            ] {
+                let (_, linked) = replay::append_source(base, prefix, extension);
+                let module = parse_wgsl(&linked).unwrap();
+                let info = validate_wgsl(&module, &linked).unwrap();
+                for (index, entry) in module.entry_points.iter().enumerate() {
+                    assert_pbr_entry_budget(&module, entry, info.get_entry_point(index));
+                }
+            }
             let (prefix, source) = replay::append_source(
                 base,
                 "nara_surface_",

@@ -409,7 +409,7 @@ fn delayed_shared_digest_only_resolves_the_requested_concrete_pass() {
     plan.collect(
         &[entry],
         &target,
-        |_, _| Err(Outcome::Pending),
+        |_, _| Err(Outcome::WaitingAssets),
         false,
         Some(target.view()),
     );
@@ -466,7 +466,7 @@ fn resolved_keys(
                 if index + 1 == layers.len() {
                     Ok(&shader)
                 } else {
-                    Err(Outcome::Pending)
+                    Err(Outcome::WaitingAssets)
                 }
             },
             false,

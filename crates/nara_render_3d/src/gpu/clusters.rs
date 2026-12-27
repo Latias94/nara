@@ -48,6 +48,24 @@ impl ClusterLists {
             .pack_with(entries, limit, pack_slices)
             .map_err(|_| WgpuRenderError::Capacity("3D cluster lists"))
     }
+    pub(super) fn pack_decals(
+        &mut self,
+        entries: impl Iterator<Item = (u32, ClusterSpan)>,
+        records: &[u32],
+        limit: u64,
+    ) -> Result<&[u32], WgpuRenderError> {
+        self.0
+            .pack_view_full_with(
+                None::<std::iter::Empty<_>>,
+                None::<std::iter::Empty<_>>,
+                Some(entries),
+                records,
+                limit,
+                pack_slices,
+            )
+            .map(|(words, _)| words)
+            .map_err(|_| WgpuRenderError::Capacity("3D decal clusters"))
+    }
     pub fn pack_view(
         &mut self,
         lights: Option<impl Iterator<Item = (u32, ClusterSpan)>>,

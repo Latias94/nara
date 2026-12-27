@@ -161,6 +161,7 @@ pub(super) struct ViewDraws {
     shared_atlas: OnceCell<Option<RenderViewId>>,
     pub(super) inspected_image_reads: Option<HashSet<Handle<RenderImage2d>>>,
     pub(super) shadow_image_reads_changed: bool,
+    pub(super) effect_lighting: bool,
     pub(super) stock_shadows: bool,
     pub(super) mip_demands: HashMap<ImageContentHash, ImageMipDemand>,
 }
@@ -458,6 +459,9 @@ impl ViewDraws {
                 publish: publish(view),
                 ..Default::default()
             };
+            if self.effect_lighting {
+                demand.flags |= F::SCENE_LIGHTING;
+            }
             for feature in stages.into_iter().flatten() {
                 let f = feature.descriptor().flags;
                 if !f.affects_shadow_plan() || !feature.is_active_for_view(view) {
@@ -911,7 +915,7 @@ impl ViewBatches {
     }
 
     pub(super) fn has_decal_receivers(&self, after_opaque: bool) -> bool {
-        self.shading == CameraShading3d::Lit && (!self.opaque().is_empty() || after_opaque)
+        self.shading == CameraShading3d::Lit && (!self.all_opaque().is_empty() || after_opaque)
     }
 
     pub(super) fn mesh_slots<'a>(

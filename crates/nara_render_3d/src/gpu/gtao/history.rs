@@ -67,7 +67,6 @@ impl OpaqueHistory {
     }
 
     pub(super) fn previous(
-        &self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
         temporal: ViewTemporalContext,

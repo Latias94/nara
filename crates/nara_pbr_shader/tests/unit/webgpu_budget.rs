@@ -165,6 +165,9 @@ fn webgpu_core_full_pbr_lighting_hooks_reuse_all_stock_bindings() {
 
 fn print_counts(name: &str, source: &str, material: bool) {
     for (entry, counts) in assert_webgpu_core(name, source, material) {
+        if !material && name.starts_with("PBR") && entry.contains("/fs_") {
+            assert!(counts[0] <= 14 && counts[2] <= 7, "{entry} {counts:?}");
+        }
         eprintln!("{entry} {counts:?}");
     }
 }

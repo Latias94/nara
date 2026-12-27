@@ -67,14 +67,13 @@ struct GtaoBlurKey {
 }
 
 pub(super) struct GtaoPipelines {
-    evaluate: wgpu::RenderPipeline,
-    evaluate_layout: wgpu::BindGroupLayout,
-    blur: wgpu::RenderPipeline,
-    blur_layout: wgpu::BindGroupLayout,
+    shader: wgpu::ShaderModule,
+    cache: Option<wgpu::PipelineCache>,
+    variants: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>; 2],
     evaluate_groups: ResidencyBindGroupCache<GtaoEvalKey>,
     blur_groups: ResidencyBindGroupCache<GtaoBlurKey>,
     pending: Option<(RenderViewId, wgpu::Buffer, GpuAllocationId, Extent2d)>,
-    history: history::OpaqueHistory,
+    history: Option<history::OpaqueHistory>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,40 +89,46 @@ impl GtaoPipelines {
             label: Some(EVALUATE),
             source: wgpu::ShaderSource::Wgsl(GTAO().into()),
         });
-        let evaluate = create_pipeline(
-            device,
-            cache,
-            &shader,
-            EVALUATE,
-            "fs_gtao",
-            &[Some(FORMAT.into())],
-        );
-        let evaluate_layout = evaluate.get_bind_group_layout(0);
-        let blur = create_pipeline(
-            device,
-            cache,
-            &shader,
-            BLUR,
-            "fs_gtao_blur",
-            &[Some(FORMAT.into())],
-        );
-        let blur_layout = blur.get_bind_group_layout(0);
         Self {
-            evaluate,
-            evaluate_layout,
-            blur,
-            blur_layout,
-            evaluate_groups: ResidencyBindGroupCache::default(),
-            blur_groups: ResidencyBindGroupCache::default(),
+            shader,
+            cache: cache.cloned(),
+            variants: Default::default(),
+            evaluate_groups: Default::default(),
+            blur_groups: Default::default(),
             pending: None,
-            history: history::OpaqueHistory::new(device, cache, &shader),
+            history: None,
         }
     }
-
+    pub(super) fn prewarm(&mut self, device: &wgpu::Device, index: usize) -> bool {
+        if index == 2 {
+            let hit = self.history.is_some();
+            self.history.get_or_insert_with(|| {
+                history::OpaqueHistory::new(device, self.cache.as_ref(), &self.shader)
+            });
+            return hit;
+        }
+        let hit = self.variants[index].is_some();
+        self.variants[index].get_or_insert_with(|| {
+            let (label, entry) = [(EVALUATE, "fs_gtao"), (BLUR, "fs_gtao_blur")][index];
+            let pipeline = create_pipeline(
+                device,
+                self.cache.as_ref(),
+                &self.shader,
+                label,
+                entry,
+                &[Some(FORMAT.into())],
+            );
+            let layout = pipeline.get_bind_group_layout(0);
+            (pipeline, layout)
+        });
+        hit
+    }
     pub(super) fn begin_frame(&mut self) {
         self.evaluate_groups.begin_frame();
         self.blur_groups.begin_frame();
-        self.history.begin_frame();
+        if let Some(history) = &mut self.history {
+            history.begin_frame();
+        }
     }
 
     pub(super) fn clear_pending(&mut self) {
@@ -163,7 +168,7 @@ impl GtaoPipelines {
         ))?;
         uniform.half_resolution = u32::from(half);
         let history = if ssil.is_some() {
-            self.history.previous(context, view, temporal, neutral)?
+            history::OpaqueHistory::previous(context, view, temporal, neutral)?
         } else {
             None
         };
@@ -200,6 +205,8 @@ impl GtaoPipelines {
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&uniform),
         )?;
+        self.prewarm(context.device, 0);
+        let (pipeline, layout) = self.variants[0].as_ref().expect("prepared GTAO pipeline");
         let key = GtaoEvalKey {
             uniform: uniform.clone(),
             depth: depth.view.clone(),
@@ -222,16 +229,12 @@ impl GtaoPipelines {
                     texture_binding(4, &history[1]),
                     texture_binding(5, &history[2]),
                 ];
-                bind_group(context.device, EVALUATE, &self.evaluate_layout, &entries)
+                bind_group(context.device, EVALUATE, layout, &entries)
             },
         );
         record_bound(
             context,
-            (
-                &self.evaluate,
-                EVALUATE,
-                wgpu::LoadOp::Clear(NEUTRAL_INDIRECT),
-            ),
+            (pipeline, EVALUATE, wgpu::LoadOp::Clear(NEUTRAL_INDIRECT)),
             if half {
                 ViewportRect::from_extent(extent).expect("nonempty GTAO extent")
             } else {
@@ -262,6 +265,8 @@ impl GtaoPipelines {
                 "3D GTAO blur requires evaluation of the same view",
             ))?;
         validate_attachments(view.viewport, depth, raw, extent, filtered)?;
+        self.prewarm(context.device, 1);
+        let (pipeline, layout) = self.variants[1].as_ref().expect("prepared GTAO pipeline");
         let key = GtaoBlurKey {
             uniform: uniform.clone(),
             depth: depth.view.clone(),
@@ -275,11 +280,11 @@ impl GtaoPipelines {
                         texture_binding(1, depth.view),
                         texture_binding(2, raw.view),
                     ];
-                    bind_group(context.device, BLUR, &self.blur_layout, &entries)
+                    bind_group(context.device, BLUR, layout, &entries)
                 });
         record_bound(
             context,
-            (&self.blur, BLUR, wgpu::LoadOp::Clear(NEUTRAL_INDIRECT)),
+            (pipeline, BLUR, wgpu::LoadOp::Clear(NEUTRAL_INDIRECT)),
             view.viewport,
             &binding,
             filtered,
@@ -295,7 +300,10 @@ impl GtaoPipelines {
         exposure: f32,
         neutral: &wgpu::TextureView,
     ) -> Result<(), WgpuRenderError> {
+        self.prewarm(context.device, 2);
         self.history
+            .as_mut()
+            .expect("prepared history")
             .capture(context, view, inputs, exposure, neutral)
     }
 }

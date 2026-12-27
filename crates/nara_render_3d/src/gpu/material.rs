@@ -340,9 +340,11 @@ impl ImageBindings {
         &mut self,
         device: &wgpu::Device,
         cache: Option<&wgpu::PipelineCache>,
-    ) {
+    ) -> bool {
+        let hit = self.packer.is_some();
         self.packer
             .get_or_insert_with(|| ScalarPacker::new(device, cache));
+        hit
     }
 
     pub(super) fn begin_frame(&mut self, frame: u64) {

@@ -186,6 +186,7 @@ pub(super) struct StaticMeshes {
     outline: Column<Outline3d>,
     meshes: Store,
     materials: Store,
+    shaders: Store,
     origin: Option<WorldOriginOffset3d>,
     presentation: bool,
     lightmaps: bool,
@@ -280,7 +281,8 @@ impl StaticMeshes {
         };
         let now = world.read_change_tick();
         let edited = self.meshes.changed::<MeshAsset>(world, inspect)
-            | self.materials.changed::<Material3dAsset>(world, inspect);
+            | self.materials.changed::<Material3dAsset>(world, inspect)
+            | self.shaders.changed::<crate::Shader3dAsset>(world, inspect);
         let revision = store_revision::<nara_asset::image::ImageAsset>(world);
         let refresh_detail = inspect || self.detail_images != revision;
         self.detail_images = revision;
@@ -296,7 +298,15 @@ impl StaticMeshes {
             !edited
                 && self.lightmaps == lightmaps
                 && self.origin == origin
-                && collect_changes(&mut self.material, world, since, now, cache)
+                && if table.descriptor_shaders.0.is_empty() {
+                    collect_changes(&mut self.material, world, since, now, cache)
+                } else {
+                    // A live descriptor can advance to a different scene-color route without
+                    // an ECS write when its replacement is promoted after recording.
+                    Self::collect_values(&mut self.material, cache, world, |entity, _, order| {
+                        table.descriptor_changed(world, entity, order)
+                    }, since, now)
+                }
                 && collect_changes(&mut self.overrides, world, since, now, cache)
                 && collect_changes(&mut self.detail, world, since, now, cache)
                 && Self::collect_values(&mut self.instance, cache, world, |_, value, order| {
@@ -534,6 +544,28 @@ impl StaticMeshes {
 }
 
 impl InstanceTable {
+    fn descriptor_changed(&mut self, world: &World, entity: Entity, order: usize) -> bool {
+        let draw = &self.draws[self.order[order]];
+        let old = self.materials.get(draw.material);
+        let Some(base) = old
+            .source
+            .as_ref()
+            .filter(|base| base.descriptor().custom_shader.is_some())
+        else {
+            return false;
+        };
+        let row = world.entity(entity);
+        if row.contains::<ShaderMaterial3d>() {
+            return false;
+        }
+        let shader = self
+            .live_materials
+            .resolve(world, self.descriptor_shaders.get(world, row, Some(base)));
+        let inputs = MaterialInputs::new(Some(base), shader);
+        old.authored_generation() != shader.map(ShaderMaterial3d::material_gen)
+            || MaterialRoute::new(&inputs, self.last_good.get(&entity).copied()) != draw.route
+    }
+
     fn commit_precomputed_rigid_draw(
         &mut self,
         world: &World,
@@ -631,7 +663,8 @@ impl InstanceTable {
             draw.multi = None;
             let data = &mut self.data[slot];
             let fade = 0.0f32.to_bits();
-            let flags = (data.flags & !NO_SHADOW_RECEIVER)
+            let flags = (data.flags & !(NO_SHADOW_RECEIVER | NO_DECAL_RECEIVER))
+                | (u32::from(no_decal_receiver) * NO_DECAL_RECEIVER)
                 | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
             if (data.flags, data.morph[3]) != (flags, fade) {
                 (data.flags, data.morph[3]) = (flags, fade);
@@ -672,7 +705,8 @@ impl InstanceTable {
         data.morph[3] = 0.0f32.to_bits();
         let reflected =
             (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
-        data.flags = (data.flags & !(NO_SHADOW_RECEIVER | USES_SCENE_COLOR))
+        data.flags = (data.flags & !(NO_SHADOW_RECEIVER | NO_DECAL_RECEIVER | USES_SCENE_COLOR))
+            | (u32::from(no_decal_receiver) * NO_DECAL_RECEIVER)
             | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER)
             | (u32::from(route.scene_color) * USES_SCENE_COLOR);
         let draw = Draw {
