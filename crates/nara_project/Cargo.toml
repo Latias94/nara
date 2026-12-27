@@ -22,7 +22,7 @@ tempfile.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_app.workspace = true
 nara_cook = { workspace = true, features = ["test-fixtures"] }
-nara_dev_runtime.workspace = true
+nara_dev_runtime = { workspace = true, features = ["net"] }
 nara_ecs.workspace = true
 nara_import_baozi.workspace = true
 nara_scene = { workspace = true, features = ["authoring", "runtime"] }

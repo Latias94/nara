@@ -9,8 +9,26 @@ use nara_dev_protocol::{
 
 #[test]
 fn managed_peer() {
-    if std::env::var_os("NARA_MANAGED_PEER").is_none() {
-        return;
+    match std::env::var("NARA_MANAGED_PEER").as_deref() {
+        Ok(mode @ ("network" | "empty")) => {
+            use nara_dev_runtime::{
+                DevRuntimeBindingsPlugin, ObservedNetworkTelemetry, SimulationRunner,
+            };
+            let mut app = nara_app::App::new();
+            app.add_plugin(DevRuntimeBindingsPlugin).unwrap();
+            if mode == "network" {
+                let mut sample = ObservedNetworkTelemetry::default();
+                sample.0.local_tick = 360;
+                sample.0.settled_tick = Some(355);
+                sample.0.physics_wakes = Some(0);
+                sample.0.trace_frames_retained = Some(120);
+                app.insert_resource(sample).unwrap();
+            }
+            SimulationRunner::run_app(app).unwrap();
+            return;
+        }
+        Ok("1") => {}
+        _ => return,
     }
     let peer = DevChannelClient::connect_from_env().unwrap().unwrap();
     let ready = SessionReadiness {
@@ -259,6 +277,54 @@ fn managed_tools_prefer_game_unless_editor_is_explicit() {
 }
 
 fn managed<'a>(root: &'a Path, options: &'a McpOptions) -> Session<'a> {
+    managed_with_peer(root, options, "1")
+}
+
+#[test]
+fn network_observe_managed_play_preserves_bounded_telemetry_and_missing_samples() {
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let cancelled = AtomicBool::new(false);
+    for mode in ["empty", "network"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = managed_with_peer(root.path(), &options, mode);
+        let mut observe = |view: &str| {
+            let result = session.call_tool(
+                Tool::Observe,
+                json!({"view":view,"max_bytes":4096}),
+                &ToolControl::new(&cancelled, TOOL_TIMEOUT),
+            );
+            assert!(result.ok, "{}", result.value);
+            assert_eq!(result.value["view"], view);
+            assert_eq!(result.value["truncated"], false);
+            result.value["data"].clone()
+        };
+        let perf = observe("perf");
+        let status = observe("status");
+        let snapshot = observe("snapshot");
+        assert_eq!(snapshot["perf"].get("network"), perf.get("network"));
+        if mode == "empty" {
+            assert_eq!(perf.get("network"), Some(&json!(null)));
+            assert!(status.get("network").is_none());
+            continue;
+        }
+        for network in [&perf["network"], &status["network"]] {
+            assert_eq!(network["local_tick"], 360);
+            assert_eq!(network["settled_tick"], 355);
+            assert_eq!(network.get("rtt_ms"), Some(&json!(null)));
+            assert!(serde_json::to_vec(network).unwrap().len() <= 1024);
+            for key in ["trace", "inputs", "address", "peers", "components"] {
+                assert!(network.get(key).is_none());
+            }
+        }
+        assert_eq!(perf["network"]["physics_wakes"], 0);
+        assert_eq!(perf["network"]["trace_frames_retained"], 120);
+    }
+}
+
+fn managed_with_peer<'a>(root: &'a Path, options: &'a McpOptions, peer: &str) -> Session<'a> {
     let mut session = Session::new(root, options, None);
     let mode = DevLaunchMode::Headless;
     let executable = std::env::current_exe().unwrap();
@@ -271,7 +337,7 @@ fn managed<'a>(root: &'a Path, options: &'a McpOptions) -> Session<'a> {
         working_dir: root.to_owned(),
         launch: DevLaunchConfig::new(mode),
         startup_timeout: Duration::from_secs(10),
-        extra_env: vec![("NARA_MANAGED_PEER".into(), "1".into())],
+        extra_env: vec![("NARA_MANAGED_PEER".into(), peer.into())],
     })
     .unwrap();
     host.acquire_mutation_lease("mcp").unwrap();

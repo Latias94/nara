@@ -371,6 +371,25 @@ jobs:
       - name: Test deterministic networking and physics rollback
         if: matrix.suite == 'core'
         run: cargo nextest run --locked -p nara_net --all-features --no-tests fail
+      - name: Require every pressure arena scenario
+        if: matrix.suite == 'core' && runner.os == 'Linux'
+        run: |
+          for scenario in mode_a mode_b mode_c presentation synctest native_udp; do
+            cargo nextest run --locked -p nara_net --all-features --test integration "pressure_arena::pressure_${scenario}_" --no-tests fail
+          done
+      - name: Test network observation and standalone Reelback physics
+        if: matrix.suite == 'core' && runner.os == 'Linux'
+        run: |
+          cargo nextest run --locked -p nara_dev_runtime --no-default-features --features net network_observe --no-tests fail
+          cargo nextest run --locked -p nara_project --lib managed_rpc::network_observe --no-tests fail
+          cargo nextest run --locked -p nara_physics2d --no-default-features --features reelback backend::baryx::network:: --no-tests fail
+          cargo nextest run --locked -p nara_physics3d --no-default-features --features reelback backend::baryx::network:: --no-tests fail
+      - name: Test AI settlement under multiplayer pressure
+        if: matrix.suite == 'core' && runner.os == 'Linux'
+        run: >-
+          cargo nextest run --locked -p nara --no-default-features
+          --features ai,ai-htn,ai-spatial,ai-crowd,net-baryx-3d,net-simnet,net-relay,net-trace,net-udp
+          --test ai_net_pressure --no-tests fail
       - name: Test headless scene physics without renderer dependencies
         if: matrix.suite == 'core' && runner.os == 'Linux'
         run: >-
@@ -624,6 +643,8 @@ jobs:
       - run: cargo check -p nara --locked --no-default-features --features headless --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features headless,net,net-rollback,physics-2d,physics-3d --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara_net --locked --all-features --lib --target wasm32-unknown-unknown
+      - run: cargo check -p nara --locked --lib --no-default-features --features full-2d,net-rollback --target wasm32-unknown-unknown
+      - run: cargo check -p nara --locked --lib --no-default-features --features full-3d,net-rollback --target wasm32-unknown-unknown
       - run: cargo check -p nara_gi_3d --locked --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features 2d --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features 3d --lib --target wasm32-unknown-unknown

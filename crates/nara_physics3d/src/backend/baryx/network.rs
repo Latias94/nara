@@ -401,6 +401,14 @@ impl PhysicsWorld3d {
     pub fn networked_host(&self) -> Option<&NaraBaryxHost3d> {
         self.network_backend().ok()?.storage.host()
     }
+    /// Opt into per-stage digests on the live rollback host for determinism diagnostics.
+    pub fn set_networked_determinism_log(&mut self, enabled: bool) -> Result<(), PhysicsError3d> {
+        self.network_backend_mut()?
+            .storage
+            .host_mut()?
+            .set_determinism_log_enabled(enabled)
+            .map_err(network_error)
+    }
     pub fn networked_step_result(&self) -> Result<(), PhysicsError3d> {
         self.network_backend()?.failure.map_or(Ok(()), Err)
     }
