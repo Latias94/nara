@@ -473,6 +473,15 @@ fn external_htn_uses_dynamic_slot_fact_for_keyed_quota() {
         &[],
     )
     .unwrap();
-    // The dynamic slot also supersedes an unused Entity fallback in the upstream wire contract.
-    dynamic_target_bundle(TargetKey::Entity(5));
+    // The dynamic slot also supersedes an unused Entity fallback in both Cook and runtime loaders.
+    let fallback_bytes = dynamic_target_bundle(TargetKey::Entity(5));
+    validate_shipping(&fallback_bytes).unwrap();
+    #[cfg(feature = "delivery")]
+    crate::external_importer::validate_product_payload(
+        nara_asset::AssetProductRef::primary(meta().id()),
+        NpakEntryKind::AiBundle,
+        &fallback_bytes,
+        &[],
+    )
+    .unwrap();
 }

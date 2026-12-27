@@ -41,8 +41,8 @@ Check the active milestone's exit gates and record observed results and platform
   `winit`.
 - Route all authoring filename suffix rules through `crates/nara_asset_core/src/classification.rs`
   (explicit `.2d`/`.3d`/`.post`/`.ui` shader roles, bare `.wesl`/`.wgsl` library modules via
-  `nara.shader-lib`, `.flipbook.ron`, `.mat2d.ron`, and explicit `.meta` required for unclaimed
-  `.po`/`.csv`).
+  `nara.shader-lib`, `.flipbook.ron`, `.mat2d.ron`, `.ai.ron`, and explicit `.meta` required for
+  unclaimed `.po`/`.csv`).
 - Keep all five asset crates GPU- and window-free. Put identity and storage in `nara_asset_core`,
   NPAK read/write in `nara_asset_npak`, and payload codecs and portable sidecar parsing in
   `nara_asset_formats`. Keep native scans, watches, and caches in `nara_asset_authoring`, which
@@ -80,7 +80,7 @@ Check the active milestone's exit gates and record observed results and platform
 | --- | --- |
 | Product direction and reference-game priorities | [Strategy](STRATEGY.md) |
 | Crate ownership and extension seams | [Architecture overview](docs/architecture/overview.md) |
-| The contract governing the boundary you change | [ADR-001 through ADR-014](docs/architecture/adr/) |
+| The contract governing the boundary you change | [ADR-001 through ADR-015](docs/architecture/adr/) |
 | Baozi admission and Fret integration details | [Integration notes](docs/architecture/baozi-and-fret-integration.md) |
 | Active milestone, exit gates, and co-development | [Unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md) |
 | Historical platform and workflow results | [v2 verification record](docs/plans/v2-refactor-master-plan.md) |
