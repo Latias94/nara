@@ -51,8 +51,17 @@ impl SpatialAiWorld {
     }
     pub fn set_cost(&mut self, cell: CellKey, cost: u8) -> Result<(), AiError> {
         let _fp = DeterministicFpGuard::enter();
-        self.flow.set_traversal_cost(cell, cost)?;
+        let current = self
+            .flow
+            .traversal_cost(cell)
+            .ok_or(SpatialError::InvalidField)?;
+        if cost != current && self.flow.topology_revision().0 == u64::MAX {
+            return Err(SpatialError::RevisionOverflow.into());
+        }
+        // Grid preflights bounds, revision and all shared layers before its first
+        // write. Flow terrain is inline and needs only the two checks above.
         self.grid.set_wall(cell, cost == 0)?;
+        self.flow.set_traversal_cost(cell, cost)?;
         Ok(())
     }
     /// A stale search front cannot authorize even the first step through a live wall.
@@ -151,10 +160,40 @@ impl AiRuntime {
         self.spatial.as_ref()
     }
     /// Publish F+1 before allowing host edits.
-    pub fn edit_spatial(&mut self, tick: Tick) -> Result<&mut SpatialAiWorld, AiError> {
+    pub fn edit_spatial(&mut self, tick: Tick) -> Result<SpatialEdit<'_>, AiError> {
         self.published = None;
+        self.drain_retired()?;
         let s = self.spatial.as_mut().ok_or(AiError::InvalidConfiguration)?;
         s.publish_front(tick)?;
-        Ok(s)
+        Ok(SpatialEdit(s))
+    }
+}
+
+/// Host edits cannot swap the upstream pools referenced by outstanding leases.
+pub struct SpatialEdit<'a>(&'a mut SpatialAiWorld);
+impl std::ops::Deref for SpatialEdit<'_> {
+    type Target = SpatialAiWorld;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+impl SpatialEdit<'_> {
+    pub fn set_cost(&mut self, cell: CellKey, cost: u8) -> Result<(), AiError> {
+        self.0.set_cost(cell, cost)
+    }
+    pub fn set_goal(&mut self, cell: CellKey) -> Result<(), AiError> {
+        Ok(self.0.flow.set_goal(cell)?)
+    }
+    pub fn submit_query(&mut self, request: EqsRequest, tick: Tick) -> Result<EqsQueryId, AiError> {
+        Ok(self
+            .0
+            .eqs
+            .submit(request, self.0.graph.source_stamp(), tick)?)
+    }
+    pub fn set_budgets(&mut self, grid: u32, flow: u32, edge: u32, query: u32) {
+        self.0.grid_budget = grid;
+        self.0.flow_budget = flow;
+        self.0.edge_budget = edge;
+        self.0.query_budget = query;
     }
 }

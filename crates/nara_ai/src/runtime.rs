@@ -3,8 +3,13 @@ use krisix::prelude::*;
 use nara_ecs::{Component, Resource};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+static NEXT_RUNTIME_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiError {
@@ -21,6 +26,7 @@ pub enum AiError {
     DebugSymbols,
     InvalidConfiguration,
     SnapshotPoolExhausted,
+    EffectLedgerFull,
     InvalidSnapshot,
     Unpublished,
     StaleCallback,
@@ -170,6 +176,7 @@ impl TraceSink for DecisionTrace {
 pub struct AiCallback {
     pub key: FeedbackKey,
     pub host_branch_epoch: u64,
+    pub instance_id: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AiEffect {
@@ -182,22 +189,76 @@ pub(crate) struct Delivery {
     pub epoch: u64,
     pub registered: BTreeSet<FeedbackKey>,
     pub deferred: VecDeque<AiEffect>,
-    ledger: VecDeque<EffectId>,
+    ledger: BTreeSet<(EffectId, Tick)>,
+    pub(crate) ledger_limit: usize,
     ready: Vec<AiEffect>,
+    pub settled_watermark: Option<Tick>,
 }
 // Delivery history and callback registrations are branch-external host state.
 // Only unsettled edges follow the authoritative rollback timeline.
+#[derive(Default)]
+struct PendingDelivery {
+    registered: BTreeSet<FeedbackKey>,
+    ready: Vec<AiEffect>,
+    deferred: Vec<AiEffect>,
+    edges: BTreeSet<(EffectId, Tick)>,
+}
 impl Delivery {
-    fn route(&mut self, tick: Tick, k: &Kernel<'_, '_>) {
-        self.ready.clear();
-        self.registered.clear();
+    fn preflight_edges(
+        &self,
+        tick: Tick,
+        k: &Kernel<'_, '_>,
+        prepared: &PreparedCommit,
+    ) -> Result<(), AiError> {
+        if self.settled_watermark.is_some_and(|w| tick <= w) {
+            return Ok(());
+        }
+        let available = self.ledger_limit - self.ledger.len();
+        let verdicts = k.prepared_verdicts(prepared)?;
+        if verdicts.len() <= available {
+            return Ok(());
+        }
+        let mut needed = 0;
+        for v in verdicts {
+            if !v.accepted
+                || v.is_same_pair_renewal
+                || !k
+                    .brain()
+                    .action(v.action)
+                    .is_some_and(|a| a.delivery == ActionDeliveryPolicy::DeduplicatedEdge)
+            {
+                continue;
+            }
+            // One action belongs to one channel, so its Enter ordinal is zero.
+            // Scope transitions are unpublished. Reserve a full entry for those.
+            let (scope, activation) = k
+                .agent_scope(v.agent)
+                .ok_or(AiError::InvalidConfiguration)?;
+            if v.feedback_key
+                .is_some_and(|key| key.activation == activation)
+                && self.ledger.contains(&(
+                    EffectId::from_edge(tick, v.agent, scope, v.action, v.target, 0),
+                    tick,
+                ))
+            {
+                continue;
+            }
+            needed += 1;
+            if needed > available {
+                return Err(AiError::EffectLedgerFull);
+            }
+        }
+        Ok(())
+    }
+    fn prepare_route(&self, tick: Tick, k: &Kernel<'_, '_>) -> Result<PendingDelivery, AiError> {
+        let mut next = PendingDelivery::default();
         for &slot in k.committed_slots() {
-            self.registered.insert(slot.key);
+            next.registered.insert(slot.key);
             if k.brain()
                 .action(slot.action)
                 .is_some_and(|a| a.delivery == ActionDeliveryPolicy::Continuous)
             {
-                self.ready.push(AiEffect {
+                next.ready.push(AiEffect {
                     tick,
                     slot,
                     delivery: EffectDelivery::Continuous,
@@ -213,19 +274,34 @@ impl Delivery {
                 };
                 match delivery {
                     EffectDelivery::Continuous => {}
-                    EffectDelivery::DeferredUntilSettlement => self.deferred.push_back(effect),
+                    EffectDelivery::DeferredUntilSettlement => {
+                        if self.settled_watermark.is_none_or(|w| tick > w) {
+                            next.deferred.push(effect);
+                        }
+                    }
                     EffectDelivery::DeduplicatedEdge { effect_id } => {
-                        if !self.ledger.contains(&effect_id) {
-                            if self.ledger.len() == 4096 {
-                                self.ledger.pop_front();
+                        let key = (effect_id, tick);
+                        if self.settled_watermark.is_none_or(|w| tick > w)
+                            && !self.ledger.contains(&key)
+                            && next.edges.insert(key)
+                        {
+                            if self.ledger.len() + next.edges.len() > self.ledger_limit {
+                                return Err(AiError::EffectLedgerFull);
                             }
-                            self.ledger.push_back(effect_id);
-                            self.ready.push(effect);
+
+                            next.ready.push(effect);
                         }
                     }
                 }
             }
         }
+        Ok(next)
+    }
+    fn commit_route(&mut self, next: PendingDelivery) {
+        self.ready = next.ready;
+        self.registered = next.registered;
+        self.deferred.extend(next.deferred);
+        self.ledger.extend(next.edges);
     }
     pub(crate) fn retire(&mut self, epoch: u64) {
         self.epoch = epoch;
@@ -250,6 +326,7 @@ pub struct AiInputs {
 
 #[derive(Resource)]
 pub struct AiRuntime {
+    pub(crate) instance_id: u64,
     pub(crate) brain: Arc<CompiledBrain<'static>>,
     pub(crate) kernel: Kernel<'static, 'static>,
     batches: Vec<BatchOutput<'static>>,
@@ -262,6 +339,8 @@ pub struct AiRuntime {
     pub(crate) generation: u64,
     #[cfg(feature = "debug-draw")]
     pub(crate) overlay: nara_render_frame::AiOverlaySnapshot,
+    #[cfg(feature = "debug-draw")]
+    overlay_plane: nara_render_frame::AiOverlayPlane,
     #[cfg(feature = "htn")]
     pub(crate) planners: planning::Planners,
     #[cfg(feature = "spatial")]
@@ -306,18 +385,26 @@ impl AiRuntime {
             events: VecDeque::new(),
         };
         let mut rt = Self {
+            instance_id: NEXT_RUNTIME_INSTANCE_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| AiError::InvalidConfiguration)?,
             brain,
             kernel,
             batches,
             trace,
             optional_budget: u32::MAX,
-            delivery: Delivery::default(),
+            delivery: Delivery {
+                ledger_limit: 65_536,
+                ..Default::default()
+            },
             pool: checkpoint::Pool::new(snapshot_capacity),
             published: None,
             fault: None,
             generation: 0,
             #[cfg(feature = "debug-draw")]
             overlay: Default::default(),
+            #[cfg(feature = "debug-draw")]
+            overlay_plane: Default::default(),
             #[cfg(feature = "htn")]
             planners: Default::default(),
             #[cfg(feature = "spatial")]
@@ -327,6 +414,18 @@ impl AiRuntime {
         };
         rt.capture()?;
         Ok(rt)
+    }
+
+    pub const fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+    #[cfg(feature = "debug-draw")]
+    pub fn set_overlay_plane(&mut self, plane: nara_render_frame::AiOverlayPlane) {
+        self.overlay_plane = plane;
+    }
+    #[cfg(feature = "debug-draw")]
+    pub const fn overlay_plane(&self) -> nara_render_frame::AiOverlayPlane {
+        self.overlay_plane
     }
     pub fn set_optional_budget(&mut self, budget: u32) {
         self.optional_budget = budget;
@@ -354,6 +453,7 @@ impl AiRuntime {
         Ok(AiCallback {
             key,
             host_branch_epoch: self.delivery.epoch,
+            instance_id: self.instance_id,
         })
     }
     pub fn callback(&self, key: FeedbackKey) -> Option<AiCallback> {
@@ -363,14 +463,27 @@ impl AiRuntime {
             .then_some(AiCallback {
                 key,
                 host_branch_epoch: self.delivery.epoch,
+                instance_id: self.instance_id,
             })
     }
     pub fn effects(&self) -> &[AiEffect] {
         &self.delivery.ready
     }
+    pub(crate) fn clear_ready_effects(&mut self) {
+        self.delivery.ready.clear();
+    }
     /// Drain settled edges in tick order. The host must keep rollback above its
     /// irreversible settlement boundary and recapture after draining.
     pub fn settle(&mut self, settled_tick: Tick) -> Vec<AiEffect> {
+        let previous = self.delivery.settled_watermark;
+        if previous.is_none_or(|old| old < settled_tick) {
+            self.delivery.settled_watermark = Some(settled_tick);
+        }
+        self.delivery
+            .ledger
+            .retain(|&(_, tick)| tick > settled_tick);
+        // Restored anchors retain their exact branch bytes and digest. Only drain
+        // the prefix once, suppressing effects already settled on another branch.
         let n = self
             .delivery
             .deferred
@@ -378,7 +491,11 @@ impl AiRuntime {
         if n != 0 {
             self.published = None;
         }
-        self.delivery.deferred.drain(..n).collect()
+        self.delivery
+            .deferred
+            .drain(..n)
+            .filter(|e| previous.is_none_or(|w| e.tick > w))
+            .collect()
     }
     pub fn watermarks(&self) -> AiWatermarks {
         let k = &self.kernel;
@@ -497,11 +614,11 @@ impl AiRuntime {
         let view = world.read_view();
         // Preflight failures leave the simulation retryable at the same boundary.
         self.reserve_snapshot()?;
-        if inputs
-            .feedback
-            .iter()
-            .any(|(cb, _)| self.callback(cb.key) != Some(*cb))
-        {
+        if inputs.feedback.iter().any(|(cb, _)| {
+            cb.instance_id != self.instance_id
+                || cb.host_branch_epoch != self.delivery.epoch
+                || self.callback(cb.key) != Some(*cb)
+        }) {
             return Err(AiError::StaleCallback);
         }
         let result = self.advance(tick, view, inputs);
@@ -549,6 +666,13 @@ impl AiRuntime {
             r?;
         }
         let prepared = k.prepare_commit(&plan, &self.batches)?;
+        self.delivery.preflight_edges(tick, k, &prepared)?;
+        #[cfg(feature = "crowd")]
+        let orders = self
+            .crowd
+            .as_ref()
+            .map(|c| c.prepare_orders(k, &prepared))
+            .transpose()?;
         #[cfg(feature = "htn")]
         let joint = self.planners.prepare(tick, k, &prepared, &submitted)?;
         #[cfg(feature = "crowd")]
@@ -559,38 +683,42 @@ impl AiRuntime {
         #[cfg(feature = "htn")]
         self.planners.publish(joint);
         #[cfg(feature = "crowd")]
-        if let Some(c) = &mut self.crowd {
-            c.project(k)?;
+        if let (Some(c), Some(orders)) = (&mut self.crowd, orders) {
+            c.publish_orders(orders)?;
         }
-        self.delivery.route(tick, k);
+        let routed = self.delivery.prepare_route(tick, k)?;
         #[cfg(feature = "spatial")]
         if let Some(s) = &mut self.spatial {
             s.stage(tick)?;
         }
-        let digest = self.capture()?.digest;
+        let digest = self.capture_with_edges(&routed.deferred)?.digest;
+        self.delivery.commit_route(routed);
         // Preserve actual paired utility for evaluated winners. Renewals without a
         // fresh proposal do not have a sample this tick.
-        let scores: BTreeMap<_, _> = self
-            .batches
-            .iter()
-            .flat_map(|batch| batch.proposals())
-            .map(|p| ((p.agent, p.action, p.target), p.utility.get()))
-            .collect();
+        let proposals = self.batches.iter().flat_map(|batch| batch.proposals());
+        #[cfg(feature = "htn")]
+        let proposals = proposals.chain(submitted.values());
+        let mut scores = BTreeMap::new();
+        for p in proposals {
+            let score = scores
+                .entry((p.agent, p.action, p.target))
+                .or_insert(p.utility);
+            *score = (*score).max(p.utility);
+        }
         let mut rows = BTreeMap::<u64, AiAgentObservation>::new();
         for id in self.kernel.live_agent_ids() {
-            let row = rows.entry(id.0).or_default();
-            #[cfg(feature = "htn")]
-            if let Some(p) = self.planners.live.get(&id) {
-                row.htn = Some(AiHtnEntry {
+            let row = AiAgentObservation {
+                #[cfg(feature = "htn")]
+                htn: self.planners.live.get(&id).map(|p| AiHtnEntry {
                     task_id: p.current_step().map(|s| s.task.0.into()),
                     remaining_steps: p.active_plan_remaining().len() as u32,
                     expansions: p.expansions_used(),
-                });
-            }
-            #[cfg(feature = "spatial")]
-            if let Some(s) = &self.spatial {
-                row.spatial = s.observe(id, view);
-            }
+                }),
+                #[cfg(feature = "spatial")]
+                spatial: self.spatial.as_ref().and_then(|s| s.observe(id, view)),
+                ..Default::default()
+            };
+            rows.insert(id.0, row);
         }
         for slot in self.kernel.committed_slots() {
             let row = rows.entry(slot.key.agent.0).or_default();
@@ -604,7 +732,7 @@ impl AiRuntime {
                 },
                 score: scores
                     .get(&(slot.key.agent, slot.action, slot.target))
-                    .copied(),
+                    .map(|s| s.get()),
             });
         }
         for row in rows.values_mut() {
@@ -616,6 +744,9 @@ impl AiRuntime {
                 });
             }
         }
+        #[cfg(not(feature = "crowd"))]
+        let crowd_units = BTreeMap::new();
+        #[cfg(feature = "crowd")]
         let mut crowd_units = BTreeMap::<u64, AiCrowdEntry>::new();
         #[cfg(feature = "crowd")]
         if let Some(c) = &self.crowd {

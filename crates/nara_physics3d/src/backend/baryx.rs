@@ -674,6 +674,7 @@ pub(crate) struct BaryxBodyEntry {
     pub(crate) applied_gravity_scale: f32,
     pub(crate) user_force: Vec3,
     pub(crate) user_torque: Vec3,
+    step_force: StepForce3d,
     pub(crate) cached_mass: f32,
     pub(crate) cached_local_com: Vec3,
     pub(crate) cached_local_inertia: SymMat3,
@@ -3325,7 +3326,10 @@ impl BaryxWorld3d {
         );
         let replacement: Option<ColliderReplacement3d> = if let Some(spec) = input.collider.as_ref()
         {
-            let unchanged = !self.reconcile_ecs && !spec.is_changed() && !force_dynamic_rebuild;
+            let unchanged = !self.reconcile_ecs
+                && !self.errors.contains_key(&entity)
+                && !spec.is_changed()
+                && !force_dynamic_rebuild;
             if !force_dynamic_rebuild
                 && prior_collider.is_some_and(|c| {
                     c.mesh_residual.is_none()
@@ -3348,7 +3352,10 @@ impl BaryxWorld3d {
                 ))
             }
         } else if let Some(spec) = input.compound.as_ref() {
-            let unchanged = !self.reconcile_ecs && !spec.is_changed() && !force_dynamic_rebuild;
+            let unchanged = !self.reconcile_ecs
+                && !self.errors.contains_key(&entity)
+                && !spec.is_changed()
+                && !force_dynamic_rebuild;
             if !force_dynamic_rebuild
                 && prior_collider.is_some_and(
                     |c| matches!(&c.spec, ColliderSpec::Compound(prev) if unchanged || prev == &**spec),
@@ -3369,13 +3376,14 @@ impl BaryxWorld3d {
             let pose_rotation = from_bx_quat(pose_tf.q);
             let residual = Mat3::from_quat(pose_rotation.conjugate())
                 * Mat3::from(input.global.affine().matrix3);
-            let unchanged = prior_collider.is_some_and(|c| {
-                c.mesh_residual
-                    .is_some_and(|prev| prev.abs_diff_eq(residual, 1.0e-6))
-                    && c.mesh_source.as_ref().is_some_and(|prev| {
-                        prev.mode == mesh.mode && Arc::ptr_eq(&prev.mesh, &mesh.mesh)
-                    })
-            });
+            let unchanged = !self.errors.contains_key(&entity)
+                && prior_collider.is_some_and(|c| {
+                    c.mesh_residual
+                        .is_some_and(|prev| prev.abs_diff_eq(residual, 1.0e-6))
+                        && c.mesh_source.as_ref().is_some_and(|prev| {
+                            prev.mode == mesh.mode && Arc::ptr_eq(&prev.mesh, &mesh.mesh)
+                        })
+                });
             if unchanged {
                 None
             } else {
@@ -3506,6 +3514,7 @@ impl BaryxWorld3d {
                     applied_gravity_scale: gravity_scale,
                     user_force: Vec3::ZERO,
                     user_torque: Vec3::ZERO,
+                    step_force: StepForce3d::default(),
                     cached_mass: 0.0,
                     cached_local_com: Vec3::ZERO,
                     cached_local_inertia: SymMat3::default(),
@@ -3886,15 +3895,17 @@ impl BaryxWorld3d {
             .unwrap_or(BodyPose3d::new(pose_tf.p, pose_tf.q));
         let world_com =
             from_bx_vec3(body_pose.p + body_pose.q.rotate(to_bx_vec3(entry.cached_local_com)));
-        let total_force = force.force + step_force.force + force_at_point.force;
         let lever = force_at_point.point - world_com;
-        let total_torque = force.torque + step_force.torque + lever.cross(force_at_point.force);
-        if !total_force.is_finite() || !total_torque.is_finite() {
+        let user_force = force.force + force_at_point.force;
+        let user_torque = force.torque + lever.cross(force_at_point.force);
+        if !(user_force + step_force.force).is_finite()
+            || !(user_torque + step_force.torque).is_finite()
+        {
             return Err(BodySyncError::Invalid(PhysicsError3d::InvalidForce));
         }
-        entry.user_force = total_force;
-        entry.user_torque = total_torque;
-
+        entry.user_force = user_force;
+        entry.user_torque = user_torque;
+        entry.step_force = step_force;
         let step_force_consumed = step_force != StepForce3d::default();
         let impulse = input
             .dynamics
@@ -5471,15 +5482,17 @@ impl BaryxWorld3d {
         // Apply persistent user forces/torques before stepping (Baryx clears them per step).
         for entry in self.bodies.values() {
             if entry.motion == RigidBodyMode::Dynamic {
-                if entry.user_force != Vec3::ZERO {
-                    let _ = self
-                        .world
-                        .apply_force(entry.body_id, to_bx_vec3(entry.user_force));
+                if entry.user_force + entry.step_force.force != Vec3::ZERO {
+                    let _ = self.world.apply_force(
+                        entry.body_id,
+                        to_bx_vec3(entry.user_force + entry.step_force.force),
+                    );
                 }
-                if entry.user_torque != Vec3::ZERO {
-                    let _ = self
-                        .world
-                        .apply_torque(entry.body_id, to_bx_vec3(entry.user_torque));
+                if entry.user_torque + entry.step_force.torque != Vec3::ZERO {
+                    let _ = self.world.apply_torque(
+                        entry.body_id,
+                        to_bx_vec3(entry.user_torque + entry.step_force.torque),
+                    );
                 }
             }
         }
@@ -5559,6 +5572,9 @@ impl BaryxWorld3d {
 
         if dt > 0.0 && dt.is_finite() {
             let _ = self.world.step(dt);
+        }
+        for entry in self.bodies.values_mut() {
+            entry.step_force = StepForce3d::default();
         }
         vehicles.restore(self);
 
@@ -5722,6 +5738,9 @@ impl BaryxWorld3d {
         #[cfg(test)]
         let mut written = 0;
         for entity in candidates {
+            if self.errors.contains_key(&entity) {
+                continue;
+            }
             let Some(entry) = self.bodies.get_mut(&entity) else {
                 continue;
             };
@@ -6191,7 +6210,9 @@ impl VehiclePhysicsBackend for BaryxWorld3d {
         if entry.motion != RigidBodyMode::Dynamic {
             return None;
         }
-        if !(entry.user_force + force).is_finite() || !(entry.user_torque + torque).is_finite() {
+        if !(entry.user_force + entry.step_force.force + force).is_finite()
+            || !(entry.user_torque + entry.step_force.torque + torque).is_finite()
+        {
             return None;
         }
         // Keep sleeping parked bodies asleep unless `wake_dynamic_body` explicitly woke them.
@@ -6277,8 +6298,8 @@ impl BaryxWorld3d {
             angular_velocity: from_bx_vec3(ang),
             effective_inv_mass,
             effective_world_inv_inertia,
-            user_force: entry.user_force + area_force,
-            user_torque: entry.user_torque,
+            user_force: entry.user_force + entry.step_force.force + area_force,
+            user_torque: entry.user_torque + entry.step_force.torque,
             gravity_scale,
         })
     }
@@ -7518,6 +7539,135 @@ mod unit_tests {
             restored.state_digest().unwrap(),
             backend.state_digest().unwrap()
         );
+    }
+
+    #[test]
+    fn rollback_keeps_teleport_and_velocity_until_primitive_retry() {
+        let mut app = baryx_app();
+        let id = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody3d::Dynamic,
+                Collider3d::Sphere { radius: 1. },
+                Transform::IDENTITY,
+                Velocity3d::default(),
+            ))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        let ecs = app.world_mut().unwrap();
+        let target = Transform::from_xyz(32., 4., 0.);
+        let velocity = Velocity3d {
+            linear: Vec3::X * 12.,
+            ..Default::default()
+        };
+        let updated = Collider3d::Sphere { radius: 2. };
+        baryx_mut(ecs.resource_mut::<PhysicsWorld3d>().into_inner()).fail_attach_at = Some(1);
+        ecs.entity_mut(id)
+            .insert((updated.clone(), target, Teleport3d, velocity));
+        app.step_fixed(STEP).unwrap();
+        let ecs = app.world_mut().unwrap();
+        assert!(ecs.resource::<PhysicsWorld3d>().body_error(id).is_some());
+        assert_eq!(ecs.get::<Transform>(id), Some(&target));
+        assert_eq!(ecs.get::<Velocity3d>(id), Some(&velocity));
+        assert!(ecs.get::<Teleport3d>(id).is_some());
+        baryx_mut(ecs.resource_mut::<PhysicsWorld3d>().into_inner()).fail_attach_at = None;
+        app.step_fixed(STEP).unwrap();
+        let ecs = app.world();
+        let physics = ecs.resource::<PhysicsWorld3d>();
+        assert!(physics.body_error(id).is_none());
+        assert!(
+            matches!(baryx_ref(physics).committed_collider_spec(id),Some((ColliderSpec::Primitive(spec),_)) if *spec == updated)
+        );
+        assert!(ecs.get::<Teleport3d>(id).is_none());
+        assert!(ecs.get::<Transform>(id).unwrap().translation.x > 32.);
+        assert!((ecs.get::<Velocity3d>(id).unwrap().linear.x - 12.).abs() < 0.001);
+    }
+
+    #[test]
+    fn compound_retry_without_another_ecs_change() {
+        let mut app = baryx_app();
+        let compound = |radius| {
+            CompoundCollider3d::new(
+                [0., 3.]
+                    .map(|x| {
+                        (
+                            PhysicsPose3d::new(Vec3::X * x, Quat::IDENTITY),
+                            Collider3d::Sphere { radius },
+                        )
+                    })
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        let id = app
+            .world_mut()
+            .unwrap()
+            .spawn((RigidBody3d::Static, compound(0.5), Transform::IDENTITY))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        let ecs = app.world_mut().unwrap();
+        baryx_mut(ecs.resource_mut::<PhysicsWorld3d>().into_inner()).fail_attach_at = Some(2);
+        ecs.entity_mut(id).insert(compound(1.));
+        app.step_fixed(STEP).unwrap();
+        assert!(
+            app.world()
+                .resource::<PhysicsWorld3d>()
+                .body_error(id)
+                .is_some()
+        );
+        baryx_mut(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<PhysicsWorld3d>()
+                .into_inner(),
+        )
+        .fail_attach_at = None;
+        app.step_fixed(STEP).unwrap();
+        let physics = app.world().resource::<PhysicsWorld3d>();
+        assert!(physics.body_error(id).is_none());
+        assert!(
+            matches!(baryx_ref(physics).committed_collider_spec(id),Some((ColliderSpec::Compound(spec),_)) if *spec == compound(1.))
+        );
+    }
+
+    #[test]
+    fn rolled_back_edit_does_not_repeat_step_force() {
+        let mut app = baryx_app();
+        let id = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody3d::Dynamic,
+                Collider3d::Sphere { radius: 1. },
+                Transform::IDENTITY,
+                StepForce3d {
+                    force: Vec3::X * 120.,
+                    torque: Vec3::Z * 120.,
+                },
+            ))
+            .id();
+        let speeds = |app: &App| {
+            let b = baryx_ref(app.world().resource::<PhysicsWorld3d>());
+            let (v, w) = b.world.body_velocity(b.bodies[&id].body_id).unwrap();
+            (v.x, w.z)
+        };
+        app.step_fixed(STEP).unwrap();
+        let first = speeds(&app);
+        assert!(first.0 > 0. && first.1 > 0.);
+        let ecs = app.world_mut().unwrap();
+        assert_eq!(ecs.get::<StepForce3d>(id), Some(&StepForce3d::default()));
+        baryx_mut(ecs.resource_mut::<PhysicsWorld3d>().into_inner()).fail_attach_at = Some(1);
+        ecs.entity_mut(id).insert(Collider3d::Sphere { radius: 2. });
+        app.step_fixed(STEP).unwrap();
+        assert!(
+            app.world()
+                .resource::<PhysicsWorld3d>()
+                .body_error(id)
+                .is_some()
+        );
+        let next = speeds(&app);
+        assert!((first.0 - next.0).abs() < 1e-5 && (first.1 - next.1).abs() < 1e-5);
     }
 
     #[test]

@@ -334,6 +334,19 @@ impl BodyEdits<'_, '_> {
             dirty.extend(bodies.iter());
             physics.extend_registered_entities(dirty);
         }
+        // A rejected native transaction leaves unchanged ECS inputs pending for retry.
+        #[cfg(feature = "baryx")]
+        match &physics.inner {
+            crate::backend::WorldInner3d::Baryx(world) => dirty.extend(
+                world
+                    .errors
+                    .keys()
+                    .filter(|entity| world.bodies.contains_key(*entity))
+                    .copied(),
+            ),
+            #[cfg(feature = "rapier")]
+            crate::backend::WorldInner3d::Rapier(_) => {}
+        }
         work.ordered.clear();
         work.ordered.extend(dirty.drain());
         work.ordered.sort_unstable_by_key(|&entity| {

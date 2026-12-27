@@ -98,6 +98,9 @@ impl AiSnapshot {
         if let Some(e) = rt.fault() {
             return Err(e.clone());
         }
+        Self::capture_limited(rt, WireLimits::default())
+    }
+    pub(crate) fn capture_limited(rt: &AiRuntime, limits: WireLimits) -> Result<Self, AiError> {
         let mut parts = BTreeMap::new();
         let mut core = rt.kernel.alloc_snapshot()?;
         rt.kernel.capture_snapshot(&mut core)?;
@@ -142,11 +145,18 @@ impl AiSnapshot {
         host.extend(digest);
         parts.insert(HOST, host);
         let count = parts.len() as u32;
+        if count > limits.max_sections
+            || parts
+                .values()
+                .any(|section| section.len() as u64 > limits.max_section_bytes)
+        {
+            return Err(WireError::LimitExceeded.into());
+        }
         let size = parts.values().try_fold(0usize, |n, v| {
             n.checked_add(v.len()).ok_or(WireError::Overflow)
         })?;
         let total = SectionWriter::envelope_len(count, size)?;
-        if total as u64 > WireLimits::default().max_bytes {
+        if total as u64 > limits.max_bytes {
             return Err(WireError::LimitExceeded.into());
         }
         let mut bytes = vec![0; total];
@@ -223,10 +233,12 @@ impl AiSnapshot {
         let host = decode_host(host, rt)?.prepare_restore(rt)?;
         let epoch = rt.next_epoch()?;
         // Recycling changes CoW pool epochs. Do it before preparing any wire tokens.
-        rt.reserve_snapshot()?;
-        let mut core = rt.kernel.alloc_snapshot()?;
-        decode_snapshot_payload_into(required(&v, SectionKind::CORE)?, &mut core)?;
-        let core_token = rt.kernel.prepare_restore(&core)?;
+        let mut lease = rt.take_lease()?;
+        let slot = lease.slot.as_mut().ok_or(AiError::SnapshotPoolExhausted)?;
+        slot.host = host.clone();
+        let host_bytes = host.encode()?;
+        decode_snapshot_payload_into(required(&v, SectionKind::CORE)?, &mut slot.core)?;
+        let core_token = rt.kernel.prepare_restore(&slot.core)?;
         #[cfg(feature = "htn")]
         let plans = if let Some(p) = v.section(SectionKind::HTN_PLANNER_SET) {
             let mut saved = planning::SavedPlans::new();
@@ -243,20 +255,30 @@ impl AiSnapshot {
             Default::default()
         };
         #[cfg(feature = "htn")]
-        let htn = rt.planners.prepare_restore(&plans)?;
+        let htn = {
+            slot.plans = plans;
+            rt.planners.prepare_restore(&slot.plans)?
+        };
+        // Decode directly into the publication slot. CoW participants preflight
+        // both storage dimensions and retain headroom before wire token creation.
         #[cfg(feature = "spatial")]
-        let (mut graph, mut eqs);
-        #[cfg(feature = "spatial")]
-        let spatial = if let Some(s) = &rt.spatial {
-            graph = s.graph.alloc_snapshot();
-            eqs = s.eqs.alloc_snapshot();
-            decode_graph_checkpoint_into(required(&v, SectionKind::SPATIAL_GRAPH)?, &mut graph)?;
-            decode_eqs_checkpoint_into(required(&v, SectionKind::SPATIAL_EQS)?, &mut eqs)?;
+        let spatial = if let Some(s) = &mut rt.spatial {
+            let f = slot.fields.as_mut().ok_or(AiError::InvalidSnapshot)?;
+            f.graph = s.graph.alloc_snapshot();
+            f.eqs = s.eqs.alloc_snapshot();
+            decode_graph_checkpoint_into(required(&v, SectionKind::SPATIAL_GRAPH)?, &mut f.graph)?;
+            decode_eqs_checkpoint_into(required(&v, SectionKind::SPATIAL_EQS)?, &mut f.eqs)?;
+            s.grid.capture(&mut f.grid)?;
+            s.grid.try_recycle(&mut f.grid)?;
+            s.flow.capture(&mut f.flow)?;
+            s.flow.try_recycle(&mut f.flow)?;
             Some((
                 prepare_grid_wire_restore(&s.grid, required(&v, SectionKind::SPATIAL_GRID)?)?,
                 prepare_flow_wire_restore(&s.flow, required(&v, SectionKind::SPATIAL_FLOW_FIELD)?)?,
-                s.graph.prepare_restore(&graph)?,
-                s.eqs.prepare_restore(&eqs)?,
+                s.graph.prepare_restore(&f.graph)?,
+                s.eqs.prepare_restore(&f.eqs)?,
+                &mut f.grid,
+                &mut f.flow,
             ))
         } else {
             if [
@@ -273,11 +295,14 @@ impl AiSnapshot {
             None
         };
         #[cfg(feature = "crowd")]
-        let crowd = match (&rt.crowd, v.section(SectionKind::CROWD_STATE)) {
+        let crowd = match (&mut rt.crowd, v.section(SectionKind::CROWD_STATE)) {
             (Some(c), Some(data)) => {
+                let snapshot = slot.crowd.as_mut().ok_or(AiError::InvalidSnapshot)?;
+                c.world.capture(snapshot)?;
+                c.world.try_recycle(snapshot)?;
                 let token = prepare_crowd_wire_restore(&c.world, data)?;
                 validate_units(data, &host)?;
-                Some(token)
+                Some((token, snapshot))
             }
             (None, None) => None,
             _ => return Err(AiError::InvalidSnapshot),
@@ -287,19 +312,25 @@ impl AiSnapshot {
         #[cfg(feature = "htn")]
         rt.planners.publish_restore(htn);
         #[cfg(feature = "spatial")]
-        if let (Some(s), Some((grid, flow, g, e))) = (&mut rt.spatial, spatial) {
+        if let (Some(s), Some((grid, flow, g, e, grid_slot, flow_slot))) =
+            (&mut rt.spatial, spatial)
+        {
             publish_grid_wire_restore(&mut s.grid, grid);
             publish_flow_wire_restore(&mut s.flow, flow);
             s.graph.publish_restore(g);
             s.eqs.publish_restore(e);
+            // Wire publication only keeps existing pages or creates exclusive
+            // pages, so retain counts cannot exceed the preflighted counts.
+            s.grid.capture(grid_slot).expect("preflighted grid slot");
+            s.flow.capture(flow_slot).expect("preflighted flow slot");
         }
         #[cfg(feature = "crowd")]
-        if let (Some(c), Some(t)) = (&mut rt.crowd, crowd) {
+        if let (Some(c), Some((t, snapshot))) = (&mut rt.crowd, crowd) {
             publish_crowd_wire_restore(&mut c.world, t);
+            c.world.capture(snapshot).expect("preflighted crowd slot");
         }
         host.publish_restore(rt, epoch);
-        rt.published = None;
-        rt.capture()?;
+        rt.publish_lease(lease, &host_bytes);
         Ok(())
     }
 }

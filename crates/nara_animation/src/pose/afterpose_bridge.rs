@@ -3342,20 +3342,8 @@ pub(super) mod spring {
             external_colliders: &work.colliders,
             ..Default::default()
         };
-        // Seed freshly constructed springs at animated pose before advancing their first frame
-        // so single-substep frames (`dt = 1/120`) immediately integrate gravity and contacts.
-        // On teleports, run only the `dt = 0` reset pass so momentum is discarded cleanly.
-        if first_frame && !teleported {
-            step_spring_bones(
-                &cached.skeleton,
-                &mut cached.pose,
-                &cached.config,
-                &mut cached.state,
-                &forces,
-                0.0,
-                &mut NoopDebugSink,
-            );
-        }
+        // Afterpose seeds fresh state itself. A zero-time contact solve here would
+        // replace the animated cone axes with the already deflected pose.
         let step_dt = if teleported { 0.0 } else { frame.dt.max(0.0) };
         step_spring_bones(
             &cached.skeleton,
