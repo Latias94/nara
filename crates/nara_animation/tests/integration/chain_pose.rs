@@ -725,3 +725,33 @@ fn springs_clear_momentum_after_world_teleport_and_discontinuity_marker() {
     tick(&mut app);
     assert!(position(&app, joints[2]).abs_diff_eq(teleport + Vec3::X * 2.0, 1e-5));
 }
+
+#[test]
+fn initial_penetration_preserves_animated_cones_across_segments() {
+    let mut app = app();
+    let joints = chain(&mut app, Transform::IDENTITY, 4);
+    let world = app.world_mut().unwrap();
+    let center = Vec3::new(1., -0.07, 0.);
+    world.spawn((
+        Transform::from_translation(center),
+        SpringCollider3d::Sphere {
+            offset: Vec3::ZERO,
+            radius: 0.22,
+        },
+    ));
+    let limit = 0.2_f32;
+    world.spawn(SpringBone3d {
+        gravity: Vec3::Y * 1000.,
+        stiffness: 0.,
+        radius: 0.,
+        max_angle: limit,
+        ..SpringBone3d::new(joints.iter().copied())
+    });
+    app.update_with_delta(Duration::from_secs_f64(1. / 120.))
+        .unwrap();
+    assert!(position(&app, joints[1]).distance(center) >= 0.21999);
+    for &id in &joints[..3] {
+        let local = app.world().get::<Transform>(id).unwrap().orientation();
+        assert!((local * Vec3::X).x >= limit.cos() - 1e-5);
+    }
+}

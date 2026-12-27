@@ -1,7 +1,7 @@
 use crate::*;
 use krisix::prelude::TargetKey;
 use nara_app::{App, CoreStage, FixedRestoreGeneration, PluginError};
-use nara_core::{Color, Vec2, Vec3};
+use nara_core::{Color, Vec3};
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut};
 use nara_render_frame::{DebugDrawDeveloperSet, DeveloperDebugGeometry, ai_overlay::*};
 
@@ -43,6 +43,7 @@ pub(crate) fn project(
     let mut out = AiOverlaySnapshot {
         tick,
         digest,
+        plane: rt.overlay_plane(),
         ..Default::default()
     };
     #[cfg(feature = "spatial")]
@@ -52,13 +53,14 @@ pub(crate) fn project(
         };
         if let Some(s) = rt.spatial() {
             if let Some(row) = s.observe(id, view) {
-                let [x, y, z] = start;
-                let [dx, dy] = row.flow;
-                if [dx, dy] != [0.; 2] {
-                    out.flow_arrows.push(AiFlowArrow {
-                        start,
-                        end: [x + dx, y + dy, z],
-                    });
+                let delta = out.plane.delta(row.flow);
+                let end = [
+                    start[0] + delta[0],
+                    start[1] + delta[1],
+                    start[2] + delta[2],
+                ];
+                if row.flow != [0.; 2] {
+                    out.flow_arrows.push(AiFlowArrow { start, end });
                 }
                 out.influence_cells.push(AiInfluenceCell {
                     center: start,
@@ -98,51 +100,49 @@ pub(crate) fn project(
     out
 }
 pub(crate) fn draw(o: &AiOverlaySnapshot, g: &mut DeveloperDebugGeometry) {
-    let mut line = |a: [f32; 3], b: [f32; 3], color| {
+    let secondary = Vec3::from_array(o.plane.secondary_axis());
+    let mut line = |a: Vec3, b: Vec3, color| {
         if g.two_d.remaining_lines() > 0 {
-            g.two_d
-                .line(Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]), color);
+            g.two_d.line(a.truncate(), b.truncate(), color);
         }
         if g.three_d.remaining_lines() > 0 {
-            g.three_d
-                .line(Vec3::from_array(a), Vec3::from_array(b), color);
+            g.three_d.line(a, b, color);
         }
     };
     for t in o.target_lines.as_slice() {
-        line(t.start, t.end, Color::rgb(1., 0.3, 0.1));
+        line(t.start.into(), t.end.into(), Color::rgb(1., 0.3, 0.1));
     }
     for c in o.eqs_candidates.as_slice() {
-        let [x, y, z] = c.position;
         let color = if c.selected {
             Color::WHITE
         } else {
             Color::rgb(1., 0.8, 0.)
         };
-        line([x - 0.1, y, z], [x + 0.1, y, z], color);
-        line([x, y - 0.1, z], [x, y + 0.1, z], color);
+        let center = Vec3::from_array(c.position);
+        for axis in [Vec3::X, secondary] {
+            line(center - axis * 0.1, center + axis * 0.1, color);
+        }
     }
     for a in o.flow_arrows.as_slice() {
         let color = Color::rgb(0., 0.8, 1.);
-        line(a.start, a.end, color);
-        let [x, y, z] = a.end;
-        let dx = x - a.start[0];
-        let dy = y - a.start[1];
+        let start = Vec3::from_array(a.start);
+        let end = Vec3::from_array(a.end);
+        line(start, end, color);
+        let delta = end - start;
+        let side = Vec3::X.cross(secondary).cross(delta);
         for k in [-0.15, 0.15] {
-            line(
-                a.end,
-                [x - 0.3 * dx + k * dy, y - 0.3 * dy - k * dx, z],
-                color,
-            );
+            line(end, end - delta * 0.3 + side * k, color);
         }
     }
     for c in o.influence_cells.as_slice() {
-        let [x, y, z] = c.center;
-        let [u, v] = c.half_extents;
+        let center = Vec3::from_array(c.center);
+        let u = Vec3::X * c.half_extents[0];
+        let v = secondary * c.half_extents[1];
         let p = [
-            [x - u, y - v, z],
-            [x + u, y - v, z],
-            [x + u, y + v, z],
-            [x - u, y + v, z],
+            center - u - v,
+            center + u - v,
+            center + u + v,
+            center - u + v,
         ];
         for i in 0..4 {
             line(

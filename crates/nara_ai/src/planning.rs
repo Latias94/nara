@@ -25,7 +25,7 @@ pub(crate) fn validate(
             .and_then(|id| brain.quota_pool(id))
             .is_some_and(|p| p.keyed_by_target_slot);
         if def.targeted != (target_fact.is_some() || default_target != TargetKey::None)
-            || keyed && !valid_slot(FactValue::Target(default_target))
+            || target_fact.is_none() && keyed && !valid_slot(FactValue::Target(default_target))
         {
             return Err(AiError::InvalidTarget(action));
         }
@@ -68,6 +68,7 @@ impl AiRuntime {
         }
         krisix_htn::planner::PlannerRequirements::compute(&domain, limits)?;
         self.planners.config = Some((domain, limits));
+        self.published = None;
         Ok(())
     }
     pub fn planner(&self, id: AgentId) -> Option<&Planner> {
@@ -90,6 +91,9 @@ impl AiRuntime {
     }
 }
 impl Planners {
+    pub fn configured(&self) -> bool {
+        self.config.is_some()
+    }
     pub fn make(&self, id: AgentId) -> Result<Planner, AiError> {
         let (d, l) = self.config.as_ref().ok_or(AiError::InvalidConfiguration)?;
         Ok(HtnPlanner::new_shared(d.clone(), *l, id)?)
@@ -110,7 +114,7 @@ impl Planners {
         &mut self,
         tick: Tick,
         k: &mut Kernel<'_, '_>,
-    ) -> Result<BTreeMap<AgentId, PlanStep>, AiError> {
+    ) -> Result<BTreeMap<AgentId, ActionProposal>, AiError> {
         let mut submitted = BTreeMap::new();
         for (&id, p) in &mut self.live {
             if let Some(wake) = p.step_plan(tick, p.limits().max_expansions).1 {
@@ -125,7 +129,7 @@ impl Planners {
                     .ok_or(AiError::UnknownAction(s.action))?;
                 if let Some(proposal) = p.propose_current_step(a, UtilityValue::ONE, false)? {
                     k.push_external_proposal(proposal)?;
-                    submitted.insert(id, s);
+                    submitted.insert(id, proposal);
                 }
             }
         }
@@ -136,7 +140,7 @@ impl Planners {
         tick: Tick,
         k: &Kernel<'_, '_>,
         token: &PreparedCommit,
-        submitted: &BTreeMap<AgentId, PlanStep>,
+        submitted: &BTreeMap<AgentId, ActionProposal>,
     ) -> Result<Vec<PreparedHtnCommit>, AiError> {
         use StepCommitOutcome as O;
         self.live

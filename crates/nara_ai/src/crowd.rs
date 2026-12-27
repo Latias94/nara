@@ -166,15 +166,41 @@ impl CrowdAiWorld {
         }
         Ok(())
     }
-    /// Project matching action IDs after this tick's crowd evaluation for visibility at F+1.
-    pub(crate) fn project(&mut self, k: &Kernel<'_, '_>) -> Result<(), AiError> {
-        let mut orders = BTreeMap::new();
+    /// Include retained executions alongside accepted replacements. The lowest
+    /// matching channel wins for each commander, independent of worker order.
+    pub(crate) fn prepare_orders(
+        &self,
+        k: &Kernel<'_, '_>,
+        prepared: &PreparedCommit,
+    ) -> Result<BTreeMap<AgentId, CrowdGroupOrder>, AiError> {
+        let commanders: std::collections::BTreeSet<_> = self
+            .world
+            .units_by_id()
+            .filter_map(|u| match u.group {
+                CrowdGroup::Regiment(id) => Some(id),
+                CrowdGroup::Independent => None,
+            })
+            .collect();
+        let mut slots = BTreeMap::new();
         for slot in k.committed_slots() {
-            let action = CrowdActionId(slot.action.0);
-            if self.world.compiled_config().action(action).is_some()
-                && let Some(a) = k.brain().action(slot.action)
+            if commanders.contains(&slot.key.agent)
+                && k.prepared_exit(prepared, slot.key)?.is_none()
             {
-                orders.entry(slot.key.agent).or_insert(CrowdGroupOrder {
+                slots.insert((slot.key.agent, slot.key.channel), slot.action);
+            }
+        }
+        for v in k.prepared_verdicts(prepared)? {
+            if v.accepted && commanders.contains(&v.agent) {
+                slots.insert((v.agent, v.channel), v.action);
+            }
+        }
+        let mut orders = BTreeMap::new();
+        for ((id, _), action_id) in slots {
+            let action = CrowdActionId(action_id.0);
+            if self.world.compiled_config().action(action).is_some()
+                && let Some(a) = k.brain().action(action_id)
+            {
+                orders.entry(id).or_insert(CrowdGroupOrder {
                     action,
                     priority: a.priority,
                     utility: UtilityValue::ONE,
@@ -184,6 +210,12 @@ impl CrowdAiWorld {
         if orders.len() > self.world.config().max_group_orders {
             return Err(CrowdError::CapacityExceeded.into());
         }
+        Ok(orders)
+    }
+    pub(crate) fn publish_orders(
+        &mut self,
+        orders: BTreeMap<AgentId, CrowdGroupOrder>,
+    ) -> Result<(), AiError> {
         while let Some(&(id, _)) = self.world.group_orders().last() {
             self.world.clear_group_order(id);
         }
@@ -205,8 +237,35 @@ impl AiRuntime {
     pub fn crowd(&self) -> Option<&CrowdAiWorld> {
         self.crowd.as_ref()
     }
-    pub fn crowd_mut(&mut self) -> Option<&mut CrowdAiWorld> {
+    pub fn crowd_mut(&mut self) -> Option<CrowdEdit<'_>> {
         self.published = None;
-        self.crowd.as_mut()
+        if let Err(e) = self.drain_retired() {
+            self.fault = Some(e);
+            return None;
+        }
+        self.crowd.as_mut().map(CrowdEdit)
+    }
+}
+
+/// Borrow the live crowd without allowing replacement of its page pool.
+pub struct CrowdEdit<'a>(&'a mut CrowdAiWorld);
+impl std::ops::Deref for CrowdEdit<'_> {
+    type Target = CrowdAiWorld;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+impl CrowdEdit<'_> {
+    pub fn set_velocity(&mut self, id: CrowdUnitId, velocity: [f32; 2]) -> Result<(), AiError> {
+        self.0.set_velocity(id, velocity)
+    }
+    pub fn spawn_units(
+        &mut self,
+        units: Vec<(CrowdUnitId, CrowdGroup, CrowdArchetypeId, CrowdMotion)>,
+    ) -> Result<(), AiError> {
+        self.0.spawn_units(units)
+    }
+    pub fn despawn_units(&mut self, ids: &mut [CrowdUnitId]) -> Result<usize, AiError> {
+        self.0.despawn_units(ids)
     }
 }

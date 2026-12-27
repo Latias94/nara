@@ -928,6 +928,7 @@ struct BaryxBodyEntry {
     body_id: BodyId,
     motion: RigidBodyMode,
     parked: bool,
+    sync_rolled_back: bool,
     explicit_body: bool,
     collider: Option<BaryxBodyCollider>,
     pose: PreviousPhysicsPose2d,
@@ -1051,6 +1052,31 @@ pub(crate) struct BaryxCheckpoint2d {
     one_way_passages: BTreeMap<Entity, BTreeMap<Entity, BaryxCharPassage>>,
     one_way_exits: BTreeSet<(Entity, Entity)>,
     solver_passages: BTreeSet<(Entity, Entity)>,
+}
+
+fn canonical_contact_feature(id: u16, swap: bool) -> u16 {
+    // Match baryx-geom2d Manifold2d::flip, including constant features.
+    if swap { id ^ 0x8000 } else { id }
+}
+
+type CanonicalContactPoint2d = ([f32; 2], [f32; 2], [f32; 3], u16);
+fn encode_contact_points(pts: &mut [CanonicalContactPoint2d], out: &mut FixedBytes<'_>) {
+    pts.sort_unstable_by(|x, y| {
+        x.0[0]
+            .to_bits()
+            .cmp(&y.0[0].to_bits())
+            .then_with(|| x.0[1].to_bits().cmp(&y.0[1].to_bits()))
+            .then_with(|| x.1[0].to_bits().cmp(&y.1[0].to_bits()))
+            .then_with(|| x.1[1].to_bits().cmp(&y.1[1].to_bits()))
+            .then_with(|| x.3.cmp(&y.3))
+    });
+    out.len_prefix(pts.len());
+    for &(la, lb, scalars, feature_id) in pts.iter() {
+        out.floats(la);
+        out.floats(lb);
+        out.floats(scalars);
+        out.u64(u64::from(feature_id));
+    }
 }
 
 // Invalid ECS input retires the body. A rejected native edit preserves the committed body.
@@ -2061,7 +2087,7 @@ impl BaryxWorld2d {
             [f32; 2],
             f32,
             (bool, f32),
-            Vec<([f32; 2], [f32; 2], [f32; 3])>,
+            Vec<CanonicalContactPoint2d>,
         );
         let mut manifolds: Vec<CanonicalManifold2d> = Vec::new();
         // The native visitor follows CNST order, including sleeping non-retired contacts.
@@ -2105,7 +2131,7 @@ impl BaryxWorld2d {
             } else {
                 m.rolling_impulse + 0.0
             };
-            let mut pts: Vec<([f32; 2], [f32; 2], [f32; 3])> = m
+            let pts: Vec<_> = m
                 .points()
                 .iter()
                 .map(|p| {
@@ -2120,17 +2146,10 @@ impl BaryxWorld2d {
                             p.normal_impulse + 0.0,
                             p.tangent_impulse + 0.0,
                         ],
+                        canonical_contact_feature(p.feature_id.0, swap),
                     )
                 })
                 .collect();
-            pts.sort_unstable_by(|x, y| {
-                x.0[0]
-                    .to_bits()
-                    .cmp(&y.0[0].to_bits())
-                    .then_with(|| x.0[1].to_bits().cmp(&y.0[1].to_bits()))
-                    .then_with(|| x.1[0].to_bits().cmp(&y.1[0].to_bits()))
-                    .then_with(|| x.1[1].to_bits().cmp(&y.1[1].to_bits()))
-            });
             manifolds.push((key, normal, rolling, step, pts));
         });
         if steps.next().is_some() {
@@ -2141,7 +2160,7 @@ impl BaryxWorld2d {
         }
         manifolds.sort_unstable_by_key(|(key, ..)| *key);
         out.len_prefix(manifolds.len());
-        for ((ea, pa, eb, pb), normal, rolling, (sleeping, h), pts) in manifolds {
+        for ((ea, pa, eb, pb), normal, rolling, (sleeping, h), mut pts) in manifolds {
             out.u64(ea);
             out.u64(u64::from(pa));
             out.u64(eb);
@@ -2150,12 +2169,7 @@ impl BaryxWorld2d {
             out.f32(rolling);
             out.flag(sleeping);
             out.f32(h);
-            out.len_prefix(pts.len());
-            for (la, lb, scalars) in pts {
-                out.floats(la);
-                out.floats(lb);
-                out.floats(scalars);
-            }
+            encode_contact_points(&mut pts, out);
         }
     }
 
@@ -2297,6 +2311,9 @@ impl BaryxWorld2d {
             let Ok(input) = bodies.get(entity) else {
                 continue;
             };
+            if let Some(entry) = self.bodies.get_mut(&entity) {
+                entry.sync_rolled_back = false;
+            }
             let teleport = input.teleport;
             match self.synchronize_body(input, default_mode) {
                 Ok(consumed) => {
@@ -2317,6 +2334,9 @@ impl BaryxWorld2d {
                     self.errors.insert(entity, error);
                 }
                 Err(BodySyncError::RolledBack(error)) => {
+                    if let Some(entry) = self.bodies.get_mut(&entity) {
+                        entry.sync_rolled_back = true;
+                    }
                     self.errors.insert(entity, error);
                 }
             }
@@ -3061,6 +3081,7 @@ impl BaryxWorld2d {
                             body_id,
                             motion,
                             parked: false,
+                            sync_rolled_back: false,
                             explicit_body: input.kind.is_some(),
                             collider: None,
                             pose: init_pose,
@@ -4853,7 +4874,8 @@ impl BaryxWorld2d {
             .bodies
             .iter()
             .filter_map(|(&entity, entry)| {
-                (!entry.parked && entry.motion != RigidBodyMode::Static).then_some(entity)
+                (!entry.parked && !entry.sync_rolled_back && entry.motion != RigidBodyMode::Static)
+                    .then_some(entity)
             })
             .collect();
         candidates.sort_unstable_by_key(|&entity| (self.body_order_key(entity), entity));
@@ -8793,6 +8815,73 @@ mod w107b_debt_tests {
                 canonical(&b, &[], &bad),
                 Err(nara_app::FixedDigestError::Encoding(_))
             ));
+        }
+    }
+
+    #[test]
+    fn rollback_keeps_teleport_and_velocity_until_primitive_retry() {
+        let mut app = baryx_app();
+        let id = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::Circle { radius: 1. },
+                Transform::IDENTITY,
+                Velocity2d::default(),
+            ))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        let ecs = app.world_mut().unwrap();
+        let target = Transform::from_xyz(32., 4., 0.);
+        let velocity = Velocity2d {
+            linear: Vec2::X * 12.,
+            ..Default::default()
+        };
+        let updated = Collider2d::Circle { radius: 2. };
+        baryx_mut(ecs.resource_mut::<PhysicsWorld2d>().into_inner()).fail_attach_at = Some(1);
+        ecs.entity_mut(id)
+            .insert((updated.clone(), target, Teleport2d, velocity));
+        app.step_fixed(STEP).unwrap();
+        let ecs = app.world_mut().unwrap();
+        assert!(ecs.resource::<PhysicsWorld2d>().body_error(id).is_some());
+        assert_eq!(ecs.get::<Transform>(id), Some(&target));
+        assert_eq!(ecs.get::<Velocity2d>(id), Some(&velocity));
+        assert!(ecs.get::<Teleport2d>(id).is_some());
+        baryx_mut(ecs.resource_mut::<PhysicsWorld2d>().into_inner()).fail_attach_at = None;
+        app.step_fixed(STEP).unwrap();
+        let ecs = app.world();
+        let physics = ecs.resource::<PhysicsWorld2d>();
+        assert!(physics.body_error(id).is_none());
+        assert!(
+            matches!(baryx_ref(physics).committed_collider_spec(id),Some((ColliderSpec::Primitive(spec),_)) if *spec == updated)
+        );
+        assert!(ecs.get::<Teleport2d>(id).is_none());
+        assert!(ecs.get::<Transform>(id).unwrap().translation.x > 32.);
+        assert!((ecs.get::<Velocity2d>(id).unwrap().linear.x - 12.).abs() < 0.001);
+    }
+
+    #[test]
+    fn canonical_contact_feature_preserves_identity_across_orientation() {
+        let encode = |features: [u16; 2], swap| {
+            let mut points = features.map(|id| {
+                (
+                    [0.; 2],
+                    [0.; 2],
+                    [0.; 3],
+                    canonical_contact_feature(id, swap),
+                )
+            });
+            let mut out = FixedBytes::new(&|_| None);
+            encode_contact_points(&mut points, &mut out);
+            out.try_finish().unwrap()
+        };
+        assert_eq!(encode([1, 2], false), encode([0x8002, 0x8001], true));
+        assert_ne!(encode([1, 2], false), encode([1, 3], false));
+        for id in [0, 1, 0x7234, 0xffff] {
+            assert_eq!(canonical_contact_feature(id, false), id);
+            assert_eq!(canonical_contact_feature(id ^ 0x8000, true), id);
+            assert_ne!(canonical_contact_feature(id ^ 1, false), id);
         }
     }
 

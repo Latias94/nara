@@ -5,6 +5,13 @@ use krisix::{
 };
 use std::sync::Arc;
 fn brain(delivery: ActionDeliveryPolicy, targeted: bool) -> Arc<CompiledBrain<'static>> {
+    channel_brain(delivery, targeted, 1)
+}
+fn channel_brain(
+    delivery: ActionDeliveryPolicy,
+    targeted: bool,
+    channels: u8,
+) -> Arc<CompiledBrain<'static>> {
     let action = ActionDef {
         id: ActionId(0),
         channel: ChannelId(0),
@@ -27,19 +34,25 @@ fn brain(delivery: ActionDeliveryPolicy, targeted: bool) -> Arc<CompiledBrain<'s
         id: ScopeId(0),
         parent: None,
         depth: 0,
-        actions: IndexRange::new(0, 1),
+        actions: IndexRange::new(0, u32::from(channels)),
         transitions: IndexRange::new(0, 0),
         unhandled_completion: UnhandledCompletionPolicy::Stay,
         failure_target: None,
     };
     Arc::new(
         CompiledBrain::bind_owned(OwnedBrainSpec {
-            num_channels: 1,
+            num_channels: channels,
             root_scope: ScopeId(0),
             default_cadence_period: 1,
             scopes: Box::new([scope]),
-            scope_actions: Box::new([action.id]),
-            actions: Box::new([action]),
+            scope_actions: (0..channels).map(|i| ActionId(i.into())).collect(),
+            actions: (0..channels)
+                .map(|i| ActionDef {
+                    id: ActionId(i.into()),
+                    channel: ChannelId(i),
+                    ..action
+                })
+                .collect(),
             considerations: Box::new([]),
             lut_table: Box::new([]),
             transitions: Box::new([]),
@@ -324,6 +337,11 @@ fn portable_core_retains_unsettled_effect_and_rejects_corruption() {
     assert_eq!(r.settle(Tick(0)).len(), 1);
     s.restore(&mut r).unwrap();
     assert_eq!(r.checkpoint().unwrap().digest, digest);
+    assert!(r.settle(Tick(0)).is_empty());
+    // An independent host has not settled the saved edge.
+    let mut r = runtime(1, 5, ActionDeliveryPolicy::DeferredUntilSettlement);
+    s.restore(&mut r).unwrap();
+    assert_eq!(r.checkpoint().unwrap().digest, digest);
     s.payload_words[8] ^= 1;
     assert!(s.restore(&mut r).is_err());
     assert_eq!(r.host_branch_epoch(), 1);
@@ -413,9 +431,15 @@ mod htn {
         }
         let mut v = AiReadView::default();
         v.set_candidates(AgentId(1), ActionId(0), [TargetKey::Entity(1)]);
+        let mut scores = Vec::new();
         for tick in 0..3 {
-            r.step(Tick(tick), &v, &mut AiInputs::default()).unwrap();
+            let page = r
+                .step(Tick(tick), &v, &mut AiInputs::default())
+                .unwrap()
+                .decision(Some(2), None);
+            scores.extend(page.entries.into_iter().filter_map(|(_, d)| d.score));
         }
+        assert_eq!(scores, [1.0]);
         let first = r.planner(AgentId(1)).unwrap();
         assert_eq!(first.last_outcome(), Some(PlanOutcome::Rejected));
         assert!(!first.is_active_step_in_flight());
@@ -441,10 +465,10 @@ mod htn {
             ..base.as_spec()
         })
         .unwrap();
-        let check = |default, write| {
+        let check = |default, write, unused| {
             let task = TaskDef::Primitive {
                 action: ActionId(0),
-                default_target: TargetKey::None,
+                default_target: unused,
                 target_fact: Some(FactKey(0)),
                 precond_start: 0,
                 precond_len: 0,
@@ -473,9 +497,16 @@ mod htn {
         };
         let slot = TargetKey::Slot(SlotId(2));
         let bad = TargetKey::Entity(5);
-        assert!(check(TargetKey::None, slot).is_ok());
-        assert_eq!(check(bad, slot), Err(AiError::InvalidTarget(ActionId(0))));
-        assert_eq!(check(slot, bad), Err(AiError::InvalidTarget(ActionId(0))));
+        assert!(check(slot, slot, bad).is_ok());
+        assert!(check(TargetKey::None, slot, TargetKey::None).is_ok());
+        assert_eq!(
+            check(bad, slot, TargetKey::None),
+            Err(AiError::InvalidTarget(ActionId(0)))
+        );
+        assert_eq!(
+            check(slot, bad, TargetKey::None),
+            Err(AiError::InvalidTarget(ActionId(0)))
+        );
     }
     fn start(r: &mut AiRuntime) {
         let id = AgentId(1);
@@ -707,7 +738,7 @@ fn crowd_workers_casualties_orders_and_kinematics() {
         assert_eq!(step(&mut a, t), step(&mut b, t));
     }
     let anchor = a.checkpoint().unwrap();
-    let c = a.crowd_mut().unwrap();
+    let mut c = a.crowd_mut().unwrap();
     assert!(c.world().group_order(AgentId(1)).is_some());
     assert_eq!(
         c.kinematics().get(CrowdUnitId(100)).unwrap().position,
@@ -920,4 +951,520 @@ fn cow_slots_return_only_after_final_pin_and_reuse_over_many_ticks() {
     }
     r.restore(&pin).unwrap();
     assert_eq!(r.capture().unwrap().digest, pin.digest);
+}
+
+#[test]
+fn settled_edges_do_not_reappear_through_later_anchors() {
+    let mut r = runtime(1, 5, ActionDeliveryPolicy::DeferredUntilSettlement);
+    r.sync_agents([agent(1)]).unwrap();
+    step(&mut r, 5);
+    let first = r.checkpoint().unwrap();
+    r.sync_agents([agent(1), agent(2)]).unwrap();
+    step(&mut r, 6);
+    let second = r.checkpoint().unwrap();
+    step(&mut r, 7);
+    let effects = r.settle(Tick(5));
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].slot.key.agent, AgentId(1));
+    r.restore(&second).unwrap();
+    assert_eq!(r.capture().unwrap().digest(), second.digest());
+    assert!(r.settle(Tick(4)).is_empty());
+    assert!(r.settle(Tick(5)).is_empty());
+    let later = r.settle(Tick(6));
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].slot.key.agent, AgentId(2));
+    r.restore(&first).unwrap();
+    assert!(r.settle(Tick(6)).is_empty());
+}
+
+#[test]
+fn replay_retains_all_4097_live_enter_edges() {
+    let b = brain(ActionDeliveryPolicy::DeduplicatedEdge, false);
+    let config = KernelConfig::for_brain(&b, 4097, 8);
+    let mut r = AiRuntime::new(b, config, 4, 4).unwrap();
+    r.delivery.ledger_limit = 4097;
+    r.sync_agents((1..=4097).map(agent)).unwrap();
+    let before = r.capture().unwrap();
+    let digest = step(&mut r, 5);
+    assert_eq!(r.effects().len(), 4097);
+    r.restore(&before).unwrap();
+    assert_eq!(step(&mut r, 5), digest);
+    assert!(r.effects().is_empty());
+}
+
+#[test]
+fn full_ledger_rejects_new_edges_before_commit_until_settled() {
+    let mut r = runtime(1, 5, ActionDeliveryPolicy::DeduplicatedEdge);
+    r.delivery.ledger_limit = 1;
+    r.sync_agents([agent(1)]).unwrap();
+    step(&mut r, 5);
+    r.sync_agents([agent(1), agent(2)]).unwrap();
+    let anchor = r.capture().unwrap();
+    assert_eq!(
+        r.step(Tick(6), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap_err(),
+        AiError::EffectLedgerFull
+    );
+    assert!(
+        r.kernel()
+            .active_execution(AgentId(2), ChannelId(0))
+            .is_none()
+    );
+    r.restore(&anchor).unwrap();
+    assert!(r.settle(Tick(5)).is_empty());
+    step(&mut r, 6);
+    assert_eq!(r.effects().len(), 1);
+    assert_eq!(r.effects()[0].slot.key.agent, AgentId(2));
+}
+
+#[test]
+fn callbacks_are_instance_local_but_digests_are_portable() {
+    let mut a = simple();
+    let mut b = simple();
+    for rt in [&mut a, &mut b] {
+        rt.sync_agents([agent(1)]).unwrap();
+    }
+    assert_eq!(step(&mut a, 0), step(&mut b, 0));
+    let key = a.effects()[0].slot.key;
+    let cb = a.callback(key).unwrap();
+    assert_ne!(b.callback(key).unwrap().instance_id, cb.instance_id);
+    let mut inputs = AiInputs::default();
+    assert_eq!(
+        inputs.push_feedback(&b, cb, TaskStatus::Success),
+        Err(AiError::StaleCallback)
+    );
+    inputs.push_feedback(&a, cb, TaskStatus::Success).unwrap();
+    assert_eq!(
+        b.step(Tick(1), &AiReadView::default(), &mut inputs)
+            .unwrap_err(),
+        AiError::StaleCallback
+    );
+}
+
+#[test]
+fn fixed_capture_fails_immediately_for_unpublished_and_faulted_runtime() {
+    use nara_app::{App, FixedCheckpoint, FixedCheckpointError};
+    let mut app = App::new();
+    app.add_plugin(AiPlugin).unwrap();
+    app.world_mut().unwrap().spawn(agent(1));
+    for fault in [None, Some(AiError::StaleCallback)] {
+        let mut rt = simple();
+        if fault.is_none() {
+            rt.sync_agents([agent(1)]).unwrap();
+        }
+        rt.fault = fault;
+        app.world_mut().unwrap().insert_resource(rt);
+        assert!(matches!(
+            app.capture_fixed_timeline(),
+            Err(FixedCheckpointError::CaptureFailed {
+                component: AiAgent::KEY,
+                ..
+            })
+        ));
+        assert!(!app.rollback_admission().world_tainted);
+    }
+}
+
+#[test]
+fn fixed_restore_rejects_incompatible_runtime_before_writing_time() {
+    use nara_app::{App, FixedCheckpointError, FixedTime};
+    let mut app = App::new();
+    app.add_plugin(AiPlugin).unwrap();
+    app.world_mut().unwrap().spawn(agent(1));
+    app.world_mut().unwrap().insert_resource(simple());
+    let dt = std::time::Duration::from_millis(16);
+    app.step_fixed(dt).unwrap();
+    let anchor = app.capture_fixed_timeline().unwrap();
+    app.step_fixed(dt).unwrap();
+    let time = *app.world().resource::<FixedTime>();
+    let check = |app: &mut App| {
+        assert!(matches!(
+            app.restore_fixed_timeline(&anchor),
+            Err(FixedCheckpointError::ComponentRestoreMismatch { .. })
+        ));
+        assert_eq!(*app.world().resource::<FixedTime>(), time);
+        assert!(!app.rollback_admission().world_tainted);
+    };
+    #[cfg(feature = "spatial")]
+    {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<AiRuntime>()
+            .attach_spatial(spatial(1))
+            .unwrap();
+        check(&mut app);
+    }
+    app.world_mut().unwrap().remove_resource::<AiRuntime>();
+    check(&mut app);
+    app.world_mut().unwrap().insert_resource(simple());
+    check(&mut app);
+}
+
+#[test]
+fn fixed_fault_stops_gameplay_and_clears_projections() {
+    use nara_app::{App, CoreStage, FixedSimSet};
+    use nara_ecs::{IntoScheduleConfigs, ResMut, Resource};
+    #[derive(Resource, Default)]
+    struct Calls(usize);
+    let mut app = App::new();
+    app.add_plugin(AiPlugin).unwrap();
+    app.init_resource::<Calls>()
+        .unwrap()
+        .add_systems(
+            CoreStage::FixedUpdate,
+            (|mut calls: ResMut<Calls>| calls.0 += 1).in_set(FixedSimSet::GameplayIntent),
+        )
+        .unwrap();
+    app.world_mut().unwrap().insert_resource(simple());
+    app.world_mut().unwrap().spawn(agent(1));
+    let dt = std::time::Duration::from_millis(16);
+    app.step_fixed(dt).unwrap();
+    let rt = app.world().resource::<AiRuntime>();
+    assert_eq!(rt.effects().len(), 1);
+    let digest = rt.checkpoint().unwrap().digest();
+    app.world_mut().unwrap().spawn(agent(1));
+    #[cfg(feature = "debug-draw")]
+    {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<nara_render_frame::AiOverlaySnapshot>()
+            .tick = 99;
+    }
+    assert!(app.step_fixed(dt).is_err());
+    assert_eq!(app.world().resource::<Calls>().0, 1);
+    let rt = app.world().resource::<AiRuntime>();
+    assert_eq!(rt.fault(), Some(&AiError::DuplicateAgent(AgentId(1))));
+    assert!(rt.effects().is_empty());
+    let source = app.world().resource::<AiObserveSnapshotSource>();
+    assert_eq!(source.status(), AiObserveStatus::Faulted);
+    let page = source.summary(None, None);
+    assert_eq!(page.summary.digest, digest);
+    assert!(page.entries.is_empty());
+    #[cfg(feature = "debug-draw")]
+    assert_eq!(
+        app.world()
+            .resource::<nara_render_frame::AiOverlaySnapshot>()
+            .tick,
+        0
+    );
+}
+
+#[test]
+fn ecs_retires_feedback_on_despawn_and_clears_observations_on_removal() {
+    let mut app = nara_app::App::new();
+    app.add_plugin(AiPlugin).unwrap();
+    app.world_mut().unwrap().insert_resource(simple());
+    let entity = app.world_mut().unwrap().spawn(agent(1)).id();
+    let dt = std::time::Duration::from_millis(16);
+    app.step_fixed(dt).unwrap();
+    let rt = app.world().resource::<AiRuntime>();
+    let cb = rt.callback(rt.effects()[0].slot.key).unwrap();
+    let mut inputs = AiInputs::default();
+    inputs.push_feedback(rt, cb, TaskStatus::Success).unwrap();
+    app.world_mut().unwrap().insert_resource(inputs);
+    app.world_mut().unwrap().despawn(entity);
+    app.step_fixed(dt).unwrap();
+    assert!(app.world().resource::<AiInputs>().feedback.is_empty());
+    assert_eq!(
+        app.world().resource::<AiObserveSnapshotSource>().status(),
+        AiObserveStatus::Live
+    );
+    app.world_mut().unwrap().remove_resource::<AiRuntime>();
+    #[cfg(feature = "debug-draw")]
+    {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<nara_render_frame::AiOverlaySnapshot>()
+            .tick = 99;
+    }
+    app.step_fixed(dt).unwrap();
+    assert_eq!(
+        app.world().resource::<AiObserveSnapshotSource>().status(),
+        AiObserveStatus::Uninitialized
+    );
+    #[cfg(feature = "debug-draw")]
+    assert_eq!(
+        app.world()
+            .resource::<nara_render_frame::AiOverlaySnapshot>()
+            .tick,
+        0
+    );
+}
+
+#[test]
+fn all_channels_report_fresh_worker_scores_then_unscored_renewals() {
+    let brain = channel_brain(ActionDeliveryPolicy::Continuous, false, 2);
+    let config = KernelConfig::for_brain(&brain, 4, 0);
+    let mut rt = AiRuntime::new(brain, config, 2, 4).unwrap();
+    rt.sync_agents([agent(1)]).unwrap();
+    let view = AiReadView::default();
+    for (tick, score) in [(0, Some(1.0)), (1, None)] {
+        let source = rt
+            .step(Tick(tick), &view, &mut AiInputs::default())
+            .unwrap();
+        let page = source.decision(Some(1), None);
+        assert_eq!(page.entries.len(), 2);
+        for (i, (_, entry)) in page.entries.iter().enumerate() {
+            assert_eq!(entry.channel as usize, i);
+            assert_eq!(entry.action_id, Some(i as u16));
+            assert_eq!(entry.score, score);
+        }
+        rt.set_optional_budget(0);
+    }
+}
+
+#[test]
+fn portable_capture_rejects_single_oversized_section_within_total_limit() {
+    let rt = simple();
+    let limits = WireLimits {
+        max_section_bytes: 32,
+        ..Default::default()
+    };
+    let full = AiSnapshot::capture(&rt).unwrap();
+    assert!(u64::from(full.payload_byte_len) < limits.max_bytes);
+    assert_eq!(
+        AiSnapshot::capture_limited(&rt, limits),
+        Err(AiError::Wire(WireError::LimitExceeded))
+    );
+}
+
+#[cfg(feature = "spatial")]
+fn limited_grid(pages: usize) -> SpatialAiWorld {
+    let mut s = spatial(1);
+    let mut config = s.grid.config();
+    config.tile_pool_pages = pages;
+    s.grid = krisix_spatial::prelude::ChunkedGridField::new_owned(config).unwrap();
+    s
+}
+
+#[cfg(feature = "spatial")]
+#[test]
+fn failed_wall_edit_preserves_flow_and_dropped_pins_free_pages_before_edit() {
+    use krisix_spatial::prelude::*;
+    let mut r = simple();
+    r.attach_spatial(limited_grid(2)).unwrap();
+    let anchor = r.capture().unwrap();
+    let s = r.spatial().unwrap();
+    let cell = s.flow.local_to_cell(0, 0, 1).unwrap();
+    let cost = s.flow.traversal_cost(cell);
+    let revision = s.flow.topology_revision();
+    assert_eq!(
+        r.edit_spatial(Tick(0)).unwrap().set_cost(cell, 0),
+        Err(AiError::Spatial(SpatialError::CapacityExceeded))
+    );
+    let s = r.spatial().unwrap();
+    assert_eq!(s.flow.traversal_cost(cell), cost);
+    assert_eq!(s.flow.topology_revision(), revision);
+    assert!(s.grid.is_open(cell));
+    drop(anchor);
+    r.edit_spatial(Tick(0)).unwrap().set_cost(cell, 0).unwrap();
+    r.capture().unwrap();
+    let mut edit = r.edit_spatial(Tick(0)).unwrap();
+    edit.set_cost(cell, 0).unwrap();
+    assert!(!edit.grid.is_open(cell));
+    assert_eq!(edit.flow.traversal_cost(cell), Some(0));
+}
+
+#[cfg(feature = "spatial")]
+#[test]
+fn stage_capacity_failure_does_not_consume_enter_edge() {
+    use krisix_spatial::prelude::*;
+    let mut r = runtime(1, 5, ActionDeliveryPolicy::DeduplicatedEdge);
+    r.attach_spatial(limited_grid(3)).unwrap();
+    let extra = r.capture().unwrap();
+    step(&mut r, 0);
+    r.sync_agents([agent(1)]).unwrap();
+    let clean = r.capture().unwrap();
+    assert_eq!(
+        r.step(Tick(1), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap_err(),
+        AiError::Spatial(SpatialError::CapacityExceeded)
+    );
+    assert!(matches!(
+        r.kernel().committed_events(),
+        [IntentEvent::Enter(
+            _,
+            EffectDelivery::DeduplicatedEdge { .. }
+        )]
+    ));
+    drop(extra);
+    r.restore(&clean).unwrap();
+    step(&mut r, 1);
+    assert_eq!(r.effects().len(), 1);
+    assert_eq!(r.effects()[0].slot.key.agent, AgentId(1));
+}
+
+#[cfg(feature = "spatial")]
+#[test]
+fn recycle_error_retains_every_slot_and_rebinding_is_rejected() {
+    let mut r = runtime(1, 3, ActionDeliveryPolicy::Continuous);
+    r.attach_spatial(spatial(1)).unwrap();
+    let a = r.capture().unwrap();
+    let b = r.capture().unwrap();
+    let current = r.capture().unwrap();
+    assert_eq!(
+        r.attach_spatial(spatial(1)),
+        Err(AiError::InvalidConfiguration)
+    );
+    // Inject an ownership mismatch inaccessible through SpatialEdit.
+    let flow = std::mem::replace(&mut r.spatial.as_mut().unwrap().flow, spatial(1).flow);
+    drop((a, b));
+    assert!(r.drain_retired().is_err());
+    r.spatial.as_mut().unwrap().flow = flow;
+    r.drain_retired().unwrap();
+    let a = r.capture().unwrap();
+    let b = r.capture().unwrap();
+    assert_eq!(a.digest(), current.digest());
+    assert_eq!(b.digest(), current.digest());
+    assert!(matches!(r.capture(), Err(AiError::SnapshotPoolExhausted)));
+}
+
+#[cfg(feature = "spatial")]
+#[test]
+fn portable_restore_validates_eqs_capacity_before_publication() {
+    use krisix_spatial::prelude::*;
+    let mut r = simple();
+    r.attach_spatial(spatial(1)).unwrap();
+    let old = r.capture().unwrap();
+    let save = AiSnapshot::capture(&r).unwrap();
+    r.sync_agents([agent(1)]).unwrap();
+    step(&mut r, 0);
+    let published = r.checkpoint().unwrap();
+    let key = r.effects()[0].slot.key;
+    let cb = r.callback(key).unwrap();
+    // Simulate a changed host configuration with an old-sized recycled slot.
+    drop(old);
+    r.spatial.as_mut().unwrap().eqs = EqsPool::new_owned(8, 4).unwrap();
+    let before = AiSnapshot::capture(&r).unwrap();
+    assert!(save.restore(&mut r).is_err());
+    assert_eq!(AiSnapshot::capture(&r).unwrap(), before);
+    assert!(Arc::ptr_eq(&published, &r.checkpoint().unwrap()));
+    assert_eq!(r.callback(key), Some(cb));
+    assert_eq!(r.host_branch_epoch(), 0);
+    before.restore(&mut r).unwrap();
+    let restored = r.checkpoint().unwrap();
+    assert_eq!(r.spatial().unwrap().eqs.capacity(), 8);
+    assert_eq!(AiSnapshot::capture(&r).unwrap(), before);
+    r.restore(&restored).unwrap();
+}
+
+#[cfg(feature = "crowd")]
+#[test]
+fn orders_only_target_regiments_and_unit_ids_stay_separate() {
+    use krisix_crowd::prelude::*;
+    let mut c = crowd(1, 1);
+    c.despawn_units(&mut [CrowdUnitId(100)]).unwrap();
+    c.spawn_units(vec![(
+        CrowdUnitId(1),
+        CrowdGroup::Regiment(AgentId(1)),
+        CrowdArchetypeId(0),
+        CrowdMotion::default(),
+    )])
+    .unwrap();
+    let mut rt = simple();
+    rt.attach_crowd(c).unwrap();
+    rt.sync_agents((1..=20).map(agent)).unwrap();
+    let source = rt
+        .step(Tick(0), &AiReadView::default(), &mut AiInputs::default())
+        .unwrap();
+    let page = source.summary(Some(1), None);
+    assert_eq!(page.summary.total_agents, 20);
+    assert_eq!(page.summary.total_crowd_units, 1);
+    assert_eq!(page.entries[0].1.decisions[0].action_id, Some(0));
+    assert_eq!(source.crowd(Some(1), None).entries[0].1.neighbors, None);
+    let orders = rt.crowd().unwrap().world().group_orders();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].0, AgentId(1));
+    let pin = rt.checkpoint().unwrap();
+    assert_eq!(
+        rt.attach_crowd(crowd(1, 1)),
+        Err(AiError::InvalidConfiguration)
+    );
+    drop(pin);
+    let mut c = rt.crowd_mut().unwrap();
+    let free = c.world().free_pages();
+    c.despawn_units(&mut [CrowdUnitId(1)]).unwrap();
+    assert_eq!(c.world().free_pages(), free);
+}
+
+#[cfg(feature = "crowd")]
+#[test]
+fn too_many_commander_orders_fail_before_either_commit() {
+    use krisix_crowd::prelude::*;
+    let mut c = crowd(9, 1);
+    c.despawn_units(&mut (100..109).map(CrowdUnitId).collect::<Vec<_>>())
+        .unwrap();
+    c.spawn_units(
+        (1..=9)
+            .map(|i| {
+                (
+                    CrowdUnitId(i),
+                    CrowdGroup::Regiment(AgentId(i)),
+                    CrowdArchetypeId(0),
+                    CrowdMotion::default(),
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+    let before = c.world().canonical_digest();
+    let mut rt = simple();
+    rt.attach_crowd(c).unwrap();
+    rt.sync_agents((1..=9).map(agent)).unwrap();
+    assert_eq!(
+        rt.step(Tick(0), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap_err(),
+        AiError::Crowd(CrowdError::CapacityExceeded)
+    );
+    assert!(rt.kernel().committed_slots().is_empty());
+    assert_eq!(rt.crowd().unwrap().world().canonical_digest(), before);
+}
+
+#[cfg(all(feature = "debug-draw", feature = "spatial"))]
+#[test]
+fn xz_overlay_projects_positive_second_axis_through_draw() {
+    use nara_render_frame::{DeveloperDebugGeometry, ai_overlay::*};
+    let _fp = DeterministicFpGuard::enter();
+    let mut s = spatial(1);
+    s.flow.clear_goals().unwrap();
+    s.flow
+        .set_goal(s.flow.local_to_cell(0, 8, 0).unwrap())
+        .unwrap();
+    let mut view = AiReadView::default();
+    view.cells
+        .insert(AgentId(1), s.flow.local_to_cell(0, 0, 0).unwrap());
+    view.positions.insert(TargetKey::Entity(1), [2., 4., 6.]);
+    let mut rt = simple();
+    assert_eq!(rt.overlay_plane(), AiOverlayPlane::Xy);
+    rt.set_overlay_plane(AiOverlayPlane::Xz);
+    rt.attach_spatial(s).unwrap();
+    rt.sync_agents([agent(1)]).unwrap();
+    rt.step(Tick(0), &view, &mut AiInputs::default()).unwrap();
+    let page = rt
+        .step(Tick(1), &view, &mut AiInputs::default())
+        .unwrap()
+        .spatial(None, None);
+    assert_eq!(page.entries[0].1.flow, [0., 1.]);
+    let o = &mut rt.overlay;
+    assert_eq!(o.plane, AiOverlayPlane::Xz);
+    assert_eq!(o.flow_arrows.as_slice()[0].end, [2., 4., 7.]);
+    o.eqs_candidates.push(AiEqsCandidate {
+        position: [2.8, 4., 6.5],
+        score: 1.,
+        agent_id: 1,
+        selected: true,
+    });
+    let mut geometry = DeveloperDebugGeometry::default();
+    overlay::draw(o, &mut geometry);
+    let lines = geometry.three_d.lines();
+    assert_eq!(lines.len(), 9);
+    for l in lines {
+        assert_ne!(l.points[0], l.points[1]);
+        assert!(l.points.iter().all(|p| p.y == 4.));
+    }
+    assert!(lines[1].points[0].z < lines[1].points[1].z);
+    assert_eq!(lines[3].points[1].to_array(), [2.15, 4., 6.7]);
+    assert_eq!(lines[4].points[1].to_array(), [1.85, 4., 6.7]);
+    assert_eq!(lines[5].points[0].z, 5.5);
+    assert_eq!(lines[7].points[0].z, 6.5);
 }
