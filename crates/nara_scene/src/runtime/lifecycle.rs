@@ -144,8 +144,12 @@ impl StepBudgetTracker {
         }
     }
 
-    pub(crate) fn time_exceeded(&self) -> bool {
-        if self.deterministic || self.work_done == 0 {
+    pub(crate) const fn is_unlimited(&self) -> bool {
+        self.retire_remaining == usize::MAX && self.max_step_time.is_none()
+    }
+
+    pub(crate) fn wall_time_exceeded(&self) -> bool {
+        if self.deterministic {
             return false;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -154,6 +158,10 @@ impl StepBudgetTracker {
         }
         let _ = self.max_step_time;
         false
+    }
+
+    pub(crate) fn time_exceeded(&self) -> bool {
+        self.work_done > 0 && self.wall_time_exceeded()
     }
 
     pub(crate) fn has_decode_budget(&self) -> bool {

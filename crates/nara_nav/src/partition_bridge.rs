@@ -10,7 +10,7 @@
 //!   current `(instance, generation)` ownership so stale retirements never evict a newer visit at
 //!   the same [`nara_scene::RegionId`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nara_app::{
     App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
@@ -226,20 +226,42 @@ fn drive_partition_nav_2d_bridge(world: &mut World) {
                         }
                     });
                 match mount_result {
-                    Ok(Some(coord)) => {
-                        let mut state = world.resource_mut::<PartitionNav2dBridgeState>();
-                        state
-                            .active_owners
-                            .insert(event.region, (event.instance, event.generation, coord));
-                        state
-                            .coord_owners
-                            .insert(coord, (event.region, event.instance, event.generation));
-                        state.mounted_count = state.mounted_count.saturating_add(1);
-                        if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
-                            gate.ack_publish(key, PARTICIPANT_2D);
+                    Ok(mounted_coord) => {
+                        let stale_coord = {
+                            let mut state = world.resource_mut::<PartitionNav2dBridgeState>();
+                            let previous = state.active_owners.remove(&event.region);
+                            let stale = previous.and_then(|(old_inst, old_gen, old_coord)| {
+                                if mounted_coord == Some(old_coord) {
+                                    return None;
+                                }
+                                let still_owner = state.coord_owners.get(&old_coord)
+                                    == Some(&(event.region, old_inst, old_gen));
+                                if still_owner {
+                                    state.coord_owners.remove(&old_coord);
+                                    state.unmounted_count = state.unmounted_count.saturating_add(1);
+                                    Some(old_coord)
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(coord) = mounted_coord {
+                                state.active_owners.insert(
+                                    event.region,
+                                    (event.instance, event.generation, coord),
+                                );
+                                state.coord_owners.insert(
+                                    coord,
+                                    (event.region, event.instance, event.generation),
+                                );
+                                state.mounted_count = state.mounted_count.saturating_add(1);
+                            }
+                            stale
+                        };
+                        if let Some(old_coord) = stale_coord
+                            && let Some(mut nav) = world.get_resource_mut::<PartitionedGridNav2d>()
+                        {
+                            nav.unmount_chunk(old_coord);
                         }
-                    }
-                    Ok(None) => {
                         if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
                             gate.ack_publish(key, PARTICIPANT_2D);
                         }
@@ -460,32 +482,70 @@ fn drive_partition_nav_3d_bridge(world: &mut World) {
                         let mut mounted = Vec::with_capacity(tiles.len());
                         let mut nav = world.resource_mut::<TiledNavMesh3d>();
                         for (coord, tile) in tiles {
-                            if let Err(error) = nav.insert_tile(coord, tile) {
-                                // Roll back tiles inserted in this failed batch.
-                                for rollback_coord in mounted {
-                                    nav.remove_tile(rollback_coord);
+                            match nav.insert_tile(coord, tile) {
+                                Ok(previous) => mounted.push((coord, previous)),
+                                Err(error) => {
+                                    // Roll back tiles inserted in this failed batch in reverse
+                                    // order, restoring any previously resident tile.
+                                    for (rollback_coord, previous) in mounted.into_iter().rev() {
+                                        if let Some(prev_tile) = previous {
+                                            let _ = nav.insert_tile(rollback_coord, prev_tile);
+                                        } else {
+                                            nav.remove_tile(rollback_coord);
+                                        }
+                                    }
+                                    return Err(error.to_string());
                                 }
-                                return Err(error.to_string());
                             }
-                            mounted.push(coord);
                         }
-                        Ok(mounted)
+                        Ok(mounted.into_iter().map(|(coord, _)| coord).collect())
                     });
                 match mount_result {
                     Ok(coords) => {
-                        if !coords.is_empty() {
+                        let stale_coords = {
                             let mut state = world.resource_mut::<PartitionNav3dBridgeState>();
-                            for &coord in &coords {
-                                state.tile_owners.insert(
-                                    coord,
-                                    (event.region, event.instance, event.generation),
+                            let new_coord_set: BTreeSet<NavTileCoord> =
+                                coords.iter().copied().collect();
+                            let mut stale = Vec::new();
+                            if let Some((old_inst, old_gen, old_coords)) =
+                                state.active_owners.remove(&event.region)
+                            {
+                                for old_coord in old_coords {
+                                    if !new_coord_set.contains(&old_coord)
+                                        && state.tile_owners.get(&old_coord)
+                                            == Some(&(event.region, old_inst, old_gen))
+                                    {
+                                        state.tile_owners.remove(&old_coord);
+                                        stale.push(old_coord);
+                                    }
+                                }
+                                if !stale.is_empty() {
+                                    state.unmounted_tiles =
+                                        state.unmounted_tiles.saturating_add(stale.len() as u64);
+                                }
+                            }
+                            if !coords.is_empty() {
+                                for &coord in &coords {
+                                    state.tile_owners.insert(
+                                        coord,
+                                        (event.region, event.instance, event.generation),
+                                    );
+                                }
+                                state.mounted_tiles =
+                                    state.mounted_tiles.saturating_add(coords.len() as u64);
+                                state.active_owners.insert(
+                                    event.region,
+                                    (event.instance, event.generation, coords),
                                 );
                             }
-                            state.mounted_tiles =
-                                state.mounted_tiles.saturating_add(coords.len() as u64);
-                            state
-                                .active_owners
-                                .insert(event.region, (event.instance, event.generation, coords));
+                            stale
+                        };
+                        if !stale_coords.is_empty()
+                            && let Some(mut nav) = world.get_resource_mut::<TiledNavMesh3d>()
+                        {
+                            for coord in stale_coords {
+                                nav.remove_tile(coord);
+                            }
                         }
                         if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
                             gate.ack_publish(key, PARTICIPANT_3D);

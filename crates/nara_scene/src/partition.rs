@@ -31,6 +31,7 @@ mod index;
 mod ledger;
 
 use index::PartitionIndex;
+pub(crate) use ledger::extract_local_origin_pose;
 pub use ledger::{
     ActivePlacement, ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState,
     ChunkEntityStateSnapshot, ChunkLookup, ChunkStateSnapshot, MigratedInboundRecord,
@@ -668,19 +669,25 @@ fn auto_migrate_tracked_entities(world: &mut World) {
     }
 
     let grid = {
-        let state = world.resource::<WorldPartitionState>();
-        state
-            .last_authored
-            .as_ref()
-            .map(|(_, _, authored)| authored.clone())
-            .unwrap_or_else(|| world.resource::<WorldPartitionGrid>().clone())
+        let mut sources = world.query::<(Entity, &WorldPartitionGridSource)>();
+        if let Some((_, source)) = sources.iter(world).min_by_key(|(id, _)| id.to_bits()) {
+            WorldPartitionGrid::from(source)
+        } else {
+            world.resource::<WorldPartitionGrid>().clone()
+        }
     };
-    if !grid.cell_size.is_finite() || grid.cell_size <= 0.0 {
+    let cell_size =
+        (grid.cell_size.is_finite() && grid.cell_size > 0.0).then_some(f64::from(grid.cell_size));
+    if cell_size.is_none() && grid.cells.iter().all(|cell| cell.bounds.is_none()) {
         return;
     }
 
-    let cell_size = f64::from(grid.cell_size);
     for (entity, policy, pos, current_instance) in tracked {
+        if let Some(inst) = current_instance
+            && world.resource::<SceneManager>().state(inst) != Some(&SceneLoadState::Ready)
+        {
+            continue;
+        }
         let current_region =
             current_instance.and_then(|inst| world.resource::<SceneManager>().region(inst));
         let target_region = resolve_region_at_position(&grid, cell_size, pos);
@@ -717,27 +724,45 @@ fn auto_migrate_tracked_entities(world: &mut World) {
 
 fn resolve_region_at_position(
     grid: &WorldPartitionGrid,
-    cell_size: f64,
+    cell_size: Option<f64>,
     pos: [f64; 3],
 ) -> Option<RegionId> {
+    let coord = cell_size.map(|size| {
+        [
+            (pos[0] / size).floor() as i32,
+            (pos[1] / size).floor() as i32,
+            (pos[2] / size).floor() as i32,
+        ]
+    });
+    let mut best: Option<(i32, bool, RegionId)> = None;
     for cell in &grid.cells {
-        if let Some(bounds) = cell.bounds {
-            let min = bounds.min();
-            let max = bounds.max();
-            if (0..3).all(|i| pos[i] >= min[i] && pos[i] <= max[i]) {
-                return Some(RegionId::new(cell.scene, cell.coord));
+        let (matches, has_bounds) = match cell.bounds {
+            Some(bounds) => {
+                let min = bounds.min();
+                let max = bounds.max();
+                ((0..3).all(|i| pos[i] >= min[i] && pos[i] <= max[i]), true)
             }
+            None => (coord == Some(cell.coord), false),
+        };
+        if !matches {
+            continue;
+        }
+        let region = RegionId::new(cell.scene, cell.coord);
+        let better = match best {
+            None => true,
+            Some((best_priority, best_bounds, best_region)) => {
+                cell.priority > best_priority
+                    || (cell.priority == best_priority && has_bounds && !best_bounds)
+                    || (cell.priority == best_priority
+                        && has_bounds == best_bounds
+                        && region < best_region)
+            }
+        };
+        if better {
+            best = Some((cell.priority, has_bounds, region));
         }
     }
-    let coord = [
-        (pos[0] / cell_size).floor() as i32,
-        (pos[1] / cell_size).floor() as i32,
-        (pos[2] / cell_size).floor() as i32,
-    ];
-    grid.cells
-        .iter()
-        .find(|cell| cell.bounds.is_none() && cell.coord == coord)
-        .map(|cell| RegionId::new(cell.scene, cell.coord))
+    best.map(|(_, _, region)| region)
 }
 
 fn maintain_residency(

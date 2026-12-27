@@ -293,6 +293,19 @@ impl SceneDependencies {
             .filter_map(|requirement| requirement.handle)
     }
 
+    pub(super) fn build_lease(&self, world: &World) -> SceneLease {
+        let server = world.resource::<AssetServer>();
+        let lease = server
+            .leases()
+            .acquire_products(std::iter::once(self.root).chain(self.required.keys().copied()));
+        SceneLease {
+            lease,
+            root: self.root,
+            direct: self.direct.clone(),
+            graph_revision: server.dependency_graph().revision(),
+        }
+    }
+
     pub(super) fn take_lease(&mut self, world: &World) -> SceneLease {
         let server = world.resource::<AssetServer>();
         let lease = server
@@ -329,6 +342,36 @@ pub(super) struct SceneLease {
 }
 
 impl SceneLease {
+    pub(super) fn acquire_closure(
+        server: &AssetServer,
+        root: AssetProductRef,
+        direct: Vec<AssetProductRef>,
+    ) -> Self {
+        let graph = server.dependency_graph();
+        let lease = server
+            .leases()
+            .acquire_closure_with_dependencies(root, &direct, graph);
+        Self {
+            lease,
+            root,
+            direct,
+            graph_revision: graph.revision(),
+        }
+    }
+
+    pub(super) fn clone_lease(&self, server: &AssetServer) -> Self {
+        let products = self.lease.products().iter().copied();
+        let lease = server.leases().acquire_products(products);
+        let mut cloned = Self {
+            lease,
+            root: self.root,
+            direct: self.direct.clone(),
+            graph_revision: self.graph_revision,
+        };
+        cloned.refresh(server);
+        cloned
+    }
+
     pub(super) fn refresh(&mut self, server: &AssetServer) {
         let graph = server.dependency_graph();
         if self.graph_revision != graph.revision() {

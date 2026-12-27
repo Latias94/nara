@@ -6,23 +6,29 @@ use std::{
 
 use nara_app::App;
 use nara_asset::{
-    AssetAppExt, AssetPlugin, RuntimeAssetSource,
+    AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetPlugin, AssetProductRef,
+    AssetServer, RuntimeAssetSource,
     cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak},
 };
-use nara_core::{AssetId, EntityUuid, Quat, Vec3};
+use nara_core::{AssetId, EntityUuid, IVec3, Quat, Vec3};
 use nara_ecs::{ChildOf, Component, Messages, Resource};
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, Schema};
 use nara_scene::{
-    ChunkEntityPersistedState, EntityIdentity, FloatingOrigin3d, MigrationTarget, Name,
-    OwnershipTarget, PartitionChunkLedger, PartitionEntityStateAppliers, PartitionTrackedEntity,
-    PersistentPlacement, PersistentPlacementId, RegionId, RegisterSceneComponent,
-    SceneChunkLifecycleEvent, SceneChunkLifecyclePhase, SceneError, SceneEvent, SceneLoadState,
-    SceneManager, SceneMember, ScenePlugin, SceneWorkBudget, StreamingSource3d,
-    WorldOriginOffset3d, WorldPartitionCell, WorldPartitionGrid, WorldPartitionPlugin,
-    WorldPartitionState,
+    ChunkEntityPersistedState, ChunkEntityState, ChunkEntityStateSnapshot, ChunkStateSnapshot,
+    EntityIdentity, FloatingOrigin3d, MigratedInboundRecord, MigrationTarget, Name,
+    OwnershipTarget, PartitionChunkLedger, PartitionEntityStateAppliers, PartitionLedgerSnapshot,
+    PartitionTrackedEntity, PersistentPlacement, PersistentPlacementId, PersistentWorldMember,
+    PrefabAsset, PrefabInstantiateOptions, RegionId, RegisterSceneComponent, SceneActivationGate,
+    SceneActivationKey, SceneAsset, SceneChunkLifecycleEvent, SceneChunkLifecyclePhase, SceneError,
+    SceneEvent, SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePrePublishHooks,
+    SceneWorkBudget, StreamingSource3d, WorldOriginOffset3d, WorldPartitionBounds3d,
+    WorldPartitionCell, WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
+    WorldPartitionPlugin, WorldPartitionState, WorldPoint3d,
     authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
-    cook::cook_flattened_scene,
-    spatial::{GlobalTransform, SpatialPlugin, Transform},
+    components::AnimationSource,
+    cook::{cook_flattened_scene, cook_prefab},
+    instantiate_prefab_asset_sync,
+    spatial::{GlobalTransform, OriginExempt, SpatialPlugin, Transform},
 };
 
 #[derive(Component, Schema, Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +41,13 @@ struct DoorState {
 #[schema(crate = "nara_reflect", id = "test.w109b.NpcTag", version = 1)]
 struct NpcTag {
     tier: u32,
+}
+
+#[derive(Component, Schema, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[require(OriginExempt, Transform)]
+#[schema(crate = "nara_reflect", id = "test.w109b.ExemptBeacon", version = 1)]
+struct ExemptBeacon {
+    code: u32,
 }
 
 #[derive(Resource, Default)]
@@ -59,6 +72,7 @@ fn catalog() -> ComponentSchemaCatalog {
     let mut schemas = builtin_component_schemas().unwrap();
     schemas.push(DoorState::type_schema().unwrap());
     schemas.push(NpcTag::type_schema().unwrap());
+    schemas.push(ExemptBeacon::type_schema().unwrap());
     ComponentSchemaCatalog::from_components(schemas).unwrap()
 }
 
@@ -89,6 +103,7 @@ fn base_app(source: RuntimeAssetSource) -> App {
     .unwrap();
     app.register_scene_component::<DoorState>().unwrap();
     app.register_scene_component::<NpcTag>().unwrap();
+    app.register_scene_component::<ExemptBeacon>().unwrap();
     app.set_asset_source(source).unwrap();
     app
 }
@@ -1009,4 +1024,1923 @@ fn durable_migration_matrix_multi_hop_return_unload_order_persistent_world_and_t
         app.world().get::<SceneMember>(walker_entity),
         Some(&SceneMember(inst_b_stream))
     );
+}
+
+// ---------------------------------------------------------------------------
+// Wave 109 Audit B Regression Tests (B-P0-1 through B-P2-8)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn b_p0_1_retiring_source_migration_rejected_and_persistent_world_survives_retire_ticks() {
+    let scene_a = asset_id(20);
+    let scene_b = asset_id(21);
+    let region_a = RegionId::new(scene_a, [0, 0, 0]);
+    let region_b = RegionId::new(scene_b, [1, 0, 0]);
+
+    let mut app = base_app(build_source(vec![
+        (scene_a, multi_entity_doc(scene_a, 20, 4, 0.0)),
+        (scene_b, multi_entity_doc(scene_b, 21, 2, 100.0)),
+    ]));
+    {
+        let world = app.world_mut().unwrap();
+        world.init_resource::<PartitionChunkLedger>();
+        nara_asset::load_asset_sync::<SceneAsset>(world, scene_a).unwrap();
+        nara_asset::load_asset_sync::<SceneAsset>(world, scene_b).unwrap();
+        // Gate retirement so inst_a pauses in `unfinished_retirements`!
+        world
+            .resource_mut::<SceneActivationGate>()
+            .register_retire_participant("test.retire.gate");
+    }
+
+    let (inst_a, inst_b) = {
+        let mut m = app.world_mut().unwrap().resource_mut::<SceneManager>();
+        (m.load_region_scene(region_a), m.load_region_scene(region_b))
+    };
+    until(&mut app, |app| {
+        let m = app.world().resource::<SceneManager>();
+        (m.state(inst_a) == Some(&SceneLoadState::Ready)
+            && m.state(inst_b) == Some(&SceneLoadState::Ready))
+        .then_some(())
+    });
+
+    let (e1, e2, e3) = {
+        let m = app.world().resource::<SceneManager>();
+        let map = m.entities(inst_a).unwrap();
+        (
+            map[&entity_uuid(20, 1)],
+            map[&entity_uuid(20, 2)],
+            map[&entity_uuid(20, 3)],
+        )
+    };
+    let gen_a = app
+        .world()
+        .resource::<SceneManager>()
+        .generation(inst_a)
+        .unwrap();
+
+    // Migrate e1 to PersistentWorld BEFORE inst_a retires.
+    SceneManager::migrate_entity_ownership(
+        app.world_mut().unwrap(),
+        e1,
+        MigrationTarget::PersistentWorld,
+    )
+    .unwrap();
+    // Mark e3 as PartitionTrackedEntity in B's coordinates so auto_migrate_tracked_entities runs on it.
+    {
+        let world = app.world_mut().unwrap();
+        world.entity_mut(e3).insert(PartitionTrackedEntity {
+            fallback_to_persistent_world: true,
+        });
+        world.get_mut::<Transform>(e3).unwrap().translation.x = 24.0;
+        world.insert_resource(WorldPartitionGrid {
+            cell_size: 16.0,
+            load_radius: 1.0,
+            unload_radius: 2.0,
+            max_concurrent_preloads: 4,
+            max_activations_per_frame: 4,
+            cells: vec![
+                WorldPartitionCell {
+                    coord: [0, 0, 0],
+                    scene: scene_a,
+                    bounds: None,
+                    priority: 0,
+                },
+                WorldPartitionCell {
+                    coord: [1, 0, 0],
+                    scene: scene_b,
+                    bounds: None,
+                    priority: 0,
+                },
+            ],
+        });
+        // Start retiring inst_a with bounded despawn = 1 entity/step AND retire gate active!
+        world.insert_resource(SceneWorkBudget::deterministic(64, 4096, 1));
+        world.resource_mut::<SceneManager>().despawn_scene(inst_a);
+    }
+
+    // Tick 1: inst_a enters `unfinished_retirements` paused on SceneActivationGate!
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        app.world()
+            .resource::<SceneManager>()
+            .state(inst_a)
+            .is_some_and(SceneLoadState::is_retiring)
+    );
+
+    // Migrating e2 out of a gate-paused retiring scene MUST fail with MigrationSourceMissing!
+    for target in [
+        MigrationTarget::Scene(inst_b),
+        MigrationTarget::PersistentWorld,
+    ] {
+        assert!(matches!(
+            SceneManager::migrate_entity_ownership(app.world_mut().unwrap(), e2, target),
+            Err(SceneError::MigrationSourceMissing { entity }) if entity == e2
+        ));
+    }
+    // auto_migrate_tracked_entities must also have skipped e3 (still owned by inst_a, not moved!).
+    assert_eq!(
+        app.world().get::<SceneMember>(e3),
+        Some(&SceneMember(inst_a))
+    );
+    assert!(
+        !app.world()
+            .resource::<SceneManager>()
+            .is_persistent_world_entity(e3)
+    );
+
+    // Ack retire gate -> inst_a now despawns 1 entity/tick (still paused in unfinished_retirements!).
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneActivationGate>()
+        .ack_retire(
+            SceneActivationKey::new(region_a, inst_a, gen_a),
+            "test.retire.gate",
+        );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        app.world()
+            .resource::<SceneManager>()
+            .state(inst_a)
+            .is_some_and(SceneLoadState::is_retiring),
+        "expected inst_a to pause mid-despawn under max_retire_entities_per_step=1"
+    );
+    // Any remaining surviving member of inst_a MUST STILL reject migration while budget-paused!
+    let still_alive = [e2, e3]
+        .into_iter()
+        .find(|&e| app.world().get_entity(e).is_ok())
+        .expect("at least one entity still alive under retire budget 1");
+    assert!(matches!(
+        SceneManager::migrate_entity_ownership(
+            app.world_mut().unwrap(),
+            still_alive,
+            MigrationTarget::PersistentWorld,
+        ),
+        Err(SceneError::MigrationSourceMissing { entity }) if entity == still_alive
+    ));
+
+    // Finish retiring inst_a -> e1 (PersistentWorldMember) MUST survive every retirement tick!
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(inst_a)
+            .is_none()
+            .then_some(())
+    });
+    assert!(
+        app.world().get_entity(e1).is_ok(),
+        "PersistentWorldMember entity must survive all retiring ticks of its former scene"
+    );
+    assert!(app.world().get::<PersistentWorldMember>(e1).is_some());
+    assert!(
+        app.world()
+            .resource::<SceneManager>()
+            .is_persistent_world_entity(e1)
+    );
+}
+
+#[test]
+fn b_p0_2_and_b_p1_1_migrated_subtree_descendants_and_current_region_mutations_or_despawns() {
+    let scene_a = asset_id(22);
+    let scene_b = asset_id(23);
+    let scene_c = asset_id(24);
+    let region_a = RegionId::new(scene_a, [0, 0, 0]);
+    let region_b = RegionId::new(scene_b, [1, 0, 0]);
+    let region_c = RegionId::new(scene_c, [2, 0, 0]);
+
+    let npc_uuid = entity_uuid(22, 1);
+    let sword_uuid = entity_uuid(22, 2);
+    let shield_uuid = entity_uuid(22, 3);
+    let b_anchor = entity_uuid(23, 1);
+    let c_anchor = entity_uuid(24, 1);
+
+    let mut doc_a = SceneDocument::new(scene_a.to_string().parse().unwrap());
+    let mut npc = SceneEntity::new(npc_uuid, "Knight");
+    npc.set(&Transform::from_xyz(1.0, 0.0, 0.0)).unwrap();
+    let mut sword = SceneEntity::new(sword_uuid, "Sword");
+    sword.parent = Some(npc_uuid);
+    sword.set(&Transform::from_xyz(0.5, 0.0, 0.0)).unwrap();
+    let mut shield = SceneEntity::new(shield_uuid, "Shield");
+    shield.parent = Some(npc_uuid);
+    shield.set(&Transform::from_xyz(-0.5, 0.0, 0.0)).unwrap();
+    doc_a.entities.extend([npc, sword, shield]);
+
+    let mut doc_b = SceneDocument::new(scene_b.to_string().parse().unwrap());
+    let mut b_ent = SceneEntity::new(b_anchor, "BAnchor");
+    b_ent.set(&Transform::from_xyz(50.0, 0.0, 0.0)).unwrap();
+    doc_b.entities.push(b_ent);
+
+    let mut doc_c = SceneDocument::new(scene_c.to_string().parse().unwrap());
+    let mut c_ent = SceneEntity::new(c_anchor, "CAnchor");
+    c_ent.set(&Transform::from_xyz(100.0, 0.0, 0.0)).unwrap();
+    doc_c.entities.push(c_ent);
+
+    let mut app = base_app(build_source(vec![
+        (scene_a, doc_a),
+        (scene_b, doc_b),
+        (scene_c, doc_c),
+    ]));
+    {
+        let world = app.world_mut().unwrap();
+        world.init_resource::<PartitionChunkLedger>();
+        for s in [scene_a, scene_b, scene_c] {
+            nara_asset::load_asset_sync::<SceneAsset>(world, s).unwrap();
+        }
+    }
+    let (inst_a, inst_b, inst_c) = {
+        let mut m = app.world_mut().unwrap().resource_mut::<SceneManager>();
+        (
+            m.load_region_scene(region_a),
+            m.load_region_scene(region_b),
+            m.load_region_scene(region_c),
+        )
+    };
+    until(&mut app, |app| {
+        let m = app.world().resource::<SceneManager>();
+        (m.state(inst_a) == Some(&SceneLoadState::Ready)
+            && m.state(inst_b) == Some(&SceneLoadState::Ready)
+            && m.state(inst_c) == Some(&SceneLoadState::Ready))
+        .then_some(())
+    });
+
+    let (npc_e, shield_e) = {
+        let entities = app
+            .world()
+            .resource::<SceneManager>()
+            .entities(inst_a)
+            .unwrap();
+        (entities[&npc_uuid], entities[&shield_uuid])
+    };
+
+    // Migrate NPC + Sword + Shield A -> B.
+    SceneManager::migrate_entity_ownership(
+        app.world_mut().unwrap(),
+        npc_e,
+        MigrationTarget::Scene(inst_b),
+    )
+    .unwrap();
+
+    // Verify descendant active_placements & live_entities moved from A -> B!
+    {
+        let ledger = app.world().resource::<PartitionChunkLedger>();
+        let sword_active = ledger
+            .active_placement(PersistentPlacementId::new(region_a, sword_uuid))
+            .expect("Sword active_placement must track migrated descendant");
+        assert_eq!(sword_active.owner, OwnershipTarget::Region(region_b));
+        assert!(ledger.live_entity(region_a, sword_uuid).is_none());
+        assert!(ledger.live_entity(region_b, sword_uuid).is_some());
+    }
+
+    // Mutate NPC using CURRENT region_b (not home_region region_a!) and despawn Sword using region_b!
+    {
+        let world = app.world_mut().unwrap();
+        world.resource_scope(|world, mut ledger: nara_ecs::Mut<PartitionChunkLedger>| {
+            let rev = ledger.record_region_mutated_in_world(world, region_b, npc_uuid, "hp", "77");
+            assert_eq!(rev, 1);
+            assert!(ledger.despawn_and_record_region(world, region_b, sword_uuid));
+        });
+    }
+    // Verify mutation went to home placement / inbound record (NOT corrupting region_b persisted_entities!).
+    assert!(
+        app.world()
+            .resource::<PartitionChunkLedger>()
+            .entity_state(region_b, npc_uuid)
+            .is_none()
+    );
+    assert_eq!(
+        app.world()
+            .get::<ChunkEntityPersistedState>(npc_e)
+            .unwrap()
+            .state
+            .get("hp")
+            .map(String::as_str),
+        Some("77")
+    );
+
+    // Independently migrate Shield B -> C!
+    SceneManager::migrate_entity_ownership(
+        app.world_mut().unwrap(),
+        shield_e,
+        MigrationTarget::Scene(inst_c),
+    )
+    .unwrap();
+
+    // Unload & reload B -> NPC restores with hp=="77", WITHOUT Sword and WITHOUT duplicating Shield!
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .despawn_scene(inst_b);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(inst_b)
+            .is_none()
+            .then_some(())
+    });
+    let inst_b2 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_b);
+    until(&mut app, |app| {
+        (app.world().resource::<SceneManager>().state(inst_b2) == Some(&SceneLoadState::Ready))
+            .then_some(())
+    });
+    {
+        let world = app.world();
+        let npc_b2 = world
+            .resource::<PartitionChunkLedger>()
+            .live_placement_entity(PersistentPlacementId::new(region_a, npc_uuid))
+            .unwrap();
+        assert_eq!(
+            world
+                .get::<ChunkEntityPersistedState>(npc_b2)
+                .unwrap()
+                .state
+                .get("hp")
+                .map(String::as_str),
+            Some("77")
+        );
+        assert_eq!(
+            world
+                .iter_entities()
+                .filter(|e| e.get::<EntityIdentity>() == Some(&EntityIdentity(sword_uuid)))
+                .count(),
+            0,
+            "despawned Sword must not resurrect on reload of B"
+        );
+        assert_eq!(
+            world
+                .iter_entities()
+                .filter(|e| e.get::<EntityIdentity>() == Some(&EntityIdentity(shield_uuid)))
+                .count(),
+            1,
+            "independently migrated Shield must remain once in C and not duplicate in B"
+        );
+    }
+
+    // Now despawn NPC using CURRENT region_b (not region_a!), reload B -> NPC must NEVER resurrect!
+    {
+        let world = app.world_mut().unwrap();
+        world.resource_scope(|world, mut ledger: nara_ecs::Mut<PartitionChunkLedger>| {
+            assert!(ledger.despawn_and_record_region(world, region_b, npc_uuid));
+        });
+    }
+    assert!(
+        app.world()
+            .resource::<PartitionChunkLedger>()
+            .inbound_record(region_b, PersistentPlacementId::new(region_a, npc_uuid))
+            .is_none()
+    );
+    assert_eq!(
+        app.world()
+            .resource::<PartitionChunkLedger>()
+            .entity_state(region_a, npc_uuid),
+        Some(&ChunkEntityState::Despawned)
+    );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .despawn_scene(inst_b2);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(inst_b2)
+            .is_none()
+            .then_some(())
+    });
+    let inst_b3 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_b);
+    until(&mut app, |app| {
+        (app.world().resource::<SceneManager>().state(inst_b3) == Some(&SceneLoadState::Ready))
+            .then_some(())
+    });
+    assert_eq!(
+        app.world()
+            .iter_entities()
+            .filter(|e| e.get::<EntityIdentity>() == Some(&EntityIdentity(npc_uuid)))
+            .count(),
+        0,
+        "despawning migrated NPC via current region_b must permanently suppress it on reload"
+    );
+}
+
+#[test]
+fn b_p1_2_inbound_template_failure_and_missing_entity_fail_cleanly_without_hanging() {
+    let scene_a = asset_id(25);
+    let scene_b = asset_id(26);
+    let missing_scene = asset_id(27);
+    let region_a = RegionId::new(scene_a, [0, 0, 0]);
+    let region_b = RegionId::new(scene_b, [1, 0, 0]);
+    let region_missing = RegionId::new(missing_scene, [2, 0, 0]);
+    let bogus_entity = entity_uuid(25, 99);
+
+    // Case 1: Template scene does not exist in asset source -> must transition to Failed, not hang!
+    {
+        let mut app = base_app(build_source(vec![(
+            scene_b,
+            multi_entity_doc(scene_b, 26, 1, 0.0),
+        )]));
+        let placement = PersistentPlacementId::new(region_missing, entity_uuid(27, 1));
+        let snapshot = PartitionLedgerSnapshot {
+            version: PartitionLedgerSnapshot::CURRENT_VERSION,
+            regions: vec![
+                ChunkStateSnapshot {
+                    region: region_missing,
+                    visit_count: 1,
+                    entities: vec![ChunkEntityStateSnapshot {
+                        entity: entity_uuid(27, 1),
+                        state: ChunkEntityState::Migrated {
+                            destination: OwnershipTarget::Region(region_b),
+                        },
+                    }],
+                    inbound: Vec::new(),
+                },
+                ChunkStateSnapshot {
+                    region: region_b,
+                    visit_count: 1,
+                    entities: Vec::new(),
+                    inbound: vec![MigratedInboundRecord {
+                        placement,
+                        template_scene: missing_scene,
+                        template_entity: entity_uuid(27, 1),
+                        absolute_translation: WorldPoint3d::new(1.0, 2.0, 3.0),
+                        rotation: Quat::IDENTITY,
+                        scale: Vec3::ONE,
+                        persisted_state: None,
+                    }],
+                },
+            ],
+            persistent_world: Vec::new(),
+        };
+        app.world_mut()
+            .unwrap()
+            .insert_resource(PartitionChunkLedger::try_from_snapshot(snapshot).unwrap());
+        let inst_b = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SceneManager>()
+            .load_region_scene(region_b);
+        until(&mut app, |app| {
+            app.world()
+                .resource::<SceneManager>()
+                .state(inst_b)
+                .is_some_and(SceneLoadState::is_failed)
+                .then_some(())
+        });
+    }
+
+    // Case 2: Template scene exists, but record.template_entity is missing -> ValidationFailed!
+    {
+        let mut app = base_app(build_source(vec![
+            (scene_a, multi_entity_doc(scene_a, 25, 1, 0.0)),
+            (scene_b, multi_entity_doc(scene_b, 26, 1, 10.0)),
+        ]));
+        let placement = PersistentPlacementId::new(region_a, bogus_entity);
+        let snapshot = PartitionLedgerSnapshot {
+            version: PartitionLedgerSnapshot::CURRENT_VERSION,
+            regions: vec![
+                ChunkStateSnapshot {
+                    region: region_a,
+                    visit_count: 1,
+                    entities: vec![ChunkEntityStateSnapshot {
+                        entity: bogus_entity,
+                        state: ChunkEntityState::Migrated {
+                            destination: OwnershipTarget::Region(region_b),
+                        },
+                    }],
+                    inbound: Vec::new(),
+                },
+                ChunkStateSnapshot {
+                    region: region_b,
+                    visit_count: 1,
+                    entities: Vec::new(),
+                    inbound: vec![MigratedInboundRecord {
+                        placement,
+                        template_scene: scene_a,
+                        template_entity: bogus_entity,
+                        absolute_translation: WorldPoint3d::new(1.0, 2.0, 3.0),
+                        rotation: Quat::IDENTITY,
+                        scale: Vec3::ONE,
+                        persisted_state: None,
+                    }],
+                },
+            ],
+            persistent_world: Vec::new(),
+        };
+        app.world_mut()
+            .unwrap()
+            .insert_resource(PartitionChunkLedger::try_from_snapshot(snapshot).unwrap());
+        let inst_b = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SceneManager>()
+            .load_region_scene(region_b);
+        let message = until(&mut app, |app| {
+            match app.world().resource::<SceneManager>().state(inst_b) {
+                Some(SceneLoadState::Failed(msg)) => Some(msg.clone()),
+                _ => None,
+            }
+        });
+        assert!(
+            message.contains("missing template entity"),
+            "expected missing template entity validation failure, got {message}"
+        );
+    }
+}
+
+#[test]
+fn b_p1_3_max_step_time_bounds_first_preparing_scene_and_bounded_retirement() {
+    let scene_a = asset_id(28);
+    let region_a = RegionId::new(scene_a, [0, 0, 0]);
+    let mut app = base_app(build_source(vec![(
+        scene_a,
+        multi_entity_doc(scene_a, 28, 6, 0.0),
+    )]));
+    {
+        let world = app.world_mut().unwrap();
+        nara_asset::load_asset_sync::<SceneAsset>(world, scene_a).unwrap();
+        // Huge column/row/retire counts, but max_step_time = ZERO (non-deterministic)!
+        world.insert_resource(SceneWorkBudget {
+            max_decode_columns_per_step: 64,
+            max_decode_rows_per_step: 8_192,
+            max_retire_entities_per_step: usize::MAX,
+            max_step_time: Some(Duration::ZERO),
+            deterministic: false,
+        });
+    }
+
+    // Tick 1: first preparing scene must stop after 1 row instead of decoding the entire scene!
+    let inst = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_a);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        matches!(
+            app.world().resource::<SceneManager>().state(inst),
+            Some(SceneLoadState::Preparing {
+                decoded_rows: 1,
+                ..
+            })
+        ),
+        "max_step_time must cap the very first preparing scene after 1 row, got {:?}",
+        app.world().resource::<SceneManager>().state(inst)
+    );
+
+    // Finish loading with unlimited budget, then re-enable max_step_time=ZERO for bounded retirement.
+    app.world_mut()
+        .unwrap()
+        .insert_resource(SceneWorkBudget::unlimited());
+    until(&mut app, |app| {
+        (app.world().resource::<SceneManager>().state(inst) == Some(&SceneLoadState::Ready))
+            .then_some(())
+    });
+
+    {
+        let world = app.world_mut().unwrap();
+        world.insert_resource(SceneWorkBudget {
+            max_decode_columns_per_step: 64,
+            max_decode_rows_per_step: 8_192,
+            max_retire_entities_per_step: usize::MAX,
+            max_step_time: Some(Duration::ZERO),
+            deterministic: false,
+        });
+        world.resource_mut::<SceneManager>().despawn_scene(inst);
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        matches!(
+            app.world().resource::<SceneManager>().state(inst),
+            Some(SceneLoadState::Retiring {
+                remaining: 5,
+                total: 6
+            })
+        ),
+        "max_step_time must pause despawn_members_bounded after 1 entity, got {:?}",
+        app.world().resource::<SceneManager>().state(inst)
+    );
+}
+
+#[test]
+fn b_p1_4_cancelling_during_staging_hooks_emits_only_cancelled_never_retiring_unloaded_or_failed() {
+    #[derive(Resource)]
+    struct CancelInOnAdd(bool);
+
+    for via_pre_publish_hook in [false, true] {
+        let scene_a = asset_id(29);
+        let region_a = RegionId::new(scene_a, [0, 0, 0]);
+        let mut app = base_app(build_source(vec![(
+            scene_a,
+            multi_entity_doc(scene_a, 29, 3, 0.0),
+        )]));
+        {
+            let world = app.world_mut().unwrap();
+            nara_asset::load_asset_sync::<SceneAsset>(world, scene_a).unwrap();
+            if via_pre_publish_hook {
+                world.resource_mut::<ScenePrePublishHooks>().register(
+                    "cancel_in_hook",
+                    |world, ctx, _| {
+                        world
+                            .resource_mut::<SceneManager>()
+                            .despawn_scene(ctx.instance);
+                        Ok(())
+                    },
+                );
+            } else {
+                world.insert_resource(CancelInOnAdd(true));
+                world
+                    .register_component_hooks::<NpcTag>()
+                    .on_add(|mut world, ctx| {
+                        if world
+                            .get_resource::<CancelInOnAdd>()
+                            .is_some_and(|flag| flag.0)
+                            && let Some(&SceneMember(inst)) = world.get::<SceneMember>(ctx.entity)
+                        {
+                            world.commands().queue(move |world: &mut nara_ecs::World| {
+                                world.resource_mut::<SceneManager>().despawn_scene(inst);
+                            });
+                        }
+                    });
+            }
+        }
+
+        let mut lc_cursor = app
+            .world()
+            .resource::<Messages<SceneChunkLifecycleEvent>>()
+            .get_cursor_current();
+        let mut se_cursor = app
+            .world()
+            .resource::<Messages<SceneEvent>>()
+            .get_cursor_current();
+
+        let inst = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SceneManager>()
+            .load_region_scene(region_a);
+        app.update_with_delta(Duration::ZERO).unwrap();
+
+        let world = app.world();
+        assert_eq!(
+            world.resource::<SceneManager>().state(inst),
+            None,
+            "via_pre_publish_hook={via_pre_publish_hook}: cancelled scene must be removed"
+        );
+        assert_eq!(
+            world
+                .iter_entities()
+                .filter(|e| e.get::<SceneMember>() == Some(&SceneMember(inst)))
+                .count(),
+            0,
+            "via_pre_publish_hook={via_pre_publish_hook}: zero staged entities may leak"
+        );
+
+        let phases: Vec<SceneChunkLifecyclePhase> = lc_cursor
+            .read(world.resource())
+            .filter(|e| e.instance == inst)
+            .map(|e| e.phase)
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                SceneChunkLifecyclePhase::PrePublish,
+                SceneChunkLifecyclePhase::Cancelled
+            ],
+            "via_pre_publish_hook={via_pre_publish_hook}: expected ONLY [PrePublish, Cancelled], got {phases:?}"
+        );
+        let scene_events: Vec<SceneEvent> = se_cursor
+            .read(world.resource())
+            .filter(|e| match e {
+                SceneEvent::Ready { instance, .. }
+                | SceneEvent::Unloaded { instance, .. }
+                | SceneEvent::Failed { instance, .. } => *instance == inst,
+            })
+            .cloned()
+            .collect();
+        assert!(
+            scene_events.is_empty(),
+            "via_pre_publish_hook={via_pre_publish_hook}: unpublished cancelled scene must emit zero SceneEvents, got {scene_events:?}"
+        );
+    }
+}
+
+#[test]
+fn b_p1_5_persistent_world_despawn_pruning_non_region_leases_and_ledger_spawn_rollback() {
+    let scene_a = asset_id(30);
+    let scene_non_region = asset_id(31);
+    let region_a = RegionId::new(scene_a, [0, 0, 0]);
+    let npc_uuid = entity_uuid(30, 1);
+    let non_region_uuid = entity_uuid(31, 1);
+
+    let mut doc_a = SceneDocument::new(scene_a.to_string().parse().unwrap());
+    let mut npc = SceneEntity::new(npc_uuid, "DoorCarrier");
+    npc.set(&Transform::from_xyz(5.0, 1.0, 0.0)).unwrap();
+    npc.set(&DoorState { open: false }).unwrap();
+    doc_a.entities.push(npc);
+
+    let mut app = base_app(build_source(vec![
+        (scene_a, doc_a),
+        (
+            scene_non_region,
+            multi_entity_doc(scene_non_region, 31, 1, 0.0),
+        ),
+    ]));
+    {
+        let world = app.world_mut().unwrap();
+        world.init_resource::<PartitionChunkLedger>();
+        nara_asset::load_asset_sync::<SceneAsset>(world, scene_a).unwrap();
+        nara_asset::load_asset_sync::<SceneAsset>(world, scene_non_region).unwrap();
+    }
+
+    // 1. Non-region additive scene (`load_scene`) entity migrated to PersistentWorld retains lease!
+    let inst_nr = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_scene(scene_non_region);
+    until(&mut app, |app| {
+        (app.world().resource::<SceneManager>().state(inst_nr) == Some(&SceneLoadState::Ready))
+            .then_some(())
+    });
+    let nr_entity = app
+        .world()
+        .resource::<SceneManager>()
+        .entities(inst_nr)
+        .unwrap()[&non_region_uuid];
+    SceneManager::migrate_entity_ownership(
+        app.world_mut().unwrap(),
+        nr_entity,
+        MigrationTarget::PersistentWorld,
+    )
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .despawn_scene(inst_nr);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(inst_nr)
+            .is_none()
+            .then_some(())
+    });
+    assert!(app.world().get_entity(nr_entity).is_ok());
+    assert!(
+        app.world()
+            .resource::<SceneManager>()
+            .is_persistent_world_entity(nr_entity)
+    );
+    assert!(
+        app.world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(AssetProductRef::primary(scene_non_region)),
+        "non-region PersistentWorld entity must retain its scene lease after source scene unloads"
+    );
+
+    // 2. Direct world.despawn(entity) immediately prunes SceneManager::persistent_world & drops lease!
+    assert!(app.world_mut().unwrap().despawn(nr_entity));
+    assert!(
+        !app.world()
+            .resource::<SceneManager>()
+            .is_persistent_world_entity(nr_entity),
+        "despawning a PersistentWorld entity must prune SceneManager::persistent_world"
+    );
+    assert!(
+        !app.world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(AssetProductRef::primary(scene_non_region)),
+        "despawning a PersistentWorld entity must drop its asset lease"
+    );
+
+    // 3. spawn_persistent_world_from_ledger rolls back spawned entities on applier error,
+    //    and succeeds cleanly when applier passes while leasing dependencies!
+    let placement = PersistentPlacementId::new(region_a, npc_uuid);
+    let inst_a = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_a);
+    until(&mut app, |app| {
+        (app.world().resource::<SceneManager>().state(inst_a) == Some(&SceneLoadState::Ready))
+            .then_some(())
+    });
+    let npc_e = app
+        .world()
+        .resource::<SceneManager>()
+        .entities(inst_a)
+        .unwrap()[&npc_uuid];
+    SceneManager::migrate_entity_ownership(
+        app.world_mut().unwrap(),
+        npc_e,
+        MigrationTarget::PersistentWorld,
+    )
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PartitionChunkLedger>()
+        .record_placement_mutated(placement, "open", "bad");
+    let snap = app.world().resource::<PartitionChunkLedger>().snapshot();
+
+    // Fresh world with failing applier -> spawn_persistent_world_from_ledger must roll back completely!
+    let mut fresh = base_app(build_source(vec![(scene_a, {
+        let mut doc = SceneDocument::new(scene_a.to_string().parse().unwrap());
+        let mut ent = SceneEntity::new(npc_uuid, "DoorCarrier");
+        ent.set(&Transform::from_xyz(5.0, 1.0, 0.0)).unwrap();
+        ent.set(&DoorState { open: false }).unwrap();
+        doc.entities.push(ent);
+        doc
+    })]));
+    {
+        let world = fresh.world_mut().unwrap();
+        world.insert_resource(PartitionChunkLedger::try_from_snapshot(snap.clone()).unwrap());
+        world
+            .resource_mut::<PartitionEntityStateAppliers>()
+            .register_component::<DoorState>("strict_door", |door, ctx| {
+                match ctx.state.get("open").map(String::as_str) {
+                    Some("true") => {
+                        door.open = true;
+                        Ok(())
+                    }
+                    Some("bad") => Err("bad state".into()),
+                    _ => Ok(()),
+                }
+            });
+    }
+    let err = SceneManager::spawn_persistent_world_from_ledger(fresh.world_mut().unwrap())
+        .expect_err("failing applier must fail spawn_persistent_world_from_ledger");
+    assert!(matches!(err, SceneError::ValidationFailed { .. }));
+    assert_eq!(
+        fresh
+            .world()
+            .iter_entities()
+            .filter(|e| e.get::<EntityIdentity>() == Some(&EntityIdentity(npc_uuid)))
+            .count(),
+        0,
+        "failed spawn_persistent_world_from_ledger must roll back and despawn all spawned entities"
+    );
+    assert!(
+        fresh
+            .world()
+            .resource::<PartitionChunkLedger>()
+            .active_placement(placement)
+            .is_none()
+    );
+    assert!(
+        !fresh
+            .world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(AssetProductRef::primary(scene_a)),
+        "rolled-back spawn_persistent_world_from_ledger must not leak asset leases"
+    );
+
+    // Now fix persisted state to "true" and verify spawn succeeds and leases scene_a!
+    fresh
+        .world_mut()
+        .unwrap()
+        .resource_mut::<PartitionChunkLedger>()
+        .record_placement_mutated(placement, "open", "true");
+    let spawned =
+        SceneManager::spawn_persistent_world_from_ledger(fresh.world_mut().unwrap()).unwrap();
+    assert_eq!(spawned.len(), 1);
+    let live_root = spawned[0].1;
+    assert!(fresh.world().get::<DoorState>(live_root).unwrap().open);
+    assert!(
+        fresh
+            .world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(AssetProductRef::primary(scene_a))
+    );
+}
+
+#[test]
+fn b_p1_6_inbound_uuid_collision_with_authored_entity_fails_before_spawn() {
+    let scene_a = asset_id(32);
+    let scene_b = asset_id(33);
+    let region_a = RegionId::new(scene_a, [0, 0, 0]);
+    let region_b = RegionId::new(scene_b, [1, 0, 0]);
+    let shared_uuid = entity_uuid(32, 1);
+
+    let mut doc_a = SceneDocument::new(scene_a.to_string().parse().unwrap());
+    let mut ent_a = SceneEntity::new(shared_uuid, "FromA");
+    ent_a.set(&Transform::from_xyz(1.0, 0.0, 0.0)).unwrap();
+    doc_a.entities.push(ent_a);
+
+    // Region B ALSO authors a surviving entity with the exact same UUID!
+    let mut doc_b = SceneDocument::new(scene_b.to_string().parse().unwrap());
+    let mut ent_b = SceneEntity::new(shared_uuid, "AuthoredInB");
+    ent_b.set(&Transform::from_xyz(10.0, 0.0, 0.0)).unwrap();
+    doc_b.entities.push(ent_b);
+
+    let snapshot = PartitionLedgerSnapshot {
+        version: PartitionLedgerSnapshot::CURRENT_VERSION,
+        regions: vec![
+            ChunkStateSnapshot {
+                region: region_a,
+                visit_count: 1,
+                entities: vec![ChunkEntityStateSnapshot {
+                    entity: shared_uuid,
+                    state: ChunkEntityState::Migrated {
+                        destination: OwnershipTarget::Region(region_b),
+                    },
+                }],
+                inbound: Vec::new(),
+            },
+            ChunkStateSnapshot {
+                region: region_b,
+                visit_count: 0,
+                entities: Vec::new(),
+                inbound: vec![MigratedInboundRecord {
+                    placement: PersistentPlacementId::new(region_a, shared_uuid),
+                    template_scene: scene_a,
+                    template_entity: shared_uuid,
+                    absolute_translation: WorldPoint3d::new(15.0, 0.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                    persisted_state: None,
+                }],
+            },
+        ],
+        persistent_world: Vec::new(),
+    };
+
+    let mut app = base_app(build_source(vec![(scene_a, doc_a), (scene_b, doc_b)]));
+    app.world_mut()
+        .unwrap()
+        .insert_resource(PartitionChunkLedger::try_from_snapshot(snapshot).unwrap());
+    let inst_b = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_b);
+    let msg = until(&mut app, |app| {
+        match app.world().resource::<SceneManager>().state(inst_b) {
+            Some(SceneLoadState::Failed(msg)) => Some(msg.clone()),
+            _ => None,
+        }
+    });
+    assert!(
+        msg.contains("conflicts with an existing entity"),
+        "expected MigrationUuidConflict, got {msg}"
+    );
+    assert_eq!(
+        app.world()
+            .iter_entities()
+            .filter(|e| e.get::<EntityIdentity>() == Some(&EntityIdentity(shared_uuid)))
+            .count(),
+        0,
+        "UUID collision must fail BEFORE spawning any entities"
+    );
+    assert_eq!(
+        app.world()
+            .resource::<PartitionChunkLedger>()
+            .chunk_visit_count(region_b),
+        0
+    );
+}
+
+#[test]
+fn b_p2_2_and_b_p2_3_inbound_required_origin_exempt_non_spatial_and_childof_world_pose() {
+    let scene_a = asset_id(34);
+    let scene_b = asset_id(35);
+    let region_a = RegionId::new(scene_a, [0, 0, 0]);
+    let region_b = RegionId::new(scene_b, [1, 0, 0]);
+
+    let non_spatial_uuid = entity_uuid(34, 1);
+    let beacon_uuid = entity_uuid(34, 2);
+    let walker_uuid = entity_uuid(34, 3);
+    let b_parent_uuid = entity_uuid(35, 1);
+
+    let mut doc_a = SceneDocument::new(scene_a.to_string().parse().unwrap());
+    // Purely non-spatial entity (no Transform!).
+    let mut non_spatial = SceneEntity::new(non_spatial_uuid, "QuestData");
+    non_spatial.set(&NpcTag { tier: 42 }).unwrap();
+    // ExemptBeacon requires BOTH OriginExempt and Transform via #[require(OriginExempt, Transform)]
+    // WITHOUT storing an explicit OriginExempt column!
+    let mut beacon = SceneEntity::new(beacon_uuid, "SkyBeacon");
+    beacon.set(&ExemptBeacon { code: 7 }).unwrap();
+    beacon.set(&Transform::from_xyz(50.0, 60.0, 70.0)).unwrap();
+    // Spatial walker we'll attach under b_parent inside region B!
+    let mut walker = SceneEntity::new(walker_uuid, "Rider");
+    walker.set(&Transform::from_xyz(1.0, 2.0, 3.0)).unwrap();
+    doc_a.entities.extend([non_spatial, beacon, walker]);
+
+    let mut doc_b = SceneDocument::new(scene_b.to_string().parse().unwrap());
+    let mut b_parent = SceneEntity::new(b_parent_uuid, "MovingShip");
+    b_parent
+        .set(&Transform::from_xyz(100.0, 20.0, -40.0))
+        .unwrap();
+    doc_b.entities.push(b_parent);
+
+    let mut app = base_app(build_source(vec![(scene_a, doc_a), (scene_b, doc_b)]));
+    {
+        let world = app.world_mut().unwrap();
+        world.init_resource::<PartitionChunkLedger>();
+        // Set a large WorldOriginOffset3d so exempt vs movable math is unmistakable!
+        world.insert_resource(WorldOriginOffset3d {
+            accumulated_offset: [10_000.0, 0.0, -5_000.0],
+            generation: 1,
+            ..Default::default()
+        });
+        nara_asset::load_asset_sync::<SceneAsset>(world, scene_a).unwrap();
+        nara_asset::load_asset_sync::<SceneAsset>(world, scene_b).unwrap();
+    }
+
+    let (inst_a, inst_b) = {
+        let mut m = app.world_mut().unwrap().resource_mut::<SceneManager>();
+        (m.load_region_scene(region_a), m.load_region_scene(region_b))
+    };
+    until(&mut app, |app| {
+        let m = app.world().resource::<SceneManager>();
+        (m.state(inst_a) == Some(&SceneLoadState::Ready)
+            && m.state(inst_b) == Some(&SceneLoadState::Ready))
+        .then_some(())
+    });
+
+    let (non_spatial_e, beacon_e, walker_e, b_parent_e) = {
+        let m = app.world().resource::<SceneManager>();
+        let ma = m.entities(inst_a).unwrap();
+        let mb = m.entities(inst_b).unwrap();
+        (
+            ma[&non_spatial_uuid],
+            ma[&beacon_uuid],
+            ma[&walker_uuid],
+            mb[&b_parent_uuid],
+        )
+    };
+    assert!(app.world().get::<Transform>(non_spatial_e).is_none());
+    assert!(app.world().get::<OriginExempt>(beacon_e).is_some());
+
+    // Migrate non_spatial and beacon A -> B.
+    for e in [non_spatial_e, beacon_e] {
+        SceneManager::migrate_entity_ownership(
+            app.world_mut().unwrap(),
+            e,
+            MigrationTarget::Scene(inst_b),
+        )
+        .unwrap();
+    }
+
+    // Attach walker under b_parent (which is ALREADY in inst_b!) BEFORE migrating walker A -> B,
+    // so `needs_detach == false` and ChildOf remains during migration (tests B-P2-3 in migrate.rs!),
+    // AND ALSO tests refresh_live_poses & on_region_retiring with ChildOf present!
+    {
+        let world = app.world_mut().unwrap();
+        world
+            .entity_mut(walker_e)
+            .insert((ChildOf(b_parent_e), Transform::from_xyz(5.0, 3.0, 1.0)));
+    }
+    SceneManager::migrate_entity_ownership(
+        app.world_mut().unwrap(),
+        walker_e,
+        MigrationTarget::Scene(inst_b),
+    )
+    .unwrap();
+    // Move walker locally under b_parent and run refresh_live_poses BEFORE unload!
+    // b_parent local translation is (100 - 10_000, 20, -40 - (-5_000)) = (-9900, 20, 4960),
+    // so world pos of b_parent is (100, 20, -40); plus walker local (6, 4, 2) => world (106, 24, -38)!
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform>(walker_e)
+        .unwrap()
+        .translation = Vec3::new(6.0, 4.0, 2.0);
+    app.world_mut().unwrap().resource_scope(
+        |world, mut ledger: nara_ecs::Mut<PartitionChunkLedger>| {
+            ledger.refresh_live_poses(world);
+        },
+    );
+    let walker_placement = PersistentPlacementId::new(region_a, walker_uuid);
+    let refreshed = app
+        .world()
+        .resource::<PartitionChunkLedger>()
+        .inbound_record(region_b, walker_placement)
+        .unwrap()
+        .absolute_translation;
+    assert!(
+        (refreshed.x - 106.0).abs() < 1e-2
+            && (refreshed.y - 24.0).abs() < 1e-2
+            && (refreshed.z - (-38.0)).abs() < 1e-2,
+        "refresh_live_poses must extract ancestor-composed world pose (106, 24, -38), got {refreshed:?}"
+    );
+
+    // Unload & reload B -> verify B-P2-2 (non-spatial stays Transform-free; required OriginExempt
+    // stays unshifted at (50, 60, 70)) AND B-P2-3 (ChildOf walker restores at world (106, 24, -38))!
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .despawn_scene(inst_b);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(inst_b)
+            .is_none()
+            .then_some(())
+    });
+    let inst_b2 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_b);
+    until(&mut app, |app| {
+        (app.world().resource::<SceneManager>().state(inst_b2) == Some(&SceneLoadState::Ready))
+            .then_some(())
+    });
+
+    let world = app.world();
+    let ledger = world.resource::<PartitionChunkLedger>();
+    let ns_restored = ledger
+        .live_placement_entity(PersistentPlacementId::new(region_a, non_spatial_uuid))
+        .unwrap();
+    assert!(
+        world.get::<Transform>(ns_restored).is_none(),
+        "non-spatial migrated entity must NOT synthesize a Transform on inbound reload"
+    );
+
+    let beacon_restored = ledger
+        .live_placement_entity(PersistentPlacementId::new(region_a, beacon_uuid))
+        .unwrap();
+    let beacon_t = world.get::<Transform>(beacon_restored).unwrap();
+    assert!(
+        beacon_t
+            .translation
+            .abs_diff_eq(Vec3::new(50.0, 60.0, 70.0), 1e-3),
+        "component with #[require(OriginExempt)] must stay unshifted at (50, 60, 70), got {:?}",
+        beacon_t.translation
+    );
+
+    let walker_restored = ledger.live_placement_entity(walker_placement).unwrap();
+    let origin = *world.resource::<WorldOriginOffset3d>();
+    let walker_world =
+        origin.local_to_world_f64(world.get::<Transform>(walker_restored).unwrap().translation);
+    assert!(
+        (walker_world[0] - 106.0).abs() < 1e-2
+            && (walker_world[1] - 24.0).abs() < 1e-2
+            && (walker_world[2] - (-38.0)).abs() < 1e-2,
+        "ChildOf migrated entity must restore at world pose (106, 24, -38), got {walker_world:?}"
+    );
+}
+
+#[test]
+fn b_p2_4_per_placement_lease_transfer_and_graph_revision_refresh() {
+    let scene_a = asset_id(36);
+    let scene_b = asset_id(37);
+    let scene_c = asset_id(38);
+    let direct_dep_id = asset_id(52);
+    let direct_dep = AssetProductRef::primary(direct_dep_id);
+    let dynamic_dep = AssetProductRef::primary(asset_id(39));
+    let region_a = RegionId::new(scene_a, [0, 0, 0]);
+    let region_b = RegionId::new(scene_b, [1, 0, 0]);
+    let region_c = RegionId::new(scene_c, [2, 0, 0]);
+
+    let schemas = catalog();
+    let bytes_a = cook_flattened_scene(&multi_entity_doc(scene_a, 36, 1, 0.0), &schemas)
+        .unwrap()
+        .bytes;
+    let bytes_b = cook_flattened_scene(&multi_entity_doc(scene_b, 37, 1, 10.0), &schemas)
+        .unwrap()
+        .bytes;
+    let bytes_c = cook_flattened_scene(&multi_entity_doc(scene_c, 38, 1, 20.0), &schemas)
+        .unwrap()
+        .bytes;
+    let source = RuntimeAssetSource::from_npak_archive(Arc::new(
+        NpakArchive::from_bytes(
+            encode_npak(&[
+                NpakInput::new(
+                    scene_a,
+                    NpakEntryKind::Scene,
+                    &bytes_a,
+                    NpakCompression::None,
+                ),
+                NpakInput::new(
+                    scene_b,
+                    NpakEntryKind::Scene,
+                    &bytes_b,
+                    NpakCompression::None,
+                ),
+                NpakInput::new(
+                    scene_c,
+                    NpakEntryKind::Scene,
+                    &bytes_c,
+                    NpakCompression::None,
+                ),
+                NpakInput::new(
+                    direct_dep_id,
+                    NpakEntryKind::Scene,
+                    &bytes_a,
+                    NpakCompression::None,
+                ),
+            ])
+            .unwrap(),
+        )
+        .unwrap(),
+    ));
+    let mut app = base_app(source);
+    {
+        let world = app.world_mut().unwrap();
+        world.init_resource::<PartitionChunkLedger>();
+        for s in [scene_a, scene_b, scene_c, direct_dep_id] {
+            nara_asset::load_asset_sync::<SceneAsset>(world, s).unwrap();
+        }
+        // Register a direct dependency on scene_a AFTER loading its SceneAsset (whose loader
+        // resets its recorded dependency edges) so SceneLease::refresh walks transitive edges
+        // published on `direct_dep`!
+        world.resource_mut::<AssetServer>().set_dependencies(
+            AssetProductRef::primary(scene_a),
+            [AssetDependencyEdge::new(
+                direct_dep,
+                Some(NpakEntryKind::Scene),
+                AssetDependencyKind::Hard,
+            )],
+        );
+    }
+    let (inst_a, inst_b, inst_c) = {
+        let mut m = app.world_mut().unwrap().resource_mut::<SceneManager>();
+        (
+            m.load_region_scene(region_a),
+            m.load_region_scene(region_b),
+            m.load_region_scene(region_c),
+        )
+    };
+    until(&mut app, |app| {
+        let m = app.world().resource::<SceneManager>();
+        (m.state(inst_a) == Some(&SceneLoadState::Ready)
+            && m.state(inst_b) == Some(&SceneLoadState::Ready)
+            && m.state(inst_c) == Some(&SceneLoadState::Ready))
+        .then_some(())
+    });
+
+    let npc = app
+        .world()
+        .resource::<SceneManager>()
+        .entities(inst_a)
+        .unwrap()[&entity_uuid(36, 1)];
+
+    // Migrate A -> B -> C!
+    SceneManager::migrate_entity_ownership(
+        app.world_mut().unwrap(),
+        npc,
+        MigrationTarget::Scene(inst_b),
+    )
+    .unwrap();
+    SceneManager::migrate_entity_ownership(
+        app.world_mut().unwrap(),
+        npc,
+        MigrationTarget::Scene(inst_c),
+    )
+    .unwrap();
+
+    // Unload A and B while C stays loaded:
+    // - scene_a MUST remain leased (by C for the migrated NPC)
+    // - scene_b MUST NOT be leased (C must NOT have cloned B's scene lease!)
+    {
+        let mut m = app.world_mut().unwrap().resource_mut::<SceneManager>();
+        m.despawn_scene(inst_a);
+        m.despawn_scene(inst_b);
+    }
+    until(&mut app, |app| {
+        let m = app.world().resource::<SceneManager>();
+        (m.state(inst_a).is_none() && m.state(inst_b).is_none()).then_some(())
+    });
+    assert!(
+        app.world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(AssetProductRef::primary(scene_a)),
+        "C must still lease scene_a for the migrated NPC"
+    );
+    assert!(
+        !app.world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(AssetProductRef::primary(scene_b)),
+        "onward migration B -> C must NOT monotonically clone B's scene lease onto C"
+    );
+
+    // Add a new transitive dependency edge on direct_dep in AssetServer::dependency_graph() and tick:
+    // refresh_scene_leases MUST refresh C's migrated lease AND later PersistentWorld leases!
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_dependencies(
+            direct_dep,
+            [AssetDependencyEdge::new(
+                dynamic_dep,
+                None,
+                AssetDependencyKind::Hard,
+            )],
+        );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        app.world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(dynamic_dep),
+        "refresh_scene_leases must refresh migrated leases on scene instances"
+    );
+
+    // Move NPC to PersistentWorld, unload C, add another edge, and verify PersistentWorld lease refreshes!
+    let dynamic_dep_2 = AssetProductRef::primary(asset_id(40));
+    SceneManager::migrate_entity_ownership(
+        app.world_mut().unwrap(),
+        npc,
+        MigrationTarget::PersistentWorld,
+    )
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .despawn_scene(inst_c);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(inst_c)
+            .is_none()
+            .then_some(())
+    });
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_dependencies(
+            direct_dep,
+            [
+                AssetDependencyEdge::new(dynamic_dep, None, AssetDependencyKind::Hard),
+                AssetDependencyEdge::new(dynamic_dep_2, None, AssetDependencyKind::Hard),
+            ],
+        );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        app.world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(dynamic_dep_2),
+        "refresh_scene_leases must refresh PersistentWorld leases too"
+    );
+
+    // Finally, verify B didn't hold onto A's lease after B -> C by loading B2, migrating A->B2->C2,
+    // unloading A & C2 while B2 stays loaded -> scene_a lease must drop!
+    let inst_b2 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_b);
+    let inst_c2 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_c);
+    until(&mut app, |app| {
+        let m = app.world().resource::<SceneManager>();
+        (m.state(inst_b2) == Some(&SceneLoadState::Ready)
+            && m.state(inst_c2) == Some(&SceneLoadState::Ready))
+        .then_some(())
+    });
+    SceneManager::migrate_entity_ownership(
+        app.world_mut().unwrap(),
+        npc,
+        MigrationTarget::Scene(inst_b2),
+    )
+    .unwrap();
+    SceneManager::migrate_entity_ownership(
+        app.world_mut().unwrap(),
+        npc,
+        MigrationTarget::Scene(inst_c2),
+    )
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .despawn_scene(inst_c2);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(inst_c2)
+            .is_none()
+            .then_some(())
+    });
+    assert!(
+        !app.world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(AssetProductRef::primary(scene_a)),
+        "after onward migration B2 -> C2 and unloading C2, B2 must NOT retain scene_a's lease"
+    );
+}
+
+#[test]
+fn b_p2_6_and_b_p2_8_duplicate_region_load_suppression_and_reconcile_world_preserves_manual_regions()
+ {
+    let scene_a = asset_id(41);
+    let region_a = RegionId::new(scene_a, [0, 0, 0]);
+    let mut app = base_app(build_source(vec![(
+        scene_a,
+        multi_entity_doc(scene_a, 41, 3, 0.0),
+    )]));
+    {
+        let world = app.world_mut().unwrap();
+        world.init_resource::<PartitionChunkLedger>();
+        nara_asset::load_asset_sync::<SceneAsset>(world, scene_a).unwrap();
+    }
+
+    // Load region_a manually via SceneManager::load_region_scene (NOT via WorldPartitionState).
+    let inst1 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_a);
+    until(&mut app, |app| {
+        (app.world().resource::<SceneManager>().state(inst1) == Some(&SceneLoadState::Ready))
+            .then_some(())
+    });
+
+    // B-P2-8: reconcile_world must NOT clobber manually loaded region_a!
+    let reports = PartitionChunkLedger::reconcile_world(app.world_mut().unwrap());
+    assert!(reports.is_empty());
+    {
+        let ledger = app.world().resource::<PartitionChunkLedger>();
+        assert_eq!(ledger.active_instance(region_a), Some(inst1));
+        assert_eq!(ledger.live_entity_count(region_a), 3);
+        assert!(
+            ledger
+                .active_placement(PersistentPlacementId::new(region_a, entity_uuid(41, 1)))
+                .is_some()
+        );
+    }
+
+    // B-P2-6: loading a second instance of region_a while inst1 is live must suppress all 3
+    // already-live entities so zero duplicates spawn!
+    let inst2 = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_a);
+    until(&mut app, |app| {
+        (app.world().resource::<SceneManager>().state(inst2) == Some(&SceneLoadState::Ready))
+            .then_some(())
+    });
+    for slot in 1..=3 {
+        let uuid = entity_uuid(41, slot);
+        assert_eq!(
+            app.world()
+                .iter_entities()
+                .filter(|e| e.get::<EntityIdentity>() == Some(&EntityIdentity(uuid)))
+                .count(),
+            1,
+            "loading a second instance of an already-live region must never duplicate entity {slot}"
+        );
+    }
+
+    // B-P2-8 part 2: if a region recorded in ledger via reconcile_chunk has an instance that is
+    // no longer Ready, reconcile_world must clear BOTH live_entities AND active_placements!
+    let scene_stale = asset_id(42);
+    let region_stale = RegionId::new(scene_stale, [5, 5, 0]);
+    let stale_uuid = entity_uuid(42, 1);
+    let dummy_entity = app.world_mut().unwrap().spawn_empty().id();
+    app.world_mut().unwrap().resource_scope(
+        |world, mut ledger: nara_ecs::Mut<PartitionChunkLedger>| {
+            ledger.reconcile_chunk(
+                world,
+                nara_scene::ChunkCoord2d::new(5, 5),
+                scene_stale,
+                nara_scene::SceneInstanceId::from_raw(9999),
+                &[(stale_uuid, dummy_entity)],
+            );
+        },
+    );
+    assert!(
+        app.world()
+            .resource::<PartitionChunkLedger>()
+            .active_placement(PersistentPlacementId::new(region_stale, stale_uuid))
+            .is_some()
+    );
+    PartitionChunkLedger::reconcile_world(app.world_mut().unwrap());
+    let ledger = app.world().resource::<PartitionChunkLedger>();
+    assert_eq!(ledger.active_instance(region_stale), None);
+    assert_eq!(ledger.live_entity_count(region_stale), 0);
+    assert!(
+        ledger
+            .active_placement(PersistentPlacementId::new(region_stale, stale_uuid))
+            .is_none(),
+        "reconcile_world must prune active_placements consistently when clearing stale live_entities"
+    );
+}
+
+#[test]
+fn b_p2_7_prefab_targets_inbound_budget_pending_publish_refresh_and_live_grid_priority() {
+    // --- (a) Transfer prefab_targets across migration (Prefab -> Scene -> PersistentWorld -> Scene) ---
+    {
+        let prefab_id = asset_id(43);
+        let scene_b = asset_id(44);
+        let scene_c = asset_id(45);
+        let clip_id = asset_id(46);
+        let root_uuid = entity_uuid(43, 1);
+        let target_uuid = entity_uuid(43, 2);
+
+        let mut prefab_doc = SceneDocument::new(prefab_id.to_string().parse().unwrap());
+        let mut root_ent = SceneEntity::new(root_uuid, "AnimatedRoot");
+        root_ent.set(&Transform::IDENTITY).unwrap();
+        root_ent.set(&AnimationSource { clip: clip_id }).unwrap();
+        let mut target_ent = SceneEntity::new(target_uuid, "TargetBone");
+        target_ent.parent = Some(root_uuid);
+        target_ent.set(&Transform::IDENTITY).unwrap();
+        prefab_doc.entities.extend([root_ent, target_ent]);
+
+        let schemas = catalog();
+        let cooked_prefab = cook_prefab(prefab_id, &prefab_doc, &schemas, |_| {
+            Err::<SceneDocument, _>("no nested prefab")
+        })
+        .unwrap();
+        let prefab_asset = PrefabAsset::from_cooked(cooked_prefab.bytes).unwrap();
+
+        let bytes_b = cook_flattened_scene(&multi_entity_doc(scene_b, 44, 1, 0.0), &schemas)
+            .unwrap()
+            .bytes;
+        let bytes_c = cook_flattened_scene(&multi_entity_doc(scene_c, 45, 1, 10.0), &schemas)
+            .unwrap()
+            .bytes;
+        let source = RuntimeAssetSource::from_npak_archive(Arc::new(
+            NpakArchive::from_bytes(
+                encode_npak(&[
+                    NpakInput::new(
+                        scene_b,
+                        NpakEntryKind::Scene,
+                        &bytes_b,
+                        NpakCompression::None,
+                    ),
+                    NpakInput::new(
+                        scene_c,
+                        NpakEntryKind::Scene,
+                        &bytes_c,
+                        NpakCompression::None,
+                    ),
+                    NpakInput::new(
+                        clip_id,
+                        NpakEntryKind::PropertyAnimation,
+                        &[1],
+                        NpakCompression::None,
+                    ),
+                ])
+                .unwrap(),
+            )
+            .unwrap(),
+        ));
+        let mut app = base_app(source);
+        {
+            let world = app.world_mut().unwrap();
+            nara_asset::load_asset_sync::<SceneAsset>(world, scene_b).unwrap();
+            nara_asset::load_asset_sync::<SceneAsset>(world, scene_c).unwrap();
+        }
+        let (inst_b, inst_c) = {
+            let mut m = app.world_mut().unwrap().resource_mut::<SceneManager>();
+            (m.load_scene(scene_b), m.load_scene(scene_c))
+        };
+        until(&mut app, |app| {
+            let m = app.world().resource::<SceneManager>();
+            (m.state(inst_b) == Some(&SceneLoadState::Ready)
+                && m.state(inst_c) == Some(&SceneLoadState::Ready))
+            .then_some(())
+        });
+
+        let spawned = instantiate_prefab_asset_sync(
+            app.world_mut().unwrap(),
+            prefab_id,
+            &prefab_asset,
+            PrefabInstantiateOptions {
+                skip_unregistered_dependencies: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected_target = app
+            .world()
+            .resource::<SceneManager>()
+            .resolve_prefab_target(spawned.instance, spawned.root, target_uuid);
+        assert_ne!(
+            expected_target, target_uuid,
+            "prefab instantiation remaps authored target UUID"
+        );
+
+        // Migrate prefab root -> scene_b -> PersistentWorld -> scene_c!
+        SceneManager::migrate_entity_ownership(
+            app.world_mut().unwrap(),
+            spawned.root,
+            MigrationTarget::Scene(inst_b),
+        )
+        .unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<SceneManager>()
+                .resolve_prefab_target(inst_b, spawned.root, target_uuid),
+            expected_target,
+            "prefab_targets must transfer to destination scene instance"
+        );
+        SceneManager::migrate_entity_ownership(
+            app.world_mut().unwrap(),
+            spawned.root,
+            MigrationTarget::PersistentWorld,
+        )
+        .unwrap();
+        SceneManager::migrate_entity_ownership(
+            app.world_mut().unwrap(),
+            spawned.root,
+            MigrationTarget::Scene(inst_c),
+        )
+        .unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<SceneManager>()
+                .resolve_prefab_target(inst_c, spawned.root, target_uuid),
+            expected_target,
+            "prefab_targets must survive PersistentWorld round-trip"
+        );
+    }
+
+    // --- (b) Inbound template decode honors SceneWorkBudget & (c) PendingPublish refreshes state ---
+    {
+        let scene_a = asset_id(47);
+        let scene_b = asset_id(48);
+        let region_a = RegionId::new(scene_a, [0, 0, 0]);
+        let region_b = RegionId::new(scene_b, [1, 0, 0]);
+
+        let mut doc_a = SceneDocument::new(scene_a.to_string().parse().unwrap());
+        for slot in 1..=3 {
+            let mut ent = SceneEntity::new(entity_uuid(47, slot), format!("Door_{slot}"));
+            ent.set(&Transform::from_xyz(f32::from(slot), 0.0, 0.0))
+                .unwrap();
+            ent.set(&DoorState { open: false }).unwrap();
+            doc_a.entities.push(ent);
+        }
+        let mut doc_b = SceneDocument::new(scene_b.to_string().parse().unwrap());
+        let mut anchor = SceneEntity::new(entity_uuid(48, 1), "Anchor");
+        anchor.set(&Transform::IDENTITY).unwrap();
+        doc_b.entities.push(anchor);
+
+        let mut app = base_app(build_source(vec![(scene_a, doc_a), (scene_b, doc_b)]));
+        {
+            let world = app.world_mut().unwrap();
+            world.init_resource::<PartitionChunkLedger>();
+            world
+                .resource_mut::<PartitionEntityStateAppliers>()
+                .register_component::<DoorState>("door_open", |door, ctx| {
+                    if ctx.state.get("open").map(String::as_str) == Some("true") {
+                        door.open = true;
+                    }
+                    Ok(())
+                });
+            nara_asset::load_asset_sync::<SceneAsset>(world, scene_a).unwrap();
+            nara_asset::load_asset_sync::<SceneAsset>(world, scene_b).unwrap();
+        }
+        let (inst_a, inst_b) = {
+            let mut m = app.world_mut().unwrap().resource_mut::<SceneManager>();
+            (m.load_region_scene(region_a), m.load_region_scene(region_b))
+        };
+        until(&mut app, |app| {
+            let m = app.world().resource::<SceneManager>();
+            (m.state(inst_a) == Some(&SceneLoadState::Ready)
+                && m.state(inst_b) == Some(&SceneLoadState::Ready))
+            .then_some(())
+        });
+
+        // Migrate all 3 doors A -> B, then unload B.
+        for slot in 1..=3 {
+            let e = app
+                .world()
+                .resource::<SceneManager>()
+                .entities(inst_a)
+                .unwrap()[&entity_uuid(47, slot)];
+            SceneManager::migrate_entity_ownership(
+                app.world_mut().unwrap(),
+                e,
+                MigrationTarget::Scene(inst_b),
+            )
+            .unwrap();
+        }
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<SceneManager>()
+            .despawn_scene(inst_b);
+        until(&mut app, |app| {
+            app.world()
+                .resource::<SceneManager>()
+                .state(inst_b)
+                .is_none()
+                .then_some(())
+        });
+
+        // Reload B under tight budget (1 col, 1 row/step) AND publish gate!
+        {
+            let world = app.world_mut().unwrap();
+            world.insert_resource(SceneWorkBudget::deterministic(1, 1, 64));
+            world
+                .resource_mut::<SceneActivationGate>()
+                .register_publish_participant("test.inbound.gate");
+        }
+        let inst_b2 = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SceneManager>()
+            .load_region_scene(region_b);
+        let gen_b2 = app
+            .world()
+            .resource::<SceneManager>()
+            .generation(inst_b2)
+            .unwrap();
+
+        let mut inbound_preparing_ticks = 0usize;
+        until(&mut app, |app| {
+            match app.world().resource::<SceneManager>().state(inst_b2) {
+                Some(SceneLoadState::Preparing { total_rows: 3, .. }) => {
+                    inbound_preparing_ticks += 1;
+                    None
+                }
+                Some(SceneLoadState::PendingPublish) => Some(()),
+                _ => None,
+            }
+        });
+        assert!(
+            inbound_preparing_ticks >= 2,
+            "advance_inbound_templates must pace multi-record decode across ticks under SceneWorkBudget, observed {inbound_preparing_ticks} ticks"
+        );
+
+        // (c) While B2 is paused in PendingPublish, mutate door #1 in ledger to open="true"!
+        let door1_placement = PersistentPlacementId::new(region_a, entity_uuid(47, 1));
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<PartitionChunkLedger>()
+            .record_placement_mutated(door1_placement, "open", "true");
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<SceneActivationGate>()
+            .ack_publish(
+                SceneActivationKey::new(region_b, inst_b2, gen_b2),
+                "test.inbound.gate",
+            );
+        until(&mut app, |app| {
+            (app.world().resource::<SceneManager>().state(inst_b2) == Some(&SceneLoadState::Ready))
+                .then_some(())
+        });
+        let door1_live = app
+            .world()
+            .resource::<PartitionChunkLedger>()
+            .live_placement_entity(door1_placement)
+            .unwrap();
+        assert!(
+            app.world().get::<DoorState>(door1_live).unwrap().open,
+            "commit_instance must refresh inbound persisted_state right before publish"
+        );
+    }
+
+    // --- (d) auto_migrate_tracked_entities reads live WorldPartitionGridSource (no 1-frame lag)
+    //         and respects cell.priority on overlapping cells ---
+    {
+        let scene_a = asset_id(49);
+        let scene_low = asset_id(50);
+        let scene_high = asset_id(51);
+
+        let mut app = base_app(build_source(vec![
+            (scene_a, multi_entity_doc(scene_a, 49, 1, 4.0)),
+            (scene_low, multi_entity_doc(scene_low, 50, 1, 20.0)),
+            (scene_high, multi_entity_doc(scene_high, 51, 1, 20.0)),
+        ]));
+        {
+            let world = app.world_mut().unwrap();
+            world.init_resource::<PartitionChunkLedger>();
+            for s in [scene_a, scene_low, scene_high] {
+                nara_asset::load_asset_sync::<SceneAsset>(world, s).unwrap();
+            }
+            // Start with an empty resource grid, and author the real grid via WorldPartitionGridSource!
+            let overlap =
+                WorldPartitionBounds3d::new([16.0, -10.0, -10.0], [32.0, 10.0, 10.0]).unwrap();
+            world.spawn(WorldPartitionGridSource {
+                cell_size: 16.0,
+                load_radius: 100.0,
+                unload_radius: 120.0,
+                max_concurrent_preloads: 4,
+                max_activations_per_frame: 4,
+                cells: vec![
+                    WorldPartitionCellSource {
+                        coord: IVec3::new(0, 0, 0),
+                        scene: scene_a,
+                        bounds: None,
+                        priority: 0,
+                    },
+                    // Lower-priority cell intentionally placed FIRST in `cells`!
+                    WorldPartitionCellSource {
+                        coord: IVec3::new(1, 0, 0),
+                        scene: scene_low,
+                        bounds: Some(overlap),
+                        priority: 1,
+                    },
+                    // Higher-priority overlapping cell placed SECOND!
+                    WorldPartitionCellSource {
+                        coord: IVec3::new(1, 0, 0),
+                        scene: scene_high,
+                        bounds: Some(overlap),
+                        priority: 10,
+                    },
+                ],
+            });
+            world.spawn((
+                StreamingSource3d::default(),
+                Transform::from_xyz(12.0, 0.0, 0.0),
+            ));
+        }
+
+        // Wait for all 3 regions streamed via WorldPartitionGridSource to be Ready.
+        let (inst_a, inst_high) = until(&mut app, |app| {
+            let state = app.world().resource::<WorldPartitionState>();
+            let m = app.world().resource::<SceneManager>();
+            let a = state.instance(scene_a)?;
+            let lo = state.instance(scene_low)?;
+            let hi = state.instance(scene_high)?;
+            (m.state(a) == Some(&SceneLoadState::Ready)
+                && m.state(lo) == Some(&SceneLoadState::Ready)
+                && m.state(hi) == Some(&SceneLoadState::Ready))
+            .then_some((a, hi))
+        });
+
+        // Attach PartitionTrackedEntity and move into the overlapping [16..32] zone:
+        // must migrate immediately into higher-priority `scene_high` (NOT `scene_low`)!
+        let tracked = app
+            .world()
+            .resource::<SceneManager>()
+            .entities(inst_a)
+            .unwrap()[&entity_uuid(49, 1)];
+        {
+            let world = app.world_mut().unwrap();
+            world.entity_mut(tracked).insert(PartitionTrackedEntity {
+                fallback_to_persistent_world: false,
+            });
+            world.get_mut::<Transform>(tracked).unwrap().translation.x = 24.0;
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world().get::<SceneMember>(tracked),
+            Some(&SceneMember(inst_high)),
+            "auto_migrate_tracked_entities must pick higher cell.priority on overlapping cells"
+        );
+
+        // Now verify zero 1-frame lag when replacing WorldPartitionGridSource on the SAME frame:
+        // despawn old grid source, spawn new grid source where cell [1,0,0] has scene_low priority 50
+        // and scene_high priority 1 -> auto_migrate_tracked_entities must switch on the VERY NEXT tick!
+        let old_sources: Vec<_> = {
+            let world = app.world_mut().unwrap();
+            let mut q = world.query::<(nara_ecs::Entity, &WorldPartitionGridSource)>();
+            q.iter(world).map(|(e, _)| e).collect()
+        };
+        let inst_low = app
+            .world()
+            .resource::<WorldPartitionState>()
+            .instance(scene_low)
+            .unwrap();
+        {
+            let world = app.world_mut().unwrap();
+            for e in old_sources {
+                world.despawn(e);
+            }
+            let overlap =
+                WorldPartitionBounds3d::new([16.0, -10.0, -10.0], [32.0, 10.0, 10.0]).unwrap();
+            world.spawn(WorldPartitionGridSource {
+                cell_size: 16.0,
+                load_radius: 100.0,
+                unload_radius: 120.0,
+                max_concurrent_preloads: 4,
+                max_activations_per_frame: 4,
+                cells: vec![
+                    WorldPartitionCellSource {
+                        coord: IVec3::new(0, 0, 0),
+                        scene: scene_a,
+                        bounds: None,
+                        priority: 0,
+                    },
+                    WorldPartitionCellSource {
+                        coord: IVec3::new(1, 0, 0),
+                        scene: scene_low,
+                        bounds: Some(overlap),
+                        priority: 50,
+                    },
+                    WorldPartitionCellSource {
+                        coord: IVec3::new(1, 0, 0),
+                        scene: scene_high,
+                        bounds: Some(overlap),
+                        priority: 1,
+                    },
+                ],
+            });
+        }
+        // Single update tick: auto_migrate_tracked_entities runs BEFORE stream_chunks and MUST read
+        // the newly spawned WorldPartitionGridSource live with zero 1-frame lag!
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world().get::<SceneMember>(tracked),
+            Some(&SceneMember(inst_low)),
+            "auto_migrate_tracked_entities must read live WorldPartitionGridSource with zero 1-frame lag"
+        );
+    }
 }

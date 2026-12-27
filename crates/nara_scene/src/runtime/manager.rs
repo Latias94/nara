@@ -29,8 +29,8 @@ use crate::{
     partition::{
         ChunkCoord2d, ChunkEntityPersistedState, MigratedInboundRecord, PartitionApplyContext,
         PartitionChunkLedger, PartitionEntityStateAppliers, PersistentPlacement,
+        PersistentWorldMember,
     },
-    spatial::OriginExempt,
 };
 
 use super::{
@@ -50,6 +50,7 @@ pub(super) use spawn::{ReloadActivation, ReloadMode, prepare_reload_scene};
 mod transition;
 
 use dependencies::{SceneDependencies, SceneLease};
+use migrate::{MigratedLeaseKey, PersistentWorldOwned};
 pub use migrate::{MigrationReceipt, MigrationTarget};
 use nara_asset::AssetPrefetches as Prefetches;
 pub use prefab::{
@@ -431,6 +432,7 @@ type SceneValidator = Box<dyn FnOnce(&PreparedScene<'_>) -> Result<(), String> +
 struct PreparedInboundSpawn {
     record: MigratedInboundRecord,
     prepared: PreparedScene<'static>,
+    lease: SceneLease,
 }
 
 enum PendingPrepare {
@@ -447,13 +449,14 @@ enum PendingPrepare {
         template_handles: BTreeMap<AssetId, Handle<SceneAsset>>,
         template_pins: BTreeMap<AssetId, AssetLease>,
         template_deps: BTreeMap<AssetId, SceneDependencies>,
+        next_inbound: usize,
+        inbound_spawns: Vec<PreparedInboundSpawn>,
     },
     ReadyToPublish {
         prepared: PreparedScene<'static>,
         suppressed_despawned: usize,
         suppressed_migrated: usize,
         inbound_spawns: Vec<PreparedInboundSpawn>,
-        inbound_leases: Vec<AssetLease>,
     },
 }
 
@@ -484,8 +487,9 @@ struct Instance {
     state: SceneLoadState,
     entities: BTreeMap<EntityUuid, Entity>,
     prefab_targets: Option<(Arc<AnimationTargetBindings>, EntityHashMap<EntityUuid>)>,
+    migrated_prefab_targets: EntityHashMap<(Arc<AnimationTargetBindings>, EntityUuid)>,
     lease: Option<SceneLease>,
-    migrated_leases: Vec<AssetLease>,
+    migrated_leases: BTreeMap<MigratedLeaseKey, Vec<SceneLease>>,
     failed_inputs: Option<SceneRetryStamp>,
 }
 
@@ -515,8 +519,9 @@ impl Instance {
             state: SceneLoadState::LoadingScene,
             entities: BTreeMap::new(),
             prefab_targets: None,
+            migrated_prefab_targets: EntityHashMap::default(),
             lease: None,
-            migrated_leases: Vec::new(),
+            migrated_leases: BTreeMap::new(),
             failed_inputs: None,
         }
     }
@@ -597,7 +602,7 @@ pub struct SceneManager {
     retiring: Retirement,
     unfinished_retirements: BTreeMap<SceneInstanceId, RetirementJob>,
     region_generations: BTreeMap<RegionId, u64>,
-    persistent_world: BTreeMap<PersistentPlacementId, migrate::PersistentWorldEntry>,
+    persistent_world: BTreeMap<MigratedLeaseKey, migrate::PersistentWorldEntry>,
     main: Option<SceneInstanceId>,
     switching: Option<SceneInstanceId>,
 }
@@ -780,6 +785,9 @@ impl SceneManager {
         let Some(entry) = self.instances.get(&instance) else {
             return authored;
         };
+        if let Some((bindings, owner)) = entry.migrated_prefab_targets.get(&entity) {
+            return bindings.resolve(*owner, authored);
+        }
         let Some((bindings, entity_uuids)) = &entry.prefab_targets else {
             return authored;
         };
@@ -964,6 +972,16 @@ impl SceneManager {
         })
     }
 
+    pub(crate) fn ready_region_instances(
+        &self,
+    ) -> impl Iterator<Item = (RegionId, SceneInstanceId)> + '_ {
+        self.instances.iter().filter_map(|(&instance, entry)| {
+            (entry.state == SceneLoadState::Ready)
+                .then_some(entry.region.map(|region| (region, instance)))
+                .flatten()
+        })
+    }
+
     #[must_use]
     pub fn resolve_live_entity(&self, world: &World, address: LiveEntityAddress) -> Option<Entity> {
         if self.world != Some(world.id()) {
@@ -1084,18 +1102,29 @@ pub struct SceneSpawnOutcome {
 pub(super) fn refresh_scene_leases(server: Res<AssetServer>, mut manager: ResMut<SceneManager>) {
     let revision = server.dependency_graph().revision();
     if manager.lease_graph_revision != revision {
-        for lease in manager
-            .instances
-            .values_mut()
-            .filter_map(|entry| entry.lease.as_mut())
-        {
-            lease.refresh(&server);
+        for entry in manager.instances.values_mut() {
+            if let Some(lease) = entry.lease.as_mut() {
+                lease.refresh(&server);
+            }
+            for leases in entry.migrated_leases.values_mut() {
+                for lease in leases {
+                    lease.refresh(&server);
+                }
+            }
+        }
+        for entry in manager.persistent_world.values_mut() {
+            for lease in &mut entry.leases {
+                lease.refresh(&server);
+            }
         }
         manager.lease_graph_revision = revision;
     }
 }
 
 pub(super) fn update_scenes(world: &mut World) {
+    world.resource_scope(|world, mut manager: Mut<SceneManager>| {
+        manager.prune_dead_persistent_world(world);
+    });
     transition::start_or_cancel(world);
     let mut budget = StepBudgetTracker::from_budget(
         world
@@ -1207,7 +1236,7 @@ pub(super) fn update_scenes(world: &mut World) {
                     cancel_unpublished_request(world, instance, &mut request);
                 }
             }
-            Ok(PrepareAdvance::Published) => {}
+            Ok(PrepareAdvance::Published | PrepareAdvance::Cancelled) => {}
             Err(error) => fail(world, instance, scene_id, &request, &error),
         }
     }
@@ -1218,6 +1247,7 @@ pub(super) fn update_scenes(world: &mut World) {
 enum PrepareAdvance {
     KeepPending(SceneLoadState),
     Published,
+    Cancelled,
 }
 
 fn cancel_unpublished_request(
@@ -1312,7 +1342,7 @@ fn advance_offworld_prepare(
         }
         let max_cols = budget.columns_remaining();
         let max_rows = budget.rows_remaining();
-        let step_result = decoder.step(max_cols, max_rows, &mut || budget.time_exceeded())?;
+        let step_result = decoder.step(max_cols, max_rows, &mut || budget.wall_time_exceeded())?;
         match step_result {
             IncrementalPrepareStep::InProgress {
                 decoded_columns,
@@ -1384,7 +1414,6 @@ fn advance_offworld_prepare(
                         suppressed_despawned,
                         suppressed_migrated,
                         inbound_spawns: Vec::new(),
-                        inbound_leases: Vec::new(),
                     });
                 } else {
                     request.prepare = Some(PendingPrepare::LoadingInboundTemplates {
@@ -1395,6 +1424,8 @@ fn advance_offworld_prepare(
                         template_handles: BTreeMap::new(),
                         template_pins: BTreeMap::new(),
                         template_deps: BTreeMap::new(),
+                        next_inbound: 0,
+                        inbound_spawns: Vec::new(),
                     });
                 }
             }
@@ -1412,14 +1443,25 @@ fn advance_offworld_prepare(
             scene_id,
             &asset,
             request.options,
+            request.preload_source.as_ref(),
+            &mut request.prefetches,
             &mut request.prepare,
+            budget,
         )?;
         if !ready {
+            let (done, total) = match request.prepare.as_ref() {
+                Some(PendingPrepare::LoadingInboundTemplates {
+                    inbound,
+                    next_inbound,
+                    ..
+                }) => (*next_inbound, inbound.len()),
+                _ => (0, 0),
+            };
             return Ok(PrepareAdvance::KeepPending(SceneLoadState::Preparing {
-                decoded_columns: 0,
-                total_columns: 0,
-                decoded_rows: 0,
-                total_rows: 0,
+                decoded_columns: done,
+                total_columns: total,
+                decoded_rows: done,
+                total_rows: total,
             }));
         }
     }
@@ -1466,7 +1508,6 @@ fn advance_offworld_prepare(
             suppressed_despawned,
             suppressed_migrated,
             inbound_spawns,
-            inbound_leases,
         }) = request.prepare.take()
         else {
             unreachable!()
@@ -1475,7 +1516,7 @@ fn advance_offworld_prepare(
             .prepared
             .as_mut()
             .ok_or(SceneError::ActivationCancelled { scene_id })?;
-        commit_scene(
+        if let Err(error) = commit_scene(
             world,
             Activation {
                 instance,
@@ -1498,31 +1539,46 @@ fn advance_offworld_prepare(
                 suppressed_despawned,
                 suppressed_migrated,
                 inbound_spawns,
-                inbound_leases,
                 apply_live_origin: true,
                 authored_world_space: request.authored_world_space,
             },
             prepared,
             dependencies,
-        )?;
+        ) {
+            if !world
+                .resource::<SceneManager>()
+                .instances
+                .contains_key(&instance)
+            {
+                cancel_unpublished_request(world, instance, request);
+                return Ok(PrepareAdvance::Cancelled);
+            }
+            return Err(error);
+        }
         return Ok(PrepareAdvance::Published);
     }
 
     Ok(PrepareAdvance::KeepPending(SceneLoadState::PendingPublish))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advance_inbound_templates(
     world: &mut World,
     scene_id: AssetId,
     self_asset: &SceneAsset,
     options: SceneInstantiateOptions,
+    preload_source: Option<&RuntimeAssetSource>,
+    prefetches: &mut Prefetches,
     prepare_slot: &mut Option<PendingPrepare>,
+    budget: &mut StepBudgetTracker,
 ) -> Result<bool, SceneError> {
     let Some(PendingPrepare::LoadingInboundTemplates {
         inbound,
         template_handles,
         template_pins,
         template_deps,
+        next_inbound,
+        inbound_spawns,
         ..
     }) = prepare_slot.as_mut()
     else {
@@ -1539,6 +1595,7 @@ fn advance_inbound_templates(
         template_pins
             .entry(template_id)
             .or_insert_with(|| world.resource::<AssetServer>().acquire_lease(root));
+        let requested_now = !template_handles.contains_key(&template_id);
         let handle = match template_handles.get(&template_id).copied() {
             Some(handle) => handle,
             None => {
@@ -1550,6 +1607,24 @@ fn advance_inbound_templates(
             }
         };
         if !is_runtime_asset_resident(world, handle.id()) {
+            match dependencies::load_state(world, root, handle.id())? {
+                Some(nara_asset::LoadState::Loaded | nara_asset::LoadState::Removed)
+                    if !requested_now =>
+                {
+                    return Err(SceneError::LoadFailed {
+                        reference: root,
+                        message: "the inbound template scene is no longer resident".into(),
+                    });
+                }
+                Some(nara_asset::LoadState::NotResident { reference })
+                    if prefetches.advance(world, *reference)? =>
+                {
+                    world
+                        .resource_mut::<AssetServer>()
+                        .load_id::<SceneAsset>(template_id)?;
+                }
+                _ => {}
+            }
             all_ready = false;
             continue;
         }
@@ -1573,9 +1648,11 @@ fn advance_inbound_templates(
             slot.insert(deps);
         }
         let deps = template_deps.get_mut(&template_id).expect("template deps");
-        let (loaded, total) = deps.advance(world, None)?;
+        let (loaded, total) = deps.advance(world, Some(prefetches))?;
         if loaded < total {
             all_ready = false;
+        } else {
+            deps.validate_ready(world)?;
         }
     }
 
@@ -1584,8 +1661,11 @@ fn advance_inbound_templates(
     }
 
     let native = world.resource::<SceneRegistry>().native_registry()?;
-    let mut inbound_spawns = Vec::with_capacity(inbound.len());
-    for record in inbound.iter() {
+    while *next_inbound < inbound.len() {
+        if !budget.has_decode_budget() {
+            return Ok(false);
+        }
+        let record = &inbound[*next_inbound];
         let template_asset = if record.template_scene == scene_id {
             self_asset.clone()
         } else {
@@ -1593,27 +1673,63 @@ fn advance_inbound_templates(
             preload::resident_scene(world, record.template_scene, handle)?
         };
         let cooked = CookedScene::parse(template_asset.bytes())?;
-        if let Some(prepared_subtree) =
+        let Some(mut prepared_subtree) =
             cooked.prepare_subtree(&native, record.template_entity, options.unknown_components)?
-        {
-            inbound_spawns.push(PreparedInboundSpawn {
-                record: record.clone(),
-                prepared: prepared_subtree,
+        else {
+            return Err(SceneError::ValidationFailed {
+                scene_id: record.template_scene,
+                message: format!(
+                    "missing template entity {} for inbound migrated record",
+                    record.template_entity
+                ),
             });
+        };
+        if let Some(ledger) = world.get_resource::<PartitionChunkLedger>() {
+            let (mut suppressed, _, _) =
+                ledger.suppressed_authored_for_region(record.placement.home_region);
+            suppressed.remove(&record.template_entity);
+            suppressed.remove(&record.placement.entity);
+            prepared_subtree.filter_suppressed_rows(&suppressed);
         }
-    }
-    let mut inbound_leases = Vec::new();
-    for (_, mut deps) in std::mem::take(template_deps) {
-        inbound_leases.push(deps.take_lease(world).lease);
-    }
-    for (_, pin) in std::mem::take(template_pins) {
-        inbound_leases.push(pin);
+        world
+            .resource::<SceneRegistry>()
+            .validate_prepared_references(
+                record.template_scene,
+                world.get_resource::<RuntimeAssetSource>(),
+                preload_source,
+                &prepared_subtree,
+            )?;
+        crate::runtime::dependency_validation::validate_resident_dependencies(
+            world,
+            record.template_scene,
+            &prepared_subtree,
+        )?;
+        let lease = if let Some(deps) = template_deps.get(&record.template_scene) {
+            deps.build_lease(world)
+        } else {
+            SceneLease::acquire_closure(
+                world.resource::<AssetServer>(),
+                AssetProductRef::primary(record.template_scene),
+                template_asset.asset_dependencies().to_vec(),
+            )
+        };
+        let cols_done = prepared_subtree.column_count().max(1);
+        let rows_done = prepared_subtree.rows().len().max(1);
+        budget.consume_decode(cols_done, rows_done);
+        inbound_spawns.push(PreparedInboundSpawn {
+            record: record.clone(),
+            prepared: prepared_subtree,
+            lease,
+        });
+        *next_inbound += 1;
     }
 
+    *prefetches = Default::default();
     let Some(PendingPrepare::LoadingInboundTemplates {
         prepared,
         suppressed_despawned,
         suppressed_migrated,
+        inbound_spawns,
         ..
     }) = prepare_slot.take()
     else {
@@ -1624,7 +1740,6 @@ fn advance_inbound_templates(
         suppressed_despawned,
         suppressed_migrated,
         inbound_spawns,
-        inbound_leases,
     });
     Ok(true)
 }
@@ -1702,7 +1817,6 @@ fn instantiate_pending(
             suppressed_despawned: 0,
             suppressed_migrated: 0,
             inbound_spawns: Vec::new(),
-            inbound_leases: Vec::new(),
             apply_live_origin: false,
             authored_world_space: request.authored_world_space,
         },
@@ -1778,7 +1892,6 @@ struct Activation<'a> {
     suppressed_despawned: usize,
     suppressed_migrated: usize,
     inbound_spawns: Vec<PreparedInboundSpawn>,
-    inbound_leases: Vec<AssetLease>,
     apply_live_origin: bool,
     authored_world_space: bool,
 }
@@ -1830,7 +1943,6 @@ fn commit_instance(
         mut suppressed_despawned,
         mut suppressed_migrated,
         mut inbound_spawns,
-        inbound_leases,
         apply_live_origin,
         authored_world_space,
     } = activation;
@@ -1851,7 +1963,8 @@ fn commit_instance(
     }
 
     // Re-filter against latest ledger right before atomic publish so mid-prepare despawns or
-    // migrations never spawn even for a single tick.
+    // migrations never spawn even for a single tick, and refresh inbound records against any
+    // mutations that occurred while paused in PendingPublish.
     if let Some(region) = region
         && let Some(ledger) = world.get_resource::<PartitionChunkLedger>()
     {
@@ -1862,18 +1975,50 @@ fn commit_instance(
             suppressed_despawned = latest_despawned;
             suppressed_migrated = latest_migrated;
         }
-        inbound_spawns.retain(|inbound| {
-            ledger.active_placement(inbound.record.placement).is_none()
-                && ledger
-                    .inbound_record(region, inbound.record.placement)
-                    .is_some()
+        inbound_spawns.retain_mut(|inbound| {
+            if ledger.active_placement(inbound.record.placement).is_some() {
+                return false;
+            }
+            let Some(latest) = ledger.inbound_record(region, inbound.record.placement) else {
+                return false;
+            };
+            inbound.record = latest.clone();
+            let (mut suppressed_descendants, _, _) =
+                ledger.suppressed_authored_for_region(inbound.record.placement.home_region);
+            suppressed_descendants.remove(&inbound.record.template_entity);
+            suppressed_descendants.remove(&inbound.record.placement.entity);
+            inbound
+                .prepared
+                .filter_suppressed_rows(&suppressed_descendants);
+            true
         });
+    }
+
+    // Preflight UUID disjointness across surviving authored rows and all inbound subtrees
+    // BEFORE spawning any entities into `world`.
+    {
+        let mut seen_uuids: BTreeSet<EntityUuid> = prepared.rows().map(|row| row.id()).collect();
+        for inbound in &inbound_spawns {
+            for row in inbound.prepared.rows() {
+                if !seen_uuids.insert(row.id()) {
+                    return Err(SceneError::MigrationUuidConflict {
+                        uuid: row.id(),
+                        target: instance,
+                    });
+                }
+            }
+        }
     }
 
     // Re-apply the live WorldOriginOffset3d atomically at publish time so any OriginRebase
     // occurring mid-prepare or while waiting on SceneActivationGate remains 100% coherent.
     if apply_live_origin {
         kind.prepare_origin(world, &mut prepared, parent, authored_world_space)?;
+    }
+    for inbound in &mut inbound_spawns {
+        inbound
+            .prepared
+            .validate_origin_domains(world, parent, None)?;
     }
 
     let expected_ledger_revision = region.and_then(|_| {
@@ -1923,6 +2068,9 @@ fn commit_instance(
         Entity,
         Option<crate::partition::PersistedEntityState>,
     )> = Vec::with_capacity(inbound_spawns.len());
+    let mut inbound_descendants: Vec<(PersistentPlacementId, Entity)> = Vec::new();
+    let mut inbound_leases: Vec<(MigratedLeaseKey, SceneLease)> =
+        Vec::with_capacity(inbound_spawns.len());
     for mut inbound in inbound_spawns {
         let root_uuid = inbound.record.template_entity;
         let Some(root_slot) = inbound
@@ -1932,15 +2080,13 @@ fn commit_instance(
         else {
             continue;
         };
-        let exempt = inbound
-            .prepared
-            .row(root_uuid)
-            .and_then(|row| row.get::<OriginExempt>())
-            .is_some();
-        let local_transform = inbound.record.local_transform(live_origin, exempt);
-        inbound
-            .prepared
-            .set_transform_rows(vec![(root_slot, local_transform)]);
+        let (is_spatial, exempt) = inbound.prepared.slot_origin_flags(world, root_slot);
+        if is_spatial {
+            let local_transform = inbound.record.local_transform(live_origin, exempt);
+            inbound
+                .prepared
+                .set_transform_rows(vec![(root_slot, local_transform)]);
+        }
         let spawned_inbound = inbound.prepared.spawn_with(
             world,
             parent,
@@ -1948,12 +2094,25 @@ fn commit_instance(
             |_, _| {},
         );
         let root_entity = spawned_inbound[&root_uuid];
-        if let Ok(mut root_mut) = world.get_entity_mut(root_entity) {
-            root_mut.insert(PersistentPlacement(inbound.record.placement));
+        for (&uuid, &entity) in &spawned_inbound {
+            let placement = if uuid == root_uuid {
+                inbound.record.placement
+            } else {
+                let desc_p = PersistentPlacementId::new(inbound.record.placement.home_region, uuid);
+                inbound_descendants.push((desc_p, entity));
+                desc_p
+            };
+            if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+                entity_mut.insert(PersistentPlacement(placement));
+            }
         }
         for (uuid, entity) in spawned_inbound {
             entities.insert(uuid, entity);
         }
+        inbound_leases.push((
+            MigratedLeaseKey::Placement(inbound.record.placement),
+            inbound.lease,
+        ));
         inbound_live.push((
             inbound.record.placement,
             root_entity,
@@ -2109,10 +2268,10 @@ fn commit_instance(
         Ok(())
     });
     if let Err(error) = result {
-        if world.resource::<SceneManager>().unload.contains(&instance)
-            || (!retain_on_failure && kind != ActivationKind::Transition)
-        {
-            unload(world, instance);
+        if region.is_none() && !retain_on_failure && kind != ActivationKind::Transition {
+            rollback_sync_staging(world, instance);
+        } else if world.resource::<SceneManager>().unload.contains(&instance) {
+            rollback_staging(world, instance, false);
         } else {
             rollback_staging(world, instance, retain_on_failure);
         }
@@ -2133,6 +2292,7 @@ fn commit_instance(
             generation,
             &authored_live,
             &inbound_pairs,
+            &inbound_descendants,
             suppressed_despawned,
             suppressed_migrated,
             restored_mutated,
@@ -2150,7 +2310,9 @@ fn commit_instance(
         .expect("validated instance");
     entry.state = SceneLoadState::Ready;
     entry.lease = Some(lease);
-    entry.migrated_leases.extend(inbound_leases);
+    for (key, inbound_lease) in inbound_leases {
+        entry.migrated_leases.insert(key, vec![inbound_lease]);
+    }
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     {
         entry.reload = reload;
@@ -2208,47 +2370,83 @@ fn fail(
     let failed_inputs = request
         .authored_world_space
         .then(|| request.retry_stamp(world));
+    let still_present = {
+        let mut manager = world.resource_mut::<SceneManager>();
+        manager.pending.remove(&instance);
+        if let Some(entry) = manager.instances.get_mut(&instance) {
+            entry.state = SceneLoadState::Failed(message.clone());
+            entry.failed_inputs = failed_inputs;
+            if manager.switching == Some(instance) {
+                manager.switching = None;
+            }
+            true
+        } else {
+            false
+        }
+    };
     if let Some(region) = request.region {
         let key = SceneActivationKey::new(region, instance, request.generation);
         if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
             gate.cancel_publish(key);
         }
-        emit_lifecycle(
+        if still_present {
+            emit_lifecycle(
+                world,
+                SceneChunkLifecycleEvent {
+                    region,
+                    instance,
+                    generation: request.generation,
+                    phase: SceneChunkLifecyclePhase::Failed,
+                },
+            );
+        }
+    }
+    if still_present {
+        emit(
             world,
-            SceneChunkLifecycleEvent {
-                region,
+            SceneEvent::Failed {
                 instance,
-                generation: request.generation,
-                phase: SceneChunkLifecyclePhase::Failed,
+                scene_id,
+                message,
             },
         );
     }
-    let mut manager = world.resource_mut::<SceneManager>();
-    manager.pending.remove(&instance);
-    let Some(entry) = manager.instances.get_mut(&instance) else {
+}
+
+fn rollback_sync_staging(world: &mut World, instance: SceneInstanceId) {
+    let Some(entry) = ({
+        let mut manager = world.resource_mut::<SceneManager>();
+        manager.unload.remove(&instance);
+        manager.pending.remove(&instance);
+        if manager.switching == Some(instance) {
+            manager.switching = None;
+        }
+        manager.instances.remove(&instance)
+    }) else {
         return;
     };
-    entry.state = SceneLoadState::Failed(message.clone());
-    entry.failed_inputs = failed_inputs;
-    if manager.switching == Some(instance) {
-        manager.switching = None;
-    }
-    emit(
+    let mut unlimited = StepBudgetTracker::unlimited();
+    retire_with_budget(
         world,
-        SceneEvent::Failed {
-            instance,
-            scene_id,
-            message,
-        },
+        instance,
+        Some(RetirementJob::new(entry, true)),
+        &mut unlimited,
+        false,
     );
 }
 
 fn rollback_staging(world: &mut World, instance: SceneInstanceId, retain_on_failure: bool) {
-    let Some(entry) = world
-        .resource_mut::<SceneManager>()
-        .instances
-        .remove(&instance)
-    else {
+    let Some(entry) = ({
+        let mut manager = world.resource_mut::<SceneManager>();
+        if !retain_on_failure {
+            manager.unload.remove(&instance);
+            manager.pending.remove(&instance);
+            if manager.switching == Some(instance) {
+                manager.switching = None;
+            }
+        }
+        manager.instances.remove(&instance)
+    }) else {
         return;
     };
     let retained = retain_on_failure
@@ -2341,7 +2539,7 @@ fn retire_with_budget(
                 }
                 continue;
             }
-            let notify_unloaded = !matches!(entry.state, SceneLoadState::Failed(_));
+            let notify_unloaded = entry.state == SceneLoadState::Ready;
             RetirementJob::new(entry, notify_unloaded)
         };
 
@@ -2408,7 +2606,7 @@ fn retire_with_budget(
         #[cfg(feature = "serde")]
         super::bridge::live::retire_instance(world, instance);
 
-        let (dependents, complete) = if budget.retire_remaining() == usize::MAX {
+        let (dependents, complete) = if budget.is_unlimited() {
             despawn_members(world, instance, &job.entry, &mut newly_retiring)
         } else {
             despawn_members_bounded(world, instance, &mut job, &mut newly_retiring, budget)
@@ -2480,13 +2678,15 @@ fn despawn_members_bounded(
     let committed = job.entry.state == SceneLoadState::Ready;
     let transferred = |world: &World, entity| {
         committed
-            && world
-                .get::<SceneMember>(entity)
-                .is_some_and(|&SceneMember(owner)| {
-                    owner != instance
-                        && world.resource::<SceneManager>().state(owner)
-                            == Some(&SceneLoadState::Ready)
-                })
+            && (world.get::<PersistentWorldMember>(entity).is_some()
+                || world.get::<PersistentWorldOwned>(entity).is_some()
+                || world
+                    .get::<SceneMember>(entity)
+                    .is_some_and(|&SceneMember(owner)| {
+                        owner != instance
+                            && world.resource::<SceneManager>().state(owner)
+                                == Some(&SceneLoadState::Ready)
+                    }))
     };
 
     const MAX_CLEANUP_PASSES: usize = 8;
@@ -2566,13 +2766,19 @@ fn despawn_members_bounded(
             ancestor_chain(world, entity)
                 .skip(1)
                 .take_while(|parent| {
-                    owned.contains(parent) || world.get::<SceneMember>(*parent).is_none()
+                    (owned.contains(parent) || world.get::<SceneMember>(*parent).is_none())
+                        && world.get::<PersistentWorldMember>(*parent).is_none()
+                        && world.get::<PersistentWorldOwned>(*parent).is_none()
                 })
                 .find(|parent| owned.contains(parent))
                 .is_some_and(|parent| !transferred(world, parent))
         };
 
         while despawned_this_pass < limit {
+            if despawned_this_pass > 0 && budget.time_exceeded() {
+                hit_budget = true;
+                break;
+            }
             let Some(entity) = job.queue.pop() else {
                 break;
             };
@@ -2600,7 +2806,13 @@ fn despawn_members_bounded(
                             continue;
                         };
                         for &child in children.iter() {
-                            if let Some(&SceneMember(owner)) = world.get::<SceneMember>(child)
+                            if (world.get::<PersistentWorldMember>(child).is_some()
+                                || world.get::<PersistentWorldOwned>(child).is_some())
+                                && (!job.owned_set.contains(&child) || transferred(world, child))
+                            {
+                                foreign.push((child, None));
+                            } else if let Some(&SceneMember(owner)) =
+                                world.get::<SceneMember>(child)
                                 && owner != instance
                                 && (!job.owned_set.contains(&child) || transferred(world, child))
                             {
@@ -2678,13 +2890,15 @@ fn despawn_members(
     // A staged rollback owns every allocation. A ready slot can have a new live owner.
     let transferred = |world: &World, entity| {
         entry.state == SceneLoadState::Ready
-            && world
-                .get::<SceneMember>(entity)
-                .is_some_and(|&SceneMember(owner)| {
-                    owner != instance
-                        && world.resource::<SceneManager>().state(owner)
-                            == Some(&SceneLoadState::Ready)
-                })
+            && (world.get::<PersistentWorldMember>(entity).is_some()
+                || world.get::<PersistentWorldOwned>(entity).is_some()
+                || world
+                    .get::<SceneMember>(entity)
+                    .is_some_and(|&SceneMember(owner)| {
+                        owner != instance
+                            && world.resource::<SceneManager>().state(owner)
+                                == Some(&SceneLoadState::Ready)
+                    }))
     };
     let mut transferred_slots = EntityHashSet::default();
     let mut owned = BTreeSet::new();
@@ -2769,7 +2983,9 @@ fn despawn_pass(
         ancestor_chain(world, entity)
             .skip(1)
             .take_while(|parent| {
-                owned.contains(parent) || world.get::<SceneMember>(*parent).is_none()
+                (owned.contains(parent) || world.get::<SceneMember>(*parent).is_none())
+                    && world.get::<PersistentWorldMember>(*parent).is_none()
+                    && world.get::<PersistentWorldOwned>(*parent).is_none()
             })
             .find(|parent| owned.contains(parent))
             .is_some_and(|parent| !transferred(world, parent))
@@ -2798,7 +3014,12 @@ fn despawn_pass(
                         continue;
                     };
                     for &child in children.iter() {
-                        if let Some(&SceneMember(owner)) = world.get::<SceneMember>(child)
+                        if (world.get::<PersistentWorldMember>(child).is_some()
+                            || world.get::<PersistentWorldOwned>(child).is_some())
+                            && (!owned.contains(&child) || transferred(world, child))
+                        {
+                            foreign.push((child, None));
+                        } else if let Some(&SceneMember(owner)) = world.get::<SceneMember>(child)
                             && owner != instance
                             && (!owned.contains(&child) || transferred(world, child))
                         {
@@ -2883,6 +3104,11 @@ fn retirement_order(
             continue;
         }
         if !entities.contains(&entity)
+            && (world.get::<PersistentWorldMember>(entity).is_some()
+                || world.get::<PersistentWorldOwned>(entity).is_some())
+        {
+            detach.push((entity, None));
+        } else if !entities.contains(&entity)
             && let Some(&SceneMember(child)) = world.get::<SceneMember>(entity)
             && child != instance
         {

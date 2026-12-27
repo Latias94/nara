@@ -417,3 +417,216 @@ fn nsav_v1_round_trip_restores_despawned_mutated_and_migrated_in_both_a_first_an
         );
     }
 }
+
+#[test]
+fn nsav_v1_inbound_subtree_restoration_never_resurrects_despawned_or_duplicates_migrated_children()
+{
+    let scene_a = asset_id(11);
+    let scene_b = asset_id(12);
+    let scene_c = asset_id(13);
+    let region_a = RegionId::new(scene_a, [0, 0, 0]);
+    let region_b = RegionId::new(scene_b, [1, 0, 0]);
+    let region_c = RegionId::new(scene_c, [2, 0, 0]);
+
+    let npc = entity_uuid(11, 1);
+    let sword = entity_uuid(11, 2);
+    let shield = entity_uuid(11, 3);
+    let cape = entity_uuid(11, 4);
+    let b_anchor = entity_uuid(12, 1);
+    let c_anchor = entity_uuid(13, 1);
+    let npc_placement = PersistentPlacementId::new(region_a, npc);
+    let shield_placement = PersistentPlacementId::new(region_a, shield);
+
+    let bytes_a = encode_nscn_v1(
+        &[
+            (npc, None),
+            (sword, Some(0)),
+            (shield, Some(0)),
+            (cape, Some(0)),
+        ],
+        vec![
+            CookedColumnInput::of::<Name>(vec![
+                (0, &Name::new("HeroNpc")),
+                (1, &Name::new("DespawnedSword")),
+                (2, &Name::new("MigratedShield")),
+                (3, &Name::new("KeptCape")),
+            ]),
+            CookedColumnInput::of::<Transform>(vec![
+                (0, &Transform::from_xyz(10.0, 0.0, 0.0)),
+                (1, &Transform::from_xyz(1.0, 0.0, 0.0)),
+                (2, &Transform::from_xyz(-1.0, 0.0, 0.0)),
+                (3, &Transform::from_xyz(0.0, 1.0, 0.0)),
+            ]),
+        ],
+    );
+    let bytes_b = encode_nscn_v1(
+        &[(b_anchor, None)],
+        vec![
+            CookedColumnInput::of::<Name>(vec![(0, &Name::new("BAnchor"))]),
+            CookedColumnInput::of::<Transform>(vec![(0, &Transform::from_xyz(100.0, 0.0, 0.0))]),
+        ],
+    );
+    let bytes_c = encode_nscn_v1(
+        &[(c_anchor, None)],
+        vec![
+            CookedColumnInput::of::<Name>(vec![(0, &Name::new("CAnchor"))]),
+            CookedColumnInput::of::<Transform>(vec![(0, &Transform::from_xyz(200.0, 0.0, 0.0))]),
+        ],
+    );
+    let inputs = [
+        NpakInput::new(
+            scene_a,
+            NpakEntryKind::Scene,
+            &bytes_a,
+            NpakCompression::None,
+        ),
+        NpakInput::new(
+            scene_b,
+            NpakEntryKind::Scene,
+            &bytes_b,
+            NpakCompression::None,
+        ),
+        NpakInput::new(
+            scene_c,
+            NpakEntryKind::Scene,
+            &bytes_c,
+            NpakCompression::None,
+        ),
+    ];
+    let source = RuntimeAssetSource::from_npak_archive(Arc::new(
+        NpakArchive::from_bytes(encode_npak(&inputs).unwrap()).unwrap(),
+    ));
+
+    // Phase 1: Migrate NPC + children A -> B, then despawn Sword (using current region B!),
+    // independently migrate Shield B -> C, unload all regions, and persist via NSAV v1!
+    let nsav_bytes = {
+        let mut app = boot_app(source.clone(), PartitionChunkLedger::new());
+        let (inst_a, inst_b, inst_c) = {
+            let mut m = app.world_mut().unwrap().resource_mut::<SceneManager>();
+            (
+                m.load_region_scene(region_a),
+                m.load_region_scene(region_b),
+                m.load_region_scene(region_c),
+            )
+        };
+        until(&mut app, |app| {
+            let m = app.world().resource::<SceneManager>();
+            (m.state(inst_a) == Some(&SceneLoadState::Ready)
+                && m.state(inst_b) == Some(&SceneLoadState::Ready)
+                && m.state(inst_c) == Some(&SceneLoadState::Ready))
+            .then_some(())
+        });
+
+        let (npc_e, shield_e) = {
+            let entities = app
+                .world()
+                .resource::<SceneManager>()
+                .entities(inst_a)
+                .unwrap();
+            (entities[&npc], entities[&shield])
+        };
+
+        // Migrate NPC + Sword + Shield + Cape A -> B.
+        SceneManager::migrate_entity_ownership(
+            app.world_mut().unwrap(),
+            npc_e,
+            MigrationTarget::Scene(inst_b),
+        )
+        .unwrap();
+
+        // Despawn Sword while in B (using current region_b!).
+        {
+            let world = app.world_mut().unwrap();
+            world.resource_scope(|world, mut ledger: nara::ecs::Mut<PartitionChunkLedger>| {
+                assert!(ledger.despawn_and_record_region(world, region_b, sword));
+            });
+        }
+
+        // Independently migrate Shield B -> C!
+        SceneManager::migrate_entity_ownership(
+            app.world_mut().unwrap(),
+            shield_e,
+            MigrationTarget::Scene(inst_c),
+        )
+        .unwrap();
+
+        // Unload all regions and encode NSAV v1 snapshot.
+        {
+            let mut m = app.world_mut().unwrap().resource_mut::<SceneManager>();
+            m.despawn_scene(inst_a);
+            m.despawn_scene(inst_b);
+            m.despawn_scene(inst_c);
+        }
+        until(&mut app, |app| {
+            let m = app.world().resource::<SceneManager>();
+            (m.state(inst_a).is_none() && m.state(inst_b).is_none() && m.state(inst_c).is_none())
+                .then_some(())
+        });
+
+        let snapshot = app.world().resource::<PartitionChunkLedger>().snapshot();
+        SaveStore::<MemorySaveBackend>::encode_snapshot(&snapshot).unwrap()
+    };
+
+    // Phase 2: Reload in both B-first and C-first orders from NSAV v1!
+    for load_order in [
+        [region_b, region_c, region_a],
+        [region_c, region_b, region_a],
+    ] {
+        let decoded = decode_typed_snapshot::<PartitionLedgerSnapshot>(&nsav_bytes).unwrap();
+        let ledger = PartitionChunkLedger::try_from_snapshot(decoded).unwrap();
+        let mut app = boot_app(source.clone(), ledger);
+
+        for region in load_order {
+            let inst = app
+                .world_mut()
+                .unwrap()
+                .resource_mut::<SceneManager>()
+                .load_region_scene(region);
+            until(&mut app, |app| {
+                (app.world().resource::<SceneManager>().state(inst) == Some(&SceneLoadState::Ready))
+                    .then_some(())
+            });
+        }
+
+        let world = app.world();
+        assert!(
+            !world.resource::<SpawnLog>().0.contains(&sword),
+            "despawned Sword must NEVER resurrect on reload"
+        );
+        let count_of = |uuid: EntityUuid| {
+            world
+                .iter_entities()
+                .filter(|e| e.get::<EntityIdentity>() == Some(&EntityIdentity(uuid)))
+                .count()
+        };
+        assert_eq!(count_of(npc), 1, "NPC must spawn exactly once");
+        assert_eq!(count_of(cape), 1, "KeptCape must spawn exactly once");
+        assert_eq!(count_of(sword), 0, "DespawnedSword must never spawn");
+        assert_eq!(
+            count_of(shield),
+            1,
+            "independently migrated Shield must spawn ONCE in C and never duplicate in B"
+        );
+        let npc_e = world
+            .resource::<PartitionChunkLedger>()
+            .live_placement_entity(npc_placement)
+            .unwrap();
+        let shield_e = world
+            .resource::<PartitionChunkLedger>()
+            .live_placement_entity(shield_placement)
+            .unwrap();
+        assert!(
+            world.get::<ChildOf>(shield_e).is_none(),
+            "independently migrated Shield in C must remain detached from NPC in B"
+        );
+        let cape_e = world
+            .iter_entities()
+            .find(|e| e.get::<EntityIdentity>() == Some(&EntityIdentity(cape)))
+            .unwrap()
+            .id();
+        assert_eq!(
+            world.get::<ChildOf>(cape_e).map(ChildOf::parent),
+            Some(npc_e)
+        );
+    }
+}
