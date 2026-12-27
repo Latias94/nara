@@ -1,15 +1,22 @@
-use std::{error::Error, sync::Arc};
+use std::{collections::BTreeMap, error::Error, sync::Arc};
 
 use nara::{
-    asset::model::{Material3dAsset, Material3dDescriptor},
+    asset::{
+        AssetProductRef, AssetSlot,
+        model::{Material3dAsset, Material3dDescriptor},
+    },
     ecs::{
-        Added, Local, With,
+        Added, Local, With, Without,
         bevy_ecs::{message::MessageReader, system::RunSystemOnce},
     },
     prelude::*,
     render3d::geometry,
-    scene::spatial::propagate_spatial,
+    scene::{components::VfxEffect3dSource, spatial::propagate_spatial},
+    vfx3d::ParticleCollider3d,
 };
+
+const RELAY_ENERGY_MATERIAL: &str = "0193f300-657f-7000-8000-000000000122";
+const PULSE_VFX_EFFECT: &str = "0193f300-657f-7000-8000-000000000123";
 
 use crate::{
     level_geometry::VaultLevelGeometry,
@@ -23,6 +30,9 @@ use super::{TERMINAL_POSITION, TERMINAL_SIZE, outline::OutlineGeometry};
 
 #[derive(Component)]
 pub(crate) struct PulseSparks;
+
+#[derive(Component)]
+pub(crate) struct PulseGpuVfx;
 
 #[derive(Component)]
 enum Signal {
@@ -78,7 +88,7 @@ pub(super) fn install(app: &mut App) -> Result<(), Box<dyn Error>> {
     {
         spawn_courier(world, courier, &parts);
     }
-    spawn_effects(world);
+    spawn_effects(world)?;
     world.insert_resource(parts.signals);
     install_systems(app)
 }
@@ -405,11 +415,16 @@ fn spawn_relay(world: &mut World, relay: Entity, parts: &Parts) {
         OutlineGeometry::Objective(Phase::ChargeGate),
         Pickable3d::Triangles,
     ));
+    let relay_energy = RELAY_ENERGY_MATERIAL
+        .parse()
+        .ok()
+        .map(|id| StandardMaterial(AssetSlot::product(AssetProductRef::primary(id))));
     for side in [-1.0, 1.0] {
+        let strip_material = relay_energy.as_ref().unwrap_or(&signals.standby);
         parts.block(
             world,
             relay,
-            &signals.standby,
+            strip_material,
             Vec3::new(side * 0.25, 0.0, 0.028),
             Vec3::new(0.043, 0.41, 0.015),
         );
@@ -507,12 +522,22 @@ fn update_signals(
     }
 }
 
-fn spawn_effects(world: &mut World) {
+fn spawn_effects(world: &mut World) -> Result<(), Box<dyn Error>> {
+    // Clustered Lit PBR Decal responding to both the cyan work light and warm gate floodlight.
     world.spawn((
+        Name::new("Vault floor lit decal"),
         Decal3d {
-            half_extents: Vec3::new(0.76, 0.54, 0.075),
-            color: Color::rgba(0.06, 0.47, 0.49, 0.32),
+            half_extents: Vec3::new(0.76, 0.54, 0.09),
+            color: Color::rgba(0.14, 0.62, 0.68, 0.72),
             coverage: DecalCoverage3d::Ellipse { feather: 0.24 },
+            mode: DecalMode3d::ClusteredLitPbr,
+            ..Default::default()
+        },
+        DecalPbrMaterial3d {
+            roughness: 0.28,
+            metallic: 0.72,
+            normal_strength: 1.0,
+            emissive_strength: 0.22,
             ..Default::default()
         },
         Transform {
@@ -521,6 +546,64 @@ fn spawn_effects(world: &mut World) {
             ..Default::default()
         },
     ));
+    // Localized Froxel Noise Fog volume beneath the warm gate floodlight beam.
+    world.spawn((
+        Name::new("Gate floodlight fog volume"),
+        FogVolume3d {
+            noise: Some(FogVolumeNoise3d {
+                space: FogNoiseSpace3d::WorldAnchored,
+                channel: FogNoiseChannel3d::Red,
+                scale: Vec3::splat(0.45),
+                offset: Vec3::ZERO,
+                velocity: Vec3::new(0.08, 0.14, 0.04),
+                strength: 0.75,
+                contrast: 1.4,
+            }),
+            shape: FogVolumeShape3d::Ellipsoid,
+            half_extents: Vec3::new(2.2, 1.9, 2.0),
+            density: 0.095,
+            albedo: LinearRgb::new(1.0, 0.68, 0.36),
+            emissive: LinearRgb::new(0.025, 0.012, 0.004),
+            edge_falloff: 0.45,
+            blend_mode: FogVolumeBlend3d::Additive,
+            anisotropy_override: Some(0.55),
+        },
+        Transform::from_translation(Vec3::new(-0.35, 1.85, -1.55)),
+    ));
+    // Analytical floor & side-wall colliders for deterministic GPU spark bounces & sub-emitters.
+    world.spawn((
+        Name::new("Vault GPU particle colliders"),
+        ParticleInteractions3d {
+            colliders: vec![
+                ParticleCollider3d::Plane {
+                    normal: Vec3::Y,
+                    distance: 0.0,
+                },
+                ParticleCollider3d::Plane {
+                    normal: Vec3::X,
+                    distance: -3.35,
+                },
+                ParticleCollider3d::Plane {
+                    normal: Vec3::NEG_X,
+                    distance: -3.35,
+                },
+            ],
+            ..Default::default()
+        },
+    ));
+    // Pre-hydrated cooked NVFX v1 GPU sparks + ribbon trails + OnCollision sub-emitters.
+    world.spawn((
+        Name::new("Pulse GPU VFX"),
+        PulseGpuVfx,
+        VfxEffect3dSource {
+            effect: AssetProductRef::primary(PULSE_VFX_EFFECT.parse()?),
+            playing: true,
+            seed_override: Some(417),
+            parameter_overrides: BTreeMap::new(),
+        },
+        Transform::from_translation(Vec3::new(1.72, 1.05, -1.12)),
+    ));
+    // Preserve the CPU pulse spark burst checked by `--verify-3d`.
     world.spawn((
         PulseSparks,
         ParticleEmitter3d::new(ParticleSettings3d {
@@ -544,19 +627,47 @@ fn spawn_effects(world: &mut World) {
             ..Default::default()
         }),
     ));
+    Ok(())
 }
+
+type PulseSparksQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Transform, &'static mut ParticleEmitter3d),
+    (With<PulseSparks>, Without<PulseGpuVfx>),
+>;
+type PulseGpuVfxQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Transform, Option<&'static VfxEffect3dInstance>),
+    (With<PulseGpuVfx>, Without<PulseSparks>),
+>;
 
 fn draw_pulses(
     mut commands: Commands,
     materials: Res<SignalMaterials>,
     pulses: Query<Entity, Added<Pulse>>,
     mut fired: MessageReader<PulseFired>,
-    mut sparks: Query<(&mut Transform, &mut ParticleEmitter3d), With<PulseSparks>>,
+    mut sparks: PulseSparksQuery<'_, '_>,
+    mut gpu_vfx: PulseGpuVfxQuery<'_, '_>,
+    mut gpu_playback: Query<&mut GpuParticlePlayback>,
 ) {
-    if let Ok((mut pose, mut emitter)) = sparks.single_mut() {
-        for event in fired.read() {
+    let mut last_origin = None;
+    for event in fired.read() {
+        last_origin = Some(event.0);
+        if let Ok((mut pose, mut emitter)) = sparks.single_mut() {
             pose.translation = event.0;
             emitter.burst(24);
+        }
+    }
+    if let Some(origin) = last_origin
+        && let Ok((mut pose, instance)) = gpu_vfx.single_mut()
+    {
+        pose.translation = origin;
+        if let Some(primary) = instance.and_then(|vfx| vfx.emitters.first().copied())
+            && let Ok(mut playback) = gpu_playback.get_mut(primary)
+        {
+            playback.burst(20);
         }
     }
     for pulse in &pulses {

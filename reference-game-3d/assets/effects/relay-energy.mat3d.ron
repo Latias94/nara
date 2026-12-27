@@ -1,0 +1,12 @@
+(
+    base_color: (r: 0.04, g: 0.24, b: 0.34, a: 1.0),
+    metallic: 0.32,
+    roughness: 0.26,
+    custom_shader: Some((
+        shader: (source: "0193f300-657f-7000-8000-000000000121", product: (kind: "primary")),
+        parameters: {
+            "energy_tint": Vec3((0.12, 1.95, 2.85)),
+            "pulse_speed": F32(2.4),
+        },
+    )),
+)

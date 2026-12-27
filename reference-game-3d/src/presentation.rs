@@ -113,6 +113,17 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
                 height_falloff: 0.23,
                 ..Default::default()
             },
+            VolumetricFog3d {
+                enabled: true,
+                base_density: 0.006,
+                albedo: LinearRgb::new(0.42, 0.62, 0.85),
+                ambient_inscatter: LinearRgb::new(0.015, 0.025, 0.045),
+                anisotropy: 0.45,
+                max_distance: 28.0,
+                height_falloff: 0.25,
+                temporal_blend: 0.85,
+                ..Default::default()
+            },
             environment,
         ))
         .id();

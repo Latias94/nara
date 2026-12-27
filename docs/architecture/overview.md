@@ -114,7 +114,7 @@ exclude `nara_asset_authoring`.
 Cook reads authoring files and product dependencies through the canonical `nara_asset_core` suffix
 table, reuses verified import bundles from the project-local `NIC1` cache
 (`nara.import-cache.codec.v1` / `nara.cooked-products.v1`), and writes cooked payloads into NPAK
-v1. Built-in `NpakEntryKind` tags `1..=34` are deliverable (`Raw` tag `5` is checked against
+v1. Built-in `NpakEntryKind` tags `1..=35` are deliverable (`Raw` tag `5` is checked against
 archive size bounds; typed tags carry format-specific delivery validators). The cooked UI
 document (`NUID`) and cooked UI atlas (`NUIA`) carry typed resource links. The runtime loads the
 same cooked product interfaces from archives and from development mounts.
@@ -138,6 +138,9 @@ for source editing. `ui-authoring` adds the Cook importers and asset links.
 | [ADR-009](adr/ADR-009-modular-plugins-and-runtime-seams.md) | Plugins, editor descriptors, runtime capabilities, and scripting seams |
 | [ADR-010](adr/ADR-010-unified-spatial-and-hd2d-architecture.md) | Unified affine hierarchy, optional planar painter order, origin domains, and spatial handoffs |
 | [ADR-011](adr/ADR-011-ai-native-runtime-cli-and-creation.md) | AI-native runtime sessions, 12-verb CLI/MCP diagnostics, transactions, and composable creation |
+| [ADR-012](adr/ADR-012-workspace-layout-and-caches.md) | Unified 3-tier `.nara/{derived,local,run}/` layout, L1/L2 Shared DDC, and `NPLC v1` pipeline caches |
+| [ADR-013](adr/ADR-013-nested-prefabs-and-world-streaming.md) | Nested prefabs, sparse baselines, `KeyedListPatch`, and off-world budgeted partition streaming |
+| [ADR-014](adr/ADR-014-vfx-lit-decals-and-offline-graphs.md) | Clustered Lit PBR Decals, next-gen 3D VFX, Froxel noise fog, offline graphs, and effect PSO prewarm |
 
 The first nine ADRs are a one-time pre-`v0.1.0` clean-slate consolidation (previous `ADR-007` and
 `ADR-008` merged into `ADR-007`; previous `ADR-009` became `ADR-008`; previous `ADR-010` became

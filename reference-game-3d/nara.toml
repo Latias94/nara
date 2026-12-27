@@ -18,6 +18,9 @@ boot_assets = [
     "pilot-footstep.wav",
     "vault.nav3d.ron",
     "vault.fret",
+    "effects/relay-energy.shadergraph.ron",
+    "effects/relay-energy.mat3d.ron",
+    "effects/pulse-sparks.vfxgraph.ron",
 ]
 
 [window]

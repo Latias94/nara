@@ -229,10 +229,10 @@ pub fn run() -> GameResult<()> {
         )
     })?;
     if let Some(dir) = gallery {
-        return probe::verify_gallery(source, &dir);
+        return probe::verify_gallery(source, manifest, &dir);
     }
     match mode.as_deref().and_then(OsStr::to_str) {
-        Some("--verify-3d") => probe::verify_gpu(source),
+        Some("--verify-3d") => probe::verify_gpu(source, manifest),
         Some("--verify-audio") => presentation::verify_audio(source),
         mode => run_window(source, manifest, mode == Some("--verify-window")),
     }

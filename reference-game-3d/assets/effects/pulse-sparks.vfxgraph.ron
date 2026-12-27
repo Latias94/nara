@@ -1,0 +1,77 @@
+(
+    schema: 1,
+    simulation: GpuVisual,
+    budget: (
+        max_particles: 256,
+        events_per_tick: 128,
+        max_event_depth: 2,
+        max_sub_emitter_rules: 4,
+        trail_samples: 512,
+    ),
+    parameters: {
+        "sparks.spawn_rate": Float(value: 0.0),
+    },
+    emitters: {
+        "sparks": (
+            spawn: (
+                capacity: 96,
+                rate: 0.0,
+                bursts: [(time: 0.0, count: 16)],
+            ),
+            initialize: (
+                shape: Sphere,
+                shape_extents: (0.14, 0.14, 0.14),
+                lifetime: (0.30, 0.58),
+                speed: (1.6, 3.2),
+            ),
+            update: (
+                gravity: (0.0, -5.8, 0.0),
+                drag: 1.1,
+                collision: (
+                    depth: true,
+                    analytical: true,
+                    radius: 0.05,
+                    restitution: 0.55,
+                    friction: 0.25,
+                ),
+            ),
+            events: [
+                (trigger: OnCollision, target: "impact", spawn_count: 2, cooldown: 0.08),
+            ],
+            outputs: (
+                renderer: Billboard,
+                blend: Additive,
+                lit: true,
+                soft_depth: 0.08,
+                trail: Some((
+                    max_trails: 48,
+                    samples_per_trail: 8,
+                    lifetime: 0.22,
+                    width: 0.032,
+                )),
+            ),
+        ),
+        "impact": (
+            spawn: (
+                capacity: 128,
+                rate: 0.0,
+            ),
+            initialize: (
+                shape: Sphere,
+                shape_extents: (0.06, 0.06, 0.06),
+                lifetime: (0.14, 0.28),
+                speed: (0.8, 1.9),
+            ),
+            update: (
+                gravity: (0.0, -3.5, 0.0),
+                drag: 2.0,
+            ),
+            outputs: (
+                renderer: Billboard,
+                blend: Additive,
+                lit: false,
+                soft_depth: 0.06,
+            ),
+        ),
+    },
+)

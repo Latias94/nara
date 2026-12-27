@@ -11,6 +11,7 @@ use nara::{
         bevy_ecs::message::{MessageCursor, Messages},
     },
     input::ButtonTransitionPhase,
+    pbr_shader::PsoManifest,
     prelude::*,
     render_core::RenderFrameTarget,
     render_wgpu::{
@@ -18,6 +19,7 @@ use nara::{
         desktop::{DesktopPresentation, DesktopPresentedFrame},
         wgpu,
     },
+    render3d::configure_pso_prewarm,
     scene::spatial::MorphWeights3d,
 };
 
@@ -105,6 +107,7 @@ pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
 
 fn offscreen(
     source: RuntimeAssetSource,
+    manifest: Option<PsoManifest>,
     extent: Extent2d,
     gallery: bool,
 ) -> GameResult<(OffscreenRunner, RenderFrameTarget)> {
@@ -130,6 +133,12 @@ fn offscreen(
         &source,
         false,
     )?;
+    if builder
+        .app_mut()
+        .has_plugin(nara::render_core::RENDER_PLUGIN_ID)
+    {
+        configure_pso_prewarm(builder.app_mut().world_mut()?, manifest, &source)?;
+    }
     if gallery {
         use crate::presentation::hud;
         let world = builder.app_mut().world_mut()?;
@@ -139,10 +148,14 @@ fn offscreen(
     Ok((builder.start()?, RenderFrameTarget::Image(image)))
 }
 
-pub(crate) fn verify_gallery(source: RuntimeAssetSource, dir: &std::path::Path) -> GameResult<()> {
+pub(crate) fn verify_gallery(
+    source: RuntimeAssetSource,
+    manifest: Option<PsoManifest>,
+    dir: &std::path::Path,
+) -> GameResult<()> {
     use crate::presentation::{TERMINAL_POSITION, look_rotation};
     std::fs::create_dir_all(dir)?;
-    let (mut runner, _) = offscreen(source, Extent2d::new(1280, 720).unwrap(), true)?;
+    let (mut runner, _) = offscreen(source, manifest, Extent2d::new(1280, 720).unwrap(), true)?;
     // Move the pilot into the vault before framing the gate and the patrol.
     key(
         runner.runtime_mut(),
@@ -194,9 +207,12 @@ pub(crate) fn verify_gallery(source: RuntimeAssetSource, dir: &std::path::Path) 
     Ok(())
 }
 
-pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
+pub(crate) fn verify_gpu(
+    source: RuntimeAssetSource,
+    manifest: Option<PsoManifest>,
+) -> GameResult<()> {
     let extent = Extent2d::new(320, 208).ok_or("invalid Relay Vault probe extent")?;
-    let (mut runner, target) = offscreen(source, extent, false)?;
+    let (mut runner, target) = offscreen(source, manifest, extent, false)?;
     let backend = runner.renderer().context().adapter().get_info().backend;
     let mut motion_states = BTreeSet::new();
     let mut rest = Vec::new();
@@ -212,6 +228,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
     let mut drone_origin = None;
     let mut drone_moved = false;
     let mut pulse_particles = false;
+    let mut gpu_vfx_hydrated = false;
     for frame_index in 1..=80 {
         let runtime = runner.runtime_mut();
         match frame_index {
@@ -257,6 +274,11 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
                 .iter(world)
                 .any(|(_, emitter)| emitter.live_count() > 0);
         }
+        if let Some(mut instances) = world.try_query::<&VfxEffect3dInstance>() {
+            gpu_vfx_hydrated |= instances
+                .iter(world)
+                .any(|instance| instance.emitters.len() == 2);
+        }
         if let Some(error) = player.error() {
             return Err(format!("pilot animation graph failed: {error}").into());
         }
@@ -283,7 +305,9 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
             return Err("Relay Vault did not draw its level and rig".into());
         }
         let work = output.report.work;
-        if frame_index >= 3 {
+        // Two-hop async cooked assets (NMAT -> NM3S and NVFX -> child GPU emitters) finish
+        // hydrating by frame 5; every steady frame thereafter must allocate zero buffers/textures.
+        if frame_index >= 6 {
             if work.created_buffer_calls != 0 || work.created_texture_calls != 0 {
                 if !(42..=43).contains(&frame_index) {
                     return Err(format!(
@@ -385,6 +409,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
             && motion_states.len() == 3
             && airborne
             && pulse_particles
+            && gpu_vfx_hydrated
             && drone_moved
         {
             break;
@@ -398,9 +423,10 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
         || blink_peak < 0.90
         || footsteps == 0
         || !pulse_particles
+        || !gpu_vfx_hydrated
         || !drone_moved
     {
-        return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, states {motion_states:?}, airborne {airborne}, {pose_changes} changed joint poses, visor peak {blink_peak}, {footsteps} footsteps, particles {pulse_particles}, drone moving {drone_moved}").into());
+        return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, states {motion_states:?}, airborne {airborne}, {pose_changes} changed joint poses, visor peak {blink_peak}, {footsteps} footsteps, particles {pulse_particles}, gpu_vfx_hydrated {gpu_vfx_hydrated}, drone moving {drone_moved}").into());
     }
     runner.finish()?;
     println!(
