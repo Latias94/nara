@@ -305,7 +305,7 @@ fn tool_list_is_exact_and_below_eight_kib() {
         (
             "nara_observe",
             "view",
-            "route_clearance sightline",
+            "route_clearance sightline ai",
             "filter fence max_bytes",
         ),
         (

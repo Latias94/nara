@@ -2,10 +2,10 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
+#[cfg(all(not(target_family = "wasm"), feature = "ai"))]
+pub mod ai;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod asset_ops;
-#[cfg(feature = "ai")]
-use krisix_cook as _;
 pub mod baked_scene;
 pub mod cargo;
 pub mod check;
@@ -40,3 +40,25 @@ pub mod test_fixtures;
 pub mod tool_cache;
 #[cfg(windows)]
 mod windows_command_line;
+
+/// Whether source material shaders can be compiled for preview in this build.
+pub const HAS_SHADER_3D_IMPORTERS: bool = cfg!(feature = "3d");
+
+/// The standalone viewport can preview baked materials without the delivery toolchain.
+/// Source shaders require the native 3D importers supplied by the editor host.
+pub fn preview_shader_importers(
+    importer: &str,
+) -> Result<nara_asset::ImporterRegistry, nara_asset::ImportError> {
+    #[cfg(feature = "3d")]
+    {
+        let registry = delivery::default_importers()?;
+        if registry.get(importer).is_none() {
+            return Err(nara_asset::ImportError::UnknownImporter(importer.into()));
+        }
+        Ok(registry)
+    }
+    #[cfg(not(feature = "3d"))]
+    {
+        Err(nara_asset::ImportError::UnknownImporter(importer.into()))
+    }
+}

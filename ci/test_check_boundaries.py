@@ -1392,6 +1392,53 @@ class CoreDependencyTests(unittest.TestCase):
         self.assertIn("nara_render_data_3d", check_boundaries.CRATES_3D)
         self.assertIn("nara_render_data_3d", check_boundaries.FLAT_PROFILE_BANS.split("|"))
 
+    def test_ai_boundaries_cover_host_and_wasm(self):
+        runtime = {"krisix", "krisix-spatial", "krisix-htn", "krisix-crowd"}
+        profiles = {"default", *check_boundaries.SHIPPING_PROFILES}
+        standalone = "runtime,cooked,spatial,htn,crowd"
+        flat = "full-2d,ai-spatial,ai-htn,ai-crowd"
+        spatial = "full-3d,ai-spatial,ai-htn,ai-crowd"
+        seen = set()
+
+        def graph(*args, edges):
+            self.assertEqual(edges, "normal,build")
+            wasm = "wasm32-unknown-unknown" in args
+            profile = args[-1] if "--features" in args else "default"
+            self.assertEqual(args[1], "nara_ai" if profile == standalone else "nara")
+            self.assertEqual("--no-default-features" in args, profile != "default")
+            seen.add((wasm, profile))
+            result = set() if profile in profiles else runtime | {"nara_ai"}
+            if (wasm, profile) == inject:
+                result = (result | extra) - missing
+            return result
+
+        inject = None
+        with patch.object(check_boundaries, "packages", side_effect=graph):
+            check_boundaries.check_ai_boundaries()
+            self.assertEqual(seen, {(w, p) for w in (True, False)
+                                    for p in profiles | {standalone, flat, spatial}})
+            for inject in sorted(seen):
+                _, profile = inject
+                banned = {"krisix-cook"}
+                if profile in profiles:
+                    banned |= {"nara_ai", "krisix", "krisix-future"}
+                elif profile == standalone:
+                    banned |= {"wgpu", "winit", "nara_editor_core", "nara_asset_authoring", "nara_cook"}
+                elif profile == flat:
+                    banned |= {"nara_render_3d", "nara_physics3d", "nara_sprite_3d", "nara_gridmap_3d",
+                               "nara_pbr_shader", "rerecast"}
+                for name in banned:
+                    extra, missing = {name}, set()
+                    with self.subTest(case=inject, forbidden=name), self.assertRaisesRegex(SystemExit, name):
+                        check_boundaries.check_ai_boundaries()
+                if profile not in profiles:
+                    for name in runtime:
+                        extra, missing = set(), {name}
+                        with self.subTest(case=inject, required=name), self.assertRaisesRegex(SystemExit, name):
+                            check_boundaries.check_ai_boundaries()
+        for pattern in (check_boundaries.SHIPPING_BANS, check_boundaries.SHIPPING_ASSET_BANS):
+            self.assertRegex("krisix-cook", pattern)
+
     def test_navigation_graphs_reject_unselected_dimension_and_baking_dependencies(self):
         three_d = ("nara_physics3d", "rapier3d", "parry3d", "rerecast")
         other_2d = ("nara_physics2d", "rapier2d", "parry2d", "spade")

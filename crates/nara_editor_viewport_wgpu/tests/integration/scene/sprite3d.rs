@@ -1,4 +1,5 @@
 use super::*;
+mod ai;
 use nara_editor_core::viewport3d::GizmoSpace;
 use nara_editor_core::{EditorDocument, EditorRegistry, EditorSession, ToolMode};
 use nara_editor_viewport_wgpu::{
@@ -342,6 +343,7 @@ fn sprite3d_vulkan_frames_and_selection_border() {
         .filter(|(a, b)| a[0] > 180 && a[1] > 80 && a[0] > a[2] && a[0] > b[0].saturating_add(30))
         .count();
     assert!(orange > 100, "only {orange} selection pixels");
+    ai::capture(&mut gpu, &doc);
 }
 
 #[test]

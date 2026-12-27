@@ -63,6 +63,15 @@ fn managed_peer() {
             continue;
         }
         let response = match wire::decode_request(&frame).unwrap() {
+            SessionRpcRequest::Observe(q) if q.view == ObserveView::Ai => {
+                SessionRpcResponse::Observe(ObserveResponse {
+                    stamp,
+                    view: q.view,
+                    truncated: false,
+                    total_items: 1,
+                    data: json!(q.filter.ai),
+                })
+            }
             SessionRpcRequest::Observe(q) => {
                 assert_eq!(q.filter.name_prefix.as_deref(), Some("hero"));
                 assert_eq!(q.fence.unwrap().fixed_tick, Some(100));
@@ -146,6 +155,28 @@ fn managed_peer() {
             .send_frame(wire::encode_response(frame.sequence, &response).unwrap())
             .unwrap();
     }
+}
+
+#[test]
+fn ai_query_reaches_managed_play_but_editor_snapshot_is_unsupported() {
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: true,
+    };
+    let mut session = managed(root.path(), &options);
+    let cancelled = AtomicBool::new(false);
+    let control = ToolControl::new(&cancelled, TOOL_TIMEOUT);
+    let filter = json!({"mode":"decision","agent_id":1,"limit":16});
+    let mut args = json!({"view":"ai","filter":{"ai":filter}});
+    let result = session.call_tool(Tool::Observe, args.clone(), &control);
+    assert!(result.ok, "{}", result.value);
+    assert_eq!(result.value["view"], "ai");
+    assert_eq!(result.value["data"], filter);
+    args["expected_editor_boot_epoch"] = json!(1);
+    let result = session.call_tool(Tool::Observe, args, &control);
+    assert!(!result.ok);
+    assert_eq!(result.value["diagnostics"][0]["code"], "unsupported");
 }
 
 #[test]

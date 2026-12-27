@@ -44,7 +44,7 @@ DEV_SESSION_PACKAGES = {"nara_dev_runtime"}
 FRET_SOURCE_BANS = r"^fret[-_](?:compiler|syntax)$"
 ATLAS_TOOLS = r"^(?:tex-packer-core|tex-packer-layout|jagua-rs)$"
 SPRITE_ANIM_BANS = re.compile(rf"{ATLAS_TOOLS}|^(?:wgpu|winit|nara_render_core|nara_render_2d|nara_render_3d|image)$")
-SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{ATLAS_TOOLS}|{FRET_SOURCE_BANS}|^(?:nara_nav_bake|rerecast|nara_dev_protocol|nara_dev_runtime)$")
+SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{ATLAS_TOOLS}|{FRET_SOURCE_BANS}|^(?:nara_nav_bake|rerecast|nara_dev_protocol|nara_dev_runtime|krisix-cook)$")
 ASSET_CRATES = ("nara_asset", "nara_asset_core", "nara_asset_npak", "nara_asset_formats", "nara_asset_authoring")
 ASSET_CLASSIFICATION = Path("crates/nara_asset_core/src/classification.rs")
 SHIPPING_ASSET_BANS = re.compile(
@@ -407,6 +407,29 @@ def check_tooling_boundaries():
         "--no-default-features", "--features", "3d", "--target", "all",
         required=("nara_nav", "nara_nav_bake", "nara_physics3d"),
     )
+
+
+def check_ai_boundaries():
+    runtime = ("krisix", "krisix-spatial", "krisix-htn", "krisix-crowd")
+    stock = re.compile(r"^(?:nara_ai$|krisix)")
+    headless = re.compile(
+        rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|fret)(?:[-_]|$)"
+        r"|^(?:nara_window|nara_render_core|nara_render_host|nara_asset_authoring|ron|notify)$"
+    )
+    flat = re.compile(rf"{SHIPPING_BANS.pattern}|^(?:{FLAT_PROFILE_BANS})$")
+    for target in ((), ("--target", "wasm32-unknown-unknown")):
+        for profile in ("default", *SHIPPING_PROFILES):
+            flags = () if profile == "default" else ("--no-default-features", "--features", profile)
+            check_dependencies("nara", stock, *target, *flags)
+        check_dependencies(
+            "nara_ai", headless, *target, "--no-default-features", "--features",
+            "runtime,cooked,spatial,htn,crowd", required=runtime,
+        )
+        for profile, bans in (("full-2d", flat), ("full-3d", SHIPPING_BANS)):
+            check_dependencies(
+                "nara", bans, *target, "--no-default-features", "--features",
+                f"{profile},ai-spatial,ai-htn,ai-crowd", required=("nara_ai", *runtime),
+            )
 
 
 def check_navigation_boundaries():
@@ -2211,6 +2234,7 @@ def main(argv=None):
     check_tooling_boundaries()
     check_dev_session_profiles()
     check_navigation_boundaries()
+    check_ai_boundaries()
     check_physics_backend_isolation()
     check_headless_physics_2d()
     check_headless_3d_simulation()

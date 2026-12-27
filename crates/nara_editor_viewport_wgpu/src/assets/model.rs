@@ -703,7 +703,7 @@ impl SurfaceSources<'_> {
             ),
             "expected a material shader or ShaderGraph"
         );
-        let registry = nara_cook::delivery::default_importers()?;
+        let registry = nara_cook::preview_shader_importers(meta.importer())?;
         let bytes = self.read(key.source_id(), registry.resolve(meta)?.source_limit())?;
         let target = nara_asset::cook::host_import_target();
         let context = ImportContext::new(meta, &target)

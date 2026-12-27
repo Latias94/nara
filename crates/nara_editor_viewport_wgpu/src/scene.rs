@@ -90,6 +90,9 @@ type AlphaPixels = (u32, u32, Arc<[u8]>);
 
 /// ECS preview of the expanded authoring scene, with staged assets and its own cameras.
 pub struct PreviewScene {
+    /// Draw the submitted AI snapshot in either viewport. Off by default.
+    pub ai: bool,
+    pub(crate) ai_overlay: nara_render_frame::AiOverlaySnapshot,
     full_rebuilds: u64,
     runtime: RuntimeInstance,
     camera: Entity,
@@ -158,6 +161,8 @@ impl PreviewScene {
             .id();
         let shaded = ShadedScene::new(app.world_mut()?, target)?;
         Ok(Self {
+            ai: false,
+            ai_overlay: Default::default(),
             full_rebuilds: 0,
             runtime: RuntimeInstance::start(app)?,
             camera,

@@ -632,7 +632,10 @@ impl Cooker {
                     .map_err(|error| asset.error(error))?;
             }
             NpakEntryKind::AiBundle => {
-                return Err(asset.error("AI bundle validation is not supported yet"));
+                #[cfg(feature = "ai")]
+                crate::ai::validate_shipping(&bytes).map_err(|error| asset.error(error))?;
+                #[cfg(not(feature = "ai"))]
+                return Err(asset.error("AI bundles require the ai Cook feature"));
             }
             NpakEntryKind::Quest => {
                 nara_narrative::validate_cooked_quest(&bytes)

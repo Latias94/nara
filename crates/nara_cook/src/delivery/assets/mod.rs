@@ -58,6 +58,8 @@ pub(super) struct Cooker {
     cache_hits: usize,
     cache_misses: usize,
     scan_errors: Vec<AssetScanError>,
+    #[cfg(feature = "ai")]
+    ai_warnings: RefCell<Vec<Diagnostic>>,
     delivery_scenes: Vec<DeliveryScene>,
     delivery_scene_indices: BTreeMap<AssetId, usize>,
     pinned_baked_scenes: BTreeSet<AssetId>,
@@ -153,6 +155,8 @@ impl Cooker {
             cache_hits: 0,
             cache_misses: 0,
             scan_errors,
+            #[cfg(feature = "ai")]
+            ai_warnings: RefCell::default(),
             delivery_scenes: Vec::new(),
             delivery_scene_indices: BTreeMap::new(),
             pinned_baked_scenes: BTreeSet::new(),
@@ -184,6 +188,8 @@ impl Cooker {
             cache_hits: 0,
             cache_misses: 0,
             scan_errors: Vec::new(),
+            #[cfg(feature = "ai")]
+            ai_warnings: RefCell::default(),
             delivery_scenes: Vec::new(),
             delivery_scene_indices: BTreeMap::new(),
             pinned_baked_scenes: pinned_baked_scenes.iter().copied().collect(),
@@ -412,11 +418,14 @@ impl Cooker {
     }
 
     pub(super) fn scene_diagnostics(&self) -> Vec<crate::diagnostics::Diagnostic> {
-        self.delivery_scenes
+        let diagnostics = self
+            .delivery_scenes
             .iter()
             .filter_map(DeliveryScene::diagnostic)
-            .chain(self.tools.diagnostics())
-            .collect()
+            .chain(self.tools.diagnostics());
+        #[cfg(feature = "ai")]
+        let diagnostics = diagnostics.chain(self.ai_warnings.borrow().clone());
+        diagnostics.collect()
     }
 
     pub(super) fn report(

@@ -30,7 +30,7 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
         Tool::Observe => (
             "Observe Play.",
             "view",
-            "entities components camera ui audio animation physics materials pick perf why snapshot status route_clearance sightline",
+            "entities components camera ui audio animation physics materials pick perf why snapshot status route_clearance sightline ai",
             "expected_play_epoch:i expected_control_gen:i expected_fixed_tick:i expected_sample_phase max_bytes:i filter:o fence:o",
             true,
         ),

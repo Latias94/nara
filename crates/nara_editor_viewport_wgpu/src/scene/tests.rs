@@ -904,6 +904,26 @@ fn custom_material_shader_reloads_and_retires_with_the_override() {
         |prev: &PreviewAssets| PreviewAssets::load(&doc, &source, &scan(root), prev).unwrap();
     let mut scene = PreviewScene::new().unwrap();
     let first = load(&PreviewAssets::default());
+    if !nara_cook::HAS_SHADER_3D_IMPORTERS {
+        // Standalone preview has no source shader compiler. Preserve a typed diagnostic
+        // on the shader asset and allow the rest of the scene to load.
+        assert_eq!(first.errors.len(), 1);
+        let crate::PreviewError::Model { model, source } = first.errors[&shader].as_ref() else {
+            panic!("{:?}", first.errors);
+        };
+        assert_eq!(*model, shader);
+        assert!(matches!(source.downcast_ref::<nara_asset::ImportError>(),
+            Some(nara_asset::ImportError::UnknownImporter(id)) if id == nara_asset::SHADER_GRAPH_IMPORTER));
+        scene.install_document(&doc, Some(&first)).unwrap();
+        assert!(
+            scene
+                .world()
+                .resource::<AssetServer>()
+                .get_product_handle::<Shader3dAsset>(shader)
+                .is_none()
+        );
+        return;
+    }
     assert!(first.errors.is_empty(), "{:?}", first.errors);
     scene.install_document(&doc, Some(&first)).unwrap();
     let h = scene

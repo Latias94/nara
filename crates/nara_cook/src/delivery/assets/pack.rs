@@ -843,6 +843,78 @@ mod tests {
     use crate::project::AuthoringSession;
     use nara_reflect::ComponentSchemaCatalog;
 
+    #[cfg(feature = "ai")]
+    #[test]
+    fn ai_pack_checks_cached_products_and_preserves_lints() {
+        use crate::ai::{AiCookMode, FIXTURE};
+        use nara_asset::{ImportedBundle, ImporterRegistry};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("assets");
+        fs::create_dir(&dir).unwrap();
+        let id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        fs::write(
+            root.path().join("nara.toml"),
+            "[project]\nname='AI'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        fs::write(dir.join("guard.ai.ron"), FIXTURE).unwrap();
+        fs::write(
+            dir.join("guard.ai.ron.meta"),
+            format!(r#"AssetMeta(id:"{id}",importer:"nara.ai",settings:())"#),
+        )
+        .unwrap();
+        let session = AuthoringSession::open(root.path()).unwrap();
+        let open = || {
+            let mut policy: crate::delivery::CookPolicy = ProjectTrust::Untrusted.into();
+            policy.use_import_cache = true;
+            Cooker::open(&session, None, policy, ComponentSchemaCatalog::default()).unwrap()
+        };
+        for hits in [0, 1] {
+            let mut cooker = open();
+            let pack = cooker.build_pack(&[], &[id], &mut || false).unwrap();
+            assert_eq!(
+                pack.products[&AssetProductRef::primary(id)].kind,
+                NpakEntryKind::AiBundle
+            );
+            assert_eq!(cooker.cache_hits, hits);
+            assert!(
+                cooker
+                    .scene_diagnostics()
+                    .iter()
+                    .any(|d| d.code.ends_with("UnusedQuotaPool") && d.asset_id == Some(id))
+            );
+        }
+        // A faulty adapter can populate the cache before the product check fails.
+        // Its second invocation must hit that cache and still reject the symbols.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..2 {
+            let mut cooker = open();
+            let mut registry = ImporterRegistry::new();
+            let count = calls.clone();
+            registry
+                .register_path_independent_adapter(
+                    nara_asset::AI_IMPORTER,
+                    "fixture.tampered",
+                    move |src, ctx| {
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let (bytes, _) =
+                            crate::ai::compile(src, AiCookMode::DevelopmentWithSymbols).unwrap();
+                        Ok(ImportedBundle::primary_only(
+                            ctx.source_id(),
+                            NpakEntryKind::AiBundle,
+                            bytes,
+                            vec![],
+                        ))
+                    },
+                )
+                .unwrap();
+            cooker.importers = std::sync::Arc::new(registry);
+            let err = cooker.build_pack(&[], &[id], &mut || false).err().unwrap();
+            assert!(err.to_string().contains("DEBUG_SYMBOLS"), "{err}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
     fn check_budget(bytes: usize, entries: usize, expected: &str) {
         let project = tempfile::tempdir().unwrap();
         let assets = project.path().join("assets");
