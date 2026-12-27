@@ -135,7 +135,14 @@ fn offscreen(
 ) -> GameResult<(OffscreenRunner, RenderFrameTarget)> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::offscreen())?;
-    let gpu = OffscreenRunner::request_gpu(None, None)?;
+    let gpu = if let Some(passes) = app
+        .world()
+        .get_non_send::<nara::render_core::RenderPassRegistry>()
+    {
+        OffscreenRunner::request_gpu_for_passes(None, None, passes)?
+    } else {
+        OffscreenRunner::request_gpu(None, None)?
+    };
     let adapter_info = gpu.adapter().get_info();
     let timeout = if adapter_info.device_type == wgpu::DeviceType::Cpu {
         SOFTWARE_GPU_TIMEOUT

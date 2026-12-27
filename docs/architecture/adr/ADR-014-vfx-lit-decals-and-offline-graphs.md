@@ -29,6 +29,7 @@ rendering.
   in Depth/Shadow/Motion/Unlit), while `UnlitCustom` and `MToon` act as passthrough wrappers. All
   five lit/surface paths (`opaque_color`, `masked_color`, `opaque_mrt`, `normal_mesh`,
   `reflectance_mesh`) apply identical decal shading without altering `base_color.a` or alpha cutoff.
+  Dynamic reflection probe cubemap captures omit clustered decals in v1 (`decal_view = [0; 4]`).
   `NotDecalReceiver` maps to `DrawData.flags` bit `1 << 6` across static and dynamic paths.
 - `water.wesl` shares the pure-index probe offset helper in `cluster_grid.wesl` to check
   `reflection_view.y == 0u` and subtract `1u` identically to `reflections.wesl`.
