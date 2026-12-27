@@ -10,13 +10,19 @@
 //!   current `(instance, generation)` ownership so stale retirements never evict a newer visit at
 //!   the same [`nara_scene::RegionId`].
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(feature = "2d", feature = "3d"))]
+use std::collections::BTreeMap;
+#[cfg(feature = "3d")]
+use std::collections::BTreeSet;
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 use nara_app::{
     App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
     RollbackCompatibility,
 };
+#[cfg(any(feature = "2d", feature = "3d"))]
 use nara_ecs::{IntoScheduleConfigs, MessageCursor, Messages, Mut, Resource, World};
+#[cfg(any(feature = "2d", feature = "3d"))]
 use nara_scene::{
     RegionId, SCENE_PLUGIN_ID, SceneActivationGate, SceneActivationKey, SceneChunkLifecycleEvent,
     SceneChunkLifecyclePhase, SceneInstanceId, SceneUpdateSet, spatial::SpatialTaskSet,
