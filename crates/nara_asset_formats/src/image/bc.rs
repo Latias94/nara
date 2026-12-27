@@ -79,7 +79,7 @@ fn decode_bc7(block: u128, pixels: &mut [[u8; 4]]) {
             endpoint[channel] = bits.take(width);
         }
     }
-    for pair in endpoints.chunks_exact_mut(2) {
+    for pair in endpoints.as_chunks_mut::<2>().0 {
         let shared = if mode == 1 { Some(bits.take(1)) } else { None };
         for endpoint in pair {
             let p = match mode {
