@@ -265,7 +265,17 @@ impl PhysicsWorld2d {
 
     /// Persistent simulation inputs and warm starts. Native handles, host interpolation
     /// output, ECS change ticks and scratch allocation order are process-local.
+    /// Networked Baryx contributes the entire shared Host and companion digest,
+    /// using the registered EntityKeys as the ordering authority.
     pub fn encode_solver_state(&self, entities: &[Entity], out: &mut FixedBytes<'_>) {
+        #[cfg(feature = "reelback")]
+        if self.is_networked_baryx() {
+            match self.networked_full_digest() {
+                Ok(digest) => out.bytes(&digest),
+                Err(error) => out.fail(nara_app::FixedDigestError::Encoding(Box::new(error))),
+            }
+            return;
+        }
         match &self.inner {
             #[cfg(feature = "rapier")]
             WorldInner2d::Rapier(world) => world.encode_solver_state(entities, out),

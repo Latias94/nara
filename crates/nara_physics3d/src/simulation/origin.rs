@@ -36,7 +36,7 @@ pub(crate) fn rebase_physics(
         ResMut<Messages<ContactEvent3d>>,
         ResMut<Messages<ImpactEvent3d>>,
     ),
-) {
+) -> Result<(), nara_ecs::BevyError> {
     match &mut physics.inner {
         #[cfg(feature = "rapier")]
         WorldInner3d::Rapier(world) => world.rebase_physics(
@@ -58,6 +58,13 @@ pub(crate) fn rebase_physics(
             &mut impacts,
         ),
     }
+    #[cfg(feature = "reelback")]
+    if physics.is_networked_baryx() {
+        physics
+            .networked_step_result()
+            .map_err(nara_ecs::BevyError::error)?;
+    }
+    Ok(())
 }
 
 #[test]

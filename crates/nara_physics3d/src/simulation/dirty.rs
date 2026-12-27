@@ -349,6 +349,12 @@ impl BodyEdits<'_, '_> {
         }
         work.ordered.clear();
         work.ordered.extend(dirty.drain());
+        #[cfg(feature = "reelback")]
+        if physics.is_networked_baryx() {
+            work.ordered
+                .sort_unstable_by_key(|&e| physics.networked_entity_key(e));
+            return;
+        }
         work.ordered.sort_unstable_by_key(|&entity| {
             let key = if bodies.contains(entity) {
                 EntityOrderKey::new(entity, self.identities.get(entity).ok())

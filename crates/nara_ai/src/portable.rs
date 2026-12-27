@@ -83,6 +83,7 @@ fn supported(k: SectionKind, v: u16) -> bool {
         _ => false,
     }
 }
+/// Integrity of encoded sections, independent of local and peer state digests.
 fn checksum<'a>(sections: impl Iterator<Item = (SectionKind, &'a [u8])>, host: &[u8]) -> [u8; 32] {
     let mut h = CanonicalHasher::new(b"nara.ai.checkpoint.v1");
     for (k, data) in sections {
@@ -237,6 +238,7 @@ impl AiSnapshot {
         let slot = lease.slot.as_mut().ok_or(AiError::SnapshotPoolExhausted)?;
         slot.host = host.clone();
         let host_bytes = host.encode()?;
+        let simulation_bytes = host.encode_with_queue(&Default::default())?;
         decode_snapshot_payload_into(required(&v, SectionKind::CORE)?, &mut slot.core)?;
         let core_token = rt.kernel.prepare_restore(&slot.core)?;
         #[cfg(feature = "htn")]
@@ -268,9 +270,9 @@ impl AiSnapshot {
             f.eqs = s.eqs.alloc_snapshot();
             decode_graph_checkpoint_into(required(&v, SectionKind::SPATIAL_GRAPH)?, &mut f.graph)?;
             decode_eqs_checkpoint_into(required(&v, SectionKind::SPATIAL_EQS)?, &mut f.eqs)?;
-            s.grid.capture(&mut f.grid)?;
+            s.grid.capture_with_digest(&mut f.grid)?;
             s.grid.try_recycle(&mut f.grid)?;
-            s.flow.capture(&mut f.flow)?;
+            s.flow.capture_with_digest(&mut f.flow)?;
             s.flow.try_recycle(&mut f.flow)?;
             Some((
                 prepare_grid_wire_restore(&s.grid, required(&v, SectionKind::SPATIAL_GRID)?)?,
@@ -298,7 +300,7 @@ impl AiSnapshot {
         let crowd = match (&mut rt.crowd, v.section(SectionKind::CROWD_STATE)) {
             (Some(c), Some(data)) => {
                 let snapshot = slot.crowd.as_mut().ok_or(AiError::InvalidSnapshot)?;
-                c.world.capture(snapshot)?;
+                c.world.capture_with_digest(snapshot)?;
                 c.world.try_recycle(snapshot)?;
                 let token = prepare_crowd_wire_restore(&c.world, data)?;
                 validate_units(data, &host)?;
@@ -321,16 +323,23 @@ impl AiSnapshot {
             s.eqs.publish_restore(e);
             // Wire publication only keeps existing pages or creates exclusive
             // pages, so retain counts cannot exceed the preflighted counts.
-            s.grid.capture(grid_slot).expect("preflighted grid slot");
-            s.flow.capture(flow_slot).expect("preflighted flow slot");
+            s.grid
+                .capture_with_digest(grid_slot)
+                .expect("preflighted grid slot");
+            s.flow
+                .capture_with_digest(flow_slot)
+                .expect("preflighted flow slot");
         }
         #[cfg(feature = "crowd")]
         if let (Some(c), Some((t, snapshot))) = (&mut rt.crowd, crowd) {
             publish_crowd_wire_restore(&mut c.world, t);
-            c.world.capture(snapshot).expect("preflighted crowd slot");
+            c.world
+                .capture_with_digest(snapshot)
+                .expect("preflighted crowd slot");
         }
         host.publish_restore(rt, epoch);
-        rt.publish_lease(lease, &host_bytes);
+        let lease = rt.finish_lease(lease, &host_bytes, &simulation_bytes);
+        rt.publish_lease(lease);
         Ok(())
     }
 }

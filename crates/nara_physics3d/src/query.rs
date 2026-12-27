@@ -64,7 +64,8 @@ impl PhysicsWorld3d {
     ) -> Result<Option<impl nara_animation::SpatialQuery + '_>, PhysicsError3d> {
         match &self.inner {
             WorldInner3d::Baryx(world) => world
-                .world
+                .storage
+                .world()
                 .query_view()
                 .map(|view| Some(afterpose_baryx::BaryxSpatialQuery::new(view)))
                 .map_err(|_| PhysicsError3d::QueryUnavailable),

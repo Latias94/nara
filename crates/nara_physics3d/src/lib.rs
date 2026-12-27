@@ -565,6 +565,18 @@ impl Default for PhysicsPose3d {
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[cfg(any(feature = "rapier", feature = "baryx"))]
 pub enum PhysicsError3d {
+    #[cfg(feature = "reelback")]
+    #[error("networked Baryx requires a unique, registered entity incarnation")]
+    NetworkIdentity,
+    #[cfg(feature = "reelback")]
+    #[error("networked Baryx frame or fixed timestep mismatch")]
+    NetworkClock,
+    #[cfg(feature = "reelback")]
+    #[error("networked Baryx cannot rebuild a body in the same incarnation")]
+    NetworkRebuild,
+    #[cfg(feature = "reelback")]
+    #[error("networked Baryx operation failed: {0:?}")]
+    NetworkNative(baryx_3d::PhysicsError),
     #[error("a dynamic rigid body must be a scene root")]
     ParentedDynamic,
     #[error("a velocity-driven kinematic body must be a scene root")]
@@ -646,7 +658,7 @@ pub enum PhysicsError3d {
         world: PhysicsBackend,
         checkpoint: PhysicsBackend,
     },
-    #[cfg(feature = "baryx-afterpose")]
+    #[cfg(feature = "baryx")]
     #[error("the Baryx query view is not synchronized")]
     QueryUnavailable,
     #[error("failed to encode or restore physics checkpoint state")]
@@ -768,3 +780,6 @@ fn builtin_schemas_include_all_physics_components() {
         ]
     );
 }
+
+#[cfg(feature = "reelback")]
+pub use backend::baryx::network::*;

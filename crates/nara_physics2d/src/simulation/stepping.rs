@@ -65,7 +65,7 @@ pub(crate) fn step_physics(
     mut messages: PhysicsMessages2d<'_>,
     mut commands: Commands,
     mut scratch: BackendStepScratch,
-) {
+) -> Result<(), nara_ecs::BevyError> {
     let physics = &mut *physics;
     let changes = edits.collect(physics, &bodies, settings.is_changed());
     let dt = time.delta().as_secs_f32();
@@ -105,9 +105,18 @@ pub(crate) fn step_physics(
                 &mut scratch.warnings,
                 settings.default_mode,
                 dt,
+                #[cfg(feature = "reelback")]
+                time.tick(),
             );
         }
     }
+    #[cfg(feature = "reelback")]
+    if physics.is_networked_baryx() {
+        physics
+            .networked_step_result()
+            .map_err(nara_ecs::BevyError::error)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_back_dynamic_state(
