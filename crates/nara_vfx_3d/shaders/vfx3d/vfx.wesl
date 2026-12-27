@@ -1,3 +1,4 @@
+import package::vfx3d::lighting::lit_vfx;
 import package::pbr::fog_profile::{FogCamera, apply_fog_with};
 import package::vfx3d::vfx_depth::vfx_depth_coverage;
 
@@ -52,9 +53,9 @@ fn per_sample(v: VfxFragment) -> VfxSample {
     return VfxSample(v.position, v.uv, v.color, v.relative, v.softness);
 }
 
-fn vfx_vertex(center: vec3<f32>, offset: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, softness: f32) -> VfxFragment {
-    let clip = vfx_view.relative_to_clip * vec4<f32>(center, 1.0)
-        + vfx_view.relative_to_clip * vec4<f32>(offset, 0.0);
+fn vfx_vertex(matrix: mat4x4f, center: vec3<f32>, offset: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, softness: f32) -> VfxFragment {
+    let clip = matrix * vec4<f32>(center, 1.0)
+        + matrix * vec4<f32>(offset, 0.0);
     return VfxFragment(clip, uv, color, center + offset, softness);
 }
 
@@ -64,7 +65,7 @@ fn vfx_uv(uv: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
 
 // Billboards, particle quads, and ribbon segments share these two edge rows.
 // Adjacent ribbon instances receive identical positions at their shared edge.
-fn vfx_quad(index: u32, instance: VfxInstance) -> VfxFragment {
+fn vfx_quad(matrix: mat4x4f, index: u32, instance: VfxInstance) -> VfxFragment {
     let corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
@@ -77,33 +78,33 @@ fn vfx_quad(index: u32, instance: VfxInstance) -> VfxFragment {
     let offset = (corner.x * 2.0 - 1.0) * side.xyz
         + (corner.y * 2.0 - 1.0) * instance.orientation.xyz;
     let uv = vfx_uv(vec2<f32>(corner.x, side.w), instance.uv_rect);
-    return vfx_vertex(center, offset, uv, color, instance.start_softness.w);
+    return vfx_vertex(matrix, center, offset, uv, color, instance.start_softness.w);
 }
 
-fn vfx_mesh(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxFragment {
+fn vfx_mesh(matrix: mat4x4f, vertex: VfxMeshVertex, instance: VfxInstance) -> VfxFragment {
     let offset = vertex.position * instance.end_scale.w;
     let orientation = instance.orientation;
     let twice_cross = 2.0 * cross(orientation.xyz, offset);
     let rotated = offset + orientation.w * twice_cross + cross(orientation.xyz, twice_cross);
     let uv = vfx_uv(vertex.uv, instance.uv_rect);
-    return vfx_vertex(instance.start_softness.xyz, rotated, uv,
+    return vfx_vertex(matrix, instance.start_softness.xyz, rotated, uv,
         vertex.color * instance.start_color, instance.start_softness.w);
 }
 
 @vertex fn vs_vfx_quad(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxFragment {
-    return vfx_quad(index, instance);
+    return vfx_quad(vfx_view.relative_to_clip, index, instance);
 }
 
 @vertex fn vs_vfx_quad_msaa(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxSample {
-    return per_sample(vfx_quad(index, instance));
+    return per_sample(vfx_quad(vfx_view.relative_to_clip, index, instance));
 }
 
 @vertex fn vs_vfx_mesh(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxFragment {
-    return vfx_mesh(vertex, instance);
+    return vfx_mesh(vfx_view.relative_to_clip, vertex, instance);
 }
 
 @vertex fn vs_vfx_mesh_msaa(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxSample {
-    return per_sample(vfx_mesh(vertex, instance));
+    return per_sample(vfx_mesh(vfx_view.relative_to_clip, vertex, instance));
 }
 
 @fragment fn fs_vfx(fragment: VfxFragment) -> @location(0) vec4f {
@@ -131,4 +132,43 @@ fn shade_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
     let shaded = apply_fog_with(color.rgb, fragment.relative, fog,
         fog_camera.eye, fog_camera.forward.xyz);
     return vec4<f32>(shaded * alpha, alpha);
+}
+
+@group(1) @binding(2) var<uniform> lit_view: VfxView;
+@group(1) @binding(3) var lit_depth: texture_depth_2d;
+@group(1) @binding(3) var lit_depth_msaa: texture_depth_multisampled_2d;
+@vertex fn vs_lit_vfx_quad(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxFragment {
+    return vfx_quad(lit_view.relative_to_clip, index, instance);
+}
+
+@vertex fn vs_lit_vfx_quad_msaa(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxSample {
+    return per_sample(vfx_quad(lit_view.relative_to_clip, index, instance));
+}
+
+@vertex fn vs_lit_vfx_mesh(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxFragment {
+    return vfx_mesh(lit_view.relative_to_clip, vertex, instance);
+}
+
+@vertex fn vs_lit_vfx_mesh_msaa(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxSample {
+    return per_sample(vfx_mesh(lit_view.relative_to_clip, vertex, instance));
+}
+
+@fragment fn fs_lit_vfx(fragment: VfxFragment) -> @location(0) vec4f {
+    return shade_lit_vfx(fragment, textureLoad(lit_depth, vec2i(fragment.position.xy), 0));
+}
+
+@fragment fn fs_lit_vfx_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
+    let fragment = VfxFragment(v.position, v.uv, v.color, v.relative, v.softness);
+    return shade_lit_vfx(fragment, textureLoad(lit_depth_msaa, vec2i(v.position.xy), sample));
+}
+
+
+fn shade_lit_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
+    let color = textureSample(vfx_image,vfx_sampler,fragment.uv) * fragment.color;
+    let normal = cross(dpdy(fragment.relative),dpdx(fragment.relative));
+    let coverage = vfx_depth_coverage(scene_depth,fragment.position.xyz,fragment.relative,fragment.softness,
+        lit_view.viewport,lit_view.clip_to_relative,lit_view.depth_axis.xyz);
+    let alpha = color.a * coverage;
+    let shaded = lit_vfx(fragment.position.xy,fragment.relative,normal,color.rgb,false);
+    return vec4f(shaded * (alpha * lit_view.fog_camera.settings.near_center.w),alpha);
 }

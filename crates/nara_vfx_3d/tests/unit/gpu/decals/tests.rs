@@ -433,11 +433,23 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
     let mut images = world.get_resource_or_init::<Assets<ImageAsset>>();
     images.insert(texture, pixel.clone());
     images.insert(alias, pixel);
+    let green = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    images.insert(
+        green,
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![0, 255, 0, 255, 0, 255, 0, 255],
+        )
+        .unwrap(),
+    );
     for (order, (layers, image)) in [
         (RenderLayers::DEFAULT, Some(texture)),
         (RenderLayers::layer(3), None),
         (RenderLayers::DEFAULT, Some(alias)),
         (RenderLayers::DEFAULT, Some(missing)),
+        (RenderLayers::DEFAULT, Some(green)),
         (RenderLayers::DEFAULT, Some(texture)),
     ]
     .into_iter()
@@ -488,9 +500,13 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
         .unwrap()
         .is_some()
     );
-    assert!(gpu.data.iter().map(|data| data.textured).eq([1, 1, 0, 1]));
-    assert_eq!(gpu.runs.len(), 3);
-    for (run, expected) in gpu.runs.iter().zip([&[0, 1][..], &[2], &[3]]) {
+    assert!(gpu.data.iter().map(|data| data.flags).eq([1, 1, 0, 1, 1]));
+    assert!(gpu.data.iter().map(|d| d.layer).eq([0, 0, 0, 1, 0]));
+    assert_eq!(gpu.data[0].uv_rect, [0., 0., 0.5, 1.]);
+    assert_eq!(gpu.data[3].uv_rect, [0., 0., 1., 1.]);
+    assert_eq!(gpu.data[4].uv_rect, gpu.data[0].uv_rect);
+    assert_eq!(gpu.runs.len(), 1);
+    for (run, expected) in gpu.runs.iter().zip([&[0, 1, 2, 3, 4][..]]) {
         let words: Vec<u32> = gpu.bytes[run.clusters.clone()]
             .as_chunks::<4>()
             .0
@@ -505,6 +521,21 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
             assert_eq!(&words[window[0] as usize..window[1] as usize], expected);
         }
     }
+    let limits = wgpu::Limits {
+        max_texture_array_layers: 1,
+        ..Default::default()
+    };
+    gpu.prepare(
+        &scene,
+        (&view, &RenderLayers::DEFAULT.into(), Default::default()),
+        ViewFog::default(),
+        false,
+        &limits,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(gpu.runs.len(), 3);
+    assert!(gpu.data.iter().all(|record| record.layer == 0));
 }
 
 #[test]
@@ -609,19 +640,22 @@ fn check_shader_bindings(wgsl: &str, multisampled: bool, capabilities: naga::val
     let naga::TypeInner::Array { base, stride, .. } = module.types[records.ty].inner else {
         panic!("decal records must be in a WGSL array");
     };
+    assert_eq!(stride, 128);
     assert_eq!(stride as usize, size_of::<DecalData>());
-    check_struct(
-        base,
-        size_of::<DecalData>(),
-        &[
-            offset_of!(DecalData, local_from_center),
-            offset_of!(DecalData, center),
-            offset_of!(DecalData, color),
-            offset_of!(DecalData, feather),
-            offset_of!(DecalData, elliptical),
-            offset_of!(DecalData, textured),
-        ],
-    );
+    let offsets = [
+        offset_of!(DecalData, local_from_center),
+        offset_of!(DecalData, center),
+        offset_of!(DecalData, color),
+        offset_of!(DecalData, feather),
+        offset_of!(DecalData, elliptical),
+        offset_of!(DecalData, layer),
+        offset_of!(DecalData, flags),
+        offset_of!(DecalData, uv_rect),
+        offset_of!(DecalData, angle_fade),
+        offset_of!(DecalData, distance_fade),
+    ];
+    assert_eq!(offsets, [0, 48, 64, 80, 84, 88, 92, 96, 112, 120]);
+    check_struct(base, size_of::<DecalData>(), &offsets);
     let indices = binding(3);
     assert_eq!(indices.space, records.space);
     assert!(matches!(
@@ -632,7 +666,7 @@ fn check_shader_bindings(wgsl: &str, multisampled: bool, capabilities: naga::val
         module.types[binding(5).ty].inner,
         naga::TypeInner::Image {
             dim: naga::ImageDimension::D2,
-            arrayed: false,
+            arrayed: true,
             class: naga::ImageClass::Sampled {
                 kind: naga::ScalarKind::Float,
                 multi: false,
@@ -722,18 +756,56 @@ fn two_full_views_keep_all_alternating_decal_runs_until_idle() {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(gpu.runs.len(), 2048);
+        assert_eq!(gpu.runs.len(), 1);
         for run in &gpu.runs {
             let key = ((view.id, run.clusters.clone()), [None; 3]);
             cache.get(&key, 1, || keys.len());
             keys.push(key);
         }
     }
-    assert_eq!(cache.entries.len(), 4096);
+    assert_eq!(cache.entries.len(), 2);
     for (index, key) in keys.iter().enumerate() {
         assert_eq!(cache.get(key, 1, || panic!("active run evicted")), index);
     }
     cache.begin_frame(2);
     cache.begin_frame(3);
-    assert_eq!(cache.entries.len(), 2048);
+    assert_eq!(cache.entries.len(), 2);
+}
+
+#[test]
+fn lit_snapshot_keeps_world_bounds_and_resolves_subframes_before_view_culling() {
+    let mut world = World::new();
+    let d = Decal3d {
+        mode: crate::DecalMode3d::ClusteredLitPbr,
+        uv_rect: nara_core::Vec4::new(0.25, 0.25, 0.5, 0.5),
+        flipbook: Some(crate::DecalFlipbook3d {
+            columns: 2,
+            rows: 2,
+            first_frame: 1,
+            frame_count: 3,
+            frames_per_second: 1.,
+            looping: true,
+        }),
+        order: 7,
+        ..Default::default()
+    };
+    let id = world
+        .spawn((
+            d,
+            RenderLayers::layer(3),
+            crate::DecalPbrMaterial3d {
+                roughness: 0.7,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let mut scene = DecalScene::default();
+    scene.capture(&world, std::iter::empty());
+    assert_eq!(scene.lit.items.len(), 1);
+    let item = &scene.lit.items[0];
+    assert_eq!((item.entity, item.order, item.roughness), (id, 7, 0.7));
+    assert_eq!(item.layers, RenderLayers::layer(3));
+    assert_eq!(item.uv_rect.to_array(), [0.5, 0.25, 0.25, 0.25]);
+    assert_eq!(frame_rect(d, 2.).to_array(), [0.5, 0.5, 0.25, 0.25]);
+    assert!(scene.items.is_empty());
 }

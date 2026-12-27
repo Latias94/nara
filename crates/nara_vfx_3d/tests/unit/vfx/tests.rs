@@ -880,3 +880,323 @@ fn budget_filters_before_selecting_priority_then_entity() {
         world.entity_mut(entities[2]).insert(VfxBlend3d::default());
     }
 }
+
+#[test]
+fn fixed_replay_restores_pool_and_leaves_presentation_edits_alone() {
+    use nara_app::FixedCheckpoint;
+    let mut p = ParticleEmitter3d::default();
+    p.clock = crate::ParticleClockPolicy3d::FixedDeterministic;
+    p.settings.seed = 42;
+    p.burst(3);
+    p.advance(Affine3A::IDENTITY, 0.125);
+    let saved = p.clone();
+    let state = p.fixed_state();
+    let copied = state;
+    p.settings.gravity = Vec3::Y;
+    p.settings.soft_depth = 9.;
+    p.advance(Affine3A::IDENTITY, 0.125);
+    assert!(!p.same_fixed_state(&saved));
+    p.restore(&saved);
+    assert_eq!(p.fixed_state(), copied);
+    assert_eq!(p.settings.soft_depth, 9.);
+    p.clear();
+    assert_eq!(p.fixed_state().sequence, state.sequence);
+    p.restart_from_seed();
+    p.burst(3);
+    p.advance(Affine3A::IDENTITY, 0.125);
+    assert_eq!(p.fixed_state(), copied);
+}
+#[test]
+fn fixed_particles_ignore_presentation_only_frames() {
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    install(&mut app).unwrap();
+    let mut p = emitter();
+    p.burst(1);
+    p.clock = crate::ParticleClockPolicy3d::FixedDeterministic;
+    let id = app.world_mut().unwrap().spawn(p).id();
+    app.update_with_delta(Duration::from_millis(1)).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<ParticleEmitter3d>(id)
+            .unwrap()
+            .live_count(),
+        0
+    );
+    app.update_with_delta(Duration::from_millis(20)).unwrap();
+    let state = app
+        .world()
+        .get::<ParticleEmitter3d>(id)
+        .unwrap()
+        .fixed_state();
+    assert_eq!(state.count, 1);
+    assert_eq!(
+        state.elapsed,
+        app.world()
+            .resource::<nara_app::FixedTime>()
+            .elapsed_seconds()
+    );
+}
+#[test]
+fn blade_sampling_cuts_invalid_teleported_paused_and_rebound_sockets() {
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    install(&mut app).unwrap();
+    let world = app.world_mut().unwrap();
+    let root = world.spawn(Transform::default()).id();
+    let tip = world.spawn(Transform::from_translation(Vec3::X)).id();
+    let blade = world
+        .spawn(BladeTrail3d {
+            root_socket: Some(root),
+            tip_socket: Some(tip),
+            max_angle_radians: 0.4,
+            teleport_distance: 3.,
+            ..Default::default()
+        })
+        .id();
+    let tick = |app: &mut App, pos| {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform>(tip)
+            .unwrap()
+            .translation = pos;
+        app.update_with_delta(Duration::from_millis(5)).unwrap();
+    };
+    tick(&mut app, Vec3::X);
+    tick(&mut app, Vec3::Y);
+    let history = &app
+        .world()
+        .get::<blade::BladeHistory>(blade)
+        .unwrap()
+        .points;
+    assert_eq!(history.len(), 5);
+    assert_eq!(history[4].axis, Vec3::Y * 0.5);
+    for (a, b) in history.iter().zip(history.iter().skip(1)) {
+        assert!(!b.cut);
+        assert!(a.axis.angle_between(b.axis) < 0.401);
+    }
+    for bad in [Vec3::ZERO, Vec3::splat(f32::NAN), Vec3::X * 100.] {
+        tick(&mut app, bad);
+        tick(&mut app, Vec3::X);
+        assert!(
+            app.world()
+                .get::<blade::BladeHistory>(blade)
+                .unwrap()
+                .points
+                .back()
+                .unwrap()
+                .cut
+        );
+    }
+    app.world_mut()
+        .unwrap()
+        .get_mut::<BladeTrail3d>(blade)
+        .unwrap()
+        .emitting = false;
+    tick(&mut app, Vec3::Y);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<BladeTrail3d>(blade)
+        .unwrap()
+        .emitting = true;
+    tick(&mut app, Vec3::Y);
+    assert!(
+        app.world()
+            .get::<blade::BladeHistory>(blade)
+            .unwrap()
+            .points
+            .back()
+            .unwrap()
+            .cut
+    );
+    let other = app.world_mut().unwrap().spawn(Transform::default()).id();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<BladeTrail3d>(blade)
+        .unwrap()
+        .root_socket = Some(other);
+    tick(&mut app, Vec3::X);
+    assert!(
+        app.world()
+            .get::<blade::BladeHistory>(blade)
+            .unwrap()
+            .points
+            .back()
+            .unwrap()
+            .cut
+    );
+}
+#[test]
+fn nvfx_hydration_is_atomic_and_reuses_the_running_stream() {
+    use nara_asset::{
+        AssetPlugin, AssetProductRef, AssetServer, Assets, VfxEffect3dAsset, VfxEffect3dDescriptor,
+        VfxEmitterDef3d, VfxParameterDecl3d, VfxParameterValue3d,
+    };
+    use nara_scene::components::VfxEffect3dSource;
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, crate::Vfx3dSimulationPlugin))
+        .unwrap();
+    let effect = AssetProductRef::primary("0193f601-2100-7000-8000-000000000001".parse().unwrap());
+    let w = app.world_mut().unwrap();
+    let handle = w
+        .resource_mut::<AssetServer>()
+        .reserve_product::<VfxEffect3dAsset>(effect)
+        .unwrap();
+    let asset = VfxEffect3dAsset::new(VfxEffect3dDescriptor {
+        emitters: vec![VfxEmitterDef3d::default()],
+        parameters: vec![VfxParameterDecl3d {
+            name: "spawn_rate".into(),
+            default: VfxParameterValue3d::Float { value: 23. },
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let bytes = asset.encode_cooked().unwrap();
+    w.resource_mut::<Assets<VfxEffect3dAsset>>()
+        .insert(handle, VfxEffect3dAsset::from_cooked(&bytes).unwrap());
+    let owner = w
+        .spawn(VfxEffect3dSource {
+            effect,
+            playing: true,
+            seed_override: None,
+            parameter_overrides: Default::default(),
+        })
+        .id();
+    let mut scratch = vec![];
+    crate::effect::sync(w, &mut scratch, &mut None, &mut Default::default());
+    let child = w.get::<crate::VfxEffect3dInstance>(owner).unwrap().emitters[0];
+    let generation = w
+        .get::<GpuParticlePlayback>(child)
+        .unwrap()
+        .generation(nara_render_data::GpuParticleDimension::ThreeD)
+        .clone();
+    for value in [
+        VfxParameterValue3d::Float { value: 42. },
+        VfxParameterValue3d::Uint { value: 12 },
+    ] {
+        w.get_mut::<VfxEffect3dSource>(owner)
+            .unwrap()
+            .parameter_overrides
+            .insert("spawn_rate".into(), value);
+        crate::effect::sync(w, &mut scratch, &mut None, &mut Default::default());
+        assert_eq!(
+            w.get::<GpuParticleEmitter3d>(child).unwrap().spawn_rate,
+            42.
+        );
+        assert!(Arc::ptr_eq(
+            &generation,
+            w.get::<GpuParticlePlayback>(child)
+                .unwrap()
+                .generation(nara_render_data::GpuParticleDimension::ThreeD)
+        ));
+    }
+    w.entity_mut(owner).remove::<VfxEffect3dSource>();
+    crate::effect::sync(w, &mut scratch, &mut None, &mut Default::default());
+    assert!(w.get_entity(child).is_err());
+}
+
+#[test]
+fn fixed_bursts_replay_on_restart_and_do_not_repeat_at_boundaries() {
+    use nara_asset::vfx::{VfxBurst3d, VfxEmitterDef3d};
+    let mut p = ParticleEmitter3d::default();
+    p.settings.rate = 0.;
+    p.configure_births(&VfxEmitterDef3d {
+        bursts: vec![
+            VfxBurst3d { time: 0., count: 1 },
+            VfxBurst3d {
+                time: 0.1,
+                count: 2,
+            },
+        ],
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        for count in [1, 3, 3] {
+            p.advance(nara_core::Affine3A::IDENTITY, 0.05);
+            assert_eq!(p.live_count(), count);
+        }
+        p.restart_from_seed();
+    }
+}
+
+#[test]
+fn blade_uuid_rebinding_cuts_but_world_rebasing_preserves_the_strip() {
+    use nara_scene::{
+        EntityIdentity, FloatingOrigin3d, FloatingOriginSettings3d, components::BladeTrail3dSource,
+    };
+    let mut app = App::new();
+    app.add_plugins((
+        nara_asset::AssetPlugin,
+        SpatialPlugin,
+        crate::Vfx3dSimulationPlugin,
+    ))
+    .unwrap();
+    let root_socket = nara_core::EntityUuid::try_from_bytes([1; 16]).unwrap();
+    let tip_socket = nara_core::EntityUuid::try_from_bytes([2; 16]).unwrap();
+    let w = app.world_mut().unwrap();
+    w.resource_mut::<FloatingOriginSettings3d>()
+        .rebase_threshold = 32.;
+    let anchor = w.spawn((FloatingOrigin3d, Transform::default())).id();
+    let root = w
+        .spawn((EntityIdentity(root_socket), Transform::default()))
+        .id();
+    let tip = w
+        .spawn((
+            EntityIdentity(tip_socket),
+            Transform::from_translation(Vec3::X),
+        ))
+        .id();
+    let id = w
+        .spawn(BladeTrail3dSource {
+            root_socket,
+            tip_socket,
+            lifetime: 1.,
+            min_distance: 0.01,
+            max_angle_radians: 0.5,
+            teleport_distance: 2.,
+            max_points: 16,
+            color: Color::WHITE,
+            emitting: true,
+            soft_depth: 0.,
+            blend: Default::default(),
+            lit: false,
+            texture: None,
+        })
+        .id();
+    let tick = |app: &mut App| app.update_with_delta(Duration::from_millis(20)).unwrap();
+    tick(&mut app);
+    let w = app.world_mut().unwrap();
+    assert_eq!(w.get::<BladeTrail3d>(id).unwrap().root_socket, Some(root));
+    w.get_mut::<Transform>(anchor).unwrap().translation = Vec3::X * 128.;
+    for socket in [root, tip] {
+        w.get_mut::<Transform>(socket).unwrap().translation += Vec3::Y;
+    }
+    tick(&mut app);
+    let w = app.world_mut().unwrap();
+    let points = &w.get::<blade::BladeHistory>(id).unwrap().points;
+    assert_eq!(points.len(), 2);
+    assert_eq!(points[0].center, Vec3::X * -127.5);
+    assert_eq!(points[1].center, points[0].center + Vec3::Y);
+    assert!(!points[1].cut);
+    w.despawn(tip);
+    let replacement = w
+        .spawn((
+            EntityIdentity(tip_socket),
+            Transform::from_translation(Vec3::new(-127., 1., 0.)),
+        ))
+        .id();
+    tick(&mut app);
+    let w = app.world();
+    assert_eq!(
+        w.get::<BladeTrail3d>(id).unwrap().tip_socket,
+        Some(replacement)
+    );
+    assert!(
+        w.get::<blade::BladeHistory>(id)
+            .unwrap()
+            .points
+            .back()
+            .unwrap()
+            .cut
+    );
+}

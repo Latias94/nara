@@ -46,6 +46,10 @@ pub enum EmissionShape3d {
     },
     /// Samples the volume of an axis-aligned box centered on the emitter.
     Box { half_extents: Vec3 },
+    Ring {
+        inner_radius: f32,
+        outer_radius: f32,
+    },
 }
 
 impl EmissionShape3d {
@@ -74,6 +78,19 @@ impl EmissionShape3d {
                 let rotation = Quat::from_axis_angle(Vec3::Y.cross(radial), tilt);
                 let offset = radial * (nonnegative(radius) * fraction);
                 (offset, rotation * velocity)
+            }
+            Self::Ring {
+                inner_radius,
+                outer_radius,
+            } => {
+                let inner = nonnegative(inner_radius);
+                let outer = nonnegative(outer_radius);
+                let direction = radial_direction(sample());
+                let t = 0.5 * sample() + 0.5;
+                (
+                    direction * (inner * inner * (1. - t) + outer * outer * t).sqrt(),
+                    velocity,
+                )
             }
             Self::Box { half_extents } => {
                 let extent = Vec3::from_array(half_extents.to_array().map(nonnegative));
@@ -142,7 +159,7 @@ impl Default for ParticleSettings3d {
 /// Simulates an emitter after 3D transform propagation using the App's virtual frame clock.
 /// Particles simulate in world space by default. Mesh particles inherit the emitter orientation
 /// at birth and keep it as they travel.
-#[derive(Debug, Default, Component)]
+#[derive(Debug, Clone, Default, Component)]
 #[require(Transform)]
 pub struct ParticleEmitter3d {
     pub settings: ParticleSettings3d,
@@ -153,6 +170,9 @@ pub struct ParticleEmitter3d {
     /// `(columns, rows)` of the texture sheet. Frames play once over each particle's lifetime,
     /// from left to right, then top to bottom. A zero dimension uses the full texture.
     pub flipbook: Option<(u32, u32)>,
+    pub clock: crate::ParticleClockPolicy3d,
+    schedule: Option<Arc<[nara_asset::vfx::VfxBurst3d]>>,
+    min_lifetime: Option<f32>,
     particles: Vec<Particle>,
     previous_origin: Option<[f64; 3]>,
     emission: EmissionState,
@@ -168,6 +188,11 @@ impl ParticleEmitter3d {
             settings,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn configure_births(&mut self, def: &nara_asset::vfx::VfxEmitterDef3d) {
+        self.min_lifetime = (def.lifetime[0] < def.lifetime[1]).then_some(def.lifetime[0]);
+        self.schedule = (!def.bursts.is_empty()).then(|| def.bursts.clone().into());
     }
 
     /// Queues particles for the next unpaused update at the current emitter pose.
@@ -257,7 +282,11 @@ impl ParticleEmitter3d {
             self.emission.clear_credit();
         }
         let free = (limit - self.particles.len()) as u32;
-        let pending = std::mem::take(&mut self.pending) as u32;
+        let elapsed = self.emission.fixed_state_fields().1;
+        let timed = self.schedule.as_deref().map_or(0, |schedule| {
+            crate::effect::due(schedule, elapsed, elapsed + delta, true)
+        });
+        let pending = (std::mem::take(&mut self.pending) as u32).saturating_add(timed);
         let burst = if pending > 0 {
             self.emission.emit_burst(pending, free)
         } else {
@@ -280,10 +309,7 @@ impl ParticleEmitter3d {
         let space = if self.local_space {
             ParticleSpace::Local
         } else {
-            ParticleSpace::World(
-                #[cfg(any(feature = "wgpu", test))]
-                emitter_orientation(transform),
-            )
+            ParticleSpace::World(emitter_orientation(transform))
         };
         let shape = self.emission_shape;
         let seed = settings.seed;
@@ -305,6 +331,10 @@ impl ParticleEmitter3d {
                     (position, transform.transform_vector3(velocity))
                 }
             };
+            let lifetime = self.min_lifetime.map_or(lifetime, |min| {
+                let t = f64::from(0.5 + 0.5 * signed_sample(seed, sequence));
+                f64::from(min) * (1. - t) + lifetime * t
+            });
             Particle {
                 position,
                 velocity,
@@ -344,13 +374,13 @@ fn add_offset(position: &mut [f64; 3], offset: [f64; 3]) {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ParticleSpace {
-    World(#[cfg(any(feature = "wgpu", test))] Quat),
+    World(Quat),
     Local,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Particle {
     pub(super) position: [f64; 3],
     pub(super) velocity: Vec3,
@@ -444,7 +474,6 @@ impl Motion {
     }
 }
 
-#[cfg(any(feature = "wgpu", test))]
 pub(super) fn emitter_orientation(transform: Affine3A) -> Quat {
     nara_core::try_decompose_affine_trs(transform)
         .map(|(_, rotation, _)| rotation)
@@ -468,4 +497,194 @@ fn signed_sample(seed: u64, sequence: &mut u64) -> f32 {
     bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     bits ^= bits >> 31;
     (bits >> 40) as f32 / 8_388_608.0 - 1.0
+}
+
+/// Copyable simulation cursor. Native checkpoints also save the ordered live pool.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleFixedState3d {
+    pub previous_origin: Option<[f64; 3]>,
+    pub credit: f64,
+    pub elapsed: f64,
+    pub seed: u64,
+    pub rate: f32,
+    pub lifetime: f32,
+    pub velocity: Vec3,
+    pub velocity_spread: Vec3,
+    pub gravity: Vec3,
+    pub drag: f32,
+    pub max_particles: usize,
+    pub emission_shape: EmissionShape3d,
+    pub local_space: bool,
+    pub clock: crate::ParticleClockPolicy3d,
+    pub bursts: u64,
+    pub pending: usize,
+    pub sequence: u64,
+    pub paused: bool,
+    pub count: usize,
+    pub min_lifetime: Option<f32>,
+    pub schedule_digest: u64,
+    pub particle_digest: u64,
+}
+impl ParticleEmitter3d {
+    pub fn restart_from_seed(&mut self) {
+        self.clear();
+        self.sequence = 0;
+        self.paused = false;
+    }
+    pub(super) fn is_fixed(&self, options: Option<&crate::ParticleInteractions3d>) -> bool {
+        options.map_or(self.clock, |o| o.clock) == crate::ParticleClockPolicy3d::FixedDeterministic
+    }
+    pub fn fixed_state(&self) -> ParticleFixedState3d {
+        let mut digest = 0xcbf29ce484222325u64;
+        for p in &self.particles {
+            for v in p.values() {
+                digest =
+                    (digest ^ if v == 0. { 0 } else { v.to_bits() }).wrapping_mul(0x100000001b3);
+            }
+        }
+        ParticleFixedState3d {
+            previous_origin: self.previous_origin,
+            credit: self.emission.fixed_state_fields().0,
+            elapsed: self.emission.fixed_state_fields().1,
+            seed: self.settings.seed,
+            rate: self.settings.rate,
+            lifetime: self.settings.lifetime,
+            velocity: self.settings.velocity,
+            velocity_spread: self.settings.velocity_spread,
+            gravity: self.settings.gravity,
+            drag: self.settings.drag,
+            max_particles: self.settings.max_particles,
+            emission_shape: self.emission_shape,
+            local_space: self.local_space,
+            clock: self.clock,
+            bursts: self.emission.burst_index(),
+            pending: self.pending,
+            sequence: self.sequence,
+            paused: self.paused,
+            count: self.particles.len(),
+            particle_digest: digest,
+            min_lifetime: self.min_lifetime,
+            schedule_digest: self
+                .schedule
+                .iter()
+                .flat_map(|v| v.iter())
+                .fold(0u64, |hash, b| {
+                    hash.wrapping_mul(0x100000001b3)
+                        ^ (u64::from(b.time.to_bits()) << 32)
+                        ^ u64::from(b.count)
+                }),
+        }
+    }
+}
+impl Particle {
+    fn values(&self) -> impl Iterator<Item = f64> {
+        let rotation = match self.space {
+            ParticleSpace::Local => [0.; 4],
+            ParticleSpace::World(q) => q.to_array(),
+        };
+        self.position
+            .into_iter()
+            .chain(self.velocity.to_array().map(f64::from))
+            .chain([self.age, self.lifetime])
+            .chain(rotation.map(f64::from))
+    }
+}
+impl nara_app::FixedCheckpoint for ParticleEmitter3d {
+    const KEY: &'static str = "nara.ParticleEmitter3d";
+    fn fixed(&self) -> bool {
+        self.is_fixed(None)
+    }
+    fn fixed_in_world(&self, w: &nara_ecs::World, e: nara_ecs::Entity) -> bool {
+        self.is_fixed(w.get(e))
+    }
+    fn encode(&self, _: &nara_ecs::World, _: nara_ecs::Entity, out: &mut nara_app::FixedBytes<'_>) {
+        let s = &self.settings;
+        out.flag(self.fixed());
+        out.u64(s.seed);
+        out.u64(s.max_particles as u64);
+        out.floats([s.rate, s.lifetime, s.drag]);
+        out.floats(s.velocity.to_array());
+        out.floats(s.velocity_spread.to_array());
+        out.floats(s.gravity.to_array());
+        match self.emission_shape {
+            EmissionShape3d::Point => out.tag(0),
+            EmissionShape3d::Sphere {
+                radius,
+                surface_only,
+            } => {
+                out.tag(1);
+                out.f32(radius);
+                out.flag(surface_only);
+            }
+            EmissionShape3d::Cone { angle, radius } => {
+                out.tag(2);
+                out.floats([angle, radius]);
+            }
+            EmissionShape3d::Ring {
+                inner_radius,
+                outer_radius,
+            } => {
+                out.tag(4);
+                out.floats([inner_radius, outer_radius]);
+            }
+            EmissionShape3d::Box { half_extents } => {
+                out.tag(3);
+                out.floats(half_extents.to_array());
+            }
+        }
+        out.option(self.min_lifetime, |out, value| out.f32(value));
+        let schedule = self.schedule.as_deref().unwrap_or_default();
+        out.len_prefix(schedule.len());
+        for burst in schedule {
+            out.f32(burst.time);
+            out.u64(u64::from(burst.count));
+        }
+        out.u64(self.sequence);
+        out.flag(self.paused);
+        out.flag(self.local_space);
+        out.u64(self.pending as u64);
+        out.f64(self.emission.fixed_state_fields().0);
+        out.f64(self.emission.fixed_state_fields().1);
+        out.u64(self.emission.burst_index());
+        out.option(self.previous_origin, |out, p| {
+            for v in p {
+                out.f64(v)
+            }
+        });
+        out.len_prefix(self.particles.len());
+        for p in &self.particles {
+            for v in p.values() {
+                out.f64(v);
+            }
+        }
+    }
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.fixed_state() == saved.fixed_state()
+            && self.particles == saved.particles
+            && self.schedule == saved.schedule
+    }
+    fn restore(&mut self, saved: &Self) {
+        // Leave renderer resources, lifetime curves and flipbook edits intact.
+        self.schedule.clone_from(&saved.schedule);
+        self.min_lifetime = saved.min_lifetime;
+        self.particles.clone_from(&saved.particles);
+        self.previous_origin = saved.previous_origin;
+        self.emission = saved.emission;
+        self.pending = saved.pending;
+        self.sequence = saved.sequence;
+        self.paused = saved.paused;
+        self.clock = saved.clock;
+        self.emission_shape = saved.emission_shape;
+        self.local_space = saved.local_space;
+        let src = &saved.settings;
+        let dst = &mut self.settings;
+        dst.rate = src.rate;
+        dst.lifetime = src.lifetime;
+        dst.velocity = src.velocity;
+        dst.velocity_spread = src.velocity_spread;
+        dst.gravity = src.gravity;
+        dst.drag = src.drag;
+        dst.seed = src.seed;
+        dst.max_particles = src.max_particles;
+    }
 }

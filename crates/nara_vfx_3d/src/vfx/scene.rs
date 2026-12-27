@@ -19,6 +19,12 @@ pub(crate) struct VfxQueries {
         &'static GlobalTransform,
     )>,
     emitters: CachedQuery<(EntityRef<'static>, &'static ParticleEmitter3d)>,
+    sources: Vec<Entity>,
+    blades: CachedQuery<(
+        Entity,
+        &'static super::BladeTrail3d,
+        &'static super::blade::BladeHistory,
+    )>,
     trails: CachedQuery<(EntityRef<'static>, &'static Trail3d)>,
 }
 
@@ -36,6 +42,7 @@ pub(crate) struct VfxStyle {
     pub(crate) mesh: Option<Arc<MeshAsset>>,
     pub(crate) layers: RenderLayers,
     pub(crate) blend: VfxBlendMode,
+    pub(crate) lit: bool,
 }
 
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
@@ -82,6 +89,7 @@ pub(crate) enum QuadFacing {
 pub(crate) struct RibbonPoint {
     pub(crate) center: Vec3,
     pub(crate) tangent: Vec3,
+    pub(crate) axis: Option<Vec3>,
     pub(crate) half_width: f32,
     pub(crate) color: [f32; 4],
     pub(crate) v: f32,
@@ -176,6 +184,56 @@ impl VfxScene {
         self.capture_emitters(world, layers, queries, &admission);
         admission.limit = self.items.len() + limit;
         self.capture_trails(world, layers, queries, &admission);
+        admission.limit = self.items.len() + limit;
+        queries.sources.clear();
+        queries
+            .sources
+            .extend(queries.blades.iter(world).map(|row| row.0));
+        queries.sources.sort_unstable_by_key(|e| rank(world, *e));
+        for &id in &queries.sources {
+            let entity = world.entity(id);
+            let Some(mask) = visible_layers(entity, layers) else {
+                continue;
+            };
+            let blade = entity.get::<super::BladeTrail3d>().unwrap();
+            let points = &entity.get::<super::blade::BladeHistory>().unwrap().points;
+            let first = self.items.len();
+            let convert = |p: &super::blade::Sample| RibbonPoint {
+                center: p.center,
+                tangent: Vec3::ZERO,
+                axis: Some(p.axis),
+                half_width: p.axis.length(),
+                color: visible_color(blade.color),
+                v: p.age / blade.lifetime,
+            };
+            for (a, b) in points.iter().zip(points.iter().skip(1)) {
+                if b.cut {
+                    continue;
+                }
+                let bounds = BoundingSphere::new(
+                    (a.center + b.center) * 0.5,
+                    a.center.distance(b.center) * 0.5 + a.axis.length().max(b.axis.length()),
+                );
+                if admission.accept(self, id, mask, bounds) {
+                    self.items.push(VfxItem {
+                        geometry: VfxGeometry::Ribbon {
+                            start: convert(a),
+                            end: convert(b),
+                        },
+                        soft_depth: nonnegative(blade.soft_depth),
+                        style: self.styles.len(),
+                        capture_index: self.items.len() as u32,
+                        uv_rect: FULL_UV_RECT,
+                    });
+                }
+            }
+            if self.items.len() != first {
+                let mut style = style(world, blade.texture.as_ref(), None, entity, mask);
+                style.blend = blade.blend;
+                style.lit = blade.lit;
+                self.styles.push(style);
+            }
+        }
         self.stats.captured = self.items.len();
         if self.items.len() > limit {
             // Preserve authored particle and segment order within a source via capture_index.
@@ -195,9 +253,14 @@ impl VfxScene {
         queries: &mut VfxQueries,
         admission: &Admission<'_>,
     ) {
-        let mut sources: Vec<_> = queries.billboards.iter(world).collect();
-        sources.sort_unstable_by_key(|(entity, _, _)| rank(world, entity.id()));
-        for (entity, billboard, transform) in sources {
+        let sources = &mut queries.sources;
+        sources.clear();
+        sources.extend(queries.billboards.iter(world).map(|row| row.0.id()));
+        sources.sort_unstable_by_key(|e| rank(world, *e));
+        for &id in sources.iter() {
+            let entity = world.entity(id);
+            let billboard = entity.get::<Billboard3d>().unwrap();
+            let transform = entity.get::<GlobalTransform>().unwrap();
             let Some(entity_layers) = visible_layers(entity, layers) else {
                 continue;
             };
@@ -260,9 +323,13 @@ impl VfxScene {
         queries: &mut VfxQueries,
         admission: &Admission<'_>,
     ) {
-        let mut sources: Vec<_> = queries.emitters.iter(world).collect();
-        sources.sort_unstable_by_key(|(entity, _)| rank(world, entity.id()));
-        for (entity, emitter) in sources {
+        let sources = &mut queries.sources;
+        sources.clear();
+        sources.extend(queries.emitters.iter(world).map(|row| row.0.id()));
+        sources.sort_unstable_by_key(|e| rank(world, *e));
+        for &id in sources.iter() {
+            let entity = world.entity(id);
+            let emitter = entity.get::<ParticleEmitter3d>().unwrap();
             let Some(entity_layers) = visible_layers(entity, layers) else {
                 continue;
             };
@@ -378,9 +445,13 @@ impl VfxScene {
         queries: &mut VfxQueries,
         admission: &Admission<'_>,
     ) {
-        let mut sources: Vec<_> = queries.trails.iter(world).collect();
-        sources.sort_unstable_by_key(|(entity, _)| rank(world, entity.id()));
-        for (entity, trail) in sources {
+        let sources = &mut queries.sources;
+        sources.clear();
+        sources.extend(queries.trails.iter(world).map(|row| row.0.id()));
+        sources.sort_unstable_by_key(|e| rank(world, *e));
+        for &id in sources.iter() {
+            let entity = world.entity(id);
+            let trail = entity.get::<Trail3d>().unwrap();
             let Some(entity_layers) = visible_layers(entity, layers) else {
                 continue;
             };
@@ -511,6 +582,7 @@ fn style(
         image: AssetResolver::resolve(world, texture).value.cloned(),
         mesh,
         layers,
+        lit: entity.get::<super::VfxLighting3d>().is_some_and(|v| v.lit),
         blend: entity.get::<VfxBlend3d>().copied().unwrap_or_default().0,
     }
 }
@@ -558,6 +630,7 @@ fn ribbon_point(trail: &Trail3d, index: usize, lifetime: f32) -> RibbonPoint {
     RibbonPoint {
         center: point.position,
         tangent,
+        axis: None,
         half_width: nonnegative(trail.settings.width.sample(age)) * 0.5,
         color: visible_color(trail.settings.color.sample(age)),
         v: age,
