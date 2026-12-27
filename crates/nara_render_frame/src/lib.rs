@@ -6,7 +6,7 @@ pub use bytemuck::{NoUninit, Pod, Zeroable};
 #[cfg(feature = "debug-draw")]
 pub mod ai_overlay;
 #[cfg(feature = "debug-draw")]
-pub use ai_overlay::AiOverlaySnapshot;
+pub use ai_overlay::{AiOverlayPlane, AiOverlaySnapshot};
 #[cfg(feature = "camera-data")]
 mod camera_data;
 #[cfg(feature = "runtime")]

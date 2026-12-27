@@ -27,6 +27,11 @@ pub enum FixedCheckpointError {
     WrongWorld,
     #[error("the rollback message buffer for {message} is missing")]
     MissingMessageBuffer { message: &'static str },
+    #[error("fixed checkpoint could not capture component {component}: {reason}")]
+    CaptureFailed {
+        component: &'static str,
+        reason: &'static str,
+    },
     #[error("fixed checkpoint could not restore component {component} on entity {entity:?}")]
     ComponentRestoreMismatch {
         entity: Entity,
@@ -320,6 +325,11 @@ impl App {
             return Err(FixedCheckpointError::TaintedWorld);
         }
         self.check_rollback_message_buffers()?;
+        let components = self
+            .fixed_checkpoints
+            .values()
+            .map(|descriptor| (descriptor.capture)(&self.world))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(FixedTimelineSnapshot {
             world: self.world.id(),
             clock: self.capture_fixed_clock()?,
@@ -330,11 +340,7 @@ impl App {
                 .chain(self.rollback_messages.iter().map(|log| log.capture))
                 .map(|capture| capture(&self.world))
                 .collect(),
-            components: self
-                .fixed_checkpoints
-                .values()
-                .map(|descriptor| (descriptor.capture)(&self.world))
-                .collect(),
+            components,
         })
     }
 
@@ -366,6 +372,7 @@ impl App {
                     component: part.component_name,
                 });
             }
+            part.preflight(&self.world)?;
         }
         // Identify live fixed ownership before writing clock or player state.
         let extras: Vec<_> = snapshot

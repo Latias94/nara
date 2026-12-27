@@ -1,5 +1,7 @@
 use super::{Arc, DevRuntimeProviders};
-use nara_ai::{AiObservationPage, AiObserveSnapshotSource, MAX_AI_OBSERVATION_ROWS};
+use nara_ai::{
+    AiObservationPage, AiObserveSnapshotSource, AiObserveStatus, MAX_AI_OBSERVATION_ROWS,
+};
 use nara_dev_protocol::session_rpc::*;
 use nara_ecs::World;
 use serde_json::{Value, json};
@@ -47,14 +49,17 @@ fn observe(
     match query.mode {
         AiObserveMode::Summary => output.write(source.summary(id, limit), |id, a| {
             json!({
-                "agent_id": id, "decision": a.decision.is_some(), "spatial": a.spatial.is_some(),
-                "htn": a.htn.is_some(), "crowd": a.crowd.is_some()
+                "agent_id": id,
+                "decision": !a.decisions.is_empty(),
+                "decision_channels": a.decisions.len(),
+                "spatial": a.spatial.is_some(),
+                "htn": a.htn.is_some()
             })
         }),
         AiObserveMode::Decision => output.write(source.decision(id, limit), |id, a| {
             json!({
-                "agent_id": id, "brain_hash": hex(a.brain_hash), "action_id": a.action_id,
-                "target_entity": a.target_entity, "score": a.score
+                "agent_id": id, "channel": a.channel, "brain_hash": hex(a.brain_hash),
+                "action_id": a.action_id, "target_entity": a.target_entity, "score": a.score
             })
         }),
         AiObserveMode::Spatial => output.write(source.spatial(id, limit), |id, a| {
@@ -71,7 +76,7 @@ fn observe(
         }),
         AiObserveMode::Crowd => output.write(source.crowd(id, limit), |id, a| {
             json!({
-                "agent_id": id, "position": a.position, "velocity": a.velocity,
+                "unit_id": id, "position": a.position, "velocity": a.velocity,
                 "neighbors": a.neighbors
             })
         }),
@@ -90,14 +95,22 @@ impl PageWriter {
         row: impl Fn(u64, T) -> Value,
     ) -> Result<ObserveResponse, String> {
         let s = page.summary;
+        let status = match s.status {
+            AiObserveStatus::Uninitialized => "uninitialized",
+            AiObserveStatus::Live => "live",
+            AiObserveStatus::Faulted => "faulted",
+        };
         let mut response = ObserveResponse {
             stamp: self.stamp,
             view: ObserveView::Ai,
             total_items: s.matched_agents,
             truncated: false,
             data: json!({
+                "status": status,
                 "mode": self.mode, "tick": s.tick, "digest": hex(s.digest),
-                "total_agents": s.total_agents, "matched_agents": s.matched_agents,
+                "total_agents": s.total_agents,
+                "total_crowd_units": s.total_crowd_units,
+                "matched_agents": s.matched_agents,
                 "truncated": false, "items": []
             }),
         };
@@ -154,19 +167,33 @@ mod tests {
     fn fixture(n: u64) -> World {
         let mut w = World::new();
         let a = AiAgentObservation {
-            decision: Some(AiDecisionEntry {
+            decisions: vec![AiDecisionEntry {
+                channel: 0,
                 action_id: Some(9),
                 target_entity: Some(u64::MAX),
+                score: Some(0.75),
                 ..Default::default()
-            }),
+            }],
             spatial: Some(Default::default()),
             htn: Some(Default::default()),
-            crowd: Some(Default::default()),
         };
+        let crowd = (1..=n)
+            .map(|i| {
+                (
+                    i,
+                    AiCrowdEntry {
+                        position: [i as f32, 0.0],
+                        velocity: [1.0, 0.0],
+                        neighbors: None,
+                    },
+                )
+            })
+            .collect();
         w.insert_resource(AiObserveSnapshotSource::new(
             72,
             [0xab; 32],
-            (1..=n).map(|i| (i, a)).collect(),
+            (1..=n).map(|i| (i, a.clone())).collect(),
+            crowd,
         ));
         w
     }
@@ -174,19 +201,21 @@ mod tests {
     fn channels_filter_before_limit_and_preserve_tick() {
         use AiObserveMode::*;
         let w = fixture(20);
-        for (mode, key) in [
-            (Summary, "decision"),
-            (Decision, "action_id"),
-            (Spatial, "flow"),
-            (Htn, "expansions"),
-            (Crowd, "velocity"),
+        for (mode, id_key, key) in [
+            (Summary, "agent_id", "decision"),
+            (Decision, "agent_id", "action_id"),
+            (Spatial, "agent_id", "flow"),
+            (Htn, "agent_id", "expansions"),
+            (Crowd, "unit_id", "velocity"),
         ] {
             let r = sample(&w, mode, Some(20), Some(1), None);
-            assert_eq!(r.data["items"][0]["agent_id"], 20);
+            assert_eq!(r.data["status"], "live");
+            assert_eq!(r.data["items"][0][id_key], 20);
             assert!(!r.data["items"][0][key].is_null());
             assert_eq!(r.data["tick"], 72);
             assert_eq!(r.data["digest"], "ab".repeat(32));
             assert_eq!(r.data["total_agents"], 20);
+            assert_eq!(r.data["total_crowd_units"], 20);
             assert_eq!(r.data["matched_agents"], 1);
             assert!(!r.truncated);
             let r = sample(&w, mode, None, Some(2), None);

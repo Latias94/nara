@@ -176,6 +176,17 @@ fn rollback_requires_checkpoints_and_known_compatible_plugins() {
             Ok(())
         }
     }
+    #[derive(Clone, Component)]
+    struct ExternalCheckpoint;
+    impl FixedCheckpoint for ExternalCheckpoint {
+        const KEY: &'static str = "test.external_checkpoint";
+        fn same_fixed_state(&self, _: &Self) -> bool {
+            true
+        }
+        fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+            out.flag(true);
+        }
+    }
     for unknown in [true, false] {
         let mut app = App::new();
         let empty = app.rollback_admission();
@@ -187,12 +198,14 @@ fn rollback_requires_checkpoints_and_known_compatible_plugins() {
             app.add_plugin(External::<true>).unwrap();
         } else {
             app.add_plugin(External::<false>).unwrap();
-            app.register_fixed_checkpoint_for_plugin::<Required>(PluginId::new("test.external"))
-                .unwrap();
+            app.register_fixed_checkpoint_for_plugin::<ExternalCheckpoint>(PluginId::new(
+                "test.external",
+            ))
+            .unwrap();
         }
         let report = app.rollback_admission();
         assert!(!report.admitted);
-        assert_eq!(report.registered_checkpoints, 1);
+        assert_eq!(report.registered_checkpoints, if unknown { 1 } else { 2 });
         if unknown {
             assert_eq!(report.unknown_plugins, [PluginId::new("test.unknown")]);
         } else {
@@ -273,6 +286,181 @@ fn plugin_checkpoint_covers_only_its_declared_owner() {
             .collect::<Vec<_>>(),
         [ID]
     );
+}
+
+#[test]
+fn plugin_checkpoint_rejects_uninstalled_cross_plugin_and_hijacked_claims() {
+    use crate::{
+        CheckpointRegistrationError, Plugin, PluginCategory, PluginDeclaration, PluginError,
+        PluginId, RollbackCompatibility,
+    };
+    const A_ID: PluginId = PluginId::new("test.owner_a");
+    const B_ID: PluginId = PluginId::new("test.owner_b");
+    #[derive(Clone, Component)]
+    struct CheckpointA;
+    impl FixedCheckpoint for CheckpointA {
+        const KEY: &'static str = "test.owner_a.cp";
+        fn same_fixed_state(&self, _: &Self) -> bool {
+            true
+        }
+        fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+            out.flag(true);
+        }
+    }
+    struct PluginA;
+    impl Plugin for PluginA {
+        fn declaration() -> &'static PluginDeclaration {
+            static DECL: PluginDeclaration = PluginDeclaration::new(A_ID, PluginCategory::Runtime)
+                .with_rollback_compatibility(RollbackCompatibility::Checkpointable);
+            &DECL
+        }
+        fn build(&self, app: &mut App) -> Result<(), PluginError> {
+            // Cannot claim coverage for another plugin from inside A's build hook.
+            assert!(matches!(
+                app.register_fixed_checkpoint_for_plugin::<CheckpointA>(B_ID),
+                Err(CheckpointRegistrationError::PluginNotInstalled { .. })
+            ));
+            app.register_fixed_checkpoint_for_plugin::<CheckpointA>(A_ID)
+                .unwrap();
+            Ok(())
+        }
+    }
+    struct PluginB;
+    impl Plugin for PluginB {
+        fn declaration() -> &'static PluginDeclaration {
+            static DECL: PluginDeclaration = PluginDeclaration::new(B_ID, PluginCategory::Runtime)
+                .with_rollback_compatibility(RollbackCompatibility::Checkpointable);
+            &DECL
+        }
+        fn build(&self, app: &mut App) -> Result<(), PluginError> {
+            assert_eq!(
+                app.register_fixed_checkpoint_for_plugin::<Required>(A_ID)
+                    .err(),
+                Some(CheckpointRegistrationError::WrongPluginContext {
+                    active: B_ID,
+                    attempted: A_ID,
+                })
+            );
+            Ok(())
+        }
+    }
+    let mut app = App::new();
+    // Uninstalled plugin cannot be pre-claimed.
+    assert_eq!(
+        app.register_fixed_checkpoint_for_plugin::<CheckpointA>(A_ID)
+            .err(),
+        Some(CheckpointRegistrationError::PluginNotInstalled { plugin: A_ID })
+    );
+    app.register_fixed_checkpoint::<Required>().unwrap();
+    app.add_plugin(PluginA).unwrap();
+    app.add_plugin(PluginB).unwrap();
+    // Cannot hijack PluginA's checkpoint or an unowned bare checkpoint for PluginB.
+    assert_eq!(
+        app.register_fixed_checkpoint_for_plugin::<CheckpointA>(B_ID)
+            .err(),
+        Some(CheckpointRegistrationError::CheckpointOwnerConflict {
+            key: CheckpointA::KEY,
+            existing: Some(A_ID),
+            attempted: B_ID,
+        })
+    );
+    assert_eq!(
+        app.register_fixed_checkpoint_for_plugin::<Required>(B_ID)
+            .err(),
+        Some(CheckpointRegistrationError::CheckpointOwnerConflict {
+            key: Required::KEY,
+            existing: None,
+            attempted: B_ID,
+        })
+    );
+    let report = app.rollback_admission();
+    assert!(!report.admitted);
+    assert_eq!(report.uncovered_checkpointable_plugins, [B_ID]);
+}
+
+#[test]
+fn fallible_capture_and_restore_preflight_do_not_taint_world() {
+    use crate::{FixedCapturedComponents, FixedCheckpointError, FixedTime};
+    use nara_ecs::Resource;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    #[derive(Resource)]
+    struct FailCapture(Arc<AtomicBool>);
+    #[derive(Resource)]
+    struct FailPreflight(Arc<AtomicBool>);
+    #[derive(Clone, Component)]
+    struct Fallible;
+    impl FixedCheckpoint for Fallible {
+        const KEY: &'static str = "test.fallible";
+        fn same_fixed_state(&self, _: &Self) -> bool {
+            true
+        }
+        fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+            out.flag(true);
+        }
+        fn try_capture_components(
+            world: &World,
+            owners: &[Entity],
+        ) -> Result<FixedCapturedComponents, FixedCheckpointError> {
+            if world
+                .get_resource::<FailCapture>()
+                .is_some_and(|f| f.0.load(Ordering::Relaxed))
+            {
+                return Err(FixedCheckpointError::CaptureFailed {
+                    component: Self::KEY,
+                    reason: "unpublished",
+                });
+            }
+            Ok(FixedCapturedComponents {
+                preflight: Some(Box::new(|world| {
+                    if world
+                        .get_resource::<FailPreflight>()
+                        .is_some_and(|f| f.0.load(Ordering::Relaxed))
+                    {
+                        return Err(FixedCheckpointError::ComponentRestoreMismatch {
+                            entity: Entity::PLACEHOLDER,
+                            component: Self::KEY,
+                        });
+                    }
+                    Ok(())
+                })),
+                restore: Self::capture_components(world, owners),
+            })
+        }
+    }
+    let fail_capture = Arc::new(AtomicBool::new(true));
+    let fail_preflight = Arc::new(AtomicBool::new(false));
+    let mut app = App::new();
+    app.insert_resource(FailCapture(fail_capture.clone()))
+        .unwrap()
+        .insert_resource(FailPreflight(fail_preflight.clone()))
+        .unwrap()
+        .register_fixed_checkpoint::<Fallible>()
+        .unwrap();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.capture_fixed_timeline().err(),
+        Some(FixedCheckpointError::CaptureFailed {
+            component: Fallible::KEY,
+            reason: "unpublished",
+        })
+    );
+    assert!(!app.is_checkpoint_tainted());
+
+    fail_capture.store(false, Ordering::Relaxed);
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    let tick_before = app.world().resource::<FixedTime>().tick();
+    fail_preflight.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        app.restore_fixed_timeline(&snapshot),
+        Err(FixedCheckpointError::ComponentRestoreMismatch { .. })
+    ));
+    // Preflight failed before clock or world mutation, so world stays clean and untainted.
+    assert!(!app.is_checkpoint_tainted());
+    assert_eq!(app.world().resource::<FixedTime>().tick(), tick_before);
 }
 
 #[test]

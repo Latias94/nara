@@ -49,8 +49,9 @@ mod failure_metadata;
 mod fixed_checkpoint;
 mod fixed_hooks;
 pub use fixed_hooks::{
-    AssetDigestKey, CheckpointRegistrationError, FixedBytes, FixedCheckpoint,
-    FixedComponentRestore, FixedDigestError, FixedRestore, FixedRestorePhase,
+    AssetDigestKey, CheckpointRegistrationError, FixedBytes, FixedCapturedComponents,
+    FixedCheckpoint, FixedComponentRestore, FixedDigestError, FixedRestore, FixedRestorePhase,
+    FixedRestorePreflight, capture_fixed_components_with_related,
 };
 mod plugin;
 pub mod profiling;
@@ -485,6 +486,7 @@ pub struct App {
     generation: Option<RuntimeGeneration>,
     configuration_error: Option<PluginError>,
     in_hook: bool,
+    active_plugin_hook: Option<PluginId>,
     execution_profile: ExecutionProfile,
     runner: Option<Runner>,
     previous_update: Option<Instant>,
@@ -627,6 +629,7 @@ impl App {
             generation: None,
             configuration_error: None,
             in_hook: false,
+            active_plugin_hook: None,
             execution_profile: ExecutionProfile::Serial,
             runner: None,
             previous_update: None,

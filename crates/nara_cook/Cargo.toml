@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["2d", "3d", "baozi-importer", "web-export"]
-ai = ["dep:krisix-cook", "dep:krisix", "dep:krisix-spatial", "dep:krisix-htn"]
+ai = ["dep:krisix-cook", "dep:krisix", "dep:krisix-spatial", "dep:krisix-htn", "dep:nara_ai"]
 2d = ["delivery", "schema-2d", "dep:nara_render_2d", "nara_nav/2d", "nara_nav_bake/2d"]
 3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "nara_pbr_shader/graph-authoring", "nara_nav/3d", "nara_nav_bake/physics-3d"]
 baozi-importer = ["3d", "dep:nara_import_baozi"]
@@ -79,6 +79,7 @@ krisix = { workspace = true, optional = true, features = ["alloc"] }
 krisix-cook = { workspace = true, optional = true, features = ["alloc", "spatial", "htn", "crowd"] }
 krisix-htn = { workspace = true, optional = true, features = ["alloc"] }
 krisix-spatial = { workspace = true, optional = true, features = ["alloc"] }
+nara_ai = { workspace = true, optional = true, features = ["runtime", "cooked", "spatial", "htn", "crowd"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

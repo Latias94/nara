@@ -295,7 +295,9 @@ impl App {
             self.bump_configuration();
             self.plugins.push(installed);
             self.in_hook = true;
+            self.active_plugin_hook = Some(id);
             let result = plugin::run_hook(id, PluginHook::Build, || plugin.build(self));
+            self.active_plugin_hook = None;
             self.in_hook = false;
             if let Err(error) = result {
                 return Err(self.fail_configuration(error).into());
@@ -405,7 +407,9 @@ impl App {
             let plugin = installed.plugin.clone();
             let id = installed.entry.plugin_id();
             self.in_hook = true;
+            self.active_plugin_hook = Some(id);
             let result = plugin::run_hook(id, PluginHook::Finish, || plugin.finish(self));
+            self.active_plugin_hook = None;
             self.in_hook = false;
             result?;
         }

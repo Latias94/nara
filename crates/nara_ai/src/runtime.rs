@@ -579,10 +579,6 @@ impl AiRuntime {
         let mut rows = BTreeMap::<u64, AiAgentObservation>::new();
         for id in self.kernel.live_agent_ids() {
             let row = rows.entry(id.0).or_default();
-            row.decision = Some(AiDecisionEntry {
-                brain_hash: self.brain.hash(),
-                ..Default::default()
-            });
             #[cfg(feature = "htn")]
             if let Some(p) = self.planners.live.get(&id) {
                 row.htn = Some(AiHtnEntry {
@@ -598,7 +594,8 @@ impl AiRuntime {
         }
         for slot in self.kernel.committed_slots() {
             let row = rows.entry(slot.key.agent.0).or_default();
-            row.decision = Some(AiDecisionEntry {
+            row.decisions.push(AiDecisionEntry {
+                channel: slot.key.channel.0,
                 brain_hash: self.brain.hash(),
                 action_id: Some(slot.action.0),
                 target_entity: match slot.target {
@@ -607,24 +604,41 @@ impl AiRuntime {
                 },
                 score: scores
                     .get(&(slot.key.agent, slot.action, slot.target))
-                    .copied()
-                    .unwrap_or(0.0),
+                    .copied(),
             });
         }
+        for row in rows.values_mut() {
+            if row.decisions.is_empty() {
+                row.decisions.push(AiDecisionEntry {
+                    channel: 0,
+                    brain_hash: self.brain.hash(),
+                    ..Default::default()
+                });
+            }
+        }
+        let mut crowd_units = BTreeMap::<u64, AiCrowdEntry>::new();
         #[cfg(feature = "crowd")]
         if let Some(c) = &self.crowd {
             for (id, m) in c.kinematics().iter() {
-                rows.entry(id.0).or_default().crowd = Some(AiCrowdEntry {
-                    position: m.position,
-                    velocity: m.velocity,
-                    neighbors: 0,
-                });
+                crowd_units.insert(
+                    id.0,
+                    AiCrowdEntry {
+                        position: m.position,
+                        velocity: m.velocity,
+                        neighbors: None,
+                    },
+                );
             }
         }
         #[cfg(feature = "debug-draw")]
         {
             self.overlay = overlay::project(self, view, tick.0, digest);
         }
-        Ok(AiObserveSnapshotSource::new(tick.0, digest, rows))
+        Ok(AiObserveSnapshotSource::new(
+            tick.0,
+            digest,
+            rows,
+            crowd_units,
+        ))
     }
 }

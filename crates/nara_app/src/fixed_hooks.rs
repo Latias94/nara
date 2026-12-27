@@ -17,6 +17,16 @@ pub enum FixedRestorePhase {
     Finalize,
 }
 
+/// Read-only restore preflight executed before `restore_fixed_timeline` mutates world state.
+pub type FixedRestorePreflight =
+    Box<dyn Fn(&World) -> Result<(), FixedCheckpointError> + Send + Sync>;
+
+/// Captured restore hooks for one `FixedCheckpoint` group.
+pub struct FixedCapturedComponents {
+    pub preflight: Option<FixedRestorePreflight>,
+    pub restore: FixedComponentRestore,
+}
+
 /// The entity slice contains owners that were fixed just before restoration and absent from
 /// the checkpoint's fixed scope. This stays stable even when restoring clock inputs.
 pub type FixedComponentRestore = Box<
@@ -71,6 +81,17 @@ pub trait FixedCheckpoint: Component<Mutability = Mutable> + Clone {
     /// registered component alongside its related state.
     fn capture_components(world: &World, owners: &[Entity]) -> FixedComponentRestore {
         capture_components::<Self>(world, owners)
+    }
+    /// Fallible capture with an optional read-only restore preflight executed before
+    /// `restore_fixed_timeline` mutates world state.
+    fn try_capture_components(
+        world: &World,
+        owners: &[Entity],
+    ) -> Result<FixedCapturedComponents, FixedCheckpointError> {
+        Ok(FixedCapturedComponents {
+            preflight: None,
+            restore: Self::capture_components(world, owners),
+        })
     }
     fn encode_shared(_world: &World, _out: &mut FixedBytes<'_>) {}
 }
@@ -239,24 +260,48 @@ pub enum CheckpointRegistrationError {
         existing: TypeId,
         attempted: TypeId,
     },
+    #[error("cannot register fixed checkpoint coverage for uninstalled plugin {plugin}")]
+    PluginNotInstalled { plugin: PluginId },
+    #[error("plugin {active} cannot register fixed checkpoint coverage for plugin {attempted}")]
+    WrongPluginContext {
+        active: PluginId,
+        attempted: PluginId,
+    },
+    #[error(
+        "fixed checkpoint key {key} is already registered without plugin ownership ({existing:?}) and cannot be claimed by {attempted}"
+    )]
+    CheckpointOwnerConflict {
+        key: &'static str,
+        existing: Option<PluginId>,
+        attempted: PluginId,
+    },
 }
 
 pub(crate) struct FixedCheckpointDescriptor {
     type_id: TypeId,
     key: &'static str,
-    pub(super) capture: fn(&World) -> FixedComponentSnapshot,
+    owner: Option<PluginId>,
+    pub(super) capture: fn(&World) -> Result<FixedComponentSnapshot, FixedCheckpointError>,
     entities: fn(&World, &mut Vec<Entity>),
     encode: fn(&World, &[Entity], &mut FixedBytes<'_>),
 }
 
 pub(super) struct FixedComponentSnapshot {
     pub(super) component_name: &'static str,
+    pub(super) preflight: Option<FixedRestorePreflight>,
     pub(super) restore: FixedComponentRestore,
     owners: Vec<Entity>,
     collect_extra: fn(&World, &[Entity]) -> Vec<Entity>,
 }
 
 impl FixedComponentSnapshot {
+    pub(super) fn preflight(&self, world: &World) -> Result<(), FixedCheckpointError> {
+        if let Some(check) = &self.preflight {
+            check(world)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn extra_owners(&self, world: &World) -> Vec<Entity> {
         (self.collect_extra)(world, &self.owners)
     }
@@ -284,12 +329,16 @@ fn owners<T: FixedCheckpoint>(world: &World) -> impl Iterator<Item = (Entity, &T
         })
 }
 
-fn capture<T: FixedCheckpoint>(world: &World) -> FixedComponentSnapshot {
+fn capture<T: FixedCheckpoint>(
+    world: &World,
+) -> Result<FixedComponentSnapshot, FixedCheckpointError> {
     let mut saved: Vec<_> = owners::<T>(world).map(|(entity, _)| entity).collect();
     saved.sort_unstable();
-    FixedComponentSnapshot {
+    let captured = T::try_capture_components(world, &saved)?;
+    Ok(FixedComponentSnapshot {
         component_name: type_name::<T>(),
-        restore: T::capture_components(world, &saved),
+        preflight: captured.preflight,
+        restore: captured.restore,
         owners: saved,
         collect_extra: |world, saved| {
             let mut extra: Vec<_> = owners::<T>(world)
@@ -298,18 +347,30 @@ fn capture<T: FixedCheckpoint>(world: &World) -> FixedComponentSnapshot {
             extra.sort_unstable();
             extra
         },
-    }
+    })
 }
 
 fn capture_components<T: FixedCheckpoint>(
     world: &World,
     owners: &[Entity],
 ) -> FixedComponentRestore {
+    capture_fixed_components_with_related::<T>(
+        world,
+        owners,
+        T::capture_related_restore(world, owners),
+    )
+}
+
+/// Captures `T`'s owned component rows together with a caller-supplied related restore hook.
+pub fn capture_fixed_components_with_related<T: FixedCheckpoint>(
+    world: &World,
+    owners: &[Entity],
+    related: FixedComponentRestore,
+) -> FixedComponentRestore {
     let rows: BTreeMap<_, _> = owners
         .iter()
         .filter_map(|&entity| Some((entity, world.get::<T>(entity)?.clone())))
         .collect();
-    let related = T::capture_related_restore(world, owners);
     Box::new(move |world, phase, extra_owners| {
         match phase {
             FixedRestorePhase::Write => {
@@ -365,14 +426,73 @@ fn capture_components<T: FixedCheckpoint>(
     })
 }
 impl App {
-    /// Install a checkpoint and attest that it covers the plugin's fixed state.
-    /// Register all required hooks before claiming coverage. Only a successful
-    /// registration counts, and the plugin's compatibility declaration still applies.
+    /// Install a checkpoint owned by `plugin` and attest that it covers the plugin's fixed state.
+    /// The plugin must already be installed; inside a plugin hook, a plugin may only register
+    /// coverage for itself; and a checkpoint key cannot be claimed by two different owners or
+    /// hijacked from an unowned registration.
     pub fn register_fixed_checkpoint_for_plugin<T: FixedCheckpoint>(
         &mut self,
         plugin: PluginId,
     ) -> Result<&mut Self, CheckpointRegistrationError> {
-        self.register_fixed_checkpoint::<T>()?;
+        if !self.has_plugin(plugin) {
+            return Err(CheckpointRegistrationError::PluginNotInstalled { plugin });
+        }
+        if let Some(active) = self.active_plugin_hook
+            && active != plugin
+        {
+            return Err(CheckpointRegistrationError::WrongPluginContext {
+                active,
+                attempted: plugin,
+            });
+        }
+        let type_id = TypeId::of::<T>();
+        match self.fixed_checkpoints.entry(T::KEY) {
+            Entry::Occupied(entry) => {
+                let existing = entry.get();
+                if existing.type_id != type_id {
+                    return Err(CheckpointRegistrationError::KeyConflict {
+                        key: T::KEY,
+                        existing: existing.type_id,
+                        attempted: type_id,
+                    });
+                }
+                if existing.owner != Some(plugin) {
+                    return Err(CheckpointRegistrationError::CheckpointOwnerConflict {
+                        key: T::KEY,
+                        existing: existing.owner,
+                        attempted: plugin,
+                    });
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(FixedCheckpointDescriptor {
+                    type_id,
+                    key: T::KEY,
+                    owner: Some(plugin),
+                    capture: capture::<T>,
+                    entities: |world, out| {
+                        for (e, v) in owners::<T>(world) {
+                            out.push(e);
+                            v.related(world, e, out);
+                        }
+                    },
+                    encode: |world, entities, out| {
+                        for &e in entities {
+                            if let Some(v) =
+                                world.get::<T>(e).filter(|v| v.fixed_in_world(world, e))
+                            {
+                                out.flag(true);
+                                out.entity(e);
+                                v.encode(world, e, out);
+                            }
+                        }
+                        out.flag(false);
+                        T::encode_shared(world, out);
+                    },
+                });
+                self.bump_configuration();
+            }
+        }
         if self.covered_checkpointable_plugins.insert(plugin) {
             self.bump_configuration();
         }
@@ -402,6 +522,7 @@ impl App {
         slot.insert(FixedCheckpointDescriptor {
             type_id,
             key: T::KEY,
+            owner: None,
             capture: capture::<T>,
             entities: |world, out| {
                 for (e, v) in owners::<T>(world) {

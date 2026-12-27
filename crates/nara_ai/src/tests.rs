@@ -99,7 +99,7 @@ fn workers_trace_and_archetype_order_are_observational() {
         let a = run(&mut one);
         let b = run(&mut many);
         assert_eq!(a, b);
-        assert_eq!(a.entries[0].1.decision.unwrap().target_entity, Some(1));
+        assert_eq!(a.entries[0].1.decisions[0].target_entity, Some(1));
         assert_eq!(
             one.kernel().committed_slots(),
             many.kernel().committed_slots()
