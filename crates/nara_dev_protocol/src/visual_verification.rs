@@ -865,12 +865,18 @@ pub struct CaptureLightAtlasEvidence {
     pub unresolved_lightmaps: Option<usize>,
 }
 
+fn usize_is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(crate = "serde")]
 pub struct CaptureLightAtlasDrops {
     pub missing_baked_irradiance: usize,
     pub omit_baked_contribution: usize,
     pub unmodulated_light: usize,
+    #[serde(default, skip_serializing_if = "usize_is_zero")]
+    pub omit_decal_texture: usize,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

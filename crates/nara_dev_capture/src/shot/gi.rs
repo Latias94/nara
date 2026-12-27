@@ -175,6 +175,7 @@ pub(super) fn light_atlas(
             LightAtlasFallback::MissingBakedIrradiance => dropped.missing_baked_irradiance += 1,
             LightAtlasFallback::OmitBakedContribution => dropped.omit_baked_contribution += 1,
             LightAtlasFallback::UnmodulatedLight => dropped.unmodulated_light += 1,
+            LightAtlasFallback::OmitDecalTexture => dropped.omit_decal_texture += 1,
         }
     }
     // Admission is shared by all camera and probe views. The renderer counts baked pages and
