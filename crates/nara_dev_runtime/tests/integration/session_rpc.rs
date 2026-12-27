@@ -480,3 +480,6 @@ fn incompatible_plugin_denies_capture_even_with_checkpoints() {
 }
 
 mod host;
+#[cfg(feature = "net")]
+#[path = "network_observe.rs"]
+mod network_observe;

@@ -8,6 +8,8 @@ mod protocol;
 pub mod providers;
 mod simulation;
 
+#[cfg(feature = "net")]
+pub use bindings::{ObservedNetworkTelemetry, publish_network_telemetry};
 pub use launch::{DevLaunchConfig, DevLaunchPlugin, launch_mode};
 pub use nara_dev_protocol::dev_channel::{
     DevAudioMode, DevLaunchConfig as DevLaunchSettings, DevLaunchMode, DevSafeAreaInsets,

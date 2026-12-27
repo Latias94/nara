@@ -9,7 +9,6 @@ use nara_render_data::{
 pub(super) fn install(p: &mut DevRuntimeProviders) {
     p.register_observe_view(ObserveView::Camera, Arc::new(camera));
     p.register_observe_view(ObserveView::Materials, Arc::new(materials));
-    p.register_observe_view(ObserveView::Perf, Arc::new(perf));
     p.register_observe_view(ObserveView::Why, Arc::new(why));
 }
 fn camera(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveResponse, String> {
@@ -37,31 +36,6 @@ fn camera(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<Observ
         items.len(),
         json!({"cameras":items}),
     ))
-}
-fn perf(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveResponse, String> {
-    let fixed = w.get_resource::<nara_app::FixedTime>();
-    let real = w.get_resource::<nara_app::RealTime>();
-    let data = json!({
-        "entity_count":w.entities().len(),"fixed_tick":s.fixed_tick,
-        "fixed_dt":fixed.map(|f|f.timestep().as_secs_f64()),
-        "frame":real.map(|t|t.frame),"real_dt":real.map(|t|t.delta_seconds())
-    });
-    #[cfg(feature = "asset")]
-    let data = {
-        use nara_asset::{
-            Assets,
-            image::ImageAsset,
-            model::{Material3dAsset, MeshAsset},
-        };
-        let mut data = data;
-        data["residency"] = json!({
-            "meshes":w.get_resource::<Assets<MeshAsset>>().map(|a|a.len()),
-            "materials":w.get_resource::<Assets<Material3dAsset>>().map(|a|a.len()),
-            "images":w.get_resource::<Assets<ImageAsset>>().map(|a|a.len())
-        });
-        data
-    };
-    Ok(response(q, s, 1, 1, data))
 }
 fn materials(
     w: &World,
