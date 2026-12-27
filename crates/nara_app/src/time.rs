@@ -11,7 +11,7 @@ mod continuation;
 mod fixed_clock;
 mod frame;
 
-pub use fixed_clock::FixedClockSnapshot;
+pub use fixed_clock::{FixedClockParts, FixedClockSnapshot};
 pub use frame::RuntimeFrameStatus;
 pub(crate) use frame::{FrameDrive, FrameTime};
 

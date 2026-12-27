@@ -99,8 +99,8 @@ pub use states::{
     StateTransition, States, SubStates, in_state,
 };
 pub use time::{
-    FixedCatchUpPolicy, FixedClockSnapshot, FixedTime, FixedTimeError, FrameExecutionStart,
-    RealTime, RenderTime, RuntimeFrameStatus, RuntimeTimeContinuation,
+    FixedCatchUpPolicy, FixedClockParts, FixedClockSnapshot, FixedTime, FixedTimeError,
+    FrameExecutionStart, RealTime, RenderTime, RuntimeFrameStatus, RuntimeTimeContinuation,
     RuntimeTimeContinuationError, RuntimeTimeContinuationRejection, RuntimeTimeSettings, SimClock,
     TimeFrameError, TimeSettingsError, VirtualTime,
 };

@@ -297,14 +297,14 @@ def check_network_boundaries():
          rf"|^(?:nara_physics2d|rapier2d|parry2d|{BARYX_2D})$"),
     )
     facade_configurations = (
-        ("headless,net", set(), {"nara_core", "nara_reflect"}),
-        ("net-ecs", {"ecs"}, {"nara_ecs"}),
-        ("headless,net-ecs", {"ecs"}, {"nara_ecs"}),
-        ("headless,net,net-rollback", {"ecs", "rollback"}, {"nara_app", "nara_input"}),
-        ("physics-2d,net", {"physics-2d"}, {"nara_physics2d"}),
-        ("physics-3d,net", {"physics-3d"}, {"nara_physics3d"}),
-        ("physics-2d,net-rollback", {"ecs", "rollback", "physics-2d"}, {"nara_physics2d"}),
-        ("physics-3d,net-rollback", {"ecs", "rollback", "physics-3d"}, {"nara_physics3d"}),
+        ("headless,net", {"rooms"}, {"nara_core", "nara_reflect", "reelback", "reelback-core", "reelback-wire"}),
+        ("net-ecs", {"rooms", "ecs"}, {"nara_ecs", "reelback", "reelback-core", "reelback-wire"}),
+        ("headless,net-ecs", {"rooms", "ecs"}, {"nara_ecs", "reelback", "reelback-core", "reelback-wire"}),
+        ("headless,net,net-rollback", {"rooms", "ecs", "rollback"}, {"nara_app", "nara_input", "reelback", "reelback-core", "reelback-wire"}),
+        ("physics-2d,net", {"rooms", "physics-2d"}, {"nara_physics2d", "reelback", "reelback-core", "reelback-wire"}),
+        ("physics-3d,net", {"rooms", "physics-3d"}, {"nara_physics3d", "reelback", "reelback-core", "reelback-wire"}),
+        ("physics-2d,net-rollback", {"rooms", "ecs", "rollback", "physics-2d"}, {"nara_physics2d", "reelback", "reelback-core", "reelback-wire"}),
+        ("physics-3d,net-rollback", {"rooms", "ecs", "rollback", "physics-3d"}, {"nara_physics3d", "reelback", "reelback-core", "reelback-wire"}),
     )
     for target in ("all", "wasm32-unknown-unknown"):
         for features, required, extra_bans in configurations:

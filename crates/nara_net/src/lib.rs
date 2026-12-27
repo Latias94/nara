@@ -6,12 +6,30 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+#[cfg(feature = "rooms")]
+pub mod drivers;
 mod error;
+#[cfg(feature = "rollback")]
+pub mod input;
+#[cfg(feature = "rollback")]
+pub mod participant;
+#[cfg(feature = "rollback")]
+pub mod portable;
+#[cfg(feature = "ecs")]
+pub mod presentation;
 pub mod protocol;
 pub mod replication;
 #[cfg(feature = "rollback")]
 pub mod rollback;
+#[cfg(feature = "rooms")]
+pub mod rooms;
+#[cfg(feature = "rooms")]
+pub mod schema;
 pub mod sim_transport;
+#[cfg(feature = "rollback")]
+pub mod sync_test;
+pub mod telemetry;
+pub mod timeline;
 pub mod transport;
 #[cfg(not(target_family = "wasm"))]
 pub mod udp;

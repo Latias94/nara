@@ -44,6 +44,8 @@ pub enum FixedCheckpointError {
     },
     #[error("same-world rollback is disabled because an earlier restore failed mid-flight")]
     TaintedWorld,
+    #[error("invalid portable fixed clock snapshot: {0}")]
+    InvalidClockSnapshot(&'static str),
 }
 
 /// Evaluates whether the current app configuration admits honest same-world rollback.
@@ -213,6 +215,25 @@ impl App {
         self.world
             .resource_mut::<FixedTime>()
             .set_if_neq(*snapshot.time());
+        Ok(())
+    }
+
+    /// Installs a validated portable [`FixedClockSnapshot`] into a fresh or candidate world.
+    /// Rejects tainted worlds, missing clocks, and in-progress fixed frames.
+    pub fn import_fixed_clock(
+        &mut self,
+        snapshot: FixedClockSnapshot,
+    ) -> Result<(), FixedCheckpointError> {
+        if self.checkpoint_tainted {
+            return Err(FixedCheckpointError::TaintedWorld);
+        }
+        self.capture_fixed_clock()?;
+        self.world
+            .resource_mut::<FixedTime>()
+            .set_if_neq(*snapshot.time());
+        self.world
+            .get_resource_or_insert_with(FixedRestoreGeneration::default)
+            .bump();
         Ok(())
     }
 

@@ -1,4 +1,22 @@
 use super::*;
+use crate::FixedCheckpointError;
+
+/// Validated portable fields for constructing a [`FixedClockSnapshot`] across worlds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedClockParts {
+    pub timestep: Duration,
+    pub max_steps_per_frame: NonZeroU32,
+    pub max_debt_steps: NonZeroU32,
+    pub catch_up_policy: FixedCatchUpPolicy,
+    pub pending: Duration,
+    pub scaled_remainder: ScaledTimeRemainder,
+    pub delta: Duration,
+    pub elapsed: Duration,
+    pub tick: u64,
+    pub steps_this_frame: u32,
+    pub capped_this_frame: bool,
+    pub discarded_this_frame: Duration,
+}
 
 /// The authoritative fixed clock at a completed tick boundary, including elapsed-step debt.
 /// Restoring this clock alone leaves gameplay unchanged. Rollback drivers must also restore
@@ -14,6 +32,112 @@ impl FixedClockSnapshot {
 
     pub const fn time(&self) -> &FixedTime {
         &self.0
+    }
+
+    /// Exports the snapshot's validated clock fields for cross-world portable checkpoints.
+    #[must_use]
+    pub const fn parts(&self) -> FixedClockParts {
+        FixedClockParts {
+            timestep: self.0.timestep,
+            max_steps_per_frame: self.0.max_steps_per_frame,
+            max_debt_steps: self.0.max_debt_steps,
+            catch_up_policy: self.0.catch_up_policy,
+            pending: self.0.pending,
+            scaled_remainder: self.0.scaled_remainder,
+            delta: self.0.delta,
+            elapsed: self.0.elapsed,
+            tick: self.0.tick,
+            steps_this_frame: self.0.steps_this_frame,
+            capped_this_frame: self.0.capped_this_frame,
+            discarded_this_frame: self.0.discarded_this_frame,
+        }
+    }
+
+    /// Constructs a completed-boundary clock snapshot after validating invariants.
+    pub fn try_from_parts(parts: FixedClockParts) -> Result<Self, FixedCheckpointError> {
+        if parts.timestep.is_zero() {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "fixed timestep must be non-zero",
+            ));
+        }
+        if parts.tick == 0
+            && (!parts.elapsed.is_zero() || !parts.delta.is_zero() || parts.steps_this_frame != 0)
+        {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "tick zero cannot carry elapsed time, delta, or steps_this_frame",
+            ));
+        }
+        if parts.delta > parts.elapsed {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "fixed delta cannot exceed elapsed time",
+            ));
+        }
+        if u64::from(parts.steps_this_frame) > parts.tick {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "steps_this_frame cannot exceed total fixed tick count",
+            ));
+        }
+        if !parts.capped_this_frame && !parts.discarded_this_frame.is_zero() {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "uncapped fixed clock cannot report discarded frame time",
+            ));
+        }
+        Ok(Self(FixedTime {
+            timestep: parts.timestep,
+            max_steps_per_frame: parts.max_steps_per_frame,
+            max_debt_steps: parts.max_debt_steps,
+            catch_up_policy: parts.catch_up_policy,
+            pending: parts.pending,
+            scaled_remainder: parts.scaled_remainder,
+            delta: parts.delta,
+            elapsed: parts.elapsed,
+            tick: parts.tick,
+            steps_this_frame: parts.steps_this_frame,
+            capped_this_frame: parts.capped_this_frame,
+            discarded_this_frame: parts.discarded_this_frame,
+            active_frame: None,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::App;
+
+    #[test]
+    fn fixed_clock_parts_round_trip_and_reject_invariants() {
+        let mut app = App::new();
+        app.step_fixed_simulation(Duration::from_millis(16))
+            .unwrap();
+        let captured = app.capture_fixed_clock().unwrap();
+        let rebuilt = FixedClockSnapshot::try_from_parts(captured.parts()).unwrap();
+        assert_eq!(rebuilt, captured);
+
+        let mut fresh = App::new();
+        fresh.import_fixed_clock(rebuilt).unwrap();
+        assert_eq!(fresh.capture_fixed_clock().unwrap(), captured);
+
+        let mut zero_dt = captured.parts();
+        zero_dt.timestep = Duration::ZERO;
+        assert!(matches!(
+            FixedClockSnapshot::try_from_parts(zero_dt),
+            Err(FixedCheckpointError::InvalidClockSnapshot(_))
+        ));
+
+        let mut bad_tick_zero = captured.parts();
+        bad_tick_zero.tick = 0;
+        assert!(matches!(
+            FixedClockSnapshot::try_from_parts(bad_tick_zero),
+            Err(FixedCheckpointError::InvalidClockSnapshot(_))
+        ));
+
+        let mut delta_gt_elapsed = captured.parts();
+        delta_gt_elapsed.delta = delta_gt_elapsed.elapsed + Duration::from_millis(1);
+        assert!(matches!(
+            FixedClockSnapshot::try_from_parts(delta_gt_elapsed),
+            Err(FixedCheckpointError::InvalidClockSnapshot(_))
+        ));
     }
 }
 

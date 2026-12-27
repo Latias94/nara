@@ -18,6 +18,8 @@ nara_reflect = { workspace = true, default-features = false }
 nara_render_frame = { workspace = true, optional = true, features = ["runtime", "debug-draw"] }
 nara_scene = { workspace = true, features = ["schema"] }
 rapier2d = { workspace = true, optional = true }
+reelback-baryx = { workspace = true, features = ["2d"], optional = true }
+reelback-core = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -28,6 +30,7 @@ nara_reflect = { workspace = true, features = ["postcard"] }
 default = ["rapier"]
 rapier = ["dep:rapier2d", "dep:nara_app", "nara_reflect/runtime", "dep:thiserror"]
 baryx = ["dep:baryx-2d", "dep:nara_app", "nara_reflect/runtime", "dep:thiserror"]
+reelback = ["baryx", "dep:reelback-core", "dep:reelback-baryx"]
 debug-draw = ["dep:nara_render_frame"]
 scene-runtime = ["dep:nara_asset", "nara_scene/runtime"]
 

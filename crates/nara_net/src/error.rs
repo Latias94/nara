@@ -124,6 +124,36 @@ pub enum NetError {
         "register host fixed message {message} with App::add_rollback_message before queuing it in a rollback session"
     )]
     UnregisteredHostFixedMessage { message: &'static str },
+    #[error("network timeline arithmetic overflow: {0}")]
+    TimelineOverflow(&'static str),
+    #[error("network input validation or quantization failed: {0}")]
+    QuantizationInvalid(&'static str),
+    #[error("network input payload ({encoded_bytes} B) exceeds usable MTU ({usable_mtu} B)")]
+    MtuExceeded {
+        encoded_bytes: usize,
+        usable_mtu: usize,
+    },
+    #[error("portable checkpoint error: {0}")]
+    PortableCheckpoint(String),
+    #[error("rollback transaction aborted ({disposition}): {reason}")]
+    RollbackAborted {
+        disposition: &'static str,
+        reason: String,
+    },
+    #[error("authoritative cut invalid: {0}")]
+    AuthorityCutInvalid(String),
+    #[error("host manifest handshake mismatch: {0}")]
+    ManifestMismatch(String),
+    #[error("chunked bulk transfer failed: {0}")]
+    ChunkTransferFailed(String),
+    #[error("network transport error: {0}")]
+    Transport(String),
+    #[error("networked physics host error: {0}")]
+    PhysicsHost(String),
+    #[error("settlement hook {hook} failed: {reason}")]
+    SettlementFailed { hook: &'static str, reason: String },
+    #[error("rollback coverage incomplete: {0}")]
+    CoverageIncomplete(String),
 }
 
 #[cfg(feature = "rollback")]

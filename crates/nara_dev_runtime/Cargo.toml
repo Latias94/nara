@@ -17,6 +17,7 @@ render-data-3d = ["render-data", "dep:nara_render_data_3d"]
 sprite-anim = ["dep:nara_sprite_anim"]
 animation = ["dep:nara_animation"]
 audio = ["dep:nara_audio"]
+net = ["dep:nara_net"]
 ui-inspect = ["dep:nara_ui"]
 physics-2d = ["dep:nara_physics2d", "nara_physics2d/rapier"]
 physics-3d = ["dep:nara_physics3d", "nara_physics3d/rapier"]
@@ -43,6 +44,7 @@ nara_render_data_3d = { workspace = true, default-features = false, optional = t
 nara_sprite_anim = { workspace = true, default-features = false, features = ["runtime"], optional = true }
 nara_animation = { workspace = true, default-features = false, features = ["runtime"], optional = true }
 nara_audio = { workspace = true, default-features = false, optional = true }
+nara_net = { workspace = true, default-features = false, optional = true }
 nara_ui = { workspace = true, default-features = false, features = ["ui-inspect"], optional = true }
 nara_physics2d = { workspace = true, default-features = false, optional = true }
 nara_physics3d = { workspace = true, default-features = false, optional = true }

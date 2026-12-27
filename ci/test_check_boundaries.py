@@ -875,14 +875,14 @@ class UiInspectAndCaptureBoundaryTests(unittest.TestCase):
 
 class NetworkBoundaryTests(unittest.TestCase):
     facade_features = {
-        "headless,net": set(),
-        "net-ecs": {"ecs"},
-        "headless,net-ecs": {"ecs"},
-        "headless,net,net-rollback": {"ecs", "rollback"},
-        "physics-2d,net": {"physics-2d"},
-        "physics-3d,net": {"physics-3d"},
-        "physics-2d,net-rollback": {"ecs", "rollback", "physics-2d"},
-        "physics-3d,net-rollback": {"ecs", "rollback", "physics-3d"},
+        "headless,net": {"rooms"},
+        "net-ecs": {"rooms", "ecs"},
+        "headless,net-ecs": {"rooms", "ecs"},
+        "headless,net,net-rollback": {"rooms", "ecs", "rollback"},
+        "physics-2d,net": {"rooms", "physics-2d"},
+        "physics-3d,net": {"rooms", "physics-3d"},
+        "physics-2d,net-rollback": {"rooms", "ecs", "rollback", "physics-2d"},
+        "physics-3d,net-rollback": {"rooms", "ecs", "rollback", "physics-3d"},
     }
 
     @staticmethod
@@ -904,7 +904,8 @@ class NetworkBoundaryTests(unittest.TestCase):
     def facade_graph(self, *args):
         selection = args[args.index("--features") + 1]
         return dict.fromkeys(("nara", "nara_core", "nara_reflect", "nara_ecs", "nara_app",
-                              "nara_input", "nara_physics2d", "nara_physics3d"), set()) | {
+                              "nara_input", "nara_physics2d", "nara_physics3d",
+                              "reelback", "reelback-core", "reelback-wire"), set()) | {
             "nara_net": self.facade_features[selection].copy(),
         }
 

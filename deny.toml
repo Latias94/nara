@@ -11,6 +11,7 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant 5 is transitive through Linux zbus 5 / accesskit_unix in fret-host with no compatible release yet" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names 4 is transitive through Linux zbus 5 / accesskit_unix in fret-host with no compatible release yet" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5 is transitive through Linux zbus 5 / accesskit_unix in fret-host with no compatible release yet" },
+    { id = "RUSTSEC-2026-0724", reason = "zbus 6 is upgraded to 6.9.0; remaining zbus 5.19.0 is transitive through Linux accesskit_unix 0.24.2 in fret-host with no 5.x fix" },
 ]
 
 [licenses]

@@ -9,12 +9,34 @@ description = "Transport-independent game replication and fixed-tick rollback fo
 
 [features]
 default = []
-ecs = ["dep:nara_ecs", "dep:nara_scene_data"]
+rooms = ["dep:reelback", "dep:reelback-core"]
+ecs = ["rooms", "dep:nara_ecs", "dep:nara_scene_data"]
 rollback = ["ecs", "dep:nara_app", "dep:nara_input", "nara_nav?/rollback"]
 physics-2d = ["dep:nara_physics", "dep:nara_physics2d"]
 physics-3d = ["dep:nara_physics", "dep:nara_physics3d"]
 nav-2d = ["dep:nara_nav", "nara_nav/2d"]
 nav-3d = ["dep:nara_nav", "nara_nav/3d"]
+simnet = ["rooms", "reelback/simnet"]
+relay = ["rooms", "dep:reelback-relay"]
+trace = ["rooms", "dep:reelback-trace"]
+udp = ["rooms", "dep:reelback-udp"]
+verim = ["rooms", "reelback/verim"]
+baryx-2d = [
+    "rollback",
+    "physics-2d",
+    "verim",
+    "nara_physics2d/baryx",
+    "nara_physics2d/reelback",
+    "reelback/baryx-2d",
+]
+baryx-3d = [
+    "rollback",
+    "physics-3d",
+    "verim",
+    "nara_physics3d/baryx",
+    "nara_physics3d/reelback",
+    "reelback/baryx-3d",
+]
 spatial-replication-tests = ["ecs", "nara_scene_data/schema"]
 
 [dependencies]
@@ -30,8 +52,15 @@ nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, features = ["postcard"] }
 nara_scene_data = { workspace = true, optional = true }
 postcard = { workspace = true, features = ["use-std"] }
+reelback = { workspace = true, optional = true }
+reelback-core = { workspace = true, optional = true }
+reelback-relay = { workspace = true, optional = true }
+reelback-trace = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+reelback-udp = { workspace = true, optional = true, features = ["std"] }
 
 [dev-dependencies]
 nara_asset = { workspace = true, features = ["runtime", "cooked"] }

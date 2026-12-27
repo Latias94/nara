@@ -22,6 +22,8 @@ nara_reflect = { workspace = true, default-features = false }
 nara_render_frame = { workspace = true, optional = true, features = ["runtime", "debug-draw"] }
 nara_scene = { workspace = true, features = ["schema"] }
 rapier3d = { workspace = true, optional = true }
+reelback-baryx = { workspace = true, features = ["3d"], optional = true }
+reelback-core = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -42,6 +44,7 @@ baryx = [
     "dep:thiserror",
 ]
 baryx-afterpose = ["baryx", "dep:nara_animation", "dep:afterpose-baryx"]
+reelback = ["baryx", "dep:reelback-core", "dep:reelback-baryx"]
 ragdoll = ["dep:nara_animation"]
 debug-draw = ["dep:nara_render_frame"]
 cooked = ["nara_asset?/cooked"]
