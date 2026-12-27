@@ -1,0 +1,356 @@
+use super::*;
+use crate::{participant::SettledHostEffect, timeline::completed_next_before};
+/// Compare against the retained prediction at the supplied post-step boundary.
+pub trait AuthoritySimulation:
+    EffectfulBackend<SettledHostEffect> + RollbackBackend<Error = NetError>
+{
+    /// Override for App-backed simulations to stop on a tainted checkpoint.
+    fn is_checkpoint_tainted(&self) -> bool {
+        false
+    }
+    fn needs_correction(
+        &self,
+        boundary: BeforeFrame,
+        projection: &[AuthorityCutV1],
+    ) -> Result<bool, NetError>;
+    fn apply_projection(&mut self, projection: &[AuthorityCutV1]) -> Result<(), NetError>;
+    /// Replace speculative output at the corrected tick. Multi-scope games can
+    /// remove individual IDs and re-emit validated effects instead of clearing.
+    fn correct_effects(
+        _projection: &[AuthorityCutV1],
+        effects: &mut AuthoritativeEffects<'_, SettledHostEffect>,
+    ) {
+        effects.clear()
+    }
+}
+struct Patch<'a>(&'a [AuthorityCutV1]);
+impl<S: AuthoritySimulation> AuthoritativePatch<S, SettledHostEffect> for Patch<'_> {
+    fn apply_after_step(&mut self, t: CompletedTick, sim: &mut S) -> Result<(), NetError> {
+        if sim.tick()? != completed_next_before(t)? {
+            return Err(invalid("wrong patch boundary"));
+        }
+        sim.apply_projection(self.0)
+    }
+    fn reconcile_effects(&mut self, e: &mut AuthoritativeEffects<'_, SettledHostEffect>) {
+        S::correct_effects(self.0, e)
+    }
+}
+use crate::rooms::settlement::aborted;
+type Prediction<S> = RollbackSession<
+    <S as RollbackBackend>::Snapshot,
+    <S as RollbackBackend>::Input,
+    SettledHostEffect,
+>;
+pub struct AuthorityClientHost<S: AuthoritySimulation, D: TransportDriver> {
+    pub room: ClientRoom<D>,
+    admitted: Option<SessionId>,
+    pub settlement: crate::rooms::SettlementCoordinator,
+    simulation: S,
+    prediction: Prediction<S>,
+    scopes: BTreeSet<ScopeId>,
+    queue: CutQueue,
+    applied: BTreeSet<Key>,
+    tracker: ConfirmationCutTracker,
+    pub epochs: ScopeEpochTracker,
+    pub quarantine: QuarantineTable,
+}
+impl<S: AuthoritySimulation, D: TransportDriver> Drop for AuthorityClientHost<S, D> {
+    fn drop(&mut self) {
+        self.prediction.close(&mut self.simulation)
+    }
+}
+impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
+    pub fn new(
+        room: ClientRoom<D>,
+        mut simulation: S,
+        mut cfg: RollbackConfig,
+        default: S::Input,
+        required: &[ScopeId],
+    ) -> Result<Self, NetError> {
+        if required.is_empty() || required.len() > MAX_SCOPES {
+            return Err(invalid("scope count"));
+        }
+        cfg.mode = SessionMode::AuthoritativeState;
+        let mut prediction =
+            RollbackSession::new(cfg, default).map_err(|_| invalid("prediction config"))?;
+        if let Err(e) = prediction.initialize_from_host(&mut simulation) {
+            prediction.close(&mut simulation);
+            return Err(invalid(&format!("{e:?}")));
+        }
+        prediction.set_required_mode_b_scopes(required);
+        Ok(Self {
+            room,
+            admitted: None,
+            settlement: crate::rooms::SettlementCoordinator::new(
+                crate::participant::AuthorityDomain::AuthoritativeClientAllScopes,
+                0,
+            ),
+            simulation,
+            prediction,
+            scopes: required.iter().copied().collect(),
+            queue: Default::default(),
+            applied: Default::default(),
+            tracker: ConfirmationCutTracker::new(),
+            epochs: ScopeEpochTracker::new(),
+            quarantine: QuarantineTable::new(),
+        })
+    }
+    pub fn simulation(&self) -> Option<&S> {
+        (self.prediction.status() != SessionStatus::Poisoned
+            && !self.simulation.is_checkpoint_tainted())
+        .then_some(&self.simulation)
+    }
+    pub fn prediction(&self) -> &Prediction<S> {
+        &self.prediction
+    }
+    pub fn receive_cut(&mut self, c: AuthorityCutV1) -> Result<bool, NetError> {
+        if !self.scopes.contains(&c.scope) {
+            return Err(invalid("unexpected scope"));
+        }
+        if self
+            .prediction
+            .frontier()
+            .committed
+            .is_some_and(|t| c.tick <= t)
+        {
+            return Ok(false);
+        }
+        let current = self.prediction.current_frame().get();
+        if c.tick.0 > current.saturating_add(MAX_CUTS as u64)
+            || current.saturating_sub(c.tick.0) > self.prediction.config().snapshot_capacity as u64
+        {
+            return Err(invalid("outside history, resync required"));
+        }
+        self.queue.insert(c)
+    }
+    pub fn receive_remote(
+        &mut self,
+        player: usize,
+        frame: BeforeFrame,
+        input: S::Input,
+    ) -> Result<(), NetError> {
+        self.prediction
+            .try_receive_remote_input(player, frame, input)
+            .map_err(|_| invalid("remote input window"))?;
+        Ok(())
+    }
+    /// Process after InGameConfirmed. The application owns the retry of
+    /// rejected ordered sends and hands replies to receive_control.
+    pub fn send_manifest(
+        &mut self,
+        manifest: &crate::schema::HostManifest,
+    ) -> Result<(), NetError> {
+        self.check_manifest(manifest)?;
+        self.room
+            .send_app_message(Lane::ReliableOrdered, &manifest.encode()?)
+            .map_err(|e| NetError::Transport(e.to_string()))
+    }
+    fn check_manifest(&self, m: &crate::schema::HostManifest) -> Result<(), NetError> {
+        if m.mode != crate::schema::NetMode::Authoritative
+            || m.schema_fingerprint != self.room.schemas().fingerprint()
+            || m.seed != self.prediction.config().match_seed
+        {
+            return Err(NetError::ManifestMismatch("prediction config".into()));
+        }
+        Ok(())
+    }
+    pub fn receive_control(
+        &mut self,
+        local: &crate::schema::HostManifest,
+        bytes: &[u8],
+    ) -> Result<(), NetError> {
+        let session = self
+            .room
+            .session_id()
+            .filter(|_| self.room.stage() == PeerStage::InGame)
+            .ok_or_else(|| invalid("not in game"))?;
+        if bytes.starts_with(b"NHM1") {
+            self.check_manifest(local)?;
+            local.verify_compatible(&crate::schema::HostManifest::decode(bytes)?)?;
+            self.admitted = Some(session);
+        } else {
+            if self.admitted != Some(session) {
+                return Err(invalid("manifest not confirmed"));
+            }
+            self.receive_cut(AuthorityCutV1::decode(bytes)?)?;
+        }
+        Ok(())
+    }
+    pub fn settle(
+        &mut self,
+        generation: u64,
+        world: impl FnOnce(&mut S) -> Result<&mut nara_ecs::World, NetError>,
+        publish: impl FnOnce(&[SettledHostEffect]) -> Result<(), NetError>,
+    ) -> Result<(), NetError> {
+        if self.simulation().is_none() || self.queue.resync {
+            return Err(invalid("resync before settlement"));
+        }
+        let w = world(&mut self.simulation)?;
+        self.settlement.reconcile_after_restore(w, generation)?;
+        if let Some(t) = self.prediction.frontier().committed {
+            self.settlement.settle(
+                w,
+                Some(crate::participant::AuthorityDomain::AuthoritativeClientAllScopes),
+                t,
+                generation,
+                self.prediction.effects_mut(),
+                publish,
+            )?
+        }
+        Ok(())
+    }
+    pub fn send_input(&mut self, tick: CompletedTick, bytes: &[u8]) -> Result<(), NetError> {
+        if self.admitted.is_none() || self.admitted != self.room.session_id() {
+            return Err(invalid("manifest not confirmed"));
+        }
+        let mtu = self
+            .room
+            .payload_limits()
+            .ok_or_else(|| invalid("disconnected"))?
+            .max_unreliable_payload;
+        crate::input::validate_input_mtu(bytes.len(), mtu.saturating_sub(12), true)?;
+        self.room
+            .send_input(tick, bytes)
+            .map_err(|e| NetError::Transport(e.to_string()))
+    }
+    fn rewind(&mut self, restore: BeforeFrame) -> Result<(), NetError> {
+        let invalidated = self.prediction.drain_invalidated_authoritative_patches();
+        for (scope, t) in invalidated {
+            if !self.queue.groups.contains_key(&(t, scope)) {
+                self.queue.resync = true;
+                return Err(invalid("missing patch, resync required"));
+            }
+        }
+        self.tracker.rewind_to(restore);
+        self.quarantine.cancel_on_rollback(restore);
+        // Partial groups cannot combine with a different predicted suffix.
+        self.queue.groups.retain(|(tick, _), g| {
+            tick.0 < restore.get()
+                || g.parts
+                    .first()
+                    .is_some_and(|p| g.parts.len() == p.expected_parts as usize)
+        });
+        self.applied.retain(|(t, _)| t.0 < restore.get());
+        Ok(())
+    }
+    /// Require contiguous full cuts per scope. Future or incomplete projections
+    /// wait in the bounded queue until the world and structural epoch catch up.
+    pub fn reconcile(&mut self, predictor: &impl InputPredictor<S::Input>) -> Result<(), NetError> {
+        if self.simulation().is_none() || self.queue.resync {
+            return Err(invalid("resync required"));
+        }
+        let mut sink = NoopTelemetrySink;
+        if let ReconcileOutcome::Replayed { restore_frame, .. } = self
+            .prediction
+            .execute_reconcile_effectful(&mut self.simulation, predictor, &mut sink)
+            .map_err(aborted)?
+        {
+            self.rewind(restore_frame)?
+        }
+        let start = self.prediction.frontier().committed.map_or(
+            Ok(self.prediction.basis().origin_frame),
+            completed_next_before,
+        )?;
+        let keys: Vec<_> = self.queue.groups.keys().copied().collect();
+        for (tick, scope) in keys {
+            let boundary = completed_next_before(tick)?;
+            if boundary > self.prediction.current_frame() {
+                break;
+            }
+            if tick.0 < start.get()
+                || self.applied.contains(&(tick, scope))
+                || tick.0 > start.get()
+                    && !self.applied.contains(&(CompletedTick(tick.0 - 1), scope))
+            {
+                continue;
+            }
+            let Some(parts) = self
+                .queue
+                .materialize(tick, scope, &self.epochs, &mut self.tracker)
+            else {
+                continue;
+            };
+            if self.simulation.needs_correction(boundary, parts)? {
+                self.prediction
+                    .execute_authoritative_reconcile_effectful(
+                        &mut self.simulation,
+                        scope,
+                        tick,
+                        Patch(parts),
+                        predictor,
+                        &mut sink,
+                    )
+                    .map_err(aborted)?;
+                self.rewind(boundary)?
+            } else if !self
+                .prediction
+                .record_authoritative_cut_for_scope(scope, tick)
+                || !self
+                    .prediction
+                    .confirm_authoritative_reconciled_for_scope(scope, tick, None)
+            {
+                return Err(invalid("confirmation rejected"));
+            }
+            self.applied.insert((tick, scope));
+        }
+        if let Some(t) = self.prediction.frontier().committed {
+            self.applied.retain(|k| k.0 > t);
+            self.queue.retire_through(t)
+        }
+        Ok(())
+    }
+    pub fn advance(
+        &mut self,
+        input: S::Input,
+        predictor: &impl InputPredictor<S::Input>,
+    ) -> Result<AdvanceOutcome, NetError> {
+        self.reconcile(predictor)?;
+        let s = &mut self.prediction;
+        let target = s
+            .current_frame()
+            .checked_add(s.input_delay() as u64)
+            .ok_or_else(|| invalid("frame overflow"))?;
+        if !s.local_sent_history().contains_key(&target) {
+            s.submit_local_input(input)
+                .map_err(|_| invalid("submit input"))?;
+        }
+        s.execute_advance_effectful(&mut self.simulation, predictor, &mut NoopTelemetrySink)
+            .map_err(aborted)
+    }
+    /// The callback disables all local interaction (including physics) before
+    /// publishing a logical exit. Final release is deferred to reclaim.
+    pub fn quarantine_exit(
+        &mut self,
+        entity: EntityKey,
+        tick: CompletedTick,
+        disable: impl FnOnce(&mut S, EntityKey) -> Result<(), NetError>,
+    ) -> Result<(), NetError> {
+        disable(&mut self.simulation, entity)?;
+        self.quarantine.quarantine_on_exit(entity, tick);
+        Ok(())
+    }
+    pub fn reenter(
+        &mut self,
+        entity: EntityKey,
+        enable: impl FnOnce(&mut S, EntityKey) -> Result<(), NetError>,
+    ) -> Result<bool, NetError> {
+        if !self.quarantine.is_quarantined(entity) {
+            return Ok(false);
+        }
+        enable(&mut self.simulation, entity)?;
+        Ok(self.quarantine.cancel_on_reentry(entity))
+    }
+    pub fn reclaim(
+        &mut self,
+        mut safe_release: impl FnMut(&mut S, EntityKey) -> Result<bool, NetError>,
+    ) -> Result<(), NetError> {
+        if let Some(t) = self.prediction.frontier().committed {
+            for (e, exit) in self.quarantine.eligible_for_reclaim(t) {
+                if safe_release(&mut self.simulation, e)? {
+                    self.quarantine.confirm_reclaimed(e, exit);
+                }
+            }
+        }
+        Ok(())
+    }
+}
