@@ -203,6 +203,15 @@ impl BodyEdits<'_, '_> {
             }
         }
         // Retire in the prior order before registering in the new order.
+        #[cfg(feature = "reelback")]
+        if physics.is_networked_baryx() {
+            ordered.sort_unstable_by_key(|&(present, _, e)| {
+                (present, physics.networked_entity_key(e))
+            });
+        } else {
+            ordered.sort_unstable();
+        }
+        #[cfg(not(feature = "reelback"))]
         ordered.sort_unstable();
         ordered
             .drain(..)

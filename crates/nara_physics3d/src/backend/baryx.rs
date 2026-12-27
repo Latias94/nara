@@ -762,8 +762,54 @@ fn edit_body<T>(
         .map_err(|_| BodySyncError::RolledBack(reason))
 }
 
+// Standalone integrations retain their best-effort edit policy. Networked
+// ticks keep the first error and roll back before consuming ECS commands.
+macro_rules! checked_native {
+    ($this:ident,$operation:expr) => {{
+        let result = $operation;
+        #[cfg(feature = "reelback")]
+        if let Err(error) = result
+            && $this.storage.host().is_some()
+        {
+            $this
+                .failure
+                .get_or_insert(PhysicsError3d::NetworkNative(error));
+        }
+        #[cfg(not(feature = "reelback"))]
+        let _ = result;
+    }};
+}
+#[cfg(feature = "reelback")]
+pub mod network;
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum BaryxStorage {
+    Standalone(World3d),
+    #[cfg(feature = "reelback")]
+    Networked(Box<network::NaraBaryxHost3d>),
+}
+impl BaryxStorage {
+    pub(crate) fn world(&self) -> &World3d {
+        match self {
+            Self::Standalone(w) => w,
+            #[cfg(feature = "reelback")]
+            Self::Networked(h) => h.world(),
+        }
+    }
+    fn world_mut(&mut self) -> &mut World3d {
+        match self {
+            Self::Standalone(w) => w,
+            #[cfg(feature = "reelback")]
+            Self::Networked(h) => h.world_mut(),
+        }
+    }
+}
+
 pub(crate) struct BaryxWorld3d {
-    pub(crate) world: World3d,
+    pub(crate) storage: BaryxStorage,
+    #[cfg(feature = "reelback")]
+    network: network::Bindings,
+    #[cfg(feature = "reelback")]
+    failure: Option<PhysicsError3d>,
     edit_scratch: baryx_3d::World3dCoreCheckpoint,
     #[cfg(test)]
     fail_attach_at: Option<usize>,
@@ -808,7 +854,11 @@ impl Default for BaryxWorld3d {
         let mut world = World3d::new();
         let _ = world.sync_queries();
         Self {
-            world,
+            storage: BaryxStorage::Standalone(world),
+            #[cfg(feature = "reelback")]
+            network: Default::default(),
+            #[cfg(feature = "reelback")]
+            failure: None,
             edit_scratch: Default::default(),
             #[cfg(test)]
             fail_attach_at: None,
@@ -856,14 +906,16 @@ impl BaryxWorld3d {
     }
 
     pub(crate) fn state_digest(&self) -> Result<[u8; 32], PhysicsError3d> {
-        self.world
+        self.storage
+            .world()
             .state_digest(DigestMode::ExactInternal)
             .map_err(|_| PhysicsError3d::InvalidPose)
     }
 
     pub(crate) fn encode_binary_state(&self) -> Result<Vec<u8>, PhysicsError3d> {
         let mut bytes = Vec::new();
-        self.world
+        self.storage
+            .world()
             .encode_binary_state(&mut bytes)
             .map_err(|_| PhysicsError3d::InvalidPose)?;
         Ok(bytes)
@@ -879,13 +931,19 @@ impl BaryxWorld3d {
         }
         if self.gravity != gravity {
             self.gravity = gravity;
-            self.world
+            self.storage
+                .world_mut()
                 .set_gravity(to_bx_vec3(gravity))
                 .map_err(|_| PhysicsError3d::InvalidGravity)?;
             for entry in self.bodies.values_mut() {
                 if entry.motion == RigidBodyMode::Dynamic {
                     entry.vehicle_quiet_time = 0.0;
-                    let _ = self.world.set_body_sleeping(entry.body_id, false);
+                    checked_native!(
+                        self,
+                        self.storage
+                            .world_mut()
+                            .set_body_sleeping(entry.body_id, false)
+                    );
                 }
             }
         }
@@ -909,7 +967,7 @@ impl BaryxWorld3d {
 
     pub(crate) fn body_pose(&self, entity: Entity) -> Option<PhysicsPose3d> {
         let entry = self.bodies.get(&entity)?;
-        let pose = self.world.body_transform(entry.body_id)?;
+        let pose = self.storage.world().body_transform(entry.body_id)?;
         Some(from_bx_pose3(pose))
     }
 
@@ -927,7 +985,8 @@ impl BaryxWorld3d {
         col: &BaryxBodyCollider,
     ) -> PhysicsPose3d {
         let body_tf = self
-            .world
+            .storage
+            .world()
             .body_transform(entry.body_id)
             .map(|p| Transform3 { p: p.p, q: p.q })
             .unwrap_or(Transform3::IDENTITY);
@@ -1045,7 +1104,7 @@ impl BaryxWorld3d {
             .bodies
             .iter()
             .filter_map(|(&entity, entry)| {
-                let pose = from_bx_pose3(self.world.body_transform(entry.body_id)?);
+                let pose = from_bx_pose3(self.storage.world().body_transform(entry.body_id)?);
                 let velocity = if entry.motion == RigidBodyMode::KinematicPosition {
                     Velocity3d {
                         linear: entry.kinematic_vel.0,
@@ -1053,7 +1112,8 @@ impl BaryxWorld3d {
                     }
                 } else {
                     let (lin, ang) = self
-                        .world
+                        .storage
+                        .world()
                         .body_velocity(entry.body_id)
                         .unwrap_or((BxVec3::ZERO, BxVec3::ZERO));
                     Velocity3d {
@@ -1061,7 +1121,11 @@ impl BaryxWorld3d {
                         angular: from_bx_vec3(ang),
                     }
                 };
-                let awake = self.world.is_body_awake(entry.body_id).unwrap_or(false);
+                let awake = self
+                    .storage
+                    .world()
+                    .is_body_awake(entry.body_id)
+                    .unwrap_or(false);
                 Some(PhysicsBodySample {
                     entity,
                     pose,
@@ -1102,6 +1166,10 @@ impl BaryxWorld3d {
     }
 
     pub(crate) fn try_capture_checkpoint(&self) -> Result<BaryxCheckpoint3d, PhysicsError3d> {
+        #[cfg(feature = "reelback")]
+        if self.storage.host().is_some() {
+            return Err(PhysicsError3d::CheckpointFailed);
+        }
         let binary_state = self
             .encode_binary_state()
             .map_err(|_| PhysicsError3d::CheckpointFailed)?;
@@ -1169,7 +1237,7 @@ impl BaryxWorld3d {
         // even when the shape table can deduplicate some of their backing storage.
         let mut vertices = 0usize;
         let mut triangles = 0usize;
-        self.world.visit_shapes(|_, _, desc| {
+        self.storage.world().visit_shapes(|_, _, desc| {
             let (v, t) = match &desc.shape {
                 Shape3d::TriMesh(mesh) => (mesh.vertices().len(), mesh.indices().len()),
                 Shape3d::HeightField(field) => (
@@ -1197,6 +1265,10 @@ impl BaryxWorld3d {
         &mut self,
         cp: &BaryxCheckpoint3d,
     ) -> Result<(), PhysicsError3d> {
+        #[cfg(feature = "reelback")]
+        if self.storage.host().is_some() {
+            return Err(PhysicsError3d::CheckpointFailed);
+        }
         let limits = cp.limits;
 
         // Decode and verify into a fresh temporary world before mutating `self`.
@@ -1230,7 +1302,7 @@ impl BaryxWorld3d {
         }
 
         // All checks passed: commit atomically.
-        self.world = staged;
+        *self.storage.world_mut() = staged;
         self.gravity = cp.gravity;
         self.per_contact_friction = cp.per_contact_friction;
         self.last_step_dt = cp.last_step_dt;
@@ -1298,6 +1370,16 @@ impl BaryxWorld3d {
                 return;
             }
         };
+        self.encode_components(entities, out, Some(native_caches));
+    }
+    fn encode_components(
+        &self,
+        entities: &[Entity],
+        out: &mut FixedBytes<'_>,
+        caches: Option<NativeSolverCaches>,
+    ) {
+        let include_native = caches.is_some();
+        let native_caches = caches.unwrap_or_default();
 
         out.floats(self.gravity.to_array());
         out.flag(self.per_contact_friction);
@@ -1404,6 +1486,9 @@ impl BaryxWorld3d {
             out.option(self.joints.get(&e), |out, j| {
                 out.entity(j.spec.first);
                 out.entity(j.spec.second);
+                if !include_native {
+                    return;
+                }
                 let Some(cache) = native_caches.joint_caches.get(&j.joint_id) else {
                     out.fail(nara_app::FixedDigestError::Encoding(
                         "missing Baryx 3D joint".into(),
@@ -1418,14 +1503,25 @@ impl BaryxWorld3d {
                     o.f32(cache.last_h);
                 });
             });
-            out.option(self.bodies.get(&e), |out, entry| {
+            let body = self.bodies.get(&e);
+            #[cfg(feature = "reelback")]
+            let body = body.or_else(|| self.network.parked.get(&e));
+            out.option(body, |out, entry| {
                 out.tag(entry.motion as u8);
                 out.tag(to_bx_locked_axes(entry.locked_axes).0);
                 out.flag(entry.ccd);
-                let awake = self.world.is_body_awake(entry.body_id).unwrap_or(false);
+                let awake = self
+                    .storage
+                    .world()
+                    .is_body_awake(entry.body_id)
+                    .unwrap_or(false);
                 out.flag(awake);
                 out.flag(entry.was_awake);
-                let Some(&sleep_timer) = native_caches.body_sleep.get(&entry.body_id) else {
+                let sleep_timer = if !include_native {
+                    0.0
+                } else if let Some(&timer) = native_caches.body_sleep.get(&entry.body_id) {
+                    timer
+                } else {
                     out.fail(nara_app::FixedDigestError::Encoding(
                         "missing Baryx 3D body".into(),
                     ));
@@ -1454,14 +1550,16 @@ impl BaryxWorld3d {
                 out.floats(entry.user_force.to_array());
                 out.floats(entry.user_torque.to_array());
                 let pose = self
-                    .world
+                    .storage
+                    .world()
                     .body_transform(entry.body_id)
                     .map(from_bx_pose3)
                     .unwrap_or(PhysicsPose3d::IDENTITY);
                 out.floats(pose.translation.to_array());
                 out.quat(pose.rotation.to_array());
                 let (lin, ang) = self
-                    .world
+                    .storage
+                    .world()
                     .body_velocity(entry.body_id)
                     .unwrap_or((BxVec3::ZERO, BxVec3::ZERO));
                 out.floats(from_bx_vec3(lin).to_array());
@@ -1641,7 +1739,7 @@ impl BaryxWorld3d {
             (second, first)
         };
         let mut result = Vec::new();
-        self.world.visit_contact_manifolds(|sa, sb, m| {
+        self.storage.world().visit_contact_manifolds(|sa, sb, m| {
             let (Some(&ea), Some(&eb)) =
                 (self.shape_entities.get(&sa), self.shape_entities.get(&sb))
             else {
@@ -1664,10 +1762,10 @@ impl BaryxWorld3d {
                 return;
             };
             let (Some(pose_a), Some(pose_b), Some(desc_a), Some(desc_b)) = (
-                self.world.body_transform(entry_a.body_id),
-                self.world.body_transform(entry_b.body_id),
-                self.world.shape(sa),
-                self.world.shape(sb),
+                self.storage.world().body_transform(entry_a.body_id),
+                self.storage.world().body_transform(entry_b.body_id),
+                self.storage.world().shape(sa),
+                self.storage.world().shape(sb),
             ) else {
                 return;
             };
@@ -1828,14 +1926,14 @@ impl BaryxWorld3d {
     fn raycast_zero_mask_entity(&self, entity: Entity, ray: Ray3d) -> Option<RayHit3d> {
         let entry = self.bodies.get(&entity)?;
         let col = entry.collider.as_ref()?;
-        let body_pose = self.world.body_transform(entry.body_id)?;
+        let body_pose = self.storage.world().body_transform(entry.body_id)?;
         let body_tf = Transform3 {
             p: body_pose.p,
             q: body_pose.q,
         };
         let mut best: Option<RayHit3d> = None;
         for &sid in &col.shapes {
-            let Some(desc) = self.world.shape(sid) else {
+            let Some(desc) = self.storage.world().shape(sid) else {
                 continue;
             };
             let world_tf = compose_tf3(body_tf, desc.local_transform);
@@ -1890,41 +1988,44 @@ impl BaryxWorld3d {
         let (ray, _dir) = Self::validate_ray_3d(origin, direction, max_distance)?;
         let qf = self.query_filter(filter);
         let mut best: Option<RayHit3d> = None;
-        let _ = self.world.cast_ray_with_control(ray, qf, |hit| {
-            let Some(&entity) = self.body_entities.get(&hit.body_id) else {
-                return CastControl3d::Continue;
-            };
-            if !include(entity) {
-                return CastControl3d::Continue;
-            }
-            let dist = (hit.t as f32).max(0.0);
-            if dist > max_distance {
-                return CastControl3d::Continue;
-            }
-            let candidate = RayHit3d {
-                entity,
-                distance: dist,
-                point: from_bx_vec3(hit.point),
-                normal: if hit.started_inside {
-                    Vec3::ZERO
-                } else {
-                    from_bx_vec3(hit.normal)
-                },
-            };
-            let better = best.is_none_or(|prior| {
-                self.compare_hits(
-                    candidate.distance,
-                    candidate.entity,
-                    prior.distance,
-                    prior.entity,
-                )
-                .is_lt()
-            });
-            if better {
-                best = Some(candidate);
-            }
-            CastControl3d::Continue
-        });
+        self.storage
+            .world()
+            .cast_ray_with_control(ray, qf, |hit| {
+                let Some(&entity) = self.body_entities.get(&hit.body_id) else {
+                    return CastControl3d::Continue;
+                };
+                if !include(entity) {
+                    return CastControl3d::Continue;
+                }
+                let dist = (hit.t as f32).max(0.0);
+                if dist > max_distance {
+                    return CastControl3d::Continue;
+                }
+                let candidate = RayHit3d {
+                    entity,
+                    distance: dist,
+                    point: from_bx_vec3(hit.point),
+                    normal: if hit.started_inside {
+                        Vec3::ZERO
+                    } else {
+                        from_bx_vec3(hit.normal)
+                    },
+                };
+                let better = best.is_none_or(|prior| {
+                    self.compare_hits(
+                        candidate.distance,
+                        candidate.entity,
+                        prior.distance,
+                        prior.entity,
+                    )
+                    .is_lt()
+                });
+                if better {
+                    best = Some(candidate);
+                }
+                CastControl3d::Continue
+            })
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
         if filter.groups.is_none() && !self.zero_mask_entities.is_empty() {
             for &entity in &self.zero_mask_entities {
                 if !self.filter_includes_zero_mask(entity, filter) || !include(entity) {
@@ -1958,34 +2059,37 @@ impl BaryxWorld3d {
         let (ray, _dir) = Self::validate_ray_3d(origin, direction, max_distance)?;
         let qf = self.query_filter(filter);
         let mut per_entity: EntityHashMap<RayHit3d> = EntityHashMap::default();
-        let _ = self.world.cast_ray_with_control(ray, qf, |hit| {
-            let Some(&entity) = self.body_entities.get(&hit.body_id) else {
-                return CastControl3d::Continue;
-            };
-            let dist = (hit.t as f32).max(0.0);
-            if dist > max_distance {
-                return CastControl3d::Continue;
-            }
-            let candidate = RayHit3d {
-                entity,
-                distance: dist,
-                point: from_bx_vec3(hit.point),
-                normal: if hit.started_inside {
-                    Vec3::ZERO
-                } else {
-                    from_bx_vec3(hit.normal)
-                },
-            };
-            per_entity
-                .entry(entity)
-                .and_modify(|prior| {
-                    if candidate.distance < prior.distance {
-                        *prior = candidate;
-                    }
-                })
-                .or_insert(candidate);
-            CastControl3d::Continue
-        });
+        self.storage
+            .world()
+            .cast_ray_with_control(ray, qf, |hit| {
+                let Some(&entity) = self.body_entities.get(&hit.body_id) else {
+                    return CastControl3d::Continue;
+                };
+                let dist = (hit.t as f32).max(0.0);
+                if dist > max_distance {
+                    return CastControl3d::Continue;
+                }
+                let candidate = RayHit3d {
+                    entity,
+                    distance: dist,
+                    point: from_bx_vec3(hit.point),
+                    normal: if hit.started_inside {
+                        Vec3::ZERO
+                    } else {
+                        from_bx_vec3(hit.normal)
+                    },
+                };
+                per_entity
+                    .entry(entity)
+                    .and_modify(|prior| {
+                        if candidate.distance < prior.distance {
+                            *prior = candidate;
+                        }
+                    })
+                    .or_insert(candidate);
+                CastControl3d::Continue
+            })
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
         if filter.groups.is_none() && !self.zero_mask_entities.is_empty() {
             for &entity in &self.zero_mask_entities {
                 if !self.filter_includes_zero_mask(entity, filter) {
@@ -2021,7 +2125,8 @@ impl BaryxWorld3d {
         let bx_pt = to_bx_vec3(point);
         let mut best: Option<PointProjection3d> = None;
         if let Some(first) = self
-            .world
+            .storage
+            .world()
             .project_point(bx_pt, f32::MAX, qf)
             .map_err(|_| PhysicsError3d::InvalidQueryPoint)?
         {
@@ -2033,7 +2138,10 @@ impl BaryxWorld3d {
             let pad = BxVec3::splat(search_r);
             let bounds = Aabb3::new(bx_pt - pad, bx_pt + pad);
             let mut candidates = Vec::new();
-            let _ = self.world.query_aabb(bounds, qf, &mut candidates);
+            self.storage
+                .world()
+                .query_aabb(bounds, qf, &mut candidates)
+                .map_err(|_| PhysicsError3d::QueryUnavailable)?;
             if !candidates.contains(&first.shape) {
                 candidates.push(first.shape);
             }
@@ -2045,8 +2153,8 @@ impl BaryxWorld3d {
                     continue;
                 };
                 let (Some(desc), Some(body_pose)) = (
-                    self.world.shape(sid),
-                    self.world.body_transform(entry.body_id),
+                    self.storage.world().shape(sid),
+                    self.storage.world().body_transform(entry.body_id),
                 ) else {
                     continue;
                 };
@@ -2100,7 +2208,7 @@ impl BaryxWorld3d {
                 let Some(col) = entry.collider.as_ref() else {
                     continue;
                 };
-                let Some(body_pose) = self.world.body_transform(entry.body_id) else {
+                let Some(body_pose) = self.storage.world().body_transform(entry.body_id) else {
                     continue;
                 };
                 let body_tf = Transform3 {
@@ -2108,7 +2216,7 @@ impl BaryxWorld3d {
                     q: body_pose.q,
                 };
                 for &sid in &col.shapes {
-                    let Some(desc) = self.world.shape(sid) else {
+                    let Some(desc) = self.storage.world().shape(sid) else {
                         continue;
                     };
                     let world_tf = compose_tf3(body_tf, desc.local_transform);
@@ -2167,7 +2275,10 @@ impl BaryxWorld3d {
         let qf = self.query_filter(filter);
         let bx_pt = to_bx_vec3(point);
         let mut shapes = Vec::new();
-        let _ = self.world.overlap_point(bx_pt, qf, &mut shapes);
+        self.storage
+            .world()
+            .overlap_point(bx_pt, qf, &mut shapes)
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
         let mut entities: Vec<Entity> = shapes
             .into_iter()
             .filter_map(|sid| self.shape_entities.get(&sid).copied())
@@ -2183,7 +2294,7 @@ impl BaryxWorld3d {
                 let Some(col) = entry.collider.as_ref() else {
                     continue;
                 };
-                let Some(body_pose) = self.world.body_transform(entry.body_id) else {
+                let Some(body_pose) = self.storage.world().body_transform(entry.body_id) else {
                     continue;
                 };
                 let body_tf = Transform3 {
@@ -2191,7 +2302,7 @@ impl BaryxWorld3d {
                     q: body_pose.q,
                 };
                 if col.shapes.iter().any(|&sid| {
-                    self.world.shape(sid).is_some_and(|desc| {
+                    self.storage.world().shape(sid).is_some_and(|desc| {
                         point_in_shape_3d(
                             &desc.shape,
                             compose_tf3(body_tf, desc.local_transform),
@@ -2241,7 +2352,8 @@ impl BaryxWorld3d {
         // Accept/reject ONLY in the predicate; consume Baryx's final post-internal-edge-removal
         // winner returned by `cast_shape_with_scratch` and propagate native query errors.
         let native_hit = self
-            .world
+            .storage
+            .world()
             .cast_shape_with_scratch(
                 &bx_shape.shape,
                 start_pose,
@@ -2301,7 +2413,7 @@ impl BaryxWorld3d {
                 let mut candidates: Vec<Entity> = tied_higher.into_iter().collect();
                 candidates.sort_unstable_by_key(|&e| self.entity_order(e));
                 for candidate_entity in candidates {
-                    if let Ok(Some(hit)) = self.world.cast_shape_with_scratch(
+                    if let Ok(Some(hit)) = self.storage.world().cast_shape_with_scratch(
                         &bx_shape.shape,
                         start_pose,
                         bx_disp,
@@ -2350,7 +2462,7 @@ impl BaryxWorld3d {
                 let Some(col) = entry.collider.as_ref() else {
                     continue;
                 };
-                let Some(body_pose) = self.world.body_transform(entry.body_id) else {
+                let Some(body_pose) = self.storage.world().body_transform(entry.body_id) else {
                     continue;
                 };
                 let body_tf = Transform3 {
@@ -2358,7 +2470,7 @@ impl BaryxWorld3d {
                     q: body_pose.q,
                 };
                 for &sid in &col.shapes {
-                    let Some(desc) = self.world.shape(sid) else {
+                    let Some(desc) = self.storage.world().shape(sid) else {
                         continue;
                     };
                     let world_tf = compose_tf3(body_tf, desc.local_transform);
@@ -2420,7 +2532,10 @@ impl BaryxWorld3d {
         let query_aabb = Aabb3::new(to_bx_vec3(min), to_bx_vec3(max));
         let qf = self.query_filter(filter);
         let mut shapes = Vec::new();
-        let _ = self.world.query_aabb(query_aabb, qf, &mut shapes);
+        self.storage
+            .world()
+            .query_aabb(query_aabb, qf, &mut shapes)
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
         for sid in shapes {
             if let Some(&entity) = self.shape_entities.get(&sid) {
                 hits.push(entity);
@@ -2465,12 +2580,15 @@ impl BaryxWorld3d {
         let qf = self.query_filter(filter);
         let query_tf = compose_tf3(tf, bx_shape.local_offset);
         let mut shapes = Vec::new();
-        let _ = self.world.overlap_shape(
-            &bx_shape.shape,
-            BodyPose3d::new(query_tf.p, query_tf.q),
-            qf,
-            &mut shapes,
-        );
+        self.storage
+            .world()
+            .overlap_shape(
+                &bx_shape.shape,
+                BodyPose3d::new(query_tf.p, query_tf.q),
+                qf,
+                &mut shapes,
+            )
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
         for sid in shapes {
             if let Some(&entity) = self.shape_entities.get(&sid) {
                 hits.push(entity);
@@ -2487,7 +2605,7 @@ impl BaryxWorld3d {
                 let Some(col) = entry.collider.as_ref() else {
                     continue;
                 };
-                let Some(body_pose) = self.world.body_transform(entry.body_id) else {
+                let Some(body_pose) = self.storage.world().body_transform(entry.body_id) else {
                     continue;
                 };
                 let body_tf = Transform3 {
@@ -2495,7 +2613,7 @@ impl BaryxWorld3d {
                     q: body_pose.q,
                 };
                 if col.shapes.iter().any(|&sid| {
-                    self.world.shape(sid).is_some_and(|desc| {
+                    self.storage.world().shape(sid).is_some_and(|desc| {
                         overlap_shape_3d(
                             &bx_shape.shape,
                             query_tf,
@@ -2549,8 +2667,13 @@ impl BaryxWorld3d {
     ) -> Result<(), PhysicsError3d> {
         let pose = to_bx_pose3(new_base)?;
         if let Some(entry) = self.bodies.get(&entity) {
-            let _ = self.world.set_body_transform(entry.body_id, pose.p, pose.q);
-            let _ = self.world.sync_queries();
+            checked_native!(
+                self,
+                self.storage
+                    .world_mut()
+                    .set_body_transform(entry.body_id, pose.p, pose.q)
+            );
+            checked_native!(self, self.storage.world_mut().sync_queries());
         }
         Ok(())
     }
@@ -2601,18 +2724,21 @@ impl BaryxWorld3d {
         qf: QueryFilter3d,
         include: &impl Fn(Entity) -> bool,
         only_entity: Option<Entity>,
-    ) -> Option<(Entity, Vec3, f32, Vec3)> {
-        let tf = to_bx_tf3(pose).ok()?;
+    ) -> Result<Option<(Entity, Vec3, f32, Vec3)>, PhysicsError3d> {
+        let tf = to_bx_tf3(pose)?;
         let query_tf = compose_tf3(tf, shape.local_offset);
         let prediction = config.margin + GROUND_PREDICTION;
         let mut hits: Vec<WorldShapeCastHit3d> = Vec::new();
-        let _ = self.world.collide_shape(
-            &shape.shape,
-            BodyPose3d::new(query_tf.p, query_tf.q),
-            prediction,
-            qf,
-            &mut hits,
-        );
+        self.storage
+            .world()
+            .collide_shape(
+                &shape.shape,
+                BodyPose3d::new(query_tf.p, query_tf.q),
+                prediction,
+                qf,
+                &mut hits,
+            )
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
         let mut best: Option<(Entity, Vec3, f32, Vec3)> = None;
         for h in hits {
             if h.separation > prediction || !h.separation.is_finite() {
@@ -2644,7 +2770,7 @@ impl BaryxWorld3d {
                 None => cand,
             });
         }
-        best
+        Ok(best)
     }
 
     fn platform_velocity_at(&self, entity: Entity, point: Vec3) -> Vec3 {
@@ -2654,7 +2780,7 @@ impl BaryxWorld3d {
         if entry.motion == RigidBodyMode::Static {
             return Vec3::ZERO;
         }
-        let Some(pose) = self.world.body_transform(entry.body_id) else {
+        let Some(pose) = self.storage.world().body_transform(entry.body_id) else {
             return Vec3::ZERO;
         };
         let world_com = from_bx_vec3(pose.p + pose.q.rotate(to_bx_vec3(entry.cached_local_com)));
@@ -2662,7 +2788,8 @@ impl BaryxWorld3d {
             entry.kinematic_vel.0 + entry.kinematic_vel.1.cross(point - world_com)
         } else {
             let (lin, ang) = self
-                .world
+                .storage
+                .world()
                 .body_velocity(entry.body_id)
                 .unwrap_or((BxVec3::ZERO, BxVec3::ZERO));
             from_bx_vec3(lin) + from_bx_vec3(ang).cross(point - world_com)
@@ -2716,7 +2843,8 @@ impl BaryxWorld3d {
             1.0 / 60.0
         };
         let query_view = self
-            .world
+            .storage
+            .world()
             .query_view()
             .map_err(|_| PhysicsError3d::InvalidPose)?;
 
@@ -2851,7 +2979,7 @@ impl BaryxWorld3d {
                                 seg_qf,
                                 &seg_include,
                                 None,
-                            )
+                            )?
                             .and_then(|(e, ..)| self.bodies.get(&e))
                             .is_some_and(|entry| entry.motion == RigidBodyMode::Dynamic)
                             || stepped.active_contacts().iter().any(|c| {
@@ -2908,7 +3036,8 @@ impl BaryxWorld3d {
                     let incoming = seg_disp / seconds;
                     if incoming.dot(push_dir) > 0.0 {
                         let target_pose = self
-                            .world
+                            .storage
+                            .world()
                             .body_transform(target_entry.body_id)
                             .unwrap_or(BodyPose3d::new(BxVec3::ZERO, BxQuat::IDENTITY));
                         let local_point =
@@ -2927,7 +3056,7 @@ impl BaryxWorld3d {
         };
 
         let starting_ground =
-            self.probe_character_ground(&bx_char.shape, pose, up, config, qf, &include, None);
+            self.probe_character_ground(&bx_char.shape, pose, up, config, qf, &include, None)?;
         let vertical = up * displacement.dot(up);
         let horizontal = displacement - vertical;
         let non_slip_ground = starting_ground
@@ -2969,7 +3098,7 @@ impl BaryxWorld3d {
         let mut ground = if taking_off {
             None
         } else {
-            self.probe_character_ground(&bx_char.shape, end, up, config, qf, &include, None)
+            self.probe_character_ground(&bx_char.shape, end, up, config, qf, &include, None)?
         };
 
         let mut carry = Vec3::ZERO;
@@ -3021,7 +3150,7 @@ impl BaryxWorld3d {
                     obstacles_qf,
                     &obstacles_include,
                     None,
-                );
+                )?;
                 if !taking_off {
                     let relative_end =
                         PhysicsPose3d::new(end.translation + carry - carry_disp, end.rotation);
@@ -3033,7 +3162,7 @@ impl BaryxWorld3d {
                         qf,
                         &include,
                         Some(support_entity),
-                    ) {
+                    )? {
                         ground = Some(match ground {
                             Some(other) => {
                                 let better = (hit.2, -hit.1.dot(up), self.entity_order(hit.0))
@@ -3067,11 +3196,12 @@ impl BaryxWorld3d {
             if entry.motion != RigidBodyMode::Dynamic || entry.cached_mass <= 0.0 {
                 continue;
             }
-            let Some(pose) = self.world.body_transform(entry.body_id) else {
+            let Some(pose) = self.storage.world().body_transform(entry.body_id) else {
                 continue;
             };
             let (lin, ang) = self
-                .world
+                .storage
+                .world()
                 .body_velocity(entry.body_id)
                 .unwrap_or((BxVec3::ZERO, BxVec3::ZERO));
             let world_point = from_bx_vec3(pose.p + pose.q.rotate(to_bx_vec3(push.local_point)));
@@ -3083,7 +3213,12 @@ impl BaryxWorld3d {
             let impulse_mag = push.push.impulse(entry.cached_mass, rel_speed);
             if impulse_mag > 0.0 && impulse_mag.is_finite() {
                 let impulse = push.direction * impulse_mag;
-                let _ = self.world.apply_impulse(entry.body_id, to_bx_vec3(impulse));
+                checked_native!(
+                    self,
+                    self.storage
+                        .world_mut()
+                        .apply_impulse(entry.body_id, to_bx_vec3(impulse))
+                );
                 entry.vehicle_quiet_time = 0.0;
             }
         }
@@ -3120,6 +3255,14 @@ impl BaryxWorld3d {
     }
 
     fn retire_body(&mut self, entity: Entity) {
+        #[cfg(feature = "reelback")]
+        if let Some(h) = self.storage.host() {
+            let exit = reelback_core::CompletedTick(h.world().step_index());
+            if let Err(e) = self.quarantine(entity, exit) {
+                self.failure = Some(e);
+            }
+            return;
+        }
         self.posture_residuals.remove(&entity);
         self.velocity_kinematics.remove(&entity);
         self.zero_mask_entities.remove(&entity);
@@ -3133,7 +3276,7 @@ impl BaryxWorld3d {
                 }
             }
             self.body_entities.remove(&entry.body_id);
-            let _ = self.world.destroy_body(entry.body_id);
+            checked_native!(self, self.storage.world_mut().destroy_body(entry.body_id));
         }
         self.errors.remove(&entity);
     }
@@ -3294,7 +3437,8 @@ impl BaryxWorld3d {
                     && !reposition =>
             {
                 let p = self
-                    .world
+                    .storage
+                    .world()
                     .body_transform(entry.body_id)
                     .unwrap_or(BodyPose3d::new(BxVec3::ZERO, BxQuat::IDENTITY));
                 (Transform3 { p: p.p, q: p.q }, None)
@@ -3309,9 +3453,12 @@ impl BaryxWorld3d {
         let has_collider =
             input.collider.is_some() || input.compound.is_some() || generated.is_some();
         let prior_has_concave = prior_collider.is_some_and(|c| {
-            c.shapes
-                .iter()
-                .any(|&sid| self.world.shape(sid).is_some_and(|d| d.shape.is_concave()))
+            c.shapes.iter().any(|&sid| {
+                self.storage
+                    .world()
+                    .shape(sid)
+                    .is_some_and(|d| d.shape.is_concave())
+            })
         });
         let force_dynamic_rebuild = body_type == BodyType::Dynamic
             && prior.is_some_and(|e| e.motion != RigidBodyMode::Dynamic)
@@ -3446,6 +3593,8 @@ impl BaryxWorld3d {
         };
 
         let order = EntityOrderKey::new(entity, input.identity);
+        #[cfg(feature = "reelback")]
+        let order = self.network.order(entity, order);
         let created = prior.is_none();
         let init_damping = if self.last_step_dt > 0.0 && self.last_step_dt.is_finite() {
             (
@@ -3472,290 +3621,332 @@ impl BaryxWorld3d {
                     || c.mass != mass
                     || c.offset != offset
             });
+        #[cfg(feature = "reelback")]
+        let networked = self.storage.host().is_some();
+        #[cfg(feature = "reelback")]
+        let user_data = if networked {
+            self.network
+                .keys
+                .get(&entity)
+                .ok_or(PhysicsError3d::NetworkIdentity)?
+                .network_id
+                .get()
+        } else {
+            entity.to_bits()
+        };
+        #[cfg(not(feature = "reelback"))]
+        let user_data = entity.to_bits();
         let prior = self.bodies.get_mut(&entity);
-        let staged = edit_body(&mut self.world, &mut self.edit_scratch, edit, |world| {
-            let mut staged = if created {
-                let mut desc = BodyDesc3d::default();
-                desc.body_type = body_type;
-                desc.position = pose_tf.p;
-                desc.rotation = pose_tf.q;
-                desc.locked_axes = to_bx_locked_axes(locks);
-                desc.linear_damping = init_damping.0;
-                desc.angular_damping = init_damping.1;
-                desc.gravity_scale = gravity_scale;
-                desc.is_bullet = ccd_enabled;
-                desc.user_data = entity.to_bits();
-                if velocity_driven {
-                    let vel = input.dynamics.velocity_or_default();
-                    desc.linear_velocity = to_bx_vec3(vel.linear);
-                    desc.angular_velocity = to_bx_vec3(vel.angular);
-                }
-                let body_id = world
-                    .create_body(desc)
-                    .map_err(|_| PhysicsError3d::InvalidPose)?;
-                Some(BaryxBodyEntry {
-                    body_id,
-                    motion,
-                    collider: None,
-                    pose: PreviousPhysicsPose3d::new(local),
-                    order,
-                    parented_position,
-                    transform_written: None,
-                    velocity_written: None,
-                    sleeping_written: None,
-                    last_velocity: None,
-                    sleeping: None,
-                    was_awake: body_type == BodyType::Dynamic,
-                    locked_axes: locks,
-                    ccd: ccd_enabled,
-                    damping: (damping.linear, damping.angular),
-                    applied_damping: init_damping,
-                    gravity_scale,
-                    applied_gravity_scale: gravity_scale,
-                    user_force: Vec3::ZERO,
-                    user_torque: Vec3::ZERO,
-                    step_force: StepForce3d::default(),
-                    cached_mass: 0.0,
-                    cached_local_com: Vec3::ZERO,
-                    cached_local_inertia: SymMat3::default(),
-                    mass_version: 0,
-                    pending_kinematic_target: None,
-                    kinematic_vel: (Vec3::ZERO, Vec3::ZERO),
-                    vehicle_quiet_time: 0.0,
-                })
-            } else if edit {
-                prior.as_deref().cloned()
-            } else {
-                None
-            };
-            // Pose-only synchronization needs neither a checkpoint nor a collider clone.
-            let entry = staged.as_mut().or(prior).expect("new or existing body");
-            let body_id = entry.body_id;
-            // If switching body type AND replacing/removing shapes (e.g. Static TriMesh -> Dynamic
-            // Sphere), detach incompatible old shapes FIRST, then migrate native body type, and
-            // only commit wrapper `motion` after native migration succeeds.
-            if type_changed {
-                if (replacement.is_some() || !has_collider)
-                    && let Some(old) = entry.collider.take()
-                {
-                    for sid in old.shapes {
-                        world
-                            .detach_shape(sid)
-                            .map_err(|_| PhysicsError3d::InvalidCollider)?;
+        let staged = edit_body(
+            self.storage.world_mut(),
+            &mut self.edit_scratch,
+            edit,
+            |world| {
+                let mut staged = if created {
+                    let mut desc = BodyDesc3d::default();
+                    desc.body_type = body_type;
+                    desc.position = pose_tf.p;
+                    desc.rotation = pose_tf.q;
+                    desc.locked_axes = to_bx_locked_axes(locks);
+                    desc.linear_damping = init_damping.0;
+                    desc.angular_damping = init_damping.1;
+                    desc.gravity_scale = gravity_scale;
+                    desc.is_bullet = ccd_enabled;
+                    desc.user_data = user_data;
+                    if velocity_driven {
+                        let vel = input.dynamics.velocity_or_default();
+                        desc.linear_velocity = to_bx_vec3(vel.linear);
+                        desc.angular_velocity = to_bx_vec3(vel.angular);
                     }
-                }
-                world
-                    .set_body_type(body_id, body_type)
-                    .map_err(|_| PhysicsError3d::InvalidCollider)?;
-            }
-
-            entry.order = order;
-            entry.parented_position = parented_position;
-            entry.motion = motion;
-            entry.pose.snap |= edited || type_changed || input.teleport;
-            entry.pose.character_target = None;
-            if !created {
+                    let body_id = world.create_body(desc).map_err(|_e| {
+                        #[cfg(feature = "reelback")]
+                        if networked {
+                            return PhysicsError3d::NetworkNative(_e);
+                        }
+                        PhysicsError3d::InvalidPose
+                    })?;
+                    Some(BaryxBodyEntry {
+                        body_id,
+                        motion,
+                        collider: None,
+                        pose: PreviousPhysicsPose3d::new(local),
+                        order,
+                        parented_position,
+                        transform_written: None,
+                        velocity_written: None,
+                        sleeping_written: None,
+                        last_velocity: None,
+                        sleeping: None,
+                        was_awake: body_type == BodyType::Dynamic,
+                        locked_axes: locks,
+                        ccd: ccd_enabled,
+                        damping: (damping.linear, damping.angular),
+                        applied_damping: init_damping,
+                        gravity_scale,
+                        applied_gravity_scale: gravity_scale,
+                        user_force: Vec3::ZERO,
+                        user_torque: Vec3::ZERO,
+                        step_force: StepForce3d::default(),
+                        cached_mass: 0.0,
+                        cached_local_com: Vec3::ZERO,
+                        cached_local_inertia: SymMat3::default(),
+                        mass_version: 0,
+                        pending_kinematic_target: None,
+                        kinematic_vel: (Vec3::ZERO, Vec3::ZERO),
+                        vehicle_quiet_time: 0.0,
+                    })
+                } else if edit {
+                    prior.as_deref().cloned()
+                } else {
+                    None
+                };
+                // Pose-only synchronization needs neither a checkpoint nor a collider clone.
+                let entry = staged.as_mut().or(prior).expect("new or existing body");
+                let body_id = entry.body_id;
+                // If switching body type AND replacing/removing shapes (e.g. Static TriMesh -> Dynamic
+                // Sphere), detach incompatible old shapes FIRST, then migrate native body type, and
+                // only commit wrapper `motion` after native migration succeeds.
                 if type_changed {
-                    entry.kinematic_vel = (Vec3::ZERO, Vec3::ZERO);
-                    entry.vehicle_quiet_time = 0.0;
-                    entry.was_awake = body_type == BodyType::Dynamic;
-                }
-                if type_changed || reposition {
+                    if (replacement.is_some() || !has_collider)
+                        && let Some(old) = entry.collider.take()
+                    {
+                        for sid in old.shapes {
+                            world
+                                .detach_shape(sid)
+                                .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                        }
+                    }
                     world
-                        .set_body_transform(body_id, pose_tf.p, pose_tf.q)
-                        .map_err(|_| PhysicsError3d::InvalidPose)?;
-                    entry.pending_kinematic_target = None;
-                    entry.kinematic_vel = (Vec3::ZERO, Vec3::ZERO);
-                    entry.vehicle_quiet_time = 0.0;
-                } else if motion == RigidBodyMode::KinematicPosition {
-                    let _ = world.set_kinematic_target(body_id, pose_tf.p, pose_tf.q);
-                    entry.pending_kinematic_target = Some(from_bx_tf3(pose_tf));
-                } else if motion == RigidBodyMode::Static {
-                    let current = world.body_transform(body_id);
-                    let target = BodyPose3d::new(pose_tf.p, pose_tf.q);
-                    if current != Some(target) {
+                        .set_body_type(body_id, body_type)
+                        .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                }
+
+                entry.order = order;
+                entry.parented_position = parented_position;
+                entry.motion = motion;
+                entry.pose.snap |= edited || type_changed || input.teleport;
+                entry.pose.character_target = None;
+                if !created {
+                    if type_changed {
+                        entry.kinematic_vel = (Vec3::ZERO, Vec3::ZERO);
+                        entry.vehicle_quiet_time = 0.0;
+                        entry.was_awake = body_type == BodyType::Dynamic;
+                    }
+                    if type_changed || reposition {
                         world
                             .set_body_transform(body_id, pose_tf.p, pose_tf.q)
                             .map_err(|_| PhysicsError3d::InvalidPose)?;
-                    }
-                }
-                if entry.ccd != ccd_enabled && body_type == BodyType::Dynamic {
-                    let _ = world.set_body_bullet(body_id, ccd_enabled);
-                    entry.ccd = ccd_enabled;
-                }
-            }
-
-            let mut mass_changed = created || type_changed || shape_changed;
-            let density_for_shape = match mass {
-                Some(MassProperties3d {
-                    mass: ColliderMass3d::Density(d),
-                    ..
-                }) => d,
-                _ => 1.0,
-            };
-
-            if let Some((spec, parts, new_base_offset, mesh_residual, mesh_source)) = replacement {
-                if let Some(old) = entry.collider.take() {
-                    for sid in old.shapes {
+                        entry.pending_kinematic_target = None;
+                        entry.kinematic_vel = (Vec3::ZERO, Vec3::ZERO);
+                        entry.vehicle_quiet_time = 0.0;
+                    } else if motion == RigidBodyMode::KinematicPosition {
                         world
-                            .detach_shape(sid)
-                            .map_err(|_| PhysicsError3d::InvalidCollider)?;
-                    }
-                }
-                // Stage all mounted ShapeIds locally and roll back on partial failure so zero
-                // ShapeIds leak into `self.shape_entities`.
-                let mut staged = Vec::with_capacity(parts.len());
-                for (part_tf, sh) in parts {
-                    let mut desc = ShapeDesc3d::new(sh);
-                    desc.local_transform = compose_tf3(local_pose, part_tf);
-                    desc.density = density_for_shape;
-                    desc.friction = material.friction;
-                    desc.restitution = material.restitution;
-                    desc.filter = to_bx_filter(groups);
-                    desc.is_sensor = input.sensor;
-                    desc.enable_hit_events = true;
-                    desc.user_data = entity.to_bits();
-                    #[cfg(test)]
-                    if self.fail_attach_at == Some(staged.len() + 1) {
-                        return Err(PhysicsError3d::InvalidCollider);
-                    }
-                    let id = world
-                        .attach_shape(body_id, desc)
-                        .map_err(|_| PhysicsError3d::InvalidCollider)?;
-                    staged.push(id);
-                }
-                entry.collider = Some(BaryxBodyCollider {
-                    spec,
-                    shapes: staged,
-                    sensor: input.sensor,
-                    groups,
-                    material,
-                    mesh_residual,
-                    mesh_source,
-                    base_offset: new_base_offset,
-                    offset,
-                    mass: None,
-                });
-            } else if !has_collider {
-                if let Some(old) = entry.collider.take() {
-                    for sid in old.shapes {
-                        world
-                            .detach_shape(sid)
-                            .map_err(|_| PhysicsError3d::InvalidCollider)?;
-                    }
-                    entry.cached_mass = 0.0;
-                    entry.cached_local_com = Vec3::ZERO;
-                    entry.cached_local_inertia = SymMat3::default();
-                    entry.mass_version = entry.mass_version.wrapping_add(1);
-                    mass_changed = true;
-                }
-            } else if let Some(col) = &mut entry.collider {
-                if col.sensor != input.sensor {
-                    for &sid in &col.shapes {
-                        world
-                            .set_shape_sensor(sid, input.sensor)
-                            .map_err(|_| PhysicsError3d::InvalidCollider)?;
-                    }
-                    col.sensor = input.sensor;
-                    mass_changed = true;
-                }
-                if col.groups != groups {
-                    let f = to_bx_filter(groups);
-                    for &sid in &col.shapes {
-                        world
-                            .set_shape_filter(sid, f)
-                            .map_err(|_| PhysicsError3d::InvalidCollider)?;
-                    }
-                    col.groups = groups;
-                    // `set_shape_filter` calls `clear_mass_override` in baryx-3d, so re-apply
-                    // custom mass/COM/inertia overrides below.
-                    mass_changed = true;
-                }
-                if col.material != material {
-                    for &sid in &col.shapes {
-                        world
-                            .set_shape_material(
-                                sid,
-                                material.friction,
-                                material.restitution,
-                                0.0,
-                                0.0,
-                            )
-                            .map_err(|_| PhysicsError3d::InvalidMaterial)?;
-                    }
-                    col.material = material;
-                }
-                if col.offset != offset {
-                    let new_local = compose_tf3(offset, col.base_offset);
-                    match &col.spec {
-                        ColliderSpec::Primitive(p) => {
-                            let extra = if body_type == BodyType::Dynamic {
-                                BaryxShape3d::from_collider(p)
-                            } else {
-                                BaryxShape3d::from_collider_for_static(p)
-                            }
-                            .map(|b| b.local_offset)
-                            .unwrap_or(Transform3::IDENTITY);
-                            let combined = compose_tf3(new_local, extra);
-                            for &sid in &col.shapes {
-                                world
-                                    .set_shape_local_transform(sid, combined)
-                                    .map_err(|_| PhysicsError3d::InvalidCollider)?;
-                            }
-                        }
-                        ColliderSpec::Compound(c) => {
-                            let bx = c.inner.baryx_compound(c.parts())?;
-                            for (&sid, (part_tf, _)) in col.shapes.iter().zip(&bx.parts) {
-                                world
-                                    .set_shape_local_transform(
-                                        sid,
-                                        compose_tf3(new_local, *part_tf),
-                                    )
-                                    .map_err(|_| PhysicsError3d::InvalidCollider)?;
-                            }
+                            .set_kinematic_target(body_id, pose_tf.p, pose_tf.q)
+                            .map_err(|_| PhysicsError3d::InvalidPose)?;
+                        entry.pending_kinematic_target = Some(from_bx_tf3(pose_tf));
+                    } else if motion == RigidBodyMode::Static {
+                        let current = world.body_transform(body_id);
+                        let target = BodyPose3d::new(pose_tf.p, pose_tf.q);
+                        if current != Some(target) {
+                            world
+                                .set_body_transform(body_id, pose_tf.p, pose_tf.q)
+                                .map_err(|_| PhysicsError3d::InvalidPose)?;
                         }
                     }
-                    col.offset = offset;
-                    mass_changed = true;
-                }
-                mass_changed |= col.mass != mass;
-            }
-
-            if mass_changed {
-                if body_type == BodyType::Dynamic {
-                    if let Some((m, com, inertia)) = precomputed_mass
-                        && let Some(col) = &mut entry.collider
-                    {
+                    if entry.ccd != ccd_enabled && body_type == BodyType::Dynamic {
                         world
-                            .set_body_mass_properties(body_id, m, to_bx_vec3(com), inertia)
-                            .map_err(|_| PhysicsError3d::InvalidMassProperties)?;
-                        entry.cached_mass = m;
-                        entry.cached_local_com = com;
-                        entry.cached_local_inertia = inertia;
-                        entry.mass_version = entry.mass_version.wrapping_add(1);
-                        col.mass = mass;
-                    } else {
+                            .set_body_bullet(body_id, ccd_enabled)
+                            .map_err(|_| PhysicsError3d::InvalidPose)?;
+                        entry.ccd = ccd_enabled;
+                    }
+                }
+
+                let mut mass_changed = created || type_changed || shape_changed;
+                let density_for_shape = match mass {
+                    Some(MassProperties3d {
+                        mass: ColliderMass3d::Density(d),
+                        ..
+                    }) => d,
+                    _ => 1.0,
+                };
+
+                if let Some((spec, parts, new_base_offset, mesh_residual, mesh_source)) =
+                    replacement
+                {
+                    if let Some(old) = entry.collider.take() {
+                        for sid in old.shapes {
+                            world
+                                .detach_shape(sid)
+                                .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                        }
+                    }
+                    // Stage all mounted ShapeIds locally and roll back on partial failure so zero
+                    // ShapeIds leak into `self.shape_entities`.
+                    let mut staged = Vec::with_capacity(parts.len());
+                    for (part_tf, sh) in parts {
+                        let mut desc = ShapeDesc3d::new(sh);
+                        desc.local_transform = compose_tf3(local_pose, part_tf);
+                        desc.density = density_for_shape;
+                        desc.friction = material.friction;
+                        desc.restitution = material.restitution;
+                        desc.filter = to_bx_filter(groups);
+                        desc.is_sensor = input.sensor;
+                        desc.enable_hit_events = true;
+                        desc.user_data = user_data;
+                        #[cfg(test)]
+                        if self.fail_attach_at == Some(staged.len() + 1) {
+                            return Err(PhysicsError3d::InvalidCollider);
+                        }
+                        let id = world
+                            .attach_shape(body_id, desc)
+                            .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                        staged.push(id);
+                    }
+                    entry.collider = Some(BaryxBodyCollider {
+                        spec,
+                        shapes: staged,
+                        sensor: input.sensor,
+                        groups,
+                        material,
+                        mesh_residual,
+                        mesh_source,
+                        base_offset: new_base_offset,
+                        offset,
+                        mass: None,
+                    });
+                } else if !has_collider {
+                    if let Some(old) = entry.collider.take() {
+                        for sid in old.shapes {
+                            world
+                                .detach_shape(sid)
+                                .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                        }
                         entry.cached_mass = 0.0;
                         entry.cached_local_com = Vec3::ZERO;
                         entry.cached_local_inertia = SymMat3::default();
                         entry.mass_version = entry.mass_version.wrapping_add(1);
+                        mass_changed = true;
                     }
-                } else {
-                    let local_com = precomputed_mass.map_or(Vec3::ZERO, |(_, com, _)| com);
-                    entry.cached_mass = 0.0;
-                    entry.cached_local_com = local_com;
-                    entry.cached_local_inertia = SymMat3::default();
-                    if type_changed {
-                        entry.mass_version = entry.mass_version.wrapping_add(1);
+                } else if let Some(col) = &mut entry.collider {
+                    if col.sensor != input.sensor {
+                        for &sid in &col.shapes {
+                            world
+                                .set_shape_sensor(sid, input.sensor)
+                                .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                        }
+                        col.sensor = input.sensor;
+                        mass_changed = true;
                     }
-                    if let Some(col) = &mut entry.collider {
-                        col.mass = mass;
+                    if col.groups != groups {
+                        let f = to_bx_filter(groups);
+                        for &sid in &col.shapes {
+                            world
+                                .set_shape_filter(sid, f)
+                                .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                        }
+                        col.groups = groups;
+                        // `set_shape_filter` calls `clear_mass_override` in baryx-3d, so re-apply
+                        // custom mass/COM/inertia overrides below.
+                        mass_changed = true;
+                    }
+                    if col.material != material {
+                        for &sid in &col.shapes {
+                            world
+                                .set_shape_material(
+                                    sid,
+                                    material.friction,
+                                    material.restitution,
+                                    0.0,
+                                    0.0,
+                                )
+                                .map_err(|_| PhysicsError3d::InvalidMaterial)?;
+                        }
+                        col.material = material;
+                    }
+                    if col.offset != offset {
+                        let new_local = compose_tf3(offset, col.base_offset);
+                        match &col.spec {
+                            ColliderSpec::Primitive(p) => {
+                                let extra = if body_type == BodyType::Dynamic {
+                                    BaryxShape3d::from_collider(p)
+                                } else {
+                                    BaryxShape3d::from_collider_for_static(p)
+                                }
+                                .map(|b| b.local_offset)
+                                .unwrap_or(Transform3::IDENTITY);
+                                let combined = compose_tf3(new_local, extra);
+                                for &sid in &col.shapes {
+                                    world
+                                        .set_shape_local_transform(sid, combined)
+                                        .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                                }
+                            }
+                            ColliderSpec::Compound(c) => {
+                                let bx = c.inner.baryx_compound(c.parts())?;
+                                for (&sid, (part_tf, _)) in col.shapes.iter().zip(&bx.parts) {
+                                    world
+                                        .set_shape_local_transform(
+                                            sid,
+                                            compose_tf3(new_local, *part_tf),
+                                        )
+                                        .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                                }
+                            }
+                        }
+                        col.offset = offset;
+                        mass_changed = true;
+                    }
+                    mass_changed |= col.mass != mass;
+                }
+
+                if mass_changed {
+                    if body_type == BodyType::Dynamic {
+                        if let Some((m, com, inertia)) = precomputed_mass
+                            && let Some(col) = &mut entry.collider
+                        {
+                            world
+                                .set_body_mass_properties(body_id, m, to_bx_vec3(com), inertia)
+                                .map_err(|_| PhysicsError3d::InvalidMassProperties)?;
+                            entry.cached_mass = m;
+                            entry.cached_local_com = com;
+                            entry.cached_local_inertia = inertia;
+                            entry.mass_version = entry.mass_version.wrapping_add(1);
+                            col.mass = mass;
+                        } else {
+                            entry.cached_mass = 0.0;
+                            entry.cached_local_com = Vec3::ZERO;
+                            entry.cached_local_inertia = SymMat3::default();
+                            entry.mass_version = entry.mass_version.wrapping_add(1);
+                        }
+                    } else {
+                        let local_com = precomputed_mass.map_or(Vec3::ZERO, |(_, com, _)| com);
+                        entry.cached_mass = 0.0;
+                        entry.cached_local_com = local_com;
+                        entry.cached_local_inertia = SymMat3::default();
+                        if type_changed {
+                            entry.mass_version = entry.mass_version.wrapping_add(1);
+                        }
+                        if let Some(col) = &mut entry.collider {
+                            col.mass = mass;
+                        }
                     }
                 }
-            }
 
-            Ok(staged)
-        })?;
+                Ok(staged)
+            },
+        )?;
+        #[cfg(feature = "reelback")]
+        if networked && created {
+            let id = staged
+                .as_ref()
+                .ok_or(PhysicsError3d::NetworkIdentity)?
+                .body_id;
+            let key = self.network.keys[&entity];
+            self.storage
+                .host_mut()?
+                .bind_existing_body(key, id)
+                .map_err(|_| BodySyncError::RolledBack(PhysicsError3d::NetworkIdentity))?;
+        }
         // Publish contact transitions and handle changes only after the native commit.
         if !created && remount {
             self.close_entity_contacts(entity, None);
@@ -3799,16 +3990,27 @@ impl BaryxWorld3d {
             let desired = sleeping.unwrap_or_default();
             let prev_can_sleep = entry.sleeping.is_none_or(|s| s.can_sleep);
             if created || type_changed || prev_can_sleep != desired.can_sleep {
-                let _ = self.world.set_body_can_sleep(body_id, desired.can_sleep);
+                checked_native!(
+                    self,
+                    self.storage
+                        .world_mut()
+                        .set_body_can_sleep(body_id, desired.can_sleep)
+                );
             }
             let request = sleeping
                 .filter(|_| type_changed || sleeping != entry.sleeping)
                 .map(|s| s.sleeping);
             if !desired.can_sleep || request == Some(false) {
-                let _ = self.world.set_body_sleeping(body_id, false);
+                checked_native!(
+                    self,
+                    self.storage.world_mut().set_body_sleeping(body_id, false)
+                );
                 entry.vehicle_quiet_time = 0.0;
             } else if request == Some(true) {
-                let _ = self.world.set_body_sleeping(body_id, true);
+                checked_native!(
+                    self,
+                    self.storage.world_mut().set_body_sleeping(body_id, true)
+                );
                 entry.vehicle_quiet_time = 0.0;
             }
         }
@@ -3818,7 +4020,8 @@ impl BaryxWorld3d {
         if velocity_driven {
             let velocity = input.dynamics.velocity_or_default();
             let current = self
-                .world
+                .storage
+                .world()
                 .body_velocity(body_id)
                 .map(|(l, a)| Velocity3d {
                     linear: from_bx_vec3(l),
@@ -3826,10 +4029,13 @@ impl BaryxWorld3d {
                 })
                 .unwrap_or_default();
             if velocity != current {
-                let _ = self.world.set_body_velocity(
-                    body_id,
-                    to_bx_vec3(velocity.linear),
-                    to_bx_vec3(velocity.angular),
+                checked_native!(
+                    self,
+                    self.storage.world_mut().set_body_velocity(
+                        body_id,
+                        to_bx_vec3(velocity.linear),
+                        to_bx_vec3(velocity.angular),
+                    )
                 );
             }
             return Ok(ConsumedImpulses::default());
@@ -3839,9 +4045,12 @@ impl BaryxWorld3d {
         }
 
         if entry.locked_axes != locks {
-            let _ = self
-                .world
-                .set_body_locked_axes(body_id, to_bx_locked_axes(locks));
+            checked_native!(
+                self,
+                self.storage
+                    .world_mut()
+                    .set_body_locked_axes(body_id, to_bx_locked_axes(locks))
+            );
             entry.locked_axes = locks;
         }
         let last_vel = if type_changed {
@@ -3854,7 +4063,8 @@ impl BaryxWorld3d {
             .velocity_opt()
             .filter(|v| Some(*v) != last_vel);
         let current_vel = self
-            .world
+            .storage
+            .world()
             .body_velocity(body_id)
             .map(|(l, a)| Velocity3d {
                 linear: from_bx_vec3(l),
@@ -3864,23 +4074,34 @@ impl BaryxWorld3d {
         let mut desired_vel = authored_vel.unwrap_or(current_vel);
         locks.constrain_velocity(&mut desired_vel);
         if desired_vel != current_vel {
-            let _ = self.world.set_body_velocity(
-                body_id,
-                to_bx_vec3(desired_vel.linear),
-                to_bx_vec3(desired_vel.angular),
+            checked_native!(
+                self,
+                self.storage.world_mut().set_body_velocity(
+                    body_id,
+                    to_bx_vec3(desired_vel.linear),
+                    to_bx_vec3(desired_vel.angular),
+                )
             );
             entry.vehicle_quiet_time = 0.0;
         }
         if entry.damping != (damping.linear, damping.angular) {
             entry.damping = (damping.linear, damping.angular);
-            let _ = self
-                .world
-                .set_body_damping(body_id, init_damping.0, init_damping.1);
+            checked_native!(
+                self,
+                self.storage
+                    .world_mut()
+                    .set_body_damping(body_id, init_damping.0, init_damping.1)
+            );
             entry.applied_damping = init_damping;
             entry.vehicle_quiet_time = 0.0;
         }
         if entry.gravity_scale != gravity_scale {
-            let _ = self.world.set_body_gravity_scale(body_id, gravity_scale);
+            checked_native!(
+                self,
+                self.storage
+                    .world_mut()
+                    .set_body_gravity_scale(body_id, gravity_scale)
+            );
             entry.gravity_scale = gravity_scale;
             entry.applied_gravity_scale = gravity_scale;
             entry.vehicle_quiet_time = 0.0;
@@ -3890,7 +4111,8 @@ impl BaryxWorld3d {
         let step_force = input.dynamics.step_force_or_default();
         let force_at_point = input.dynamics.force_at_point_or_default();
         let body_pose = self
-            .world
+            .storage
+            .world()
             .body_transform(body_id)
             .unwrap_or(BodyPose3d::new(pose_tf.p, pose_tf.q));
         let world_com =
@@ -3926,21 +4148,32 @@ impl BaryxWorld3d {
             if !lever.cross(imp.impulse).is_finite() {
                 return Err(BodySyncError::Invalid(PhysicsError3d::InvalidImpulse));
             }
-            let _ = self.world.apply_impulse_at_point(
-                body_id,
-                to_bx_vec3(imp.impulse),
-                to_bx_vec3(imp.point),
+            checked_native!(
+                self,
+                self.storage.world_mut().apply_impulse_at_point(
+                    body_id,
+                    to_bx_vec3(imp.impulse),
+                    to_bx_vec3(imp.point),
+                )
             );
             entry.vehicle_quiet_time = 0.0;
         }
         if let Some(imp) = impulse {
             if imp.impulse != Vec3::ZERO {
-                let _ = self.world.apply_impulse(body_id, to_bx_vec3(imp.impulse));
+                checked_native!(
+                    self,
+                    self.storage
+                        .world_mut()
+                        .apply_impulse(body_id, to_bx_vec3(imp.impulse))
+                );
             }
             if imp.torque_impulse != Vec3::ZERO {
-                let _ = self
-                    .world
-                    .apply_angular_impulse(body_id, to_bx_vec3(imp.torque_impulse));
+                checked_native!(
+                    self,
+                    self.storage
+                        .world_mut()
+                        .apply_angular_impulse(body_id, to_bx_vec3(imp.torque_impulse))
+                );
             }
             entry.vehicle_quiet_time = 0.0;
         }
@@ -3983,19 +4216,23 @@ impl BaryxWorld3d {
         m: JointMotor3d,
     ) -> JointDrive3d {
         let pa_tf = self
-            .world
+            .storage
+            .world()
             .body_transform(body_a)
             .unwrap_or(BodyPose3d::new(BxVec3::ZERO, BxQuat::IDENTITY));
         let pb_tf = self
-            .world
+            .storage
+            .world()
             .body_transform(body_b)
             .unwrap_or(BodyPose3d::new(BxVec3::ZERO, BxQuat::IDENTITY));
         let (lin_a, ang_a) = self
-            .world
+            .storage
+            .world()
             .body_velocity(body_a)
             .unwrap_or((BxVec3::ZERO, BxVec3::ZERO));
         let (lin_b, ang_b) = self
-            .world
+            .storage
+            .world()
             .body_velocity(body_b)
             .unwrap_or((BxVec3::ZERO, BxVec3::ZERO));
         let qa = from_bx_quat(pa_tf.q) * from_bx_quat(rot_a);
@@ -4083,7 +4320,7 @@ impl BaryxWorld3d {
         to_remove.sort_unstable_by_key(|owner| registration_order(self.joints[owner].order));
         for owner in to_remove {
             if let Some(entry) = self.joints.remove(&owner) {
-                let _ = self.world.destroy_joint(entry.joint_id);
+                checked_native!(self, self.storage.world_mut().destroy_joint(entry.joint_id));
             }
         }
 
@@ -4091,12 +4328,28 @@ impl BaryxWorld3d {
             .iter()
             .map(|(owner, _, _, id)| (EntityOrderKey::new(owner, id), owner))
             .collect();
+        #[cfg(feature = "reelback")]
+        for (order, owner) in &mut ordered {
+            *order = self.network.order(*owner, *order);
+        }
         ordered.sort_unstable_by_key(|&(order, _)| registration_order(order));
 
         for (order, owner) in ordered {
             let Ok((_, &joint, motor, _)) = joints.get(owner) else {
                 continue;
             };
+            #[cfg(feature = "reelback")]
+            if self.storage.host().is_some() {
+                if self.network.parked.contains_key(&joint.first)
+                    || self.network.parked.contains_key(&joint.second)
+                {
+                    continue;
+                }
+                if !self.network.keys.contains_key(&owner) {
+                    self.failure = Some(PhysicsError3d::NetworkIdentity);
+                    return;
+                }
+            }
             let motor = motor.copied();
             let current_endpoints = self
                 .bodies
@@ -4125,7 +4378,7 @@ impl BaryxWorld3d {
                             joint.kind,
                             JointKind3d::Revolute { .. } | JointKind3d::Prismatic { .. }
                         )
-                        && let Some(desc) = self.world.joint_desc(entry.joint_id).copied()
+                        && let Some(desc) = self.storage.world().joint_desc(entry.joint_id).copied()
                     {
                         let drive = self.compute_axis_motor_drive(
                             joint,
@@ -4157,18 +4410,26 @@ impl BaryxWorld3d {
                     entry.order = order;
                 }
                 if let Some((jid, hertz, zeta, versions)) = update_spring {
-                    let _ = self.world.set_joint_softness(jid, hertz, zeta);
+                    checked_native!(
+                        self,
+                        self.storage
+                            .world_mut()
+                            .set_joint_softness(jid, hertz, zeta)
+                    );
                     if let Some(entry) = self.joints.get_mut(&owner) {
                         entry.endpoint_mass_versions = versions;
                     }
                 }
                 if let Some((jid, drive)) = update_drive {
-                    let _ = self.world.set_joint_drive(jid, Some(drive));
+                    checked_native!(
+                        self,
+                        self.storage.world_mut().set_joint_drive(jid, Some(drive))
+                    );
                 }
                 continue;
             }
             if let Some(old) = self.joints.remove(&owner) {
-                let _ = self.world.destroy_joint(old.joint_id);
+                checked_native!(self, self.storage.world_mut().destroy_joint(old.joint_id));
             }
             match self.insert_joint(joint, motor, order) {
                 Ok(entry) => {
@@ -4337,7 +4598,8 @@ impl BaryxWorld3d {
         desc.break_torque = None;
         desc.user_data = 0;
         let joint_id = self
-            .world
+            .storage
+            .world_mut()
             .create_joint(desc)
             .map_err(|_| PhysicsError3d::InvalidJoint)?;
         Ok(BaryxJointEntry {
@@ -4382,7 +4644,7 @@ impl BaryxWorld3d {
     fn entity_world_aabb(&self, entity: Entity) -> Option<Aabb3> {
         let entry = self.bodies.get(&entity)?;
         let col = entry.collider.as_ref()?;
-        let body_pose = self.world.body_transform(entry.body_id)?;
+        let body_pose = self.storage.world().body_transform(entry.body_id)?;
         let body_tf = Transform3 {
             p: body_pose.p,
             q: body_pose.q,
@@ -4411,8 +4673,8 @@ impl BaryxWorld3d {
         let entry_b = self.bodies.get(&b)?;
         let col_a = entry_a.collider.as_ref()?;
         let col_b = entry_b.collider.as_ref()?;
-        let pose_a = self.world.body_transform(entry_a.body_id)?;
-        let pose_b = self.world.body_transform(entry_b.body_id)?;
+        let pose_a = self.storage.world().body_transform(entry_a.body_id)?;
+        let pose_b = self.storage.world().body_transform(entry_b.body_id)?;
         let tf_body_a = Transform3 {
             p: pose_a.p,
             q: pose_a.q,
@@ -4424,12 +4686,12 @@ impl BaryxWorld3d {
         let mut best: Option<(Vec3, Vec3, f32)> = None;
         let mut overlapping_shapes = Vec::new();
         for &sa in &col_a.shapes {
-            let Some(desc_a) = self.world.shape(sa) else {
+            let Some(desc_a) = self.storage.world().shape(sa) else {
                 continue;
             };
             let tf_a = compose_tf3(tf_body_a, desc_a.local_transform);
             for &sb in &col_b.shapes {
-                let Some(desc_b) = self.world.shape(sb) else {
+                let Some(desc_b) = self.storage.world().shape(sb) else {
                     continue;
                 };
                 let tf_b = compose_tf3(tf_body_b, desc_b.local_transform);
@@ -4482,7 +4744,7 @@ impl BaryxWorld3d {
 
     #[allow(clippy::type_complexity)]
     fn collect_kinematic_solid_contacts(
-        &self,
+        &mut self,
     ) -> HashMap<(Entity, Entity), (ContactPair<Vec3>, Vec<(ShapeId, ShapeId)>)> {
         let mut pairs = HashMap::new();
         let non_dynamic_mask =
@@ -4511,7 +4773,10 @@ impl BaryxWorld3d {
                 ..QueryFilter3d::ALL
             };
             let mut candidates = Vec::new();
-            let _ = self.world.query_aabb(bounds, qf, &mut candidates);
+            checked_native!(
+                self,
+                self.storage.world().query_aabb(bounds, qf, &mut candidates)
+            );
             let mut visited = EntityHashSet::default();
             for sid in candidates {
                 let Some(&other) = self.shape_entities.get(&sid) else {
@@ -4559,7 +4824,7 @@ impl BaryxWorld3d {
 
     #[allow(clippy::type_complexity)]
     fn collect_sensor_overlaps(
-        &self,
+        &mut self,
     ) -> HashMap<(Entity, Entity), (ContactPair<Vec3>, Vec<(ShapeId, ShapeId)>)> {
         let mut pairs = HashMap::new();
         for (&entity, entry) in &self.bodies {
@@ -4579,7 +4844,10 @@ impl BaryxWorld3d {
                 ..QueryFilter3d::ALL
             };
             let mut candidates = Vec::new();
-            let _ = self.world.query_aabb(bounds, qf, &mut candidates);
+            checked_native!(
+                self,
+                self.storage.world().query_aabb(bounds, qf, &mut candidates)
+            );
             let mut visited = EntityHashSet::default();
             for sid in candidates {
                 let Some(&other) = self.shape_entities.get(&sid) else {
@@ -4718,7 +4986,7 @@ impl BaryxWorld3d {
             let Some(area_col) = area_entry.collider.as_ref() else {
                 continue;
             };
-            let Some(area_pose) = self.world.body_transform(area_entry.body_id) else {
+            let Some(area_pose) = self.storage.world().body_transform(area_entry.body_id) else {
                 continue;
             };
             let area_body_tf = Transform3 {
@@ -4733,7 +5001,7 @@ impl BaryxWorld3d {
             let mut candidates = Vec::new();
             let mut needs_exact_check = false;
             for &sid in &area_col.shapes {
-                let Some(desc) = self.world.shape(sid) else {
+                let Some(desc) = self.storage.world().shape(sid) else {
                     continue;
                 };
                 let world_tf = compose_tf3(area_body_tf, desc.local_transform);
@@ -4741,15 +5009,21 @@ impl BaryxWorld3d {
                     needs_exact_check = true;
                     let bounds = desc.shape.world_aabb(world_tf);
                     let mut part_hits = Vec::new();
-                    let _ = self.world.query_aabb(bounds, qf, &mut part_hits);
+                    checked_native!(
+                        self,
+                        self.storage.world().query_aabb(bounds, qf, &mut part_hits)
+                    );
                     candidates.extend(part_hits);
                 } else {
                     let mut part_hits = Vec::new();
-                    let _ = self.world.overlap_shape(
-                        &desc.shape,
-                        BodyPose3d::new(world_tf.p, world_tf.q),
-                        qf,
-                        &mut part_hits,
+                    checked_native!(
+                        self,
+                        self.storage.world().overlap_shape(
+                            &desc.shape,
+                            BodyPose3d::new(world_tf.p, world_tf.q),
+                            qf,
+                            &mut part_hits,
+                        )
                     );
                     candidates.extend(part_hits);
                 }
@@ -4827,7 +5101,8 @@ impl BaryxWorld3d {
             let orig_grav = entry.gravity_scale;
             let (orig_lin, orig_ang) = entry.damping;
             let body_pose = self
-                .world
+                .storage
+                .world()
                 .body_transform(body_id)
                 .unwrap_or(BodyPose3d::new(BxVec3::ZERO, BxQuat::IDENTITY));
             let world_com =
@@ -4851,7 +5126,7 @@ impl BaryxWorld3d {
                         let area_pose = self
                             .bodies
                             .get(&area_entity)
-                            .and_then(|e| self.world.body_transform(e.body_id))
+                            .and_then(|e| self.storage.world().body_transform(e.body_id))
                             .unwrap_or(BodyPose3d::new(BxVec3::ZERO, BxQuat::IDENTITY));
                         let radial_center = from_bx_vec3(area_pose.p).as_dvec3()
                             + from_bx_quat(area_pose.q).as_dquat() * pg.center_offset.as_dvec3();
@@ -4914,8 +5189,16 @@ impl BaryxWorld3d {
                 continue;
             }
             if force_vec != Vec3::ZERO {
-                let _ = self.world.apply_force(body_id, to_bx_vec3(force_vec));
-                let _ = self.world.set_body_sleeping(body_id, false);
+                checked_native!(
+                    self,
+                    self.storage
+                        .world_mut()
+                        .apply_force(body_id, to_bx_vec3(force_vec))
+                );
+                checked_native!(
+                    self,
+                    self.storage.world_mut().set_body_sleeping(body_id, false)
+                );
                 area_forces.insert(entity, force_vec);
             }
             if new_grav != orig_grav || new_lin != orig_lin || new_ang != orig_ang {
@@ -4937,7 +5220,7 @@ impl BaryxWorld3d {
         messages: &mut PhysicsMessages3d<'_>,
     ) {
         let mut transitions = std::mem::take(&mut self.pending_rebase_contacts);
-        let substeps = self.world.config().substeps.max(1) as f32;
+        let substeps = self.storage.world().config().substeps.max(1) as f32;
 
         #[derive(Clone, Copy)]
         struct PairTelemetry3d {
@@ -4959,7 +5242,7 @@ impl BaryxWorld3d {
         }
 
         let mut pair_telemetry: HashMap<(Entity, Entity), PairTelemetry3d> = HashMap::new();
-        self.world.visit_contact_manifolds(|sa, sb, m| {
+        self.storage.world().visit_contact_manifolds(|sa, sb, m| {
             let (Some(&ea), Some(&eb)) =
                 (self.shape_entities.get(&sa), self.shape_entities.get(&sb))
             else {
@@ -4975,10 +5258,18 @@ impl BaryxWorld3d {
             // Exclude cached manifolds belonging to sleeping/non-participating islands.
             let a_active = entry_a.motion == RigidBodyMode::Dynamic
                 && (pre_step_awake.contains(&entry_a.body_id)
-                    || self.world.is_body_awake(entry_a.body_id).unwrap_or(false));
+                    || self
+                        .storage
+                        .world()
+                        .is_body_awake(entry_a.body_id)
+                        .unwrap_or(false));
             let b_active = entry_b.motion == RigidBodyMode::Dynamic
                 && (pre_step_awake.contains(&entry_b.body_id)
-                    || self.world.is_body_awake(entry_b.body_id).unwrap_or(false));
+                    || self
+                        .storage
+                        .world()
+                        .is_body_awake(entry_b.body_id)
+                        .unwrap_or(false));
             let (a, b, sign) = if self.entity_order(ea) <= self.entity_order(eb) {
                 (ea, eb, 1.0)
             } else {
@@ -5034,7 +5325,7 @@ impl BaryxWorld3d {
             entry.substep_total_t += m_total_t;
         });
 
-        let events = self.world.events();
+        let events = self.storage.world().events();
         let contacts = events.contacts.clone();
         let sensors = events.sensors.clone();
 
@@ -5064,11 +5355,13 @@ impl BaryxWorld3d {
                 })
                 .unwrap_or_else(|| {
                     let pa = self
-                        .world
+                        .storage
+                        .world()
                         .body_transform(ev.body_a)
                         .map_or(Vec3::ZERO, |t| from_bx_vec3(t.p));
                     let pb = self
-                        .world
+                        .storage
+                        .world()
                         .body_transform(ev.body_b)
                         .map_or(Vec3::ZERO, |t| from_bx_vec3(t.p));
                     ((pa + pb) * 0.5, Vec3::ZERO, 0.0)
@@ -5201,11 +5494,13 @@ impl BaryxWorld3d {
                         .map(|(p, n, pen, _)| (p, n, pen))
                         .unwrap_or_else(|| {
                             let pa = self
-                                .world
+                                .storage
+                                .world()
                                 .body_transform(ev.sensor_body)
                                 .map_or(Vec3::ZERO, |t| from_bx_vec3(t.p));
                             let pb = self
-                                .world
+                                .storage
+                                .world()
                                 .body_transform(ev.visitor_body)
                                 .map_or(Vec3::ZERO, |t| from_bx_vec3(t.p));
                             ((pa + pb) * 0.5, Vec3::ZERO, 0.0)
@@ -5234,11 +5529,13 @@ impl BaryxWorld3d {
                 };
                 if should_end {
                     let pa = self
-                        .world
+                        .storage
+                        .world()
                         .body_transform(ev.sensor_body)
                         .map_or(Vec3::ZERO, |t| from_bx_vec3(t.p));
                     let pb = self
-                        .world
+                        .storage
+                        .world()
                         .body_transform(ev.visitor_body)
                         .map_or(Vec3::ZERO, |t| from_bx_vec3(t.p));
                     let pair = ContactPair {
@@ -5402,299 +5699,409 @@ impl BaryxWorld3d {
         visited: &mut EntityHashSet,
         vehicles: &mut VehicleStep,
     ) {
-        for entity in self.written.drain(..) {
-            if let Some(entry) = self.bodies.get_mut(&entity) {
-                entry.transform_written = None;
-                entry.velocity_written = None;
-                entry.sleeping_written = None;
+        #[cfg(feature = "reelback")]
+        let backup = match self.begin_step(time.tick(), time.delta().as_secs_f32()) {
+            Ok(b) => b,
+            Err(e) => {
+                self.failure = Some(e);
+                return;
             }
-        }
-        self.initialized = true;
-        #[cfg(test)]
-        {
-            self.bodies_synced_last_tick = 0;
-            self.body_rows_scanned_last_tick = dirty.scanned_rows;
-        }
-        for &entity in &dirty.ordered {
-            if !bodies.contains(entity) {
-                self.retire_body(entity);
+        };
+        let mut consumed_inputs = Vec::new();
+        let mut advance = || {
+            for entity in self.written.drain(..) {
+                if let Some(entry) = self.bodies.get_mut(&entity) {
+                    entry.transform_written = None;
+                    entry.velocity_written = None;
+                    entry.sleeping_written = None;
+                }
             }
-        }
-        for &entity in &dirty.ordered {
-            let Ok(input) = bodies.get(entity) else {
-                continue;
-            };
-            let teleport = input.teleport;
+            self.initialized = true;
             #[cfg(test)]
             {
-                self.bodies_synced_last_tick += 1;
+                self.bodies_synced_last_tick = 0;
+                self.body_rows_scanned_last_tick = dirty.scanned_rows;
             }
-            match self.synchronize_body(input, ancestors, visited, settings.default_mode) {
-                Ok(consumed) => {
-                    self.errors.remove(&entity);
-                    if self
-                        .bodies
-                        .get(&entity)
-                        .is_some_and(|e| e.motion != RigidBodyMode::Static)
-                    {
-                        self.writeback.push(entity);
-                    }
-                    if teleport {
-                        commands.entity(entity).queue_handled(
-                            |mut body: EntityWorldMut| {
-                                body.entry::<SpatialDiscontinuity>()
-                                    .and_modify(|mut discontinuity| discontinuity.bump())
-                                    .or_insert_with(|| {
-                                        let mut discontinuity = SpatialDiscontinuity::default();
-                                        discontinuity.bump();
-                                        discontinuity
-                                    });
-                                body.remove::<Teleport3d>();
-                            },
-                            warn,
-                        );
-                    }
-                    if consumed.center {
-                        commands.entity(entity).insert(ExternalImpulse3d::default());
-                    }
-                    if consumed.at_point {
-                        commands
-                            .entity(entity)
-                            .insert(ExternalImpulseAtPoint3d::default());
-                    }
-                    if consumed.step_force {
-                        commands.entity(entity).insert(StepForce3d::default());
-                    }
-                }
-                Err(BodySyncError::Invalid(error)) => {
-                    self.retire_body(entity);
-                    self.errors.insert(entity, error);
-                }
-                Err(BodySyncError::RolledBack(error)) => {
-                    self.errors.insert(entity, error);
-                }
-            }
-        }
-        self.apply_character_pushes();
-        self.reconcile_ecs = false;
-        self.synchronize_joints(joints);
-
-        // Apply persistent user forces/torques before stepping (Baryx clears them per step).
-        for entry in self.bodies.values() {
-            if entry.motion == RigidBodyMode::Dynamic {
-                if entry.user_force + entry.step_force.force != Vec3::ZERO {
-                    let _ = self.world.apply_force(
-                        entry.body_id,
-                        to_bx_vec3(entry.user_force + entry.step_force.force),
-                    );
-                }
-                if entry.user_torque + entry.step_force.torque != Vec3::ZERO {
-                    let _ = self.world.apply_torque(
-                        entry.body_id,
-                        to_bx_vec3(entry.user_torque + entry.step_force.torque),
-                    );
-                }
-            }
-        }
-
-        let _ = self.world.sync_queries();
-        let pre_step_kinematic_contacts = self.collect_kinematic_solid_contacts();
-        let pre_kinematic_poses: Vec<(Entity, PhysicsPose3d, Vec3)> = self
-            .bodies
-            .iter()
-            .filter_map(|(&entity, entry)| {
-                (entry.motion == RigidBodyMode::KinematicPosition)
-                    .then(|| self.world.body_transform(entry.body_id).map(from_bx_pose3))
-                    .flatten()
-                    .map(|pose| (entity, pose, entry.cached_local_com))
-            })
-            .collect();
-
-        let dt = time.delta().as_secs_f32();
-        let active_areas = self.collect_active_areas(area_inputs);
-        let (area_overrides, area_forces) =
-            self.apply_areas(&active_areas, area_inputs.origin_y(), &mut messages.areas);
-
-        // Reconcile cached effective damping and gravity scale ONLY when authored values,
-        // area overrides, or step size actually differ, so natural sleep timers are never
-        // reset and parked sleeping bodies stay asleep.
-        let substeps = self.world.config().substeps.max(1);
-        if dt > 0.0 && dt.is_finite() {
-            let dt_changed = self.last_step_dt != dt;
-            self.last_step_dt = dt;
-            for (&entity, entry) in &mut self.bodies {
-                if entry.motion != RigidBodyMode::Dynamic {
+            for &entity in &dirty.ordered {
+                #[cfg(feature = "reelback")]
+                if self.network.parked.contains_key(&entity) {
                     continue;
                 }
-                let in_area = area_overrides.contains_key(&entity);
-                let (desired_grav, desired_lin, desired_ang) = area_overrides
-                    .get(&entity)
-                    .copied()
-                    .unwrap_or((entry.gravity_scale, entry.damping.0, entry.damping.1));
-                let eff_lin = baryx_equivalent_damping(desired_lin, dt, substeps);
-                let eff_ang = baryx_equivalent_damping(desired_ang, dt, substeps);
-                let awake = self.world.is_body_awake(entry.body_id).unwrap_or(false);
-                if entry.applied_gravity_scale != desired_grav {
-                    let _ = self
-                        .world
-                        .set_body_gravity_scale(entry.body_id, desired_grav);
-                    entry.applied_gravity_scale = desired_grav;
-                    entry.vehicle_quiet_time = 0.0;
+                if !bodies.contains(entity) {
+                    self.retire_body(entity);
                 }
-                if (entry.applied_damping.0 != eff_lin || entry.applied_damping.1 != eff_ang)
-                    && (in_area || awake || !dt_changed)
+            }
+            for &entity in &dirty.ordered {
+                #[cfg(feature = "reelback")]
+                if self.network.parked.contains_key(&entity) {
+                    continue;
+                }
+                let Ok(input) = bodies.get(entity) else {
+                    continue;
+                };
+                let teleport = input.teleport;
+                #[cfg(test)]
                 {
-                    let _ = self.world.set_body_damping(entry.body_id, eff_lin, eff_ang);
-                    entry.applied_damping = (eff_lin, eff_ang);
-                    if in_area {
-                        entry.vehicle_quiet_time = 0.0;
+                    self.bodies_synced_last_tick += 1;
+                }
+                match self.synchronize_body(input, ancestors, visited, settings.default_mode) {
+                    Ok(consumed) => {
+                        self.errors.remove(&entity);
+                        if self
+                            .bodies
+                            .get(&entity)
+                            .is_some_and(|e| e.motion != RigidBodyMode::Static)
+                        {
+                            self.writeback.push(entity);
+                        }
+                        consumed_inputs.push((entity, teleport, consumed));
+                    }
+                    Err(BodySyncError::Invalid(error)) => {
+                        #[cfg(feature = "reelback")]
+                        if self.storage.host().is_some() {
+                            self.failure = Some(error);
+                            return;
+                        }
+                        self.retire_body(entity);
+                        self.errors.insert(entity, error);
+                    }
+                    Err(BodySyncError::RolledBack(error)) => {
+                        #[cfg(feature = "reelback")]
+                        if self.storage.host().is_some() {
+                            self.failure = Some(error);
+                            return;
+                        }
+                        self.errors.insert(entity, error);
                     }
                 }
             }
-        }
-
-        self.step_area_forces = area_forces;
-        self.vehicle_wrenched_this_step.clear();
-        self.vehicle_woken_this_step.clear();
-        if dt > 0.0 && dt.is_finite() && vehicles.collect(self, vehicle_inputs) {
-            vehicles.apply(self, vehicle_inputs, dt);
-        }
-
-        let pre_step_awake: HashSet<BodyId> = self
-            .bodies
-            .values()
-            .filter_map(|entry| {
-                (entry.motion == RigidBodyMode::Dynamic
-                    && self.world.is_body_awake(entry.body_id).unwrap_or(false))
-                .then_some(entry.body_id)
-            })
-            .collect();
-
-        if dt > 0.0 && dt.is_finite() {
-            let _ = self.world.step(dt);
-        }
-        for entry in self.bodies.values_mut() {
-            entry.step_force = StepForce3d::default();
-        }
-        vehicles.restore(self);
-
-        // `apply_force` in baryx-3d resets `sim.sleep = 0` each tick, so track parked vehicle
-        // quiet time here and ONLY sleep when EVERY member of the connected dynamic island is
-        // quiet, sleepable, force-free, and un-woken (never freeze a coupled moving body!).
-        if dt > 0.0 && dt.is_finite() && !self.vehicle_wrenched_this_step.is_empty() {
-            let mut contact_adj: EntityHashMap<Vec<Entity>> = EntityHashMap::default();
-            self.world.visit_contact_manifolds(|sa, sb, _| {
-                let (Some(&ea), Some(&eb)) =
-                    (self.shape_entities.get(&sa), self.shape_entities.get(&sb))
-                else {
-                    return;
-                };
-                if ea == eb || self.is_sensor_entity(ea) || self.is_sensor_entity(eb) {
+            self.apply_character_pushes();
+            self.reconcile_ecs = false;
+            self.synchronize_joints(joints);
+            #[cfg(feature = "reelback")]
+            if self.storage.host().is_some() {
+                if let Some(&e) = self.joint_errors.values().next() {
+                    self.failure = Some(e);
+                }
+                if self.failure.is_some() {
                     return;
                 }
-                if self
-                    .bodies
-                    .get(&ea)
-                    .is_some_and(|e| e.motion == RigidBodyMode::Dynamic)
-                    && self
-                        .bodies
-                        .get(&eb)
-                        .is_some_and(|e| e.motion == RigidBodyMode::Dynamic)
-                {
-                    contact_adj.entry(ea).or_default().push(eb);
-                    contact_adj.entry(eb).or_default().push(ea);
+            }
+
+            // Apply persistent user forces/torques before stepping (Baryx clears them per step).
+            for entry in self.bodies.values() {
+                if entry.motion == RigidBodyMode::Dynamic {
+                    if entry.user_force + entry.step_force.force != Vec3::ZERO {
+                        checked_native!(
+                            self,
+                            self.storage.world_mut().apply_force(
+                                entry.body_id,
+                                to_bx_vec3(entry.user_force + entry.step_force.force),
+                            )
+                        );
+                    }
+                    if entry.user_torque + entry.step_force.torque != Vec3::ZERO {
+                        checked_native!(
+                            self,
+                            self.storage.world_mut().apply_torque(
+                                entry.body_id,
+                                to_bx_vec3(entry.user_torque + entry.step_force.torque),
+                            )
+                        );
+                    }
                 }
-            });
-            let mut wrenched: Vec<Entity> = self.vehicle_wrenched_this_step.drain().collect();
-            wrenched.sort_unstable_by_key(|&e| self.entity_order(e));
-            for entity in wrenched {
-                let island = self.connected_dynamic_island(entity, &contact_adj);
-                let island_ready = !island.is_empty()
-                    && island.iter().all(|&member| {
-                        if self.vehicle_woken_this_step.contains(&member)
-                            || self
-                                .step_area_forces
-                                .get(&member)
-                                .is_some_and(|f| *f != Vec3::ZERO)
-                        {
-                            return false;
+            }
+
+            checked_native!(self, self.storage.world_mut().sync_queries());
+            let pre_step_kinematic_contacts = self.collect_kinematic_solid_contacts();
+            let pre_kinematic_poses: Vec<(Entity, PhysicsPose3d, Vec3)> = self
+                .bodies
+                .iter()
+                .filter_map(|(&entity, entry)| {
+                    (entry.motion == RigidBodyMode::KinematicPosition)
+                        .then(|| {
+                            self.storage
+                                .world()
+                                .body_transform(entry.body_id)
+                                .map(from_bx_pose3)
+                        })
+                        .flatten()
+                        .map(|pose| (entity, pose, entry.cached_local_com))
+                })
+                .collect();
+
+            let dt = time.delta().as_secs_f32();
+            let active_areas = self.collect_active_areas(area_inputs);
+            let (area_overrides, area_forces) =
+                self.apply_areas(&active_areas, area_inputs.origin_y(), &mut messages.areas);
+
+            // Reconcile cached effective damping and gravity scale ONLY when authored values,
+            // area overrides, or step size actually differ, so natural sleep timers are never
+            // reset and parked sleeping bodies stay asleep.
+            let substeps = self.storage.world().config().substeps.max(1);
+            if dt > 0.0 && dt.is_finite() {
+                let dt_changed = self.last_step_dt != dt;
+                self.last_step_dt = dt;
+                for (&entity, entry) in &mut self.bodies {
+                    if entry.motion != RigidBodyMode::Dynamic {
+                        continue;
+                    }
+                    let in_area = area_overrides.contains_key(&entity);
+                    let (desired_grav, desired_lin, desired_ang) = area_overrides
+                        .get(&entity)
+                        .copied()
+                        .unwrap_or((entry.gravity_scale, entry.damping.0, entry.damping.1));
+                    let eff_lin = baryx_equivalent_damping(desired_lin, dt, substeps);
+                    let eff_ang = baryx_equivalent_damping(desired_ang, dt, substeps);
+                    let awake = self
+                        .storage
+                        .world()
+                        .is_body_awake(entry.body_id)
+                        .unwrap_or(false);
+                    if entry.applied_gravity_scale != desired_grav {
+                        checked_native!(
+                            self,
+                            self.storage
+                                .world_mut()
+                                .set_body_gravity_scale(entry.body_id, desired_grav)
+                        );
+                        entry.applied_gravity_scale = desired_grav;
+                        entry.vehicle_quiet_time = 0.0;
+                    }
+                    if (entry.applied_damping.0 != eff_lin || entry.applied_damping.1 != eff_ang)
+                        && (in_area || awake || !dt_changed)
+                    {
+                        checked_native!(
+                            self,
+                            self.storage.world_mut().set_body_damping(
+                                entry.body_id,
+                                eff_lin,
+                                eff_ang
+                            )
+                        );
+                        entry.applied_damping = (eff_lin, eff_ang);
+                        if in_area {
+                            entry.vehicle_quiet_time = 0.0;
                         }
-                        let Some(entry) = self.bodies.get(&member) else {
-                            return false;
-                        };
-                        let can_sleep = entry.sleeping.is_none_or(|s| s.can_sleep);
-                        if !can_sleep
-                            || entry.user_force != Vec3::ZERO
-                            || entry.user_torque != Vec3::ZERO
-                        {
-                            return false;
+                    }
+                }
+            }
+
+            self.step_area_forces = area_forces;
+            self.vehicle_wrenched_this_step.clear();
+            self.vehicle_woken_this_step.clear();
+            if dt > 0.0 && dt.is_finite() && vehicles.collect(self, vehicle_inputs) {
+                vehicles.apply(self, vehicle_inputs, dt);
+            }
+
+            let pre_step_awake: HashSet<BodyId> = self
+                .bodies
+                .values()
+                .filter_map(|entry| {
+                    (entry.motion == RigidBodyMode::Dynamic
+                        && self
+                            .storage
+                            .world()
+                            .is_body_awake(entry.body_id)
+                            .unwrap_or(false))
+                    .then_some(entry.body_id)
+                })
+                .collect();
+
+            if dt > 0.0 && dt.is_finite() {
+                match &mut self.storage {
+                    BaryxStorage::Standalone(w) => {
+                        let _ = w.step(dt);
+                    }
+                    #[cfg(feature = "reelback")]
+                    BaryxStorage::Networked(h) => {
+                        use reelback_core::{BeforeFrame, RollbackBackend};
+
+                        if let Err(e) = h.step(BeforeFrame(h.world().step_index()), &[]) {
+                            self.failure = Some(network::network_error(e));
+                            return;
                         }
-                        if !self.world.is_body_awake(entry.body_id).unwrap_or(false) {
-                            return true;
-                        }
-                        self.world
-                            .body_velocity(entry.body_id)
-                            .is_some_and(|(lin, ang)| lin.length() <= 0.05 && ang.length() <= 0.05)
-                    });
-                let awake = self
-                    .bodies
-                    .get(&entity)
-                    .is_some_and(|e| self.world.is_body_awake(e.body_id).unwrap_or(false));
-                if island_ready && awake {
-                    let should_sleep = if let Some(entry) = self.bodies.get_mut(&entity) {
-                        entry.vehicle_quiet_time += dt;
-                        entry.vehicle_quiet_time >= 0.5
-                    } else {
-                        false
+                    }
+                }
+            }
+            for entry in self.bodies.values_mut() {
+                entry.step_force = StepForce3d::default();
+            }
+            vehicles.restore(self);
+
+            // `apply_force` in baryx-3d resets `sim.sleep = 0` each tick, so track parked vehicle
+            // quiet time here and ONLY sleep when EVERY member of the connected dynamic island is
+            // quiet, sleepable, force-free, and un-woken (never freeze a coupled moving body!).
+            if dt > 0.0 && dt.is_finite() && !self.vehicle_wrenched_this_step.is_empty() {
+                let mut contact_adj: EntityHashMap<Vec<Entity>> = EntityHashMap::default();
+                self.storage.world().visit_contact_manifolds(|sa, sb, _| {
+                    let (Some(&ea), Some(&eb)) =
+                        (self.shape_entities.get(&sa), self.shape_entities.get(&sb))
+                    else {
+                        return;
                     };
-                    if should_sleep {
-                        let body_id = self.bodies[&entity].body_id;
-                        if self.world.set_body_sleeping(body_id, true).is_ok() {
-                            for member in island {
-                                if let Some(entry) = self.bodies.get_mut(&member) {
-                                    entry.vehicle_quiet_time = 0.0;
+                    if ea == eb || self.is_sensor_entity(ea) || self.is_sensor_entity(eb) {
+                        return;
+                    }
+                    if self
+                        .bodies
+                        .get(&ea)
+                        .is_some_and(|e| e.motion == RigidBodyMode::Dynamic)
+                        && self
+                            .bodies
+                            .get(&eb)
+                            .is_some_and(|e| e.motion == RigidBodyMode::Dynamic)
+                    {
+                        contact_adj.entry(ea).or_default().push(eb);
+                        contact_adj.entry(eb).or_default().push(ea);
+                    }
+                });
+                let mut wrenched: Vec<Entity> = self.vehicle_wrenched_this_step.drain().collect();
+                wrenched.sort_unstable_by_key(|&e| self.entity_order(e));
+                for entity in wrenched {
+                    let island = self.connected_dynamic_island(entity, &contact_adj);
+                    let island_ready = !island.is_empty()
+                        && island.iter().all(|&member| {
+                            if self.vehicle_woken_this_step.contains(&member)
+                                || self
+                                    .step_area_forces
+                                    .get(&member)
+                                    .is_some_and(|f| *f != Vec3::ZERO)
+                            {
+                                return false;
+                            }
+                            let Some(entry) = self.bodies.get(&member) else {
+                                return false;
+                            };
+                            let can_sleep = entry.sleeping.is_none_or(|s| s.can_sleep);
+                            if !can_sleep
+                                || entry.user_force != Vec3::ZERO
+                                || entry.user_torque != Vec3::ZERO
+                            {
+                                return false;
+                            }
+                            if !self
+                                .storage
+                                .world()
+                                .is_body_awake(entry.body_id)
+                                .unwrap_or(false)
+                            {
+                                return true;
+                            }
+                            self.storage
+                                .world()
+                                .body_velocity(entry.body_id)
+                                .is_some_and(|(lin, ang)| {
+                                    lin.length() <= 0.05 && ang.length() <= 0.05
+                                })
+                        });
+                    let awake = self.bodies.get(&entity).is_some_and(|e| {
+                        self.storage
+                            .world()
+                            .is_body_awake(e.body_id)
+                            .unwrap_or(false)
+                    });
+                    if island_ready && awake {
+                        let should_sleep = if let Some(entry) = self.bodies.get_mut(&entity) {
+                            entry.vehicle_quiet_time += dt;
+                            entry.vehicle_quiet_time >= 0.5
+                        } else {
+                            false
+                        };
+                        if should_sleep {
+                            let body_id = self.bodies[&entity].body_id;
+                            let sleep = self.storage.world_mut().set_body_sleeping(body_id, true);
+                            checked_native!(self, sleep);
+                            if sleep.is_ok() {
+                                for member in island {
+                                    if let Some(entry) = self.bodies.get_mut(&member) {
+                                        entry.vehicle_quiet_time = 0.0;
+                                    }
                                 }
                             }
                         }
+                    } else if let Some(entry) = self.bodies.get_mut(&entity) {
+                        entry.vehicle_quiet_time = 0.0;
                     }
-                } else if let Some(entry) = self.bodies.get_mut(&entity) {
-                    entry.vehicle_quiet_time = 0.0;
                 }
+                self.vehicle_woken_this_step.clear();
             }
-            self.vehicle_woken_this_step.clear();
-        }
-        self.step_area_forces.clear();
-        let _ = self.world.sync_queries();
+            self.step_area_forces.clear();
+            checked_native!(self, self.storage.world_mut().sync_queries());
 
-        if dt > 0.0 && dt.is_finite() {
-            let inv_dt = dt.recip();
-            for (entity, old_pose, local_com) in pre_kinematic_poses {
-                if let Some(entry) = self.bodies.get_mut(&entity) {
-                    entry.pending_kinematic_target = None;
-                    if let Some(new_pose) =
-                        self.world.body_transform(entry.body_id).map(from_bx_pose3)
-                    {
-                        let old_com = old_pose.translation + old_pose.rotation * local_com;
-                        let new_com = new_pose.translation + new_pose.rotation * local_com;
-                        let lin = (new_com - old_com) * inv_dt;
-                        let delta_q =
-                            (new_pose.rotation * old_pose.rotation.conjugate()).normalize();
-                        let delta_q = if delta_q.w < 0.0 { -delta_q } else { delta_q };
-                        let ang = delta_q.to_scaled_axis() * inv_dt;
-                        entry.kinematic_vel = if lin.is_finite() && ang.is_finite() {
-                            (lin, ang)
-                        } else {
-                            (Vec3::ZERO, Vec3::ZERO)
-                        };
+            if dt > 0.0 && dt.is_finite() {
+                let inv_dt = dt.recip();
+                for (entity, old_pose, local_com) in pre_kinematic_poses {
+                    if let Some(entry) = self.bodies.get_mut(&entity) {
+                        entry.pending_kinematic_target = None;
+                        if let Some(new_pose) = self
+                            .storage
+                            .world()
+                            .body_transform(entry.body_id)
+                            .map(from_bx_pose3)
+                        {
+                            let old_com = old_pose.translation + old_pose.rotation * local_com;
+                            let new_com = new_pose.translation + new_pose.rotation * local_com;
+                            let lin = (new_com - old_com) * inv_dt;
+                            let delta_q =
+                                (new_pose.rotation * old_pose.rotation.conjugate()).normalize();
+                            let delta_q = if delta_q.w < 0.0 { -delta_q } else { delta_q };
+                            let ang = delta_q.to_scaled_axis() * inv_dt;
+                            entry.kinematic_vel = if lin.is_finite() && ang.is_finite() {
+                                (lin, ang)
+                            } else {
+                                (Vec3::ZERO, Vec3::ZERO)
+                            };
+                        }
                     }
                 }
             }
+            if !active_areas.is_empty() {
+                self.sample_areas(&active_areas, &mut messages.areas, None);
+            }
+            #[cfg(feature = "reelback")]
+            if self.failure.is_some() {
+                return;
+            }
+            self.publish_events(dt, &pre_step_awake, pre_step_kinematic_contacts, messages);
+            self.retired_order.clear();
+        };
+        advance();
+        #[cfg(feature = "reelback")]
+        {
+            self.finish_step(backup);
+            if self.failure.is_some() {
+                return;
+            }
         }
-        if !active_areas.is_empty() {
-            self.sample_areas(&active_areas, &mut messages.areas, None);
+        for (entity, teleport, consumed) in consumed_inputs {
+            if teleport {
+                commands.entity(entity).queue_handled(
+                    |mut body: EntityWorldMut| {
+                        body.entry::<SpatialDiscontinuity>()
+                            .and_modify(|mut discontinuity| discontinuity.bump())
+                            .or_insert_with(|| {
+                                let mut discontinuity = SpatialDiscontinuity::default();
+                                discontinuity.bump();
+                                discontinuity
+                            });
+                        body.remove::<Teleport3d>();
+                    },
+                    warn,
+                );
+            }
+            if consumed.center {
+                commands.entity(entity).insert(ExternalImpulse3d::default());
+            }
+            if consumed.at_point {
+                commands
+                    .entity(entity)
+                    .insert(ExternalImpulseAtPoint3d::default());
+            }
+            if consumed.step_force {
+                commands.entity(entity).insert(StepForce3d::default());
+            }
         }
-        self.publish_events(dt, &pre_step_awake, pre_step_kinematic_contacts, messages);
-        self.retired_order.clear();
     }
 
     pub(crate) fn write_back_dynamic_state(
@@ -5702,6 +6109,10 @@ impl BaryxWorld3d {
         time: &FixedTime,
         state: &mut Query<BodyOutput, With<RigidBody3d>>,
     ) {
+        #[cfg(feature = "reelback")]
+        if self.failure.is_some() {
+            return;
+        }
         for entity in self.moving_bodies.drain(..) {
             if let Some(entry) = self.bodies.get_mut(&entity) {
                 entry.pose.previous = entry.pose.current;
@@ -5709,14 +6120,18 @@ impl BaryxWorld3d {
             }
         }
         let mut candidates: Vec<Entity> = std::mem::take(&mut self.writeback);
-        for rec in self.world.moved_bodies() {
+        for rec in self.storage.world().moved_bodies() {
             if let Some(&entity) = self.body_entities.get(&rec.body_id) {
                 candidates.push(entity);
             }
         }
         for (&entity, entry) in &mut self.bodies {
             if entry.motion == RigidBodyMode::Dynamic {
-                let awake = self.world.is_body_awake(entry.body_id).unwrap_or(false);
+                let awake = self
+                    .storage
+                    .world()
+                    .is_body_awake(entry.body_id)
+                    .unwrap_or(false);
                 let fell_asleep = entry.was_awake && !awake;
                 entry.was_awake = awake;
                 if !awake {
@@ -5757,7 +6172,7 @@ impl BaryxWorld3d {
                 {
                     written += 1;
                 }
-                let Some(bx_pose) = self.world.body_transform(entry.body_id) else {
+                let Some(bx_pose) = self.storage.world().body_transform(entry.body_id) else {
                     continue;
                 };
                 let pose = from_bx_pose3(bx_pose);
@@ -5775,7 +6190,8 @@ impl BaryxWorld3d {
                     && let Some(mut velocity) = output.velocity
                 {
                     let (lin, ang) = self
-                        .world
+                        .storage
+                        .world()
                         .body_velocity(entry.body_id)
                         .unwrap_or((BxVec3::ZERO, BxVec3::ZERO));
                     let result = Velocity3d {
@@ -5793,7 +6209,11 @@ impl BaryxWorld3d {
                 if entry.motion == RigidBodyMode::Dynamic
                     && let Some(ref mut sleep_state) = output.sleeping
                 {
-                    let sleeping = !self.world.is_body_awake(entry.body_id).unwrap_or(false);
+                    let sleeping = !self
+                        .storage
+                        .world()
+                        .is_body_awake(entry.body_id)
+                        .unwrap_or(false);
                     if sleep_state.sleeping != sleeping {
                         sleep_state.sleeping = sleeping;
                         entry.sleeping_written = Some(sleep_state.last_changed());
@@ -5828,6 +6248,14 @@ impl BaryxWorld3d {
         contacts: &mut Messages<ContactEvent3d>,
         impacts: &mut Messages<ImpactEvent3d>,
     ) {
+        #[cfg(feature = "reelback")]
+        let backup = match self.begin_rebase() {
+            Ok(slot) => slot,
+            Err(e) => {
+                self.failure = Some(e);
+                return;
+            }
+        };
         let delta = -event.delta;
         let translate_point = |entity, point| rebased.translate_position(entity, point, delta);
         let translate_contact = |first, second, point| {
@@ -5845,14 +6273,31 @@ impl BaryxWorld3d {
             .bodies
             .iter()
             .filter_map(|(&entity, entry)| {
-                let pose = self.world.body_transform(entry.body_id)?;
-                let awake = self.world.is_body_awake(entry.body_id).unwrap_or(false);
+                let pose = self.storage.world().body_transform(entry.body_id)?;
+                let awake = self
+                    .storage
+                    .world()
+                    .is_body_awake(entry.body_id)
+                    .unwrap_or(false);
                 Some((entity, (pose, awake)))
             })
             .collect();
 
         // Shift the Baryx world by event.delta (preserves sleeping islands and contact warm starts).
-        let _ = self.world.shift_origin(to_bx_vec3(event.delta));
+        let native_delta = to_bx_vec3(event.delta);
+        match &mut self.storage {
+            BaryxStorage::Standalone(w) => {
+                let _ = w.shift_origin(native_delta);
+            }
+            #[cfg(feature = "reelback")]
+            BaryxStorage::Networked(h) => {
+                if let Err(e) = h.shift_origin(native_delta) {
+                    self.failure = Some(network::network_error(e));
+                    self.finish_rebase(backup);
+                    return;
+                }
+            }
+        }
 
         // Restore origin-exempt bodies and exact parented sub-ULP recomposed translations.
         for entity in self.rebase_order() {
@@ -5943,30 +6388,52 @@ impl BaryxWorld3d {
             }
             if let Some(&(old_pose, was_awake)) = pre_poses.get(&entity) {
                 let desired_p = to_bx_vec3(translate(from_bx_vec3(old_pose.p)));
-                let current_pose = self.world.body_transform(entry.body_id);
+                let current_pose = self.storage.world().body_transform(entry.body_id);
                 if current_pose.is_none_or(|p| p.p != desired_p || p.q != old_pose.q) {
-                    let _ = self
-                        .world
-                        .set_body_transform(entry.body_id, desired_p, old_pose.q);
+                    checked_native!(
+                        self,
+                        self.storage.world_mut().set_body_transform(
+                            entry.body_id,
+                            desired_p,
+                            old_pose.q
+                        )
+                    );
                     if entry.motion == RigidBodyMode::KinematicPosition
                         && let Some(target) = entry.pending_kinematic_target
                     {
                         let target_p = to_bx_vec3(target.translation);
                         let target_q = to_bx_quat(target.rotation);
                         if target_p != desired_p || target_q != old_pose.q {
-                            let _ =
-                                self.world
-                                    .set_kinematic_target(entry.body_id, target_p, target_q);
+                            checked_native!(
+                                self,
+                                self.storage.world_mut().set_kinematic_target(
+                                    entry.body_id,
+                                    target_p,
+                                    target_q
+                                )
+                            );
                         }
                     }
                     if entry.motion == RigidBodyMode::Dynamic && !was_awake {
-                        let _ = self.world.set_body_sleeping(entry.body_id, true);
+                        checked_native!(
+                            self,
+                            self.storage
+                                .world_mut()
+                                .set_body_sleeping(entry.body_id, true)
+                        );
                     }
                 }
             }
         }
-        let _ = self.world.sync_queries();
+        checked_native!(self, self.storage.world_mut().sync_queries());
 
+        #[cfg(feature = "reelback")]
+        {
+            self.finish_rebase(backup);
+            if self.failure.is_some() {
+                return;
+            }
+        }
         for pair in self.active_contacts.values_mut() {
             pair.point = translate_contact(pair.a, pair.b, pair.point);
         }
@@ -6028,8 +6495,8 @@ impl BaryxWorld3d {
                 continue;
             };
             let (Some(first_pose), Some(second_pose)) = (
-                self.world.body_transform(first_entry.body_id),
-                self.world.body_transform(second_entry.body_id),
+                self.storage.world().body_transform(first_entry.body_id),
+                self.storage.world().body_transform(second_entry.body_id),
             ) else {
                 continue;
             };
@@ -6057,7 +6524,7 @@ impl BaryxWorld3d {
             let Some(col) = entry.collider.as_ref() else {
                 continue;
             };
-            let Some(body_pose) = self.world.body_transform(entry.body_id) else {
+            let Some(body_pose) = self.storage.world().body_transform(entry.body_id) else {
                 continue;
             };
             let color = if col.sensor {
@@ -6068,7 +6535,11 @@ impl BaryxWorld3d {
                         config.kinematic_color
                     }
                     RigidBodyMode::Dynamic
-                        if !self.world.is_body_awake(entry.body_id).unwrap_or(false) =>
+                        if !self
+                            .storage
+                            .world()
+                            .is_body_awake(entry.body_id)
+                            .unwrap_or(false) =>
                     {
                         config.sleeping_color
                     }
@@ -6094,7 +6565,7 @@ impl BaryxWorld3d {
                 if draw.remaining_lines() == 0 {
                     return;
                 }
-                let Some(desc) = self.world.shape(sid) else {
+                let Some(desc) = self.storage.world().shape(sid) else {
                     continue;
                 };
                 let world_tf = compose_tf3(body_tf, desc.local_transform);
@@ -6140,7 +6611,7 @@ impl VehiclePhysicsBackend for BaryxWorld3d {
         let Some(entry) = self.bodies.get(&entity) else {
             return Vec3::ZERO;
         };
-        let Some(pose) = self.world.body_transform(entry.body_id) else {
+        let Some(pose) = self.storage.world().body_transform(entry.body_id) else {
             return Vec3::ZERO;
         };
         let world_com = from_bx_vec3(pose.p + pose.q.rotate(to_bx_vec3(entry.cached_local_com)));
@@ -6160,7 +6631,8 @@ impl VehiclePhysicsBackend for BaryxWorld3d {
             Vec3::ZERO
         } else {
             let (lin, ang) = self
-                .world
+                .storage
+                .world()
                 .body_velocity(entry.body_id)
                 .unwrap_or((BxVec3::ZERO, BxVec3::ZERO));
             from_bx_vec3(lin) + from_bx_vec3(ang).cross(point - world_com)
@@ -6194,9 +6666,18 @@ impl VehiclePhysicsBackend for BaryxWorld3d {
         };
         entry.vehicle_quiet_time = 0.0;
         if entry.motion == RigidBodyMode::Dynamic
-            && !self.world.is_body_awake(entry.body_id).unwrap_or(true)
+            && !self
+                .storage
+                .world()
+                .is_body_awake(entry.body_id)
+                .unwrap_or(true)
         {
-            let _ = self.world.set_body_sleeping(entry.body_id, false);
+            checked_native!(
+                self,
+                self.storage
+                    .world_mut()
+                    .set_body_sleeping(entry.body_id, false)
+            );
         }
     }
 
@@ -6216,10 +6697,25 @@ impl VehiclePhysicsBackend for BaryxWorld3d {
             return None;
         }
         // Keep sleeping parked bodies asleep unless `wake_dynamic_body` explicitly woke them.
-        if self.world.is_body_awake(entry.body_id).unwrap_or(false) {
+        if self
+            .storage
+            .world()
+            .is_body_awake(entry.body_id)
+            .unwrap_or(false)
+        {
             self.vehicle_wrenched_this_step.insert(entity);
-            let _ = self.world.apply_force(entry.body_id, to_bx_vec3(force));
-            let _ = self.world.apply_torque(entry.body_id, to_bx_vec3(torque));
+            checked_native!(
+                self,
+                self.storage
+                    .world_mut()
+                    .apply_force(entry.body_id, to_bx_vec3(force))
+            );
+            checked_native!(
+                self,
+                self.storage
+                    .world_mut()
+                    .apply_torque(entry.body_id, to_bx_vec3(torque))
+            );
         }
         Some((entry.user_force, entry.user_torque))
     }
@@ -6240,13 +6736,19 @@ impl BaryxWorld3d {
         entity: Entity,
         entry: &BaryxBodyEntry,
     ) -> Option<VehicleBodySnapshot> {
-        let bx_pose = self.world.body_transform(entry.body_id)?;
+        let bx_pose = self.storage.world().body_transform(entry.body_id)?;
         let pose = from_bx_pose3(bx_pose);
         let is_dynamic = entry.motion == RigidBodyMode::Dynamic;
-        let is_sleeping = is_dynamic && !self.world.is_body_awake(entry.body_id).unwrap_or(false);
+        let is_sleeping = is_dynamic
+            && !self
+                .storage
+                .world()
+                .is_body_awake(entry.body_id)
+                .unwrap_or(false);
         let center_of_mass = pose.translation + pose.rotation * entry.cached_local_com;
         let (lin, ang) = self
-            .world
+            .storage
+            .world()
             .body_velocity(entry.body_id)
             .unwrap_or((BxVec3::ZERO, BxVec3::ZERO));
         let inv_m = if is_dynamic && entry.cached_mass > 0.0 {
@@ -6281,7 +6783,8 @@ impl BaryxWorld3d {
             Mat3::ZERO
         };
         let gravity_scale = self
-            .world
+            .storage
+            .world()
             .body_gravity_scale(entry.body_id)
             .unwrap_or(entry.gravity_scale);
         let area_force = self
@@ -6693,6 +7196,7 @@ struct NativeContactPair {
     warms: Vec<NativeWarm>,
 }
 
+#[derive(Default)]
 struct NativeSolverCaches {
     body_sleep: HashMap<BodyId, f32>,
     joint_caches: HashMap<JointId, NativeJointCache>,
@@ -7422,7 +7926,7 @@ mod unit_tests {
             PathMotor3d, TaperedCylinder3d,
         };
         let mut backend = BaryxWorld3d::default();
-        let w = &mut backend.world;
+        let w = backend.storage.world_mut();
         let rail = w.create_body(BodyDesc3d::static_at(BxVec3::ZERO)).unwrap();
         let slider = w.create_body(BodyDesc3d::dynamic_at(BxVec3::X)).unwrap();
         w.attach_shape(
@@ -7486,7 +7990,7 @@ mod unit_tests {
     #[test]
     fn checkpoint_restores_multiple_large_native_colliders_and_retired_slots() {
         let mut backend = BaryxWorld3d::default();
-        let w = &mut backend.world;
+        let w = backend.storage.world_mut();
         for i in 0..3 {
             let body = w
                 .create_body(BodyDesc3d::static_at(BxVec3::X * (i as f32 * 300.)))
@@ -7649,7 +8153,11 @@ mod unit_tests {
             .id();
         let speeds = |app: &App| {
             let b = baryx_ref(app.world().resource::<PhysicsWorld3d>());
-            let (v, w) = b.world.body_velocity(b.bodies[&id].body_id).unwrap();
+            let (v, w) = b
+                .storage
+                .world()
+                .body_velocity(b.bodies[&id].body_id)
+                .unwrap();
             (v.x, w.z)
         };
         app.step_fixed(STEP).unwrap();

@@ -622,6 +622,18 @@ impl PhysicsPose2d {
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[cfg(any(feature = "rapier", feature = "baryx"))]
 pub enum PhysicsError2d {
+    #[cfg(feature = "reelback")]
+    #[error("networked Baryx requires a unique, registered entity incarnation")]
+    NetworkIdentity,
+    #[cfg(feature = "reelback")]
+    #[error("networked Baryx frame or fixed timestep mismatch")]
+    NetworkClock,
+    #[cfg(feature = "reelback")]
+    #[error("networked Baryx cannot rebuild a body in the same incarnation")]
+    NetworkRebuild,
+    #[cfg(feature = "reelback")]
+    #[error("networked Baryx operation failed: {0:?}")]
+    NetworkNative(baryx_2d::PhysicsError),
     #[error("2D physics cannot write the pose of an entity with active 3D motion authority")]
     ConflictingPoseWriters,
     #[error("a dynamic rigid body must be a scene root")]
@@ -804,3 +816,6 @@ fn builtin_schemas_include_all_physics_components() {
         ]
     );
 }
+
+#[cfg(feature = "reelback")]
+pub use backend::baryx::network::*;

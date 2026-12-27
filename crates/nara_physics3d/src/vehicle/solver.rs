@@ -342,13 +342,13 @@ struct ContactPatch {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Support {
-    chassis: Entity,
-    ground: Option<Entity>,
-    ground_velocity: Vec3,
-    normal: Vec3,
-    length: f32,
-    normal_load: f32,
-    input: VehicleInput3d,
+    pub(crate) chassis: Entity,
+    pub(crate) ground: Option<Entity>,
+    pub(crate) ground_velocity: Vec3,
+    pub(crate) normal: Vec3,
+    pub(crate) length: f32,
+    pub(crate) normal_load: f32,
+    pub(crate) input: VehicleInput3d,
 }
 
 impl Support {

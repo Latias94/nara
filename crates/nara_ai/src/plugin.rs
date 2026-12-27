@@ -154,7 +154,7 @@ impl FixedCheckpoint for AiAgent {
         out.flag(rt.is_some());
         if let Some(rt) = rt {
             match rt.checkpoint() {
-                Ok(lease) => out.bytes(&lease.digest),
+                Ok(lease) => out.bytes(&lease.simulation_digest()),
                 Err(e) => out.fail(FixedDigestError::Encoding(Box::new(e))),
             }
         }

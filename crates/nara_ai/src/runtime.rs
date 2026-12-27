@@ -466,11 +466,56 @@ impl AiRuntime {
                 instance_id: self.instance_id,
             })
     }
+    /// Host delivery only. Replayable gameplay reads the kernel's committed slots
+    /// and events before deduplication. Budget the ledger for the entire unsettled
+    /// window including discarded branches. Restore and retry after settlement on overflow.
     pub fn effects(&self) -> &[AiEffect] {
         &self.delivery.ready
     }
     pub(crate) fn clear_ready_effects(&mut self) {
         self.delivery.ready.clear();
+    }
+    /// Peak Reelback slots plus caller-budgeted live, settlement and export pins.
+    pub const fn recommended_snapshot_pool_capacity(
+        snapshot_capacity: usize,
+        max_prediction: usize,
+        headroom: usize,
+    ) -> usize {
+        snapshot_capacity
+            .saturating_add(2)
+            .saturating_add(max_prediction)
+            .saturating_add(headroom)
+    }
+    /// Atomically publish a settled branch. Call again after restoring an anchor,
+    /// even at an unchanged horizon. Only the authoritative delivery owner may drain.
+    pub fn settle_and_publish(&mut self, tick: Tick) -> Result<Vec<AiEffect>, AiError> {
+        let _fp = DeterministicFpGuard::enter();
+        if let Some(e) = &self.fault {
+            return Err(e.clone());
+        }
+        let previous = self.delivery.settled_watermark;
+        let horizon = previous.map_or(tick, |w| w.max(tick));
+        let mut host = checkpoint::HostState::capture(self);
+        let count = host.deferred.partition_point(|e| e.tick <= horizon);
+        let effects = host
+            .deferred
+            .drain(..count)
+            .filter(|e| previous.is_none_or(|w| e.tick > w))
+            .collect();
+        let ledger = self
+            .delivery
+            .ledger
+            .iter()
+            .copied()
+            .filter(|&(_, t)| t > horizon)
+            .collect();
+        let remaining = host.deferred.clone();
+        let lease = self.build_lease(host)?;
+        self.delivery.settled_watermark = Some(horizon);
+        self.delivery.ledger = ledger;
+        self.delivery.deferred = remaining;
+        self.publish_lease(lease);
+        Ok(effects)
     }
     /// Drain settled edges in tick order. The host must keep rollback above its
     /// irreversible settlement boundary and recapture after draining.

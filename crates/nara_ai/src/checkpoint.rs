@@ -89,10 +89,13 @@ impl HostState {
         }
     }
     pub fn encode(&self) -> Result<Vec<u8>, AiError> {
+        self.encode_with_queue(&self.deferred)
+    }
+    pub(crate) fn encode_with_queue(&self, queue: &VecDeque<AiEffect>) -> Result<Vec<u8>, AiError> {
         let write = |w: &mut WireWriter<'_>| -> Result<(), WireError> {
             w.u32(self.budget)?;
-            w.count(self.deferred.len())?;
-            for e in &self.deferred {
+            w.count(queue.len())?;
+            for e in queue {
                 let s = e.slot;
                 let k = s.key;
                 w.u64(e.tick.0)?;
@@ -151,6 +154,8 @@ pub(crate) struct Slot {
 }
 type Returns = Arc<Mutex<Vec<Slot>>>;
 pub(crate) struct Pool {
+    #[cfg(test)]
+    pub(crate) fail_capture: bool,
     capacity: usize,
     allocated: usize,
     next: u64,
@@ -160,6 +165,8 @@ pub(crate) struct Pool {
 impl Pool {
     pub fn new(capacity: usize) -> Self {
         Self {
+            #[cfg(test)]
+            fail_capture: false,
             capacity,
             allocated: 0,
             next: 0,
@@ -172,6 +179,8 @@ impl Pool {
 pub struct AiSnapshotLease {
     pub(crate) generation: u64,
     pub(crate) digest: [u8; 32],
+    simulation: [u8; 32],
+    effect_intent_digest: [u8; 32],
     pub(crate) slot: Option<Slot>,
     returns: Returns,
 }
@@ -179,6 +188,28 @@ impl AiSnapshotLease {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    /// Peer-comparable simulation state, independent of confirmation and delivery timing.
+    pub fn simulation_digest(&self) -> [u8; 32] {
+        self.simulation
+    }
+    /// Local rollback state including deferred delivery. Neither digest includes
+    /// the irreversible frontier or ledger. Portable bytes use a separate checksum.
+    pub fn snapshot_digest(&self) -> [u8; 32] {
+        self.digest
+    }
+    /// Recompute the lease from immutable participant digests and host data.
+    pub fn verify_snapshot_digest(&self) -> Result<(), AiError> {
+        let slot = self.slot.as_ref().ok_or(AiError::InvalidSnapshot)?;
+        let sim = slot.simulation_digest(
+            self.effect_intent_digest,
+            &slot.host.encode_with_queue(&VecDeque::new())?,
+        );
+        if sim != self.simulation || local_digest(sim, &slot.host.encode()?) != self.digest {
+            return Err(AiError::InvalidSnapshot);
+        }
+        Ok(())
+    }
+    /// Local observation digest, equivalent to [Self::snapshot_digest].
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -265,26 +296,37 @@ impl AiRuntime {
         &mut self,
         edges: &[AiEffect],
     ) -> Result<Arc<AiSnapshotLease>, AiError> {
+        let mut host = HostState::capture(self);
+        host.deferred.extend(edges);
+        let lease = self.build_lease(host)?;
+        Ok(self.publish_lease(lease))
+    }
+    pub(crate) fn build_lease(&mut self, host: HostState) -> Result<Arc<AiSnapshotLease>, AiError> {
         let mut lease = self.take_lease()?;
         let slot = lease.slot.as_mut().ok_or(AiError::SnapshotPoolExhausted)?;
         self.kernel.capture_snapshot(&mut slot.core)?;
-        slot.host = HostState::capture(self);
-        slot.host.deferred.extend(edges);
+        slot.host = host;
+
         #[cfg(feature = "htn")]
         self.planners.save_into(&mut slot.plans)?;
         #[cfg(feature = "spatial")]
         if let (Some(s), Some(f)) = (&mut self.spatial, &mut slot.fields) {
-            s.grid.capture(&mut f.grid)?;
-            s.flow.capture(&mut f.flow)?;
+            s.grid.capture_with_digest(&mut f.grid)?;
+            s.flow.capture_with_digest(&mut f.flow)?;
             s.graph.capture(&mut f.graph)?;
             s.eqs.capture(&mut f.eqs)?;
         }
         #[cfg(feature = "crowd")]
         if let (Some(c), Some(snapshot)) = (&mut self.crowd, &mut slot.crowd) {
-            c.world.capture(snapshot)?;
+            c.world.capture_with_digest(snapshot)?;
         }
         let bytes = slot.host.encode()?;
-        Ok(self.publish_lease(lease, &bytes))
+        let simulation = slot.host.encode_with_queue(&VecDeque::new())?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.pool.fail_capture) {
+            return Err(AiError::SnapshotPoolExhausted);
+        }
+        Ok(self.finish_lease(lease, &bytes, &simulation))
     }
     pub(crate) fn take_lease(&mut self) -> Result<AiSnapshotLease, AiError> {
         self.reserve_snapshot()?;
@@ -318,38 +360,51 @@ impl AiRuntime {
         Ok(AiSnapshotLease {
             generation: self.pool.next + 1,
             digest: [0; 32],
+            simulation: [0; 32],
+            effect_intent_digest: [0; 32],
             slot: self.pool.free.pop(),
             returns: self.pool.returns.clone(),
         })
     }
-    pub(crate) fn publish_lease(
-        &mut self,
+    pub(crate) fn finish_lease(
+        &self,
         mut lease: AiSnapshotLease,
         host_bytes: &[u8],
+        simulation_bytes: &[u8],
     ) -> Arc<AiSnapshotLease> {
         let slot = lease.slot.as_ref().expect("reserved lease");
-        let mut h = CanonicalHasher::new(b"nara.ai.v1");
-        h.update(&slot.core.canonical_digest());
-        h.update(host_bytes);
-        #[cfg(feature = "htn")]
-        for (id, s) in &slot.plans {
-            h.update(&id.0.to_le_bytes());
-            h.update(&s.canonical_digest());
+        // Core already hashes raw committed_events, agent IDs, cadence and executions.
+        // Add ordered committed slots before filtering, including on portable restore.
+        let mut h = CanonicalHasher::new(b"nara.ai.effect-intent.v1");
+        let slots = self.kernel.committed_slots();
+        h.update(&(slots.len() as u64).to_le_bytes());
+        for s in slots {
+            h.update(&s.key.agent.0.to_le_bytes());
+            h.update(&s.key.activation.0.to_le_bytes());
+            h.update(&[s.key.channel.0]);
+            h.update(&s.key.execution.0.to_le_bytes());
+            h.update(&s.action.0.to_le_bytes());
+            h.update_target_key(s.target);
+            h.update(&s.resources.0.to_le_bytes());
         }
-        #[cfg(feature = "spatial")]
-        if let (Some(s), Some(f)) = (&self.spatial, &slot.fields) {
-            h.update(&s.grid.canonical_digest());
-            h.update(&s.flow.canonical_digest());
-            h.update(&f.graph.canonical_digest());
-            h.update(&f.eqs.canonical_digest());
+        // Events are fully covered by Core. Bind their pre-filter routing to
+        // the committed slot stream without re-encoding payloads or effect IDs.
+        for event in self.kernel.committed_events() {
+            h.update(&[match event {
+                IntentEvent::Enter(_, EffectDelivery::Continuous) => 0,
+                IntentEvent::Enter(_, EffectDelivery::DeduplicatedEdge { .. }) => 1,
+                IntentEvent::Enter(_, EffectDelivery::DeferredUntilSettlement) => 2,
+                IntentEvent::Exit(..) => 3,
+            }]);
         }
-        #[cfg(feature = "crowd")]
-        if let Some(c) = &self.crowd {
-            h.update(&c.world.canonical_digest());
-        }
-        lease.digest = h.finalize();
+        lease.effect_intent_digest = h.finalize();
+        lease.simulation = slot.simulation_digest(lease.effect_intent_digest, simulation_bytes);
+        lease.digest = local_digest(lease.simulation, host_bytes);
+        Arc::new(lease)
+    }
+    pub(crate) fn publish_lease(&mut self, lease: Arc<AiSnapshotLease>) -> Arc<AiSnapshotLease> {
         self.pool.next = lease.generation;
-        let lease = Arc::new(lease);
+
         self.published = Some(lease.clone());
         lease
     }
@@ -379,6 +434,7 @@ impl AiRuntime {
         if !Arc::ptr_eq(&lease.returns, &self.pool.returns) {
             return Err(AiError::InvalidSnapshot);
         }
+        lease.verify_snapshot_digest()?;
         let epoch = self.next_epoch()?;
         let slot = lease.slot.as_ref().ok_or(AiError::InvalidSnapshot)?;
         #[cfg(feature = "htn")]
@@ -424,5 +480,37 @@ impl AiRuntime {
             host.publish_restore(rt, epoch);
             rt.published = Some(lease.clone());
         })
+    }
+}
+
+fn local_digest(simulation: [u8; 32], host: &[u8]) -> [u8; 32] {
+    let mut h = CanonicalHasher::new(b"nara.ai.snapshot.v2");
+    h.update(&simulation);
+    h.update(host);
+    h.finalize()
+}
+impl Slot {
+    fn simulation_digest(&self, intents: [u8; 32], host_bytes: &[u8]) -> [u8; 32] {
+        let mut h = CanonicalHasher::new(b"nara.ai.simulation.v2");
+        h.update(&self.core.canonical_digest());
+        h.update(&intents);
+        h.update(host_bytes);
+        #[cfg(feature = "htn")]
+        for (id, s) in &self.plans {
+            h.update(&id.0.to_le_bytes());
+            h.update(&s.canonical_digest());
+        }
+        #[cfg(feature = "spatial")]
+        if let Some(f) = &self.fields {
+            h.update(&f.grid.canonical_digest().expect("captured grid"));
+            h.update(&f.flow.canonical_digest().expect("captured flow"));
+            h.update(&f.graph.canonical_digest());
+            h.update(&f.eqs.canonical_digest());
+        }
+        #[cfg(feature = "crowd")]
+        if let Some(c) = &self.crowd {
+            h.update(&c.canonical_digest().expect("captured crowd"));
+        }
+        h.finalize()
     }
 }

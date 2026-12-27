@@ -1468,3 +1468,129 @@ fn xz_overlay_projects_positive_second_axis_through_draw() {
     assert_eq!(lines[5].points[0].z, 5.5);
     assert_eq!(lines[7].points[0].z, 6.5);
 }
+
+#[test]
+fn settlement_schedule_does_not_enter_simulation() {
+    let mut peers = (0..4)
+        .map(|_| runtime(1, 5, ActionDeliveryPolicy::DeferredUntilSettlement))
+        .collect::<Vec<_>>();
+    for t in 1..=16 {
+        let mut expected = None;
+        for (i, r) in peers.iter_mut().enumerate() {
+            r.sync_agents((1..=t).map(agent)).unwrap();
+            step(r, t);
+            let before = r.checkpoint().unwrap();
+            let delay = [0, 3, t % 2, t % 5][i];
+            r.settle_and_publish(Tick(t.saturating_sub(delay))).unwrap();
+            let after = r.checkpoint().unwrap();
+            after.verify_snapshot_digest().unwrap();
+            assert_eq!(after.simulation_digest(), before.simulation_digest());
+            assert_eq!(
+                after.simulation_digest(),
+                *expected.get_or_insert(after.simulation_digest())
+            );
+        }
+    }
+    assert_eq!(AiRuntime::recommended_snapshot_pool_capacity(32, 12, 4), 50);
+}
+#[test]
+fn failed_settlement_retries_and_reconciles_restored_prefix() {
+    let mut r = runtime(1, 4, ActionDeliveryPolicy::DeferredUntilSettlement);
+    r.sync_agents([agent(1)]).unwrap();
+    step(&mut r, 1);
+    let old = r.checkpoint().unwrap();
+    r.pool.fail_capture = true;
+    assert_eq!(
+        r.settle_and_publish(Tick(1)).unwrap_err(),
+        AiError::SnapshotPoolExhausted
+    );
+    assert!(std::sync::Arc::ptr_eq(&old, &r.checkpoint().unwrap()));
+    assert_eq!(r.delivery.settled_watermark, None);
+    assert_eq!(r.delivery.deferred.len(), 1);
+    assert_eq!(r.settle_and_publish(Tick(1)).unwrap().len(), 1);
+    let new = r.checkpoint().unwrap();
+    assert_ne!(old.snapshot_digest(), new.snapshot_digest());
+    r.restore(&old).unwrap();
+    assert!(r.settle_and_publish(Tick(1)).unwrap().is_empty());
+    assert_eq!(
+        r.checkpoint().unwrap().snapshot_digest(),
+        new.snapshot_digest()
+    );
+}
+#[test]
+fn portable_simulation_continues_in_another_app() {
+    let make = || {
+        let mut app = nara_app::App::new();
+        app.add_plugin(AiPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(runtime(1, 5, ActionDeliveryPolicy::DeferredUntilSettlement));
+        world.spawn(agent(3));
+        app
+    };
+    let (mut a, mut b) = (make(), make());
+    let dt = std::time::Duration::from_millis(16);
+    a.step_fixed(dt).unwrap();
+    b.step_fixed(dt).unwrap();
+    let save = AiSnapshot::capture(a.world().resource::<AiRuntime>()).unwrap();
+    save.restore_world(b.world_mut().unwrap()).unwrap();
+    for _ in 0..3 {
+        let digest = |app: &nara_app::App| {
+            app.world()
+                .resource::<AiRuntime>()
+                .checkpoint()
+                .unwrap()
+                .simulation_digest()
+        };
+        assert_eq!(digest(&a), digest(&b));
+        a.step_fixed(dt).unwrap();
+        b.step_fixed(dt).unwrap();
+    }
+}
+
+#[cfg(feature = "spatial")]
+#[test]
+fn undersized_flow_after_grid_retain_preserves_ledger_and_publication() {
+    let mut r = runtime(1, 4, ActionDeliveryPolicy::DeduplicatedEdge);
+    r.attach_spatial(spatial(2)).unwrap();
+    r.delivery.ledger_limit = 1;
+    r.sync_agents([agent(1)]).unwrap();
+    step(&mut r, 1);
+    let old = r.checkpoint().unwrap();
+    // Inject an undersized extension into the next reserved slot. The preceding
+    // grid capture retains pages, so the retry must also recycle a partial lease.
+    let mut lease = r.take_lease().unwrap();
+    let field = &mut lease.slot.as_mut().unwrap().fields.as_mut().unwrap().grid;
+    let good_grid = std::mem::replace(field, spatial(1).grid.alloc_snapshot().unwrap());
+    drop(lease);
+    assert_eq!(
+        r.settle_and_publish(Tick(1)).unwrap_err(),
+        AiError::Spatial(krisix_spatial::prelude::SpatialError::CapacityExceeded)
+    );
+    assert!(std::sync::Arc::ptr_eq(&old, &r.checkpoint().unwrap()));
+    let mut lease = r.take_lease().unwrap();
+    let fields = lease.slot.as_mut().unwrap().fields.as_mut().unwrap();
+    fields.grid = good_grid;
+    let field = &mut fields.flow;
+    let good = std::mem::replace(field, spatial(1).flow.alloc_snapshot().unwrap());
+    drop(lease);
+    assert_eq!(
+        r.settle_and_publish(Tick(1)).unwrap_err(),
+        AiError::Spatial(krisix_spatial::prelude::SpatialError::InvalidField)
+    );
+    assert!(std::sync::Arc::ptr_eq(&old, &r.checkpoint().unwrap()));
+    assert_eq!(r.delivery.settled_watermark, None);
+    let mut lease = r.take_lease().unwrap();
+    lease.slot.as_mut().unwrap().fields.as_mut().unwrap().flow = good;
+    drop(lease);
+    r.sync_agents([agent(1), agent(2)]).unwrap();
+    assert_eq!(
+        r.step(Tick(2), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap_err(),
+        AiError::EffectLedgerFull
+    );
+    r.restore(&old).unwrap();
+    assert!(r.settle_and_publish(Tick(1)).unwrap().is_empty());
+    r.sync_agents([agent(1), agent(2)]).unwrap();
+    step(&mut r, 2);
+    assert_eq!(r.effects().len(), 1);
+}

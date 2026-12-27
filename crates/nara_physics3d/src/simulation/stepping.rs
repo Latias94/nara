@@ -49,7 +49,7 @@ pub(crate) fn step_physics(
     mut messages: PhysicsMessages3d<'_>,
     mut commands: Commands,
     mut locals: Local<StepLocals>,
-) {
+) -> Result<(), nara_ecs::BevyError> {
     let locals = &mut *locals;
     match &mut physics.inner {
         #[cfg(feature = "rapier")]
@@ -84,6 +84,13 @@ pub(crate) fn step_physics(
             &mut locals.vehicles,
         ),
     }
+    #[cfg(feature = "reelback")]
+    if physics.is_networked_baryx() {
+        physics
+            .networked_step_result()
+            .map_err(nara_ecs::BevyError::error)?;
+    }
+    Ok(())
 }
 
 #[derive(QueryData)]
