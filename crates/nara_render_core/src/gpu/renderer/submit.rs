@@ -275,7 +275,7 @@ impl Renderer {
                     return Ok((Some(Err(self.abort_pre_record_error(err))), A::default()));
                 }
             };
-            if let Some(state) = progress {
+            if let Some(state) = progress.filter(|state| state.blocking != 0) {
                 *prewarm = Some(state);
                 self.passes.abort_frame();
                 return Ok((None, A::default()));
@@ -365,6 +365,7 @@ impl Renderer {
             .submission_fields
             .begin(world.id(), context.epoch());
         self.passes.begin_overlays();
+        self.canvas.begin_frame();
         self.post_process.begin_frame();
         let mut work = WgpuNativeWorkStats::default();
         // Stage mip promote/demote GPU copies on a dedicated pre-consumer upload encoder WITHOUT

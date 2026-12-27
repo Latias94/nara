@@ -140,6 +140,16 @@ impl<K> PsoPrewarmQueue<K> {
         budget: Option<usize>,
         mut attempt: impl FnMut(&K, bool) -> PsoPrewarmOutcome,
     ) -> PsoPrewarmReport {
+        self.step_retryable(budget, |key, cold| Some(attempt(key, cold)))
+    }
+
+    /// A cold attempt returning None could not enter the worker queue. Keep it cold
+    /// and stop this slice so a saturated worker cannot cause a busy loop.
+    pub fn step_retryable(
+        &mut self,
+        budget: Option<usize>,
+        mut attempt: impl FnMut(&K, bool) -> Option<PsoPrewarmOutcome>,
+    ) -> PsoPrewarmReport {
         use PsoPrewarmOutcome::*;
         let before = self.settled.planned;
         let mut dispatched = 0;
@@ -148,7 +158,7 @@ impl<K> PsoPrewarmQueue<K> {
         }
         let mut index = 0;
         while index < self.validating.len() {
-            let outcome = attempt(&self.validating[index], false);
+            let outcome = attempt(&self.validating[index], false).unwrap_or(Pending);
             if outcome == Pending {
                 index += 1;
                 continue;
@@ -164,7 +174,10 @@ impl<K> PsoPrewarmQueue<K> {
         while remaining > 0
             && let Some(key) = self.queued.pop_front()
         {
-            let outcome = attempt(&key, true);
+            let Some(outcome) = attempt(&key, true) else {
+                self.queued.push_front(key);
+                break;
+            };
             if outcome == WaitingAssets {
                 self.waiting.push(key);
                 continue;
@@ -203,7 +216,9 @@ pub(super) fn run_slice<E>(
 ) -> Result<Option<PsoPrewarmReport>, E> {
     let mut progress = None;
     for _ in 0..budget.max_steps.max(1) {
-        let Some(state) = step()? else { break };
+        let Some(state) = step()? else {
+            return Ok(None);
+        };
         progress = Some(state);
         if state.blocking == 0
             || state.queued == 0
@@ -220,6 +235,29 @@ pub(super) fn run_slice<E>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn saturated_worker_stays_cold_then_settles_without_an_extra_slice() {
+        let mut queue = PsoPrewarmQueue::default();
+        queue.begin().push_back(1);
+        let busy = queue.step_retryable(Some(1), |_, cold| {
+            assert!(cold);
+            None
+        });
+        assert_eq!(
+            (busy.queued, busy.validating, busy.failed, busy.dispatched),
+            (1, 0, 0, 0)
+        );
+        let dispatch = queue.step_phased(Some(1), |_, cold| {
+            assert!(cold);
+            PsoPrewarmOutcome::Pending
+        });
+        assert_eq!(dispatch.validating, 1);
+        let ready = queue.step_phased(Some(0), |_, cold| {
+            assert!(!cold);
+            PsoPrewarmOutcome::Resident { cache_hit: false }
+        });
+        assert_eq!((ready.blocking, ready.resident, ready.failed), (0, 1, 0));
+    }
     #[test]
     fn assets_retry_once_per_slice_and_validation_only_polls() {
         use PsoPrewarmOutcome::*;

@@ -146,7 +146,6 @@ pub(super) fn request_mesh_products(
                 batch.material.clone(),
             )
         });
-        let use_descriptor_shader = !row.contains::<crate::ShaderMaterial3d>();
         let images = row
             .get::<crate::ShaderMaterial3d>()
             .into_iter()
@@ -159,30 +158,18 @@ pub(super) fn request_mesh_products(
             )
             .filter_map(image_slot)
             .collect::<Vec<_>>();
-        if use_descriptor_shader {
-            for slot in material
-                .iter()
-                .chain(batch.iter().filter_map(|(_, m)| m.as_ref()))
-            {
-                if let Some(product) =
-                    nara_render_data_3d::render_assets3d::material_custom_shader(world, slot)
-                {
-                    prep.shader_product(world, entity, product);
-                }
-            }
-        }
         if let Some(slot) = mesh {
             prep.mesh(world, entity, &slot);
         }
         if let Some(slot) = material {
-            prep.material(world, entity, &slot);
+            request_material(&mut prep, world, entity, &slot);
         }
         if let Some((slots, material)) = batch {
             for slot in slots {
                 prep.mesh(world, entity, &slot);
             }
             if let Some(slot) = material {
-                prep.material(world, entity, &slot);
+                request_material(&mut prep, world, entity, &slot);
             }
         }
         for slot in images {
@@ -193,6 +180,21 @@ pub(super) fn request_mesh_products(
     let mut stats = world.get_resource_or_init::<crate::Render3dPrepStats>();
     stats.authored_entities_visited = visited;
     stats.authored_unique_products_requested = prep.finish();
+}
+
+pub(super) fn request_material(
+    prep: &mut nara_render_data_3d::render_assets3d::RenderAssetRequests3d<crate::Shader3dAsset>,
+    world: &mut World,
+    entity: Entity,
+    slot: &AssetSlot<nara_asset::model::Material3dAsset>,
+) {
+    prep.material(world, entity, slot);
+    if world.get::<crate::ShaderMaterial3d>(entity).is_none()
+        && let Some(product) =
+            nara_render_data_3d::render_assets3d::material_custom_shader(world, slot)
+    {
+        prep.shader_product(world, entity, product);
+    }
 }
 
 fn request_slots<T: Asset>(world: &mut World, slots: Vec<AssetSlot<T>>) {

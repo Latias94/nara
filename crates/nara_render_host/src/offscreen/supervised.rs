@@ -83,7 +83,11 @@ impl SupervisedOffscreenRunner {
         let run = || -> Result<AppExit, OffscreenRunnerError> {
             let host = DevRuntimeHost::connect_from_env(DevLaunchMode::Offscreen)?;
             let requirements = app.world().get_resource::<GpuDeviceRequirements>().cloned();
-            let gpu = OffscreenRunner::request_gpu(None, requirements)?;
+            let gpu = if let Some(passes) = app.world().get_non_send::<RenderPassRegistry>() {
+                OffscreenRunner::request_gpu_for_passes(None, requirements, passes)?
+            } else {
+                OffscreenRunner::request_gpu(None, requirements)?
+            };
             Self::start(gpu, app, host)?.run()
         };
         run().map_err(|error| AppRunError::runner(error.to_string()))

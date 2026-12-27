@@ -6,34 +6,101 @@ const RECORD: usize = 44;
 const MAX_DECALS: usize = 2048;
 const _: () = assert!(std::mem::size_of::<[u32; RECORD]>() == 176);
 const CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D decal frame budget");
-type Selected<'a> = Vec<(&'a LitDecalItem3d, ClusterSpan)>;
+#[derive(Default)]
+pub(in crate::gpu) struct DecalScratch {
+    pub(super) planned: Vec<usize>,
+    pub(super) selected: Vec<(usize, ClusterSpan)>,
+    pub(super) prefix: Vec<u32>,
+    pub(super) origin: Vec3,
+    records: Vec<u32>,
+}
 
-pub(super) fn visible<'a>(
-    batches: &ViewBatches,
-    grid: &ClusterGrid,
-    items: &'a [LitDecalItem3d],
-) -> Selected<'a> {
-    let mut visible: Vec<_> = items
-        .iter()
-        .filter_map(|item| {
-            let bounds = item.bounds;
-            if !batches.visibility.sees_sphere(
-                item.entity,
-                item.layers,
-                Some((&batches.frustum, bounds)),
-            ) || !item.world.is_finite()
-                || item.world.matrix3.determinant() == 0.0
-                || !item.half_extents.is_finite()
-                || item.half_extents.min_element() <= 0.0
-            {
-                return None;
-            }
-            Some((item, grid.sphere(bounds.center(), bounds.radius())?))
-        })
-        .collect();
-    visible.sort_unstable_by_key(|(item, _)| (item.order, item.entity));
-    visible.truncate(MAX_DECALS);
-    visible
+fn inverse_rows(world: Affine3A, extents: Vec3) -> Option<[f32; 16]> {
+    if !world.is_finite() || !extents.is_finite() || extents.min_element() <= 0. {
+        return None;
+    }
+    let mut linear = world;
+    linear.translation = Default::default();
+    let scaled = Mat4::from(linear * Affine3A::from_scale(extents));
+    let determinant = scaled.determinant();
+    if !determinant.is_finite() || determinant == 0. {
+        return None;
+    }
+    let inverse = scaled.try_inverse()?;
+    inverse
+        .is_finite()
+        .then(|| inverse.transpose().to_cols_array())
+}
+
+impl DecalScratch {
+    pub(in crate::gpu) fn reset(&mut self) {
+        self.planned.clear();
+        self.selected.clear();
+        self.prefix.clear();
+    }
+    pub(super) fn prepare(
+        &mut self,
+        items: &[LitDecalItem3d],
+        grid: &ClusterGrid,
+        origin: Vec3,
+        words: &[u32],
+    ) {
+        self.selected.clear();
+        self.selected.extend(self.planned.iter().filter_map(|&i| {
+            let bounds = items.get(i)?.bounds;
+            Some((i, grid.sphere(bounds.center(), bounds.radius())?))
+        }));
+        self.origin = origin;
+        self.prefix.clear();
+        if !self.selected.is_empty() {
+            self.prefix.extend_from_slice(words);
+        }
+    }
+
+    pub(in crate::gpu) fn plan(
+        &mut self,
+        batches: &ViewBatches,
+        view: &nara_render_core::ExtractedView,
+        items: &[LitDecalItem3d],
+        limit: u64,
+        mut request: impl FnMut(&LitDecalItem3d),
+    ) {
+        self.reset();
+        if items.is_empty()
+            || batches.shading != crate::CameraShading3d::Lit
+            || !batches.lit_decal_receiver
+        {
+            return;
+        }
+        let grid = ClusterGrid::new(batches.camera, view.viewport, Default::default());
+        self.selected
+            .extend(items.iter().enumerate().filter_map(|(i, item)| {
+                let bounds = item.bounds;
+                if !batches.visibility.sees_sphere(
+                    item.entity,
+                    item.layers,
+                    Some((&batches.frustum, bounds)),
+                ) {
+                    return None;
+                }
+                inverse_rows(item.world, item.half_extents)?;
+                Some((i, grid.sphere(bounds.center(), bounds.radius())?))
+            }));
+        self.selected
+            .sort_unstable_by_key(|&(i, _)| (items[i].order, items[i].entity, i));
+        self.selected.truncate(MAX_DECALS);
+        let mut available = (limit / 4).saturating_sub((CELLS + 1) as u64);
+
+        for (index, span) in &self.selected {
+            let Some(rest) = available.checked_sub((RECORD + span.cells().count()) as u64) else {
+                break;
+            };
+            available = rest;
+            self.planned.push(*index);
+            request(&items[*index]);
+        }
+        self.selected.clear();
+    }
 }
 
 pub(super) fn target_budget(
@@ -53,25 +120,31 @@ pub(super) fn target_budget(
 
 pub(super) fn append_table(
     lists: &mut ClusterLists,
-    prefix: &mut Vec<u32>,
-    mut selected: Selected<'_>,
-    origin: Vec3,
+    scratch: &mut DecalScratch,
+    items: &[LitDecalItem3d],
     atlas: &LightmapCache,
     limit: u64,
     budget: &mut u64,
 ) -> Result<[u32; 4], WgpuRenderError> {
+    let DecalScratch {
+        prefix,
+        selected,
+        origin,
+        records,
+        ..
+    } = scratch;
     let start = u32::try_from(prefix.len()).map_err(|_| CAPACITY)?;
     let available = limit.saturating_sub(u64::from(start) * 4).min(*budget);
     let mut words = CELLS + 1;
-    let mut records = Vec::new();
-    for (item, span) in &selected {
+    records.clear();
+    for (index, span) in selected.iter() {
         let next = words
             .checked_add(RECORD + span.cells().count())
             .ok_or(CAPACITY)?;
         if next as u64 > available / 4 {
             break;
         }
-        records.extend(record(item, origin, atlas));
+        records.extend(record(&items[*index], *origin, atlas));
         words = next;
     }
     let count = records.len() / RECORD;
@@ -81,10 +154,10 @@ pub(super) fn append_table(
     selected.truncate(count);
     let table = lists.pack_decals(
         selected
-            .into_iter()
+            .drain(..)
             .enumerate()
             .map(|(i, (_, span))| (i as u32, span)),
-        &records,
+        records,
         available,
     )?;
     debug_assert_eq!(words, table.len());
@@ -102,12 +175,8 @@ pub(super) fn append_table(
 // Three inverse linear rows, camera-relative center/feather, tint, UV frame, fades,
 // three physical atlas rectangles and four packed layer, mask and factor words.
 fn record(item: &LitDecalItem3d, origin: Vec3, atlas: &LightmapCache) -> [u32; RECORD] {
-    let mut pose = item.world;
-    let center = Vec3::from(pose.translation) - origin;
-    pose.translation = Default::default();
-    let rows = Mat4::from((pose * Affine3A::from_scale(item.half_extents)).inverse())
-        .transpose()
-        .to_cols_array();
+    let center = Vec3::from(item.world.translation) - origin;
+    let rows = inverse_rows(item.world, item.half_extents).expect("validated decal snapshot");
     let mut out = [0u32; RECORD];
     out[..12].copy_from_slice(&rows.map(f32::to_bits)[..12]);
     let (ellipse, feather) = match item.coverage {
@@ -150,15 +219,35 @@ fn record(item: &LitDecalItem3d, origin: Vec3, atlas: &LightmapCache) -> [u32; R
     {
         flags |= u32::from(enabled) << (2 + i);
     }
-    let pair = |x: f32, y: f32| {
-        let half = |x: f32| u32::from(nara_asset::image::f32_to_f16(x.clamp(0., 65504.)));
-        half(x) | (half(y) << 16)
-    };
     out[40] = layers[0] | (layers[1] << 16);
     out[41] = layers[2] | (flags << 16);
-    out[42] = pair(item.roughness, item.metallic);
-    out[43] = pair(item.normal_strength, item.emissive_strength);
+    out[42] = factor_pair(item.roughness, item.metallic);
+    out[43] = factor_pair(item.normal_strength, item.emissive_strength);
     out
+}
+
+fn factor_pair(x: f32, y: f32) -> u32 {
+    let half = |x: f32, default: f32| {
+        let finite = if x.is_finite() { x } else { default };
+        u32::from(nara_asset::image::f32_to_f16(if finite <= 0. {
+            0.
+        } else {
+            finite.min(65504.)
+        }))
+    };
+    half(x, 1.) | (half(y, 0.) << 16)
+}
+
+#[test]
+fn finite_positive_decal_factors_and_checked_scaled_transforms() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(factor_pair(bad, bad), 0x3c00);
+    }
+    assert_eq!(factor_pair(-0., -0.), 0);
+    for bad in [0., f32::MIN_POSITIVE, f32::MAX, f32::NAN] {
+        assert!(inverse_rows(Affine3A::IDENTITY, Vec3::splat(bad)).is_none());
+    }
+    assert!(inverse_rows(Affine3A::IDENTITY, Vec3::ONE).is_some());
 }
 
 #[test]

@@ -11,15 +11,24 @@ use super::{RenderPassContext, WgpuRenderError, premultiplied_clear_color};
 
 #[derive(Default)]
 pub(super) struct CanvasPipelines {
+    bindings: super::ResidencyBindGroupCache<(
+        wgpu::RenderPipeline,
+        wgpu::Buffer,
+        Option<wgpu::TextureView>,
+    )>,
     composite: HashMap<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
     clear: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
 
 impl CanvasPipelines {
+    pub(super) fn begin_frame(&mut self) {
+        self.bindings.begin_frame();
+    }
+
     pub(super) fn composite(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        source: &wgpu::TextureView,
+        source: super::GraphTexture<'_>,
         canvas: Option<WorldCanvasFrame>,
     ) -> Result<(), WgpuRenderError> {
         let linear =
@@ -38,7 +47,7 @@ impl CanvasPipelines {
             });
         let viewport = canvas.map(CanvasViewport::new);
         let rect = CanvasViewport::target_edges(viewport, context.target.extent);
-        let uniform = context.upload_buffer(
+        let (uniform, allocation) = context.upload_buffer_with_allocation(
             "nara_canvas_rect",
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&rect),
@@ -49,11 +58,24 @@ impl CanvasPipelines {
             offset: 0,
             size: wgpu::BufferSize::new(16),
         });
-        let binding = bind_group(
-            context.device,
-            "nara_canvas_source",
-            &pipeline.get_bind_group_layout(0),
-            &[binding(0, TextureView(source)), binding(1, rect)],
+        let binding = self.bindings.optional(
+            (
+                pipeline.clone(),
+                uniform.clone(),
+                Some(source.target.view.clone()),
+            ),
+            [Some(allocation), source.allocation_id],
+            || {
+                bind_group(
+                    context.device,
+                    "nara_canvas_source",
+                    &pipeline.get_bind_group_layout(0),
+                    &[
+                        binding(0, TextureView(source.target.view)),
+                        binding(1, rect),
+                    ],
+                )
+            },
         );
 
         let clear = canvas.map_or(wgpu::Color::TRANSPARENT, |canvas| {
@@ -93,16 +115,22 @@ impl CanvasPipelines {
             color.b as f32,
             color.a as f32,
         ];
-        let uniform = context.upload_buffer(
+        let (uniform, allocation) = context.upload_buffer_with_allocation(
             "nara_viewport_clear",
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&rgba),
         )?;
-        let group = bind_group(
-            context.device,
-            "nara_viewport_clear",
-            &pipeline.get_bind_group_layout(0),
-            &[binding(2, uniform.as_entire_binding())],
+        let group = self.bindings.get(
+            (pipeline.clone(), uniform.clone(), None),
+            &[allocation],
+            || {
+                bind_group(
+                    context.device,
+                    "nara_viewport_clear",
+                    &pipeline.get_bind_group_layout(0),
+                    &[binding(2, uniform.as_entire_binding())],
+                )
+            },
         );
         let load = if preserve_outside {
             wgpu::LoadOp::Load

@@ -3,8 +3,8 @@ use std::{
     sync::Arc,
 };
 
+use super::instances::MaterialId;
 use nara_asset::{Handle, RenderImage2d, image::SamplerDescriptor};
-use nara_ecs::Entity;
 use nara_pbr_shader::{Material3dBindingKind, Material3dResourceLayout};
 use nara_render_core::{
     RenderTarget, RenderViewId,
@@ -73,10 +73,10 @@ impl DeviceData {
         }
         let prepared = self
             .pipelines
-            .draw(kind, draw.entity, (tier, custom), frame)?;
+            .draw(kind, draw.material_id, (tier, custom), frame)?;
         let group = self
             .pipelines
-            .selected_resources(draw.entity)
+            .selected_resources(draw.material_id)
             .zip(prepared.layout.as_ref())
             .map(|(resources, layout)| {
                 self.custom_bindings.group(
@@ -84,8 +84,8 @@ impl DeviceData {
                     layout,
                     resources,
                     snapshot,
-                    draw.entity,
-                    self.pipelines.selected_parameters(draw.entity),
+                    draw.material_id,
+                    self.pipelines.selected_parameters(draw.material_id),
                     prepared.previous_parameters,
                     frame,
                 )
@@ -339,7 +339,7 @@ impl GroupDependencies {
 
 #[derive(PartialEq, Eq, Hash)]
 struct UniformKey {
-    entity: Entity,
+    entity: MaterialId,
     // Queue writes run before the encoded passes. Keep different target captures and
     // per-view motion histories in separate slots throughout a submission.
     target: RenderTarget,
@@ -389,7 +389,7 @@ impl CustomBindings {
         });
         self.uniforms.retain(|key, slot| {
             let idle = frame.saturating_sub(slot.used);
-            idle <= 3 || (idle <= 600 && world.get::<ShaderMaterial3d>(key.entity).is_some())
+            idle <= 3 || (idle <= 600 && world.get_entity(key.entity.0).is_ok())
         });
     }
 
@@ -403,7 +403,7 @@ impl CustomBindings {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: RenderViewId,
-        parameters: &HashMap<Entity, Arc<[u8]>>,
+        parameters: &HashMap<MaterialId, Arc<[u8]>>,
         frame: u64,
     ) {
         for (&entity, bytes) in parameters {
@@ -455,7 +455,7 @@ impl CustomBindings {
         layout: &wgpu::BindGroupLayout,
         resources: &PreparedResources,
         scene_color: Option<GraphTexture<'_>>,
-        entity: Entity,
+        entity: MaterialId,
         parameters: Option<&Arc<[u8]>>,
         previous_binding: Option<u32>,
         frame: u64,

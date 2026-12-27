@@ -84,6 +84,11 @@ impl Plugin for Render3dCorePlugin {
                 message: error.to_string(),
             }
         })?;
+        if let Some(server) = app.world().get_resource::<AssetServer>()
+            && !server.loader_registry().contains::<Shader3dAsset>()
+        {
+            app.register_asset_loader(crate::Shader3dLoader)?;
+        }
         crate::Material3dPropertyAnimationPlugin.build(app)?;
         nara_render_data::install_camera_sources(app)?;
         authored::register_dependency_kinds(app)?;
@@ -146,11 +151,6 @@ impl Plugin for Render3dCorePlugin {
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-        if let Some(server) = app.world().get_resource::<AssetServer>()
-            && !server.loader_registry().contains::<Shader3dAsset>()
-        {
-            app.register_asset_loader(crate::Shader3dLoader)?;
-        }
         nara_render_data::register_render_data_schemas(app).map_err(|error| {
             PluginError::SetupFailed {
                 plugin: RENDER_3D_CORE_PLUGIN_ID,

@@ -32,7 +32,7 @@ use super::{
     shadows::CASCADE_COUNT,
 };
 
-mod decals;
+pub(super) mod decals;
 mod geometry;
 mod instance_buffer;
 pub(super) use geometry::GeometryBindings;
@@ -228,7 +228,7 @@ impl FrameData {
         let empty_tiles = append_storage(bytes, bytemuck::bytes_of(&TileData::zeroed()), &limits)?;
 
         let shared_atlas = view_draws.shared_atlas_owner(scene);
-        let mut pending_decals = Vec::new();
+
         let mut lighting_cache = HashMap::new();
         let mut shadow_views = Vec::new();
         let mut irradiance_grids = Vec::new();
@@ -338,9 +338,11 @@ impl FrameData {
                 .irradiance_probes
                 .iter()
                 .any(|probe| probe.views() & view_mask != 0);
+            data.decal_view = [0; 4];
+            let mut scratch = batches.decals.borrow_mut();
             let cluster_words = if (batches.needs_lighting()
                 && (has_lights || has_probes || has_irradiance))
-                || !decals.is_empty()
+                || !scratch.planned.is_empty()
             {
                 let grid = ClusterGrid::new(camera, view.viewport, jitter);
                 data.cluster = grid.view;
@@ -360,14 +362,11 @@ impl FrameData {
                     limits.max_storage_buffer_binding_size,
                 )?;
                 data.reflection_view[1] = if has_probes { probe_offset + 1 } else { 0 };
-                let selected = decals::visible(batches, &grid, decals);
+                scratch.prepare(decals, &grid, origin, words);
                 if has_irradiance {
                     irradiance_grids.push((view_index, grid));
                 }
-                if !selected.is_empty() {
-                    pending_decals.push((view.id, origin, words.to_vec(), selected));
-                    empty_clusters
-                } else if words.is_empty() {
+                if !scratch.selected.is_empty() || words.is_empty() {
                     empty_clusters
                 } else {
                     append(bytes, bytemuck::cast_slice(words), storage_alignment)?
@@ -454,22 +453,35 @@ impl FrameData {
             bytes.len(),
             storage_alignment,
             limits.max_buffer_size,
-            pending_decals.iter().map(|(_, _, words, _)| words.len()),
+            context.frame.views().iter().filter_map(|view| {
+                let scratch = view_draws.view(view.id).ok()?.decals.borrow();
+                (!scratch.selected.is_empty()).then_some(scratch.prefix.len())
+            }),
         )?;
-        for (id, origin, mut prefix, selected) in pending_decals {
+        for view in context
+            .frame
+            .views()
+            .iter()
+            .filter(|v| v.mapping_3d().is_some())
+        {
+            let id = view.id;
+            let mut scratch = view_draws.view(id)?.decals.borrow_mut();
+            if scratch.selected.is_empty() {
+                continue;
+            }
             let bindings = views.get_mut(&id).expect("planned decal view");
             let decal_view = decals::append_table(
                 cluster_lists,
-                &mut prefix,
-                selected,
-                origin,
+                &mut scratch,
+                decals,
                 lightmaps,
                 limits.max_storage_buffer_binding_size,
                 &mut budget,
             )?;
+            let prefix = &scratch.prefix;
             if !prefix.is_empty() {
                 bindings.cluster_words =
-                    append(bytes, bytemuck::cast_slice(&prefix), storage_alignment)?;
+                    append(bytes, bytemuck::cast_slice(prefix), storage_alignment)?;
             }
             let offset = bindings.main.offset as usize
                 + std::mem::offset_of!(super::scene::ViewData, decal_view);
@@ -644,37 +656,42 @@ impl FrameData {
 
     pub(super) fn sky_view(
         &self,
+        cache: &mut super::bindings::PassBindings,
         context: &mut RenderPassContext<'_>,
         pipeline: &Pipelines,
         images: &mut ImageBindings,
         (id, sky): (RenderViewId, Option<&nara_asset::image::ImageAsset>),
-        ibl: &IblBindings,
-        probes: &ProbeBinding,
+        (ibl, probes): (&IblBindings, &ProbeBinding),
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let main = self.view_bindings(id)?.main;
-        let sky = images.view(context, sky)?;
+        let (sky, sky_id) = images.sky_view(context, sky)?;
         let sampler = context.image_sampler(SamplerDescriptor {
             address_mode_u: AddressMode::Repeat,
             ..SamplerDescriptor::LINEAR_CLAMP
         });
         let [_, specular, _, ibl_sampler] = ibl.entries();
-        Ok(bind_group(
+        Ok(cache.group(
             context.device,
-            "nara_3d_sky_view",
             &pipeline.sky_view_layout,
-            &[
-                main.entry(0, &self.buffer),
-                texture_binding(2, &sky),
-                sampler_binding(3, &sampler),
-                specular,
-                ibl_sampler,
-                binding(16, probes.resource()),
-            ],
+            (
+                nara_render_core::gpu::BindGroupKind::Other,
+                "nara_3d_sky_view",
+                &[
+                    main.entry(0, &self.buffer),
+                    texture_binding(2, &sky),
+                    sampler_binding(3, &sampler),
+                    specular,
+                    ibl_sampler,
+                    binding(16, probes.resource()),
+                ],
+            ),
+            [Some(self.buffer_residency), sky_id],
         ))
     }
 
     pub(super) fn atmospheric_sky_view(
         &self,
+        cache: &mut super::bindings::PassBindings,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         id: RenderViewId,
@@ -683,11 +700,15 @@ impl FrameData {
         let sky = view
             .atmosphere
             .ok_or(WgpuRenderError::InvalidTarget("missing camera atmosphere"))?;
-        Ok(bind_group(
+        Ok(cache.group(
             device,
-            "nara_3d_atmospheric_sky_view",
             layout,
-            &[view.main.entry(0, &self.buffer), sky.entry(1, &self.buffer)],
+            (
+                nara_render_core::gpu::BindGroupKind::Other,
+                "nara_3d_atmospheric_sky_view",
+                &[view.main.entry(0, &self.buffer), sky.entry(1, &self.buffer)],
+            ),
+            [Some(self.buffer_residency)],
         ))
     }
 

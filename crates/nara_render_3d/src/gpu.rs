@@ -347,6 +347,17 @@ impl Gpu3dPass {
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
         gpu.pipelines.poll_groups(frame);
         let pipeline_cache = gpu.pipeline_cache.as_ref().or(context.pipeline_cache());
+        if target.sample_counts.contains(&MsaaSamples::X4) && !target.color_formats.is_empty() {
+            gpu.msaa
+                .get_or_insert_with(|| MsaaPipelines::new(context.device(), pipeline_cache))
+                .prewarm_depth(context.device());
+            if demand.is_none_or(|d| d.mrt.velocity) {
+                for mode in [motion::Fullscreen::SurfaceMsaa, motion::Fullscreen::Resolve] {
+                    gpu.motion
+                        .prewarm_surface(context.device(), pipeline_cache, mode);
+                }
+            }
+        }
         if warm_opaque {
             if context.capabilities().supports_compute_storage_textures()
                 && entries
@@ -357,7 +368,11 @@ impl Gpu3dPass {
                     .prewarm_scalar_packer(context.device(), pipeline_cache);
             }
             if demand.is_none_or(|view| view.mrt.velocity) {
-                gpu.motion.prewarm_surface(context.device(), pipeline_cache);
+                gpu.motion.prewarm_surface(
+                    context.device(),
+                    pipeline_cache,
+                    motion::Fullscreen::Surface,
+                );
             }
             let gtao = gpu
                 .gtao
@@ -393,6 +408,31 @@ impl Gpu3dPass {
     /// Derives a driver-cache fingerprint from the stock shaders and a cooked shader inventory.
     #[must_use]
     pub fn pso_shader_fingerprint(&self, manifest: &PsoManifest) -> blake3::Hash {
+        self.fingerprint_with_replays(manifest, Self::replay_sources())
+    }
+
+    fn replay_sources() -> [&'static str; 12] {
+        [
+            crate::shader::builtin::normal_material(),
+            crate::shader::builtin::mrt_normal(),
+            crate::shader::builtin::mrt_velocity(),
+            crate::shader::builtin::mrt_both(),
+            crate::shader::builtin::mrt_glass_normal(),
+            crate::shader::builtin::mrt_glass_both(),
+            crate::shader::builtin::reflectance_full(),
+            crate::shader::builtin::reflectance_lean(),
+            crate::shader::builtin::reflectance_unlit(),
+            crate::shader::builtin::motion_material(),
+            crate::shader::builtin::motion_material_msaa(),
+            crate::shader::builtin::transparent_material(),
+        ]
+    }
+
+    fn fingerprint_with_replays(
+        &self,
+        manifest: &PsoManifest,
+        replays: [&str; 12],
+    ) -> blake3::Hash {
         use nara_pbr_shader::builtin::{
             MTOON, MTOON_NO_CLOUD, MTOON_OUTLINE, MTOON_OUTLINE_NO_CLOUD, PBR, PBR_FALLBACK_FULL,
             PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_LEAN, PBR_LEAN_NO_CLOUD,
@@ -427,7 +467,10 @@ impl Gpu3dPass {
             PBR_VIEW_LEAN_WIND(),
             PBR_VIEW_UNLIT(),
             PBR_VIEW_UNLIT_WIND(),
-        ] {
+        ]
+        .into_iter()
+        .chain(replays)
+        {
             fingerprint.update(blake3::hash(source.as_bytes()).as_bytes());
         }
         for digest in manifest
@@ -453,7 +496,11 @@ impl Gpu3dPass {
     /// Returns the validation rejection for the latest requested material generation of an entity.
     #[must_use]
     pub fn material_pipeline_error(&self, entity: Entity) -> Option<&WgpuRenderError> {
-        self.gpu.as_ref()?.pipelines.rejection(entity)
+        self.scene
+            .instances
+            .binding_errors()
+            .find_map(|(id, e)| (id == entity).then_some(e))
+            .or_else(|| self.gpu.as_ref()?.pipelines.rejection(entity))
     }
 
     /// Returns statistics for the latest submitted frame of this target and view.
@@ -611,6 +658,7 @@ struct DeviceData {
         reflectance::SurfaceResolveKey,
         wgpu::BindGroup,
     >,
+    sky_groups: bindings::PassBindings,
     msaa: Option<MsaaPipelines>,
     oit: oit::OitComposite,
     motion: motion::MotionPipelines,
@@ -655,6 +703,7 @@ impl DeviceData {
             normal: gtao::NormalPipelines::default(),
             surface_replay_resolve: [None, None],
             surface_resolve_groups: Default::default(),
+            sky_groups: Default::default(),
             msaa: None,
             oit: oit::OitComposite::default(),
             motion: motion::MotionPipelines::default(),

@@ -699,3 +699,122 @@ fn occlusion_preserves_lod_and_resolves_each_view_and_secondary_policy() {
     table.sync(&world, &views);
     assert_eq!(table.draws.len(), table.order.len());
 }
+
+#[test]
+fn simultaneous_lod_draws_keep_descriptor_shader_and_parameter_identity() {
+    use crate::{Shader3dAsset, gpu::instances::InstanceTable};
+    use nara_asset::{
+        AssetProductRef, AssetServer, AssetSlot,
+        model::{
+            CustomShaderBinding3d, CustomShaderParamValue3d, CustomShaderTexture3d,
+            Material3dAsset, Material3dDescriptor,
+        },
+    };
+    let mut world = World::new();
+    let handles = std::array::from_fn(|_| mesh(&mut world));
+    let wall = group(&mut world, handles);
+    let mut server = AssetServer::default();
+    let mut assets = Assets::<Shader3dAsset>::default();
+    let mut expected = Vec::new();
+    for (i, level) in world
+        .get_mut::<LodGroup3d>(wall)
+        .unwrap()
+        .levels
+        .iter_mut()
+        .enumerate()
+    {
+        let product = AssetProductRef::from_bytes([31 + i as u8; 32]).unwrap();
+        let handle = server.reserve_product::<Shader3dAsset>(product).unwrap();
+        assets.insert(
+            handle,
+            Shader3dAsset::from_cooked(include_bytes!("../../../../fixtures/tint.nm3s")).unwrap(),
+        );
+        let tint = [0.25 + i as f32 * 0.5; 4];
+        let image = AssetProductRef::from_bytes([41 + i as u8; 32]).unwrap();
+        expected.push((handle, tint));
+        let binding = CustomShaderBinding3d {
+            shader: product,
+            interface_digest: None,
+            parameters: [("tint".into(), CustomShaderParamValue3d::Vec4(tint))].into(),
+            textures: vec![CustomShaderTexture3d {
+                slot: 0,
+                texture: image.into(),
+                sampler: Default::default(),
+            }],
+        };
+        level.material = Some(AssetSlot::Inline(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                custom_shader: Some(Box::new(binding)),
+                ..Default::default()
+            })
+            .unwrap(),
+        )));
+    }
+    world.insert_resource(server);
+    world.insert_resource(assets);
+    world.entity_mut(wall).insert((
+        GlobalTransform::IDENTITY,
+        nara_scene::spatial::InheritedVisibility::VISIBLE,
+        LodSettings3d {
+            transition_width: 2.,
+            ..Default::default()
+        },
+    ));
+    let window = window(WindowId::PRIMARY);
+    let cameras = [world.spawn_empty().id(), world.spawn_empty().id()];
+    let frame = packet(
+        &window,
+        [5., 9.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| ExtractedView {
+                order: i as _,
+                ..view(
+                    RenderViewId::try_acquire().unwrap(),
+                    cameras[i],
+                    window.id,
+                    d,
+                )
+            }),
+    );
+    let mut views = LodViews::default();
+    views.capture(&world, &[&frame], true);
+    let mut table = InstanceTable::default();
+    table.begin_extraction();
+    table.sync(&world, &views);
+    let mut ids = std::collections::HashMap::new();
+    for draw in &table.draws {
+        let shader = table.materials.get(draw.material).custom.as_ref().unwrap();
+        let handle = shader.shader_asset().unwrap();
+        let (_, tint) = expected.iter().find(|(h, _)| *h == handle).unwrap();
+        assert_eq!(
+            shader.uniform_data().unwrap().as_ref(),
+            bytemuck::bytes_of(tint)
+        );
+        if let Some(old) = ids.insert(draw.material_id, handle) {
+            assert_eq!(old, handle);
+        }
+    }
+    assert_eq!(ids.len(), 2);
+    assert_eq!(table.draws.iter().filter(|d| d.dithered).count(), 2);
+    let mut scene = crate::gpu::scene::Scene::default();
+    scene.instances = table;
+    let mut requests = crate::gpu::MaterialRequests::default();
+    requests.begin();
+    for index in 0..scene.instances.draws.len() {
+        requests.add(
+            &scene,
+            index,
+            crate::gpu::DrawPass::Depth(crate::MsaaSamples::Off, false),
+            (false, false, false),
+            false,
+        );
+    }
+    assert!(requests.finish(&scene));
+    for (id, handle) in ids {
+        assert_eq!(
+            requests.requested_shader(id).unwrap().shader_asset(),
+            Some(handle)
+        );
+    }
+}

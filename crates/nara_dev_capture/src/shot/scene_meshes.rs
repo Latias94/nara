@@ -54,6 +54,7 @@ pub struct SceneMesh {
     pub cull_back: bool,
     unassigned_material: bool,
     custom_material: bool,
+    custom_issue: Option<CaptureMissingMaterialReason>,
 }
 
 impl SceneMeshes {
@@ -87,7 +88,20 @@ impl SceneMeshes {
                     .get::<StandardMaterial>()
                     .and_then(|material| AssetResolver::resolve(world, Some(&material.0)).value)
                     .map(|material| material.descriptor());
-                let custom = entity.get::<ShaderMaterial3d>();
+                let explicit = entity.get::<ShaderMaterial3d>();
+                let binding = base
+                    .and_then(|m| m.custom_shader.as_ref())
+                    .filter(|_| explicit.is_none());
+                let (candidate, custom_issue) = match binding
+                    .map(|b| ShaderMaterial3d::descriptor_candidate(world, b))
+                {
+                    Some(Ok(None)) => (None, Some(CaptureMissingMaterialReason::MissingResource)),
+                    Some(Err(_)) => (None, Some(CaptureMissingMaterialReason::InvalidResource)),
+                    Some(Ok(shader)) => (shader, None),
+                    None => (None, None),
+                };
+                let custom = explicit.or(candidate.as_ref());
+                let custom_material = custom.is_some() || binding.is_some();
                 let uuid = std::iter::successors(Some(entity.id()), |&child| {
                     world.get::<ChildOf>(child).map(ChildOf::parent)
                 })
@@ -110,7 +124,7 @@ impl SceneMeshes {
                     })
                     .flatten();
                 let unsupported_geometry = dynamic
-                    || custom.is_some()
+                    || custom_material
                     || mesh
                         .as_ref()
                         .is_some_and(|mesh| mesh.topology() != MeshTopology::TriangleList);
@@ -124,9 +138,10 @@ impl SceneMeshes {
                     unsupported_geometry,
                     alpha_mode: base.map_or(AlphaMode::Opaque, |material| material.alpha_mode),
                     cull_back: base.is_none_or(|material| !material.double_sided),
-                    unassigned_material: custom.is_none()
+                    unassigned_material: !custom_material
                         && (base.is_none() || unassigned.contains(&entity.id())),
-                    custom_material: custom.is_some(),
+                    custom_material,
+                    custom_issue,
                 })
             })
             .collect();
@@ -192,7 +207,7 @@ impl SceneMeshes {
             let reason = if mesh.mesh.is_none() {
                 CaptureMissingMaterialReason::LodUnobserved
             } else if mesh.custom_material
-                && let Some(reason) = rejection(mesh.entity)
+                && let Some(reason) = mesh.custom_issue.or_else(|| rejection(mesh.entity))
             {
                 reason
             } else if mesh.unassigned_material {
@@ -516,6 +531,40 @@ fn draw_ranges(mesh: &MeshAsset) -> impl Iterator<Item = Range<u32>> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_only_shader_marks_geometry_unsupported_and_reports_waiting() {
+        use nara_asset::{
+            AssetProductRef,
+            model::{CustomShaderBinding3d, Material3dAsset, Material3dDescriptor},
+        };
+        let mut world = World::new();
+        world.init_resource::<SceneManager>();
+        world.init_resource::<Assets<ModelAsset>>();
+        let asset = Material3dAsset::new(Material3dDescriptor {
+            custom_shader: Some(Box::new(CustomShaderBinding3d {
+                shader: AssetProductRef::from_bytes([32; 32]).unwrap(),
+                interface_digest: None,
+                parameters: Default::default(),
+                textures: vec![],
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+        let mesh = nara_render_3d::geometry::quad(nara_core::Vec2::ONE).unwrap();
+        world.spawn((
+            GlobalTransform::IDENTITY,
+            Mesh3d::from_mesh(mesh),
+            StandardMaterial::from_asset(Arc::new(asset)),
+        ));
+        let snapshot = SceneMeshes::freeze(&mut world);
+        let mesh = &snapshot.meshes[0];
+        assert!(mesh.custom_material && mesh.unsupported_geometry);
+        assert!(matches!(
+            mesh.custom_issue,
+            Some(CaptureMissingMaterialReason::MissingResource)
+        ));
+    }
 
     #[test]
     fn distinguishes_missing_material_resources_from_rejected_pipelines() {

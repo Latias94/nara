@@ -376,7 +376,9 @@ fn assert_promoted(p: &Gpu3dPass, id: Entity) {
     );
     let pipelines = &p.gpu.as_ref().unwrap().pipelines;
     assert!(
-        pipelines.selected_resources(id).is_some(),
+        pipelines
+            .selected_resources((id, crate::gpu::instances::MaterialVariantKey::Ecs))
+            .is_some(),
         "{id:?} fell back"
     );
 }

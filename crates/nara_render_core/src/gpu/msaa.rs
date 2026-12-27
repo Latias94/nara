@@ -23,6 +23,8 @@ pub struct MsaaPipelines {
     pipeline_cache: Option<wgpu::PipelineCache>,
     color: RenderPipelineCache<(wgpu::TextureFormat, u32)>,
     clear_color: RenderPipelineCache<(wgpu::TextureFormat, u32, bool)>,
+    clear_groups: super::ResidencyBindGroupCache<(wgpu::RenderPipeline, wgpu::Buffer)>,
+    color_sources: super::ResidencyBindGroupCache<(wgpu::RenderPipeline, wgpu::TextureView)>,
     depth_sources: super::ResidencyBindGroupCache<wgpu::TextureView>,
     resolve_depth: Option<wgpu::RenderPipeline>,
     clear_depth: Option<wgpu::RenderPipeline>,
@@ -39,6 +41,8 @@ impl MsaaPipelines {
             pipeline_cache: cache.cloned(),
             color: RenderPipelineCache::new(device, 4),
             clear_color: RenderPipelineCache::new(device, 8),
+            clear_groups: Default::default(),
+            color_sources: Default::default(),
             depth_sources: Default::default(),
             resolve_depth: None,
             clear_depth: None,
@@ -48,7 +52,63 @@ impl MsaaPipelines {
 
     /// Advance residency once per submission, including frames without an MSAA view.
     pub fn begin_frame(&mut self) {
+        self.clear_groups.begin_frame();
+        self.color_sources.begin_frame();
         self.depth_sources.begin_frame();
+    }
+
+    /// None copies a color source. Some selects a viewport clear, with or without depth.
+    pub fn prewarm_color(
+        &mut self,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        clear: Option<bool>,
+        frame: u64,
+    ) -> Result<bool, WgpuRenderError> {
+        self.color_pipeline(format, samples, clear, frame, None)
+            .map(|(_, hit)| hit)
+    }
+
+    fn color_pipeline(
+        &mut self,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        clear: Option<bool>,
+        frame: u64,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<(wgpu::RenderPipeline, bool), WgpuRenderError> {
+        let cache = self.pipeline_cache.as_ref().or(cache);
+        let mut created = false;
+        let create = |device: &wgpu::Device| {
+            created = true;
+            let entry = if clear.is_some() {
+                ("nara_3d_viewport_clear_color", "fs_clear_color")
+            } else {
+                ("nara_3d_msaa", "fs_color")
+            };
+            Ok((
+                create_pipeline(
+                    device,
+                    &self.shader,
+                    entry,
+                    Some(format),
+                    samples,
+                    clear.filter(|v| *v).map(|_| false),
+                    cache,
+                ),
+                (),
+            ))
+        };
+        let (pipeline, ()) = match clear {
+            Some(depth) => {
+                self.clear_color
+                    .get_or_try_create((format, samples, depth), frame, create)?
+            }
+            None => self
+                .color
+                .get_or_try_create((format, samples), frame, create)?,
+        };
+        Ok((pipeline, !created))
     }
 
     pub fn prepare_clear_color(
@@ -60,23 +120,13 @@ impl MsaaPipelines {
         color: Color,
         frame: u64,
     ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroup), WgpuRenderError> {
-        let cache = self.pipeline_cache.as_ref().or(context.pipeline_cache());
-        let (pipeline, ()) =
-            self.clear_color
-                .get_or_try_create((format, samples, with_depth), frame, |device| {
-                    Ok((
-                        create_pipeline(
-                            device,
-                            &self.shader,
-                            ("nara_3d_viewport_clear_color", "fs_clear_color"),
-                            Some(format),
-                            samples,
-                            with_depth.then_some(false),
-                            cache,
-                        ),
-                        (),
-                    ))
-                })?;
+        let (pipeline, _) = self.color_pipeline(
+            format,
+            samples,
+            Some(with_depth),
+            frame,
+            context.pipeline_cache(),
+        )?;
         let linear = premultiplied_clear_color(color);
         let rgba = [
             linear.r as f32,
@@ -84,17 +134,21 @@ impl MsaaPipelines {
             linear.b as f32,
             linear.a as f32,
         ];
-        let uniform = context.upload_buffer(
+        let (uniform, allocation) = context.upload_buffer_with_allocation(
             "nara_3d_viewport_clear_color",
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&rgba),
         )?;
-        let group = bind_group(
-            context.device,
-            "nara_3d_viewport_clear_color",
-            &pipeline.get_bind_group_layout(0),
-            &[binding(2, uniform.as_entire_binding())],
-        );
+        let group =
+            self.clear_groups
+                .get((pipeline.clone(), uniform.clone()), &[allocation], || {
+                    bind_group(
+                        context.device,
+                        "nara_3d_viewport_clear_color",
+                        &pipeline.get_bind_group_layout(0),
+                        &[binding(2, uniform.as_entire_binding())],
+                    )
+                });
         Ok((pipeline, group))
     }
 
@@ -133,24 +187,24 @@ impl MsaaPipelines {
         samples: u32,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
-        let cache = self.pipeline_cache.as_ref().or(context.pipeline_cache());
-        let (pipeline, ()) =
-            self.color
-                .get_or_try_create((color.format, samples), frame, |device| {
-                    Ok((
-                        create_pipeline(
-                            device,
-                            &self.shader,
-                            ("nara_3d_msaa", "fs_color"),
-                            Some(color.format),
-                            samples,
-                            None,
-                            cache,
-                        ),
-                        (),
-                    ))
-                })?;
-        let binding = source_binding(context.device, &pipeline, 0, source.view);
+        self.copy_color_with_allocation(context, (source, None), color, samples, frame)
+    }
+
+    pub fn copy_color_with_allocation(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        (source, allocation): (RenderTargetView<'_>, Option<super::GpuAllocationId>),
+        color: RenderTargetView<'_>,
+        samples: u32,
+        frame: u64,
+    ) -> Result<(), WgpuRenderError> {
+        let (pipeline, _) =
+            self.color_pipeline(color.format, samples, None, frame, context.pipeline_cache())?;
+        let binding = self.color_sources.optional(
+            (pipeline.clone(), source.view.clone()),
+            [allocation],
+            || source_binding(context.device, &pipeline, 0, source.view),
+        );
         let label = if samples == 4 {
             "nara_3d_msaa_seed"
         } else {
@@ -170,18 +224,12 @@ impl MsaaPipelines {
         Ok(())
     }
 
-    pub fn resolve_depth(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        depth: super::GraphTexture<'_>,
-        target: RenderTargetView<'_>,
-        preserve: bool,
-    ) {
-        let viewport = context.active_view().map(|view| view.viewport);
-        let cache = self.pipeline_cache.as_ref().or(context.pipeline_cache());
-        let pipeline = self.resolve_depth.get_or_insert_with(|| {
+    pub fn prewarm_depth(&mut self, device: &wgpu::Device) -> bool {
+        let hit = self.resolve_depth.is_some();
+        let cache = self.pipeline_cache.as_ref();
+        self.resolve_depth.get_or_insert_with(|| {
             create_pipeline(
-                context.device,
+                device,
                 &self.shader,
                 ("nara_3d_msaa", "fs_depth"),
                 None,
@@ -190,6 +238,18 @@ impl MsaaPipelines {
                 cache,
             )
         });
+        hit
+    }
+    pub fn resolve_depth(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        depth: super::GraphTexture<'_>,
+        target: RenderTargetView<'_>,
+        preserve: bool,
+    ) {
+        let viewport = context.active_view().map(|view| view.viewport);
+        self.prewarm_depth(context.device);
+        let pipeline = self.resolve_depth.as_ref().unwrap();
         let binding =
             self.depth_sources
                 .optional(depth.target.view.clone(), [depth.allocation_id], || {
@@ -216,6 +276,12 @@ impl MsaaPipelines {
         context.record_draw_calls(1);
     }
 
+    pub fn prewarm_depth_clear(&mut self, device: &wgpu::Device) -> bool {
+        let hit = self.clear_depth.is_some();
+        self.depth_clear(device);
+        hit
+    }
+
     pub fn depth_clear(&mut self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         let cache = self.pipeline_cache.as_ref();
         self.clear_depth.get_or_insert_with(|| {
@@ -231,17 +297,21 @@ impl MsaaPipelines {
         })
     }
 
-    /// Removes the previous view's coverage only where the current opaque backdrop replaces it.
-    pub fn clear_outline(
+    pub fn prewarm_outline_clear(&mut self, device: &wgpu::Device) -> bool {
+        let hit = self.clear_outline.is_some();
+        self.outline_clear_pipeline(device, None);
+        hit
+    }
+
+    fn outline_clear_pipeline(
         &mut self,
-        context: &mut RenderPassContext<'_>,
-        target: RenderTargetView<'_>,
-        viewport: ViewportRect,
-    ) {
-        let cache = self.pipeline_cache.as_ref().or(context.pipeline_cache());
-        let pipeline = self.clear_outline.get_or_insert_with(|| {
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> &wgpu::RenderPipeline {
+        let cache = self.pipeline_cache.as_ref().or(cache);
+        self.clear_outline.get_or_insert_with(|| {
             create_pipeline(
-                context.device,
+                device,
                 &self.shader,
                 ("nara_3d_msaa", "fs_clear_outline"),
                 Some(wgpu::TextureFormat::Rgba8Unorm),
@@ -249,7 +319,17 @@ impl MsaaPipelines {
                 None,
                 cache,
             )
-        });
+        })
+    }
+
+    /// Removes the previous view's coverage only where the current opaque backdrop replaces it.
+    pub fn clear_outline(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        target: RenderTargetView<'_>,
+        viewport: ViewportRect,
+    ) {
+        let pipeline = self.outline_clear_pipeline(context.device, context.pipeline_cache());
         let mut pass = begin_color_pass(
             context.encoder,
             target.view,

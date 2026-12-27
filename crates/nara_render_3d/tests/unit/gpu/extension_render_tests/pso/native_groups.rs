@@ -1,3 +1,4 @@
+use crate::Material3dOptions;
 use std::{
     sync::mpsc::{Sender, channel},
     task::{Wake, Waker},

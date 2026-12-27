@@ -8,10 +8,10 @@ use std::{
     task::Poll,
 };
 
+use crate::gpu::instances::MaterialId;
 use nara_ecs::{Entity, World};
 #[cfg(feature = "shader-reflect")]
 use nara_pbr_shader::Material3dBindingKind;
-use nara_pbr_shader::Material3dOptions;
 #[cfg(not(feature = "shader-reflect"))]
 use nara_pbr_shader::ShaderCompileError;
 use nara_render_core::gpu::RenderPassContext;
@@ -42,11 +42,11 @@ pub(in crate::gpu) enum FrameMaterial {
     Stock,
     Fallback(MaterialLayoutTier),
     Custom(u64),
-    Parameters(Entity),
+    Parameters(MaterialId),
 }
 
 impl FrameMaterial {
-    pub(in crate::gpu) fn requested(entity: Entity, material: &ShaderMaterial3d) -> Self {
+    pub(in crate::gpu) fn requested(entity: MaterialId, material: &ShaderMaterial3d) -> Self {
         // Parameter bindings include the entity's current and previous motion values.
         if material.resource_layout().uniform_size().is_some() {
             Self::Parameters(entity)
@@ -231,36 +231,21 @@ impl Pipelines {
     pub(in crate::gpu) fn capture_last_good(
         &mut self,
         world: &World,
-        options: &mut HashMap<Entity, Material3dOptions>,
+        options: &mut HashMap<MaterialId, ShaderMaterial3d>,
     ) {
-        self.promotions.retain(|entity, state| {
-            if let Some(authored) = world.get::<ShaderMaterial3d>(*entity) {
-                return state
+        self.promotions.retain(|&(entity, variant), state| {
+            variant.retained(
+                world,
+                entity,
+                state
                     .promotion
                     .active
                     .as_ref()
-                    .is_none_or(|active| active.material.matches_resident_shader(authored, world));
-            }
-            let slot = world
-                .get::<crate::MultiMesh3d>(*entity)
-                .and_then(|batch| batch.material.as_ref())
-                .or_else(|| world.get::<crate::StandardMaterial>(*entity).map(|m| &m.0));
-            let product = slot.and_then(|s| {
-                nara_render_data_3d::render_assets3d::material_custom_shader(world, s)
-            });
-            product.is_some_and(|id| {
-                let slot = nara_asset::AssetSlot::<crate::Shader3dAsset>::product(id);
-                let handle = nara_asset::AssetResolver::resolve(world, Some(&slot)).handle;
-                state.promotion.active.as_ref().is_none_or(|active| {
-                    active.material.shader_asset() == handle
-                        && active
-                            .material
-                            .matches_resident_shader(&active.material, world)
-                })
-            })
+                    .map(|active| &active.material),
+            )
         });
         options.extend(self.promotions.iter().filter_map(|(&entity, state)| {
-            Some((entity, state.promotion.active.as_ref()?.material.options()))
+            Some((entity, state.promotion.active.as_ref()?.material.clone()))
         }));
     }
 
@@ -345,7 +330,7 @@ impl Pipelines {
 
     pub(super) fn covers_draw(
         &self,
-        entity: Entity,
+        entity: MaterialId,
         scene_color: bool,
         recorded: &HashSet<PassPipeline>,
     ) -> bool {
@@ -372,7 +357,7 @@ impl Pipelines {
     ) -> HashSet<PipelineKey> {
         let mut fallback = HashSet::new();
         let mut resources = ResourceResults::new();
-        for (&entity, request) in &requests.by_entity {
+        for (&entity, request) in &requests.by_material {
             self.material_selection.remove(&entity);
             let mut state = self.promotions.remove(&entity).unwrap_or_default();
             state.uses_tier2 = request.uses_tier2;
@@ -387,7 +372,14 @@ impl Pipelines {
                     .clone()
             };
             state.waiting_resources = false;
-            let candidate = self.candidate(request, &mut state, &mut prepared, frame);
+            let candidate = match scene.instances.blocked_shader(entity) {
+                Some(Some(error)) => Poll::Ready(Err(error.clone())),
+                Some(None) => {
+                    state.waiting_resources = true;
+                    Poll::Pending
+                }
+                None => self.candidate(request, &mut state, &mut prepared, frame),
+            };
             let mut previous_route = None;
             if let Poll::Ready(Ok(next)) = &candidate
                 && let Some(active) = &state.promotion.active
@@ -560,25 +552,29 @@ impl Pipelines {
     ) -> impl Iterator<Item = (Entity, &WgpuRenderError)> + '_ {
         self.promotions
             .iter()
-            .filter_map(|(&entity, state)| Some((entity, state.promotion.rejection.as_ref()?)))
+            .filter_map(|(&entity, state)| Some((entity.0, state.promotion.rejection.as_ref()?)))
     }
 
     pub(in crate::gpu) fn rejection(&self, entity: Entity) -> Option<&WgpuRenderError> {
-        self.promotions.get(&entity)?.promotion.rejection.as_ref()
+        self.rejections()
+            .find_map(|(id, e)| (id == entity).then_some(e))
     }
 
-    pub(in crate::gpu) fn selected_resources(&self, entity: Entity) -> Option<&PreparedResources> {
+    pub(in crate::gpu) fn selected_resources(
+        &self,
+        entity: MaterialId,
+    ) -> Option<&PreparedResources> {
         Some(&self.material_selection.get(&entity)?.resources)
     }
 
-    pub(in crate::gpu) fn selected_parameters(&self, entity: Entity) -> Option<&Arc<[u8]>> {
+    pub(in crate::gpu) fn selected_parameters(&self, entity: MaterialId) -> Option<&Arc<[u8]>> {
         self.material_selection
             .get(&entity)?
             .material
             .uniform_data()
     }
 
-    pub(in crate::gpu) fn motion_material(&self, entity: Entity) -> Option<MotionMaterial> {
+    pub(in crate::gpu) fn motion_material(&self, entity: MaterialId) -> Option<MotionMaterial> {
         let selected = self.material_selection.get(&entity)?;
         selected
             .material
@@ -598,7 +594,7 @@ impl Pipelines {
 
     pub(in crate::gpu) fn frame_material(
         &self,
-        entity: Entity,
+        entity: MaterialId,
         requested: &ShaderMaterial3d,
     ) -> FrameMaterial {
         self.material_selection.get(&entity).map_or(
@@ -607,7 +603,7 @@ impl Pipelines {
         )
     }
 
-    fn fallback_tier(&self, entity: Entity, tier: MaterialLayoutTier) -> MaterialLayoutTier {
+    fn fallback_tier(&self, entity: MaterialId, tier: MaterialLayoutTier) -> MaterialLayoutTier {
         if tier == MaterialLayoutTier::FullPbr
             && self
                 .promotions
@@ -623,7 +619,7 @@ impl Pipelines {
     pub(in crate::gpu) fn draw(
         &mut self,
         kind: PassPipeline,
-        entity: Entity,
+        entity: MaterialId,
         (requested_tier, custom): (MaterialLayoutTier, bool),
         frame: u64,
     ) -> Result<DrawPipeline, WgpuRenderError> {
@@ -655,7 +651,10 @@ impl Pipelines {
         }
         if custom
             && !self.material_selection.contains_key(&entity)
-            && self.rejection(entity).is_none()
+            && self
+                .promotions
+                .get(&entity)
+                .is_none_or(|s| s.promotion.rejection.is_none())
             && !self
                 .promotions
                 .get(&entity)

@@ -316,6 +316,31 @@ pub(super) struct NormalPipelines {
 }
 
 impl NormalPipelines {
+    pub(super) fn prewarm(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> bool {
+        let hit = self.pipeline.is_some();
+        self.pipeline.get_or_insert_with(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(NORMAL),
+                source: wgpu::ShaderSource::Wgsl(GTAO().into()),
+            });
+            let pipeline = create_pipeline(
+                device,
+                cache,
+                &shader,
+                NORMAL,
+                "fs_view_normal",
+                &[Some(NORMAL_FORMAT.into())],
+            );
+            let layout = pipeline.get_bind_group_layout(0);
+            (pipeline, layout)
+        });
+        hit
+    }
+
     pub(super) fn begin_frame(&mut self) {
         self.groups.begin_frame();
     }
@@ -335,24 +360,8 @@ impl NormalPipelines {
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&settings),
         )?;
-        let (pipeline, layout) = self.pipeline.get_or_insert_with(|| {
-            let shader = context
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(NORMAL),
-                    source: wgpu::ShaderSource::Wgsl(GTAO().into()),
-                });
-            let pipeline = create_pipeline(
-                context.device,
-                context.pipeline_cache(),
-                &shader,
-                NORMAL,
-                "fs_view_normal",
-                &[Some(NORMAL_FORMAT.into())],
-            );
-            let layout = pipeline.get_bind_group_layout(0);
-            (pipeline, layout)
-        });
+        self.prewarm(context.device, context.pipeline_cache());
+        let (pipeline, layout) = self.pipeline.as_ref().unwrap();
         let entries = [
             buffer_binding(0, &uniform, 0, VIEW_SIZE),
             texture_binding(1, depth.target.view),

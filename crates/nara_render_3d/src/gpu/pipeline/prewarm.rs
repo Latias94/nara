@@ -125,7 +125,7 @@ pub(in crate::gpu) struct WarmPlan<'a> {
 #[derive(Default)]
 pub(in crate::gpu) struct Concrete {
     keys: HashSet<PipelineKey>,
-    draws: HashMap<nara_ecs::Entity, DrawRequirements>,
+    draws: HashMap<crate::gpu::instances::MaterialId, DrawRequirements>,
     pub(in crate::gpu) shaders: HashMap<[u8; 32], crate::ShaderMaterial3d>,
 }
 
@@ -140,7 +140,7 @@ struct DrawRequirements {
 impl Concrete {
     pub(super) fn capture(
         &mut self,
-        entity: nara_ecs::Entity,
+        entity: crate::gpu::instances::MaterialId,
         material: &crate::gpu::instances::Material,
         pass: PassPipeline,
         transmission: bool,

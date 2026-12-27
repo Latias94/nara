@@ -7,9 +7,9 @@ use std::{
     task::Waker,
 };
 
+use super::instances::MaterialId;
 pub(super) use crate::gpu::bindings::{buffer_entry, depth_texture_entry};
 use crate::shader::builtin::ATMOSPHERIC_SKY;
-use nara_ecs::Entity;
 use nara_pbr_shader::builtin::{
     MTOON, MTOON_NO_CLOUD, MTOON_OUTLINE, MTOON_OUTLINE_NO_CLOUD, PBR, PBR_FALLBACK_FULL,
     PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_LEAN, PBR_LEAN_NO_CLOUD, PBR_NO_CLOUD,
@@ -575,8 +575,8 @@ pub(super) struct Pipelines {
     pub(super) stock_draw_misses: usize,
     entries: PipelineCache,
     depth_entries: PipelineCache,
-    promotions: HashMap<Entity, MaterialState>,
-    material_selection: HashMap<Entity, ValidatedMaterial>,
+    promotions: HashMap<MaterialId, MaterialState>,
+    material_selection: HashMap<MaterialId, ValidatedMaterial>,
     groups: HashMap<GroupKey, TrackedGroup>,
     pending_groups: Vec<GroupKey>,
     pub(super) redraw_waker: Option<Waker>,

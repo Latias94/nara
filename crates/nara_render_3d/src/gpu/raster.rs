@@ -120,12 +120,12 @@ impl DeviceData {
                     record.frame,
                 )?;
                 let binding = record.data.sky_view(
+                    &mut self.sky_groups,
                     context,
                     &self.pipelines,
                     &mut self.images,
                     (record.view.id, image.as_ref()),
-                    &ibl,
-                    &probes,
+                    (&ibl, &probes),
                 )?;
                 sky = Some((pipeline, binding));
             }
@@ -148,6 +148,7 @@ impl DeviceData {
                 self.pipelines
                     .sky(attachments.color.format, record.samples, true, record.frame)?;
             let binding = record.data.atmospheric_sky_view(
+                &mut self.sky_groups,
                 context.device,
                 &self.pipelines.atmospheric_sky_layout,
                 record.view.id,

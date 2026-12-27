@@ -175,7 +175,7 @@ impl BatchScratch {
         &mut self,
         scene: &Scene,
         visible: impl Iterator<Item = (usize, f32)>,
-        select: impl Fn(Entity, &ShaderMaterial3d) -> FrameMaterial,
+        select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(), &'static str> {
@@ -479,7 +479,7 @@ impl BatchScratch {
                         index,
                         layer,
                         route: draw.route,
-                        selected: FrameMaterial::requested(draw.entity, custom),
+                        selected: FrameMaterial::requested(draw.material_id, custom),
                         mesh: super::super::pipeline::MeshPipeline {
                             indirect,
                             ..super::super::pipeline::MeshPipeline::for_draw(draw, material.alpha)
@@ -525,7 +525,7 @@ impl BatchScratch {
     pub(super) fn append_visible(
         &mut self,
         scene: &Scene,
-        select: impl Fn(Entity, &ShaderMaterial3d) -> FrameMaterial,
+        select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
         start: u32,
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
@@ -590,7 +590,9 @@ impl BatchScratch {
                         material: material
                             .custom
                             .as_ref()
-                            .map_or(FrameMaterial::Stock, |custom| select(draw.entity, custom)),
+                            .map_or(FrameMaterial::Stock, |custom| {
+                                select(draw.material_id, custom)
+                            }),
                         layer,
                         double_sided: draw.double_sided,
                         reflected: draw.reflected,

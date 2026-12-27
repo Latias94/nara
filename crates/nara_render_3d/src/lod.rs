@@ -71,22 +71,34 @@ type LodChanges = SystemState<(
         Entity,
         (
             With<LodGroup3d>,
-            Or<(Changed<LodGroup3d>, Without<LodState>)>,
+            Or<(
+                Changed<LodGroup3d>,
+                Changed<crate::ShaderMaterial3d>,
+                Without<LodState>,
+            )>,
         ),
     >,
     RemovedComponents<'static, 'static, LodGroup3d>,
+    RemovedComponents<'static, 'static, crate::ShaderMaterial3d>,
 )>;
 
 fn hydrate_lod_products(
     world: &mut World,
     changes: &mut LodChanges,
-    mut prep: Local<nara_render_data_3d::render_assets3d::RenderAssetRequests3d>,
+    mut prep: Local<
+        nara_render_data_3d::render_assets3d::RenderAssetRequests3d<crate::Shader3dAsset>,
+    >,
     mut snapshots: Local<LodSnapshots>,
 ) {
     prep.begin(world);
-    let (changed, mut removed) = changes.get(world).expect("LOD change readers");
+    let (changed, mut removed, mut shaders) = changes.get(world).expect("LOD change readers");
     prep.dirty.extend(changed.iter());
     prep.dirty.extend(removed.read());
+    prep.dirty.extend(
+        shaders
+            .read()
+            .filter(|e| world.get::<LodGroup3d>(*e).is_some()),
+    );
     let mut dirty = std::mem::take(&mut prep.dirty);
     let prune = !dirty.is_empty();
     let mut visited = 0;
@@ -106,7 +118,7 @@ fn hydrate_lod_products(
         for level in &levels {
             prep.mesh(world, entity, &level.mesh);
             if let Some(slot) = &level.material {
-                prep.material(world, entity, slot);
+                crate::authored::request_material(&mut prep, world, entity, slot);
             }
         }
         let levels = levels

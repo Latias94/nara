@@ -82,19 +82,24 @@ impl Gpu3dPass {
             );
     }
 
-    pub(in crate::gpu) fn plan_lightmaps(&self, batches: &ViewBatches, directional_cookies: bool) {
-        // Graph planning runs for all destinations before the first cache prepare.
+    pub(in crate::gpu) fn plan_lightmaps(
+        &self,
+        batches: &ViewBatches,
+        directional_cookies: bool,
+        view: &nara_render_core::ExtractedView,
+        limit: u64,
+    ) {
+        // Retain indices into the immutable target capture, then use the jittered
+        // raster grid for exact cell coverage at upload time.
         if let Some(effects) = &self.effects {
             let mut requests = self.lightmap_views.borrow_mut();
-            for item in effects.lit_decals_snapshot() {
-                if batches.visibility.sees_sphere(
-                    item.entity,
-                    item.layers,
-                    Some((&batches.frustum, item.bounds)),
-                ) {
-                    requests.add_decal(item);
-                }
-            }
+            batches.decals.borrow_mut().plan(
+                batches,
+                view,
+                effects.lit_decals_snapshot(),
+                limit,
+                |item| requests.add_decal(item),
+            );
         }
         let lit = batches.needs_lighting();
         if !lit && !directional_cookies {

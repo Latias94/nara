@@ -1394,7 +1394,11 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
             .as_ref()
             .unwrap()
             .pipelines;
-        let resources = std::ptr::from_ref(pipelines.selected_resources(entity).unwrap());
+        let resources = std::ptr::from_ref(
+            pipelines
+                .selected_resources((entity, crate::gpu::instances::MaterialVariantKey::Ecs))
+                .unwrap(),
+        );
         (
             raster_pixel(&pixels, image.extent(), 16, 16),
             resources,
@@ -1551,7 +1555,7 @@ fn pso_candidate_waits_for_bc_array_upload_and_keeps_last_good_on_resource_rejec
                     .as_ref()
                     .unwrap()
                     .pipelines
-                    .selected_resources(entity)
+                    .selected_resources((entity, crate::gpu::instances::MaterialVariantKey::Ecs))
                     .is_some(),
                 ready
             );
@@ -1782,7 +1786,11 @@ fn exact_prewarm_promoted_full_lighting_uses_lean_depth_and_shadow() {
         .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
         .unwrap();
     let pipelines = &mut pass.gpu.as_mut().unwrap().pipelines;
-    assert!(pipelines.selected_resources(entity).is_some());
+    assert!(
+        pipelines
+            .selected_resources((entity, crate::gpu::instances::MaterialVariantKey::Ecs))
+            .is_some()
+    );
     let key = crate::gpu::pipeline::MeshPipeline::for_draw(
         &pass.scene.instances.draws[0],
         PsoAlphaMode::Opaque,
@@ -1793,7 +1801,12 @@ fn exact_prewarm_promoted_full_lighting_uses_lean_depth_and_shadow() {
         crate::gpu::pipeline::PassPipeline::Shadow(key),
     ] {
         let prepared = pipelines
-            .draw(kind, entity, (MaterialLayoutTier::FullPbr, true), 1)
+            .draw(
+                kind,
+                (entity, crate::gpu::instances::MaterialVariantKey::Ecs),
+                (MaterialLayoutTier::FullPbr, true),
+                1,
+            )
             .unwrap();
         assert_eq!(prepared.tier, MaterialLayoutTier::LeanPbr);
     }
@@ -2455,7 +2468,7 @@ fn effect_only_prewarm_polls_without_dispatch_and_terminates() {
         EffectPsoContext3d, EffectPsoOwnerId, EffectPsoPassKind, EffectPsoRecipeKey3d,
         EffectPsoView3d, PsoPrewarmOutcome as Outcome,
     };
-    struct Owner;
+    struct Owner(bool);
     impl RenderFeature3d for Owner {
         fn descriptor(&self) -> crate::FeatureDescriptor {
             crate::FeatureDescriptor::new(RenderFeature3dStage::AfterTransparent)
@@ -2478,6 +2491,7 @@ fn effect_only_prewarm_polls_without_dispatch_and_terminates() {
             _: &EffectPsoRecipeKey3d,
         ) -> Outcome {
             assert!(ctx.scene_lighting_layout.is_some());
+            assert_eq!(ctx.per_sample_shading, self.0);
             if ctx.allow_dispatch {
                 Outcome::Pending
             } else {
@@ -2489,7 +2503,12 @@ fn effect_only_prewarm_polls_without_dispatch_and_terminates() {
     let mut pass = Gpu3dPass::default();
     let manifest = PsoManifest::default();
     let before = pass.pso_shader_fingerprint(&manifest);
-    pass.register_feature(Owner);
+    pass.register_feature(Owner(
+        gpu.adapter()
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
+    ));
     assert_ne!(before, pass.pso_shader_fingerprint(&manifest));
     use nara_render_core::{ViewPipelineId, gpu::RenderPassRegistry};
     let mut registry = RenderPassRegistry::default();
@@ -2515,7 +2534,12 @@ fn effect_only_prewarm_polls_without_dispatch_and_terminates() {
         let step = |pass: &mut Gpu3dPass, n| pass.step_startup_prewarm(&gpu, Some(n)).unwrap();
         assert_eq!(step(pass, 0).unwrap().queued, 1);
         assert_eq!(step(pass, 1).unwrap().validating, 1);
-        assert_eq!(step(pass, 0).unwrap().resident, 1);
+        assert!(
+            nara_render_core::gpu::RenderViewPass::step_startup_prewarm(pass, &gpu, Some(0))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pass.startup_prewarm_report().unwrap().resident, 1);
         plan(pass);
         assert_eq!(step(pass, 1), None);
         let stats = pass.frame_pso_stats();
@@ -2527,5 +2551,56 @@ fn effect_only_prewarm_polls_without_dispatch_and_terminates() {
             stats.epoch["test_fx"].validated,
             stats.epoch["test_fx"].attempts
         );
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn startup_prewarm_auxiliary_recipes_charge_once_and_settle_in_slice() {
+    use crate::gpu::{motion::Fullscreen, pso_delivery::Auxiliary};
+    use nara_render_core::gpu::RenderViewPass;
+    let gpu = request_gpu();
+    let mut pass = Gpu3dPass::default();
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let recipes = [
+        Auxiliary::DepthResolve,
+        Auxiliary::DepthClear,
+        Auxiliary::OutlineClear,
+        Auxiliary::Motion(Fullscreen::Surface),
+        Auxiliary::Motion(Fullscreen::SurfaceMsaa),
+        Auxiliary::Motion(Fullscreen::Resolve),
+        Auxiliary::Motion(Fullscreen::Sky),
+        Auxiliary::Normal,
+        Auxiliary::Gtao(0),
+        Auxiliary::Gtao(1),
+        Auxiliary::Gtao(2),
+        Auxiliary::Exposure(0),
+        Auxiliary::Exposure(1),
+        Auxiliary::Color(format, 4, None),
+        Auxiliary::Color(format, 1, None),
+        Auxiliary::Color(format, 4, Some(true)),
+        Auxiliary::FeatureSurface(true, true),
+    ];
+    for cold in [true, false] {
+        pass.set_pso_manifest_with_shaders(PsoManifest::default(), []);
+        for recipe in recipes {
+            pass.plan_step(recipe);
+            pass.plan_step(recipe);
+        }
+        let mut steps = 0;
+        loop {
+            let progress = RenderViewPass::step_startup_prewarm(&mut pass, &gpu, Some(1)).unwrap();
+            steps += 1;
+            let report = pass.startup_prewarm_report().unwrap();
+            assert!(report.dispatched <= 1);
+            assert_eq!(progress.is_some(), report.blocking > 0);
+            if progress.is_none() {
+                assert_eq!(report.resident, recipes.len());
+                assert_eq!(report.cache_hits, if cold { 0 } else { recipes.len() });
+                break;
+            }
+            assert!(steps < recipes.len());
+        }
+        assert_eq!(steps, if cold { recipes.len() } else { 1 });
     }
 }
