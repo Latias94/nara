@@ -77,6 +77,7 @@ pub mod image;
 pub mod model;
 pub mod tilemap;
 pub use model::{export_mesh_to_glb, export_scene_to_glb};
+pub use nara_asset_formats::{vfx, vfx::*};
 #[cfg(feature = "runtime")]
 mod plugin;
 #[cfg(feature = "runtime")]

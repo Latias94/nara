@@ -16,7 +16,17 @@ mod material3d;
 pub mod mtoon;
 pub mod pso_manifest;
 pub mod replay;
+#[cfg(feature = "graph-authoring")]
 pub mod shader_graph;
+
+/// Opts an opaque draw out of receiving clustered decals.
+pub const NO_DECAL_RECEIVER_FLAG: u32 = 1 << 6;
+
+/// Cache identity for the stock material bases and default hooks.
+#[must_use]
+pub fn material_3d_bases_fingerprint() -> [u8; 32] {
+    material3d::material_3d_bases_fingerprint().into()
+}
 
 #[cfg(all(feature = "authoring", feature = "shader-wesl", any(unix, windows)))]
 mod import;

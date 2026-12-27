@@ -372,6 +372,16 @@ impl Cooker {
                 }
                 linked.extend(model.dependencies());
             }
+            #[cfg(feature = "3d")]
+            NpakEntryKind::VfxEffect3d => {
+                let effect = nara_asset::VfxEffect3dAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                linked.extend(effect.dependencies());
+            }
+            #[cfg(not(feature = "3d"))]
+            NpakEntryKind::VfxEffect3d => {
+                return Err(asset.error("VFX products require the 3d Cook feature"));
+            }
             NpakEntryKind::Material3d => {
                 let material =
                     Material3dAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;

@@ -78,6 +78,7 @@ pub(super) struct ViewData {
     pub(super) globals: GlobalShaderParams,
     pub(super) cloud_shadow_bounds: [f32; 4],
     pub(super) cloud_shadow_direction: [f32; 4],
+    pub decal_view: [u32; 4],
 }
 
 impl ViewData {

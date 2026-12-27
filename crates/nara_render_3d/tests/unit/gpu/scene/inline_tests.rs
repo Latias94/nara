@@ -212,3 +212,43 @@ fn view_fallbacks_only_require_active_attachments() {
         assert_eq!(settings.ssr, support.storage_compute);
     }
 }
+
+// Keep the offset checks in the defining module so private uniform fields stay private.
+impl ViewData {
+    pub(in crate::gpu) const LAYOUT: &[(&str, usize, usize)] = {
+        macro_rules! fields {
+            ($($field:ident => $offset:literal),+ $(,)?) => {
+                &[$((stringify!($field),std::mem::offset_of!(ViewData,$field),$offset)),+]
+            };
+        }
+        fields! {
+            world_to_clip => 0,
+            clip_to_world => 64,
+            eye => 128,
+            forward => 144,
+            ambient => 160,
+            sky_color => 176,
+            counts => 192,
+            shadow_matrices => 208,
+            shadow_splits => 400,
+            shadow_depth_axis => 416,
+            shadow_texel_sizes => 432,
+            shadow_inverse_depth_spans => 448,
+            sky_zenith => 464,
+            sky_ground => 480,
+            fog => 496,
+            cluster => 576,
+            reflection_view => 624,
+            environment => 640,
+            scene_color_bounds => 656,
+            attachment_inverse_size => 672,
+            prev_world_to_clip => 688,
+            temporal => 752,
+            camera_world_origin => 768,
+            globals => 784,
+            cloud_shadow_bounds => 880,
+            cloud_shadow_direction => 896,
+            decal_view => 912,
+        }
+    };
+}

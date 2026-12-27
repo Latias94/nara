@@ -532,6 +532,9 @@ impl SceneEntity {
             billboard: self.typed()?.as_ref(),
             particles: self.typed()?.as_ref(),
             trail: self.typed()?.as_ref(),
+            blade_trail: self.typed()?.as_ref(),
+            decal: self.typed()?.as_ref(),
+            vfx_effect: self.typed()?.as_ref(),
         }
         .visit(&mut |_, reference, kind| links.push((reference, kind)));
         Ok(links.into_iter())

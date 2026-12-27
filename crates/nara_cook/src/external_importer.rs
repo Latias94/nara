@@ -1126,6 +1126,7 @@ fn ensure_builtin_kind_supported(raw: &str, kind: NpakEntryKind) -> Result<(), E
     if matches!(
         kind,
         NpakEntryKind::Shader3d
+            | NpakEntryKind::VfxEffect3d
             | NpakEntryKind::NavMesh3d
             | NpakEntryKind::SkeletalClip
             | NpakEntryKind::PoseDatabase
@@ -1284,8 +1285,14 @@ fn validate_product_payload(
         NpakEntryKind::Shader3d => {
             nara_pbr_shader::Shader3dAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
         }
+        #[cfg(feature = "3d")]
+        NpakEntryKind::VfxEffect3d => {
+            let effect =
+                nara_asset::VfxEffect3dAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            embedded.extend(effect.dependencies().map(|(target, _)| target));
+        }
         #[cfg(not(feature = "3d"))]
-        NpakEntryKind::Shader3d => {
+        NpakEntryKind::Shader3d | NpakEntryKind::VfxEffect3d => {
             return Err(ExternalToolError::InvalidProductKind {
                 kind: kind.to_string(),
                 reason: "built-in 3D product kind requires the `3d` Cook feature",

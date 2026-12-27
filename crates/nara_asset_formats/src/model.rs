@@ -43,6 +43,7 @@ pub use glb_export::{
     export_mesh_to_glb, export_scene_to_glb,
 };
 pub use material::{
+    CustomShaderBinding3d, CustomShaderParamValue3d, CustomShaderTexture3d,
     MTOON_RENDER_QUEUE_OFFSET_MAX, MTOON_RENDER_QUEUE_OFFSET_MIN, MToonDescriptor,
     MToonOutlineWidthMode, Material3dAsset, Material3dAssetError, Material3dDescriptor,
     ShadingModel3d, TextureBinding3d, TextureUvSet, UvTransform2d,

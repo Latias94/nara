@@ -132,6 +132,8 @@ suffix_table! {
         NAV_MESH_3D_IMPORTER = "nara.nav-mesh-3d", NAV_MESH_3D_EXTENSIONS = &["nav3d.ron"], Imported(NavMesh3d), RequireCooked;
         HEIGHTFIELD_IMPORTER = "nara.heightfield", HEIGHTFIELD_EXTENSIONS = &["heightfield.ron"], Imported(Heightfield), RequireCooked;
         SHADER_2D_IMPORTER = "nara.shader-2d", SHADER_2D_EXTENSIONS = &["2d.wesl", "2d.wgsl"], Imported(Shader2d), Inherit;
+        SHADER_GRAPH_IMPORTER = "nara.shader-graph", SHADER_GRAPH_EXTENSIONS = &["shadergraph.ron"], Imported(Shader3d), RequireCooked;
+        VFX_GRAPH_IMPORTER = "nara.vfx-graph", VFX_GRAPH_EXTENSIONS = &["vfxgraph.ron"], Imported(VfxEffect3d), RequireCooked;
         SHADER_3D_IMPORTER = "nara.shader-3d", SHADER_3D_EXTENSIONS = &["3d.wesl", "3d.wgsl"], Imported(Shader3d), Inherit;
         POST_PROCESS_SHADER_IMPORTER = "nara.post-process-shader", POST_PROCESS_SHADER_EXTENSIONS = &["post.wesl", "post.wgsl"], Imported(PostProcessShader), Inherit;
         SHADER_LIB_IMPORTER = "nara.shader-lib", SHADER_LIB_EXTENSIONS = &["wesl", "wgsl"], NoProduct, RequireCooked;

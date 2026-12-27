@@ -80,6 +80,7 @@ impl GpuVfx {
             jitter,
             fog,
             frame,
+            ..
         } = view;
         let samples = validate_target(view, color, depth)?;
         let uniform = self.view.prepare(scene, (view, visibility, jitter), fog)?;

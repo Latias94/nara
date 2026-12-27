@@ -21,9 +21,62 @@ pub enum TransparencyMode {
     WeightedBlendedOit,
 }
 
+/// Stable, namespaced identifier supplied by a feature or raster effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EffectPsoOwnerId(pub &'static str);
+
+impl EffectPsoOwnerId {
+    /// Hashes a stable, ordered list of shader modules without exposing the hash implementation.
+    #[must_use]
+    pub fn shader_fingerprint(self, sources: &[&str]) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"nara.effect.pso.v1");
+        for part in std::iter::once(self.0).chain(sources.iter().copied()) {
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+        hash.finalize().into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EffectPsoPassKind {
+    Compute,
+    ProjectedDecal,
+    SortedTransparency,
+    AfterTransparent,
+    ReactiveMask,
+    OpaqueComposite,
+}
+
+/// Attachment identity shared by collection and dispatch, independent of a live view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EffectPsoView3d {
+    pub color_format: wgpu::TextureFormat,
+    pub depth_format: Option<wgpu::TextureFormat>,
+    pub sample_count: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EffectPsoRecipeKey3d {
+    pub owner: EffectPsoOwnerId,
+    pub pass: EffectPsoPassKind,
+    pub view: EffectPsoView3d,
+    /// Owner-defined specialization bits, stable across frames.
+    pub variant: u64,
+}
+pub struct EffectPsoContext3d<'a> {
+    pub device: &'a wgpu::Device,
+    pub scene_lighting_layout: Option<&'a wgpu::BindGroupLayout>,
+    pub pipeline_cache: Option<&'a wgpu::PipelineCache>,
+    /// False when polling validation without a cold-dispatch slot.
+    pub allow_dispatch: bool,
+}
+
 /// The camera state and frame age used when preparing a raster effect.
 #[derive(Clone, Copy)]
 pub struct EffectView3d<'a> {
+    pub scene_lighting_layout: Option<&'a wgpu::BindGroupLayout>,
+    pub scene_lighting_group: Option<&'a wgpu::BindGroup>,
     pub view: &'a ExtractedView,
     pub visibility: &'a crate::ViewVisibility,
     pub jitter: ViewJitter3d,
@@ -56,6 +109,29 @@ pub trait SortedTransparency3d: 'static {
 /// Decals project onto opaque depth before scene-color sampling. Sorted transparency
 /// draws into the stock transparent pass with matching color and read-only reverse-Z depth.
 pub trait RenderEffects3d: Send + Sync + 'static {
+    fn lit_decals_snapshot(&self) -> &[nara_render_data_3d::LitDecalItem3d] {
+        &[]
+    }
+    fn needs_scene_lighting(&self) -> bool {
+        false
+    }
+
+    fn collect_pso_recipes(
+        &self,
+        _view: &crate::EffectPsoView3d,
+        _out: &mut Vec<crate::EffectPsoRecipeKey3d>,
+    ) {
+    }
+    fn prewarm_pso(
+        &mut self,
+        _ctx: &crate::EffectPsoContext3d<'_>,
+        _recipe: &crate::EffectPsoRecipeKey3d,
+    ) -> crate::PsoPrewarmOutcome {
+        crate::PsoPrewarmOutcome::Unsupported
+    }
+    fn pso_shader_fingerprint(&self) -> [u8; 32] {
+        [0; 32]
+    }
     fn begin_frame(&mut self, frame: u64, targets: &[&RenderFramePacket]);
     fn abort_frame(&mut self);
     fn clear_caches(&mut self);

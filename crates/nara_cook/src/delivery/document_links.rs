@@ -28,7 +28,7 @@ use nara_scene::{
 };
 
 // Dependency edges are cached independently of the component schema fingerprint.
-pub(crate) const LINK_VERSION: &str = "links1";
+pub(crate) const LINK_VERSION: &str = "links2";
 
 static LINK_REGISTRY: OnceLock<CookedRegistry> = OnceLock::new();
 
@@ -96,6 +96,9 @@ pub(crate) fn visit_component_links(
         billboard: row.get(),
         particles: row.get(),
         trail: row.get(),
+        blade_trail: row.get(),
+        decal: row.get(),
+        vfx_effect: row.get(),
     }
     .visit(&mut immediate);
     #[cfg(feature = "schema-3d")]

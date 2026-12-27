@@ -774,7 +774,7 @@ impl PreviewAssets {
                     (old.materials[&key].clone(), old.hashes[&key])
                 }
             };
-            images.extend(value.dependencies().map(|(id, _)| id));
+            images.extend(value.image_dependencies());
             self.surfaces.hashes.insert(key, hash);
             self.surfaces.materials.insert(key, value);
         }

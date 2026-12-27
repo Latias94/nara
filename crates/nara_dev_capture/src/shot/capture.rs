@@ -737,7 +737,7 @@ fn prepare_models_and_textures(world: &mut World) -> Result<(), CaptureError> {
     let materials = world.resource::<Assets<Material3dAsset>>();
     let textures: BTreeSet<_> = materials
         .iter()
-        .flat_map(|(_, material)| material.dependencies().map(|(image, _)| image))
+        .flat_map(|(_, material)| material.image_dependencies())
         .collect();
     for texture in textures {
         load_asset_product_sync::<ImageAsset>(world, texture)?;

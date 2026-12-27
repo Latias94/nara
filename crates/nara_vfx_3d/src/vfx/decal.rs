@@ -3,26 +3,7 @@ use nara_core::{Color, Vec3};
 use nara_ecs::Component;
 use nara_scene::spatial::Transform;
 
-/// The shape and edge softness of a decal on its local XY plane.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum DecalCoverage3d {
-    /// A rectangular footprint that fills the projector box.
-    Box {
-        /// Fraction of each half extent over which opacity falls to zero, clamped to `0..=1`.
-        feather: f32,
-    },
-    /// An ellipse inscribed in the projector box.
-    Ellipse {
-        /// Fraction of the ellipse radius over which opacity falls to zero, clamped to `0..=1`.
-        feather: f32,
-    },
-}
-
-impl Default for DecalCoverage3d {
-    fn default() -> Self {
-        Self::Ellipse { feather: 0.2 }
-    }
-}
+pub use nara_render_data_3d::DecalCoverage3d;
 
 /// Projects a tint onto opaque and alpha-masked geometry inside a world-space box.
 /// Add [`DecalMaterial3d`] to tint a texture projected onto the same geometry.

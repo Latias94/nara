@@ -433,6 +433,18 @@ fn pbr_buffer_structs_match_host_sizes() {
             panic!("{name} must be a buffer struct");
         };
         assert_eq!(span as usize, bytes, "{name}");
+        if name == "ViewData" {
+            assert_eq!(bytes, 928);
+            let TypeInner::Struct { members, .. } = &ty.inner else {
+                unreachable!()
+            };
+            assert_eq!(members.len(), ViewData::LAYOUT.len());
+            for (member, &(field, host, expected)) in members.iter().zip(ViewData::LAYOUT) {
+                assert_eq!(member.name.as_deref(), Some(field));
+                assert_eq!(host, expected, "{field}");
+                assert_eq!(member.offset as usize, host, "{field}");
+            }
+        }
     }
 }
 

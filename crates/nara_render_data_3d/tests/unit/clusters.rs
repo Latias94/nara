@@ -221,3 +221,71 @@ fn combined_view_tables_preserve_relative_offsets_and_share_the_binding_limit() 
     assert_eq!(offset, 0);
     check_table(words, &[0, 1]);
 }
+
+#[test]
+fn full_view_tables_share_one_exact_byte_limit() {
+    let mut lists = ClusterLists::default();
+    for mask in 0u32..8 {
+        let table = |bit: u32| {
+            (mask & bit != 0).then(|| {
+                std::iter::once((
+                    bit,
+                    ClusterSpan {
+                        columns: 0..1,
+                        rows: 0..1,
+                        slices: 0..1,
+                    },
+                ))
+            })
+        };
+        let records: &[u32] = if mask & 4 != 0 { &[87, 42] } else { &[] };
+        let n = HEADER_WORDS + 1;
+        let bytes = 4 * (mask.count_ones() as usize * n + records.len()) as u64;
+        let (words, v) = lists
+            .pack_view_full_with(
+                table(1),
+                table(2),
+                table(4),
+                records,
+                bytes,
+                pack_slices_sequential,
+            )
+            .unwrap();
+        assert_eq!(words.len() as u64 * 4, bytes);
+        assert_eq!(v.has_lights, mask & 1 != 0);
+        assert_eq!(
+            v.probe_offset,
+            (mask & 2 != 0).then_some((mask & 1) * n as u32)
+        );
+        assert_eq!(
+            v.decal_offset,
+            (mask & 4 != 0).then_some((mask & 3).count_ones() * n as u32)
+        );
+        assert_eq!(
+            v.decal_metadata_offset,
+            v.decal_offset.map(|o| o + n as u32)
+        );
+        assert!(words.ends_with(records));
+        for (chunk, bit) in words
+            .chunks_exact(n)
+            .zip([1, 2, 4].into_iter().filter(|b| mask & b != 0))
+        {
+            assert_eq!(chunk[HEADER_WORDS], bit);
+            assert_eq!(chunk[0], HEADER_WORDS as u32);
+        }
+        if bytes > 0 {
+            assert!(
+                lists
+                    .pack_view_full_with(
+                        table(1),
+                        table(2),
+                        table(4),
+                        records,
+                        bytes - 1,
+                        pack_slices_sequential
+                    )
+                    .is_err()
+            )
+        }
+    }
+}

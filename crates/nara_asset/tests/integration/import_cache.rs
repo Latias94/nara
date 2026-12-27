@@ -404,6 +404,7 @@ fn nic1_preserves_custom_kinds_and_compression_hints_but_rejects_reserved_tags()
     for kind in [
         NpakEntryKind::Dialogue,
         NpakEntryKind::Quest,
+        NpakEntryKind::VfxEffect3d,
         NpakEntryKind::custom("vendor.dialogue.v1").unwrap(),
     ] {
         let test_bundle = ImportedBundle::primary_only(
@@ -420,7 +421,7 @@ fn nic1_preserves_custom_kinds_and_compression_hints_but_rejects_reserved_tags()
         assert_eq!(cache.read_bundle(test_key).unwrap(), Some(test_bundle));
     }
 
-    for tag in [0u64, 35, 100, CUSTOM_TAG_BIT - 1] {
+    for tag in [0u64, 36, 100, CUSTOM_TAG_BIT - 1] {
         payload[kind_offset..kind_offset + 8].copy_from_slice(&tag.to_le_bytes());
         fs::write(
             &path,

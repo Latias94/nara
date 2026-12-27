@@ -67,6 +67,8 @@ pub enum NpakEntryKind {
     Dialogue,
     /// A cooked NQST quest catalog.
     Quest,
+    /// A bounded NVFX effect definition.
+    VfxEffect3d,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
@@ -140,6 +142,7 @@ impl NpakEntryKind {
             Self::CharacterRig => 32,
             Self::Dialogue => 33,
             Self::Quest => 34,
+            Self::VfxEffect3d => 35,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -191,6 +194,7 @@ impl NpakEntryKind {
             32 => Some(Self::CharacterRig),
             33 => Some(Self::Dialogue),
             34 => Some(Self::Quest),
+            35 => Some(Self::VfxEffect3d),
             _ => Self::custom_raw(tag),
         }
     }
@@ -231,6 +235,7 @@ impl NpakEntryKind {
             Self::CharacterRig => "character_rig",
             Self::Dialogue => "dialogue",
             Self::Quest => "quest",
+            Self::VfxEffect3d => "vfx_effect3d",
             Self::Custom(_) => return None,
         })
     }
@@ -273,6 +278,7 @@ impl NpakEntryKind {
             "character_rig" => Self::CharacterRig,
             "dialogue" => Self::Dialogue,
             "quest" => Self::Quest,
+            "vfx_effect3d" => Self::VfxEffect3d,
             _ => return None,
         })
     }

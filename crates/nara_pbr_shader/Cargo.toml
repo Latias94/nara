@@ -24,6 +24,7 @@ nara_shader_build = { workspace = true, features = ["wesl"] }
 
 [features]
 default = []
+graph-authoring = ["authoring", "shader-wesl"]
 authoring = ["dep:serde", "nara_asset_formats/authoring", "nara_render_frame/authoring"]
 shader-reflect = ["dep:naga", "nara_render_frame/shader-reflect"]
 shader-wesl = ["shader-reflect", "nara_render_frame/shader-wesl"]

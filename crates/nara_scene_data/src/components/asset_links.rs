@@ -2,10 +2,10 @@ use nara_asset::{AssetProductRef, NpakEntryKind, convex_hull::convex_collision_k
 use nara_reflect::Schema;
 
 use super::{
-    AnimationSource, Billboard3dSource, Collider3dSource, EnvironmentMapSource, Mesh3d,
-    ModelScene3dSource, ParticleEmitter3dSource, ReflectionProbe3dSource, SkyboxSource,
-    Sprite3dSource, SpriteAnimatorSource, SpriteSource, StandardMaterial, TilemapSource,
-    Trail3dSource,
+    AnimationSource, Billboard3dSource, BladeTrail3dSource, Collider3dSource, Decal3dSource,
+    EnvironmentMapSource, Mesh3d, ModelScene3dSource, ParticleEmitter3dSource,
+    ReflectionProbe3dSource, SkyboxSource, Sprite3dSource, SpriteAnimatorSource, SpriteSource,
+    StandardMaterial, TilemapSource, Trail3dSource, VfxEffect3dSource,
 };
 
 /// Receives the field, exact product reference, and expected kind of a dependency.
@@ -57,6 +57,13 @@ asset_links!(Sprite3dSource, source,
     normal_map: source.normal_map => Image,
     flipbook: source.flipbook.map(AssetProductRef::primary) => SpriteAnimation,
 );
+asset_links!(BladeTrail3dSource, source, texture: source.texture => Image);
+asset_links!(Decal3dSource, source,
+    albedo_texture: source.albedo_texture => Image,
+    normal_texture: source.normal_texture => Image,
+    orm_texture: source.orm_texture => Image,
+);
+asset_links!(VfxEffect3dSource, source, effect: Some(source.effect) => NpakEntryKind::VfxEffect3d);
 asset_links!(Billboard3dSource, source, texture: source.texture => Image);
 asset_links!(ParticleEmitter3dSource, source,
     texture: source.texture => Image,
@@ -77,6 +84,9 @@ pub struct Links3d<'a> {
     pub sprite_3d: Option<&'a Sprite3dSource>,
     pub billboard: Option<&'a Billboard3dSource>,
     pub particles: Option<&'a ParticleEmitter3dSource>,
+    pub blade_trail: Option<&'a BladeTrail3dSource>,
+    pub decal: Option<&'a Decal3dSource>,
+    pub vfx_effect: Option<&'a VfxEffect3dSource>,
     pub trail: Option<&'a Trail3dSource>,
 }
 
@@ -100,7 +110,14 @@ impl Links3d<'_> {
             sprite_3d,
             billboard,
             particles,
+            blade_trail,
+            decal,
+            vfx_effect,
             trail
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/vfx_links.rs"]
+mod tests;

@@ -77,6 +77,7 @@ fn fog_volume_sanitizes_shapes_scattering_and_anisotropy() {
         edge_falloff: 2.0,
         blend_mode: FogVolumeBlend3d::Max,
         anisotropy_override: Some(-2.0),
+        noise: None,
     }
     .sanitized();
 

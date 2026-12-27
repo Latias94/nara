@@ -85,6 +85,7 @@ fn nmat_v1_preserves_factors_and_all_fifteen_texture_slots() {
         subsurface_texture: Some(texture(13)),
         anisotropy_texture: Some(texture(14)),
         height_texture: Some(texture(15)),
+        custom_shader: None,
         mtoon: None,
     };
     let asset = Material3dAsset::new(descriptor.clone()).unwrap();
@@ -274,7 +275,7 @@ fn nmat_rejects_malformed_extension_data() {
         ));
     }
     let mut invalid_flags = bytes.clone();
-    invalid_flags[VERTEX_COLOR_FLAG] = 4;
+    invalid_flags[VERTEX_COLOR_FLAG] = 8;
     assert!(matches!(
         Material3dAsset::from_cooked(&invalid_flags),
         Err(InvalidCooked("unknown material flags"))
@@ -707,4 +708,85 @@ fn mesh_uv_texture_bindings_include_mtoon_uv_slots_and_exclude_matcap() {
             "uv animation mask",
         ]
     );
+}
+
+#[test]
+fn custom_section_is_strictly_opt_in_and_typed() {
+    let shader = texture(2).texture.product_ref().unwrap();
+    let image = texture(1).texture.product_ref().unwrap();
+    let mut binding = CustomShaderBinding3d {
+        shader,
+        interface_digest: Some([7; 32]),
+        parameters: [
+            ("scale".into(), CustomShaderParamValue3d::F32(2.)),
+            ("offset".into(), CustomShaderParamValue3d::Vec2([1., -0.])),
+            (
+                "direction".into(),
+                CustomShaderParamValue3d::Vec3([0., 0., 1.]),
+            ),
+            ("tint".into(), CustomShaderParamValue3d::Vec4([0.5; 4])),
+            ("layers".into(), CustomShaderParamValue3d::U32(3)),
+            ("mode".into(), CustomShaderParamValue3d::I32(-1)),
+        ]
+        .into(),
+        textures: vec![CustomShaderTexture3d {
+            slot: 3,
+            texture: image.into(),
+            sampler: SamplerDescriptor::default(),
+        }],
+    };
+    for shading_model in [
+        ShadingModel3d::Pbr,
+        ShadingModel3d::Unlit,
+        ShadingModel3d::MToon,
+    ] {
+        let mut d = Material3dDescriptor {
+            shading_model,
+            ..Default::default()
+        };
+        let mut base = Material3dAsset::new(d.clone())
+            .unwrap()
+            .encode_cooked()
+            .unwrap();
+        assert_eq!(
+            base.len(),
+            OPAQUE_TEXTURES + 15 + usize::from(shading_model == ShadingModel3d::MToon)
+        );
+        d.custom_shader = Some(Box::new(binding.clone()));
+        let asset = Material3dAsset::new(d).unwrap();
+        let bytes = asset.encode_cooked().unwrap();
+        base[VERTEX_COLOR_FLAG] |= FLAG_HAS_CUSTOM_SHADER;
+        assert!(bytes.starts_with(&base));
+        let mut bad_sampler = bytes.clone();
+        *bad_sampler.last_mut().unwrap() = 0;
+        assert!(Material3dAsset::from_cooked(&bad_sampler).is_err());
+        let mut bad_count = bytes.clone();
+        let count_offset = base.len() + 32 + 1 + 32;
+        bad_count[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Material3dAsset::from_cooked(&bad_count).is_err());
+        assert_eq!(Material3dAsset::from_cooked(&bytes).unwrap(), asset);
+        assert!(Material3dAsset::from_cooked(&bytes[..bytes.len() - 1]).is_err());
+        assert_eq!(asset.image_dependencies().collect::<Vec<_>>(), [image]);
+        assert_eq!(
+            asset.dependencies().collect::<Vec<_>>(),
+            [
+                (image, NpakEntryKind::Image),
+                (shader, NpakEntryKind::Shader3d)
+            ]
+        );
+    }
+    let invalid = |b: CustomShaderBinding3d| {
+        Material3dAsset::new(Material3dDescriptor {
+            custom_shader: Some(Box::new(b)),
+            ..Default::default()
+        })
+        .is_err()
+    };
+    binding.textures.push(binding.textures[0].clone());
+    assert!(invalid(binding.clone()));
+    binding.textures.pop();
+    binding
+        .parameters
+        .insert("scale".into(), CustomShaderParamValue3d::F32(f32::INFINITY));
+    assert!(invalid(binding));
 }

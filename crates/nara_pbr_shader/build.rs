@@ -24,7 +24,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             name: spec.name,
             entry: spec.entry,
             hooks: spec.hooks,
-            hook_metadata: if emit_hook_metadata {
+            // The public base fingerprint includes the default hooks even without reflection.
+            hook_metadata: if emit_hook_metadata
+                || matches!(spec.hook_metadata, HookMetadata::ReservedNamesAndDefaults)
+            {
                 spec.hook_metadata
             } else {
                 HookMetadata::None

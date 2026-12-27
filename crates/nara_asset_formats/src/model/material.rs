@@ -244,6 +244,87 @@ impl From<TextureRef> for Option<TextureBinding3d> {
     }
 }
 
+/// Numeric WGSL parameter types accepted by the material uniform layout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+pub enum CustomShaderParamValue3d {
+    F32(f32),
+    I32(i32),
+    U32(u32),
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+    Vec4([f32; 4]),
+}
+impl CustomShaderParamValue3d {
+    fn is_finite(self) -> bool {
+        match self {
+            Self::F32(x) => x.is_finite(),
+            Self::I32(_) | Self::U32(_) => true,
+            Self::Vec2(v) => v.into_iter().all(f32::is_finite),
+            Self::Vec3(v) => v.into_iter().all(f32::is_finite),
+            Self::Vec4(v) => v.into_iter().all(f32::is_finite),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct CustomShaderTexture3d {
+    pub slot: u32,
+    #[cfg_attr(feature = "authoring", serde(deserialize_with = "image_product"))]
+    pub texture: TextureRef,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub sampler: SamplerDescriptor,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct CustomShaderBinding3d {
+    pub shader: AssetProductRef,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub parameters: std::collections::BTreeMap<String, CustomShaderParamValue3d>,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub textures: Vec<CustomShaderTexture3d>,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub interface_digest: Option<[u8; 32]>,
+}
+
+impl CustomShaderBinding3d {
+    pub const MAX_PARAMETERS: usize = 32;
+    pub const MAX_TEXTURES: usize = 16;
+    fn validate(&self) -> Result<(), Material3dAssetError> {
+        if self.parameters.len() > Self::MAX_PARAMETERS || self.textures.len() > Self::MAX_TEXTURES
+        {
+            return Err(Material3dAssetError::InvalidFactor(
+                "custom shader binding count",
+            ));
+        }
+        for (name, value) in &self.parameters {
+            if name.trim().is_empty() || name.len() > 255 || !value.is_finite() {
+                return Err(Material3dAssetError::InvalidFactor(
+                    "custom shader parameter",
+                ));
+            }
+        }
+        for (i, t) in self.textures.iter().enumerate() {
+            if self.textures[..i].iter().any(|other| other.slot == t.slot) {
+                return Err(Material3dAssetError::InvalidFactor(
+                    "duplicate custom shader texture slot",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The shading model, factors, and texture inputs of a 3D material.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
@@ -309,6 +390,11 @@ pub struct Material3dDescriptor {
     pub height_texture: Option<TextureBinding3d>,
     /// Optional native VRM 1.0 MToon parameters and texture bindings (`shading_model == MToon`).
     pub mtoon: Option<Box<MToonDescriptor>>,
+    #[cfg_attr(
+        feature = "authoring",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub custom_shader: Option<Box<CustomShaderBinding3d>>,
 }
 
 impl Default for Material3dDescriptor {
@@ -357,6 +443,7 @@ impl Default for Material3dDescriptor {
             anisotropy_texture: None,
             height_texture: None,
             mtoon: None,
+            custom_shader: None,
         }
     }
 }
@@ -559,6 +646,9 @@ impl Material3dAsset {
         if let Some(mtoon) = descriptor.mtoon.as_deref() {
             validate_mtoon(mtoon)?;
         }
+        if let Some(shader) = descriptor.custom_shader.as_deref() {
+            shader.validate()?;
+        }
         Ok(Self { descriptor })
     }
 
@@ -567,22 +657,37 @@ impl Material3dAsset {
         &self.descriptor
     }
 
-    /// Visits texture product links in the order in which the descriptor defines their slots.
-    pub fn dependencies(&self) -> impl Iterator<Item = (AssetProductRef, NpakEntryKind)> + '_ {
+    /// Includes inline and handle-backed images for runtime residency tracking.
+    pub fn textures(&self) -> impl Iterator<Item = &TextureRef> {
         let base = self
             .descriptor
             .texture_slots()
             .into_iter()
-            .filter_map(|(_, binding)| binding?.texture.product_ref());
+            .filter_map(|(_, binding)| Some(&binding?.texture));
         let mtoon = self
             .descriptor
             .mtoon
             .as_deref()
             .into_iter()
             .flat_map(MToonDescriptor::texture_slots)
-            .filter_map(|(_, binding)| binding?.texture.product_ref());
-        base.chain(mtoon)
-            .map(|product| (product, NpakEntryKind::Image))
+            .filter_map(|(_, binding)| Some(&binding?.texture));
+        let custom = self
+            .descriptor
+            .custom_shader
+            .iter()
+            .flat_map(|binding| binding.textures.iter().map(|t| &t.texture));
+        base.chain(mtoon).chain(custom)
+    }
+    pub fn image_dependencies(&self) -> impl Iterator<Item = AssetProductRef> + '_ {
+        self.textures().filter_map(TextureRef::product_ref)
+    }
+    pub fn custom_shader(&self) -> Option<AssetProductRef> {
+        self.descriptor.custom_shader.as_ref().map(|b| b.shader)
+    }
+    pub fn dependencies(&self) -> impl Iterator<Item = (AssetProductRef, NpakEntryKind)> + '_ {
+        self.image_dependencies()
+            .map(|p| (p, NpakEntryKind::Image))
+            .chain(self.custom_shader().map(|p| (p, NpakEntryKind::Shader3d)))
     }
 }
 

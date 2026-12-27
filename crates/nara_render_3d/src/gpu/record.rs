@@ -298,6 +298,8 @@ impl Gpu3dPass {
             return effects.record_decals(
                 context,
                 EffectView3d {
+                    scene_lighting_layout: None,
+                    scene_lighting_group: None,
                     view,
                     visibility: &batches.visibility,
                     jitter,
@@ -973,6 +975,8 @@ impl Gpu3dPass {
                     effects.prepare_transparency(
                         context,
                         EffectView3d {
+                            scene_lighting_layout: None,
+                            scene_lighting_group: None,
                             view,
                             visibility: &batches.visibility,
                             jitter,

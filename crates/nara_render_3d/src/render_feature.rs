@@ -811,6 +811,23 @@ pub enum ShadowStability {
 /// color with premultiplied alpha and keep draws within the view's viewport.
 /// An error rejects the frame through the renderer's normal error path.
 pub trait RenderFeature3d: Send + Sync + 'static {
+    fn collect_pso_recipes(
+        &self,
+        _view: &crate::EffectPsoView3d,
+        _out: &mut Vec<crate::EffectPsoRecipeKey3d>,
+    ) {
+    }
+    fn prewarm_pso(
+        &mut self,
+        _ctx: &crate::EffectPsoContext3d<'_>,
+        _recipe: &crate::EffectPsoRecipeKey3d,
+    ) -> crate::PsoPrewarmOutcome {
+        crate::PsoPrewarmOutcome::Unsupported
+    }
+    fn pso_shader_fingerprint(&self) -> [u8; 32] {
+        [0; 32]
+    }
+
     /// Resolve device-dependent demand before extraction and graph resource declarations.
     fn prepare_device(
         &mut self,

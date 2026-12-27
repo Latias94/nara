@@ -10,14 +10,13 @@ use naga::{
 };
 
 use crate::builtin::{
-    MTOON, PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_COVERAGE, PBR_MATERIAL_FULL_SCENE,
-    PBR_MATERIAL_FULL_SCENE_COVERAGE, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_COVERAGE,
-    PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_COVERAGE,
+    MTOON, PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_COVERAGE, PBR_MATERIAL_FULL_DEFAULT_HOOKS,
+    PBR_MATERIAL_FULL_RESERVED_NAMES, PBR_MATERIAL_FULL_SCENE, PBR_MATERIAL_FULL_SCENE_COVERAGE,
+    PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_COVERAGE, PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_COVERAGE,
 };
 #[cfg(feature = "shader-reflect")]
 use crate::builtin::{
-    PBR_FALLBACK_FULL, PBR_MATERIAL_FULL_DEFAULT_HOOKS, PBR_MATERIAL_FULL_RESERVED_NAMES,
-    PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES, PBR_MATERIAL_LEAN_RESERVED_NAMES,
+    PBR_FALLBACK_FULL, PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES, PBR_MATERIAL_LEAN_RESERVED_NAMES,
     PBR_MATERIAL_UNLIT_RESERVED_NAMES,
 };
 #[cfg(feature = "shader-reflect")]
@@ -145,7 +144,6 @@ impl MaterialLayoutTier {
     }
 }
 
-#[cfg(all(feature = "authoring", feature = "shader-wesl", any(unix, windows)))]
 pub(crate) fn material_3d_bases_fingerprint() -> blake3::Hash {
     let mut fingerprint = blake3::Hasher::new();
     for base in [
@@ -159,6 +157,10 @@ pub(crate) fn material_3d_bases_fingerprint() -> blake3::Hash {
         PBR_MATERIAL_UNLIT_COVERAGE(),
     ] {
         fingerprint.update(blake3::hash(base.as_bytes()).as_bytes());
+    }
+    // Reserved identifiers also affect whether generated shader names are admissible.
+    for name in PBR_MATERIAL_FULL_RESERVED_NAMES {
+        fingerprint.update(blake3::hash(name.as_bytes()).as_bytes());
     }
     for &(name, source) in PBR_MATERIAL_FULL_DEFAULT_HOOKS {
         fingerprint.update(blake3::hash(name.as_bytes()).as_bytes());

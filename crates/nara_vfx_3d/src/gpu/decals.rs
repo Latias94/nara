@@ -290,6 +290,7 @@ impl GpuDecals {
             jitter,
             fog,
             frame,
+            ..
         } = view;
         let samples = validate_targets(view, &targets)?;
         let DecalTargets3d {

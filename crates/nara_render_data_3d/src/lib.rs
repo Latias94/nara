@@ -24,6 +24,9 @@ pub mod cascade_fit;
 pub mod clusters;
 mod components3d;
 mod detail_layer;
+mod effects3d;
+pub use clusters::PackedClusterView;
+pub use effects3d::*;
 mod gi3d;
 pub mod gpu_particles3d;
 mod heightfield_sources;
@@ -157,7 +160,8 @@ pub use visibility::{
 pub use visibility_scene::{VisibilityScene3d, VisibilityScratch3d, VisibilityView3d};
 pub use volumes3d::*;
 pub use volumetric_fog3d::{
-    FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, VolumetricFog3d,
+    FogGridDimensions, FogNoiseChannel3d, FogNoiseSpace3d, FogVolume3d, FogVolumeBlend3d,
+    FogVolumeNoise3d, FogVolumeShape3d, VolumetricFog3d,
 };
 pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
 pub use world3d::{
@@ -220,6 +224,8 @@ macro_rules! render_components_3d {
             DayNightCycle3d,
             AutoExposure3d,
             GpuParticleEmitter3d,
+            ParticleInteractions3d,
+            GpuParticleTrail3d,
             Water3d,
             River3d,
             VolumetricClouds3d,
@@ -390,10 +396,13 @@ impl nara_app::Plugin for RenderData3dPlugin {
 #[cfg(test)]
 mod catalog_tests {
     #[test]
-    fn builtin_render_data_3d_schemas_contain_exact_57_components_disjoint_from_shared_2d() {
+    fn builtin_render_data_3d_schemas_contain_exact_59_components_disjoint_from_shared_2d() {
         let schemas_3d = super::builtin_render_data_3d_schemas().unwrap();
         let schemas_2d = nara_render_data::builtin_render_data_schemas().unwrap();
-        assert_eq!(schemas_3d.len(), 57);
+        assert_eq!(schemas_3d.len(), 59);
+        for id in ["nara.GpuParticleTrail3d", "nara.ParticleInteractions3d"] {
+            assert!(schemas_3d.iter().any(|s| s.id().as_str() == id));
+        }
         assert_eq!(schemas_2d.len(), 41);
         for schema in &schemas_3d {
             assert!(

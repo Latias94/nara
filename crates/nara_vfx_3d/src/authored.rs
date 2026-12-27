@@ -14,7 +14,8 @@ use nara_ecs::{
 use nara_scene::{
     SceneUpdateSet,
     components::{
-        Billboard3dSource, Decal3dSource, ParticleEmitter3dSource, SceneAssetLinks, Trail3dSource,
+        Billboard3dSource, BladeTrail3dSource, Decal3dSource, ParticleEmitter3dSource,
+        SceneAssetLinks, Trail3dSource, VfxEffect3dSource,
     },
     register_scene_dependency_kinds,
 };
@@ -27,6 +28,9 @@ use crate::{GpuParticleAtlas3d, GpuParticleEmitter3d, GpuParticleMesh3d, GpuPart
 
 pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
     register_model_asset_loaders(app)?;
+    register_scene_dependency_kinds(app, BladeTrail3dSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, Decal3dSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, VfxEffect3dSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, Billboard3dSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, ParticleEmitter3dSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, Trail3dSource::visit_asset_links)?;

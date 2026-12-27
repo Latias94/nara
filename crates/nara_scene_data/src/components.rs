@@ -855,6 +855,8 @@ macro_rules! builtin_components {
             Sprite3dSource => initial,
             Billboard3dSource => initial,
             Decal3dSource => initial,
+            BladeTrail3dSource => native,
+            VfxEffect3dSource => native,
             ParticleEmitter3dSource => initial,
             Trail3dSource => initial,
             RigidBody3d => initial,

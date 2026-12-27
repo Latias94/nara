@@ -6,6 +6,7 @@ use nara_ecs::{
 };
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use nara_render_data::{GpuParticleDimension, GpuParticlePlayback};
+pub use nara_scene::components::VfxBlendMode;
 use nara_scene::spatial::Transform;
 #[cfg(feature = "runtime")]
 use {
@@ -13,16 +14,6 @@ use {
     nara_ecs::{Query, Res},
     std::sync::{Arc, Weak},
 };
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, SchemaValue)]
-pub enum VfxBlendMode {
-    /// Premultiplied alpha compositing.
-    #[default]
-    #[schema(discriminant = 0)]
-    Alpha,
-    /// Adds alpha-weighted RGB and composites alpha coverage.
-    #[schema(discriminant = 1)]
-    Additive,
-}
 pub const MAX_GPU_PARTICLES_PER_EMITTER: u32 = nara_render_data::particles::MAX_GPU_POOL_SIZE;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, SchemaValue)]

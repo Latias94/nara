@@ -107,8 +107,72 @@ impl VolumetricFog3d {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FogNoiseChannel3d {
+    #[default]
+    #[schema(discriminant = 0)]
+    Red,
+    #[schema(discriminant = 1)]
+    Green,
+    #[schema(discriminant = 2)]
+    Blue,
+    #[schema(discriminant = 3)]
+    Alpha,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FogNoiseSpace3d {
+    #[default]
+    #[schema(discriminant = 0)]
+    WorldAnchored,
+    #[schema(discriminant = 1)]
+    LocalAnchored,
+}
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct FogVolumeNoise3d {
+    pub space: FogNoiseSpace3d,
+    pub channel: FogNoiseChannel3d,
+    pub scale: Vec3,
+    pub offset: Vec3,
+    pub velocity: Vec3,
+    pub strength: f32,
+    pub contrast: f32,
+}
+impl Default for FogVolumeNoise3d {
+    fn default() -> Self {
+        Self {
+            space: Default::default(),
+            channel: Default::default(),
+            scale: Vec3::ONE,
+            offset: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            strength: 1.,
+            contrast: 1.,
+        }
+    }
+}
+impl FogVolumeNoise3d {
+    pub fn sanitized(self) -> Self {
+        Self {
+            scale: map_finite(self.scale, Vec3::ONE),
+            offset: map_finite(self.offset, Vec3::ZERO),
+            velocity: map_finite(self.velocity, Vec3::ZERO),
+            strength: finite(self.strength, 1.).clamp(0., 1.),
+            contrast: finite(self.contrast, 1.).clamp(0., 64.),
+            ..self
+        }
+    }
+}
+
 /// Shape in the emitter's local axes. Equal ellipsoid half-extents make a sphere.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FogVolumeShape3d {
     #[default]
     #[schema(discriminant = 0)]
@@ -119,6 +183,7 @@ pub enum FogVolumeShape3d {
 
 /// How a local medium combines with the medium already present at a froxel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FogVolumeBlend3d {
     #[default]
     #[schema(discriminant = 0)]
@@ -141,7 +206,10 @@ pub enum FogVolumeBlend3d {
     default,
     authoring_initial
 )]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FogVolume3d {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub noise: Option<FogVolumeNoise3d>,
     pub shape: FogVolumeShape3d,
     pub half_extents: Vec3,
     pub density: f32,
@@ -156,6 +224,7 @@ pub struct FogVolume3d {
 impl Default for FogVolume3d {
     fn default() -> Self {
         Self {
+            noise: None,
             shape: FogVolumeShape3d::Box,
             half_extents: Vec3::splat(4.0),
             density: 0.12,
@@ -174,6 +243,7 @@ impl FogVolume3d {
     pub fn sanitized(self) -> Self {
         let defaults = Self::default();
         Self {
+            noise: self.noise.map(FogVolumeNoise3d::sanitized),
             half_extents: map_finite(self.half_extents.abs(), defaults.half_extents)
                 .clamp(Vec3::ZERO, Vec3::splat(20_000.0)),
             density: finite(self.density, defaults.density).clamp(0.0, 64.0),

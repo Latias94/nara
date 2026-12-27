@@ -15,6 +15,16 @@ pub fn image_slot(texture: &TextureRef) -> Option<AssetSlot<ImageAsset>> {
     }
 }
 
+/// Authored shader fallback. An explicit ECS shader has priority.
+pub fn material_custom_shader(
+    world: &World,
+    slot: &AssetSlot<Material3dAsset>,
+) -> Option<AssetProductRef> {
+    AssetResolver::resolve(world, Some(slot))
+        .value?
+        .custom_shader()
+}
+
 /// Reads the resident descriptor for inline, handle and product bindings.
 pub fn material_descriptor<'a>(
     world: &'a World,
@@ -235,14 +245,15 @@ impl RenderAssetRequests3d {
     ) {
         self.materials.bind(world, entity, slot, &mut self.requests);
         let images = self.textures.entry(key(slot)).or_insert_with(|| {
-            let Some(descriptor) = material_descriptor(world, slot) else {
+            let Some(material) = AssetResolver::resolve(world, Some(slot)).value else {
                 return Vec::new();
             };
-            descriptor
-                .texture_slots()
-                .into_iter()
-                .filter_map(|(_, binding)| image_slot(&binding?.texture))
-                .collect()
+            let products = material.image_dependencies().map(AssetSlot::product);
+            let local = material
+                .textures()
+                .filter(|texture| texture.product_ref().is_none())
+                .filter_map(image_slot);
+            products.chain(local).collect()
         });
         for image in images {
             self.images.bind(world, entity, image, &mut self.requests);

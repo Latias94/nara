@@ -4,8 +4,9 @@ use crate::{
     AlphaMode, BlendMode, TextureRef,
     image::{AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor},
     model::material::{
-        MToonDescriptor, MToonOutlineWidthMode, Material3dAsset, Material3dDescriptor,
-        ShadingModel3d, TextureBinding3d, TextureUvSet, UvTransform2d,
+        CustomShaderBinding3d, CustomShaderParamValue3d, CustomShaderTexture3d, MToonDescriptor,
+        MToonOutlineWidthMode, Material3dAsset, Material3dDescriptor, ShadingModel3d,
+        TextureBinding3d, TextureUvSet, UvTransform2d,
     },
 };
 
@@ -19,7 +20,9 @@ const MAGIC: &[u8; 4] = b"NMAT";
 const VERSION: u16 = 1;
 const FLAG_USE_VERTEX_COLORS: u8 = 1 << 0;
 const FLAG_SHARP_BILINEAR: u8 = 1 << 1;
-const ALLOWED_MATERIAL_FLAGS: u8 = FLAG_USE_VERTEX_COLORS | FLAG_SHARP_BILINEAR;
+const FLAG_HAS_CUSTOM_SHADER: u8 = 1 << 2;
+const ALLOWED_MATERIAL_FLAGS: u8 =
+    FLAG_HAS_CUSTOM_SHADER | FLAG_USE_VERTEX_COLORS | FLAG_SHARP_BILINEAR;
 
 impl Material3dAsset {
     /// Encodes NMAT v1 with a six-byte header (`NMAT` and a little-endian `u16` version)
@@ -35,7 +38,8 @@ impl Material3dAsset {
     /// 1 linear, and mip 2 samples only the base level. Addresses are 0 clamp, 1 repeat, and
     /// 2 mirror repeat. When the shading model tag is 2 (MToon), an optional MToon descriptor
     /// section follows immediately after the fifteen base texture slots, leaving PBR and unlit
-    /// wire bytes bit-identical.
+    /// wire bytes bit-identical. Bit 2 appends the custom shader product, optional interface
+    /// digest, sorted parameters and texture bindings after the native material sections.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedModelAssetError> {
         let descriptor = self.descriptor();
         let Color { r, g, b, a } = descriptor.base_color;
@@ -81,7 +85,8 @@ impl Material3dAsset {
             ],
         );
         let material_flags = (u8::from(descriptor.use_vertex_colors) * FLAG_USE_VERTEX_COLORS)
-            | (u8::from(descriptor.sharp_bilinear) * FLAG_SHARP_BILINEAR);
+            | (u8::from(descriptor.sharp_bilinear) * FLAG_SHARP_BILINEAR)
+            | (u8::from(descriptor.custom_shader.is_some()) * FLAG_HAS_CUSTOM_SHADER);
         bytes.push(material_flags);
         match descriptor.alpha_mode {
             AlphaMode::Opaque => bytes.push(0),
@@ -111,6 +116,9 @@ impl Material3dAsset {
             if let Some(mtoon) = descriptor.mtoon.as_deref() {
                 write_mtoon(&mut bytes, mtoon)?;
             }
+        }
+        if let Some(binding) = descriptor.custom_shader.as_deref() {
+            write_custom(&mut bytes, binding)?;
         }
         Ok(bytes)
     }
@@ -231,6 +239,11 @@ impl Material3dAsset {
             anisotropy_texture,
             height_texture,
             mtoon,
+            custom_shader: if material_flags & FLAG_HAS_CUSTOM_SHADER != 0 {
+                Some(Box::new(read_custom(&mut reader)?))
+            } else {
+                None
+            },
         };
         reader.finish()?;
         Ok(Self::new(descriptor)?)
@@ -356,8 +369,16 @@ fn write_texture(
         "material textures must reference image products",
     ))?;
     bytes.extend_from_slice(&product.to_bytes());
+    bytes.push(u8::from(texture.uv_set == TextureUvSet::Uv1));
+    write_sampler(bytes, sampler);
+    write_floats(bytes, texture.uv_transform.offset.to_array());
+    write_floats(bytes, texture.uv_transform.scale.to_array());
+    write_floats(bytes, [texture.uv_transform.rotation]);
+    Ok(())
+}
+
+fn write_sampler(bytes: &mut Vec<u8>, sampler: SamplerDescriptor) {
     bytes.extend_from_slice(&[
-        u8::from(texture.uv_set == TextureUvSet::Uv1),
         u8::from(sampler.min_filter == FilterMode::Linear),
         u8::from(sampler.mag_filter == FilterMode::Linear),
         sampler.mipmap_filter.tag(),
@@ -365,15 +386,11 @@ fn write_texture(
         address_tag(sampler.address_mode_v),
         sampler.anisotropy_clamp.get(),
     ]);
-    write_floats(bytes, texture.uv_transform.offset.to_array());
-    write_floats(bytes, texture.uv_transform.scale.to_array());
-    write_floats(bytes, [texture.uv_transform.rotation]);
-    Ok(())
 }
 
 fn read_texture(reader: &mut Reader<'_>) -> Result<TextureBinding3d, CookedModelAssetError> {
     let image = reader.product()?;
-    let [uv, min, mag, mip, u, v, anisotropy] = reader.array()?;
+    let [uv] = reader.array()?;
     let uv_set = match uv {
         0 => TextureUvSet::Uv0,
         1 => TextureUvSet::Uv1,
@@ -382,16 +399,7 @@ fn read_texture(reader: &mut Reader<'_>) -> Result<TextureBinding3d, CookedModel
     Ok(TextureBinding3d {
         texture: TextureRef::product(image),
         uv_set,
-        sampler: SamplerDescriptor {
-            min_filter: read_filter(min)?,
-            mag_filter: read_filter(mag)?,
-            mipmap_filter: MipmapFilterMode::from_tag(mip)
-                .ok_or(InvalidCooked("unknown mipmap filter"))?,
-            address_mode_u: read_address(u)?,
-            address_mode_v: read_address(v)?,
-            anisotropy_clamp: AnisotropyClamp::new(anisotropy)
-                .map_err(|_| InvalidCooked("invalid sampler anisotropy clamp"))?,
-        },
+        sampler: read_sampler(reader)?,
         uv_transform: UvTransform2d {
             offset: Vec2::from_array(reader.floats()?),
             scale: Vec2::from_array(reader.floats()?),
@@ -424,4 +432,119 @@ fn read_address(tag: u8) -> Result<AddressMode, CookedModelAssetError> {
     .get(usize::from(tag))
     .copied()
     .ok_or(InvalidCooked("unknown sampler address mode"))
+}
+
+fn read_sampler(reader: &mut Reader<'_>) -> Result<SamplerDescriptor, CookedModelAssetError> {
+    let [min, mag, mip, u, v, anisotropy] = reader.array()?;
+    Ok(SamplerDescriptor {
+        min_filter: read_filter(min)?,
+        mag_filter: read_filter(mag)?,
+        mipmap_filter: MipmapFilterMode::from_tag(mip)
+            .ok_or(InvalidCooked("unknown mipmap filter"))?,
+        address_mode_u: read_address(u)?,
+        address_mode_v: read_address(v)?,
+        anisotropy_clamp: AnisotropyClamp::new(anisotropy)
+            .map_err(|_| InvalidCooked("invalid sampler anisotropy clamp"))?,
+    })
+}
+
+// NMAT bit 2 appends this section after any native MToon data. Custom texture
+// UV selection belongs to the shader. Only product identity and sampling are stored.
+fn write_custom(
+    bytes: &mut Vec<u8>,
+    binding: &CustomShaderBinding3d,
+) -> Result<(), CookedModelAssetError> {
+    bytes.extend_from_slice(&binding.shader.to_bytes());
+    bytes.push(u8::from(binding.interface_digest.is_some()));
+    if let Some(digest) = binding.interface_digest {
+        bytes.extend_from_slice(&digest)
+    }
+    bytes.extend_from_slice(&(binding.parameters.len() as u32).to_le_bytes());
+    use CustomShaderParamValue3d as Param;
+    for (name, value) in &binding.parameters {
+        super::write_name(bytes, name)?;
+        match *value {
+            Param::F32(v) => {
+                bytes.push(0);
+                write_floats(bytes, [v]);
+            }
+            Param::I32(v) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Param::U32(v) => {
+                bytes.push(2);
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Param::Vec2(v) => {
+                bytes.push(3);
+                write_floats(bytes, v);
+            }
+            Param::Vec3(v) => {
+                bytes.push(4);
+                write_floats(bytes, v);
+            }
+            Param::Vec4(v) => {
+                bytes.push(5);
+                write_floats(bytes, v);
+            }
+        }
+    }
+    bytes.extend_from_slice(&(binding.textures.len() as u32).to_le_bytes());
+    for t in &binding.textures {
+        bytes.extend_from_slice(&t.slot.to_le_bytes());
+        bytes.extend_from_slice(
+            &t.texture
+                .product_ref()
+                .ok_or(InvalidCooked("custom texture requires an image product"))?
+                .to_bytes(),
+        );
+        write_sampler(bytes, t.sampler);
+    }
+    Ok(())
+}
+fn read_custom(r: &mut Reader<'_>) -> Result<CustomShaderBinding3d, CookedModelAssetError> {
+    let shader = r.product()?;
+    let interface_digest = r.optional(|r| r.array())?;
+    let count = r.count()?;
+    if count > CustomShaderBinding3d::MAX_PARAMETERS {
+        return Err(InvalidCooked("custom parameter count"));
+    }
+    let mut parameters = std::collections::BTreeMap::new();
+    for _ in 0..count {
+        let name =
+            r.0.str_u16(255)
+                .map_err(|_| InvalidCooked("custom parameter name"))?;
+        use CustomShaderParamValue3d as Param;
+        let value = match r.array()? {
+            [0] => Param::F32(r.float()?),
+            [1] => Param::I32(i32::from_le_bytes(r.array()?)),
+            [2] => Param::U32(u32::from_le_bytes(r.array()?)),
+            [3] => Param::Vec2(r.floats()?),
+            [4] => Param::Vec3(r.floats()?),
+            [5] => Param::Vec4(r.floats()?),
+            _ => return Err(InvalidCooked("custom parameter type")),
+        };
+        if parameters.insert(name.to_owned(), value).is_some() {
+            return Err(InvalidCooked("duplicate custom parameter"));
+        }
+    }
+    let count = r.count()?;
+    if count > CustomShaderBinding3d::MAX_TEXTURES {
+        return Err(InvalidCooked("custom texture count"));
+    }
+    let mut textures = Vec::with_capacity(count);
+    for _ in 0..count {
+        textures.push(CustomShaderTexture3d {
+            slot: u32::from_le_bytes(r.array()?),
+            texture: TextureRef::product(r.product()?),
+            sampler: read_sampler(r)?,
+        })
+    }
+    Ok(CustomShaderBinding3d {
+        shader,
+        parameters,
+        textures,
+        interface_digest,
+    })
 }

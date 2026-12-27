@@ -727,6 +727,7 @@ fn authored_decal_hydrates_projector_and_updates_coverage() {
         ellipse: false,
         feather: 0.125,
         order: -3,
+        ..Default::default()
     };
     let id = app.world_mut().unwrap().spawn(source).id();
     app.update_with_delta(Duration::ZERO).unwrap();

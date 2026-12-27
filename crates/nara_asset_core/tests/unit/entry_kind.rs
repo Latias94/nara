@@ -38,8 +38,9 @@ fn built_in_wire_tags_remain_stable() {
         CharacterRig,
         Dialogue,
         Quest,
+        VfxEffect3d,
     ];
-    for (tag, kind) in (1..=34).zip(builtin) {
+    for (tag, kind) in (1..=35).zip(builtin) {
         assert_eq!(kind.to_wire(), tag);
         assert_eq!(kind.checked_to_wire(), Some(tag));
         assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
@@ -57,7 +58,7 @@ fn built_in_wire_tags_remain_stable() {
     ] {
         assert_eq!(NpakEntryKind::from_builtin_name(invalid), None);
     }
-    for tag in [0, 35, 100, CUSTOM_TAG_BIT - 1] {
+    for tag in [0, 36, 100, CUSTOM_TAG_BIT - 1] {
         assert_eq!(NpakEntryKind::from_wire(tag), None);
         assert_eq!(NpakEntryKind::custom_raw(tag), None);
     }
@@ -78,6 +79,7 @@ fn built_in_wire_tags_remain_stable() {
         (CharacterRig, "character_rig"),
         (Dialogue, "dialogue"),
         (Quest, "quest"),
+        (VfxEffect3d, "vfx_effect3d"),
     ] {
         assert_eq!(kind.builtin_name(), Some(name));
         assert_eq!(kind.to_string(), name);
@@ -141,4 +143,33 @@ fn product_compression_has_feature_independent_cache_tags() {
     assert_eq!(ProductCompression::None as u32, 1);
     assert_eq!(ProductCompression::Lz4 as u32, 2);
     assert_eq!(ProductCompression::Zstd as u32, 3);
+}
+
+#[test]
+fn graphs_require_import_before_delivery() {
+    use crate::classification::*;
+    for (suffix, importer, kind) in [
+        (
+            "shadergraph.ron",
+            SHADER_GRAPH_IMPORTER,
+            NpakEntryKind::Shader3d,
+        ),
+        (
+            "vfxgraph.ron",
+            VFX_GRAPH_IMPORTER,
+            NpakEntryKind::VfxEffect3d,
+        ),
+    ] {
+        let path = crate::AssetSourcePath::new(format!("fx/fire.{suffix}")).unwrap();
+        assert_eq!(
+            classify_authoring_suffix(&path),
+            Some(SuffixClassification::Importer {
+                suffix,
+                importer,
+                primary_kind: Some(kind)
+            })
+        );
+        assert!(requires_cooked_importer(&path));
+        assert_eq!(direct_source_kind(importer, &path), None);
+    }
 }

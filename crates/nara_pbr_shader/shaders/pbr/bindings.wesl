@@ -33,6 +33,7 @@ struct ViewData {
     globals: GlobalShaderParams,
     cloud_shadow_bounds: vec4<f32>,
     cloud_shadow_direction: vec4f,
+    decal_view: vec4<u32>,
 };
 
 // Match CameraShading3d on the host. Wireframe uses separate raster entry points.

@@ -360,7 +360,7 @@ impl ProductLoads<'_> {
         handle: Handle<Material3dAsset>,
     ) -> Result<(), ModelSceneError> {
         let material = value(world, handle).ok_or(ModelSceneError::MissingProduct(handle.id()))?;
-        let images: Vec<_> = material.dependencies().map(|(image, _)| image).collect();
+        let images: Vec<_> = material.image_dependencies().collect();
         for image in images {
             self.link(world, image, ModelAssetHandle::Image)?;
         }

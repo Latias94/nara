@@ -252,6 +252,14 @@ pub struct ClusterLists {
     masks: Vec<AxisMasks>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackedClusterView {
+    pub has_lights: bool,
+    pub probe_offset: Option<u32>,
+    pub decal_offset: Option<u32>,
+    pub decal_metadata_offset: Option<u32>,
+}
+
 impl ClusterLists {
     /// Returns the cell offset table followed by each cell's list of indices.
     pub fn pack(
@@ -290,21 +298,59 @@ impl ClusterLists {
         lights: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
         probes: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
         max_binding_bytes: u64,
-        mut run_slices: impl FnMut(&ClusterPackPlan<'_>, [PreparedClusterSlice<'_>; SLICES]),
+        run_slices: impl FnMut(&ClusterPackPlan<'_>, [PreparedClusterSlice<'_>; SLICES]),
     ) -> Result<(&[u32], u32), ClusterCapacity> {
+        let (words, view) = self.pack_view_full_with(
+            lights,
+            probes,
+            None::<std::iter::Empty<_>>,
+            &[],
+            max_binding_bytes,
+            run_slices,
+        )?;
+        Ok((words, view.probe_offset.unwrap_or(0)))
+    }
+
+    /// All offsets are absolute word offsets. Each cell header remains table-relative.
+    pub fn pack_view_full_with(
+        &mut self,
+        lights: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
+        probes: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
+        decals: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
+        decal_record_words: &[u32],
+        max_binding_bytes: u64,
+        mut run_slices: impl FnMut(&ClusterPackPlan<'_>, [PreparedClusterSlice<'_>; SLICES]),
+    ) -> Result<(&[u32], PackedClusterView), ClusterCapacity> {
         self.words.clear();
-        if let Some(lights) = lights {
-            self.append_table_with(lights, max_binding_bytes, &mut run_slices)?;
+        if decals.is_none() && !decal_record_words.is_empty() {
+            return Err(ClusterCapacity);
         }
-        // The shader adds this base to the probe table's relative header offsets.
-        let probe_offset = if let Some(probes) = probes {
-            let offset = self.words.len() as u32;
-            self.append_table_with(probes, max_binding_bytes, &mut run_slices)?;
-            offset
-        } else {
-            0
+        let max_words = (max_binding_bytes / 4).min(u64::from(u32::MAX));
+        let table_bytes = max_words
+            .checked_sub(decal_record_words.len() as u64)
+            .ok_or(ClusterCapacity)?
+            * 4;
+        let mut packed = PackedClusterView {
+            has_lights: lights.is_some(),
+            ..Default::default()
         };
-        Ok((&self.words, probe_offset))
+        if let Some(entries) = lights {
+            self.append_table_with(entries, table_bytes, &mut run_slices)?;
+        }
+        if let Some(entries) = probes {
+            packed.probe_offset = Some(self.words.len() as u32);
+            self.append_table_with(entries, table_bytes, &mut run_slices)?;
+        }
+        if let Some(entries) = decals {
+            packed.decal_offset = Some(self.words.len() as u32);
+            self.append_table_with(entries, table_bytes, &mut run_slices)?;
+            packed.decal_metadata_offset = Some(self.words.len() as u32);
+            self.words
+                .try_reserve(decal_record_words.len())
+                .map_err(|_| ClusterCapacity)?;
+            self.words.extend_from_slice(decal_record_words);
+        }
+        Ok((&self.words, packed))
     }
 
     fn append_table_with(

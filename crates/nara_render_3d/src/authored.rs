@@ -125,6 +125,7 @@ pub(super) fn request_mesh_products(
     prep.dirty.extend(shaders.read());
     let mut dirty = std::mem::take(&mut prep.dirty);
     let mut visited = 0;
+    let mut shader_products = Vec::new();
     for entity in dirty.drain() {
         prep.remove(entity);
         let Ok(row) = world.get_entity(entity) else {
@@ -144,6 +145,18 @@ pub(super) fn request_mesh_products(
                 batch.material.clone(),
             )
         });
+        if !row.contains::<crate::ShaderMaterial3d>() {
+            for slot in material
+                .iter()
+                .chain(batch.iter().filter_map(|(_, m)| m.as_ref()))
+            {
+                if let Some(product) =
+                    nara_render_data_3d::render_assets3d::material_custom_shader(world, slot)
+                {
+                    shader_products.push(AssetSlot::<crate::Shader3dAsset>::product(product));
+                }
+            }
+        }
         let images = row
             .get::<crate::ShaderMaterial3d>()
             .into_iter()
@@ -174,6 +187,7 @@ pub(super) fn request_mesh_products(
             prep.image(world, entity, &slot);
         }
     }
+    request_slots(world, shader_products);
     prep.dirty = dirty;
     let mut stats = world.get_resource_or_init::<crate::Render3dPrepStats>();
     stats.authored_entities_visited = visited;
