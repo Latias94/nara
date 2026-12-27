@@ -57,11 +57,15 @@ impl<K: Clone + Eq + Hash, V> BindingCache<K, V> {
         self.0.retain(|key, _| keep(key));
     }
 
-    /// Releases entries not used within the last two frames.
+    /// Releases entries not used within the last four frames.
+    ///
+    /// Native swapchains (notably DX12 `AutoVsync`) and pooled upload rings can keep 3–4 frames
+    /// in flight, so a pooled texture or buffer used on frame `N` may not return to the idle pool
+    /// until frame `N + 3` or `N + 4`, after `begin_frame` has pruned.
     pub fn prune(&mut self, frame: u64) {
         // Bind groups keep resources alive. Release working sets that the pool may have evicted.
         self.0
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 2);
+            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 4);
     }
 
     /// Returns the cached binding for `key`, inserting `create()` when absent.

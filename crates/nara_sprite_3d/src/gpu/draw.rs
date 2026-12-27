@@ -153,7 +153,7 @@ impl Resources {
         self.frame = self.frame.saturating_add(1);
         let frame = self.frame;
         self.images.retain(|_, (_, ids, used)| {
-            frame.saturating_sub(*used) <= 2 && ids.iter().flatten().all(|id| id.is_live())
+            frame.saturating_sub(*used) <= 4 && ids.iter().flatten().all(|id| id.is_live())
         });
     }
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, id: RenderViewId, slot: Slot) {

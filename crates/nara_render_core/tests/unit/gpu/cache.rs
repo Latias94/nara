@@ -139,3 +139,32 @@ fn dynamic_ceiling_can_shrink_below_soft_capacity_and_residency() {
         Err(WgpuRenderError::Capacity(_))
     ));
 }
+
+#[test]
+fn binding_cache_prune_retains_pipelined_frames_in_flight_and_evicts_stale() {
+    let mut cache = BindingCache::default();
+    let mut creates = 0usize;
+    let first = *cache.get_or_create(&"ring-slot-0", 10, || {
+        creates += 1;
+        100u32
+    });
+    assert_eq!((first, creates), (100, 1));
+
+    // A 3-4 frame in-flight pipeline (e.g. DX12 AutoVsync) returns slot 0 on frame 13 or 14,
+    // after begin_frame() has pruned.
+    cache.prune(13);
+    cache.prune(14);
+    let hit = *cache.get_or_create(&"ring-slot-0", 14, || {
+        creates += 1;
+        200u32
+    });
+    assert_eq!((hit, creates), (100, 1));
+
+    // Once unused for 5 frames, the stale binding is released.
+    cache.prune(19);
+    let recreated = *cache.get_or_create(&"ring-slot-0", 19, || {
+        creates += 1;
+        300u32
+    });
+    assert_eq!((recreated, creates), (300, 2));
+}

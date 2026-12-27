@@ -93,7 +93,7 @@ pub struct ResidencyCache<K, V> {
 }
 impl<K, V> Default for ResidencyCache<K, V> {
     fn default() -> Self {
-        Self::new(64, 3)
+        Self::new(64, 4)
     }
 }
 impl<K, V> ResidencyCache<K, V> {
