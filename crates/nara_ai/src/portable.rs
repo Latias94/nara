@@ -1,0 +1,388 @@
+//! NSAV payloads use Krisix section codecs directly. Host data has one private required kind.
+use crate::{checkpoint::HostState, *};
+use krisix::{prelude::*, snapshot::CanonicalHasher, wire_codec::*};
+#[cfg(feature = "crowd")]
+use krisix_crowd::prelude::*;
+#[cfg(feature = "htn")]
+use krisix_htn::{prelude::HtnPlannerSetView, wire_section::*};
+#[cfg(feature = "spatial")]
+use krisix_spatial::wire_section::*;
+use std::collections::BTreeMap;
+pub(crate) fn required<'a>(
+    view: &EnvelopeView<'a>,
+    kind: SectionKind,
+) -> Result<&'a [u8], AiError> {
+    Ok(view.section(kind).ok_or(WireError::MissingSection(kind))?)
+}
+
+/// One little-endian KRISIXCP envelope. Only the final word may contain zero padding.
+#[derive(Clone, Debug, PartialEq, Eq, nara_reflect::SchemaValue)]
+#[schema(crate = "nara_reflect")]
+pub struct AiSnapshot {
+    pub payload_words: Vec<u64>,
+    pub payload_byte_len: u32,
+}
+
+// SchemaValue derives the nested codec. A transparent root shares that exact layout.
+#[derive(nara_reflect::Schema)]
+#[schema(
+    crate = "nara_reflect",
+    id = "nara.ai.Snapshot",
+    version = 1,
+    transparent
+)]
+struct SnapshotRoot(AiSnapshot);
+impl nara_reflect::Schema for AiSnapshot {
+    const COMPONENT_ID: &'static str = SnapshotRoot::COMPONENT_ID;
+    fn type_schema() -> Result<nara_reflect::TypeSchema, nara_reflect::ComponentCodecError> {
+        SnapshotRoot::type_schema()
+    }
+    fn encode_component(
+        &self,
+    ) -> Result<nara_reflect::ComponentValue, nara_reflect::ComponentCodecError> {
+        nara_reflect::SchemaValue::encode(self)
+    }
+    fn decode_component(
+        value: nara_reflect::ComponentValueRef<'_>,
+    ) -> Result<Self, nara_reflect::ComponentCodecError> {
+        nara_reflect::SchemaValue::decode(value, "value")
+    }
+    nara_reflect::__schema_postcard_methods! {
+        fn encode_postcard(&self) -> Result<Vec<u8>, nara_reflect::ComponentCodecError> {
+            let mut out = Vec::new();
+            nara_reflect::__macro_support::write_postcard_field(&mut out, self, "value")?;
+            Ok(out)
+        }
+        fn decode_postcard(mut bytes: &[u8]) -> Result<Self, nara_reflect::ComponentCodecError> {
+            let value: Self = nara_reflect::__macro_support::read_postcard_field(&mut bytes, "value")?;
+            nara_reflect::__macro_support::finish_postcard(bytes)?;
+            Ok(value)
+        }
+        fn visit_postcard_references(
+            &self, _: &mut dyn FnMut(nara_reflect::PostcardReference),
+        ) -> Result<(), nara_reflect::ComponentCodecError> {
+            Ok(())
+        }
+    }
+}
+
+const HOST: SectionKind = SectionKind(u32::from_be_bytes(*b"NARA"));
+fn supported(k: SectionKind, v: u16) -> bool {
+    match k {
+        SectionKind::CORE => v == CORE_SCHEMA_VERSION,
+        HOST => v == 1,
+        #[cfg(feature = "spatial")]
+        SectionKind::SPATIAL_GRID
+        | SectionKind::SPATIAL_FLOW_FIELD
+        | SectionKind::SPATIAL_GRAPH
+        | SectionKind::SPATIAL_EQS => v == SPATIAL_SCHEMA_VERSION,
+        #[cfg(feature = "htn")]
+        SectionKind::HTN_PLANNER_SET => v == HTN_SCHEMA_VERSION,
+        #[cfg(feature = "crowd")]
+        SectionKind::CROWD_STATE => v == CROWD_SCHEMA_VERSION,
+        _ => false,
+    }
+}
+fn checksum<'a>(sections: impl Iterator<Item = (SectionKind, &'a [u8])>, host: &[u8]) -> [u8; 32] {
+    let mut h = CanonicalHasher::new(b"nara.ai.checkpoint.v1");
+    for (k, data) in sections {
+        h.update(&k.0.to_le_bytes());
+        h.update(data);
+    }
+    h.update(host);
+    h.finalize()
+}
+impl AiSnapshot {
+    pub fn capture(rt: &AiRuntime) -> Result<Self, AiError> {
+        let _fp = DeterministicFpGuard::enter();
+        if let Some(e) = rt.fault() {
+            return Err(e.clone());
+        }
+        let mut parts = BTreeMap::new();
+        let mut core = rt.kernel.alloc_snapshot()?;
+        rt.kernel.capture_snapshot(&mut core)?;
+        parts.insert(SectionKind::CORE, encode_snapshot_payload_owned(&core)?);
+        #[cfg(feature = "spatial")]
+        if let Some(s) = &rt.spatial {
+            let mut graph = s.graph.alloc_snapshot();
+            let mut eqs = s.eqs.alloc_snapshot();
+            s.graph.capture(&mut graph)?;
+            s.eqs.capture(&mut eqs)?;
+            parts.insert(
+                SectionKind::SPATIAL_GRID,
+                encode_grid_checkpoint_owned(&s.grid)?,
+            );
+            parts.insert(
+                SectionKind::SPATIAL_FLOW_FIELD,
+                encode_flow_checkpoint_owned(&s.flow)?,
+            );
+            parts.insert(
+                SectionKind::SPATIAL_GRAPH,
+                encode_graph_checkpoint_owned(&graph)?,
+            );
+            parts.insert(SectionKind::SPATIAL_EQS, encode_eqs_checkpoint_owned(&eqs)?);
+        }
+        #[cfg(feature = "htn")]
+        if !rt.planners.live.is_empty() {
+            let saved = rt.planners.save()?;
+            parts.insert(
+                SectionKind::HTN_PLANNER_SET,
+                encode_htn_planner_set_owned(&saved.values().collect::<Vec<_>>())?,
+            );
+        }
+        #[cfg(feature = "crowd")]
+        if let Some(c) = &rt.crowd {
+            parts.insert(
+                SectionKind::CROWD_STATE,
+                encode_crowd_state_owned(&c.world)?,
+            );
+        }
+        let mut host = HostState::capture(rt).encode()?;
+        let digest = checksum(parts.iter().map(|(&k, v)| (k, v.as_slice())), &host);
+        host.extend(digest);
+        parts.insert(HOST, host);
+        let count = parts.len() as u32;
+        let size = parts.values().try_fold(0usize, |n, v| {
+            n.checked_add(v.len()).ok_or(WireError::Overflow)
+        })?;
+        let total = SectionWriter::envelope_len(count, size)?;
+        if total as u64 > WireLimits::default().max_bytes {
+            return Err(WireError::LimitExceeded.into());
+        }
+        let mut bytes = vec![0; total];
+        let mut writer = SectionWriter::new(&mut bytes, KRISIXCP_MAGIC, count)?;
+        for (kind, payload) in parts {
+            writer.push(kind, 1, SectionFlags::REQUIRED, &payload)?;
+        }
+        let bytes = writer.finish()?;
+        let payload_words = bytes
+            .chunks(8)
+            .map(|c| {
+                let mut w = [0; 8];
+                w[..c.len()].copy_from_slice(c);
+                u64::from_le_bytes(w)
+            })
+            .collect();
+        Ok(Self {
+            payload_words,
+            payload_byte_len: bytes.len() as u32,
+        })
+    }
+    pub fn bytes(&self) -> Result<Vec<u8>, AiError> {
+        let n = self.payload_byte_len as usize;
+        if n as u64 > WireLimits::default().max_bytes {
+            return Err(WireError::LimitExceeded.into());
+        }
+        if n.div_ceil(8) != self.payload_words.len() {
+            return Err(AiError::InvalidSnapshot);
+        }
+        let mut bytes: Vec<_> = self
+            .payload_words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        if bytes[n..].iter().any(|b| *b != 0) {
+            return Err(AiError::InvalidSnapshot);
+        }
+        bytes.truncate(n);
+        Ok(bytes)
+    }
+    /// Apply a save to an installed runtime and retire the projections from the old branch.
+    /// Host-owned ECS identities and the simulation clock must come from the same save.
+    pub fn restore_world(&self, world: &mut nara_ecs::World) -> Result<(), AiError> {
+        let mut rt = world
+            .get_resource_mut::<AiRuntime>()
+            .ok_or(AiError::InvalidConfiguration)?;
+        self.restore(&mut rt)?;
+        plugin::invalidate_projections(world);
+        Ok(())
+    }
+    pub fn restore(&self, rt: &mut AiRuntime) -> Result<(), AiError> {
+        let _fp = DeterministicFpGuard::enter();
+        let bytes = self.bytes()?;
+        let v = EnvelopeView::parse_with_support(&bytes, &WireLimits::default(), supported)?;
+        if v.header().magic != KRISIXCP_MAGIC {
+            return Err(WireError::InvalidMagic.into());
+        }
+        if v.entries()
+            .any(|e| !supported(e.kind, e.schema_version) || e.flags != SectionFlags::REQUIRED)
+        {
+            return Err(AiError::InvalidSnapshot);
+        }
+        let raw = required(&v, HOST)?;
+        let (host, hash) = raw.split_at(raw.len().checked_sub(32).ok_or(AiError::InvalidSnapshot)?);
+        if checksum(
+            v.entries()
+                .filter(|e| e.kind != HOST)
+                .filter_map(|e| v.section(e.kind).map(|p| (e.kind, p))),
+            host,
+        ) != hash
+        {
+            return Err(AiError::InvalidSnapshot);
+        }
+        let host = decode_host(host, rt)?.prepare_restore(rt)?;
+        let epoch = rt.next_epoch()?;
+        // Recycling changes CoW pool epochs. Do it before preparing any wire tokens.
+        rt.reserve_snapshot()?;
+        let mut core = rt.kernel.alloc_snapshot()?;
+        decode_snapshot_payload_into(required(&v, SectionKind::CORE)?, &mut core)?;
+        let core_token = rt.kernel.prepare_restore(&core)?;
+        #[cfg(feature = "htn")]
+        let plans = if let Some(p) = v.section(SectionKind::HTN_PLANNER_SET) {
+            let mut saved = planning::SavedPlans::new();
+            for entry in HtnPlannerSetView::parse(p)?.iter() {
+                if saved.len() >= rt.kernel.config().max_agents {
+                    return Err(AiError::InvalidSnapshot);
+                }
+                let mut slot = rt.planners.make(entry.agent)?.alloc_snapshot();
+                decode_htn_checkpoint_into(entry.payload, &mut slot)?;
+                saved.insert(entry.agent, slot);
+            }
+            saved
+        } else {
+            Default::default()
+        };
+        #[cfg(feature = "htn")]
+        let htn = rt.planners.prepare_restore(&plans)?;
+        #[cfg(feature = "spatial")]
+        let (mut graph, mut eqs);
+        #[cfg(feature = "spatial")]
+        let spatial = if let Some(s) = &rt.spatial {
+            graph = s.graph.alloc_snapshot();
+            eqs = s.eqs.alloc_snapshot();
+            decode_graph_checkpoint_into(required(&v, SectionKind::SPATIAL_GRAPH)?, &mut graph)?;
+            decode_eqs_checkpoint_into(required(&v, SectionKind::SPATIAL_EQS)?, &mut eqs)?;
+            Some((
+                prepare_grid_wire_restore(&s.grid, required(&v, SectionKind::SPATIAL_GRID)?)?,
+                prepare_flow_wire_restore(&s.flow, required(&v, SectionKind::SPATIAL_FLOW_FIELD)?)?,
+                s.graph.prepare_restore(&graph)?,
+                s.eqs.prepare_restore(&eqs)?,
+            ))
+        } else {
+            if [
+                SectionKind::SPATIAL_GRID,
+                SectionKind::SPATIAL_FLOW_FIELD,
+                SectionKind::SPATIAL_GRAPH,
+                SectionKind::SPATIAL_EQS,
+            ]
+            .iter()
+            .any(|&k| v.section(k).is_some())
+            {
+                return Err(AiError::InvalidSnapshot);
+            }
+            None
+        };
+        #[cfg(feature = "crowd")]
+        let crowd = match (&rt.crowd, v.section(SectionKind::CROWD_STATE)) {
+            (Some(c), Some(data)) => {
+                let token = prepare_crowd_wire_restore(&c.world, data)?;
+                validate_units(data, &host)?;
+                Some(token)
+            }
+            (None, None) => None,
+            _ => return Err(AiError::InvalidSnapshot),
+        };
+
+        rt.kernel.publish_restore(core_token);
+        #[cfg(feature = "htn")]
+        rt.planners.publish_restore(htn);
+        #[cfg(feature = "spatial")]
+        if let (Some(s), Some((grid, flow, g, e))) = (&mut rt.spatial, spatial) {
+            publish_grid_wire_restore(&mut s.grid, grid);
+            publish_flow_wire_restore(&mut s.flow, flow);
+            s.graph.publish_restore(g);
+            s.eqs.publish_restore(e);
+        }
+        #[cfg(feature = "crowd")]
+        if let (Some(c), Some(t)) = (&mut rt.crowd, crowd) {
+            publish_crowd_wire_restore(&mut c.world, t);
+        }
+        host.publish_restore(rt, epoch);
+        rt.published = None;
+        rt.capture()?;
+        Ok(())
+    }
+}
+fn decode_host(data: &[u8], _rt: &AiRuntime) -> Result<HostState, AiError> {
+    let mut r = WireReader::new(data);
+    let mut host = HostState {
+        budget: r.u32()?,
+        ..Default::default()
+    };
+    for _ in 0..r.count()? {
+        let tick = Tick(r.u64()?);
+        if host.deferred.back().is_some_and(|e| e.tick > tick) {
+            return Err(AiError::InvalidSnapshot);
+        }
+        let key = FeedbackKey {
+            agent: AgentId(r.u64()?),
+            activation: ActivationId(r.u64()?),
+            channel: ChannelId(r.u8()?),
+            execution: ExecutionId(r.u64()?),
+        };
+        let slot = IntentSlot {
+            key,
+            action: ActionId(r.u16()?),
+            target: r.target()?,
+            resources: ResourceMask(r.u32()?),
+        };
+        host.deferred.push_back(AiEffect {
+            tick,
+            slot,
+            delivery: EffectDelivery::DeferredUntilSettlement,
+        });
+    }
+    #[cfg(feature = "spatial")]
+    if _rt.spatial.is_some() {
+        host.budgets = Some([r.u32()?, r.u32()?, r.u32()?, r.u32()?]);
+    }
+    #[cfg(feature = "crowd")]
+    if let Some(c) = &_rt.crowd {
+        let dt = r.f32_bits()?;
+        let n = r.count()?;
+        if n > c.world.config().max_units {
+            return Err(AiError::InvalidSnapshot);
+        }
+        let mut motion = CrowdKinematics::default();
+        for _ in 0..n {
+            let id = CrowdUnitId(r.u64()?);
+            if motion
+                .0
+                .last_key_value()
+                .is_some_and(|(&last, _)| last >= id)
+            {
+                return Err(AiError::InvalidSnapshot);
+            }
+            motion.0.insert(
+                id,
+                CrowdMotion {
+                    position: [r.f32_bits()?, r.f32_bits()?],
+                    velocity: [r.f32_bits()?, r.f32_bits()?],
+                },
+            );
+        }
+        host.motion = Some((dt, motion));
+    }
+    r.finish()?;
+    Ok(host)
+}
+#[cfg(feature = "crowd")]
+fn validate_units(data: &[u8], host: &HostState) -> Result<(), AiError> {
+    // CROWD_STATE v1 places orders before fixed-size unit records sorted by ID.
+    let (_, motion) = host.motion.as_ref().ok_or(AiError::InvalidSnapshot)?;
+    let mut r = WireReader::new(data);
+    r.bytes(72)?;
+    if r.count()? != motion.0.len() {
+        return Err(AiError::InvalidSnapshot);
+    }
+    let orders = r.count()?;
+    r.bytes(orders.checked_mul(16).ok_or(WireError::Overflow)?)?;
+    for &id in motion.0.keys() {
+        if r.u64()? != id.0 {
+            return Err(AiError::InvalidSnapshot);
+        }
+        r.bytes(31)?;
+    }
+    r.finish()?;
+    Ok(())
+}

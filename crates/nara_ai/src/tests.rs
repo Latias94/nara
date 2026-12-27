@@ -1,0 +1,923 @@
+use crate::*;
+use krisix::{
+    brain::{IndexRange, OwnedBrainSpec, ScopeDef},
+    prelude::*,
+};
+use std::sync::Arc;
+fn brain(delivery: ActionDeliveryPolicy, targeted: bool) -> Arc<CompiledBrain<'static>> {
+    let action = ActionDef {
+        id: ActionId(0),
+        channel: ChannelId(0),
+        priority: 1,
+        resources: ResourceMask::NONE,
+        targeted,
+        aggregation: Aggregation::Product,
+        weight: UtilityValue::ONE,
+        hysteresis_multiplier: UtilityValue::ONE,
+        hysteresis_additive: UtilityValue::ZERO,
+        considerations: IndexRange::new(0, 0),
+        min_commit_ticks: TickDelta(0),
+        cooldown_ticks: TickDelta(0),
+        max_duration_ticks: None,
+        quota_pool: None,
+        quota_lease_ticks: TickDelta(0),
+        delivery,
+    };
+    let scope = ScopeDef {
+        id: ScopeId(0),
+        parent: None,
+        depth: 0,
+        actions: IndexRange::new(0, 1),
+        transitions: IndexRange::new(0, 0),
+        unhandled_completion: UnhandledCompletionPolicy::Stay,
+        failure_target: None,
+    };
+    Arc::new(
+        CompiledBrain::bind_owned(OwnedBrainSpec {
+            num_channels: 1,
+            root_scope: ScopeId(0),
+            default_cadence_period: 1,
+            scopes: Box::new([scope]),
+            scope_actions: Box::new([action.id]),
+            actions: Box::new([action]),
+            considerations: Box::new([]),
+            lut_table: Box::new([]),
+            transitions: Box::new([]),
+            slot_writes: Box::new([]),
+            transient_slots: Box::new([]),
+            persistent_slots: Box::new([]),
+            quota_pools: Box::new([]),
+        })
+        .unwrap(),
+    )
+}
+fn runtime(workers: usize, capacity: usize, delivery: ActionDeliveryPolicy) -> AiRuntime {
+    let b = brain(delivery, false);
+    let cfg = KernelConfig::for_brain(&b, 64, 8);
+    AiRuntime::new(b, cfg, workers, capacity).unwrap()
+}
+fn simple() -> AiRuntime {
+    runtime(2, 8, ActionDeliveryPolicy::Continuous)
+}
+fn agent(id: u64) -> AiAgent {
+    AiAgent::new(AgentId(id), PhaseSlot(0))
+}
+fn step(rt: &mut AiRuntime, t: u64) -> [u8; 32] {
+    rt.step(Tick(t), &AiReadView::default(), &mut AiInputs::default())
+        .unwrap()
+        .summary(None, None)
+        .summary
+        .digest
+}
+#[test]
+fn workers_trace_and_archetype_order_are_observational() {
+    let b = brain(ActionDeliveryPolicy::Continuous, true);
+    let config = KernelConfig::for_brain(&b, 64, 8);
+    let mut one = AiRuntime::new(b.clone(), config, 1, 4).unwrap();
+    let mut many = AiRuntime::new(b, config, 6, 4).unwrap();
+    one.sync_agents((0..60).map(agent)).unwrap();
+    many.sync_agents((0..60).rev().map(agent)).unwrap();
+    many.trace.set_capacity(9);
+    let mut v = AiReadView::default();
+    for i in 0..60 {
+        v.set_candidates(
+            AgentId(i),
+            ActionId(0),
+            [
+                TargetKey::Entity(8),
+                TargetKey::Entity(1),
+                TargetKey::Entity(1),
+            ],
+        );
+    }
+    for t in 0..8 {
+        let run = |r: &mut AiRuntime| {
+            r.step(Tick(t), &v, &mut AiInputs::default())
+                .unwrap()
+                .summary(None, None)
+        };
+        let a = run(&mut one);
+        let b = run(&mut many);
+        assert_eq!(a, b);
+        assert_eq!(a.entries[0].1.decision.unwrap().target_entity, Some(1));
+        assert_eq!(
+            one.kernel().committed_slots(),
+            many.kernel().committed_slots()
+        );
+    }
+    assert_eq!(one.trace.events().len(), 0);
+    assert_eq!(many.trace.events().len(), 9);
+}
+#[test]
+fn leases_survive_both_branch_histories_and_recycle_only_on_last_drop() {
+    let mut r = runtime(1, 32, ActionDeliveryPolicy::Continuous);
+    r.sync_agents([agent(1)]).unwrap();
+    let mut history = Vec::new();
+    for t in 0..16 {
+        step(&mut r, t);
+        history.push(r.checkpoint().unwrap());
+    }
+    r.restore(&history[0]).unwrap();
+    let mut branch = Vec::new();
+    for t in 1..=16 {
+        step(&mut r, t);
+        branch.push(r.checkpoint().unwrap());
+    }
+    assert_eq!(branch[0].digest, history[1].digest);
+    assert_ne!(branch[0].generation, history[1].generation);
+    let pin = history.pop().unwrap();
+    assert!(matches!(r.capture(), Err(AiError::SnapshotPoolExhausted)));
+    drop(pin);
+    assert!(r.capture().is_ok());
+    r.restore(&history[2]).unwrap();
+    assert_eq!(step(&mut r, 3), history[3].digest);
+}
+#[test]
+fn abandoned_callback_is_rejected_on_exact_execution_reuse() {
+    let mut r = simple();
+    r.sync_agents([agent(1)]).unwrap();
+    let initial = r.capture().unwrap();
+    step(&mut r, 0);
+    let key = r.kernel().committed_slots()[0].key;
+    let old = r.callback(key).unwrap();
+    let foreign = simple().checkpoint().unwrap();
+    assert_eq!(r.restore(&foreign), Err(AiError::InvalidSnapshot));
+    assert_eq!(r.host_branch_epoch(), 0);
+    assert_eq!(r.callback(key), Some(old));
+    r.restore(&initial).unwrap();
+    assert_eq!(r.host_branch_epoch(), 1);
+    step(&mut r, 0);
+    assert_eq!(r.kernel().committed_slots()[0].key, key);
+    assert_ne!(r.callback(key).unwrap(), old);
+    let mut inputs = AiInputs::default();
+    inputs.feedback.push((old, TaskStatus::Success));
+    assert_eq!(
+        r.step(Tick(1), &AiReadView::default(), &mut inputs)
+            .unwrap_err(),
+        AiError::StaleCallback
+    );
+}
+#[test]
+fn effect_delivery_replay_and_inclusive_settlement() {
+    for policy in [
+        ActionDeliveryPolicy::Continuous,
+        ActionDeliveryPolicy::DeduplicatedEdge,
+        ActionDeliveryPolicy::DeferredUntilSettlement,
+    ] {
+        let mut r = runtime(1, 5, policy);
+        r.sync_agents([agent(1)]).unwrap();
+        let start = r.capture().unwrap();
+        let first = step(&mut r, 5);
+        assert_eq!(
+            r.effects().len(),
+            usize::from(policy != ActionDeliveryPolicy::DeferredUntilSettlement)
+        );
+        step(&mut r, 6);
+        assert_eq!(
+            r.effects().len(),
+            usize::from(policy == ActionDeliveryPolicy::Continuous)
+        );
+        r.restore(&start).unwrap();
+        assert_eq!(first, step(&mut r, 5));
+        assert_eq!(
+            r.effects().len(),
+            usize::from(policy == ActionDeliveryPolicy::Continuous)
+        );
+        assert!(r.settle(Tick(4)).is_empty());
+        assert_eq!(
+            r.settle(Tick(5)).len(),
+            usize::from(policy == ActionDeliveryPolicy::DeferredUntilSettlement)
+        );
+        assert!(r.settle(Tick(6)).is_empty());
+    }
+}
+#[test]
+fn overload_preserves_accepted_prefix_and_rejected_tail() {
+    let mut r = simple();
+    r.sync_agents([agent(1)]).unwrap();
+    let n = r.kernel.config().mandatory.max_events_and_invalidations;
+    let mut inputs = AiInputs {
+        events: (0..=n)
+            .rev()
+            .map(|event_code| AgentEvent {
+                agent: AgentId(1),
+                event_code,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    assert_eq!(
+        r.step(Tick(0), &AiReadView::default(), &mut inputs)
+            .unwrap_err(),
+        AiError::Core(KrisixError::MandatoryOverload)
+    );
+    assert_eq!(r.watermarks().events, n as usize);
+    assert_eq!(inputs.events[0].event_code, n);
+    assert_eq!(r.kernel.min_next_tick(), Tick(0));
+}
+#[test]
+fn plugin_admits_and_replays_actual_timeline() {
+    use nara_app::App;
+    let mut app = App::new();
+    app.add_plugin(AiPlugin).unwrap();
+    assert!(app.rollback_admission().admitted);
+    app.world_mut().unwrap().insert_resource(simple());
+    app.world_mut().unwrap().spawn(agent(1));
+    let dt = std::time::Duration::from_millis(16);
+    app.step_fixed(dt).unwrap();
+    let anchor = app.capture_fixed_timeline().unwrap();
+    app.step_fixed(dt).unwrap();
+    let digest = app
+        .world()
+        .resource::<AiRuntime>()
+        .checkpoint()
+        .unwrap()
+        .digest;
+    app.restore_fixed_timeline(&anchor).unwrap();
+    assert_eq!(app.world().resource::<AiRuntime>().host_branch_epoch(), 1);
+    assert_eq!(
+        app.world()
+            .resource::<AiObserveSnapshotSource>()
+            .summary(None, None)
+            .summary
+            .total_agents,
+        0
+    );
+    #[cfg(feature = "debug-draw")]
+    assert_eq!(
+        app.world()
+            .resource::<nara_render_frame::AiOverlaySnapshot>()
+            .tick,
+        0
+    );
+    app.step_fixed(dt).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<AiRuntime>()
+            .checkpoint()
+            .unwrap()
+            .digest,
+        digest
+    );
+}
+#[test]
+fn missing_publication_fails_digest() {
+    use nara_app::{FixedBytes, FixedCheckpoint, FixedDigestError};
+    let mut w = nara_ecs::World::new();
+    let mut rt = simple();
+    rt.sync_agents([agent(1)]).unwrap();
+    w.insert_resource(rt);
+    let mut bytes = FixedBytes::new(&|_| None);
+    AiAgent::encode_shared(&w, &mut bytes);
+    assert!(matches!(
+        bytes.try_finish(),
+        Err(FixedDigestError::Encoding(_))
+    ));
+}
+#[cfg(feature = "cooked")]
+fn bundle(brain: &CompiledBrain<'_>, extra: Option<(SectionKind, Vec<u8>)>) -> Vec<u8> {
+    let mut bytes = vec![0; 4096];
+    let mut w =
+        SectionWriter::new(&mut bytes, KRISIXBN_MAGIC, 1 + u32::from(extra.is_some())).unwrap();
+    w.push(
+        SectionKind::CORE,
+        1,
+        SectionFlags::REQUIRED,
+        &krisix::wire_codec::encode_brain_payload_owned(brain).unwrap(),
+    )
+    .unwrap();
+    if let Some((k, data)) = extra {
+        w.push(k, 1, SectionFlags::REQUIRED, &data).unwrap();
+    }
+    w.finish().unwrap().to_vec()
+}
+#[cfg(feature = "cooked")]
+#[test]
+fn bundle_loader_rejects_corruption_truncation_and_size() {
+    use nara_asset::AssetLoader;
+    let mut loader = AiBundleLoader::default();
+    assert_eq!(loader.cooked_kind(), Some(AI_BUNDLE_KIND));
+    let b = brain(ActionDeliveryPolicy::Continuous, false);
+    let mut bytes = bundle(&b, None);
+    assert_eq!(loader.decode(&bytes).unwrap().brain.hash(), b.hash());
+    for i in 0..bytes.len() {
+        assert!(loader.decode(&bytes[..i]).is_err());
+    }
+    loader.limits.max_bytes = 1;
+    assert!(matches!(
+        loader.decode(&bytes),
+        Err(AiError::Wire(WireError::LimitExceeded))
+    ));
+    loader.limits = WireLimits::default();
+    bytes[0] = 0;
+    assert!(loader.decode(&bytes).is_err());
+    bytes[0] = b'K';
+    *bytes.last_mut().unwrap() ^= 1;
+    assert!(loader.decode(&bytes).is_err());
+}
+#[test]
+fn portable_core_retains_unsettled_effect_and_rejects_corruption() {
+    let mut r = runtime(1, 5, ActionDeliveryPolicy::DeferredUntilSettlement);
+    r.sync_agents([agent(3)]).unwrap();
+    let digest = step(&mut r, 0);
+    let mut s = AiSnapshot::capture(&r).unwrap();
+    assert_eq!(r.settle(Tick(0)).len(), 1);
+    s.restore(&mut r).unwrap();
+    assert_eq!(r.checkpoint().unwrap().digest, digest);
+    s.payload_words[8] ^= 1;
+    assert!(s.restore(&mut r).is_err());
+    assert_eq!(r.host_branch_epoch(), 1);
+    assert_eq!(r.settle(Tick(0)).len(), 1);
+}
+
+#[cfg(feature = "htn")]
+mod htn {
+    use super::*;
+    use krisix_htn::prelude::*;
+    fn domain(action: u16, target: TargetKey) -> Arc<CompiledDomain<'static>> {
+        let task = TaskDef::Primitive {
+            action: ActionId(action),
+            default_target: target,
+            target_fact: None,
+            precond_start: 0,
+            precond_len: 0,
+            exec_cond_start: 0,
+            exec_cond_len: 0,
+            effect_start: 0,
+            effect_len: 0,
+        };
+        Arc::new(
+            CompiledDomain::bind_owned(DomainSpec {
+                facts: &[FactDef {
+                    kind: FactKind::Bool,
+                    default: FactValue::Bool(false),
+                }],
+                tasks: &[task],
+                methods: &[],
+                subtasks: &[],
+                conditions: &[],
+                effects: &[],
+            })
+            .unwrap(),
+        )
+    }
+    #[cfg(feature = "cooked")]
+    #[test]
+    fn swapped_valid_domain_is_rejected_by_loader() {
+        let b = brain(ActionDeliveryPolicy::Continuous, false);
+        for (action, target, err) in [
+            (1, TargetKey::None, AiError::UnknownAction(ActionId(1))),
+            (0, TargetKey::Entity(5), AiError::InvalidTarget(ActionId(0))),
+        ] {
+            let d = domain(action, target);
+            let bytes = bundle(
+                &b,
+                Some((
+                    SectionKind::HTN_DOMAIN,
+                    krisix_htn::wire_section::encode_domain_payload_owned(&d).unwrap(),
+                )),
+            );
+            assert_eq!(AiBundleLoader::default().decode(&bytes).unwrap_err(), err);
+        }
+        assert_eq!(
+            planning::validate(
+                &brain(ActionDeliveryPolicy::Continuous, true),
+                &domain(0, TargetKey::None)
+            ),
+            Err(AiError::InvalidTarget(ActionId(0)))
+        );
+    }
+    #[test]
+    fn rejected_target_does_not_cancel_another_agents_step() {
+        let b = brain(ActionDeliveryPolicy::Continuous, true);
+        let cfg = KernelConfig::for_brain(&b, 4, 4);
+        let mut r = AiRuntime::new(b, cfg, 2, 5).unwrap();
+        r.sync_agents([agent(2), agent(1)]).unwrap();
+        r.configure_htn(
+            domain(0, TargetKey::Entity(8)),
+            PlannerLimits {
+                max_depth: 4,
+                max_frames: 8,
+                max_facts: 1,
+                max_expansions: 16,
+                max_plan_steps: 4,
+                max_undo_entries: 4,
+            },
+        )
+        .unwrap();
+        for id in [AgentId(1), AgentId(2)] {
+            r.planner_mut(id)
+                .unwrap()
+                .begin_plan(TaskId(0), Tick(0), TickDelta(12), false)
+                .unwrap();
+        }
+        let mut v = AiReadView::default();
+        v.set_candidates(AgentId(1), ActionId(0), [TargetKey::Entity(1)]);
+        for tick in 0..3 {
+            r.step(Tick(tick), &v, &mut AiInputs::default()).unwrap();
+        }
+        let first = r.planner(AgentId(1)).unwrap();
+        assert_eq!(first.last_outcome(), Some(PlanOutcome::Rejected));
+        assert!(!first.is_active_step_in_flight());
+        assert!(r.planner(AgentId(2)).unwrap().is_active_step_in_flight());
+    }
+    #[test]
+    fn slot_quota_validates_defaults_and_all_dynamic_writes() {
+        use krisix::brain::{BrainSpec, QuotaPoolDef};
+        let base = brain(ActionDeliveryPolicy::Continuous, true);
+        let actions = [ActionDef {
+            quota_pool: Some(PoolId(0)),
+            quota_lease_ticks: TickDelta(8),
+            ..base.actions()[0]
+        }];
+        let pools = [QuotaPoolDef {
+            id: PoolId(0),
+            capacity: 1,
+            keyed_by_target_slot: true,
+        }];
+        let b = CompiledBrain::bind(BrainSpec {
+            actions: &actions,
+            quota_pools: &pools,
+            ..base.as_spec()
+        })
+        .unwrap();
+        let check = |default, write| {
+            let task = TaskDef::Primitive {
+                action: ActionId(0),
+                default_target: TargetKey::None,
+                target_fact: Some(FactKey(0)),
+                precond_start: 0,
+                precond_len: 0,
+                exec_cond_start: 0,
+                exec_cond_len: 0,
+                effect_start: 0,
+                effect_len: 1,
+            };
+            let d = CompiledDomain::bind_owned(DomainSpec {
+                facts: &[FactDef {
+                    kind: FactKind::Target,
+                    default: FactValue::Target(default),
+                }],
+                tasks: &[task],
+                methods: &[],
+                subtasks: &[],
+                conditions: &[],
+                effects: &[FactEffect {
+                    key: FactKey(0),
+                    op: FactEffectOp::Set(FactValue::Target(write)),
+                    effect_type: EffectType::PlanAndExecute,
+                }],
+            })
+            .unwrap();
+            planning::validate(&b, &d)
+        };
+        let slot = TargetKey::Slot(SlotId(2));
+        let bad = TargetKey::Entity(5);
+        assert!(check(TargetKey::None, slot).is_ok());
+        assert_eq!(check(bad, slot), Err(AiError::InvalidTarget(ActionId(0))));
+        assert_eq!(check(slot, bad), Err(AiError::InvalidTarget(ActionId(0))));
+    }
+    fn start(r: &mut AiRuntime) {
+        let id = AgentId(1);
+        r.sync_agents([agent(1)]).unwrap();
+        r.configure_htn(
+            domain(0, TargetKey::None),
+            PlannerLimits {
+                max_depth: 4,
+                max_frames: 8,
+                max_facts: 1,
+                max_expansions: 16,
+                max_plan_steps: 4,
+                max_undo_entries: 4,
+            },
+        )
+        .unwrap();
+        r.planner_mut(id)
+            .unwrap()
+            .begin_plan(TaskId(0), Tick(0), TickDelta(12), false)
+            .unwrap();
+        step(r, 0);
+        assert!(r.planner(id).unwrap().current_step().is_none());
+        step(r, 1);
+        assert!(r.planner(id).unwrap().current_step().is_some());
+        step(r, 2);
+        assert!(r.planner(id).unwrap().is_active_step_in_flight());
+    }
+    #[test]
+    fn joint_exit_cancels_without_a_lag_and_rollback_recreates_planner() {
+        let mut r = simple();
+        let id = AgentId(1);
+        start(&mut r);
+        let lease = r.checkpoint().unwrap();
+        let mut inputs = AiInputs::default();
+        inputs.invalidations.push(AgentInvalidation {
+            agent: id,
+            channel: None,
+        });
+        r.step(Tick(3), &AiReadView::default(), &mut inputs)
+            .unwrap();
+        assert!(!r.planner(id).unwrap().is_active_step_in_flight());
+        r.despawn_agent(id).unwrap();
+        r.restore(&lease).unwrap();
+        assert!(r.planner(id).unwrap().is_active_step_in_flight());
+        assert_eq!(r.capture().unwrap().digest, lease.digest);
+    }
+    #[cfg(feature = "cooked")]
+    #[test]
+    fn portable_live_planner() {
+        let mut r = simple();
+        start(&mut r);
+        let s = AiSnapshot::capture(&r).unwrap();
+        let digest = r.checkpoint().unwrap().digest;
+        r.despawn_agent(AgentId(1)).unwrap();
+        s.restore(&mut r).unwrap();
+        assert_eq!(r.checkpoint().unwrap().digest, digest);
+    }
+}
+#[cfg(feature = "spatial")]
+fn spatial(side: u16) -> SpatialAiWorld {
+    use krisix_spatial::prelude::*;
+    let _fp = DeterministicFpGuard::enter();
+    let tiles = usize::from(side).pow(2);
+    let grid = ChunkedGridField::new_owned(GridConfig {
+        chunk_size: 16,
+        chunks_x: side,
+        chunks_y: side,
+        floors: 1,
+        layers: 1,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        update_policy: UpdatePolicy::EveryTick,
+        diffusion: 1.,
+        decay: 0.,
+        layout_skew: FieldLayoutSkew(0),
+        max_portals: 2,
+        tile_pool_pages: tiles * 16,
+    })
+    .unwrap();
+    let mut flow = FlowField::new_owned(FlowConfig {
+        chunk_size: 16,
+        chunks_x: side,
+        chunks_y: side,
+        floors: 1,
+        origin_chunk_x: 0,
+        origin_chunk_y: 0,
+        max_goals: 2,
+        max_portals: 2,
+        layout_skew: FieldLayoutSkew(0),
+        tile_pool_pages: tiles * 16,
+    })
+    .unwrap();
+    flow.set_goal(flow.local_to_cell(0, 0, 8).unwrap()).unwrap();
+    let graph = TacticalGraphField::new_owned(
+        GraphConfig {
+            layers: 1,
+            update_policy: UpdatePolicy::EveryTick,
+            diffusion: 1.,
+            decay: 0.5,
+        },
+        &[TargetKey::Entity(1), TargetKey::Entity(2)],
+        &[0, 1, 1],
+        &[1],
+        &[NormalizedScore::ONE],
+    )
+    .unwrap();
+    SpatialAiWorld::new(grid, flow, graph, EqsPool::new_owned(4, 4).unwrap())
+}
+#[cfg(feature = "spatial")]
+#[test]
+fn mid_search_wall_masks_stale_front_and_agent_despawn_releases_eqs() {
+    use krisix_spatial::prelude::*;
+    let mut s = spatial(1);
+    let start = s.flow.local_to_cell(0, 0, 0).unwrap();
+    let wall = s.flow.local_to_cell(0, 0, 1).unwrap();
+    s.stage(Tick(0)).unwrap();
+    s.publish_front(Tick(1)).unwrap();
+    assert!(matches!(
+        s.sample_flow(start).unwrap().next,
+        FlowNext::Step(FlowDir::E)
+    ));
+    s.grid.set_wall(wall, true).unwrap();
+    assert!(s.sample_flow(start).is_none());
+    s.set_cost(wall, 0).unwrap();
+    s.flow_budget = 1;
+    s.stage(Tick(1)).unwrap();
+    assert!(s.sample_flow(start).is_none());
+    s.eqs
+        .submit(
+            EqsRequest {
+                agent: AgentId(7),
+                top_k: 1,
+                restart_policy: EqsRestartPolicy::FailOnChange,
+                timeout: TickDelta(3),
+            },
+            s.graph.source_stamp(),
+            Tick(1),
+        )
+        .unwrap();
+    let mut r = simple();
+    r.attach_spatial(s).unwrap();
+    r.sync_agents([agent(7)]).unwrap();
+    let saved = r.capture().unwrap();
+    r.despawn_agent(AgentId(7)).unwrap();
+    assert_eq!(r.spatial().unwrap().eqs.active_count(), 0);
+    r.restore(&saved).unwrap();
+    assert_eq!(r.spatial().unwrap().eqs.active_count(), 1);
+    assert_eq!(r.capture().unwrap().digest, saved.digest);
+}
+#[cfg(all(feature = "cooked", feature = "spatial"))]
+#[test]
+fn grid_bundle_uses_local_page_budget() {
+    let g = spatial(1);
+    let data = krisix_spatial::wire_section::encode_grid_config_owned(&g.grid.config()).unwrap();
+    let bytes = bundle(
+        &brain(ActionDeliveryPolicy::Continuous, false),
+        Some((SectionKind::SPATIAL_GRID, data)),
+    );
+    assert_eq!(
+        AiBundleLoader::default()
+            .decode(&bytes)
+            .unwrap()
+            .grid
+            .unwrap()
+            .tile_pool_pages,
+        4
+    );
+}
+#[cfg(feature = "crowd")]
+fn crowd(count: usize, workers: usize) -> CrowdAiWorld {
+    use krisix_crowd::prelude::*;
+    let cfg = CompiledCrowdConfig::bind_owned(OwnedCrowdConfigSpec {
+        archetypes: vec![CrowdArchetypeDef {
+            id: CrowdArchetypeId(0),
+            actions: IndexRange::new(0, 1),
+        }],
+        archetype_actions: vec![CrowdActionId(0)],
+        actions: vec![CrowdActionDef {
+            id: CrowdActionId(0),
+            priority: 1,
+            aggregation: Aggregation::Product,
+            weight: UtilityValue::ONE,
+            hysteresis_multiplier: UtilityValue::ONE,
+            hysteresis_additive: UtilityValue::ZERO,
+            considerations: IndexRange::new(0, 0),
+            min_commit_ticks: TickDelta(0),
+            cooldown_ticks: TickDelta(0),
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let mut c = CrowdAiWorld::new(
+        Arc::new(cfg),
+        CrowdWorldConfig::new(count, 8, 8),
+        workers,
+        0.25,
+    )
+    .unwrap();
+    c.spawn_units(
+        (0..count)
+            .rev()
+            .map(|i| {
+                (
+                    CrowdUnitId(100 + i as u64),
+                    CrowdGroup::Regiment(AgentId(1)),
+                    CrowdArchetypeId(0),
+                    CrowdMotion {
+                        position: [i as f32, 0.],
+                        velocity: [1., -1.],
+                    },
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+    c
+}
+#[cfg(feature = "crowd")]
+#[test]
+fn crowd_workers_casualties_orders_and_kinematics() {
+    use krisix_crowd::prelude::*;
+    let mut a = simple();
+    let mut b = simple();
+    for (r, n) in [(&mut a, 1), (&mut b, 4)] {
+        r.sync_agents([agent(1)]).unwrap();
+        r.attach_crowd(crowd(1100, n)).unwrap();
+    }
+    for t in 0..3 {
+        assert_eq!(step(&mut a, t), step(&mut b, t));
+    }
+    let anchor = a.checkpoint().unwrap();
+    let c = a.crowd_mut().unwrap();
+    assert!(c.world().group_order(AgentId(1)).is_some());
+    assert_eq!(
+        c.kinematics().get(CrowdUnitId(100)).unwrap().position,
+        [0.75, -0.75]
+    );
+    let free = c.world().free_pages();
+    c.despawn_units(&mut [CrowdUnitId(990), CrowdUnitId(100)])
+        .unwrap();
+    assert_eq!(c.world().free_pages(), free);
+    a.restore(&anchor).unwrap();
+    assert_eq!(a.capture().unwrap().digest, anchor.digest);
+}
+#[cfg(all(feature = "cooked", feature = "spatial", feature = "crowd"))]
+#[test]
+fn postcard_256_square_active_flow_and_ten_thousand_units() {
+    use nara_reflect::{Schema, SchemaValue};
+    let mut r = simple();
+    r.attach_spatial(spatial(16)).unwrap();
+    r.attach_crowd(crowd(10_000, 4)).unwrap();
+    r.sync_agents([agent(1)]).unwrap();
+    let expected = step(&mut r, 0);
+    let s = AiSnapshot::capture(&r).unwrap();
+    assert_eq!(
+        r.spatial().unwrap().flow.status(),
+        krisix_spatial::prelude::FlowStatus::Searching
+    );
+    assert_eq!(r.crowd().unwrap().world().live_count(), 10_000);
+    assert!(s.payload_byte_len > 1_000_000);
+    println!(
+        "Measured {} bytes, {} words",
+        s.payload_byte_len,
+        s.payload_words.len()
+    );
+    assert!(s.payload_words.len() < 2_097_152);
+    assert_eq!(&s.bytes().unwrap()[..8], &KRISIXCP_MAGIC);
+    let value = s.encode().unwrap();
+    let projected = AiSnapshot::decode((&value).into(), "save").unwrap();
+    let nsav = nara_reflect::PostcardLimits::new(2_097_152);
+    let encoded = projected.encode_postcard_with_limits(nsav).unwrap();
+    let decoded = AiSnapshot::decode_postcard_with_limits(&encoded, nsav).unwrap();
+    assert_eq!(decoded, s);
+    let replay = step(&mut r, 1);
+    decoded.restore(&mut r).unwrap();
+    assert_eq!(r.checkpoint().unwrap().digest, expected);
+    assert_eq!(step(&mut r, 1), replay);
+}
+#[cfg(feature = "debug-draw")]
+#[test]
+fn overlay_honors_independent_remaining_budgets() {
+    use nara_render_frame::{DeveloperDebugGeometry, ai_overlay::*};
+    let mut g = DeveloperDebugGeometry::default();
+    g.two_d.set_max_lines(1);
+    g.three_d.set_max_lines(2);
+    let mut o = AiOverlaySnapshot::default();
+    o.flow_arrows.push(AiFlowArrow {
+        start: [0.; 3],
+        end: [1.; 3],
+    });
+    overlay::draw(&o, &mut g);
+    assert_eq!(g.two_d.lines().len(), 1);
+    assert_eq!(g.three_d.lines().len(), 2);
+}
+#[cfg(feature = "crowd")]
+#[test]
+fn late_participant_failure_keeps_core_and_host_branch_intact() {
+    let mut r = simple();
+    r.sync_agents([agent(1)]).unwrap();
+    let before_crowd = r.capture().unwrap();
+    r.attach_crowd(crowd(10, 2)).unwrap();
+    r.trace.set_capacity(30);
+    let digest = step(&mut r, 0);
+    let key = r.kernel().committed_slots()[0].key;
+    let cb = r.callback(key).unwrap();
+    let traces = r.trace.events().len();
+    assert_eq!(r.restore(&before_crowd), Err(AiError::InvalidSnapshot));
+    assert_eq!(r.callback(key), Some(cb));
+    assert_eq!(r.host_branch_epoch(), 0);
+    assert_eq!(r.trace.events().len(), traces);
+    assert_eq!(r.capture().unwrap().digest, digest);
+}
+#[test]
+fn restored_active_execution_requires_fresh_registration() {
+    let mut r = simple();
+    r.sync_agents([agent(4)]).unwrap();
+    step(&mut r, 0);
+    let key = r.kernel().committed_slots()[0].key;
+    let old = r.callback(key).unwrap();
+    let lease = r.checkpoint().unwrap();
+    step(&mut r, 1);
+    r.restore(&lease).unwrap();
+    assert_eq!(r.callback(key), None);
+    let fresh = r.register_callback(key).unwrap();
+    assert_ne!(fresh, old);
+    let mut input = AiInputs::default();
+    input.feedback.push((fresh, TaskStatus::Success));
+    r.step(Tick(1), &AiReadView::default(), &mut input).unwrap();
+}
+#[cfg(feature = "debug-draw")]
+#[test]
+fn group_registers_presentation_only_and_extracts_committed_targets() {
+    use nara_app::{App, Plugin, RollbackCompatibility};
+    let mut app = App::new();
+    app.add_plugin(nara_render_frame::DebugDrawPlugin).unwrap();
+    app.add_plugins(AiPlugins).unwrap();
+    assert!(app.has_plugin(AI_OVERLAY_PLUGIN_ID));
+    assert!(app.rollback_admission().admitted);
+    assert_eq!(
+        <AiOverlayPlugin as Plugin>::declaration().rollback_compatibility,
+        RollbackCompatibility::PresentationOnly
+    );
+    let b = brain(ActionDeliveryPolicy::Continuous, true);
+    let config = KernelConfig::for_brain(&b, 1, 0);
+    let world = app.world_mut().unwrap();
+    world.insert_resource(AiRuntime::new(b, config, 1, 4).unwrap());
+    world.spawn(agent(1));
+    let mut view = world.resource_mut::<AiReadView>();
+    view.set_candidates(AgentId(1), ActionId(0), [TargetKey::Entity(2)]);
+    view.positions.insert(TargetKey::Entity(1), [0.; 3]);
+    view.positions.insert(TargetKey::Entity(2), [2., 1., 0.]);
+    app.step_fixed(std::time::Duration::from_millis(16))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let rt = world.resource::<AiRuntime>();
+    assert_eq!(rt.fault(), None);
+    assert_eq!(rt.kernel().committed_slots().len(), 1);
+    assert_eq!(rt.overlay.target_lines.as_slice().len(), 1);
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let world = app.world();
+    let o = world.resource::<nara_render_frame::AiOverlaySnapshot>();
+    assert_eq!(o.target_lines.as_slice().len(), 1);
+    assert_eq!(o.target_lines.as_slice()[0].end, [2., 1., 0.]);
+    assert_eq!(
+        world
+            .resource::<nara_render_frame::DeveloperDebugGeometry>()
+            .two_d
+            .lines()
+            .len(),
+        1
+    );
+}
+#[cfg(all(feature = "spatial", feature = "debug-draw"))]
+#[test]
+fn committed_overlay_follows_spatial_visibility_and_preserves_digest() {
+    use krisix_spatial::prelude::*;
+    let _fp = DeterministicFpGuard::enter();
+    let mut s = spatial(1);
+    s.edge_budget = 0;
+    let owner = AgentId(1);
+    let cell = s.flow.local_to_cell(0, 0, 0).unwrap();
+    let q = s
+        .eqs
+        .submit(
+            EqsRequest {
+                agent: owner,
+                top_k: 1,
+                restart_policy: EqsRestartPolicy::FailOnChange,
+                timeout: TickDelta(10),
+            },
+            s.graph.source_stamp(),
+            Tick(0),
+        )
+        .unwrap();
+    let b = brain(ActionDeliveryPolicy::Continuous, true);
+    let config = KernelConfig::for_brain(&b, 4, 0);
+    let mut r = AiRuntime::new(b, config, 2, 5).unwrap();
+    r.attach_spatial(s).unwrap();
+    r.sync_agents([agent(1)]).unwrap();
+    let mut v = AiReadView::default();
+    v.cells.insert(owner, cell);
+    v.queries.insert(owner, q);
+    let target = TargetKey::Entity(2);
+    v.set_candidates(owner, ActionId(0), [target]);
+    v.eqs_scores.insert((owner, target), UtilityValue::ONE);
+    v.positions.insert(TargetKey::Entity(1), [0., 0., 0.]);
+    v.positions.insert(target, [1.7, 1.1, 0.]);
+    r.step(Tick(0), &v, &mut AiInputs::default()).unwrap();
+    assert!(r.overlay.eqs_candidates.as_slice().is_empty());
+    let page = r
+        .step(Tick(1), &v, &mut AiInputs::default())
+        .unwrap()
+        .spatial(None, None);
+    assert_eq!(page.entries[0].1.eqs_candidates, 1);
+    let o = &r.overlay;
+    assert_eq!(o.digest, page.summary.digest);
+    assert_eq!(o.flow_arrows.as_slice().len(), 1);
+    assert_eq!(o.influence_cells.as_slice().len(), 1);
+    assert_eq!(o.eqs_candidates.as_slice().len(), 1);
+    assert_eq!(o.target_lines.as_slice().len(), 1);
+    let mut g = nara_render_frame::DeveloperDebugGeometry::default();
+    overlay::draw(o, &mut g);
+    assert_eq!(g.two_d.lines().len(), 10);
+    assert_eq!(g.three_d.lines().len(), 10);
+    assert_eq!(r.capture().unwrap().digest, page.summary.digest);
+}
+#[cfg(feature = "spatial")]
+#[test]
+fn cow_slots_return_only_after_final_pin_and_reuse_over_many_ticks() {
+    let mut r = runtime(1, 3, ActionDeliveryPolicy::Continuous);
+    r.attach_spatial(spatial(1)).unwrap();
+    let anchor = r.capture().unwrap();
+    let pin = anchor.clone();
+    drop(anchor);
+    for t in 0..40 {
+        let cell = r.spatial().unwrap().flow.local_to_cell(0, 0, 1).unwrap();
+        r.edit_spatial(Tick(t))
+            .unwrap()
+            .set_cost(cell, (t % 2) as u8)
+            .unwrap();
+        step(&mut r, t);
+    }
+    r.restore(&pin).unwrap();
+    assert_eq!(r.capture().unwrap().digest, pin.digest);
+}
