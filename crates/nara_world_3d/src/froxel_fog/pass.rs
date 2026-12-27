@@ -8,6 +8,10 @@ use nara_render_core::gpu::GpuAllocationId;
 use nara_render_core::gpu::ResidencyBindGroupCache;
 use nara_render_core::gpu::{ViewResourceMap, ViewTarget};
 use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::Vec4;
@@ -33,6 +37,17 @@ use crate::{
     shader::builtin::{FROXEL_APPLY, FROXEL_INJECT, FROXEL_LIGHT, FROXEL_TEMPORAL_INTEGRATE},
 };
 
+/// Optional world resource counting bind groups created by the four froxel passes.
+/// Read the difference between submissions to isolate fog from other feature work.
+#[derive(nara_ecs::Resource, Default, Clone)]
+pub struct FroxelBindingStats(Arc<AtomicU64>);
+impl FroxelBindingStats {
+    #[must_use]
+    pub fn created(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const COMPUTE: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
 const FRAGMENT: wgpu::ShaderStages = wgpu::ShaderStages::FRAGMENT;
@@ -45,6 +60,7 @@ pub struct VolumetricFogFeature3d {
     shared: WorldVolumeNoise,
     compute_unavailable: bool,
     extraction: FogExtraction,
+    binding_stats: Option<FroxelBindingStats>,
     gpu: Option<FogGpu>,
     world: Option<WorldId>,
 }
@@ -56,26 +72,11 @@ const INTEGRATE: u64 = 2;
 const COMPOSITE: u64 = 3;
 
 impl VolumetricFogFeature3d {
-    pub(crate) fn with_noise(shared: WorldVolumeNoise) -> Self {
-        Self {
-            shared,
-            ..Default::default()
-        }
-    }
-
-    /// Submitted vs applied local fog volumes across views captured in the latest frame.
-    #[must_use]
-    pub const fn volume_stats(&self) -> nara_render_data_3d::WorldBudgetCount3d {
-        self.extraction.volume_stats
-    }
-}
-
-impl RenderFeature3d for VolumetricFogFeature3d {
-    fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
+    fn recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
         if self.compute_unavailable {
             return;
         }
-        WorldVolumeNoise::collect(out, false);
+        self.shared.collect(out, false);
         let fixed = EffectPsoView3d {
             color_format: FORMAT,
             depth_format: None,
@@ -99,6 +100,37 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             if !out.contains(&key) {
                 out.push(key);
             }
+        }
+    }
+
+    pub(crate) fn with_noise(shared: WorldVolumeNoise) -> Self {
+        Self {
+            shared,
+            ..Default::default()
+        }
+    }
+
+    /// Submitted vs applied local fog volumes across views captured in the latest frame.
+    #[must_use]
+    pub const fn volume_stats(&self) -> nara_render_data_3d::WorldBudgetCount3d {
+        self.extraction.volume_stats
+    }
+}
+
+impl RenderFeature3d for VolumetricFogFeature3d {
+    fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
+        if !self.extraction.views.is_empty() {
+            self.recipes(view, out);
+        }
+    }
+    fn collect_pso_recipes_for_world(
+        &self,
+        world: &World,
+        view: &EffectPsoView3d,
+        out: &mut Vec<EffectPsoRecipeKey3d>,
+    ) {
+        if super::extraction::has_demand(world) {
+            self.recipes(view, out);
         }
     }
     fn prewarm_pso(
@@ -240,6 +272,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             self.extraction.views.clear();
             return;
         }
+        self.binding_stats = world.get_resource::<FroxelBindingStats>().cloned();
         self.extraction.capture(world, frames);
         self.world = Some(world.id());
     }
@@ -395,6 +428,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             [TextureBinding::new(source, None)],
             |[noise]| {
                 make_group(
+                    self.binding_stats.as_ref(),
                     device,
                     "froxel injection",
                     &pipelines.inject_layout,
@@ -422,6 +456,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         };
         let light = cached_group(&mut resources.light, [cloud], |[cloud]| {
             make_group(
+                self.binding_stats.as_ref(),
                 device,
                 "froxel lighting",
                 &pipelines.light_layout,
@@ -443,6 +478,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             ],
             |[atlas, previous, current, integrated]| {
                 make_group(
+                    self.binding_stats.as_ref(),
                     device,
                     "froxel integration",
                     &pipelines.integrate_layout,
@@ -465,6 +501,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             [depth, integrated],
             |[depth, integrated]| {
                 make_group(
+                    self.binding_stats.as_ref(),
                     device,
                     "froxel composite",
                     apply_layout,
@@ -1224,11 +1261,15 @@ fn atlas_columns(width: u32, slices: u32) -> u32 {
 }
 
 fn make_group(
+    stats: Option<&FroxelBindingStats>,
     device: &wgpu::Device,
     label: &str,
     layout: &wgpu::BindGroupLayout,
     entries: &[wgpu::BindGroupEntry<'_>],
 ) -> wgpu::BindGroup {
+    if let Some(stats) = stats {
+        stats.0.fetch_add(1, Ordering::Relaxed);
+    }
     nara_render_core::gpu::GpuContext::create_bind_group(
         device,
         &wgpu::BindGroupDescriptor {

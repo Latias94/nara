@@ -24,8 +24,9 @@ pub(crate) use resources::{
 #[cfg(test)]
 pub(crate) use volume::check_volume_layouts;
 pub(crate) use volume::{
-    VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView, VolumeWind, compact_extent,
-    rebase_previous_raster_clip, volume_descriptor, volume_extent, volume_texture, volume_wind,
+    VolumeAtmospheres, VolumeInputs, VolumePass, VolumePipelines, VolumeStage, VolumeView,
+    VolumeWind, compact_extent, rebase_previous_raster_clip, volume_descriptor, volume_extent,
+    volume_texture, volume_wind,
 };
 
 // A camera outside the rebased domain already reports absolute coordinates.

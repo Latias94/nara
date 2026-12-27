@@ -22,8 +22,9 @@ use nara_ecs::{
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_3d::{
-    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView, WorldFieldShared,
-    WorldHydrologyFieldMetadata,
+    EffectPsoContext3d, EffectPsoOwnerId, EffectPsoPassKind, EffectPsoRecipeKey3d, EffectPsoView3d,
+    PsoPrewarmOutcome, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
+    WorldFieldShared, WorldHydrologyFieldMetadata,
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderImage2d, RenderPresentationStamp, RenderTarget,
@@ -272,6 +273,9 @@ struct StagedReflection {
 #[derive(Default)]
 pub struct WaterFeature3d {
     compute_unavailable: bool,
+    fft_unavailable: bool,
+    prepared: Option<gpu::WaterPipelineCache>,
+    recipe_hooks: Mutex<HashMap<u64, surface::Shader>>,
     backend: Option<wgpu::Backend>,
     extraction: SurfaceExtraction<Water3d>,
     surfaces: Vec<ExtractedWater>,
@@ -310,7 +314,62 @@ struct VisibleWater {
     foam_layers: u32,
 }
 
+const OWNER: EffectPsoOwnerId = EffectPsoOwnerId("nara.world.water");
+const FOAM: u64 = 0;
+const FFT_START: u64 = 1;
+
 impl WaterFeature3d {
+    fn recipes(
+        &self,
+        view: &EffectPsoView3d,
+        out: &mut Vec<EffectPsoRecipeKey3d>,
+        river: bool,
+        fft: bool,
+        hook: Option<&surface::Shader>,
+    ) {
+        if self.compute_unavailable || view.depth_format.is_none() {
+            return;
+        }
+        // The low bit distinguishes the two vertex layouts. Zero digest denotes stock.
+        let mut variant = u64::from(river);
+        if let Some(shader) = hook {
+            variant |= (u64::from_le_bytes(shader.digest[..8].try_into().unwrap()) << 2) | 2;
+            self.recipe_hooks
+                .lock()
+                .unwrap()
+                .insert(variant, shader.clone());
+        }
+        let key = EffectPsoRecipeKey3d {
+            owner: OWNER,
+            pass: EffectPsoPassKind::OpaqueComposite,
+            view: *view,
+            variant,
+        };
+        if !out.contains(&key) {
+            out.push(key);
+        }
+        let fixed = EffectPsoView3d {
+            color_format: wgpu::TextureFormat::Rgba16Float,
+            depth_format: None,
+            sample_count: 1,
+        };
+        let count = if fft && !self.fft_unavailable {
+            ocean::OceanCompute::ENTRIES.len()
+        } else {
+            0
+        };
+        for variant in FOAM..=count as u64 {
+            let key = EffectPsoRecipeKey3d {
+                owner: OWNER,
+                pass: EffectPsoPassKind::Compute,
+                view: fixed,
+                variant,
+            };
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+    }
     /// Current prepared FFT displacement and normal/Jacobian views for an entity.
     /// Layers are ordered swell, mid waves, capillary. XYZ is water-local displacement or
     /// an upward local normal. Alpha is instantaneous whitecap coverage or the Jacobian.
@@ -338,12 +397,167 @@ impl WaterFeature3d {
 }
 
 impl RenderFeature3d for WaterFeature3d {
+    fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
+        for &index in self.visible.values().flat_map(|v| &v.surfaces) {
+            let water = &self.surfaces[index];
+            self.recipes(
+                view,
+                out,
+                water.is_river,
+                matches!(
+                    water.surface.component.wave_model,
+                    crate::WaterWaveModel::FftSpectrum(_)
+                ),
+                self.hooks.get(&water.surface.entity).map(|(s, _)| s),
+            );
+        }
+    }
+    fn collect_pso_recipes_for_world(
+        &self,
+        world: &World,
+        view: &EffectPsoView3d,
+        out: &mut Vec<EffectPsoRecipeKey3d>,
+    ) {
+        use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
+        if self.compute_unavailable {
+            return;
+        }
+        // Optional query data still needs a registered component ID in a read-only
+        // World. Look hooks up separately so stock-only scenes work before registration.
+        if let Some(query) =
+            QueryState::<(Entity, &Water3d, &GlobalTransform, &InheritedVisibility)>::try_new(world)
+        {
+            for (entity, water, transform, visible) in query.iter_manual(world) {
+                if visible.get()
+                    && water.has_surface()
+                    && water.render_layers != nara_render_data::RenderLayers::NONE
+                    && Surface::new(entity, (), transform.affine()).is_some()
+                {
+                    self.recipes(
+                        view,
+                        out,
+                        false,
+                        matches!(water.wave_model, crate::WaterWaveModel::FftSpectrum(_)),
+                        world
+                            .get::<WaterSurfaceHook>(entity)
+                            .and_then(WaterSurfaceHook::shader),
+                    );
+                }
+            }
+        }
+        if let Some(query) = QueryState::<(Entity, &River3d)>::try_new(world) {
+            for (entity, river) in query.iter_manual(world) {
+                if !river.hydrology_only
+                    && river.render_layers != nara_render_data::RenderLayers::NONE
+                    && river.local_stations().is_some()
+                {
+                    self.recipes(
+                        view,
+                        out,
+                        true,
+                        false,
+                        world
+                            .get::<WaterSurfaceHook>(entity)
+                            .and_then(WaterSurfaceHook::shader),
+                    );
+                }
+            }
+        }
+    }
+    fn prewarm_pso(
+        &mut self,
+        ctx: &EffectPsoContext3d<'_>,
+        key: &EffectPsoRecipeKey3d,
+    ) -> PsoPrewarmOutcome {
+        use PsoPrewarmOutcome::*;
+        if key.owner != OWNER {
+            return Unsupported;
+        }
+        let Some(layout) = ctx.scene_lighting_layout else {
+            return Unsupported;
+        };
+        let river = key.variant & 1 != 0;
+        let mut hook = None;
+        let target = match key.pass {
+            EffectPsoPassKind::OpaqueComposite => {
+                let Some(target) = crate::gpu::PipelineKey::effect(key.view) else {
+                    return Unsupported;
+                };
+                if key.variant > 1 {
+                    hook = self.recipe_hooks.lock().unwrap().get(&key.variant).cloned();
+                    if hook.is_none() {
+                        return Unsupported;
+                    }
+                }
+                Some(target)
+            }
+            EffectPsoPassKind::Compute
+                if key.variant <= ocean::OceanCompute::ENTRIES.len() as u64 =>
+            {
+                None
+            }
+            _ => return Unsupported,
+        };
+        let live = self.gpu.is_some();
+        let current = self
+            .gpu
+            .as_ref()
+            .map(|gpu| &gpu.cache)
+            .or(self.prepared.as_ref());
+        if let Some(cache) = current {
+            if cache.device != *ctx.device {
+                self.gpu = None;
+                self.prepared = None;
+            } else if match target {
+                Some(target) => cache.resident(target, river, hook.as_ref()),
+                None if key.variant == FOAM => live || cache.foam.is_some(),
+                None => cache
+                    .ocean_compute
+                    .as_ref()
+                    .is_some_and(|o| o.resident((key.variant - FFT_START) as usize)),
+            } {
+                return Resident { cache_hit: true };
+            }
+        }
+        if !ctx.allow_dispatch {
+            return Pending;
+        }
+        let cache = match &mut self.gpu {
+            Some(gpu) => &mut gpu.cache,
+            None => self.prepared.get_or_insert_with(|| {
+                gpu::WaterPipelineCache::new(ctx.device, ctx.pipeline_cache, layout)
+            }),
+        };
+        match target {
+            Some(_) => {
+                cache.pipeline(ctx.device, key.view, river, hook.as_ref());
+            }
+            None if key.variant == FOAM => {
+                cache.foam = Some(foam::FoamCompute::new(ctx.device, ctx.pipeline_cache))
+            }
+            None => cache
+                .ocean_compute
+                .get_or_insert_with(|| ocean::OceanCompute::new(ctx.device))
+                .ensure(
+                    ctx.device,
+                    ctx.pipeline_cache,
+                    (key.variant - FFT_START) as usize,
+                ),
+        }
+        Resident { cache_hit: false }
+    }
+    fn pso_shader_fingerprint(&self) -> [u8; 32] {
+        use crate::shader::builtin::{FFT_OCEAN_3D, WATER_3D, WATER_CUSTOM};
+        OWNER.shader_fingerprint(&[WATER_3D(), WATER_CUSTOM(), FFT_OCEAN_3D()])
+    }
+
     fn prepare_device(
         &mut self,
         capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
         backend: wgpu::Backend,
     ) {
         self.compute_unavailable = !capabilities.supports_compute_storage_textures();
+        self.fft_unavailable = !capabilities.supports_compute_storage_textures_count(2);
         self.backend = Some(backend);
     }
 
@@ -518,6 +732,13 @@ impl RenderFeature3d for WaterFeature3d {
                 }
             }
         }
+        // Keep queued custom recipes available across device resets, but release
+        // shader sources when their last surface disappears or changes hooks.
+        self.recipe_hooks.get_mut().unwrap().retain(|_, shader| {
+            self.hooks
+                .values()
+                .any(|(live, _)| live.digest == shader.digest)
+        });
         self.interactors.clear();
         if !self.surfaces.is_empty() {
             self.interactors.extend(world_interactor_samples(world));
@@ -1017,9 +1238,18 @@ impl RenderFeature3d for WaterFeature3d {
                 .ok_or(WgpuRenderError::InvalidTarget(
                     "Water3d requires the scene lighting layout",
                 ))?;
-        let state = self
-            .gpu
-            .get_or_insert_with(|| WaterGpu::new(gpu, &scene_lighting));
+        let state = self.gpu.get_or_insert_with(|| {
+            WaterGpu::new(
+                gpu,
+                self.prepared.take().unwrap_or_else(|| {
+                    gpu::WaterPipelineCache::new(
+                        gpu.device(),
+                        gpu.pipeline_cache(),
+                        &scene_lighting,
+                    )
+                }),
+            )
+        });
         for draw in &mut self.pending {
             if let Some(config) = draw.spectrum
                 && !state.admit_ocean(gpu, draw.entity, config)
@@ -1056,7 +1286,7 @@ impl RenderFeature3d for WaterFeature3d {
             layout.pack(draw, bytes);
         }
         let (source, parameters) = state.upload_parameters(gpu, &self.bytes)?;
-        self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
+        self.lighting = Some(state.cache.lighting.prepare(gpu, view, board)?);
         state.bindings.retain(|entry| {
             entry
                 .residency
@@ -1074,7 +1304,16 @@ impl RenderFeature3d for WaterFeature3d {
                 (grid.indices.clone(), grid.count, grid.ring_start, None)
             };
             let hook = self.hooks.get(&draw.entity).map(|(shader, _)| shader);
-            let pipeline = state.pipeline(gpu.device(), view, draw.is_river, hook);
+            let pipeline = state.cache.pipeline(
+                gpu.device(),
+                EffectPsoView3d {
+                    color_format: view.color_format,
+                    depth_format: Some(view.depth_format),
+                    sample_count: view.sample_count,
+                },
+                draw.is_river,
+                hook,
+            );
             let (displacement, normal) = if let Some(config) = draw.spectrum {
                 let maps = state.ocean(
                     gpu,
@@ -1211,6 +1450,7 @@ impl RenderFeature3d for WaterFeature3d {
                 .clear();
         }
         self.gpu = None;
+        self.prepared = None;
         self.lighting = None;
     }
 }

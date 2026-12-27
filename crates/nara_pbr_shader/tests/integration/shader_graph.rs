@@ -500,3 +500,25 @@ fn document_motion_requires_no_uniform_history() {
         ))
     ));
 }
+
+#[test]
+fn stage_sinks_never_provide_value_ports() {
+    let surface = SurfaceOutput {
+        base_color: p(0),
+        roughness: p(1),
+        metallic: p(1),
+        emissive: p(0),
+        normal_strength: p(1),
+        alpha: p(1),
+    };
+    for op in [surface, VertexDisplaceOutput { world_offset: p(0) }] {
+        assert!(!op.provides_output(0));
+        assert!(
+            graph([ConstVec3(Vec3::ONE), ConstFloat(1.0), op, Sin(p(2))])
+                .validate()
+                .is_err()
+        );
+    }
+    assert!(Uv.provides_output(0));
+    assert!(!Uv.provides_output(1));
+}

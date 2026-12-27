@@ -300,6 +300,95 @@ struct VolumeBindings {
     composite: wgpu::BindGroup,
 }
 
+pub(crate) enum VolumeStage {
+    Raymarch,
+    Resolve,
+    Composite(super::PipelineKey),
+}
+
+/// Each cold dispatch builds at most one pipeline. Draw takes the prepared
+/// layouts together with the pipelines so cached bind groups remain compatible.
+pub(crate) struct VolumePipelines {
+    raymarch: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
+    resolve: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
+    composite: SurfacePipeline,
+    entries: VolumeLayoutEntries,
+    shader: wgpu::ShaderModule,
+    label: &'static str,
+}
+impl VolumePipelines {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+        label: &'static str,
+        shader: wgpu::ShaderModule,
+        blend: wgpu::BlendState,
+        checkerboard: bool,
+        raymarch_inputs: &[wgpu::BindGroupLayoutEntry],
+    ) -> Self {
+        let entries = layout_entries(checkerboard, raymarch_inputs);
+        Self {
+            raymarch: None,
+            resolve: None,
+            composite: SurfacePipeline::with_blend(
+                device,
+                pipeline_cache,
+                label,
+                shader.clone(),
+                &entries.composite,
+                Some(blend),
+                None,
+            ),
+            label,
+            shader,
+            entries,
+        }
+    }
+    pub(crate) fn resident(&self, stage: &VolumeStage) -> bool {
+        match stage {
+            VolumeStage::Raymarch => self.raymarch.is_some(),
+            VolumeStage::Resolve => self.resolve.is_some(),
+            VolumeStage::Composite(key) => self.composite.resident(*key),
+        }
+    }
+    pub(crate) fn ensure(
+        &mut self,
+        device: &wgpu::Device,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+        stage: VolumeStage,
+    ) {
+        let shader = &self.shader;
+        let pipeline = |entry, entries| {
+            let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(entry),
+                entries,
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(entry),
+                bind_group_layouts: &[Some(&bindings)],
+                immediate_size: 0,
+            });
+            (
+                compute_pipeline(device, pipeline_cache, shader, Some(&layout), entry),
+                bindings,
+            )
+        };
+        match stage {
+            VolumeStage::Raymarch => {
+                self.raymarch
+                    .get_or_insert_with(|| pipeline("raymarch", &self.entries.raymarch));
+            }
+            VolumeStage::Resolve => {
+                self.resolve
+                    .get_or_insert_with(|| pipeline("resolve_history", &self.entries.resolve));
+            }
+            VolumeStage::Composite(key) => {
+                self.composite.pipeline(device, self.label, key);
+            }
+        }
+    }
+}
+
 pub(crate) struct VolumePass {
     label: &'static str,
     checkerboard: bool,
@@ -414,32 +503,16 @@ impl VolumePass {
     pub(crate) fn new<T: Pod>(
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         label: &'static str,
-        shader: wgpu::ShaderModule,
-        blend: wgpu::BlendState,
+        mut pipelines: VolumePipelines,
         checkerboard: bool,
         (slots, workgroups): ([&'static str; 2], [[u32; 3]; 2]),
-        raymarch_inputs: &[wgpu::BindGroupLayoutEntry],
     ) -> Self {
         let device = gpu.device();
         let pipeline_cache = gpu.pipeline_cache();
-        let pipeline = |entry, entries| {
-            let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(entry),
-                entries,
-            });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(entry),
-                bind_group_layouts: &[Some(&bindings)],
-                immediate_size: 0,
-            });
-            (
-                compute_pipeline(device, pipeline_cache, &shader, Some(&layout), entry),
-                bindings,
-            )
-        };
-        let entries = layout_entries(checkerboard, raymarch_inputs);
-        let (raymarch, raymarch_layout) = pipeline("raymarch", &entries.raymarch);
-        let (resolve, resolve_layout) = pipeline("resolve_history", &entries.resolve);
+        pipelines.ensure(device, pipeline_cache, VolumeStage::Raymarch);
+        pipelines.ensure(device, pipeline_cache, VolumeStage::Resolve);
+        let (raymarch, raymarch_layout) = pipelines.raymarch.unwrap();
+        let (resolve, resolve_layout) = pipelines.resolve.unwrap();
         let dummy_geometry = gpu
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("nara_volume_fallback_geometry"),
@@ -466,15 +539,7 @@ impl VolumePass {
             raymarch,
             resolve,
             workgroups,
-            composite: SurfacePipeline::with_blend(
-                device,
-                pipeline_cache,
-                label,
-                shader,
-                &entries.composite,
-                Some(blend),
-                None,
-            ),
+            composite: pipelines.composite,
             uniform: uniform_buffer::<T>(gpu, label),
             dummy_geometry,
             bindings: Default::default(),
@@ -483,6 +548,9 @@ impl VolumePass {
         }
     }
 
+    pub(crate) fn composite(&mut self) -> &mut SurfacePipeline {
+        &mut self.composite
+    }
     pub(crate) fn uniform(&self) -> &wgpu::Buffer {
         &self.uniform
     }

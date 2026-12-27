@@ -109,6 +109,38 @@ impl GpuNoise {
     }
 }
 
+pub(super) fn has_demand(world: &World) -> bool {
+    let has_layers = |entity| world.get::<RenderLayers>(entity) != Some(&RenderLayers::NONE);
+    let global = QueryState::<FogQuery>::try_new(world).is_some_and(|query| {
+        query.iter_manual(world).any(|(entity, fog)| {
+            let fog = fog.sanitized();
+            fog.enabled
+                && has_layers(entity)
+                && fog.base_density > 0.0
+                && (fog.extinction_scale > 0.0 || fog.emissive_color.to_vec3().max_element() > 0.0)
+                && world
+                    .get::<InheritedVisibility>(entity)
+                    .is_none_or(|v| v.get())
+        })
+    });
+    global
+        || QueryState::<(Entity, &FogVolume3d, &GlobalTransform, &InheritedVisibility)>::try_new(
+            world,
+        )
+        .is_some_and(|query| {
+            query
+                .iter_manual(world)
+                .any(|(entity, volume, transform, visible)| {
+                    let volume = volume.sanitized();
+                    visible.get()
+                        && has_layers(entity)
+                        && volume.density > 0.0
+                        && volume.half_extents.min_element() > 0.0
+                        && Surface::new(entity, (), transform.affine()).is_some()
+                })
+        })
+}
+
 impl FogExtraction {
     pub fn capture(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.volume_stats = WorldBudgetCount3d::default();
@@ -135,7 +167,7 @@ impl FogExtraction {
                                 world
                                     .get::<RenderLayers>(*entity)
                                     .copied()
-                                    .unwrap_or_default(),
+                                    .unwrap_or(RenderLayers::ALL),
                             )
                             && world
                                 .get::<InheritedVisibility>(*entity)
@@ -408,6 +440,32 @@ mod tests {
                 assert_eq!(view.volumes.len(), count);
             }
         }
+    }
+
+    #[test]
+    fn unlayered_global_fog_reaches_other_layers_but_respects_exclusions() {
+        use nara_render_data_3d::CameraEntityExclusions3d;
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        let fog = world.spawn(VolumetricFog3d::default()).id();
+        let mapping = CameraProjection::default()
+            .view_mapping(Mat4::IDENTITY, ViewportRect::new(0, 0, 32, 32).unwrap())
+            .unwrap();
+        let mut extraction = FogExtraction::default();
+        let mut capture = |world: &World| {
+            let frame = crate::gpu::test_frame(world, [(camera, mapping)]);
+            extraction.capture(world, &[&frame]);
+            !extraction.views.is_empty()
+        };
+        world.entity_mut(camera).insert(RenderLayers::layer(1));
+        assert!(capture(&world));
+        world.entity_mut(fog).insert(RenderLayers::DEFAULT);
+        assert!(!capture(&world));
+        world.entity_mut(fog).remove::<RenderLayers>();
+        world
+            .entity_mut(camera)
+            .insert(CameraEntityExclusions3d([fog].into_iter().collect()));
+        assert!(!capture(&world));
     }
 
     #[test]

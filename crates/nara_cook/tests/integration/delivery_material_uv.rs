@@ -2004,3 +2004,72 @@ fn rigged_simple_glb_preserves_non_ascending_preorder_into_animation_graph_playe
         bone_rest.rotation
     );
 }
+
+#[test]
+fn custom_texture_graph_requires_uv0_only_for_mesh_coordinates() {
+    let project = project();
+    let root = project.path();
+    let mut importers = default_importers().unwrap();
+    let mesh = primary(GEOMETRY);
+    let material = primary(MODEL);
+    let shader = "0193a100-1111-7000-8000-000000000405";
+    let image = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255; 4],
+    )
+    .unwrap();
+    add_bundle(
+        root,
+        &mut importers,
+        "graph-image",
+        "1",
+        ImportedBundle::primary_only(
+            primary(IMAGE).source_id(),
+            NpakEntryKind::Image,
+            image.encode_cooked().unwrap(),
+            vec![],
+        ),
+    );
+    add_bundle(
+        root,
+        &mut importers,
+        "graph-mesh",
+        "1",
+        ImportedBundle::new(
+            mesh_product_with_uvs(mesh, false, false, MeshTopology::TriangleList),
+            vec![],
+        )
+        .unwrap(),
+    );
+    write_asset(
+        root,
+        "graph.mat3d.ron",
+        material.source_id(),
+        nara_asset::MATERIAL_3D_IMPORTER,
+        &format!(
+            r#"(custom_shader:Some((shader:(source:"{shader}",product:(kind:"primary")),textures:[(slot:0,texture:(source:"{IMAGE}",product:(kind:"primary")))])))"#
+        ),
+    );
+    let mut draw = row();
+    draw.set(&Mesh3d::product(mesh)).unwrap();
+    draw.set(&StandardMaterial::product(material)).unwrap();
+    write_scene(root, draw);
+    let graph = r#"(schema:1,domain:Surface3d,tier:LeanPbr,textures:{"albedo":(slot:0)},nodes:{1:Uv,2:SampleTexture2d(slot:0,uv:(node:1)),3:Swizzle(value:(node:2),mask:"rgb"),4:ConstFloat(1.0),5:SurfaceOutput(base_color:(node:3),roughness:(node:4),metallic:(node:4),emissive:(node:3),normal_strength:(node:4),alpha:(node:4))})"#;
+    let check = |text: &str| {
+        write_asset(
+            root,
+            "paint.shadergraph.ron",
+            primary(shader).source_id(),
+            nara_asset::SHADER_GRAPH_IMPORTER,
+            text,
+        );
+        cook(root, importers.clone())
+    };
+    for _ in 0..2 {
+        let error = check(graph).unwrap_err();
+        assert!(error.to_string().contains("lacks UV set 0"), "{error}");
+    }
+    check(&graph.replace("1:Uv", "1:ConstVec2((0.5,0.5))")).unwrap();
+}

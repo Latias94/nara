@@ -3,14 +3,18 @@ use nara_asset::{AssetProductRef, vfx::*};
 use nara_pbr_shader::shader_graph::deserialize_graph_map;
 use serde::Deserialize;
 
+/// Parameter expressions read defaults once during Cook. NVFX v1 never re-evaluates
+/// them on override. Only Float declarations named `spawn_rate` or `<emitter>.spawn_rate`
+/// drive runtime rates, with the emitter-specific value taking priority over the global
+/// value and both taking priority over the baked spawn rate.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VfxGraphDocument {
     schema: u32,
     #[serde(default)]
     simulation: VfxSimulationPolicy3d,
-    #[serde(default)]
-    budget: Budget,
+    #[serde(default, deserialize_with = "declared_budget")]
+    budget: Option<Budget>,
     #[serde(default)]
     #[serde(deserialize_with = "deserialize_graph_map")]
     parameters: BTreeMap<String, VfxParameterValue3d>,
@@ -35,6 +39,12 @@ struct Budget {
     max_event_depth: u32,
     max_sub_emitter_rules: u32,
     trail_samples: u32,
+}
+// Preserve the original RON syntax budget:(...) while distinguishing omission.
+fn declared_budget<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Budget>, D::Error> {
+    Budget::deserialize(d).map(Some)
 }
 impl Default for Budget {
     fn default() -> Self {
@@ -224,7 +234,12 @@ impl VfxEmitterNode {
                     Expression::Parameter(name) => match params.get(name) {
                         Some(VfxParameterValue3d::Float { value }) => Value::Float(*value),
                         Some(VfxParameterValue3d::Vec3 { value }) => Value::Vec3(value.to_array()),
-                        _ => return Err(format!("invalid parameter {name}")),
+                        None => return Err(format!("unknown parameter {name} at expression {id}")),
+                        Some(_) => {
+                            return Err(format!(
+                                "parameter {name} at expression {id} must be Float or Vec3"
+                            ));
+                        }
                     },
                     Expression::Scale { force, factor } => {
                         let (Some(v), Some(f)) = (vector(force), scalar(factor)) else {
@@ -322,18 +337,20 @@ fn lower(
         ..
     } = node;
     let c = u.collision;
+    let mut bursts: Vec<_> = s
+        .bursts
+        .into_iter()
+        .map(|b| VfxBurst3d {
+            time: zero(b.time),
+            count: b.count,
+        })
+        .collect();
+    bursts.sort_unstable_by(|a, b| a.time.total_cmp(&b.time).then(a.count.cmp(&b.count)));
     VfxEmitterDef3d {
         name,
         capacity: s.capacity,
         spawn_rate: zero(s.rate),
-        bursts: s
-            .bursts
-            .into_iter()
-            .map(|b| VfxBurst3d {
-                time: zero(b.time),
-                count: b.count,
-            })
-            .collect(),
+        bursts,
         shape: i.shape,
         shape_extents: i.shape_extents.map(zero),
         lifetime: i.lifetime.map(zero),
@@ -403,17 +420,26 @@ pub(super) fn compile(
     let docs = documents::<VfxGraphDocument>(path, bytes, ctx)?;
     let mut d = VfxEffect3dDescriptor {
         policy: docs[0].1.simulation,
-        budgets: docs[0].1.budget.limits(),
+        budgets: docs[0]
+            .1
+            .budget
+            .as_ref()
+            .map_or_else(|| Budget::default().limits(), Budget::limits),
         ..Default::default()
     };
     let mut emitters = BTreeMap::new();
     let mut params = BTreeMap::new();
     let mut origins = BTreeMap::new();
-    for (file, doc) in docs {
-        doc.budget
-            .limits()
-            .validate()
-            .map_err(|e| error(&file, "budget", e))?;
+    let mut parameter_files = BTreeMap::new();
+    d.budgets.validate().map_err(|e| error(path, "budget", e))?;
+    for (index, (file, doc)) in docs.into_iter().enumerate() {
+        if index != 0 && doc.budget.is_some() {
+            return Err(error(
+                &file,
+                "budget",
+                "only the root graph can declare a budget",
+            ));
+        }
         if doc.simulation != d.policy {
             return Err(error(
                 &file,
@@ -422,13 +448,18 @@ pub(super) fn compile(
             ));
         }
         for (name, value) in doc.parameters {
-            if !value.is_finite() || params.insert(name.clone(), value).is_some() {
+            parameter_files.insert(name.clone(), file.clone());
+            if name.trim().is_empty()
+                || name.len() > 255
+                || !value.is_finite()
+                || params.insert(name.clone(), value).is_some()
+            {
                 return Err(at(
                     &file,
                     name,
                     "default",
                     "parameter",
-                    "non-finite or duplicate parameter",
+                    "invalid name, non-finite or duplicate parameter",
                 ));
             }
         }
@@ -450,13 +481,32 @@ pub(super) fn compile(
         .enumerate()
         .map(|(i, name)| (name.clone(), i as u32))
         .collect();
+    for (name, value) in &params {
+        let scoped = name.strip_suffix(".spawn_rate");
+        if scoped.is_some_and(|emitter| !indices.contains_key(emitter))
+            || ((name == "spawn_rate" || scoped.is_some())
+                && !matches!(value, VfxParameterValue3d::Float { .. }))
+        {
+            return Err(at(
+                &parameter_files[name],
+                name,
+                "default",
+                "parameter",
+                "spawn_rate requires a Float and a known emitter when scoped",
+            ));
+        }
+    }
     for (name, mut node) in emitters {
         let file = &origins[&name];
         if !node.spawn.rate.is_finite() || !node.update.gravity.iter().all(|v| v.is_finite()) {
             return Err(at(
                 file,
                 &name,
-                "input",
+                if !node.spawn.rate.is_finite() {
+                    "spawn"
+                } else {
+                    "update"
+                },
                 "non_finite",
                 "non-finite emitter input",
             ));
@@ -492,24 +542,57 @@ pub(super) fn compile(
     // The wire validator is authoritative. On failure, isolate a bad emitter so
     // an error from a nested file still carries its original location.
     if let Err(failure) = d.validate() {
+        // Validate prefixes to preserve cumulative particle, event and trail budgets.
+        // Add one port at a time only on failure, keeping the original policy.
+        let mut probe = VfxEffect3dDescriptor {
+            policy: d.policy,
+            budgets: d.budgets,
+            ..Default::default()
+        };
         for e in &d.emitters {
-            let mut local = e.clone();
-            for rule in &mut local.sub_emitters {
-                rule.emitter = 0;
-            }
-            let single = VfxEffect3dDescriptor {
-                budgets: d.budgets,
-                emitters: vec![local],
+            probe.emitters.push(VfxEmitterDef3d {
+                name: e.name.clone(),
+                capacity: e.capacity,
+                spawn_rate: e.spawn_rate,
+                bursts: e.bursts.clone(),
                 ..Default::default()
-            };
-            if let Err(reason) = single.validate() {
-                return Err(at(
-                    &origins[&e.name],
-                    &e.name,
-                    "emitter",
-                    "invalid_effect",
-                    reason,
-                ));
+            });
+            for port in ["spawn", "initialize", "update", "outputs", "events"] {
+                let local = probe.emitters.last_mut().unwrap();
+                match port {
+                    "initialize" => {
+                        local.shape_extents = e.shape_extents;
+                        local.lifetime = e.lifetime;
+                        local.speed = e.speed;
+                    }
+                    "update" => {
+                        local.gravity = e.gravity;
+                        local.wind = e.wind;
+                        local.drag = e.drag;
+                        local.collision = e.collision;
+                    }
+                    "outputs" => {
+                        *local = e.clone();
+                        local.sub_emitters.clear();
+                    }
+                    "events" => {
+                        local.sub_emitters.clone_from(&e.sub_emitters);
+                        // Forward targets were already checked against the full table.
+                        for rule in &mut local.sub_emitters {
+                            rule.emitter = 0;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Err(reason) = probe.validate() {
+                    return Err(at(
+                        &origins[&e.name],
+                        &e.name,
+                        port,
+                        "invalid_effect",
+                        reason,
+                    ));
+                }
             }
         }
         return Err(error(path, "invalid_effect", failure));

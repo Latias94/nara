@@ -70,14 +70,22 @@ impl GodrayGpu {
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         };
-        let pass = VolumePass::new::<GodrayUniform>(
-            gpu,
+        let pipelines = crate::gpu::VolumePipelines::new(
+            gpu.device(),
+            gpu.pipeline_cache(),
             LABEL,
             shader_module(gpu.device(), LABEL, GODRAYS_3D()),
             wgpu::BlendState {
                 color: additive,
                 alpha: additive,
             },
+            false,
+            &raymarch_inputs(),
+        );
+        let pass = VolumePass::new::<GodrayUniform>(
+            gpu,
+            LABEL,
+            pipelines,
             false,
             (
                 HISTORY,
@@ -86,7 +94,6 @@ impl GodrayGpu {
                     crate::shader::builtin::GODRAYS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
                 ],
             ),
-            &raymarch_inputs(),
         );
         Self {
             pass,

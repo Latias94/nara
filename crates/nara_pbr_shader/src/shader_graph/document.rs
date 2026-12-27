@@ -96,6 +96,11 @@ pub struct LoweredShaderGraph {
     pub layout: Option<MaterialParameterLayout>,
     pub options: Material3dOptions,
 }
+type Declarations = (
+    BTreeMap<u32, ShaderValueType>,
+    Option<MaterialParameterLayout>,
+    BTreeSet<u8>,
+);
 impl ShaderGraphDocument {
     /// Normalize before emitting literals as well as before hashing.
     pub fn normalize(&mut self) {
@@ -123,22 +128,12 @@ impl ShaderGraphDocument {
             }
         }
     }
-    pub fn emit_wesl(&self) -> Result<LoweredShaderGraph, Error> {
+    /// Check a single file's declarations before resolving cross-file node references.
+    pub fn validate_declarations(&self) -> Result<(), Error> {
+        self.declarations().map(|_| ())
+    }
+    fn declarations(&self) -> Result<Declarations, Error> {
         let invalid = |msg: &str| Error::Declaration(msg.into());
-        if self.schema != 1
-            || !self.vertex_bounds_padding.is_finite()
-            || self.vertex_bounds_padding < 0.0
-        {
-            return Err(invalid(
-                "expected schema 1 and finite non-negative bounds padding",
-            ));
-        }
-        if self.nodes.len() > MAX_SHADER_NODES {
-            return Err(Error::TooManyNodes);
-        }
-        if !self.subgraphs.is_empty() {
-            return Err(invalid("expand subgraphs before emission"));
-        }
         let mut types = BTreeMap::new();
         let mut params = BTreeMap::new();
         for (name, param) in &self.parameters {
@@ -198,6 +193,25 @@ impl ShaderGraphDocument {
                 return Err(invalid("invalid or duplicate texture name/slot"));
             }
         }
+        Ok((types, layout, textures))
+    }
+    pub fn emit_wesl(&self) -> Result<LoweredShaderGraph, Error> {
+        let invalid = |msg: &str| Error::Declaration(msg.into());
+        if self.schema != 1
+            || !self.vertex_bounds_padding.is_finite()
+            || self.vertex_bounds_padding < 0.0
+        {
+            return Err(invalid(
+                "expected schema 1 and finite non-negative bounds padding",
+            ));
+        }
+        if self.nodes.len() > MAX_SHADER_NODES {
+            return Err(Error::TooManyNodes);
+        }
+        if !self.subgraphs.is_empty() {
+            return Err(invalid("expand subgraphs before emission"));
+        }
+        let (types, layout, textures) = self.declarations()?;
         let ir = ShaderGraphIr {
             nodes: self.nodes.clone(),
         };

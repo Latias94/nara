@@ -850,6 +850,130 @@ fn model_entity(
 }
 
 #[test]
+fn custom_material_shader_reloads_and_retires_with_the_override() {
+    use nara_asset::{AssetServer, AssetStates, model::export_mesh_to_glb};
+    use nara_render_3d::Shader3dAsset;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let model = AssetProductRef::primary(asset_id(1));
+    let material = AssetProductRef::primary(asset_id(2));
+    let shader = AssetProductRef::primary(asset_id(3));
+    fs::create_dir_all(root.join("assets")).unwrap();
+    let glb = export_mesh_to_glb(
+        &nara_geometry_gen::cuboid(Vec3::ONE).unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    fs::write(root.join("assets/model.glb"), glb).unwrap();
+    write_sidecar(
+        root,
+        "assets/model.glb",
+        asset_id(1),
+        nara_asset::MODEL_IMPORTER,
+    );
+
+    let path = "assets/paint.shadergraph.ron";
+    let material_path = "assets/paint.mat3d.ron";
+    fs::write(
+        root.join(material_path),
+        format!(
+            r#"(custom_shader:Some((shader:(source:"{}",product:(kind:"primary")))))"#,
+            asset_id(3)
+        ),
+    )
+    .unwrap();
+    write_sidecar(
+        root,
+        material_path,
+        material.source_id(),
+        nara_asset::MATERIAL_3D_IMPORTER,
+    );
+    let write = |z: &str| {
+        fs::write(root.join(path),format!("(schema:1,domain:Surface3d,tier:FullPbr,nodes:{{1:ConstVec3((0.0,0.0,{z})),2:VertexDisplaceOutput(world_offset:(node:1))}})" )).unwrap()
+    };
+    write("0.1");
+    write_sidecar(
+        root,
+        path,
+        shader.source_id(),
+        nara_asset::SHADER_GRAPH_IMPORTER,
+    );
+    let source = DirAssetSource::new(root).unwrap();
+    let doc = document(vec![model_entity(entity_id(1), model, Some(material))]);
+    let load =
+        |prev: &PreviewAssets| PreviewAssets::load(&doc, &source, &scan(root), prev).unwrap();
+    let mut scene = PreviewScene::new().unwrap();
+    let first = load(&PreviewAssets::default());
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    scene.install_document(&doc, Some(&first)).unwrap();
+    let h = scene
+        .world()
+        .resource::<AssetServer>()
+        .get_product_handle::<Shader3dAsset>(shader)
+        .unwrap();
+    assert!(
+        scene
+            .world()
+            .resource::<Assets<Shader3dAsset>>()
+            .contains(h)
+    );
+    let version = scene.world().resource::<AssetStates>().version(h.id());
+    write("0.2");
+    let next = load(&first);
+    assert!(!first.same_content(&next));
+    scene.install_document(&doc, Some(&next)).unwrap();
+    assert_ne!(
+        scene.world().resource::<AssetStates>().version(h.id()),
+        version
+    );
+    write("bad");
+    let broken = load(&next);
+    assert!(broken.errors.contains_key(&shader));
+    assert!(broken.surfaces.unchanged(&next.surfaces, &shader));
+    // Deleting the source withdraws it, even while the NMAT still refers to its ID.
+    fs::remove_file(root.join(path)).unwrap();
+    fs::remove_file(root.join(format!("{path}.meta"))).unwrap();
+    let deleted = load(&broken);
+    scene.install_document(&doc, Some(&deleted)).unwrap();
+    assert!(
+        !scene
+            .world()
+            .resource::<Assets<Shader3dAsset>>()
+            .contains(h)
+    );
+    let raw = "assets/paint.3d.wgsl";
+    fs::write(
+        root.join(raw),
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
+    )
+    .unwrap();
+    write_sidecar(
+        root,
+        raw,
+        shader.source_id(),
+        nara_asset::SHADER_3D_IMPORTER,
+    );
+    let restored = load(&deleted);
+    assert!(restored.errors.is_empty(), "{:?}", restored.errors);
+    scene.install_document(&doc, Some(&restored)).unwrap();
+    assert!(
+        scene
+            .world()
+            .resource::<Assets<Shader3dAsset>>()
+            .contains(h)
+    );
+    fs::write(root.join(material_path), "()").unwrap();
+    let retired = load(&restored);
+    scene.install_document(&doc, Some(&retired)).unwrap();
+    assert!(
+        !scene
+            .world()
+            .resource::<Assets<Shader3dAsset>>()
+            .contains(h)
+    );
+}
+
+#[test]
 fn external_material_and_texture_overrides_follow_reload_and_retirement() {
     use nara_asset::{
         AssetServer, AssetStates,

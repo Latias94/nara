@@ -49,7 +49,11 @@ fn reproject_scatter(cell: vec3u, relative: vec3f, current: vec4f) -> vec4f {
     // Keep a soft shoulder outside the range for gradual changes in illumination.
     let tolerance = max(high - low, vec4f(0.25 * length(current.rgb)));
     let bounded = clamp(previous, max(low - tolerance, vec4f(0.0)), high + tolerance);
-    return mix(current, mix(previous, bounded, 0.08), weight);
+    let excess = length(previous.rgb - bounded.rgb) / max(length(high.rgb), 1.0e-6);
+    // Preserve convergence through moderate exposure changes. Once the excess
+    // exceeds ten current neighborhood peaks, discard history in one frame.
+    let rejection = smoothstep(4.5, 10.0, excess);
+    return mix(current, mix(previous, bounded, 0.08), weight * (1.0 - rejection));
 }
 
 @compute @workgroup_size(8, 8, 1)

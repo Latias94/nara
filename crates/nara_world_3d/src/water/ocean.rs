@@ -105,8 +105,9 @@ impl OceanUniform {
 
 pub(super) struct OceanCompute {
     layout: wgpu::BindGroupLayout,
-    init: wgpu::ComputePipeline,
-    update: [wgpu::ComputePipeline; 4],
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: [Option<wgpu::ComputePipeline>; 5],
 }
 
 fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
@@ -131,7 +132,7 @@ fn webgpu_core_ocean_layout() {
 }
 
 impl OceanCompute {
-    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(OCEAN_LABEL),
             entries: &layout_entries(),
@@ -142,19 +143,38 @@ impl OceanCompute {
             immediate_size: 0,
         });
         let shader = shader_module(device, OCEAN_LABEL, FFT_OCEAN_3D());
-        let pipeline =
-            |entry| compute_pipeline(device, cache, &shader, Some(&pipeline_layout), entry);
         Self {
             layout,
-            init: pipeline("init_h0"),
-            update: [
-                "evolve_spectrum",
-                "ifft_rows",
-                "ifft_cols",
-                "pack_ocean_maps",
-            ]
-            .map(pipeline),
+            shader,
+            pipeline_layout,
+            pipelines: Default::default(),
         }
+    }
+    pub(super) const ENTRIES: [&str; 5] = [
+        "init_h0",
+        "evolve_spectrum",
+        "ifft_rows",
+        "ifft_cols",
+        "pack_ocean_maps",
+    ];
+    pub(super) fn resident(&self, i: usize) -> bool {
+        self.pipelines[i].is_some()
+    }
+    pub(super) fn ensure(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        i: usize,
+    ) {
+        self.pipelines[i].get_or_insert_with(|| {
+            compute_pipeline(
+                device,
+                cache,
+                &self.shader,
+                Some(&self.pipeline_layout),
+                Self::ENTRIES[i],
+            )
+        });
     }
 }
 
@@ -306,7 +326,7 @@ impl OceanMaps {
                 label: Some("nara_ocean_init"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&compute.init);
+            pass.set_pipeline(compute.pipelines[0].as_ref().unwrap());
             pass.set_bind_group(0, &self.bindings, &[]);
             let [x, y, z] =
                 dispatch::dispatch_workgroups_3d(extent, FFT_OCEAN_3D_INIT_H0_WORKGROUP_SIZE);
@@ -318,13 +338,13 @@ impl OceanMaps {
         });
         // Each FFT workgroup processes one complete row or column.
         let fft = [self.resolution, 1, CASCADE_COUNT];
-        for (pipeline, [x, y, z]) in compute.update.iter().zip([
+        for (pipeline, [x, y, z]) in compute.pipelines[1..].iter().zip([
             dispatch::dispatch_workgroups_3d(extent, FFT_OCEAN_3D_EVOLVE_SPECTRUM_WORKGROUP_SIZE),
             fft,
             fft,
             dispatch::dispatch_workgroups_3d(extent, FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE),
         ]) {
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(pipeline.as_ref().unwrap());
             pass.set_bind_group(0, &self.bindings, &[]);
             pass.dispatch_workgroups(x, y, z);
         }

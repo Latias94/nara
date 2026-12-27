@@ -270,3 +270,184 @@ fn vfx_scoped_resources_and_nested_files_invalidate_nic1() {
         ));
     }
 }
+
+#[test]
+fn absolute_probe_uses_a_relative_wesl_entry() {
+    let product = graphs::compile(
+        SHADER_GRAPH_IMPORTER,
+        "/abs/path/test.shadergraph.ron",
+        SHADER.as_bytes(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(&product.bytes[..4], b"NM3S");
+}
+
+#[test]
+fn child_declarations_and_sink_edges_report_the_consumer() {
+    let f = Fixture::new();
+    let root = SHADER.replace(
+        "nodes:",
+        r#"textures:{"paint":(slot:0)},subgraphs:["parts/leaf.inc"],nodes:"#,
+    );
+    f.put("paint.shadergraph.ron", ROOT, SHADER_GRAPH_IMPORTER, &root);
+    for (body, id, port) in [
+        (
+            r#"parameters:{"another":(slot:9,default:Float(1.0))},nodes:{}"#,
+            "another",
+            "slot",
+        ),
+        (
+            r#"textures:{"another":(slot:0)},nodes:{}"#,
+            "another",
+            "slot",
+        ),
+        (r#"textures:{"tint":(slot:1)},nodes:{}"#, "tint", "name"),
+        ("nodes:{5:Sin((node:3))}", "5", "input[0]"),
+        (
+            "nodes:{5:Sin((node:6)),6:VertexDisplaceOutput(world_offset:(node:1))}",
+            "5",
+            "input[0]",
+        ),
+    ] {
+        f.put(
+            "parts/leaf.inc",
+            LEAF,
+            "nara.raw",
+            &format!("(schema:1,domain:Surface3d,tier:LeanPbr,{body})"),
+        );
+        let err = f.cook(ROOT).err().unwrap();
+        let d = &crate::diagnostics::extract_delivery_diagnostics(&err)[0];
+        assert_eq!(d.path.as_deref(), Some("assets/parts/leaf.inc"), "{err}");
+        assert_eq!(d.node_id.as_deref(), Some(id), "{err}");
+        assert_eq!(d.port.as_deref(), Some(port));
+    }
+}
+
+#[test]
+fn vfx_wire_validation_locates_policy_and_resource_errors() {
+    for (body, port) in [
+        ("outputs:(renderer:Mesh)", "outputs"),
+        ("outputs:(renderer:Atlas)", "outputs"),
+        ("outputs:(renderer:Ribbon)", "outputs"),
+        (
+            "outputs:(renderer:Ribbon,trail:Some((max_trails:1,samples_per_trail:2,lifetime:1.0,width:1.0)))",
+            "outputs",
+        ),
+        ("spawn:(capacity:4097)", "spawn"),
+        ("update:(collision:(depth:true))", "update"),
+        (
+            r#"events:[(trigger:OnDeath,target:"a",spawn_count:1)]"#,
+            "events",
+        ),
+    ] {
+        let source = format!(
+            r#"(schema:1,simulation:CpuFixedDeterministic,emitters:{{"a":(),"b":({body})}})"#
+        );
+        let d = graphs::compile(
+            VFX_GRAPH_IMPORTER,
+            "bad.vfxgraph.ron",
+            source.as_bytes(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(d.node_id.as_deref(), Some("b"), "{d}");
+        assert_eq!(d.port.as_deref(), Some(port), "{d}");
+    }
+}
+
+#[test]
+fn only_root_can_declare_vfx_budget() {
+    let f = Fixture::new();
+    f.put(
+        "fire.vfxgraph.ron",
+        ROOT,
+        VFX_GRAPH_IMPORTER,
+        r#"(schema:1,subgraphs:["parts/leaf.inc"],emitters:{})"#,
+    );
+    f.put(
+        "parts/leaf.inc",
+        LEAF,
+        "nara.raw",
+        r#"(schema:1,budget:(max_particles:16),emitters:{"fire":()})"#,
+    );
+    let err = f.cook(ROOT).err().unwrap();
+    let d = &crate::diagnostics::extract_delivery_diagnostics(&err)[0];
+    assert_eq!(d.code, "nara.graph.budget");
+    assert_eq!(d.path.as_deref(), Some("assets/parts/leaf.inc"));
+}
+
+#[test]
+fn vfx_bursts_are_canonical_and_parameters_fold_offline() {
+    let compile =
+        |s: &str| graphs::compile(VFX_GRAPH_IMPORTER, "spark.vfxgraph.ron", s.as_bytes(), None);
+    let source = r#"(schema:1,parameters:{"intensity":Float(value:10.0),"a.spawn_rate":Float(value:42.0)},emitters:{"a":(expressions:{1:Parameter("intensity")},spawn:(rate_expression:Some(1),bursts:[(time:1.0,count:3),(time:0.0,count:1),(time:1.0,count:2)]))})"#;
+    let p = compile(source).unwrap();
+    let q = compile(&source.replace(
+        "(time:1.0,count:3),(time:0.0,count:1),(time:1.0,count:2)",
+        "(time:1.0,count:2),(time:1.0,count:3),(time:-0.0,count:1)",
+    ))
+    .unwrap();
+    assert_eq!(p.semantic_digest, q.semantic_digest);
+    assert_eq!(p.bytes, q.bytes);
+    let effect = nara_asset::VfxEffect3dAsset::from_cooked(&p.bytes).unwrap();
+    assert_eq!(effect.descriptor().emitters[0].spawn_rate, 10.0);
+    assert_eq!(p.parameters["a.spawn_rate"], "float");
+    for bad in [
+        source.replace(r#"Parameter("intensity")"#, r#"Parameter("missing")"#),
+        source.replace("a.spawn_rate", "unknown.spawn_rate"),
+        source.replace("Float(value:42.0)", "Bool(value:true)"),
+    ] {
+        assert!(compile(&bad).is_err());
+    }
+}
+
+#[test]
+fn material_proof_uses_runtime_slot_and_sampler_pairing() {
+    use nara_asset::model::{
+        CustomShaderBinding3d, CustomShaderTexture3d, Material3dAsset, Material3dDescriptor,
+    };
+    let prove = |textures: &[u32], samplers: &[u32], slots: &[u32]| {
+        let mut source =
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f {return input.shaded_color;}"
+                .to_owned();
+        for binding in textures {
+            source.push_str(&format!(
+                "@group(3) @binding({binding}) var tex{binding}: texture_2d<f32>;"
+            ));
+        }
+        for binding in samplers {
+            source.push_str(&format!(
+                "@group(3) @binding({binding}) var smp{binding}: sampler;"
+            ));
+        }
+        let shader =
+            nara_pbr_shader::compile_material_3d(&source, None, Default::default()).unwrap();
+        let bytes = Shader3dAsset::from_compiled(shader)
+            .encode_cooked()
+            .unwrap();
+        let mat = Material3dAsset::new(Material3dDescriptor {
+            custom_shader: Some(Box::new(CustomShaderBinding3d {
+                shader: reference(ROOT),
+                parameters: Default::default(),
+                interface_digest: None,
+                textures: slots
+                    .iter()
+                    .map(|&slot| CustomShaderTexture3d {
+                        slot,
+                        texture: reference(LEAF).into(),
+                        sampler: Default::default(),
+                    })
+                    .collect(),
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+        crate::delivery::prove_material_3d(&mat, &bytes)
+    };
+    assert!(prove(&[], &[6], &[]).is_err());
+    assert!(prove(&[8], &[9], &[4]).is_ok());
+    assert!(prove(&[8], &[9], &[8]).is_err());
+    assert!(prove(&[4, 5], &[6, 7], &[0, 1]).is_ok());
+    assert!(prove(&[4, 5], &[6, 7, 8], &[0, 1]).is_err());
+}

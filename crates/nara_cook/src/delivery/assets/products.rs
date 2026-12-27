@@ -32,13 +32,13 @@ use super::{
 pub(crate) fn prove_material_3d(
     material: &Material3dAsset,
     shader_bytes: &[u8],
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use nara_asset::model::{CustomShaderParamValue3d as Value, ShadingModel3d};
-    use nara_pbr_shader::{Material3dBindingKind as Binding, MaterialLayoutTier as Tier};
+    use nara_pbr_shader::{MaterialLayoutTier as Tier, resolve_custom_material_textures};
     use nara_render_frame::material::MaterialParameterKind as Kind;
     let m = material.descriptor();
     let Some(custom) = &m.custom_shader else {
-        return Ok(());
+        return Ok(false);
     };
     let asset = Shader3dAsset::from_cooked(shader_bytes).map_err(|e| e.to_string())?;
     let shader = asset.compiled();
@@ -95,41 +95,30 @@ pub(crate) fn prove_material_3d(
             return Err(format!("invalid custom shader parameter type for {name}"));
         }
     }
-    let mut textures = 0;
-    let mut samplers = 0;
-    for binding in shader.resource_layout().bindings() {
-        match binding.kind {
-            Binding::Texture2d => {
-                textures += 1;
-                if !custom
-                    .textures
-                    .iter()
-                    .any(|t| t.slot.checked_add(4) == Some(binding.binding))
-                {
-                    return Err(format!(
-                        "missing texture for group 3 binding {}",
-                        binding.binding
-                    ));
-                }
-            }
-            Binding::Sampler => samplers += 1,
-            Binding::Storage { .. } | Binding::Texture2dArray => {
-                return Err("unsupported custom material resource".into());
-            }
-            _ => {}
-        }
-    }
-    if textures != custom.textures.len()
-        || samplers > textures
-        || (samplers == 1
-            && custom
-                .textures
-                .windows(2)
-                .any(|pair| pair[0].sampler != pair[1].sampler))
+    let slots = custom.textures.iter().map(|t| t.slot).collect::<Vec<_>>();
+    let bindings = resolve_custom_material_textures(shader.resource_layout(), &slots)?;
+    if bindings.is_empty()
+        && shader
+            .resource_layout()
+            .bindings()
+            .iter()
+            .any(|b| b.kind == nara_pbr_shader::Material3dBindingKind::Sampler)
     {
-        return Err("incompatible custom shader texture slots or shared sampler".into());
+        return Err("custom shader sampler has no texture source".into());
     }
-    Ok(())
+    if let Some(first) = bindings.first()
+        && first.sampler_binding.is_some()
+        && bindings
+            .iter()
+            .all(|b| b.sampler_binding == first.sampler_binding)
+        && custom
+            .textures
+            .windows(2)
+            .any(|pair| pair[0].sampler != pair[1].sampler)
+    {
+        return Err("incompatible custom shader shared sampler".into());
+    }
+    Ok(shader.reads_mesh_uv0())
 }
 
 impl Cooker {
@@ -138,6 +127,7 @@ impl Cooker {
         &self,
         reference: AssetProductRef,
         products: &std::collections::BTreeMap<AssetProductRef, Payload>,
+        links: &mut ProductLinks,
     ) -> Result<(), DeliveryError> {
         let source = self.asset(reference.source_id())?;
         let material = Material3dAsset::from_cooked(&products[&reference].bytes)
@@ -150,8 +140,9 @@ impl Cooker {
             .get(&target)
             .filter(|p| p.kind == NpakEntryKind::Shader3d)
         {
-            prove_material_3d(&material, &shader.bytes)
+            let uv0 = prove_material_3d(&material, &shader.bytes)
                 .map_err(|e| source.error(format!("shader {target}: {e}")))?;
+            links.material_uv_sets.entry(reference).or_default()[0] |= uv0;
         }
         Ok(())
     }
