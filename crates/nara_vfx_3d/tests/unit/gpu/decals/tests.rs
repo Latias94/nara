@@ -155,6 +155,7 @@ fn view_upload_applies_the_limit_after_frustum_culling_and_ordering() {
             ),
             ViewFog::default(),
             false,
+            wgpu::Backend::Vulkan,
             &wgpu::Limits::default(),
         )
         .unwrap()
@@ -217,6 +218,7 @@ fn each_view_uploads_its_own_decal_budget() {
                 ),
                 ViewFog::default(),
                 false,
+                wgpu::Backend::Vulkan,
                 &limits,
             )
             .unwrap()
@@ -375,6 +377,7 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
                 ),
                 ViewFog::default(),
                 has_excluded_depth,
+                wgpu::Backend::Vulkan,
                 &limits,
             )
             .unwrap()
@@ -495,6 +498,7 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
             ),
             ViewFog::default(),
             false,
+            wgpu::Backend::Vulkan,
             &wgpu::Limits::default(),
         )
         .unwrap()
@@ -530,6 +534,7 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
         (&view, &RenderLayers::DEFAULT.into(), Default::default()),
         ViewFog::default(),
         false,
+        wgpu::Backend::Vulkan,
         &limits,
     )
     .unwrap()
@@ -752,6 +757,7 @@ fn two_full_views_keep_all_alternating_decal_runs_until_idle() {
             (&view, &RenderLayers::DEFAULT.into(), Default::default()),
             ViewFog::default(),
             false,
+            wgpu::Backend::Vulkan,
             &wgpu::Limits::default(),
         )
         .unwrap()
@@ -808,4 +814,77 @@ fn lit_snapshot_keeps_world_bounds_and_resolves_subframes_before_view_culling() 
     assert_eq!(item.uv_rect.to_array(), [0.5, 0.25, 0.25, 0.25]);
     assert_eq!(frame_rect(d, 2.).to_array(), [0.5, 0.5, 0.25, 0.25]);
     assert!(scene.items.is_empty());
+}
+
+#[test]
+fn projected_page_budgets_include_gl_padding() {
+    let limits = wgpu::Limits {
+        max_texture_array_layers: 6,
+        ..Default::default()
+    };
+    use wgpu::Backend::{Gl, Vulkan};
+    assert_eq!(page_layers(Gl, [1, 1], 0), 2);
+    assert_eq!(page_layers(Gl, [2, 1], 1), 2);
+    assert!(page_fits(Gl, [2, 1], 6, &limits));
+    assert!(!page_fits(Gl, [2, 2], 6, &limits));
+    assert!(page_fits(Vulkan, [2, 2], 6, &limits));
+    assert!(!page_fits(Gl, [4096, 4096], 1, &limits));
+    assert!(page_fits(Vulkan, [4096, 4096], 1, &limits));
+}
+#[test]
+fn shipping_decal_bc4_bc7_decode_without_white_fallback() {
+    use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+    let mut bc7 = vec![0; 16];
+    bc7[0] = 0x40; // Mode 6, transparent black.
+    for (format, bytes) in [(ImageFormat::Bc4, vec![0; 8]), (ImageFormat::Bc7, bc7)] {
+        let image = ImageAsset::new(
+            ImageExtent::new(4, 4),
+            format,
+            ImageColorSpace::Linear,
+            bytes,
+        )
+        .unwrap();
+        let pixels = decal_pixels(&image);
+        assert_eq!(pixels.pixels.len(), 16);
+        assert!(pixels.pixels.iter().all(|p| p[0] == 0));
+    }
+}
+
+#[test]
+fn projected_decal_missing_base_mip_uses_opaque_white() {
+    use nara_asset::image::{
+        ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFlags, ImageFormat,
+        ImageMipLoadError, ImageMipProvider, StreamableImageDescriptor,
+    };
+    struct Missing;
+    impl ImageMipProvider for Missing {
+        fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            Err(ImageMipLoadError::Decode {
+                level,
+                message: "missing mip".into(),
+            })
+        }
+    }
+    let extent = ImageExtent::new(2, 2);
+    let format = ImageFormat::Rgba8;
+    let color = ImageColorSpace::Linear;
+    let flags = ImageFlags::empty();
+    let hash =
+        ImageContentHash::for_streamable(extent, format, color, flags, 2, [0; 32], b"missing");
+    let image = ImageAsset::from_streamable(
+        StreamableImageDescriptor::new(
+            extent,
+            format,
+            color,
+            flags,
+            2,
+            1,
+            hash,
+            vec![0; 4],
+            std::sync::Arc::new(Missing),
+        )
+        .unwrap(),
+    );
+    assert!(image.materialize_base_rgba8().is_err());
+    assert_eq!(decal_pixels(&image).pixels, [[0x3c00; 4]; 4]);
 }

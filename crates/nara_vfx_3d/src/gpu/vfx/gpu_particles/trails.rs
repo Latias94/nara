@@ -72,8 +72,6 @@ impl TrailPool {
             &[
                 entry(0, uniform),
                 entry(6, &storage.particles),
-                entry(7, &storage.alive),
-                entry(22, &storage.indirect),
                 entry(23, &self.headers),
                 entry(24, &self.points),
                 entry(25, &self.segments),
@@ -91,8 +89,8 @@ fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
         resource: buffer.as_entire_binding(),
     }
 }
-pub(crate) fn trail_layout_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
-    [0, 6, 7, 22, 23, 24, 25, 26].map(|binding| wgpu::BindGroupLayoutEntry {
+pub(crate) fn trail_layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+    [0, 6, 23, 24, 25, 26].map(|binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         count: None,

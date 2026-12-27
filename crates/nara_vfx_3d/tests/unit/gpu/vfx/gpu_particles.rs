@@ -1290,11 +1290,24 @@ fn particle_prewarm_uses_one_physical_pipeline_per_cold_dispatch() {
     assert_eq!(particles.capture, 0);
     let mut effects = crate::gpu::Effects::default();
     context.allow_dispatch = true;
+    assert!(matches!(
+        effects.decals.prewarm(
+            &context,
+            EffectPsoView3d {
+                sample_count: 4,
+                ..view
+            }
+        ),
+        Outcome::Unsupported
+    ));
     for (pass, variant) in [
         (Pass::ProjectedDecal, 0),
         (Pass::SortedTransparency, 0),
         (Pass::SortedTransparency, 8),
         (Pass::SortedTransparency, 12),
+        (Pass::SortedTransparency, 24),
+        (Pass::ReactiveMask, 0),
+        (Pass::ReactiveMask, 4),
     ] {
         let recipe = EffectPsoRecipeKey3d {
             owner: crate::gpu::OWNER,
@@ -1379,6 +1392,12 @@ fn event_only_birth_after_death_and_bounded_ribbon() {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn lit_particles_use_scene_ambient_and_write_an_opt_in_reactive_mask() {
+    for msaa in [MsaaSamples::Off, MsaaSamples::X4] {
+        verify_lighting_and_mask(msaa);
+    }
+}
+
+fn verify_lighting_and_mask(msaa: MsaaSamples) {
     use nara_render_core::gpu::{GraphPass, PostProcessPass, PostProcessStage};
     struct Probe(wgpu::Buffer);
     impl PostProcessPass for Probe {
@@ -1412,7 +1431,7 @@ fn lit_particles_use_scene_ambient_and_write_an_opt_in_reactive_mask() {
         }
     }
     let gpu = vulkan_without_bc();
-    let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut scene = BounceScene::new(msaa, Vec3::ZERO);
     let mut renderer = particle_renderer(&gpu);
     let w = scene.app.world_mut().unwrap();
     w.entity_mut(scene.bounce).insert(crate::VfxLighting3d {
@@ -1452,7 +1471,7 @@ fn lit_particles_use_scene_ambient_and_write_an_opt_in_reactive_mask() {
             } else {
                 "ambient-on"
             },
-            MsaaSamples::Off,
+            msaa,
             scene.images[0].extent(),
             &pixels,
         );
@@ -1472,6 +1491,18 @@ fn lit_particles_use_scene_ambient_and_write_an_opt_in_reactive_mask() {
             Probe(buffer.clone()),
         )
         .unwrap();
+    let world = scene.app.world_mut().unwrap();
+    world.spawn((
+        crate::Billboard3d {
+            size: Vec2::splat(0.2),
+            ..Default::default()
+        },
+        Transform::from_translation(Vec3::new(0., 0., -1.)),
+        crate::VfxLighting3d {
+            lit: true,
+            reactive: true,
+        },
+    ));
     let frame = scene.frame(2, false);
     renderer
         .render_frame(scene.app.world(), &frame, &[])
@@ -1483,6 +1514,7 @@ fn lit_particles_use_scene_ambient_and_write_an_opt_in_reactive_mask() {
         .unwrap();
     let mask = slice.get_mapped_range().unwrap();
     assert!(mask[16] > 200, "{mask:?}");
+    assert!(mask[32] > 200, "CPU billboard missing from mask: {mask:?}");
     assert_eq!(mask[48], 0);
 }
 
@@ -1550,9 +1582,12 @@ fn collision_edge_queues_one_birth_in_a_different_emitter_on_the_next_step() {
     let mut renderer = particle_renderer(&gpu);
     let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
     let w = scene.app.world_mut().unwrap();
+    // A stopped first sibling must not retire the shared double-buffered queue.
+    let first = w.spawn(GpuParticleEmitter3d::default()).id();
+    w.get_mut::<GpuParticlePlayback>(first).unwrap().stop();
     let family = |index| crate::effect::Family {
         owner: scene.bounce,
-        stream: scene.bounce,
+        stream: first,
         index,
         seed: 42,
         cone: None,
@@ -1563,7 +1598,7 @@ fn collision_edge_queues_one_birth_in_a_different_emitter_on_the_next_step() {
         budgets: nara_asset::vfx::VfxEffectBudgets3d::default(),
     };
     w.entity_mut(scene.bounce).insert((
-        family(0),
+        family(1),
         crate::ParticleInteractions3d {
             colliders: vec![crate::ParticleCollider3d::Plane {
                 normal: Vec3::Z,
@@ -1571,14 +1606,15 @@ fn collision_edge_queues_one_birth_in_a_different_emitter_on_the_next_step() {
             }],
             sub_emitters: vec![crate::SubEmitterRule3d {
                 trigger: crate::SubEmitterTrigger3d::OnCollision,
-                emitter: 1,
+                emitter: 2,
                 spawn_count: 1,
                 cooldown: 1.,
             }],
             ..Default::default()
         },
     ));
-    w.entity_mut(scene.through).insert(family(1));
+    w.entity_mut(first).insert(family(0));
+    w.entity_mut(scene.through).insert(family(2));
     for id in [scene.bounce, scene.through] {
         let mut settings = w.get_mut::<GpuParticleEmitter3d>(id).unwrap();
         settings.max_particles = 8;
@@ -1626,4 +1662,353 @@ fn collision_edge_queues_one_birth_in_a_different_emitter_on_the_next_step() {
             );
         }
     }
+}
+
+#[test]
+fn activity_and_lighting_share_finite_view_eligibility() {
+    let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut gpu = GpuParticles::default();
+    let mut lighting = LightingDemand::default();
+    assert!(
+        !gpu.descriptor()
+            .flags
+            .contains(nara_render_3d::FeatureFlags::SCENE_LIGHTING)
+    );
+    let w = scene.app.world_mut().unwrap();
+    w.entity_mut(scene.bounce).insert(RenderLayers::layer(1));
+    for step in 0..5 {
+        let w = scene.app.world_mut().unwrap();
+        match step {
+            1 => {
+                w.entity_mut(scene.bounce).insert(crate::VfxLighting3d {
+                    lit: true,
+                    reactive: false,
+                });
+            }
+            2 => {
+                w.get_mut::<GpuParticlePlayback>(scene.bounce)
+                    .unwrap()
+                    .stop();
+            }
+            3 => {
+                w.get_mut::<GpuParticlePlayback>(scene.bounce)
+                    .unwrap()
+                    .play();
+                w.get_mut::<GpuParticleEmitter3d>(scene.bounce)
+                    .unwrap()
+                    .max_particles = 0;
+            }
+            4 => {
+                w.get_mut::<GpuParticleEmitter3d>(scene.bounce)
+                    .unwrap()
+                    .max_particles = 2;
+            }
+            _ => {}
+        }
+        let batch = scene.frame(step, false);
+        let frames: Vec<_> = batch.packets().iter().collect();
+        if step == 4 {
+            scene
+                .app
+                .world_mut()
+                .unwrap()
+                .entity_mut(scene.bounce)
+                .insert(GlobalTransform::from_affine(
+                    nara_core::Affine3A::from_translation(Vec3::splat(f32::NAN)),
+                ));
+        }
+        let w = scene.app.world();
+        lighting.inspect_demand(w, &frames);
+        gpu.inspect_demand(w, &frames);
+        let inspected = gpu.demand.clone();
+        gpu.extract_inspected(w, &frames);
+        assert_eq!(gpu.demand, inspected);
+        assert_eq!(inspected.iter().any(|(e, _)| *e == scene.bounce), step < 2);
+        for (i, view) in scene.views.as_slice().iter().enumerate() {
+            assert!(gpu.is_active_for_view(view)); // The unlit sibling remains visible.
+            assert_eq!(lighting.is_active_for_view(view), step == 1 && i == 0);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn gpu_particles_surviving_slot_keeps_history_until_settled_trail_expires() {
+    let gpu = vulkan_without_bc();
+    let device = gpu.device();
+    let mut state = DeviceParticles::new(device, None);
+    state.ensure_compute(8);
+    state.ensure_compute(9);
+    let buffer = |size, usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    use wgpu::BufferUsages as U;
+    let storage = U::STORAGE | U::COPY_DST | U::COPY_SRC;
+    let uniform = buffer(size_of::<Params>() as u64, U::UNIFORM | U::COPY_DST);
+    let particles = buffer(PARTICLE_STRIDE * 2, storage);
+    let headers = buffer(64, storage);
+    let points = buffer(128, storage);
+    let segments = buffer(128, storage);
+    let args = buffer(16, storage);
+    let readback = buffer(16, U::COPY_DST | U::MAP_READ);
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &state.trail_layout,
+        entries: &[
+            (0, &uniform),
+            (6, &particles),
+            (23, &headers),
+            (24, &points),
+            (25, &segments),
+            (26, &args),
+        ]
+        .map(|(binding, b)| wgpu::BindGroupEntry {
+            binding,
+            resource: b.as_entire_binding(),
+        }),
+    });
+    let mut params = Params::zeroed();
+    params.counts[0] = 2;
+    params.stream[0] = 1;
+    params.trail_counts = [2, 4, 0, 0];
+    params.trail = [0.5, 0.1, 0., 0.];
+    gpu.queue()
+        .write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+    let mut rows = [Particle::zeroed(); 2];
+    for (step, expected) in [0, 2, 2, 0, 0].into_iter().enumerate() {
+        for (slot, row) in rows.iter_mut().enumerate() {
+            row.generation = 1;
+            row.velocity_life[3] = if slot == 0 && step >= 2 { 0. } else { 1. };
+            let age = step.min(2) as f32 * 0.1;
+            row.offset_age = [age, 0., 0., age];
+            if step >= 3 {
+                // Once expired, even a zero minimum distance must not emit stationary segments.
+                row.rest_timer = if step == 3 { 0.6 } else { 0.65 };
+            }
+        }
+        gpu.queue()
+            .write_buffer(&particles, 0, bytemuck::cast_slice(&rows));
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_bind_group(0, &group, &[]);
+            for i in [8, 9] {
+                pass.set_pipeline(state.compute[i].as_ref().unwrap());
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+        }
+        encoder.copy_buffer_to_buffer(&args, 0, &readback, 0, Some(16));
+        gpu.queue().submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let count = u32::from_le_bytes(slice.get_mapped_range().unwrap()[4..8].try_into().unwrap());
+        readback.unmap();
+        assert_eq!(count, expected, "step {step}");
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn gpu_particles_cpu_lit_billboards_respect_area_sidedness_size_and_fog() {
+    use nara_render_3d::{AmbientLight, AreaLight3d, Fog3d, FogMode3d};
+    let gpu = vulkan_without_bc();
+    let mut renderer = particle_renderer(&gpu);
+    let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let w = scene.app.world_mut().unwrap();
+    for e in [scene.wall, scene.bounce, scene.through] {
+        w.despawn(e);
+    }
+    w.spawn(AmbientLight {
+        intensity: 0.,
+        ..Default::default()
+    });
+    let light = w
+        .spawn((
+            AreaLight3d {
+                width: 0.3,
+                height: 0.3,
+                ..Default::default()
+            },
+            Transform::default()
+                .with_rotation(nara_core::Quat::from_rotation_y(std::f32::consts::PI)),
+        ))
+        .id();
+    // The second target has no lit receiver. Switch packet order each frame.
+    w.spawn((
+        crate::Billboard3d {
+            size: Vec2::splat(0.12),
+            ..Default::default()
+        },
+        Transform::from_xyz(0., 0., -1.),
+    ));
+    for (x, blend) in [(-0.25, VfxBlendMode::Alpha), (0.25, VfxBlendMode::Additive)] {
+        w.spawn((
+            crate::Billboard3d {
+                size: Vec2::splat(0.35),
+                ..Default::default()
+            },
+            crate::VfxLighting3d {
+                lit: true,
+                reactive: false,
+            },
+            RenderLayers::layer(1),
+            crate::VfxBlend3d(blend),
+            Transform::from_xyz(x, 0., -1.),
+        ));
+    }
+    let mut samples = vec![];
+    for step in 0..4 {
+        let w = scene.app.world_mut().unwrap();
+        match step {
+            1 => w.get_mut::<AreaLight3d>(light).unwrap().two_sided = true,
+            2 => w.get_mut::<AreaLight3d>(light).unwrap().width = 2.,
+            3 => {
+                w.entity_mut(scene.views.as_slice()[0].camera_entity)
+                    .insert(Fog3d {
+                        mode: FogMode3d::Linear {
+                            start: 0.,
+                            end: 0.5,
+                        },
+                        color: Color::rgb(0., 0., 1.),
+                        ..Default::default()
+                    });
+            }
+            _ => {}
+        }
+        let batch = scene.frame(step, step % 2 == 0);
+        let output = renderer
+            .render_frame(scene.app.world(), &batch, &[])
+            .unwrap();
+        let pixels = read_image(
+            &gpu,
+            &output
+                .images
+                .iter()
+                .find(|v| v.0 == scene.images[0])
+                .unwrap()
+                .1,
+        );
+        let other = read_image(
+            &gpu,
+            &output
+                .images
+                .iter()
+                .find(|v| v.0 == scene.images[1])
+                .unwrap()
+                .1,
+        );
+        assert_eq!(other[32 * 64 + 24][0], 0);
+        assert!(other[32 * 64 + 32][0] > 200);
+        samples.push([pixels[32 * 64 + 24], pixels[32 * 64 + 40]]);
+        if step == 3 {
+            capture_pixels(
+                "cpu-lit-fog",
+                MsaaSamples::Off,
+                scene.images[0].extent(),
+                &pixels,
+            );
+        }
+    }
+    assert!(
+        samples[0][0][0] < samples[1][0][0] && samples[1][0][0] < samples[2][0][0],
+        "{samples:?}"
+    );
+    assert!(
+        samples[3][0][2] > 200 && samples[3][0][0] < 5,
+        "{samples:?}"
+    );
+    assert!(samples[3][1][2] < 5 && samples[3][1][0] < 5, "{samples:?}");
+}
+
+#[test]
+fn collision_cooldown_retains_sub_millisecond_precision() {
+    let mut w = World::new();
+    let e = w
+        .spawn(crate::ParticleInteractions3d {
+            sub_emitters: vec![crate::SubEmitterRule3d {
+                emitter: 1,
+                trigger: crate::SubEmitterTrigger3d::OnCollision,
+                spawn_count: 1,
+                cooldown: 0.10025,
+            }],
+            ..Default::default()
+        })
+        .id();
+    let deadline = f32::from_bits(Options::capture(w.entity(e)).rules[0][3]);
+    assert_eq!(deadline, 0.10025);
+    assert!(12. / 120. < deadline && 13. / 120. > deadline);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn gpu_particles_lit_fog_uses_projection_depth_and_cooldown_waits_for_deadline() {
+    use wgpu::BufferUsages as U;
+    let gpu = vulkan_without_bc();
+    let device = gpu.device();
+    // Exercise the functions linked into the actual particle module. The center ray
+    // of this asymmetric reverse-Z frustum has a nonzero X component.
+    let source = GPU_PARTICLES().to_owned()
+        + r#"
+        @group(0) @binding(30) var<storage,read_write> probe: vec4f;
+        @compute @workgroup_size(1) fn check_particle_math() {
+            let clip=mat4x4f(vec4f(1.,0.,0.,0.),vec4f(0.,1.,0.,0.),
+                vec4f(0.6,0.,0.,-1.),vec4f(0.,0.,0.1,0.));
+            var age=0.;
+            for(var i=0;i<12;i++) { age+=1./120.; }
+            probe=vec4f(vfx_fog_depth(clip,vec3f(3.,0.,-5.)),
+                f32(collision_ready(0u,age,0.10025)),
+                f32(collision_ready(0u,age+1./120.,0.10025)),
+                f32(collision_ready(256u,age+1./120.,0.10025)));
+        }
+    "#;
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("check_particle_math"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let buffer = |usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let out = buffer(U::STORAGE | U::COPY_SRC);
+    let read = buffer(U::MAP_READ | U::COPY_DST);
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 30,
+            resource: out.as_entire_binding(),
+        }],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&out, 0, &read, 0, Some(16));
+    gpu.queue().submit([encoder.finish()]);
+    let slice = read.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |result| result.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let values: [f32; 4] = bytemuck::pod_read_unaligned(&slice.get_mapped_range().unwrap());
+    assert_eq!(values, [5., 0., 1., 0.]);
 }

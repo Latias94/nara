@@ -56,8 +56,8 @@ struct Params {
 struct Particle {
     offset_age: vec4f,
     velocity_life: vec4f,
-    birth_high: vec4f,
-    birth_low: vec4f,
+    birth_high: vec4f, // xyz birth position, w elapsed simulation seconds
+    birth_low: vec4f, // xyz birth position, w collision cooldown deadline
     orientation: vec4f,
     angular_velocity: vec3f,
     state_flags: u32,
@@ -130,10 +130,10 @@ struct EventInput { count: u32, dropped: u32, capacity: u32, stream_generation: 
 @group(0) @binding(19) var sdf_volume: texture_3d<f32>;
 @group(0) @binding(20) var sdf_sampler: sampler;
 
-fn send_event(particle: Particle, trigger: u32, contact: Contact) -> u32 {
+fn send_event(particle: Particle, trigger: u32, contact: Contact) -> f32 {
     let depth = particle.lineage_flags & 15u;
-    if depth >= p.interaction.z { return 0u; }
-    var cooldown = 0u;
+    if depth >= p.interaction.z { return 0.0; }
+    var cooldown = 0.0;
     for (var i = 0u; i < p.interaction.y; i++) {
         let rule = p.rules[i];
         if rule.x != trigger || rule.z == 0u { continue; }
@@ -142,7 +142,7 @@ fn send_event(particle: Particle, trigger: u32, contact: Contact) -> u32 {
         let lineage = (depth + 1u) | (i << 4u);
         outgoing.events[index] = Event(particle.birth_high, vec4f(particle.birth_low.xyz + particle.offset_age.xyz, 0.0),
             vec4f(contact.normal, contact.impact_speed), vec4u(rule.y, rule.z, lineage, particle.generation));
-        cooldown = max(cooldown, rule.w);
+        cooldown = max(cooldown, bitcast<f32>(rule.w));
     }
     return cooldown;
 }
@@ -264,6 +264,8 @@ fn spawn(index: u32) -> Particle {
         vec3f(particle_random(&seed), particle_random(&seed), particle_random(&seed)));
     var particle = Particle(vec4f(0.0), vec4f(velocity, lifetime), p.emitter[3], p.emitter_low,
         p.rotation, angular, AIRBORNE, 0.0, seed, 1u, 0u);
+    particle.birth_high.w = 0.0;
+    particle.birth_low.w = 0.0;
     translate_particle(&particle, (p.emitter * vec4f(offset, 0.0)).xyz);
     return particle;
 }
@@ -530,6 +532,10 @@ fn advance_air(particle: ptr<function, Particle>, relative: vec3f, dt: f32) -> v
     return (wind + (velocity - wind) * exp(-drag * dt)) * exp(-p.gravity_drag.w * dt);
 }
 
+fn collision_ready(flags: u32, now: f32, deadline: f32) -> bool {
+    return (flags & 256u) == 0u && now >= deadline;
+}
+
 fn advance_particle(particle: ptr<function, Particle>, dt: f32) {
     let world_fields = p.terrain_uv.z > 0.0 || p.hydrology_uv.z > 0.0;
     let old = center_relative_to(*particle, p.emitter[3].xyz, p.emitter_low.xyz);
@@ -587,11 +593,12 @@ fn advance_particle(particle: ptr<function, Particle>, dt: f32) {
     }
     translate_particle(particle, step);
     let flags = (*particle).lineage_flags;
-    var cooldown = u32(max(0.0, f32(flags >> 9u) - ceil(dt*1000.0)));
-    if contact.hit != 0u && (flags & 256u) == 0u && cooldown == 0u {
-        cooldown = send_event(*particle, 0u, contact);
+    (*particle).birth_high.w += dt;
+    let now = (*particle).birth_high.w;
+    if contact.hit != 0u && collision_ready(flags, now, (*particle).birth_low.w) {
+        (*particle).birth_low.w = now + send_event(*particle, 0u, contact);
     }
-    (*particle).lineage_flags = (flags & 255u) | (contact.hit << 8u) | (cooldown << 9u);
+    (*particle).lineage_flags = (flags & 255u) | (contact.hit << 8u);
     (*particle).velocity_life = vec4f(velocity, (*particle).velocity_life.w);
     (*particle).state_flags = state;
     if !is_settled(state) { (*particle).offset_age.w += dt * age_rate; }
@@ -615,7 +622,7 @@ fn cs_simulate(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) 
         particle.generation = generation;
         if rank >= args.ordinary_births {
             let e = event_for(rank);
-            particle.birth_high = e.high;
+            particle.birth_high = vec4f(e.high.xyz, 0.0);
             particle.birth_low = e.low;
             particle.lineage_flags = e.info.z;
         }
@@ -669,14 +676,16 @@ struct TrailHeader { identity: vec3u, head: u32, count: u32, padding: u32, reser
 struct Segment { identity: vec3u, first: u32 }
 struct TrailIndirect { vertices: u32, instances: atomic<u32>, first: u32, base: u32 }
 @group(0) @binding(6) var<storage, read> trail_particles: array<Particle>;
-@group(0) @binding(7) var<storage, read> trail_alive: array<u32>;
-@group(0) @binding(22) var<storage, read> live_args: Indirect;
 @group(0) @binding(23) var<storage, read_write> headers: array<TrailHeader>;
 @group(0) @binding(24) var<storage, read_write> points: array<vec4f>;
 @group(0) @binding(25) var<storage, read_write> segments: array<Segment>;
 @group(0) @binding(26) var<storage, read_write> trail_args: TrailIndirect;
 @group(1) @binding(27) var<storage, read> draw_points: array<vec4f>;
 @group(1) @binding(28) var<storage, read> draw_segments: array<Segment>;
+
+fn trail_age(particle: Particle) -> f32 {
+    return particle.offset_age.w + particle.rest_timer;
+}
 
 fn valid_trail(stream: u32, identity: vec3u, slot: u32, particle: Particle) -> bool {
     return particle.velocity_life.w > 0.0 && particle.generation != 0u &&
@@ -690,9 +699,10 @@ fn cs_trail_update(@builtin(global_invocation_id) id: vec3u) {
         atomicStore(&trail_args.instances, 0u);
     }
     if id.x >= p.trail_counts.x { return; }
-    if id.x >= live_args.instance_count { headers[id.x].count = 0u; return; }
-    let slot = trail_alive[id.x];
+    // The bounded pool covers the first max_trails slots. Alive ranks move on every death.
+    let slot = id.x;
     let particle = trail_particles[slot];
+    if particle.velocity_life.w <= 0.0 { headers[slot].count = 0u; return; }
     let n = p.trail_counts.y;
     let base = id.x * n;
     var header = headers[id.x];
@@ -702,8 +712,9 @@ fn cs_trail_update(@builtin(global_invocation_id) id: vec3u) {
         header.count = 0u;
     }
     let latest = points[base + header.head];
-    let sample = particle.offset_age;
-    if header.count == 0u || distance(latest.xyz,sample.xyz) >= p.trail.z || sample.w - latest.w >= p.trail.x {
+    let sample = vec4f(particle.offset_age.xyz, trail_age(particle));
+    let moved = distance(latest.xyz, sample.xyz);
+    if header.count == 0u || (moved > 0.0 && moved >= p.trail.z) || sample.w - latest.w >= p.trail.x {
         header.head = (header.head + 1u) % n;
         header.count = min(n, header.count + 1u);
         points[base + header.head] = sample;
@@ -713,15 +724,15 @@ fn cs_trail_update(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(64)
 fn cs_trail_compact(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= min(p.trail_counts.x,live_args.instance_count) { return; }
-    let header = headers[id.x];
-    let slot = trail_alive[id.x];
+    if id.x >= p.trail_counts.x { return; }
+    let slot = id.x;
+    let header = headers[slot];
     let particle = trail_particles[slot];
     if !valid_trail(p.stream.x,header.identity,slot,particle) { return; }
     let n = p.trail_counts.y;
     for (var j = 1u; j < header.count; j++) {
         let first = id.x*n + (header.head + n - j) % n;
-        if particle.offset_age.w - points[first].w >= p.trail.x { break; }
+        if trail_age(particle) - points[first].w >= p.trail.x { break; }
         let index = atomicAdd(&trail_args.instances,1u);
         segments[index] = Segment(header.identity,first);
     }
@@ -827,7 +838,7 @@ fn shade_particle(input: Vertex, rgb: vec3f, alpha: f32) -> vec4f {
     let sign = select(-1.0,1.0,index == 1u || index >= 4u);
     let axis = safe_direction(cross(b.xyz-a.xyz,cross(raster.right.xyz,raster.up.xyz)));
     let sample = mix(a,b,along);
-    let age = clamp((particle.offset_age.w - sample.w) / max(1e-6,raster.trail.x),0.,1.);
+    let age = clamp((trail_age(particle) - sample.w) / max(1e-6,raster.trail.x),0.,1.);
     let offset = sample.xyz + axis * (0.5 * sign * raster.trail.y * (1.0-age));
     let center = (particle.birth_high.xyz-raster.camera_high.xyz)+(particle.birth_low.xyz-raster.camera_low.xyz)+offset;
     var tint = particle_tint(particle,life_fraction(particle));

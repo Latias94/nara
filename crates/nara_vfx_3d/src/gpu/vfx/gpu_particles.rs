@@ -75,7 +75,7 @@ impl Options {
                     u32::from(r.trigger == crate::SubEmitterTrigger3d::OnDeath),
                     r.emitter,
                     r.spawn_count.min(131072),
-                    (nonnegative(r.cooldown) * 1000.).ceil().min(8388607.) as u32,
+                    nonnegative(r.cooldown).to_bits(),
                 ];
                 o.rule_count += 1;
             }
@@ -90,6 +90,7 @@ use fields::{Fields, uv_bounds};
 const LABEL: &str = "nara_gpu_particles_3d";
 use crate::shader::builtin::{GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE, dispatch};
 #[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct Particle {
     offset_age: [f32; 4],
     velocity_life: [f32; 4],
@@ -112,6 +113,91 @@ const _: () = assert!(
 const INDIRECT_BYTES: u64 = 44;
 const EMITTED_OFFSET: u64 = 6 * size_of::<u32>() as u64;
 
+fn eligible_pose(
+    world: &World,
+    entity: EntityRef<'_>,
+    settings: &GpuParticleEmitter3d,
+    playback: &GpuParticlePlayback,
+    transform: &GlobalTransform,
+) -> Option<GlobalTransform> {
+    if playback.mode() == GpuParticlePlaybackMode::Stopped
+        || settings.capacity() == 0
+        || entity
+            .get::<InheritedVisibility>()
+            .is_some_and(|v| !v.get())
+    {
+        return None;
+    }
+    let pose = world
+        .get_resource::<nara_render_data::CameraPresentationPoses>()
+        .map_or_else(
+            || transform.affine(),
+            |poses| poses.resolve(entity.id(), transform),
+        );
+    pose.is_finite().then(|| GlobalTransform::from_affine(pose))
+}
+
+// Feature flags are static, while activity is per view. Only this feature
+// requests the shared stage's lighting bindings before shadow image ordering.
+#[derive(Default)]
+pub(crate) struct LightingDemand {
+    inspecting: Arc<std::sync::atomic::AtomicBool>,
+    query: CachedQuery<EmitterQuery>,
+    cpu: crate::vfx::VfxScene,
+    queries: crate::vfx::VfxQueries,
+    views: std::collections::HashSet<RenderViewId>,
+}
+impl LightingDemand {
+    pub(crate) fn new(inspecting: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            inspecting,
+            ..Default::default()
+        }
+    }
+}
+impl RenderFeature3d for LightingDemand {
+    fn begin_frame_extraction(&mut self, _: &World, _: &[&RenderFramePacket], _: bool) {
+        self.inspecting
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::SCENE_LIGHTING,
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterTransparent,
+            )
+        }
+    }
+    fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+        self.views.contains(&view.id)
+    }
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.views.clear();
+        let cpu_lit = crate::gpu::has_lit_cpu_sources(world);
+        for view in frames.iter().flat_map(|f| f.views()) {
+            if view.dimension() != ViewDimension::ThreeD {
+                continue;
+            }
+            let visibility = nara_render_3d::ViewVisibility::capture(world, view);
+            let gpu_lit = self
+                .query
+                .iter(world)
+                .any(|(e, s, _, playback, transform)| {
+                    e.get::<crate::VfxLighting3d>().is_some_and(|v| v.lit)
+                        && visibility
+                            .sees(e.id(), e.get::<RenderLayers>().copied().unwrap_or_default())
+                        && eligible_pose(world, e, s, playback, transform).is_some()
+                });
+            if gpu_lit
+                || cpu_lit
+                    && crate::gpu::inspect_cpu_view(world, view, &mut self.cpu, &mut self.queries)
+            {
+                self.views.insert(view.id);
+            }
+        }
+    }
+}
+
 type EmitterQuery = (
     EntityRef<'static>,
     &'static GpuParticleEmitter3d,
@@ -127,6 +213,7 @@ pub(crate) struct GpuParticles {
     query: CachedQuery<EmitterQuery>,
     emitters: Vec<Emitter>,
     demand: Vec<(Entity, RenderLayers)>,
+    live_streams: std::collections::HashSet<Entity>,
     layers: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
     collision: CollisionCameras,
     time: VirtualTime,
@@ -336,7 +423,6 @@ impl RenderFeature3d for GpuParticles {
             flags: nara_render_3d::FeatureFlags::SHARED_SIMULATION
                 | nara_render_3d::FeatureFlags::OPAQUE_DEPTH
                 | nara_render_3d::FeatureFlags::LATE_DRAW
-                | nara_render_3d::FeatureFlags::SCENE_LIGHTING
                 | nara_render_3d::FeatureFlags::WRITE_SURFACE_OUTPUTS,
             shared_reads: READS,
             ..nara_render_3d::FeatureDescriptor::new(
@@ -368,14 +454,12 @@ impl RenderFeature3d for GpuParticles {
             frames
                 .iter()
                 .flat_map(|f| f.views())
+                .filter(|v| v.dimension() == ViewDimension::ThreeD)
                 .map(|v| (v.id, nara_render_3d::ViewVisibility::capture(world, v))),
         );
         self.demand.clear();
-        for (e, s, _, playback, _) in self.query.iter(world) {
-            if s.capacity() > 0
-                && playback.mode() != GpuParticlePlaybackMode::Stopped
-                && e.get::<InheritedVisibility>().is_none_or(|v| v.get())
-            {
+        for (e, s, _, playback, transform) in self.query.iter(world) {
+            if eligible_pose(world, e, s, playback, transform).is_some() {
                 self.demand
                     .push((e.id(), e.get::<RenderLayers>().copied().unwrap_or_default()));
             }
@@ -415,23 +499,8 @@ impl RenderFeature3d for GpuParticles {
         self.emitters.clear();
         self.emitters.extend(self.query.iter(world).filter_map(
             |(entity, settings, clock, playback, transform)| {
-                let transform = GlobalTransform::from_affine(
-                    world
-                        .get_resource::<nara_render_data::CameraPresentationPoses>()
-                        .map_or_else(
-                            || transform.affine(),
-                            |poses| poses.resolve(entity.id(), transform),
-                        ),
-                );
-                let visibility = entity.get::<InheritedVisibility>();
+                let transform = eligible_pose(world, entity, settings, playback, transform)?;
                 let layers = entity.get::<RenderLayers>();
-                if playback.mode() == GpuParticlePlaybackMode::Stopped
-                    || settings.capacity() == 0
-                    || visibility.is_some_and(|visibility| !visibility.get())
-                    || !transform.affine().is_finite()
-                {
-                    return None;
-                }
                 let geometry = match settings.renderer {
                     GpuParticleRenderer3d::Billboard => ParticleGeometry::Billboard,
                     GpuParticleRenderer3d::Mesh => {
@@ -478,12 +547,21 @@ impl RenderFeature3d for GpuParticles {
         self.meshes.prune();
         self.images.prune();
         if let Some(gpu) = &mut self.gpu {
-            gpu.events.retain(|e, _| {
-                world.get::<GpuParticleEmitter3d>(*e).is_some()
-                    && world
-                        .get::<GpuParticlePlayback>(*e)
-                        .is_some_and(|p| p.mode() != GpuParticlePlaybackMode::Stopped)
-            });
+            self.live_streams.clear();
+            self.live_streams.extend(
+                self.query
+                    .iter(world)
+                    .filter(|(_, _, _, playback, _)| {
+                        playback.mode() != GpuParticlePlaybackMode::Stopped
+                    })
+                    .map(|(entity, ..)| {
+                        entity
+                            .get::<crate::effect::Family>()
+                            .map_or(entity.id(), |f| f.stream)
+                    }),
+            );
+            gpu.events
+                .retain(|stream, _| self.live_streams.contains(stream));
             gpu.collision.prune(&self.collision);
             gpu.compact_indices.prune(self.capture);
             gpu.emitters.retain(|&entity, state| {

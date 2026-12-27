@@ -333,6 +333,32 @@ struct Page {
     view: wgpu::TextureView,
     used: bool,
 }
+fn page_layers(backend: wgpu::Backend, [width, height]: [u32; 2], count: usize) -> u32 {
+    nara_render_core::gpu::gl_safe_d2_array_layers(backend, width, height, count.max(1) as u32)
+}
+fn page_fits(
+    backend: wgpu::Backend,
+    extent: [u32; 2],
+    count: usize,
+    limits: &wgpu::Limits,
+) -> bool {
+    let layers = page_layers(backend, extent, count);
+    layers <= limits.max_texture_array_layers
+        && extent.iter().all(|&v| v <= limits.max_texture_dimension_2d)
+        && u64::from(extent[0]) * u64::from(extent[1]) <= (16 * 1024 * 1024) / u64::from(layers)
+}
+fn decal_pixels(image: &nara_asset::image::ImageAsset) -> nara_render_data_3d::DecalPixels {
+    use nara_render_data_3d::{DecalPixels, DecalTextureRole3d};
+    DecalPixels::new(image, DecalTextureRole3d::Albedo).unwrap_or_else(|_| {
+        // UVs are already packed for this layer. Fill its complete sampled rectangle.
+        let size = image.extent();
+        DecalPixels {
+            width: size.width,
+            height: size.height,
+            pixels: vec![[0x3c00; 4]; size.width as usize * size.height as usize],
+        }
+    })
+}
 pub(super) struct GpuDecals {
     pub(super) diagnostics: Option<DecalDiagnostics>,
     pages: Vec<Page>,
@@ -372,6 +398,9 @@ impl GpuDecals {
         view: nara_render_3d::EffectPsoView3d,
     ) -> nara_render_3d::PsoPrewarmOutcome {
         use nara_render_3d::PsoPrewarmOutcome::*;
+        if view.sample_count > 1 && !ctx.per_sample_shading {
+            return Unsupported;
+        }
         if self
             .gpu
             .as_ref()
@@ -389,9 +418,9 @@ impl GpuDecals {
         if !ctx.allow_dispatch {
             return Pending;
         }
-        let gpu = self
-            .gpu
-            .get_or_insert_with(|| DecalPipelines::new(ctx.device, true, ctx.pipeline_cache));
+        let gpu = self.gpu.get_or_insert_with(|| {
+            DecalPipelines::new(ctx.device, ctx.per_sample_shading, ctx.pipeline_cache)
+        });
         match gpu.get(view.color_format, view.sample_count, 0) {
             Ok(_) => Resident { cache_hit: false },
             Err(_) => Failed,
@@ -447,11 +476,13 @@ impl GpuDecals {
             resolve,
             preserve_color,
         } = targets;
+        let backend = context.adapter.get_info().backend;
         let layout = self.prepare(
             scene,
             (view, visibility, jitter),
             fog,
             excluded.is_some(),
+            backend,
             &context.device.limits(),
         )?;
         let Some(layout) = layout else {
@@ -508,7 +539,7 @@ impl GpuDecals {
                 let size = wgpu::Extent3d {
                     width: run.extent[0],
                     height: run.extent[1],
-                    depth_or_array_layers: sources.len().max(1) as u32,
+                    depth_or_array_layers: page_layers(backend, run.extent, sources.len()),
                 };
                 let texture = context.create_texture(&wgpu::TextureDescriptor {
                     label: Some(LABEL),
@@ -521,11 +552,7 @@ impl GpuDecals {
                     view_formats: &[],
                 });
                 for (z, &index) in sources.iter().enumerate() {
-                    let pixels = nara_render_data_3d::DecalPixels::new(
-                        scene.items[index].image.as_ref().unwrap(),
-                        nara_render_data_3d::DecalTextureRole3d::Albedo,
-                    )
-                    .map_err(|_| WgpuRenderError::InvalidTarget("decal base mip"))?;
+                    let pixels = decal_pixels(scene.items[index].image.as_ref().unwrap());
                     let mut dest = texture.as_image_copy();
                     dest.origin.z = z as u32;
                     context.write_texture(
@@ -621,6 +648,7 @@ impl GpuDecals {
         ),
         fog: ViewFog,
         has_excluded_depth: bool,
+        backend: wgpu::Backend,
         limits: &wgpu::Limits,
     ) -> Result<Option<UploadLayout>, WgpuRenderError> {
         self.data.clear();
@@ -710,7 +738,14 @@ impl GpuDecals {
                 let &(i, _) = visible.peek()?;
                 let d = &scene.items[i];
                 let mut record = d.data;
-                if let Some(img) = &d.image {
+                if let Some(img) = &d.image
+                    && page_fits(
+                        backend,
+                        [img.extent().width, img.extent().height],
+                        1,
+                        limits,
+                    )
+                {
                     let size = img.extent();
                     let next = [extent[0].max(size.width), extent[1].max(size.height)];
                     let layer = self.sources[page..]
@@ -718,11 +753,7 @@ impl GpuDecals {
                         .position(|&j| scene.items[j].image_hash() == d.image_hash())
                         .unwrap_or(self.sources.len() - page);
                     if layer == self.sources.len() - page {
-                        if layer >= limits.max_texture_array_layers as usize
-                            || (layer > 0
-                                && u64::from(next[0]) * u64::from(next[1]) * (layer + 1) as u64
-                                    > 16 * 1024 * 1024)
-                        {
+                        if !page_fits(backend, next, layer + 1, limits) {
                             return None;
                         }
                         self.sources.push(i);
@@ -743,7 +774,8 @@ impl GpuDecals {
             let words = self
                 .clusters
                 .pack(entries, limits.max_storage_buffer_binding_size)?;
-            if first == data.len() || extent.iter().any(|&n| n > limits.max_texture_dimension_2d) {
+            if first == data.len() || !page_fits(backend, extent, self.sources.len() - page, limits)
+            {
                 return Err(CAPACITY);
             }
             for record in &mut data[first..] {

@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
 #[derive(Debug, Clone, Component)]
+#[component(on_remove = clear_history)]
 #[require(BladeHistory)]
 pub struct BladeTrail3d {
     pub root_socket: Option<Entity>,
@@ -49,8 +50,20 @@ pub(super) struct BladeHistory {
     pub points: VecDeque<Sample>,
     binding: Option<(Entity, Entity)>,
 }
+fn clear_history(
+    mut world: nara_ecs::bevy_ecs::world::DeferredWorld<'_>,
+    ctx: nara_ecs::bevy_ecs::lifecycle::HookContext,
+) {
+    if let Some(mut history) = world.get_mut::<BladeHistory>(ctx.entity) {
+        *history = BladeHistory::default();
+    }
+}
 impl BladeHistory {
     fn record(&mut self, blade: &BladeTrail3d, pose: Option<(Vec3, Vec3)>, dt: f32) {
+        if dt == 0. {
+            self.binding = None;
+            return;
+        }
         let limit = blade.max_points.min(MAX_POINTS_PER_TRAIL);
         for p in &mut self.points {
             p.age += dt;

@@ -597,9 +597,20 @@ impl nara_app::FixedCheckpoint for ParticleEmitter3d {
     fn fixed_in_world(&self, w: &nara_ecs::World, e: nara_ecs::Entity) -> bool {
         self.is_fixed(w.get(e))
     }
-    fn encode(&self, _: &nara_ecs::World, _: nara_ecs::Entity, out: &mut nara_app::FixedBytes<'_>) {
+    fn encode(
+        &self,
+        world: &nara_ecs::World,
+        owner: nara_ecs::Entity,
+        out: &mut nara_app::FixedBytes<'_>,
+    ) {
         let s = &self.settings;
         out.flag(self.fixed());
+        out.option(
+            world.get::<crate::ParticleInteractions3d>(owner),
+            |out, options| {
+                out.flag(options.clock == crate::ParticleClockPolicy3d::FixedDeterministic);
+            },
+        );
         out.u64(s.seed);
         out.u64(s.max_particles as u64);
         out.floats([s.rate, s.lifetime, s.drag]);
@@ -657,6 +668,37 @@ impl nara_app::FixedCheckpoint for ParticleEmitter3d {
                 out.f64(v);
             }
         }
+    }
+    fn capture_related(
+        world: &nara_ecs::World,
+        owners: &[nara_ecs::Entity],
+    ) -> nara_app::FixedRestore {
+        use crate::ParticleInteractions3d;
+        let clocks: Vec<_> = owners
+            .iter()
+            .map(|&e| (e, world.get::<ParticleInteractions3d>(e).map(|o| o.clock)))
+            .collect();
+        Box::new(move |world| {
+            for &(e, saved) in &clocks {
+                let Ok(mut owner) = world.get_entity_mut(e) else {
+                    continue;
+                };
+                if let Some(clock) = saved {
+                    if let Some(mut options) = owner.get_mut::<ParticleInteractions3d>() {
+                        if options.clock != clock {
+                            options.clock = clock;
+                        }
+                    } else {
+                        owner.insert(ParticleInteractions3d {
+                            clock,
+                            ..Default::default()
+                        });
+                    }
+                } else {
+                    owner.remove::<ParticleInteractions3d>();
+                }
+            }
+        })
     }
     fn same_fixed_state(&self, saved: &Self) -> bool {
         self.fixed_state() == saved.fixed_state()

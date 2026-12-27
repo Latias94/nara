@@ -56,12 +56,13 @@ fn sync_effects(
 }
 
 type Sources<S, R> = CachedQuery<Entity, Or<(With<S>, With<Applied<S, R>>)>>;
+#[derive(Component, Copy, Clone, PartialEq)]
+struct AuthoredCamera(Option<Entity>);
 type BladeSockets = (Option<Entity>, Option<Entity>);
 #[derive(Default)]
 struct Scratch {
     identity_query: CachedQuery<(Entity, &'static nara_scene::EntityIdentity)>,
     families: CachedQuery<(Entity, &'static crate::effect::Family)>,
-    camera_query: CachedQuery<(Entity, &'static crate::ParticleInteractions3d)>,
     blades: Option<Sources<BladeTrail3dSource, BladeSockets>>,
     pbr: Option<Sources<Decal3dSource, bool>>,
     billboards: Option<Sources<Billboard3dSource, ()>>,
@@ -122,37 +123,46 @@ fn hydrate_inner(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>, scra
         {
             world.entity_mut(e).insert(layers);
         }
-        if !family.depth {
-            continue;
-        }
-        let camera = world
-            .get::<crate::ParticleInteractions3d>(owner)
-            .and_then(|options| options.collision_camera)
-            .and_then(|id| resolve(world, owner, id));
-        if let Some(mut gpu) = world.get_mut::<GpuParticleEmitter3d>(e)
-            && gpu.collision_camera != camera
-        {
-            gpu.collision_camera = camera;
-        }
     }
     scratch.entities.clear();
-    scratch.entities.extend(
-        scratch
-            .camera_query
-            .iter(world)
-            .filter_map(|(e, i)| i.collision_camera.map(|_| e)),
-    );
+    let authored_camera = |world: &World, e| {
+        let camera = |entity| {
+            world
+                .get::<crate::ParticleInteractions3d>(entity)
+                .and_then(|i| i.collision_camera)
+                .map(|id| (entity, id))
+        };
+        camera(e).or_else(|| {
+            world
+                .get::<crate::effect::Family>(e)
+                .filter(|family| family.depth)
+                .and_then(|family| camera(family.owner))
+        })
+    };
+    scratch
+        .entities
+        .extend(scratch.gpu.iter(world).filter_map(|(e, _)| {
+            (e.contains::<AuthoredCamera>() || authored_camera(world, e.id()).is_some())
+                .then_some(e.id())
+        }));
     for &e in &scratch.entities {
-        let id = world
-            .get::<crate::ParticleInteractions3d>(e)
-            .unwrap()
-            .collision_camera
-            .unwrap();
-        let camera = resolve(world, e, id);
-        if let Some(mut gpu) = world.get_mut::<GpuParticleEmitter3d>(e)
-            && gpu.collision_camera != camera
-        {
-            gpu.collision_camera = camera;
+        let previous = world.get::<AuthoredCamera>(e).copied();
+        if let Some((owner, id)) = authored_camera(world, e) {
+            let camera = resolve(world, owner, id);
+            let mut gpu = world.get_mut::<GpuParticleEmitter3d>(e).unwrap();
+            if gpu.collision_camera != camera {
+                gpu.collision_camera = camera;
+            }
+            if previous != Some(AuthoredCamera(camera)) {
+                world.entity_mut(e).insert(AuthoredCamera(camera));
+            }
+        } else if let Some(AuthoredCamera(bound)) = previous {
+            if let Some(mut gpu) = world.get_mut::<GpuParticleEmitter3d>(e)
+                && gpu.collision_camera == bound
+            {
+                gpu.collision_camera = None;
+            }
+            world.entity_mut(e).remove::<AuthoredCamera>();
         }
     }
     sync_effect(

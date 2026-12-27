@@ -495,6 +495,14 @@ fn rectangle(min: Vec2, max: Vec2, z: f32) -> Arc<MeshAsset> {
 #[test]
 fn image_cache_protects_active_views_and_reclaims_idle_overflow() {
     use super::{ImageGroups, MAX_IMAGES, RETAIN_IMAGES};
+    let mut lit = super::lit_cache();
+    for i in 0..128 {
+        lit.get(i, &[], || i);
+    }
+    lit.begin_frame();
+    for i in 0..128 {
+        assert_eq!(lit.get(i, &[], || panic!("rebuilt active lit group")), i);
+    }
     let mut cache = ImageGroups::new();
     for i in 0..MAX_IMAGES {
         cache.get(&i, 1, || i);
@@ -512,4 +520,70 @@ fn image_cache_protects_active_views_and_reclaims_idle_overflow() {
     cache.get(&0, 4, || unreachable!());
     cache.begin_frame(8);
     assert!(cache.entries.is_empty());
+}
+
+#[test]
+fn cpu_lighting_is_inspected_before_capture_and_frozen_per_target_in_either_order() {
+    use nara_render_3d::{EffectPsoPassKind, EffectPsoView3d, RenderEffects3d};
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    let w = app.world_mut().unwrap();
+    let targets = [
+        RenderTarget::PrimaryWindow,
+        RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
+    ];
+    for (i, target) in targets.into_iter().enumerate() {
+        let layers = RenderLayers::layer(i as u8);
+        w.spawn(
+            Camera::pbr_3d()
+                .with_target(target)
+                .with_render_layers(layers),
+        );
+        w.spawn((
+            Billboard3d::default(),
+            Transform::from_translation(-Vec3::Z),
+            layers,
+            crate::VfxLighting3d {
+                lit: i == 1,
+                reactive: i == 1,
+            },
+        ));
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let w = app.world();
+    for order in [[0, 1], [1, 0]] {
+        let mut effects = crate::gpu::Effects::default();
+        for i in order {
+            assert_eq!(effects.inspect_lighting_demand(w, targets[i]), i == 1);
+            assert!(!effects.needs_scene_lighting_for_target(targets[i]));
+            effects.extract(
+                w,
+                targets[i],
+                RenderLayers::layer(i as u8),
+                &|_, _, _| true,
+                &mut std::iter::empty(),
+            );
+        }
+        for i in order {
+            effects.select_target(targets[i]);
+            assert_eq!(effects.needs_scene_lighting(), i == 1);
+            assert_eq!(effects.needs_scene_lighting_for_target(targets[i]), i == 1);
+        }
+        let mut recipes = vec![];
+        effects.collect_pso_recipes(
+            &EffectPsoView3d {
+                color_format: wgpu::TextureFormat::Rgba16Float,
+                depth_format: Some(wgpu::TextureFormat::Depth32Float),
+                sample_count: 4,
+            },
+            &mut recipes,
+        );
+        assert_eq!(
+            recipes
+                .iter()
+                .filter(|r| r.pass == EffectPsoPassKind::ReactiveMask)
+                .count(),
+            1
+        );
+    }
 }

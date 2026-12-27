@@ -68,6 +68,7 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
         .into_iter()
         .map(|layers| VfxStyle {
             lit: false,
+            reactive: false,
             entity: nara_ecs::Entity::PLACEHOLDER,
             mesh: None,
             image: None,

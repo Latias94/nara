@@ -15,7 +15,7 @@ use nara::{
     prelude::*,
     render_core::RenderFrameTarget,
     render_wgpu::{
-        OffscreenRunner, OffscreenRunnerConfig,
+        OffscreenRunner, OffscreenRunnerConfig, WgpuNativeWorkStats,
         desktop::{DesktopPresentation, DesktopPresentedFrame},
         wgpu,
     },
@@ -38,6 +38,29 @@ const SOFTWARE_GPU_TIMEOUT: Duration = Duration::from_secs(180);
 const MIN_WARM_FRAMES: usize = 8;
 
 mod terminal;
+
+// The cooked route uses one bind group at rest and up to three during movement.
+// Account for every category, including transient geometry after a pulse.
+fn steady_gpu_work(work: WgpuNativeWorkStats) -> bool {
+    work.created_buffer_calls == 0
+        && work.created_texture_calls == 0
+        && work.created_pipeline_calls == 0
+        && work.total_bind_group_calls() <= 3
+}
+
+#[test]
+fn steady_gpu_budget_rejects_cold_pipelines_and_combined_bind_group_churn() {
+    let mut work = WgpuNativeWorkStats {
+        created_other_bind_group_calls: 3,
+        ..Default::default()
+    };
+    assert!(steady_gpu_work(work));
+    work.created_geometry_bind_group_calls = 1;
+    assert!(!steady_gpu_work(work));
+    work.created_geometry_bind_group_calls = 0;
+    work.created_pipeline_calls = 1;
+    assert!(!steady_gpu_work(work));
+}
 
 pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
     terminal::install(app)?;
@@ -68,8 +91,7 @@ pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
                 last = Some(frame);
                 if frame.direct_surface
                     && frame.world_instances > 10
-                    && frame.work.created_buffer_calls == 0
-                    && frame.work.created_texture_calls == 0
+                    && steady_gpu_work(frame.work)
                     && surfaces.hud.is_some_and(|hud| {
                         [surfaces.terminal, hud].into_iter().all(|id| {
                             ui.presentation(id).is_some_and(|surface| {
@@ -228,7 +250,7 @@ pub(crate) fn verify_gpu(
     let mut drone_origin = None;
     let mut drone_moved = false;
     let mut pulse_particles = false;
-    let mut gpu_vfx_hydrated = false;
+    let mut gpu_sparks_fired = false;
     for frame_index in 1..=80 {
         let runtime = runner.runtime_mut();
         match frame_index {
@@ -274,10 +296,38 @@ pub(crate) fn verify_gpu(
                 .iter(world)
                 .any(|(_, emitter)| emitter.live_count() > 0);
         }
-        if let Some(mut instances) = world.try_query::<&VfxEffect3dInstance>() {
-            gpu_vfx_hydrated |= instances
-                .iter(world)
-                .any(|instance| instance.emitters.len() == 2);
+        // Only a pulse can request 20 direct births. The initial NVFX burst is 16,
+        // and impact births must come from the GPU collision event queue.
+        if frame_index >= 42
+            && let Some(mut instances) = world.try_query::<&VfxEffect3dInstance>()
+        {
+            use nara::render_data_3d::gpu_particles3d::GpuParticleSpawnClock;
+            gpu_sparks_fired |= instances.iter(world).any(|instance| {
+                let Some(sparks) = instance.emitter_by_name("sparks") else {
+                    return false;
+                };
+                let Some(impact) = instance.emitter_by_name("impact") else {
+                    return false;
+                };
+                sparks != impact
+                    && world.get::<GpuParticleEmitter3d>(sparks).is_some()
+                    && world.get::<GpuParticleEmitter3d>(impact).is_some()
+                    && world.get::<GpuParticleTrail3d>(sparks).is_some()
+                    && world
+                        .get::<GpuParticleSpawnClock>(sparks)
+                        .is_some_and(|clock| clock.current == 20)
+                    && world
+                        .get::<GpuParticleSpawnClock>(impact)
+                        .is_some_and(|clock| clock.current == 0)
+                    && world
+                        .get::<ParticleInteractions3d>(sparks)
+                        .is_some_and(|settings| {
+                            settings.sub_emitters.iter().any(|rule| {
+                                rule.trigger == nara::vfx3d::SubEmitterTrigger3d::OnCollision
+                                    && instance.emitters.get(rule.emitter as usize) == Some(&impact)
+                            })
+                        })
+            });
         }
         if let Some(error) = player.error() {
             return Err(format!("pilot animation graph failed: {error}").into());
@@ -308,10 +358,10 @@ pub(crate) fn verify_gpu(
         // Two-hop async cooked assets (NMAT -> NM3S and NVFX -> child GPU emitters) finish
         // hydrating by frame 5; every steady frame thereafter must allocate zero buffers/textures.
         if frame_index >= 6 {
-            if work.created_buffer_calls != 0 || work.created_texture_calls != 0 {
+            if !steady_gpu_work(work) {
                 if !(42..=43).contains(&frame_index) {
                     return Err(format!(
-                        "Relay Vault allocated GPU resources on steady frame {frame_index}: {work:?}"
+                        "Relay Vault exceeded the GPU work budget on steady frame {frame_index}: {work:?}"
                     )
                     .into());
                 }
@@ -409,7 +459,7 @@ pub(crate) fn verify_gpu(
             && motion_states.len() == 3
             && airborne
             && pulse_particles
-            && gpu_vfx_hydrated
+            && gpu_sparks_fired
             && drone_moved
         {
             break;
@@ -423,14 +473,14 @@ pub(crate) fn verify_gpu(
         || blink_peak < 0.90
         || footsteps == 0
         || !pulse_particles
-        || !gpu_vfx_hydrated
+        || !gpu_sparks_fired
         || !drone_moved
     {
-        return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, states {motion_states:?}, airborne {airborne}, {pose_changes} changed joint poses, visor peak {blink_peak}, {footsteps} footsteps, particles {pulse_particles}, gpu_vfx_hydrated {gpu_vfx_hydrated}, drone moving {drone_moved}").into());
+        return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, states {motion_states:?}, airborne {airborne}, {pose_changes} changed joint poses, visor peak {blink_peak}, {footsteps} footsteps, particles {pulse_particles}, gpu_sparks_fired {gpu_sparks_fired}, drone moving {drone_moved}").into());
     }
     runner.finish()?;
     println!(
-        "{backend:?}: Relay Vault verified Idle, Run and Jump, {pose_changes} changed joint poses, {changed_pixels} changed pixels, visor peak {blink_peak}, {footsteps} footsteps, {objective_pixels} mask pixels, pulse sparks, drone patrol and {consecutive_warm} allocation-free GPU frames",
+        "{backend:?}: Relay Vault verified Idle, Run and Jump, {pose_changes} changed joint poses, {changed_pixels} changed pixels, visor peak {blink_peak}, {footsteps} footsteps, {objective_pixels} mask pixels, pulse sparks, drone patrol and {consecutive_warm} steady GPU frames",
     );
     Ok(())
 }

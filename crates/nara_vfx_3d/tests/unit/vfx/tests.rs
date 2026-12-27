@@ -1199,4 +1199,413 @@ fn blade_uuid_rebinding_cuts_but_world_rebasing_preserves_the_strip() {
             .unwrap()
             .cut
     );
+    let source = app
+        .world_mut()
+        .unwrap()
+        .entity_mut(id)
+        .take::<BladeTrail3dSource>()
+        .unwrap();
+    tick(&mut app);
+    app.world_mut().unwrap().entity_mut(id).insert(source);
+    tick(&mut app);
+    assert_eq!(
+        app.world()
+            .get::<blade::BladeHistory>(id)
+            .unwrap()
+            .points
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn fixed_checkpoint_restores_effective_clock_and_component_presence() {
+    use crate::{
+        ParticleClockPolicy3d::{FixedDeterministic, Presentation},
+        ParticleInteractions3d,
+    };
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    install(&mut app).unwrap();
+    let mut p = emitter();
+    p.clock = FixedDeterministic;
+    let id = app.world_mut().unwrap().spawn(p).id();
+    let encode = |app: &App| {
+        let mut out = nara_app::FixedBytes::new(&|_| Some(0));
+        app.encode_fixed_checkpoints(&[id], &mut out);
+        out.finish()
+    };
+    let bare = app.capture_fixed_timeline().unwrap();
+    let bytes = encode(&app);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(id)
+        .insert(ParticleInteractions3d {
+            clock: FixedDeterministic,
+            ..Default::default()
+        });
+    assert_ne!(bytes, encode(&app));
+    app.restore_fixed_timeline(&bare).unwrap();
+    assert!(app.world().get::<ParticleInteractions3d>(id).is_none());
+    assert_eq!(bytes, encode(&app));
+    let w = app.world_mut().unwrap();
+    w.get_mut::<ParticleEmitter3d>(id).unwrap().clock = Presentation;
+    w.entity_mut(id).insert(ParticleInteractions3d {
+        clock: FixedDeterministic,
+        ..Default::default()
+    });
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    let bytes = encode(&app);
+    for remove in [false, true] {
+        let w = app.world_mut().unwrap();
+        if remove {
+            w.entity_mut(id).remove::<ParticleInteractions3d>();
+        } else {
+            w.get_mut::<ParticleInteractions3d>(id).unwrap().clock = Presentation;
+        }
+        app.restore_fixed_timeline(&snapshot).unwrap();
+        assert_eq!(encode(&app), bytes);
+        assert_eq!(
+            app.world().get::<ParticleInteractions3d>(id).unwrap().clock,
+            FixedDeterministic
+        );
+    }
+}
+
+#[test]
+fn blade_pause_cuts_without_aging_and_removal_clears_samples() {
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    install(&mut app).unwrap();
+    let w = app.world_mut().unwrap();
+    let root = w.spawn(Transform::default()).id();
+    let tip = w.spawn(Transform::from_translation(Vec3::X)).id();
+    let blade = BladeTrail3d {
+        root_socket: Some(root),
+        tip_socket: Some(tip),
+        ..Default::default()
+    };
+    let id = w.spawn(blade.clone()).id();
+    app.update_with_delta(Duration::from_millis(5)).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform>(tip)
+        .unwrap()
+        .translation = Vec3::Y;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let points = &app.world().get::<blade::BladeHistory>(id).unwrap().points;
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0].age, 0.);
+    app.update_with_delta(Duration::from_millis(5)).unwrap();
+    let w = app.world_mut().unwrap();
+    let points = &w.get::<blade::BladeHistory>(id).unwrap().points;
+    assert_eq!(points.len(), 2);
+    assert!(points[1].cut);
+    w.entity_mut(id).remove::<BladeTrail3d>().insert(blade);
+    assert!(w.get::<blade::BladeHistory>(id).unwrap().points.is_empty());
+}
+
+#[test]
+fn camera_hydration_releases_only_its_own_binding() {
+    use crate::ParticleInteractions3d;
+    let mut world = World::new();
+    let uuid = nara_core::EntityUuid::try_from_bytes([9; 16]).unwrap();
+    let camera = world.spawn(nara_scene::EntityIdentity(uuid)).id();
+    let manual = world.spawn_empty().id();
+    let e = world.spawn(GpuParticleEmitter3d::default()).id();
+    for (remove, override_camera) in [(false, false), (true, false), (true, true)] {
+        world.entity_mut(e).insert(ParticleInteractions3d {
+            collision_camera: Some(uuid),
+            ..Default::default()
+        });
+        crate::authored::hydrate(&mut world, &mut Default::default());
+        assert_eq!(
+            world
+                .get::<GpuParticleEmitter3d>(e)
+                .unwrap()
+                .collision_camera,
+            Some(camera)
+        );
+        if override_camera {
+            world
+                .get_mut::<GpuParticleEmitter3d>(e)
+                .unwrap()
+                .collision_camera = Some(manual);
+        }
+        if remove {
+            world.entity_mut(e).remove::<ParticleInteractions3d>();
+        } else {
+            world
+                .get_mut::<ParticleInteractions3d>(e)
+                .unwrap()
+                .collision_camera = None;
+        }
+        crate::authored::hydrate(&mut world, &mut Default::default());
+        assert_eq!(
+            world
+                .get::<GpuParticleEmitter3d>(e)
+                .unwrap()
+                .collision_camera,
+            override_camera.then_some(manual)
+        );
+    }
+}
+
+#[test]
+fn nvfx_switch_restarts_and_removed_instance_reaps_the_entire_old_family() {
+    use nara_asset::{AssetPlugin, AssetProductRef, AssetServer, Assets, vfx::*};
+    use nara_render_data_3d::gpu_particles3d::GpuParticleSpawnClock;
+    use nara_scene::components::VfxEffect3dSource;
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, crate::Vfx3dSimulationPlugin))
+        .unwrap();
+    let products = [1, 2, 3].map(|n| {
+        AssetProductRef::primary(format!("0193f601-2100-7000-8000-{n:012}").parse().unwrap())
+    });
+    let w = app.world_mut().unwrap();
+    for (i, effect) in products.into_iter().enumerate() {
+        let h = w
+            .resource_mut::<AssetServer>()
+            .reserve_product::<VfxEffect3dAsset>(effect)
+            .unwrap();
+        let mut emitters = vec![VfxEmitterDef3d {
+            name: "sparks".into(),
+            spawn_rate: 0.,
+            bursts: vec![
+                VfxBurst3d {
+                    time: 0.,
+                    count: i as u32 + 1,
+                },
+                VfxBurst3d {
+                    time: 0.03,
+                    count: 5,
+                },
+            ],
+            ..Default::default()
+        }];
+        if i < 2 {
+            emitters.insert(
+                0,
+                VfxEmitterDef3d {
+                    name: "impact".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        w.resource_mut::<Assets<VfxEffect3dAsset>>().insert(
+            h,
+            VfxEffect3dAsset::new(VfxEffect3dDescriptor {
+                emitters,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+    }
+    let id = w
+        .spawn(VfxEffect3dSource {
+            effect: products[0],
+            playing: true,
+            seed_override: None,
+            parameter_overrides: Default::default(),
+        })
+        .id();
+    let mut previous = vec![];
+    for (i, product) in products.into_iter().enumerate() {
+        let w = app.world_mut().unwrap();
+        if i == 2 {
+            w.entity_mut(id).remove::<crate::VfxEffect3dInstance>();
+        }
+        w.get_mut::<VfxEffect3dSource>(id).unwrap().effect = product;
+        app.update_with_delta(Duration::from_millis(20)).unwrap();
+        let w = app.world();
+        for child in previous {
+            assert!(w.get_entity(child).is_err());
+        }
+        let live = w.get::<crate::VfxEffect3dInstance>(id).unwrap();
+        let sparks = live.emitter_by_name("sparks").unwrap();
+        assert_eq!(live.emitter_by_name("impact").is_some(), i < 2);
+        assert_eq!(
+            w.get::<GpuParticleSpawnClock>(sparks).unwrap().current,
+            i as u32 + 1
+        );
+        previous = live.emitters.clone();
+    }
+    // Exercise the scheduling guard independently of the normal hydration sweep.
+    use nara_ecs::bevy_ecs::system::RunSystemOnce;
+    let w = app.world_mut().unwrap();
+    let live = previous[0];
+    let family = *w.get::<crate::effect::Family>(live).unwrap();
+    let stale = [0, u32::MAX].map(|index| {
+        let e = w
+            .spawn((
+                GpuParticleEmitter3d::default(),
+                crate::effect::Family { index, ..family },
+            ))
+            .id();
+        let mut clock = w.get_mut::<GpuParticleSpawnClock>(e).unwrap();
+        clock.delta_seconds = 0.02;
+        clock.elapsed_seconds = 0.04;
+        e
+    });
+    w.run_system_once(crate::effect::gpu_bursts).unwrap();
+    for e in stale {
+        assert_eq!(w.get::<GpuParticleSpawnClock>(e).unwrap().current, 0);
+    }
+    crate::effect::sync(w, &mut vec![], &mut None, &mut Default::default());
+    assert!(stale.iter().all(|&e| w.get_entity(e).is_err()));
+    assert!(w.get_entity(live).is_ok());
+}
+
+#[test]
+fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
+    use nara_asset::{
+        AssetPlugin, AssetProductRef, AssetServer, Assets,
+        image::{ImageColorSpace, ImageExtent, ImageFormat},
+        vfx::*,
+    };
+    use nara_scene::components::VfxEffect3dSource;
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, crate::Vfx3dSimulationPlugin))
+        .unwrap();
+    let [effect, mesh, atlas] = [1, 2, 3].map(|n| {
+        AssetProductRef::primary(format!("0193f601-2100-7000-8000-{n:012}").parse().unwrap())
+    });
+    let w = app.world_mut().unwrap();
+    let h = w
+        .resource_mut::<AssetServer>()
+        .reserve_product::<VfxEffect3dAsset>(effect)
+        .unwrap();
+    let mh = w
+        .resource_mut::<AssetServer>()
+        .reserve_product::<MeshAsset>(mesh)
+        .unwrap();
+    w.init_resource::<Assets<ImageAsset>>();
+    let ah = w
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(atlas)
+        .unwrap();
+    let mut d = VfxEffect3dDescriptor {
+        emitters: vec![VfxEmitterDef3d::default()],
+        parameters: ["intensity", "Emitter.spawn_rate"]
+            .map(|name| VfxParameterDecl3d {
+                name: name.into(),
+                default: VfxParameterValue3d::Float { value: 11. },
+            })
+            .into(),
+        ..Default::default()
+    };
+    w.resource_mut::<Assets<VfxEffect3dAsset>>()
+        .insert(h, VfxEffect3dAsset::new(d.clone()).unwrap());
+    let id = w
+        .spawn(VfxEffect3dSource {
+            effect,
+            playing: true,
+            seed_override: None,
+            parameter_overrides: Default::default(),
+        })
+        .id();
+    let sync =
+        |w: &mut World| crate::effect::sync(w, &mut vec![], &mut None, &mut Default::default());
+    sync(w);
+    let old = w.get::<crate::VfxEffect3dInstance>(id).unwrap();
+    let digest = old.digest;
+    let child = old.emitters[0];
+    d.emitters[0].renderer = VfxRendererKind3d::Mesh;
+    d.emitters[0].mesh = Some(mesh);
+    d.emitters.push(VfxEmitterDef3d {
+        name: "atlas".into(),
+        renderer: VfxRendererKind3d::Atlas,
+        texture: Some(atlas),
+        ..Default::default()
+    });
+    w.resource_mut::<Assets<VfxEffect3dAsset>>()
+        .insert(h, VfxEffect3dAsset::new(d).unwrap());
+    for step in 0..3 {
+        sync(w);
+        let live = w.get::<crate::VfxEffect3dInstance>(id).unwrap();
+        assert_eq!(live.digest, digest);
+        assert_eq!(live.emitters, [child]);
+        assert_eq!(
+            w.get::<GpuParticleEmitter3d>(child).unwrap().spawn_rate,
+            11.
+        );
+        if step == 0 {
+            w.resource_mut::<Assets<MeshAsset>>().insert(
+                mh,
+                MeshAsset::new(
+                    vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+                    vec![0, 1, 2],
+                    MeshAttributes::default(),
+                )
+                .unwrap(),
+            );
+        }
+        if step == 1 {
+            w.resource_mut::<Assets<ImageAsset>>().insert(
+                ah,
+                ImageAsset::new(
+                    ImageExtent::new(1, 1),
+                    ImageFormat::Rgba8,
+                    ImageColorSpace::Linear,
+                    vec![255; 4],
+                )
+                .unwrap(),
+            );
+            let saved = w.resource_mut::<Assets<MeshAsset>>().remove(mh).unwrap();
+            sync(w);
+            let live = w.get::<crate::VfxEffect3dInstance>(id).unwrap();
+            assert_eq!(
+                (live.digest, live.emitters.as_slice()),
+                (digest, [child].as_slice())
+            );
+            w.resource_mut::<Assets<MeshAsset>>().insert(mh, saved);
+            w.get_mut::<VfxEffect3dSource>(id)
+                .unwrap()
+                .parameter_overrides
+                .insert(
+                    "intensity".into(),
+                    VfxParameterValue3d::Float { value: 42. },
+                );
+        }
+    }
+    w.get_mut::<VfxEffect3dSource>(id)
+        .unwrap()
+        .parameter_overrides
+        .clear();
+    // A failed refresh still exposes its previous value. It must not publish a new family.
+    let mut states = nara_asset::AssetStates::new();
+    let mut events = nara_asset::AssetEvents::new();
+    let mut images = w.resource_mut::<Assets<ImageAsset>>();
+    let image = images.remove(ah).unwrap();
+    images
+        .commit_loaded(ah, image.clone(), &mut states, &mut events)
+        .unwrap();
+    images
+        .record_reload_failure(ah, &mut states, &mut events, "atlas failed")
+        .unwrap();
+    w.insert_resource(states);
+    sync(w);
+    assert_eq!(
+        w.get::<crate::VfxEffect3dInstance>(id).unwrap().digest,
+        digest
+    );
+    let mut states = w.remove_resource::<nara_asset::AssetStates>().unwrap();
+    w.resource_mut::<Assets<ImageAsset>>()
+        .commit_loaded(ah, image, &mut states, &mut events)
+        .unwrap();
+    w.insert_resource(states);
+    let mut source = w.get_mut::<VfxEffect3dSource>(id).unwrap();
+    source.parameter_overrides.insert(
+        "Emitter.spawn_rate".into(),
+        VfxParameterValue3d::Float { value: 42. },
+    );
+    sync(w);
+    let live = w.get::<crate::VfxEffect3dInstance>(id).unwrap();
+    assert_eq!(live.emitters.len(), 2);
+    assert_eq!(
+        w.get::<GpuParticleEmitter3d>(live.emitters[0])
+            .unwrap()
+            .spawn_rate,
+        42.
+    );
 }

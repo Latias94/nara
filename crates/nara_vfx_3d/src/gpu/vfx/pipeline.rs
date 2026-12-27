@@ -19,6 +19,19 @@ pub(super) struct PipelineKey {
     pub(super) samples: u32,
     pub(super) blend: VfxBlendMode,
     pub(super) lit: bool,
+    pub(super) mask: bool,
+}
+
+impl PipelineKey {
+    pub(super) fn mask(self) -> Self {
+        Self {
+            format: wgpu::TextureFormat::R8Unorm,
+            lit: false,
+            mask: true,
+            blend: VfxBlendMode::Alpha,
+            ..self
+        }
+    }
 }
 
 pub(super) struct Pipelines {
@@ -93,7 +106,20 @@ impl Pipelines {
                     (false, true) => ("vs_vfx_quad_msaa", 1),
                     (false, false) => ("vs_vfx_quad", 1),
                 };
-                let (entry, fragment) = if key.lit {
+                let (entry, fragment) = if key.mask {
+                    (
+                        if key.mesh.is_some() {
+                            "vs_vfx_mesh"
+                        } else {
+                            "vs_vfx_quad"
+                        },
+                        if msaa {
+                            "fs_vfx_mask_msaa"
+                        } else {
+                            "fs_vfx_mask"
+                        },
+                    )
+                } else if key.lit {
                     (
                         match (key.mesh.is_some(), msaa) {
                             (true, true) => "vs_lit_vfx_mesh_msaa",
@@ -101,10 +127,11 @@ impl Pipelines {
                             (false, true) => "vs_lit_vfx_quad_msaa",
                             (false, false) => "vs_lit_vfx_quad",
                         },
-                        if msaa {
-                            "fs_lit_vfx_msaa"
-                        } else {
-                            "fs_lit_vfx"
+                        match (key.blend, msaa) {
+                            (VfxBlendMode::Additive, true) => "fs_lit_additive_msaa",
+                            (VfxBlendMode::Additive, false) => "fs_lit_additive",
+                            (_, true) => "fs_lit_vfx_msaa",
+                            (_, false) => "fs_lit_vfx",
                         },
                     )
                 } else {
@@ -139,14 +166,26 @@ impl Pipelines {
                         false,
                         wgpu::CompareFunction::GreaterEqual,
                     )),
-                    samples: key.samples,
+                    samples: if key.mask { 1 } else { key.samples },
                     cache: pipeline_cache,
                     ..RasterPipeline::fullscreen(
                         "nara_3d_vfx",
                         &self.shader,
                         fragment,
                         &[Some(wgpu::ColorTargetState {
-                            blend: Some(blend_state(key.blend)),
+                            blend: Some(if key.mask {
+                                let max = wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Max,
+                                };
+                                wgpu::BlendState {
+                                    color: max,
+                                    alpha: max,
+                                }
+                            } else {
+                                blend_state(key.blend)
+                            }),
                             ..key.format.into()
                         })],
                     )

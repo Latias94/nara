@@ -664,7 +664,7 @@ fn draw_pulses(
         && let Ok((mut pose, instance)) = gpu_vfx.single_mut()
     {
         pose.translation = origin;
-        if let Some(primary) = instance.and_then(|vfx| vfx.emitters.first().copied())
+        if let Some(primary) = instance.and_then(|vfx| vfx.emitter_by_name("sparks"))
             && let Ok(mut playback) = gpu_playback.get_mut(primary)
         {
             playback.burst(20);
@@ -680,5 +680,76 @@ fn draw_pulses(
             },
             ChildOf(pulse),
         ));
+    }
+}
+
+#[test]
+fn pulse_fired_bursts_sparks_and_leaves_impact_for_collisions() {
+    use nara::asset::{
+        AssetPlugin, AssetServer, Assets,
+        vfx::{VfxEffect3dAsset, VfxEffect3dDescriptor, VfxEmitterDef3d},
+    };
+    use nara::render_data::GpuParticleDimension;
+    use nara::scene::spatial::SpatialPlugin;
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        nara::vfx3d::Vfx3dSimulationPlugin,
+    ))
+    .unwrap();
+    app.add_message::<PulseFired>().unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(Parts::new().unwrap().signals);
+    let effect = AssetProductRef::primary(PULSE_VFX_EFFECT.parse().unwrap());
+    let h = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<VfxEffect3dAsset>(effect)
+        .unwrap();
+    world.resource_mut::<Assets<VfxEffect3dAsset>>().insert(
+        h,
+        VfxEffect3dAsset::new(VfxEffect3dDescriptor {
+            emitters: ["impact", "sparks"]
+                .map(|name| VfxEmitterDef3d {
+                    name: name.into(),
+                    spawn_rate: 0.,
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let owner = world
+        .spawn((
+            PulseGpuVfx,
+            Transform::default(),
+            VfxEffect3dSource {
+                effect,
+                playing: true,
+                seed_override: None,
+                parameter_overrides: Default::default(),
+            },
+        ))
+        .id();
+    app.update_with_delta(std::time::Duration::from_millis(17))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.write_message(PulseFired(Vec3::Y)).unwrap();
+    world.run_system_once(draw_pulses).unwrap();
+    assert_eq!(world.get::<Transform>(owner).unwrap().translation, Vec3::Y);
+    for (name, expected) in [("sparks", 20), ("impact", 0)] {
+        let child = world
+            .get::<VfxEffect3dInstance>(owner)
+            .unwrap()
+            .emitter_by_name(name)
+            .unwrap();
+        assert_eq!(
+            world
+                .get_mut::<GpuParticlePlayback>(child)
+                .unwrap()
+                .take_burst(GpuParticleDimension::ThreeD),
+            expected
+        );
     }
 }

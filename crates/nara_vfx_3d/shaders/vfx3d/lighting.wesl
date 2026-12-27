@@ -19,7 +19,14 @@ fn toward_light_relative(light: Light, relative: vec3f) -> vec4f {
     let direction = unit(delta,vec3f(0.));
     let falloff = max(0.,1.-pow(length(delta)/max(1e-5,light.position_range.w),4.));
     var weight = falloff * falloff / max(dot(delta,delta),0.01);
-    if light.kind == 2u {
+    if light.kind == 3u {
+        // Stock area_light_center uses four times the packed quarter area.
+        let cosine = dot(-direction, light.direction_outer.xyz);
+        let facing = select(max(cosine, 0.), abs(cosine), light.direction_outer.w > 0.);
+        let root_area = sqrt(light.projection[1].w);
+        let solid = root_area / max(length(delta), max(0.1, root_area * 0.7978845608));
+        weight = 4. * solid * solid * facing * falloff * falloff;
+    } else if light.kind == 2u {
         let outer = light.direction_outer.w;
         let ramp = clamp((dot(-direction,light.direction_outer.xyz)-outer)/max(1e-5,light.inner-outer),0.,1.);
         weight *= ramp*ramp;
@@ -33,6 +40,14 @@ struct SurfaceView { normal: mat3x3f, fog_range: vec4f, viewport: vec4f }
 @group(0) @binding(13) var<storage,read> words: array<u32>;
 @group(0) @binding(21) var scene_froxels: texture_storage_3d<rgba16float,read>;
 @group(0) @binding(22) var<uniform> surface: SurfaceView;
+
+fn volumetric_fog_enabled() -> bool { return surface.fog_range.w > 0.; }
+
+// Match the froxel producer even when an off-axis projection skews the center ray.
+fn vfx_fog_depth(clip: mat4x4f, relative: vec3f) -> f32 {
+    let axis = normalize(vec3f(clip[0].w - clip[0].z, clip[1].w - clip[1].z, clip[2].w - clip[2].z));
+    return dot(relative,axis);
+}
 
 fn lit_vfx(pixel: vec2f, relative: vec3f, normal: vec3f, rgb: vec3f, additive: bool) -> vec3f {
     let n = normal * inverseSqrt(max(dot(normal,normal),1e-16));
@@ -52,6 +67,6 @@ fn lit_vfx(pixel: vec2f, relative: vec3f, normal: vec3f, rgb: vec3f, additive: b
         }
     }
     let uv = (pixel-surface.viewport.xy)/surface.viewport.zw;
-    let fog = nara_surface_sample_fog(scene_froxels,uv,dot(relative,scene.forward.xyz),surface.fog_range);
+    let fog = nara_surface_sample_fog(scene_froxels,uv,vfx_fog_depth(scene.transforms[0],relative),surface.fog_range);
     return rgb * irradiance * fog.a + select(fog.rgb,vec3f(0.),additive);
 }

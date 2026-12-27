@@ -1,5 +1,5 @@
-import package::vfx3d::lighting::lit_vfx;
-import package::pbr::fog_profile::{FogCamera, apply_fog_with};
+import package::vfx3d::lighting::{lit_vfx, volumetric_fog_enabled};
+import package::pbr::fog_profile::{FogCamera, apply_fog_with, fog_path};
 import package::vfx3d::vfx_depth::vfx_depth_coverage;
 
 struct VfxView {
@@ -154,21 +154,54 @@ fn shade_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
 }
 
 @fragment fn fs_lit_vfx(fragment: VfxFragment) -> @location(0) vec4f {
-    return shade_lit_vfx(fragment, textureLoad(lit_depth, vec2i(fragment.position.xy), 0));
+    return shade_lit_vfx(fragment, false, textureLoad(lit_depth, vec2i(fragment.position.xy), 0));
 }
 
 @fragment fn fs_lit_vfx_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
     let fragment = VfxFragment(v.position, v.uv, v.color, v.relative, v.softness);
-    return shade_lit_vfx(fragment, textureLoad(lit_depth_msaa, vec2i(v.position.xy), sample));
+    return shade_lit_vfx(fragment, false, textureLoad(lit_depth_msaa, vec2i(v.position.xy), sample));
 }
 
 
-fn shade_lit_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
+@fragment fn fs_lit_additive(fragment: VfxFragment) -> @location(0) vec4f {
+    return shade_lit_vfx(fragment, true, textureLoad(lit_depth, vec2i(fragment.position.xy), 0));
+}
+@fragment fn fs_lit_additive_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
+    let fragment = VfxFragment(v.position, v.uv, v.color, v.relative, v.softness);
+    return shade_lit_vfx(fragment, true, textureLoad(lit_depth_msaa, vec2i(v.position.xy), sample));
+}
+
+fn shade_lit_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec4f {
     let color = textureSample(vfx_image,vfx_sampler,fragment.uv) * fragment.color;
     let normal = cross(dpdy(fragment.relative),dpdx(fragment.relative));
     let coverage = vfx_depth_coverage(scene_depth,fragment.position.xyz,fragment.relative,fragment.softness,
         lit_view.viewport,lit_view.clip_to_relative,lit_view.depth_axis.xyz);
     let alpha = color.a * coverage;
-    let shaded = lit_vfx(fragment.position.xy,fragment.relative,normal,color.rgb,false);
-    return vec4f(shaded * (alpha * lit_view.fog_camera.settings.near_center.w),alpha);
+    let shaded = lit_vfx(fragment.position.xy,fragment.relative,normal,color.rgb,additive);
+    let camera = lit_view.fog_camera;
+    var fog = camera.settings;
+    fog.near_center = vec4f(camera.eye.xyz, fog.near_center.w);
+    var exposed = shaded * fog.near_center.w;
+    if !volumetric_fog_enabled() {
+        if additive {
+            exposed *= fog_path(fragment.relative, fog, camera.eye, camera.forward.xyz).w;
+        } else {
+            exposed = apply_fog_with(shaded, fragment.relative, fog, camera.eye, camera.forward.xyz);
+        }
+    }
+    return vec4f(exposed * alpha, alpha);
+}
+
+@fragment fn fs_vfx_mask(v: VfxFragment) -> @location(0) f32 {
+    return shade_vfx(v, textureLoad(vfx_scene_depth, vec2i(v.position.xy), 0)).a;
+}
+
+// The mask is single-sampled even when its source color pass uses MSAA.
+@fragment fn fs_vfx_mask_msaa(v: VfxFragment) -> @location(0) f32 {
+    var coverage = 0.;
+    for (var i = 0; i < 4; i++) {
+        coverage = max(coverage, vfx_depth_coverage(textureLoad(vfx_scene_depth_msaa, vec2i(v.position.xy), i),
+            v.position.xyz, v.relative, v.softness, vfx_view.viewport, vfx_view.clip_to_relative, vfx_view.depth_axis.xyz));
+    }
+    return textureSample(vfx_image, vfx_sampler, v.uv).a * v.color.a * coverage;
 }

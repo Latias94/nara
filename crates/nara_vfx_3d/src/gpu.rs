@@ -87,7 +87,11 @@ impl Plugin for Vfx3dRenderPlugin {
 
 /// Installs the 3D effects once on a custom or offscreen renderer's stock pass.
 pub fn install_vfx_3d(pass: &mut Gpu3dPass) {
-    pass.set_effects(Effects::default());
+    let effects = Effects::default();
+    pass.register_feature(effects.transparency.reactive.clone());
+    let demand = vfx::gpu_particles::LightingDemand::new(effects.inspecting.clone());
+    pass.set_effects(effects);
+    pass.register_feature(demand);
     pass.register_feature(vfx::gpu_particles::GpuParticles::default());
 }
 
@@ -100,7 +104,8 @@ struct CapturedEffects {
 #[derive(Default)]
 struct Effects {
     queries: VfxQueries,
-    active_targets: std::collections::HashSet<RenderTarget>,
+    pending_targets: std::collections::HashSet<RenderTarget>,
+    inspecting: std::sync::Arc<std::sync::atomic::AtomicBool>,
     captures: HashMap<RenderTarget, CapturedEffects>,
     active: Option<RenderTarget>,
     transparency: vfx::GpuVfx,
@@ -139,6 +144,9 @@ impl RenderEffects3d for Effects {
                 let topology = style.mesh.as_ref().map_or(0, |m| {
                     1 + nara_render_core::gpu::mesh_asset::primitive_topology(m.topology()) as u64
                 });
+                if style.reactive {
+                    add(Pass::ReactiveMask, topology);
+                }
                 add(
                     Pass::SortedTransparency,
                     topology
@@ -159,14 +167,16 @@ impl RenderEffects3d for Effects {
         }
         match recipe.pass {
             Pass::ProjectedDecal => self.decals.prewarm(ctx, recipe.view),
-            Pass::SortedTransparency => self.transparency.prewarm(ctx, recipe),
+            Pass::SortedTransparency | Pass::ReactiveMask => self.transparency.prewarm(ctx, recipe),
             _ => Result::Unsupported,
         }
     }
 
     fn begin_frame(&mut self, frame: u64, targets: &[&RenderFramePacket]) {
         self.active = None;
-        let active = &mut self.active_targets;
+        self.inspecting
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let active = &mut self.pending_targets;
         active.clear();
         active.extend(
             targets
@@ -207,6 +217,7 @@ impl RenderEffects3d for Effects {
         ) -> bool,
         receivers: &mut dyn Iterator<Item = (RenderLayers, Frustum)>,
     ) {
+        self.pending_targets.remove(&target);
         let capture = self.captures.entry(target).or_default();
         capture.transparency.capture_eligible(
             world,
@@ -243,9 +254,57 @@ impl RenderEffects3d for Effects {
             .map_or(&[], |c| c.decals.lit.items.as_slice())
     }
     fn needs_scene_lighting(&self) -> bool {
-        self.captures
-            .values()
-            .any(|c| c.transparency.styles.iter().any(|s| s.lit))
+        // The unscoped hook also runs before the renderer selects a target. During
+        // planning only the view feature may declare demand, never a prior selection.
+        !self.inspecting.load(std::sync::atomic::Ordering::Relaxed)
+            && self.pending_targets.is_empty()
+            && self
+                .active
+                .is_some_and(|target| self.needs_scene_lighting_for_target(target))
+    }
+    fn needs_scene_lighting_for_target(&self, target: RenderTarget) -> bool {
+        !self.pending_targets.contains(&target)
+            && self
+                .captures
+                .get(&target)
+                .is_some_and(|c| c.transparency.styles.iter().any(|s| s.lit))
+    }
+    fn inspect_lighting_demand(&self, world: &World, target: RenderTarget) -> bool {
+        if !has_lit_cpu_sources(world) {
+            return false;
+        }
+        let mut scene = VfxScene::default();
+        let mut queries = VfxQueries::default();
+        if let Some(views) = world.get_resource::<nara_render_core::ExtractedViews>()
+            && !views.as_slice().is_empty()
+        {
+            return views.as_slice().iter().any(|view| {
+                nara_render_core::frame::targets_match(view.target, target, None)
+                    && inspect_cpu_view(world, view, &mut scene, &mut queries)
+            });
+        }
+        // Headless callers can inspect before a render host publishes its views.
+        let Some(mut cameras) = world.try_query::<(nara_ecs::Entity, &nara_render_data::Camera)>()
+        else {
+            return false;
+        };
+        cameras.iter(world).any(|(e, c)| {
+            if !c.enabled
+                || !nara_render_core::frame::targets_match(c.target, target, None)
+                || c.pbr().is_none()
+            {
+                return false;
+            }
+            let visibility = nara_render_3d::ViewVisibility::with_layers(world, e, c.render_layers);
+            scene.capture_eligible(
+                world,
+                c.render_layers,
+                &mut queries,
+                crate::MAX_VFX_INSTANCES_PER_FRAME,
+                &|e, layers, _| visibility.sees(e, layers),
+            );
+            scene.styles.iter().any(|s| s.lit)
+        })
     }
     fn has_decals(&self, visibility: &nara_render_3d::ViewVisibility, frustum: &Frustum) -> bool {
         self.active
@@ -295,4 +354,45 @@ impl RenderEffects3d for Effects {
             depth_residency,
         )
     }
+}
+
+fn cpu_source(e: nara_ecs::EntityRef<'_>) -> bool {
+    e.contains::<crate::Billboard3d>()
+        || e.contains::<crate::ParticleEmitter3d>()
+        || e.contains::<crate::Trail3d>()
+        || e.contains::<crate::BladeTrail3d>()
+}
+
+// Skip per-view geometry capture for unlit scenes and GPU-only particle families.
+fn has_lit_cpu_sources(world: &World) -> bool {
+    world
+        .try_query::<(nara_ecs::EntityRef, &crate::VfxLighting3d)>()
+        .is_some_and(|mut q| {
+            q.iter(world)
+                .any(|(e, lighting)| lighting.lit && cpu_source(e))
+        })
+        || world
+            .try_query::<&crate::BladeTrail3d>()
+            .is_some_and(|mut q| q.iter(world).any(|blade| blade.lit))
+}
+
+fn inspect_cpu_view(
+    world: &World,
+    view: &nara_render_core::ExtractedView,
+    scene: &mut VfxScene,
+    queries: &mut VfxQueries,
+) -> bool {
+    let Some(mapping) = view.mapping_3d() else {
+        return false;
+    };
+    let visibility = nara_render_3d::ViewVisibility::capture(world, view);
+    let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix());
+    scene.capture_eligible(
+        world,
+        visibility.layers(),
+        queries,
+        crate::MAX_VFX_INSTANCES_PER_FRAME,
+        &|e, layers, bounds| visibility.sees_sphere(e, layers, frustum.as_ref().zip(bounds)),
+    );
+    scene.styles.iter().any(|style| style.lit)
 }

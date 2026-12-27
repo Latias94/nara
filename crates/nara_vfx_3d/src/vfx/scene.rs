@@ -43,6 +43,7 @@ pub(crate) struct VfxStyle {
     pub(crate) layers: RenderLayers,
     pub(crate) blend: VfxBlendMode,
     pub(crate) lit: bool,
+    pub(crate) reactive: bool,
 }
 
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
@@ -230,7 +231,7 @@ impl VfxScene {
             if self.items.len() != first {
                 let mut style = style(world, blade.texture.as_ref(), None, entity, mask);
                 style.blend = blade.blend;
-                style.lit = blade.lit;
+                style.lit |= blade.lit;
                 self.styles.push(style);
             }
         }
@@ -582,6 +583,9 @@ fn style(
         image: AssetResolver::resolve(world, texture).value.cloned(),
         mesh,
         layers,
+        reactive: entity
+            .get::<super::VfxLighting3d>()
+            .is_some_and(|v| v.reactive),
         lit: entity.get::<super::VfxLighting3d>().is_some_and(|v| v.lit),
         blend: entity.get::<VfxBlend3d>().copied().unwrap_or_default().0,
     }

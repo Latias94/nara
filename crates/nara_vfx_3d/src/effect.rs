@@ -2,8 +2,8 @@
 use crate::*;
 use nara_app::{App, PluginError};
 use nara_asset::{
-    AssetAppExt, AssetLoadContext, AssetLoader, AssetResolver, AssetServer, AssetSlot,
-    NpakEntryKind, RuntimeAssetMode, vfx::*,
+    AssetAppExt, AssetLoadContext, AssetLoader, AssetResolutionState, AssetResolver, AssetServer,
+    AssetSlot, NpakEntryKind, RuntimeAssetMode, vfx::*,
 };
 use nara_core::{Vec2, Vec3};
 use nara_ecs::{
@@ -57,6 +57,9 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     }
     Ok(())
 }
+/// Published NVFX v1 instance. Source overrides must name a declared Float
+/// parameter bound to `spawn_rate` or `<emitter>.spawn_rate`. Local declarations
+/// take precedence. An unbound override rejects the whole candidate.
 #[derive(Component, Debug)]
 pub struct VfxEffect3dInstance {
     pub emitters: Vec<Entity>,
@@ -64,6 +67,17 @@ pub struct VfxEffect3dInstance {
     pub digest: [u8; 32],
     source: VfxEffect3dSource,
     definition: VfxEffect3dDescriptor,
+}
+impl VfxEffect3dInstance {
+    /// Looks up a live child by cooked name, independent of declaration order.
+    pub fn emitter_by_name(&self, name: &str) -> Option<Entity> {
+        let index = self
+            .definition
+            .emitters
+            .iter()
+            .position(|def| def.name == name)?;
+        self.emitters.get(index).copied()
+    }
 }
 #[derive(Component, Clone, Copy)]
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
@@ -89,6 +103,16 @@ fn parameters(
         .map(|p| (p.name.clone(), p.default))
         .collect();
     for (k, v) in &s.parameter_overrides {
+        // NVFX v1 expressions are baked. Only declared Float rates have a live
+        // binding, with per-emitter declarations taking precedence over the global one.
+        if !matches!(v, VfxParameterValue3d::Float { .. })
+            || !d.emitters.iter().any(|def| {
+                let local = format!("{}.spawn_rate", def.name);
+                k == &local || (k == "spawn_rate" && !values.contains_key(&local))
+            })
+        {
+            return None;
+        }
         let dst = values.get_mut(k)?;
         if !v.is_finite() || std::mem::discriminant(dst) != std::mem::discriminant(v) {
             return None;
@@ -118,19 +142,27 @@ pub(crate) fn gpu_bursts(
     time: nara_ecs::Res<nara_app::VirtualTime>,
     instances: nara_ecs::Query<&VfxEffect3dInstance>,
     mut emitters: nara_ecs::Query<(
+        Entity,
         &Family,
         &GpuParticleEmitter3d,
         &mut nara_render_data_3d::gpu_particles3d::GpuParticleSpawnClock,
     )>,
 ) {
-    for (family, emitter, mut clock) in &mut emitters {
+    for (entity, family, emitter, mut clock) in &mut emitters {
         if clock.delta_seconds <= 0. {
             continue;
         }
         let Ok(instance) = instances.get(family.owner) else {
             continue;
         };
-        let bursts = &instance.definition.emitters[family.index as usize].bursts;
+        let index = family.index as usize;
+        let Some(def) = instance.definition.emitters.get(index) else {
+            continue;
+        };
+        if instance.emitters.get(index) != Some(&entity) {
+            continue;
+        }
+        let bursts = &def.bursts;
         let end = clock.elapsed_seconds;
         let count = due(bursts, (end - time.delta.as_secs_f64()).max(0.), end, false)
             .min(emitter.capacity().saturating_sub(clock.current));
@@ -139,8 +171,14 @@ pub(crate) fn gpu_bursts(
     }
 }
 
-pub(crate) type EffectQuery =
-    nara_ecs::CachedQuery<Entity, Or<(With<VfxEffect3dSource>, With<VfxEffect3dInstance>)>>;
+pub(crate) type EffectQuery = nara_ecs::CachedQuery<
+    Entity,
+    Or<(
+        With<VfxEffect3dSource>,
+        With<VfxEffect3dInstance>,
+        With<Family>,
+    )>,
+>;
 pub(crate) fn sync(
     world: &mut World,
     owners: &mut Vec<Entity>,
@@ -153,6 +191,20 @@ pub(crate) fn sync(
             .get_or_insert_with(|| EffectQuery::new_in(world))
             .iter(world),
     );
+    // The public instance can be removed independently of its source and children.
+    owners.retain(|&e| {
+        if let Some(family) = world.get::<Family>(e) {
+            if world
+                .get::<VfxEffect3dInstance>(family.owner)
+                .and_then(|i| i.emitters.get(family.index as usize))
+                != Some(&e)
+            {
+                world.despawn(e);
+            }
+            return false;
+        }
+        true
+    });
     'owner: for &owner in owners.iter() {
         let Some(source) = world.get::<VfxEffect3dSource>(owner) else {
             if let Some(old) = world.entity_mut(owner).take::<VfxEffect3dInstance>() {
@@ -218,7 +270,8 @@ pub(crate) fn sync(
         };
         let reuse = intact
             && old.is_some_and(|i| {
-                i.definition.policy == d.policy
+                i.source.effect == source.effect
+                    && i.definition.policy == d.policy
                     && i.definition.emitters.len() == d.emitters.len()
                     && i.definition.emitters.iter().zip(&d.emitters).all(|(a, b)| {
                         a.name == b.name && a.capacity == b.capacity && a.renderer == b.renderer
@@ -226,9 +279,10 @@ pub(crate) fn sync(
             });
         let source = source.clone();
         let mut definition = d.clone();
-        // Resolve every CPU mesh before modifying the live hierarchy. A pending
+        // Resolve all renderer dependencies before modifying the live hierarchy. A pending
         // dependency keeps the complete previous effect in place.
         let mut shapes = Vec::new();
+        let mut ready = true;
         for def in &mut definition.emitters {
             if match def.renderer {
                 VfxRendererKind3d::Mesh => def.mesh.is_none(),
@@ -241,13 +295,42 @@ pub(crate) fn sync(
                 continue 'owner;
             }
             def.bursts.sort_by(|a, b| a.time.total_cmp(&b.time));
-            if definition.policy == VfxSimulationPolicy3d::CpuFixedDeterministic {
+            if let Some(product) = def.texture {
+                let slot = AssetSlot::<nara_asset::image::ImageAsset>::product(product);
+                if AssetResolver::resolve(world, Some(&slot)).state != AssetResolutionState::Ready {
+                    let _ = AssetResolver::request(world, &slot);
+                    ready = false;
+                }
+            }
+            if definition.policy == VfxSimulationPolicy3d::GpuVisual {
+                if let Some(product) = def.mesh {
+                    let slot = AssetSlot::<nara_asset::model::MeshAsset>::product(product);
+                    let resolved = AssetResolver::resolve(world, Some(&slot));
+                    match resolved
+                        .value
+                        .filter(|_| resolved.state == AssetResolutionState::Ready)
+                    {
+                        None => {
+                            let _ = AssetResolver::request(world, &slot);
+                            ready = false;
+                        }
+                        Some(mesh) => {
+                            ready &= mesh.topology()
+                                == nara_asset::model::MeshTopology::TriangleList
+                                && !mesh.indices().is_empty()
+                        }
+                    }
+                }
+            } else {
                 let shape = if def.renderer == VfxRendererKind3d::Mesh {
                     let Some(product) = def.mesh else {
                         continue 'owner;
                     };
                     let slot = AssetSlot::product(product);
-                    let Some(mesh) = meshes.resolve(world, &slot) else {
+                    let Some(mesh) = meshes.resolve(world, &slot).filter(|_| {
+                        AssetResolver::resolve(world, Some(&slot)).state
+                            == AssetResolutionState::Ready
+                    }) else {
                         let _ = AssetResolver::request(world, &slot);
                         continue 'owner;
                     };
@@ -257,6 +340,9 @@ pub(crate) fn sync(
                 };
                 shapes.push(shape);
             }
+        }
+        if !ready {
+            continue;
         }
         let seed = source.seed_override.unwrap_or(0);
         let mut emitters = world
