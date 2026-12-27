@@ -409,6 +409,9 @@ impl Pipelines {
                         if let Some(animated) = material.apply_parameters(&selected.material) {
                             selected.material = animated;
                         }
+                        selected
+                            .resources
+                            .keep_alive(context, images, &selected.material, frame);
                         self.material_selection.insert(entity, selected);
                     }
                     Poll::Ready(Err(error)) => {
@@ -418,6 +421,11 @@ impl Pipelines {
                 }
             }
             if !self.material_selection.contains_key(&entity) {
+                if let Some(active) = &state.promotion.active {
+                    active
+                        .resources
+                        .keep_alive(context, images, &active.material, frame);
+                }
                 // Resource uploads and live parameter validation can still reject an otherwise
                 // resident group. Only prepare the recorded route when no last-good covers it.
                 let stock = MaterialPipelineKey::stock(

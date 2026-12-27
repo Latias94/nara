@@ -136,6 +136,45 @@ impl PreparedResources {
         self.sampled_images.iter().all(|(id, _)| id.is_live())
     }
 
+    pub(super) fn keep_alive(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        images: &mut ImageBindings,
+        material: &ShaderMaterial3d,
+        frame: u64,
+    ) {
+        if !self.is_live() {
+            return;
+        }
+        for entry in material.resource_layout().bindings() {
+            let Some(resource) = material.resource(entry.binding) else {
+                continue;
+            };
+            match resource {
+                CustomResource::Storage { digest, .. } => {
+                    images.touch_custom_storage(*digest, frame);
+                }
+                CustomResource::Texture {
+                    source: nara_asset::TextureRef::Image(slot),
+                    resident,
+                } => {
+                    if let Some(image) = slot.inline_asset().map(Arc::as_ref).or(resident.as_ref())
+                    {
+                        let _ = images.view_with_residency(context, image);
+                    }
+                }
+                CustomResource::ImageArray(layers) => {
+                    let _ = context.sampled_image_array_with_residency(layers);
+                }
+                CustomResource::Texture {
+                    source: nara_asset::TextureRef::RenderTarget(_),
+                    ..
+                }
+                | CustomResource::Sampler(_) => {}
+            }
+        }
+    }
+
     pub(super) fn matches(
         &self,
         layout: &Material3dResourceLayout,

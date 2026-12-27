@@ -829,6 +829,12 @@ impl ImageBindings {
         Ok(group)
     }
 
+    pub(super) fn touch_custom_storage(&mut self, digest: blake3::Hash, frame: u64) {
+        if let Some((_, used)) = self.storage.get_mut(&digest) {
+            *used = frame;
+        }
+    }
+
     pub(super) fn custom_storage(
         &mut self,
         context: &mut RenderPassContext<'_>,

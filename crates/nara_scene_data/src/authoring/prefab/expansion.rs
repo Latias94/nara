@@ -1582,6 +1582,7 @@ fn remap_keyed_list_patch(
     #[cfg(feature = "cook")] insert_bindings: &mut Vec<KeyedInsertBindings>,
     #[cfg(feature = "cook")] patch_bindings: &mut Vec<KeyedPatchBindings>,
 ) {
+    #[cfg(feature = "cook")]
     let key_member_name = match list_shape {
         ComponentValueShape::KeyedList { item, key } => {
             if let ComponentValueShape::Record { members } = item.as_ref() {
@@ -1595,6 +1596,8 @@ fn remap_keyed_list_patch(
         }
         _ => None,
     };
+    #[cfg(not(feature = "cook"))]
+    let _ = list_shape;
 
     for ins in &mut patch.insert {
         #[cfg(feature = "cook")]
