@@ -202,11 +202,14 @@ fn mode_a_chaos() {
 #[test]
 fn mode_b_authoritative() {
     let (sim, ids) = scene();
-    verify(None, owners::authoritative(sim, &ids));
+    let (log, effects) = owners::authoritative(sim, &ids);
+    verify(Some(log), effects);
 }
 #[test]
 fn mode_c_relay() {
-    verify(None, owners::relay(simulation()));
+    let (sim, ids) = scene();
+    let (log, effects) = owners::relay(sim, ids[AGENT]);
+    verify(Some(log), effects);
 }
 #[cfg(not(target_family = "wasm"))]
 #[test]

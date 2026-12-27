@@ -22,6 +22,8 @@ pub enum SyncFailure {
 #[derive(Debug)]
 pub struct SyncReport {
     pub direct: SyncLog,
+    pub planned_restores: u64,
+    /// Replays caused by mispredictions only.
     pub rollback_count: u64,
 }
 #[derive(Clone, Copy)]
@@ -96,6 +98,7 @@ impl SyncTest {
         self.compare(&direct, &replay)?;
         Ok(SyncReport {
             direct,
+            planned_restores: inputs.len().div_ceil(16) as u64,
             rollback_count: 0,
         })
     }
@@ -111,11 +114,18 @@ impl SyncTest {
         let result = (|| {
             for batch in inputs.chunks(16) {
                 if replay {
+                    let boundary = (sim.tick()?, sim.state_digest()?);
                     sim.capture(&mut slot)?;
                     for row in batch {
                         sim.step(sim.tick()?, row)?
                     }
-                    sim.restore(slot.as_ref().ok_or(SyncFailure::Coverage)?)?
+                    sim.restore(slot.as_ref().ok_or(SyncFailure::Coverage)?)?;
+                    if (sim.tick()?, sim.state_digest()?) != boundary {
+                        return Err(SyncFailure::Harness(format!(
+                            "incorrect restore at {:?}",
+                            boundary.0
+                        )));
+                    }
                 }
                 for row in batch {
                     let f = sim.tick()?;
@@ -145,8 +155,20 @@ mod chaos {
     impl SyncTest {
         pub fn run_chaos<S>(
             &self,
+            factory: impl FnMut() -> S,
+            inputs: &[[S::Input; 2]],
+        ) -> Result<SyncReport, SyncFailure>
+        where
+            S: RollbackBackend<Error = NetError>,
+            S::Input: InputCodec<S::Input> + Default,
+        {
+            self.run_chaos_with(factory, inputs, &RepeatLastInputPredictor)
+        }
+        pub fn run_chaos_with<S>(
+            &self,
             mut factory: impl FnMut() -> S,
             inputs: &[[S::Input; 2]],
+            predictor: &impl InputPredictor<S::Input>,
         ) -> Result<SyncReport, SyncFailure>
         where
             S: RollbackBackend<Error = NetError>,
@@ -213,11 +235,7 @@ mod chaos {
                     }
                     if matches!(
                         session
-                            .execute_reconcile(
-                                &mut sim,
-                                &RepeatLastInputPredictor,
-                                &mut NoopTelemetrySink
-                            )
+                            .execute_reconcile(&mut sim, predictor, &mut NoopTelemetrySink)
                             .map_err(fail)?,
                         ReconcileOutcome::Replayed { .. }
                     ) {
@@ -248,11 +266,7 @@ mod chaos {
                                 .map_err(fail)?;
                         }
                         session
-                            .execute_advance(
-                                &mut sim,
-                                &RepeatLastInputPredictor,
-                                &mut NoopTelemetrySink,
-                            )
+                            .execute_advance(&mut sim, predictor, &mut NoopTelemetrySink)
                             .map_err(fail)?;
                     }
                 }
@@ -286,6 +300,7 @@ mod tests {
         tick: u64,
         value: u64,
         fault: bool,
+        corrupt_restore: bool,
     }
     impl RollbackBackend for Counter {
         type Snapshot = (u64, u64);
@@ -300,10 +315,16 @@ mod tests {
         }
         fn restore(&mut self, s: &Self::Snapshot) -> Result<(), NetError> {
             (self.tick, self.value) = *s;
+            if self.corrupt_restore {
+                self.value = 123;
+            }
             Ok(())
         }
         fn step(&mut self, f: BeforeFrame, i: &[u32]) -> Result<(), NetError> {
             assert_eq!(f.get(), self.tick);
+            if self.corrupt_restore {
+                self.value = 0;
+            }
             self.tick += 1;
             self.value = self
                 .value
@@ -318,6 +339,26 @@ mod tests {
     }
     fn rows() -> Vec<[u32; 2]> {
         (0..360).map(|i| [i, i + 1]).collect()
+    }
+    #[test]
+    fn restore_damage_is_detected_before_step_overwrites_it() {
+        let test = SyncTest::new(52, 360);
+        assert!(matches!(
+            test.run(
+                || Counter {
+                    corrupt_restore: true,
+                    ..Default::default()
+                },
+                &rows()
+            ),
+            Err(SyncFailure::Harness(_))
+        ));
+        assert_eq!(
+            test.run(Counter::default, &rows())
+                .unwrap()
+                .planned_restores,
+            23
+        );
     }
     #[test]
     fn clean_360_ticks() {

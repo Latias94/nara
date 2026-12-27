@@ -97,6 +97,14 @@ impl VisualSmoothing3d {
     }
     /// Transactions must increase even when re-patching the same tick.
     pub fn consume_reconcile_delta(&mut self, d: ReconcileDelta<Pose3d>) -> bool {
+        let (a, b) = (d.old.1, d.corrected.1);
+        if [a, b].iter().any(|p| {
+            !p.position.is_finite()
+                || !p.rotation.length_squared().is_finite()
+                || p.rotation.length_squared() <= f32::MIN_POSITIVE
+        }) {
+            return false;
+        }
         if d.old.0 != d.corrected.0
             || d.epoch.entity.network_id != self.epoch.entity.network_id
             || d.epoch.resync_generation < self.epoch.resync_generation
@@ -116,14 +124,13 @@ impl VisualSmoothing3d {
             return false;
         }
         self.last = Some(d.transaction);
-        let (a, b) = (d.old.1, d.corrected.1);
         let delta = a.position - b.position;
         let accumulated = Vec3::from_array(self.offset.visual_offset) + delta;
         self.offset.on_simulation_correction(delta.to_array());
         self.rotation = if accumulated.length() > self.offset.teleport_snap_m {
             Quat::IDENTITY
         } else {
-            (self.rotation * a.rotation * b.rotation.inverse()).normalize()
+            (self.rotation * a.rotation.normalize() * b.rotation.normalize().inverse()).normalize()
         };
         true
     }
@@ -216,6 +223,26 @@ fn sampling_is_presentation_only() {
         teleport_epoch: 0,
         resync_generation: 0,
     };
+    let mut track = VisualSmoothing3d::new(epoch);
+    let pose = Pose3d {
+        position: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+    };
+    for value in [0., f32::NAN, f32::INFINITY] {
+        assert!(!track.consume_reconcile_delta(ReconcileDelta {
+            transaction: 1,
+            epoch,
+            old: (
+                CompletedTick(0),
+                Pose3d {
+                    rotation: Quat::from_array([value; 4]),
+                    ..pose
+                }
+            ),
+            corrected: (CompletedTick(0), pose)
+        }));
+        assert!(track.sample(pose, Vec3::ZERO, 0.).rotation.is_finite());
+    }
     let run = |hz: u32| {
         let mut track = VisualSmoothing2d::new(epoch);
         let mut sim = Pose2d {

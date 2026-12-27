@@ -254,10 +254,22 @@ impl Default for QuantizedInputFrame {
 pub trait NetworkInput:
     Clone + PartialEq + Default + InputCodec<Self> + Send + Sync + 'static
 {
+    fn layout_version() -> u16;
+    fn quantization_version() -> u16 {
+        1
+    }
+
     /// Converts this deterministic network input into validated [`RecordedActions`] for Nara's
     /// `FixedInputOverride` pipeline.
     fn to_recorded_actions(&self) -> Result<RecordedActions, NetError>;
 
+    /// Arena player indices own the matching seat. Reserve a disjoint share of
+    /// each merged vector, including the continuous prediction source, so even
+    /// sparse future confirmations cannot invalidate another player's input.
+    fn validate_arena_input(&self, player: usize, players: usize) -> Result<(), NetError> {
+        let a = self.to_recorded_actions()?;
+        validate_arena_actions(&a, player, players)
+    }
     fn host_messages(&self) -> &[QuantizedHostMessage] {
         &[]
     }
@@ -265,6 +277,29 @@ pub trait NetworkInput:
     fn replay_buffer_clear(&self) -> Option<bool> {
         None
     }
+}
+
+pub(crate) fn validate_arena_actions(
+    a: &RecordedActions,
+    player: usize,
+    players: usize,
+) -> Result<(), NetError> {
+    if player >= players
+        || players > MAX_SEAT_ACTION_MAPS
+        || a.seats().any(|s| s.get() as usize != player)
+        || a.held()
+            .len()
+            .max(a.continuous().len())
+            .max(a.progress().len())
+            > MAX_HELD_ENTRIES / players
+        || a.edges().len() > MAX_EDGE_ENTRIES / players
+        || a.buffer_discards().len() > MAX_SEAT_ACTION_MAPS / players
+    {
+        return Err(NetError::InvalidConfig(
+            "arena seat or merged action capacity",
+        ));
+    }
+    Ok(())
 }
 
 impl QuantizedInputFrame {
@@ -517,6 +552,9 @@ impl QuantizedInputFrame {
 }
 
 impl NetworkInput for QuantizedInputFrame {
+    fn layout_version() -> u16 {
+        QUANTIZED_INPUT_LAYOUT_VERSION
+    }
     fn to_recorded_actions(&self) -> Result<RecordedActions, NetError> {
         self.validate()?;
         let mut held = Vec::with_capacity(self.held.len());
@@ -631,9 +669,7 @@ impl InputPredictor<QuantizedInputFrame> for NaraInputPredictor {
         last_confirmed: Option<&QuantizedInputFrame>,
         default_input: &QuantizedInputFrame,
     ) -> QuantizedInputFrame {
-        let Some(prev) = last_confirmed else {
-            return default_input.clone();
-        };
+        let prev = last_confirmed.unwrap_or(default_input);
         let carried_held = prev
             .continuous
             .as_ref()
@@ -1046,6 +1082,19 @@ mod tests {
             Some(&frame),
             &QuantizedInputFrame::default(),
         );
+        for tick in 0..3 {
+            assert_eq!(
+                NaraInputPredictor.predict(0, BeforeFrame(tick), None, &frame),
+                predicted
+            );
+        }
+        assert!(frame.validate_arena_input(0, 2).is_ok());
+        assert!(frame.validate_arena_input(1, 2).is_err());
+        let mut huge = frame.clone();
+        huge.edges
+            .resize(MAX_EDGE_ENTRIES / 2 + 1, frame.edges[0].clone());
+        assert!(huge.to_recorded_actions().is_ok());
+        assert!(huge.validate_arena_input(0, 2).is_err());
         assert_eq!(predicted.held, frame.held);
         assert_eq!(predicted.progress, frame.progress);
         assert!(predicted.edges.is_empty());

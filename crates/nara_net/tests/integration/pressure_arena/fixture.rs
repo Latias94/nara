@@ -76,6 +76,12 @@ impl ArenaBackend for Sim {
     ) -> Result<(), NetError> {
         self.inner.register_host(m, c)
     }
+    fn validate_input(i: &Input, player: usize, players: usize) -> Result<(), NetError> {
+        nara_net::input::NetworkInput::validate_arena_input(i, player, players)
+    }
+    fn needs_resync(&self) -> bool {
+        self.inner.needs_resync()
+    }
     fn checkpoint_tainted(&self) -> bool {
         self.inner.is_tainted()
     }

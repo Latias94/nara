@@ -37,6 +37,10 @@ impl SettlementCoordinator {
         self.hooks.sort_by_key(|h| h.id());
         Ok(())
     }
+    pub(super) fn reset_session(&mut self) {
+        self.pending = None;
+        self.install_watermark(0);
+    }
     pub(super) fn install_watermark(&mut self, through: u64) {
         self.delivered = through;
         self.generation = u64::MAX;

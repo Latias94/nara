@@ -35,7 +35,8 @@ pub struct HostManifest {
 }
 impl HostManifest {
     fn validate(&self) -> Result<(), NetError> {
-        if self.fixed_dt_nanos == 0
+        if self.input_layout_version == 0
+            || self.fixed_dt_nanos == 0
             || self.max_seats == 0
             || !self.physics_ppm_2d.is_finite()
             || self.physics_ppm_2d.is_sign_negative()
@@ -111,6 +112,15 @@ impl HostManifest {
         r.finish()?;
         m.validate()?;
         Ok(m)
+    }
+    #[cfg(feature = "rollback")]
+    pub fn verify_input<I: crate::input::NetworkInput>(&self) -> Result<(), NetError> {
+        if I::layout_version() != self.input_layout_version
+            || I::quantization_version() != self.quantization_version
+        {
+            return Err(NetError::ManifestMismatch("input codec".into()));
+        }
+        Ok(())
     }
     pub fn verify_compatible(&self, peer: &Self) -> Result<(), NetError> {
         self.validate()?;

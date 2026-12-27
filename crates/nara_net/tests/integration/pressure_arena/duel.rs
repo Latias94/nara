@@ -142,6 +142,7 @@ struct Peer {
     counts: Rc<RefCell<Counts>>,
     id: Option<SessionId>,
     trace: NetTraceRecorder,
+    desyncs: u64,
     effects: Vec<SettledHostEffect>,
     ordered: Vec<Vec<u8>>,
     bulk: ChunkedBulkReceiver,
@@ -169,6 +170,7 @@ impl Peer {
             counts,
             id: None,
             trace: Default::default(),
+            desyncs: 0,
             effects: vec![],
             ordered: vec![],
             bulk: ChunkedBulkReceiver::new(Default::default()),
@@ -187,6 +189,17 @@ impl Peer {
                     self.id = Some(session_id);
                 }
                 ArenaRoomEvent::RemoteInputReceived { .. } => {}
+                ArenaRoomEvent::DesyncDetected(report) => {
+                    self.desyncs += 1;
+                    self.trace
+                        .begin_tick(self.host.session().current_frame().get());
+                    self.trace
+                        .record_telemetry_event(TelemetryEvent::DesyncDetected {
+                            peer: PeerId((1 - self.host.session().config().local_player) as u32),
+                            tick: report.detected_tick,
+                        });
+                    self.trace.finish_tick();
+                }
                 other => panic!("arena desync or failed connection: {other:?}"),
             }
         }
@@ -208,21 +221,17 @@ impl Peer {
         let s = self.host.session();
         assert_eq!(s.current_frame(), BeforeFrame(frame));
         let input = script(frame)[s.config().local_player].clone();
-        let result = self.host.advance(input, now).unwrap_or_else(|err| {
-            panic!(
-                "advance {frame}: {err:?}, events {:?}",
-                self.host.poll(now, Default::default()).events
-            )
-        });
-        let AdvanceOutcome::Advanced {
-            replayed_steps,
-            committed,
-            ..
-        } = result
-        else {
-            return false;
-        };
+        let before = s.total_replay_steps();
+        let result = self.host.advance(input, now);
+        let s = self.host.session();
+        let replayed_steps = u32::try_from(s.total_replay_steps() - before).unwrap();
         assert!(replayed_steps <= 12);
+        let advanced = matches!(result, Ok(AdvanceOutcome::Advanced { .. }));
+        if !advanced && replayed_steps == 0 {
+            result.unwrap();
+            return false;
+        }
+        let committed = s.frontier().committed;
         self.trace.begin_tick(frame);
         self.trace.record_session(
             telemetry::NetMode::ModeAArena,
@@ -236,6 +245,10 @@ impl Peer {
             );
         }
         self.trace.finish_tick();
+        result.unwrap();
+        if !advanced {
+            return false;
+        }
         let generation = self.host.simulation().unwrap().inner.restore_generation();
         self.host
             .settle(
@@ -263,7 +276,9 @@ impl Peer {
             );
         }
         let trace = self.trace.snapshot();
+        assert_eq!(trace.desync_count, self.desyncs);
         assert_eq!(trace.desync_count, 0);
+        assert_eq!(trace.total_replay_steps, s.total_replay_steps());
         assert_eq!(trace.trace_frames_retained, Some(120));
         assert_eq!(
             self.trace.trace().frames()[0].tick,
@@ -457,4 +472,48 @@ pub fn duel(
         );
     }
     (log, std::mem::take(&mut pair[0].effects), bytes)
+}
+
+#[test]
+fn controlled_divergence_reaches_trace_and_observation() {
+    let driver = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+    let client = driver.connect_local_client(vec![]);
+    let mut bad = super::simulation();
+    world_mut(&mut bad)
+        .resource_mut::<nara_net::rollback::NetworkBindings>()
+        .next_spawn = 42;
+    let mut pair = [
+        Peer::new(0, Box::new(driver), super::simulation()),
+        Peer::new(1, Box::new(client), bad),
+    ];
+    for i in 0..16 {
+        let now = Timestamp::from_millis(i * 16);
+        for p in &mut pair {
+            p.poll(now);
+        }
+        if pair.iter().any(|p| p.desyncs > 0) {
+            break;
+        }
+        if pair.iter().all(|p| p.id.is_some()) {
+            for p in &mut pair {
+                p.advance(now, p.host.session().current_frame().get());
+            }
+        }
+    }
+    let p = pair
+        .iter()
+        .find(|p| p.desyncs > 0)
+        .expect("real desync event");
+    assert_eq!(p.trace.snapshot().desync_count, p.desyncs);
+    let records = p
+        .trace
+        .trace()
+        .frames()
+        .iter()
+        .flat_map(|frame| &frame.events)
+        .filter(|event| {
+            event.category == reelback_trace::TraceCategory::Rollback && event.kind == 4
+        })
+        .count();
+    assert_eq!(records as u64, p.desyncs);
 }

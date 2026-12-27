@@ -775,6 +775,13 @@ fn malformed_version_and_seat_partition_do_not_retire_inputs() {
         Err(NetError::ManifestMismatch(_))
     ));
     assert!(pair.left.host.bind_peer_player(id, 0, &manifest()).is_err());
+    assert!(
+        pair.left
+            .host
+            .advance(held(REMOTE, "move"), pair.now)
+            .is_err()
+    );
+    assert!(pair.left.host.session().local_sent_history().is_empty());
     let input = held(LOCAL, "move");
     pair.left.advance(input.clone(), pair.now);
     // Feed the receiver a valid frame from its own player, then the remote
@@ -785,7 +792,9 @@ fn malformed_version_and_seat_partition_do_not_retire_inputs() {
     invalid[MODE_A_INPUT_HEADER_BYTES..MODE_A_INPUT_HEADER_BYTES + 2]
         .copy_from_slice(&wrong.input_layout_version.to_le_bytes());
     assert!(Input::decode_input(&invalid[MODE_A_INPUT_HEADER_BYTES..]).is_err());
-    for packet in [reflected, invalid] {
+    let mut collision = reflected.clone();
+    collision[1] = 1;
+    for packet in [reflected, invalid, collision] {
         pair.b
             .try_send(
                 pair.right.session_id.unwrap(),
@@ -806,7 +815,7 @@ fn malformed_version_and_seat_partition_do_not_retire_inputs() {
         assert_eq!(session.current_frame(), BeforeFrame(1));
         assert_eq!(session.pending_rollback_frame(), None);
     }
-    assert_eq!(pair.left.trace.borrow().received.len(), 2);
+    assert_eq!(pair.left.trace.borrow().received.len(), 3);
     pair.right.advance(held(REMOTE, "move"), pair.now);
     pair.pump(2);
     assert_eq!(pair.left.inserted, [BeforeFrame(0)]);

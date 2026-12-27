@@ -124,7 +124,7 @@ fn reapply_invalidated_patches_and_prune_effects() {
         Default::default(),
     );
     let mut h =
-        AuthorityClientHost::new(room, Sim::default(), config(), 0, &[ScopeId(1), ScopeId(2)])
+        AuthorityClientHost::offline(room, Sim::default(), config(), 0, &[ScopeId(1), ScopeId(2)])
             .unwrap();
     let predictor = RepeatLastInputPredictor;
     for _ in 0..3 {
@@ -139,13 +139,27 @@ fn reapply_invalidated_patches_and_prune_effects() {
     assert_eq!(h.prediction().frontier().committed, None);
     assert_eq!(h.simulation().unwrap().patches, [1, 2]);
     assert_eq!(h.prediction().effects().pending_len(), 1);
+    let mut shard = part(0, 2);
+    shard.expected_parts = 2;
+    assert!(!h.receive_cut(shard.clone()).unwrap());
+    let entity = shard.members[0];
+    h.quarantine_exit(entity, CompletedTick(0), |_, _| Ok(()))
+        .unwrap();
     h.receive_remote(1, BeforeFrame(0), 7).unwrap();
-    h.reconcile(&predictor).unwrap();
+    let mut enabled = vec![];
+    h.reconcile_with(&predictor, |_, e| {
+        enabled.push(e);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(enabled, [entity]);
+    assert!(!h.quarantine.is_quarantined(entity));
     assert_eq!(h.simulation().unwrap().patches, [1, 2, 1, 2]);
     assert_eq!(h.prediction().effects().pending_len(), 1);
-    for t in 0..2 {
-        h.receive_cut(part(t, 2)).unwrap();
-    }
+    shard.part_index = 1;
+    shard.entries.clear();
+    assert!(h.receive_cut(shard).unwrap());
+    h.receive_cut(part(1, 2)).unwrap();
     h.reconcile(&predictor).unwrap();
     assert_eq!(h.prediction().frontier().committed, Some(CompletedTick(1)));
     assert_eq!(h.simulation().unwrap().value, 109);
@@ -193,12 +207,31 @@ fn arena_checks_mtu_before_recording_and_recycles() {
     host.poll(now, Default::default());
     host.advance(1, now).unwrap();
     assert_eq!(host.simulation().unwrap().value, 1);
+    server
+        .try_send(id, OutboundMessage::reliable_ordered(m.encode().unwrap()))
+        .unwrap();
+    server.flush(now);
+    server.disconnect(id, DisconnectReason::LocalClose(0));
+    assert!(host.poll(now, Default::default()).control.is_empty());
+    assert!(host.bind_peer_player(id, 1, &m).is_err());
     host.close();
     assert_eq!(slots.load(Ordering::Relaxed), 0)
 }
 #[test]
 fn mode_b_manifest_barrier_and_grid() {
-    let driver = memory();
+    let mut exact = part(0, 1);
+    exact.entries[0].words.resize(256, 0);
+    let limit = exact.encode().unwrap().len() + 1;
+    let driver = InMemoryServerDriver::new(
+        InMemoryConfig {
+            limits: PayloadLimits {
+                max_reliable_message: limit,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        SequentialAuthHook::default(),
+    );
     let table = wire::SchemaTable::new();
     let mut manifest = crate::schema::manifest::fixture();
     manifest.mode = crate::schema::NetMode::Authoritative;
@@ -210,6 +243,11 @@ fn mode_b_manifest_barrier_and_grid() {
     );
     let mut client =
         AuthorityClientHost::new(room, Sim::default(), config(), 0, &[ScopeId(1)]).unwrap();
+    assert!(client.advance(1, &RepeatLastInputPredictor).is_err());
+    assert!(client.receive_cut(part(0, 1)).is_err());
+    assert!(client.receive_remote(1, BeforeFrame(0), 7).is_err());
+    assert!(client.reconcile(&RepeatLastInputPredictor).is_err());
+    assert!(client.settle(0, |_| panic!(), |_| panic!()).is_err());
     let mut room = ServerRoom::new(table, Default::default());
     room.add_driver(Box::new(driver));
     let mut grid = SpatialGridInterest::new(SpatialGridConfig {
@@ -235,7 +273,12 @@ fn mode_b_manifest_barrier_and_grid() {
             } = ev
             {
                 server.admit(session, &payload).unwrap();
-                server.send_cut(session, &part(0, 1)).unwrap();
+                let path = server.room.peer_limits(session).unwrap();
+                assert_eq!(recovery_budget(path), exact.encode().unwrap().len());
+                let mut oversized = exact.clone();
+                oversized.entries[0].words.push(0);
+                assert!(server.send_cut(session, &oversized).is_err());
+                server.send_cut(session, &exact).unwrap();
                 sent = true
             }
         }
@@ -260,6 +303,14 @@ fn mode_b_manifest_barrier_and_grid() {
                 ClientRoomEvent::Connected { .. } => client.room.signal_in_game().unwrap(),
                 ClientRoomEvent::InGameConfirmed => {
                     assert!(client.send_input(CompletedTick(i), &[1]).is_err());
+                    let mut wrong = manifest.clone();
+                    wrong.input_layout_version = 2;
+                    assert!(client.send_manifest(&wrong).is_err());
+                    assert!(
+                        client
+                            .receive_control(&wrong, &wrong.encode().unwrap())
+                            .is_err()
+                    );
                     client.send_manifest(&manifest).unwrap()
                 }
                 ClientRoomEvent::AppMessageReceived { payload, .. } => {
@@ -274,12 +325,64 @@ fn mode_b_manifest_barrier_and_grid() {
         }
     }
     assert!(checked && visible);
+    let predict = RepeatLastInputPredictor;
+    client.advance(1, &predict).unwrap();
+    client.reconcile(&predict).unwrap();
+    assert_eq!(
+        client.prediction().frontier().committed,
+        Some(CompletedTick(0))
+    );
+    client.epochs.advance_to(ScopeId(1), 10);
+    client.settlement.install_watermark(1);
+    client.quarantine.quarantine_on_exit(e, CompletedTick(1));
+    let mut future = part(1, 1);
+    future.expected_parts = 2;
+    client.receive_cut(future).unwrap();
+    let old = client.room.session_id().unwrap();
+    let next = memory();
+    let _other = next.connect_local_client(vec![]);
+    let table = wire::SchemaTable::new();
+    client.room = ClientRoom::new(
+        next.connect_local_client(vec![]),
+        table.clone(),
+        Default::default(),
+    );
+    let mut room = ServerRoom::new(table, Default::default());
+    room.add_driver(Box::new(next));
+    for i in 11..30 {
+        let now = Timestamp::from_millis(i * 16);
+        let _ = room.poll(now, Default::default(), &mut vec![]);
+        let mut events = vec![];
+        let _ = client.room.poll(now, Default::default(), &mut events);
+        for event in events {
+            if matches!(event, ClientRoomEvent::Connected { .. }) {
+                client.room.signal_in_game().unwrap();
+            }
+        }
+        if client.room.stage() == PeerStage::InGame {
+            break;
+        }
+    }
+    assert_ne!(client.room.session_id().unwrap(), old);
+    let reply = manifest.encode().unwrap();
+    assert!(client.receive_control(&manifest, &reply).is_err());
+    assert!(client.advance(1, &predict).is_err());
+    assert!(client.settle(0, |_| panic!(), |_| panic!()).is_err());
+    assert_eq!(client.prediction().frontier().committed, None);
+    assert_eq!(client.epochs.epoch(ScopeId(1)), 0);
+    assert_eq!(client.settlement.delivered_through(), 0);
+    assert!(!client.quarantine.is_quarantined(e));
+    client.install_baseline(Sim::default()).unwrap();
+    assert!(client.advance(1, &predict).is_err());
+    client.receive_control(&manifest, &reply).unwrap();
+    assert!(client.receive_cut(part(1, 1)).unwrap());
+    client.advance(1, &predict).unwrap();
 }
 
 #[test]
 fn arena_resume_checks_embedded_prefix_and_delivery_before_touching_the_candidate() {
     use crate::{input::NaraInputPredictor, rollback::contract_tests::portable_for};
-    let build = || {
+    let build = |delay| {
         let mut manifest = crate::schema::manifest::fixture();
         manifest.max_seats = 1;
         let sim = portable_for(manifest.clone());
@@ -290,6 +393,8 @@ fn arena_resume_checks_embedded_prefix_and_delivery_before_touching_the_candidat
             Default::default(),
             RollbackConfig {
                 player_count: 1,
+                initial_input_delay: delay,
+                max_input_delay: 1,
                 ..config()
             },
             manifest,
@@ -297,8 +402,8 @@ fn arena_resume_checks_embedded_prefix_and_delivery_before_touching_the_candidat
         )
         .unwrap()
     };
-    let mut source = build();
-    let mut destination = build();
+    let mut source = build(0);
+    let mut destination = build(0);
     let mut bytes = vec![];
     source.advance(Default::default(), Timestamp(0)).unwrap();
     assert!(
@@ -319,15 +424,213 @@ fn arena_resume_checks_embedded_prefix_and_delivery_before_touching_the_candidat
     };
     assert_eq!(frame, BeforeFrame(1));
     assert_ne!(anchor.running_prefix, [0; 32]);
+    assert!(
+        policy
+            .validate(destination.session().config(), 0, anchor.basis, None)
+            .is_err()
+    );
+    let mut stale = vec![];
+    source
+        .simulation()
+        .unwrap()
+        .encode_at(&mut stale, Some((anchor, 0)))
+        .unwrap();
+    assert!(
+        destination
+            .simulation()
+            .unwrap()
+            .verify_arena_checkpoint(&stale, &policy)
+            .is_err()
+    );
     assert!(destination.resume(&bytes, &policy).is_err());
     policy.delivered_through = 1;
     policy.anchor.running_prefix[0] ^= 1;
     assert!(destination.resume(&bytes, &policy).is_err());
     assert_eq!(destination.simulation().unwrap().restore_generation(), 0);
     policy.anchor = anchor;
+    let mut delayed = build(1);
+    let input = crate::input::QuantizedInputFrame {
+        host_messages: vec![
+            crate::input::QuantizedHostMessage {
+                type_tag: 1,
+                payload: vec![7; 256]
+            };
+            6
+        ],
+        ..Default::default()
+    };
+    policy.bridge.push((frame, input));
+    assert!(matches!(
+        delayed.resume(&bytes, &policy),
+        Err(NetError::MtuExceeded { .. })
+    ));
+    assert_eq!(delayed.simulation().unwrap().restore_generation(), 0);
+    policy.bridge.clear();
     assert_eq!(destination.resume(&bytes, &policy).unwrap(), frame);
     assert_eq!(
         destination.simulation().unwrap().state_digest().unwrap(),
         source.simulation().unwrap().state_digest().unwrap()
     );
+}
+
+#[test]
+fn failed_reactivation_requires_resync() {
+    let server = memory();
+    let room = ClientRoom::new(
+        server.connect_local_client(vec![]),
+        wire::SchemaTable::new(),
+        Default::default(),
+    );
+    let mut h =
+        AuthorityClientHost::offline(room, Sim::default(), config(), 0, &[ScopeId(1)]).unwrap();
+    let e = part(0, 1).members[0];
+    h.advance(1, &RepeatLastInputPredictor).unwrap();
+    h.quarantine_exit(e, CompletedTick(0), |_, _| Ok(()))
+        .unwrap();
+    h.receive_remote(1, BeforeFrame(0), 7).unwrap();
+    assert!(
+        h.reconcile_with(&RepeatLastInputPredictor, |_, _| Err(
+            NetError::InvalidConfig("disabled")
+        ))
+        .is_err()
+    );
+    assert!(h.quarantine.is_quarantined(e));
+    assert!(h.advance(1, &RepeatLastInputPredictor).is_err());
+}
+#[test]
+fn invalid_spawn_and_path_budget() {
+    let mut c = part(0, 1);
+    let n = c.encode().unwrap().len();
+    let path = PayloadLimits {
+        max_reliable_message: n,
+        ..Default::default()
+    };
+    assert_eq!(recovery_budget(path), n - 1);
+    assert_eq!(
+        c.entry_budget(path).unwrap() + 1,
+        n - AuthorityCutV1 {
+            entries: vec![],
+            ..c.clone()
+        }
+        .encode()
+        .unwrap()
+        .len()
+    );
+    c.entries[0].spawn_gen = 0;
+    assert!(CutQueue::default().insert(c).is_err());
+}
+
+#[test]
+fn rejected_seats_leave_the_same_arena_frame_open_for_valid_inputs() {
+    use crate::input::{NaraInputPredictor, QuantizedInputFrame};
+    let mut server = memory();
+    let driver = server.connect_local_client(vec![]);
+    let id = driver.session_id();
+    let manifest = crate::schema::manifest::fixture();
+    let mut host = ArenaHost::new(
+        crate::rollback::contract_tests::portable_for(manifest.clone()),
+        driver,
+        NaraInputPredictor,
+        Default::default(),
+        config(),
+        manifest.clone(),
+        1200,
+    )
+    .unwrap();
+    let now = Timestamp(0);
+    let _ = server.poll(now, &mut vec![], Default::default());
+    host.poll(now, Default::default());
+    host.bind_peer_player(id, 1, &manifest).unwrap();
+    let discard = |seat| QuantizedInputFrame {
+        buffer_discards: vec![seat],
+        ..Default::default()
+    };
+    assert!(host.advance(discard(1), now).is_err());
+    assert!(host.session().local_sent_history().is_empty());
+    host.advance(discard(0), now).unwrap();
+
+    // Reuse the real bundle header and epoch. First echo the local seat as
+    // the remote player, then submit that player's own seat for the same frame.
+    let mut events = vec![];
+    let _ = server.poll(now, &mut events, Default::default());
+    let mut bundle = events
+        .into_iter()
+        .find_map(|event| match event {
+            TransportEvent::Message(m)
+                if m.payload.first() == Some(&WIRE_TAG_ARENA_INPUT_BUNDLE) =>
+            {
+                Some(m.payload)
+            }
+            _ => None,
+        })
+        .unwrap();
+    bundle[1] = 1;
+    for seat in [0, 1] {
+        let mut bytes = vec![];
+        QuantizedInputFrame::encode_input(&discard(seat), &mut bytes).unwrap();
+        bundle[crate::input::MODE_A_INPUT_HEADER_BYTES..].copy_from_slice(&bytes);
+        server
+            .try_send(id, OutboundMessage::fast_input(bundle.clone(), None))
+            .unwrap();
+        server.flush(now);
+        let poll = host.poll(now, Default::default());
+        assert_eq!(
+            poll.events.iter().any(|event| matches!(
+                event,
+                ArenaRoomEvent::RemoteInputReceived {
+                    player_idx: 1,
+                    frame: BeforeFrame(0),
+                    ..
+                }
+            )),
+            seat == 1
+        );
+    }
+    host.advance(Default::default(), now).unwrap();
+    assert_eq!(host.session().frontier().committed, Some(CompletedTick(0)));
+}
+
+#[test]
+fn invalid_prediction_requires_explicit_arena_resync() {
+    use crate::input::QuantizedInputFrame;
+    struct WrongSeat;
+    impl InputPredictor<QuantizedInputFrame> for WrongSeat {
+        fn predict(
+            &self,
+            _: usize,
+            _: BeforeFrame,
+            _: Option<&QuantizedInputFrame>,
+            _: &QuantizedInputFrame,
+        ) -> QuantizedInputFrame {
+            QuantizedInputFrame {
+                buffer_discards: vec![0],
+                ..Default::default()
+            }
+        }
+    }
+    let mut server = memory();
+    let driver = server.connect_local_client(vec![]);
+    let id = driver.session_id();
+    let m = crate::schema::manifest::fixture();
+    let mut host = ArenaHost::new(
+        crate::rollback::contract_tests::portable_for(m.clone()),
+        driver,
+        WrongSeat,
+        Default::default(),
+        config(),
+        m.clone(),
+        1200,
+    )
+    .unwrap();
+    let now = Timestamp(0);
+    let _ = server.poll(now, &mut vec![], Default::default());
+    host.poll(now, Default::default());
+    host.bind_peer_player(id, 1, &m).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            host.advance(Default::default(), now),
+            Err(NetError::Arena(ArenaRoomError::NeedsResync))
+        ));
+        assert!(host.simulation().is_none());
+    }
 }

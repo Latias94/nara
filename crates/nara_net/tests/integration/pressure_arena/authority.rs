@@ -338,8 +338,26 @@ pub fn run(mut sim: Sim, ids: &[Entity]) -> Vec<SettledHostEffect> {
         assert!(client.prediction().frontier().committed < Some(CompletedTick(i)));
         if i == 0 {
             assert_eq!(client.simulation().unwrap().applied, [1]);
+            client
+                .quarantine_exit(npc, CompletedTick(i), |_, _| {
+                    world_mut(&mut replica)
+                        .resource_mut::<PhysicsWorld3d>()
+                        .quarantine_entity(local[AGENT], CompletedTick(i))
+                        .unwrap();
+                    Ok(())
+                })
+                .unwrap();
             client.receive_remote(1, BeforeFrame(0), 7).unwrap();
-            client.reconcile(&predictor).unwrap();
+            client
+                .reconcile_with(&predictor, |_, entity| {
+                    assert_eq!(entity, npc);
+                    world_mut(&mut replica)
+                        .resource_mut::<PhysicsWorld3d>()
+                        .restore_quarantined_entity(local[AGENT])
+                        .map_err(|_| NetError::InvalidConfig("replica restore"))?;
+                    Ok(())
+                })
+                .unwrap();
             assert_eq!(client.simulation().unwrap().applied, [1, 1]);
         }
         link.deliver(&mut client, cut(i, 2, xyz));
