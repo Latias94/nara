@@ -430,7 +430,10 @@ impl Cooker {
                             inspected.insert(product_ref, payload.kind);
                             if !matches!(
                                 payload.kind,
-                                NpakEntryKind::Material2d | NpakEntryKind::Shader2d
+                                NpakEntryKind::Material2d
+                                    | NpakEntryKind::Shader2d
+                                    | NpakEntryKind::Material3d
+                                    | NpakEntryKind::Shader3d
                             ) {
                                 continue;
                             }
@@ -468,6 +471,21 @@ impl Cooker {
                         diagnostics
                             .extend(crate::diagnostics::extract_delivery_diagnostics(&error));
                     }
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+        #[cfg(feature = "3d")]
+        for (&reference, product) in &pack {
+            if product.kind != NpakEntryKind::Material3d {
+                continue;
+            }
+            check_stop(stop)?;
+            if let Err(error) = self.prove_material_3d(reference, &pack) {
+                let error = walk.locate(error, reference);
+                if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                    diagnostics.push(Diagnostic::from(&error));
                 } else {
                     return Err(error);
                 }
@@ -1481,3 +1499,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "3d"))]
+#[path = "../../../tests/unit/delivery/graphs.rs"]
+mod graph_tests;

@@ -148,6 +148,12 @@ pub fn resolve_probe_target(project: &Path, path: &str, assets_dir: Option<&str>
 /// isolated probe worker (including formats like `.jpg`/`.jpeg`/`.webp` that do not have
 /// built-in Cook importers yet).
 pub fn is_probable_media_path(path: &str) -> bool {
+    if matches!(
+        detect_kind(path).as_str(),
+        nara_asset_core::SHADER_GRAPH_IMPORTER | nara_asset_core::VFX_GRAPH_IMPORTER
+    ) {
+        return true;
+    }
     let lower = path.to_ascii_lowercase();
     for suffix in [
         ".flipbook.ron",
@@ -567,6 +573,47 @@ pub fn probe_asset_in_process(request: &ProbeRequest) -> ProbeReport {
         );
     }
 
+    #[cfg(feature = "delivery")]
+    if matches!(
+        report.detected_kind.as_str(),
+        nara_asset_core::SHADER_GRAPH_IMPORTER | nara_asset_core::VFX_GRAPH_IMPORTER
+    ) {
+        use nara_cook::graphs;
+        // The isolated worker never opens companions outside the single-file request.
+        match read_prefix(&target, graphs::SOURCE_LIMIT + 1) {
+            Ok(bytes) => {
+                if let Err(e) = graphs::compile(&report.detected_kind, &request.path, &bytes, None)
+                {
+                    if e.code == "nara.graph.dependency" {
+                        report.diagnostics.push(diag(
+                            &e.code,
+                            "warning",
+                            e.to_string(),
+                            Some(&e.asset),
+                        ));
+                    } else {
+                        report.status = ProbeStatus::InvalidInput;
+                        report.diagnostics.push(diag(
+                            &e.code,
+                            "error",
+                            e.to_string(),
+                            Some(&e.asset),
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                report.status = ProbeStatus::Error;
+                report.diagnostics.push(diag(
+                    "nara.graph.read",
+                    "error",
+                    e.to_string(),
+                    Some(&request.path),
+                ));
+            }
+        }
+        return report;
+    }
     let lower = request.path.to_ascii_lowercase();
     if lower.ends_with(".png")
         || lower.ends_with(".ktx2")

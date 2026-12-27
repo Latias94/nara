@@ -634,6 +634,56 @@ def check_pbr_ownership(
     )
 
 
+GRAPH_UI = {"fret-graph", "jellyflow", "jellyflow-layout"}
+GRAPH_FEATURES = {"authoring", "shader-reflect", "shader-wesl", "graph-authoring"}
+
+
+def check_graph_edges(graph, profile, cook=None):
+    forbidden = set(GRAPH_UI)
+    if cook != "3d" and any("graph-authoring" in features for features in graph.values()):
+        raise SystemExit(f"{profile} enables graph-authoring")
+    if cook is None:
+        forbidden.update({"ron", "nara_shader_build"})
+        forbidden.update(name for name in graph if RUNTIME_WESL.match(name) or re.match(
+            r"^(?:nara[-_])?(?:shader|vfx)[-_]?graph(?:[-_].*)?$|^(?:nara[-_])?graph[-_](?:compiler|authoring)$", name))
+        leaked = graph.get("nara_pbr_shader", set()) & GRAPH_FEATURES
+        if leaked:
+            raise SystemExit(f"{profile} enables nara_pbr_shader features {sorted(leaked)}")
+    else:
+        forbidden.update({"wgpu", "winit", "nara_render_3d", "nara_vfx_3d", "nara_world_3d"})
+        if cook == "2d":
+            forbidden.update({"nara_pbr_shader", "nara_gi_3d", "nara_sprite_3d", "nara_gridmap_3d"})
+        elif "graph-authoring" not in graph.get("nara_pbr_shader", set()):
+            raise SystemExit(f"{profile} requires nara_pbr_shader/graph-authoring")
+    if leaked_packages := sorted(forbidden.intersection(graph)):
+        raise SystemExit(f"{profile} contains forbidden normal dependencies {leaked_packages}")
+
+
+def check_graph_authoring_boundaries(root=Path(".")):
+    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    if manifest["workspace"]["dependencies"].get("wgpu") != "=30.0.2":
+        raise SystemExit('workspace must pin wgpu = "=30.0.2"')
+    source = (root / "crates/nara_pbr_shader/src/lib.rs").read_text(encoding="utf-8")
+    tokens = [token for token, _ in rust_tokens(source)]
+    guard = ['#', '[', 'cfg', '(', 'feature', '=', '"graph-authoring"', ')', ']', 'pub']
+    declarations = [i for i in range(len(tokens)) if tokens[i:i + 2] == ['mod', 'shader_graph']]
+    if len(declarations) != 1 or tokens[declarations[0] - len(guard):declarations[0]] != guard:
+        raise SystemExit("shader_graph must be gated by graph-authoring")
+    for target in ((), ("--target", "wasm32-unknown-unknown")):
+        for profile in ("default", *SHIPPING_PROFILES):
+            flags = () if profile == "default" else ("--no-default-features", "--features", profile)
+            options = ("-p", "nara", *flags, *target)
+            check_graph_edges(resolved_features(*options, edges="normal"), options)
+        for game in ("reference-game", "reference-game-3d"):
+            for feature in ("desktop", "web"):
+                options = ("--manifest-path", f"{game}/Cargo.toml", "--no-default-features",
+                           "--features", feature, *target)
+                check_graph_edges(resolved_features(*options, edges="normal"), options)
+    for dimension in ("2d", "3d"):
+        options = ("-p", "nara_cook", "--no-default-features", "--features", dimension, "--target", "all")
+        check_graph_edges(resolved_features(*options, edges="normal"), options, dimension)
+
+
 def check_runtime_wesl(package, *options):
     check_dependencies(package, RUNTIME_WESL, *options, edges="normal")
 
@@ -885,9 +935,9 @@ FLAT_PROFILE_BANS = "|".join(sorted(CRATES_3D | {
     "nara_pbr_shader", "rerecast", "nara_sprite_3d", "nara_gridmap_3d",
 }))
 WARN_REQUIRED_DEPTH = 7
-MAX_REQUIRED_DEPTH = 9
+MAX_REQUIRED_DEPTH = 7
 WARN_FULL_DEPTH = 16
-MAX_FULL_DEPTH = 20
+MAX_FULL_DEPTH = 17
 
 
 def manifest_dependencies(manifest, inherited):
@@ -2043,8 +2093,7 @@ def read_rust_sources(directory):
     return {path: path.read_text(encoding="utf-8") for path in directory.rglob("*.rs")}
 
 
-ROOT_SOURCE_WARN = 1_500
-ROOT_SOURCE_LIMIT = 2_000
+ROOT_SOURCE_LIMIT = 1_500
 CRATE_PRODUCTION_WARN = 45_000
 
 
@@ -2064,10 +2113,6 @@ def check_source_size(root=Path(".")):
             print(f"root src: {total:,} Rust lines")
             if total > limit:
                 raise SystemExit(f"root src has {total:,} Rust lines, above the {limit:,}-line limit")
-            if total > ROOT_SOURCE_WARN:
-                print(
-                    f"Warning: root src has {total:,} Rust lines, above the {ROOT_SOURCE_WARN:,}-line target"
-                )
             continue
         if package.name in TOOLING_PACKAGES:
             print(f"{source.as_posix()}: {total:,} Rust lines")
@@ -2174,6 +2219,7 @@ def main(argv=None):
     check_sprite_3d_boundaries()
     check_gridmap_3d_boundaries()
     check_pbr_ownership()
+    check_graph_authoring_boundaries()
     if not args.skip_webgpu_tests:
         check_webgpu_binding_budgets()
     check_dev_2d()

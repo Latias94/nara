@@ -17,6 +17,8 @@ pub use delivery::{
 pub mod diagnostics;
 #[cfg(feature = "delivery")]
 pub mod external_importer;
+#[cfg(feature = "3d")]
+pub mod graphs;
 mod heightfield;
 pub mod import_2d;
 #[cfg(feature = "delivery")]

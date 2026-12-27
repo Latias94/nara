@@ -109,6 +109,8 @@ pub(super) fn shader_check(project: &Path, target: &str, control: &ToolControl<'
         asset.meta().importer(),
         SHADER_2D_IMPORTER
             | SHADER_3D_IMPORTER
+            | nara_asset::SHADER_GRAPH_IMPORTER
+            | nara_asset::VFX_GRAPH_IMPORTER
             | POST_PROCESS_SHADER_IMPORTER
             | FRET_SHADER_IMPORTER
     ) {
@@ -123,14 +125,16 @@ pub(super) fn shader_check(project: &Path, target: &str, control: &ToolControl<'
         Ok(catalog) => catalog,
         Err(error) => return ToolOutput::from_diagnostics(error.diagnostics()),
     };
-    if let Ok(report) = index.inspect_dependencies(
+    match index.inspect_dependencies(
         None,
         &[asset],
         Some(&catalog),
         InspectionMode::Validate,
         &mut || control.stop(),
     ) {
-        diagnostics.extend(report.diagnostics);
+        Ok(report) => diagnostics.extend(report.diagnostics),
+        Err(error) => diagnostics
+            .extend_from_slice(crate::workflow::inspect::InspectError::from(error).diagnostics()),
     }
     ToolOutput::report(
         &json!({"asset_id":asset.id(), "path":asset.path()}),

@@ -110,6 +110,13 @@ fn metadata(project: &Path) -> Outcome {
 fn asset(project: &Path, name: &str) -> Outcome {
     let index = source::Inspection::open_metadata_only(project)?;
     let a = index.resolve(name)?;
+    if matches!(a.meta().importer(), "nara.shader-graph" | "nara.vfx-graph") {
+        return Report::from_output(&nara_project::workflow::inspect::inspect_asset_with_index(
+            &index,
+            name,
+            &mut || false,
+        )?);
+    }
     let probe = tools::probe_asset(project, a.path(), None, false, None)?;
     let mut r = if a.meta().importer() == "nara.heightfield" && probe.failure.is_none() {
         Report::from_output(&nara_project::workflow::inspect::inspect_asset_with_index(

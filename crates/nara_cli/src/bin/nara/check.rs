@@ -299,7 +299,12 @@ pub(super) fn run(root: &Path, options: args::CheckOptions, deny_warnings: bool)
 fn is_shader_importer(importer: &str) -> bool {
     matches!(
         importer,
-        "nara.shader-2d" | "nara.shader-3d" | "nara.post-process-shader" | "nara.fret-shader"
+        "nara.shader-2d"
+            | "nara.shader-3d"
+            | "nara.shader-graph"
+            | "nara.vfx-graph"
+            | "nara.post-process-shader"
+            | "nara.fret-shader"
     )
 }
 

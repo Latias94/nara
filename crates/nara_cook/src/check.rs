@@ -415,7 +415,12 @@ pub fn check_project_sources_interruptible(
     let is_shader = |importer: &str| {
         matches!(
             importer,
-            "nara.shader-2d" | "nara.shader-3d" | "nara.post-process-shader" | "nara.fret-shader"
+            "nara.shader-2d"
+                | "nara.shader-3d"
+                | "nara.shader-graph"
+                | "nara.vfx-graph"
+                | "nara.post-process-shader"
+                | "nara.fret-shader"
         )
     };
     let directory =

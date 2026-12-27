@@ -28,7 +28,133 @@ use super::{
     source::Source,
 };
 
+#[cfg(feature = "3d")]
+pub(crate) fn prove_material_3d(
+    material: &Material3dAsset,
+    shader_bytes: &[u8],
+) -> Result<(), String> {
+    use nara_asset::model::{CustomShaderParamValue3d as Value, ShadingModel3d};
+    use nara_pbr_shader::{Material3dBindingKind as Binding, MaterialLayoutTier as Tier};
+    use nara_render_frame::material::MaterialParameterKind as Kind;
+    let m = material.descriptor();
+    let Some(custom) = &m.custom_shader else {
+        return Ok(());
+    };
+    let asset = Shader3dAsset::from_cooked(shader_bytes).map_err(|e| e.to_string())?;
+    let shader = asset.compiled();
+    let options = shader.options();
+    if custom
+        .interface_digest
+        .is_some_and(|expected| expected != crate::graphs::shader_interface(shader_bytes))
+    {
+        return Err("custom shader interface digest mismatch".into());
+    }
+    let allowed = match (m.shading_model, options.tier) {
+        (ShadingModel3d::Pbr, Tier::FullPbr) => 15,
+        (ShadingModel3d::Pbr, Tier::LeanPbr) => 5,
+        (ShadingModel3d::Unlit, Tier::UnlitCustom) => 1,
+        _ => return Err("incompatible custom shader tier and shading model".into()),
+    };
+    if m.texture_slots()[allowed..]
+        .iter()
+        .any(|(_, t)| t.is_some())
+        || (m.transmission_factor > 0.0 && !options.supports_transmission())
+        || (options.tier == Tier::LeanPbr
+            && (m.clearcoat_factor > 0.
+                || m.anisotropy_strength != 0.
+                || m.subsurface_factor > 0.
+                || m.sheen_color != Default::default()))
+    {
+        return Err("material maps or factors exceed custom shader tier".into());
+    }
+    let fields = shader.parameter_layout().map_or(&[][..], |p| p.fields());
+    if fields.len() != custom.parameters.len()
+        || (fields.is_empty() && shader.resource_layout().uniform_size().is_some())
+    {
+        return Err("custom shader parameter layout mismatch".into());
+    }
+    for field in fields {
+        let name = if shader.generated_parameters() {
+            field.id()
+        } else {
+            field.name()
+        };
+        let value = custom
+            .parameters
+            .get(name)
+            .ok_or_else(|| format!("missing custom shader parameter {name}"))?;
+        let kind = match value {
+            Value::F32(_) => Kind::F32,
+            Value::U32(_) => Kind::U32,
+            Value::I32(_) => Kind::I32,
+            Value::Vec2(_) => Kind::Vec2,
+            Value::Vec3(_) => Kind::Vec3,
+            Value::Vec4(_) => Kind::Vec4,
+        };
+        if field.kind() != kind {
+            return Err(format!("invalid custom shader parameter type for {name}"));
+        }
+    }
+    let mut textures = 0;
+    let mut samplers = 0;
+    for binding in shader.resource_layout().bindings() {
+        match binding.kind {
+            Binding::Texture2d => {
+                textures += 1;
+                if !custom
+                    .textures
+                    .iter()
+                    .any(|t| t.slot.checked_add(4) == Some(binding.binding))
+                {
+                    return Err(format!(
+                        "missing texture for group 3 binding {}",
+                        binding.binding
+                    ));
+                }
+            }
+            Binding::Sampler => samplers += 1,
+            Binding::Storage { .. } | Binding::Texture2dArray => {
+                return Err("unsupported custom material resource".into());
+            }
+            _ => {}
+        }
+    }
+    if textures != custom.textures.len()
+        || samplers > textures
+        || (samplers == 1
+            && custom
+                .textures
+                .windows(2)
+                .any(|pair| pair[0].sampler != pair[1].sampler))
+    {
+        return Err("incompatible custom shader texture slots or shared sampler".into());
+    }
+    Ok(())
+}
+
 impl Cooker {
+    #[cfg(feature = "3d")]
+    pub(super) fn prove_material_3d(
+        &self,
+        reference: AssetProductRef,
+        products: &std::collections::BTreeMap<AssetProductRef, Payload>,
+    ) -> Result<(), DeliveryError> {
+        let source = self.asset(reference.source_id())?;
+        let material = Material3dAsset::from_cooked(&products[&reference].bytes)
+            .map_err(|e| source.error(e))?;
+        let Some(target) = material.custom_shader() else {
+            return Ok(());
+        };
+        // Missing or wrong-kind products are diagnosed by ProductLinks, including in inspection.
+        if let Some(shader) = products
+            .get(&target)
+            .filter(|p| p.kind == NpakEntryKind::Shader3d)
+        {
+            prove_material_3d(&material, &shader.bytes)
+                .map_err(|e| source.error(format!("shader {target}: {e}")))?;
+        }
+        Ok(())
+    }
     /// Complete the proof against the exact lowered product selected by this dependency walk.
     /// Missing and wrong-kind links retain the normal typed link diagnostics.
     #[cfg(feature = "2d")]
@@ -376,6 +502,7 @@ impl Cooker {
             NpakEntryKind::VfxEffect3d => {
                 let effect = nara_asset::VfxEffect3dAsset::from_cooked(&bytes)
                     .map_err(|error| asset.error(error))?;
+                crate::graphs::validate_effect(&effect).map_err(|e| asset.error(e))?;
                 linked.extend(effect.dependencies());
             }
             #[cfg(not(feature = "3d"))]

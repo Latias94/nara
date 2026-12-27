@@ -175,6 +175,10 @@ pub struct Diagnostic {
     pub component_id: Option<ComponentTypeId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -219,6 +223,8 @@ impl Diagnostic {
             entity_id: None,
             component_id: None,
             slot: None,
+            node_id: None,
+            port: None,
             line: None,
             column: None,
             primary_span: None,
@@ -775,8 +781,36 @@ pub fn extract_import_diagnostics(error: &ImportError) -> Vec<Diagnostic> {
     vec![Diagnostic::from(error)]
 }
 
+#[cfg(feature = "3d")]
+impl From<&crate::graphs::GraphDiagnostic> for Diagnostic {
+    fn from(graph: &crate::graphs::GraphDiagnostic) -> Self {
+        let mut d = Self::error(&graph.code, graph.stage, &graph.message).with_primary_span(
+            DiagnosticSpan {
+                path: graph.asset.clone(),
+                line: None,
+                column: None,
+                end_line: None,
+                end_column: None,
+                label: graph
+                    .node_id
+                    .as_ref()
+                    .map(|id| format!("node {id} / {}", graph.port.as_deref().unwrap_or("output"))),
+            },
+        );
+        d.node_id = graph.node_id.clone();
+        d.port = graph.port.clone();
+        d.help = Some(graph.suggestion.into());
+        d
+    }
+}
 impl From<&ImportError> for Diagnostic {
     fn from(error: &ImportError) -> Self {
+        #[cfg(feature = "3d")]
+        if let ImportError::Adapter(source) = error
+            && let Some(graph) = source.downcast_ref::<crate::graphs::GraphDiagnostic>()
+        {
+            return Self::from(graph);
+        }
         let code = match error {
             ImportError::UnknownImporter(_) => "unknown_importer",
             ImportError::SourceTooLarge { .. } => "source_too_large",

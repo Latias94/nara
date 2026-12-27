@@ -1,6 +1,8 @@
 //! Incremental, source-independent game delivery for the host and web.
 
 mod assets;
+#[cfg(feature = "3d")]
+pub(crate) use assets::prove_material_3d;
 mod contracts;
 mod freshness;
 mod inspection;

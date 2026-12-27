@@ -1,12 +1,14 @@
 //! Typed, single-output material DAGs for the Full PBR ABI v1. Outputs are sinks.
 //! Texture slots 0/1 use group 3 bindings 4/5 and share sampler 6. Uniform parameters
-//! are reflected vec4 fields named `p{slot}` in binding 0. Callers supply a conservative
+//! use typed fields in documents and vec4 fields in raw IR, named `p{slot}` in binding 0. Callers supply a conservative
 //! `Material3dOptions::vertex_bounds_padding` for animated displacement.
 use nara_core::{Vec2, Vec3, Vec4};
 use nara_render_frame::material::MAX_MATERIAL_PARAMETERS;
 use std::collections::BTreeMap;
 mod constants;
+mod document;
 mod emit;
+pub use document::*;
 
 pub const MAX_SHADER_NODES: usize = 256;
 const _: () = assert!(crate::MATERIAL_3D_HOOK_ABI_VERSION == 1);
@@ -18,11 +20,16 @@ pub enum ShaderValueType {
     Vec4,
     Bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct ShaderNodeId(pub u32);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShaderPortRef {
     pub node: ShaderNodeId,
+    #[serde(default)]
     pub output: u8,
 }
 impl From<ShaderNodeId> for ShaderPortRef {
@@ -31,7 +38,8 @@ impl From<ShaderNodeId> for ShaderPortRef {
     }
 }
 use ShaderPortRef as Port;
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ShaderNodeOp {
     ConstFloat(f32),
     ConstVec2(Vec2),
@@ -127,13 +135,17 @@ pub enum ShaderGraphError {
     InvalidSwizzle(ShaderNodeId),
     #[error("vertex displacement cannot read the view direction at {0:?}")]
     VertexViewDirection(ShaderNodeId),
+    #[error("vertex displacement cannot read a uniform at {0:?} without parameter history")]
+    DisplacementHistoryUnsupported(ShaderNodeId),
+    #[error("invalid graph declaration: {0}")]
+    Declaration(String),
     #[error("emitted hooks exceed the material source byte limit")]
     SourceLimit,
 }
 use ShaderGraphError as Error;
 use ShaderNodeOp::*;
 impl ShaderNodeOp {
-    fn inputs(&self) -> Vec<Port> {
+    pub fn inputs(&self) -> Vec<Port> {
         match *self {
             Add(a, b) | Sub(a, b) | Mul(a, b) | Div(a, b) | Pow(a, b) | Dot(a, b) | Cross(a, b) => {
                 vec![a, b]
@@ -259,6 +271,9 @@ impl ShaderGraphIr {
         self.plan().map(|_| ())
     }
     fn plan(&self) -> Result<Plan, Error> {
+        self.typed_plan(None)
+    }
+    fn typed_plan(&self, uniforms: Option<&BTreeMap<u32, ShaderValueType>>) -> Result<Plan, Error> {
         if self.nodes.len() > MAX_SHADER_NODES {
             return Err(Error::TooManyNodes);
         }
@@ -291,7 +306,13 @@ impl ShaderGraphIr {
                             .ok_or(Error::InvalidPort(*p))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                plan.types.insert(id, op.infer(id, &args)?);
+                let ty = match (op, uniforms) {
+                    (UniformParam(slot), Some(types)) => {
+                        Some(*types.get(slot).ok_or(Error::InvalidSlot(id))?)
+                    }
+                    _ => op.infer(id, &args)?,
+                };
+                plan.types.insert(id, ty);
                 plan.order.push(id);
                 match op {
                     VertexDisplaceOutput { .. } if plan.vertex.replace(id).is_some() => {

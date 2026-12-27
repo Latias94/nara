@@ -34,6 +34,8 @@ mod links;
 mod pack;
 mod products;
 #[cfg(feature = "3d")]
+pub(crate) use products::prove_material_3d;
+#[cfg(feature = "3d")]
 pub(super) mod pso;
 mod scene;
 mod source;
