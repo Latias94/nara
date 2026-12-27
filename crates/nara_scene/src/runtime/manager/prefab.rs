@@ -306,7 +306,6 @@ fn instantiate_prefab_asset(
             suppressed_despawned: 0,
             suppressed_migrated: 0,
             inbound_spawns: Vec::new(),
-            inbound_leases: Vec::new(),
             apply_live_origin: false,
             authored_world_space: false,
         },

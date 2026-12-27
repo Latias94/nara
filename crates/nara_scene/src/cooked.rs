@@ -553,6 +553,42 @@ impl PreparedScene<'_> {
         }
     }
 
+    #[cfg(feature = "runtime")]
+    pub(crate) fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Returns `(is_spatial, is_origin_exempt)` for `slot`, accounting for both directly stored
+    /// columns and Bevy required components registered on `world` (matching `prepare_origin`).
+    #[cfg(feature = "runtime")]
+    pub(crate) fn slot_origin_flags(&self, world: &mut World, slot: usize) -> (bool, bool) {
+        use crate::spatial::{OriginExempt, Transform};
+
+        let transform_id = world.register_component::<Transform>();
+        let exempt_id = world.register_component::<OriginExempt>();
+        let mut spatial = false;
+        let mut exempt = false;
+        for column in &self.columns {
+            let id = column.register_component(world);
+            let required = world.get_required_components_by_id(id);
+            let has = |wanted| {
+                id == wanted || required.is_some_and(|set| set.iter_ids().any(|rid| rid == wanted))
+            };
+            let col_spatial = has(transform_id);
+            let col_exempt = has(exempt_id);
+            if !col_spatial && !col_exempt {
+                continue;
+            }
+            column.visit_components(&mut |row_slot, _| {
+                if row_slot == slot {
+                    spatial |= col_spatial;
+                    exempt |= col_exempt;
+                }
+            });
+        }
+        (spatial, exempt)
+    }
+
     pub(crate) fn prepare_origin(
         &mut self,
         world: &mut World,

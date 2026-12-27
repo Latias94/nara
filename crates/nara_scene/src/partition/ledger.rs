@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nara_core::{AssetId, EntityUuid, Quat, Vec3};
-use nara_ecs::{Component, Entity, Mut, Resource, World};
+use nara_core::{Affine3A, AssetId, EntityUuid, Quat, Vec3};
+use nara_ecs::{Children, Component, Entity, Mut, Resource, World};
 use nara_scene_data::{PersistentPlacementId, RegionId};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
     SceneInstanceId, SceneLoadState, SceneManager, WorldOriginOffset3d, WorldPartitionState,
-    spatial::{OriginExempt, Transform},
+    spatial::{GlobalTransform, OriginExempt, SpatialAffineOverride, Transform, hierarchy_into},
 };
 
 const LEDGER_MAGIC: &[u8; 4] = b"NPL1";
@@ -363,9 +363,14 @@ impl MigratedInboundRecord {
         } else {
             origin.world_f64_to_local(self.absolute_translation.to_array())
         };
+        let rotation = if self.rotation.is_finite() && self.rotation.length_squared() > 0.0 {
+            self.rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
         Transform {
             translation,
-            rotation: self.rotation,
+            rotation,
             scale: self.scale,
         }
     }
@@ -374,8 +379,59 @@ impl MigratedInboundRecord {
     pub fn has_valid_pose(&self) -> bool {
         self.absolute_translation.is_finite()
             && self.rotation.is_finite()
-            && self.rotation.length_squared() > 0.0
+            && (self.rotation.length_squared() - 1.0).abs() <= 1e-3
             && self.scale.is_finite()
+    }
+}
+
+/// Extracts `(local_origin_transform, is_origin_exempt)` for `entity`, walking the live parent
+/// chain when [`ChildOf`] is present so parent-local transforms are never persisted as world poses.
+pub(crate) fn extract_local_origin_pose(
+    world: &World,
+    entity: Entity,
+) -> Option<(Transform, bool)> {
+    let mut path = Vec::new();
+    if !hierarchy_into(world, entity, &mut path) {
+        return None;
+    }
+    let exempt = path
+        .iter()
+        .any(|&node| world.get::<OriginExempt>(node).is_some());
+    if path.len() == 1 {
+        if let Some(transform) = world.get::<Transform>(entity).copied() {
+            return Some((transform, exempt));
+        }
+        let affine = world.get::<GlobalTransform>(entity)?.affine();
+        return Some((affine_to_transform(affine), exempt));
+    }
+
+    let has_any_local = path
+        .iter()
+        .any(|&node| world.get::<Transform>(node).is_some());
+    let affine = if has_any_local {
+        path.iter().rev().fold(Affine3A::IDENTITY, |parent, &node| {
+            world.get::<Transform>(node).map_or(parent, |local| {
+                world.get::<SpatialAffineOverride>(node).map_or_else(
+                    || parent * local.affine(),
+                    |exact| (parent.as_daffine3() * exact.0).as_affine3a(),
+                )
+            })
+        })
+    } else {
+        world.get::<GlobalTransform>(entity)?.affine()
+    };
+    Some((affine_to_transform(affine), exempt))
+}
+
+fn affine_to_transform(affine: Affine3A) -> Transform {
+    if let Some(transform) = Transform::try_from_affine(affine) {
+        return transform;
+    }
+    let (scale, rotation, translation) = affine.to_scale_rotation_translation();
+    Transform {
+        translation,
+        rotation,
+        scale,
     }
 }
 
@@ -522,6 +578,8 @@ pub enum PartitionLedgerError {
     LimitExceeded(&'static str),
     #[error("partition ledger payload contains duplicate {0}")]
     DuplicateEntry(&'static str),
+    #[error("partition ledger migration pointers and inbound records are inconsistent")]
+    InconsistentMigrationState,
     #[error("partition ledger allocation failed")]
     AllocationFailed,
 }
@@ -665,6 +723,7 @@ impl PartitionLedgerSnapshot {
             }
             measure_inbound_record(&mut total_bytes, record)?;
         }
+        validate_migration_bijection(&self.regions, &self.persistent_world)?;
         Ok(total_bytes)
     }
 
@@ -870,12 +929,49 @@ impl PartitionLedgerSnapshot {
         if reader.remaining() != 0 {
             return Err(PartitionLedgerError::TrailingBytes(reader.remaining()));
         }
+        validate_migration_bijection(&regions, &persistent_world)?;
         Ok(Self {
             version,
             regions,
             persistent_world,
         })
     }
+}
+
+fn validate_migration_bijection(
+    regions: &[ChunkStateSnapshot],
+    persistent_world: &[MigratedInboundRecord],
+) -> Result<(), PartitionLedgerError> {
+    let mut expected = BTreeMap::new();
+    let mut actual = BTreeMap::new();
+    for region in regions {
+        for entry in &region.entities {
+            if let ChunkEntityState::Migrated { destination } = entry.state {
+                let placement = PersistentPlacementId::new(region.region, entry.entity);
+                expected.insert(placement, destination);
+            }
+        }
+        for inbound in &region.inbound {
+            if actual
+                .insert(inbound.placement, OwnershipTarget::Region(region.region))
+                .is_some()
+            {
+                return Err(PartitionLedgerError::DuplicateEntry("migrated placement"));
+            }
+        }
+    }
+    for record in persistent_world {
+        if actual
+            .insert(record.placement, OwnershipTarget::PersistentWorld)
+            .is_some()
+        {
+            return Err(PartitionLedgerError::DuplicateEntry("migrated placement"));
+        }
+    }
+    if expected != actual {
+        return Err(PartitionLedgerError::InconsistentMigrationState);
+    }
+    Ok(())
 }
 
 // Minimum wire size for MigratedInboundRecord:
@@ -1603,10 +1699,8 @@ impl PartitionChunkLedger {
                 }
             }
         }
-        for (&placement, active) in &self.active_placements {
-            if placement.home_region == region
-                && !matches!(active.owner, OwnershipTarget::Region(owner) if owner == region && self.regions.get(&region).and_then(|r| r.active_instance) == active.instance.map(|i| (i, active.generation)))
-            {
+        for &placement in self.active_placements.keys() {
+            if placement.home_region == region {
                 suppressed.insert(placement.entity);
             }
         }
@@ -1652,9 +1746,52 @@ impl PartitionChunkLedger {
             .collect()
     }
 
+    fn resolve_placement_for_region(
+        &self,
+        region: RegionId,
+        entity: EntityUuid,
+    ) -> PersistentPlacementId {
+        if let Some(record) = self.regions.get(&region)
+            && let Some(&placement) = record
+                .inbound_entities
+                .keys()
+                .find(|placement| placement.entity == entity)
+        {
+            return placement;
+        }
+        if let Some(&placement) = self
+            .active_placements
+            .iter()
+            .find_map(|(placement, active)| {
+                (placement.entity == entity && active.owner == OwnershipTarget::Region(region))
+                    .then_some(placement)
+            })
+        {
+            return placement;
+        }
+        PersistentPlacementId::new(region, entity)
+    }
+
+    fn resolve_placement_in_world(
+        &self,
+        world: &World,
+        region: RegionId,
+        entity: EntityUuid,
+    ) -> PersistentPlacementId {
+        if let Some(live) = self
+            .regions
+            .get(&region)
+            .and_then(|record| record.live_entities.get(&entity).copied())
+            && let Some(&PersistentPlacement(placement)) = world.get::<PersistentPlacement>(live)
+        {
+            return placement;
+        }
+        self.resolve_placement_for_region(region, entity)
+    }
+
     /// Marks an entity as permanently consumed/despawned in `region`.
     pub fn record_region_despawned(&mut self, region: RegionId, entity: EntityUuid) {
-        let placement = PersistentPlacementId::new(region, entity);
+        let placement = self.resolve_placement_for_region(region, entity);
         self.record_placement_despawned(placement);
     }
 
@@ -1701,17 +1838,51 @@ impl PartitionChunkLedger {
         region: RegionId,
         entity: EntityUuid,
     ) -> bool {
-        let placement = PersistentPlacementId::new(region, entity);
-        let live = self
-            .active_placements
-            .get(&placement)
-            .map(|active| active.entity)
-            .or_else(|| {
-                self.regions
-                    .get(&region)
-                    .and_then(|record| record.live_entities.get(&entity).copied())
-            });
+        let placement = self.resolve_placement_in_world(world, region, entity);
+        let prev_active = self.active_placements.get(&placement).copied();
+        let live = prev_active.map(|active| active.entity).or_else(|| {
+            self.regions
+                .get(&region)
+                .and_then(|record| record.live_entities.get(&entity).copied())
+        });
+        let mut despawned_descendants = Vec::new();
+        if let Some(live_entity) = live {
+            let mut stack = Vec::new();
+            if let Some(children) = world.get::<Children>(live_entity) {
+                stack.extend(children.iter().copied());
+            }
+            while let Some(child) = stack.pop() {
+                if let Some(&PersistentPlacement(child_placement)) =
+                    world.get::<PersistentPlacement>(child)
+                {
+                    despawned_descendants.push((child_placement, child));
+                }
+                if let Some(children) = world.get::<Children>(child) {
+                    stack.extend(children.iter().copied());
+                }
+            }
+        }
         self.record_placement_despawned(placement);
+        for (child_placement, child_entity) in despawned_descendants {
+            if let Some(active) = self.active_placements.get(&child_placement).copied()
+                && active.entity == child_entity
+            {
+                self.active_placements.remove(&child_placement);
+                if let OwnershipTarget::Region(owner_region) = active.owner
+                    && let Some(owner_record) = self.regions.get_mut(&owner_region)
+                    && owner_record.live_entities.get(&child_placement.entity)
+                        == Some(&child_entity)
+                {
+                    owner_record.live_entities.remove(&child_placement.entity);
+                }
+            }
+        }
+        if let Some(mut manager) = world.get_resource_mut::<SceneManager>() {
+            manager.release_migrated_placement_lease(
+                placement,
+                prev_active.and_then(|active| active.instance),
+            );
+        }
         live.is_some_and(|live_entity| world.despawn(live_entity))
     }
 
@@ -1796,7 +1967,8 @@ impl PartitionChunkLedger {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> u64 {
-        self.record_placement_mutated(PersistentPlacementId::new(region, entity), key, value)
+        let placement = self.resolve_placement_for_region(region, entity);
+        self.record_placement_mutated(placement, key, value)
     }
 
     /// Records a key-value mutation for an entity and returns its updated monotonic revision.
@@ -1812,11 +1984,10 @@ impl PartitionChunkLedger {
         self.record_region_mutated(region, entity, key, value)
     }
 
-    /// Validates codec bounds before recording a key-value mutation.
-    pub fn try_record_region_mutated(
+    /// Validates codec bounds before recording a key-value mutation for a persistent placement.
+    pub fn try_record_placement_mutated(
         &mut self,
-        region: RegionId,
-        entity: EntityUuid,
+        placement: PersistentPlacementId,
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Result<u64, PartitionLedgerError> {
@@ -1825,11 +1996,12 @@ impl PartitionChunkLedger {
         if key.len() > MAX_STRING_BYTES || value.len() > MAX_STRING_BYTES {
             return Err(PartitionLedgerError::LimitExceeded("string length"));
         }
-        let existing_record = self.regions.get(&region);
+        let existing_record = self.regions.get(&placement.home_region);
         if existing_record.is_none() && self.regions.len() >= MAX_LEDGER_CHUNKS {
             return Err(PartitionLedgerError::LimitExceeded("chunk count"));
         }
-        let existing_entity = existing_record.and_then(|rec| rec.persisted_entities.get(&entity));
+        let existing_entity =
+            existing_record.and_then(|rec| rec.persisted_entities.get(&placement.entity));
         if existing_entity.is_none() {
             if let Some(rec) = existing_record
                 && rec.persisted_entities.len() >= MAX_ENTITIES_PER_CHUNK
@@ -1845,15 +2017,52 @@ impl PartitionChunkLedger {
             if total_entities >= MAX_TOTAL_ENTITIES {
                 return Err(PartitionLedgerError::LimitExceeded("total entities"));
             }
-        } else if let Some(ChunkEntityState::Mutated { state, .. }) = existing_entity
-            && !state.contains_key(&key)
-            && state.len() >= MAX_STATE_PAIRS_PER_ENTITY
-        {
-            return Err(PartitionLedgerError::LimitExceeded(
-                "state pairs per entity",
-            ));
+        } else {
+            match existing_entity {
+                Some(ChunkEntityState::Mutated { state, .. }) => {
+                    if !state.contains_key(&key) && state.len() >= MAX_STATE_PAIRS_PER_ENTITY {
+                        return Err(PartitionLedgerError::LimitExceeded(
+                            "state pairs per entity",
+                        ));
+                    }
+                }
+                Some(ChunkEntityState::Migrated { destination }) => {
+                    let target_state = match destination {
+                        OwnershipTarget::Region(dest_region) => self
+                            .regions
+                            .get(dest_region)
+                            .and_then(|rec| rec.inbound_entities.get(&placement))
+                            .and_then(|inbound| inbound.persisted_state.as_ref()),
+                        OwnershipTarget::PersistentWorld => self
+                            .persistent_world
+                            .get(&placement)
+                            .and_then(|inbound| inbound.persisted_state.as_ref()),
+                    };
+                    if let Some(persisted) = target_state
+                        && !persisted.state.contains_key(&key)
+                        && persisted.state.len() >= MAX_STATE_PAIRS_PER_ENTITY
+                    {
+                        return Err(PartitionLedgerError::LimitExceeded(
+                            "state pairs per entity",
+                        ));
+                    }
+                }
+                Some(ChunkEntityState::Despawned) | None => {}
+            }
         }
-        Ok(self.record_region_mutated(region, entity, key, value))
+        Ok(self.record_placement_mutated(placement, key, value))
+    }
+
+    /// Validates codec bounds before recording a key-value mutation.
+    pub fn try_record_region_mutated(
+        &mut self,
+        region: RegionId,
+        entity: EntityUuid,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<u64, PartitionLedgerError> {
+        let placement = self.resolve_placement_for_region(region, entity);
+        self.try_record_placement_mutated(placement, key, value)
     }
 
     /// Validates codec bounds before recording a key-value mutation (2D bridge).
@@ -1889,12 +2098,8 @@ impl PartitionChunkLedger {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> u64 {
-        self.record_placement_mutated_in_world(
-            world,
-            PersistentPlacementId::new(region, entity),
-            key,
-            value,
-        )
+        let placement = self.resolve_placement_in_world(world, region, entity);
+        self.record_placement_mutated_in_world(world, placement, key, value)
     }
 
     /// Records a mutation and updates [`ChunkEntityPersistedState`] on the live ECS entity.
@@ -1922,12 +2127,9 @@ impl PartitionChunkLedger {
         value: impl Into<String>,
     ) -> Result<u64, PartitionLedgerError> {
         let region = self.resolve_2d_write_region(chunk, scene);
-        let revision = self.try_record_region_mutated(region, entity, key, value)?;
-        self.sync_live_placement_component(
-            world,
-            PersistentPlacementId::new(region, entity),
-            revision,
-        );
+        let placement = self.resolve_placement_in_world(world, region, entity);
+        let revision = self.try_record_placement_mutated(placement, key, value)?;
+        self.sync_live_placement_component(world, placement, revision);
         Ok(revision)
     }
 
@@ -1987,7 +2189,8 @@ impl PartitionChunkLedger {
     }
 
     /// Records an atomic ownership migration (`A -> B`, `B -> C`, `C -> A`, `A -> PersistentWorld`,
-    /// or `PersistentWorld -> B`) preserving orthogonal `PersistedEntityState` and world pose.
+    /// or `PersistentWorld -> B`) preserving orthogonal `PersistedEntityState`, world pose, and
+    /// live descendant placement bindings.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_migration(
         &mut self,
@@ -2000,6 +2203,7 @@ impl PartitionChunkLedger {
         scale: Vec3,
         live_entity: Entity,
         dest_instance: Option<(SceneInstanceId, u64)>,
+        descendants: &[(PersistentPlacementId, Entity)],
     ) {
         let persisted_state = self.placement_persisted_state(placement);
         // Remove any previous inbound record at prior owner.
@@ -2033,12 +2237,17 @@ impl PartitionChunkLedger {
             .insert(placement.entity, ChunkEntityState::Migrated { destination });
 
         // Store durable inbound record at destination owner.
+        let normalized_rotation = if rotation.is_finite() && rotation.length_squared() > 0.0 {
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
         let inbound = MigratedInboundRecord {
             placement,
             template_scene,
             template_entity,
             absolute_translation: WorldPoint3d::from_array(absolute_translation),
-            rotation,
+            rotation: normalized_rotation,
             scale,
             persisted_state,
         };
@@ -2067,6 +2276,38 @@ impl PartitionChunkLedger {
                 entity: live_entity,
             },
         );
+
+        // Move descendant live bindings so they never linger pointing at the source region.
+        for &(desc_placement, desc_entity) in descendants {
+            if let Some(prev_active) = self.active_placements.remove(&desc_placement)
+                && let OwnershipTarget::Region(prev_region) = prev_active.owner
+                && let Some(prev_record) = self.regions.get_mut(&prev_region)
+                && prev_record.live_entities.get(&desc_placement.entity)
+                    == Some(&prev_active.entity)
+            {
+                prev_record.live_entities.remove(&desc_placement.entity);
+            } else if let Some(home_record) = self.regions.get_mut(&desc_placement.home_region)
+                && home_record.live_entities.get(&desc_placement.entity) == Some(&desc_entity)
+            {
+                home_record.live_entities.remove(&desc_placement.entity);
+            }
+            if let OwnershipTarget::Region(dest_region) = destination {
+                let dest_record = self.regions.entry(dest_region).or_default();
+                dest_record
+                    .live_entities
+                    .insert(desc_placement.entity, desc_entity);
+            }
+            self.active_placements.insert(
+                desc_placement,
+                ActivePlacement {
+                    owner: destination,
+                    instance,
+                    generation,
+                    entity: desc_entity,
+                },
+            );
+        }
+
         self.bump_revision();
     }
 
@@ -2096,10 +2337,8 @@ impl PartitionChunkLedger {
                 && active.owner == OwnershipTarget::Region(region)
                 && active.instance == Some(instance)
                 && active.generation == generation
-                && let Ok(entity_ref) = world.get_entity(active.entity)
-                && let Some(transform) = entity_ref.get::<Transform>()
+                && let Some((transform, exempt)) = extract_local_origin_pose(world, active.entity)
             {
-                let exempt = entity_ref.contains::<OriginExempt>();
                 let world_pos = if exempt {
                     transform.translation.as_dvec3().to_array()
                 } else {
@@ -2111,7 +2350,7 @@ impl PartitionChunkLedger {
                     && transform.scale.is_finite()
                 {
                     inbound.absolute_translation = WorldPoint3d::from_array(world_pos);
-                    inbound.rotation = transform.rotation;
+                    inbound.rotation = transform.rotation.normalize();
                     inbound.scale = transform.scale;
                 }
             }
@@ -2133,13 +2372,9 @@ impl PartitionChunkLedger {
             .copied()
             .unwrap_or_default();
         for (&placement, active) in &self.active_placements {
-            let Ok(entity_ref) = world.get_entity(active.entity) else {
+            let Some((transform, exempt)) = extract_local_origin_pose(world, active.entity) else {
                 continue;
             };
-            let Some(transform) = entity_ref.get::<Transform>() else {
-                continue;
-            };
-            let exempt = entity_ref.contains::<OriginExempt>();
             let world_pos = if exempt {
                 transform.translation.as_dvec3().to_array()
             } else {
@@ -2161,7 +2396,7 @@ impl PartitionChunkLedger {
             };
             if let Some(inbound) = target {
                 inbound.absolute_translation = WorldPoint3d::from_array(world_pos);
-                inbound.rotation = transform.rotation;
+                inbound.rotation = transform.rotation.normalize();
                 inbound.scale = transform.scale;
             }
         }
@@ -2177,6 +2412,7 @@ impl PartitionChunkLedger {
         generation: u64,
         authored_live: &[(EntityUuid, Entity)],
         inbound_live: &[(PersistentPlacementId, Entity)],
+        inbound_descendants: &[(PersistentPlacementId, Entity)],
         suppressed_despawned: usize,
         suppressed_migrated: usize,
         restored_mutated: usize,
@@ -2198,6 +2434,18 @@ impl PartitionChunkLedger {
             );
         }
         for &(placement, entity) in inbound_live {
+            record.live_entities.insert(placement.entity, entity);
+            self.active_placements.insert(
+                placement,
+                ActivePlacement {
+                    owner: OwnershipTarget::Region(region),
+                    instance: Some(instance),
+                    generation,
+                    entity,
+                },
+            );
+        }
+        for &(placement, entity) in inbound_descendants {
             record.live_entities.insert(placement.entity, entity);
             self.active_placements.insert(
                 placement,
@@ -2266,21 +2514,31 @@ impl PartitionChunkLedger {
             ..Default::default()
         };
 
+        let mut old_active = None;
         let stale_entities: Vec<Entity> = self
             .regions
             .get_mut(&region)
             .map(|record| {
-                if let Some((old_instance, _)) = record.active_instance.take()
-                    && old_instance != instance
-                    && let Some(mut manager) = world.get_resource_mut::<SceneManager>()
-                {
-                    manager.despawn_scene(old_instance);
+                if let Some((old_instance, old_gen)) = record.active_instance.take() {
+                    old_active = Some((old_instance, old_gen));
+                    if old_instance != instance
+                        && let Some(mut manager) = world.get_resource_mut::<SceneManager>()
+                    {
+                        manager.despawn_scene(old_instance);
+                    }
                 }
                 std::mem::take(&mut record.live_entities)
                     .into_values()
                     .collect()
             })
             .unwrap_or_default();
+        if let Some((old_instance, old_gen)) = old_active {
+            self.active_placements.retain(|_, active| {
+                !(active.owner == OwnershipTarget::Region(region)
+                    && active.instance == Some(old_instance)
+                    && active.generation == old_gen)
+            });
+        }
         for stale in stale_entities {
             if world.despawn(stale) {
                 report.duplicates_prevented += 1;
@@ -2305,6 +2563,15 @@ impl PartitionChunkLedger {
                     }
                     Some(ChunkEntityState::Mutated { revision, state }) => {
                         record.live_entities.insert(entity_uuid, entity);
+                        self.active_placements.insert(
+                            PersistentPlacementId::new(region, entity_uuid),
+                            ActivePlacement {
+                                owner: OwnershipTarget::Region(region),
+                                instance: Some(instance),
+                                generation: 0,
+                                entity,
+                            },
+                        );
                         actions.push(ReconcileAction::RestoreMutated(
                             entity,
                             ChunkEntityPersistedState {
@@ -2318,6 +2585,15 @@ impl PartitionChunkLedger {
                     }
                     None => {
                         record.live_entities.insert(entity_uuid, entity);
+                        self.active_placements.insert(
+                            PersistentPlacementId::new(region, entity_uuid),
+                            ActivePlacement {
+                                owner: OwnershipTarget::Region(region),
+                                instance: Some(instance),
+                                generation: 0,
+                                entity,
+                            },
+                        );
                         report.spawned_fresh += 1;
                     }
                 }
@@ -2359,24 +2635,39 @@ impl PartitionChunkLedger {
     /// empty vector unless chunks were loaded before the ledger resource was inserted.
     pub fn reconcile_world(world: &mut World) -> Vec<ReconcileChunkReport> {
         if !world.contains_resource::<PartitionChunkLedger>()
-            || !world.contains_resource::<WorldPartitionState>()
             || !world.contains_resource::<SceneManager>()
         {
             return Vec::new();
         }
         let mut reports = Vec::new();
         world.resource_scope(|world, mut ledger: Mut<PartitionChunkLedger>| {
-            let state = world.resource::<WorldPartitionState>();
             let manager = world.resource::<SceneManager>();
-            let ready: BTreeMap<RegionId, SceneInstanceId> = state
-                .resident_regions()
+            let mut ready: BTreeMap<RegionId, SceneInstanceId> = world
+                .get_resource::<WorldPartitionState>()
+                .into_iter()
+                .flat_map(WorldPartitionState::resident_regions)
                 .filter(|&(_, instance)| manager.state(instance) == Some(&SceneLoadState::Ready))
                 .collect();
+            for (region, instance) in manager.ready_region_instances() {
+                ready.entry(region).or_insert(instance);
+            }
+            let mut stale_regions = Vec::new();
             for (&region, record) in &mut ledger.regions {
-                if record.active_instance.is_some() && !ready.contains_key(&region) {
+                if let Some((active_inst, active_gen)) = record.active_instance
+                    && !ready.contains_key(&region)
+                    && manager.state(active_inst) != Some(&SceneLoadState::Ready)
+                {
                     record.active_instance = None;
                     record.live_entities.clear();
+                    stale_regions.push((region, active_inst, active_gen));
                 }
+            }
+            for (region, active_inst, active_gen) in stale_regions {
+                ledger.active_placements.retain(|_, active| {
+                    !(active.owner == OwnershipTarget::Region(region)
+                        && active.instance == Some(active_inst)
+                        && active.generation == active_gen)
+                });
             }
             for (region, instance) in ready {
                 if ledger.active_instance(region) == Some(instance) {
@@ -2770,6 +3061,7 @@ mod tests {
             Vec3::new(1.0, 1.25, 1.0),
             Entity::from_bits(10),
             Some((SceneInstanceId::from_raw(2), 1)),
+            &[],
         );
         let comp_placement = PersistentPlacementId::new(region_a, companion);
         ledger.record_migration(
@@ -2782,6 +3074,7 @@ mod tests {
             Vec3::ONE,
             Entity::from_bits(11),
             None,
+            &[],
         );
 
         let snapshot = ledger.snapshot();
@@ -2792,5 +3085,226 @@ mod tests {
         let binary_bytes = snapshot.encode_bytes().unwrap();
         let decoded_bin = PartitionLedgerSnapshot::decode_bytes(&binary_bytes).unwrap();
         assert_eq!(decoded_bin, snapshot);
+    }
+
+    #[test]
+    fn snapshot_bijection_and_unit_quaternion_validation() {
+        use nara_reflect::Schema;
+
+        let region_a = RegionId::new(asset_id(1), [0, 0, 0]);
+        let region_b = RegionId::new(asset_id(2), [1, 0, 0]);
+        let region_c = RegionId::new(asset_id(3), [2, 0, 0]);
+        let npc = entity_id(7);
+        let placement = PersistentPlacementId::new(region_a, npc);
+
+        let valid_record = MigratedInboundRecord {
+            placement,
+            template_scene: region_a.scene,
+            template_entity: npc,
+            absolute_translation: WorldPoint3d::new(10.0, 2.0, -3.0),
+            rotation: Quat::from_rotation_y(0.75),
+            scale: Vec3::ONE,
+            persisted_state: None,
+        };
+
+        // 1. Dangling Migrated pointer with no inbound record must be rejected everywhere.
+        let dangling = PartitionLedgerSnapshot {
+            version: PartitionLedgerSnapshot::CURRENT_VERSION,
+            regions: vec![ChunkStateSnapshot {
+                region: region_a,
+                visit_count: 1,
+                entities: vec![ChunkEntityStateSnapshot {
+                    entity: npc,
+                    state: ChunkEntityState::Migrated {
+                        destination: OwnershipTarget::Region(region_b),
+                    },
+                }],
+                inbound: Vec::new(),
+            }],
+            persistent_world: Vec::new(),
+        };
+        assert_eq!(
+            dangling.validate(),
+            Err(PartitionLedgerError::InconsistentMigrationState)
+        );
+        assert_eq!(
+            dangling.encode_bytes(),
+            Err(PartitionLedgerError::InconsistentMigrationState)
+        );
+        assert!(
+            dangling.encode_postcard().is_err(),
+            "Schema::encode_postcard must also reject inconsistent migration snapshots"
+        );
+
+        // Craft matching wire bytes for dangling pointer and verify decode_bytes rejects it.
+        let mut dangling_wire = Vec::new();
+        dangling_wire.extend_from_slice(LEDGER_MAGIC);
+        dangling_wire.extend_from_slice(&PartitionLedgerSnapshot::CURRENT_VERSION.to_le_bytes());
+        dangling_wire.extend_from_slice(&1u32.to_le_bytes());
+        push_region(&mut dangling_wire, region_a);
+        dangling_wire.extend_from_slice(&1u64.to_le_bytes());
+        dangling_wire.extend_from_slice(&1u32.to_le_bytes());
+        dangling_wire.extend_from_slice(npc.as_uuid().as_bytes());
+        dangling_wire.push(2); // Migrated
+        dangling_wire.push(0); // Region
+        push_region(&mut dangling_wire, region_b);
+        dangling_wire.extend_from_slice(&0u32.to_le_bytes()); // inbound
+        dangling_wire.extend_from_slice(&0u32.to_le_bytes()); // persistent_world
+        assert_eq!(
+            PartitionLedgerSnapshot::decode_bytes(&dangling_wire),
+            Err(PartitionLedgerError::InconsistentMigrationState)
+        );
+
+        // 2. Orphan inbound record without a matching Migrated pointer must be rejected.
+        let orphan_inbound = PartitionLedgerSnapshot {
+            version: PartitionLedgerSnapshot::CURRENT_VERSION,
+            regions: vec![ChunkStateSnapshot {
+                region: region_b,
+                visit_count: 1,
+                entities: Vec::new(),
+                inbound: vec![valid_record.clone()],
+            }],
+            persistent_world: Vec::new(),
+        };
+        assert_eq!(
+            orphan_inbound.validate(),
+            Err(PartitionLedgerError::InconsistentMigrationState)
+        );
+
+        // 3. Mismatched destination (A points to B, but inbound lives in C) must be rejected.
+        let wrong_dest = PartitionLedgerSnapshot {
+            version: PartitionLedgerSnapshot::CURRENT_VERSION,
+            regions: vec![
+                ChunkStateSnapshot {
+                    region: region_a,
+                    visit_count: 1,
+                    entities: vec![ChunkEntityStateSnapshot {
+                        entity: npc,
+                        state: ChunkEntityState::Migrated {
+                            destination: OwnershipTarget::Region(region_b),
+                        },
+                    }],
+                    inbound: Vec::new(),
+                },
+                ChunkStateSnapshot {
+                    region: region_c,
+                    visit_count: 1,
+                    entities: Vec::new(),
+                    inbound: vec![valid_record.clone()],
+                },
+            ],
+            persistent_world: Vec::new(),
+        };
+        assert_eq!(
+            wrong_dest.validate(),
+            Err(PartitionLedgerError::InconsistentMigrationState)
+        );
+
+        // 4. Non-unit quaternion fails has_valid_pose()/validate(), while local_transform normalizes.
+        let mut non_unit = valid_record;
+        non_unit.rotation = Quat::from_xyzw(0.0, 2.0, 0.0, 2.0);
+        assert!(!non_unit.has_valid_pose());
+        let local = non_unit.local_transform(WorldOriginOffset3d::default(), false);
+        assert!(
+            (local.rotation.length_squared() - 1.0).abs() <= 1e-5,
+            "local_transform must normalize rotation, got {:?}",
+            local.rotation
+        );
+        let bad_pose_snapshot = PartitionLedgerSnapshot {
+            version: PartitionLedgerSnapshot::CURRENT_VERSION,
+            regions: vec![ChunkStateSnapshot {
+                region: region_a,
+                visit_count: 1,
+                entities: vec![ChunkEntityStateSnapshot {
+                    entity: npc,
+                    state: ChunkEntityState::Migrated {
+                        destination: OwnershipTarget::PersistentWorld,
+                    },
+                }],
+                inbound: Vec::new(),
+            }],
+            persistent_world: vec![non_unit],
+        };
+        assert_eq!(
+            bad_pose_snapshot.validate(),
+            Err(PartitionLedgerError::InvalidPose)
+        );
+    }
+
+    #[test]
+    fn try_record_region_mutated_enforces_state_pair_limit_on_migrated_entities() {
+        let region_a = RegionId::new(asset_id(1), [0, 0, 0]);
+        let region_b = RegionId::new(asset_id(2), [1, 0, 0]);
+        let npc_region = entity_id(10);
+        let npc_pw = entity_id(11);
+
+        let mut ledger = PartitionChunkLedger::new();
+        let placement_b = PersistentPlacementId::new(region_a, npc_region);
+        ledger.record_migration(
+            placement_b,
+            OwnershipTarget::Region(region_b),
+            region_a.scene,
+            npc_region,
+            [1.0, 2.0, 3.0],
+            Quat::IDENTITY,
+            Vec3::ONE,
+            Entity::from_bits(1),
+            Some((SceneInstanceId::from_raw(2), 1)),
+            &[],
+        );
+        let placement_pw = PersistentPlacementId::new(region_a, npc_pw);
+        ledger.record_migration(
+            placement_pw,
+            OwnershipTarget::PersistentWorld,
+            region_a.scene,
+            npc_pw,
+            [4.0, 5.0, 6.0],
+            Quat::IDENTITY,
+            Vec3::ONE,
+            Entity::from_bits(2),
+            None,
+            &[],
+        );
+
+        // Mutate migrated entity via its CURRENT region (region_b) up to MAX_STATE_PAIRS_PER_ENTITY!
+        for i in 0..MAX_STATE_PAIRS_PER_ENTITY {
+            assert_eq!(
+                ledger
+                    .try_record_region_mutated(region_b, npc_region, format!("k{i:04}"), "v")
+                    .unwrap(),
+                (i + 1) as u64
+            );
+        }
+        assert_eq!(
+            ledger.try_record_region_mutated(region_b, npc_region, "overflow", "no"),
+            Err(PartitionLedgerError::LimitExceeded(
+                "state pairs per entity"
+            ))
+        );
+        // Updating an existing key still succeeds.
+        assert_eq!(
+            ledger
+                .try_record_region_mutated(region_b, npc_region, "k0000", "updated")
+                .unwrap(),
+            (MAX_STATE_PAIRS_PER_ENTITY + 1) as u64
+        );
+        // Ensure no corrupt entry was added to region_b's persisted_entities!
+        assert!(ledger.entity_state(region_b, npc_region).is_none());
+
+        // Same limit enforced for PersistentWorld entities!
+        for i in 0..MAX_STATE_PAIRS_PER_ENTITY {
+            assert_eq!(
+                ledger
+                    .try_record_region_mutated(region_a, npc_pw, format!("p{i:04}"), "v")
+                    .unwrap(),
+                (i + 1) as u64
+            );
+        }
+        assert_eq!(
+            ledger.try_record_region_mutated(region_a, npc_pw, "overflow", "no"),
+            Err(PartitionLedgerError::LimitExceeded(
+                "state pairs per entity"
+            ))
+        );
     }
 }

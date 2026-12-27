@@ -1,9 +1,16 @@
-use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use nara_asset::{AssetLease, AssetProductRef, AssetServer, Assets, load_asset_sync};
+use nara_asset::{AssetProductRef, AssetServer, RuntimeAssetSource, load_asset_sync};
 use nara_core::{EntityUuid, Quat, Vec3};
-use nara_ecs::{ChildOf, Children, Entity, Mut, World, bevy_ecs::entity::EntityHashSet};
-use nara_scene_data::PersistentPlacementId;
+use nara_ecs::{
+    ChildOf, Children, Component, Entity, Mut, World,
+    bevy_ecs::{
+        entity::{EntityHashMap, EntityHashSet},
+        lifecycle::HookContext,
+        world::DeferredWorld,
+    },
+};
+use nara_scene_data::{AnimationTargetBindings, PersistentPlacementId};
 
 use crate::{
     EntityIdentity, WorldOriginOffset3d,
@@ -11,14 +18,15 @@ use crate::{
     partition::{
         ChunkCoord2d, ChunkEntityPersistedState, OwnershipTarget, PartitionApplyContext,
         PartitionChunkLedger, PartitionEntityStateAppliers, PersistentPlacement,
-        PersistentWorldMember,
+        PersistentWorldMember, extract_local_origin_pose,
     },
     spatial::{OriginExempt, Transform},
 };
 
 use super::{
-    LiveEntityAddress, SceneAsset, SceneEntityIdentity, SceneError, SceneInstanceId,
-    SceneLoadState, SceneManager, SceneMember, SceneRegistry, spawn,
+    LiveEntityAddress, SceneAsset, SceneDependencies, SceneEntityIdentity, SceneError,
+    SceneInstanceId, SceneLease, SceneLoadState, SceneManager, SceneMember, SceneRegistry, preload,
+    spawn,
 };
 
 /// Destination owner for [`SceneManager::migrate_entity_ownership`].
@@ -41,10 +49,41 @@ pub struct MigrationReceipt {
     pub placement: Option<PersistentPlacementId>,
 }
 
+/// Stable ownership key for per-entity migrated asset leases and `PersistentWorld` entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum MigratedLeaseKey {
+    Placement(PersistentPlacementId),
+    Unplaced(Entity),
+}
+
+/// Crate-internal lifecycle marker attached to every entity owned by `PersistentWorld`
+/// (both region-placed and non-region additive entities) so despawn/removal immediately prunes
+/// `SceneManager::persistent_world` and drops its asset leases.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[component(on_remove = unindex_persistent_world_member)]
+pub(super) struct PersistentWorldOwned(pub(super) MigratedLeaseKey);
+
+fn unindex_persistent_world_member(mut world: DeferredWorld, ctx: HookContext) {
+    let key = world.get::<PersistentWorldOwned>(ctx.entity).unwrap().0;
+    if let Some(mut manager) = world.get_resource_mut::<SceneManager>() {
+        let remove_entry = if let Some(entry) = manager.persistent_world.get_mut(&key) {
+            entry.entities.retain(|&entity| entity != ctx.entity);
+            entry.prefab_targets.remove(&ctx.entity);
+            entry.root == ctx.entity || entry.entities.is_empty()
+        } else {
+            false
+        };
+        if remove_entry {
+            manager.persistent_world.remove(&key);
+        }
+    }
+}
+
 pub(super) struct PersistentWorldEntry {
     pub(super) root: Entity,
     pub(super) entities: Vec<Entity>,
-    pub(super) leases: Vec<AssetLease>,
+    pub(super) leases: Vec<SceneLease>,
+    pub(super) prefab_targets: EntityHashMap<(Arc<AnimationTargetBindings>, EntityUuid)>,
 }
 
 impl SceneManager {
@@ -56,13 +95,44 @@ impl SceneManager {
             .any(|entry| entry.root == entity || entry.entities.contains(&entity))
     }
 
+    pub(super) fn prune_dead_persistent_world(&mut self, world: &World) {
+        self.persistent_world.retain(|_, entry| {
+            entry
+                .entities
+                .retain(|&entity| world.get_entity(entity).is_ok());
+            entry
+                .prefab_targets
+                .retain(|&entity, _| world.get_entity(entity).is_ok());
+            world.get_entity(entry.root).is_ok() && !entry.entities.is_empty()
+        });
+    }
+
+    pub(crate) fn release_migrated_placement_lease(
+        &mut self,
+        placement: PersistentPlacementId,
+        owner_instance: Option<SceneInstanceId>,
+    ) {
+        let key = MigratedLeaseKey::Placement(placement);
+        self.persistent_world.remove(&key);
+        if let Some(inst) = owner_instance {
+            if let Some(entry) = self.instances.get_mut(&inst) {
+                entry.migrated_leases.remove(&key);
+            }
+        } else {
+            for entry in self.instances.values_mut() {
+                entry.migrated_leases.remove(&key);
+            }
+        }
+    }
+
     /// Atomically transfers `root` and its owned descendant subtree to `target` without changing
     /// any ECS `Entity` handles.
     ///
-    /// Preflights destination readiness (rejecting `Retiring` or non-`Ready` targets), subtree
-    /// hierarchy, UUID conflicts, world-pose / `OriginExempt` detachment via `detach_parent_in_place`,
-    /// and destination asset lease acquisition BEFORE mutating ECS membership, `SceneManager`
-    /// tables, or `PartitionChunkLedger`.
+    /// Preflights destination readiness (rejecting `Retiring` or non-`Ready` targets), source
+    /// readiness (rejecting retiring or non-`Ready` sources), subtree hierarchy, UUID conflicts,
+    /// world-pose / `OriginExempt` detachment via `detach_parent_in_place`, and destination asset
+    /// lease acquisition BEFORE mutating ECS membership, `SceneManager` tables, or
+    /// `PartitionChunkLedger`.
     pub fn migrate_entity_ownership(
         world: &mut World,
         root: Entity,
@@ -75,6 +145,7 @@ impl SceneManager {
 
         let source_instance = world.get::<SceneMember>(root).map(|member| member.0);
         let existing_placement = world.get::<PersistentPlacement>(root).map(|p| p.0);
+        let existing_pw_key = world.get::<PersistentWorldOwned>(root).map(|owned| owned.0);
 
         // 1. Preflight destination readiness & forbid migrating into a retiring/unready target.
         let (dest_region, dest_generation) = match target {
@@ -118,6 +189,29 @@ impl SceneManager {
             }
         }
 
+        // Reject migrating out of any retiring, unfinished-retirement, or non-Ready scene instance.
+        {
+            let manager = world.resource::<SceneManager>();
+            let source_invalid = |inst: SceneInstanceId| {
+                manager.retiring.instances.contains(&inst)
+                    || manager.unfinished_retirements.contains_key(&inst)
+                    || manager
+                        .instances
+                        .get(&inst)
+                        .is_none_or(|entry| entry.state != SceneLoadState::Ready)
+            };
+            if source_instance.is_some_and(source_invalid)
+                || migrated_entities.iter().any(|&entity| {
+                    manager.retiring.entities.contains(&entity)
+                        || world
+                            .get::<SceneMember>(entity)
+                            .is_some_and(|&SceneMember(inst)| source_invalid(inst))
+                })
+            {
+                return Err(SceneError::MigrationSourceMissing { entity: root });
+            }
+        }
+
         // Check if this is already a clean no-op in the target owner.
         if let MigrationTarget::Scene(dest) = target
             && source_instance == Some(dest)
@@ -138,7 +232,8 @@ impl SceneManager {
         }
         if target == MigrationTarget::PersistentWorld
             && source_instance.is_none()
-            && world.get::<PersistentWorldMember>(root).is_some()
+            && (world.get::<PersistentWorldMember>(root).is_some()
+                || world.get::<PersistentWorldOwned>(root).is_some())
             && world.get::<ChildOf>(root).is_none()
         {
             return Ok(MigrationReceipt {
@@ -150,33 +245,25 @@ impl SceneManager {
             });
         }
 
-        // Reject retiring entities and UUID conflicts in destination instance.
-        {
+        // Reject UUID conflicts in destination instance.
+        if let MigrationTarget::Scene(dest) = target {
             let manager = world.resource::<SceneManager>();
-            if migrated_entities
-                .iter()
-                .any(|e| manager.retiring.entities.contains(e))
-            {
-                return Err(SceneError::MigrationSourceMissing { entity: root });
-            }
-            if let MigrationTarget::Scene(dest) = target {
-                let dest_entry = &manager.instances[&dest];
-                for &entity in &migrated_entities {
-                    if let Some(EntityIdentity(uuid)) = world.get::<EntityIdentity>(entity)
-                        && let Some(&existing) = dest_entry.entities.get(uuid)
-                        && existing != entity
-                        && world.get_entity(existing).is_ok()
-                    {
-                        return Err(SceneError::MigrationUuidConflict {
-                            uuid: *uuid,
-                            target: dest,
-                        });
-                    }
+            let dest_entry = &manager.instances[&dest];
+            for &entity in &migrated_entities {
+                if let Some(EntityIdentity(uuid)) = world.get::<EntityIdentity>(entity)
+                    && let Some(&existing) = dest_entry.entities.get(uuid)
+                    && existing != entity
+                    && world.get_entity(existing).is_ok()
+                {
+                    return Err(SceneError::MigrationUuidConflict {
+                        uuid: *uuid,
+                        target: dest,
+                    });
                 }
             }
         }
 
-        // 3. Determine immutable PersistentPlacementId and template coordinates.
+        // 3. Determine immutable PersistentPlacementId, lease key, and template coordinates.
         let (source_region, source_scene_id) = source_instance
             .and_then(|src| world.resource::<SceneManager>().instances.get(&src))
             .map_or((None, None), |entry| (entry.region, Some(entry.scene_id)));
@@ -186,6 +273,11 @@ impl SceneManager {
             let uuid = world.get::<EntityIdentity>(root)?.0;
             Some(PersistentPlacementId::new(region, uuid))
         });
+
+        let lease_key = placement
+            .map(MigratedLeaseKey::Placement)
+            .or(existing_pw_key)
+            .unwrap_or(MigratedLeaseKey::Unplaced(root));
 
         let (template_scene, template_entity) = if let Some(p) = placement {
             let existing_template =
@@ -207,41 +299,63 @@ impl SceneManager {
             )
         };
 
-        // 4. Acquire destination asset lease BEFORE any ownership mutation so refcounts never dip.
-        let leased_products: BTreeSet<AssetProductRef> = {
+        // 4. Acquire per-placement destination asset leases BEFORE any ownership mutation so
+        //    refcounts never dip, moving only this entity/subtree's leases on onward hops instead
+        //    of monotonically cloning the entire source scene's leases.
+        let mut candidate_keys = vec![lease_key];
+        for &entity in &migrated_entities {
+            if entity == root {
+                continue;
+            }
+            if let Some(&PersistentPlacement(desc_p)) = world.get::<PersistentPlacement>(entity) {
+                let k = MigratedLeaseKey::Placement(desc_p);
+                if !candidate_keys.contains(&k) {
+                    candidate_keys.push(k);
+                }
+            }
+            let unplaced = MigratedLeaseKey::Unplaced(entity);
+            if !candidate_keys.contains(&unplaced) {
+                candidate_keys.push(unplaced);
+            }
+        }
+        let (transferred_leases, moved_src_keys) = {
             let manager = world.resource::<SceneManager>();
-            let mut products = BTreeSet::new();
+            let server = world.resource::<AssetServer>();
+            let mut leases = Vec::new();
+            let mut moved_keys = Vec::new();
             if let Some(src) = source_instance
                 && let Some(src_entry) = manager.instances.get(&src)
             {
-                if let Some(lease) = &src_entry.lease {
-                    products.extend(lease.lease.products().iter().copied());
+                for &key in &candidate_keys {
+                    if let Some(existing) = src_entry.migrated_leases.get(&key) {
+                        for lease in existing {
+                            leases.push(lease.clone_lease(server));
+                        }
+                        moved_keys.push(key);
+                    }
                 }
-                for extra in &src_entry.migrated_leases {
-                    products.extend(extra.products().iter().copied());
+                if !moved_keys.contains(&lease_key)
+                    && let Some(src_lease) = &src_entry.lease
+                {
+                    leases.push(src_lease.clone_lease(server));
                 }
             }
-            if let Some(p) = placement
-                && let Some(pw) = manager.persistent_world.get(&p)
-            {
+            let pw_lookup = existing_pw_key.unwrap_or(lease_key);
+            if let Some(pw) = manager.persistent_world.get(&pw_lookup) {
                 for lease in &pw.leases {
-                    products.extend(lease.products().iter().copied());
+                    leases.push(lease.clone_lease(server));
                 }
             }
-            if let Some(p) = placement {
-                products.insert(AssetProductRef::primary(p.home_region.scene));
+            if leases.is_empty()
+                && let Some(p) = placement
+            {
+                leases.push(SceneLease::acquire_closure(
+                    server,
+                    AssetProductRef::primary(p.home_region.scene),
+                    Vec::new(),
+                ));
             }
-            products
-        };
-        let transferred_lease = if leased_products.is_empty() {
-            None
-        } else {
-            Some(
-                world
-                    .resource::<AssetServer>()
-                    .leases()
-                    .acquire_products(leased_products),
-            )
+            (leases, moved_keys)
         };
 
         // 5. Detach from parent in place when parent is outside the destination owner, preserving
@@ -258,16 +372,19 @@ impl SceneManager {
             crate::detach_parent_in_place(world, root)?;
         }
 
-        // Capture live world pose of root AFTER any detach (so Transform is in local-origin space).
+        // Capture live local-origin world pose of root AFTER any detach (walking ancestors if
+        // `root` remained attached under a destination-owned parent!).
         let origin = world
             .get_resource::<WorldOriginOffset3d>()
             .copied()
             .unwrap_or_default();
-        let exempt = world.get::<OriginExempt>(root).is_some();
-        let local_transform = world
-            .get::<Transform>(root)
-            .copied()
-            .unwrap_or(Transform::IDENTITY);
+        let (local_transform, exempt) =
+            extract_local_origin_pose(world, root).unwrap_or_else(|| {
+                (
+                    Transform::IDENTITY,
+                    world.get::<OriginExempt>(root).is_some(),
+                )
+            });
         let abs_translation = if exempt {
             local_transform.translation.as_dvec3().to_array()
         } else {
@@ -286,7 +403,7 @@ impl SceneManager {
             Vec3::ONE
         };
 
-        // 6. Transfer ECS membership & SceneManager tables atomically.
+        // 6. Transfer ECS membership, SceneManager tables, and prefab target scopes atomically.
         let entity_uuids: Vec<(Entity, Option<EntityUuid>)> = migrated_entities
             .iter()
             .map(|&entity| {
@@ -302,6 +419,30 @@ impl SceneManager {
             })
             .collect();
 
+        let mut descendant_placements: Vec<(PersistentPlacementId, Entity)> = Vec::new();
+        for &(entity, uuid) in &entity_uuids {
+            if entity == root {
+                continue;
+            }
+            let desc_placement = world
+                .get::<PersistentPlacement>(entity)
+                .map(|p| p.0)
+                .or_else(|| {
+                    let uuid = uuid?;
+                    let region = source_region.or_else(|| placement.map(|p| p.home_region))?;
+                    Some(PersistentPlacementId::new(region, uuid))
+                });
+            if let Some(desc_p) = desc_placement {
+                descendant_placements.push((desc_p, entity));
+            }
+        }
+
+        let mut transferred_prefab_targets: EntityHashMap<(
+            Arc<AnimationTargetBindings>,
+            EntityUuid,
+        )> = EntityHashMap::default();
+        let pw_old_key = existing_pw_key.unwrap_or(lease_key);
+
         for &(entity, uuid) in &entity_uuids {
             if let Some(src) = source_instance {
                 let mut manager = world.resource_mut::<SceneManager>();
@@ -311,19 +452,33 @@ impl SceneManager {
                     {
                         src_entry.entities.remove(&uuid);
                     }
-                    if let Some((_, targets)) = &mut src_entry.prefab_targets {
-                        targets.remove(&entity);
+                    if let Some(migrated_binding) =
+                        src_entry.migrated_prefab_targets.remove(&entity)
+                    {
+                        transferred_prefab_targets.insert(entity, migrated_binding);
+                    } else if let Some((bindings, targets)) = &mut src_entry.prefab_targets
+                        && let Some(owner_uuid) = targets.remove(&entity)
+                    {
+                        transferred_prefab_targets
+                            .insert(entity, (Arc::clone(bindings), owner_uuid));
                     }
                 }
                 if let Some(uuid) = uuid {
                     manager.remove_uuid_candidates(src, [(uuid, entity)]);
+                }
+            } else {
+                let mut manager = world.resource_mut::<SceneManager>();
+                if let Some(pw) = manager.persistent_world.get_mut(&pw_old_key)
+                    && let Some(binding) = pw.prefab_targets.remove(&entity)
+                {
+                    transferred_prefab_targets.insert(entity, binding);
                 }
             }
 
             match target {
                 MigrationTarget::Scene(dest) => {
                     if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
-                        entity_mut.remove::<PersistentWorldMember>();
+                        entity_mut.remove::<(PersistentWorldMember, PersistentWorldOwned)>();
                         entity_mut.insert(SceneMember(dest));
                         if let Some(uuid) = uuid {
                             entity_mut.insert(SceneEntityIdentity(LiveEntityAddress {
@@ -347,6 +502,7 @@ impl SceneManager {
                 MigrationTarget::PersistentWorld => {
                     if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
                         entity_mut.remove::<(SceneMember, SceneEntityIdentity)>();
+                        entity_mut.insert(PersistentWorldOwned(lease_key));
                         if let Some(p) = placement {
                             entity_mut.insert(PersistentWorldMember { placement: p });
                         }
@@ -360,32 +516,47 @@ impl SceneManager {
         {
             root_mut.insert(PersistentPlacement(p));
         }
+        for &(desc_p, desc_entity) in &descendant_placements {
+            if let Ok(mut desc_mut) = world.get_entity_mut(desc_entity) {
+                desc_mut.insert(PersistentPlacement(desc_p));
+            }
+        }
 
-        // Attach acquired lease to destination owner and clean up old PersistentWorld entry.
+        // Attach acquired leases & prefab target scopes to destination owner and drop old keys.
         {
             let mut manager = world.resource_mut::<SceneManager>();
-            if let Some(p) = placement {
-                manager.persistent_world.remove(&p);
+            if let Some(src) = source_instance
+                && let Some(src_entry) = manager.instances.get_mut(&src)
+            {
+                for key in moved_src_keys {
+                    src_entry.migrated_leases.remove(&key);
+                }
             }
+            manager.persistent_world.remove(&pw_old_key);
+            manager.persistent_world.remove(&lease_key);
             match target {
                 MigrationTarget::Scene(dest) => {
-                    if let Some(lease) = transferred_lease
-                        && let Some(dest_entry) = manager.instances.get_mut(&dest)
-                    {
-                        dest_entry.migrated_leases.push(lease);
+                    if let Some(dest_entry) = manager.instances.get_mut(&dest) {
+                        if !transferred_leases.is_empty() {
+                            dest_entry
+                                .migrated_leases
+                                .insert(lease_key, transferred_leases);
+                        }
+                        dest_entry
+                            .migrated_prefab_targets
+                            .extend(transferred_prefab_targets);
                     }
                 }
                 MigrationTarget::PersistentWorld => {
-                    if let Some(p) = placement {
-                        manager.persistent_world.insert(
-                            p,
-                            PersistentWorldEntry {
-                                root,
-                                entities: migrated_entities.clone(),
-                                leases: transferred_lease.into_iter().collect(),
-                            },
-                        );
-                    }
+                    manager.persistent_world.insert(
+                        lease_key,
+                        PersistentWorldEntry {
+                            root,
+                            entities: migrated_entities.clone(),
+                            leases: transferred_leases,
+                            prefab_targets: transferred_prefab_targets,
+                        },
+                    );
                 }
             }
             manager.world_revision = manager.world_revision.saturating_add(1);
@@ -416,6 +587,7 @@ impl SceneManager {
                         scale,
                         root,
                         dest_inst,
+                        &descendant_placements,
                     );
                     if let Some(mut persisted) = world.get_mut::<ChunkEntityPersistedState>(root) {
                         let new_region = match owner {
@@ -466,18 +638,10 @@ impl SceneManager {
         let mut spawned_results = Vec::with_capacity(records.len());
 
         for record in records {
-            let pin = world
-                .resource::<AssetServer>()
-                .acquire_lease(AssetProductRef::primary(record.template_scene));
+            let root_ref = AssetProductRef::primary(record.template_scene);
+            let root_pin = world.resource::<AssetServer>().acquire_lease(root_ref);
             let handle = load_asset_sync::<SceneAsset>(world, record.template_scene)?;
-            let asset = world
-                .resource::<Assets<SceneAsset>>()
-                .get(handle)
-                .cloned()
-                .ok_or_else(|| SceneError::LoadFailed {
-                    reference: AssetProductRef::primary(record.template_scene),
-                    message: "template scene for PersistentWorld record is not resident".into(),
-                })?;
+            let asset = preload::resident_scene(world, record.template_scene, handle)?;
             let cooked = CookedScene::parse(asset.bytes())?;
             let Some(mut prepared) = cooked.prepare_subtree(
                 &native,
@@ -493,62 +657,161 @@ impl SceneManager {
                     ),
                 });
             };
+
+            // Suppress any descendants that were permanently despawned or independently migrated.
+            if let Some(ledger) = world.get_resource::<PartitionChunkLedger>() {
+                let (mut suppressed, _, _) =
+                    ledger.suppressed_authored_for_region(record.placement.home_region);
+                suppressed.remove(&record.template_entity);
+                suppressed.remove(&record.placement.entity);
+                prepared.filter_suppressed_rows(&suppressed);
+            }
+
+            world
+                .resource::<SceneRegistry>()
+                .validate_prepared_references(
+                    record.template_scene,
+                    world.get_resource::<RuntimeAssetSource>(),
+                    None,
+                    &prepared,
+                )?;
+            let include_published_root =
+                spawn::is_published_snapshot(world, root_ref, asset.bytes(), SceneAsset::bytes);
+            let mut dependencies = SceneDependencies::new(
+                world,
+                root_ref,
+                asset.asset_dependencies(),
+                include_published_root,
+                false,
+                root_pin,
+                crate::runtime::dependency_validation::optional_products(world, &prepared),
+            )?;
+            dependencies.advance(world, None)?;
+            dependencies.validate_ready(world)?;
+            crate::runtime::dependency_validation::validate_resident_dependencies(
+                world,
+                record.template_scene,
+                &prepared,
+            )?;
+            prepared.validate_origin_domains(world, None, None)?;
+
             let root_slot = prepared
                 .rows()
                 .position(|row| row.id() == record.template_entity)
-                .expect("prepared subtree root");
-            let exempt = prepared
-                .row(record.template_entity)
-                .and_then(|row| row.get::<OriginExempt>())
-                .is_some();
-            let local_transform = record.local_transform(origin, exempt);
-            prepared.set_transform_rows(vec![(root_slot, local_transform)]);
+                .ok_or_else(|| SceneError::ValidationFailed {
+                    scene_id: record.template_scene,
+                    message: format!(
+                        "template entity {} was filtered out of PersistentWorld subtree",
+                        record.template_entity
+                    ),
+                })?;
+            let (is_spatial, exempt) = prepared.slot_origin_flags(world, root_slot);
+            if is_spatial {
+                let local_transform = record.local_transform(origin, exempt);
+                prepared.set_transform_rows(vec![(root_slot, local_transform)]);
+            }
+
+            let lease = dependencies.take_lease(world);
+            let lease_key = MigratedLeaseKey::Placement(record.placement);
             let spawned_map = prepared.spawn_with(
                 world,
                 None,
-                |_| PersistentWorldMember {
-                    placement: record.placement,
+                |_| {
+                    (
+                        PersistentWorldMember {
+                            placement: record.placement,
+                        },
+                        PersistentWorldOwned(lease_key),
+                    )
                 },
                 |_, _| {},
             );
             let root = spawned_map[&record.template_entity];
-            if let Ok(mut root_mut) = world.get_entity_mut(root) {
-                root_mut.insert(PersistentPlacement(record.placement));
-            }
-            if let Some(persisted) = &record.persisted_state {
-                if let Ok(mut root_mut) = world.get_entity_mut(root) {
-                    root_mut.insert(ChunkEntityPersistedState {
-                        chunk: ChunkCoord2d::from_grid_coord(record.placement.home_region.coord()),
-                        region: record.placement.home_region,
-                        entity: record.placement.entity,
-                        revision: persisted.revision,
-                        state: persisted.state.clone(),
-                    });
-                }
-                let ctx = PartitionApplyContext {
-                    region: record.placement.home_region,
-                    placement: record.placement,
-                    instance: SceneInstanceId::from_raw(0),
-                    revision: persisted.revision,
-                    state: &persisted.state,
+            let mut descendant_placements = Vec::new();
+            for (&uuid, &entity) in &spawned_map {
+                let placement = if uuid == record.template_entity {
+                    record.placement
+                } else {
+                    let desc_p = PersistentPlacementId::new(record.placement.home_region, uuid);
+                    descendant_placements.push((desc_p, entity));
+                    desc_p
                 };
-                PartitionEntityStateAppliers::apply_for_entity(world, root, &ctx).map_err(
-                    |message| SceneError::ValidationFailed {
-                        scene_id: record.template_scene,
-                        message,
-                    },
-                )?;
+                if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+                    entity_mut.insert(PersistentPlacement(placement));
+                }
             }
+            world.flush();
+
+            let post_spawn_result: Result<(), SceneError> = (|| {
+                crate::cooked::validate_live_origin_domains(world, &spawned_map, None)?;
+                if let Some(persisted) = &record.persisted_state {
+                    if let Ok(mut root_mut) = world.get_entity_mut(root) {
+                        root_mut.insert(ChunkEntityPersistedState {
+                            chunk: ChunkCoord2d::from_grid_coord(
+                                record.placement.home_region.coord(),
+                            ),
+                            region: record.placement.home_region,
+                            entity: record.placement.entity,
+                            revision: persisted.revision,
+                            state: persisted.state.clone(),
+                        });
+                    }
+                    let ctx = PartitionApplyContext {
+                        region: record.placement.home_region,
+                        placement: record.placement,
+                        instance: SceneInstanceId::from_raw(0),
+                        revision: persisted.revision,
+                        state: &persisted.state,
+                    };
+                    PartitionEntityStateAppliers::apply_for_entity(world, root, &ctx).map_err(
+                        |message| SceneError::ValidationFailed {
+                            scene_id: record.template_scene,
+                            message,
+                        },
+                    )?;
+                }
+                world.flush();
+                crate::cooked::validate_live_origin_domains(world, &spawned_map, None)?;
+                Ok(())
+            })();
+
+            if let Err(error) = post_spawn_result {
+                // Roll back all entities spawned for this failed PersistentWorld record!
+                let spawned_set: EntityHashSet = spawned_map.values().copied().collect();
+                for &entity in spawned_map.values() {
+                    let external: Vec<_> = world
+                        .get::<Children>(entity)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|child| !spawned_set.contains(child))
+                        .collect();
+                    for child in external {
+                        if let Ok(mut target) = world.get_entity_mut(child) {
+                            target.remove::<ChildOf>();
+                        }
+                    }
+                }
+                for &entity in spawned_map.values() {
+                    if let Ok(entity_mut) = world.get_entity_mut(entity) {
+                        entity_mut.despawn();
+                    }
+                }
+                world.flush();
+                return Err(error);
+            }
+
             let entities: Vec<Entity> = spawned_map.values().copied().collect();
             world
                 .resource_mut::<SceneManager>()
                 .persistent_world
                 .insert(
-                    record.placement,
+                    lease_key,
                     PersistentWorldEntry {
                         root,
                         entities,
-                        leases: vec![pin],
+                        leases: vec![lease],
+                        prefab_targets: EntityHashMap::default(),
                     },
                 );
             world.resource_scope(|_, mut ledger: Mut<PartitionChunkLedger>| {
@@ -562,6 +825,7 @@ impl SceneManager {
                     record.scale,
                     root,
                     None,
+                    &descendant_placements,
                 );
             });
             spawned_results.push((record.placement, root));

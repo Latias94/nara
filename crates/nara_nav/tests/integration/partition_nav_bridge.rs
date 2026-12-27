@@ -21,8 +21,8 @@ use nara_nav::{
 };
 use nara_scene::{
     ComponentRegistryPlugin, RegionId, SceneActivationGate, SceneActivationKey,
-    SceneChunkLifecycleEvent, SceneChunkLifecyclePhase, SceneLoadState, SceneManager, ScenePlugin,
-    spatial::SpatialPlugin,
+    SceneChunkLifecycleEvent, SceneChunkLifecyclePhase, SceneInstanceId, SceneLoadState,
+    SceneManager, ScenePlugin, spatial::SpatialPlugin,
 };
 
 // BLAKE3("nara.nscn.schema-set.v1\0")[..16] — exact digest for a 0-column cooked NSCN v1 scene.
@@ -430,4 +430,204 @@ fn nav3d_bridge_mounts_tiles_on_pre_publish_unmounts_before_despawn_and_advances
             .stale_retire_ignored()
             >= 1
     );
+}
+
+#[cfg(feature = "3d")]
+#[test]
+fn nav3d_bridge_batch_rollback_restores_previous_tiles_and_superseded_pre_publish_prunes_stale_tiles()
+ {
+    let scene_a = asset_id(8);
+    let scene_b = asset_id(9);
+    let region_a = RegionId::new(scene_a, [0, 0, 0]);
+    let region_b = RegionId::new(scene_b, [1, 0, 0]);
+    let coord_0 = NavTileCoord::new(0, 0);
+    let coord_1 = NavTileCoord::new(1, 0);
+    let config = NavTileConfig::default();
+
+    let tile_at_height = |coord: NavTileCoord, y: f32| {
+        let bounds = config.tile_bounds(coord).unwrap();
+        let min = bounds.min;
+        let max = bounds.max;
+        let mesh = NavMesh3dAsset::new(
+            vec![
+                Vec3::new(min.x, y, min.y),
+                Vec3::new(max.x, y, min.y),
+                Vec3::new(max.x, y, max.y),
+                Vec3::new(min.x, y, max.y),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        let mut grid = TiledNavMesh3d::from_mesh(config, &mesh).unwrap();
+        grid.remove_tile(coord).expect("tile at coord")
+    };
+
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        AssetPlugin,
+        ScenePlugin,
+        SpatialPlugin,
+        PartitionNav3dBridgePlugin,
+    ))
+    .unwrap();
+    app.set_asset_source(scene_source(&[
+        (scene_a, &[entity_uuid(8, 1)]),
+        (scene_b, &[entity_uuid(9, 1)]),
+    ]))
+    .unwrap();
+    {
+        let world = app.world_mut().unwrap();
+        world.insert_resource(TiledNavMesh3d::new(config).unwrap());
+        world
+            .resource_mut::<PartitionNav3dProvider>()
+            .register_tiles(
+                region_a,
+                vec![
+                    (coord_0, tile_at_height(coord_0, 0.0)),
+                    (coord_1, tile_at_height(coord_1, 0.0)),
+                ],
+            );
+        nara_asset::load_asset_sync::<nara_scene::SceneAsset>(world, scene_a).unwrap();
+        nara_asset::load_asset_sync::<nara_scene::SceneAsset>(world, scene_b).unwrap();
+    }
+
+    // 1. Mount region A with two tiles [coord_0, coord_1] at y=0.
+    let inst_a = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_a);
+    for _ in 0..3 {
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    }
+    assert_eq!(
+        app.world().resource::<SceneManager>().state(inst_a),
+        Some(&SceneLoadState::Ready)
+    );
+    let orig_y = app
+        .world()
+        .resource::<TiledNavMesh3d>()
+        .tile(coord_0)
+        .unwrap()
+        .mesh()
+        .vertices()[0]
+        .y;
+    assert!((orig_y - 0.0).abs() < 1e-4);
+
+    // 2. Register a failing batch on region B that overwrites coord_0 (y=5.0) and then fails
+    //    on coord_1 with an out-of-bounds tile (using coord_0's local geometry in coord_1!).
+    let bad_tile_for_coord_1 = {
+        let out_of_bounds_mesh = NavMesh3dAsset::new(
+            vec![
+                Vec3::new(999.0, 0.0, 999.0),
+                Vec3::new(1005.0, 0.0, 999.0),
+                Vec3::new(1005.0, 0.0, 1005.0),
+            ],
+            vec![[0, 1, 2]],
+        )
+        .unwrap();
+        NavMeshTile3d::new(out_of_bounds_mesh)
+    };
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PartitionNav3dProvider>()
+        .register_tiles(
+            region_b,
+            vec![
+                (coord_0, tile_at_height(coord_0, 5.0)),
+                (coord_1, bad_tile_for_coord_1),
+            ],
+        );
+
+    let inst_b = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region_b);
+    for _ in 0..3 {
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    }
+    assert!(
+        app.world()
+            .resource::<SceneManager>()
+            .state(inst_b)
+            .is_some_and(SceneLoadState::is_failed),
+        "region B must fail after invalid batch insert aborts SceneActivationGate"
+    );
+    // Previously resident tile at coord_0 MUST be restored (y=0.0), NOT destroyed!
+    let restored_tile = app
+        .world()
+        .resource::<TiledNavMesh3d>()
+        .tile(coord_0)
+        .expect("batch rollback must restore previously resident tile at coord_0");
+    assert!(
+        (restored_tile.mesh().vertices()[0].y - 0.0).abs() < 1e-4,
+        "restored tile must match original y=0.0, got {}",
+        restored_tile.mesh().vertices()[0].y
+    );
+
+    // 3. Superseded PrePublish for already-tracked region_a with only [coord_0] must unmount coord_1!
+    let fake_inst_2 = SceneInstanceId::from_raw(900);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PartitionNav3dProvider>()
+        .register_tiles(region_a, vec![(coord_0, tile_at_height(coord_0, 2.0))]);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Messages<SceneChunkLifecycleEvent>>()
+        .write(SceneChunkLifecycleEvent {
+            region: region_a,
+            instance: fake_inst_2,
+            generation: 2,
+            phase: SceneChunkLifecyclePhase::PrePublish,
+        });
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    {
+        let world = app.world();
+        let nav = world.resource::<TiledNavMesh3d>();
+        let state = world.resource::<PartitionNav3dBridgeState>();
+        assert!(
+            nav.tile(coord_1).is_none(),
+            "superseded PrePublish must unmount old tile coord_1 not re-owned by generation 2"
+        );
+        assert_eq!(state.owner_of_tile(coord_1), None);
+        assert_eq!(state.owner_of_region(region_a), Some((fake_inst_2, 2)));
+        assert_eq!(
+            state.owner_of_tile(coord_0),
+            Some((region_a, fake_inst_2, 2))
+        );
+    }
+
+    // 4. Superseded PrePublish for region_a with empty tile list must unmount coord_0 AND clear owner!
+    let fake_inst_3 = SceneInstanceId::from_raw(901);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PartitionNav3dProvider>()
+        .register_tiles(region_a, Vec::new());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Messages<SceneChunkLifecycleEvent>>()
+        .write(SceneChunkLifecycleEvent {
+            region: region_a,
+            instance: fake_inst_3,
+            generation: 3,
+            phase: SceneChunkLifecyclePhase::PrePublish,
+        });
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    {
+        let world = app.world();
+        let nav = world.resource::<TiledNavMesh3d>();
+        let state = world.resource::<PartitionNav3dBridgeState>();
+        assert!(
+            nav.tile(coord_0).is_none(),
+            "empty superseded PrePublish must unmount coord_0"
+        );
+        assert_eq!(state.owner_of_tile(coord_0), None);
+        assert_eq!(
+            state.owner_of_region(region_a),
+            None,
+            "empty superseded PrePublish must clear active_owners[region_a]"
+        );
+    }
 }
