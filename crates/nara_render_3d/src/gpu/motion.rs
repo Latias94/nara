@@ -864,8 +864,10 @@ impl MotionPipelines {
         &mut self,
         device: &wgpu::Device,
         cache: Option<&wgpu::PipelineCache>,
-    ) {
+    ) -> bool {
+        let hit = self.fullscreen[Fullscreen::Surface as usize].is_some();
         self.prepare_fullscreen(device, cache, Fullscreen::Surface);
+        hit
     }
 
     fn prepare_fullscreen(

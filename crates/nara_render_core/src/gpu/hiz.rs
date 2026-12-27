@@ -166,7 +166,7 @@ impl DepthPyramid {
             );
         };
         record(
-            &seed.pipeline,
+            pipelines.pipeline(context.device, usize::from(msaa)),
             group,
             self.extent,
             if msaa {
@@ -177,7 +177,7 @@ impl DepthPyramid {
         );
         for level in &self.levels {
             record(
-                &pipelines.reduce,
+                pipelines.pipeline(context.device, 2),
                 &level.group,
                 level.extent,
                 DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE,
@@ -188,13 +188,14 @@ impl DepthPyramid {
 
 struct Seed {
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
 }
 
 pub struct HizPipelines {
     seed: [Seed; 2],
     reduce_layout: wgpu::BindGroupLayout,
-    reduce: wgpu::ComputePipeline,
+    shader: wgpu::ShaderModule,
+    cache: Option<wgpu::PipelineCache>,
+    variants: [std::sync::OnceLock<wgpu::ComputePipeline>; 3],
 }
 
 impl HizPipelines {
@@ -231,14 +232,7 @@ impl HizPipelines {
                     },
                 ],
             });
-            let pipeline = compute_pipeline(
-                device,
-                &shader,
-                &layout,
-                if msaa { "seed_msaa" } else { "seed" },
-                cache,
-            );
-            Seed { layout, pipeline }
+            Seed { layout }
         });
         let reduce_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_hiz_reduce"),
@@ -251,11 +245,30 @@ impl HizPipelines {
                 output,
             ],
         });
-        let reduce = compute_pipeline(device, &shader, &reduce_layout, "reduce", cache);
         Self {
             seed,
             reduce_layout,
-            reduce,
+            shader,
+            cache: cache.cloned(),
+            variants: Default::default(),
         }
+    }
+    fn pipeline(&self, device: &wgpu::Device, index: usize) -> &wgpu::ComputePipeline {
+        let entry = ["seed", "seed_msaa", "reduce"][index];
+        let layout = if index == 2 {
+            &self.reduce_layout
+        } else {
+            &self.seed[index].layout
+        };
+        self.variants[index].get_or_init(|| {
+            compute_pipeline(device, &self.shader, layout, entry, self.cache.as_ref())
+        })
+    }
+    /// Warm one seed (Some) or the reduction (None), returning whether it was cached.
+    pub fn prewarm(&self, device: &wgpu::Device, multisampled: Option<bool>) -> bool {
+        let index = multisampled.map_or(2, usize::from);
+        let hit = self.variants[index].get().is_some();
+        self.pipeline(device, index);
+        hit
     }
 }

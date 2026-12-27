@@ -907,7 +907,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
         ..targets()
     };
     let demand = Some(target.view());
-    let fingerprint = Gpu3dPass::pso_shader_fingerprint(&manifest);
+    let fingerprint = Gpu3dPass::default().pso_shader_fingerprint(&manifest);
     let load = |gpu: &GpuContext| {
         // SAFETY: The device and adapter belong to this context. This private scratch directory
         // is used exclusively by the test and the persistent cache writer.
@@ -1839,6 +1839,12 @@ fn step_startup_prewarm_slices_queue_and_skips_cache_hits() {
             .unwrap()
             .plan(format, MsaaSamples::Off, demand, row.into());
     }
+    let zero = pass.step_startup_prewarm(&gpu, Some(0)).unwrap().unwrap();
+    assert_eq!(
+        (zero.dispatched, zero.resident, zero.queued),
+        (0, 0, zero.planned)
+    );
+    assert!(pass.gpu.as_ref().unwrap().gtao.is_none());
     let mut steps = Vec::new();
     while let Some(progress) = pass.step_startup_prewarm(&gpu, Some(1)).unwrap() {
         steps.push(progress);
@@ -2440,4 +2446,86 @@ fn pso_two_targets_sharing_one_shader_recover_only_the_rejected_entity() {
     assert_eq!(stats.stock_draw_misses, 0);
     assert!(stats.creations_by_pass.is_empty());
     renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn effect_only_prewarm_polls_without_dispatch_and_terminates() {
+    use crate::{
+        EffectPsoContext3d, EffectPsoOwnerId, EffectPsoPassKind, EffectPsoRecipeKey3d,
+        EffectPsoView3d, PsoPrewarmOutcome as Outcome,
+    };
+    struct Owner;
+    impl RenderFeature3d for Owner {
+        fn descriptor(&self) -> crate::FeatureDescriptor {
+            crate::FeatureDescriptor::new(RenderFeature3dStage::AfterTransparent)
+        }
+        fn pso_shader_fingerprint(&self) -> [u8; 32] {
+            [7; 32]
+        }
+        fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
+            let key = EffectPsoRecipeKey3d {
+                owner: EffectPsoOwnerId("test_fx"),
+                pass: EffectPsoPassKind::AfterTransparent,
+                view: *view,
+                variant: 0,
+            };
+            out.extend([key, key]);
+        }
+        fn prewarm_pso(
+            &mut self,
+            ctx: &EffectPsoContext3d<'_>,
+            _: &EffectPsoRecipeKey3d,
+        ) -> Outcome {
+            assert!(ctx.scene_lighting_layout.is_some());
+            if ctx.allow_dispatch {
+                Outcome::Pending
+            } else {
+                Outcome::Resident { cache_hit: false }
+            }
+        }
+    }
+    let gpu = request_gpu();
+    let mut pass = Gpu3dPass::default();
+    let manifest = PsoManifest::default();
+    let before = pass.pso_shader_fingerprint(&manifest);
+    pass.register_feature(Owner);
+    assert_ne!(before, pass.pso_shader_fingerprint(&manifest));
+    use nara_render_core::{ViewPipelineId, gpu::RenderPassRegistry};
+    let mut registry = RenderPassRegistry::default();
+    registry
+        .register_view_pass(ViewPipelineId::RENDER_3D, pass)
+        .unwrap();
+    let mut world = World::new();
+    world.insert_non_send(registry);
+    let source = nara_asset::RuntimeAssetSource::from_memory(
+        nara_asset::RuntimeAssetMode::Cooked,
+        Default::default(),
+    );
+    for manifest in [None, Some(manifest)] {
+        crate::configure_pso_prewarm(&mut world, manifest.clone(), &source).unwrap();
+        let mut passes = world.get_non_send_mut::<RenderPassRegistry>().unwrap();
+        let pass = passes
+            .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+            .unwrap();
+        let plan = |pass: &Gpu3dPass| {
+            pass.plan_effects(wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off, false)
+        };
+        plan(pass);
+        let step = |pass: &mut Gpu3dPass, n| pass.step_startup_prewarm(&gpu, Some(n)).unwrap();
+        assert_eq!(step(pass, 0).unwrap().queued, 1);
+        assert_eq!(step(pass, 1).unwrap().validating, 1);
+        assert_eq!(step(pass, 0).unwrap().resident, 1);
+        plan(pass);
+        assert_eq!(step(pass, 1), None);
+        let stats = pass.frame_pso_stats();
+        assert_eq!(
+            stats.epoch["test_fx"].attempts,
+            if manifest.is_some() { 2 } else { 1 }
+        );
+        assert_eq!(
+            stats.epoch["test_fx"].validated,
+            stats.epoch["test_fx"].attempts
+        );
+    }
 }

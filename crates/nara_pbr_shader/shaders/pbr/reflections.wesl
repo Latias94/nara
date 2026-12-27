@@ -1,3 +1,4 @@
+import package::pbr::cluster_grid::cluster_table_start;
 import package::pbr::bindings::{cluster_words, view};
 import package::pbr::clusters::cluster_index;
 
@@ -33,7 +34,7 @@ fn local_reflection(pixel: vec2f, world: vec3f, ray: vec3f, roughness: f32, fall
     if probe_data.header.reflection_count == 0u || view.reflection_view.y == 0u {
         return fallback;
     }
-    let start = view.reflection_view.y - 1u;
+    let start = cluster_table_start(view.reflection_view.y);
     let view_mask = 1u << view.reflection_view.x;
     let cell = start + cluster_index(pixel, world);
     let first = start + cluster_words[cell];

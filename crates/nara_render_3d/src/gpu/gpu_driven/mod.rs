@@ -327,13 +327,38 @@ impl GpuDriven {
         device: &wgpu::Device,
         cache: Option<&wgpu::PipelineCache>,
     ) {
-        if self.cull_limits().is_some() {
-            self.pipelines.get_or_insert_with(|| {
-                (
-                    CullPipeline::new(device, cache),
-                    HizPipelines::new(device, cache),
-                )
-            });
+        for index in 0..7 {
+            self.prewarm_variant(device, cache, index);
+        }
+    }
+    pub(super) fn prewarm_variant(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        index: usize,
+    ) -> bool {
+        if self.cull_limits().is_none() {
+            return true;
+        }
+        let (cull, hiz) = self.pipelines.get_or_insert_with(|| {
+            (
+                CullPipeline::new(device, cache),
+                HizPipelines::new(device, cache),
+            )
+        });
+        if index < 4 {
+            let hit = cull.resident(index);
+            cull.pipeline(device, index);
+            hit
+        } else {
+            hiz.prewarm(
+                device,
+                match index {
+                    4 => Some(false),
+                    5 => Some(true),
+                    _ => None,
+                },
+            )
         }
     }
 

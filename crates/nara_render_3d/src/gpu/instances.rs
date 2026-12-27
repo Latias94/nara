@@ -60,6 +60,7 @@ mod tests;
 
 const REFLECTED_TRANSFORM: u32 = 1 << 1;
 const REFLECTED_SKIN: u32 = 1 << 3;
+const NO_DECAL_RECEIVER: u32 = 1 << 6;
 const NO_SHADOW_RECEIVER: u32 = 1 << 4;
 const USES_SCENE_COLOR: u32 = 1 << 5;
 
@@ -360,6 +361,7 @@ pub(super) struct InstanceTable {
     pub(super) pose_revisions: Vec<u64>,
     pub(super) materials: MaterialTable,
     pub(super) live_materials: LiveMaterialSnapshots,
+    descriptor_shaders: DescriptorShaders,
     pub(super) last_good: HashMap<Entity, Material3dOptions>,
     pub(super) joints: Vec<[[f32; 4]; 4]>,
     mesh_snapshots: AssetSnapshots<MeshAsset>,
@@ -653,6 +655,9 @@ impl InstanceTable {
         self.morph.clear();
         self.deformed_meshes.clear();
         self.live_materials.begin();
+        self.descriptor_shaders
+            .0
+            .retain(|_, (asset, _)| asset.strong_count() > 0);
         let now = world.read_change_tick();
         let since = since.filter(|t| {
             now.get()
@@ -801,9 +806,10 @@ impl InstanceTable {
             self.material_snapshots
                 .resolve(world, &entity.get::<StandardMaterial>()?.0)
         });
-        let shader = self
-            .live_materials
-            .resolve(world, entity.get::<ShaderMaterial3d>());
+        let shader = self.live_materials.resolve(
+            world,
+            self.descriptor_shaders.get(world, entity, base.as_ref()),
+        );
         let material = MaterialInputs::from_entity(world, entity, base.as_ref(), shader);
         // Scene capture follows the last admitted scene-color route. Its replacement can
         // change that route only after the current submission has finished recording.
@@ -980,7 +986,8 @@ impl InstanceTable {
             draw.multi = multi;
             let data = &mut self.data[slot];
             let fade = request.fade.to_bits();
-            let flags = (data.flags & !NO_SHADOW_RECEIVER)
+            let flags = (data.flags & !(NO_SHADOW_RECEIVER | NO_DECAL_RECEIVER))
+                | (u32::from(no_decal_receiver) * NO_DECAL_RECEIVER)
                 | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
             if (data.flags, data.morph[3]) != (flags, fade) {
                 (data.flags, data.morph[3]) = (flags, fade);
@@ -1051,7 +1058,8 @@ impl InstanceTable {
         data.morph[3] = request.fade.to_bits();
         let reflected =
             (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
-        data.flags = (data.flags & !(NO_SHADOW_RECEIVER | USES_SCENE_COLOR))
+        data.flags = (data.flags & !(NO_SHADOW_RECEIVER | NO_DECAL_RECEIVER | USES_SCENE_COLOR))
+            | (u32::from(no_decal_receiver) * NO_DECAL_RECEIVER)
             | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER)
             | (u32::from(route.scene_color) * USES_SCENE_COLOR);
         let draw = Draw {
@@ -1116,9 +1124,11 @@ impl InstanceTable {
                 draw.material = slot;
             } else {
                 let entity = world.entity(draw.entity);
-                let shader = self
-                    .live_materials
-                    .resolve(world, entity.get::<ShaderMaterial3d>());
+                let shader = self.live_materials.resolve(
+                    world,
+                    self.descriptor_shaders
+                        .get(world, entity, material.as_ref()),
+                );
                 let inputs = MaterialInputs::from_entity(world, entity, material.as_ref(), shader);
                 draw.material = self.materials.acquire(world, inputs)?;
                 last_multi = draw.multi.map(|_| (draw.entity, draw.material));
@@ -1256,5 +1266,37 @@ impl InstanceTable {
             morph,
             bounds,
         })
+    }
+}
+
+// Keep the authored generation stable across static reuse. LiveMaterialSnapshots resolves
+// later publications and the existing pass-group promotion validates them atomically.
+#[derive(Default)]
+struct DescriptorShaders(HashMap<usize, (std::sync::Weak<Material3dAsset>, ShaderMaterial3d)>);
+impl DescriptorShaders {
+    fn get<'a>(
+        &'a mut self,
+        world: &World,
+        entity: EntityRef<'a>,
+        base: Option<&Arc<Material3dAsset>>,
+    ) -> Option<&'a ShaderMaterial3d> {
+        if let Some(explicit) = entity.get::<ShaderMaterial3d>() {
+            return Some(explicit);
+        }
+        let base = base?;
+        let binding = base.descriptor().custom_shader.as_ref()?;
+        let slot = nara_asset::AssetSlot::<crate::Shader3dAsset>::product(binding.shader);
+        let handle = nara_asset::AssetResolver::resolve(world, Some(&slot)).handle?;
+        let key = Arc::as_ptr(base) as usize;
+        if !self
+            .0
+            .get(&key)
+            .is_some_and(|(_, s)| s.shader_asset() == Some(handle))
+        {
+            let assets = world.get_resource::<Assets<crate::Shader3dAsset>>()?;
+            let shader = ShaderMaterial3d::from_descriptor_binding(handle, assets, binding).ok()?;
+            self.0.insert(key, (Arc::downgrade(base), shader));
+        }
+        self.0.get(&key).map(|(_, shader)| shader)
     }
 }

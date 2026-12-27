@@ -120,6 +120,40 @@ impl Telemetry {
 }
 
 impl super::Pipelines {
+    pub(in crate::gpu) fn effect_outcome(
+        &self,
+        name: &'static str,
+        cold: bool,
+        outcome: crate::PsoPrewarmOutcome,
+        ns: u128,
+    ) {
+        use crate::PsoPrewarmOutcome::*;
+        let mut ledger = self
+            .telemetry
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let hit = cold && matches!(outcome, Resident { cache_hit: true });
+        let created = cold && !hit && !matches!(outcome, Unsupported | WaitingAssets);
+        if created {
+            *ledger.warm.entry(name).or_default() += 1;
+        }
+        ledger.update(name, |stats| {
+            if created {
+                stats.attempts += 1;
+                stats.compile_ns += ns;
+                stats.longest_compile_ns = stats.longest_compile_ns.max(ns);
+            }
+            if hit {
+                stats.cache_hits += 1;
+            } else if matches!(outcome, Resident { .. }) {
+                stats.validated += 1;
+            } else if outcome == Failed {
+                stats.failed += 1;
+            }
+        });
+    }
+
     pub(in crate::gpu) fn probe_demands(
         &mut self,
         demands: impl Iterator<Item = super::ProbeDemand>,

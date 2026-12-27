@@ -83,3 +83,16 @@ mod test_support {
     #[allow(dead_code)]
     pub(crate) mod gpu;
 }
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+fn include_pass_shaders(
+    config: &mut nara_render_core::gpu::PipelineCacheConfig,
+    passes: &nara_render_core::gpu::RenderPassRegistry,
+) {
+    for fingerprint in passes.pipeline_cache_fingerprints() {
+        config.shader_fingerprint = nara_render_core::gpu::mix_pipeline_cache_fingerprint(
+            config.shader_fingerprint,
+            &fingerprint,
+        );
+    }
+}

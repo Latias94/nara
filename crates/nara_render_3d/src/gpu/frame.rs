@@ -32,6 +32,7 @@ use super::{
     shadows::CASCADE_COUNT,
 };
 
+mod decals;
 mod geometry;
 mod instance_buffer;
 pub(super) use geometry::GeometryBindings;
@@ -199,7 +200,12 @@ impl FrameData {
     pub(super) fn upload<'a>(
         context: &mut RenderPassContext<'_>,
         pipelines: &Pipelines,
-        (scene, lightmaps, ibl): (&Scene, &LightmapCache, &IblCache),
+        (scene, lightmaps, ibl, decals): (
+            &Scene,
+            &LightmapCache,
+            &IblCache,
+            &[nara_render_data_3d::LitDecalItem3d],
+        ),
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
@@ -222,6 +228,7 @@ impl FrameData {
         let empty_tiles = append_storage(bytes, bytemuck::bytes_of(&TileData::zeroed()), &limits)?;
 
         let shared_atlas = view_draws.shared_atlas_owner(scene);
+        let mut pending_decals = Vec::new();
         let mut lighting_cache = HashMap::new();
         let mut shadow_views = Vec::new();
         let mut irradiance_grids = Vec::new();
@@ -331,37 +338,43 @@ impl FrameData {
                 .irradiance_probes
                 .iter()
                 .any(|probe| probe.views() & view_mask != 0);
-            let cluster_words =
-                if batches.needs_lighting() && (has_lights || has_probes || has_irradiance) {
-                    let grid = ClusterGrid::new(camera, view.viewport, jitter);
-                    data.cluster = grid.view;
-                    let (words, probe_offset) = cluster_lists.pack_view(
-                        has_lights.then(|| {
-                            grid.assign(
-                                lights.directional_count(),
-                                local_lights.iter().map(LightData::sphere),
-                            )
-                        }),
-                        has_probes.then(|| {
-                            probes.filter_map(|(index, probe)| {
-                                let (center, radius) = probe.bounds();
-                                Some((index as u32, grid.sphere(center, radius)?))
-                            })
-                        }),
-                        limits.max_storage_buffer_binding_size,
-                    )?;
-                    data.reflection_view[1] = if has_probes { probe_offset + 1 } else { 0 };
-                    if has_irradiance {
-                        irradiance_grids.push((view_index, grid));
-                    }
-                    if words.is_empty() {
-                        empty_clusters
-                    } else {
-                        append(bytes, bytemuck::cast_slice(words), storage_alignment)?
-                    }
-                } else {
+            let cluster_words = if (batches.needs_lighting()
+                && (has_lights || has_probes || has_irradiance))
+                || !decals.is_empty()
+            {
+                let grid = ClusterGrid::new(camera, view.viewport, jitter);
+                data.cluster = grid.view;
+                let (words, probe_offset) = cluster_lists.pack_view(
+                    has_lights.then(|| {
+                        grid.assign(
+                            lights.directional_count(),
+                            local_lights.iter().map(LightData::sphere),
+                        )
+                    }),
+                    has_probes.then(|| {
+                        probes.filter_map(|(index, probe)| {
+                            let (center, radius) = probe.bounds();
+                            Some((index as u32, grid.sphere(center, radius)?))
+                        })
+                    }),
+                    limits.max_storage_buffer_binding_size,
+                )?;
+                data.reflection_view[1] = if has_probes { probe_offset + 1 } else { 0 };
+                let selected = decals::visible(batches, &grid, decals);
+                if has_irradiance {
+                    irradiance_grids.push((view_index, grid));
+                }
+                if !selected.is_empty() {
+                    pending_decals.push((view.id, origin, words.to_vec(), selected));
                     empty_clusters
-                };
+                } else if words.is_empty() {
+                    empty_clusters
+                } else {
+                    append(bytes, bytemuck::cast_slice(words), storage_alignment)?
+                }
+            } else {
+                empty_clusters
+            };
             let first_cascade = if let Some(cascades) = &batches.shadows.cascades {
                 cascades.write_view(&mut data, camera);
                 shadow_views
@@ -436,6 +449,32 @@ impl FrameData {
         ))?;
         let morph = storage(nonempty(&scene.instances.morph.words, &0))?;
 
+        // Reserve every view's light/probe prefix and all other frame streams first.
+        let mut budget = decals::target_budget(
+            bytes.len(),
+            storage_alignment,
+            limits.max_buffer_size,
+            pending_decals.iter().map(|(_, _, words, _)| words.len()),
+        )?;
+        for (id, origin, mut prefix, selected) in pending_decals {
+            let bindings = views.get_mut(&id).expect("planned decal view");
+            let decal_view = decals::append_table(
+                cluster_lists,
+                &mut prefix,
+                selected,
+                origin,
+                lightmaps,
+                limits.max_storage_buffer_binding_size,
+                &mut budget,
+            )?;
+            if !prefix.is_empty() {
+                bindings.cluster_words =
+                    append(bytes, bytemuck::cast_slice(&prefix), storage_alignment)?;
+            }
+            let offset = bindings.main.offset as usize
+                + std::mem::offset_of!(super::scene::ViewData, decal_view);
+            bytes[offset..offset + 16].copy_from_slice(bytemuck::bytes_of(&decal_view));
+        }
         let (buffer, residency) = context.upload_buffer_with_allocation(
             "nara_3d_frame",
             wgpu::BufferUsages::COPY_SRC

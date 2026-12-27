@@ -91,6 +91,12 @@ pub struct RenderPassRegistry {
 }
 
 impl RenderPassRegistry {
+    pub fn pipeline_cache_fingerprints(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.views
+            .iter()
+            .filter_map(|(_, pass)| pass.pipeline_cache_fingerprint())
+    }
+
     /// Maximum number of abandoned offscreen image presentations kept before pruning.
     pub const MAX_RETAINED_IMAGE_OUTPUTS: usize = 64;
 

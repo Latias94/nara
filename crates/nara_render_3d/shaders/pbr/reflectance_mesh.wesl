@@ -95,7 +95,7 @@ fn nara_surface_replay(input: Varyings, front: bool, masked: bool, dithered: boo
     let surface_index = draws[input.draw_index].surface_index;
     let gradients = material_gradients(input);
     let mapped = material_varyings(input, surface_index, gradients, front);
-    let surface = material_surface(mapped, input.uv, surface_index, gradients, front);
+    let surface = lit_material_surface(mapped, input.uv, surface_index, gradients, front);
     let reflectance = nara_surface_reflectance(mapped, surface_index, surface, gradients, front);
     nara_surface_clip(input, surface, masked, dithered);
     return reflectance;

@@ -56,6 +56,11 @@ pub trait RenderPass {
 
 /// Draws one world view into the scene raster before post-processing and overlays.
 pub trait RenderViewPass: Any {
+    /// Stable shader inventory known before device creation.
+    fn pipeline_cache_fingerprint(&self) -> Option<[u8; 32]> {
+        None
+    }
+
     /// Reports the pass's latest published GPU statistics and active material errors.
     fn collect_telemetry(&self, _telemetry: &mut GpuTelemetry, _errors: &mut RenderShaderErrors) {}
 

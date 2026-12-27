@@ -83,6 +83,19 @@ impl Gpu3dPass {
     }
 
     pub(in crate::gpu) fn plan_lightmaps(&self, batches: &ViewBatches, directional_cookies: bool) {
+        // Graph planning runs for all destinations before the first cache prepare.
+        if let Some(effects) = &self.effects {
+            let mut requests = self.lightmap_views.borrow_mut();
+            for item in effects.lit_decals_snapshot() {
+                if batches.visibility.sees_sphere(
+                    item.entity,
+                    item.layers,
+                    Some((&batches.frustum, item.bounds)),
+                ) {
+                    requests.add_decal(item);
+                }
+            }
+        }
         let lit = batches.needs_lighting();
         if !lit && !directional_cookies {
             return;
@@ -547,6 +560,7 @@ fn capture_face(
     let local = &lights.data()[lights.directional_count()..];
     let grid = ClusterGrid::new(camera, viewport, Default::default());
     data.cluster = grid.view;
+    data.decal_view = [0; 4];
     let (words, _) = clusters.pack_view(
         (!local.is_empty()).then(|| {
             grid.assign(

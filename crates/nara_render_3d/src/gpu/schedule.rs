@@ -301,6 +301,7 @@ pub(super) fn plan(
     }
 
     let samples = settings.map_or(MsaaSamples::Off, |settings| settings.samples);
+    renderer.plan_effects(graph.format(), samples, false);
     let multisampled = samples == MsaaSamples::X4;
     let mut resolve_final = multisampled
         && needs_final_depth
@@ -444,6 +445,7 @@ pub(super) fn plan(
         normal: fuse && publish_normal,
         velocity: fuse && motion,
     };
+    renderer.plan_auxiliary(batches, needs_gtao, opaque_history, mrt.velocity);
     shared_plan.mrt = mrt;
     let (mut opaque_inputs, mut opaque_writes) = shared_plan.bindings(OPAQUE, &shared);
     let mut surfaces = attachments::SurfaceLayers::default();

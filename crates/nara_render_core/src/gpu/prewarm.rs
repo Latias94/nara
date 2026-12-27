@@ -1,7 +1,12 @@
 /// Result for one distinct pipeline key. Only validated pipelines are resident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PsoPrewarmOutcome {
-    Resident { cache_hit: bool },
+    Resident {
+        cache_hit: bool,
+    },
+    /// Missing an input. Retry only in a future cold-dispatch slot.
+    WaitingAssets,
+    /// Already dispatched. Poll validation without creating another pipeline.
     Pending,
     Failed,
     Unsupported,
@@ -31,9 +36,7 @@ pub struct PsoPrewarmReport {
 
 impl PsoPrewarmReport {
     pub fn wait_for_asset(&mut self) {
-        self.planned += 1;
-        self.pending += 1;
-        self.waiting_assets += 1;
+        self.record(PsoPrewarmOutcome::WaitingAssets, 1);
     }
 
     pub fn enqueue(&mut self, count: usize) {
@@ -55,6 +58,10 @@ impl PsoPrewarmReport {
                     self.compiled += count;
                 }
             }
+            PsoPrewarmOutcome::WaitingAssets => {
+                self.pending += count;
+                self.waiting_assets += count;
+            }
             PsoPrewarmOutcome::Pending => {
                 self.pending += count;
                 self.validating += count;
@@ -70,6 +77,7 @@ impl PsoPrewarmReport {
 /// A deferred validation is polled at most once per step and retains its original cache provenance.
 pub struct PsoPrewarmQueue<K> {
     queued: std::collections::VecDeque<K>,
+    waiting: Vec<K>,
     validating: Vec<K>,
     settled: PsoPrewarmReport,
     started: Option<nara_app::profiling::TraceInstant>,
@@ -79,6 +87,7 @@ impl<K> Default for PsoPrewarmQueue<K> {
     fn default() -> Self {
         Self {
             queued: Default::default(),
+            waiting: Vec::new(),
             validating: Vec::new(),
             settled: Default::default(),
             started: None,
@@ -107,11 +116,14 @@ impl<K> PsoPrewarmQueue<K> {
 
     /// Keys still waiting for dispatch or validation, excluding settled history.
     pub fn pending(&self) -> impl Iterator<Item = &K> {
-        self.queued.iter().chain(&self.validating)
+        self.queued
+            .iter()
+            .chain(&self.validating)
+            .chain(&self.waiting)
     }
 
     pub fn is_idle(&self) -> bool {
-        self.queued.is_empty() && self.validating.is_empty()
+        self.queued.is_empty() && self.validating.is_empty() && self.waiting.is_empty()
     }
 
     pub fn step(
@@ -119,24 +131,45 @@ impl<K> PsoPrewarmQueue<K> {
         budget: Option<usize>,
         mut attempt: impl FnMut(&K) -> PsoPrewarmOutcome,
     ) -> PsoPrewarmReport {
+        self.step_phased(budget, |key, _| attempt(key))
+    }
+
+    /// Validation remains pollable at zero budget. Only cold work may create a PSO.
+    pub fn step_phased(
+        &mut self,
+        budget: Option<usize>,
+        mut attempt: impl FnMut(&K, bool) -> PsoPrewarmOutcome,
+    ) -> PsoPrewarmReport {
         use PsoPrewarmOutcome::*;
         let before = self.settled.planned;
         let mut dispatched = 0;
-        self.validating.retain(|key| {
-            let outcome = match attempt(key) {
-                Pending => return true,
-                Resident { .. } => Resident { cache_hit: false },
-                outcome => outcome,
-            };
-            self.settled.record(outcome, 1);
-            false
-        });
-        let mut remaining = budget.unwrap_or(usize::MAX).max(1);
+        if budget != Some(0) {
+            self.queued.extend(self.waiting.drain(..));
+        }
+        let mut index = 0;
+        while index < self.validating.len() {
+            let outcome = attempt(&self.validating[index], false);
+            if outcome == Pending {
+                index += 1;
+                continue;
+            }
+            let key = self.validating.swap_remove(index);
+            match outcome {
+                WaitingAssets => self.waiting.push(key),
+                Resident { .. } => self.settled.record(Resident { cache_hit: false }, 1),
+                other => self.settled.record(other, 1),
+            }
+        }
+        let mut remaining = budget.unwrap_or(usize::MAX);
         while remaining > 0
             && let Some(key) = self.queued.pop_front()
         {
-            let outcome = attempt(&key);
-            if !matches!(outcome, Resident { cache_hit: true }) {
+            let outcome = attempt(&key, true);
+            if outcome == WaitingAssets {
+                self.waiting.push(key);
+                continue;
+            }
+            if !matches!(outcome, Resident { cache_hit: true } | Unsupported) {
                 remaining -= 1;
                 dispatched += 1;
             }
@@ -149,6 +182,7 @@ impl<K> PsoPrewarmQueue<K> {
         let mut report = self.settled;
         report.dispatched = dispatched;
         report.settled = report.planned - before;
+        report.record(WaitingAssets, self.waiting.len());
         report.record(Pending, self.validating.len());
         report.enqueue(self.queued.len());
         if let Some(started) = self.started {
@@ -185,6 +219,40 @@ pub(super) fn run_slice<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assets_retry_once_per_slice_and_validation_only_polls() {
+        use PsoPrewarmOutcome::*;
+        let mut q = PsoPrewarmQueue::default();
+        q.begin().extend([1, 2]);
+        let report = q.step_phased(Some(1), |k, cold| {
+            assert!(cold);
+            if *k == 1 { WaitingAssets } else { Pending }
+        });
+        assert_eq!(
+            (report.waiting_assets, report.validating, report.dispatched),
+            (1, 1, 1)
+        );
+        let report = q.step_phased(Some(0), |k, cold| {
+            assert_eq!((*k, cold), (2, false));
+            Resident { cache_hit: false }
+        });
+        assert_eq!(
+            (report.waiting_assets, report.validating, report.dispatched),
+            (1, 0, 0)
+        );
+        let report = q.step_phased(None, |_, _| WaitingAssets);
+        assert_eq!(
+            (report.pending, report.blocking, report.dispatched),
+            (1, 0, 0)
+        );
+        let report = q.step_phased(Some(1), |k, cold| {
+            assert_eq!((*k, cold), (1, true));
+            Resident { cache_hit: false }
+        });
+        assert_eq!((report.pending, report.compiled), (0, 2));
+        assert!(q.is_idle());
+    }
 
     #[test]
     fn prewarm_slice_dispatches_pending_work_without_spinning_or_charging_hits() {
@@ -331,4 +399,30 @@ mod tests {
             report.resident + report.pending + report.failed + report.unsupported
         );
     }
+}
+
+#[test]
+fn zero_budget_only_polls_prior_validations() {
+    use PsoPrewarmOutcome::*;
+    let mut queue = PsoPrewarmQueue::default();
+    queue.begin().extend([1, 2]);
+    assert_eq!(queue.step_phased(Some(0), |_, _| panic!()).queued, 2);
+    assert_eq!(
+        queue
+            .step_phased(Some(1), |_, cold| {
+                assert!(cold);
+                Pending
+            })
+            .dispatched,
+        1
+    );
+    let report = queue.step_phased(Some(0), |&key, cold| {
+        assert_eq!(key, 1);
+        assert!(!cold);
+        Resident { cache_hit: false }
+    });
+    assert_eq!(
+        (report.queued, report.resident, report.dispatched),
+        (1, 1, 0)
+    );
 }

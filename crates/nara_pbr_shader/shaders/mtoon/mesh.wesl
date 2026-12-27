@@ -184,6 +184,11 @@ fn material_surface(
     return mtoon_sample_surface_output(input, g, front);
 }
 
+fn lit_material_surface(input: Varyings, raw_uv: vec4f, surface_index: u32, g: MaterialGradients, front: bool) -> SurfaceOverrideOutput {
+    let surface = material_surface(input, raw_uv, surface_index, g, front);
+    return surface;
+}
+
 fn shade(
     input: Varyings,
     raw_uv: vec4f,
@@ -233,7 +238,7 @@ fn opaque_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let draw = draws[input.draw_index];
     let surface_index = draw.surface_index;
     let mapped = material_varyings(input, surface_index, g, front);
-    let surface = material_surface(mapped, input.uv, surface_index, g, front);
+    let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     return vec4f(shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);
 }
 
@@ -241,7 +246,7 @@ fn masked_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let draw = draws[input.draw_index];
     let surface_index = draw.surface_index;
     let mapped = material_varyings(input, surface_index, g, front);
-    let surface = material_surface(mapped, input.uv, surface_index, g, front);
+    let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     clip_alpha(surface);
     return vec4f(shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);
 }

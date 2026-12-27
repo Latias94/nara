@@ -23,6 +23,7 @@ pub struct MsaaPipelines {
     pipeline_cache: Option<wgpu::PipelineCache>,
     color: RenderPipelineCache<(wgpu::TextureFormat, u32)>,
     clear_color: RenderPipelineCache<(wgpu::TextureFormat, u32, bool)>,
+    depth_sources: super::ResidencyBindGroupCache<wgpu::TextureView>,
     resolve_depth: Option<wgpu::RenderPipeline>,
     clear_depth: Option<wgpu::RenderPipeline>,
     clear_outline: Option<wgpu::RenderPipeline>,
@@ -38,10 +39,16 @@ impl MsaaPipelines {
             pipeline_cache: cache.cloned(),
             color: RenderPipelineCache::new(device, 4),
             clear_color: RenderPipelineCache::new(device, 8),
+            depth_sources: Default::default(),
             resolve_depth: None,
             clear_depth: None,
             clear_outline: None,
         }
+    }
+
+    /// Advance residency once per submission, including frames without an MSAA view.
+    pub fn begin_frame(&mut self) {
+        self.depth_sources.begin_frame();
     }
 
     pub fn prepare_clear_color(
@@ -166,7 +173,7 @@ impl MsaaPipelines {
     pub fn resolve_depth(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        depth: RenderTargetView<'_>,
+        depth: super::GraphTexture<'_>,
         target: RenderTargetView<'_>,
         preserve: bool,
     ) {
@@ -183,7 +190,11 @@ impl MsaaPipelines {
                 cache,
             )
         });
-        let binding = source_binding(context.device, pipeline, 1, depth.view);
+        let binding =
+            self.depth_sources
+                .optional(depth.target.view.clone(), [depth.allocation_id], || {
+                    source_binding(context.device, pipeline, 1, depth.target.view)
+                });
         let load = if preserve {
             wgpu::LoadOp::Load
         } else {

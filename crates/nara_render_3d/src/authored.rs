@@ -125,7 +125,7 @@ pub(super) fn request_mesh_products(
     prep.dirty.extend(shaders.read());
     let mut dirty = std::mem::take(&mut prep.dirty);
     let mut visited = 0;
-    let mut shader_products = Vec::new();
+    let mut shader_products = BTreeSet::new();
     for entity in dirty.drain() {
         prep.remove(entity);
         let Ok(row) = world.get_entity(entity) else {
@@ -153,7 +153,7 @@ pub(super) fn request_mesh_products(
                 if let Some(product) =
                     nara_render_data_3d::render_assets3d::material_custom_shader(world, slot)
                 {
-                    shader_products.push(AssetSlot::<crate::Shader3dAsset>::product(product));
+                    shader_products.insert(product);
                 }
             }
         }
@@ -187,11 +187,14 @@ pub(super) fn request_mesh_products(
             prep.image(world, entity, &slot);
         }
     }
-    request_slots(world, shader_products);
+    for product in &shader_products {
+        let _ =
+            AssetResolver::request(world, &AssetSlot::<crate::Shader3dAsset>::product(*product));
+    }
     prep.dirty = dirty;
     let mut stats = world.get_resource_or_init::<crate::Render3dPrepStats>();
     stats.authored_entities_visited = visited;
-    stats.authored_unique_products_requested = prep.finish();
+    stats.authored_unique_products_requested = prep.finish() + shader_products.len();
 }
 
 fn request_slots<T: Asset>(world: &mut World, slots: Vec<AssetSlot<T>>) {

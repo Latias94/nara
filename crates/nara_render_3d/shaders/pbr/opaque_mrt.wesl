@@ -17,7 +17,7 @@ fn nara_motion_shade(data: nara_motion_input, front: bool, masked: bool, dithere
     let draw = draws[input.draw_index];
     let surface_index = draw.surface_index;
     let mapped = material_varyings(input, surface_index, g, front);
-    let surface = material_surface(mapped, input.uv, surface_index, g, front);
+    let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     if masked { clip_alpha(surface); }
     var out: nara_motion_outputs;
     out.color = vec4f(shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);

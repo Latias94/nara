@@ -201,11 +201,11 @@ impl Concrete {
         self.enqueue_for(None, capacity, queue);
     }
 
-    pub(in crate::gpu) fn enqueue_for(
+    pub(in crate::gpu) fn enqueue_for<K: From<(MaterialPipelineKey, PassPipeline)>>(
         &mut self,
         pipelines: Option<&Pipelines>,
         capacity: &mut WarmCapacity,
-        queue: &mut nara_render_core::gpu::PsoPrewarmQueue<(MaterialPipelineKey, PassPipeline)>,
+        queue: &mut nara_render_core::gpu::PsoPrewarmQueue<K>,
     ) {
         for (entity, draw) in self.draws.drain() {
             // Promotion is atomic within one entity on one target. Another entity using
@@ -219,7 +219,7 @@ impl Concrete {
         }
         for key in self.keys.drain() {
             if capacity.insert(key.clone()) {
-                queue.begin().push_back((key.1, key.0));
+                queue.begin().push_back((key.1, key.0).into());
             }
         }
     }
@@ -240,11 +240,7 @@ pub(in crate::gpu) struct WarmCapacity {
 impl WarmCapacity {
     pub(in crate::gpu) fn add_unavailable(&self, report: &mut PsoPrewarmReport) {
         for &outcome in self.unavailable.values() {
-            if outcome == Outcome::Pending {
-                report.wait_for_asset();
-            } else {
-                report.record(outcome, 1);
-            }
+            report.record(outcome, 1);
         }
     }
 
@@ -357,7 +353,7 @@ impl<'a> WarmPlan<'a> {
                 let best = self.shaders.entry(id).or_insert(resolved);
                 if best.is_err()
                     && (resolved.is_ok()
-                        || matches!(resolved, Err(Outcome::Pending))
+                        || matches!(resolved, Err(Outcome::WaitingAssets))
                         || matches!(best, Err(Outcome::Unsupported)))
                 {
                     *best = resolved;
@@ -526,6 +522,12 @@ impl Pipelines {
         let added = plan.enqueue_into(capacity, queue);
         self.ensure_prewarm_capacity(capacity);
         added
+    }
+
+    /// Poll only. A failed multi-pass validation cannot leave a singleton waiting forever.
+    pub(in crate::gpu) fn prewarm_pending(&mut self, key: &PipelineKey, frame: u64) -> bool {
+        let (_, pending) = self.tracked_prewarm_passes(&key.1, &mut HashSet::from([key.0]), frame);
+        pending != 0
     }
 
     pub(in crate::gpu) fn prewarm_one(

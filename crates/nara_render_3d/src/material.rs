@@ -175,6 +175,82 @@ impl ShaderMaterial3d {
         Ok(Self::new(asset.compiled().clone(), Some(Arc::new(uniform))))
     }
 
+    /// Resolve the NMAT parameter map once, using semantic IDs or reflected WGSL names.
+    pub(crate) fn from_descriptor_binding(
+        handle: nara_asset::Handle<Shader3dAsset>,
+        assets: &nara_asset::Assets<Shader3dAsset>,
+        binding: &nara_asset::model::CustomShaderBinding3d,
+    ) -> Result<Self, MaterialBindingError> {
+        use MaterialParameterValue as Value;
+        use nara_asset::model::CustomShaderParamValue3d as Source;
+        let asset = assets
+            .get(handle)
+            .ok_or(MaterialBindingError::ShaderNotResident(handle.id()))?;
+        let mut material = if let Some(layout) = asset.compiled().parameter_layout() {
+            let mut values = MaterialParameterValues::new();
+            for (name, value) in &binding.parameters {
+                let field = layout
+                    .fields()
+                    .iter()
+                    .find(|f| f.id() == name)
+                    .or_else(|| layout.fields().iter().find(|f| f.name() == name))
+                    .ok_or(MaterialBindingError::ParameterLayout)?;
+                let value = match *value {
+                    Source::F32(x) => Value::F32(x),
+                    Source::I32(x) => Value::I32(x),
+                    Source::U32(x) => Value::U32(x),
+                    Source::Vec2(x) => Value::Vec2(x),
+                    Source::Vec3(x) => Value::Vec3(x),
+                    Source::Vec4(x) => Value::Vec4(x),
+                };
+                if values.insert(field.id().to_owned(), value).is_some() {
+                    return Err(MaterialBindingError::ParameterLayout);
+                }
+            }
+            Self::from_live_asset_with_values(handle, assets, values)?
+        } else {
+            if !binding.parameters.is_empty() {
+                return Err(MaterialBindingError::MissingParameters);
+            }
+            Self::from_live_asset(handle, assets)?
+        };
+        let samplers: Vec<_> = material
+            .resource_layout()
+            .bindings()
+            .iter()
+            .filter(|b| b.kind == Material3dBindingKind::Sampler)
+            .map(|b| b.binding)
+            .collect();
+        for texture in &binding.textures {
+            // Graph texture slots start at G3:4. Hand-authored materials may name a
+            // reflected binding directly. A single reflected sampler is shared.
+            let index = if texture.slot < 4 {
+                4 + texture.slot
+            } else {
+                texture.slot
+            };
+            if material.resource(index).is_some() {
+                return Err(MaterialBindingError::TextureFields);
+            }
+            material.set_custom_texture(index, texture.texture.clone())?;
+            let sampler = match samplers.as_slice() {
+                [] => continue,
+                [shared] => {
+                    if binding.textures[0].sampler != texture.sampler {
+                        return Err(MaterialBindingError::TextureFields);
+                    }
+                    *shared
+                }
+                _ => index
+                    .checked_add(1)
+                    .ok_or(MaterialBindingError::TextureFields)?,
+            };
+            material.set_custom_sampler(sampler, texture.sampler)?;
+        }
+        material.validate_resources()?;
+        Ok(material)
+    }
+
     fn cooked_layout(
         asset: &Shader3dAsset,
     ) -> Result<Arc<MaterialParameterLayout>, MaterialBindingError> {
