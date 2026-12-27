@@ -2785,12 +2785,8 @@ dependencies = [
 name = "nara_net"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "nara_core",
  "nara_physics",
  "nara_physics2d",
- "nara_reflect",
- "postcard",
  "serde",
  "thiserror 2.0.21",
 ]
