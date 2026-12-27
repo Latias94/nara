@@ -1,9 +1,14 @@
 //! Shared wire descriptors and checked little-endian framing.
+#[cfg(feature = "ecs")]
+mod ecs;
+#[cfg(feature = "ecs")]
+pub use ecs::*;
 pub mod manifest;
 pub mod projection;
 use crate::NetError;
 pub use manifest::*;
 pub use projection::*;
+pub use reelback::wire::SchemaTable;
 pub(crate) struct Reader<'a>(pub &'a [u8]);
 impl<'a> Reader<'a> {
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], NetError> {

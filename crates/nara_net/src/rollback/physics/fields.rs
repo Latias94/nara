@@ -1,5 +1,7 @@
 //! Every physics capture registers its field writer at the same call site. Destructuring
 //! exhaustive structs and matching variants makes omissions visible at compile time.
+#[cfg(any(feature = "baryx-2d", feature = "baryx-3d"))]
+use super::portable::events::{EventWire, PayloadField};
 use super::{
     RollbackWorldRunner,
     geometry::{GeometryCache, Stream},
@@ -7,6 +9,57 @@ use super::{
 
 use nara_app::FixedBytes;
 use nara_ecs::{Component, Entity};
+
+/// The timeline captures both the last committed log and the live pending queue. Preserve
+/// the boundary between them and the original order within each (including substeps).
+pub(super) fn register_event<M: nara_ecs::Message + Field + EventPair>(
+    runner: &mut RollbackWorldRunner,
+) -> Result<(), crate::NetError> {
+    use nara_app::{FixedEventLog, FixedTime};
+    use nara_ecs::Messages;
+
+    runner.add_scope_source(|world, related| {
+        if let Some(time) = world.get_resource::<FixedTime>()
+            && let Some(log) = world.get_resource::<FixedEventLog<M>>()
+        {
+            for event in log.at(time.tick()) {
+                related.extend(event.pair());
+            }
+        }
+        if let Some(messages) = world.get_resource::<Messages<M>>() {
+            for event in messages.iter_current_update_messages() {
+                related.extend(event.pair());
+            }
+        }
+    });
+    runner.add_digest(
+        "physics-event",
+        std::any::type_name::<M>(),
+        |app, scope, digest| {
+            let world = app.world();
+            let tick = super::participant::required::<FixedTime>(world)?.tick();
+            let log = super::participant::required::<FixedEventLog<M>>(world)?;
+            let pending = super::participant::required::<Messages<M>>(world)?;
+            let ordinal = |e| scope.ordinal(e);
+            let mut out = FixedBytes::new(&ordinal);
+            log.at(tick).write(&mut out);
+            let mut count = 0u64;
+            for event in pending.iter_current_update_messages() {
+                event.write(&mut out);
+                count += 1;
+            }
+            digest.push_u64(count);
+            digest.push_bytes(&out.try_finish()?);
+            Ok(())
+        },
+    )?;
+    runner.cover_message::<M>();
+    Ok(())
+}
+
+pub(super) trait EventPair {
+    fn pair(&self) -> [Entity; 2];
+}
 
 pub(in crate::rollback) fn register<T: Component + Field>(runner: &mut RollbackWorldRunner) {
     let key = std::any::type_name::<T>();
@@ -59,6 +112,53 @@ macro_rules! fields {
             let $ty { $($key),+ } = v;
             $($key.write(out);)+
         });
+    };
+}
+macro_rules! transition {
+    ($event:ident, $start:ident, $end:ident, $a:ident, $b:ident) => {
+        impl EventPair for $event {
+            fn pair(&self) -> [Entity; 2] {
+                let (Self::$start { $a, $b } | Self::$end { $a, $b }) = *self;
+                [$a, $b]
+            }
+        }
+        field!($event, v, out, {
+            out.flag(matches!(v, $event::$start { .. }));
+            v.pair().write(out);
+        });
+        #[cfg(any(feature = "baryx-2d", feature = "baryx-3d"))]
+        impl EventWire for $event {
+            fn write_payload(&self, out: &mut Vec<u8>) {
+                matches!(self, Self::$start { .. }).append_to(out);
+            }
+            fn read_payload(
+                [$a, $b]: [Entity; 2],
+                input: &mut crate::schema::Reader<'_>,
+            ) -> Result<Self, crate::NetError> {
+                Ok(if bool::read_from(input)? {
+                    Self::$start { $a, $b }
+                } else {
+                    Self::$end { $a, $b }
+                })
+            }
+        }
+    };
+}
+macro_rules! contact {
+    ($event:ident, $($field:ident),+) => {
+        impl EventPair for $event {
+            fn pair(&self) -> [Entity; 2] { [self.a, self.b] }
+        }
+        fields!($event, a, b, $($field),+);
+        #[cfg(any(feature = "baryx-2d", feature = "baryx-3d"))]
+        impl EventWire for $event {
+            fn write_payload(&self, out: &mut Vec<u8>) {
+                $(self.$field.append_to(out);)+
+            }
+            fn read_payload([a, b]: [Entity; 2], input: &mut crate::schema::Reader<'_>) -> Result<Self, crate::NetError> {
+                Ok(Self {a, b, $($field: PayloadField::read_from(input)?),+})
+            }
+        }
     };
 }
 use nara_physics::PhysicsMaterial;
@@ -149,6 +249,25 @@ macro_rules! common {
 mod planar {
     use super::*;
     use nara_physics2d::*;
+    transition!(CollisionEvent2d, Started, Stopped, a, b);
+    transition!(SensorEvent2d, Entered, Exited, a, b);
+    transition!(PhysicsAreaEvent2d, Entered, Exited, area, body);
+    contact!(ContactEvent2d, point, normal, penetration, started);
+    contact!(
+        ContactForceEvent2d,
+        total_force,
+        total_force_magnitude,
+        max_force_direction,
+        max_force_magnitude
+    );
+    contact!(
+        ImpactEvent2d,
+        point,
+        normal,
+        total_normal_impulse,
+        max_normal_impulse,
+        total_tangent_impulse
+    );
     common!(
         ColliderMass2d,
         JointKind2d,
@@ -358,6 +477,26 @@ mod planar {
 mod spatial {
     use super::*;
     use nara_physics3d::*;
+    transition!(CollisionEvent3d, Started, Stopped, a, b);
+    transition!(SensorEvent3d, Entered, Exited, a, b);
+    transition!(PhysicsAreaEvent3d, Entered, Exited, area, body);
+    contact!(ContactEvent3d, point, normal, penetration, started);
+    contact!(
+        ContactForceEvent3d,
+        total_force,
+        total_force_magnitude,
+        max_force_direction,
+        max_force_magnitude
+    );
+    contact!(
+        ImpactEvent3d,
+        point,
+        normal,
+        total_normal_impulse,
+        max_normal_impulse,
+        total_tangent_impulse,
+        tangent_impulse_is_accumulated
+    );
     common!(
         ColliderMass3d,
         JointKind3d,

@@ -18,10 +18,7 @@ use nara_nav::{
     Nav2dPlugin, NavAgent2d, NavAreaId, NavMesh2dAsset, NavMesh2dQuery, NavObstacle2d,
     OffMeshLink2d,
 };
-use nara_net::{
-    NetTick,
-    rollback::{RollbackConfig, RollbackLocal, RollbackSession, RollbackWorldRunner},
-};
+use nara_net::rollback::{RollbackLocal, RollbackWorldRunner};
 use nara_physics2d::prelude::Physics2dPlugin;
 use nara_scene_data::spatial::Transform;
 
@@ -185,33 +182,22 @@ fn run(delay: u64) -> Vec<(Gameplay, [u8; 32])> {
     let mut runner = RollbackWorldRunner::new(app).unwrap();
     // An explicit broad registration must still honor the local marker.
     runner.register_component::<Transform>().unwrap();
-    let config = RollbackConfig {
-        fixed_dt: Duration::from_millis(100),
-        max_rollback_ticks: 12,
-        input_delay_ticks: 0,
-        seat_count: 1,
-    };
-    let mut session = RollbackSession::new(config, runner).unwrap();
+    let config = crate::scenario::setup(Duration::from_millis(100), 1, 12, 0);
+    let mut session = crate::scenario::Scenario::start(config, runner).unwrap();
     let mut confirmed = Vec::new();
     let mut corrections = 0;
-    let mut collect = |session: &RollbackSession, tick| {
-        assert_eq!(session.confirmed_through(), NetTick(tick));
+    let mut collect = |session: &crate::scenario::Scenario, tick| {
+        assert_eq!(session.committed(), tick);
         confirmed.push((
             samples.lock().unwrap()[&tick],
-            session
-                .digest_record(NetTick(tick))
-                .unwrap()
-                .confirmed
-                .unwrap(),
+            session.settled(tick).unwrap(),
         ));
     };
     for tick in 1..=TICKS {
         if delay == 0 {
-            session
-                .submit_input(SEAT, NetTick(tick), recorded(tick))
-                .unwrap();
+            session.confirm(SEAT, tick, recorded(tick)).unwrap();
         }
-        session.advance().unwrap();
+        session.step().unwrap();
         let camera_x = (delay * 1000 + tick) as f32;
         let camera_pose = Transform::from_xy(camera_x, 40.);
         let world = session.app_mut().world_mut().unwrap();
@@ -222,12 +208,8 @@ fn run(delay: u64) -> Vec<(Gameplay, [u8; 32])> {
         if tick > delay {
             let at = tick - delay;
             if delay > 0 {
-                corrections += usize::from(
-                    session
-                        .submit_input(SEAT, NetTick(at), recorded(at))
-                        .unwrap()
-                        .is_some(),
-                );
+                corrections +=
+                    usize::from(session.confirm(SEAT, at, recorded(at)).unwrap().is_some());
             }
             collect(&session, at);
         }
@@ -242,7 +224,7 @@ fn run(delay: u64) -> Vec<(Gameplay, [u8; 32])> {
     for tick in TICKS - delay + 1..=TICKS {
         corrections += usize::from(
             session
-                .submit_input(SEAT, NetTick(tick), recorded(tick))
+                .confirm(SEAT, tick, recorded(tick))
                 .unwrap()
                 .is_some(),
         );

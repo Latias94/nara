@@ -1,89 +1,106 @@
+use super::ecs::{Health, Pair, apply, health_registry};
+use super::*;
 use nara_core::Vec3;
 use nara_ecs::{ChildOf, World};
-use nara_net::replication::{EcsClientReplicator, NetComponentPayload};
 use nara_scene_data::spatial::{
     GlobalTransform, OriginExempt, RenderOrder2d, SpatialAffineOverride, Transform,
     effective_sub_order_2d, propagate_dirty_entities,
 };
 
-use super::*;
-
-struct Replication {
-    registry: Arc<ReplicationRegistry>,
-    server: ServerReplicator,
-    client: EcsClientReplicator,
+enum Spatial {
+    #[cfg(feature = "spatial-replication-tests")]
+    Identity,
+    #[cfg(feature = "spatial-replication-tests")]
+    Exempt,
 }
-
+struct Replication {
+    pair: Pair,
+}
 impl Replication {
     fn new() -> Self {
-        let mut registry = ReplicationRegistry::default();
-        registry.register_ecs::<Health>().unwrap();
+        let r = health_registry();
         #[cfg(feature = "spatial-replication-tests")]
-        {
-            registry.register_ecs::<Transform>().unwrap();
-            registry.register_ecs::<RenderOrder2d>().unwrap();
-            registry.register_ecs::<OriginExempt>().unwrap();
-        }
-        let registry = Arc::new(registry);
-        let limits = NetDecodeLimits::default();
-        let mut server = ServerReplicator::new(SESSION, registry.clone(), limits, history(4));
-        let mut client = EcsClientReplicator::new(SESSION, registry.clone(), limits, history(4));
-        server.connect(CLIENT, &client.handshake()).unwrap();
-        client.accept_handshake(&server.handshake()).unwrap();
+        let r = {
+            let mut r = r;
+            static MARKER: [FieldDesc; 1] = [PRESENT];
+            r.bind::<OriginExempt>(
+                ComponentSchema::new("test.OriginExempt", 1, &MARKER).unwrap(),
+                |_, _| Ok(()),
+                |_| Ok(OriginExempt),
+            )
+            .unwrap();
+            r.bind::<Transform>(
+                ComponentSchema::new("test.Identity", 1, &MARKER).unwrap(),
+                |t, _| {
+                    if *t == Transform::IDENTITY {
+                        Ok(())
+                    } else {
+                        Err(NetError::Malformed("expected identity"))
+                    }
+                },
+                |_| Ok(Transform::IDENTITY),
+            )
+            .unwrap();
+            static ORDER: [FieldDesc; 2] =
+                [PRESENT, FieldDesc::new("sub_order", FieldKind::SimF32)];
+            r.bind::<RenderOrder2d>(
+                ComponentSchema::new("test.Order", 1, &ORDER).unwrap(),
+                |order, w| {
+                    w[0] =
+                        wire::encode_sim_f32(order.sub_order).map_err(|_| NetError::NonFinite)?;
+                    Ok(())
+                },
+                |w| {
+                    Ok(RenderOrder2d {
+                        sub_order: f32::from_bits(w[0]),
+                        ..Default::default()
+                    })
+                },
+            )
+            .unwrap();
+            r
+        };
         Self {
-            registry,
-            server,
-            client,
+            pair: Pair::new(r, false),
         }
     }
-
-    fn packet(&mut self, tick: u64, rows: &[(u64, u32, u32)]) -> NetPacket {
+    fn packet(&mut self, tick: u64, rows: &[(u64, u32, u32)]) -> AuthorityCutV1 {
         self.packet_with(tick, rows, &[])
     }
-
     fn packet_with(
         &mut self,
         tick: u64,
         rows: &[(u64, u32, u32)],
-        extra: &[(u64, NetComponentPayload)],
-    ) -> NetPacket {
-        let rows: Vec<_> = rows
-            .iter()
-            .map(|&(id, generation, value)| {
-                let mut components = vec![self.registry.encode(&Health { value }).unwrap()];
-                components.extend(
-                    extra
-                        .iter()
-                        .filter(|(owner, _)| *owner == id)
-                        .map(|(_, payload)| payload.clone()),
-                );
-                ReplicationEntity {
-                    state: NetEntitySnapshot {
-                        entity: NetEntityKey {
-                            id: NetEntityId(id),
-                            generation: NetGeneration(generation),
-                        },
-                        components,
-                    },
-                    position: None,
+        extra: &[(u64, Spatial)],
+    ) -> AuthorityCutV1 {
+        let mut bindings = vec![];
+        for &(id, generation, value) in rows {
+            let entity = self.pair.world.spawn(Health { value });
+            #[cfg(feature = "spatial-replication-tests")]
+            let mut entity = entity;
+            for (_, spatial) in extra.iter().filter(|(owner, _)| *owner == id) {
+                match *spatial {
+                    #[cfg(feature = "spatial-replication-tests")]
+                    Spatial::Identity => {
+                        entity.insert(Transform::IDENTITY);
+                    }
+                    #[cfg(feature = "spatial-replication-tests")]
+                    Spatial::Exempt => {
+                        entity.insert(OriginExempt);
+                    }
                 }
-            })
-            .collect();
-        self.server
-            .replicate(CLIENT, NetTick(tick), &rows, &InterestFilter::Always)
-            .unwrap()
+            }
+            bindings.push((key(id, generation), entity.id()));
+        }
+        self.pair.cut(tick, &bindings)
     }
-
-    fn apply(&mut self, world: &mut World, packet: &NetPacket) {
-        let ack = self.client.apply(world, packet).unwrap().ack;
-        self.server.apply_ack(CLIENT, &ack).unwrap();
+    fn apply(&mut self, world: &mut World, cut: &AuthorityCutV1) {
+        apply(&mut self.pair.client, world, cut).unwrap();
     }
-
     fn entity(&self, id: u64) -> nara_ecs::Entity {
-        self.client.entities().get(NetEntityId(id)).unwrap().0
+        self.pair.client.entity(key(id, 1)).unwrap()
     }
 }
-
 #[test]
 fn ecs_despawn_cascades_through_linked_children() {
     let mut world = World::new();
@@ -146,16 +163,11 @@ fn simultaneous_retirement_preserves_reflected_branches_and_surviving_replicas()
     net.apply(&mut world, &packet);
     assert!(world.get_entity(root).is_err());
     assert!(world.get_entity(parent).is_err());
-    let replacement = net.client.entities().get(NetEntityId(1)).unwrap();
-    assert_ne!(replacement.0, root);
-    assert_eq!(replacement.1, NetGeneration(2));
-    assert_eq!(
-        net.client.entities().get(NetEntityId(3)),
-        Some((survivor, NetGeneration(1)))
-    );
-    assert!(net.client.entities().get(NetEntityId(2)).is_none());
-    assert!(net.client.entities().key(root).is_none());
-    assert!(net.client.entities().key(parent).is_none());
+    assert_ne!(net.pair.client.entity(key(1, 2)).unwrap(), root);
+    assert_eq!(net.pair.client.entity(key(3, 1)), Some(survivor));
+    assert!(net.pair.client.entity(key(2, 1)).is_none());
+    assert!(net.pair.client.key(root).is_none());
+    assert!(net.pair.client.key(parent).is_none());
     for entity in [relay, survivor] {
         assert!(world.get::<ChildOf>(entity).is_none());
         assert!(world.get::<OriginExempt>(entity).is_some());
@@ -223,7 +235,7 @@ fn sheared_promotion_leaves_world_and_packet_baseline_unchanged() {
     let packet = net.packet(1, &[(1, 1, 10), (2, 1, 20)]);
     net.apply(&mut world, &packet);
     let [parent, survivor] = [1, 2].map(|id| net.entity(id));
-    let map = net.client.entities().iter().collect::<Vec<_>>();
+    let map = net.pair.client.iter().collect::<Vec<_>>();
     world.entity_mut(parent).insert(Transform {
         scale: Vec3::new(2.0, 1.0, 1.0),
         ..Transform::IDENTITY
@@ -234,14 +246,12 @@ fn sheared_promotion_leaves_world_and_packet_baseline_unchanged() {
     let local = Transform::from_xy(4.0, 0.0).with_rotation_z(0.7);
     let invalid = world.spawn((ChildOf(parent), local)).id();
     let packet = net.packet(2, &[(2, 1, 21)]);
+    assert_eq!(packet.tick, CompletedTick(2));
     assert!(
-        matches!(&packet.message, NetMessage::Delta(delta) if delta.baseline_tick == NetTick(1))
+        matches!(apply(&mut net.pair.client, &mut world, &packet), Err(NetError::ReplicaPromotion { entity, .. }) if entity == invalid)
     );
-    assert!(
-        matches!(net.client.apply(&mut world, &packet), Err(NetError::ReplicaPromotion { entity, .. }) if entity == invalid)
-    );
-    assert_eq!(net.client.entities().iter().collect::<Vec<_>>(), map);
-    assert_eq!(net.client.server_tick(), Some(NetTick(1)));
+    assert_eq!(net.pair.client.iter().collect::<Vec<_>>(), map);
+    assert_eq!(net.pair.client.tick(), Some(CompletedTick(1)));
     assert_eq!(world.get::<Health>(survivor).unwrap().value, 20);
     assert_eq!(world.get::<ChildOf>(valid).unwrap().parent(), parent);
     assert_eq!(world.get::<ChildOf>(invalid).unwrap().parent(), parent);
@@ -255,7 +265,7 @@ fn sheared_promotion_leaves_world_and_packet_baseline_unchanged() {
         .entity_mut(invalid)
         .insert(Transform::from_xy(4.0, 0.0));
     net.apply(&mut world, &packet);
-    assert_eq!(net.client.server_tick(), Some(NetTick(2)));
+    assert_eq!(net.pair.client.tick(), Some(CompletedTick(2)));
     assert_eq!(world.get::<Health>(survivor).unwrap().value, 21);
     for entity in [valid, invalid] {
         assert!(world.get::<ChildOf>(entity).is_none());
@@ -283,9 +293,9 @@ fn promotion_rejects_low_bits_hidden_by_the_published_affine() {
     );
     let packet = net.packet(2, &[]);
     assert!(
-        matches!(net.client.apply(&mut world, &packet), Err(NetError::ReplicaPromotion { entity, .. }) if entity == child)
+        matches!(apply(&mut net.pair.client, &mut world, &packet), Err(NetError::ReplicaPromotion { entity, .. }) if entity == child)
     );
-    assert_eq!(net.client.server_tick(), Some(NetTick(1)));
+    assert_eq!(net.pair.client.tick(), Some(CompletedTick(1)));
     assert_eq!(net.entity(1), parent);
     assert_eq!(world.get::<ChildOf>(child).unwrap().parent(), parent);
     assert_eq!(world.get::<SpatialAffineOverride>(child).unwrap().0, exact);
@@ -312,14 +322,14 @@ fn same_packet_exemption_under_a_promoted_movable_ancestor_is_atomic() {
         .spawn((ChildOf(parent), Transform::from_xy(1.0, 0.0)))
         .id();
     world.entity_mut(survivor).insert(ChildOf(attachment));
-    let exemption = net.registry.encode(&OriginExempt).unwrap();
+    let exemption = Spatial::Exempt;
     let packet = net.packet_with(2, &[(2, 1, 21)], &[(2, exemption)]);
-    let map = net.client.entities().iter().collect::<Vec<_>>();
+    let map = net.pair.client.iter().collect::<Vec<_>>();
     assert!(
-        matches!(net.client.apply(&mut world, &packet), Err(NetError::ReplicaPromotion { entity, .. }) if entity == survivor)
+        matches!(apply(&mut net.pair.client, &mut world, &packet), Err(NetError::ReplicaPromotion { entity, .. }) if entity == survivor)
     );
-    assert_eq!(net.client.server_tick(), Some(NetTick(1)));
-    assert_eq!(net.client.entities().iter().collect::<Vec<_>>(), map);
+    assert_eq!(net.pair.client.tick(), Some(CompletedTick(1)));
+    assert_eq!(net.pair.client.iter().collect::<Vec<_>>(), map);
     assert_eq!(world.get::<Health>(survivor).unwrap().value, 20);
     assert!(world.get::<OriginExempt>(survivor).is_none());
     assert_eq!(world.get::<ChildOf>(attachment).unwrap().parent(), parent);
@@ -339,12 +349,12 @@ fn same_packet_exemption_under_a_promoted_movable_ancestor_is_atomic() {
 fn removing_a_movable_ancestor_transform_allows_same_packet_exemption() {
     let mut net = Replication::new();
     let mut world = World::new();
-    let local = net.registry.encode(&Transform::IDENTITY).unwrap();
+    let local = Spatial::Identity;
     let packet = net.packet_with(1, &[(1, 1, 10), (2, 1, 20)], &[(1, local)]);
     net.apply(&mut world, &packet);
     let [parent, child] = [1, 2].map(|id| net.entity(id));
     world.entity_mut(child).insert(ChildOf(parent));
-    let exemption = net.registry.encode(&OriginExempt).unwrap();
+    let exemption = Spatial::Exempt;
     let packet = net.packet_with(2, &[(1, 1, 10), (2, 1, 20)], &[(2, exemption)]);
     net.apply(&mut world, &packet);
     assert!(world.get::<Transform>(parent).is_none());

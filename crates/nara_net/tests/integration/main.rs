@@ -14,6 +14,12 @@ mod nav_rollback_3d;
     any(feature = "physics-2d", feature = "physics-3d")
 ))]
 mod physics_rollback;
+#[cfg(feature = "rooms")]
 mod replication;
 #[cfg(feature = "rollback")]
 mod rollback;
+#[cfg(feature = "rollback")]
+mod scenario;
+#[cfg(all(feature = "rollback", feature = "simnet"))]
+#[path = "rollback/wire.rs"]
+mod wire;

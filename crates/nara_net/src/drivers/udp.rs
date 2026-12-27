@@ -35,6 +35,12 @@ impl<A: AuthHook> NaraUdpServer<A> {
     }
 }
 impl NaraUdpClient {
+    /// Driver-local handle for registration before the handshake completes.
+    /// Wait for `TransportEvent::Connected` before sending.
+    pub fn session_id(&self) -> SessionId {
+        self.driver.session_id()
+    }
+
     pub fn connect(
         addr: SocketAddr,
         psk: UdpPsk,
@@ -64,6 +70,10 @@ impl<D: TransportDriver> UdpEndpoint<D> {
     pub fn backpressure_count(&self) -> u64 {
         self.blocked
     }
+    /// Bytes reserved for incomplete snapshots, across all peers or one session.
+    pub fn bulk_in_flight_bytes(&self, session: Option<SessionId>) -> usize {
+        self.bulk.in_flight(session)
+    }
     pub fn chunks<'a>(
         &self,
         peer: SessionId,
@@ -88,19 +98,14 @@ impl<D: TransportDriver> UdpEndpoint<D> {
         session: SessionId,
         parts: &mut std::iter::Peekable<ChunkedBulkSender<'_>>,
     ) -> Result<bool, SendError> {
-        let Some(payload) = parts.peek() else {
+        let Some(payload) = parts.peek_mut() else {
             return Ok(false);
         };
-        self.try_send(
-            session,
-            OutboundMessage {
-                lane: Lane::ReliableBulk,
-                payload: payload.clone(),
-                deadline: None,
-                is_replaceable_snapshot: false,
-            },
-        )
-        .map_err(|r| r.error)?;
+        let message = OutboundMessage::reliable_bulk(std::mem::take(payload));
+        if let Err(rejected) = self.try_send(session, message) {
+            *payload = rejected.message.payload;
+            return Err(rejected.error);
+        }
         parts.next();
         Ok(true)
     }
@@ -156,6 +161,10 @@ impl<D: TransportDriver> TransportDriver for UdpEndpoint<D> {
         self.driver.flush(t)
     }
 }
+#[cfg(test)]
+#[path = "../../tests/unit/udp.rs"]
+mod behavior;
+
 #[cfg(test)]
 mod tests {
     use super::*;

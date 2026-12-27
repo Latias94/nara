@@ -160,6 +160,14 @@ impl MemoryAssetSource {
         Self::default()
     }
 
+    /// Consumes the source in path order without copying file names or payloads.
+    /// Directories are implicit in the returned file paths.
+    pub fn into_files(self) -> impl Iterator<Item = (VfsPath, Vec<u8>)> {
+        self.files
+            .into_iter()
+            .map(|(path, bytes)| (VfsPath(path), bytes))
+    }
+
     /// Inserts or replaces a file and creates its parent directories as needed.
     pub fn insert(&mut self, path: &VfsPath, bytes: impl Into<Vec<u8>>) -> io::Result<()> {
         if self.is_directory(path) {
@@ -184,7 +192,8 @@ impl MemoryAssetSource {
     }
 
     fn is_directory(&self, path: &VfsPath) -> bool {
-        path == &VfsPath::ROOT || self.files_below(path).next().is_some()
+        path == &VfsPath::ROOT
+            || (!self.files.is_empty() && self.files_below(path).next().is_some())
     }
 
     fn has_file_ancestor(&self, path: &VfsPath) -> bool {

@@ -9,9 +9,9 @@ description = "Transport-independent game replication and fixed-tick rollback fo
 
 [features]
 default = []
-rooms = ["dep:reelback", "dep:reelback-core"]
-ecs = ["rooms", "dep:nara_ecs", "dep:nara_scene_data"]
-rollback = ["ecs", "dep:nara_app", "dep:nara_input", "nara_nav?/rollback"]
+rooms = ["dep:blake3", "dep:reelback", "dep:reelback-core"]
+ecs = ["dep:nara_core", "rooms", "dep:nara_ecs", "dep:nara_scene_data"]
+rollback = ["ecs", "dep:nara_app", "dep:nara_input", "nara_nav?/rollback", "dep:postcard", "dep:nara_reflect", "nara_reflect/postcard"]
 physics-2d = ["dep:nara_physics", "dep:nara_physics2d"]
 physics-3d = ["dep:nara_physics", "dep:nara_physics3d"]
 nav-2d = ["dep:nara_nav", "nara_nav/2d"]
@@ -40,18 +40,18 @@ baryx-3d = [
 spatial-replication-tests = ["ecs", "nara_scene_data/schema"]
 
 [dependencies]
-blake3.workspace = true
+blake3 = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
-nara_core.workspace = true
+nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true, features = ["replay", "serde"] }
 nara_nav = { workspace = true, optional = true }
 nara_physics = { workspace = true, optional = true }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
-nara_reflect = { workspace = true, features = ["postcard"] }
+nara_reflect = { workspace = true, default-features = false, optional = true }
 nara_scene_data = { workspace = true, optional = true }
-postcard = { workspace = true, features = ["use-std"] }
+postcard = { workspace = true, optional = true, features = ["use-std"] }
 reelback = { workspace = true, optional = true }
 reelback-core = { workspace = true, optional = true }
 reelback-relay = { workspace = true, optional = true }

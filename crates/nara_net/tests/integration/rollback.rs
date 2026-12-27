@@ -10,11 +10,8 @@ use nara_input::{
     predict_next_tick_input,
 };
 use nara_net::{
-    NetError, NetTick,
-    rollback::{
-        DesyncReport, RollbackConfig, RollbackInput, RollbackInputQueue, RollbackRng,
-        RollbackSession, RollbackWorldRunner,
-    },
+    NetError,
+    rollback::{RollbackRng, RollbackWorldRunner},
 };
 use nara_reflect::Schema;
 
@@ -25,15 +22,31 @@ const LOCAL: InputSeatId = InputSeatId::PRIMARY;
 const REMOTE: InputSeatId = InputSeatId::new(1);
 const STEP: Duration = Duration::from_millis(16);
 
-fn config() -> RollbackConfig {
-    RollbackConfig {
-        fixed_dt: STEP,
-        max_rollback_ticks: 12,
-        input_delay_ticks: 0,
-        seat_count: 2,
-    }
+fn config() -> (Duration, reelback_core::RollbackConfig) {
+    crate::scenario::setup(STEP, 2, 12, 0)
 }
 
+fn sample(
+    session: &mut crate::scenario::Scenario,
+    seats: &[InputSeatId],
+) -> Result<
+    (
+        u64,
+        std::collections::BTreeMap<InputSeatId, RecordedActions>,
+    ),
+    NetError,
+> {
+    use nara_net::input::NetworkInput;
+    let frame = session
+        .sim
+        .sample_local(session.core.input_delay(), seats)?;
+    let a = frame.to_recorded_actions()?;
+    let tick = session.fixed_tick() + 1;
+    for &seat in seats {
+        session.confirm(seat, tick, a.for_seat(seat))?;
+    }
+    Ok((tick, seats.iter().map(|&s| (s, a.for_seat(s))).collect()))
+}
 fn held(seat: InputSeatId, name: &str) -> RecordedActions {
     RecordedActions::from_parts(
         [(
@@ -70,7 +83,7 @@ enum Phase {
     Braking,
 }
 
-#[derive(Clone, Copy, Message)]
+#[derive(Clone, Copy, Message, serde::Serialize, serde::Deserialize)]
 struct Move(u64);
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Resource)]
@@ -85,7 +98,7 @@ struct Gameplay {
 #[derive(Default, Resource)]
 struct DisplayWork(u32);
 
-fn session_with_live_input() -> RollbackSession {
+fn session_with_live_input() -> crate::scenario::Scenario {
     let mut app = App::new();
     app.add_plugins(InputPlugin).unwrap();
     let mut map = ActionMapBuilder::new(ActionMapLimits::default());
@@ -188,7 +201,9 @@ fn session_with_live_input() -> RollbackSession {
             Ok(())
         })
         .unwrap();
-    RollbackSession::new(config(), runner).unwrap()
+    let mut peer = crate::scenario::Scenario::start(config(), runner).unwrap();
+    peer.sim.register_message::<Move>(1, "move").unwrap();
+    peer
 }
 
 #[test]
@@ -216,15 +231,17 @@ fn rollback_rewinds_buffered_jump_fixed_states_and_messages_without_consuming_li
     let next = predict_next_tick_input(&first);
     assert_eq!(next, movement);
     assert!(next.edges().is_empty());
-    session.submit_input(REMOTE, NetTick(1), first).unwrap();
+    session.confirm(REMOTE, 1, first).unwrap();
+    let mut speculative_digest = None;
     for tick in 1..=4 {
         assert_eq!(
-            session
-                .submit_local_input(LOCAL, RecordedActions::default())
-                .unwrap(),
-            NetTick(tick)
+            session.send_local(RecordedActions::default()).unwrap(),
+            tick
         );
-        session.advance().unwrap();
+        let digest = session.step().unwrap();
+        if tick == 2 {
+            speculative_digest = Some(digest)
+        }
         if tick == 1 {
             assert_eq!(
                 session.app().world().resource::<NextState<Phase>>().get(),
@@ -267,13 +284,13 @@ fn rollback_rewinds_buffered_jump_fixed_states_and_messages_without_consuming_li
         RecordedActions::from_parts([], [edge(REMOTE, "move", ActionPhase::Released)], []).unwrap();
     assert_eq!(
         session
-            .submit_inputs([
-                (REMOTE, NetTick(4), RecordedActions::default()),
-                (REMOTE, NetTick(2), released),
-                (REMOTE, NetTick(3), RecordedActions::default()),
+            .confirm_batch([
+                (REMOTE, 4, RecordedActions::default()),
+                (REMOTE, 2, released),
+                (REMOTE, 3, RecordedActions::default()),
             ])
             .unwrap(),
-        Some(NetTick(2))
+        Some(2)
     );
     let world = session.app().world();
     assert_eq!(
@@ -299,12 +316,9 @@ fn rollback_rewinds_buffered_jump_fixed_states_and_messages_without_consuming_li
     assert_eq!(world.resource::<DisplayWork>().0, display_work);
     assert_eq!(world.resource::<RealTime>().frame, host_time.frame);
     assert_eq!(world.resource::<RealTime>().elapsed(), host_time.elapsed());
-    let digest = session.digest_record(NetTick(2)).unwrap();
-    assert!(digest.predicted.is_some() && digest.confirmed.is_some());
-    assert_ne!(digest.predicted, digest.confirmed);
-
-    let (tick, local) = session.capture_local_inputs(&[LOCAL]).unwrap();
-    assert_eq!(tick, NetTick(5));
+    assert_ne!(speculative_digest.unwrap(), session.settled(2).unwrap());
+    let (tick, local) = sample(&mut session, &[LOCAL]).unwrap();
+    assert_eq!(tick, 5);
     assert!(
         local[&LOCAL]
             .edges()
@@ -322,8 +336,8 @@ fn rollback_rewinds_buffered_jump_fixed_states_and_messages_without_consuming_li
     let encoded = postcard::to_stdvec(&local[&LOCAL]).unwrap();
     let decoded: RecordedActions = postcard::from_bytes(&encoded).unwrap();
     assert_eq!(decoded, local[&LOCAL]);
-    session.advance().unwrap();
-    let (_, next) = session.capture_local_inputs(&[LOCAL]).unwrap();
+    session.step().unwrap();
+    let (_, next) = sample(&mut session, &[LOCAL]).unwrap();
     assert!(next[&LOCAL].edges().is_empty());
     assert_eq!(next[&LOCAL], held(LOCAL, "live"));
 }
@@ -373,8 +387,8 @@ fn disabled_nonspatial_entities_have_distinct_digests_and_restore() {
 fn desync_reports_the_first_confirmed_divergence_when_digests_arrive_out_of_order() {
     let (local, _) = score_runner();
     let (remote, entity) = score_runner();
-    let mut local = RollbackSession::new(config(), local).unwrap();
-    let mut remote = RollbackSession::new(config(), remote).unwrap();
+    let mut local = crate::scenario::Scenario::start(config(), local).unwrap();
+    let mut remote = crate::scenario::Scenario::start(config(), remote).unwrap();
     let mut truth = Vec::new();
     for tick in 1..=3 {
         if tick == 2 {
@@ -386,55 +400,39 @@ fn desync_reports_the_first_confirmed_divergence_when_digests_arrive_out_of_orde
                 .unwrap()
                 .value += 1;
         }
-        local
-            .submit_local_input(LOCAL, RecordedActions::default())
-            .unwrap();
-        local.advance().unwrap();
+        local.send_local(RecordedActions::default()).unwrap();
+        local.step().unwrap();
         remote
-            .submit_inputs(
-                [LOCAL, REMOTE].map(|seat| (seat, NetTick(tick), RecordedActions::default())),
-            )
+            .confirm_batch([LOCAL, REMOTE].map(|seat| (seat, tick, RecordedActions::default())))
             .unwrap();
-        remote.advance().unwrap();
-        truth.push(
-            remote
-                .digest_record(NetTick(tick))
-                .unwrap()
-                .confirmed
-                .unwrap(),
+        remote.step().unwrap();
+        truth.push(remote.settled(tick).unwrap());
+    }
+    use reelback_core::{DigestVerifyOutcome, SessionStatus};
+    for tick in [3, 2, 1] {
+        assert_eq!(
+            local.verify(tick, truth[tick as usize - 1]),
+            DigestVerifyOutcome::MissingLocalEntry
         );
     }
+    for tick in [3, 1] {
+        local
+            .confirm(REMOTE, tick, RecordedActions::default())
+            .unwrap();
+    }
+    assert_eq!(local.committed(), 1);
+    assert_eq!(local.verify(1, truth[0]), DigestVerifyOutcome::Match);
     local
-        .receive_authoritative_digest(NetTick(3), truth[2])
+        .confirm(REMOTE, 2, RecordedActions::default())
         .unwrap();
-    local
-        .receive_authoritative_digest(NetTick(2), truth[1])
-        .unwrap();
-    local
-        .receive_authoritative_digest(NetTick(1), truth[0])
-        .unwrap();
-    assert!(local.desync().is_none());
-    local
-        .submit_input(REMOTE, NetTick(3), RecordedActions::default())
-        .unwrap();
-    local
-        .submit_input(REMOTE, NetTick(1), RecordedActions::default())
-        .unwrap();
-    assert_eq!(local.confirmed_through(), NetTick(1));
-    let expected = DesyncReport {
-        tick: NetTick(2),
-        local_digest: local.digest_record(NetTick(2)).unwrap().predicted.unwrap(),
-        remote_digest: truth[1],
+    let DigestVerifyOutcome::Diverged(report) = local.verify(2, truth[1]) else {
+        panic!("missing divergence")
     };
-    assert_ne!(expected.local_digest, expected.remote_digest);
-    assert!(
-        matches!(local.submit_input(REMOTE, NetTick(2), RecordedActions::default()), Err(NetError::DesyncDetected(report)) if report == expected)
-    );
-    assert_eq!(local.desync(), Some(expected));
-    assert_eq!(
-        local.digest_record(NetTick(2)).unwrap().confirmed,
-        Some(expected.local_digest)
-    );
+    assert_eq!(report.detected_tick.get(), 1);
+    assert_eq!(report.local_digest, local.settled(2).unwrap());
+    assert_eq!(report.remote_digest, truth[1]);
+    assert_ne!(report.local_digest, report.remote_digest);
+    assert_eq!(local.core.status(), SessionStatus::Halted);
 }
 
 #[test]
@@ -478,22 +476,17 @@ fn native_checkpoint_restores_schema_components_and_every_rng_word() {
 
 #[test]
 fn delayed_inputs_start_neutral_and_queue_memory_advances_with_the_window() {
-    let config = RollbackConfig {
-        max_rollback_ticks: 2,
-        input_delay_ticks: 2,
-        ..config()
-    };
+    let config = crate::scenario::setup(STEP, 2, 2, 2);
     let (runner, _) = score_runner();
-    let mut session = RollbackSession::new(config, runner).unwrap();
-    assert_eq!(
-        session
-            .submit_local_input(LOCAL, held(LOCAL, "move"))
-            .unwrap(),
-        NetTick(3)
-    );
+    let mut session = crate::scenario::Scenario::start(config, runner).unwrap();
+    assert_eq!(session.send_local(held(LOCAL, "move")).unwrap(), 3);
+    // Each peer seeds only its own neutral delay prefix.
     for tick in 1..=2 {
-        session.advance().unwrap();
-        assert_eq!(session.confirmed_through(), NetTick(tick));
+        session
+            .confirm(REMOTE, tick, RecordedActions::default())
+            .unwrap();
+        session.step().unwrap();
+        assert_eq!(session.committed(), tick);
         assert!(
             session
                 .app()
@@ -504,7 +497,7 @@ fn delayed_inputs_start_neutral_and_queue_memory_advances_with_the_window() {
                 .is_empty()
         );
     }
-    session.advance().unwrap();
+    session.step().unwrap();
     assert!(
         session
             .app()
@@ -512,40 +505,59 @@ fn delayed_inputs_start_neutral_and_queue_memory_advances_with_the_window() {
             .resource::<FixedActionState>()
             .pressed("move")
     );
-    session.advance().unwrap();
-    assert!(matches!(
-        session.advance(),
-        Err(NetError::RollbackWindowExceeded {
-            tick: NetTick(3),
-            oldest: NetTick(4)
-        })
-    ));
-    assert_eq!(session.current_tick(), NetTick(4));
-    assert!(matches!(
-        session.submit_input(REMOTE, NetTick(2), RecordedActions::default()),
-        Err(NetError::RollbackWindowExceeded { .. })
-    ));
-    session
-        .submit_input(REMOTE, NetTick(3), RecordedActions::default())
-        .unwrap();
-    session.advance().unwrap();
-    assert!(session.digest_record(NetTick(3)).is_none());
-
-    let mut queue = RollbackInputQueue::new(config, NetTick(20)).unwrap();
-    queue
-        .confirm(REMOTE, NetTick(23), held(REMOTE, "move"))
-        .unwrap();
-    assert!(matches!(
-        queue.confirm(REMOTE, NetTick(30), RecordedActions::default()),
-        Err(NetError::FutureInput { .. })
-    ));
-    for tick in 21..=25 {
-        queue.resolve_tick(NetTick(tick)).unwrap();
-    }
-    assert!(queue.input(REMOTE, NetTick(23)).is_none());
-    assert!(
-        matches!(queue.input(REMOTE, NetTick(25)), Some(RollbackInput::Predicted(input)) if input == &held(REMOTE, "move"))
+    session.step().unwrap();
+    use nara_net::input::NaraInputPredictor;
+    use reelback_core::{AdvanceOutcome, BeforeFrame, NoopTelemetrySink, RemoteInputError};
+    assert_eq!(
+        session
+            .core
+            .execute_advance_effectful(
+                &mut session.sim,
+                &NaraInputPredictor,
+                &mut NoopTelemetrySink
+            )
+            .unwrap(),
+        AdvanceOutcome::WaitingForInputs
     );
+    assert_eq!(session.fixed_tick(), 4);
+    assert_eq!(
+        session
+            .core
+            .try_receive_remote_input(1, BeforeFrame(1), Default::default()),
+        Err(RemoteInputError::Committed)
+    );
+    assert_eq!(
+        session
+            .core
+            .try_receive_remote_input(1, BeforeFrame(30), Default::default()),
+        Err(RemoteInputError::OutOfWindow)
+    );
+    session
+        .confirm(REMOTE, 3, RecordedActions::default())
+        .unwrap();
+    session.step().unwrap();
+    // Reelback retains at least 16 settled prefixes, even with a two-frame prediction window.
+    for tick in 4..=20 {
+        session
+            .confirm_batch([
+                (LOCAL, tick, RecordedActions::default()),
+                (REMOTE, tick, held(REMOTE, "move")),
+            ])
+            .unwrap();
+        session.step().unwrap();
+    }
+    assert!(session.settled(3).is_none());
+    assert!(
+        session
+            .app()
+            .world()
+            .resource::<FixedActionState>()
+            .for_seat(REMOTE)
+            .pressed("move")
+    );
+    let bridge = session.core.increase_input_delay(4, &Default::default());
+    assert_eq!(bridge.len(), 2);
+    assert_eq!(session.core.input_delay(), 4);
 }
 
 #[test]
@@ -848,4 +860,3 @@ fn static_transform_insert_remove_and_reparent_survive_rollback() {
         );
     }
 }
-mod wire;

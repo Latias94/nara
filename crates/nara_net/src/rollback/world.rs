@@ -4,7 +4,16 @@ use std::{
     time::Duration,
 };
 
-use crate::{NetError, NetTick, replication::encode_value};
+use super::digest::encode_value;
+use crate::{
+    NetError,
+    participant::{
+        CheckpointParticipant, ParticipantSlot, PortableParticipant, RollbackCoverageAudit,
+        SettlementHook,
+    },
+    timeline::next_nara_tick,
+};
+use nara_app::PluginId;
 use nara_app::{App, AppFrameOutcome, FixedTimelineSnapshot, States};
 use nara_core::DeterministicRng;
 use nara_ecs::{Component, Entity, Resource, World, bevy_ecs::component::ComponentId};
@@ -19,7 +28,6 @@ use super::{
     CanonicalDigest, RollbackAdmissionPolicy, RollbackLocal, RollbackPlan, RollbackPlanAudit,
     RollbackTracked,
     digest::entity_order,
-    input_queue::next_tick,
     scope::{EntityScope, ScopeSource},
     spatial,
 };
@@ -76,7 +84,9 @@ impl SavedWorld {
 }
 
 /// Checkpoint at a completed fixed boundary in the originating app.
-pub struct RollbackCheckpoint {
+pub struct NaraSnapshot {
+    pub(super) owner: std::sync::Arc<()>,
+    slots: BTreeMap<&'static str, ParticipantSlot>,
     timeline: FixedTimelineSnapshot,
     rng: RollbackRng,
     actions: RecordedActions,
@@ -86,7 +96,7 @@ pub struct RollbackCheckpoint {
     saved: Vec<SavedWorld>,
 }
 
-impl RollbackCheckpoint {
+impl NaraSnapshot {
     fn validate_entities(&self, world: &World) -> Result<(), NetError> {
         let saved_entities = self.saved.iter().flat_map(|part| &part.entities);
         for &entity in self.entities.iter().chain(saved_entities) {
@@ -115,7 +125,7 @@ impl RollbackCheckpoint {
 /// Bevy's world and system change-detection cursors keep advancing during resimulation. Use explicit
 /// checkpointed state for gameplay that depends on historical changes or removals.
 pub struct RollbackWorldRunner {
-    app: App,
+    pub(super) app: App,
     captures: Vec<Capture>,
     spatial_captures: Vec<Capture>,
     #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
@@ -127,6 +137,15 @@ pub struct RollbackWorldRunner {
     tracked_components: HashMap<TypeId, ResolveComponent>,
     scope_sources: Vec<ScopeSource>,
     plan: RollbackPlan,
+    pub(super) owner: std::sync::Arc<()>,
+    participants: BTreeMap<&'static str, Box<dyn CheckpointParticipant>>,
+    pub(super) portable: BTreeMap<&'static str, Box<dyn PortableParticipant>>,
+    pub(super) hooks: BTreeMap<&'static str, Box<dyn SettlementHook>>,
+    covered: HashSet<PluginId>,
+    required: HashMap<TypeId, &'static str>,
+    pub(super) portable_keys: HashSet<&'static str>,
+    states: HashSet<TypeId>,
+    pub(super) messages: HashSet<TypeId>,
 }
 
 impl RollbackWorldRunner {
@@ -139,7 +158,11 @@ impl RollbackWorldRunner {
     /// Checks installed plugin declarations before startup can run side effects.
     pub fn new_with_policy(app: App, policy: RollbackAdmissionPolicy) -> Result<Self, NetError> {
         policy.check(&app)?;
-        Self::new(app)
+        let runner = Self::new(app)?;
+        if policy == RollbackAdmissionPolicy::Strict {
+            runner.require_coverage(false)?;
+        }
+        Ok(runner)
     }
 
     /// Inspect current requirements against the hooks actually installed on this runner.
@@ -178,11 +201,23 @@ impl RollbackWorldRunner {
             tracked_components: HashMap::new(),
             scope_sources: Vec::new(),
             plan: RollbackPlan::default(),
+            owner: Default::default(),
+            participants: Default::default(),
+            portable: Default::default(),
+            hooks: Default::default(),
+            covered: HashSet::from([INPUT_PLUGIN_ID]),
+            required: Default::default(),
+            portable_keys: Default::default(),
+            states: Default::default(),
+            messages: Default::default(),
         };
+        runner.app.init_resource::<super::NetworkBindings>()?;
+        runner.register_resource_capture::<super::NetworkBindings>();
+        runner.register_component_capture::<super::RollbackIdentity>(PartialEq::eq);
         runner.register_component_capture::<RollbackTracked>(PartialEq::eq);
         spatial::register(&mut runner);
         #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
-        super::physics::register(&mut runner);
+        super::physics::register(&mut runner)?;
         #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
         super::navigation::register(&mut runner)?;
         // Reserve built-in resources so a duplicate registration cannot override restoration.
@@ -194,7 +229,25 @@ impl RollbackWorldRunner {
         ] {
             runner.support_checkpoint_resource_id(id);
         }
+        runner.support_checkpoint_resource::<super::NetworkBindings>();
         configure(&mut runner)?;
+        runner.required = super::plan::requirements(runner.app.world())
+            .filter_map(|(id, n)| Some((id?, n)))
+            .collect();
+        for (id, name) in [
+            (TypeId::of::<RollbackRng>(), type_name::<RollbackRng>()),
+            (TypeId::of::<ActionBuffer>(), type_name::<ActionBuffer>()),
+            (
+                TypeId::of::<FixedActionState>(),
+                type_name::<FixedActionState>(),
+            ),
+            (
+                TypeId::of::<super::NetworkBindings>(),
+                type_name::<super::NetworkBindings>(),
+            ),
+        ] {
+            runner.required.insert(id, name);
+        }
         runner.validate_checkpoint_resources()?;
         Ok(runner)
     }
@@ -224,6 +277,7 @@ impl RollbackWorldRunner {
         if self.digests.contains_key(&("component", T::COMPONENT_ID)) {
             return Err(NetError::ComponentIdConflict(T::COMPONENT_ID));
         }
+        self.portable_keys.insert(T::COMPONENT_ID);
         self.register_component_capture::<T>(PartialEq::eq);
         self.digests.insert(
             ("component", T::COMPONENT_ID),
@@ -268,7 +322,10 @@ impl RollbackWorldRunner {
                 encode(next, digest)?;
             }
             Ok(())
-        })
+        })?;
+        self.states.insert(TypeId::of::<S>());
+        self.portable_keys.insert(key);
+        Ok(self)
     }
 
     /// Captures a game resource and skips restoring it when its native value is equal.
@@ -277,6 +334,7 @@ impl RollbackWorldRunner {
         key: &'static str,
         encode: fn(&R, &mut CanonicalDigest) -> Result<(), NetError>,
     ) -> Result<&mut Self, NetError> {
+        self.portable_keys.insert(key);
         self.add_digest("resource", key, move |app, _, digest| {
             let resource = app.world().get_resource::<R>();
             digest.push_bool(resource.is_some());
@@ -306,6 +364,7 @@ impl RollbackWorldRunner {
                 "resource already has rollback capture",
             ));
         }
+        self.portable_keys.insert(key);
         self.add_digest("resource", key, move |app, _, digest| {
             let resource = app.world().get_resource::<R>();
             digest.push_bool(resource.is_some());
@@ -356,18 +415,20 @@ impl RollbackWorldRunner {
         Ok(self)
     }
 
-    pub fn tick(&self) -> Result<NetTick, NetError> {
-        Ok(NetTick(self.app.capture_fixed_clock()?.time().tick()))
+    pub fn tick(&self) -> Result<u64, NetError> {
+        Ok(self.app.capture_fixed_clock()?.time().tick())
     }
 
     /// Captures the app's fixed timeline plus the runner's RNG, input snapshot and
     /// buffer, world origin, scoped entities, spatial data and registered state.
     /// Keep checkpoint entities alive until the checkpoint leaves the rollback window.
-    pub fn capture_checkpoint(&self) -> Result<RollbackCheckpoint, NetError> {
+    pub fn capture_checkpoint(&mut self) -> Result<NaraSnapshot, NetError> {
         self.validate_checkpoint_resources()?;
         let world = self.app.world();
         let scope = self.entity_scope()?;
-        Ok(RollbackCheckpoint {
+        let mut snapshot = NaraSnapshot {
+            owner: self.owner.clone(),
+            slots: Default::default(),
             timeline: self.app.capture_fixed_timeline()?,
             rng: *required::<RollbackRng>(world)?,
             actions: required::<FixedActionState>(world)?.snapshot(),
@@ -380,19 +441,57 @@ impl RollbackWorldRunner {
                 .chain(&self.spatial_captures)
                 .map(|capture| capture(world, &scope))
                 .collect(),
-        })
+        };
+        let world = self.app.world_mut()?;
+        for (&id, p) in &self.participants {
+            let slot = snapshot.slots.entry(id).or_default();
+            let result = p.capture_into(world, slot).and_then(|()| {
+                slot.as_ref()
+                    .map(|_| ())
+                    .ok_or(NetError::InvalidConfig("empty participant slot"))
+            });
+            if let Err(error) = result {
+                self.recycle_checkpoint(snapshot);
+                return Err(error);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    pub fn recycle_checkpoint(&mut self, mut snapshot: NaraSnapshot) {
+        if std::sync::Arc::ptr_eq(&snapshot.owner, &self.owner)
+            && let Ok(world) = self.app.world_mut()
+        {
+            for (id, slot) in &mut snapshot.slots {
+                self.participants[id].recycle(world, slot)
+            }
+        }
     }
 
     /// Validates retained entities and restores the full runner checkpoint, including
     /// the fixed timeline. Host presentation and system-local cursors keep advancing.
-    pub fn restore_checkpoint(&mut self, checkpoint: &RollbackCheckpoint) -> Result<(), NetError> {
+    pub fn restore_checkpoint(&mut self, checkpoint: &NaraSnapshot) -> Result<(), NetError> {
         let world = self.app.world();
+        if !std::sync::Arc::ptr_eq(&checkpoint.owner, &self.owner)
+            || checkpoint.slots.len() != self.participants.len()
+        {
+            return Err(nara_app::FixedCheckpointError::WrongWorld.into());
+        }
         checkpoint.validate_entities(world)?;
+        for (id, p) in &self.participants {
+            p.preflight_restore(
+                world,
+                checkpoint
+                    .slots
+                    .get(id)
+                    .and_then(Option::as_deref)
+                    .ok_or(NetError::InvalidConfig("missing participant"))?,
+            )?;
+        }
         let saved: HashSet<_> = checkpoint.entities.iter().copied().collect();
         let mut extra = self.scope_seeds();
         extra.retain(|entity| !saved.contains(entity));
-        extra.sort_unstable_by_key(|&entity| (entity_order(world, entity), entity));
-        extra.dedup();
+        super::scope::sort_entities(world, &mut extra)?;
         let scope = RestoreEntities {
             checkpoint: &checkpoint.entities,
             extra: &extra,
@@ -415,6 +514,9 @@ impl RollbackWorldRunner {
                 .resource_mut::<ActionBuffer>()
                 .restore(&checkpoint.buffer);
         }
+        for (id, p) in &self.participants {
+            p.restore(world, checkpoint.slots[id].as_deref().expect("preflighted"))?;
+        }
         // Inserting any saved component can implicitly insert its required components.
         // Finish all writes before deciding which managed components to remove.
         for phase in [
@@ -428,6 +530,10 @@ impl RollbackWorldRunner {
         }
         checkpoint.validate_entities(world)?;
         spatial::restore_host_origin(world, &saved, live_origin, checkpoint.origin);
+        let generation = world.resource::<nara_app::FixedRestoreGeneration>().get();
+        for hook in self.hooks.values() {
+            hook.reconcile_after_restore(world, generation)?
+        }
         Ok(())
     }
 
@@ -465,8 +571,8 @@ impl RollbackWorldRunner {
         replay_buffer_clear: Option<bool>,
     ) -> Result<AppFrameOutcome, NetError> {
         self.validate_checkpoint_resources()?;
-        let tick = next_tick(self.tick()?)?;
-        let input = FixedInputOverride::new(tick.0, actions)?;
+        let tick = next_nara_tick(self.tick()?)?;
+        let input = FixedInputOverride::new(tick, actions)?;
         let input = if let Some(clear) = replay_buffer_clear {
             input.with_replay_buffer_clear(clear)
         } else {
@@ -496,13 +602,13 @@ impl RollbackWorldRunner {
             .elapsed()
             .checked_add(delta)
             .ok_or(NetError::InvalidConfig("rollback capture time overflow"))?;
-        let tick = next_tick(NetTick(clock.time().tick()))?;
+        let tick = next_nara_tick(clock.time().tick())?;
         let world = self.app.world_mut()?;
         required::<ActionMaps>(world)?;
         required::<ActionState>(world)?;
         Ok(
             world.resource_scope(|world, mut live: nara_ecs::Mut<ActionState>| {
-                live.capture_fixed_input(world.resource::<ActionMaps>(), elapsed, tick.0)
+                live.capture_fixed_input(world.resource::<ActionMaps>(), elapsed, tick)
             })?,
         )
     }
@@ -520,6 +626,15 @@ impl RollbackWorldRunner {
         }
         for word in required::<RollbackRng>(world)?.0.state() {
             digest.push_u64(word);
+        }
+        required::<super::NetworkBindings>(world)?.digest(&mut digest)?;
+        let actions = required::<FixedActionState>(world)?.snapshot();
+        digest.push_bytes(&postcard::to_stdvec(&actions)?);
+        for (id, p) in &self.participants {
+            let mut sub = CanonicalDigest::new(id);
+            p.digest(world, &mut sub)?;
+            digest.push_str(id);
+            digest.push_bytes(&sub.finish());
         }
         let buffer = required::<ActionBuffer>(world)?.snapshot();
         digest.push_u64(buffer.presses().count() as u64);
@@ -567,7 +682,7 @@ impl RollbackWorldRunner {
         Ok(digest.finish())
     }
 
-    fn entity_scope(&self) -> Result<EntityScope, NetError> {
+    pub(super) fn entity_scope(&self) -> Result<EntityScope, NetError> {
         EntityScope::collect(self.app.world(), self.scope_seeds())
     }
 
@@ -696,8 +811,18 @@ impl RollbackWorldRunner {
 
     fn validate_checkpoint_resources(&self) -> Result<(), NetError> {
         let world = self.app.world();
+        if self.app.is_checkpoint_tainted() {
+            return Err(nara_app::FixedCheckpointError::TaintedWorld.into());
+        }
+        for (id, name) in &self.required {
+            if !resource_present(world, *id) {
+                return Err(NetError::UnsupportedRollbackResource(name));
+            }
+        }
         for (resource, name) in super::plan::requirements(world) {
-            if !resource.is_some_and(|id| self.plan.captures.contains(&id)) {
+            if !resource.is_some_and(|id| {
+                self.plan.captures.contains(&id) && self.plan.digests.contains(&id)
+            }) {
                 return Err(NetError::UnsupportedRollbackResource(name));
             }
         }
@@ -722,6 +847,13 @@ impl RollbackWorldRunner {
         spatial::validate_local(world)?;
         Ok(())
     }
+}
+
+fn resource_present(world: &World, id: TypeId) -> bool {
+    world
+        .components()
+        .get_id(id)
+        .is_some_and(|id| world.contains_resource_by_id(id))
 }
 
 fn restore_resource<R: Resource + Clone + PartialEq>(world: &mut World, saved: Option<&R>) {
@@ -828,4 +960,114 @@ fn required<R: Resource>(world: &World) -> Result<&R, NetError> {
 fn push_duration(digest: &mut CanonicalDigest, value: Duration) {
     digest.push_u64(value.as_secs());
     digest.push_u32(value.subsec_nanos());
+}
+impl RollbackWorldRunner {
+    pub fn register_participant(
+        &mut self,
+        p: impl CheckpointParticipant,
+    ) -> Result<&mut Self, NetError> {
+        if p.id().is_empty()
+            || self.participants.contains_key(p.id())
+            || std::sync::Arc::strong_count(&self.owner) > 1
+        {
+            return Err(NetError::InvalidConfig(
+                "duplicate or late checkpoint participant",
+            ));
+        }
+        if let Some(id) = p.covers_resource() {
+            if self
+                .participants
+                .values()
+                .any(|other| other.covers_resource() == Some(id))
+            {
+                return Err(NetError::InvalidConfig("duplicate resource owner"));
+            }
+            self.support_checkpoint_resource_id(id);
+        }
+        if let Some(id) = p.covers_plugin() {
+            self.cover_plugin(id)
+        }
+        self.portable_keys.insert(p.id());
+        self.participants.insert(p.id(), Box::new(p));
+        Ok(self)
+    }
+    pub fn register_portable(
+        &mut self,
+        p: impl PortableParticipant,
+    ) -> Result<&mut Self, NetError> {
+        let id = p.section_id();
+        if id.is_empty() || id.len() > 255 || self.portable.contains_key(id) {
+            return Err(NetError::InvalidConfig(
+                "duplicate or invalid portable section",
+            ));
+        }
+        self.portable.insert(id, Box::new(p));
+        Ok(self)
+    }
+    pub fn register_settlement(&mut self, h: impl SettlementHook) -> Result<&mut Self, NetError> {
+        if h.id().is_empty() || self.hooks.contains_key(h.id()) {
+            return Err(NetError::InvalidConfig("duplicate settlement hook"));
+        }
+        self.hooks.insert(h.id(), Box::new(h));
+        Ok(self)
+    }
+    pub(super) fn cover_plugin(&mut self, id: PluginId) {
+        self.covered.insert(id);
+    }
+    #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
+    pub(super) fn cover_message<M: nara_ecs::Message>(&mut self) {
+        self.messages.insert(TypeId::of::<M>());
+    }
+    pub fn coverage_audit(&self) -> RollbackCoverageAudit {
+        let a = self.audit_rollback_plan();
+        let mut result = RollbackCoverageAudit {
+            world_tainted: self.app.is_checkpoint_tainted(),
+            unknown_plugins: a.unknown_plugins,
+            incompatible_plugins: a.incompatible_plugins,
+            uncovered_checkpointable_plugins: a
+                .uncovered_checkpointable_plugins
+                .into_iter()
+                .filter(|id| !self.covered.contains(id))
+                .collect(),
+            missing_capture: a.missing_capture,
+            missing_digest: a.missing_digest,
+            missing_portable_participants: self
+                .portable_keys
+                .iter()
+                .copied()
+                .chain(self.app.fixed_checkpoint_keys())
+                .filter(|id| !self.portable.contains_key(id))
+                .collect(),
+        };
+        for (id, name) in &self.required {
+            if !resource_present(self.app.world(), *id) {
+                result.missing_capture.push(name);
+                result.missing_digest.push(name)
+            }
+        }
+        for (id, name) in self.app.rollback_message_types() {
+            if !self.messages.contains(&id) {
+                result.missing_digest.push(name)
+            }
+        }
+        if self
+            .app
+            .fixed_state_types()
+            .any(|id| !self.states.contains(&id))
+        {
+            result.missing_digest.push("fixed state")
+        }
+        result.missing_portable_participants.sort_unstable();
+        result.missing_portable_participants.dedup();
+        result.missing_capture.sort_unstable();
+        result.missing_digest.sort_unstable();
+        result
+    }
+    pub fn require_coverage(&self, portable: bool) -> Result<(), NetError> {
+        let audit = self.coverage_audit();
+        if !audit.is_same_world_ready() || portable && !audit.is_portable_ready() {
+            return Err(NetError::CoverageIncomplete(format!("{audit:?}")));
+        }
+        self.validate_checkpoint_resources()
+    }
 }

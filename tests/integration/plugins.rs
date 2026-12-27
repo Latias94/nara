@@ -334,17 +334,70 @@ mod gamepad_tests {
 ))]
 #[test]
 fn offscreen_debug_geometry_accepts_strict_rollback() {
-    use nara_app::{App, PluginGroup, PluginId};
-    use nara_net::rollback::{RollbackAdmissionPolicy, RollbackWorldRunner};
+    use nara::{
+        app::{App, PluginGroup, PluginId},
+        net::{
+            input::QuantizedInputFrame,
+            reelback_core::{BeforeFrame, RollbackBackend},
+            rollback::{NaraSimulation, RollbackAdmissionPolicy, RollbackWorldRunner},
+        },
+    };
     let mut app = App::new();
     app.add_plugins(
         nara::DefaultPlugins::offscreen()
             .build()
-            .disable::<nara_asset::AssetPlugin>(),
+            .disable::<nara::asset::AssetPlugin>(),
     )
     .unwrap();
     assert!(app.has_plugin(PluginId::new("nara.debug-geometry")));
-    RollbackWorldRunner::new_with_policy(app, RollbackAdmissionPolicy::Strict).unwrap();
+    let runner =
+        RollbackWorldRunner::new_with_policy(app, RollbackAdmissionPolicy::Strict).unwrap();
+    let simulation = NaraSimulation::<QuantizedInputFrame>::new(runner).unwrap();
+    assert!(simulation.runner().coverage_audit().is_same_world_ready());
+    assert_eq!(simulation.tick().unwrap(), BeforeFrame(0));
+}
+
+#[cfg(all(feature = "net-rollback", feature = "physics-2d", feature = "nav-2d"))]
+#[test]
+fn headless_2d_rollback_covers_input_physics_and_navigation() {
+    use nara::{
+        DefaultPlugins,
+        app::{App, Plugin},
+        input::InputPlugin,
+        nav::Nav2dPlugin,
+        net::{
+            input::QuantizedInputFrame,
+            reelback_core::{BeforeFrame, RollbackBackend},
+            rollback::{NaraSimulation, RollbackWorldRunner},
+        },
+        physics2d::Physics2dPlugin,
+    };
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::headless().with_deterministic_rollback())
+        .unwrap();
+    let runner = RollbackWorldRunner::new(app).unwrap();
+    let audit = runner.coverage_audit();
+    for id in [
+        InputPlugin::declaration().id,
+        Physics2dPlugin::declaration().id,
+        Nav2dPlugin::declaration().id,
+    ] {
+        assert!(runner.app().has_plugin(id));
+        assert!(
+            !audit.uncovered_checkpointable_plugins.contains(&id),
+            "{audit:?}"
+        );
+    }
+    let mut simulation = NaraSimulation::<QuantizedInputFrame>::new(runner).unwrap();
+    let mut slot = None;
+    simulation.capture(&mut slot).unwrap();
+    simulation
+        .step(BeforeFrame(0), &[QuantizedInputFrame::default()])
+        .unwrap();
+    assert_eq!(simulation.tick().unwrap(), BeforeFrame(1));
+    simulation.restore(slot.as_ref().unwrap()).unwrap();
+    simulation.recycle_slot(&mut slot);
+    assert_eq!(simulation.tick().unwrap(), BeforeFrame(0));
 }
 
 #[cfg(all(

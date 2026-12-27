@@ -73,6 +73,22 @@ fn transitive_queries_are_sorted_and_exclude_the_origin_in_cycles() {
 }
 
 #[test]
+fn exact_product_leases_pin_singletons_and_deduplicate_overlapping_sets() {
+    let [a, b] = [1, 2].map(product);
+    let registry = AssetLeaseRegistry::default();
+    assert!(registry.acquire_products([]).products().is_empty());
+    let single = registry.acquire_products(std::iter::once(a));
+    let batch = registry.acquire_products([b, a, a, b]);
+    assert_eq!(single.products(), [a]);
+    assert_eq!(batch.products(), [a, b]);
+    assert_eq!(registry.lease_count(a), 2);
+    drop(batch);
+    assert_eq!(registry.leased_products(), [a]);
+    drop(single);
+    assert!(registry.leased_products().is_empty());
+}
+
+#[test]
 fn closure_clones_pin_exact_products_until_the_last_drop() {
     let [root, required, preload, weak, weak_child, replacement] = [1, 2, 3, 4, 5, 6].map(product);
     let mut graph = AssetDependencyGraph::default();

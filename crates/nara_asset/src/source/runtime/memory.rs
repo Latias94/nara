@@ -1,9 +1,6 @@
 use std::{collections::BTreeMap, io, sync::Arc};
 
-use nara_core::{
-    ReopenableBytes,
-    vfs::{AssetSource, MemoryAssetSource},
-};
+use nara_core::{ReopenableBytes, vfs::MemoryAssetSource};
 
 use crate::ImportedProductId;
 
@@ -43,7 +40,7 @@ impl RuntimeAssetSource {
     ) -> Self {
         Self::new(MemoryBackend {
             mode,
-            entries: MemoryBackend::index(&files),
+            entries: MemoryBackend::index(files),
             kinds: kinds.into_iter().collect(),
             revision: next_source_revision(),
         })
@@ -74,30 +71,36 @@ impl MemoryBackend {
     }
 
     fn index(
-        files: &MemoryAssetSource,
+        files: MemoryAssetSource,
     ) -> BTreeMap<AssetProductRef, Result<Arc<[u8]>, io::ErrorKind>> {
-        files
-            .list_dir(&nara_core::vfs::VfsPath::ROOT)
-            .into_iter()
-            .flatten()
-            .filter_map(|path| {
-                let (source, product) = match path.as_str().split_once('.') {
-                    Some((source, product)) => {
-                        (source, ImportedProductId::parse_subproduct(product).ok()?)
-                    }
-                    None => (path.as_str(), ImportedProductId::PRIMARY),
+        let mut entries = BTreeMap::new();
+        for (path, bytes) in files.into_files() {
+            // Only root entries participate in lookup. A nested file makes its first
+            // component a directory, even if the file itself has a valid product name.
+            let (name, directory) = match path.as_str().split_once('/') {
+                Some((dir, _)) => (dir, true),
+                None => (path.as_str(), false),
+            };
+            if let Some(reference) = Self::parse_name(name) {
+                let entry = if directory {
+                    Err(io::ErrorKind::IsADirectory)
+                } else {
+                    Ok(Arc::from(bytes))
                 };
-                let id: AssetId = source.parse().ok()?;
-                if id.as_uuid().hyphenated().encode_lower(&mut [0; 36]) != source {
-                    return None;
-                }
-                let entry = match files.read_bytes(&path) {
-                    Ok(bytes) => Ok(Arc::<[u8]>::from(bytes)),
-                    Err(error) => Err(error.kind()),
-                };
-                Some((AssetProductRef::new(id, product), entry))
-            })
-            .collect()
+                entries.insert(reference, entry);
+            }
+        }
+        entries
+    }
+
+    fn parse_name(name: &str) -> Option<AssetProductRef> {
+        let (source, product) = match name.split_once('.') {
+            Some((source, product)) => (source, ImportedProductId::parse_subproduct(product).ok()?),
+            None => (name, ImportedProductId::PRIMARY),
+        };
+        let id: AssetId = source.parse().ok()?;
+        (id.as_uuid().hyphenated().encode_lower(&mut [0; 36]) == source)
+            .then_some(AssetProductRef::new(id, product))
     }
 }
 

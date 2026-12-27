@@ -18,9 +18,15 @@ use nara_narrative::{
     NarrativeSnapshot, NarrativeState, NarrativeValue, QuestCatalogAsset, QuestDef, QuestEvent,
     QuestObjectiveDef, QuestStageDef, QuestState,
 };
-use nara_net::rollback::{CanonicalDigest, RollbackPlan};
+use nara_net::{
+    nara_input::FixedActionState,
+    rollback::{CanonicalDigest, RollbackPlan},
+};
 use nara_reflect::Schema;
 use nara_save::round_trip_typed_snapshot;
+
+#[path = "rollback_parity/arena.rs"]
+mod arena;
 
 const STEP: Duration = Duration::from_millis(16);
 
@@ -244,7 +250,7 @@ struct ChoiceSchedule {
 
 fn fixed_narrative_game_system(
     time: Res<FixedTime>,
-    schedule: Res<ChoiceSchedule>,
+    (schedule, input): (Res<ChoiceSchedule>, Option<Res<FixedActionState>>),
     library: Res<NarrativeAssetLibrary>,
     mut narrative: ResMut<NarrativeState>,
     mut effects: ResMut<NarrativeConfirmedEffects>,
@@ -280,6 +286,14 @@ fn fixed_narrative_game_system(
 
     // Tick 100 (or any tick with a scheduled choice): apply predicted or authoritative choice.
     if let Some(choice_id) = schedule.choices_by_tick.get(&tick) {
+        let choice_id = if input
+            .as_ref()
+            .is_some_and(|actions| actions.just_pressed("stabilize"))
+        {
+            "choice_stabilize"
+        } else {
+            choice_id.as_str()
+        };
         narrative
             .select_dialogue_choice(graph, choice_id)
             .expect("select choice");
@@ -353,7 +367,7 @@ fn fixed_narrative_game_system(
     }
 }
 
-fn build_rollback_app(choice_at_100: &str) -> App {
+fn reactor_app(choice_at_100: &str) -> App {
     let dialogue_ref = product_ref(500);
     let quest_ref = product_ref(501);
     let mut app = App::new();
@@ -388,6 +402,11 @@ fn build_rollback_app(choice_at_100: &str) -> App {
     app.insert_resource(schedule).unwrap();
     app.add_systems(CoreStage::FixedUpdate, fixed_narrative_game_system)
         .unwrap();
+    app
+}
+
+fn build_rollback_app(choice_at_100: &str) -> App {
+    let mut app = reactor_app(choice_at_100);
     app.initialize_simulation().unwrap();
     app
 }
@@ -412,6 +431,9 @@ fn rollback_mispredicted_choice_a_to_authoritative_choice_b_matches_clean_run_an
     let audit = RollbackPlan::audit_app(&run_a);
     assert!(audit.is_ready(), "unexpected rollback audit: {audit}");
     assert_eq!(audit.checkpointable_plugins, vec![NARRATIVE_PLUGIN_ID]);
+    assert_eq!(audit.covered_checkpointable_plugins, [NARRATIVE_PLUGIN_ID]);
+    assert!(audit.uncovered_checkpointable_plugins.is_empty());
+    assert!(run_a.rollback_admission().admitted);
     assert!(audit.unknown_plugins.is_empty());
     assert!(audit.incompatible_plugins.is_empty());
     assert_eq!(
@@ -469,9 +491,6 @@ fn rollback_mispredicted_choice_a_to_authoritative_choice_b_matches_clean_run_an
     assert_eq!(canonical_rollback_digest(&run_a), digest_99_a);
     {
         let world = run_a.world_mut().unwrap();
-        world
-            .resource_mut::<NarrativeConfirmedEffects>()
-            .rollback_from(100);
         assert_eq!(
             world
                 .resource::<NarrativeConfirmedEffects>()
@@ -768,6 +787,86 @@ fn restore_fixed_timeline_automatically_rolls_back_speculative_effects_without_m
     assert!(!ids.contains(&"grant_override_key"));
     assert!(!ids.contains(&"unlock_campaign_alpha"));
     assert!(!ids.contains(&"pre_checkpoint_confirmed"));
+}
+
+#[test]
+fn temporary_restore_recovers_later_pending_rewards_without_reopening_delivered_ticks() {
+    let mut app = build_rollback_app("choice_override");
+    for _ in 1..=99 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    let anchor = app.capture_fixed_timeline().unwrap();
+    for _ in 100..=105 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    let live = app.capture_fixed_timeline().unwrap();
+    let digest = canonical_rollback_digest(&app);
+    {
+        let mut queue = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<NarrativeConfirmedEffects>();
+        let first = queue.confirm_through(100);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].payload.command.id, "grant_override_key");
+        assert_eq!(first[0].delivery_sequence, 1);
+        queue.retain_confirmed_window(101);
+        assert_eq!(queue.confirmed_count(), 0);
+    }
+    // A temporary inspection of an earlier boundary must not destroy the live branch.
+    app.restore_fixed_timeline(&anchor).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<NarrativeConfirmedEffects>()
+            .pending_count(),
+        0
+    );
+    app.restore_fixed_timeline(&live).unwrap();
+    assert_eq!(canonical_rollback_digest(&app), digest);
+    {
+        let mut queue = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<NarrativeConfirmedEffects>();
+        assert_eq!(queue.pending_count(), 1);
+        let second = queue.confirm_through(105);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].payload.command.id, "unlock_campaign_alpha");
+        assert_eq!(second[0].delivery_sequence, 2);
+    }
+    app.restore_fixed_timeline(&live).unwrap();
+    let mut queue = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<NarrativeConfirmedEffects>();
+    assert_eq!(queue.pending_count(), 0);
+    assert!(queue.confirm_through(106).is_empty());
+}
+
+#[test]
+fn replacing_the_delivery_ledger_rejects_old_checkpoints_before_any_mutation() {
+    let mut app = build_rollback_app("choice_override");
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+    app.step_fixed_simulation(STEP).unwrap();
+    let digest = canonical_rollback_digest(&app);
+    let mut queue = app
+        .world_mut()
+        .unwrap()
+        .remove_resource::<NarrativeConfirmedEffects>()
+        .unwrap();
+    assert!(matches!(
+        app.capture_fixed_timeline(),
+        Err(nara_app::FixedCheckpointError::CaptureFailed { .. })
+    ));
+    assert!(app.restore_fixed_timeline(&checkpoint).is_err());
+    queue.reset();
+    app.world_mut().unwrap().insert_resource(queue);
+    assert!(matches!(
+        app.restore_fixed_timeline(&checkpoint),
+        Err(nara_app::FixedCheckpointError::ComponentRestoreMismatch { .. })
+    ));
+    assert!(!app.is_checkpoint_tainted());
+    assert_eq!(canonical_rollback_digest(&app), digest);
 }
 
 #[test]

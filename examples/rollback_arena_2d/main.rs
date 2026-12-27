@@ -1,4 +1,4 @@
-//! Compare a fully informed duel with a local rollback simulation of the same inputs.
+//! Compare a lockstep Reelback peer with a predicting peer over a virtual SimNet link.
 mod arena;
 mod display;
 mod net_pose;
@@ -153,11 +153,8 @@ impl Controls {
             }
         }
         if !duel.desynced() {
-            match duel.advance(self.drive, std::mem::take(&mut self.fire)) {
-                // Freeze the failed frame for inspection until reset. Verification checks parity.
-                Err(nara_net::NetError::DesyncDetected(_)) => (),
-                result => result?,
-            }
+            // Match latches the first divergent settled sample for inspection until reset.
+            duel.advance(self.drive, std::mem::take(&mut self.fire))?;
         }
         Ok(())
     }

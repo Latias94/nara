@@ -3,26 +3,44 @@ pub use nara_input::replay::CanonicalDigest;
 use nara_ecs::{Entity, World};
 use nara_scene_data::{EntityIdentity, EntityOrderKey};
 
-use crate::NetTick;
-
-/// Digests are labeled with the tick whose simulation has completed. `predicted` stores
-/// the first speculative result. `confirmed` stores the final result after replay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SyncDigestRecord {
-    pub tick: NetTick,
-    pub predicted: Option<[u8; 32]>,
-    pub confirmed: Option<[u8; 32]>,
-    pub authoritative: Option<[u8; 32]>,
+use crate::NetError;
+use nara_reflect::{ComponentValue, Schema, TypeSchema};
+fn normalize_f32(value: f32) -> Result<f32, NetError> {
+    if !value.is_finite() {
+        return Err(NetError::NonFinite);
+    }
+    Ok(value + 0.0)
+}
+pub(crate) fn encode_value<T: Schema>(schema: &TypeSchema, value: &T) -> Result<Vec<u8>, NetError> {
+    let mut value = value.encode_component()?;
+    normalize(&mut value)?;
+    Ok(schema.encode_postcard_value(&value)?)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("desync at {tick:?}: local {local_digest:02x?}, remote {remote_digest:02x?}")]
-pub struct DesyncReport {
-    pub tick: NetTick,
-    pub local_digest: [u8; 32],
-    pub remote_digest: [u8; 32],
+fn normalize(value: &mut ComponentValue) -> Result<(), NetError> {
+    match value {
+        ComponentValue::F64(value) if value.get() == 0.0 => {
+            *value = nara_reflect::ComponentFloat::new(0.0).expect("finite zero");
+        }
+        ComponentValue::PackedF32(values) => {
+            for value in values {
+                *value = normalize_f32(*value)?;
+            }
+        }
+        ComponentValue::List(values) => {
+            for value in values {
+                normalize(value)?;
+            }
+        }
+        ComponentValue::Map(values) => {
+            for value in values.values_mut() {
+                normalize(value)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
-
 pub(super) fn entity_order(world: &World, entity: Entity) -> EntityOrderKey {
     EntityOrderKey::new(entity, world.get::<EntityIdentity>(entity))
 }

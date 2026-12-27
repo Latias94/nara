@@ -11,6 +11,34 @@ use super::{
     world::{SavedWorld, check_unique_keys},
 };
 
+/// The nav scheduler orders its budgets and avoidance work using EntityIdentity. Refuse
+/// peer-local allocation order for network agents before accepting a checkpoint.
+pub(super) fn validate_identities(
+    world: &World,
+    mut without_uuid: impl Iterator<Item = nara_ecs::Entity>,
+) -> Result<(), NetError> {
+    if without_uuid.any(|entity| {
+        #[cfg(feature = "nav-2d")]
+        if world.get::<nara_nav::NavAgent2d>(entity).is_some()
+            || world.get::<nara_nav::NavObstacle2d>(entity).is_some()
+        {
+            return true;
+        }
+        #[cfg(feature = "nav-3d")]
+        if world.get::<nara_nav::NavAgent3d>(entity).is_some()
+            || world.get::<nara_nav::NavObstacle3d>(entity).is_some()
+        {
+            return true;
+        }
+        false
+    }) {
+        return Err(NetError::InvalidConfig(
+            "networked navigation needs EntityIdentity (use RollbackIdentity::spatial_identity for runtime entities)",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError> {
     let mut installed = false;
     #[cfg(feature = "nav-2d")]
@@ -19,6 +47,8 @@ pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError>
         .has_plugin(nara_nav::Nav2dPlugin::declaration().id)
     {
         register_2d(runner)?;
+        runner.cover_plugin(nara_nav::Nav2dPlugin::declaration().id);
+        runner.portable_keys.insert("navigation-2d");
         installed = true;
     }
     #[cfg(feature = "nav-3d")]
@@ -30,6 +60,15 @@ pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError>
             .has_plugin(nara_nav::TiledNavMesh3dPlugin::declaration().id)
     {
         register_3d(runner)?;
+        for id in [
+            nara_nav::Nav3dPlugin::declaration().id,
+            nara_nav::TiledNavMesh3dPlugin::declaration().id,
+        ] {
+            if runner.app().has_plugin(id) {
+                runner.cover_plugin(id);
+            }
+        }
+        runner.portable_keys.insert("navigation-3d");
         installed = true;
     }
     if installed {

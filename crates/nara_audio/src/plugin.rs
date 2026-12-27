@@ -104,7 +104,7 @@ impl Plugin for AudioPlugin {
             message: error.to_string(),
         })?;
         setup_audio(app.world_mut()?, mixer);
-        app.register_fixed_checkpoint::<crate::AudioPlayer>()
+        app.register_fixed_checkpoint_for_plugin::<crate::AudioPlayer>(AUDIO_PLUGIN_ID)
             .map_err(|error| PluginError::SetupFailed {
                 plugin: AUDIO_PLUGIN_ID,
                 message: error.to_string(),
@@ -263,4 +263,17 @@ fn advance_gameplay_clock(time: Res<FixedTime>, mut mixer: ResMut<AudioMixer>) {
 
 fn advance_realtime_clock(time: Res<RealTime>, mut mixer: ResMut<AudioMixer>) {
     mixer.advance_clock(time.delta, AudioClockMode::Realtime);
+}
+
+#[test]
+fn audio_player_checkpoint_covers_audio_plugin() {
+    let mut app = App::new();
+    app.add_plugins(AudioPlugin::mock()).unwrap();
+    assert_eq!(
+        app.rollback_compatibility_report()
+            .covered_checkpointable_plugins()
+            .collect::<Vec<_>>(),
+        [AUDIO_PLUGIN_ID]
+    );
+    assert!(app.rollback_admission().admitted);
 }

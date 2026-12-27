@@ -19,14 +19,23 @@ fn app_with_input() -> App {
     app
 }
 
-fn session(app: App) -> RollbackSession {
-    RollbackSession::new(config(), RollbackWorldRunner::new(app).unwrap()).unwrap()
+fn drain_exit(session: &mut crate::scenario::Scenario) -> Option<(u64, nara_app::AppFrameOutcome)> {
+    let through = session.core.frontier().committed?;
+    let mut effects = session.core.effects_mut().drain_confirmed(through);
+    assert!(effects.len() <= 1);
+    effects
+        .pop()
+        .map(|(id, e)| (id.frame.get() + 1, e.exit_outcome().unwrap()))
+}
+fn session(app: App) -> crate::scenario::Scenario {
+    crate::scenario::Scenario::start(config(), RollbackWorldRunner::new(app).unwrap()).unwrap()
 }
 
-fn submit_neutral(session: &mut RollbackSession, tick: u64) {
-    session
-        .submit_input(LOCAL, NetTick(tick), RecordedActions::default())
-        .unwrap();
+fn submit_neutral(session: &mut crate::scenario::Scenario, tick: u64) {
+    assert_eq!(
+        session.send_local(RecordedActions::default()).unwrap(),
+        tick
+    );
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Resource)]
@@ -35,7 +44,7 @@ struct ObservedChanges([u64; 3]);
 #[derive(Clone, PartialEq, Resource)]
 struct Constant(u8);
 
-fn change_observer() -> RollbackSession {
+fn change_observer() -> crate::scenario::Scenario {
     let mut app = app_with_input();
     app.world_mut().unwrap().spawn(Score { value: 1 });
     app.insert_resource(Constant(19))
@@ -72,7 +81,7 @@ fn change_observer() -> RollbackSession {
             Ok(())
         })
         .unwrap();
-    RollbackSession::new(config(), runner).unwrap()
+    crate::scenario::Scenario::start(config(), runner).unwrap()
 }
 
 #[test]
@@ -88,10 +97,7 @@ fn unchanged_registered_components_resources_and_states_do_not_trigger_replay_ch
         delayed.app().world().resource::<ObservedChanges>().0,
         [1, 1, 1]
     );
-    assert_eq!(
-        delayed.digest_record(NetTick(3)).unwrap().confirmed,
-        lockstep.digest_record(NetTick(3)).unwrap().confirmed
-    );
+    assert_eq!(delayed.settled(3), lockstep.settled(3));
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Resource)]
@@ -130,11 +136,12 @@ fn initial_on_enter_and_host_messages_commit_again_after_rewinding_to_tick_zero(
             Ok(())
         })
         .unwrap();
-    let mut session = RollbackSession::new(config(), runner).unwrap();
-    assert_eq!(session.queue_fixed_message(Move(4)).unwrap(), NetTick(1));
+    let mut session = crate::scenario::Scenario::start(config(), runner).unwrap();
+    session.sim.register_message::<Move>(1, "move").unwrap();
+    session.sim.queue_fixed_message(Move(4)).unwrap();
     for tick in 1..=2 {
         submit_neutral(&mut session, tick);
-        session.advance().unwrap();
+        session.step().unwrap();
         assert_eq!(
             session.app().world().resource::<StartupMessages>().0,
             if tick == 2 { 11 } else { 0 }
@@ -142,12 +149,12 @@ fn initial_on_enter_and_host_messages_commit_again_after_rewinding_to_tick_zero(
     }
     assert_eq!(
         session
-            .submit_input(REMOTE, NetTick(1), held(REMOTE, "corrected"))
+            .confirm(REMOTE, 1, held(REMOTE, "corrected"))
             .unwrap(),
-        Some(NetTick(1))
+        Some(1)
     );
     assert_eq!(session.app().world().resource::<StartupMessages>().0, 11);
-    session.advance().unwrap();
+    session.step().unwrap();
     assert_eq!(session.app().world().resource::<StartupMessages>().0, 11);
 }
 
@@ -201,8 +208,8 @@ fn sequential_capture_preserves_both_seats_edges_pulses_and_motion() {
     session.app_mut().update_with_delta(Duration::ZERO).unwrap();
 
     for seat in [LOCAL, REMOTE] {
-        let (tick, captured) = session.capture_local_inputs(&[seat]).unwrap();
-        assert_eq!(tick, NetTick(1));
+        let (tick, captured) = sample(&mut session, &[seat]).unwrap();
+        assert_eq!(tick, 1);
         let actions = &captured[&seat];
         assert_eq!(
             actions
@@ -221,11 +228,11 @@ fn sequential_capture_preserves_both_seats_edges_pulses_and_motion() {
         );
         assert!(predict_next_tick_input(actions).held().is_empty());
     }
-    session.advance().unwrap();
+    session.step().unwrap();
     let published = session.app().world().resource::<FixedActionState>();
     assert!((published.axis("look") - 0.25).abs() < 0.001);
     assert!((published.for_seat(REMOTE).axis("look") + 0.5).abs() < 0.001);
-    let (_, next) = session.capture_local_inputs(&[LOCAL, REMOTE]).unwrap();
+    let (_, next) = sample(&mut session, &[LOCAL, REMOTE]).unwrap();
     assert!(
         next.values()
             .all(|actions| *actions == RecordedActions::default())
@@ -236,7 +243,7 @@ fn press(name: &str) -> RecordedActions {
     RecordedActions::from_parts([], [edge(LOCAL, name, ActionPhase::Started)], []).unwrap()
 }
 
-fn buffered(session: &RollbackSession) -> Vec<String> {
+fn buffered(session: &crate::scenario::Scenario) -> Vec<String> {
     session
         .app()
         .world()
@@ -258,8 +265,8 @@ fn pause_discard_clears_the_same_buffer_at_the_same_tick_during_replay() {
         .insert_resource(ActionBuffer::default().with_window("jump", STEP * 8))
         .unwrap();
     let mut session = session(app);
-    session.submit_local_input(LOCAL, press("jump")).unwrap();
-    session.advance().unwrap();
+    session.send_local(press("jump")).unwrap();
+    session.step().unwrap();
     assert_eq!(buffered(&session), ["jump"]);
     session
         .app_mut()
@@ -283,8 +290,8 @@ fn pause_discard_clears_the_same_buffer_at_the_same_tick_during_replay() {
         .unwrap()
         .resource_mut::<RuntimeTimeSettings>()
         .set_paused(false);
-    let (tick, captured) = session.capture_local_inputs(&[LOCAL]).unwrap();
-    assert_eq!(tick, NetTick(2));
+    let (tick, captured) = sample(&mut session, &[LOCAL]).unwrap();
+    assert_eq!(tick, 2);
     assert_eq!(captured[&LOCAL].buffer_discards(), [LOCAL]);
     let bytes = postcard::to_stdvec(&captured[&LOCAL]).unwrap();
     assert_eq!(
@@ -296,13 +303,13 @@ fn pause_discard_clears_the_same_buffer_at_the_same_tick_during_replay() {
             .buffer_discards()
             .is_empty()
     );
-    session.advance().unwrap();
+    session.step().unwrap();
     assert!(buffered(&session).is_empty());
     assert_eq!(
         session
-            .submit_input(REMOTE, NetTick(1), held(REMOTE, "corrected"))
+            .confirm(REMOTE, 1, held(REMOTE, "corrected"))
             .unwrap(),
-        Some(NetTick(1))
+        Some(1)
     );
     assert!(buffered(&session).is_empty());
 }
@@ -327,23 +334,25 @@ fn speculative_exits_are_hidden_and_replayed_confirmed_exits_are_delivered_once(
         let mut session = session(app);
         for tick in 1..=2 {
             submit_neutral(&mut session, tick);
-            assert_eq!(session.advance().unwrap().exit, None);
+            session.step().unwrap();
+            assert!(drain_exit(&mut session).is_none());
         }
-        assert!(session.take_confirmed_exit().is_none());
+        assert!(drain_exit(&mut session).is_none());
         assert_eq!(
             session
-                .submit_input(REMOTE, NetTick(1), held(REMOTE, "exit-control"))
+                .confirm(REMOTE, 1, held(REMOTE, "exit-control"))
                 .unwrap(),
-            Some(NetTick(1))
+            Some(1)
         );
         if exits_when_pressed {
-            let (tick, outcome) = session.take_confirmed_exit().unwrap();
-            assert_eq!(tick, NetTick(1));
+            let (tick, outcome) = drain_exit(&mut session).unwrap();
+            assert_eq!(tick, 1);
             assert_eq!(outcome.exit, Some(AppExit::Requested));
             assert_eq!(outcome.status.fixed_steps, 1);
         }
-        assert!(session.take_confirmed_exit().is_none());
-        assert_eq!(session.advance().unwrap().exit, None);
+        assert!(drain_exit(&mut session).is_none());
+        session.step().unwrap();
+        assert!(drain_exit(&mut session).is_none());
     }
 }
 
@@ -374,21 +383,21 @@ fn replay_stop_clears_playback_presses_before_override_and_is_replayed_once() {
     app.step_fixed_simulation(STEP).unwrap();
     let mut session = session(app);
     assert_eq!(buffered(&session), ["jump"]);
-    session.advance().unwrap();
-    assert_eq!(session.current_tick(), NetTick(2));
+    session.step().unwrap();
+    assert_eq!(session.fixed_tick(), 2);
     session.app_mut().world_mut().unwrap().resource_scope(
         |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
             replay.stop(&mut world.resource_mut::<FixedActionState>());
         },
     );
-    session.submit_local_input(LOCAL, press("dash")).unwrap();
-    session.advance().unwrap();
+    session.send_local(press("dash")).unwrap();
+    session.step().unwrap();
     assert_eq!(buffered(&session), ["dash"]);
     assert_eq!(
         session
-            .submit_input(REMOTE, NetTick(2), held(REMOTE, "corrected"))
+            .confirm(REMOTE, 2, held(REMOTE, "corrected"))
             .unwrap(),
-        Some(NetTick(2))
+        Some(2)
     );
     assert_eq!(buffered(&session), ["dash"]);
     session.app_mut().step_fixed_simulation(STEP).unwrap();
@@ -586,8 +595,19 @@ fn rejected_digest_does_not_commit_playback_stop() {
             Ok(())
         })
         .unwrap();
-    let mut session = RollbackSession::new(config(), runner).unwrap();
-    assert!(matches!(session.advance(), Err(NetError::NonFinite)));
+    let mut session = crate::scenario::Scenario::start(config(), runner).unwrap();
+    session.send_local(RecordedActions::default()).unwrap();
+    let Err(NetError::Rollback(abort)) = session.step() else {
+        panic!("missing abort")
+    };
+    assert!(matches!(
+        abort.reason,
+        reelback_core::RollbackAbortReason::Backend(NetError::NonFinite)
+    ));
+    assert_eq!(
+        abort.disposition,
+        reelback_core::AbortDisposition::RescuedToPrePlan
+    );
     assert!(
         session
             .app()
@@ -600,7 +620,7 @@ fn rejected_digest_does_not_commit_playback_stop() {
         .world_mut()
         .unwrap()
         .remove_resource::<Reject>();
-    session.advance().unwrap();
+    session.step().unwrap();
     assert!(
         !session
             .app()
@@ -610,29 +630,32 @@ fn rejected_digest_does_not_commit_playback_stop() {
     );
 }
 
-fn replay_late_input(lockstep: &mut RollbackSession, delayed: &mut RollbackSession) {
+fn replay_late_input(
+    lockstep: &mut crate::scenario::Scenario,
+    delayed: &mut crate::scenario::Scenario,
+) {
     for tick in 1..=3 {
         let input = if tick == 2 {
             held(REMOTE, "corrected")
         } else {
             RecordedActions::default()
         };
-        lockstep.submit_input(REMOTE, NetTick(tick), input).unwrap();
+        lockstep.confirm(REMOTE, tick, input).unwrap();
         if tick != 2 {
             delayed
-                .submit_input(REMOTE, NetTick(tick), RecordedActions::default())
+                .confirm(REMOTE, tick, RecordedActions::default())
                 .unwrap();
         }
         for session in [&mut *lockstep, &mut *delayed] {
             submit_neutral(session, tick);
-            session.advance().unwrap();
+            session.step().unwrap();
         }
     }
     assert_eq!(
         delayed
-            .submit_input(REMOTE, NetTick(2), held(REMOTE, "corrected"))
+            .confirm(REMOTE, 2, held(REMOTE, "corrected"))
             .unwrap(),
-        Some(NetTick(2))
+        Some(2)
     );
 }
 
@@ -686,15 +709,14 @@ fn counter_runner(fixed: bool) -> (RollbackWorldRunner, nara_ecs::Entity) {
 #[test]
 fn equal_counter_replay_preserves_changed_and_confirmed_digest_for_both_registrations() {
     for fixed in [false, true] {
-        let peer = || RollbackSession::new(config(), counter_runner(fixed).0).unwrap();
+        let peer = || crate::scenario::Scenario::start(config(), counter_runner(fixed).0).unwrap();
         let mut on_time = peer();
         let mut delayed = peer();
         replay_late_input(&mut on_time, &mut delayed);
         for peer in [&on_time, &delayed] {
             assert_eq!(peer.app().world().resource::<Seen>().0, 1);
         }
-        let confirmed =
-            |peer: &RollbackSession| peer.digest_record(NetTick(3)).unwrap().confirmed.unwrap();
+        let confirmed = |peer: &crate::scenario::Scenario| peer.settled(3).unwrap();
         assert_eq!(confirmed(&on_time), confirmed(&delayed));
     }
 }

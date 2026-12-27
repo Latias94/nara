@@ -13,10 +13,7 @@ use nara_nav::{
     NavTileBakeError, NavTileBakeRequest, NavTileBaker, NavTileConfig, NavTileCoord,
     TiledNavMesh3d, TiledNavMesh3dPlugin,
 };
-use nara_net::{
-    NetError, NetTick,
-    rollback::{RollbackConfig, RollbackSession, RollbackWorldRunner},
-};
+use nara_net::{NetError, rollback::RollbackWorldRunner};
 use nara_scene_data::spatial::Transform;
 
 const SEAT: InputSeatId = InputSeatId::PRIMARY;
@@ -144,27 +141,17 @@ fn run(tiled: bool, late: bool) -> ResultState {
             .and_then(|grid| grid.tile_generation(REBUILT_TILE))
     };
     let initial_generation = generation(runner.app().world());
-    let config = RollbackConfig {
-        fixed_dt: Duration::from_millis(100),
-        max_rollback_ticks: 16,
-        input_delay_ticks: 0,
-        seat_count: 1,
-    };
-    let mut session = RollbackSession::new(config, runner).unwrap();
+    let config = crate::scenario::setup(Duration::from_millis(100), 1, 16, 0);
+    let mut session = crate::scenario::Scenario::start(config, runner).unwrap();
     for tick in 1..=12 {
         if !late || tick != 3 {
-            session
-                .submit_input(SEAT, NetTick(tick), input(tick))
-                .unwrap();
+            session.confirm(SEAT, tick, input(tick)).unwrap();
         }
-        session.advance().unwrap();
+        session.step().unwrap();
     }
     if late {
         assert_eq!(generation(session.app().world()), initial_generation);
-        assert_eq!(
-            session.submit_input(SEAT, NetTick(3), input(3)).unwrap(),
-            Some(NetTick(3))
-        );
+        assert_eq!(session.confirm(SEAT, 3, input(3)).unwrap(), Some(3));
     }
     let world = session.app().world();
     let pose = world.get::<Transform>(actor).unwrap().translation;
@@ -189,13 +176,7 @@ fn run(tiled: bool, late: bool) -> ResultState {
             .to_array()
             .map(f32::to_bits),
         digests: (1..=12)
-            .map(|tick| {
-                session
-                    .digest_record(NetTick(tick))
-                    .unwrap()
-                    .confirmed
-                    .unwrap()
-            })
+            .map(|tick| session.settled(tick).unwrap())
             .collect(),
         tile_generation,
     }

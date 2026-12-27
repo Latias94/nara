@@ -644,7 +644,11 @@ impl RuntimeAssetSource {
     }
 
     pub(crate) fn reset_residency_cache(&mut self) {
-        self.residency = Arc::default();
+        if let Some(cache) = Arc::get_mut(&mut self.residency) {
+            *cache = Mutex::default();
+        } else {
+            self.residency = Arc::default();
+        }
     }
 
     /// Validates bytes when an explicit load needs to check a dependency on an unindexed source.

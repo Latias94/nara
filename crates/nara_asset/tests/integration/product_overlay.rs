@@ -83,6 +83,36 @@ fn replacements_match_the_full_product_reference() {
 }
 
 #[test]
+fn memory_mount_indexes_only_canonical_root_entries_and_preserves_directories() {
+    use nara_core::vfs::VfsPath;
+
+    let id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let root = AssetProductRef::primary(id);
+    let nested = AssetProductRef::named(id, "nested").unwrap();
+    let mut files = MemoryAssetSource::new();
+    for path in [
+        format!("{id}/{}", asset_product_path(nested)),
+        format!("{id}/other"),
+        asset_product_path(nested).as_str().to_ascii_uppercase(),
+    ] {
+        files
+            .insert(&VfsPath::new(path).unwrap(), b"ignored")
+            .unwrap();
+    }
+    let fallback = memory(Cooked, &[(root, Raw, b"stale"), (nested, Raw, b"fallback")]);
+    let source =
+        RuntimeAssetSource::from_memory(Source, files).with_product_overrides([], Some(fallback));
+    assert!(matches!(
+        source.backend().read_asset(id, None),
+        Err(AssetLoadError::Read { source, .. }) if source.kind() == std::io::ErrorKind::IsADirectory
+    ));
+    assert_eq!(
+        source.backend().read_product(nested, None).unwrap().bytes,
+        b"fallback"
+    );
+}
+
+#[test]
 fn memory_fallback_keeps_present_and_untyped_primary_products() {
     let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
     let present = AssetProductRef::primary(id);

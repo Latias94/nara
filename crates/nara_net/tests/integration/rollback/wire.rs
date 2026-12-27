@@ -1,173 +1,631 @@
-use super::*;
-use nara_input::{ActionState, AxisValue, VirtualActionPulse};
-use nara_net::transport::{NetChannel, NetTransport, TransportPacket};
-use nara_net::{
-    NetSessionId,
-    rollback::RollbackDriver,
-    sim_transport::{SimulatedNetwork, SimulatedNetworkConfig},
+//! End-to-end Mode A tests. Only the room polls the transport. The tap observes
+//! wire delivery without owning an input queue or a simulation snapshot.
+use nara_app::{App, CoreStage, FixedTime};
+use nara_ecs::{Res, ResMut, Resource};
+use nara_input::{
+    ActionContext, ActionEdge, ActionId, ActionPhase, ActionState, ActionValue, AxisValue,
+    FixedActionState, InputPlugin, InputSeatId, RecordedActions, VirtualActionPulse,
 };
-use std::{collections::VecDeque, num::NonZeroU32};
+use nara_net::{
+    NetError,
+    input::{
+        MODE_A_INPUT_HEADER_BYTES, NaraInputPredictor, NetworkInput,
+        QUANTIZED_INPUT_LAYOUT_VERSION, QuantizedInputFrame as Input,
+    },
+    reelback::{
+        simnet::{LinkProfile, SimDriver, SimNetwork},
+        wire::SchemaTable,
+    },
+    reelback_core::*,
+    rollback::{NaraSimulation, RollbackWorldRunner},
+    rooms::ArenaHost,
+    schema::{HostManifest, NetMode},
+};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
-fn peer<T: NetTransport>(seat: InputSeatId, transport: T) -> RollbackDriver<T> {
-    RollbackDriver::new(
-        NetSessionId(7),
-        session_with_live_input(),
-        vec![seat],
-        NonZeroU32::new(3).unwrap(),
-        transport,
-    )
-    .unwrap()
+const LOCAL: InputSeatId = InputSeatId::PRIMARY;
+const REMOTE: InputSeatId = InputSeatId::new(1);
+const STEP: Duration = Duration::from_millis(16);
+const MTU: usize = 1200;
+const CLEAN: LinkProfile = LinkProfile {
+    one_way_latency_us: 0,
+    jitter_us: 0,
+    ..LinkProfile::lan()
+};
+type Simulation = NaraSimulation<Input>;
+
+fn manifest() -> HostManifest {
+    HostManifest {
+        mode: NetMode::Arena,
+        fixed_dt_nanos: STEP.as_nanos() as u64,
+        seed: 7,
+        input_layout_version: QUANTIZED_INPUT_LAYOUT_VERSION,
+        max_seats: 2,
+        schema_fingerprint: SchemaTable::new().fingerprint(),
+        content_digest: [0; 32],
+        ai_nav_digest: [0; 32],
+        dictionary_digest: [0; 32],
+        quantization_version: 1,
+        physics_backend_tag: 0,
+        physics_ppm_2d: 0.,
+        capacity_3d: Default::default(),
+    }
 }
-#[cfg(not(target_family = "wasm"))]
+
+fn config() -> RollbackConfig {
+    RollbackConfig {
+        mode: SessionMode::DeterministicRollback,
+        player_count: 2,
+        local_player: 0,
+        max_prediction: 12,
+        max_input_delay: 2,
+        initial_input_delay: 0,
+        snapshot_capacity: 13,
+        input_capacity: 32,
+        settled_log_capacity: 64,
+        digest_interval: 1,
+        match_seed: manifest().seed,
+        desync_policy: DesyncPolicy::Halt,
+    }
+}
+
+#[derive(Resource, Default, Clone, PartialEq)]
+struct Gameplay {
+    moves: u32,
+    pulses: u32,
+    jumps: u32,
+}
+
+fn simulation() -> Simulation {
+    let mut app = App::new();
+    app.insert_resource(FixedTime::new(STEP).unwrap()).unwrap();
+    app.add_plugins(InputPlugin)
+        .unwrap()
+        .init_resource::<Gameplay>()
+        .unwrap()
+        .add_systems(
+            CoreStage::FixedUpdate,
+            |actions: Res<FixedActionState>, mut game: ResMut<Gameplay>| {
+                game.moves += u32::from(actions.for_seat(REMOTE).pressed("move"));
+                game.pulses += u32::from(actions.just_pressed("pulse"));
+                game.jumps += u32::from(actions.for_seat(REMOTE).just_pressed("jump"));
+            },
+        )
+        .unwrap();
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    runner
+        .register_resource::<Gameplay>("test.wire.gameplay", |game, digest| {
+            digest.push_u32(game.moves);
+            digest.push_u32(game.pulses);
+            digest.push_u32(game.jumps);
+            Ok(())
+        })
+        .unwrap();
+    Simulation::new(runner).unwrap()
+}
+
+fn held(seat: InputSeatId, action: &str) -> Input {
+    let actions = RecordedActions::from_parts(
+        [(
+            seat,
+            ActionId::new(action).unwrap(),
+            ActionContext::gameplay(),
+            ActionValue::pressed(),
+        )],
+        [],
+        [],
+    )
+    .unwrap();
+    Input::from_recorded_actions(&actions, false, vec![]).unwrap()
+}
+
+fn sized_input(min_bytes: usize) -> Input {
+    let mut input = Input::default();
+    for i in 0..128 {
+        input
+            .held
+            .extend(held(LOCAL, &format!("action_{i:024}")).held);
+        if wire_size(&input) >= min_bytes {
+            return input;
+        }
+    }
+    panic!("input fixture too small");
+}
+
+fn wire_size(input: &Input) -> usize {
+    MODE_A_INPUT_HEADER_BYTES + input.validate_mtu(usize::MAX, false).unwrap().len()
+}
+
+// The first record starts at byte 7. Check every length prefix and decode each
+// complete frame so a truncated retransmission cannot satisfy the assertions.
+fn records(packet: &[u8]) -> Vec<(BeforeFrame, Input)> {
+    assert_eq!(packet[0], WIRE_TAG_ARENA_INPUT_BUNDLE);
+    let mut rest = &packet[7..];
+    let mut records = Vec::new();
+    for _ in 0..packet[6] {
+        let frame = BeforeFrame(u64::from_le_bytes(rest[..8].try_into().unwrap()));
+        let len = usize::from(u16::from_le_bytes(rest[8..10].try_into().unwrap()));
+        let (data, next) = rest[10..].split_at(len);
+        records.push((frame, Input::decode_input(data).unwrap()));
+        rest = next;
+    }
+    assert!(rest.is_empty());
+    records
+}
+
+#[derive(Default)]
+struct Trace {
+    sent: Vec<Vec<u8>>,
+    received: Vec<Vec<u8>>,
+    ack: Option<BeforeFrame>,
+    ack_len: usize,
+    acks_sent: usize,
+    prefixes: Vec<(CompletedTick, [u8; 32])>,
+    reverse: bool,
+    latest_only: bool,
+    #[cfg(all(feature = "udp", not(target_family = "wasm")))]
+    rtt: Option<u64>,
+}
+
+struct Tap {
+    inner: Box<dyn TransportDriver>,
+    trace: Rc<RefCell<Trace>>,
+}
+
+impl TransportDriver for Tap {
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        let mut incoming = vec![];
+        let result = self.inner.poll(now, &mut incoming, budget);
+        let mut trace = self.trace.borrow_mut();
+        if trace.reverse {
+            incoming.reverse();
+        }
+        let mut delivered = false;
+        for event in incoming {
+            if let TransportEvent::Message(m) = &event
+                && m.lane == Lane::UnreliableFast
+            {
+                #[cfg(all(feature = "udp", not(target_family = "wasm")))]
+                {
+                    trace.rtt = self
+                        .inner
+                        .telemetry(m.session)
+                        .and_then(|stats| stats.smoothed_rtt_us);
+                }
+                let bytes = &m.payload;
+                match bytes[0] {
+                    WIRE_TAG_ARENA_INPUT_BUNDLE => {
+                        if trace.latest_only && delivered {
+                            continue;
+                        }
+                        delivered = true;
+                        trace.received.push(bytes.clone());
+                    }
+                    WIRE_TAG_ARENA_INPUT_ACK => {
+                        let FastAckMessage::InputAck {
+                            contiguous_through, ..
+                        } = FastAckMessage::decode(&bytes[10..]).unwrap()
+                        else {
+                            panic!("expected input ACK")
+                        };
+                        trace.ack = trace.ack.max(contiguous_through);
+                        trace.ack_len = bytes.len();
+                    }
+                    WIRE_TAG_ARENA_DIGEST => {
+                        let tick =
+                            CompletedTick(u64::from_le_bytes(bytes[2..10].try_into().unwrap()));
+                        trace.prefixes.push((tick, bytes[18..].try_into().unwrap()));
+                    }
+                    _ => panic!("unexpected arena tag"),
+                }
+            }
+            events.push(event);
+        }
+        result
+    }
+    fn try_send(
+        &mut self,
+        session: SessionId,
+        message: OutboundMessage,
+    ) -> Result<(), RejectedMessage> {
+        if message.payload.first() == Some(&WIRE_TAG_ARENA_INPUT_ACK) {
+            self.trace.borrow_mut().acks_sent += 1;
+        }
+        if message.payload.first() == Some(&WIRE_TAG_ARENA_INPUT_BUNDLE) {
+            assert_eq!(message.lane, Lane::UnreliableFast);
+            assert!(
+                message.payload.len()
+                    <= self.payload_limits(session).unwrap().max_unreliable_payload
+            );
+            self.trace.borrow_mut().sent.push(message.payload.clone());
+        }
+        self.inner.try_send(session, message)
+    }
+    fn capabilities(&self, s: SessionId) -> Option<TransportCapabilities> {
+        self.inner.capabilities(s)
+    }
+    fn payload_limits(&self, s: SessionId) -> Option<PayloadLimits> {
+        self.inner.payload_limits(s)
+    }
+    fn telemetry(&self, s: SessionId) -> Option<TransportTelemetry> {
+        self.inner.telemetry(s)
+    }
+    fn flush(&mut self, t: Timestamp) {
+        self.inner.flush(t);
+    }
+    fn disconnect(&mut self, s: SessionId, r: DisconnectReason) {
+        self.inner.disconnect(s, r);
+    }
+}
+
+struct Peer {
+    host: ArenaHost<Simulation, Input, Tap, NaraInputPredictor>,
+    trace: Rc<RefCell<Trace>>,
+    session_id: Option<SessionId>,
+    desync: Option<DesyncReport>,
+    inserted: Vec<BeforeFrame>,
+}
+impl Peer {
+    fn new(driver: impl TransportDriver + 'static, player: usize, mut cfg: RollbackConfig) -> Self {
+        cfg.local_player = player;
+        let trace = Rc::default();
+        let tap = Tap {
+            inner: Box::new(driver),
+            trace: Rc::clone(&trace),
+        };
+        let host = ArenaHost::new(
+            simulation(),
+            tap,
+            NaraInputPredictor,
+            Input::default(),
+            cfg,
+            manifest(),
+            MTU,
+        )
+        .unwrap();
+        Self {
+            host,
+            trace,
+            session_id: None,
+            desync: None,
+            inserted: vec![],
+        }
+    }
+    fn poll(&mut self, now: Timestamp) {
+        let poll = self.host.poll(now, PollBudget::default());
+        for event in poll.events {
+            match event {
+                ArenaRoomEvent::PeerConnected { session_id } => {
+                    let remote = 1 - self.host.session().config().local_player;
+                    self.host
+                        .bind_peer_player(session_id, remote, &manifest())
+                        .unwrap();
+                    self.session_id = Some(session_id);
+                }
+                ArenaRoomEvent::RemoteInputReceived { frame, .. } => self.inserted.push(frame),
+                ArenaRoomEvent::DesyncDetected(report) => {
+                    assert!(self.desync.replace(report).is_none());
+                }
+                other => panic!("unexpected arena event {other:?}"),
+            }
+        }
+    }
+    fn advance(&mut self, input: Input, now: Timestamp) {
+        let frame = self.host.session().current_frame();
+        let outcome = self.host.advance(input, now).unwrap();
+        assert!(
+            matches!(outcome, AdvanceOutcome::Advanced { stepped_frame, .. } if stepped_frame == frame),
+            "{outcome:?}"
+        );
+    }
+    fn app(&self) -> &App {
+        self.host.simulation().unwrap().runner().app()
+    }
+    fn fixed(&self) -> &FixedActionState {
+        self.app().world().resource()
+    }
+    fn settled(&self, frame: u64) -> &SettledPrefixEntry {
+        self.host
+            .session()
+            .settled_log()
+            .get(CompletedTick(frame))
+            .unwrap()
+    }
+    fn ack(&self) -> Option<BeforeFrame> {
+        self.trace.borrow().ack
+    }
+    fn assert_verified(&self, frame: u64) {
+        let entry = self.settled(frame);
+        assert!(self.host.session().frontier().committed >= Some(entry.tick));
+        assert!(self.ack() >= Some(BeforeFrame(frame)));
+        assert!(
+            self.trace
+                .borrow()
+                .prefixes
+                .contains(&(entry.tick, entry.cumulative_prefix))
+        );
+        assert!(self.desync.is_none());
+        assert_eq!(self.host.session().status(), SessionStatus::Running);
+    }
+}
+
+struct Pair {
+    net: SimNetwork,
+    a: SimDriver,
+    b: SimDriver,
+    left: Peer,
+    right: Peer,
+    now: Timestamp,
+}
+impl Pair {
+    fn new(seed: u64, profile: LinkProfile, config: RollbackConfig) -> Self {
+        let net = SimNetwork::new(seed);
+        let a = net.create_endpoint();
+        let b = net.create_endpoint();
+        net.try_connect_pair(&a, &b, profile, profile).unwrap();
+        let mut pair = Self {
+            net,
+            left: Peer::new(a.clone(), 0, config),
+            right: Peer::new(b.clone(), 1, config),
+            a,
+            b,
+            now: Timestamp(0),
+        };
+        pair.pump(1);
+        pair
+    }
+    fn clean() -> Self {
+        Self::new(31, CLEAN, config())
+    }
+    fn pump(&mut self, millis: usize) {
+        for _ in 0..millis {
+            self.now = self.now.saturating_add_micros(1000);
+            self.left.poll(self.now);
+            self.right.poll(self.now);
+        }
+    }
+    fn step(&mut self, left: Input, right: Input) {
+        self.left.advance(left, self.now);
+        self.right.advance(right, self.now);
+        self.pump(2);
+    }
+    fn mtu(&self, bytes: usize) {
+        self.net
+            .set_max_unreliable_payload(&self.a, self.left.session_id.unwrap(), bytes)
+            .unwrap();
+    }
+
+    fn reject_oversize(&mut self, input: Input, limit: usize) {
+        let size = wire_size(&input);
+        assert!(size > limit);
+        let error = self.left.host.advance(input, self.now).unwrap_err();
+        let NetError::MtuExceeded {
+            encoded_bytes,
+            usable_mtu,
+        } = error
+        else {
+            panic!("unexpected admission error {error:?}");
+        };
+        assert_eq!(encoded_bytes + MODE_A_INPUT_HEADER_BYTES, size);
+        assert_eq!(usable_mtu, limit);
+    }
+}
+
+// A direct backend has no prediction history. Feed it the same quantized bundles
+// and compare against each sampled, settled frame on both network peers.
+fn reference_step(sim: &mut Simulation, frame: u64, remote: &Input) -> [u8; 32] {
+    sim.step(BeforeFrame(frame), &[Input::default(), remote.clone()])
+        .unwrap();
+    sim.state_digest().unwrap()
+}
+
+#[cfg(all(feature = "udp", not(target_family = "wasm")))]
 #[test]
 fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_polling() {
-    use nara_net::UdpPeerTransport;
-    use std::{net::UdpSocket, time::Instant};
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let a = UdpPeerTransport::bind(
-        "127.0.0.1:0",
-        socket.local_addr().unwrap(),
+    use nara_net::drivers::{NaraUdpClient, NaraUdpServer, UdpConfig, UdpPsk};
+    use std::time::Instant;
+    let psk = || UdpPsk::new([7; 32]);
+    // Fast-lane ACKs do not measure RTT. Probe on the room's 1 ms poll cadence.
+    let udp = UdpConfig {
+        keepalive_interval_us: 1_000,
+        ..UdpConfig::default()
+    };
+    let auth = manifest()
+        .auth_hook(|ticket: &[u8]| {
+            if ticket == b"arena" {
+                Ok(PeerId(1))
+            } else {
+                Err(1)
+            }
+        })
+        .unwrap();
+    let server = NaraUdpServer::bind(
+        (std::net::Ipv4Addr::LOCALHOST, 0),
+        psk(),
+        auth,
+        udp.clone(),
+        Timestamp(0),
         Default::default(),
     )
     .unwrap();
-    let b =
-        UdpPeerTransport::from_socket(socket, a.local_addr().unwrap(), Default::default()).unwrap();
-    let driver = |seat, transport| {
-        RollbackDriver::new(
-            NetSessionId(7),
-            session_with_live_input(),
-            vec![seat],
-            NonZeroU32::MIN,
-            transport,
-        )
-        .unwrap()
+    let client = NaraUdpClient::connect(
+        server.local_addr().unwrap(),
+        psk(),
+        manifest().auth_payload(b"arena").unwrap(),
+        udp,
+        Timestamp(0),
+        Default::default(),
+    )
+    .unwrap();
+    let mut peers = [
+        Peer::new(server, 0, config()),
+        Peer::new(client, 1, config()),
+    ];
+    let start = Instant::now();
+    let clock = || Timestamp::from_micros(start.elapsed().as_micros() as u64);
+    let pump = |peers: &mut [Peer; 2]| {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "UDP handshake or verification timeout"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+        let now = clock();
+        for peer in peers {
+            peer.poll(now);
+        }
     };
-    let (mut left, mut right) = (driver(LOCAL, a), driver(REMOTE, b));
-    let mut reference = session_with_live_input();
-    let mut rewound = false;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    for tick in 1..=18 {
-        let input = if tick % 3 == 1 {
+    while peers.iter().any(|p| p.session_id.is_none()) {
+        pump(&mut peers);
+    }
+    let mut reference = simulation();
+    let mut expected = vec![];
+    // Poll receives inputs. The next advance reconciles them and sends the prefix.
+    for frame in 0..=18u64 {
+        let input = if frame < 18 && frame.is_multiple_of(3) {
             held(REMOTE, "move")
         } else {
-            RecordedActions::default()
+            Input::default()
         };
-        left.submit(RecordedActions::default()).unwrap();
-        right.submit(input.clone()).unwrap();
-        reference
-            .submit_inputs([
-                (REMOTE, NetTick(tick), input),
-                (LOCAL, NetTick(tick), RecordedActions::default()),
-            ])
-            .unwrap();
-        reference.advance().unwrap();
-        left.advance().unwrap();
-        right.advance().unwrap();
-        loop {
-            rewound |= left.poll().unwrap().is_some();
-            right.poll().unwrap();
-            if [&left, &right]
-                .iter()
-                .all(|driver| driver.session().verified_through() == NetTick(tick))
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "unverified UDP frame {tick}");
-            std::thread::yield_now();
+        expected.push(reference_step(&mut reference, frame, &input));
+        let now = clock();
+        peers[0].advance(Input::default(), now);
+        peers[1].advance(input, now);
+        while peers.iter().any(|peer| {
+            peer.ack() < Some(BeforeFrame(frame))
+                || frame > 0
+                    && !peer
+                        .trace
+                        .borrow()
+                        .prefixes
+                        .iter()
+                        .any(|(tick, _)| tick.0 == frame - 1)
+        }) {
+            pump(&mut peers);
         }
-        let truth = reference
-            .digest_record(NetTick(tick))
-            .unwrap()
-            .confirmed
-            .unwrap();
-        for driver in [&left, &right] {
-            assert_eq!(
-                driver
-                    .session()
-                    .digest_record(NetTick(tick))
-                    .unwrap()
-                    .confirmed,
-                Some(truth)
-            );
+        if frame > 0 {
+            for peer in &peers {
+                peer.assert_verified(frame - 1);
+                assert_eq!(
+                    peer.settled(frame - 1).state_digest,
+                    expected[frame as usize - 1]
+                );
+            }
         }
     }
-    assert!(rewound);
-    assert!(
-        left.transport_mut().stats().rtt_ms_ema.is_some()
-            && right.transport_mut().stats().rtt_ms_ema.is_some()
-    );
+    assert!(peers[0].host.session().total_replay_steps() > 0);
+    assert!(peers.iter().all(|p| p.trace.borrow().rtt.is_some()));
 }
 
 #[test]
 fn lossy_reordered_link_converges_and_retires_acks() {
-    let (mut net, a, b) = SimulatedNetwork::pair(
-        SimulatedNetworkConfig {
-            latency_ticks: 2,
-            jitter_ticks: 2,
-            drop_probability: 0.28,
-            reorder_probability: 0.55,
-            reorder_delay_ticks: 3,
-            duplicate_probability: 0.3,
-            ..Default::default()
-        },
-        53,
-    )
-    .unwrap();
-    let (mut left, mut right) = (peer(LOCAL, a), peer(REMOTE, b));
-    let mut reference = session_with_live_input();
-    let mut rewound = false;
-    for tick in 1..=42 {
-        let input = if tick % 4 == 1 {
+    let profile = LinkProfile {
+        one_way_latency_us: 2000,
+        jitter_us: 2000,
+        random_loss_ppm: 280_000,
+        reorder_ppm: 550_000,
+        reorder_extra_delay_us: 3000,
+        duplicate_ppm: 300_000,
+        ..CLEAN
+    };
+    let mut pair = Pair::new(53, profile, config());
+    let mut reference = simulation();
+    let mut expected = vec![];
+    for frame in 0..42u64 {
+        // Force a duplicated first bundle to arrive after its successor. The
+        // remaining packets use the seeded lossy profile in both directions.
+        let link = match frame {
+            0 => Some(LinkProfile {
+                reorder_ppm: 1_000_000,
+                reorder_extra_delay_us: 8_000,
+                duplicate_ppm: 1_000_000,
+                ..CLEAN
+            }),
+            1 => Some(CLEAN),
+            2 => Some(profile),
+            _ => None,
+        };
+        if let Some(link) = link {
+            assert!(
+                pair.net
+                    .set_link_profile(&pair.b, pair.right.session_id.unwrap(), link)
+            );
+        }
+        let input = if frame.is_multiple_of(4) {
             held(REMOTE, "move")
         } else {
-            RecordedActions::default()
+            Input::default()
         };
-        left.submit(RecordedActions::default()).unwrap();
-        right.submit(input.clone()).unwrap();
-        reference
-            .submit_inputs([
-                (REMOTE, NetTick(tick), input),
-                (LOCAL, NetTick(tick), RecordedActions::default()),
-            ])
-            .unwrap();
-        reference.advance().unwrap();
-        left.advance().unwrap();
-        right.advance().unwrap();
-        for _ in 0..5 {
-            net.advance_to(NetTick(net.now().0 + 1)).unwrap();
-            rewound |= left.poll().unwrap().is_some();
-            right.poll().unwrap();
+        expected.push(reference_step(&mut reference, frame, &input));
+        pair.step(Input::default(), input);
+        pair.pump(3);
+    }
+    pair.pump(8);
+    let mut lost = false;
+    for (driver, peer) in [(&pair.a, &pair.left), (&pair.b, &pair.right)] {
+        let id = peer.session_id.unwrap();
+        lost |= driver.telemetry(id).unwrap().max_consecutive_lost_run > 0;
+        assert!(pair.net.set_link_profile(driver, id, CLEAN));
+    }
+    assert!(lost);
+    // Fast-lane recovery runs on advances. Give gap repair a bounded clean tail.
+    for _ in 0..10 {
+        pair.step(Input::default(), Input::default());
+        if [&pair.left, &pair.right].iter().all(|p| {
+            p.host.session().frontier().committed >= Some(CompletedTick(41))
+                && p.ack() >= Some(BeforeFrame(41))
+        }) {
+            break;
         }
     }
-    for _ in 0..40 {
-        net.advance_to(NetTick(net.now().0 + 1)).unwrap();
-        left.poll().unwrap();
-        right.poll().unwrap();
+    assert!(pair.left.host.session().total_replay_steps() > 0);
+    let mut reordered = false;
+    let mut duplicated = false;
+    for peer in [&pair.left, &pair.right] {
+        assert!(peer.ack() >= Some(BeforeFrame(41)));
+        assert!(peer.host.session().frontier().committed >= Some(CompletedTick(41)));
+        assert!(peer.desync.is_none());
+        for (frame, digest) in expected.iter().enumerate() {
+            assert_eq!(peer.settled(frame as u64).state_digest, *digest);
+            assert_eq!(
+                peer.inserted
+                    .iter()
+                    .filter(|f| f.get() == frame as u64)
+                    .count(),
+                1
+            );
+        }
+        let trace = peer.trace.borrow();
+        let newest: Vec<_> = trace
+            .received
+            .iter()
+            .map(|bytes| records(bytes).last().unwrap().0)
+            .collect();
+        reordered |= newest.windows(2).any(|w| w[0] > w[1]);
+        duplicated |= newest
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            < newest.len();
     }
-    assert!(rewound);
-    assert!(
-        net.stats().dropped > 0
-            && net.stats().delayed_for_reordering > 0
-            && net.stats().discarded_by_sequencer > 0
-    );
-    for driver in [&left, &right] {
-        assert_eq!(driver.acknowledged_through(), NetTick(42));
-        assert_eq!(driver.peer_confirmed_through(), NetTick(42));
-        assert_eq!(driver.session().verified_through(), NetTick(42));
-        assert_eq!(
-            driver
-                .session()
-                .digest_record(NetTick(42))
-                .unwrap()
-                .confirmed,
-            reference.digest_record(NetTick(42)).unwrap().confirmed
-        );
+    assert!(reordered && duplicated);
+    assert_eq!(pair.left.settled(41), pair.right.settled(41));
+    let last = pair.left.host.session().current_frame();
+    pair.step(Input::default(), Input::default());
+    pair.step(Input::default(), Input::default());
+    for peer in [&pair.left, &pair.right] {
+        peer.assert_verified(last.get());
+        assert_eq!(records(peer.trace.borrow().sent.last().unwrap()).len(), 1);
     }
 }
+
 #[test]
 fn wire_preserves_transient_axis_baseline_and_pulse_through_rollback() {
-    let (mut net, a, b) = SimulatedNetwork::pair(Default::default(), 31).unwrap();
-    let (mut left, mut right) = (peer(LOCAL, a), peer(REMOTE, b));
+    let mut pair = Pair::clean();
     let axis = |v| {
         (
             REMOTE,
@@ -177,8 +635,15 @@ fn wire_preserves_transient_axis_baseline_and_pulse_through_rollback() {
         )
     };
     let actions = RecordedActions::from_parts(
-        [axis(1.0)],
-        [edge(REMOTE, "jump", ActionPhase::Started)],
+        [axis(1.)],
+        [ActionEdge {
+            seat: REMOTE,
+            action: ActionId::new("jump").unwrap(),
+            context: ActionContext::gameplay(),
+            phase: ActionPhase::Started,
+            value: ActionValue::pressed(),
+            binding: None,
+        }],
         [(
             REMOTE,
             ActionId::new("charge").unwrap(),
@@ -189,313 +654,355 @@ fn wire_preserves_transient_axis_baseline_and_pulse_through_rollback() {
     .unwrap()
     .with_continuous([axis(0.25)])
     .unwrap();
-    left.app_mut()
-        .world_mut()
-        .unwrap()
-        .resource_mut::<ActionState>()
-        .pulse(VirtualActionPulse::new(
-            LOCAL,
-            ActionId::new("pulse").unwrap(),
-        ));
-    left.capture().unwrap();
-    right.submit(actions.clone()).unwrap();
-    left.advance().unwrap();
-    right.advance().unwrap();
-    left.poll().unwrap();
-    right.poll().unwrap();
-    net.advance_to(NetTick(1)).unwrap();
-    assert_eq!(left.poll().unwrap(), Some(NetTick(1)));
-    right.poll().unwrap();
-    for driver in [&mut left, &mut right] {
-        let fixed = driver
-            .session()
-            .app()
-            .world()
-            .resource::<FixedActionState>();
-        assert_eq!(fixed.snapshot().for_seat(REMOTE), actions);
-        assert!(fixed.just_pressed("pulse"));
+    let input = Input::from_recorded_actions(&actions, false, vec![]).unwrap();
+    let canonical = input.to_recorded_actions().unwrap();
+    let sim = pair.left.host.simulation_mut().unwrap();
+    assert!(
+        sim.runner_mut()
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .resource_mut::<ActionState>()
+            .pulse(VirtualActionPulse::new(
+                LOCAL,
+                ActionId::new("pulse").unwrap(),
+            ))
+    );
+    let pulse = sim.sample_local(0, &[LOCAL]).unwrap();
+    assert_eq!(sim.sample_local(0, &[LOCAL]).unwrap(), pulse);
+    let mut reference = simulation();
+    reference
+        .step(BeforeFrame(0), &[pulse.clone(), input.clone()])
+        .unwrap();
+    pair.mtu(49);
+    assert!(matches!(
+        pair.left.host.advance_live(&[LOCAL], pair.now),
+        Err(NetError::MtuExceeded { .. })
+    ));
+    assert!(pair.left.host.session().local_sent_history().is_empty());
+    pair.mtu(MTU);
+    assert!(matches!(
+        pair.left.host.advance_live(&[LOCAL], pair.now).unwrap(),
+        AdvanceOutcome::Advanced {
+            stepped_frame: BeforeFrame(0),
+            ..
+        }
+    ));
+    assert_eq!(
+        pair.left.host.session().local_sent_history()[&BeforeFrame(0)],
+        pulse
+    );
+    pair.right.advance(input, pair.now);
+    pair.pump(2);
+    assert!(pair.left.fixed().just_pressed("pulse"));
+    assert_eq!(pair.right.fixed().snapshot().for_seat(REMOTE), canonical);
+    assert_eq!(
+        pair.left.host.session().pending_rollback_frame(),
+        Some(BeforeFrame(0))
+    );
+    pair.step(Input::default(), Input::default());
+    for peer in [&pair.left, &pair.right] {
+        assert_eq!(peer.host.session().total_replay_steps(), 1);
+        assert_eq!(
+            peer.settled(0).state_digest,
+            reference.state_digest().unwrap()
+        );
+        let game = peer.app().world().resource::<Gameplay>();
+        assert_eq!((game.pulses, game.jumps), (1, 1));
+        assert!(!peer.fixed().pressed("pulse"));
     }
-    left.submit(RecordedActions::default()).unwrap();
-    left.advance().unwrap();
-    let fixed = left.session().app().world().resource::<FixedActionState>();
-    assert_eq!(fixed.for_seat(REMOTE).axis("axis"), 0.25);
-    assert!(!fixed.pressed("pulse"));
+    let fixed = pair.left.fixed();
+    assert_eq!(fixed.for_seat(REMOTE).axis("axis"), 8192.0 / 32767.0);
+    assert!(fixed.for_seat(REMOTE).edges().next().is_none());
+    assert_eq!(
+        fixed.snapshot().for_seat(REMOTE).progress(),
+        canonical.progress()
+    );
 }
+
 #[test]
 fn reliable_periodic_digest_reports_first_mismatching_sample() {
-    let (mut net, a, b) = SimulatedNetwork::pair(Default::default(), 4).unwrap();
-    let (mut left, mut right) = (peer(LOCAL, a), peer(REMOTE, b));
-    left.app_mut()
+    // Reliable fallback keeps the arena fast lane ordered. Samples are zero-based,
+    // so period two samples Nara ticks one and three.
+    let mut pair = Pair::new(
+        4,
+        LinkProfile {
+            reliable_fallback_mode: true,
+            ..CLEAN
+        },
+        RollbackConfig {
+            digest_interval: 2,
+            ..config()
+        },
+    );
+    for _ in 0..2 {
+        pair.step(Input::default(), Input::default());
+    }
+    pair.left.assert_verified(0);
+    pair.left
+        .host
+        .simulation_mut()
+        .unwrap()
+        .runner_mut()
+        .app_mut()
         .world_mut()
         .unwrap()
         .resource_mut::<Gameplay>()
         .jumps = 999;
-    for tick in 1..=3 {
-        left.submit(Default::default()).unwrap();
-        right.submit(Default::default()).unwrap();
-        left.advance().unwrap();
-        right.advance().unwrap();
-        left.poll().unwrap();
-        right.poll().unwrap();
-        net.advance_to(NetTick(tick)).unwrap();
-    }
-    left.poll().unwrap();
-    right.poll().unwrap();
-    net.advance_to(NetTick(4)).unwrap();
-    assert!(matches!(
-        left.poll(),
-        Err(NetError::DesyncDetected(DesyncReport {
-            tick: NetTick(3),
-            ..
-        }))
-    ));
-    assert!(left.session().desync().is_some());
+    pair.step(Input::default(), Input::default());
+    assert!(pair.left.desync.is_none());
+    pair.step(Input::default(), Input::default());
+    let report = pair.left.desync.as_ref().unwrap();
+    assert_eq!(report.detected_tick, CompletedTick(2));
+    assert_eq!(report.local_digest, pair.left.settled(2).cumulative_prefix);
+    assert_eq!(
+        report.remote_digest,
+        pair.right.settled(2).cumulative_prefix
+    );
+    assert_ne!(report.local_digest, report.remote_digest);
+    assert_eq!(pair.left.host.session().status(), SessionStatus::Halted);
+    assert!(pair.left.host.advance(Input::default(), pair.now).is_err());
 }
 
 #[test]
 fn malformed_version_and_seat_partition_do_not_retire_inputs() {
-    let (mut net, a, mut b) = SimulatedNetwork::pair(Default::default(), 23).unwrap();
-    let mut left = peer(LOCAL, a);
-    left.submit(Default::default()).unwrap();
-    b.send(TransportPacket {
-        channel: NetChannel::UnreliableSequenced,
-        bytes: b"NRBK\x02".to_vec(),
-    })
-    .unwrap();
-    net.advance_to(NetTick(1)).unwrap();
+    let mut pair = Pair::clean();
+    let id = pair.left.session_id.unwrap();
+    let mut wrong = manifest();
+    wrong.input_layout_version += 1;
     assert!(matches!(
-        left.poll(),
-        Err(NetError::ProtocolMismatch { received: 2, .. })
+        pair.left.host.bind_peer_player(id, 1, &wrong),
+        Err(NetError::ManifestMismatch(_))
     ));
-    peer(LOCAL, b).poll().unwrap();
-    net.advance_to(NetTick(2)).unwrap();
-    assert!(matches!(left.poll(), Err(NetError::Malformed(_))));
-    assert_eq!(left.acknowledged_through(), NetTick(0));
-    assert_eq!(left.session().current_tick(), NetTick(0));
+    assert!(pair.left.host.bind_peer_player(id, 0, &manifest()).is_err());
+    let input = held(LOCAL, "move");
+    pair.left.advance(input.clone(), pair.now);
+    // Feed the receiver a valid frame from its own player, then the remote
+    // player's packet with an unknown input layout. Neither may create an ACK.
+    let reflected = pair.left.trace.borrow().sent[0].clone();
+    let mut invalid = reflected.clone();
+    invalid[1] = 1;
+    invalid[MODE_A_INPUT_HEADER_BYTES..MODE_A_INPUT_HEADER_BYTES + 2]
+        .copy_from_slice(&wrong.input_layout_version.to_le_bytes());
+    assert!(Input::decode_input(&invalid[MODE_A_INPUT_HEADER_BYTES..]).is_err());
+    for packet in [reflected, invalid] {
+        pair.b
+            .try_send(
+                pair.right.session_id.unwrap(),
+                OutboundMessage::fast_input(packet, None),
+            )
+            .unwrap();
+        pair.b.flush(pair.now);
+        pair.left.poll(pair.now);
+        assert!(pair.left.inserted.is_empty());
+        assert_eq!(pair.left.trace.borrow().acks_sent, 0);
+        assert_eq!(pair.left.ack(), None);
+        let session = pair.left.host.session();
+        assert_eq!(
+            session.local_sent_history().get(&BeforeFrame(0)),
+            Some(&input)
+        );
+        assert_eq!(session.frontier().committed, None);
+        assert_eq!(session.current_frame(), BeforeFrame(1));
+        assert_eq!(session.pending_rollback_frame(), None);
+    }
+    assert_eq!(pair.left.trace.borrow().received.len(), 2);
+    pair.right.advance(held(REMOTE, "move"), pair.now);
+    pair.pump(2);
+    assert_eq!(pair.left.inserted, [BeforeFrame(0)]);
+    assert_eq!(pair.left.ack(), Some(BeforeFrame(0)));
+    pair.step(Input::default(), Input::default());
+    pair.left.assert_verified(0);
 }
 
 #[test]
 fn delayed_inputs_start_after_neutral_prefix_and_confirm_across_window_wrap() {
-    let make = |seat, transport| {
-        let mut app = App::new();
-        app.add_plugins(InputPlugin).unwrap();
-        let config = RollbackConfig {
-            input_delay_ticks: 2,
-            max_rollback_ticks: 4,
-            ..config()
-        };
-        let session = RollbackSession::new(config, RollbackWorldRunner::new(app).unwrap()).unwrap();
-        RollbackDriver::new(
-            NetSessionId(11),
-            session,
-            vec![seat],
-            NonZeroU32::new(2).unwrap(),
-            transport,
-        )
-        .unwrap()
+    let cfg = RollbackConfig {
+        initial_input_delay: 2,
+        max_prediction: 4,
+        snapshot_capacity: 5,
+        input_capacity: 7,
+        settled_log_capacity: 16,
+        digest_interval: 2,
+        ..config()
     };
-    let (mut net, a, b) = SimulatedNetwork::pair(Default::default(), 33).unwrap();
-    let (mut left, mut right) = (make(LOCAL, a), make(REMOTE, b));
-    for tick in 1..=10 {
-        assert_eq!(left.submit(held(LOCAL, "jump")).unwrap(), NetTick(tick + 2));
-        right.submit(Default::default()).unwrap();
-        left.advance().unwrap();
-        right.advance().unwrap();
-        for _ in 0..3 {
-            left.poll().unwrap();
-            right.poll().unwrap();
-            net.advance_to(NetTick(net.now().0 + 1)).unwrap();
+    // Reelback retains at least 16 samples. Tick zero is the first sample.
+    let interval = u64::from(cfg.digest_interval);
+    let wrap_tick = cfg.settled_log_capacity as u64 * interval;
+    let mut pair = Pair::new(33, CLEAN, cfg);
+    let jump = held(LOCAL, "jump");
+    for frame in 0..=wrap_tick {
+        pair.step(jump.clone(), Input::default());
+        assert_eq!(
+            pair.left
+                .host
+                .session()
+                .local_sent_history()
+                .get(&BeforeFrame(frame + 2)),
+            Some(&jump)
+        );
+        for peer in [&pair.left, &pair.right] {
+            assert_eq!(peer.ack(), Some(BeforeFrame(frame + 2)));
+            assert_eq!(peer.fixed().pressed("jump"), frame >= 2);
+            if frame > 0 {
+                assert_eq!(
+                    peer.host.session().frontier().committed,
+                    Some(CompletedTick(frame))
+                );
+                peer.assert_verified(frame / interval * interval);
+                let log = peer.host.session().settled_log();
+                assert_eq!(log.get(CompletedTick(0)).is_some(), frame < wrap_tick);
+            }
         }
-        for driver in [&left, &right] {
-            assert_eq!(
-                driver
-                    .session()
-                    .app()
-                    .world()
-                    .resource::<FixedActionState>()
-                    .pressed("jump"),
-                tick > 2
-            );
-            assert_eq!(driver.session().confirmed_through(), NetTick(tick));
-            assert_eq!(driver.session().verified_through(), NetTick(tick / 2 * 2));
-        }
     }
-}
-
-#[derive(Default)]
-struct Link {
-    limit: usize,
-    incoming: VecDeque<TransportPacket>,
-    sent: VecDeque<TransportPacket>,
-}
-impl NetTransport for Link {
-    fn max_packet_bytes(&self) -> usize {
-        self.limit
-    }
-    fn send(&mut self, packet: TransportPacket) -> Result<(), NetError> {
-        assert!(packet.bytes.len() <= self.limit);
-        self.sent.push_back(packet);
-        Ok(())
-    }
-    fn recv(&mut self) -> Option<TransportPacket> {
-        self.incoming.pop_front()
-    }
-}
-fn link() -> Link {
-    Link {
-        limit: 1200,
-        ..Default::default()
-    }
+    assert_eq!(pair.left.settled(interval), pair.right.settled(interval));
+    assert_eq!(pair.left.settled(wrap_tick), pair.right.settled(wrap_tick));
 }
 
 #[test]
 fn rollback_splits_at_frame_boundaries_and_retries_after_a_budget_error() {
-    let (mut left, mut right) = (peer(LOCAL, link()), peer(REMOTE, link()));
-    left.submit(held(LOCAL, "move")).unwrap();
-    left.poll().unwrap();
-    let first = left.transport_mut().sent.pop_front().unwrap();
-    let size = first.bytes.len();
-    left.advance().unwrap();
-    left.submit(held(LOCAL, "move")).unwrap();
-    left.transport_mut().limit = size - 1;
+    let mut pair = Pair::clean();
+    let input = held(LOCAL, "move");
+    pair.left.advance(input.clone(), pair.now);
+    let first = pair.left.trace.borrow().sent[0].clone();
+    let size = first.len();
+    assert_eq!(size, wire_size(&input));
+    pair.mtu(size - 1);
+    pair.reject_oversize(input.clone(), size - 1);
+    assert_eq!(pair.left.trace.borrow().sent.len(), 1);
+    assert_eq!(pair.left.host.session().current_frame(), BeforeFrame(1));
     assert!(
-        matches!(left.poll(), Err(NetError::BudgetExceeded { actual, limit, .. })
-        if actual == size && limit == size - 1)
+        !pair
+            .left
+            .host
+            .session()
+            .local_sent_history()
+            .contains_key(&BeforeFrame(1))
     );
-    assert!(left.transport_mut().sent.is_empty());
-    left.transport_mut().limit = size;
-    left.poll().unwrap();
-    let sent = &mut left.transport_mut().sent;
-    assert_eq!(sent.len(), 2);
-    assert_eq!(sent[1], first);
-    right.transport_mut().incoming.append(sent);
-    right.poll().unwrap();
-    left.transport_mut()
-        .incoming
-        .append(&mut right.transport_mut().sent);
-    left.poll().unwrap();
-    assert_eq!(left.acknowledged_through(), NetTick(2));
-    assert_eq!(left.transport_mut().sent.len(), 1);
-    assert!(left.transport_mut().sent[0].bytes.len() < size);
-}
-
-fn sized_input(min_bytes: usize) -> RecordedActions {
-    for count in 1..=128 {
-        let rows = (0..count).map(|i| {
-            (
-                LOCAL,
-                ActionId::new(format!("action_{i:024}")).unwrap(),
-                ActionContext::gameplay(),
-                ActionValue::pressed(),
-            )
-        });
-        let actions = RecordedActions::from_parts(rows, [], []).unwrap();
-        if postcard::to_stdvec(&actions).unwrap().len() >= min_bytes {
-            return actions;
-        }
-    }
-    panic!("input fixture too small");
-}
-
-fn deliver(from: &mut RollbackDriver<Link>, to: &mut RollbackDriver<Link>) {
-    from.poll().unwrap();
-    to.transport_mut()
-        .incoming
-        .append(&mut from.transport_mut().sent);
+    pair.mtu(size);
+    pair.left.advance(input.clone(), pair.now);
+    // When only one frame fits, the oldest unacknowledged input wins.
+    assert_eq!(pair.left.trace.borrow().sent[1], first);
+    pair.pump(2);
+    assert_eq!(pair.left.ack(), Some(BeforeFrame(0)));
+    pair.left.advance(Input::default(), pair.now);
+    assert_eq!(
+        records(&pair.left.trace.borrow().sent[2]),
+        [(BeforeFrame(1), input)]
+    );
+    pair.pump(2);
+    assert_eq!(pair.left.ack(), Some(BeforeFrame(1)));
+    assert!(pair.left.trace.borrow().ack_len < size);
+    assert_eq!(pair.right.inserted, [BeforeFrame(0), BeforeFrame(1)]);
 }
 
 #[test]
 fn oversized_submit_does_not_consume_the_tick_or_block_inputs_and_acks() {
-    let (mut left, mut right) = (peer(LOCAL, link()), peer(REMOTE, link()));
-    assert!(matches!(left.submit(sized_input(1200)),
-        Err(NetError::BudgetExceeded { actual, limit: 1200, .. }) if actual > 1200));
-    assert!(left.advance().is_err());
-    deliver(&mut left, &mut right);
-    for tick in 1..=3 {
-        assert_eq!(left.submit(held(LOCAL, "move")).unwrap(), NetTick(tick));
-        right.submit(Default::default()).unwrap();
-        left.advance().unwrap();
-        right.advance().unwrap();
-        deliver(&mut left, &mut right);
-        deliver(&mut right, &mut left);
-        deliver(&mut left, &mut right);
-        deliver(&mut right, &mut left);
-        assert_eq!(left.acknowledged_through(), NetTick(tick));
-        assert_eq!(right.acknowledged_through(), NetTick(tick));
+    let mut pair = Pair::clean();
+    pair.reject_oversize(sized_input(MTU + 1), MTU);
+    assert_eq!(pair.left.host.session().current_frame(), BeforeFrame(0));
+    assert!(pair.left.host.session().local_sent_history().is_empty());
+    assert!(pair.left.trace.borrow().sent.is_empty());
+    for frame in 0..3 {
+        pair.step(held(LOCAL, "move"), Input::default());
+        for peer in [&pair.left, &pair.right] {
+            assert_eq!(peer.ack(), Some(BeforeFrame(frame)));
+            assert_eq!(peer.host.session().current_frame(), BeforeFrame(frame + 1));
+        }
     }
+    pair.left.assert_verified(1);
+    pair.right.assert_verified(1);
 }
 
 #[test]
 fn submit_reserves_both_watermarks_across_the_ack_varint_boundary() {
-    let (mut left, mut right) = (peer(LOCAL, link()), peer(REMOTE, link()));
-    left.poll().unwrap();
-    let header = left.transport_mut().sent.pop_front().unwrap().bytes.len();
-    let actions = sized_input(900);
-    let frame = postcard::to_stdvec(&(NetTick(128), &actions))
-        .unwrap()
-        .len();
-    for _ in 1..128 {
-        left.submit(Default::default()).unwrap();
-        right.submit(Default::default()).unwrap();
-        left.advance().unwrap();
-        right.advance().unwrap();
-        deliver(&mut left, &mut right);
-        deliver(&mut right, &mut left);
+    let mut pair = Pair::clean();
+    for _ in 0..127 {
+        pair.step(Input::default(), Input::default());
     }
-    // Each u64 watermark can grow from one to ten bytes after submission.
-    let required = header + frame + 18;
-    left.transport_mut().limit = required - 1;
-    assert!(matches!(left.submit(actions.clone()),
-        Err(NetError::BudgetExceeded { actual, .. }) if actual == required));
-    left.transport_mut().limit = required;
-    assert_eq!(left.submit(actions).unwrap(), NetTick(128));
-    right.submit(Default::default()).unwrap();
-    left.advance().unwrap();
-    right.advance().unwrap();
-    deliver(&mut right, &mut left);
-    deliver(&mut left, &mut right);
-    assert_eq!(
-        right.transport_mut().incoming.back().unwrap().bytes.len(),
-        header + frame + 2
+    let actions = sized_input(900);
+    let required = wire_size(&actions);
+    // Reelback uses fixed-width frame IDs and a separate ACK bitmap. Neither
+    // direction may grow the admitted input or ACK when crossing 127 -> 128.
+    let ack_sizes = [
+        pair.left.trace.borrow().ack_len,
+        pair.right.trace.borrow().ack_len,
+    ];
+    pair.mtu(required - 1);
+    pair.reject_oversize(actions.clone(), required - 1);
+    assert_eq!(pair.left.host.session().current_frame(), BeforeFrame(127));
+    assert!(
+        !pair
+            .left
+            .host
+            .session()
+            .local_sent_history()
+            .contains_key(&BeforeFrame(127))
     );
-    deliver(&mut right, &mut left);
-    left.poll().unwrap();
-    assert_eq!(left.acknowledged_through(), NetTick(128));
+    pair.mtu(required);
+    for frame in [127, 128] {
+        pair.step(actions.clone(), Input::default());
+        let trace = pair.left.trace.borrow();
+        let packet = trace.sent.last().unwrap();
+        assert_eq!(packet.len(), required);
+        assert_eq!(records(packet), [(BeforeFrame(frame), actions.clone())]);
+        for (peer, bytes) in [&pair.left, &pair.right].into_iter().zip(ack_sizes) {
+            assert_eq!(peer.ack(), Some(BeforeFrame(frame)));
+            assert_eq!(peer.trace.borrow().ack_len, bytes);
+        }
+    }
+    pair.left.assert_verified(127);
+    pair.right.assert_verified(127);
 }
 
 #[test]
 fn reversed_and_latest_only_delivery_recover_the_oldest_gap() {
     for latest_only in [false, true] {
-        let (mut left, mut right) = (peer(LOCAL, link()), peer(REMOTE, link()));
-        for _ in 0..3 {
-            left.submit(sized_input(650)).unwrap();
-            left.advance().unwrap();
+        let mut pair = Pair::clean();
+        {
+            let mut trace = pair.right.trace.borrow_mut();
+            trace.reverse = true;
+            trace.latest_only = latest_only;
         }
-        for round in 1..=3 {
-            left.poll().unwrap();
-            let sent = &mut left.transport_mut().sent;
-            if round == 1 {
-                assert_eq!(sent.len(), 3);
-            }
-            assert!(
-                sent.iter()
-                    .all(|p| p.channel == NetChannel::UnreliableSequenced)
-            );
-            let keep = if latest_only { 1 } else { sent.len() };
-            right
-                .transport_mut()
-                .incoming
-                .extend(sent.drain(..).rev().take(keep));
-            deliver(&mut right, &mut left);
-            left.poll().unwrap();
-            left.transport_mut().sent.clear();
-            assert_eq!(
-                left.acknowledged_through(),
-                NetTick(if latest_only { round } else { 3 })
-            );
-            if !latest_only {
-                break;
-            }
+        let large = sized_input(650);
+        let mut expected = vec![];
+        for frame in 0..3 {
+            // Under latest-only delivery a single frame fills the path. Otherwise
+            // the most recent bundle can include both earlier gaps in order.
+            let input = if latest_only || frame == 0 {
+                large.clone()
+            } else {
+                held(LOCAL, &format!("action{frame}"))
+            };
+            pair.left.advance(input.clone(), pair.now);
+            expected.push((BeforeFrame(frame), input));
         }
+        assert_eq!(pair.left.trace.borrow().sent.len(), 3);
+        pair.pump(2);
+        if latest_only {
+            for oldest in 0..3 {
+                if oldest > 0 {
+                    pair.left.advance(large.clone(), pair.now);
+                    pair.pump(2);
+                }
+                assert_eq!(pair.left.ack(), Some(BeforeFrame(oldest)));
+                let trace = pair.right.trace.borrow();
+                assert_eq!(trace.received.len(), oldest as usize + 1);
+                assert_eq!(
+                    records(trace.received.last().unwrap()),
+                    expected[oldest as usize..=oldest as usize]
+                );
+            }
+        } else {
+            let trace = pair.right.trace.borrow();
+            assert_eq!(trace.received.len(), 3);
+            assert_eq!(records(&trace.received[0]), expected);
+            assert_eq!(trace.received[2], pair.left.trace.borrow().sent[0]);
+        }
+        assert_eq!(pair.left.ack(), Some(BeforeFrame(2)));
+        assert_eq!(
+            pair.right.inserted,
+            [BeforeFrame(0), BeforeFrame(1), BeforeFrame(2)]
+        );
     }
 }

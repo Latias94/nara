@@ -278,7 +278,14 @@ impl AssetLeaseRegistry {
         &self,
         products: impl IntoIterator<Item = AssetProductRef>,
     ) -> AssetLease {
-        let mut products: Vec<_> = products.into_iter().collect();
+        let mut products = products.into_iter().peekable();
+        let Some(first) = products.next() else {
+            return self.pin(Arc::default());
+        };
+        if products.peek().is_none() {
+            return self.acquire(first);
+        }
+        let mut products: Vec<_> = std::iter::once(first).chain(products).collect();
         products.sort_unstable();
         products.dedup();
         self.pin(products.into())
