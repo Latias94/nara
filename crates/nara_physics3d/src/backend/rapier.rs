@@ -647,6 +647,7 @@ impl RapierWorld3d {
         }
         self.native.step_with_events(&(), events.handler());
         vehicles.restore(self);
+        vehicles.publish(vehicle_inputs);
         self.areas.restore_authored(&mut self.native);
         if !areas.is_empty() {
             self.finish_areas(&areas, &mut messages.areas);

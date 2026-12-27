@@ -1494,6 +1494,25 @@ fn settlement_schedule_does_not_enter_simulation() {
     assert_eq!(AiRuntime::recommended_snapshot_pool_capacity(32, 12, 4), 50);
 }
 #[test]
+fn settlement_cannot_consume_future_effects() {
+    let mut r = runtime(1, 4, ActionDeliveryPolicy::DeferredUntilSettlement);
+    r.sync_agents([agent(1)]).unwrap();
+    step(&mut r, 1);
+    let old = r.checkpoint().unwrap();
+    assert_eq!(
+        r.settle_and_publish(Tick(10)).unwrap_err(),
+        AiError::FutureSettlement(Tick(10))
+    );
+    assert_eq!(r.delivery.settled_watermark, None);
+    assert!(std::sync::Arc::ptr_eq(&old, &r.checkpoint().unwrap()));
+    r.sync_agents([agent(1), agent(2)]).unwrap();
+    step(&mut r, 2);
+    assert_eq!(r.settle_and_publish(Tick(2)).unwrap().len(), 2);
+    r.restore(&old).unwrap();
+    assert!(r.settle_and_publish(Tick(2)).unwrap().is_empty());
+    assert!(r.delivery.deferred.is_empty());
+}
+#[test]
 fn failed_settlement_retries_and_reconciles_restored_prefix() {
     let mut r = runtime(1, 4, ActionDeliveryPolicy::DeferredUntilSettlement);
     r.sync_agents([agent(1)]).unwrap();

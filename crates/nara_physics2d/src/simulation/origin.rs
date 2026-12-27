@@ -8,6 +8,8 @@ use crate::{ContactEvent2d, ExternalForceAtPoint2d, ExternalImpulseAtPoint2d, Im
 
 #[derive(SystemParam)]
 pub(crate) struct RebaseInputs<'w, 's> {
+    #[cfg(feature = "reelback")]
+    config: Res<'w, Physics2dConfig>,
     pub(crate) transforms: Query<'w, 's, Ref<'static, Transform>>,
     #[cfg(feature = "rapier")]
     pub(crate) passes: Query<'w, 's, &'static OneWayPassThrough2d>,
@@ -54,6 +56,8 @@ pub(crate) fn rebase_physics(
         }
         #[cfg(feature = "baryx")]
         WorldInner2d::Baryx(world) => {
+            #[cfg(feature = "reelback")]
+            world.configure_before_rebase(*inputs.config);
             world.rebase_physics(
                 &event,
                 &poses,

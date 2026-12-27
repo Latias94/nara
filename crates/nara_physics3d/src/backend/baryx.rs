@@ -1470,8 +1470,10 @@ impl BaryxWorld3d {
             out.flag(is_sensor);
         }
 
-        for e in entities {
-            out.option(self.vehicle_supports.get(e), |o, s| s.encode(o));
+        if include_native {
+            for e in entities {
+                out.option(self.vehicle_supports.get(e), |o, s| s.encode(o));
+            }
         }
 
         let mut area_pairs: Vec<_> = self.areas.overlaps.pairs().collect();
@@ -3260,6 +3262,8 @@ impl BaryxWorld3d {
             let exit = reelback_core::CompletedTick(h.world().step_index());
             if let Err(e) = self.quarantine(entity, exit) {
                 self.failure = Some(e);
+            } else {
+                self.network.ecs_parked.insert(entity);
             }
             return;
         }
@@ -4969,7 +4973,7 @@ impl BaryxWorld3d {
     fn sample_areas<'a>(
         &mut self,
         active: &[(Entity, &'a PhysicsArea3d)],
-        messages: &mut Messages<PhysicsAreaEvent3d>,
+        messages: &mut Vec<PhysicsAreaEvent3d>,
         mut overlapping: Option<
             &mut BTreeMap<(EntityOrderKey, Entity), Vec<(Entity, &'a PhysicsArea3d)>>,
         >,
@@ -5072,7 +5076,7 @@ impl BaryxWorld3d {
         self.areas.overlaps.finish_sample(
             |area, body| (order(area), order(body)),
             |area, body, entered| {
-                messages.write(if entered {
+                messages.push(if entered {
                     PhysicsAreaEvent3d::Entered { area, body }
                 } else {
                     PhysicsAreaEvent3d::Exited { area, body }
@@ -5086,7 +5090,7 @@ impl BaryxWorld3d {
         &mut self,
         active: &[(Entity, &PhysicsArea3d)],
         origin_y: f64,
-        messages: &mut Messages<PhysicsAreaEvent3d>,
+        messages: &mut Vec<PhysicsAreaEvent3d>,
     ) -> (EntityHashMap<(f32, f32, f32)>, EntityHashMap<Vec3>) {
         let mut overlapping = BTreeMap::new();
         self.sample_areas(active, messages, Some(&mut overlapping));
@@ -5708,6 +5712,8 @@ impl BaryxWorld3d {
             }
         };
         let mut consumed_inputs = Vec::new();
+        let mut area_events = Vec::new();
+
         let mut advance = || {
             for entity in self.written.drain(..) {
                 if let Some(entry) = self.bodies.get_mut(&entity) {
@@ -5727,14 +5733,21 @@ impl BaryxWorld3d {
                 if self.network.parked.contains_key(&entity) {
                     continue;
                 }
-                if !bodies.contains(entity) {
+                if !bodies.contains(entity) && self.bodies.contains_key(&entity) {
                     self.retire_body(entity);
                 }
             }
             for &entity in &dirty.ordered {
                 #[cfg(feature = "reelback")]
                 if self.network.parked.contains_key(&entity) {
-                    continue;
+                    if !self.network.ecs_parked.contains(&entity) || !bodies.contains(entity) {
+                        continue;
+                    }
+                    if let Err(err) = self.reenter(entity) {
+                        self.failure = Some(err);
+                        return;
+                    }
+                    self.reconcile_ecs = true;
                 }
                 let Ok(input) = bodies.get(entity) else {
                     continue;
@@ -5831,9 +5844,16 @@ impl BaryxWorld3d {
                 .collect();
 
             let dt = time.delta().as_secs_f32();
+            #[cfg(feature = "reelback")]
+            area_events.extend(
+                self.network
+                    .area_exits
+                    .drain(..)
+                    .map(|(area, body)| PhysicsAreaEvent3d::Exited { area, body }),
+            );
             let active_areas = self.collect_active_areas(area_inputs);
             let (area_overrides, area_forces) =
-                self.apply_areas(&active_areas, area_inputs.origin_y(), &mut messages.areas);
+                self.apply_areas(&active_areas, area_inputs.origin_y(), &mut area_events);
 
             // Reconcile cached effective damping and gravity scale ONLY when authored values,
             // area overrides, or step size actually differ, so natural sleep timers are never
@@ -5890,8 +5910,27 @@ impl BaryxWorld3d {
             self.step_area_forces = area_forces;
             self.vehicle_wrenched_this_step.clear();
             self.vehicle_woken_this_step.clear();
+            #[cfg(feature = "reelback")]
+            if self.storage.host().is_some() {
+                for chassis in std::mem::take(&mut self.network.pending_wakes) {
+                    self.wake_dynamic_body(chassis);
+                }
+                self.network.wheel_ids.clear();
+                for wheel in &vehicle_inputs.wheels {
+                    if let Some(identity) = wheel.identity {
+                        self.network.wheel_ids.insert(wheel.entity, identity.0);
+                    }
+                }
+            }
             if dt > 0.0 && dt.is_finite() && vehicles.collect(self, vehicle_inputs) {
                 vehicles.apply(self, vehicle_inputs, dt);
+                #[cfg(feature = "reelback")]
+                if self.storage.host().is_some()
+                    && let Err(e) = self.ordered_supports()
+                {
+                    self.failure = Some(e);
+                    return;
+                }
             }
 
             let pre_step_awake: HashSet<BodyId> = self
@@ -6057,7 +6096,7 @@ impl BaryxWorld3d {
                 }
             }
             if !active_areas.is_empty() {
-                self.sample_areas(&active_areas, &mut messages.areas, None);
+                self.sample_areas(&active_areas, &mut area_events, None);
             }
             #[cfg(feature = "reelback")]
             if self.failure.is_some() {
@@ -6074,6 +6113,8 @@ impl BaryxWorld3d {
                 return;
             }
         }
+        vehicles.publish(vehicle_inputs);
+        messages.areas.write_batch(area_events);
         for (entity, teleport, consumed) in consumed_inputs {
             if teleport {
                 commands.entity(entity).queue_handled(
@@ -6386,7 +6427,7 @@ impl BaryxWorld3d {
             if let Some(target) = entry.pending_kinematic_target.as_mut() {
                 target.translation = translate(target.translation);
             }
-            if let Some(&(old_pose, was_awake)) = pre_poses.get(&entity) {
+            if let Some(&(old_pose, _)) = pre_poses.get(&entity) {
                 let desired_p = to_bx_vec3(translate(from_bx_vec3(old_pose.p)));
                 let current_pose = self.storage.world().body_transform(entry.body_id);
                 if current_pose.is_none_or(|p| p.p != desired_p || p.q != old_pose.q) {
@@ -6414,15 +6455,23 @@ impl BaryxWorld3d {
                             );
                         }
                     }
-                    if entry.motion == RigidBodyMode::Dynamic && !was_awake {
-                        checked_native!(
-                            self,
-                            self.storage
-                                .world_mut()
-                                .set_body_sleeping(entry.body_id, true)
-                        );
-                    }
                 }
+            }
+        }
+        // A later pose adjustment can wake an earlier neighbour.
+        for entity in self.rebase_order() {
+            let entry = &self.bodies[&entity];
+            if entry.motion == RigidBodyMode::Dynamic
+                && pre_poses.get(&entity).is_some_and(|&(_, awake)| !awake)
+                && self.storage.world().is_body_enabled(entry.body_id) == Some(true)
+                && self.storage.world().is_body_awake(entry.body_id) == Some(true)
+            {
+                checked_native!(
+                    self,
+                    self.storage
+                        .world_mut()
+                        .set_body_sleeping(entry.body_id, true)
+                );
             }
         }
         checked_native!(self, self.storage.world_mut().sync_queries());

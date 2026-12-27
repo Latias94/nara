@@ -67,6 +67,14 @@ impl FixedClockSnapshot {
                 "tick zero cannot carry elapsed time, delta, or steps_this_frame",
             ));
         }
+        if (parts.steps_this_frame == 0) != parts.delta.is_zero()
+            || (parts.tick > 0 && parts.elapsed.is_zero())
+            || (parts.capped_this_frame && parts.steps_this_frame == 0)
+        {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "fixed steps, elapsed time, delta and cap must describe a completed frame",
+            ));
+        }
         if parts.delta > parts.elapsed {
             return Err(FixedCheckpointError::InvalidClockSnapshot(
                 "fixed delta cannot exceed elapsed time",
@@ -145,6 +153,36 @@ mod tests {
         let mut fresh = App::new();
         fresh.import_fixed_clock(rebuilt).unwrap();
         assert_eq!(fresh.capture_fixed_clock().unwrap(), captured);
+
+        let parts = captured.parts();
+        let idle = FixedClockParts {
+            steps_this_frame: 0,
+            delta: Duration::ZERO,
+            ..parts
+        };
+        for invalid in [
+            FixedClockParts {
+                delta: Duration::ZERO,
+                ..parts
+            },
+            FixedClockParts {
+                steps_this_frame: 0,
+                ..parts
+            },
+            FixedClockParts {
+                elapsed: Duration::ZERO,
+                ..idle
+            },
+            FixedClockParts {
+                capped_this_frame: true,
+                ..idle
+            },
+        ] {
+            assert!(FixedClockSnapshot::try_from_parts(invalid).is_err());
+        }
+        FixedClockSnapshot::try_from_parts(idle).unwrap();
+        app.step_fixed_simulation(Duration::from_millis(7)).unwrap();
+        FixedClockSnapshot::try_from_parts(app.capture_fixed_clock().unwrap().parts()).unwrap();
 
         let mut zero_dt = captured.parts();
         zero_dt.timestep = Duration::ZERO;
