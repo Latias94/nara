@@ -1,12 +1,30 @@
 //! Two independent fixed worlds. Only the delayed receiver publishes sound effects.
 use super::net_pose::NetPose2d;
 use super::*;
-use nara_app::{ConfirmedEffectQueue, FixedBytes, FixedCheckpoint};
+use nara::net::{
+    input::QUANTIZED_INPUT_LAYOUT_VERSION,
+    reelback::simnet::{LinkProfile, SimDriver, SimNetwork},
+    reelback_core::{
+        AdvanceOutcome, ArenaRoomEvent, DesyncPolicy, EntityKey, OutboundMessage, RollbackConfig,
+        SessionId, SessionMode, Timestamp,
+    },
+    timeline::{
+        before_frame_nara_tick, nara_tick_as_completed_tick, next_nara_tick, settled_to_nara_tick,
+    },
+};
+use nara_app::{FixedBytes, FixedCheckpoint};
 use nara_input::RecordedActions;
-use nara_net::{NetError, NetTick};
 use std::collections::VecDeque;
 
-const WINDOW: u32 = 32;
+const WINDOW: u16 = 32;
+const SEED: u64 = 0xA2D;
+const MTU: usize = 1200;
+type Peer = ArenaHost<
+    NaraSimulation<QuantizedInputFrame>,
+    QuantizedInputFrame,
+    SimDriver,
+    NaraInputPredictor,
+>;
 const LOCAL: InputSeatId = InputSeatId::PRIMARY;
 const REMOTE: InputSeatId = InputSeatId::new(1);
 pub const LIMIT: Vec2 = Vec2::new(12., 4.75);
@@ -39,6 +57,7 @@ pub struct Combat {
     pub tick: u64,
     pub changed: u64,
     pub ships: [NetPose2d; 2],
+    previous_opponent: Vec2,
     pub score: [u64; 2],
     pub hit_at: [Option<u64>; 2],
     last_shot: [u64; 2],
@@ -51,9 +70,7 @@ impl Combat {
     }
 }
 
-// Shooter, launch tick and lane identify a shot across corrected trajectories.
-type ShotId = (usize, u64, i8);
-type Effects = ConfirmedEffectQueue<usize, ShotId>;
+const HIT: &str = "arena.hit";
 
 fn steer(input: Res<FixedActionState>, mut pilots: Query<(&Pilot, &mut Velocity2d)>) {
     for (pilot, mut velocity) in &mut pilots {
@@ -72,13 +89,13 @@ fn battle(
     pilots: Query<(&Pilot, &Transform)>,
     changed: Query<(), Changed<Pilot>>,
     mut combat: ResMut<Combat>,
-    mut effects: ResMut<Effects>,
+    mut effects: ResMut<StagedEffects>,
 ) {
     let state = &mut *combat;
     state.tick += 1;
     let tick = state.tick;
-    // The first replay step invalidates the entire speculative suffix.
-    effects.rollback_from(tick);
+    // The final forward step sees the corrected pose at the previous boundary.
+    state.previous_opponent = state.ship_position(1);
     state.changed += changed.iter().count() as u64;
     for (pilot, pose) in &pilots {
         state.ships[pilot.0.get() as usize] = (*pose).into();
@@ -115,18 +132,23 @@ fn battle(
         {
             state.score[seat] += 1;
             state.hit_at[1 - seat] = Some(tick);
-            effects.enqueue(tick, (seat, pulse.born, pulse.lane), seat);
+            // Shooter, launch tick and lane identify a shot across corrected trajectories.
+            let shooter = EntityKey::try_from_raw(seat as u64 + 1, 0).unwrap();
+            let mut shot = vec![seat as u8, pulse.lane as u8];
+            shot.extend(pulse.born.to_le_bytes());
+            effects
+                .emit(shooter, HIT, shot)
+                .expect("bounded shots per pilot");
             return false;
         }
         tick - pulse.born < 105
     });
 }
 
-fn peer() -> DemoResult<RollbackSession> {
+fn peer(driver: SimDriver, local_player: usize, manifest: HostManifest) -> DemoResult<Peer> {
     let mut app = App::new();
     app.add_plugins((InputPlugin, Physics2dPlugin))?
-        .init_resource::<Combat>()?
-        .init_resource::<Effects>()?;
+        .init_resource::<Combat>()?;
     install_peer_systems(&mut app)?;
     app.register_fixed_checkpoint::<Pilot>()?;
     let world = app.world_mut()?;
@@ -161,12 +183,11 @@ fn peer() -> DemoResult<RollbackSession> {
             PhysicsMaterial::new(0., 1.),
         ));
     }
-    let audit = RollbackPlan::default().audit(&app);
-    assert!(!audit.has_incompatible(), "{audit}");
     let mut runner = RollbackWorldRunner::new(app)?;
     runner.register_resource::<Combat>("arena.combat", |game, digest| {
         digest.push_u64(game.tick);
         digest.push_u64(game.changed);
+        digest.push_vec2(game.previous_opponent)?;
         for i in 0..2 {
             digest.push_u64(game.score[i]);
             digest.push_u64(game.last_shot[i]);
@@ -184,14 +205,28 @@ fn peer() -> DemoResult<RollbackSession> {
         }
         Ok(())
     })?;
-    Ok(RollbackSession::new(
+    runner.require_coverage(false)?;
+    Ok(ArenaHost::new(
+        NaraSimulation::new(runner)?,
+        driver,
+        NaraInputPredictor,
+        QuantizedInputFrame::default(),
         RollbackConfig {
-            fixed_dt: FixedTime::DEFAULT_TIMESTEP,
-            max_rollback_ticks: WINDOW,
-            input_delay_ticks: 0,
-            seat_count: 2,
+            mode: SessionMode::DeterministicRollback,
+            player_count: 2,
+            local_player,
+            max_prediction: if local_player == 1 { 0 } else { WINDOW },
+            max_input_delay: 0,
+            initial_input_delay: 0,
+            snapshot_capacity: usize::from(WINDOW) + 1,
+            input_capacity: usize::from(WINDOW) * 2,
+            settled_log_capacity: usize::from(WINDOW) * 2,
+            digest_interval: 1,
+            match_seed: SEED,
+            desync_policy: DesyncPolicy::Halt,
         },
-        runner,
+        manifest,
+        MTU,
     )?)
 }
 
@@ -224,11 +259,59 @@ pub struct Correction {
     pub received: u64,
 }
 
+fn profile(lag_ms: u64) -> LinkProfile {
+    LinkProfile {
+        one_way_latency_us: lag_ms * 1000,
+        jitter_us: 0,
+        max_unreliable_payload: MTU,
+        ..LinkProfile::lan()
+    }
+}
+
+fn poll(peer: &mut Peer, now: Timestamp) -> Result<(), NetError> {
+    let report = peer.poll(now, Default::default());
+    for event in report.events {
+        match event {
+            ArenaRoomEvent::RemoteInputReceived { .. } => (),
+            ArenaRoomEvent::RollbackAborted(abort) => {
+                return Err(NetError::Rollback(Box::new(abort)));
+            }
+            other => {
+                return Err(NetError::Transport(format!(
+                    "unexpected arena event: {other:?}"
+                )));
+            }
+        }
+    }
+    if report.outcome.has_pending_work {
+        return Err(NetError::InvalidConfig("arena poll budget exhausted"));
+    }
+    Ok(())
+}
+
+fn advance_peer(
+    peer: &mut Peer,
+    input: QuantizedInputFrame,
+    now: Timestamp,
+) -> Result<AdvanceOutcome, NetError> {
+    let result = peer.advance(input, now);
+    if result.is_err() {
+        // A failed backend step reports the complete abort on the next poll.
+        poll(peer, now)?;
+    }
+    result
+}
+
 pub struct Match {
-    a: RollbackSession,
-    b: RollbackSession,
-    transit: VecDeque<(NetTick, RecordedActions)>,
-    expected_hits: VecDeque<(u64, ShotId)>,
+    a: Peer,
+    b: Peer,
+    network: SimNetwork,
+    sender: SimDriver,
+    session: SessionId,
+    now: Timestamp,
+    active_lag_ms: u64,
+    expected_hits: VecDeque<NaraEffect>,
+    matching: u64,
     pub lag_ms: u64,
     pub burst: u64,
     pub rewinds: u64,
@@ -249,11 +332,58 @@ pub struct Match {
 
 impl Match {
     pub fn new() -> DemoResult<Self> {
+        let network = SimNetwork::new(SEED);
+        let sender = network.create_endpoint();
+        let receiver = network.create_endpoint();
+        let (session, return_path) = network
+            .try_connect_pair(&sender, &receiver, profile(0), profile(0))
+            .map_err(|error| NetError::Transport(format!("SimNet: {error:?}")))?;
+        let manifest = HostManifest {
+            mode: NetMode::Arena,
+            fixed_dt_nanos: FixedTime::DEFAULT_TIMESTEP.as_nanos() as u64,
+            seed: SEED,
+            input_layout_version: QUANTIZED_INPUT_LAYOUT_VERSION,
+            max_seats: 2,
+            schema_fingerprint: NetPose2d::schema_table().fingerprint(),
+            content_digest: *blake3::hash(b"nara.rollback_arena_2d.duel.v1").as_bytes(),
+            ai_nav_digest: [0; 32],
+            dictionary_digest: [0; 32],
+            quantization_version: 1,
+            physics_backend_tag: 1, // Rapier 2D
+            physics_ppm_2d: 1.,
+            capacity_3d: Default::default(),
+        };
+        let mut a = peer(sender.clone(), 1, manifest.clone())?;
+        let mut b = peer(receiver, 0, manifest.clone())?;
+        let now = Timestamp::ZERO;
+        for (host, id) in [(&mut a, session), (&mut b, return_path)] {
+            let connected = host.poll(now, Default::default());
+            if !matches!(connected.events.as_slice(), [ArenaRoomEvent::PeerConnected { session_id }] if *session_id == id)
+            {
+                return Err("SimNet connection failed".into());
+            }
+            host.send_control(id, OutboundMessage::reliable_ordered(manifest.encode()?))
+                .map_err(|e| NetError::Transport(format!("manifest: {:?}", e.error)))?;
+        }
+        // A flushes first. B receives A's manifest and flushes its own in the same poll.
+        poll(&mut a, now)?;
+        for (host, id, player) in [(&mut b, return_path, 1), (&mut a, session, 0)] {
+            let received = host.poll(now, Default::default()).control;
+            let [message] = received.as_slice() else {
+                return Err("missing SimNet manifest".into());
+            };
+            host.bind_peer_player(id, player, &HostManifest::decode(&message.payload)?)?;
+        }
         Ok(Self {
-            a: peer()?,
-            b: peer()?,
-            transit: VecDeque::new(),
+            a,
+            b,
+            network,
+            sender,
+            session,
+            now,
+            active_lag_ms: 0,
             expected_hits: VecDeque::new(),
+            matching: 0,
             lag_ms: 0,
             burst: 0,
             rewinds: 0,
@@ -273,19 +403,35 @@ impl Match {
         })
     }
     pub fn game(&self) -> &Combat {
-        self.b.app().world().resource()
+        self.b
+            .simulation()
+            .expect("active receiver")
+            .runner()
+            .app()
+            .world()
+            .resource()
     }
     pub fn reference(&self) -> &Combat {
-        self.a.app().world().resource()
+        self.a
+            .simulation()
+            .expect("active reference")
+            .runner()
+            .app()
+            .world()
+            .resource()
     }
     pub fn matching(&self) -> u64 {
-        self.b.verified_through().0
+        self.matching
     }
     pub fn desynced(&self) -> bool {
-        self.b.desync().is_some()
+        self.matching < self.confirmed
     }
     pub fn in_flight(&self) -> u64 {
-        self.transit.len() as u64
+        let session = self.b.session();
+        let received = session.all_players_confirmed_through().map_or(0, |frame| {
+            before_frame_nara_tick(frame).expect("stepped input frame")
+        });
+        session.current_frame().get().saturating_sub(received)
     }
     pub fn force_turn(&mut self) {
         self.lag_ms = 160;
@@ -320,7 +466,7 @@ impl Match {
         };
     }
     pub fn is_manual(&self) -> bool {
-        self.force_manual || (self.manual_until > 0 && self.a.current_tick().0 <= self.manual_until)
+        self.force_manual || (self.manual_until > 0 && self.reference().tick <= self.manual_until)
     }
     pub fn toggle_control_mode(&mut self) {
         if self.is_manual() {
@@ -332,7 +478,7 @@ impl Match {
     }
 
     pub fn advance(&mut self, movement: Vec2, fire: bool) -> Result<(), NetError> {
-        let tick = self.a.current_tick().0 + 1;
+        let tick = next_nara_tick(self.reference().tick)?;
         let t = tick as f32 / 60.;
         if movement != Vec2::ZERO || fire {
             self.manual_until = tick + 90;
@@ -345,87 +491,114 @@ impl Match {
         };
         let local = actions(LOCAL, drive, fire || autopilot);
         let remote = self.opponent(tick);
-        let now = NetTick(tick);
-        self.a
-            .submit_inputs([(LOCAL, now, local.clone()), (REMOTE, now, remote.clone())])?;
-        self.a.advance()?;
-        // The lockstep peer is the oracle for the exact hit IDs, even when
-        // multiple projectiles score on the same tick.
-        let mut effects = self.a.app_mut().world_mut()?.resource_mut::<Effects>();
-        for hit in effects.confirm_through(tick) {
-            self.expected_hits.push_back((hit.tick, hit.key));
+        let local = QuantizedInputFrame::from_recorded_actions(&local, false, vec![])?;
+        let remote = QuantizedInputFrame::from_recorded_actions(&remote, false, vec![])?;
+        // Confirm initial spawn observations before introducing latency. SimNet keeps
+        // existing delivery dates, so advance only the network clock by the reduction
+        // in latency (at most 160 ms). One bounded poll then drains the due packets.
+        let lag = if tick == 1 { 0 } else { self.lag_ms };
+        let drain = self.active_lag_ms.saturating_sub(lag);
+        if lag != self.active_lag_ms {
+            if !self
+                .network
+                .set_link_profile(&self.sender, self.session, profile(lag))
+            {
+                return Err(NetError::InvalidConfig("arena link closed"));
+            }
+            self.active_lag_ms = lag;
         }
-        effects.retain_confirmed_window(tick.saturating_sub(WINDOW.into()));
-        self.b.submit_input(LOCAL, now, local)?;
-        self.transit.push_back((now, remote));
-        // Jitter coalesces successive packets. L blocks four full fixed steps,
-        // then releases the burst on top of the configured baseline latency.
-        // Tick 1 completes the initial spawn handshake so ECS initial-spawn
-        // Changed<Pilot> observations are confirmed before latency/rollbacks begin.
-        let lag = if tick <= 1 {
-            0
-        } else {
-            (self.lag_ms * 60 + 500) / 1000
-        };
-        let keep = if tick > 1 && self.burst > 0 {
+        let step_us = FixedTime::DEFAULT_TIMESTEP.as_micros() as u64;
+        self.now = self.now.saturating_add_micros(step_us + drain * 1000);
+        let now = self.now;
+        // The lockstep peer sends first. Its retry reuses the same frozen frame once
+        // the predicting peer's input arrives over the zero-latency return path.
+        if advance_peer(&mut self.a, remote.clone(), now)? != AdvanceOutcome::WaitingForInputs {
+            return Err(NetError::InvalidConfig(
+                "reference advanced before local input",
+            ));
+        }
+        if tick > 1 && self.burst > 0 && self.in_flight() < u64::from(WINDOW) - 1 {
             self.burst -= 1;
-            self.transit.len()
         } else {
-            lag as usize
-        };
-        let count = self
-            .transit
-            .len()
-            .saturating_sub(keep.min(WINDOW as usize - 1));
+            poll(&mut self.b, now)?;
+        }
         let before = self.game().ship_position(1);
-        if count > 0
-            && let Some(from) = self.b.submit_inputs(
-                self.transit
-                    .drain(..count)
-                    .map(|(at, input)| (REMOTE, at, input)),
-            )?
-        {
+        let AdvanceOutcome::Advanced {
+            replayed_steps,
+            committed,
+            ..
+        } = advance_peer(&mut self.b, local, now)?
+        else {
+            return Err(NetError::InvalidConfig("arena exceeded prediction window"));
+        };
+        poll(&mut self.a, now)?;
+        if !matches!(
+            advance_peer(&mut self.a, remote, now)?,
+            AdvanceOutcome::Advanced {
+                replayed_steps: 0,
+                ..
+            }
+        ) {
+            return Err(NetError::InvalidConfig(
+                "missing local input on return path",
+            ));
+        }
+        if replayed_steps > 0 {
             self.rewinds += 1;
-            let replay = (from.0, tick - 1);
+            let replay = (tick - u64::from(replayed_steps), tick - 1);
             self.arcs.push_back(replay);
             self.last_replay = Some(replay);
             self.correction = Some(Correction {
                 before,
-                after: self.game().ship_position(1),
+                after: self.game().previous_opponent,
                 received: tick,
             });
         }
         self.arcs.retain(|(_, end)| end + 80 >= tick);
-        self.b.advance()?;
-        let through = self.b.confirmed_through().0;
+        let through = committed
+            .map(settled_to_nara_tick)
+            .transpose()?
+            .unwrap_or(0);
         for i in self.confirmed + 1..=through {
-            let at = NetTick(i);
-            let confirmed =
-                |session: &RollbackSession| session.digest_record(at).unwrap().confirmed.unwrap();
-            let peer_a_confirmed_digest = confirmed(&self.a);
-            let peer_b_confirmed_digest = confirmed(&self.b);
-            self.digests = [peer_a_confirmed_digest, peer_b_confirmed_digest];
+            let at = nara_tick_as_completed_tick(i)?;
+            let digest = |peer: &Peer| {
+                peer.session()
+                    .settled_log()
+                    .get(at)
+                    .map(|entry| entry.state_digest)
+                    .ok_or(NetError::InvalidConfig("missing settled arena digest"))
+            };
+            self.digests = [digest(&self.a)?, digest(&self.b)?];
             self.confirmed = i;
-            // The session checks the full digest and latches the first desync report.
-            self.b
-                .receive_authoritative_digest(at, peer_a_confirmed_digest)?;
-            let mut effects = self.b.app_mut().world_mut()?.resource_mut::<Effects>();
-            for event in effects.confirm_through(i) {
-                if self.expected_hits.pop_front() != Some((event.tick, event.key)) {
-                    self.duplicates += 1;
-                }
-                self.delivered[event.payload] += 1;
-                // Simulate a redundant delivery from the peer after confirmation.
-                effects.enqueue(event.tick, event.key, event.payload);
+            if self.digests[0] != self.digests[1] {
+                return Ok(());
             }
-            self.duplicates += effects.confirm_through(i).len() as u64;
-            effects.retain_confirmed_window(i.saturating_sub(WINDOW.into()));
-            assert!(
-                self.expected_hits.front().is_none_or(|(at, _)| *at > i),
-                "missing hit at {i}"
-            );
-            assert_eq!(self.duplicates, 0, "unexpected confirmed hit at {i}");
+            self.matching = i;
         }
+        self.a.settle_confirmed(|hits| {
+            self.expected_hits.extend(hits.iter().cloned());
+            Ok(())
+        })?;
+        self.b.settle_confirmed(|hits| {
+            for hit in hits {
+                if hit.source != HIT || self.expected_hits.pop_front().as_ref() != Some(hit) {
+                    self.duplicates += 1;
+                } else {
+                    self.delivered[usize::from(hit.payload[0])] += 1;
+                }
+            }
+            Ok(())
+        })?;
+        assert!(
+            self.expected_hits
+                .front()
+                .is_none_or(|hit| hit.settled_nara_tick > through),
+            "missing hit through {through}"
+        );
+        assert_eq!(
+            self.duplicates, 0,
+            "unexpected confirmed hit through {through}"
+        );
         Ok(())
     }
 }
@@ -473,11 +646,18 @@ fn interactive_lag_captures_pre_rewind_snaps_with_full_parity() {
     duel.lag_ms = 120;
     let mut saw_snap = false;
     let mut saw_divergence = false;
+    let mut before_burst = 0;
     for tick in 0..140 {
         if tick == 90 {
+            before_burst = duel.confirmed;
             duel.burst = 4;
         }
         duel.advance(Vec2::ZERO, false).unwrap();
+        if (90..94).contains(&tick) {
+            assert_eq!(duel.confirmed, before_burst);
+        } else if tick == 94 {
+            assert_eq!(duel.confirmed, before_burst + 5);
+        }
         if duel.correction.is_some_and(|c| c.before != c.after) {
             saw_snap = true;
         }
@@ -512,12 +692,55 @@ fn interactive_lag_captures_pre_rewind_snaps_with_full_parity() {
 
 #[cfg(test)]
 #[test]
+fn gallery_timing_drains_the_delayed_link_without_republishing_hits() {
+    let mut duel = Match::new().unwrap();
+    for tick in 1_u64..=118 {
+        if tick == 104 {
+            duel.force_turn();
+        }
+        duel.advance(Vec2::ZERO, false).unwrap();
+        assert_eq!(duel.matching(), duel.confirmed);
+        assert_eq!(duel.reference().tick, tick);
+        assert_eq!(duel.in_flight(), tick.saturating_sub(103).min(10));
+        if tick <= 103 {
+            assert!(duel.game() == duel.reference());
+            assert_eq!(duel.rewinds, 0);
+        } else if tick == 113 {
+            assert_eq!(duel.confirmed, 103);
+            assert_eq!(duel.rewinds, 0);
+            assert!(
+                duel.game()
+                    .ship_position(1)
+                    .distance(duel.reference().ship_position(1))
+                    > 1.
+            );
+        } else if tick >= 114 {
+            assert_eq!(duel.last_replay, Some((104, 113)));
+            assert!(duel.game() == duel.reference());
+        }
+        duel.b
+            .settle_confirmed(|_| panic!("published twice at tick {tick}"))
+            .unwrap();
+    }
+    duel.lag_ms = 0;
+    duel.advance(Vec2::ZERO, false).unwrap();
+    assert_eq!((duel.matching(), duel.in_flight()), (119, 0));
+    assert!(duel.expected_hits.is_empty());
+    assert_ne!(duel.delivered, [0, 0]);
+    assert_eq!(duel.delivered, duel.reference().score);
+}
+
+#[cfg(test)]
+#[test]
 fn first_digest_mismatch_freezes_the_failed_sample_until_reset() {
     let mut duel = Match::new().unwrap();
     let mut controls = Controls::default();
     controls.step(&mut duel).unwrap();
     // Perturb one registered resource. The next real session digest must catch it.
     duel.b
+        .simulation_mut()
+        .unwrap()
+        .runner_mut()
         .app_mut()
         .world_mut()
         .unwrap()

@@ -100,6 +100,34 @@ impl FixedClockSnapshot {
     }
 }
 
+impl FixedTime {
+    pub(crate) fn begin_simulation(
+        &mut self,
+        step: Duration,
+        count: NonZeroU32,
+    ) -> Result<(), FixedTimeError> {
+        if step.is_zero() {
+            return Err(FixedTimeError::ZeroStep);
+        }
+        self.check_advance(step, count.get())?;
+        self.reset_frame(FixedFrame::Exact { step, count });
+        Ok(())
+    }
+
+    pub(crate) fn finish_simulation(&mut self, frame: u64) -> RuntimeFrameStatus {
+        self.finish_frame(true);
+        RuntimeFrameStatus {
+            frame,
+            fixed_steps: self.steps_this_frame(),
+            fixed_tick: self.tick(),
+            fixed_elapsed: self.elapsed(),
+            fixed_remainder: self.remainder(),
+            fixed_debt: self.debt(),
+            ..RuntimeFrameStatus::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,33 +166,5 @@ mod tests {
             FixedClockSnapshot::try_from_parts(delta_gt_elapsed),
             Err(FixedCheckpointError::InvalidClockSnapshot(_))
         ));
-    }
-}
-
-impl FixedTime {
-    pub(crate) fn begin_simulation(
-        &mut self,
-        step: Duration,
-        count: NonZeroU32,
-    ) -> Result<(), FixedTimeError> {
-        if step.is_zero() {
-            return Err(FixedTimeError::ZeroStep);
-        }
-        self.check_advance(step, count.get())?;
-        self.reset_frame(FixedFrame::Exact { step, count });
-        Ok(())
-    }
-
-    pub(crate) fn finish_simulation(&mut self, frame: u64) -> RuntimeFrameStatus {
-        self.finish_frame(true);
-        RuntimeFrameStatus {
-            frame,
-            fixed_steps: self.steps_this_frame(),
-            fixed_tick: self.tick(),
-            fixed_elapsed: self.elapsed(),
-            fixed_remainder: self.remainder(),
-            fixed_debt: self.debt(),
-            ..RuntimeFrameStatus::default()
-        }
     }
 }

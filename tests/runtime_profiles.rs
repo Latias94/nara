@@ -586,9 +586,42 @@ mod native {
         );
         #[cfg(feature = "net-rollback")]
         {
-            let runner = nara::net::prelude::RollbackWorldRunner::new(app).unwrap();
+            use nara::{
+                input::InputPlugin,
+                nav::Nav3dPlugin,
+                net::{
+                    prelude::{NaraSimulation, QuantizedInputFrame, RollbackWorldRunner},
+                    reelback_core::{BeforeFrame, RollbackBackend},
+                },
+                physics3d::Physics3dPlugin,
+            };
+            let runner = RollbackWorldRunner::new(app).unwrap();
+            let audit = runner.coverage_audit();
+            for id in [
+                InputPlugin::declaration().id,
+                Physics3dPlugin::declaration().id,
+                Nav3dPlugin::declaration().id,
+                TiledNavMesh3dPlugin::declaration().id,
+            ] {
+                assert!(runner.app().has_plugin(id));
+                assert!(
+                    !audit.uncovered_checkpointable_plugins.contains(&id),
+                    "{audit:?}"
+                );
+            }
+            let mut simulation = NaraSimulation::<QuantizedInputFrame>::new(runner).unwrap();
+            let mut slot = None;
+            simulation.capture(&mut slot).unwrap();
+            simulation
+                .step(BeforeFrame(0), &[QuantizedInputFrame::default()])
+                .unwrap();
+            assert_eq!(simulation.tick().unwrap(), BeforeFrame(1));
+            simulation.restore(slot.as_ref().unwrap()).unwrap();
+            simulation.recycle_slot(&mut slot);
+            assert_eq!(simulation.tick().unwrap(), BeforeFrame(0));
             assert!(
-                runner
+                simulation
+                    .runner()
                     .app()
                     .world()
                     .resource::<TiledNavMeshBakeSettings>()

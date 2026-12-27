@@ -55,12 +55,10 @@ fn late_input_rewinds_solver_and_ecs_across_origin_generations() {
         let mut session = short_session(app);
         let correction = correction("hold origin");
         if !late {
-            session
-                .submit_input(REMOTE, NetTick(1), correction.clone())
-                .unwrap();
+            session.confirm(REMOTE, 1, correction.clone()).unwrap();
         }
-        session.advance().unwrap();
-        let generation = |session: &RollbackSession| {
+        session.step().unwrap();
+        let generation = |session: &crate::scenario::Scenario| {
             session
                 .app()
                 .world()
@@ -69,19 +67,14 @@ fn late_input_rewinds_solver_and_ecs_across_origin_generations() {
         };
         assert_eq!(generation(&session), u64::from(late));
         if late {
-            assert_eq!(
-                session
-                    .submit_input(REMOTE, NetTick(1), correction)
-                    .unwrap(),
-                Some(NetTick(1))
-            );
+            assert_eq!(session.confirm(REMOTE, 1, correction).unwrap(), Some(1));
         }
         assert_eq!(generation(&session), 0);
         assert_eq!(
             session.app().world().get::<Transform>(actor).unwrap().xy(),
             shift + Vec2::X * 8.0
         );
-        session.advance().unwrap();
+        session.step().unwrap();
         let world = session.app().world();
         assert_eq!(generation(&session), 1);
         assert_eq!(
@@ -98,11 +91,7 @@ fn late_input_rewinds_solver_and_ecs_across_origin_generations() {
         assert_eq!(query(Vec2::X * 8.0), [actor]);
         assert_eq!(query(Vec2::NEG_X * 4.0), [exempt]);
         assert!(query(shift + Vec2::X * 8.0).is_empty());
-        session
-            .digest_record(NetTick(2))
-            .unwrap()
-            .predicted
-            .unwrap()
+        session.sim.runner().canonical_digest().unwrap()
     };
     assert_eq!(run(false), run(true));
 }
@@ -144,14 +133,12 @@ fn cancelling_a_collider_swap_preserves_existing_2d_spatial_components() {
     )
     .unwrap();
     let mut session = short_session(app);
-    session.advance().unwrap();
+    session.step().unwrap();
     assert!(session.app().world().get::<Collider2d>(spatial).is_some());
     assert!(session.app().world().get::<Collider2d>(solid).is_none());
     assert_eq!(
-        session
-            .submit_input(REMOTE, NetTick(1), correction("keep"))
-            .unwrap(),
-        Some(NetTick(1))
+        session.confirm(REMOTE, 1, correction("keep")).unwrap(),
+        Some(1)
     );
     let world = session.app().world();
     assert!(world.get::<Collider2d>(spatial).is_none());
@@ -249,7 +236,7 @@ fn local_tilemap_grid_and_generated_cache_are_rejected() {
     );
 }
 
-fn map_child(session: &RollbackSession, map: Entity, column: i32) -> Entity {
+fn map_child(session: &crate::scenario::Scenario, map: Entity, column: i32) -> Entity {
     let world = session.app().world();
     let children = world.get::<TilemapColliders2d>(map).unwrap().entities();
     assert_eq!(children.len(), 1);
@@ -298,22 +285,17 @@ fn replay_rehydrates_tick_zero_tiles_and_recovers_retained_children_after_edits(
             .get::<TilemapColliders2d>(map)
             .is_none()
     );
-    session
-        .submit_local_input(LOCAL, RecordedActions::default())
-        .unwrap();
-    session.advance().unwrap();
+    session.send_local(RecordedActions::default()).unwrap();
+    let before_correction = session.step().unwrap();
     map_child(&session, map, 0);
     assert_eq!(
-        session
-            .submit_input(REMOTE, NetTick(1), correction("rewind"))
-            .unwrap(),
-        Some(NetTick(1))
+        session.confirm(REMOTE, 1, correction("rewind")).unwrap(),
+        Some(1)
     );
     let original = map_child(&session, map, 0);
-    let record = session.digest_record(NetTick(1)).unwrap();
-    assert_eq!(record.predicted, record.confirmed);
+    assert_ne!(before_correction, session.settled(1).unwrap());
 
-    session.advance().unwrap();
+    session.step().unwrap();
     let edited = map_child(&session, map, 33);
     assert_ne!(edited, original);
     assert!(session.app().world().get_entity(original).is_ok());
@@ -325,13 +307,11 @@ fn replay_rehydrates_tick_zero_tiles_and_recovers_retained_children_after_edits(
             .is_none()
     );
     assert_eq!(
-        session
-            .submit_input(REMOTE, NetTick(2), correction("keep"))
-            .unwrap(),
-        Some(NetTick(2))
+        session.confirm(REMOTE, 2, correction("keep")).unwrap(),
+        Some(2)
     );
     assert_eq!(map_child(&session, map, 0), original);
-    session.advance().unwrap();
+    session.step().unwrap();
     assert!(session.app().world().get_entity(edited).is_err());
     assert_eq!(map_child(&session, map, 0), original);
 }
@@ -449,6 +429,13 @@ fn an_uninstalled_physics_dimension_contributes_no_digest_bytes() {
     for word in RollbackRng::default().0.state() {
         expected.push_u64(word);
     }
+    expected.push_u64(0); // spawn counter
+    expected.push_u64(0); // network bindings
+    expected.push_bytes(&postcard::to_stdvec(&RecordedActions::default()).unwrap());
+    let mut participant = CanonicalDigest::new("physics-2d");
+    participant.push_vec2(physics.gravity()).unwrap();
+    expected.push_str("physics-2d");
+    expected.push_bytes(&participant.finish());
     expected.push_u64(0);
     let world = runner.app().world();
     expected.push_str("physics-interpolation");
@@ -462,7 +449,7 @@ fn an_uninstalled_physics_dimension_contributes_no_digest_bytes() {
     expected
         .push_f32(world.resource::<Physics2dConfig>().pixels_per_meter())
         .unwrap();
-    expected.push_vec2(physics.gravity()).unwrap();
+
     expected.push_f32(physics.pixels_per_meter()).unwrap();
     let mut solver = nara_app::FixedBytes::new(&|_| None);
     physics.encode_solver_state(&[], &mut solver);
@@ -476,6 +463,23 @@ fn an_uninstalled_physics_dimension_contributes_no_digest_bytes() {
         expected.push_str("fixed-plugins");
         expected.push_bytes(&fixed);
     }
-    expected.push_u64(0);
+    let mut events = runner
+        .app()
+        .rollback_message_types()
+        .map(|(_, name)| name)
+        .collect::<Vec<_>>();
+    events.sort_unstable();
+    assert_eq!(events.len(), 6);
+    expected.push_u64(events.len() as u64);
+    for name in events {
+        let mut d = CanonicalDigest::new("nara.net.rollback.registration.v1");
+        let mut empty = nara_app::FixedBytes::new(&|_| None);
+        empty.len_prefix(0);
+        d.push_u64(0);
+        d.push_bytes(&empty.finish());
+        expected.push_str("physics-event");
+        expected.push_str(name);
+        expected.push_bytes(&d.finish());
+    }
     assert_eq!(runner.canonical_digest().unwrap(), expected.finish());
 }

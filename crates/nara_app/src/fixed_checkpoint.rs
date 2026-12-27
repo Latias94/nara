@@ -91,6 +91,34 @@ pub struct FixedEventLog<M: Message> {
 }
 
 impl<M: Message> FixedEventLog<M> {
+    /// Restore a registered log and the pending messages of a portable candidate.
+    /// The caller must first import the clock at the same fixed boundary.
+    pub fn install(
+        world: &mut World,
+        tick: u64,
+        events: Vec<M>,
+        pending: Vec<M>,
+    ) -> Result<(), FixedCheckpointError> {
+        if world.get_resource::<FixedTime>().map(FixedTime::tick) != Some(tick) {
+            return Err(FixedCheckpointError::InvalidClockSnapshot("event log tick"));
+        }
+        let missing = || FixedCheckpointError::MissingMessageBuffer {
+            message: type_name::<M>(),
+        };
+        if !world.contains_resource::<Self>() {
+            return Err(missing());
+        }
+        let mut messages = world
+            .get_resource_mut::<Messages<M>>()
+            .ok_or_else(missing)?;
+        messages.clear();
+        messages.write_batch(pending);
+        world.insert_resource(Self {
+            tick: Some(tick),
+            events: Arc::new(events),
+        });
+        Ok(())
+    }
     pub fn at(&self, tick: u64) -> &[M] {
         if self.tick == Some(tick) {
             &self.events
@@ -101,6 +129,8 @@ impl<M: Message> FixedEventLog<M> {
 }
 
 pub(super) struct RollbackMessage {
+    id: std::any::TypeId,
+    name: &'static str,
     capture: fn(&World) -> FixedRestore,
     validate: fn(&World) -> Result<(), FixedCheckpointError>,
 }
@@ -270,6 +300,8 @@ impl App {
                 events: Arc::default(),
             });
             self.rollback_messages.push(RollbackMessage {
+                id: std::any::TypeId::of::<M>(),
+                name: type_name::<M>(),
                 capture: capture_rollback_messages::<M>,
                 validate: |world| {
                     world
@@ -304,6 +336,15 @@ impl App {
         Ok(self)
     }
 
+    /// Installed timeline slots, for driver admission after all game registrations.
+    pub fn rollback_message_types(
+        &self,
+    ) -> impl Iterator<Item = (std::any::TypeId, &'static str)> + '_ {
+        self.rollback_messages.iter().map(|m| (m.id, m.name))
+    }
+    pub fn fixed_checkpoint_keys(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.fixed_checkpoints.keys().copied()
+    }
     pub fn fixed_checkpoint_count(&self) -> usize {
         self.fixed_checkpoints.len()
     }

@@ -1,0 +1,570 @@
+//! Reelback owns the input queues, snapshot ring, replay plan and effect journal.
+use super::{NaraEffect, NaraSnapshot, PortableSetup, RollbackWorldRunner};
+use crate::{
+    NetError,
+    input::{NetworkInput, QuantizedHostMessage, QuantizedInputFrame},
+    timeline::before_frame_nara_tick,
+};
+use nara_app::{AppExit, AppFrameOutcome, FixedEventLog};
+use nara_ecs::{Message, Resource, World, bevy_ecs::message::Messages};
+use nara_input::{InputSeatId, RecordedActions};
+use reelback_core::{BeforeFrame, EffectfulBackend, EntityKey, RollbackBackend, StepContext};
+use std::{
+    any::{TypeId, type_name},
+    collections::BTreeMap,
+    marker::PhantomData,
+    time::Duration,
+};
+
+const EXIT: &str = "nara.exit";
+/// Step-local scratch. Only successful effectful steps write into Reelback's journal.
+#[derive(Resource, Default)]
+pub struct StagedEffects {
+    entries: BTreeMap<EntityKey, Vec<(&'static str, Vec<u8>)>>,
+    failed: bool,
+}
+impl StagedEffects {
+    pub fn emit(
+        &mut self,
+        key: EntityKey,
+        source: &'static str,
+        payload: Vec<u8>,
+    ) -> Result<(), NetError> {
+        let batch = self.entries.entry(key).or_default();
+        if source == EXIT || source.is_empty() || u16::try_from(batch.len()).is_err() {
+            self.failed = true;
+            return Err(NetError::InvalidConfig(
+                "invalid effect source or ordinal overflow",
+            ));
+        }
+        batch.push((source, payload));
+        Ok(())
+    }
+}
+impl NaraEffect {
+    fn exit(outcome: AppFrameOutcome) -> Result<Self, NetError> {
+        let s = outcome.status;
+        let payload = postcard::to_stdvec(&(
+            outcome.exit == Some(AppExit::Requested),
+            s.frame,
+            s.real_delta,
+            s.virtual_delta,
+            s.real_delta_clamped,
+            s.simulation_paused,
+            s.fixed_steps,
+            s.fixed_steps_capped,
+            s.fixed_tick,
+            s.fixed_elapsed,
+            s.fixed_remainder,
+            s.fixed_debt,
+            s.fixed_discarded,
+        ))?;
+        Ok(Self {
+            source: EXIT,
+            settled_nara_tick: s.fixed_tick,
+            ordinal: 0,
+            payload,
+        })
+    }
+    pub fn exit_outcome(&self) -> Option<AppFrameOutcome> {
+        if self.source != EXIT {
+            return None;
+        }
+        let mut out = AppFrameOutcome::default();
+        let s = &mut out.status;
+        let requested: bool;
+        (
+            requested,
+            s.frame,
+            s.real_delta,
+            s.virtual_delta,
+            s.real_delta_clamped,
+            s.simulation_paused,
+            s.fixed_steps,
+            s.fixed_steps_capped,
+            s.fixed_tick,
+            s.fixed_elapsed,
+            s.fixed_remainder,
+            s.fixed_debt,
+            s.fixed_discarded,
+        ) = postcard::from_bytes(&self.payload).ok()?;
+        out.exit = Some(if requested {
+            AppExit::Requested
+        } else {
+            AppExit::Success
+        });
+        Some(out)
+    }
+}
+
+type Inject = fn(&mut World, &[u8]) -> Result<(), NetError>;
+pub(super) struct MessageCodec {
+    id: TypeId,
+    pub(super) key: &'static str,
+    pub(super) install: fn(&mut RollbackWorldRunner, u32, &'static str) -> Result<(), NetError>,
+    inject: Inject,
+}
+struct MessageSection<M>(&'static str, PhantomData<M>);
+impl<M: Message + Clone + serde::Serialize + serde::de::DeserializeOwned>
+    crate::participant::PortableParticipant for MessageSection<M>
+{
+    fn section_id(&self) -> &'static str {
+        self.0
+    }
+    fn export(&self, w: &World) -> Result<Vec<u8>, NetError> {
+        let log = w
+            .get_resource::<FixedEventLog<M>>()
+            .ok_or_else(unregistered::<M>)?;
+        let pending = w
+            .get_resource::<Messages<M>>()
+            .ok_or_else(unregistered::<M>)?
+            .iter_current_update_messages()
+            .collect::<Vec<_>>();
+        let tick = w.resource::<nara_app::FixedTime>().tick();
+        Ok(postcard::to_stdvec(&(log.at(tick), pending))?)
+    }
+    fn import(&self, w: &mut World, b: &[u8]) -> Result<(), NetError> {
+        let ((events, pending), tail) = postcard::take_from_bytes::<(Vec<M>, Vec<M>)>(b)?;
+        if !tail.is_empty() {
+            return Err(NetError::Malformed("trailing message bytes"));
+        }
+        FixedEventLog::<M>::install(
+            w,
+            w.resource::<nara_app::FixedTime>().tick(),
+            events,
+            pending,
+        )?;
+        Ok(())
+    }
+}
+fn install_message<M: Message + Clone + serde::Serialize + serde::de::DeserializeOwned>(
+    runner: &mut RollbackWorldRunner,
+    tag: u32,
+    key: &'static str,
+) -> Result<(), NetError> {
+    let id = TypeId::of::<M>();
+    if !runner.app().rollback_message_types().any(|(t, _)| t == id) {
+        return Err(unregistered::<M>());
+    }
+    if runner.portable.contains_key(key) || key.len() > 255 {
+        return Err(NetError::InvalidConfig("message section id"));
+    }
+    runner.add_digest("fixed message", key, move |app, _, digest| {
+        let world = app.world();
+        let tick = app.capture_fixed_clock()?.time().tick();
+        let log = world
+            .get_resource::<FixedEventLog<M>>()
+            .ok_or_else(unregistered::<M>)?;
+        let messages = world
+            .get_resource::<Messages<M>>()
+            .ok_or_else(unregistered::<M>)?;
+        digest.push_u32(tag);
+        digest.push_bytes(&postcard::to_stdvec(log.at(tick))?);
+        for m in messages.iter_current_update_messages() {
+            digest.push_bytes(&postcard::to_stdvec(m)?)
+        }
+        Ok(())
+    })?;
+    runner.messages.insert(id);
+    runner.portable_keys.insert(key);
+    runner.register_portable(MessageSection::<M>(key, PhantomData))?;
+    Ok(())
+}
+struct Sample {
+    frame: BeforeFrame,
+    actions: RecordedActions,
+    clear: bool,
+    frozen: BTreeMap<(u8, Vec<InputSeatId>), QuantizedInputFrame>,
+}
+pub struct NaraSimulation<I: NetworkInput> {
+    pub(super) runner: RollbackWorldRunner,
+    // Keep the original world available only while Reelback owns pre-import rescue slots.
+    pub(super) retiring: Option<RollbackWorldRunner>,
+    pub(super) setup: Option<PortableSetup>,
+    pub(super) generation: u64,
+    pub(super) dt: Duration,
+    pub(super) codecs: BTreeMap<u32, MessageCodec>,
+    pending: Vec<QuantizedHostMessage>,
+    sample: Option<Sample>,
+    marker: PhantomData<I>,
+}
+impl<I: NetworkInput> NaraSimulation<I> {
+    pub fn new(runner: RollbackWorldRunner) -> Result<Self, NetError> {
+        let dt = runner.app().capture_fixed_clock()?.time().timestep();
+        Self::with_step(runner, dt)
+    }
+    pub fn with_step(mut runner: RollbackWorldRunner, dt: Duration) -> Result<Self, NetError> {
+        if dt.is_zero() || runner.app().is_checkpoint_tainted() {
+            return Err(NetError::InvalidConfig(
+                "invalid simulation step or tainted checkpoint",
+            ));
+        }
+        runner.app_mut().init_resource::<StagedEffects>()?;
+        Ok(Self {
+            runner,
+            dt,
+            retiring: None,
+            setup: None,
+            generation: 0,
+            codecs: BTreeMap::new(),
+            pending: vec![],
+            sample: None,
+            marker: PhantomData,
+        })
+    }
+    pub(crate) fn complete_handoff(&mut self, policy: &crate::rooms::ArenaRosterPolicy<I>) {
+        self.sample = None;
+        if let Some(setup) = &mut self.setup {
+            setup.state.anchor = policy.anchor;
+            setup.state.delivered_through = policy.delivered_through;
+        }
+    }
+    pub fn runner(&self) -> &RollbackWorldRunner {
+        &self.runner
+    }
+    pub fn runner_mut(&mut self) -> &mut RollbackWorldRunner {
+        &mut self.runner
+    }
+    pub fn is_tainted(&self) -> bool {
+        self.runner.app().is_checkpoint_tainted()
+    }
+    pub fn restore_generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn register_message<M: Message + Clone + serde::Serialize + serde::de::DeserializeOwned>(
+        &mut self,
+        tag: u32,
+        key: &'static str,
+    ) -> Result<(), NetError> {
+        let id = TypeId::of::<M>();
+        if !self
+            .runner
+            .app()
+            .rollback_message_types()
+            .any(|(t, _)| t == id)
+        {
+            return Err(unregistered::<M>());
+        }
+        if self.codecs.contains_key(&tag) || self.codecs.values().any(|codec| codec.id == id) {
+            return Err(NetError::InvalidConfig("duplicate fixed message codec"));
+        }
+        install_message::<M>(&mut self.runner, tag, key)?;
+        self.codecs.insert(
+            tag,
+            MessageCodec {
+                id,
+                key,
+                install: install_message::<M>,
+                inject: |world, b| {
+                    let (m, rest) = postcard::take_from_bytes::<M>(b)?;
+                    if !rest.is_empty() {
+                        return Err(NetError::Malformed("trailing fixed message"));
+                    }
+                    world
+                        .get_resource_mut::<Messages<M>>()
+                        .ok_or_else(unregistered::<M>)?
+                        .write(m);
+                    Ok(())
+                },
+            },
+        );
+        Ok(())
+    }
+    pub fn queue_fixed_message<M: Message + serde::Serialize>(
+        &mut self,
+        message: M,
+    ) -> Result<(), NetError> {
+        let (&type_tag, _) = self
+            .codecs
+            .iter()
+            .find(|(_, codec)| codec.id == TypeId::of::<M>())
+            .ok_or_else(unregistered::<M>)?;
+        if !self.runner.app().world().contains_resource::<Messages<M>>() {
+            return Err(unregistered::<M>());
+        }
+        let payload = postcard::to_stdvec(&message)?;
+        if self.pending.len() >= crate::input::MAX_QUANTIZED_HOST_MESSAGES
+            || payload.len() > crate::input::MAX_QUANTIZED_HOST_MESSAGE_BYTES
+        {
+            return Err(NetError::InvalidConfig("host message capacity"));
+        }
+        self.pending
+            .push(QuantizedHostMessage { type_tag, payload });
+        Ok(())
+    }
+    fn step_internal(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[I],
+        context: Option<&mut StepContext<'_, NaraEffect>>,
+    ) -> Result<(), NetError> {
+        if self.tick()? != frame {
+            return Err(NetError::InvalidConfig("unexpected simulation frame"));
+        }
+        let tick = before_frame_nara_tick(frame)?;
+        let mut seats = BTreeMap::new();
+        let mut clear = false;
+        for i in inputs {
+            for (seat, a) in i.to_recorded_actions()?.split_by_seat() {
+                if seats.insert(seat, a).is_some() {
+                    return Err(NetError::InvalidConfig("overlapping player seats"));
+                }
+            }
+            clear |= i.replay_buffer_clear().unwrap_or(false);
+        }
+        let actions = RecordedActions::merge_seats(seats)?;
+        let w = self.runner.app_mut().world_mut()?;
+        w.insert_resource(StagedEffects::default());
+        for msg in inputs.iter().flat_map(NetworkInput::host_messages) {
+            let codec = self
+                .codecs
+                .get(&msg.type_tag)
+                .ok_or(NetError::Malformed("unknown host message tag"))?;
+            (codec.inject)(w, &msg.payload)?;
+        }
+        let result = self
+            .runner
+            .step_with_replay_buffer_clear(self.dt, actions, Some(clear));
+        let staged = std::mem::take(
+            &mut *self
+                .runner
+                .app_mut()
+                .world_mut()?
+                .get_resource_mut::<StagedEffects>()
+                .ok_or(NetError::InvalidConfig("missing staged effects"))?,
+        );
+        let outcome = result?;
+        if staged.failed {
+            return Err(NetError::InvalidConfig("invalid staged effect"));
+        }
+        if let Some(context) = context {
+            let mut order = 0u32;
+            let exit_key = EntityKey::try_from_raw(u64::MAX, u32::MAX).expect("nonzero key");
+            for (key, entries) in staged.entries {
+                if key == exit_key {
+                    return Err(NetError::InvalidConfig("reserved effect key"));
+                }
+                for (ordinal, (source, payload)) in entries.into_iter().enumerate() {
+                    context.emit(
+                        key,
+                        u16::try_from(ordinal)
+                            .map_err(|_| NetError::InvalidConfig("effect ordinal overflow"))?,
+                        NaraEffect {
+                            source,
+                            payload,
+                            settled_nara_tick: tick,
+                            ordinal: order,
+                        },
+                    );
+                    order = order
+                        .checked_add(1)
+                        .ok_or(NetError::InvalidConfig("effect order overflow"))?;
+                }
+            }
+            if outcome.exit.is_some() {
+                context.emit(exit_key, 0, NaraEffect::exit(outcome)?)
+            }
+        }
+        Ok(())
+    }
+}
+fn unregistered<M>() -> NetError {
+    NetError::UnregisteredHostFixedMessage {
+        message: type_name::<M>(),
+    }
+}
+impl NaraSimulation<QuantizedInputFrame> {
+    /// Freeze the first live sample for this boundary, including all seats, across retries.
+    pub fn sample_local(
+        &mut self,
+        delay: u8,
+        seats: &[InputSeatId],
+    ) -> Result<QuantizedInputFrame, NetError> {
+        let frame = self.tick()?;
+        if self.sample.as_ref().is_none_or(|s| s.frame != frame) {
+            self.sample = Some(Sample {
+                frame,
+                frozen: Default::default(),
+                actions: self.runner.capture_live_input(self.dt)?,
+                clear: self.runner.replay_buffer_clear_pending(),
+            });
+        }
+        let sample = self.sample.as_mut().expect("captured");
+        let mut seats = seats.to_vec();
+        seats.sort_unstable();
+        let key = (delay, seats);
+        if let Some(frozen) = sample.frozen.get(&key) {
+            return Ok(frozen.clone());
+        }
+        if sample.frozen.len() >= nara_input::MAX_SEAT_ACTION_MAPS {
+            return Err(NetError::InvalidConfig("too many local seat bundles"));
+        }
+        let actions = RecordedActions::merge_seats(
+            key.1
+                .iter()
+                .map(|&seat| (seat, sample.actions.for_seat(seat))),
+        )?;
+        let input = QuantizedInputFrame::from_recorded_actions(
+            &actions,
+            sample.clear,
+            self.pending.clone(),
+        )?;
+        sample.frozen.insert(key, input.clone());
+        Ok(input)
+    }
+    pub fn local_frame(&self, actions: RecordedActions) -> Result<QuantizedInputFrame, NetError> {
+        QuantizedInputFrame::from_recorded_actions(
+            &actions,
+            self.sample
+                .as_ref()
+                .map_or_else(|| self.runner.replay_buffer_clear_pending(), |s| s.clear),
+            self.pending.clone(),
+        )
+    }
+}
+impl<I: NetworkInput> NaraSimulation<I> {
+    /// Call only once the containing forward transaction has succeeded.
+    pub fn commit_local(&mut self, input: &I) -> Result<(), NetError> {
+        if input.replay_buffer_clear().unwrap_or(false) {
+            self.runner.commit_buffer_clear()?
+        }
+        if self.pending.starts_with(input.host_messages()) {
+            self.pending.drain(..input.host_messages().len());
+        }
+        self.sample = None;
+        Ok(())
+    }
+}
+impl<I: NetworkInput> RollbackBackend for NaraSimulation<I> {
+    type Error = NetError;
+    type Snapshot = NaraSnapshot;
+    type Input = I;
+    fn tick(&self) -> Result<BeforeFrame, NetError> {
+        if self.is_tainted() {
+            return Err(nara_app::FixedCheckpointError::TaintedWorld.into());
+        }
+        Ok(BeforeFrame(self.runner.tick()?))
+    }
+    fn capture(&mut self, slot: &mut Option<NaraSnapshot>) -> Result<(), NetError> {
+        let next = self.runner.capture_checkpoint()?;
+        self.recycle_slot(slot);
+        *slot = Some(next);
+        Ok(())
+    }
+    fn restore(&mut self, s: &NaraSnapshot) -> Result<(), NetError> {
+        if let Some(old) = &mut self.retiring
+            && std::sync::Arc::ptr_eq(&old.owner, &s.owner)
+        {
+            std::mem::swap(&mut self.runner, old)
+        }
+        self.runner.restore_checkpoint(s)?;
+        self.generation = self.generation.saturating_add(1);
+        Ok(())
+    }
+    fn recycle_slot(&mut self, slot: &mut Option<NaraSnapshot>) {
+        if let Some(s) = slot.take() {
+            if let Some(old) = &mut self.retiring
+                && std::sync::Arc::ptr_eq(&old.owner, &s.owner)
+            {
+                old.recycle_checkpoint(s)
+            } else {
+                self.runner.recycle_checkpoint(s)
+            }
+        }
+        if self
+            .retiring
+            .as_ref()
+            .is_some_and(|old| std::sync::Arc::strong_count(&old.owner) == 1)
+        {
+            self.retiring = None
+        }
+    }
+    fn step(&mut self, frame: BeforeFrame, inputs: &[I]) -> Result<(), NetError> {
+        self.step_internal(frame, inputs, None)
+    }
+    fn state_digest(&self) -> Result<[u8; 32], NetError> {
+        self.runner.canonical_digest()
+    }
+}
+impl<I: NetworkInput> EffectfulBackend<NaraEffect> for NaraSimulation<I> {
+    fn step_with_context(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[I],
+        context: &mut StepContext<'_, NaraEffect>,
+    ) -> Result<(), NetError> {
+        self.step_internal(frame, inputs, Some(context))
+    }
+}
+
+impl<I: NetworkInput> crate::rooms::ArenaBackend for NaraSimulation<I> {
+    fn register_host(
+        &mut self,
+        manifest: &crate::schema::HostManifest,
+        settlement: &mut crate::rooms::SettlementCoordinator,
+    ) -> Result<(), NetError> {
+        if self.dt.as_nanos() != manifest.fixed_dt_nanos as u128 {
+            return Err(NetError::ManifestMismatch("fixed timestep".into()));
+        }
+        if self.is_tainted() {
+            return Err(nara_app::FixedCheckpointError::TaintedWorld.into());
+        }
+        self.runner.require_coverage(false)?;
+        let tick = self.tick()?;
+        if let Some(setup) = &mut self.setup {
+            setup.manifest.verify_compatible(manifest)?;
+            setup.state.anchor.basis = reelback_core::ChecksumBasis::new(manifest.seed, tick);
+        }
+        for h in std::mem::take(&mut self.runner.hooks).into_values() {
+            settlement.register(h)?
+        }
+        Ok(())
+    }
+    fn checkpoint_tainted(&self) -> bool {
+        self.is_tainted()
+    }
+    fn local_committed(&mut self, input: &I) -> Result<(), NetError> {
+        self.commit_local(input)
+    }
+}
+impl<D: reelback_core::TransportDriver, P: reelback_core::InputPredictor<QuantizedInputFrame>>
+    crate::rooms::ArenaHost<NaraSimulation<QuantizedInputFrame>, QuantizedInputFrame, D, P>
+{
+    /// Poll live devices once per fixed boundary. Reelback may freeze a sent sample
+    /// during a wait or failed advance, in which case retries must use that exact input.
+    pub fn advance_live(
+        &mut self,
+        seats: &[InputSeatId],
+        now: reelback_core::Timestamp,
+    ) -> Result<reelback_core::AdvanceOutcome, NetError> {
+        let s = self.session();
+        let before = s.current_frame();
+        let delay = s.input_delay();
+        let target = before
+            .checked_add(delay.into())
+            .ok_or(NetError::TimelineOverflow("local delay"))?;
+        let input = match s.local_sent_history().get(&target) {
+            Some(f) => f.clone(),
+            None => self
+                .simulation_mut()
+                .ok_or(NetError::InvalidConfig("arena unavailable"))?
+                .sample_local(delay, seats)?,
+        };
+        self.advance(input, now)
+    }
+}
+impl<I: NetworkInput, D: reelback_core::TransportDriver, P: reelback_core::InputPredictor<I>>
+    crate::rooms::ArenaHost<NaraSimulation<I>, I, D, P>
+{
+    pub fn settle_confirmed(
+        &mut self,
+        publish: impl FnOnce(&[NaraEffect]) -> Result<(), NetError>,
+    ) -> Result<(), NetError> {
+        let sim = self
+            .simulation_mut()
+            .ok_or(NetError::InvalidConfig("arena unavailable"))?;
+        let generation = sim.restore_generation();
+
+        self.settle(generation, |s| Ok(s.runner.app_mut().world_mut()?), publish)
+    }
+}

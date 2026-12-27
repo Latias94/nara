@@ -1,85 +1,38 @@
 use std::time::Duration;
 
+use super::rollback::{Peer, pressed};
 use nara::{
     app::{App, CoreStage, FixedSimSet},
     ecs::{Entity, IntoScheduleConfigs, Res, World},
-    input::{
-        ActionContext, ActionId, ActionValue, FixedActionState, InputPlugin, InputSeatId,
-        RecordedActions,
-    },
-    net::{
-        NetTick,
-        rollback::{RollbackConfig, RollbackSession, RollbackWorldRunner},
-    },
+    input::FixedActionState,
+    net::reelback_core::{BeforeFrame, CompletedTick},
 };
-
-const STEP: Duration = Duration::from_millis(16);
-const SEAT: InputSeatId = InputSeatId::PRIMARY;
-
-fn correction() -> RecordedActions {
-    RecordedActions::from_parts(
-        [(
-            SEAT,
-            ActionId::new("kick").unwrap(),
-            ActionContext::gameplay(),
-            ActionValue::pressed(),
-        )],
-        [],
-        [],
-    )
-    .unwrap()
-}
 
 fn verify_rollback<P: std::fmt::Debug + PartialEq>(
     fixture: impl Fn() -> (App, Entity),
     body_state: impl Fn(&World, Entity) -> P,
 ) {
-    let session = || {
-        let (mut app, body) = fixture();
-        app.add_plugins(InputPlugin).unwrap();
-        let config = RollbackConfig {
-            fixed_dt: STEP,
-            max_rollback_ticks: 8,
-            seat_count: 1,
-            input_delay_ticks: 0,
-        };
-        (
-            RollbackSession::new(config, RollbackWorldRunner::new(app).unwrap()).unwrap(),
-            body,
-        )
+    let peer = || {
+        let (app, body) = fixture();
+        (Peer::new(app, Duration::from_millis(16)), body)
     };
-    let (mut lockstep, expected_body) = session();
-    let (mut delayed, predicted_body) = session();
-    for tick in 1..=4 {
-        lockstep
-            .submit_input(
-                SEAT,
-                NetTick(tick),
-                if tick == 2 {
-                    correction()
-                } else {
-                    RecordedActions::default()
-                },
-            )
-            .unwrap();
-        if tick != 2 {
-            delayed
-                .submit_input(SEAT, NetTick(tick), RecordedActions::default())
-                .unwrap();
+    let (mut lockstep, expected_body) = peer();
+    let (mut delayed, predicted_body) = peer();
+    let kick = pressed("kick");
+    for frame in 0..4 {
+        if frame == 1 {
+            lockstep.advance(Some(kick.clone()));
+            delayed.advance(None);
+        } else {
+            lockstep.advance(Some(Default::default()));
+            delayed.advance(Some(Default::default()));
         }
-        lockstep.advance().unwrap();
-        delayed.advance().unwrap();
     }
-    let expected = body_state(lockstep.app().world(), expected_body);
-    assert_ne!(body_state(delayed.app().world(), predicted_body), expected);
-    assert_eq!(
-        delayed
-            .submit_input(SEAT, NetTick(2), correction())
-            .unwrap(),
-        Some(NetTick(2))
-    );
-    assert_eq!(body_state(delayed.app().world(), predicted_body), expected);
-    assert_eq!(delayed.confirmed_through(), NetTick(4));
+    let expected = body_state(lockstep.world(), expected_body);
+    assert_ne!(body_state(delayed.world(), predicted_body), expected);
+    delayed.correct(BeforeFrame(1), kick, 3);
+    assert_eq!(body_state(delayed.world(), predicted_body), expected);
+    delayed.assert_settled_like(&lockstep, CompletedTick(3));
 }
 
 #[cfg(feature = "physics-2d")]
@@ -95,6 +48,7 @@ fn headless_facade_restores_dynamic_rapier_2d() {
                 .world_mut()
                 .unwrap()
                 .spawn((
+                    super::rollback::actor_identity(),
                     RigidBody2d::Dynamic,
                     Collider2d::Circle { radius: 0.5 },
                     Transform::from_translation((Vec2::Y * 5.0).extend(0.0)),
@@ -140,6 +94,7 @@ fn headless_facade_restores_dynamic_rapier_3d() {
                 .world_mut()
                 .unwrap()
                 .spawn((
+                    super::rollback::actor_identity(),
                     RigidBody3d::Dynamic,
                     Collider3d::Sphere { radius: 0.5 },
                     Transform::from_translation(Vec3::Y * 5.0),

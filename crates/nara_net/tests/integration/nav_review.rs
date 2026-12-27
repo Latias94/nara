@@ -97,10 +97,7 @@ mod two_d {
         ActionContext, ActionId, ActionValue, InputPlugin, InputSeatId, RecordedActions,
     };
     use nara_nav::{Nav2dPlugin, NavAgent2d, NavMesh2dAsset, NavMesh2dQuery};
-    use nara_net::{
-        NetTick,
-        rollback::{RollbackConfig, RollbackSession, RollbackWorldRunner},
-    };
+    use nara_net::rollback::RollbackWorldRunner;
     use nara_scene_data::spatial::Transform;
 
     const SEAT: InputSeatId = InputSeatId::PRIMARY;
@@ -168,22 +165,14 @@ mod two_d {
             .id();
         let mut runner = RollbackWorldRunner::new(app).unwrap();
         runner.register_component::<Transform>().unwrap();
-        let config = RollbackConfig {
-            fixed_dt: STEP,
-            max_rollback_ticks: 8,
-            input_delay_ticks: 0,
-            seat_count: 1,
-        };
-        let mut session = RollbackSession::new(config, runner).unwrap();
+        let config = crate::scenario::setup(STEP, 1, 8, 0);
+        let mut session = crate::scenario::Scenario::start(config, runner).unwrap();
         if !late {
-            session.submit_input(SEAT, NetTick(1), action()).unwrap();
+            session.confirm(SEAT, 1, action()).unwrap();
         }
-        session.advance().unwrap();
+        session.step().unwrap();
         if late {
-            assert_eq!(
-                session.submit_input(SEAT, NetTick(1), action()).unwrap(),
-                Some(NetTick(1))
-            );
+            assert_eq!(session.confirm(SEAT, 1, action()).unwrap(), Some(1));
         }
         let world = session.app().world();
         (
@@ -199,11 +188,7 @@ mod two_d {
                 .velocity()
                 .x
                 .to_bits(),
-            session
-                .digest_record(NetTick(1))
-                .unwrap()
-                .confirmed
-                .unwrap(),
+            session.settled(1).unwrap(),
         )
     }
 

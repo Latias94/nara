@@ -28,6 +28,7 @@ struct Sim {
     patches: Vec<u64>,
     slots: Arc<AtomicUsize>,
 }
+impl ArenaBackend for Sim {}
 impl RollbackBackend for Sim {
     type Snapshot = (u64, u32);
     type Error = NetError;
@@ -273,4 +274,60 @@ fn mode_b_manifest_barrier_and_grid() {
         }
     }
     assert!(checked && visible);
+}
+
+#[test]
+fn arena_resume_checks_embedded_prefix_and_delivery_before_touching_the_candidate() {
+    use crate::{input::NaraInputPredictor, rollback::contract_tests::portable_for};
+    let build = || {
+        let mut manifest = crate::schema::manifest::fixture();
+        manifest.max_seats = 1;
+        let sim = portable_for(manifest.clone());
+        ArenaHost::new(
+            sim,
+            memory(),
+            NaraInputPredictor,
+            Default::default(),
+            RollbackConfig {
+                player_count: 1,
+                ..config()
+            },
+            manifest,
+            1200,
+        )
+        .unwrap()
+    };
+    let mut source = build();
+    let mut destination = build();
+    let mut bytes = vec![];
+    source.advance(Default::default(), Timestamp(0)).unwrap();
+    assert!(
+        source
+            .export_confirmed_portable_checkpoint(&mut bytes)
+            .is_err()
+    );
+    source.settle_confirmed(|_| Ok(())).unwrap();
+    let (frame, anchor) = source
+        .export_confirmed_portable_checkpoint(&mut bytes)
+        .unwrap();
+    let mut policy = ArenaRosterPolicy {
+        reserved_players: 1,
+        frame,
+        anchor,
+        bridge: vec![],
+        delivered_through: 0,
+    };
+    assert_eq!(frame, BeforeFrame(1));
+    assert_ne!(anchor.running_prefix, [0; 32]);
+    assert!(destination.resume(&bytes, &policy).is_err());
+    policy.delivered_through = 1;
+    policy.anchor.running_prefix[0] ^= 1;
+    assert!(destination.resume(&bytes, &policy).is_err());
+    assert_eq!(destination.simulation().unwrap().restore_generation(), 0);
+    policy.anchor = anchor;
+    assert_eq!(destination.resume(&bytes, &policy).unwrap(), frame);
+    assert_eq!(
+        destination.simulation().unwrap().state_digest().unwrap(),
+        source.simulation().unwrap().state_digest().unwrap()
+    );
 }

@@ -5,18 +5,13 @@ use nara_asset::AssetPlugin;
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, World};
 use nara_input::{ActionContext, ActionId, ActionValue, InputPlugin, InputSeatId, RecordedActions};
 use nara_net::{
-    NetError, NetTick,
-    rollback::{RollbackConfig, RollbackLocal, RollbackSession, RollbackWorldRunner},
+    NetError,
+    rollback::{RollbackLocal, RollbackWorldRunner},
 };
 
 const SEAT: InputSeatId = InputSeatId::PRIMARY;
 const STEP: Duration = Duration::from_millis(100);
-const CONFIG: RollbackConfig = RollbackConfig {
-    fixed_dt: STEP,
-    max_rollback_ticks: 4,
-    input_delay_ticks: 0,
-    seat_count: 1,
-};
+const CONFIG: (Duration, reelback_core::RollbackConfig) = crate::scenario::setup(STEP, 1, 4, 0);
 
 fn app_with_nav(plugin: impl Plugin) -> App {
     let mut app = App::new();
@@ -68,36 +63,23 @@ fn obstacle_reentry<O: Component + Copy, T: Component + Copy, V>(
     )
     .unwrap();
 
-    let mut session = RollbackSession::new(CONFIG, RollbackWorldRunner::new(app).unwrap()).unwrap();
+    let mut session =
+        crate::scenario::Scenario::start(CONFIG, RollbackWorldRunner::new(app).unwrap()).unwrap();
     session
-        .submit_input(SEAT, NetTick(1), RecordedActions::default())
+        .confirm(SEAT, 1, RecordedActions::default())
         .unwrap();
-    session.advance().unwrap();
+    session.step().unwrap();
     assert!(session.app().world().get::<O>(obstacle).is_none());
     if !late {
-        session
-            .submit_input(SEAT, NetTick(2), correction())
-            .unwrap();
+        session.confirm(SEAT, 2, correction()).unwrap();
     }
-    session.advance().unwrap();
+    session.step().unwrap();
     if late {
-        assert_eq!(
-            session
-                .submit_input(SEAT, NetTick(2), correction())
-                .unwrap(),
-            Some(NetTick(2))
-        );
+        assert_eq!(session.confirm(SEAT, 2, correction()).unwrap(), Some(2));
     }
     let world = session.app().world();
     assert!(world.get::<O>(obstacle).is_some());
-    (
-        velocity(world),
-        session
-            .digest_record(NetTick(2))
-            .unwrap()
-            .confirmed
-            .unwrap(),
-    )
+    (velocity(world), session.settled(2).unwrap())
 }
 
 #[cfg(feature = "nav-2d")]
@@ -154,13 +136,12 @@ mod two_d {
             .unwrap();
 
             let mut session =
-                RollbackSession::new(CONFIG, RollbackWorldRunner::new(app).unwrap()).unwrap();
-            if !late {
-                session
-                    .submit_input(SEAT, NetTick(1), correction())
+                crate::scenario::Scenario::start(CONFIG, RollbackWorldRunner::new(app).unwrap())
                     .unwrap();
+            if !late {
+                session.confirm(SEAT, 1, correction()).unwrap();
             }
-            session.advance().unwrap();
+            session.step().unwrap();
             if late {
                 assert_eq!(
                     session
@@ -171,22 +152,13 @@ mod two_d {
                         .parent(),
                     other
                 );
-                assert_eq!(
-                    session
-                        .submit_input(SEAT, NetTick(1), correction())
-                        .unwrap(),
-                    Some(NetTick(1))
-                );
+                assert_eq!(session.confirm(SEAT, 1, correction()).unwrap(), Some(1));
             }
             let world = session.app().world();
             assert_eq!(world.get::<ChildOf>(agent).unwrap().parent(), middle);
             assert_eq!(world.get::<ChildOf>(middle).unwrap().parent(), start);
             assert_eq!(world.get::<Transform>(start).unwrap().translation.x, 2.0);
-            session
-                .digest_record(NetTick(1))
-                .unwrap()
-                .confirmed
-                .unwrap()
+            session.settled(1).unwrap()
         };
         assert_eq!(run(false), run(true));
     }
@@ -198,7 +170,7 @@ mod two_d {
         let root = world.spawn((RollbackLocal, Transform::IDENTITY)).id();
         let middle = world.spawn(ChildOf(root)).id();
         world.spawn((ChildOf(middle), NavAgent2d::default()));
-        let runner = RollbackWorldRunner::new(app).unwrap();
+        let mut runner = RollbackWorldRunner::new(app).unwrap();
         assert!(
             matches!(runner.capture_checkpoint(), Err(NetError::InvalidConfig(message)) if message.contains("RollbackLocal ancestor"))
         );
@@ -258,7 +230,7 @@ mod two_d {
         assert!(
             matches!(runner.step(STEP, RecordedActions::default()), Err(NetError::InvalidConfig(message)) if message.contains("navigation"))
         );
-        assert_eq!(runner.tick().unwrap(), NetTick(0));
+        assert_eq!(runner.tick().unwrap(), 0);
     }
 
     #[test]
@@ -326,14 +298,12 @@ mod three_d {
                     .id(),
             ];
             let runner = RollbackWorldRunner::new(app).unwrap();
-            let mut session = RollbackSession::new(CONFIG, runner).unwrap();
-            assert_eq!(session.current_tick(), NetTick(0));
+            let mut session = crate::scenario::Scenario::start(CONFIG, runner).unwrap();
+            assert_eq!(session.fixed_tick(), 0);
             if !late {
-                session
-                    .submit_input(SEAT, NetTick(1), correction())
-                    .unwrap();
+                session.confirm(SEAT, 1, correction()).unwrap();
             }
-            session.advance().unwrap();
+            session.step().unwrap();
             let assert_camera_pose = |world: &World, expected| {
                 for camera in cameras {
                     let local = world.get::<Transform>(camera).unwrap().translation;
@@ -356,12 +326,7 @@ mod three_d {
                     .unwrap()
                     .resource_mut::<FloatingOriginSettings3d>()
                     .enabled = false;
-                assert_eq!(
-                    session
-                        .submit_input(SEAT, NetTick(1), correction())
-                        .unwrap(),
-                    Some(NetTick(1))
-                );
+                assert_eq!(session.confirm(SEAT, 1, correction()).unwrap(), Some(1));
             }
             let world = session.app().world();
             assert_camera_pose(world, -2038.0);
@@ -370,11 +335,7 @@ mod three_d {
                 world.get::<Transform>(anchor).unwrap().translation,
                 Vec3::ZERO
             );
-            session
-                .digest_record(NetTick(1))
-                .unwrap()
-                .confirmed
-                .unwrap()
+            session.settled(1).unwrap()
         };
         assert_eq!(run(false), run(true));
     }

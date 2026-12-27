@@ -8,24 +8,15 @@ use nara_input::{
     ActionContext, ActionId, ActionValue, FixedActionState, InputPlugin, InputSeatId,
     RecordedActions,
 };
-use nara_net::{
-    NetTick,
-    prelude::{
-        RollbackConfig, RollbackLocal, RollbackSession, RollbackTracked, RollbackWorldRunner,
-    },
-};
+use nara_net::prelude::{RollbackLocal, RollbackTracked, RollbackWorldRunner};
 use nara_reflect::Schema;
 
 #[derive(Component)]
 struct LocalCamera;
 
 const SEAT: InputSeatId = InputSeatId::PRIMARY;
-const CONFIG: RollbackConfig = RollbackConfig {
-    fixed_dt: Duration::from_millis(16),
-    max_rollback_ticks: 6,
-    input_delay_ticks: 0,
-    seat_count: 1,
-};
+const CONFIG: (Duration, reelback_core::RollbackConfig) =
+    crate::scenario::setup(Duration::from_millis(16), 1, 6, 0);
 
 fn action(name: &str) -> RecordedActions {
     RecordedActions::from_parts(
@@ -71,13 +62,11 @@ fn camera_run<
     if explicit {
         runner.register_component::<T>().unwrap();
     }
-    let mut session = RollbackSession::new(CONFIG, runner).unwrap();
+    let mut session = crate::scenario::Scenario::start(CONFIG, runner).unwrap();
     if !late {
-        session
-            .submit_input(SEAT, NetTick(1), action("unused"))
-            .unwrap();
+        session.confirm(SEAT, 1, action("unused")).unwrap();
     }
-    session.advance().unwrap();
+    session.step().unwrap();
     let world = session.app_mut().world_mut().unwrap();
     world
         .entity_mut(existing)
@@ -89,24 +78,15 @@ fn camera_run<
     let added = added.id();
     assert!(world.despawn(retired));
     if late {
-        assert_eq!(
-            session
-                .submit_input(SEAT, NetTick(1), action("unused"))
-                .unwrap(),
-            Some(NetTick(1))
-        );
+        assert_eq!(session.confirm(SEAT, 1, action("unused")).unwrap(), Some(1));
     }
-    assert_eq!(session.confirmed_through(), NetTick(1));
+    assert_eq!(session.committed(), 1);
     let world = session.app().world();
     assert_eq!(world.get::<T>(existing), Some(&pose(42.)));
     assert_eq!(world.get::<T>(added), Some(&pose(24.)));
     assert_eq!(world.get::<G>(existing), Some(&global_pose(pose(42.))));
     assert_eq!(world.get::<G>(added), Some(&global_pose(pose(24.))));
-    session
-        .digest_record(NetTick(1))
-        .unwrap()
-        .confirmed
-        .unwrap()
+    session.settled(1).unwrap()
 }
 
 fn restore_disabled_body<T: Component + PartialEq + Debug, C: Component>(
@@ -133,9 +113,7 @@ fn restore_disabled_body<T: Component + PartialEq + Debug, C: Component>(
         .remove::<Disabled>()
         .insert(pose(12.));
     assert_ne!(runner.canonical_digest().unwrap(), initial);
-    runner
-        .step(CONFIG.fixed_dt, RecordedActions::default())
-        .unwrap();
+    runner.step(CONFIG.0, RecordedActions::default()).unwrap();
     runner.restore_checkpoint(&before).unwrap();
     let world = runner.app().world();
     assert!(world.get::<Disabled>(entity).is_some());
@@ -175,31 +153,22 @@ fn tracked_run<T: Component + Clone + PartialEq + Debug, C: Component>(
     let mut runner = RollbackWorldRunner::new(app).unwrap();
     let before = runner.capture_checkpoint().unwrap();
     let digest = runner.canonical_digest().unwrap();
-    runner
-        .step(CONFIG.fixed_dt, RecordedActions::default())
-        .unwrap();
-    runner
-        .step(CONFIG.fixed_dt, RecordedActions::default())
-        .unwrap();
+    runner.step(CONFIG.0, RecordedActions::default()).unwrap();
+    runner.step(CONFIG.0, RecordedActions::default()).unwrap();
     assert!(runner.app().world().get::<C>(entity).is_some());
     runner.restore_checkpoint(&before).unwrap();
     assert!(runner.app().world().get::<C>(entity).is_none());
     assert_eq!(runner.app().world().get::<T>(entity), Some(&pose(3.)));
     assert_eq!(runner.canonical_digest().unwrap(), digest);
 
-    let mut session = RollbackSession::new(CONFIG, runner).unwrap();
+    let mut session = crate::scenario::Scenario::start(CONFIG, runner).unwrap();
     session
-        .submit_input(SEAT, NetTick(1), RecordedActions::default())
+        .confirm(SEAT, 1, RecordedActions::default())
         .unwrap();
-    session.advance().unwrap();
-    session.advance().unwrap();
+    session.step().unwrap();
+    session.step().unwrap();
     assert!(session.app().world().get::<C>(entity).is_some());
-    assert_eq!(
-        session
-            .submit_input(SEAT, NetTick(2), action("keep"))
-            .unwrap(),
-        Some(NetTick(2))
-    );
+    assert_eq!(session.confirm(SEAT, 2, action("keep")).unwrap(), Some(2));
     assert!(session.app().world().get::<C>(entity).is_none());
     assert_eq!(session.app().world().get::<T>(entity), Some(&pose(3.)));
 }
@@ -303,15 +272,11 @@ mod two_d {
         .unwrap();
 
         let mut session =
-            RollbackSession::new(CONFIG, RollbackWorldRunner::new(app).unwrap()).unwrap();
-        session.advance().unwrap();
+            crate::scenario::Scenario::start(CONFIG, RollbackWorldRunner::new(app).unwrap())
+                .unwrap();
+        session.step().unwrap();
         assert!(session.app().world().get::<Collider2d>(host).is_some());
-        assert_eq!(
-            session
-                .submit_input(SEAT, NetTick(1), action("keep"))
-                .unwrap(),
-            Some(NetTick(1))
-        );
+        assert_eq!(session.confirm(SEAT, 1, action("keep")).unwrap(), Some(1));
         let world = session.app().world();
         assert!(world.get::<Collider2d>(host).is_none());
         assert_eq!(world.get::<Transform>(host), Some(&local));
@@ -358,14 +323,10 @@ mod two_d {
                 let checkpoint = runner.capture_checkpoint().unwrap();
                 let capture = start.elapsed();
 
-                runner
-                    .step(CONFIG.fixed_dt, RecordedActions::default())
-                    .unwrap();
+                runner.step(CONFIG.0, RecordedActions::default()).unwrap();
                 let start = Instant::now();
                 runner.restore_checkpoint(&checkpoint).unwrap();
-                runner
-                    .step(CONFIG.fixed_dt, RecordedActions::default())
-                    .unwrap();
+                runner.step(CONFIG.0, RecordedActions::default()).unwrap();
                 let replay = start.elapsed();
 
                 if frame >= WARMUP {
@@ -373,7 +334,7 @@ mod two_d {
                     replays.push(replay);
                 }
             }
-            assert_eq!(runner.tick().unwrap(), NetTick((WARMUP + SAMPLES) as u64));
+            assert_eq!(runner.tick().unwrap(), (WARMUP + SAMPLES) as u64);
             assert_eq!(
                 runner
                     .app()

@@ -6,17 +6,16 @@
 //! - **Fixed simulation state** (`NarrativeState`) is automatically captured, restored, and
 //!   canonically digested via `nara_app::FixedCheckpoint` (`NarrativePlugin` declares
 //!   `RollbackCompatibility::Checkpointable`).
-//! - **Irreversible commands & quest rewards** route through `ConfirmedEffectQueue`
-//!   (`NarrativeConfirmedEffects`), which stays outside rollback snapshots so speculative effects
-//!   from rolled-back ticks are discarded (`rollback_from`) and confirmed effects deliver once
-//!   (`confirm_through`).
+//! - **Irreversible commands & quest rewards** stay pending on their simulation branch until
+//!   confirmation. The host retains delivery history across restores, including failed replays.
 
 use std::{collections::BTreeMap, sync::Arc};
 
 use nara_app::{
-    App, ConfirmedEffectQueue, ConfirmedEffectRecord, CoreStage, FixedBytes, FixedCheckpoint,
-    FixedRestore, FixedSimulation, FixedTime, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId, RollbackCompatibility,
+    App, ConfirmedEffectQueue, ConfirmedEffectRecord, CoreStage, FixedBytes,
+    FixedCapturedComponents, FixedCheckpoint, FixedCheckpointError, FixedRestorePhase,
+    FixedSimulation, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    RollbackCompatibility,
 };
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetLoadContext, AssetLoadSet, AssetLoader, AssetProductRef,
@@ -193,15 +192,39 @@ impl NarrativeAssetLibrary {
 }
 
 /// Provenance of an emitted narrative effect or command.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum NarrativeEffectSource {
     DialogueCommand {
+        #[serde(with = "graph_identity")]
         graph: AssetProductRef,
         node_id: String,
     },
     QuestReward {
         quest_id: String,
     },
+}
+
+// AssetProductRef's authored record uses a map visitor. Binary fixed messages use its
+// canonical 32-byte identity so both encoding and decoding work with sequence codecs.
+mod graph_identity {
+    use super::AssetProductRef;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        graph: &AssetProductRef,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        graph.to_bytes().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<AssetProductRef, D::Error> {
+        AssetProductRef::from_bytes(<[u8; 32]>::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// Stable deduplication key for [`NarrativeConfirmedEffects`].
@@ -223,14 +246,21 @@ pub struct NarrativeEffect {
     pub command: NarrativeCommand,
 }
 
-/// Resource holding speculative narrative effects outside rollback snapshots.
+type PendingEffects = BTreeMap<NarrativeEffectKey, (u64, NarrativeEffect)>;
+
+/// Pending commands belong to the fixed checkpoint. The host owns the delivery ledger.
 ///
-/// `App::restore_fixed_timeline` automatically rolls back speculative pending effects from
-/// `restored_tick + 1` onward while keeping delivered confirmation history intact. On confirmation
-/// through tick `C`, call [`Self::confirm_through`] to deliver each irreversible effect exactly
-/// once. On full save-slot load, call [`Self::reset`] to clear both pending and delivered history.
+/// Call [`Self::confirm_through`] only at a committed boundary. Restoring a branch never
+/// reopens confirmed ticks, even after delivery keys have aged out of the replay window.
+/// Loading a fresh save slot with [`Self::reset`] invalidates existing checkpoints.
 #[derive(Debug, Default, Resource)]
-pub struct NarrativeConfirmedEffects(ConfirmedEffectQueue<NarrativeEffect, NarrativeEffectKey>);
+pub struct NarrativeConfirmedEffects {
+    pending: Arc<PendingEffects>,
+    delivery: ConfirmedEffectQueue<NarrativeEffect, NarrativeEffectKey>,
+    confirmed_through: Option<u64>,
+    // Distinguish a restored branch from a replacement queue with a fresh ledger.
+    ledger_id: Arc<()>,
+}
 
 impl NarrativeConfirmedEffects {
     #[must_use]
@@ -244,11 +274,38 @@ impl NarrativeConfirmedEffects {
         key: NarrativeEffectKey,
         payload: NarrativeEffect,
     ) {
-        self.0.enqueue(speculative_tick, key, payload);
+        if self
+            .confirmed_through
+            .is_some_and(|tick| speculative_tick <= tick)
+            || self.was_delivered(&key)
+            || self
+                .pending
+                .get(&key)
+                .is_some_and(|(tick, _)| *tick < speculative_tick)
+        {
+            return;
+        }
+        Arc::make_mut(&mut self.pending).insert(key, (speculative_tick, payload));
     }
 
     pub fn rollback_from(&mut self, tick: u64) {
-        self.0.rollback_from(tick);
+        Arc::make_mut(&mut self.pending).retain(|_, (pending_tick, _)| *pending_tick < tick);
+    }
+
+    fn restore_pending(&mut self, saved: &Arc<PendingEffects>) {
+        self.pending = Arc::clone(saved);
+        if let Some(through) = self.confirmed_through {
+            let keep = |key: &NarrativeEffectKey, tick: u64| {
+                tick > through && !self.delivery.was_delivered(key)
+            };
+            if self
+                .pending
+                .iter()
+                .any(|(key, (tick, _))| !keep(key, *tick))
+            {
+                Arc::make_mut(&mut self.pending).retain(|key, (tick, _)| keep(key, *tick));
+            }
+        }
     }
 
     #[must_use]
@@ -256,38 +313,56 @@ impl NarrativeConfirmedEffects {
         &mut self,
         confirmed_tick: u64,
     ) -> Vec<ConfirmedEffectRecord<NarrativeEffectKey, NarrativeEffect>> {
-        self.0.confirm_through(confirmed_tick)
+        if self
+            .confirmed_through
+            .is_some_and(|tick| confirmed_tick <= tick)
+        {
+            return Vec::new();
+        }
+        if self
+            .pending
+            .values()
+            .any(|(tick, _)| *tick <= confirmed_tick)
+        {
+            let ready = Arc::make_mut(&mut self.pending)
+                .extract_if(.., |_, (tick, _)| *tick <= confirmed_tick);
+            for (key, (tick, payload)) in ready {
+                self.delivery.enqueue(tick, key, payload);
+            }
+        }
+        self.confirmed_through = Some(confirmed_tick);
+        self.delivery.confirm_through(confirmed_tick)
     }
 
     pub fn retain_confirmed_window(&mut self, min_tick: u64) {
-        self.0.retain_confirmed_window(min_tick);
+        self.delivery.retain_confirmed_window(min_tick);
     }
 
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.0.pending_count()
+        self.pending.len()
     }
 
     #[must_use]
     pub fn confirmed_count(&self) -> usize {
-        self.0.confirmed_count()
+        self.delivery.confirmed_count()
     }
 
     #[must_use]
     pub fn was_delivered(&self, key: &NarrativeEffectKey) -> bool {
-        self.0.was_delivered(key)
+        self.delivery.was_delivered(key)
     }
 
     /// Clears all pending speculative effects, delivered deduplication keys, and delivery
     /// sequence state (for example when loading a fresh save slot).
     pub fn reset(&mut self) {
-        self.0 = ConfirmedEffectQueue::default();
+        *self = Self::default();
     }
 }
 
 /// Rollback-safe fixed message published whenever a dialogue command or quest reward fires.
 /// Read by tick through `nara_app::FixedEventLog<NarrativeCommandEvent>`.
-#[derive(Debug, Clone, PartialEq, Eq, Message)]
+#[derive(Debug, Clone, PartialEq, Eq, Message, serde::Serialize, serde::Deserialize)]
 pub struct NarrativeCommandEvent {
     pub tick: u64,
     pub source: NarrativeEffectSource,
@@ -771,9 +846,8 @@ fn encode_wait_state(out: &mut FixedBytes<'_>, state: &DialogueWaitState) {
     }
 }
 
-/// Internal `FixedCheckpoint` carrier that automatically snapshots, restores, and canonically
-/// digests [`NarrativeState`] alongside `App::capture_fixed_timeline` and `RollbackWorldRunner`,
-/// while keeping [`NarrativeConfirmedEffects`] outside rollback snapshots.
+/// Captures the complete pending branch so rescue can restore a later checkpoint after replay.
+/// Only simulation state enters the digest because confirmation timing varies across peers.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 struct NarrativeCheckpointHook;
 
@@ -786,29 +860,51 @@ impl FixedCheckpoint for NarrativeCheckpointHook {
         self == saved
     }
 
-    fn capture_related(world: &World, _owners: &[Entity]) -> FixedRestore {
-        let saved = world.get_resource::<NarrativeState>().cloned();
-        let captured_tick = world.get_resource::<FixedTime>().map(FixedTime::tick);
-        Box::new(move |world| {
-            match &saved {
-                Some(saved) => {
-                    if world.get_resource::<NarrativeState>() != Some(saved) {
-                        world.insert_resource(saved.clone());
+    fn try_capture_components(
+        world: &World,
+        owners: &[Entity],
+    ) -> Result<FixedCapturedComponents, FixedCheckpointError> {
+        let missing = |reason| FixedCheckpointError::CaptureFailed {
+            component: Self::KEY,
+            reason,
+        };
+        let saved = world
+            .get_resource::<NarrativeState>()
+            .ok_or_else(|| missing("missing narrative state"))?
+            .capture_checkpoint();
+        let effects = world
+            .get_resource::<NarrativeConfirmedEffects>()
+            .ok_or_else(|| missing("missing narrative delivery ledger"))?;
+        let pending = Arc::clone(&effects.pending);
+        let ledger_id = Arc::clone(&effects.ledger_id);
+        let mismatch = FixedCheckpointError::ComponentRestoreMismatch {
+            entity: Entity::PLACEHOLDER,
+            component: Self::KEY,
+        };
+        Ok(FixedCapturedComponents {
+            preflight: Some(Box::new(move |world| {
+                world
+                    .get_resource::<NarrativeConfirmedEffects>()
+                    .filter(|effects| Arc::ptr_eq(&ledger_id, &effects.ledger_id))
+                    .map(|_| ())
+                    .ok_or(mismatch)
+            })),
+            restore: nara_app::capture_fixed_components_with_related::<Self>(
+                world,
+                owners,
+                Box::new(move |world, phase, _| {
+                    if phase == FixedRestorePhase::Write {
+                        if world.get_resource::<NarrativeState>() != Some(&saved) {
+                            world.insert_resource(saved.clone());
+                        }
+                        world
+                            .get_resource_mut::<NarrativeConfirmedEffects>()
+                            .ok_or(mismatch)?
+                            .restore_pending(&pending);
                     }
-                }
-                None => {
-                    world.remove_resource::<NarrativeState>();
-                }
-            }
-            if let Some(tick) = world
-                .get_resource::<FixedTime>()
-                .map(FixedTime::tick)
-                .or(captured_tick)
-                && let Some(next_tick) = tick.checked_add(1)
-                && let Some(mut effects) = world.get_resource_mut::<NarrativeConfirmedEffects>()
-            {
-                effects.rollback_from(next_tick);
-            }
+                    Ok(())
+                }),
+            ),
         })
     }
 
@@ -835,7 +931,7 @@ impl Plugin for NarrativePlugin {
             .init_resource::<NarrativeConfirmedEffects>()?
             .add_rollback_message::<NarrativeCommandEvent>()?
             .add_rollback_message::<QuestEvent>()?
-            .register_fixed_checkpoint::<NarrativeCheckpointHook>()
+            .register_fixed_checkpoint_for_plugin::<NarrativeCheckpointHook>(NARRATIVE_PLUGIN_ID)
             .map_err(|error| PluginError::SetupFailed {
                 plugin: NARRATIVE_PLUGIN_ID,
                 message: error.to_string(),

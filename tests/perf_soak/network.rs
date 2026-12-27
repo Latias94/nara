@@ -1,57 +1,264 @@
-use super::*;
-use nara_net::prelude::*;
-use std::{
-    net::{Ipv4Addr, UdpSocket},
-    time::Duration,
+#![cfg(all(feature = "net-udp", not(target_family = "wasm")))]
+
+use super::{Bench, Instant, benchmark, measure_allocs};
+use nara_net::{
+    drivers::{NaraUdpClient, NaraUdpServer, UdpConfig, UdpPsk},
+    reelback_core::{
+        DisconnectReason, Lane, LaneTelemetry, OutboundMessage, PeerId, PollBudget, SendError,
+        SessionId, Timestamp, TransportDriver, TransportEvent,
+    },
 };
+use std::{net::Ipv4Addr, time::Duration};
 
-const LOCAL: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
+const CLIENTS: usize = 32;
+const BURST: usize = 3;
+const BYTES: usize = 48;
+const KEY: [u8; 32] = [0x35; 32];
+type Server = NaraUdpServer<fn(&[u8]) -> Result<PeerId, u16>>;
 
-fn until(mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !done() {
-        assert!(Instant::now() < deadline, "loopback did not settle");
+fn authenticate(ticket: &[u8]) -> Result<PeerId, u16> {
+    match ticket {
+        &[id] if (1..=CLIENTS).contains(&usize::from(id)) => Ok(PeerId(u32::from(id))),
+        _ => Err(401),
+    }
+}
+
+fn config() -> UdpConfig {
+    let mut cfg = UdpConfig {
+        max_sessions: CLIENTS,
+        max_pending_per_ip: CLIENTS,
+        ..Default::default()
+    };
+    cfg.reliable.max_queued_messages = BURST;
+    cfg.reliable.delayed_ack_us = 0;
+    cfg
+}
+
+fn until(now: &mut Timestamp, mut done: impl FnMut(Timestamp) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        *now = now.saturating_add_micros(1_000);
+        if done(*now) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "UDP loopback did not settle");
         std::thread::yield_now();
     }
 }
 
-fn packet(i: u8) -> TransportPacket {
-    TransportPacket {
-        channel: NetChannel::ReliableOrdered,
-        bytes: vec![i; 48],
+fn poll<'a>(
+    driver: &mut impl TransportDriver,
+    now: Timestamp,
+    events: &'a mut Vec<TransportEvent>,
+) -> std::vec::Drain<'a, TransportEvent> {
+    let outcome = driver.poll(now, events, PollBudget::default());
+    assert_eq!(outcome.blocked_event_min_bytes, None);
+    events.drain(..)
+}
+
+fn ordered(driver: &impl TransportDriver, id: SessionId) -> LaneTelemetry {
+    driver.telemetry(id).unwrap().lanes[Lane::ReliableOrdered.index()]
+}
+
+fn payload(index: usize, sequence: usize) -> [u8; BYTES] {
+    let mut bytes = [sequence as u8; BYTES];
+    bytes[0] = index as u8;
+    bytes
+}
+
+struct Peer {
+    client: NaraUdpClient,
+    remote: Option<SessionId>,
+    ready: bool,
+}
+
+impl Peer {
+    fn remote(&self) -> SessionId {
+        self.remote.expect("authenticated peer")
     }
 }
 
-fn exchange(hub: &mut UdpServerHub, clients: &mut [UdpPeerTransport]) {
-    for client in clients {
-        let addr = client.local_addr().unwrap();
-        for i in 0..3 {
-            client.send(packet(i)).unwrap();
+fn connect(hub: &mut Server, now: &mut Timestamp, events: &mut Vec<TransportEvent>) -> Vec<Peer> {
+    let addr = hub.local_addr().unwrap();
+    let mut peers: Vec<_> = (1..=CLIENTS)
+        .map(|id| Peer {
+            client: NaraUdpClient::connect(
+                addr,
+                UdpPsk::new(KEY),
+                vec![id as u8],
+                config(),
+                *now,
+                Default::default(),
+            )
+            .unwrap(),
+            remote: None,
+            ready: false,
+        })
+        .collect();
+    until(now, |t| {
+        for event in poll(hub, t, events) {
+            match event {
+                TransportEvent::Connecting { .. } => {}
+                TransportEvent::Connected {
+                    session,
+                    peer_id: Some(PeerId(id)),
+                    capabilities,
+                    ..
+                } => {
+                    assert!(capabilities.encrypted);
+                    assert!(peers[id as usize - 1].remote.replace(session).is_none());
+                }
+                other => panic!("server handshake {other:?}"),
+            }
         }
-        let mut next = 0;
-        until(|| {
-            hub.poll().unwrap();
-            while let Some((from, p)) = hub.recv() {
-                assert_eq!(from, addr);
-                assert_eq!(p.bytes, [next; 48]);
-                hub.send_to(from, p).unwrap();
-                next += 1;
+        for peer in &mut peers {
+            for event in poll(&mut peer.client, t, events) {
+                let TransportEvent::Connected {
+                    session,
+                    capabilities,
+                    ..
+                } = event
+                else {
+                    panic!("client handshake {event:?}");
+                };
+                assert_eq!(session, peer.client.session_id());
+                assert!(capabilities.encrypted && !peer.ready);
+                peer.ready = true;
             }
-            next == 3
-        });
-        let mut next = 0;
-        until(|| {
-            while let Some(p) = client.recv() {
-                assert_eq!(p.bytes, [next; 48]);
-                next += 1;
-            }
-            hub.poll().unwrap();
-            next == 3
-                && hub.peer_stats(addr).unwrap().pending_reliable == 0
-                && client.stats().pending_reliable == 0
-        });
+        }
+        peers.iter().all(|p| p.ready && p.remote.is_some())
+    });
+    assert_eq!(hub.active_sessions(), CLIENTS);
+    peers
+}
+
+fn exchange(
+    hub: &mut Server,
+    peers: &mut [Peer],
+    now: &mut Timestamp,
+    events: &mut Vec<TransportEvent>,
+) {
+    for (i, peer) in peers.iter_mut().enumerate() {
+        let id = peer.client.session_id();
+        for seq in 0..BURST {
+            peer.client
+                .try_send(
+                    id,
+                    OutboundMessage::reliable_ordered(payload(i, seq).to_vec()),
+                )
+                .unwrap();
+        }
+        peer.client.flush(*now);
     }
-    assert_eq!(hub.connected_peers().len(), 32);
+    let mut requests = [0; CLIENTS];
+    let mut replies = [0; CLIENTS];
+    until(now, |t| {
+        for event in poll(hub, t, events) {
+            let TransportEvent::Message(m) = event else {
+                panic!("server exchange {event:?}")
+            };
+            let i = usize::from(m.payload[0]);
+            assert_eq!(m.session, peers[i].remote());
+            assert_eq!(m.lane, Lane::ReliableOrdered);
+            assert_eq!(m.payload, payload(i, requests[i]));
+            requests[i] += 1;
+            hub.try_send(m.session, OutboundMessage::reliable_ordered(m.payload))
+                .unwrap();
+        }
+        hub.flush(t);
+        for (i, peer) in peers.iter_mut().enumerate() {
+            for event in poll(&mut peer.client, t, events) {
+                let TransportEvent::Message(m) = event else {
+                    panic!("client exchange {event:?}")
+                };
+                assert_eq!(m.session, peer.client.session_id());
+                assert_eq!(m.lane, Lane::ReliableOrdered);
+                assert_eq!(m.payload, payload(i, replies[i]));
+                replies[i] += 1;
+            }
+        }
+        replies == [BURST; CLIENTS]
+            && peers.iter().all(|p| {
+                ordered(hub, p.remote()).queued_messages == 0
+                    && ordered(&p.client, p.client.session_id()).queued_messages == 0
+            })
+    });
+    assert_eq!(requests, [BURST; CLIENTS]);
+    assert_eq!(hub.active_sessions(), CLIENTS);
+}
+
+fn stall_one_peer(
+    hub: &mut Server,
+    peers: &mut [Peer],
+    now: &mut Timestamp,
+    events: &mut Vec<TransportEvent>,
+) {
+    let slow = peers[0].remote();
+    let before = hub.backpressure_count();
+    let previous_retries = ordered(hub, slow).software_retransmits;
+    for seq in 0..BURST {
+        hub.try_send(
+            slow,
+            OutboundMessage::reliable_ordered(payload(0, seq).to_vec()),
+        )
+        .unwrap();
+    }
+    let rejected = hub
+        .try_send(
+            slow,
+            OutboundMessage::reliable_ordered(payload(0, BURST).to_vec()),
+        )
+        .unwrap_err();
+    assert_eq!(rejected.error, SendError::WouldBlock);
+    assert_eq!(hub.backpressure_count(), before + 1);
+    for (i, p) in peers.iter().enumerate().skip(1) {
+        hub.try_send(
+            p.remote(),
+            OutboundMessage::reliable_ordered(payload(i, 0).to_vec()),
+        )
+        .unwrap();
+    }
+    hub.flush(*now);
+    // Withhold the first client's poll, including its ACKs, until every other
+    // session has made progress. Drive timers without sleeping the test thread.
+    let mut received = [0; CLIENTS];
+    until(now, |t| {
+        assert!(poll(hub, t, events).next().is_none());
+        for (i, p) in peers.iter_mut().enumerate().skip(1) {
+            for event in poll(&mut p.client, t, events) {
+                let TransportEvent::Message(m) = event else {
+                    panic!("healthy peer {event:?}")
+                };
+                assert_eq!(m.payload, payload(i, 0));
+                received[i] += 1;
+            }
+        }
+        received[1..] == [1; CLIENTS - 1]
+            && peers[1..]
+                .iter()
+                .all(|p| ordered(hub, p.remote()).queued_messages == 0)
+    });
+    assert_eq!(ordered(hub, slow).queued_messages, BURST);
+    *now = now.saturating_add_micros(config().reliable.max_rto_us);
+    hub.flush(*now);
+    assert!(ordered(hub, slow).software_retransmits > previous_retries);
+    let mut retry = Some(rejected.message);
+    until(now, |t| {
+        for event in poll(&mut peers[0].client, t, events) {
+            let TransportEvent::Message(m) = event else {
+                panic!("recovering peer {event:?}")
+            };
+            assert_eq!(m.payload, payload(0, received[0]));
+            received[0] += 1;
+        }
+        assert!(poll(hub, t, events).next().is_none());
+        if ordered(hub, slow).queued_messages == 0
+            && let Some(message) = retry.take()
+        {
+            hub.try_send(slow, message).unwrap();
+        }
+        received[0] == BURST + 1 && ordered(hub, slow).queued_messages == 0
+    });
 }
 
 #[test]
@@ -60,83 +267,66 @@ fn udp() {
 }
 
 fn workload(bench: &mut Bench) {
-    let config = UdpConfig {
-        peer_timeout: Duration::ZERO,
-        max_peers: 32,
-        retransmit_interval: Duration::from_millis(500),
-        ..Default::default()
-    };
-    let mut hub = UdpServerHub::bind(LOCAL, config).unwrap();
-    let addr = hub.local_addr().unwrap();
+    let mut now = Timestamp::ZERO;
+    let mut hub = Server::bind(
+        (Ipv4Addr::LOCALHOST, 0),
+        UdpPsk::new(KEY),
+        authenticate,
+        config(),
+        now,
+        Default::default(),
+    )
+    .unwrap();
+    let mut events = Vec::with_capacity(CLIENTS * BURST);
     let mut run = |measure: Option<&mut Bench>| {
-        let socket = UdpSocket::bind(LOCAL).unwrap();
-        let mut clients =
-            vec![UdpPeerTransport::from_socket(socket.try_clone().unwrap(), addr, config).unwrap()];
-        clients.extend((1..32).map(|_| UdpPeerTransport::bind(LOCAL, addr, config).unwrap()));
-        exchange(&mut hub, &mut clients);
-        exchange(&mut hub, &mut clients);
-        let check_retransmit = measure.as_ref().is_some_and(|b| !b.timing);
+        let mut peers = connect(&mut hub, &mut now, &mut events);
+        for _ in 0..2 {
+            exchange(&mut hub, &mut peers, &mut now, &mut events);
+        }
         if let Some(bench) = measure {
-            // One sender and two receiving payloads per echoed packet.
-            bench.steady("udp", 5, 5 * 32 * 3 * 3, 0, || {
-                exchange(&mut hub, &mut clients)
-            });
+            const TICKS: usize = 5;
+            // Windows loopback measured 32 allocations and 15,040 bytes per
+            // client/round. Allow for extra polls when datagrams arrive late.
+            let mut round = || exchange(&mut hub, &mut peers, &mut now, &mut events);
+            if bench.timing {
+                round();
+            } else {
+                let sample = measure_allocs(&mut round);
+                assert!(sample.alloc_bytes <= CLIENTS * 24 * 1024, "{sample:?}");
+                assert_eq!(sample.live_bytes_delta, 0);
+            }
+            bench.steady("udp", TICKS, TICKS * CLIENTS * 48, 0, round);
+            bench.counters(&[("clients", CLIENTS), ("echoes_per_tick", CLIENTS * BURST)]);
         }
-        if check_retransmit {
-            let peer = socket.local_addr().unwrap();
-            let client = &mut clients[0];
-            // Consume the first datagram before the transport can see it.
-            hub.send_to(peer, packet(1)).unwrap();
-            let mut buf = [0; 128];
-            until(|| match socket.recv(&mut buf) {
-                Ok(n) => {
-                    assert_eq!(&buf[n - 48..n], &[1; 48]);
-                    true
+        stall_one_peer(&mut hub, &mut peers, &mut now, &mut events);
+        // Reclaim all slots while they still have reliable data outstanding.
+        for p in &peers {
+            hub.try_send(
+                p.remote(),
+                OutboundMessage::reliable_ordered(vec![4; BYTES]),
+            )
+            .unwrap();
+        }
+        hub.flush(now);
+        for p in &peers {
+            assert_eq!(ordered(&hub, p.remote()).unacked_bytes, Some(BYTES));
+            hub.disconnect(p.remote(), DisconnectReason::LocalClose(1));
+            assert!(hub.telemetry(p.remote()).is_none());
+        }
+        assert_eq!(hub.active_sessions(), 0);
+        assert_eq!(hub.bulk_in_flight_bytes(None), 0);
+        let mut retired = 0;
+        for event in poll(&mut hub, now, &mut events) {
+            assert!(matches!(
+                event,
+                TransportEvent::Disconnected {
+                    reason: DisconnectReason::LocalClose(1),
+                    ..
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
-                Err(e) => panic!("{e}"),
-            });
-            for i in 2..=3 {
-                hub.send_to(peer, packet(i)).unwrap();
-            }
-            until(|| {
-                assert!(client.recv().is_none());
-                hub.poll().unwrap();
-                hub.peer_stats(peer).unwrap().pending_reliable == 1
-            });
-            std::thread::sleep(config.retransmit_interval);
-            for i in 1..=3 {
-                until(|| {
-                    hub.poll().unwrap();
-                    client.recv().is_some_and(|p| {
-                        assert_eq!(p.bytes, [i; 48]);
-                        true
-                    })
-                });
-            }
-            until(|| {
-                hub.poll().unwrap();
-                hub.peer_stats(peer).unwrap().pending_reliable == 0
-            });
-            assert_eq!(hub.peer_stats(peer).unwrap().retransmits, 1);
+            ));
+            retired += 1;
         }
-        for client in &clients {
-            let peer = client.local_addr().unwrap();
-            assert_eq!(client.stats().pending_reliable, 0);
-            assert_eq!(hub.peer_stats(peer).unwrap().pending_reliable, 0);
-        }
-        // Retire links with real outstanding data, before the clients acknowledge it.
-        for client in &clients {
-            let peer = client.local_addr().unwrap();
-            hub.send_to(peer, packet(4)).unwrap();
-            assert_eq!(hub.peer_stats(peer).unwrap().pending_reliable, 1);
-        }
-        assert_eq!(hub.evict_idle_peers(), 32);
-        for client in &clients {
-            assert!(hub.peer_stats(client.local_addr().unwrap()).is_none());
-        }
-        assert_eq!(hub.connected_peers().len(), 0);
-        assert!(hub.recv().is_none());
+        assert_eq!(retired, CLIENTS);
     };
     run(Some(bench));
     bench.soak("udp", 3, || run(None));

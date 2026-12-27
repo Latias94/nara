@@ -99,7 +99,7 @@ fn late_input_rehydrates_model_convex_hulls_from_tick_zero() {
         )
         .unwrap();
         let mut session = short_session(app);
-        assert_eq!(session.current_tick(), NetTick(0));
+        assert_eq!(session.fixed_tick(), 0);
         assert!(
             session
                 .app()
@@ -114,15 +114,11 @@ fn late_input_rehydrates_model_convex_hulls_from_tick_zero() {
                 .get::<CompoundCollider3d>(entity)
                 .is_none()
         );
-        session
-            .submit_local_input(LOCAL, RecordedActions::default())
-            .unwrap();
+        session.send_local(RecordedActions::default()).unwrap();
         if !late {
-            session
-                .submit_input(REMOTE, NetTick(1), correction("model"))
-                .unwrap();
+            session.confirm(REMOTE, 1, correction("model")).unwrap();
         }
-        session.advance().unwrap();
+        session.step().unwrap();
         assert!(
             session
                 .app()
@@ -145,10 +141,8 @@ fn late_input_rehydrates_model_convex_hulls_from_tick_zero() {
                 .entity_mut(entity)
                 .remove::<ModelScene3dSource>();
             assert_eq!(
-                session
-                    .submit_input(REMOTE, NetTick(1), correction("model"))
-                    .unwrap(),
-                Some(NetTick(1))
+                session.confirm(REMOTE, 1, correction("model")).unwrap(),
+                Some(1)
             );
         }
         let world = session.app().world();
@@ -163,11 +157,7 @@ fn late_input_rehydrates_model_convex_hulls_from_tick_zero() {
             world.resource::<PhysicsWorld3d>().committed_bodies().len(),
             1
         );
-        session
-            .digest_record(NetTick(1))
-            .unwrap()
-            .confirmed
-            .unwrap()
+        session.settled(1).unwrap()
     };
     assert_eq!(run(false), run(true));
 }
@@ -211,14 +201,12 @@ fn cancelling_a_collider_swap_preserves_existing_3d_spatial_components() {
     )
     .unwrap();
     let mut session = short_session(app);
-    session.advance().unwrap();
+    session.step().unwrap();
     assert!(session.app().world().get::<Collider3d>(spatial).is_some());
     assert!(session.app().world().get::<Collider3d>(solid).is_none());
     assert_eq!(
-        session
-            .submit_input(REMOTE, NetTick(1), correction("keep"))
-            .unwrap(),
-        Some(NetTick(1))
+        session.confirm(REMOTE, 1, correction("keep")).unwrap(),
+        Some(1)
     );
     let world = session.app().world();
     assert!(world.get::<Collider3d>(spatial).is_none());

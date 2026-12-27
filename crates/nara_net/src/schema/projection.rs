@@ -1,10 +1,67 @@
 use crate::NetError;
 use reelback::wire::{
-    ComponentId, ComponentSchema, SchemaFingerprint, SchemaTable, ViewMask,
+    ComponentId, ComponentSchema, FieldDesc, FieldKind, SchemaFingerprint, SchemaTable, ViewMask,
     validate_component_words_for_view,
 };
 use reelback_core::{EntityKey, SpawnKey};
 use std::{any::TypeId, collections::BTreeMap};
+
+/// Interpolate a scalar shadow without subtracting opposite-sign extrema.
+/// The endpoint weights also preserve small values next to very large ones.
+pub fn interpolate_scalar(from: f64, to: f64, t: f64) -> Result<f64, NetError> {
+    if !from.is_finite() || !to.is_finite() || !(0.0..=1.0).contains(&t) {
+        return Err(NetError::QuantizationInvalid(
+            "invalid interpolation bounds",
+        ));
+    }
+    Ok((1. - t) * from + t * to)
+}
+
+/// Uniform scalar grid with an inclusive upper code. Both endpoints participate
+/// in the field fingerprint, even for grids with the same number of steps.
+#[derive(Clone, Copy, Debug)]
+pub struct ScalarGrid {
+    min: f32,
+    max: f32,
+    steps: u32,
+}
+impl ScalarGrid {
+    pub fn new(min: f32, max: f32, steps: u32) -> Result<Self, NetError> {
+        if !min.is_finite() || !max.is_finite() || min >= max || steps == 0 {
+            return Err(NetError::InvalidConfig("invalid scalar grid"));
+        }
+        Ok(Self {
+            min: min + 0.,
+            max: max + 0.,
+            steps,
+        })
+    }
+    pub const fn field(self, name: &'static str) -> FieldDesc {
+        FieldDesc::new(
+            name,
+            FieldKind::BoundedU32 {
+                min: 0,
+                max: self.steps,
+            },
+        )
+        .with_semantic_tag(((self.min.to_bits() as u64) << 32) | self.max.to_bits() as u64)
+    }
+    pub fn encode(self, value: f32) -> Result<u32, NetError> {
+        if !(self.min..=self.max).contains(&value) {
+            return Err(NetError::QuantizationInvalid("outside scalar grid"));
+        }
+        let normalized =
+            (f64::from(value) - f64::from(self.min)) / (f64::from(self.max) - f64::from(self.min));
+        Ok((normalized * f64::from(self.steps)).round() as u32)
+    }
+    pub fn decode(self, code: u32) -> Result<f32, NetError> {
+        if code > self.steps {
+            return Err(NetError::QuantizationInvalid("invalid scalar code"));
+        }
+        let t = f64::from(code) / f64::from(self.steps);
+        Ok(interpolate_scalar(f64::from(self.min), f64::from(self.max), t)? as f32)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntityIdentityRecord {
@@ -124,22 +181,36 @@ pub enum FieldChange<'a> {
     Set(&'a [u32]),
     Clear,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ComponentPresence {
+/// Field zero of an ECS shadow. Absent payload words must be zero so a
+/// removal cannot retain hidden data from the previous revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentPresence<'a> {
     Removed,
-    Present(Vec<u32>),
+    Present(&'a [u32]),
 }
-impl ComponentPresence {
-    pub fn encode(&self) -> Vec<u32> {
+impl<'a> ComponentPresence<'a> {
+    // Reserve one Boolean in the 64-field schema. Other fields use at most two words each.
+    const MAX_PAYLOAD_WORDS: usize = (reelback::wire::schema::MAX_FIELDS_PER_SCHEMA - 1) * 2;
+    pub fn encode(&self, width: usize) -> Result<Vec<u32>, NetError> {
+        if width > Self::MAX_PAYLOAD_WORDS {
+            return Err(NetError::Malformed("invalid presence width"));
+        }
+        let count = width + 1;
         match self {
-            Self::Removed => vec![0],
-            Self::Present(w) => std::iter::once(1).chain(w.iter().copied()).collect(),
+            Self::Removed => Ok(vec![0; count]),
+            Self::Present(w) if w.len() == width => {
+                Ok(std::iter::once(1).chain(w.iter().copied()).collect())
+            }
+            _ => Err(NetError::Malformed("invalid presence width")),
         }
     }
-    pub fn decode(words: &[u32], width: usize) -> Result<Self, NetError> {
+    pub fn decode(words: &'a [u32], width: usize) -> Result<Self, NetError> {
+        if width > Self::MAX_PAYLOAD_WORDS {
+            return Err(NetError::Malformed("invalid presence width"));
+        }
         match words {
-            [0] => Ok(Self::Removed),
-            [1, w @ ..] if w.len() == width => Ok(Self::Present(w.to_vec())),
+            [0, w @ ..] if w.len() == width && w.iter().all(|&v| v == 0) => Ok(Self::Removed),
+            [1, w @ ..] if w.len() == width => Ok(Self::Present(w)),
             _ => Err(NetError::Malformed("invalid presence")),
         }
     }
@@ -159,9 +230,16 @@ impl InternedStringTable {
             max_entries,
         }
     }
+    /// Query a negotiated dictionary without extending it after admission.
+    pub fn lookup(&self, s: &str) -> Option<InternedId> {
+        self.strings
+            .iter()
+            .position(|v| v == s)
+            .map(|i| InternedId(i as u32))
+    }
     pub fn intern(&mut self, s: &str) -> Result<InternedId, NetError> {
-        if let Some(i) = self.strings.iter().position(|v| v == s) {
-            return Ok(InternedId(i as u32));
+        if let Some(id) = self.lookup(s) {
+            return Ok(id);
         }
         if self.strings.len() >= self.max_entries as usize || s.len() > self.remaining {
             return Err(NetError::Malformed("dictionary budget"));
@@ -189,7 +267,6 @@ impl InternedStringTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reelback::wire::{FieldDesc, FieldKind};
     #[test]
     fn view_changes_are_atomic() {
         const K: FieldKind = FieldKind::BoundedU32 { min: 0, max: 100 };
@@ -251,10 +328,12 @@ fn bounded_dictionary_and_identity() {
         ..old
     };
     assert!(old.resolve(&new).is_err());
-    for v in [
-        ComponentPresence::Removed,
-        ComponentPresence::Present(vec![0]),
-    ] {
-        assert_eq!(ComponentPresence::decode(&v.encode(), 1).unwrap(), v)
+    for v in [ComponentPresence::Removed, ComponentPresence::Present(&[0])] {
+        assert_eq!(
+            ComponentPresence::decode(&v.encode(1).unwrap(), 1).unwrap(),
+            v
+        )
     }
+    assert!(ComponentPresence::decode(&[0, 1], 1).is_err());
+    assert!(ComponentPresence::decode(&[0], 1).is_err());
 }

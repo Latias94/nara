@@ -126,7 +126,7 @@ impl PortableState {
         }
         Ok(())
     }
-    fn validate_mode(&self, manifest: &HostManifest) -> Result<(), NetError> {
+    pub(crate) fn validate_mode(&self, manifest: &HostManifest) -> Result<(), NetError> {
         use crate::schema::NetMode;
         let expected = match self.domain {
             AuthorityDomain::ArenaCommitted => NetMode::Arena,

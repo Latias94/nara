@@ -234,13 +234,5 @@ fn partial_hook_success_is_retained_across_retry_and_reconciled() {
     assert_eq!(restores.load(Ordering::Relaxed), 4);
 }
 pub(super) fn aborted(a: reelback_core::RollbackAbort<NetError>) -> NetError {
-    use reelback_core::AbortDisposition;
-    NetError::RollbackAborted {
-        disposition: match a.disposition {
-            AbortDisposition::CleanPreMutation => "clean_pre_mutation",
-            AbortDisposition::RescuedToPrePlan => "rescued_to_pre_plan",
-            AbortDisposition::WorldMutated { .. } => "world_mutated",
-        },
-        reason: format!("{a:?}"),
-    }
+    NetError::Rollback(Box::new(a))
 }

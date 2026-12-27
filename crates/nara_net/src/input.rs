@@ -258,6 +258,9 @@ pub trait NetworkInput:
     /// `FixedInputOverride` pipeline.
     fn to_recorded_actions(&self) -> Result<RecordedActions, NetError>;
 
+    fn host_messages(&self) -> &[QuantizedHostMessage] {
+        &[]
+    }
     /// Optional frame-bound `replay_buffer_clear` override.
     fn replay_buffer_clear(&self) -> Option<bool> {
         None
@@ -426,6 +429,82 @@ impl QuantizedInputFrame {
         Ok(RecordedActions::merge_seats(by_seat)?)
     }
 
+    /// Check merged action capacity before publishing any (player, frame, input) confirmations.
+    /// Pass the inclusive end of the admitted input window, including sparse future confirmations.
+    /// Reelback still owns queue admission, prediction records, and the actual insertions.
+    pub fn preflight_input_batch(
+        queues: &[reelback_core::InputQueue<Self>],
+        batch: &[(usize, BeforeFrame, Self)],
+        through: BeforeFrame,
+    ) -> Result<(), NetError> {
+        let mut pending: Vec<_> = batch.iter().collect();
+        pending.sort_unstable_by_key(|(player, frame, _)| (*frame, *player));
+        let Some(first) = pending.first().map(|entry| entry.1) else {
+            return Ok(());
+        };
+        // A u16 span covers every Reelback 0.1 session window and bounds the
+        // scan even if a caller passes an untrusted far-future frame number.
+        if u16::try_from(through.get().saturating_sub(first.get())).is_err()
+            || queues.iter().any(|q| q.floor_frame() > first)
+            || batch
+                .iter()
+                .any(|(player, frame, _)| *player >= queues.len() || *frame > through)
+        {
+            return Err(NetError::InvalidConfig(
+                "input batch outside retained player window",
+            ));
+        }
+
+        // Keep only a borrowed prediction source per player. A later confirmed input
+        // supersedes it, including when both confirmations belong to this batch.
+        let mut sources = vec![None; queues.len()];
+        let mut inputs = Vec::with_capacity(queues.len());
+        let default = Self::default();
+        let mut pending = pending.into_iter().peekable();
+        for raw in first.get()..=through.get() {
+            let frame = BeforeFrame(raw);
+            // In gaps only continuous values and progress carry over. Both counts
+            // were already checked at the previous occupied frame.
+            if pending.peek().is_none_or(|entry| entry.1 != frame)
+                && queues.iter().all(|q| q.get_confirmed(frame).is_none())
+            {
+                continue;
+            }
+            while let Some((player, _, input)) = pending.next_if(|entry| entry.1 == frame) {
+                let source = &mut sources[*player];
+                if matches!(*source, Some((at, prior)) if at == frame && prior != input)
+                    || queues[*player]
+                        .get_confirmed(frame)
+                        .is_some_and(|prior| prior != input)
+                {
+                    return Err(NetError::InvalidConfig("conflicting input confirmation"));
+                }
+                *source = Some((frame, input));
+            }
+            inputs.clear();
+            for (player, queue) in queues.iter().enumerate() {
+                let input = if let Some(confirmed) = queue.get_confirmed(frame) {
+                    sources[player] = None;
+                    confirmed.clone()
+                } else if let Some((at, proposed)) = sources[player] {
+                    if at == frame {
+                        proposed.clone()
+                    } else {
+                        NaraInputPredictor.predict(player, frame, Some(proposed), &default)
+                    }
+                } else {
+                    queue
+                        .peek_for_sim(player, frame, &NaraInputPredictor, &default)
+                        .map_err(|_| NetError::InvalidConfig("missing retained player input"))?
+                        .0
+                };
+                inputs.push(input);
+            }
+            Self::merge_to_recorded_actions(&inputs)?;
+        }
+        Ok(())
+    }
+
     /// Returns the deterministic wire size and validates against usable MTU limits BEFORE
     /// committing the frame to any transport or `ArenaRoom` send history (P1-16).
     pub fn validate_mtu(&self, usable_mtu: usize, mode_b_limit: bool) -> Result<Vec<u8>, NetError> {
@@ -497,6 +576,9 @@ impl NetworkInput for QuantizedInputFrame {
         Ok(recorded)
     }
 
+    fn host_messages(&self) -> &[QuantizedHostMessage] {
+        &self.host_messages
+    }
     fn replay_buffer_clear(&self) -> Option<bool> {
         Some(self.replay_buffer_clear)
     }

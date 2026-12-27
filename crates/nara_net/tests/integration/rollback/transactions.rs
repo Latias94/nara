@@ -224,7 +224,15 @@ fn capacity_input(seat: InputSeatId, field: InputField, count: usize) -> Recorde
 
 #[test]
 fn confirming_a_batch_rejects_overflow_in_each_merged_input_field() {
-    let tick = NetTick(2);
+    use nara_input::{FixedActionState, InputSeatId, RecordedActions};
+    use nara_net::{
+        NetError,
+        input::{NaraInputPredictor, QuantizedInputFrame},
+        reelback_core::{BeforeFrame, InputQueue, InsertInputOutcome, RollbackBackend},
+        rollback::{NaraSimulation, RollbackWorldRunner},
+    };
+
+    let frame = BeforeFrame(1);
     for field in [
         InputField::Held,
         InputField::Continuous,
@@ -232,30 +240,48 @@ fn confirming_a_batch_rejects_overflow_in_each_merged_input_field() {
         InputField::Edges,
     ] {
         let runner = RollbackWorldRunner::new(app_with_input()).unwrap();
-        let mut session = RollbackSession::new(config(), runner).unwrap();
+        let mut sim = NaraSimulation::<QuantizedInputFrame>::new(runner).unwrap();
+        let mut queues = [(); 2].map(|_| InputQueue::new(12, BeforeFrame::ZERO));
         let limit = match field {
             InputField::Edges => ReplayLog::MAX_EDGES_PER_TICK,
             _ => VALUE_LIMIT,
         };
-        let result = session.submit_inputs([
-            (LOCAL, tick, capacity_input(LOCAL, field, limit)),
-            (REMOTE, tick, capacity_input(REMOTE, field, 1)),
-        ]);
+        let oversized = [(0, limit), (1, 1)].map(|(player, count)| {
+            let actions = capacity_input(InputSeatId::new(player as u32), field, count);
+            let input =
+                QuantizedInputFrame::from_recorded_actions(&actions, false, vec![]).unwrap();
+            (player, frame, input)
+        });
         assert!(
             matches!(
-                result,
+                QuantizedInputFrame::preflight_input_batch(&queues, &oversized, frame),
                 Err(NetError::Input(RecordedActionsError::InvalidSnapshot))
             ),
             "{field:?}"
         );
-        assert_eq!(session.current_tick(), NetTick(0));
-        session
-            .submit_inputs([LOCAL, REMOTE].map(|seat| (seat, tick, RecordedActions::default())))
-            .unwrap();
-        session.advance().unwrap();
-        session.advance().unwrap();
+        assert!(queues.iter().all(|q| q.get_confirmed(frame).is_none()));
+        assert_eq!(sim.tick().unwrap(), BeforeFrame::ZERO);
+        let empty = QuantizedInputFrame::default();
+        let retry = [0, 1].map(|player| (player, frame, empty.clone()));
+        QuantizedInputFrame::preflight_input_batch(&queues, &retry, frame).unwrap();
+        for (player, at, input) in retry {
+            assert_eq!(
+                queues[player].insert_confirmed(at, input),
+                InsertInputOutcome::Inserted {
+                    mispredicted: false
+                }
+            );
+        }
+        for at in [BeforeFrame::ZERO, frame] {
+            let inputs = [0usize, 1].map(|i| {
+                queues[i]
+                    .resolve_for_sim(i, at, &NaraInputPredictor, &empty)
+                    .unwrap()
+            });
+            sim.step(at, &inputs).unwrap();
+        }
         assert_eq!(
-            session
+            sim.runner()
                 .app()
                 .world()
                 .resource::<FixedActionState>()
@@ -267,23 +293,61 @@ fn confirming_a_batch_rejects_overflow_in_each_merged_input_field() {
 
 #[test]
 fn late_confirmation_checks_predictions_at_sparse_future_ticks_before_replaying() {
-    let runner = RollbackWorldRunner::new(app_with_input()).unwrap();
-    let mut session = RollbackSession::new(config(), runner).unwrap();
-    let early = NetTick(1);
-    let later = NetTick(5);
-    let full = capacity_input(LOCAL, InputField::Continuous, VALUE_LIMIT);
-    let remote = held(REMOTE, "future");
-    session.submit_input(REMOTE, later, remote.clone()).unwrap();
-    session.advance().unwrap();
-    let before = session.digest_record(early).unwrap().predicted;
+    use nara_input::{FixedActionState, InputSeatId, RecordedActions};
+    use nara_net::{
+        NetError,
+        input::{NaraInputPredictor, QuantizedInputFrame},
+        reelback_core::{BeforeFrame, InputQueue, InsertInputOutcome, RollbackBackend},
+        rollback::{NaraSimulation, RollbackWorldRunner},
+    };
+
+    let early = BeforeFrame::ZERO;
+    let later = BeforeFrame(4);
+    let mut queues = [(); 2].map(|_| InputQueue::new(12, early));
+    let mut sim = NaraSimulation::<QuantizedInputFrame>::new(
+        RollbackWorldRunner::new(app_with_input()).unwrap(),
+    )
+    .unwrap();
+    let quantize = |actions: &RecordedActions| {
+        QuantizedInputFrame::from_recorded_actions(actions, false, vec![]).unwrap()
+    };
+    let remote = capacity_input(InputSeatId::new(1), InputField::Held, 1);
+    assert_eq!(
+        queues[1].insert_confirmed(later, quantize(&remote)),
+        InsertInputOutcome::Inserted {
+            mispredicted: false
+        }
+    );
+    let empty = QuantizedInputFrame::default();
+    let advance = |sim: &mut NaraSimulation<QuantizedInputFrame>,
+                   queues: &mut [InputQueue<QuantizedInputFrame>; 2],
+                   frame| {
+        let inputs = [0usize, 1].map(|i| {
+            queues[i]
+                .resolve_for_sim(i, frame, &NaraInputPredictor, &empty)
+                .unwrap()
+        });
+        sim.step(frame, &inputs).unwrap();
+    };
+    let mut slot = None;
+    sim.capture(&mut slot).unwrap();
+    advance(&mut sim, &mut queues, early);
+    let before = sim.state_digest().unwrap();
+    let full = capacity_input(InputSeatId::PRIMARY, InputField::Continuous, VALUE_LIMIT);
+    let batch = [
+        (0, early, quantize(&full)),
+        (0, BeforeFrame(1), empty.clone()),
+    ];
     assert!(matches!(
-        session.submit_input(LOCAL, early, full.clone()),
+        QuantizedInputFrame::preflight_input_batch(&queues, &batch[..1], later),
         Err(NetError::Input(RecordedActionsError::InvalidSnapshot))
     ));
-    assert_eq!(session.current_tick(), early);
-    assert_eq!(session.digest_record(early).unwrap().predicted, before);
+    assert_eq!(sim.tick().unwrap(), BeforeFrame(1));
+    assert_eq!(sim.state_digest().unwrap(), before);
+    assert_eq!(sim.restore_generation(), 0);
+    assert!(queues[0].get_confirmed(early).is_none());
     assert_eq!(
-        session
+        sim.runner()
             .app()
             .world()
             .resource::<FixedActionState>()
@@ -291,21 +355,23 @@ fn late_confirmation_checks_predictions_at_sparse_future_ticks_before_replaying(
         RecordedActions::default()
     );
 
-    // The same confirmation is valid when the batch also ends its prediction before tick 5.
-    assert_eq!(
-        session
-            .submit_inputs([
-                (LOCAL, early, full),
-                (LOCAL, NetTick(2), RecordedActions::default()),
-            ])
-            .unwrap(),
-        Some(early)
-    );
-    for _ in 2..=later.0 {
-        session.advance().unwrap();
+    // A second confirmation ends the carried continuous input before the sparse remote frame.
+    QuantizedInputFrame::preflight_input_batch(&queues, &batch, later).unwrap();
+    for (player, at, input) in batch {
+        assert_eq!(
+            queues[player].insert_confirmed(at, input),
+            InsertInputOutcome::Inserted {
+                mispredicted: at == early
+            }
+        );
+    }
+    sim.restore(slot.as_ref().unwrap()).unwrap();
+    sim.recycle_slot(&mut slot);
+    for raw in early.get()..=later.get() {
+        advance(&mut sim, &mut queues, BeforeFrame(raw));
     }
     assert_eq!(
-        session
+        sim.runner()
             .app()
             .world()
             .resource::<FixedActionState>()
@@ -316,50 +382,98 @@ fn late_confirmation_checks_predictions_at_sparse_future_ticks_before_replaying(
 
 #[test]
 fn direct_input_queue_confirmation_leaves_previously_confirmed_seats_intact_on_overflow() {
-    let mut queue = RollbackInputQueue::new(config(), NetTick(0)).unwrap();
-    let tick = NetTick(2);
-    let remote = held(REMOTE, "remote");
-    queue.confirm(REMOTE, tick, remote.clone()).unwrap();
-    let full = capacity_input(LOCAL, InputField::Held, VALUE_LIMIT);
+    use nara_input::InputSeatId;
+    use nara_net::{
+        NetError,
+        input::{NaraInputPredictor, QuantizedInputFrame},
+        reelback_core::{BeforeFrame, InputQueue, InsertInputOutcome},
+    };
+
+    let mut queues = [(); 2].map(|_| InputQueue::new(12, BeforeFrame::ZERO));
+    let frame = BeforeFrame(1);
+    let remote = capacity_input(InputSeatId::new(1), InputField::Held, 1);
+    let confirmed = QuantizedInputFrame::from_recorded_actions(&remote, false, vec![]).unwrap();
+    assert_eq!(
+        queues[1].insert_confirmed(frame, confirmed.clone()),
+        InsertInputOutcome::Inserted {
+            mispredicted: false
+        }
+    );
+    let full = capacity_input(InputSeatId::PRIMARY, InputField::Held, VALUE_LIMIT);
+    let proposed = QuantizedInputFrame::from_recorded_actions(&full, false, vec![]).unwrap();
     assert!(matches!(
-        queue.confirm(LOCAL, tick, full),
+        QuantizedInputFrame::preflight_input_batch(&queues, &[(0, frame, proposed)], frame),
         Err(NetError::Input(RecordedActionsError::InvalidSnapshot))
     ));
-    assert!(queue.input(LOCAL, tick).is_none());
-    assert_eq!(queue.input(REMOTE, tick).unwrap().actions(), &remote);
-    queue.resolve_tick(NetTick(1)).unwrap();
-    assert_eq!(queue.resolve_tick(tick).unwrap(), remote);
+    assert!(queues[0].get_confirmed(frame).is_none());
+    assert_eq!(queues[1].get_confirmed(frame), Some(&confirmed));
+    let empty = QuantizedInputFrame::default();
+    for at in [BeforeFrame::ZERO, frame] {
+        let inputs = [0usize, 1].map(|i| {
+            queues[i]
+                .resolve_for_sim(i, at, &NaraInputPredictor, &empty)
+                .unwrap()
+        });
+        let merged = QuantizedInputFrame::merge_to_recorded_actions(&inputs).unwrap();
+        if at == frame {
+            assert_eq!(merged, remote);
+        } else {
+            assert!(merged.held().is_empty());
+        }
+    }
 }
 
 #[test]
 fn confirmations_can_merge_one_buffer_discard_per_seat_at_capacity() {
-    let mut queue = RollbackInputQueue::new(
-        RollbackConfig {
-            seat_count: MAX_SEAT_ACTION_MAPS as u32,
-            ..config()
-        },
-        NetTick(0),
-    )
-    .unwrap();
-    let tick = NetTick(1);
+    use nara_input::{InputSeatId, RecordedActions};
+    use nara_net::{
+        input::{NaraInputPredictor, QuantizedInputFrame},
+        reelback_core::{BeforeFrame, InputCodec, InputQueue, InsertInputOutcome},
+    };
+
+    let frame = BeforeFrame::ZERO;
     let seats: Vec<_> = (0..MAX_SEAT_ACTION_MAPS as u32)
         .map(InputSeatId::new)
         .collect();
-    for &seat in &seats {
-        // Decode the wire representation to supply the discard captured by a live seat.
-        let discard = (
-            Vec::<RecordedHeldAction>::new(),
-            Vec::<ActionEdge>::new(),
-            Vec::<RecordedActionProgress>::new(),
-            None::<Vec<RecordedHeldAction>>,
-            vec![seat],
-        );
-        let bytes = postcard::to_stdvec(&discard).unwrap();
-        let actions = postcard::from_bytes(&bytes).unwrap();
-        queue.confirm(seat, tick, actions).unwrap();
+    let mut queues: Vec<_> = seats.iter().map(|_| InputQueue::new(12, frame)).collect();
+    let mut batch = Vec::new();
+    for (player, &seat) in seats.iter().enumerate().rev() {
+        let actions = RecordedActions::from_parts([], [], Vec::<RecordedActionProgress>::new())
+            .unwrap()
+            .with_buffer_discards([seat])
+            .unwrap();
+        let input = QuantizedInputFrame::from_recorded_actions(&actions, false, vec![]).unwrap();
+        let mut bytes = Vec::new();
+        QuantizedInputFrame::encode_input(&input, &mut bytes).unwrap();
+        batch.push((
+            player,
+            frame,
+            QuantizedInputFrame::decode_input(&bytes).unwrap(),
+        ));
     }
+    QuantizedInputFrame::preflight_input_batch(&queues, &batch, frame).unwrap();
+    for (player, at, input) in batch {
+        assert_eq!(
+            queues[player].insert_confirmed(at, input),
+            InsertInputOutcome::Inserted {
+                mispredicted: false
+            }
+        );
+    }
+    let empty = QuantizedInputFrame::default();
+    let inputs: Vec<_> = queues
+        .iter_mut()
+        .enumerate()
+        .map(|(i, queue)| {
+            queue
+                .resolve_for_sim(i, frame, &NaraInputPredictor, &empty)
+                .unwrap()
+        })
+        .collect();
     assert_eq!(
-        queue.resolve_tick(tick).unwrap().buffer_discards(),
+        QuantizedInputFrame::merge_to_recorded_actions(&inputs)
+            .unwrap()
+            .buffer_discards(),
         seats.as_slice()
     );
 }
@@ -397,8 +511,9 @@ fn queued_host_messages_survive_replay_at_past_and_current_boundaries() {
             Ok(())
         })
         .unwrap();
-    let mut session = RollbackSession::new(config(), runner).unwrap();
-    let events = |session: &RollbackSession, tick| {
+    let mut session = crate::scenario::Scenario::start(config(), runner).unwrap();
+    session.sim.register_message::<Move>(1, "move").unwrap();
+    let events = |session: &crate::scenario::Scenario, tick| {
         session
             .app()
             .world()
@@ -408,35 +523,38 @@ fn queued_host_messages_survive_replay_at_past_and_current_boundaries() {
             .map(|event| event.0)
             .collect::<Vec<_>>()
     };
-    let consumed = |session: &RollbackSession| session.app().world().resource::<ConsumedMoves>().0;
-    session.advance().unwrap();
-    assert_eq!(session.queue_fixed_message(Move(4)).unwrap(), NetTick(2));
-    assert_eq!(session.queue_fixed_message(Move(6)).unwrap(), NetTick(2));
-    session.advance().unwrap();
+    let consumed =
+        |session: &crate::scenario::Scenario| session.app().world().resource::<ConsumedMoves>().0;
+    session.step().unwrap();
+    session.sim.queue_fixed_message(Move(4)).unwrap();
+    session.sim.queue_fixed_message(Move(6)).unwrap();
+    assert_eq!(session.send_local(Default::default()).unwrap(), 2);
+    session.step().unwrap();
     assert_eq!(events(&session, 2), [4, 6]);
     assert_eq!(consumed(&session), 0);
-    assert_eq!(session.queue_fixed_message(Move(8)).unwrap(), NetTick(3));
+    session.sim.queue_fixed_message(Move(8)).unwrap();
 
     assert_eq!(
         session
-            .submit_input(REMOTE, NetTick(1), held(REMOTE, "correction"))
+            .confirm(REMOTE, 1, held(REMOTE, "correction"))
             .unwrap(),
-        Some(NetTick(1))
+        Some(1)
     );
     assert_eq!(events(&session, 2), [4, 6]);
     assert_eq!(consumed(&session), 10);
     assert_eq!(
         session
-            .submit_input(LOCAL, NetTick(2), held(LOCAL, "another-correction"))
+            .confirm(REMOTE, 2, held(REMOTE, "another-correction"))
             .unwrap(),
-        Some(NetTick(2))
+        Some(2)
     );
     assert_eq!(events(&session, 2), [4, 6]);
     assert_eq!(consumed(&session), 10);
-    session.advance().unwrap();
+    assert_eq!(session.send_local(Default::default()).unwrap(), 3);
+    session.step().unwrap();
     assert_eq!(events(&session, 3), [8]);
     assert_eq!(consumed(&session), 20);
-    session.advance().unwrap();
+    session.step().unwrap();
     assert!(events(&session, 4).is_empty());
     assert_eq!(consumed(&session), 28);
 }
@@ -446,11 +564,11 @@ fn host_fixed_message_requires_a_rollback_message_log() {
     let mut app = app_with_input();
     app.add_fixed_message::<Move>().unwrap();
     let mut session =
-        RollbackSession::new(config(), RollbackWorldRunner::new(app).unwrap()).unwrap();
+        crate::scenario::Scenario::start(config(), RollbackWorldRunner::new(app).unwrap()).unwrap();
     assert!(
-        matches!(session.queue_fixed_message(Move(7)), Err(NetError::UnregisteredHostFixedMessage { message }) if message.ends_with("::Move"))
+        matches!(session.sim.queue_fixed_message(Move(7)), Err(NetError::UnregisteredHostFixedMessage { message }) if message.ends_with("::Move"))
     );
-    session.advance().unwrap();
+    session.step().unwrap();
     assert!(
         session
             .app()

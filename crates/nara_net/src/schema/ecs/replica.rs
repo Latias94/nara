@@ -1,181 +1,229 @@
-use std::{
-    any::TypeId,
-    collections::{BTreeMap, BTreeSet, HashSet},
-    num::NonZeroUsize,
-    sync::Arc,
-};
-
+//! Stage every fallible edit, including spatial promotion, before ECS publication.
+use super::*;
+use crate::rooms::CutQueue;
 use nara_core::Affine3A;
-use nara_ecs::{
-    ChildOf, Children, Component, Entity, World,
-    bevy_ecs::{
-        component::ComponentId,
-        world::{EntityWorldMut, WorldId},
-    },
-};
-use nara_reflect::Schema;
+use nara_ecs::{ChildOf, Children};
 use nara_scene_data::spatial::{
-    OriginExempt, RenderOrder2d, SpatialAffineOverride, Transform, hierarchy_into, is_origin_exempt,
+    RenderOrder2d, SpatialAffineOverride, hierarchy_into, is_origin_exempt,
 };
-
-use crate::{
-    NetComponentId, NetDecodeLimits, NetEntityId, NetError, NetGeneration, NetHandshake, NetPacket,
-    NetSessionId, NetTick, codec::decode_packet,
+use reelback_core::{
+    ConfirmationCutTracker, EntityMap, EntityResolver, QuarantineTable, ScopeEpochTracker,
 };
+use std::{collections::HashSet, sync::Arc};
 
-use super::{
-    ClientReplicator, NetEntityKey, ReplicationApplyOutcome, ReplicationRegistry,
-    client::PreparedReplica, snapshot::Replica,
-};
+#[derive(Component)]
+pub struct QuarantinedReplica;
 
-// A validated, decoded value is moved into ECS during commit.
-type Edit = Box<dyn FnOnce(&mut EntityWorldMut<'_>)>;
-
-pub(super) struct ComponentOps {
-    pub(super) encode: super::ecs_server::Encode,
-    stage: fn(&[u8]) -> Result<Edit, NetError>,
-    component: fn(&World) -> Option<ComponentId>,
-    register: fn(&mut World) -> ComponentId,
-    origin: OriginComponents,
-    remove: fn(&mut EntityWorldMut<'_>),
-}
-
-impl ReplicationRegistry {
-    pub fn register_ecs<T: Schema + Component>(
-        &mut self,
-    ) -> Result<crate::NetComponentId, NetError> {
-        let id = self.register::<T>()?;
-        self.set_ecs(
-            id,
-            ComponentOps {
-                encode: super::ecs_server::encode::<T>,
-                stage: |bytes| {
-                    let value = T::decode_postcard(bytes)?;
-                    Ok(Box::new(move |entity| {
-                        entity.insert(value);
-                    }))
-                },
-                component: World::component_id::<T>,
-                register: World::register_component::<T>,
-                origin: OriginComponents {
-                    transform: TypeId::of::<T>() == TypeId::of::<Transform>(),
-                    exempt: TypeId::of::<T>() == TypeId::of::<OriginExempt>(),
-                },
-                remove: |entity| {
-                    if entity.contains::<T>() {
-                        entity.remove::<T>();
-                    }
-                },
-            },
-        );
-        Ok(id)
-    }
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProjectionChanges {
+    pub spawned: Vec<EntityKey>,
+    pub updated: Vec<EntityKey>,
+    pub despawned: Vec<EntityKey>,
 }
 
 #[derive(Default)]
-pub struct NetEntityMap {
-    incoming: BTreeMap<NetEntityId, (Entity, NetGeneration)>,
-    outgoing: BTreeMap<Entity, NetEntityKey>,
+struct Row {
+    components: BTreeMap<ComponentId, Vec<u32>>,
+    revisions: BTreeMap<ComponentId, u64>,
+    spawn_gen: u64,
 }
+type Rows = BTreeMap<EntityKey, Row>;
 
-impl NetEntityMap {
-    pub fn get(&self, id: NetEntityId) -> Option<(Entity, NetGeneration)> {
-        self.incoming.get(&id).copied()
-    }
-
-    pub fn key(&self, entity: Entity) -> Option<NetEntityKey> {
-        self.outgoing.get(&entity).copied()
-    }
-
-    /// Iterates live replica mappings in ascending network ID order.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = (NetEntityKey, Entity)> + '_ {
-        self.incoming
-            .iter()
-            .map(|(&id, &(entity, generation))| (NetEntityKey { id, generation }, entity))
-    }
-
-    pub fn len(&self) -> usize {
-        self.incoming.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.incoming.is_empty()
-    }
-
-    fn insert(&mut self, key: NetEntityKey, entity: Entity) {
-        self.incoming.insert(key.id, (entity, key.generation));
-        self.outgoing.insert(entity, key);
-    }
-
-    fn remove(&mut self, id: NetEntityId) -> Entity {
-        let (entity, _) = self
-            .incoming
-            .remove(&id)
-            .expect("prepared entity retirement");
-        self.outgoing.remove(&entity);
-        entity
-    }
-}
-
-/// Applies typed replicas at an exclusive ECS boundary. The client owns replica entities and
-/// whitelisted components. Application hooks on those components must honor that ownership.
-pub struct EcsClientReplicator {
-    client: ClientReplicator,
-    entities: NetEntityMap,
-    promoted_components: BTreeMap<Entity, BTreeSet<NetComponentId>>,
+/// A single peer and scope's current materialized view. Never a rollback history.
+/// With a retained window, hosts must filter QuarantinedReplica from gameplay,
+/// collision and extraction and reclaim only after all external references expire.
+pub struct ReplicaScope {
+    registry: Arc<EcsProjections>,
+    scope: ScopeId,
+    retain_exits: bool,
     world: Option<WorldId>,
+    tick: Option<CompletedTick>,
+    epoch: u32,
+    current: Rows,
+    handles: EntityMap<Entity>,
+    latest: BTreeMap<NetworkEntityId, (u32, u64)>,
+    quarantine: QuarantineTable,
+    promoted: BTreeMap<Entity, BTreeSet<ComponentId>>,
 }
-
-impl EcsClientReplicator {
-    pub fn new(
-        session: NetSessionId,
-        registry: Arc<ReplicationRegistry>,
-        limits: NetDecodeLimits,
-        history_size: NonZeroUsize,
-    ) -> Self {
+impl ReplicaScope {
+    pub fn new(registry: Arc<EcsProjections>, scope: ScopeId, retain_exits: bool) -> Self {
         Self {
-            client: ClientReplicator::new(session, registry, limits, history_size),
-            entities: NetEntityMap::default(),
-            promoted_components: BTreeMap::new(),
+            registry,
+            scope,
+            retain_exits,
             world: None,
+            tick: None,
+            epoch: 0,
+            current: BTreeMap::new(),
+            handles: EntityMap::new(),
+            latest: BTreeMap::new(),
+            quarantine: QuarantineTable::new(),
+            promoted: BTreeMap::new(),
         }
     }
-
-    pub const fn handshake(&self) -> NetHandshake {
-        self.client.handshake()
+    pub fn tick(&self) -> Option<CompletedTick> {
+        self.tick
+    }
+    pub fn entity(&self, key: EntityKey) -> Option<Entity> {
+        self.current.get(&key)?;
+        self.handles.resolve(key).copied()
+    }
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (EntityKey, Entity)> + '_ {
+        self.current.keys().map(|&k| (k, self.handle(k)))
+    }
+    pub fn key(&self, entity: Entity) -> Option<EntityKey> {
+        self.handles
+            .network_key(&entity)
+            .filter(|k| self.current.contains_key(k))
+    }
+    fn handle(&self, key: EntityKey) -> Entity {
+        *self.handles.resolve(key).expect("bound replica")
     }
 
-    pub fn accept_handshake(&mut self, peer: &NetHandshake) -> Result<(), NetError> {
-        self.client.accept_handshake(peer)
-    }
-
-    pub const fn entities(&self) -> &NetEntityMap {
-        &self.entities
-    }
-
-    pub fn server_tick(&self) -> Option<NetTick> {
-        self.client.server_tick()
-    }
-
-    pub fn receive(
-        &mut self,
-        world: &mut World,
-        bytes: &[u8],
-    ) -> Result<ReplicationApplyOutcome, NetError> {
-        let packet = decode_packet(bytes, &self.client.limits)?;
-        self.apply(world, &packet)
-    }
-
+    /// Only complete, structurally confirmed cuts may change the world. A failed
+    /// application leaves the previous view intact and permits same-tick retry.
     pub fn apply(
         &mut self,
         world: &mut World,
-        packet: &NetPacket,
-    ) -> Result<ReplicationApplyOutcome, NetError> {
-        let prepared = self.client.prepare(packet)?;
-        let edits = self.stage(world, &prepared)?;
-        for promotion in edits.detach {
+        parts: &[AuthorityCutV1],
+        epochs: &ScopeEpochTracker,
+    ) -> Result<ProjectionChanges, NetError> {
+        let first = parts.first().ok_or(NetError::Malformed("missing cut"))?;
+        if first.scope != self.scope
+            || self.tick.is_some_and(|t| t >= first.tick)
+            || first.required_structural_epoch < self.epoch
+            || parts.len() != usize::from(first.expected_parts)
+        {
+            return Err(NetError::Malformed("stale or incomplete cut"));
+        }
+        let mut queue = CutQueue::default();
+        for part in parts {
+            queue.insert(part.clone())?;
+        }
+        let complete = queue
+            .materialize(
+                first.tick,
+                self.scope,
+                epochs,
+                &mut ConfirmationCutTracker::new(),
+            )
+            .ok_or(NetError::Malformed("cut not materialized"))?;
+        let mut rows = Rows::new();
+        let mut ids = BTreeSet::new();
+        for &key in &first.members {
+            if !ids.insert(key.network_id) {
+                return Err(NetError::Malformed("conflicting incarnations"));
+            }
+            rows.insert(key, Row::default());
+        }
+        for e in complete.iter().flat_map(|p| &p.entries) {
+            let presence = self.registry.validate(e.component, &e.words)?;
+            let key = e.entity;
+            let identity = (key.spawn_incarnation, e.spawn_gen);
+            if e.view != ViewMask::ALL
+                || e.spawn_gen == 0
+                || e.revision == 0
+                || self.latest.get(&key.network_id).is_some_and(|&last| {
+                    identity < last || identity == last && !self.current.contains_key(&key)
+                })
+            {
+                return Err(NetError::Malformed(
+                    "partial view or stale replica generation",
+                ));
+            }
+            let row = rows
+                .get_mut(&key)
+                .ok_or(NetError::Malformed("unexpected member"))?;
+            row.spawn_gen = e.spawn_gen;
+            row.revisions.insert(e.component, e.revision);
+            if let ComponentPresence::Present(payload) = presence {
+                row.components.insert(e.component, payload.to_vec());
+            }
+            if let Some(prev) = self
+                .current
+                .get(&key)
+                .filter(|r| r.spawn_gen == e.spawn_gen)
+            {
+                let rev = prev.revisions[&e.component];
+                if rev > e.revision
+                    || (rev == e.revision
+                        && prev.components.get(&e.component) != row.components.get(&e.component))
+                {
+                    return Err(NetError::Malformed(
+                        "stale or conflicting component revision",
+                    ));
+                }
+            }
+        }
+        if rows
+            .values()
+            .any(|r| r.revisions.len() != self.registry.ops.len())
+        {
+            return Err(NetError::Malformed("incomplete projection"));
+        }
+        let mut changes = ProjectionChanges::default();
+        for (&key, row) in &rows {
+            match self.current.get(&key) {
+                None => changes.spawned.push(key),
+                Some(old) if old.components != row.components || old.spawn_gen != row.spawn_gen => {
+                    changes.updated.push(key)
+                }
+                _ => {}
+            }
+        }
+        changes.despawned.extend(
+            self.current
+                .keys()
+                .filter(|k| !rows.contains_key(*k))
+                .copied(),
+        );
+        let retire = if self.retain_exits {
+            vec![]
+        } else {
+            changes.despawned.clone()
+        };
+        let edits = self.stage(world, &rows, &retire)?;
+        if self.retain_exits {
+            for &k in &changes.despawned {
+                self.quarantine.quarantine_on_exit(k, first.tick);
+                world.entity_mut(self.handle(k)).insert(QuarantinedReplica);
+            }
+        }
+        self.commit(world, &rows, edits);
+        for (&k, row) in &rows {
+            self.latest
+                .insert(k.network_id, (k.spawn_incarnation, row.spawn_gen));
+        }
+        self.tick = Some(first.tick);
+        self.world = Some(world.id());
+        self.epoch = first.required_structural_epoch;
+        self.current = rows;
+        Ok(changes)
+    }
+
+    /// Use the minimum of committed and the oldest still referenced tick.
+    pub fn reclaim(
+        &mut self,
+        world: &mut World,
+        safe_before: CompletedTick,
+    ) -> Result<Vec<EntityKey>, NetError> {
+        let mut pending = self.quarantine.clone();
+        let retire = pending.reclaim_committed(safe_before);
+        let edits = self.stage(world, &self.current, &retire)?;
+        self.commit_retirements(world, edits.detach, &retire);
+        self.quarantine = pending;
+        Ok(retire)
+    }
+
+    fn commit_retirements(
+        &mut self,
+        world: &mut World,
+        detach: Vec<Promotion>,
+        retire: &[EntityKey],
+    ) {
+        for promotion in detach {
             if !promotion.retained.is_empty() {
-                self.promoted_components
+                self.promoted
                     .entry(promotion.entity)
                     .or_default()
                     .extend(promotion.retained);
@@ -192,87 +240,83 @@ impl EcsClientReplicator {
             }
             child.remove::<ChildOf>();
         }
-        for id in edits.retire {
-            let entity = self.entities.remove(id);
-            self.promoted_components.remove(&entity);
+        for key in retire {
+            let entity = self.handles.unbind(*key).expect("validated replica");
+            self.promoted.remove(&entity);
             if world.entities().contains_spawned(entity) {
                 world.despawn(entity);
             }
         }
-        for (key, edits) in edits.apply {
-            let mut entity = if let Some((entity, _)) = self.entities.get(key.id) {
-                world.entity_mut(entity)
+    }
+
+    fn commit(&mut self, world: &mut World, rows: &Rows, edits: StagedEdits) {
+        self.commit_retirements(world, edits.detach, &edits.retire);
+        for (key, writes) in edits.apply {
+            let id = if let Some(&id) = self.handles.resolve(key) {
+                id
             } else {
-                let entity = world.spawn_empty();
-                self.entities.insert(key, entity.id());
-                entity
+                let id = world.spawn_empty().id();
+                self.handles
+                    .bind(key, id)
+                    .expect("freshly allocated replica");
+                id
             };
-            let id = entity.id();
-            if let Some(retained) = self.promoted_components.get_mut(&id) {
-                let row = &prepared.state[&key.id];
-                retained.retain(|component| !row.components.contains_key(component));
-                if retained.is_empty() {
-                    self.promoted_components.remove(&id);
-                }
+            if let Some(retained) = self.promoted.get_mut(&id) {
+                retained.retain(|c| !rows[&key].components.contains_key(c));
             }
-            for edit in edits {
-                edit(&mut entity);
+            let mut entity = world.entity_mut(id);
+            if self.quarantine.cancel_on_reentry(key) {
+                entity.remove::<QuarantinedReplica>();
+            }
+            for write in writes {
+                write(&mut entity);
             }
         }
-        // Required components can be inserted by writes even when they were never in the
-        // previous replica. Prune against the actual world after all writes have run.
-        for id in edits.prune {
-            let row = &prepared.state[&id];
-            let (entity, _) = self.entities.get(id).expect("applied replica entity");
-            let mut entity = world.entity_mut(entity);
-            let retained = self.promoted_components.get(&entity.id());
-            for (component, ops) in self.client.registry.ecs_entries() {
-                if !row.components.contains_key(&component)
-                    && !retained.is_some_and(|ids| ids.contains(&component))
+        // A required component may have been inserted implicitly during a write.
+        for key in edits.prune {
+            let mut entity = world.entity_mut(self.handle(key));
+            let retained = self.promoted.get(&entity.id());
+            for (component, ops) in &self.registry.ops {
+                if !rows[&key].components.contains_key(component)
+                    && !retained.is_some_and(|ids| ids.contains(component))
                 {
                     (ops.remove)(&mut entity);
                 }
             }
         }
-        self.world = Some(world.id());
-        Ok(self.client.commit(prepared))
     }
 
-    fn stage(&self, world: &World, prepared: &PreparedReplica) -> Result<StagedEdits, NetError> {
-        if self.world.is_some_and(|id| id != world.id()) {
-            return Err(NetError::InvalidConfig(
-                "replication client is bound to a different ECS world",
-            ));
+    fn stage(
+        &self,
+        world: &World,
+        rows: &Rows,
+        retire: &[EntityKey],
+    ) -> Result<StagedEdits, NetError> {
+        if self.world.is_some_and(|id| world.id() != id)
+            || self
+                .current
+                .keys()
+                .copied()
+                .chain(self.quarantine.iter().map(|(k, _)| k))
+                .any(|key| !world.entities().contains_spawned(self.handle(key)))
+        {
+            return Err(NetError::InvalidConfig("missing replica or wrong world"));
         }
-        let mut edits = StagedEdits::default();
-        for (&id, &(entity, generation)) in &self.entities.incoming {
-            if !world.entities().contains_spawned(entity) {
-                return Err(NetError::InvalidEntity { id });
-            }
-            if !prepared
-                .state
-                .get(&id)
-                .is_some_and(|row| row.generation == generation)
-            {
-                edits.retire.push(id);
-            }
-        }
-        let retired: HashSet<_> = edits
-            .retire
-            .iter()
-            .map(|&id| self.entities.get(id).expect("staged retirement").0)
-            .collect();
-        for &id in &edits.retire {
-            let parent = self.entities.get(id).expect("staged retirement").0;
-            if let Some(children) = world.get::<Children>(parent) {
+        let mut edits = StagedEdits {
+            retire: retire.to_vec(),
+            ..Default::default()
+        };
+        let retired: HashSet<_> = retire.iter().map(|k| self.handle(*k)).collect();
+        for k in retire {
+            if let Some(children) = world.get::<Children>(self.handle(*k)) {
                 for &child in children.iter() {
                     if !retired.contains(&child) {
                         let mut promotion = stage_promotion(world, child)?;
-                        if let Some(key) = self.entities.key(child) {
+                        if let Some(key) = self.handles.network_key(&child) {
                             promotion.retain_local_components(
                                 world,
-                                &self.client.registry,
-                                &prepared.state[&key.id],
+                                &self.registry,
+                                rows.get(&key),
                             );
                         }
                         edits.detach.push(promotion);
@@ -292,15 +336,12 @@ impl EcsClientReplicator {
             projected_domains.insert(entity, origin);
         }
         let mut registration_world = None;
-        for (&id, after) in &prepared.state {
+        for (&id, after) in rows {
             let before = self
-                .client
-                .current()
-                .and_then(|state| state.get(&id))
-                .filter(|row| row.generation == after.generation);
-            let entity = before
-                .and_then(|_| self.entities.get(id))
-                .map(|(entity, _)| entity);
+                .current
+                .get(&id)
+                .filter(|v| v.spawn_gen == after.spawn_gen);
+            let entity = self.handles.resolve(id).copied();
             let mut origin = entity
                 .map(|entity| {
                     projected_domains
@@ -317,45 +358,37 @@ impl EcsClientReplicator {
                     .ok()
                     .map(|index| &edits.detach[index])
             });
-            let retained = entity.and_then(|entity| self.promoted_components.get(&entity));
+            let retained = entity.and_then(|entity| self.promoted.get(&entity));
             let retains = |component| {
                 retained.is_some_and(|ids| ids.contains(&component))
                     || promotion.is_some_and(|promotion| promotion.retained.contains(&component))
             };
-            if before != Some(after) {
+            if before.is_none_or(|r| r.components != after.components) {
                 let mut writes = Vec::new();
                 for (&component, bytes) in after.components.iter() {
                     if before.and_then(|row| row.components.get(&component)) == Some(bytes) {
                         continue;
                     }
-                    let ops = self
-                        .client
-                        .registry
-                        .entry(component)?
-                        .ecs
-                        .as_ref()
-                        .ok_or(NetError::UnknownComponent(component))?;
+                    let ops = &self.registry.ops[&component];
                     writes.push((ops.stage)(bytes)?);
                     if entity.is_some() {
                         origin.insert(ops.inserted_origin(world, &mut registration_world));
                     }
                 }
-                for (component, ops) in self.client.registry.ecs_entries() {
+                for (&component, ops) in &self.registry.ops {
                     if !after.components.contains_key(&component) && !retains(component) {
                         origin.remove(ops.origin);
                     }
                 }
                 edits.prune.push(id);
-                edits.apply.push((after.key(id), writes));
+                edits.apply.push((id, writes));
             } else {
                 // Required components can be reinserted locally even on an empty
                 // delta. Only those implicit dependencies belong to that repair.
                 let entity = entity.expect("existing replica row");
                 let mut repairs = Vec::new();
                 for component in after.components.keys() {
-                    let Some(ops) = &self.client.registry.entry(*component)?.ecs else {
-                        continue;
-                    };
+                    let ops = &self.registry.ops[component];
                     let Some(info) =
                         (ops.component)(world).and_then(|id| world.components().get_info(id))
                     else {
@@ -363,12 +396,11 @@ impl EcsClientReplicator {
                     };
                     for required in info.required_components().iter_ids() {
                         if world.entity(entity).contains_id(required)
-                            && let Some((_, ops)) =
-                                self.client.registry.ecs_entries().find(|(key, ops)| {
-                                    !after.components.contains_key(key)
-                                        && !retains(*key)
-                                        && (ops.component)(world) == Some(required)
-                                })
+                            && let Some((_, ops)) = self.registry.ops.iter().find(|(key, ops)| {
+                                !after.components.contains_key(*key)
+                                    && !retains(**key)
+                                    && (ops.component)(world) == Some(required)
+                            })
                         {
                             repairs.push(Box::new(ops.remove) as Edit);
                             origin.remove(ops.origin);
@@ -376,7 +408,7 @@ impl EcsClientReplicator {
                     }
                 }
                 if !repairs.is_empty() {
-                    edits.apply.push((after.key(id), repairs));
+                    edits.apply.push((id, repairs));
                 }
             }
             if let Some(entity) = entity
@@ -391,9 +423,9 @@ impl EcsClientReplicator {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct OriginComponents {
-    transform: bool,
-    exempt: bool,
+pub(super) struct OriginComponents {
+    pub(super) transform: bool,
+    pub(super) exempt: bool,
 }
 
 impl OriginComponents {
@@ -513,15 +545,15 @@ struct Promotion {
     transform: Option<Transform>,
     render_order: Option<RenderOrder2d>,
     exempt: bool,
-    retained: Vec<NetComponentId>,
+    retained: Vec<ComponentId>,
 }
 
 impl Promotion {
     fn retain_local_components(
         &mut self,
         world: &World,
-        registry: &ReplicationRegistry,
-        row: &Replica,
+        registry: &EcsProjections,
+        row: Option<&Row>,
     ) {
         let components = [
             self.transform
@@ -533,10 +565,11 @@ impl Promotion {
                 .flatten(),
         ];
         self.retained
-            .extend(registry.ecs_entries().filter_map(|(id, ops)| {
+            .extend(registry.ops.iter().filter_map(|(&id, ops)| {
                 let component = (ops.component)(world)?;
-                (!row.components.contains_key(&id) && components.contains(&Some(component)))
-                    .then_some(id)
+                (!row.is_some_and(|r| r.components.contains_key(&id))
+                    && components.contains(&Some(component)))
+                .then_some(id)
             }));
     }
 }
@@ -607,7 +640,7 @@ fn stage_promotion(world: &World, entity: Entity) -> Result<Promotion, NetError>
 #[derive(Default)]
 struct StagedEdits {
     detach: Vec<Promotion>,
-    retire: Vec<NetEntityId>,
-    prune: Vec<NetEntityId>,
-    apply: Vec<(NetEntityKey, Vec<Edit>)>,
+    retire: Vec<EntityKey>,
+    prune: Vec<EntityKey>,
+    apply: Vec<(EntityKey, Vec<Edit>)>,
 }

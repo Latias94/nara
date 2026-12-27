@@ -1,24 +1,27 @@
 pub(super) mod fields;
 mod geometry;
+mod participant;
+#[cfg(any(feature = "baryx-2d", feature = "baryx-3d"))]
+pub(super) mod portable;
 pub(super) use geometry::GeometryCache;
 use nara_ecs::{DetectChangesMut, World};
+use participant::physics_participants;
 
 use crate::NetError;
 
-use super::{
-    CanonicalDigest, RollbackWorldRunner,
-    scope::EntityScope,
-    world::{SavedWorld, check_unique_keys},
-};
+use super::{CanonicalDigest, RollbackWorldRunner, scope::EntityScope, world::check_unique_keys};
 
-pub(super) fn register(runner: &mut RollbackWorldRunner) {
+pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError> {
     runner.register_physics_component::<nara_physics::PhysicsMaterial>();
     runner.register_resource_capture::<nara_physics::PhysicsInterpolationSettings>();
     runner.register_physics_component::<nara_physics::PhysicsInterpolation>();
     #[cfg(feature = "physics-2d")]
-    two_d::register(runner);
+    two_d::register(runner)?;
     #[cfg(feature = "physics-3d")]
-    three_d::register(runner);
+    three_d::register(runner)?;
+    #[cfg(any(feature = "baryx-2d", feature = "baryx-3d"))]
+    portable::register(runner)?;
+    Ok(())
 }
 
 pub(super) fn digest(
@@ -57,6 +60,7 @@ macro_rules! capture_components {
 
 #[cfg(feature = "physics-2d")]
 mod two_d {
+    use crate::rollback::world::SavedWorld;
     use nara_physics2d::{PhysicsCheckpoint2d, TilemapColliderCheckpoint2d, prelude::*};
 
     use super::*;
@@ -76,11 +80,33 @@ mod two_d {
         )
     }
 
-    pub(super) fn register(runner: &mut RollbackWorldRunner) {
+    physics_participants!(
+        PhysicsWorld2d,
+        PhysicsCheckpoint2d,
+        restore_physics_world_2d_with,
+        nara_physics2d::PHYSICS_2D_PLUGIN_ID,
+        "physics-2d",
+        push_vec2,
+        "baryx-2d",
+        nara_physics2d::NetworkedSnapshot2d
+    );
+
+    pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError> {
         if !runner.app().world().contains_resource::<PhysicsWorld2d>() {
-            return;
+            return Ok(());
         }
-        runner.support_checkpoint_resource::<PhysicsWorld2d>();
+        register_solver(runner)?;
+        if runner
+            .app()
+            .has_plugin(nara_physics2d::PHYSICS_2D_PLUGIN_ID)
+        {
+            fields::register_event::<CollisionEvent2d>(runner)?;
+            fields::register_event::<SensorEvent2d>(runner)?;
+            fields::register_event::<PhysicsAreaEvent2d>(runner)?;
+            fields::register_event::<ContactEvent2d>(runner)?;
+            fields::register_event::<ContactForceEvent2d>(runner)?;
+            fields::register_event::<ImpactEvent2d>(runner)?;
+        }
         runner.add_scope_source(|world, related| {
             use crate::rollback::scope::entities_with;
             for e in entities_with::<CharacterMotor2d>(world) {
@@ -141,21 +167,7 @@ mod two_d {
         runner.register_marker::<Ccd2d>();
         runner.register_marker::<Teleport2d>();
         runner.register_resource_capture::<Physics2dConfig>();
-        runner.add_capture(|world, _| {
-            let checkpoint = world
-                .get_resource::<PhysicsWorld2d>()
-                .map(PhysicsWorld2d::capture_checkpoint);
-            SavedWorld::custom(Vec::new(), move |world| {
-                restore_physics_world_2d(world, checkpoint.as_ref())
-            })
-        });
-    }
-
-    fn restore_physics_world_2d(
-        world: &mut World,
-        checkpoint: Option<&PhysicsCheckpoint2d>,
-    ) -> Result<(), NetError> {
-        restore_physics_world_2d_with(world, checkpoint, PhysicsWorld2d::try_restore_checkpoint)
+        Ok(())
     }
 
     pub(super) fn restore_physics_world_2d_with(
@@ -208,8 +220,12 @@ mod two_d {
         if let Some(c) = config {
             digest.push_f32(c.pixels_per_meter())?;
         }
-        digest.push_vec2(physics.gravity())?;
         digest.push_f32(physics.pixels_per_meter())?;
+        #[cfg(feature = "baryx-2d")]
+        if physics.is_networked_baryx() {
+            // The participant hashes the native world and companion once, in EntityKey order.
+            return Ok(());
+        }
         use fields::Field;
         use nara_physics2d::CommittedCollider2d;
         let ordinal = |e| scope.ordinal(e);
@@ -317,11 +333,33 @@ mod three_d {
         Ok(())
     }
 
-    pub(super) fn register(runner: &mut RollbackWorldRunner) {
+    physics_participants!(
+        PhysicsWorld3d,
+        PhysicsCheckpoint3d,
+        restore_physics_world_3d_with,
+        nara_physics3d::PHYSICS_3D_PLUGIN_ID,
+        "physics-3d",
+        push_vec3,
+        "baryx-3d",
+        nara_physics3d::NetworkedSnapshot3d
+    );
+
+    pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError> {
         if !runner.app().world().contains_resource::<PhysicsWorld3d>() {
-            return;
+            return Ok(());
         }
-        runner.support_checkpoint_resource::<PhysicsWorld3d>();
+        register_solver(runner)?;
+        if runner
+            .app()
+            .has_plugin(nara_physics3d::PHYSICS_3D_PLUGIN_ID)
+        {
+            fields::register_event::<CollisionEvent3d>(runner)?;
+            fields::register_event::<SensorEvent3d>(runner)?;
+            fields::register_event::<PhysicsAreaEvent3d>(runner)?;
+            fields::register_event::<ContactEvent3d>(runner)?;
+            fields::register_event::<ContactForceEvent3d>(runner)?;
+            fields::register_event::<ImpactEvent3d>(runner)?;
+        }
         runner.add_scope_source(|world, related| {
             use crate::rollback::scope::entities_with;
             for e in entities_with::<CharacterMotor3d>(world) {
@@ -396,21 +434,7 @@ mod three_d {
         runner.register_component_capture::<MeshCollider3d>(|a, b| {
             a.mode == b.mode && std::sync::Arc::ptr_eq(&a.mesh, &b.mesh)
         });
-        runner.add_capture(|world, _| {
-            let checkpoint = world
-                .get_resource::<PhysicsWorld3d>()
-                .map(PhysicsWorld3d::capture_checkpoint);
-            SavedWorld::custom(Vec::new(), move |world| {
-                restore_physics_world_3d(world, checkpoint.as_ref())
-            })
-        });
-    }
-
-    fn restore_physics_world_3d(
-        world: &mut World,
-        checkpoint: Option<&PhysicsCheckpoint3d>,
-    ) -> Result<(), NetError> {
-        restore_physics_world_3d_with(world, checkpoint, PhysicsWorld3d::try_restore_checkpoint)
+        Ok(())
     }
 
     pub(super) fn restore_physics_world_3d_with(
@@ -458,7 +482,10 @@ mod three_d {
             return Ok(());
         };
         digest.push_str("physics-3d");
-        digest.push_vec3(physics.gravity())?;
+        #[cfg(feature = "baryx-3d")]
+        if physics.is_networked_baryx() {
+            return Ok(());
+        }
         use fields::Field;
         use nara_physics3d::CommittedCollider3d;
         let ordinal = |e| scope.ordinal(e);

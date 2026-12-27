@@ -17,7 +17,91 @@ use super::{
 };
 use crate::NetError;
 
+impl super::topology::FixedInput for Transform {
+    type Value = ([f32; 3], [f32; 4], [f32; 3]);
+    fn value(&self) -> Result<Self::Value, NetError> {
+        Ok((
+            self.translation.to_array(),
+            self.rotation.to_array(),
+            self.scale.to_array(),
+        ))
+    }
+    fn install(&mut self, (position, rotation, scale): Self::Value) -> Result<(), NetError> {
+        self.translation = position.into();
+        self.rotation = nara_core::Quat::from_array(rotation);
+        self.scale = scale.into();
+        Ok(())
+    }
+}
+
+impl super::topology::FixedInput for GlobalTransform {
+    type Value = [f32; 12];
+    fn value(&self) -> Result<Self::Value, NetError> {
+        Ok(self.affine().to_cols_array())
+    }
+    fn install(&mut self, values: Self::Value) -> Result<(), NetError> {
+        *self = Self::from_affine(nara_core::Affine3A::from_cols_array(&values));
+        Ok(())
+    }
+}
+
+// SpatialPlugin installs this fixed hook even in a world without timed entities.
+#[cfg(any(feature = "baryx-2d", feature = "baryx-3d"))]
+impl super::topology::FixedInput for nara_scene_data::DespawnAfter {
+    type Value = (
+        std::time::Duration,
+        std::time::Duration,
+        bool,
+        bool,
+        bool,
+        u32,
+    );
+
+    fn value(&self) -> Result<Self::Value, NetError> {
+        let timer = self.timer();
+        Ok((
+            timer.duration(),
+            timer.elapsed(),
+            timer.mode() == nara_core::TimerMode::Repeating,
+            timer.paused(),
+            timer.finished(),
+            timer.times_finished_this_tick(),
+        ))
+    }
+
+    fn install(&mut self, values: Self::Value) -> Result<(), NetError> {
+        use nara_core::{Timer, TimerMode};
+        let invalid = || NetError::PortableCheckpoint("invalid fixed despawn timer".into());
+        let (duration, elapsed, repeating, paused, finished, completions) = values;
+        let mode = if repeating {
+            TimerMode::Repeating
+        } else {
+            TimerMode::Once
+        };
+        let mut timer = Timer::new(duration, mode);
+        if completions != 0 {
+            let mut delta = duration.checked_mul(completions).ok_or_else(invalid)?;
+            if repeating {
+                delta = delta.checked_add(elapsed).ok_or_else(invalid)?;
+            }
+            timer.tick(delta);
+        } else if !elapsed.is_zero() || finished {
+            timer.set_elapsed(elapsed);
+        }
+        if paused {
+            timer.pause();
+        }
+        *self.timer_mut() = timer;
+        if self.value()? != values {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn register(runner: &mut RollbackWorldRunner) {
+    runner.cover_plugin(nara_scene_data::spatial::SPATIAL_PLUGIN_ID);
+    runner.register_scoped_capture::<nara_scene_data::EntityIdentity>(PartialEq::eq);
     runner.register_component_capture::<FloatingOrigin3d>(PartialEq::eq);
     runner.register_resource_capture::<FloatingOriginSettings3d>();
     runner.register_scoped_capture::<Transform>(PartialEq::eq);
@@ -116,6 +200,7 @@ pub(super) fn write_digest(
                 || world.get::<GlobalRenderOrder2d>(entity).is_some()
                 || world.get::<OriginExempt>(entity).is_some()
                 || world.get::<StaticTransform>(entity).is_some()
+                || world.get::<SpatialDiscontinuity>(entity).is_some()
         })
         .collect();
     if !rows.is_empty() {
@@ -168,6 +253,11 @@ pub(super) fn write_digest(
             }
             digest.push_bool(world.get::<OriginExempt>(entity).is_some());
             digest.push_bool(world.get::<StaticTransform>(entity).is_some());
+            digest.push_u64(
+                world
+                    .get::<SpatialDiscontinuity>(entity)
+                    .map_or(0, SpatialDiscontinuity::generation),
+            );
         }
     }
     let origin = world.get_resource::<WorldOriginOffset3d>();

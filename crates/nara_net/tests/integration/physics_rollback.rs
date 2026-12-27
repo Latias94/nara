@@ -6,10 +6,7 @@ use nara_core::EntityUuid;
 use nara_input::{
     ActionContext, ActionEdge, ActionId, ActionPhase, ActionValue, InputSeatId, RecordedActions,
 };
-use nara_net::{
-    NetTick,
-    rollback::{RollbackConfig, RollbackSession, RollbackWorldRunner},
-};
+use nara_net::rollback::RollbackWorldRunner;
 use nara_scene_data::EntityIdentity;
 
 #[cfg(feature = "physics-3d")]
@@ -118,14 +115,9 @@ fn identity(index: u8) -> EntityIdentity {
     )
 }
 
-fn short_session(app: nara_app::App) -> RollbackSession {
-    let config = RollbackConfig {
-        fixed_dt: STEP,
-        max_rollback_ticks: 8,
-        input_delay_ticks: 0,
-        seat_count: 2,
-    };
-    RollbackSession::new(config, RollbackWorldRunner::new(app).unwrap()).unwrap()
+fn short_session(app: nara_app::App) -> crate::scenario::Scenario {
+    let config = crate::scenario::setup(STEP, 2, 8, 0);
+    crate::scenario::Scenario::start(config, RollbackWorldRunner::new(app).unwrap()).unwrap()
 }
 
 fn correction(name: &str) -> RecordedActions {
@@ -180,58 +172,53 @@ fn compare_timeline(
     lockstep: RollbackWorldRunner,
     delayed: RollbackWorldRunner,
     mut observe_lockstep: impl FnMut(u64, &nara_ecs::World),
-) -> (RollbackSession, RollbackSession) {
-    let config = RollbackConfig {
-        fixed_dt: STEP,
-        max_rollback_ticks: 16,
-        input_delay_ticks: 0,
-        seat_count: 2,
-    };
-    let mut lockstep = RollbackSession::new(config, lockstep).unwrap();
-    let mut delayed = RollbackSession::new(config, delayed).unwrap();
+) -> (crate::scenario::Scenario, crate::scenario::Scenario) {
+    let config = crate::scenario::setup(STEP, 2, 16, 0);
+    let mut lockstep = crate::scenario::Scenario::start(config, lockstep).unwrap();
+    let mut delayed = crate::scenario::Scenario::start(config, delayed).unwrap();
     let mut corrections = Vec::new();
     let mut divergent_predictions = 0;
+    let mut samples = std::collections::VecDeque::new();
     for frame in 1..=TOTAL + LAG {
         if frame <= TOTAL {
-            let tick = NetTick(frame);
+            let tick = frame;
             let local = inputs(LOCAL, frame);
             lockstep
-                .submit_inputs([
+                .confirm_batch([
                     (LOCAL, tick, local.clone()),
                     (REMOTE, tick, inputs(REMOTE, frame)),
                 ])
                 .unwrap();
-            delayed.submit_input(LOCAL, tick, local).unwrap();
-            lockstep.advance().unwrap();
-            delayed.advance().unwrap();
+            delayed.confirm(LOCAL, tick, local).unwrap();
+            lockstep.step().unwrap();
+            samples.push_back(delayed.step().unwrap());
             observe_lockstep(frame, lockstep.app().world());
         }
         if frame > LAG {
-            let tick = NetTick(frame - LAG);
-            let expected = lockstep.digest_record(tick).unwrap().confirmed.unwrap();
-            delayed
-                .receive_authoritative_digest(tick, expected)
-                .unwrap();
-            if let Some(start) = delayed
-                .submit_input(REMOTE, tick, inputs(REMOTE, tick.0))
-                .unwrap()
-            {
+            let tick = frame - LAG;
+            let expected = lockstep.settled(tick).unwrap();
+            assert_eq!(
+                delayed.verify(tick, expected),
+                reelback_core::DigestVerifyOutcome::MissingLocalEntry
+            );
+            if let Some(start) = delayed.confirm(REMOTE, tick, inputs(REMOTE, tick)).unwrap() {
                 corrections.push(start);
             }
-            let record = delayed.digest_record(tick).unwrap();
             assert_eq!(
-                record.confirmed,
+                delayed.settled(tick),
                 Some(expected),
                 "simulation differs at {tick:?}"
             );
-            assert_eq!(record.authoritative, Some(expected));
-            divergent_predictions +=
-                usize::from(record.predicted.is_some_and(|digest| digest != expected));
+            assert_eq!(
+                delayed.verify(tick, expected),
+                reelback_core::DigestVerifyOutcome::Match
+            );
+            divergent_predictions += usize::from(samples.pop_front().unwrap() != expected);
         }
     }
-    assert_eq!(corrections, [NetTick(27), NetTick(35), NetTick(49)]);
+    assert_eq!(corrections, [27, 35, 49]);
     assert!(divergent_predictions > 0);
-    assert_eq!(delayed.confirmed_through(), NetTick(TOTAL));
-    assert_eq!(delayed.desync(), None);
+    assert_eq!(delayed.committed(), TOTAL);
+    assert_eq!(delayed.core.status(), reelback_core::SessionStatus::Running);
     (lockstep, delayed)
 }

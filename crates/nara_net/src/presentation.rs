@@ -1,8 +1,8 @@
 //! Render extraction only. Each track belongs to one entity incarnation.
 use nara_core::{Quat, Vec2, Vec3};
 use reelback_core::{
-    CompletedTick, EntityKey, InterpOutput, InterpTransformSample, PresentationSmoother,
-    SnapshotInterpolationBuffer,
+    CompletedTick, EntityInterpTrack, EntityKey, InterpConfig, InterpOutput, InterpTransformSample,
+    PresentationSmoother,
 };
 #[derive(Clone, Copy, Debug)]
 pub struct Pose3d {
@@ -59,24 +59,52 @@ pub struct VisualSmoothing3d {
     last: Option<u64>,
     offset: PresentationSmoother,
     rotation: Quat,
-    remote: SnapshotInterpolationBuffer,
+    remote: EntityInterpTrack,
+    config: InterpConfig,
+    extrapolation_ticks: f32,
 }
 impl VisualSmoothing3d {
     pub fn new(epoch: VisualEpoch) -> Self {
+        Self::build(epoch, InterpConfig::default(), 8.)
+    }
+    fn build(epoch: VisualEpoch, config: InterpConfig, extrapolation_ticks: f32) -> Self {
         Self {
             epoch,
             last: None,
             offset: Default::default(),
             rotation: Quat::IDENTITY,
-            remote: SnapshotInterpolationBuffer::new(Default::default()),
+            remote: EntityInterpTrack::new(config.ring_capacity),
+            config,
+            extrapolation_ticks,
         }
     }
+    /// Reelback applies the interpolation delay once. The fractional ceiling
+    /// can tighten its integer extrapolation limit for sensitive tracks.
+    pub fn with_remote_config(
+        epoch: VisualEpoch,
+        config: InterpConfig,
+        extrapolation_ticks: f32,
+    ) -> Result<Self, crate::NetError> {
+        if !(0.0..=8.0).contains(&extrapolation_ticks) || config.ring_capacity < 2 {
+            return Err(crate::NetError::InvalidConfig(
+                "invalid interpolation window",
+            ));
+        }
+        Ok(Self::build(epoch, config, extrapolation_ticks))
+    }
     pub fn snap(&mut self, epoch: VisualEpoch) {
-        *self = Self::new(epoch)
+        *self = Self::build(epoch, self.config, self.extrapolation_ticks);
     }
     /// Transactions must increase even when re-patching the same tick.
     pub fn consume_reconcile_delta(&mut self, d: ReconcileDelta<Pose3d>) -> bool {
-        if d.old.0 != d.corrected.0 {
+        if d.old.0 != d.corrected.0
+            || d.epoch.entity.network_id != self.epoch.entity.network_id
+            || d.epoch.resync_generation < self.epoch.resync_generation
+            || (d.epoch.resync_generation == self.epoch.resync_generation
+                && (d.epoch.entity.spawn_incarnation < self.epoch.entity.spawn_incarnation
+                    || (d.epoch.entity == self.epoch.entity
+                        && d.epoch.teleport_epoch < self.epoch.teleport_epoch)))
+        {
             return false;
         }
         if self.epoch != d.epoch {
@@ -90,8 +118,9 @@ impl VisualSmoothing3d {
         self.last = Some(d.transaction);
         let (a, b) = (d.old.1, d.corrected.1);
         let delta = a.position - b.position;
+        let accumulated = Vec3::from_array(self.offset.visual_offset) + delta;
         self.offset.on_simulation_correction(delta.to_array());
-        self.rotation = if delta.length() > self.offset.teleport_snap_m {
+        self.rotation = if accumulated.length() > self.offset.teleport_snap_m {
             Quat::IDENTITY
         } else {
             (self.rotation * a.rotation * b.rotation.inverse()).normalize()
@@ -112,21 +141,48 @@ impl VisualSmoothing3d {
             return false;
         }
         if s.teleport_epoch != self.epoch.teleport_epoch {
-            self.snap(VisualEpoch {
-                teleport_epoch: s.teleport_epoch,
-                ..self.epoch
-            })
+            let mut candidate = EntityInterpTrack::new(self.config.ring_capacity);
+            if !candidate.push(s) {
+                return false;
+            }
+            self.epoch.teleport_epoch = s.teleport_epoch;
+            self.offset = Default::default();
+            self.rotation = Quat::IDENTITY;
+            self.remote = candidate;
+            return true;
         }
-        self.remote.push_sample(self.epoch.entity, s)
+        self.remote.push(s)
     }
     pub fn remote(&self, tick: u64, fraction: f32, dt: f32) -> Option<InterpOutput> {
-        self.remote.sample_at(self.epoch.entity, tick, fraction, dt)
+        if !fraction.is_finite() {
+            return None;
+        }
+        let ceiling = self
+            .remote
+            .latest_tick()?
+            .get()
+            .saturating_add(u64::from(self.config.interpolation_delay_ticks))
+            .saturating_add(self.extrapolation_ticks as u64);
+        let fraction = match tick.cmp(&ceiling) {
+            std::cmp::Ordering::Less => fraction,
+            std::cmp::Ordering::Equal => fraction.min(self.extrapolation_ticks.fract()),
+            std::cmp::Ordering::Greater => self.extrapolation_ticks.fract(),
+        };
+        self.remote
+            .sample_at(tick.min(ceiling), fraction, dt, &self.config)
     }
 }
 pub struct VisualSmoothing2d(VisualSmoothing3d);
 impl VisualSmoothing2d {
     pub fn new(epoch: VisualEpoch) -> Self {
         Self(VisualSmoothing3d::new(epoch))
+    }
+    pub fn with_remote_config(
+        epoch: VisualEpoch,
+        config: InterpConfig,
+        extrapolation_ticks: f32,
+    ) -> Result<Self, crate::NetError> {
+        VisualSmoothing3d::with_remote_config(epoch, config, extrapolation_ticks).map(Self)
     }
     pub fn snap(&mut self, epoch: VisualEpoch) {
         self.0.snap(epoch)
@@ -209,6 +265,12 @@ fn teleport_and_respawn_forget_remote_samples() {
         ..Default::default()
     };
     assert!(track.push_remote(old));
+    assert!(!track.push_remote(InterpTransformSample {
+        teleport_epoch: 1,
+        position_f64: [f64::NAN; 3],
+        ..old
+    }));
+    assert_eq!(track.remote(5, 0., 0.01).unwrap().position_f64, [0.; 3]);
     assert!(track.push_remote(InterpTransformSample {
         tick: CompletedTick(6),
         position_f64: [100.; 3],
@@ -222,4 +284,78 @@ fn teleport_and_respawn_forget_remote_samples() {
         ..epoch
     });
     assert!(track.remote(6, 0., 0.01).is_none())
+}
+#[test]
+fn late_corrections_cannot_reset_a_newer_track() {
+    let epoch = VisualEpoch {
+        entity: EntityKey::try_from_raw(12, 2).unwrap(),
+        teleport_epoch: 3,
+        resync_generation: 4,
+    };
+    let parent = Pose3d {
+        position: Vec3::X,
+        rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+    };
+    let local = Pose3d {
+        position: Vec3::X,
+        rotation: Quat::IDENTITY,
+    };
+    let before = local.world(parent, Vec3::Z);
+    assert!(before.position.abs_diff_eq(Vec3::ONE, 1e-5));
+    let corrected = Pose3d {
+        position: before.position + Vec3::Y * 0.25,
+        rotation: Quat::from_rotation_z(1.3),
+    };
+    let tick = CompletedTick(8);
+    let delta = ReconcileDelta {
+        transaction: 10,
+        epoch,
+        old: (tick, before),
+        corrected: (tick, corrected),
+    };
+    let mut track = VisualSmoothing3d::new(epoch);
+    assert!(track.consume_reconcile_delta(delta));
+    for stale in [
+        VisualEpoch {
+            entity: EntityKey::try_from_raw(12, 1).unwrap(),
+            ..epoch
+        },
+        VisualEpoch {
+            teleport_epoch: 2,
+            ..epoch
+        },
+        VisualEpoch {
+            resync_generation: 3,
+            ..epoch
+        },
+    ] {
+        assert!(!track.consume_reconcile_delta(ReconcileDelta {
+            transaction: 11,
+            epoch: stale,
+            ..delta
+        }));
+    }
+    assert!(!track.consume_reconcile_delta(ReconcileDelta {
+        transaction: 11,
+        corrected: (CompletedTick(9), corrected),
+        ..delta
+    }));
+    let visual = track.sample(corrected, Vec3::ZERO, 0.);
+    assert!(visual.position.abs_diff_eq(before.position, 1e-5));
+    assert!(visual.rotation.dot(before.rotation).abs() > 0.99999);
+    let respawn = ReconcileDelta {
+        transaction: 11,
+        epoch: VisualEpoch {
+            entity: EntityKey::try_from_raw(12, 3).unwrap(),
+            teleport_epoch: 0,
+            ..epoch
+        },
+        ..delta
+    };
+    assert!(!track.consume_reconcile_delta(respawn));
+    assert!(!track.consume_reconcile_delta(delta));
+    assert_eq!(
+        track.sample(corrected, Vec3::ZERO, 0.).position,
+        corrected.position
+    );
 }

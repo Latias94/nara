@@ -106,6 +106,25 @@ mod prediction {
         rooms::SettlementCoordinator,
         schema::{HostManifest, NetMode},
     };
+    /// Host-specific admission, settlement and rollback poison checks. Called before
+    /// the room captures its first frame and after every successful local commit.
+    pub trait ArenaBackend:
+        EffectfulBackend<SettledHostEffect> + RollbackBackend<Error = NetError>
+    {
+        fn register_host(
+            &mut self,
+            _: &HostManifest,
+            _: &mut SettlementCoordinator,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+        fn checkpoint_tainted(&self) -> bool {
+            false
+        }
+        fn local_committed(&mut self, _: &Self::Input) -> Result<(), NetError> {
+            Ok(())
+        }
+    }
     type Room<S, D, P> = ArenaRoom<ArenaDemux<D>, S, P, SettledHostEffect>;
     pub struct ArenaPoll<E> {
         pub events: Vec<ArenaRoomEvent<E>>,
@@ -128,7 +147,6 @@ mod prediction {
         pub settlement: SettlementCoordinator,
         manifest: HostManifest,
         poisoned: bool,
-        taint_check: fn(&S) -> bool,
         mtu: usize,
     }
     impl<
@@ -149,7 +167,7 @@ mod prediction {
     }
     impl<S, I, D, P> ArenaHost<S, I, D, P>
     where
-        S: EffectfulBackend<SettledHostEffect> + RollbackBackend<Input = I, Error = NetError>,
+        S: ArenaBackend + RollbackBackend<Input = I>,
         I: InputCodec<I> + Clone + PartialEq,
         D: TransportDriver,
         P: InputPredictor<I>,
@@ -174,6 +192,8 @@ mod prediction {
             let mut bytes = vec![];
             I::encode_input(&default, &mut bytes).map_err(transport)?;
             validate_input_mtu(bytes.len(), mtu, false)?;
+            let mut settlement = SettlementCoordinator::new(AuthorityDomain::ArenaCommitted, 0);
+            sim.register_host(&manifest, &mut settlement)?;
             let mut session = RollbackSession::new(config, default.clone()).map_err(transport)?;
             if let Err(e) = session.initialize_from_host(&mut sim) {
                 session.close(&mut sim);
@@ -188,17 +208,11 @@ mod prediction {
                     3,
                 )),
                 sim,
-                settlement: SettlementCoordinator::new(AuthorityDomain::ArenaCommitted, 0),
+                settlement,
                 manifest,
                 poisoned: false,
-                taint_check: |_| false,
                 mtu,
             })
-        }
-        /// App-backed simulations supply App::is_checkpoint_tainted here.
-        pub fn with_taint_check(mut self, check: fn(&S) -> bool) -> Self {
-            self.taint_check = check;
-            self
         }
         pub fn session(&self) -> &RollbackSession<S::Snapshot, I, SettledHostEffect> {
             self.room.as_ref().expect("open until drop").session()
@@ -206,8 +220,29 @@ mod prediction {
         pub fn close(self) {
             drop(self)
         }
+        pub fn increase_input_delay(&mut self, delay: u8) -> Result<(), NetError> {
+            let room = self.room.as_mut().expect("open until drop");
+            let s = room.session();
+            if delay < s.input_delay()
+                || delay > s.config().max_input_delay
+                || s.local_sent_history().contains_key(
+                    &s.current_frame()
+                        .checked_add(s.input_delay().into())
+                        .ok_or(NetError::TimelineOverflow("delay"))?,
+                )
+            {
+                return Err(NetError::InvalidConfig(
+                    "invalid delay or frozen local input",
+                ));
+            }
+            room.increase_input_delay(delay);
+            Ok(())
+        }
+        pub fn simulation_mut(&mut self) -> Option<&mut S> {
+            (!self.poisoned && !self.sim.checkpoint_tainted()).then_some(&mut self.sim)
+        }
         pub fn simulation(&self) -> Option<&S> {
-            (!self.poisoned && !(self.taint_check)(&self.sim)).then_some(&self.sim)
+            (!self.poisoned && !self.sim.checkpoint_tainted()).then_some(&self.sim)
         }
         pub fn poll(&mut self, now: Timestamp, budget: PollBudget) -> ArenaPoll<NetError> {
             let room = self.room.as_mut().expect("open until drop");
@@ -275,7 +310,7 @@ mod prediction {
             I::encode_input(&input, &mut bytes).map_err(transport)?;
             validate_input_mtu(bytes.len(), self.mtu, false)?;
             let driver = room.driver_mut();
-            if self.poisoned || (self.taint_check)(&self.sim) || driver.bound.len() + 1 != players {
+            if self.poisoned || self.sim.checkpoint_tainted() || driver.bound.len() + 1 != players {
                 return Err(NetError::InvalidConfig("arena paused"));
             }
             for id in &driver.bound {
@@ -284,9 +319,17 @@ mod prediction {
                     .ok_or_else(|| transport(SendError::NotConnected))?;
                 validate_input_mtu(bytes.len(), path.max_unreliable_payload, false)?
             }
-            let result = room.advance_local_frame_effectful(&mut self.sim, input, now);
+            let before = room.session().current_frame();
+            let result = room.advance_local_frame_effectful(&mut self.sim, input.clone(), now);
+            // A send error can follow a committed step. Never consume a wait or retry.
+            if room.session().current_frame() > before
+                && let Err(e) = self.sim.local_committed(&input)
+            {
+                self.poisoned = true;
+                return Err(e);
+            }
             self.poisoned |= room.session().status() == SessionStatus::Poisoned;
-            result.map_err(transport)
+            result.map_err(NetError::Arena)
         }
         pub fn settle(
             &mut self,
@@ -312,35 +355,47 @@ mod prediction {
             }
             Ok(())
         }
+    }
+    impl<I: crate::input::NetworkInput, D: TransportDriver, P: InputPredictor<I>>
+        ArenaHost<crate::rollback::NaraSimulation<I>, I, D, P>
+    {
         pub fn export_confirmed_portable_checkpoint(
             &self,
             out: &mut Vec<u8>,
-        ) -> Result<(BeforeFrame, CheckpointAnchor), NetError>
-        where
-            S: PortableCheckpoint<Error = NetError>,
-        {
+        ) -> Result<(BeforeFrame, CheckpointAnchor), NetError> {
             let s = self.room.as_ref().expect("open until drop").session();
             if self.poisoned
-                || (self.taint_check)(&self.sim)
+                || self.sim.checkpoint_tainted()
                 || !s.is_live_world_settled()
                 || self.settlement.has_pending()
             {
                 return Err(NetError::PortableCheckpoint("unsettled arena".into()));
             }
-            s.export_portable_checkpoint(&self.sim, out)
+            // Reelback computes the anchor after encoding. Bind the same prefix to the
+            // Nara envelope up front, while the committed frontier is stable.
+            let anchor = CheckpointAnchor {
+                basis: s.basis(),
+                running_prefix: s.settled_log().running_prefix(),
+            };
+            let frame = s.current_frame();
+            let delivered = self.settlement.delivered_through();
+            if self.sim.tick()? != frame || delivered != frame.get() {
+                return Err(NetError::PortableCheckpoint(
+                    "undelivered arena effects".into(),
+                ));
+            }
+            self.sim.encode_at(out, Some((anchor, delivered)))?;
+            Ok((frame, anchor))
         }
         pub fn resume(
             &mut self,
             bytes: &[u8],
             policy: &ArenaRosterPolicy<I>,
-        ) -> Result<BeforeFrame, NetError>
-        where
-            S: PortableCheckpoint<Error = NetError>,
-        {
+        ) -> Result<BeforeFrame, NetError> {
             let room = self.room.as_mut().expect("open until drop");
             let s = room.session();
             if self.poisoned
-                || (self.taint_check)(&self.sim)
+                || self.sim.checkpoint_tainted()
                 || self.settlement.has_pending()
                 || s.basis() == policy.anchor.basis
                     && policy.delivered_through < self.settlement.delivered_through()
@@ -355,6 +410,7 @@ mod prediction {
                 s.basis(),
                 s.frontier().committed,
             )?;
+            self.sim.verify_arena_checkpoint(bytes, policy)?;
             let result = room.resume_from_checkpoint(
                 &mut self.sim,
                 bytes,
@@ -368,6 +424,7 @@ mod prediction {
                 self.poisoned = true;
                 return Err(NetError::PortableCheckpoint("wrong anchor frame".into()));
             }
+            self.sim.complete_handoff(policy);
             self.settlement.install_watermark(policy.delivered_through);
             Ok(frame)
         }

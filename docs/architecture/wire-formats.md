@@ -115,8 +115,7 @@ their owner's codecs. NPAK kind tags and payload magics are separate namespaces.
 
 | Format | Owner and framing |
 | --- | --- |
-| `nara.net.v1` | nara_net domain, u16 version, BLAKE3-128 over one bounded Postcard packet, then the packet. |
-| `NRBK` | nara_net rollback Postcard message with magic, version, session, seat and tick data, inputs, acknowledgments and optional confirmed checksum. |
+| Reelback 0.1.0 | nara_net uses Reelback room framing, typed wire schemas and the application records below. |
 | `NDC1` | nara_dev_protocol local development handshake followed by length-prefixed frames with sequence, flags, topic and up to 4 MiB of payload. |
 
 [Runtime batch v1 and live bridge v1](adr/ADR-009-modular-plugins-and-runtime-seams.md#runtime-batch-v1-and-live-bridge-v1)
@@ -129,3 +128,103 @@ Review projects authored values into runtime f32 coordinates before comparing. W
 use raw runtime values and versions. Missing JSON
 origins default to absent. Postcard peers must negotiate v1 before reading the layout.
 Session protocols require matching peers and carry no save migration guarantee.
+
+### Multiplayer admission and framing
+
+DW-5 native and portable core covers authenticated native UDP, simulated links and portable
+records. Browser transports and 8–64 player interoperability have separate exit criteria.
+The native endpoints use Reelback UDP with a pre-shared key and application authentication.
+One poller routes fast input and state, reliable ordered control and reliable bulk transfers.
+Peer state belongs to a generational session. Reconnection requires fresh admission and baselines.
+
+[Nara application records](../../crates/nara_net/src/schema/manifest.rs) use little-endian
+integers. Reject unknown magic, modes, layout versions, truncated records and trailing bytes.
+Never try a second decoder after a version failure. Peers must agree on the entire
+`HostManifest` before simulation. Its 195 bytes appear in this order.
+
+| Field group | Wire representation |
+| --- | --- |
+| Header | `NHM1`, u8 mode (1 arena, 2 authoritative, 3 relay) |
+| Timing and input | u64 fixed step in nanoseconds, u64 seed, u16 input layout, u16 seat limit, u16 quantization version |
+| Identities | Four 32-byte values for the Reelback schema fingerprint, content, AI/navigation and ordered string dictionary |
+| Physics | u32 backend tag, f32 pixels per metre (zero when absent), four u64 capacities for bodies, shapes, pairs and pages |
+
+Mode A verifies the peer manifest before binding a player to an arena session. Mode B first
+sends Reelback's `0x47` plus the 32-byte schema fingerprint and waits for `0x48`
+(`InGameConfirmed`). The client then exchanges manifests over ordered application messages
+(`0x58`). The server admits a session after verification and successful reply enqueue.
+Mode C can bind the BLAKE3 manifest digest to the application ticket via `ManifestAuth`.
+Relay updates carry authority epoch, state sequence and teleport epoch. The self-contained
+payload starts with a u64 simulation frame and fits in 1,024 bytes including that frame.
+
+### Fixed input
+
+Reelback associates each [`QuantizedInputFrame`](../../crates/nara_net/src/input.rs) with a
+player and `BeforeFrame(F)`. Nara runs fixed tick `F + 1` and reports `CompletedTick(F)`.
+The record starts with u16 layout version 1 and a flags byte. Bit 0 includes a continuous
+sample and bit 1 requests a replay buffer clear. The following arrays have u16 counts and
+appear in order as held actions, optional continuous actions, ordered edges, hold progress,
+seat discards and ordered host messages. Action keys use a u32 seat and two u16-length UTF-8
+strings for action and context. Value tags 0, 1 and 2 select a button byte, i16 axis and
+pair of i16 axes. Axis codes exclude `-32768`. Two-axis codes must decode inside the unit
+disk. Progress uses u16. Up to 16 messages each carry a u32 type tag and a u16-length
+payload of at most 256 bytes.
+
+Check the complete encoded length before committing input. Mode A requires at least 50 bytes
+of usable MTU and reserves 17 bytes for framing. Mode B limits input to 1,024 bytes and the
+available path budget after room framing. Retry the same sample on backpressure.
+
+### Authoritative replication
+
+Reelback state batches use a 14-byte header with tag `0x53` (standard) or `0x54` (compact),
+u8 record count (at most 64), u32 batch ID and u64 completed tick. The standard 47-byte
+record prefix contains a nonzero u64 network ID and u32 incarnation (together an `EntityKey`),
+u64 spawn generation, u64 component ID, u64 base and current revisions, u8 view mask and
+u16 payload size. Reelback owns bit packing, compact indices, ACK masks and full, field-mask
+or residual payloads. Only acknowledged, resident baselines can support deltas. Missing
+baselines require full repair. Clear old baselines on scope exit.
+
+The [complete ECS projection](../../crates/nara_net/src/schema/ecs.rs) uses fixed-width
+schema words. A leading Boolean indicates presence. Removal sends zero for every word.
+Strings use dictionary IDs agreed at admission. Partial observer updates merge only delivered
+fields and clear revoked fields. A complete cut requires every bound record, including removals.
+Check the full recovery size before publishing any smaller incremental update.
+
+[`AuthorityCutV1`](../../crates/nara_net/src/rooms/authoritative.rs) uses `NAC1`, u32 scope,
+u64 completed tick, u32 required structural epoch, u8 zero-based part index, u8 part count
+(1–64), then u16 member and entry counts. Every part repeats the same sorted unique member
+keys. Entries carry a key, u64 spawn generation, u64 component ID, u64 revision, u8 view and
+u16 count of u32 words. Each count is bounded by 4,096. The entire group fits in 256 KiB.
+Reject conflicting duplicates, inconsistent generations and missing members. Wait for all parts
+and the required structural epoch before applying the cut at the next frame boundary. The queue
+supports eight scopes and 32 retained cuts per scope. Overflow requires resynchronization.
+
+### Portable checkpoints and bulk transfer
+
+[`NARA_PORTABLE_V1`](../../crates/nara_net/src/portable.rs) starts with `NARANET1`,
+manifest and canonical state digests, validated fixed clock, match and authority domain,
+delivery watermark, checksum basis, RNG state and running prefix. Sorted identities include
+incarnation, spawn generation, authority epoch and optional predicted spawn key. Sorted
+participant sections use a u8-length ID and u32-length payload. A final BLAKE3 digest covers
+all preceding bytes. Defaults allow 65,536 identities, 128 sections, 5 MiB per section and
+8 MiB total. Verify the match, delivery boundary, participant set, frame and state digest in
+a candidate application before publication. Reject tainted worlds.
+
+The built-in `nara.fixed.v1` section carries fixed actions, buffered presses, world origin,
+spawn counter and entity rows in stable identity order. Rows store network keys or authored
+UUIDs, parent ordinals, disabled flags and local/global poses. The candidate factory supplies
+matching entities and components. Import validates keys and rejects cyclic or invalid parent
+links before installing relationships. Each registered message section includes the current
+fixed event log and pending messages. Engine and game participants must supply codecs for
+their remaining state before portable admission. Arena exports only after delivery reaches
+the committed frame. Resume checks the negotiated anchor and watermark against the envelope.
+
+[`NBK1`](../../crates/nara_net/src/drivers/chunked_bulk.rs) divides a transfer into at most
+65,536 reliable bulk messages. The 84-byte header contains the magic, four u64 values
+(transfer ID, basis token, origin frame and checkpoint frame), three u32 values (total bytes,
+stride and part count), a 32-byte BLAKE3 checksum of that prefix and the full payload, then
+a u32 part index. Each message must fit the path's `PayloadLimits.max_reliable_message`.
+Defaults reserve at most 8 MiB per transfer, 16 MiB per peer and 64 MiB globally, with 256
+active or recently closed transfers and a 30-second timeout. Accept out-of-order parts and
+identical duplicates. Reject conflicting headers, bytes or geometry. Decode only after complete
+reassembly and checksum verification.

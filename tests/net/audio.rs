@@ -1,17 +1,23 @@
 use std::time::Duration;
 
 use nara::{
-    app::App,
+    app::{App, FixedTime},
     asset::{Assets, allocate_anonymous_handle},
     audio::prelude::*,
     input::InputPlugin,
-    net::prelude::RollbackWorldRunner,
+    net::{
+        input::QuantizedInputFrame,
+        reelback_core::{BeforeFrame, RollbackBackend},
+        rollback::{NaraSimulation, RollbackAdmissionPolicy, RollbackWorldRunner},
+    },
 };
 
 #[test]
 fn finished_virtual_one_shot_can_rewind_in_a_real_runner() {
     let mut app = App::new();
     app.add_plugins((InputPlugin, AudioPlugin::mock())).unwrap();
+    app.insert_resource(FixedTime::new(Duration::from_millis(10)).unwrap())
+        .unwrap();
     let world = app.world_mut().unwrap();
     world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 0;
     let handle = allocate_anonymous_handle().unwrap();
@@ -19,36 +25,53 @@ fn finished_virtual_one_shot_can_rewind_in_a_real_runner() {
         .resource_mut::<Assets<AudioClip>>()
         .insert(handle, AudioClip::from_bytes(tone_wav(5)).unwrap());
     let entity = world
-        .spawn(AudioPlayer::one_shot(handle).with_virtualization(VoiceVirtualization::Virtualize))
+        .spawn((
+            super::rollback::actor_identity(),
+            AudioPlayer::one_shot(handle).with_virtualization(VoiceVirtualization::Virtualize),
+        ))
         .id();
-    let mut runner = RollbackWorldRunner::new(app).unwrap();
-    let delta = Duration::from_millis(10);
-    runner.step(delta, Default::default()).unwrap();
-    let checkpoint = runner.capture_checkpoint().unwrap();
-    let before = runner.canonical_digest().unwrap();
-    runner.step(delta, Default::default()).unwrap();
+    let runner =
+        RollbackWorldRunner::new_with_policy(app, RollbackAdmissionPolicy::Strict).unwrap();
     assert!(
         runner
+            .audit_rollback_plan()
+            .covered_checkpointable_plugins
+            .contains(&AudioPlugin::id())
+    );
+    let mut simulation = NaraSimulation::<QuantizedInputFrame>::new(runner).unwrap();
+    let inputs = [QuantizedInputFrame::default()];
+    simulation.step(BeforeFrame(0), &inputs).unwrap();
+    let mut checkpoint = None;
+    simulation.capture(&mut checkpoint).unwrap();
+    let before = simulation.state_digest().unwrap();
+    simulation.step(BeforeFrame(1), &inputs).unwrap();
+    assert!(
+        simulation
+            .runner()
             .app()
             .world()
             .get::<AudioPlayback>(entity)
             .unwrap()
             .is_finished()
     );
-    let after = runner.canonical_digest().unwrap();
+    let after = simulation.state_digest().unwrap();
     assert_ne!(before, after);
-    runner.restore_checkpoint(&checkpoint).unwrap();
-    assert_eq!(runner.canonical_digest().unwrap(), before);
+    simulation.restore(checkpoint.as_ref().unwrap()).unwrap();
+    simulation.recycle_slot(&mut checkpoint);
+    assert!(checkpoint.is_none());
+    assert_eq!(simulation.tick().unwrap(), BeforeFrame(1));
+    assert_eq!(simulation.state_digest().unwrap(), before);
     assert!(
-        runner
+        simulation
+            .runner()
             .app()
             .world()
             .get::<AudioPlayback>(entity)
             .unwrap()
             .is_playing()
     );
-    runner.step(delta, Default::default()).unwrap();
-    assert_eq!(runner.canonical_digest().unwrap(), after);
+    simulation.step(BeforeFrame(1), &inputs).unwrap();
+    assert_eq!(simulation.state_digest().unwrap(), after);
 }
 
 fn tone_wav(millis: u32) -> Vec<u8> {

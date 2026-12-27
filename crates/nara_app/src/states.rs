@@ -610,5 +610,15 @@ mod tests {
     }
 }
 
+impl App {
+    /// Fixed state drivers whose snapshots require canonical network encoders.
+    pub fn fixed_state_types(&self) -> impl Iterator<Item = TypeId> + '_ {
+        self.state_drivers
+            .iter()
+            .filter(|d| d.checkpoint.is_some())
+            .map(|d| d.state_type)
+    }
+}
+
 #[cfg(test)]
 mod derived_tests;

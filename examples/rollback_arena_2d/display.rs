@@ -498,7 +498,7 @@ impl Canvas {
     fn metrics(&mut self, duel: &Match) {
         let n = duel.confirmed;
         let k = duel.in_flight();
-        let ms = (k * 1000 + 30) / 60;
+        let ms = (k as f64 * FixedTime::DEFAULT_TIMESTEP.as_secs_f64() * 1000.).round() as u64;
         let good = if n == 0 {
             DIM
         } else if duel.desynced() {
