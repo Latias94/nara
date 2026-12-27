@@ -14,6 +14,13 @@ mod nav_rollback_3d;
     any(feature = "physics-2d", feature = "physics-3d")
 ))]
 mod physics_rollback;
+#[cfg(all(
+    feature = "baryx-3d",
+    feature = "simnet",
+    feature = "relay",
+    feature = "trace"
+))]
+mod pressure_arena;
 #[cfg(feature = "rooms")]
 mod replication;
 #[cfg(feature = "rollback")]
