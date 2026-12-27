@@ -31,6 +31,35 @@ mod phase_three;
 mod phase_two;
 
 #[test]
+fn ai_overlay_command_preserves_visibility_across_project_switches() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let other = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        let app = &mut ui.app;
+        assert!(!app.viewport.show_ai_overlay());
+        assert!(app.execute_command(CMD_TOGGLE_AI_OVERLAY, &mut Vec::new()));
+        assert!(app.viewport.show_ai_overlay());
+        let sample = nara_editor_viewport_wgpu::ai_overlay::AiOverlaySnapshot {
+            tick: 12,
+            ..Default::default()
+        };
+        app.viewport.set_ai_overlay(&sample);
+        assert!(!app.replace_project(&project.path().join("missing")));
+        assert_eq!(app.viewport.preview_scene().ai_overlay(), &sample);
+        assert!(app.replace_project(other.path()));
+        assert_eq!(
+            app.viewport.preview_scene().ai_overlay(),
+            &Default::default()
+        );
+        assert!(app.viewport.show_ai_overlay());
+        assert!(app.execute_command(CMD_TOGGLE_AI_OVERLAY, &mut Vec::new()));
+        assert!(!app.viewport.show_ai_overlay());
+    })
+    .unwrap();
+}
+
+#[test]
 fn untrusted_tool_inspection_updates_the_console_without_starting_a_worker() {
     use nara_editor_core::ToolHealth;
     use nara_project::workflow::project_tools::TOOL_DESCRIPTOR_CACHE_PATH;

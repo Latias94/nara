@@ -70,6 +70,7 @@ actions! {
     CMD_SNAP: ToggleSnap = 32, "View", "Toggle Snap", "", [], "", "align increment", Some("icon://nara.grid");
     CMD_TOGGLE_GRID: ToggleGrid = 7, "View", "Toggle Grid", "Grid", [], "", "guides overlay", Some("icon://nara.grid");
     CMD_TOGGLE_COLLIDERS: ToggleColliders = 8, "View", "Toggle Colliders", "Colliders", [], "", "physics collision shapes", Some("icon://nara.colliders");
+    CMD_TOGGLE_AI_OVERLAY: ToggleAiOverlay = 9, "View", "Toggle AI Overlay", "AI Overlay", [], "", "AI influence flow HTN crowd overlay", Some("icon://nara.grid");
     CMD_LOCK_INSPECTOR: LockInspector = 91, "Window", "Open Locked Inspector", "", [], "", "pin selection properties", Some("icon://nara.lock");
     CMD_ASSET_REFS: AssetRefs = 92, "Project", "Who uses this asset?", "", [], "", "references dependencies", Some("icon://nara.link");
     CMD_RESTORE_TRASH: RestoreTrash = 93, "Project", "Restore Last Trashed Asset", "", [], "", "recover deleted", Some("icon://fret.undo.svg");

@@ -254,6 +254,7 @@ impl CookInputs {
         )
         .map_err(io::Error::other)?;
         let source = ProjectAssetSource::new(&directory, &scan.database);
+        let builtin = crate::delivery::stock_importers().map_err(io::Error::other)?;
         for (path, expected) in &self.files {
             expected.verify(&scan.database, &source, path, expected.content.as_ref())?;
         }
@@ -262,14 +263,26 @@ impl CookInputs {
                 .database
                 .record_for_stable_id(id)
                 .and_then(nara_asset::AssetRecord::meta)
-                && let Some(expected_tool) = external_importers.get(meta.importer())
-                && observed.version != expected_tool.cache_fingerprint
             {
-                return Err(invalid(format!(
-                    "external importer '{}' fingerprint changed for '{}'",
-                    meta.importer(),
-                    observed.entry
-                )));
+                if let Some(adapter) = builtin.get(meta.importer()) {
+                    if observed.version != adapter.version() {
+                        return Err(invalid(format!(
+                            "built-in importer '{}' version changed for '{}'",
+                            meta.importer(),
+                            observed.entry
+                        )));
+                    }
+                } else if meta.importer() == nara_asset::AI_IMPORTER {
+                    return Err(invalid("built-in importer 'nara.ai' is unavailable"));
+                } else if let Some(expected_tool) = external_importers.get(meta.importer())
+                    && observed.version != expected_tool.cache_fingerprint
+                {
+                    return Err(invalid(format!(
+                        "external importer '{}' fingerprint changed for '{}'",
+                        meta.importer(),
+                        observed.entry
+                    )));
+                }
             }
         }
         verify_stems(
@@ -592,4 +605,41 @@ fn oversized_receipt_fails_before_json_parsing() {
         tempfile::tempfile().unwrap(),
     );
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::FileTooLarge));
+}
+
+#[cfg(all(test, not(feature = "ai")))]
+#[test]
+fn ai_receipt_requires_the_builtin_importer() {
+    let root = tempfile::tempdir().unwrap();
+    let assets = root.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let sidecar = format!(r#"AssetMeta(id:"{id}",importer:"nara.ai",settings:())"#);
+    std::fs::write(assets.join("guard.ai.ron"), b"()").unwrap();
+    std::fs::write(assets.join("guard.ai.ron.meta"), &sidecar).unwrap();
+    let entry = AssetSourcePath::new("assets/guard.ai.ron").unwrap();
+    let mut inputs = CookInputs::default();
+    inputs.record_source(&entry, id, &sidecar, b"()");
+    inputs.imports.insert(
+        id,
+        ObservedImport {
+            entry,
+            version: "nara.ai.krisixbn.v1.include_symbols=false".into(),
+            target: "desktop".into(),
+            companions: BTreeMap::new(),
+            stems: BTreeSet::new(),
+        },
+    );
+    let err = inputs
+        .verify(
+            root.path(),
+            &AssetSourcePath::new("assets").unwrap(),
+            &AssetScanOptions::default(),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("'nara.ai' is unavailable"),
+        "{err}"
+    );
 }

@@ -75,6 +75,9 @@ impl EditorApp {
                 ]));
             }
         }
+        if decision == CloseDecision::Allow {
+            self.viewport.clear_ai_overlay();
+        }
         decision
     }
 
@@ -135,6 +138,9 @@ impl EditorApp {
         } else {
             match target {
                 PendingClose::Window(plan) => {
+                    if decision == CloseDecision::Allow {
+                        self.viewport.clear_ai_overlay();
+                    }
                     if let Some(proxy) = &self.proxy {
                         let _ = proxy.send_event(HostEvent::ResolveClose { plan, decision });
                     }

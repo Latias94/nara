@@ -52,13 +52,16 @@ pub(super) fn brain(
         if let Some(weight) = a.weight {
             match UtilityValue::try_new(weight) {
                 Ok(w) => draft = draft.weight(w),
-                Err(e) => report.error("weight", format!("{}: {e}", a.name)),
+                Err(e) => report.error("weight", format_args!("action weight is invalid: {e}")),
             }
         }
         if let Some(q) = &a.quota {
             draft = draft.quota(PoolHandle(PoolId(q.pool)), TickDelta(q.lease_ticks));
         }
         for (index, c) in a.considerations.iter().enumerate() {
+            if report.full() {
+                return None;
+            }
             let input = if c.paired {
                 InputSource::TargetPaired(InputKey(c.input))
             } else {
@@ -66,7 +69,10 @@ pub(super) fn brain(
             };
             match curve(&c.curve) {
                 Ok(curve) => draft = draft.consideration(input, curve),
-                Err(e) => report.error("curve", format!("{}[{index}]: {e}", a.name)),
+                Err(e) => report.error(
+                    "curve",
+                    format_args!("action consideration {index} is invalid: {e}"),
+                ),
             }
         }
         b.add_action(&a.name, draft);
@@ -174,7 +180,7 @@ pub(super) fn crowd(c: &doc::Crowd, report: &mut AiDiagnostics) -> Option<BuiltC
         if group.actions.len() > c.actions_per_group {
             report.error(
                 "actions_per_group",
-                format!("{} exceeds group action limit", group.name),
+                "crowd archetype exceeds group action limit",
             );
         }
         for action in &group.actions {

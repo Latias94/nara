@@ -90,8 +90,11 @@ def check_dependency_bans(package, graph, forbidden, features, allowed=()):
         raise SystemExit(f"{package} {' '.join(features)} includes forbidden packages: {', '.join(unexpected)}")
 
 
-def check_dependencies(package, forbidden, *features, edges="normal,build", required=(), allowed=()):
+def check_dependencies(package, forbidden, *features, edges="normal,build", required=(), allowed=(),
+                       allow_fret_png=False):
     graph = packages("-p", package, *features, edges=edges) - {package}
+    if allow_fret_png and "png" in graph:
+        allowed = (*allowed, *fret_bitmap_png(package, *features))
     check_dependency_bans(package, graph, forbidden, features, allowed)
     missing = sorted(set(required) - graph)
     if missing:
@@ -409,27 +412,56 @@ def check_tooling_boundaries():
     )
 
 
+NATIVE_DEVICES = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
+STOCK_AI_BANS = re.compile(r"^(?:nara_ai$|krisix)")
+
+
+def shipping_profile_bans(target):
+    fret = r"fret(?:[-_]|$)"
+    wasm = ("--target", "wasm32-unknown-unknown")
+    profile_bans = {
+        "headless": rf"{SHIPPING_ASSET_BANS.pattern}|{fret}|^(?:nara_render_.*|nara_post_process|nara_post_process_3d|nara_world_3d|nara_gridmap_3d|nara_sprite_3d|nara_vfx_3d|nara_gi_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|{BARYX_ANY}|wgpu|winit|{NATIVE_DEVICES})$",
+        "nav-2d": SHIPPING_BANS.pattern,
+        "nav-3d": SHIPPING_BANS.pattern,
+    }
+    for profile, other in (("2d", "3d"), ("3d", "2d")):
+        extra_opposite = f"|{FLAT_PROFILE_BANS}" if other == "3d" else ""
+        baryx_other = BARYX_3D if other == "3d" else BARYX_2D
+        opposite = rf"{SHIPPING_ASSET_BANS.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other}|{baryx_other}{extra_opposite})$"
+        desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{NATIVE_DEVICES})$"
+        profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
+        profile_bans[f"full-{profile}"] = opposite
+    for profile, forbidden in profile_bans.items():
+        # Rapier 2D still uses Spade through Parry, independently of animation graphs.
+        if profile in ("headless", "3d", "full-3d", "nav-2d", "nav-3d"):
+            forbidden += r"|^spade$"
+        if target == wasm:
+            forbidden += r"|^zstd-sys$"
+        elif profile in ("full-2d", "full-3d"):
+            forbidden += r"|^web-sys$"
+        profile_bans[profile] = forbidden
+    return profile_bans
+
+
 def check_ai_boundaries():
     runtime = ("krisix", "krisix-spatial", "krisix-htn", "krisix-crowd")
-    stock = re.compile(r"^(?:nara_ai$|krisix)")
     headless = re.compile(
         rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|fret)(?:[-_]|$)"
         r"|^(?:nara_window|nara_render_core|nara_render_host|nara_asset_authoring|ron|notify)$"
     )
-    flat = re.compile(rf"{SHIPPING_BANS.pattern}|^(?:{FLAT_PROFILE_BANS})$")
     for target in ((), ("--target", "wasm32-unknown-unknown")):
         for profile in ("default", *SHIPPING_PROFILES):
             flags = () if profile == "default" else ("--no-default-features", "--features", profile)
-            check_dependencies("nara", stock, *target, *flags)
+            check_dependencies("nara", STOCK_AI_BANS, *target, *flags)
         check_dependencies(
             "nara_ai", headless, *target, "--no-default-features", "--features",
             "runtime,cooked,spatial,htn,crowd", required=runtime,
         )
-        for profile, bans in (("full-2d", flat), ("full-3d", SHIPPING_BANS)):
-            check_dependencies(
-                "nara", bans, *target, "--no-default-features", "--features",
-                f"{profile},ai-spatial,ai-htn,ai-crowd", required=("nara_ai", *runtime),
-            )
+        bans = shipping_profile_bans(target)
+        for profile in ("full-2d", "full-3d"):
+            options = (*target, "--no-default-features", "--features", f"{profile},ai-spatial,ai-htn,ai-crowd")
+            check_dependencies("nara", re.compile(bans[profile]), *options,
+                               required=("nara_ai", *runtime), allow_fret_png=True)
 
 
 def check_navigation_boundaries():
@@ -788,7 +820,7 @@ def check_reference_game_defaults(game, *target):
     graph = resolved_features(*options)
     if "editor-play" in graph.get(package, set()):
         raise SystemExit(f"{game} enables editor-play by default")
-    forbidden = re.compile(rf"{SHIPPING_BANS.pattern}|^nara_asset_authoring$")
+    forbidden = re.compile(rf"{SHIPPING_BANS.pattern}|^nara_asset_authoring$|{STOCK_AI_BANS.pattern}")
     check_dependency_bans(package, graph, forbidden, options)
     check_play_graph(graph, options)
 
@@ -804,7 +836,7 @@ def check_reference_game_profiles(game):
         check_reference_game_defaults(game, *target)
         options = (*manifest, "--features", feature, *target)
         graph = check_game_ui(package, *options)
-        forbidden = rf"{SHIPPING_ASSET_BANS.pattern}|^{'zstd-sys' if feature == 'web' else 'web-sys'}$"
+        forbidden = rf"{SHIPPING_ASSET_BANS.pattern}|{STOCK_AI_BANS.pattern}|^{'zstd-sys' if feature == 'web' else 'web-sys'}$"
         if game == "reference-game-3d":
             forbidden += r"|^spade$"
         else:
@@ -2248,22 +2280,7 @@ def main(argv=None):
         check_webgpu_binding_budgets()
     check_dev_2d()
     check_dev_3d()
-    fret = r"fret(?:[-_]|$)"
-    export_assets = SHIPPING_ASSET_BANS
-    native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     wasm = ("--target", "wasm32-unknown-unknown")
-    profile_bans = {
-        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_post_process|nara_post_process_3d|nara_world_3d|nara_gridmap_3d|nara_sprite_3d|nara_vfx_3d|nara_gi_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|{BARYX_ANY}|wgpu|winit|{native_devices})$",
-        "nav-2d": SHIPPING_BANS.pattern,
-        "nav-3d": SHIPPING_BANS.pattern,
-    }
-    for profile, other in (("2d", "3d"), ("3d", "2d")):
-        extra_opposite = f"|{FLAT_PROFILE_BANS}" if other == "3d" else ""
-        baryx_other = BARYX_3D if other == "3d" else BARYX_2D
-        opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other}|{baryx_other}{extra_opposite})$"
-        desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
-        profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
-        profile_bans[f"full-{profile}"] = opposite
     for target in ((), wasm):
         check_runtime_wesl("nara", *target)
         check_dependencies("nara_sprite_anim", re.compile(rf"{SPRITE_ANIM_BANS.pattern}|^ron$"), *target,
@@ -2272,15 +2289,8 @@ def main(argv=None):
                            "--no-default-features", "--features", "runtime")
         check_dependencies("nara_scene", re.compile(r"^(?:nara_animation|spade)$"), *target,
                            "--all-features")
-        for profile, forbidden in profile_bans.items():
+        for profile, forbidden in shipping_profile_bans(target).items():
             options = (*target, "--no-default-features", "--features", profile)
-            # Rapier 2D still uses Spade through Parry, independently of animation graphs.
-            if profile in ("headless", "3d", "full-3d", "nav-2d", "nav-3d"):
-                forbidden += r"|^spade$"
-            if target == wasm:
-                forbidden += r"|^zstd-sys$"
-            elif profile in ("full-2d", "full-3d"):
-                forbidden += r"|^web-sys$"
             if profile in SHIPPING_PROFILES:
                 check_shipping_profile_selection(profile, re.compile(forbidden), *target)
             else:
@@ -2307,7 +2317,7 @@ def main(argv=None):
     check_dependencies("nara", re.compile(rf"{DEPENDENCY_BANS.pattern}|ctrlc$"), "--all-features", "--target", "all")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
         check_dependencies(
-            "nara", re.compile(rf"^(?:nara_render_2d|nara_ui|{native_devices})$"),
+            "nara", re.compile(rf"^(?:nara_render_2d|nara_ui|{NATIVE_DEVICES})$"),
             "--no-default-features", "--features", features,
         )
     check_dependencies(
@@ -2324,7 +2334,7 @@ def main(argv=None):
         "physics-2d,audio-device,presentation-2d,presentation-ui,desktop-winit,render-wgpu",
     )
     check_dependencies(
-        "nara", export_assets,
+        "nara", SHIPPING_ASSET_BANS,
         "--no-default-features", "--features", "desktop-winit,render-3d,scene-cooked",
     )
     check_dependencies(
@@ -2350,7 +2360,7 @@ def main(argv=None):
         )
         check_dependencies(
             proc_crate,
-            re.compile(rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|nara_render_data_3d|{native_devices})$"),
+            re.compile(rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|nara_render_data_3d|{NATIVE_DEVICES})$"),
             "--all-features",
             "--target",
             "all",
@@ -2363,7 +2373,7 @@ def main(argv=None):
     check_dependencies(
         "nara_render_data",
         re.compile(
-            rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|nara_render_data_3d|{native_devices})$"
+            rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|nara_render_data_3d|{NATIVE_DEVICES})$"
         ),
         "--all-features",
         "--target",
@@ -2372,7 +2382,7 @@ def main(argv=None):
     check_dependencies(
         "nara_render_data_3d",
         re.compile(
-            rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|{native_devices})$"
+            rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|{NATIVE_DEVICES})$"
         ),
         "--all-features",
         "--target",

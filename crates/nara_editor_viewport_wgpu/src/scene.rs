@@ -274,6 +274,7 @@ impl PreviewScene {
         let root = assets.and_then(|assets| assets.root.as_deref());
         let same_root = self.asset_root.as_deref() == root;
         let same_document = self.document.as_ref() == Some(document);
+
         if !same_document {
             document.validate()?;
         }
@@ -531,6 +532,9 @@ impl PreviewScene {
             self.document = Some(document.clone());
         }
         self.refresh_parity_3d();
+        if !same_root || !same_document {
+            self.ai_overlay = Default::default();
+        }
         Ok(())
     }
 
@@ -546,7 +550,11 @@ impl PreviewScene {
             || self.asset_root != assets.root
             || self.shaded.models_changed(Some(assets))
         {
-            return self.install_document(document, Some(assets));
+            self.install_document(document, Some(assets))?;
+            if changes.structural_reset {
+                self.clear_ai_overlay();
+            }
+            return Ok(());
         }
         let mut rows = Vec::with_capacity(changes.added.len() + changes.updated.len());
         let mut tilemap_validity_updates = Vec::new();

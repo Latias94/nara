@@ -263,6 +263,11 @@ impl EditorApp {
                 self.viewport.mark_dirty();
                 changed = true;
             }
+            Command::ToggleAiOverlay => {
+                self.viewport
+                    .set_show_ai_overlay(!self.viewport.show_ai_overlay());
+                changed = true;
+            }
             Command::Trust => {
                 if let Some(ws) = &mut self.workspace {
                     ws.trust_project();

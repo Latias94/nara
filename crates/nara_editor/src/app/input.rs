@@ -63,11 +63,22 @@ impl EditorApp {
             CMD_GAME_CAMERA | CMD_SHADING_3D => {
                 commands.extend([SCENE, HEADER, OVERLAY, STATUS_BAR].map(HostCommand::Redraw))
             }
-            CMD_TOGGLE_GRID | CMD_TOGGLE_COLLIDERS | CMD_PROJECTION | CMD_GIZMO_SPACE
-            | CMD_SNAP | CMD_RESET | CMD_FRAME | CMD_VIEW_FRONT | CMD_VIEW_TOP | CMD_VIEW_RIGHT
-            | TOOL_SELECT | TOOL_MOVE | TOOL_ROTATE | TOOL_SCALE | TOOL_BRUSH => {
-                commands.push(HostCommand::Redraw(SCENE))
-            }
+            CMD_TOGGLE_GRID
+            | CMD_TOGGLE_COLLIDERS
+            | CMD_TOGGLE_AI_OVERLAY
+            | CMD_PROJECTION
+            | CMD_GIZMO_SPACE
+            | CMD_SNAP
+            | CMD_RESET
+            | CMD_FRAME
+            | CMD_VIEW_FRONT
+            | CMD_VIEW_TOP
+            | CMD_VIEW_RIGHT
+            | TOOL_SELECT
+            | TOOL_MOVE
+            | TOOL_ROTATE
+            | TOOL_SCALE
+            | TOOL_BRUSH => commands.push(HostCommand::Redraw(SCENE)),
             _ if nara_editor_core::actions::TileBrushAction::from_command(key).is_some() => {
                 commands.push(HostCommand::Redraw(SCENE))
             }

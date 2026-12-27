@@ -210,6 +210,12 @@ impl Cooker {
         } else {
             import(options)?
         };
+        if importer == nara_asset::AI_IMPORTER && bundle.primary().kind != NpakEntryKind::AiBundle {
+            return Err(asset.error(format!(
+                "built-in nara.ai importer must emit AiBundle, found {:?}",
+                bundle.primary().kind
+            )));
+        }
         #[cfg(feature = "ai")]
         if importer == nara_asset::AI_IMPORTER {
             let warnings = crate::ai::diagnose(&bytes)

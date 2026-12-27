@@ -10,6 +10,10 @@ impl PreviewScene {
     pub fn ai_overlay(&self) -> &AiOverlaySnapshot {
         &self.ai_overlay
     }
+
+    pub fn clear_ai_overlay(&mut self) {
+        self.ai_overlay = Default::default();
+    }
 }
 
 pub(super) fn append_2d(ai: bool, snapshot: &AiOverlaySnapshot, frame: &mut OverlayFrame) {
@@ -26,7 +30,8 @@ pub(super) fn append_2d(ai: bool, snapshot: &AiOverlaySnapshot, frame: &mut Over
 
 pub(super) fn append_3d(ai: bool, snapshot: &AiOverlaySnapshot, frame: &mut OverlayFrame3d) {
     if ai {
-        lines(snapshot, Vec3::Z, |from, to, stroke| {
+        let axis = Vec3::from_array(snapshot.plane.secondary_axis());
+        lines(snapshot, axis, |from, to, stroke| {
             frame.primitives.push(OverlayPrimitive3d::Line {
                 from,
                 to,
@@ -131,7 +136,10 @@ mod tests {
 
     #[test]
     fn deterministic_planes_depth_and_opt_in() {
-        let s = sample();
+        let s = AiOverlaySnapshot {
+            plane: AiOverlayPlane::Xz,
+            ..sample()
+        };
         let mut flat = OverlayFrame::default();
         let mut spatial = OverlayFrame3d::default();
         append_2d(false, &s, &mut flat);
@@ -196,5 +204,42 @@ mod tests {
         let mut frame = OverlayFrame3d::default();
         append_3d(true, scene.ai_overlay(), &mut frame);
         assert_eq!(frame.primitives.len(), MAX_AI_FLOW_ARROWS * 3 + 13);
+    }
+
+    #[test]
+    fn simulation_plane_controls_cells_arrowheads_and_markers() {
+        for plane in [AiOverlayPlane::Xy, AiOverlayPlane::Xz] {
+            let mut snapshot = AiOverlaySnapshot {
+                plane,
+                ..Default::default()
+            };
+            snapshot.flow_arrows.push(AiFlowArrow {
+                start: [0.; 3],
+                end: plane.delta([0., 1.]),
+            });
+            snapshot.influence_cells.push(AiInfluenceCell {
+                center: [0., 0., 0.],
+                half_extents: [1., 2.],
+                influence: 0.5,
+            });
+            snapshot.eqs_candidates.push(AiEqsCandidate {
+                position: [0., 0., 0.],
+                selected: true,
+                ..Default::default()
+            });
+            let mut frame = OverlayFrame3d::default();
+            append_3d(true, &snapshot, &mut frame);
+            let axis = Vec3::from_array(plane.secondary_axis());
+            let line = |i: usize| match frame.primitives[i] {
+                OverlayPrimitive3d::Line { from, to, .. } => (from, to),
+                _ => panic!(),
+            };
+            assert_eq!(line(1).1 - line(1).0, axis * 4.);
+            assert_eq!(line(4), (Vec3::ZERO, axis));
+            for (i, sign) in [(5, -1.), (6, 1.)] {
+                assert_eq!(line(i), (axis, axis * 0.72 + Vec3::X * sign * 0.16));
+            }
+            assert_eq!(line(8), (-axis * 0.2, axis * 0.2));
+        }
     }
 }

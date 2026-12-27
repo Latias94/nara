@@ -365,6 +365,7 @@ impl EditorApp {
                     MenuInspector::new(&self.inspector_panel, &self.panels),
                     self.viewport.show_grid,
                     self.viewport.show_colliders,
+                    self.viewport.show_ai_overlay(),
                     self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
                 ),
             );

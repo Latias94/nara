@@ -13,6 +13,7 @@ pub use nara_dev_protocol::dev_channel::{
     DevAudioMode, DevLaunchConfig as DevLaunchSettings, DevLaunchMode, DevSafeAreaInsets,
     SessionReadiness,
 };
+pub use nara_dev_protocol::{dev_channel, session_rpc};
 pub use protocol::{DevRuntimeDriver, DevRuntimeHost, MutationLease};
 pub use providers::{
     DEV_RUNTIME_BINDINGS_PLUGIN_ID, DevOutputStatus, DevRuntimeBindingsPlugin,

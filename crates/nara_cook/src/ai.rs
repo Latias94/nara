@@ -5,31 +5,93 @@ use crate::diagnostics::{Diagnostic, diagnostics_ok};
 pub use document::*;
 use krisix::prelude::{DeterministicFpGuard, EnvelopeView, SectionKind, WireLimits};
 use krisix_cook::prelude::*;
-use krisix_spatial::FieldLayoutSkew;
 use nara_asset::{
     AI_EXTENSIONS, AI_IMPORTER, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
 };
 
 const SOURCE_LIMIT: usize = 1024 * 1024;
-const MAX_BUNDLE: usize = 16 * 1024 * 1024;
+use crate::AI_BUNDLE_MAX_BYTES as MAX_BUNDLE;
+pub(crate) const MAX_AI_SYMBOL_BYTES: usize = 256;
+pub(crate) const MAX_AI_DIAGNOSTICS: usize = 64;
+pub(crate) const MAX_AI_DIAGNOSTIC_MESSAGE_BYTES: usize = 512;
+pub(crate) const MAX_AI_DIAGNOSTIC_BYTES: usize = 32 * 1024;
+const MAX_AI_ACTIONS: usize = 4096;
+const MAX_AI_CONSIDERATIONS: usize = 16 * 1024;
+const MAX_AI_SCOPES: usize = 1024;
+const MAX_AI_TRANSITIONS: usize = 8192;
+const MAX_AI_QUOTA_POOLS: usize = 1024;
+const MAX_AI_FACTS: usize = 4096;
+const MAX_AI_TASKS: usize = 4096;
+const MAX_AI_METHODS: usize = 4096;
+const MAX_AI_CROWD_ARCHETYPES: usize = 1024;
+const MAX_AI_CROWD_ACTIONS: usize = 4096;
 #[derive(Debug, Default, thiserror::Error)]
 #[error("AI compilation failed: {0:?}")]
 pub struct AiDiagnostics(pub Vec<Diagnostic>);
+// Stop formatting at the byte limit, even for parser errors containing source text.
+struct BoundedMessage(String);
+impl std::fmt::Write for BoundedMessage {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        let remaining = MAX_AI_DIAGNOSTIC_MESSAGE_BYTES - self.0.len();
+        if value.len() > remaining {
+            self.0
+                .push_str(&value[..value.floor_char_boundary(remaining)]);
+            return Err(std::fmt::Error);
+        }
+        self.0.push_str(value);
+        Ok(())
+    }
+}
+
 impl AiDiagnostics {
-    fn error(&mut self, code: &str, message: impl Into<String>) {
+    fn full(&self) -> bool {
         self.0
-            .push(Diagnostic::error(&format!("nara.ai.{code}"), "ai", message));
+            .last()
+            .is_some_and(|d| d.code == "nara.ai.diagnostics_truncated")
+    }
+
+    fn record(&mut self, code: &str, warning: bool, message: impl std::fmt::Display) {
+        use std::fmt::Write;
+        if self.full() {
+            return;
+        }
+        let mut text = BoundedMessage(String::new());
+        let clipped = write!(text, "{message}").is_err();
+        let used = self.0.iter().map(|d| d.message.len()).sum::<usize>();
+        const NOTICE: &str = "AI diagnostics truncated";
+        let fits = self.0.len() < MAX_AI_DIAGNOSTICS - 1
+            && used + text.0.len() + NOTICE.len() <= MAX_AI_DIAGNOSTIC_BYTES;
+        if fits {
+            let code = format!("nara.ai.{code}");
+            self.0.push(if warning {
+                Diagnostic::warning(&code, "ai", text.0)
+            } else {
+                Diagnostic::error(&code, "ai", text.0)
+            });
+        }
+        if !fits || clipped {
+            self.0.push(Diagnostic::error(
+                "nara.ai.diagnostics_truncated",
+                "ai",
+                NOTICE,
+            ));
+        }
+    }
+
+    fn error(&mut self, code: &str, message: impl std::fmt::Display) {
+        self.record(code, false, message);
     }
     fn extend(&mut self, report: CookDiagnostics) {
-        self.0.extend(report.entries().iter().map(|entry| {
-            let code = format!("nara.ai.{:?}", entry.code);
-            let message = format!("{}: {}", entry.subject, entry.message);
-            if entry.severity == DiagnosticSeverity::Warning {
-                Diagnostic::warning(&code, "ai", message)
-            } else {
-                Diagnostic::error(&code, "ai", message)
+        for entry in report.entries() {
+            if self.full() {
+                break;
             }
-        }));
+            self.record(
+                &format!("{:?}", entry.code),
+                entry.severity == DiagnosticSeverity::Warning,
+                format_args!("{}: {}", entry.subject, entry.message),
+            );
+        }
     }
     fn build<T>(
         &mut self,
@@ -44,7 +106,7 @@ impl AiDiagnostics {
         match build() {
             Ok(v) => Some(v),
             Err(e) => {
-                self.error("build", e.to_string());
+                self.error("build", e);
                 None
             }
         }
@@ -88,9 +150,9 @@ impl Prepared {
     }
 }
 
-fn failure(code: &str, e: impl ToString) -> AiDiagnostics {
+fn failure(code: &str, e: impl std::fmt::Display) -> AiDiagnostics {
     let mut report = AiDiagnostics::default();
-    report.error(code, e.to_string());
+    report.error(code, e);
     report
 }
 fn prepare(bytes: &[u8]) -> Result<(Prepared, AiDiagnostics), AiDiagnostics> {
@@ -104,6 +166,7 @@ fn prepare(bytes: &[u8]) -> Result<(Prepared, AiDiagnostics), AiDiagnostics> {
         return Err(failure("schema", "Expected AI schema 1"));
     }
     let mut report = AiDiagnostics::default();
+    validate_structure(&d)?;
     let brain = build::brain(&d, &mut report);
     let spatial = d.spatial.as_ref().map(build::grid);
     let htn = d.htn.as_ref().and_then(|h| build::domain(h, &mut report));
@@ -112,7 +175,7 @@ fn prepare(bytes: &[u8]) -> Result<(Prepared, AiDiagnostics), AiDiagnostics> {
         if let Some(grid) = spatial
             && let Err(e) = grid.validate_logical()
         {
-            report.error("SpatialInvalidGrid", e.to_string());
+            report.error("SpatialInvalidGrid", e);
         }
         return Err(report);
     };
@@ -130,6 +193,99 @@ fn prepare(bytes: &[u8]) -> Result<(Prepared, AiDiagnostics), AiDiagnostics> {
         return Err(report);
     }
     Ok((built, report))
+}
+
+/// Bound authored names and collection counts before any upstream builder can allocate or
+/// format diagnostics. These limits are part of the native authoring input contract.
+fn validate_structure(d: &AiAuthoringDocument) -> Result<(), AiDiagnostics> {
+    fn count(label: &str, n: usize, max: usize) -> Result<(), AiDiagnostics> {
+        if n > max {
+            return Err(failure(
+                "structure_limit",
+                format_args!("{label} count exceeds {max}"),
+            ));
+        }
+        Ok(())
+    }
+    fn symbol(value: &str) -> Result<(), AiDiagnostics> {
+        if value.len() > MAX_AI_SYMBOL_BYTES {
+            return Err(failure(
+                "symbol_limit",
+                format_args!("AI symbol exceeds {MAX_AI_SYMBOL_BYTES} bytes"),
+            ));
+        }
+        Ok(())
+    }
+    const MAX_REFERENCES: usize = 16 * 1024;
+    count("actions", d.actions.len(), MAX_AI_ACTIONS)?;
+    count("scopes", d.scopes.len(), MAX_AI_SCOPES)?;
+    count("quota pools", d.quota_pools.len(), MAX_AI_QUOTA_POOLS)?;
+    for pool in &d.quota_pools {
+        symbol(&pool.name)?;
+    }
+    let mut curves = 0;
+    for action in &d.actions {
+        symbol(&action.name)?;
+        curves += action.considerations.len();
+    }
+    let mut references = 0;
+    let mut transitions = 0;
+    for scope in &d.scopes {
+        symbol(&scope.name)?;
+        references += scope.actions.len();
+        transitions += scope.transitions.len();
+    }
+    count("scope actions", references, MAX_REFERENCES)?;
+    count("transitions", transitions, MAX_AI_TRANSITIONS)?;
+    if let Some(domain) = &d.htn {
+        count("facts", domain.facts.len(), MAX_AI_FACTS)?;
+        count("tasks", domain.tasks.len(), MAX_AI_TASKS)?;
+        count("methods", domain.methods.len(), MAX_AI_METHODS)?;
+        for fact in &domain.facts {
+            symbol(&fact.name)?;
+        }
+        let mut links = 0;
+        for task in &domain.tasks {
+            match task {
+                Task::Compound(name) | Task::Pause(name) => symbol(name)?,
+                Task::Primitive {
+                    name,
+                    preconditions,
+                    effects,
+                    ..
+                } => {
+                    symbol(name)?;
+                    links += preconditions.len() + effects.len();
+                }
+            }
+        }
+        for method in &domain.methods {
+            links += method.preconditions.len() + method.subtasks.len();
+        }
+        count(
+            "HTN conditions, effects and subtasks",
+            links,
+            MAX_REFERENCES,
+        )?;
+    }
+    if let Some(crowd) = &d.crowd {
+        count(
+            "crowd archetypes",
+            crowd.archetypes.len(),
+            MAX_AI_CROWD_ARCHETYPES,
+        )?;
+        let mut actions = 0;
+        for archetype in &crowd.archetypes {
+            symbol(&archetype.name)?;
+            actions += archetype.actions.len();
+            for action in &archetype.actions {
+                symbol(&action.name)?;
+                curves += action.inputs.len();
+            }
+        }
+        count("crowd actions", actions, MAX_AI_CROWD_ACTIONS)?;
+    }
+    count("considerations and curves", curves, MAX_AI_CONSIDERATIONS)
 }
 
 /// The import cache stores only the wire product. Re-run static analysis on cache hits
@@ -151,7 +307,7 @@ pub fn compile(
     let bytes = match cook_bundle(&built.brain, extras) {
         Ok(b) => b.into_bytes(),
         Err(e) => {
-            report.error("encode", e.to_string());
+            report.error("encode", e);
             return Err(report);
         }
     };
@@ -194,9 +350,29 @@ pub fn validate_shipping(bytes: &[u8]) -> Result<(), String> {
     if view.section(SectionKind::DEBUG_SYMBOLS).is_some() {
         return Err("DEBUG_SYMBOLS forbidden in shipping AI bundle".into());
     }
-    // The decoder validates host page capacity without allocating physical grid storage.
-    let options = DecodeOptions::new().with_spatial(FieldLayoutSkew(0), i32::MAX as usize);
-    decode_bundle(bytes, &limits, options).map_err(|e| e.to_string())?;
+    // The loader selects two page pairs and validates the physical free list on this host.
+    let bundle = nara_ai::AiBundleLoader::default()
+        .decode(bytes)
+        .map_err(|e| e.to_string())?;
+    if let Some(grid) = bundle.grid {
+        use krisix::prelude::TargetKey;
+        use krisix_spatial::grid::FloorPortal;
+        let r = grid.requirements().map_err(|e| e.to_string())?;
+        // Each allocation must also fit a 32-bit Rust Layout on Wasm. The candidate
+        // keys are larger than the equally long byte mask, so cover both here.
+        for (count, stride) in [
+            (r.page_data, size_of::<f32>()),
+            (r.page_refs, size_of::<u32>()),
+            (r.tile_tables, size_of::<u32>()),
+            (r.cells_per_layer, size_of::<TargetKey>()),
+            (r.portals, size_of::<FloorPortal>()),
+            (r.row_scratch, size_of::<f32>()),
+        ] {
+            if count > i32::MAX as usize / stride {
+                return Err("AI spatial buffer exceeds 32-bit allocation limit".into());
+            }
+        }
+    }
     Ok(())
 }
 
