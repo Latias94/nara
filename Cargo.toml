@@ -223,6 +223,7 @@ reelback-trace = { version = "=0.1.0", default-features = false }
 reelback-udp = { version = "=0.1.0", default-features = false }
 ron = "0.12.3"
 rstar = "=0.14.0"
+rtrb = "0.4.1"
 rustix = { version = "1.1", default-features = false }
 ruzstd = "0.9"
 send_wrapper = "0.6"

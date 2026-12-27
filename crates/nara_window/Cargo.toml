@@ -40,6 +40,8 @@ web-sys = { workspace = true, optional = true, features = [
     "HtmlTextAreaElement",
     "InputEvent",
     "KeyboardEvent",
+    "VisibilityState",
+    "VisualViewport",
     "Window",
 ] }
 

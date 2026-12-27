@@ -18,6 +18,7 @@ nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, features = ["postcard", "runtime"] }
 nara_scene.workspace = true
 ron = { workspace = true, optional = true }
+rtrb.workspace = true
 serde.workspace = true
 symphonia = { version = "0.6", default-features = false, features = ["ogg", "pcm", "vorbis", "wav"] }
 # The Ogg reader also parses FLAC metadata, a feature missing from its Symphonia 0.6 manifest.

@@ -3811,6 +3811,7 @@ dependencies = [
  "nara_render_3d",
  "nara_scene",
  "ron",
+ "rtrb",
  "send_wrapper",
  "serde",
  "symphonia",
