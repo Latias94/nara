@@ -649,8 +649,8 @@ pub(crate) fn texture_options(
         Occlusion | Clearcoat | Transmission | Height | Displacement | IridescenceThickness
         | ShadingShift => binding.swizzle == Swizzle::RED,
         ClearcoatRoughness | Thickness => binding.swizzle == Swizzle::GREEN,
-        OutlineWidth => matches!(binding.swizzle, Swizzle::GREEN | Swizzle::RED),
-        UvAnimationMask => matches!(binding.swizzle, Swizzle::BLUE | Swizzle::RED),
+        OutlineWidth => binding.swizzle == Swizzle::GREEN,
+        UvAnimationMask => binding.swizzle == Swizzle::BLUE,
         SheenRoughness => binding.swizzle == Swizzle::ALPHA,
         _ => return Err("unsupported role"),
     };

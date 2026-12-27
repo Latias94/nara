@@ -728,7 +728,7 @@ class EditorDependencyTests(unittest.TestCase):
                 check_boundaries.check_core_dependency_boundaries()
 
         for pkg, extras in (
-            ("nara_physics2d", ("rapier2d", "rapier2d-f64", "parry2d", "rapier3d", "parry3d-f64", "baryx-2d", "baryx-3d", "spade")),
+            ("nara_physics2d", ("rapier2d", "rapier2d-f64", "parry2d", "rapier3d", "parry3d-f64", "baryx-2d", "baryx-3d", "spade", "baryx-ragdoll", "baryx-softbody", "afterpose-baryx")),
             ("nara_physics3d", ("rapier3d", "rapier3d-f64", "parry3d", "rapier2d", "parry2d-f64", "baryx-3d", "baryx-2d")),
         ):
             for forbidden in extras:
@@ -754,7 +754,7 @@ class EditorDependencyTests(unittest.TestCase):
         self.assertIsNone(re.match(rf"^(?:{check_boundaries.BARYX_3D})$", "baryx-character"))
 
         for pkg, extras in (
-            ("nara_physics2d", ("rapier2d", "parry2d", "baryx-3d", "baryx-geom3d", "baryx-vehicle", "baryx-vhacd")),
+            ("nara_physics2d", ("rapier2d", "parry2d", "baryx-3d", "baryx-geom3d", "baryx-vehicle", "baryx-vhacd", "baryx-ragdoll", "baryx-softbody", "afterpose-baryx")),
             ("nara_physics3d", ("rapier3d", "parry3d", "baryx-2d", "baryx-geom2d")),
         ):
             for forbidden in extras:

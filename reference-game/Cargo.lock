@@ -26,9 +26,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "afterpose"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0d5d9ed0fb62aa4e9551fe465a60e065e6717707da77888e1e490971579e21d"
+checksum = "291e577d91901236d37ce1f37a76e1a0e686bd7f0f40c86abafa74ee26863763"
 dependencies = [
  "glam 0.34.3",
  "libm",
@@ -2417,6 +2417,7 @@ dependencies = [
  "spade",
  "thiserror 2.0.21",
  "uuid",
+ "verim",
 ]
 
 [[package]]
@@ -4110,9 +4111,9 @@ dependencies = [
 
 [[package]]
 name = "prepose"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3e2b607ac7cc9c6d5f861ce5a46c83b7f223f01423741ec9c49293aeec6b43d"
+checksum = "50801ef8c09daa6f5b6683324acc6568a5da6a9b7f8fa57732cec72f04391b30"
 dependencies = [
  "glam 0.34.3",
  "verim",
@@ -5232,9 +5233,9 @@ checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 
 [[package]]
 name = "verim"
-version = "0.3.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4296b6cf6fb6631f473db85ddafef6e8bf1a4e09c3dd0a0e4832bc45c22d3890"
+checksum = "5d6b74baed21761f604b546ed33dedc82c6923d9417fc9d6181dc03390c458e8"
 
 [[package]]
 name = "version_check"

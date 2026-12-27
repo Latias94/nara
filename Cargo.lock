@@ -134,9 +134,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "afterpose"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0d5d9ed0fb62aa4e9551fe465a60e065e6717707da77888e1e490971579e21d"
+checksum = "291e577d91901236d37ce1f37a76e1a0e686bd7f0f40c86abafa74ee26863763"
 dependencies = [
  "glam 0.34.3",
  "libm",
@@ -144,12 +144,23 @@ dependencies = [
 
 [[package]]
 name = "afterpose-baozi"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b9edf3ac32d0bd168e704562730a101e1e3a4bfa12b217441b88426c1dbfe71"
+checksum = "12de3c4c62f1613895a715209f4a840b5b394658936867e681b49c9bf984330f"
 dependencies = [
  "afterpose",
  "baozi",
+ "glam 0.34.3",
+]
+
+[[package]]
+name = "afterpose-baryx"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "888bdb8700a3d743e56c12c9590ff0658dd69501b190936adebf9d1023acb2d1"
+dependencies = [
+ "afterpose",
+ "baryx-3d",
  "glam 0.34.3",
 ]
 
@@ -355,7 +366,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb 0.13.2",
 ]
@@ -592,9 +603,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "baozi"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac6371b6e85b41991c0f19738f3f7559b5c8a9499b4fab722b7a39fb4d788913"
+checksum = "94288db1a9ccd1b92856a919a4fa959489c80748f048bfe9367ded9004695588"
 dependencies = [
  "baozi-core",
  "baozi-eval",
@@ -606,27 +617,27 @@ dependencies = [
 
 [[package]]
 name = "baozi-core"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76b76a98652a2f0c0a4a6d80f9aed273d7439a33e99d276dd3fe3770cd01df98"
+checksum = "59e8aef442b61d2294a652bb921ecec382ecf39fff13f80f3ac447fc691e5faa"
 dependencies = [
  "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "baozi-eval"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "746806d38c87ded66a9431786336ce12c77e0cff7272decd0e5c1a5d7c419f8d"
+checksum = "db0b0f4d81140138d30e5057b7eb7c2252828eb3aa3c4a9514149a82e6eab36a"
 dependencies = [
  "baozi-core",
 ]
 
 [[package]]
 name = "baozi-format-gltf"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d85ede777942d5ad7a7229fdac12c7b39414cd7ddbed4954866837328e3895dd"
+checksum = "fe003c755cb61e73bee1665d36ebe72a16a451529486125ef9c44e52bb4f274f"
 dependencies = [
  "baozi-core",
  "baozi-import",
@@ -637,9 +648,9 @@ dependencies = [
 
 [[package]]
 name = "baozi-format-mesh"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "697f99668fe7191ea32b83030daadf4c6f8b29b92a214fb688ef6a82a8d44bbb"
+checksum = "f25b73e201f23635c989db1aafaa1d1d0c9e224a50d4105faa0ee1b15f340b0d"
 dependencies = [
  "baozi-core",
  "baozi-import",
@@ -647,9 +658,9 @@ dependencies = [
 
 [[package]]
 name = "baozi-import"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d675f55b8f996683f7b6f4a338ab80bb9512b5757efa346a1b4a7ff48df38c34"
+checksum = "ae24b3eda6e652fa129fbc71865486c058dbb177ce23ab242ed8f97a1cb710f0"
 dependencies = [
  "baozi-core",
  "base64",
@@ -661,9 +672,9 @@ dependencies = [
 
 [[package]]
 name = "baozi-postprocess"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ff4547d1c00ee1d71bda55415cae9888f52505e407c4754e34879b0643af487"
+checksum = "c9bc661241d46cf87a6d4858bfdfc9ce4f777559b2c1e26993d48bf456c6990a"
 dependencies = [
  "baozi-core",
  "bevy_mikktspace",
@@ -674,9 +685,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-2d"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68316d5a9c83a4a9b3c11a2997332d2fb3e8461e04819ba72817004e149e8a81"
+checksum = "35023450304b266693f171348db1c04a59e5c12cedd2f9433c0ec6b263e7410e"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -685,9 +696,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-3d"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39747cef14884847f41023526601e54ae2817012ff77b68f796a3a1b2a30a9bf"
+checksum = "fdd307f276159456ec5c8efb88ad9a99bf7b4f728e06cc1814fac5d30b71affd"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -696,9 +707,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-character"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13d98cbb9411f39ec87d8f972216b2fcf2b2d98c122b361b97c3ea50133c44fa"
+checksum = "c6ea1bca09df13eddfb93e2d500f963121182d69c2136c2af29975db6b5e620e"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -708,18 +719,18 @@ dependencies = [
 
 [[package]]
 name = "baryx-core"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "001f0f53717f3a46beab9f3ffe9392ee2f6b29d5940a38b60dccb99f5753cb90"
+checksum = "dc040b426e4561a02cf508c7db442b56bbaa27a495aef541acfe487e4ddd2758"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-foundation"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f28af6250e3094b9ecd048ac5873e151b1c3ff14ea02c82f330cfb43472afa1"
+checksum = "7c354ac80a77cfe7381bfeccdf375cf0e6c22aaa3f1bcf05680c23885946522d"
 dependencies = [
  "blake3",
  "verim",
@@ -727,27 +738,27 @@ dependencies = [
 
 [[package]]
 name = "baryx-geom2d"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a7630f88f9d628f41827fdc93acba4ae556c5af5fc79d6bf2d133726c290565"
+checksum = "63227f5f44154f26ca058d59593dfe8e8454f2f03517ce31a98ded772c042253"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-geom3d"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "695a1ef78632d8f515b0c870a3f0afd69f5f3f53b39b52695226c00c360b7e4f"
+checksum = "6a11675c4bf23da0cb459847d9ac35fcbeaf82594751c4d6ce4ba705b8ae9281"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-vhacd"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab6f9a53f30375ce0ff41d97e0cee571f42fe722d03e80bb750eaa8522ade59d"
+checksum = "2602333e6a29f4317cfb29dfecaa30d603f016e1d9249b8ded86162134348047"
 dependencies = [
  "baryx-foundation",
  "baryx-geom3d",
@@ -1811,7 +1822,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3530,6 +3541,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "uuid",
+ "verim",
 ]
 
 [[package]]
@@ -4270,6 +4282,7 @@ dependencies = [
 name = "nara_physics3d"
 version = "0.1.0"
 dependencies = [
+ "afterpose-baryx",
  "baryx-3d",
  "baryx-character",
  "baryx-vhacd",
@@ -5573,7 +5586,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5937,9 +5950,9 @@ dependencies = [
 
 [[package]]
 name = "prepose"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3e2b607ac7cc9c6d5f861ce5a46c83b7f223f01423741ec9c49293aeec6b43d"
+checksum = "50801ef8c09daa6f5b6683324acc6568a5da6a9b7f8fa57732cec72f04391b30"
 dependencies = [
  "glam 0.34.3",
  "verim",
@@ -5947,9 +5960,9 @@ dependencies = [
 
 [[package]]
 name = "prepose-baozi"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68d406a81265400078b8c66a97ea987e08328858931538babedad5a137cc14e9"
+checksum = "c234624b5df54f758e200dab209e6b1c453d9ced51ece21e3f50c68f5b155665"
 dependencies = [
  "baozi",
  "glam 0.34.3",
@@ -5959,9 +5972,9 @@ dependencies = [
 
 [[package]]
 name = "prepose-cook"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b32fd25f4a2a49e1b20b956e20c3779fe37e27ed830d2464bcf7cdf67b7cc62d"
+checksum = "544d398c6f947cf60707fada378b2329f165edae553f562d8a446d393aa09dc3"
 dependencies = [
  "glam 0.34.3",
  "prepose",
@@ -6370,7 +6383,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6967,7 +6980,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7427,9 +7440,9 @@ checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 
 [[package]]
 name = "verim"
-version = "0.3.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4296b6cf6fb6631f473db85ddafef6e8bf1a4e09c3dd0a0e4832bc45c22d3890"
+checksum = "5d6b74baed21761f604b546ed33dedc82c6923d9417fc9d6181dc03390c458e8"
 dependencies = [
  "glam 0.34.3",
 ]
@@ -7957,7 +7970,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

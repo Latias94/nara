@@ -156,7 +156,7 @@ pub const RAPIER_PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
     nara_physics::PhysicsProvenance::rapier("rapier3d", rapier3d::VERSION, "dim3");
 #[cfg(feature = "baryx")]
 pub const BARYX_PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
-    nara_physics::PhysicsProvenance::baryx("baryx-3d", "0.3.0", "dim3");
+    nara_physics::PhysicsProvenance::baryx("baryx-3d", "0.5.0", "dim3");
 #[cfg(feature = "rapier")]
 pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance = RAPIER_PHYSICS_PROVENANCE;
 #[cfg(all(not(feature = "rapier"), feature = "baryx"))]
@@ -646,6 +646,9 @@ pub enum PhysicsError3d {
         world: PhysicsBackend,
         checkpoint: PhysicsBackend,
     },
+    #[cfg(feature = "baryx-afterpose")]
+    #[error("the Baryx query view is not synchronized")]
+    QueryUnavailable,
     #[error("failed to encode or restore physics checkpoint state")]
     CheckpointFailed,
     #[error("non-zero Dominance3d is not supported by the active physics backend")]

@@ -746,6 +746,48 @@ fn vrm_10_extracts_unified_skeleton_extended_colliders_constraints_and_mtoon() {
     assert!(expressions.custom.contains_key("wink"));
 }
 
+fn assert_vrm_profile_fallback(original: &str, replacement: &str, field: &str) {
+    let source = vrm_10_glb();
+    let (json, bin) = crate::gltf_diagnostics::gltf_parts(&source).unwrap();
+    let json = std::str::from_utf8(json).unwrap();
+    let patched = json.replacen(original, replacement, 1);
+    assert_ne!(patched, json);
+    let bytes = glb(patched.as_bytes(), bin.unwrap().to_vec());
+    let meta = meta_with_settings("()");
+    let strict = AssetSourcePath::new("avatars/profile.glb").unwrap();
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&strict);
+    assert!(import_with_report(&bytes, &ctx).is_err());
+    let vrm = AssetSourcePath::new("avatars/profile.vrm").unwrap();
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&vrm);
+    let report = import_with_report(&bytes, &ctx).unwrap();
+    assert!(
+        report.warnings.iter().any(|warning| matches!(warning,
+            ModelImportWarning::VrmLenientFallback { strict_error } if strict_error.contains(field)
+        )),
+        "{field}: {:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn vrm_10_requires_left_hand() {
+    assert_vrm_profile_fallback(r#""leftHand": {"node": 18},"#, "", "leftHand");
+}
+
+#[test]
+fn vrm_10_requires_license_url() {
+    assert_vrm_profile_fallback(
+        r#""licenseUrl": "https://vrm.dev/licenses/1.0/""#,
+        r#""version": "1""#,
+        "licenseUrl",
+    );
+}
+
+#[test]
+fn vrm_10_requires_nonempty_authors() {
+    assert_vrm_profile_fallback(r#""authors": ["Nara"]"#, r#""authors": []"#, "authors");
+}
+
 #[test]
 fn vrm_0x_stiffness_quirk_falls_back_to_lenient_and_normalizes_to_v1() {
     let bytes = vrm_0x_with_stiffness_typo_glb();

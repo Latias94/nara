@@ -53,8 +53,8 @@ SHIPPING_ASSET_BANS = re.compile(
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
 STOCK_WASM_SHADER_COMPILERS = re.compile(rf"^(?:naga|nara_shader_build)$|{RUNTIME_WESL.pattern}")
 BARYX_2D = r"baryx-2d|baryx-geom2d"
-BARYX_3D = r"baryx-3d|baryx-geom3d|baryx-vehicle|baryx-vhacd"
-BARYX_ANY = r"baryx(?:[-_].*)?"
+BARYX_3D = r"baryx-3d|baryx-geom3d|baryx-vehicle|baryx-vhacd|baryx-ragdoll|baryx-softbody|afterpose-baryx"
+BARYX_ANY = r"afterpose-baryx|baryx(?:[-_].*)?"
 PHYSICS_3D_PACKAGES = rf"^(?:nara_physics3d|(?:rapier|parry)3d.*|{BARYX_3D}|rerecast)$"
 RENDER_3D_EXTENSIONS = (
     "nara_post_process_3d", "nara_vfx_3d", "nara_gi_3d", "nara_sprite_3d",

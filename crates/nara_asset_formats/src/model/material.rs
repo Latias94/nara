@@ -99,7 +99,7 @@ impl Default for MToonDescriptor {
             gi_equalization: 0.9,
             matcap_color: LinearRgb::WHITE,
             parametric_rim_color: LinearRgb::BLACK,
-            parametric_rim_fresnel_power: 1.0,
+            parametric_rim_fresnel_power: 5.0,
             parametric_rim_lift: 0.0,
             rim_lighting_mix: 1.0,
             outline_width_mode: MToonOutlineWidthMode::None,

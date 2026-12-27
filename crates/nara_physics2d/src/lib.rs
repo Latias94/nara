@@ -195,10 +195,10 @@ pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
     nara_physics::PhysicsProvenance::rapier("rapier2d", rapier2d::VERSION, "dim2");
 #[cfg(all(not(feature = "rapier"), feature = "baryx"))]
 pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
-    nara_physics::PhysicsProvenance::baryx("baryx-2d", "0.3.0", "dim2");
+    nara_physics::PhysicsProvenance::baryx("baryx-2d", "0.5.0", "dim2");
 #[cfg(feature = "baryx")]
 pub const BARYX_PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
-    nara_physics::PhysicsProvenance::baryx("baryx-2d", "0.3.0", "dim2");
+    nara_physics::PhysicsProvenance::baryx("baryx-2d", "0.5.0", "dim2");
 #[cfg(feature = "rapier")]
 const _: () = assert!(rapier2d::math::SIMD_WIDTH == 4);
 #[cfg(any(feature = "rapier", feature = "baryx"))]

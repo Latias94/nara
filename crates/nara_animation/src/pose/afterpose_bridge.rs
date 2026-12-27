@@ -1,5 +1,5 @@
 //! Bridge delegating Nara 3D procedural pose constraints and secondary motion to
-//! `afterpose 0.3.0`'s deterministic solvers while preserving Nara's ECS component
+//! `afterpose 0.4.0`'s deterministic solvers while preserving Nara's ECS component
 //! contracts, f64 sub-ULP precision, and zero-allocation steady-state spring loop.
 
 use std::collections::BTreeSet;
@@ -2498,7 +2498,7 @@ pub(super) mod spring {
         }
     }
 
-    /// Resolves external colliders into world/simulation space using `afterpose 0.3.0`'s exact
+    /// Resolves external colliders into world/simulation space using `afterpose 0.4.0`'s exact
     /// [`SpringColliderConfig::resolve`] geometry (minimum-stretch / Gershgorin scale for
     /// containment shapes and inverse-transpose normalized normals for oblique planes, cleanly
     /// skipping singular or non-finite transforms without producing NaN).
@@ -3215,7 +3215,8 @@ pub(super) mod spring {
                 node.hit_radius = spring.radius.max(0.0);
                 node.gravity_dir = g_dir;
                 node.gravity_accel = g_len;
-                node.limit = if idx == 0 { limit } else { JointLimit::None };
+                // Afterpose 0.4 projects each joint in its solved parent space.
+                node.limit = limit;
                 nodes.push(node);
             }
             let mut chain = SpringChainConfig::new(nodes);
@@ -3367,12 +3368,12 @@ pub(super) mod spring {
         );
 
         // Pre-resolve active colliders once per chain into `work.resolved_colliders` (zero alloc
-        // in steady state) using `afterpose 0.3.0`'s exact scale and oblique plane math.
+        // in steady state) using `afterpose 0.4.0`'s exact scale and oblique plane math.
         resolve_external_colliders(&work.colliders, &mut work.resolved_colliders);
 
-        // Extract rotations, enforcing per-link cone limits and collider clearance around each
-        // link's live world pivot (preserving full intermediate relay affines) so parent
-        // cone/contact adjustments never push child links into colliders.
+        // The native solver owns joint projection. Check the final ECS affine because relay
+        // transforms may differ from the projected parent. A feasible direction is unchanged.
+        // Nara collides endpoints only, so never apply a second rod/pivot correction.
         work.rotations.clear();
         let max_angle = spring.max_angle.clamp(0.0, PI);
         let hit_radius = spring.radius.max(0.0);
@@ -3427,6 +3428,7 @@ pub(super) mod spring {
         wind_query: &mut SceneWind,
         mut work: Local<SpringWork>,
     ) {
+        let _fp = verim::fp_guard::DeterministicFpGuard::enter();
         let work = &mut *work;
         let restore_gen = world
             .get_resource::<nara_app::FixedRestoreGeneration>()
@@ -3766,6 +3768,57 @@ pub(super) mod spring {
                 cap_clearance >= -1e-4,
                 "coincident capsule axis must escape laterally, got dir={escaped_cap:?}, clearance={cap_clearance}"
             );
+        }
+
+        #[test]
+        fn embedded_pivot_does_not_deflect_a_clear_two_link_chain() {
+            let mut world = World::new();
+            register_spatial(&mut world);
+            world.init_resource::<PoseState>();
+            world.insert_resource(VirtualTime {
+                delta: Duration::from_millis(16),
+                ..Default::default()
+            });
+            let root = world.spawn(Transform::IDENTITY).id();
+            let mid = world
+                .spawn((Transform::from_translation(Vec3::Y), ChildOf(root)))
+                .id();
+            let tip = world
+                .spawn((Transform::from_translation(Vec3::Y), ChildOf(mid)))
+                .id();
+            let sphere = world
+                .spawn((
+                    Transform::from_translation(Vec3::X * 0.2),
+                    SpringCollider3d::Sphere {
+                        offset: Vec3::ZERO,
+                        radius: 0.25,
+                    },
+                ))
+                .id();
+            let mut chain = SpringBone3d::new([root, mid, tip]);
+            chain.colliders = vec![sphere.into()];
+            chain.gravity = Vec3::ZERO;
+            chain.radius = 0.05;
+            chain.max_angle = 0.5;
+            world.spawn(chain);
+            let mut system = IntoSystem::<(), (), _>::into_system(solve);
+            system.initialize(&mut world);
+            for _ in 0..8 {
+                restore_procedural_pose(&mut world);
+                capture_references(&mut world);
+                world.run_system_cached(propagate_spatial).unwrap();
+                system
+                    .run_without_applying_deferred((), &mut world)
+                    .unwrap();
+                world.run_system_cached(propagate_spatial).unwrap();
+                for (entity, y) in [(mid, 1.), (tip, 2.)] {
+                    let p = world.get::<GlobalTransform>(entity).unwrap().translation();
+                    assert!(
+                        p.abs_diff_eq(Vec3::Y * y, 1e-5),
+                        "unexpected pivot correction {p:?}"
+                    );
+                }
+            }
         }
 
         #[test]

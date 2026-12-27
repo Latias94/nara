@@ -33,6 +33,8 @@ mod skin3d;
 mod targets;
 pub mod timeline;
 #[cfg(feature = "skeletal-3d")]
+pub use afterpose::SpatialQuery;
+#[cfg(feature = "skeletal-3d")]
 pub use crowd::{
     CrowdAgentAnimState, CrowdEvalError, CrowdEvaluationOutput, CrowdLodPolicy, CrowdLodTier,
     SharedPaletteCacheKey, SkinnedCrowdEvaluator, build_uncompressed_skeletal_clip,

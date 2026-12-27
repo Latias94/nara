@@ -10,7 +10,7 @@ pub(super) fn register(importers: &mut ImporterRegistry) -> Result<(), ImportErr
         importers,
         MATERIAL_3D_IMPORTER,
         MATERIAL_3D_EXTENSIONS,
-        "nara.material-3d.nmat.v1",
+        "nara.material-3d.nmat.v2",
         64 * 1024,
         NpakEntryKind::Material3d,
         |bytes, _| {
@@ -99,6 +99,21 @@ mod tests {
         assert_eq!(shade_tex.uv_set, TextureUvSet::Uv1);
         assert_eq!(shade_tex.uv_transform.offset, Vec2::new(0.1, 0.2));
         assert_eq!(desc.required_uv_sets(), (false, true));
+    }
+
+    #[test]
+    fn omitted_mtoon_rim_power_uses_vrm_default() {
+        let bundle = import_mat3d("(shading_model: MToon, mtoon: Some(()))").unwrap();
+        let material = Material3dAsset::from_cooked(&bundle.primary().bytes).unwrap();
+        assert_eq!(
+            material
+                .descriptor()
+                .mtoon
+                .as_ref()
+                .unwrap()
+                .parametric_rim_fresnel_power,
+            5.0
+        );
     }
 
     #[test]

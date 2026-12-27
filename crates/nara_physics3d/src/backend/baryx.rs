@@ -702,6 +702,7 @@ struct BaryxAreaState {
 /// Snapshot captured for [`crate::PhysicsCheckpoint3d`] when running on Baryx 3D.
 pub(crate) struct BaryxCheckpoint3d {
     binary_state: Vec<u8>,
+    limits: BinaryLimits,
     expected_digest: [u8; 32],
     gravity: Vec3,
     per_contact_friction: bool,
@@ -729,8 +730,42 @@ pub(crate) struct BaryxCheckpoint3d {
     written: Vec<Entity>,
 }
 
+// Invalid ECS input retires the body. A rejected native edit preserves the committed body.
+enum BodySyncError {
+    Invalid(PhysicsError3d),
+    RolledBack(PhysicsError3d),
+}
+impl From<PhysicsError3d> for BodySyncError {
+    fn from(error: PhysicsError3d) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+fn edit_body<T>(
+    world: &mut World3d,
+    scratch: &mut baryx_3d::World3dCoreCheckpoint,
+    transactional: bool,
+    edit: impl FnOnce(&mut World3d) -> Result<T, PhysicsError3d>,
+) -> Result<T, BodySyncError> {
+    if !transactional {
+        return edit(world).map_err(BodySyncError::Invalid);
+    }
+    let mut reason = PhysicsError3d::InvalidCollider;
+    world
+        .try_core_transaction(scratch, |world| {
+            edit(world).map_err(|err| {
+                reason = err;
+                baryx_3d::PhysicsError::InvalidHandle
+            })
+        })
+        .map_err(|_| BodySyncError::RolledBack(reason))
+}
+
 pub(crate) struct BaryxWorld3d {
     pub(crate) world: World3d,
+    edit_scratch: baryx_3d::World3dCoreCheckpoint,
+    #[cfg(test)]
+    fail_attach_at: Option<usize>,
     gravity: Vec3,
     per_contact_friction: bool,
     last_step_dt: f32,
@@ -773,6 +808,9 @@ impl Default for BaryxWorld3d {
         let _ = world.sync_queries();
         Self {
             world,
+            edit_scratch: Default::default(),
+            #[cfg(test)]
+            fail_attach_at: None,
             gravity: Vec3::new(0.0, -9.81, 0.0),
             per_contact_friction: false,
             last_step_dt: 0.0,
@@ -1070,6 +1108,7 @@ impl BaryxWorld3d {
             .state_digest()
             .map_err(|_| PhysicsError3d::CheckpointFailed)?;
         Ok(BaryxCheckpoint3d {
+            limits: self.checkpoint_binary_limits(&binary_state)?,
             binary_state,
             expected_digest,
             gravity: self.gravity,
@@ -1099,88 +1138,65 @@ impl BaryxWorld3d {
         })
     }
 
-    fn checkpoint_binary_limits(cp: &BaryxCheckpoint3d) -> BinaryLimits {
-        // Legal 4096x4096-cell heightfields contain 4097x4097 = 16,785,409 vertex samples,
-        // slightly exceeding `BinaryLimits::default().max_vertices` (1 << 24 = 16,777,216).
-        const MAX_LEGAL_HEIGHTFIELD_SAMPLES: usize = 4097 * 4097;
-        const MAX_LEGAL_HEIGHTFIELD_TRIANGLES: usize = 4096 * 4096 * 2;
+    fn checkpoint_binary_limits(&self, bytes: &[u8]) -> Result<BinaryLimits, PhysicsError3d> {
+        // Preserve the full legal terrain envelope for a single 4096 x 4096 cell field.
+        self.mounted_limits(
+            bytes,
+            BinaryLimits {
+                max_vertices: 4097 * 4097,
+                max_triangles: 4096 * 4096 * 2,
+                ..Default::default()
+            },
+        )
+    }
 
-        fn accumulate_collider_limits(
-            collider: &Collider3d,
-            max_vertices: &mut usize,
-            max_triangles: &mut usize,
-        ) {
-            match collider {
-                Collider3d::ConvexHull { points } => {
-                    *max_vertices = (*max_vertices).max(points.len());
+    fn mounted_limits(
+        &self,
+        bytes: &[u8],
+        mut limits: BinaryLimits,
+    ) -> Result<BinaryLimits, PhysicsError3d> {
+        // Capture trusted ceilings alongside the snapshot. Restoring never derives a budget
+        // from a potentially damaged frame. The generation pools include retired slots.
+        let [bodies, shapes, joints, _] = stat_reader(bytes)
+            .and_then(|mut r| stat_pools(&mut r))
+            .ok_or(PhysicsError3d::CheckpointFailed)?;
+        limits.max_total_bytes = limits.max_total_bytes.max(bytes.len());
+        limits.max_bodies = limits.max_bodies.max(bodies);
+        limits.max_shapes = limits.max_shapes.max(shapes);
+        limits.max_joints = limits.max_joints.max(joints);
+        // Native conversion can turn a thin static box into a mesh. Count mounted parts
+        // even when the shape table can deduplicate some of their backing storage.
+        let mut vertices = 0usize;
+        let mut triangles = 0usize;
+        self.world.visit_shapes(|_, _, desc| {
+            let (v, t) = match &desc.shape {
+                Shape3d::TriMesh(mesh) => (mesh.vertices().len(), mesh.indices().len()),
+                Shape3d::HeightField(field) => (
+                    field.samples().len(),
+                    (field.rows() as usize - 1)
+                        .saturating_mul(field.cols() as usize - 1)
+                        .saturating_mul(2),
+                ),
+                Shape3d::ConvexHull(hull) => {
+                    let v = hull.vertices().len();
+                    // A triangulated convex polyhedron has 2V - 4 triangles.
+                    (v, v.saturating_mul(2).saturating_sub(4))
                 }
-                Collider3d::TriMesh { vertices, indices } => {
-                    *max_vertices = (*max_vertices).max(vertices.len());
-                    *max_triangles = (*max_triangles).max(indices.len());
-                }
-                Collider3d::Heightfield {
-                    rows,
-                    columns,
-                    heights,
-                    ..
-                } => {
-                    let cells = rows
-                        .saturating_sub(1)
-                        .saturating_mul(columns.saturating_sub(1));
-                    *max_vertices = (*max_vertices).max(heights.len());
-                    *max_triangles = (*max_triangles).max(cells.saturating_mul(2));
-                }
-                Collider3d::Cuboid { .. }
-                | Collider3d::Sphere { .. }
-                | Collider3d::CapsuleY { .. }
-                | Collider3d::CylinderY { .. } => {}
-            }
-        }
-
-        let mut limits = BinaryLimits::default();
-        limits.max_total_bytes = limits.max_total_bytes.max(cp.binary_state.len());
-        limits.max_bodies = limits
-            .max_bodies
-            .max(cp.bodies.len().saturating_mul(2).max(1024));
-        limits.max_shapes = limits
-            .max_shapes
-            .max(cp.shape_entities.len().saturating_mul(2).max(1024));
-        limits.max_joints = limits
-            .max_joints
-            .max(cp.joints.len().saturating_mul(2).max(1024));
-        limits.max_vertices = limits.max_vertices.max(MAX_LEGAL_HEIGHTFIELD_SAMPLES);
-        limits.max_triangles = limits.max_triangles.max(MAX_LEGAL_HEIGHTFIELD_TRIANGLES);
-
-        for entry in cp.bodies.values() {
-            if let Some(collider) = &entry.collider {
-                match &collider.spec {
-                    ColliderSpec::Primitive(prim) => {
-                        accumulate_collider_limits(
-                            prim,
-                            &mut limits.max_vertices,
-                            &mut limits.max_triangles,
-                        );
-                    }
-                    ColliderSpec::Compound(compound) => {
-                        for (_, part) in compound.parts() {
-                            accumulate_collider_limits(
-                                part,
-                                &mut limits.max_vertices,
-                                &mut limits.max_triangles,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        limits
+                _ => (0, 0),
+            };
+            vertices = vertices.saturating_add(v);
+            triangles = triangles.saturating_add(t);
+        });
+        limits.max_vertices = limits.max_vertices.max(vertices);
+        limits.max_triangles = limits.max_triangles.max(triangles);
+        Ok(limits)
     }
 
     pub(crate) fn try_restore_checkpoint(
         &mut self,
         cp: &BaryxCheckpoint3d,
     ) -> Result<(), PhysicsError3d> {
-        let limits = Self::checkpoint_binary_limits(cp);
+        let limits = cp.limits;
 
         // Decode and verify into a fresh temporary world before mutating `self`.
         let mut staged = World3d::new();
@@ -1274,7 +1290,13 @@ impl BaryxWorld3d {
     }
 
     pub(crate) fn encode_solver_state(&self, entities: &[Entity], out: &mut FixedBytes<'_>) {
-        let native_caches = self.extract_native_solver_caches();
+        let native_caches = match self.extract_native_solver_caches() {
+            Ok(caches) => caches,
+            Err(e) => {
+                out.fail(e);
+                return;
+            }
+        };
 
         out.floats(self.gravity.to_array());
         out.flag(self.per_contact_friction);
@@ -1381,18 +1403,19 @@ impl BaryxWorld3d {
             out.option(self.joints.get(&e), |out, j| {
                 out.entity(j.spec.first);
                 out.entity(j.spec.second);
-                out.option(
-                    native_caches
-                        .as_ref()
-                        .and_then(|c| c.joint_caches.get(&j.joint_id)),
-                    |o, cache| {
-                        o.floats(cache.linear);
-                        o.floats(cache.angular);
-                        o.floats(cache.rows);
-                        o.f32(cache.phase);
-                        o.f32(cache.last_h);
-                    },
-                );
+                let Some(cache) = native_caches.joint_caches.get(&j.joint_id) else {
+                    out.fail(nara_app::FixedDigestError::Encoding(
+                        "missing Baryx 3D joint".into(),
+                    ));
+                    return;
+                };
+                out.option(Some(cache), |o, cache| {
+                    o.floats(cache.linear);
+                    o.floats(cache.angular);
+                    o.floats(cache.rows);
+                    o.f32(cache.phase);
+                    o.f32(cache.last_h);
+                });
             });
             out.option(self.bodies.get(&e), |out, entry| {
                 out.tag(entry.motion as u8);
@@ -1401,10 +1424,12 @@ impl BaryxWorld3d {
                 let awake = self.world.is_body_awake(entry.body_id).unwrap_or(false);
                 out.flag(awake);
                 out.flag(entry.was_awake);
-                let sleep_timer = native_caches
-                    .as_ref()
-                    .and_then(|c| c.body_sleep.get(&entry.body_id).copied())
-                    .unwrap_or(0.0);
+                let Some(&sleep_timer) = native_caches.body_sleep.get(&entry.body_id) else {
+                    out.fail(nara_app::FixedDigestError::Encoding(
+                        "missing Baryx 3D body".into(),
+                    ));
+                    return;
+                };
                 out.floats([
                     entry.gravity_scale,
                     entry.applied_gravity_scale,
@@ -1494,7 +1519,7 @@ impl BaryxWorld3d {
 
         // Canonical native contact warm-start caches (both awake and sleeping), ordered by
         // durable entity ordinal + compound part index (zero native slot/generation IDs).
-        if let Some(caches) = native_caches {
+        {
             type CanonWarm = (
                 [u32; 3],
                 [u32; 3],
@@ -1511,7 +1536,7 @@ impl BaryxWorld3d {
             );
             type CanonContactEntry = ((ShapePartKey, ShapePartKey), bool, bool, Vec<CanonWarm>);
             let mut canonical_contacts: Vec<CanonContactEntry> = Vec::new();
-            for pair in caches.contact_warms {
+            for pair in native_caches.contact_warms {
                 let (Some(&ea), Some(&eb)) = (
                     self.shape_entities.get(&pair.shapes[0]),
                     self.shape_entities.get(&pair.shapes[1]),
@@ -1601,8 +1626,6 @@ impl BaryxWorld3d {
                     }
                 }
             }
-        } else {
-            out.len_prefix(0);
         }
     }
 
@@ -1722,32 +1745,13 @@ impl BaryxWorld3d {
             .is_some_and(|c| c.sensor)
     }
 
-    fn extract_native_solver_caches(&self) -> Option<NativeSolverCaches> {
-        let bytes = self.encode_binary_state().ok()?;
-        let limits = BinaryLimits {
-            max_total_bytes: bytes.len().max(BinaryLimits::default().max_total_bytes),
-            ..BinaryLimits::default()
-        };
-        let frame = decode_frame(&bytes, WorldKind::World3d, limits).ok()?;
-        let mut payload = BinaryReader::new(frame.payload);
-        let mut state_bytes: Option<&[u8]> = None;
-        let state_tag = u32::from_le_bytes(*b"STAT");
-        while payload.remaining() > 0 {
-            let tag = payload.u32().ok()?;
-            let version = payload.u16().ok()?;
-            let reserved = payload.u16().ok()?;
-            if reserved != 0 {
-                return None;
-            }
-            let len = usize::try_from(payload.u64().ok()?).ok()?;
-            let body = payload.bytes(len).ok()?;
-            if tag == state_tag && version == 2 {
-                state_bytes = Some(body);
-                break;
-            }
-        }
-        let mut r = BinaryReader::new(state_bytes?);
-        parse_baryx_stat_v2_caches(&mut r)
+    fn extract_native_solver_caches(
+        &self,
+    ) -> Result<NativeSolverCaches, nara_app::FixedDigestError> {
+        let bytes = self
+            .encode_binary_state()
+            .map_err(|e| nara_app::FixedDigestError::Encoding(Box::new(e)))?;
+        solver_caches(&bytes)
     }
 
     fn filter_includes_zero_mask(&self, entity: Entity, filter: PhysicsQueryFilter3d) -> bool {
@@ -3210,18 +3214,20 @@ impl BaryxWorld3d {
         ancestors: &SpatialAncestors,
         visited: &mut EntityHashSet,
         default_mode: PhysicsInterpolation,
-    ) -> Result<ConsumedImpulses, PhysicsError3d> {
+    ) -> Result<ConsumedImpulses, BodySyncError> {
         let entity = input.entity;
         let motion = input.kind.copied().unwrap_or_default().mode;
         if input.parent.is_some() && motion.requires_root() {
-            return Err(if motion == RigidBodyMode::Dynamic {
-                PhysicsError3d::ParentedDynamic
-            } else {
-                PhysicsError3d::ParentedVelocityKinematic
-            });
+            return Err(BodySyncError::Invalid(
+                if motion == RigidBodyMode::Dynamic {
+                    PhysicsError3d::ParentedDynamic
+                } else {
+                    PhysicsError3d::ParentedVelocityKinematic
+                },
+            ));
         }
         if input.dynamics.dominance_or_default() != 0 {
-            return Err(PhysicsError3d::UnsupportedDominance);
+            return Err(BodySyncError::Invalid(PhysicsError3d::UnsupportedDominance));
         }
         let body_type = match motion {
             RigidBodyMode::Static => BodyType::Static,
@@ -3236,17 +3242,19 @@ impl BaryxWorld3d {
                 .as_deref()
                 .is_some_and(Collider3d::is_concave)
         {
-            return Err(PhysicsError3d::ConcaveDynamicCollider);
+            return Err(BodySyncError::Invalid(
+                PhysicsError3d::ConcaveDynamicCollider,
+            ));
         }
         if input.collider.is_some() && input.compound.is_some() {
-            return Err(PhysicsError3d::ConflictingColliders);
+            return Err(BodySyncError::Invalid(PhysicsError3d::ConflictingColliders));
         }
         let generated = input
             .mesh_collider
             .as_ref()
             .filter(|_| input.collider.is_none() && input.compound.is_none());
         if body_type == BodyType::Dynamic && generated.is_some() {
-            return Err(PhysicsError3d::DynamicMeshCollider);
+            return Err(BodySyncError::Invalid(PhysicsError3d::DynamicMeshCollider));
         }
         input.dynamics.validate()?;
         let mass = input.mass.copied();
@@ -3256,10 +3264,12 @@ impl BaryxWorld3d {
         let offset = to_bx_tf3(input.offset.copied().unwrap_or_default().0)?;
         let material = input.material.copied().unwrap_or_default();
         if !material.is_valid() {
-            return Err(PhysicsError3d::InvalidMaterial);
+            return Err(BodySyncError::Invalid(PhysicsError3d::InvalidMaterial));
         }
         if material.restitution > 1.0 {
-            return Err(PhysicsError3d::UnsupportedRestitution);
+            return Err(BodySyncError::Invalid(
+                PhysicsError3d::UnsupportedRestitution,
+            ));
         }
         let groups = input.groups.copied().unwrap_or_default();
         let locks = input.dynamics.locked_axes_or_default();
@@ -3403,7 +3413,7 @@ impl BaryxWorld3d {
                     || !bounds.max.is_finite()
                     || !nara_physics::has_finite_squared_length([ext.x, ext.y, ext.z])
                 {
-                    return Err(PhysicsError3d::InvalidCollider);
+                    return Err(BodySyncError::Invalid(PhysicsError3d::InvalidCollider));
                 }
             }
         }
@@ -3428,7 +3438,7 @@ impl BaryxWorld3d {
         };
 
         let order = EntityOrderKey::new(entity, input.identity);
-        let created = !self.bodies.contains_key(&entity);
+        let created = prior.is_none();
         let init_damping = if self.last_step_dt > 0.0 && self.last_step_dt.is_finite() {
             (
                 baryx_equivalent_damping(damping.linear, self.last_step_dt, DEFAULT_BARYX_SUBSTEPS),
@@ -3441,30 +3451,41 @@ impl BaryxWorld3d {
         } else {
             (damping.linear, damping.angular)
         };
-        if created {
-            let mut desc = BodyDesc3d::default();
-            desc.body_type = body_type;
-            desc.position = pose_tf.p;
-            desc.rotation = pose_tf.q;
-            desc.locked_axes = to_bx_locked_axes(locks);
-            desc.linear_damping = init_damping.0;
-            desc.angular_damping = init_damping.1;
-            desc.gravity_scale = gravity_scale;
-            desc.is_bullet = ccd_enabled;
-            desc.user_data = entity.to_bits();
-            if velocity_driven {
-                let vel = input.dynamics.velocity_or_default();
-                desc.linear_velocity = to_bx_vec3(vel.linear);
-                desc.angular_velocity = to_bx_vec3(vel.angular);
-            }
-            let body_id = self
-                .world
-                .create_body(desc)
-                .map_err(|_| PhysicsError3d::InvalidPose)?;
-            self.body_entities.insert(body_id, entity);
-            self.bodies.insert(
-                entity,
-                BaryxBodyEntry {
+        let shape_changed = replacement.is_some();
+        let type_changed = !created && prior.is_some_and(|e| e.motion != motion);
+        let old_sensor = prior_collider.map(|c| c.sensor);
+        let remount = shape_changed || (!has_collider && prior_collider.is_some());
+        let edit = remount
+            || type_changed
+            || prior_collider.is_some_and(|c| {
+                c.groups != groups
+                    || c.sensor != input.sensor
+                    || c.material != material
+                    || c.mass != mass
+                    || c.offset != offset
+            });
+        let prior = self.bodies.get_mut(&entity);
+        let staged = edit_body(&mut self.world, &mut self.edit_scratch, edit, |world| {
+            let mut staged = if created {
+                let mut desc = BodyDesc3d::default();
+                desc.body_type = body_type;
+                desc.position = pose_tf.p;
+                desc.rotation = pose_tf.q;
+                desc.locked_axes = to_bx_locked_axes(locks);
+                desc.linear_damping = init_damping.0;
+                desc.angular_damping = init_damping.1;
+                desc.gravity_scale = gravity_scale;
+                desc.is_bullet = ccd_enabled;
+                desc.user_data = entity.to_bits();
+                if velocity_driven {
+                    let vel = input.dynamics.velocity_or_default();
+                    desc.linear_velocity = to_bx_vec3(vel.linear);
+                    desc.angular_velocity = to_bx_vec3(vel.angular);
+                }
+                let body_id = world
+                    .create_body(desc)
+                    .map_err(|_| PhysicsError3d::InvalidPose)?;
+                Some(BaryxBodyEntry {
                     body_id,
                     motion,
                     collider: None,
@@ -3492,261 +3513,276 @@ impl BaryxWorld3d {
                     pending_kinematic_target: None,
                     kinematic_vel: (Vec3::ZERO, Vec3::ZERO),
                     vehicle_quiet_time: 0.0,
-                },
-            );
-        }
-
-        let (body_id, old_motion, old_sensor) = {
-            let entry = &self.bodies[&entity];
-            (
-                entry.body_id,
-                entry.motion,
-                entry.collider.as_ref().map(|c| c.sensor),
-            )
-        };
-        let type_changed = old_motion != motion;
-
-        // If switching body type AND replacing/removing shapes (e.g. Static TriMesh -> Dynamic
-        // Sphere), detach incompatible old shapes FIRST, then migrate native body type, and
-        // only commit wrapper `motion` after native migration succeeds.
-        if !created && type_changed {
-            if replacement.is_some() || !has_collider {
-                self.close_entity_contacts(entity, None);
-                if let Some(old) = self.bodies.get_mut(&entity).unwrap().collider.take() {
+                })
+            } else if edit {
+                prior.as_deref().cloned()
+            } else {
+                None
+            };
+            // Pose-only synchronization needs neither a checkpoint nor a collider clone.
+            let entry = staged.as_mut().or(prior).expect("new or existing body");
+            let body_id = entry.body_id;
+            // If switching body type AND replacing/removing shapes (e.g. Static TriMesh -> Dynamic
+            // Sphere), detach incompatible old shapes FIRST, then migrate native body type, and
+            // only commit wrapper `motion` after native migration succeeds.
+            if type_changed {
+                if (replacement.is_some() || !has_collider)
+                    && let Some(old) = entry.collider.take()
+                {
                     for sid in old.shapes {
-                        let _ = self.world.detach_shape(sid);
-                        self.shape_entities.remove(&sid);
+                        world
+                            .detach_shape(sid)
+                            .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                    }
+                }
+                world
+                    .set_body_type(body_id, body_type)
+                    .map_err(|_| PhysicsError3d::InvalidCollider)?;
+            }
+
+            entry.order = order;
+            entry.parented_position = parented_position;
+            entry.motion = motion;
+            entry.pose.snap |= edited || type_changed || input.teleport;
+            entry.pose.character_target = None;
+            if !created {
+                if type_changed {
+                    entry.kinematic_vel = (Vec3::ZERO, Vec3::ZERO);
+                    entry.vehicle_quiet_time = 0.0;
+                    entry.was_awake = body_type == BodyType::Dynamic;
+                }
+                if type_changed || reposition {
+                    world
+                        .set_body_transform(body_id, pose_tf.p, pose_tf.q)
+                        .map_err(|_| PhysicsError3d::InvalidPose)?;
+                    entry.pending_kinematic_target = None;
+                    entry.kinematic_vel = (Vec3::ZERO, Vec3::ZERO);
+                    entry.vehicle_quiet_time = 0.0;
+                } else if motion == RigidBodyMode::KinematicPosition {
+                    let _ = world.set_kinematic_target(body_id, pose_tf.p, pose_tf.q);
+                    entry.pending_kinematic_target = Some(from_bx_tf3(pose_tf));
+                } else if motion == RigidBodyMode::Static {
+                    let current = world.body_transform(body_id);
+                    let target = BodyPose3d::new(pose_tf.p, pose_tf.q);
+                    if current != Some(target) {
+                        world
+                            .set_body_transform(body_id, pose_tf.p, pose_tf.q)
+                            .map_err(|_| PhysicsError3d::InvalidPose)?;
+                    }
+                }
+                if entry.ccd != ccd_enabled && body_type == BodyType::Dynamic {
+                    let _ = world.set_body_bullet(body_id, ccd_enabled);
+                    entry.ccd = ccd_enabled;
+                }
+            }
+
+            let mut mass_changed = created || type_changed || shape_changed;
+            let density_for_shape = match mass {
+                Some(MassProperties3d {
+                    mass: ColliderMass3d::Density(d),
+                    ..
+                }) => d,
+                _ => 1.0,
+            };
+
+            if let Some((spec, parts, new_base_offset, mesh_residual, mesh_source)) = replacement {
+                if let Some(old) = entry.collider.take() {
+                    for sid in old.shapes {
+                        world
+                            .detach_shape(sid)
+                            .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                    }
+                }
+                // Stage all mounted ShapeIds locally and roll back on partial failure so zero
+                // ShapeIds leak into `self.shape_entities`.
+                let mut staged = Vec::with_capacity(parts.len());
+                for (part_tf, sh) in parts {
+                    let mut desc = ShapeDesc3d::new(sh);
+                    desc.local_transform = compose_tf3(local_pose, part_tf);
+                    desc.density = density_for_shape;
+                    desc.friction = material.friction;
+                    desc.restitution = material.restitution;
+                    desc.filter = to_bx_filter(groups);
+                    desc.is_sensor = input.sensor;
+                    desc.enable_hit_events = true;
+                    desc.user_data = entity.to_bits();
+                    #[cfg(test)]
+                    if self.fail_attach_at == Some(staged.len() + 1) {
+                        return Err(PhysicsError3d::InvalidCollider);
+                    }
+                    let id = world
+                        .attach_shape(body_id, desc)
+                        .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                    staged.push(id);
+                }
+                entry.collider = Some(BaryxBodyCollider {
+                    spec,
+                    shapes: staged,
+                    sensor: input.sensor,
+                    groups,
+                    material,
+                    mesh_residual,
+                    mesh_source,
+                    base_offset: new_base_offset,
+                    offset,
+                    mass: None,
+                });
+            } else if !has_collider {
+                if let Some(old) = entry.collider.take() {
+                    for sid in old.shapes {
+                        world
+                            .detach_shape(sid)
+                            .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                    }
+                    entry.cached_mass = 0.0;
+                    entry.cached_local_com = Vec3::ZERO;
+                    entry.cached_local_inertia = SymMat3::default();
+                    entry.mass_version = entry.mass_version.wrapping_add(1);
+                    mass_changed = true;
+                }
+            } else if let Some(col) = &mut entry.collider {
+                if col.sensor != input.sensor {
+                    for &sid in &col.shapes {
+                        world
+                            .set_shape_sensor(sid, input.sensor)
+                            .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                    }
+                    col.sensor = input.sensor;
+                    mass_changed = true;
+                }
+                if col.groups != groups {
+                    let f = to_bx_filter(groups);
+                    for &sid in &col.shapes {
+                        world
+                            .set_shape_filter(sid, f)
+                            .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                    }
+                    col.groups = groups;
+                    // `set_shape_filter` calls `clear_mass_override` in baryx-3d, so re-apply
+                    // custom mass/COM/inertia overrides below.
+                    mass_changed = true;
+                }
+                if col.material != material {
+                    for &sid in &col.shapes {
+                        world
+                            .set_shape_material(
+                                sid,
+                                material.friction,
+                                material.restitution,
+                                0.0,
+                                0.0,
+                            )
+                            .map_err(|_| PhysicsError3d::InvalidMaterial)?;
+                    }
+                    col.material = material;
+                }
+                if col.offset != offset {
+                    let new_local = compose_tf3(offset, col.base_offset);
+                    match &col.spec {
+                        ColliderSpec::Primitive(p) => {
+                            let extra = if body_type == BodyType::Dynamic {
+                                BaryxShape3d::from_collider(p)
+                            } else {
+                                BaryxShape3d::from_collider_for_static(p)
+                            }
+                            .map(|b| b.local_offset)
+                            .unwrap_or(Transform3::IDENTITY);
+                            let combined = compose_tf3(new_local, extra);
+                            for &sid in &col.shapes {
+                                world
+                                    .set_shape_local_transform(sid, combined)
+                                    .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                            }
+                        }
+                        ColliderSpec::Compound(c) => {
+                            let bx = c.inner.baryx_compound(c.parts())?;
+                            for (&sid, (part_tf, _)) in col.shapes.iter().zip(&bx.parts) {
+                                world
+                                    .set_shape_local_transform(
+                                        sid,
+                                        compose_tf3(new_local, *part_tf),
+                                    )
+                                    .map_err(|_| PhysicsError3d::InvalidCollider)?;
+                            }
+                        }
+                    }
+                    col.offset = offset;
+                    mass_changed = true;
+                }
+                mass_changed |= col.mass != mass;
+            }
+
+            if mass_changed {
+                if body_type == BodyType::Dynamic {
+                    if let Some((m, com, inertia)) = precomputed_mass
+                        && let Some(col) = &mut entry.collider
+                    {
+                        world
+                            .set_body_mass_properties(body_id, m, to_bx_vec3(com), inertia)
+                            .map_err(|_| PhysicsError3d::InvalidMassProperties)?;
+                        entry.cached_mass = m;
+                        entry.cached_local_com = com;
+                        entry.cached_local_inertia = inertia;
+                        entry.mass_version = entry.mass_version.wrapping_add(1);
+                        col.mass = mass;
+                    } else {
+                        entry.cached_mass = 0.0;
+                        entry.cached_local_com = Vec3::ZERO;
+                        entry.cached_local_inertia = SymMat3::default();
+                        entry.mass_version = entry.mass_version.wrapping_add(1);
+                    }
+                } else {
+                    let local_com = precomputed_mass.map_or(Vec3::ZERO, |(_, com, _)| com);
+                    entry.cached_mass = 0.0;
+                    entry.cached_local_com = local_com;
+                    entry.cached_local_inertia = SymMat3::default();
+                    if type_changed {
+                        entry.mass_version = entry.mass_version.wrapping_add(1);
+                    }
+                    if let Some(col) = &mut entry.collider {
+                        col.mass = mass;
                     }
                 }
             }
-            self.world
-                .set_body_type(body_id, body_type)
-                .map_err(|_| PhysicsError3d::InvalidCollider)?;
-        }
 
-        // If toggling sensor category in place without replacing shapes, close old-category
-        // contacts BEFORE mutating native shapes so stale edges never linger.
-        if !created
-            && replacement.is_none()
-            && has_collider
-            && let Some(prev_sensor) = old_sensor
-            && prev_sensor != input.sensor
-        {
-            self.close_entity_contacts(entity, Some(prev_sensor));
-        } else if !created && (replacement.is_some() || !has_collider) && !type_changed {
+            Ok(staged)
+        })?;
+        // Publish contact transitions and handle changes only after the native commit.
+        if !created && remount {
             self.close_entity_contacts(entity, None);
+        } else if let Some(sensor) = old_sensor
+            && sensor != input.sensor
+        {
+            self.close_entity_contacts(entity, Some(sensor));
         }
-
-        let entry = self.bodies.get_mut(&entity).unwrap();
-        entry.order = order;
-        entry.parented_position = parented_position;
-        entry.motion = motion;
-        entry.pose.snap |= edited || type_changed || input.teleport;
-        entry.pose.character_target = None;
         if velocity_driven {
             self.velocity_kinematics.insert(entity);
         } else {
             self.velocity_kinematics.remove(&entity);
         }
-
-        if !created {
-            if type_changed {
-                entry.kinematic_vel = (Vec3::ZERO, Vec3::ZERO);
-                entry.vehicle_quiet_time = 0.0;
-                entry.was_awake = body_type == BodyType::Dynamic;
-            }
-            if type_changed || reposition {
-                let _ = self.world.set_body_transform(body_id, pose_tf.p, pose_tf.q);
-                entry.pending_kinematic_target = None;
-                entry.kinematic_vel = (Vec3::ZERO, Vec3::ZERO);
-                entry.vehicle_quiet_time = 0.0;
-            } else if motion == RigidBodyMode::KinematicPosition {
-                let _ = self
-                    .world
-                    .set_kinematic_target(body_id, pose_tf.p, pose_tf.q);
-                entry.pending_kinematic_target = Some(from_bx_tf3(pose_tf));
-            } else if motion == RigidBodyMode::Static {
-                let current = self.world.body_transform(body_id);
-                let target = BodyPose3d::new(pose_tf.p, pose_tf.q);
-                if current != Some(target) {
-                    let _ = self.world.set_body_transform(body_id, pose_tf.p, pose_tf.q);
+        let previous = staged.and_then(|body| self.bodies.insert(entity, body));
+        let body_id = self.bodies[&entity].body_id;
+        if created {
+            self.body_entities.insert(body_id, entity);
+        }
+        if remount {
+            if let Some(old) = previous.and_then(|e| e.collider) {
+                for shape in old.shapes {
+                    self.shape_entities.remove(&shape);
                 }
             }
-            if entry.ccd != ccd_enabled && body_type == BodyType::Dynamic {
-                let _ = self.world.set_body_bullet(body_id, ccd_enabled);
-                entry.ccd = ccd_enabled;
+            if let Some(col) = &self.bodies[&entity].collider {
+                for shape in &col.shapes {
+                    self.shape_entities.insert(*shape, entity);
+                }
             }
         }
-
-        let shape_changed = replacement.is_some();
-        let mut mass_changed = created || type_changed || shape_changed;
-        let density_for_shape = match mass {
-            Some(MassProperties3d {
-                mass: ColliderMass3d::Density(d),
-                ..
-            }) => d,
-            _ => 1.0,
-        };
-
-        if let Some((spec, parts, new_base_offset, mesh_residual, mesh_source)) = replacement {
-            if let Some(old) = entry.collider.take() {
-                for sid in old.shapes {
-                    let _ = self.world.detach_shape(sid);
-                    self.shape_entities.remove(&sid);
-                }
-            }
-            // Stage all mounted ShapeIds locally and roll back on partial failure so zero
-            // ShapeIds leak into `self.shape_entities`.
-            let mut staged = Vec::with_capacity(parts.len());
-            for (part_tf, sh) in parts {
-                let mut desc = ShapeDesc3d::new(sh);
-                desc.local_transform = compose_tf3(local_pose, part_tf);
-                desc.density = density_for_shape;
-                desc.friction = material.friction;
-                desc.restitution = material.restitution;
-                desc.filter = to_bx_filter(groups);
-                desc.is_sensor = input.sensor;
-                desc.enable_hit_events = true;
-                desc.user_data = entity.to_bits();
-                match self.world.attach_shape(body_id, desc) {
-                    Ok(sid) => staged.push(sid),
-                    Err(_) => {
-                        for sid in staged {
-                            let _ = self.world.detach_shape(sid);
-                        }
-                        return Err(PhysicsError3d::InvalidCollider);
-                    }
-                }
-            }
-            for &sid in &staged {
-                self.shape_entities.insert(sid, entity);
-            }
-            entry.collider = Some(BaryxBodyCollider {
-                spec,
-                shapes: staged,
-                sensor: input.sensor,
-                groups,
-                material,
-                mesh_residual,
-                mesh_source,
-                base_offset: new_base_offset,
-                offset,
-                mass: None,
-            });
-        } else if !has_collider {
-            if let Some(old) = entry.collider.take() {
-                for sid in old.shapes {
-                    let _ = self.world.detach_shape(sid);
-                    self.shape_entities.remove(&sid);
-                }
-                entry.cached_mass = 0.0;
-                entry.cached_local_com = Vec3::ZERO;
-                entry.cached_local_inertia = SymMat3::default();
-                entry.mass_version = entry.mass_version.wrapping_add(1);
-                mass_changed = true;
-            }
-        } else if let Some(col) = &mut entry.collider {
-            if col.sensor != input.sensor {
-                for &sid in &col.shapes {
-                    self.world
-                        .set_shape_sensor(sid, input.sensor)
-                        .map_err(|_| PhysicsError3d::InvalidCollider)?;
-                }
-                col.sensor = input.sensor;
-                mass_changed = true;
-            }
-            if col.groups != groups {
-                let f = to_bx_filter(groups);
-                for &sid in &col.shapes {
-                    self.world
-                        .set_shape_filter(sid, f)
-                        .map_err(|_| PhysicsError3d::InvalidCollider)?;
-                }
-                col.groups = groups;
-                // `set_shape_filter` calls `clear_mass_override` in baryx-3d, so re-apply
-                // custom mass/COM/inertia overrides below.
-                mass_changed = true;
-            }
-            if col.material != material {
-                for &sid in &col.shapes {
-                    self.world
-                        .set_shape_material(sid, material.friction, material.restitution, 0.0, 0.0)
-                        .map_err(|_| PhysicsError3d::InvalidMaterial)?;
-                }
-                col.material = material;
-            }
-            if col.offset != offset {
-                let new_local = compose_tf3(offset, col.base_offset);
-                match &col.spec {
-                    ColliderSpec::Primitive(p) => {
-                        let extra = if body_type == BodyType::Dynamic {
-                            BaryxShape3d::from_collider(p)
-                        } else {
-                            BaryxShape3d::from_collider_for_static(p)
-                        }
-                        .map(|b| b.local_offset)
-                        .unwrap_or(Transform3::IDENTITY);
-                        let combined = compose_tf3(new_local, extra);
-                        for &sid in &col.shapes {
-                            self.world
-                                .set_shape_local_transform(sid, combined)
-                                .map_err(|_| PhysicsError3d::InvalidCollider)?;
-                        }
-                    }
-                    ColliderSpec::Compound(c) => {
-                        let bx = c.inner.baryx_compound(c.parts())?;
-                        for (&sid, (part_tf, _)) in col.shapes.iter().zip(&bx.parts) {
-                            self.world
-                                .set_shape_local_transform(sid, compose_tf3(new_local, *part_tf))
-                                .map_err(|_| PhysicsError3d::InvalidCollider)?;
-                        }
-                    }
-                }
-                col.offset = offset;
-                mass_changed = true;
-            }
-            mass_changed |= col.mass != mass;
-        }
-
+        let entry = self.bodies.get_mut(&entity).unwrap();
         if entry.collider.is_some() && (groups.memberships.0 == 0 || groups.filters.0 == 0) {
             self.zero_mask_entities.insert(entity);
         } else {
             self.zero_mask_entities.remove(&entity);
         }
-
-        if mass_changed {
-            if body_type == BodyType::Dynamic {
-                if let Some((m, com, inertia)) = precomputed_mass
-                    && let Some(col) = &mut entry.collider
-                {
-                    self.world
-                        .set_body_mass_properties(body_id, m, to_bx_vec3(com), inertia)
-                        .map_err(|_| PhysicsError3d::InvalidMassProperties)?;
-                    entry.cached_mass = m;
-                    entry.cached_local_com = com;
-                    entry.cached_local_inertia = inertia;
-                    entry.mass_version = entry.mass_version.wrapping_add(1);
-                    col.mass = mass;
-                } else {
-                    entry.cached_mass = 0.0;
-                    entry.cached_local_com = Vec3::ZERO;
-                    entry.cached_local_inertia = SymMat3::default();
-                    entry.mass_version = entry.mass_version.wrapping_add(1);
-                }
-            } else {
-                let local_com = precomputed_mass.map_or(Vec3::ZERO, |(_, com, _)| com);
-                entry.cached_mass = 0.0;
-                entry.cached_local_com = local_com;
-                entry.cached_local_inertia = SymMat3::default();
-                if type_changed {
-                    entry.mass_version = entry.mass_version.wrapping_add(1);
-                }
-                if let Some(col) = &mut entry.collider {
-                    col.mass = mass;
-                }
-            }
-        }
-
         // Synchronize sleeping state without needlessly calling `set_body_can_sleep` (which
         // wakes the connected island in baryx-3d even when the flag is unchanged).
         let sleeping = input.sleeping.copied();
@@ -3854,7 +3890,7 @@ impl BaryxWorld3d {
         let lever = force_at_point.point - world_com;
         let total_torque = force.torque + step_force.torque + lever.cross(force_at_point.force);
         if !total_force.is_finite() || !total_torque.is_finite() {
-            return Err(PhysicsError3d::InvalidForce);
+            return Err(BodySyncError::Invalid(PhysicsError3d::InvalidForce));
         }
         entry.user_force = total_force;
         entry.user_torque = total_torque;
@@ -3877,7 +3913,7 @@ impl BaryxWorld3d {
         if let Some(imp) = impulse_at_point {
             let lever = imp.point - world_com;
             if !lever.cross(imp.impulse).is_finite() {
-                return Err(PhysicsError3d::InvalidImpulse);
+                return Err(BodySyncError::Invalid(PhysicsError3d::InvalidImpulse));
             }
             let _ = self.world.apply_impulse_at_point(
                 body_id,
@@ -5419,8 +5455,11 @@ impl BaryxWorld3d {
                         commands.entity(entity).insert(StepForce3d::default());
                     }
                 }
-                Err(error) => {
+                Err(BodySyncError::Invalid(error)) => {
                     self.retire_body(entity);
+                    self.errors.insert(entity, error);
+                }
+                Err(BodySyncError::RolledBack(error)) => {
                     self.errors.insert(entity, error);
                 }
             }
@@ -6639,6 +6678,72 @@ struct NativeSolverCaches {
     contact_warms: Vec<NativeContactPair>,
 }
 
+fn read_flag(r: &mut BinaryReader<'_>) -> Option<bool> {
+    match r.u8().ok()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+fn read_len(r: &mut BinaryReader<'_>) -> Option<usize> {
+    usize::try_from(r.u64().ok()?).ok()
+}
+fn skip_records(r: &mut BinaryReader<'_>, stride: usize) -> Option<usize> {
+    let n = read_len(r)?;
+    r.bytes(n.checked_mul(stride)?).ok()?;
+    Some(n)
+}
+fn skip_pool(r: &mut BinaryReader<'_>) -> Option<usize> {
+    r.u64().ok()?;
+    skip_records(r, 4)
+}
+fn stat_pools(r: &mut BinaryReader<'_>) -> Option<[usize; 4]> {
+    r.bytes(20).ok()?; // tick and gravity
+    skip_records(r, 1)?; // solver configuration
+    r.u32().ok()?;
+    Some([skip_pool(r)?, skip_pool(r)?, skip_pool(r)?, skip_pool(r)?])
+}
+fn stat_reader(bytes: &[u8]) -> Option<BinaryReader<'_>> {
+    let frame = decode_frame(
+        bytes,
+        WorldKind::World3d,
+        BinaryLimits {
+            max_total_bytes: bytes.len(),
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    let mut r = BinaryReader::new(frame.payload);
+    let mut stat = None;
+    for (tag, version) in [
+        (b"META", 1),
+        (b"STAT", 2),
+        (b"SHAP", 1),
+        (b"OUTP", 1),
+        (b"EEXT", 1),
+    ] {
+        if r.bytes(4).ok()? != tag || r.u16().ok()? != version || r.u16().ok()? != 0 {
+            return None;
+        }
+        let len = read_len(&mut r)?;
+        let section = r.bytes(len).ok()?;
+        if tag == b"STAT" {
+            stat = Some(BinaryReader::new(section));
+        }
+    }
+    if r.remaining() != 0 {
+        return None;
+    }
+    stat
+}
+fn solver_caches(bytes: &[u8]) -> Result<NativeSolverCaches, nara_app::FixedDigestError> {
+    stat_reader(bytes)
+        .and_then(|mut r| parse_baryx_stat_v2_caches(&mut r))
+        .ok_or_else(|| {
+            nara_app::FixedDigestError::Encoding("malformed Baryx 3D STAT v2 solver cache".into())
+        })
+}
+
 fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCaches> {
     fn read_f32_3(r: &mut BinaryReader<'_>) -> Option<[f32; 3]> {
         Some([
@@ -6646,12 +6751,6 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
             r.finite_f32().ok()?,
             r.finite_f32().ok()?,
         ])
-    }
-    fn skip_pool(r: &mut BinaryReader<'_>) -> Option<()> {
-        let _epoch = r.u64().ok()?;
-        let n = usize::try_from(r.u64().ok()?).ok()?;
-        r.bytes(n.checked_mul(4)?).ok()?;
-        Some(())
     }
     fn skip_inline_shape(r: &mut BinaryReader<'_>) -> Option<()> {
         match r.u32().ok()? {
@@ -6661,6 +6760,8 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
             3 => r.bytes(28).ok()?,  // Capsule: 2*vec3 + f32
             9 => r.bytes(16).ok()?,  // HalfSpace: vec3 + f32
             10 => r.bytes(32).ok()?, // TaperedCapsule: 2*vec3 + 2*f32
+            11 => r.bytes(16).ok()?, // TaperedCylinder
+            13 => r.bytes(12).ok()?, // Empty
             _ => return None,
         };
         Some(())
@@ -6673,12 +6774,12 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
         let id = BodyId::from_raw((id_raw >> 32) as u32, id_raw as u32);
         // pos(24) + rot(16) + center(12) + inv_mass(4) + inertia(24) = 80
         r.bytes(80).ok()?;
-        if r.u8().ok()? != 0 {
+        if read_flag(r)? {
             let _head = r.u64().ok()?;
         }
         // force(12) + torque(12) = 24
         r.bytes(24).ok()?;
-        if r.u8().ok()? != 0 {
+        if read_flag(r)? {
             // target pos(24) + rot(16) = 40
             r.bytes(40).ok()?;
         }
@@ -6687,7 +6788,9 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
         let sleep = r.finite_f32().ok()?;
         // steps(4) + iters(4) = 8
         r.bytes(8).ok()?;
-        body_sleep.insert(id, sleep);
+        if body_sleep.insert(id, sleep).is_some() {
+            return None;
+        }
         Some(())
     }
     fn read_link(
@@ -6698,10 +6801,10 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
         let id = JointId::from_raw((id_raw >> 32) as u32, id_raw as u32);
         // body_a(8) + body_b(8) + tf_a(28) + anchor_b(12) + rot_b(16) + collide(1) = 73
         r.bytes(73).ok()?;
-        if r.u8().ok()? != 0 {
+        if read_flag(r)? {
             r.bytes(4).ok()?;
         }
-        if r.u8().ok()? != 0 {
+        if read_flag(r)? {
             r.bytes(4).ok()?;
         }
         // hertz(4) + zeta(4) + extra_substeps(4) + extra_iters(4) + user_data(8) = 24
@@ -6712,10 +6815,10 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
                 r.bytes(8).ok()?;
             }
             3 | 4 => {
-                if r.u8().ok()? != 0 {
+                if read_flag(r)? {
                     r.bytes(8).ok()?;
                 }
-                if r.u8().ok()? != 0 {
+                if read_flag(r)? {
                     r.bytes(8).ok()?;
                 }
             }
@@ -6741,9 +6844,23 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
             }
             10 => {
                 r.bytes(16).ok()?;
-                if r.u8().ok()? != 0 {
+                if read_flag(r)? {
                     r.bytes(52).ok()?;
                 }
+            }
+            11 => {
+                // Path id, rotation mode, friction, limits, and motor
+                r.bytes(13).ok()?;
+                if read_flag(r)? {
+                    r.bytes(8).ok()?;
+                }
+                let size = match r.u8().ok()? {
+                    0 => 0,
+                    1 => 8,
+                    2 => 16,
+                    _ => return None,
+                };
+                r.bytes(size).ok()?;
             }
             _ => return None,
         }
@@ -6755,31 +6872,42 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
         }
         let phase = r.finite_f32().ok()?;
         let last_h = r.finite_f32().ok()?;
-        joint_caches.insert(
-            id,
-            NativeJointCache {
-                linear,
-                angular,
-                rows,
-                phase,
-                last_h,
-            },
-        );
+        if joint_caches
+            .insert(
+                id,
+                NativeJointCache {
+                    linear,
+                    angular,
+                    rows,
+                    phase,
+                    last_h,
+                },
+            )
+            .is_some()
+        {
+            return None;
+        }
         Some(())
     }
     fn read_contacts(
         r: &mut BinaryReader<'_>,
         contact_warms: &mut Vec<NativeContactPair>,
     ) -> Option<()> {
-        let n = usize::try_from(r.u64().ok()?).ok()?;
+        let n = read_len(r)?;
+        if n > r.remaining() / 42 {
+            return None;
+        }
         for _ in 0..n {
             let s0_raw = r.u64().ok()?;
             let s1_raw = r.u64().ok()?;
             let _b0_raw = r.u64().ok()?;
             let _b1_raw = r.u64().ok()?;
             let sensor = r.u8().ok()?;
-            let touching = r.u8().ok()? != 0;
+            let touching = read_flag(r)?;
             let nw = usize::try_from(r.u64().ok()?).ok()?;
+            if nw > 8 || nw > r.remaining() / 176 || !matches!(sensor, 0 | 1 | 255) {
+                return None;
+            }
             let mut warms = Vec::with_capacity(nw);
             for _ in 0..nw {
                 let normal = read_f32_3(r)?;
@@ -6787,6 +6915,9 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
                 let roll = read_f32_3(r)?;
                 let spin = r.finite_f32().ok()?;
                 let count = r.u32().ok()? as usize;
+                if count > 4 {
+                    return None;
+                }
                 let mut anchors = [[[0.0f32; 3]; 2]; 4];
                 for pair in &mut anchors {
                     pair[0] = read_f32_3(r)?;
@@ -6826,32 +6957,29 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
         Some(())
     }
 
-    let _tick = r.u64().ok()?;
-    r.bytes(12).ok()?; // gravity
-    let config_len = usize::try_from(r.u64().ok()?).ok()?;
-    r.bytes(config_len).ok()?;
-    let _high = r.u32().ok()?;
-    for _ in 0..4 {
-        skip_pool(r)?;
+    let [body_slots, shape_slots, joint_slots, _] = stat_pools(r)?;
+    if skip_records(r, 16)? != body_slots || skip_records(r, 8)? != body_slots {
+        return None;
     }
-    let nb = usize::try_from(r.u64().ok()?).ok()?;
-    r.bytes(nb.checked_mul(16)?).ok()?;
-    let nu = usize::try_from(r.u64().ok()?).ok()?;
-    r.bytes(nu.checked_mul(8)?).ok()?;
-    let ns = usize::try_from(r.u64().ok()?).ok()?;
+    let ns = read_len(r)?;
+    if ns != shape_slots || ns > r.remaining() / 19 {
+        return None;
+    }
     for _ in 0..ns {
         r.bytes(16).ok()?; // id + owner
-        if r.u8().ok()? != 0 {
+        if read_flag(r)? {
             r.bytes(8).ok()?;
         }
-        if r.u8().ok()? != 0 {
-            // local_transform(28) + 6*f32(24) + filter(8) + 2*bool(2) + user_data(8) = 70
-            r.bytes(70).ok()?;
+        if read_flag(r)? {
+            // local_transform(28) + 6*f32(24) + combine rules(2) + filter(8) + flags(2) + user data(8)
+            r.bytes(72).ok()?;
             if r.u32().ok()? == u32::MAX {
                 skip_inline_shape(r)?;
             }
         }
-        let _proxy_owner = r.u8().ok()?;
+        if r.u8().ok()? > 2 {
+            return None;
+        }
     }
 
     let mut body_sleep = HashMap::new();
@@ -6876,7 +7004,7 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
     // sleeping_directory
     let dir_n = usize::try_from(r.u64().ok()?).ok()?;
     for _ in 0..dir_n {
-        if r.u8().ok()? == 0 {
+        if !read_flag(r)? {
             continue;
         }
         let sb_n = usize::try_from(r.u64().ok()?).ok()?;
@@ -6896,6 +7024,57 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
     }
     read_contacts(r, &mut contact_warms)?;
 
+    if body_sleep.len() > body_slots
+        || joint_caches.len() > joint_slots
+        || body_sleep.keys().any(|id| id.index as usize >= body_slots)
+        || joint_caches
+            .keys()
+            .any(|id| id.index as usize >= joint_slots)
+    {
+        return None;
+    }
+    // Pending contacts, sensors, previous sensor pairs, mass overrides and moves.
+    for stride in [32, 32, 32, 48, 123] {
+        skip_records(r, stride)?;
+    }
+    let paths = skip_pool(r)?;
+    if read_len(r)? != paths {
+        return None;
+    }
+    for _ in 0..paths {
+        if read_flag(r)? {
+            read_flag(r)?;
+            skip_records(r, 36)?;
+        }
+    }
+    // Nara mounts individual shapes, with no streamed chunks or custom codecs.
+    if read_len(r)? != 0 || read_flag(r)? {
+        return None;
+    }
+    r.u64().ok()?; // chunk revision
+    if read_len(r)? != 0 {
+        return None;
+    }
+    skip_records(r, 16)?; // ignored pairs
+    skip_records(r, 8)?; // planes
+    for _ in 0..read_len(r)? {
+        r.bytes(12).ok()?;
+        let children = skip_pool(r)?;
+        r.bytes(children.checked_mul(8)?).ok()?;
+    }
+    for stride in [28, 24, 24, 24] {
+        skip_records(r, stride)?;
+    } // surfaces, passages and latches
+    r.u64().ok()?; // next custom constraint
+    if read_len(r)? != 0 {
+        return None;
+    }
+    if r.remaining() != 0 && (r.bytes(4).ok()? != b"MATL" || skip_records(r, 28)? == 0) {
+        return None;
+    }
+    if r.remaining() != 0 {
+        return None;
+    }
     Some(NativeSolverCaches {
         body_sleep,
         joint_caches,
@@ -7190,6 +7369,232 @@ mod unit_tests {
         }
     }
 
+    #[cfg(feature = "baryx-afterpose")]
+    #[test]
+    fn afterpose_queries_the_live_backend() {
+        use nara_animation::SpatialQuery;
+        let mut app = baryx_app();
+        app.world_mut().unwrap().spawn((
+            RigidBody3d::Static,
+            Collider3d::Sphere { radius: 1. },
+            Transform::IDENTITY,
+        ));
+        app.step_fixed(STEP).unwrap();
+        let physics = app.world().resource::<PhysicsWorld3d>();
+        let query = physics.afterpose_query().unwrap().unwrap();
+        let hit = query.cast_ray(Vec3::Y * 2., Vec3::NEG_Y, 3.).unwrap();
+        assert!((hit.distance - 1.).abs() < 1e-5);
+        assert!(hit.normal.abs_diff_eq(Vec3::Y, 1e-5));
+        #[cfg(feature = "rapier")]
+        assert!(
+            PhysicsWorld3d::with_backend(nara_physics::PhysicsBackend::Rapier)
+                .afterpose_query()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stat_v2_consumes_tapered_cylinder_empty_and_path_motor() {
+        use baryx_3d::{
+            EmptyShape3d, PathConstraint3d, PathConstraintPathHermite3d, PathHermitePoint3d,
+            PathMotor3d, TaperedCylinder3d,
+        };
+        let mut backend = BaryxWorld3d::default();
+        let w = &mut backend.world;
+        let rail = w.create_body(BodyDesc3d::static_at(BxVec3::ZERO)).unwrap();
+        let slider = w.create_body(BodyDesc3d::dynamic_at(BxVec3::X)).unwrap();
+        w.attach_shape(
+            rail,
+            ShapeDesc3d::new(Shape3d::Empty(EmptyShape3d::default())),
+        )
+        .unwrap();
+        let cylinder = TaperedCylinder3d::try_new(0.4, 0.2, 0.35, 0.02).unwrap();
+        w.attach_shape(slider, ShapeDesc3d::new(Shape3d::TaperedCylinder(cylinder)))
+            .unwrap();
+        let tangent = BxVec3::X * 4.;
+        let path = PathConstraintPathHermite3d::try_new(
+            vec![
+                PathHermitePoint3d::new(BxVec3::ZERO, tangent, BxVec3::Y),
+                PathHermitePoint3d::new(tangent, tangent, BxVec3::Y),
+            ],
+            false,
+        )
+        .unwrap();
+        let path = w.register_path(Arc::new(path)).unwrap();
+        let pc = PathConstraint3d::new(path)
+            .with_limits(0.2, 0.8)
+            .with_motor(PathMotor3d::Position {
+                target_fraction: 0.6,
+                frequency: 6.,
+                damping_ratio: 1.,
+                max_force: 100.,
+            });
+        let joint = w
+            .create_joint(JointDesc3d::path(rail, slider, JointFrame3d::default(), pc))
+            .unwrap();
+        let caches = backend.extract_native_solver_caches().unwrap();
+        assert!(caches.joint_caches.contains_key(&joint));
+        assert_eq!(caches.body_sleep.len(), 2);
+    }
+
+    #[test]
+    fn stat_v2_rejects_trailing_bytes_with_valid_frame_checksum() {
+        use baryx_3d::foundation::binary::encode_frame;
+        let bytes = BaryxWorld3d::default().encode_binary_state().unwrap();
+        let frame = decode_frame(&bytes, WorldKind::World3d, BinaryLimits::default()).unwrap();
+        let mut payload = frame.payload.to_vec();
+        let stat = payload.windows(4).position(|p| p == b"STAT").unwrap();
+        let len = u64::from_le_bytes(payload[stat + 8..stat + 16].try_into().unwrap());
+        payload[stat + 8..stat + 16].copy_from_slice(&(len + 1).to_le_bytes());
+        payload.insert(stat + 16 + len as usize, 0);
+        let mut bad = Vec::new();
+        encode_frame(
+            &mut bad,
+            WorldKind::World3d,
+            frame.required_capabilities,
+            &payload,
+        )
+        .unwrap();
+        assert!(matches!(
+            solver_caches(&bad),
+            Err(nara_app::FixedDigestError::Encoding(_))
+        ));
+    }
+
+    #[test]
+    fn checkpoint_restores_multiple_large_native_colliders_and_retired_slots() {
+        let mut backend = BaryxWorld3d::default();
+        let w = &mut backend.world;
+        for i in 0..3 {
+            let body = w
+                .create_body(BodyDesc3d::static_at(BxVec3::X * (i as f32 * 300.)))
+                .unwrap();
+            let field = Collider3d::Heightfield {
+                rows: 257,
+                columns: 257,
+                heights: vec![i as f32; 257 * 257].into(),
+                scale: Vec3::new(256., 1., 256.),
+            };
+            let shape = BaryxShape3d::from_collider_for_static(&field).unwrap();
+            w.attach_shape(body, ShapeDesc3d::new(shape.shape)).unwrap();
+        }
+        let body = w.create_body(BodyDesc3d::static_at(BxVec3::ZERO)).unwrap();
+        let thin = BaryxShape3d::from_collider_for_static(&Collider3d::Cuboid {
+            half_extents: Vec3::new(1., 0.001, 1.),
+        })
+        .unwrap();
+        assert!(matches!(thin.shape, Shape3d::TriMesh(_)));
+        w.attach_shape(body, ShapeDesc3d::new(thin.shape)).unwrap();
+        let hull = BaryxShape3d::from_collider_for_static(&Collider3d::ConvexHull {
+            points: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z].into(),
+        })
+        .unwrap();
+        w.attach_shape(body, ShapeDesc3d::new(hull.shape)).unwrap();
+        let retired = w.create_body(BodyDesc3d::static_at(BxVec3::ZERO)).unwrap();
+        w.destroy_body(retired).unwrap();
+        w.sync_queries().unwrap();
+        let mut cp = backend.try_capture_checkpoint().unwrap();
+        // Lower the floors to exercise cumulative sizing without allocating a 4097² fixture.
+        cp.limits = backend
+            .mounted_limits(
+                &cp.binary_state,
+                BinaryLimits {
+                    max_vertices: 1,
+                    max_triangles: 1,
+                    max_bodies: 1,
+                    max_shapes: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cp.limits.max_vertices, 3 * 257 * 257 + 8 + 4);
+        assert_eq!(cp.limits.max_triangles, 3 * 256 * 256 * 2 + 12 + 4);
+        assert_eq!(cp.limits.max_bodies, 5);
+        assert_eq!(cp.limits.max_shapes, 5);
+        let mut restored = BaryxWorld3d::default();
+        restored.try_restore_checkpoint(&cp).unwrap();
+        assert_eq!(
+            restored.state_digest().unwrap(),
+            backend.state_digest().unwrap()
+        );
+    }
+
+    #[test]
+    fn second_attach_failure_preserves_native_and_wrapper_contact_state() {
+        fn fixture(reject: bool) -> App {
+            let mut app = baryx_app();
+            let ecs = app.world_mut().unwrap();
+            let floor = ecs
+                .spawn((
+                    RigidBody3d::Static,
+                    Collider3d::Sphere { radius: 1. },
+                    Transform::IDENTITY,
+                ))
+                .id();
+            ecs.spawn((
+                RigidBody3d::Dynamic,
+                Collider3d::Sphere { radius: 1. },
+                Transform::from_xyz(0., 1.9, 0.),
+            ));
+            app.step_fixed(STEP).unwrap();
+            let physics = app.world().resource::<PhysicsWorld3d>();
+            assert!(!baryx_ref(physics).active_shape_pairs.is_empty());
+            if reject {
+                let ecs = app.world_mut().unwrap();
+                baryx_mut(ecs.resource_mut::<PhysicsWorld3d>().into_inner()).fail_attach_at =
+                    Some(2);
+                ecs.entity_mut(floor).remove::<Collider3d>().insert(
+                    CompoundCollider3d::new(
+                        [0., 3.]
+                            .map(|x| {
+                                (
+                                    PhysicsPose3d::new(Vec3::X * x, Quat::IDENTITY),
+                                    Collider3d::Sphere { radius: 0.5 },
+                                )
+                            })
+                            .to_vec(),
+                    )
+                    .unwrap(),
+                );
+            }
+            app.step_fixed(STEP).unwrap();
+            if reject {
+                assert!(
+                    app.world()
+                        .resource::<PhysicsWorld3d>()
+                        .body_error(floor)
+                        .is_some()
+                );
+            }
+            app
+        }
+        let control = fixture(false);
+        let failed = fixture(true);
+        let a = baryx_ref(control.world().resource::<PhysicsWorld3d>());
+        let b = baryx_ref(failed.world().resource::<PhysicsWorld3d>());
+        assert_eq!(a.state_digest().unwrap(), b.state_digest().unwrap());
+        assert_eq!(a.body_entities, b.body_entities);
+        assert_eq!(a.shape_entities, b.shape_entities);
+        assert_eq!(a.active_shape_pairs, b.active_shape_pairs);
+        assert_eq!(a.committed_contacts(), b.committed_contacts());
+        assert_eq!(a.pending_rebase_contacts, b.pending_rebase_contacts);
+        for entity in a.bodies.keys() {
+            let (ColliderSpec::Primitive(before), mass) =
+                a.committed_collider_spec(*entity).unwrap()
+            else {
+                panic!("expected primitive")
+            };
+            let (ColliderSpec::Primitive(after), restored_mass) =
+                b.committed_collider_spec(*entity).unwrap()
+            else {
+                panic!("replacement escaped rollback")
+            };
+            assert_eq!(before, after);
+            assert_eq!(mass, restored_mass);
+        }
+    }
+
     #[test]
     fn baryx_native_solver_cache_parser_extracts_sleep_contact_and_joint_caches() {
         let mut app = baryx_app();
@@ -7340,7 +7745,7 @@ mod unit_tests {
         app.step_fixed(STEP).unwrap();
         let baryx = baryx_ref(app.world().resource::<PhysicsWorld3d>());
         let cp = baryx.try_capture_checkpoint().expect("capture heightfield");
-        let limits = BaryxWorld3d::checkpoint_binary_limits(&cp);
+        let limits = cp.limits;
         assert!(
             limits.max_vertices >= 4097 * 4097,
             "checkpoint max_vertices {} must accommodate 4097x4097 legal heightfields",

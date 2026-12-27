@@ -27,7 +27,7 @@ use crate::{
 
 pub(super) const ARCHIVE_RECEIPT: &str = "game.npak.receipt.json";
 const RECEIPT_VERSION: u32 = 1;
-const COOK_ABI: &str = "nara.cook.unified-camera.v1";
+const COOK_ABI: &str = "nara.cook.mtoon.v2";
 const MAX_RECEIPT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]

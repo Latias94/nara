@@ -8,6 +8,7 @@ description = "Fixed-step 3D physics and spatial queries for Nara games."
 repository.workspace = true
 
 [dependencies]
+afterpose-baryx = { workspace = true, optional = true, features = ["deterministic"] }
 baryx-3d = { workspace = true, features = ["glam"], optional = true }
 baryx-character = { workspace = true, features = ["3d"], optional = true }
 baryx-vhacd = { workspace = true, optional = true }
@@ -40,6 +41,7 @@ baryx = [
     "nara_reflect/runtime",
     "dep:thiserror",
 ]
+baryx-afterpose = ["baryx", "dep:nara_animation", "dep:afterpose-baryx"]
 ragdoll = ["dep:nara_animation"]
 debug-draw = ["dep:nara_render_frame"]
 cooked = ["nara_asset?/cooked"]

@@ -56,6 +56,23 @@ impl PreparedShape3d {
 }
 
 impl PhysicsWorld3d {
+    /// Borrow the committed Baryx scene for Afterpose foot planting and environment probes.
+    /// Returns None when the active backend is Rapier. An unsynchronized view is an error.
+    #[cfg(feature = "baryx-afterpose")]
+    pub fn afterpose_query(
+        &self,
+    ) -> Result<Option<impl nara_animation::SpatialQuery + '_>, PhysicsError3d> {
+        match &self.inner {
+            WorldInner3d::Baryx(world) => world
+                .world
+                .query_view()
+                .map(|view| Some(afterpose_baryx::BaryxSpatialQuery::new(view)))
+                .map_err(|_| PhysicsError3d::QueryUnavailable),
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(_) => Ok(None),
+        }
+    }
+
     /// Tests whether a solid ray meets any admitted collider within `max_distance` scene units.
     /// Starting inside a collider counts as a hit.
     pub fn intersects_ray(

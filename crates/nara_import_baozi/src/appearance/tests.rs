@@ -693,3 +693,20 @@ fn a_declared_but_unavailable_mtl_image_fails_conversion() {
             .contains("declared map_Kd image is unavailable")
     );
 }
+
+#[test]
+fn mtoon_scalar_maps_require_shader_channels() {
+    for (role, channel) in [
+        (TextureRole::OutlineWidth, Swizzle::GREEN),
+        (TextureRole::UvAnimationMask, Swizzle::BLUE),
+    ] {
+        let mut binding = TextureBinding::new(role, TextureId(0));
+        assert_eq!(binding.swizzle, channel);
+        texture_options(&binding).unwrap();
+        binding.swizzle = Swizzle::RED;
+        assert_eq!(
+            texture_options(&binding).unwrap_err(),
+            "unsupported channel mapping"
+        );
+    }
+}

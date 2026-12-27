@@ -43,7 +43,7 @@ fn baryx_2d_provenance_and_backend_selection() {
     assert_eq!(physics.backend(), PhysicsBackend::Baryx);
     let prov = physics.provenance();
     assert_eq!(prov.engine, "baryx-2d");
-    assert_eq!(prov.version, "0.3.0");
+    assert_eq!(prov.version, "0.5.0");
     assert_eq!(prov.features[0], "dim2");
     assert!(physics.baryx_state_digest().is_some());
     assert!(physics.encode_baryx_binary_state().is_some());
