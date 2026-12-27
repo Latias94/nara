@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
@@ -8,7 +8,7 @@ use nara_asset::{
     model::{MeshAsset, register_model_asset_loaders},
 };
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Local, World,
+    CachedQuery, Component, Entity, IntoScheduleConfigs, Local, World,
     bevy_ecs::query::{Or, With},
 };
 use nara_scene::{
@@ -28,6 +28,7 @@ use crate::{GpuParticleAtlas3d, GpuParticleEmitter3d, GpuParticleMesh3d, GpuPart
 
 pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
     register_model_asset_loaders(app)?;
+    crate::effect::install(app)?;
     register_scene_dependency_kinds(app, BladeTrail3dSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, Decal3dSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, VfxEffect3dSource::visit_asset_links)?;
@@ -45,14 +46,168 @@ pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
-fn sync_effects(world: &mut World, mut meshes: Local<AssetSnapshots<MeshAsset>>) {
-    hydrate(world, &mut meshes);
+fn sync_effects(
+    world: &mut World,
+    mut meshes: Local<AssetSnapshots<MeshAsset>>,
+    mut scratch: Local<Scratch>,
+) {
+    hydrate_inner(world, &mut meshes, &mut scratch);
     meshes.prune();
 }
 
+type Sources<S, R> = CachedQuery<Entity, Or<(With<S>, With<Applied<S, R>>)>>;
+type BladeSockets = (Option<Entity>, Option<Entity>);
+#[derive(Default)]
+struct Scratch {
+    identity_query: CachedQuery<(Entity, &'static nara_scene::EntityIdentity)>,
+    families: CachedQuery<(Entity, &'static crate::effect::Family)>,
+    camera_query: CachedQuery<(Entity, &'static crate::ParticleInteractions3d)>,
+    blades: Option<Sources<BladeTrail3dSource, BladeSockets>>,
+    pbr: Option<Sources<Decal3dSource, bool>>,
+    billboards: Option<Sources<Billboard3dSource, ()>>,
+    decals: Option<Sources<Decal3dSource, ()>>,
+    particles: Option<Sources<ParticleEmitter3dSource, MeshDependency>>,
+    trails: Option<Sources<Trail3dSource, ()>>,
+    gpu: CachedQuery<(nara_ecs::EntityRef<'static>, &'static GpuParticleEmitter3d)>,
+    textures: TextureQueries,
+    effects: Option<crate::effect::EffectQuery>,
+    entities: Vec<Entity>,
+    images: Vec<AssetSlot<ImageAsset>>,
+    meshes: Vec<AssetSlot<MeshAsset>>,
+    seen: HashSet<nara_asset::AssetProductRef>,
+    identities: std::collections::HashMap<nara_core::EntityUuid, Option<Entity>>,
+}
+#[cfg(test)]
 pub(super) fn hydrate(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>) {
+    hydrate_inner(world, meshes, &mut Scratch::default())
+}
+fn hydrate_inner(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>, scratch: &mut Scratch) {
+    crate::effect::sync(world, &mut scratch.entities, &mut scratch.effects, meshes);
+    scratch.identities.clear();
+    for (e, id) in scratch.identity_query.iter(world) {
+        scratch
+            .identities
+            .entry(id.0)
+            .and_modify(|old| *old = None)
+            .or_insert(Some(e));
+    }
+    let resolve = |world: &World, e: Entity, id| {
+        if let Some(member) = world.get::<nara_scene::SceneMember>(e) {
+            let manager = world.get_resource::<nara_scene::SceneManager>()?;
+            let mapped = manager.resolve_prefab_target(member.0, e, id);
+            return manager.resolve_entity_ref(
+                world,
+                member.0,
+                nara_scene::SceneEntityRef::Local(mapped),
+            );
+        }
+        scratch.identities.get(&id).copied().flatten()
+    };
+    scratch.entities.clear();
+    scratch
+        .entities
+        .extend(scratch.families.iter(world).map(|(e, _)| e));
+    for &e in &scratch.entities {
+        let family = *world.get::<crate::effect::Family>(e).unwrap();
+        let owner = family.owner;
+        let layers = world
+            .get::<nara_render_data::RenderLayers>(owner)
+            .copied()
+            .unwrap_or_default();
+        if world
+            .get::<nara_render_data::RenderLayers>(e)
+            .copied()
+            .unwrap_or_default()
+            != layers
+        {
+            world.entity_mut(e).insert(layers);
+        }
+        if !family.depth {
+            continue;
+        }
+        let camera = world
+            .get::<crate::ParticleInteractions3d>(owner)
+            .and_then(|options| options.collision_camera)
+            .and_then(|id| resolve(world, owner, id));
+        if let Some(mut gpu) = world.get_mut::<GpuParticleEmitter3d>(e)
+            && gpu.collision_camera != camera
+        {
+            gpu.collision_camera = camera;
+        }
+    }
+    scratch.entities.clear();
+    scratch.entities.extend(
+        scratch
+            .camera_query
+            .iter(world)
+            .filter_map(|(e, i)| i.collision_camera.map(|_| e)),
+    );
+    for &e in &scratch.entities {
+        let id = world
+            .get::<crate::ParticleInteractions3d>(e)
+            .unwrap()
+            .collision_camera
+            .unwrap();
+        let camera = resolve(world, e, id);
+        if let Some(mut gpu) = world.get_mut::<GpuParticleEmitter3d>(e)
+            && gpu.collision_camera != camera
+        {
+            gpu.collision_camera = camera;
+        }
+    }
     sync_effect(
         world,
+        &mut scratch.entities,
+        &mut scratch.blades,
+        |world, e, s: BladeTrail3dSource| {
+            Some((
+                resolve(world, e, s.root_socket),
+                resolve(world, e, s.tip_socket),
+            ))
+        },
+        |_, s, b| {
+            Some(crate::BladeTrail3d {
+                root_socket: b.0,
+                tip_socket: b.1,
+                lifetime: s.lifetime,
+                min_distance: s.min_distance,
+                max_angle_radians: s.max_angle_radians,
+                teleport_distance: s.teleport_distance,
+                max_points: s.max_points as usize,
+                color: s.color,
+                emitting: s.emitting,
+                soft_depth: s.soft_depth,
+                blend: s.blend,
+                lit: s.lit,
+                texture: s.texture.map(Into::into),
+            })
+        },
+        |live, next| *live = next,
+    );
+    sync_effect(
+        world,
+        &mut scratch.entities,
+        &mut scratch.pbr,
+        |_, _, _: Decal3dSource| Some(false),
+        |_, s, _| {
+            Some(crate::DecalPbrMaterial3d {
+                albedo_texture: s.albedo_texture.map(Into::into),
+                normal_texture: s.normal_texture.map(Into::into),
+                orm_texture: s.orm_texture.map(Into::into),
+                roughness: s.roughness,
+                metallic: s.metallic,
+                normal_strength: s.normal_strength,
+                emissive_strength: s.emissive_strength,
+                affect_mask: s.affect_mask,
+            })
+        },
+        |live, next| *live = next,
+    );
+
+    sync_effect(
+        world,
+        &mut scratch.entities,
+        &mut scratch.billboards,
         no_dependency,
         |_, source: Billboard3dSource, ()| {
             Some(Billboard3d {
@@ -71,6 +226,8 @@ pub(super) fn hydrate(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>)
     );
     sync_effect(
         world,
+        &mut scratch.entities,
+        &mut scratch.decals,
         no_dependency,
         |_, source: Decal3dSource, ()| {
             let feather = source.feather;
@@ -79,17 +236,24 @@ pub(super) fn hydrate(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>)
             } else {
                 DecalCoverage3d::Box { feather }
             };
-            Some(
-                Decal3d::new(source.half_extents)
-                    .with_color(source.color)
-                    .with_coverage(coverage)
-                    .with_sort_order(source.order),
-            )
+            Some(Decal3d {
+                half_extents: source.half_extents,
+                color: source.color,
+                coverage,
+                order: source.order,
+                mode: source.mode,
+                uv_rect: source.uv_rect,
+                angle_fade: source.angle_fade,
+                distance_fade: source.distance_fade,
+                flipbook: source.flipbook,
+            })
         },
         |live, next| *live = next,
     );
     sync_effect(
         world,
+        &mut scratch.entities,
+        &mut scratch.particles,
         mesh_dependency,
         |world, source: ParticleEmitter3dSource, mesh| {
             let shape = if let Some((handle, _)) = mesh {
@@ -119,6 +283,8 @@ pub(super) fn hydrate(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>)
     );
     sync_effect(
         world,
+        &mut scratch.entities,
+        &mut scratch.trails,
         no_dependency,
         |_, source: Trail3dSource, ()| {
             Some(Trail3d::new(TrailSettings3d {
@@ -134,16 +300,13 @@ pub(super) fn hydrate(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>)
         },
         |live, next| live.settings = next.settings,
     );
-    let mut meshes = Vec::new();
-    let mut images = Vec::new();
-    for (emitter, mesh, atlas) in world
-        .query::<(
-            &GpuParticleEmitter3d,
-            Option<&GpuParticleMesh3d>,
-            Option<&GpuParticleAtlas3d>,
-        )>()
-        .iter(world)
-    {
+    let meshes = &mut scratch.meshes;
+    let images = &mut scratch.images;
+    images.clear();
+    meshes.clear();
+    for (entity, emitter) in scratch.gpu.iter(world) {
+        let mesh = entity.get::<GpuParticleMesh3d>();
+        let atlas = entity.get::<GpuParticleAtlas3d>();
         match emitter.renderer {
             GpuParticleRenderer3d::Billboard => {}
             GpuParticleRenderer3d::Mesh => {
@@ -155,9 +318,8 @@ pub(super) fn hydrate(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>)
             )),
         }
     }
-    request_assets(world, meshes);
-    request_assets(world, images);
-    request_textures(world);
+    request_assets(world, meshes, &mut scratch.seen);
+    request_textures(&mut scratch.textures, world, images, &mut scratch.seen);
 }
 
 pub(crate) fn particle_slot<T: nara_asset::Asset>(
@@ -167,38 +329,68 @@ pub(crate) fn particle_slot<T: nara_asset::Asset>(
     runtime.cloned().or_else(|| product.map(AssetSlot::product))
 }
 
-fn request_textures(world: &mut World) {
-    let mut textures = Vec::<AssetSlot<ImageAsset>>::new();
+#[derive(Default)]
+struct TextureQueries {
+    blade: CachedQuery<&'static crate::BladeTrail3d>,
+    pbr: CachedQuery<&'static crate::DecalPbrMaterial3d>,
+    billboard: CachedQuery<&'static Billboard3d>,
+    particle: CachedQuery<&'static ParticleEmitter3d>,
+    trail: CachedQuery<&'static Trail3d>,
+    decal: CachedQuery<&'static DecalMaterial3d>,
+}
+fn request_textures(
+    queries: &mut TextureQueries,
+    world: &mut World,
+    textures: &mut Vec<AssetSlot<ImageAsset>>,
+    seen: &mut HashSet<nara_asset::AssetProductRef>,
+) {
+    textures.extend(queries.blade.iter(world).filter_map(|s| s.texture.clone()));
+    for m in queries.pbr.iter(world) {
+        textures.extend(
+            [
+                m.albedo_texture.clone(),
+                m.normal_texture.clone(),
+                m.orm_texture.clone(),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+    }
+
     textures.extend(
-        world
-            .query::<&Billboard3d>()
+        queries
+            .billboard
             .iter(world)
             .filter_map(|effect| effect.texture.clone()),
     );
     textures.extend(
-        world
-            .query::<&ParticleEmitter3d>()
+        queries
+            .particle
             .iter(world)
             .filter_map(|effect| effect.settings.texture.clone()),
     );
     textures.extend(
-        world
-            .query::<&Trail3d>()
+        queries
+            .trail
             .iter(world)
             .filter_map(|effect| effect.settings.texture.clone()),
     );
     textures.extend(
-        world
-            .query::<&DecalMaterial3d>()
+        queries
+            .decal
             .iter(world)
             .filter_map(|effect| effect.texture.clone()),
     );
-    request_assets(world, textures);
+    request_assets(world, textures, seen);
 }
 
-fn request_assets<T: nara_asset::Asset>(world: &mut World, slots: Vec<AssetSlot<T>>) {
-    let mut seen = BTreeSet::new();
-    for slot in slots {
+fn request_assets<T: nara_asset::Asset>(
+    world: &mut World,
+    slots: &mut Vec<AssetSlot<T>>,
+    seen: &mut HashSet<nara_asset::AssetProductRef>,
+) {
+    seen.clear();
+    for slot in slots.drain(..) {
         if let Some(product) = world
             .get_resource::<AssetServer>()
             .and_then(|server| AssetResolver::product_reference(&slot, server))
@@ -209,13 +401,17 @@ fn request_assets<T: nara_asset::Asset>(world: &mut World, slots: Vec<AssetSlot<
     }
 }
 
-fn no_dependency<S>(_: &mut World, _: S) -> Option<()> {
+fn no_dependency<S>(_: &mut World, _: Entity, _: S) -> Option<()> {
     Some(())
 }
 
 type MeshDependency = Option<(Handle<MeshAsset>, AssetSlotRevision)>;
 
-fn mesh_dependency(world: &mut World, source: ParticleEmitter3dSource) -> Option<MeshDependency> {
+fn mesh_dependency(
+    world: &mut World,
+    _: Entity,
+    source: ParticleEmitter3dSource,
+) -> Option<MeshDependency> {
     let Some(reference) = source.mesh else {
         return Some(None);
     };
@@ -241,7 +437,9 @@ struct Applied<S: Component, R: Send + Sync + 'static> {
 
 fn sync_effect<S, T, R>(
     world: &mut World,
-    revision: impl Fn(&mut World, S) -> Option<R>,
+    sources: &mut Vec<Entity>,
+    query: &mut Option<Sources<S, R>>,
+    revision: impl Fn(&mut World, Entity, S) -> Option<R>,
     mut convert: impl FnMut(&mut World, S, &R) -> Option<T>,
     update: impl Fn(&mut T, T),
 ) where
@@ -249,13 +447,11 @@ fn sync_effect<S, T, R>(
     T: Component<Mutability = nara_ecs::bevy_ecs::component::Mutable>,
     R: PartialEq + Send + Sync + 'static,
 {
-    let mut query =
-        world.query_filtered::<(Entity, Option<&S>), Or<(With<S>, With<Applied<S, R>>)>>();
-    let sources: Vec<_> = query
-        .iter(world)
-        .map(|(entity, source)| (entity, source.copied()))
-        .collect();
-    for (entity, source) in sources {
+    let query = query.get_or_insert_with(|| CachedQuery::new_in(world));
+    sources.clear();
+    sources.extend(query.iter(world));
+    for &entity in sources.iter() {
+        let source = world.get::<S>(entity).copied();
         let Some(source) = source else {
             if let Ok(mut entity) = world.get_entity_mut(entity)
                 && entity
@@ -266,7 +462,7 @@ fn sync_effect<S, T, R>(
             }
             continue;
         };
-        let Some(revision) = revision(world, source) else {
+        let Some(revision) = revision(world, entity, source) else {
             continue;
         };
         if world.get::<T>(entity).is_some()

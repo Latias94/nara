@@ -18,10 +18,12 @@ use crate::vfx::{VfxQueries, VfxScene};
 
 mod active_groups;
 mod decals;
+pub use decals::{DecalDiagnostics, DecalStats};
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/common/mod.rs"]
 mod readback;
 mod vfx;
+pub use vfx::gpu_particles::{MAX_PARTICLE_INTERACTORS, StaticSdfVolume3d};
 
 const ID: PluginId = PluginId::new("nara.vfx.3d.render");
 
@@ -69,6 +71,7 @@ impl Plugin for Vfx3dRenderPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<VfxBudgetDiagnostics>()?;
+        app.init_resource::<DecalDiagnostics>()?;
         let world = app.world_mut()?;
         let mut passes = world.non_send_mut::<RenderPassRegistry>();
         let pass = passes
@@ -97,20 +100,80 @@ struct CapturedEffects {
 #[derive(Default)]
 struct Effects {
     queries: VfxQueries,
+    active_targets: std::collections::HashSet<RenderTarget>,
     captures: HashMap<RenderTarget, CapturedEffects>,
     active: Option<RenderTarget>,
     transparency: vfx::GpuVfx,
     decals: decals::GpuDecals,
 }
 
+const OWNER: nara_render_3d::EffectPsoOwnerId =
+    nara_render_3d::EffectPsoOwnerId("nara.vfx.3d.sorted");
 impl RenderEffects3d for Effects {
+    fn pso_shader_fingerprint(&self) -> [u8; 32] {
+        use crate::shader::builtin::*;
+        OWNER.shader_fingerprint(&[VFX(), DECALS(), DECALS_1X()])
+    }
+    fn collect_pso_recipes(
+        &self,
+        view: &nara_render_3d::EffectPsoView3d,
+        out: &mut Vec<nara_render_3d::EffectPsoRecipeKey3d>,
+    ) {
+        use nara_render_3d::{EffectPsoPassKind as Pass, EffectPsoRecipeKey3d as Key};
+        let mut add = |pass, variant| {
+            let key = Key {
+                owner: OWNER,
+                view: *view,
+                pass,
+                variant,
+            };
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        };
+        for c in self.captures.values() {
+            if c.decals.projected() {
+                add(Pass::ProjectedDecal, 0);
+            }
+            for style in &c.transparency.styles {
+                let topology = style.mesh.as_ref().map_or(0, |m| {
+                    1 + nara_render_core::gpu::mesh_asset::primitive_topology(m.topology()) as u64
+                });
+                add(
+                    Pass::SortedTransparency,
+                    topology
+                        | (u64::from(style.lit) << 3)
+                        | (u64::from(style.blend == crate::VfxBlendMode::Additive) << 4),
+                );
+            }
+        }
+    }
+    fn prewarm_pso(
+        &mut self,
+        ctx: &nara_render_3d::EffectPsoContext3d<'_>,
+        recipe: &nara_render_3d::EffectPsoRecipeKey3d,
+    ) -> nara_render_3d::PsoPrewarmOutcome {
+        use nara_render_3d::{EffectPsoPassKind as Pass, PsoPrewarmOutcome as Result};
+        if recipe.owner != OWNER {
+            return Result::Unsupported;
+        }
+        match recipe.pass {
+            Pass::ProjectedDecal => self.decals.prewarm(ctx, recipe.view),
+            Pass::SortedTransparency => self.transparency.prewarm(ctx, recipe),
+            _ => Result::Unsupported,
+        }
+    }
+
     fn begin_frame(&mut self, frame: u64, targets: &[&RenderFramePacket]) {
         self.active = None;
-        let active: std::collections::HashSet<_> = targets
-            .iter()
-            .filter(|packet| !packet.views().is_empty())
-            .map(|packet| packet.target().logical_id())
-            .collect();
+        let active = &mut self.active_targets;
+        active.clear();
+        active.extend(
+            targets
+                .iter()
+                .filter(|packet| !packet.views().is_empty())
+                .map(|packet| packet.target().logical_id()),
+        );
         self.captures.retain(|target, _| active.contains(target));
         if let Some(diagnostics) = &self.transparency.diagnostics {
             let mut records = diagnostics.records();
@@ -160,12 +223,30 @@ impl RenderEffects3d for Effects {
                 .insert(target, capture.transparency.stats);
         }
         capture.decals.capture(world, receivers);
+        self.decals.diagnostics = world.get_resource::<DecalDiagnostics>().cloned();
+        if let Some(d) = &self.decals.diagnostics {
+            d.publish(DecalStats {
+                lit_decal_count: capture.decals.lit.items.len(),
+                ..Default::default()
+            });
+        }
+        self.active = Some(target);
     }
 
     fn select_target(&mut self, target: RenderTarget) {
         self.active = Some(target);
     }
 
+    fn lit_decals_snapshot(&self) -> &[nara_render_data_3d::LitDecalItem3d] {
+        self.active
+            .and_then(|t| self.captures.get(&t))
+            .map_or(&[], |c| c.decals.lit.items.as_slice())
+    }
+    fn needs_scene_lighting(&self) -> bool {
+        self.captures
+            .values()
+            .any(|c| c.transparency.styles.iter().any(|s| s.lit))
+    }
     fn has_decals(&self, visibility: &nara_render_3d::ViewVisibility, frustum: &Frustum) -> bool {
         self.active
             .and_then(|target| self.captures.get(&target))

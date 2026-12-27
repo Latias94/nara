@@ -45,10 +45,61 @@ pub(super) struct GpuVfx {
 }
 
 impl GpuVfx {
+    pub(super) fn prewarm(
+        &mut self,
+        ctx: &nara_render_3d::EffectPsoContext3d<'_>,
+        recipe: &nara_render_3d::EffectPsoRecipeKey3d,
+    ) -> nara_render_3d::PsoPrewarmOutcome {
+        use nara_render_3d::PsoPrewarmOutcome::*;
+        use wgpu::PrimitiveTopology::*;
+        let v = recipe.variant;
+        let mesh = match v & 7 {
+            0 => None,
+            1 => Some(PointList),
+            2 => Some(LineList),
+            3 => Some(LineStrip),
+            4 => Some(TriangleList),
+            5 => Some(TriangleStrip),
+            _ => return Unsupported,
+        };
+        let key = PipelineKey {
+            mesh,
+            format: recipe.view.color_format,
+            samples: recipe.view.sample_count,
+            lit: v & 8 != 0,
+            blend: if v & 16 != 0 {
+                VfxBlendMode::Additive
+            } else {
+                VfxBlendMode::Alpha
+            },
+        };
+        if self.gpu.as_ref().is_some_and(|g| g.device != *ctx.device) {
+            self.clear_caches();
+        }
+        if self
+            .gpu
+            .as_mut()
+            .is_some_and(|g| g.pipelines.cache.resident(&key, 0).is_some())
+        {
+            return Resident { cache_hit: true };
+        }
+        if !ctx.allow_dispatch {
+            return Pending;
+        }
+        let gpu = self
+            .gpu
+            .get_or_insert_with(|| DeviceVfx::new(ctx.device, ctx.pipeline_cache));
+        match gpu.pipelines.get(key, ctx.scene_lighting_layout, 0) {
+            Ok(_) => Resident { cache_hit: false },
+            Err(_) => Failed,
+        }
+    }
+
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.abort_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.view_groups.begin_frame();
+            gpu.lit_groups.begin_frame();
             gpu.images.begin_frame(frame);
         }
     }
@@ -74,6 +125,7 @@ impl GpuVfx {
         depth_residency: Option<nara_render_core::gpu::GpuAllocationId>,
     ) -> Result<Option<&mut dyn SortedTransparency3d>, WgpuRenderError> {
         self.abort_frame();
+        let lighting = view.scene_lighting_group.zip(view.scene_lighting_layout);
         let EffectView3d {
             view,
             visibility,
@@ -135,6 +187,12 @@ impl GpuVfx {
             context,
             scene,
             (color.format, samples),
+            LitInputs {
+                lighting,
+                depth: depth.view,
+                buffer: &buffer,
+                residency: [Some(buffer_alloc), depth_residency],
+            },
             &self.view,
             &mut self.commands,
             frame,
@@ -173,7 +231,7 @@ impl SortedTransparency3d for GpuVfx {
         if end == cursor.next_item {
             return 0;
         }
-        pass.set_bind_group(0, &cursor.group, &[]);
+
         pass.set_vertex_buffer(
             0,
             cursor
@@ -183,6 +241,7 @@ impl SortedTransparency3d for GpuVfx {
         let mut draws = 0;
         while cursor.next_item < end {
             let command = &self.commands[cursor.next_command];
+            pass.set_bind_group(0, command.scene.as_ref().unwrap_or(&cursor.group), &[]);
             let command_end = end.min(command.instances.end as usize);
             draws += command.draw(pass, cursor.next_item as u32..command_end as u32);
             cursor.next_item = command_end;
@@ -217,7 +276,14 @@ fn validate_target(
     Ok(samples)
 }
 
+struct LitInputs<'a> {
+    lighting: Option<(&'a wgpu::BindGroup, &'a wgpu::BindGroupLayout)>,
+    depth: &'a wgpu::TextureView,
+    buffer: &'a wgpu::Buffer,
+    residency: [Option<nara_render_core::gpu::GpuAllocationId>; 2],
+}
 struct DeviceVfx {
+    lit_groups: ResidencyBindGroupCache<(wgpu::Buffer, wgpu::TextureView, wgpu::TextureView)>,
     device: wgpu::Device,
     pipelines: Pipelines,
     view_groups: ResidencyBindGroupCache<(wgpu::Buffer, wgpu::TextureView)>,
@@ -232,15 +298,18 @@ impl DeviceVfx {
             device: device.clone(),
             pipelines: Pipelines::new(device, cache),
             view_groups: ResidencyBindGroupCache::default(),
+            lit_groups: ResidencyBindGroupCache::default(),
             images: ImageGroups::new(),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_commands(
         &mut self,
         context: &mut RenderPassContext<'_>,
         scene: &VfxScene,
         (format, samples): (wgpu::TextureFormat, u32),
+        inputs: LitInputs<'_>,
         view: &ViewInstances,
         commands: &mut Vec<DrawCommand>,
         frame: u64,
@@ -255,19 +324,44 @@ impl DeviceVfx {
                 .take_while(|item| same_style(style, &scene.styles[item.style]))
                 .count();
             let end = start + 1 + compatible;
+            let lighting = inputs.lighting.filter(|_| style.lit);
             let pipeline = self.pipelines.get(
                 PipelineKey {
                     format,
                     samples,
                     blend: style.blend,
+                    lit: lighting.is_some(),
                     mesh: style
                         .mesh
                         .as_ref()
                         .map(|mesh| primitive_topology(mesh.topology())),
                 },
+                lighting.map(|l| l.1),
                 frame,
             )?;
-            let image = self.image(context, style.image.as_ref(), frame)?;
+            let image = if lighting.is_some() {
+                let view = if let Some(image) = &style.image {
+                    context.sampled_image(image)?
+                } else {
+                    context.white_image()?
+                };
+                self.lit_groups.optional(
+                    (inputs.buffer.clone(), inputs.depth.clone(), view.clone()),
+                    inputs.residency,
+                    || {
+                        let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
+                        self.pipelines.lit_group(
+                            context.device,
+                            &view,
+                            &sampler,
+                            inputs.buffer,
+                            inputs.depth,
+                        )
+                    },
+                )
+            } else {
+                self.image(context, style.image.as_ref(), frame)?
+            };
             let mesh = style
                 .mesh
                 .as_ref()
@@ -278,6 +372,7 @@ impl DeviceVfx {
                 })
                 .transpose()?;
             commands.push(DrawCommand {
+                scene: lighting.map(|l| l.0.clone()),
                 instances: start as u32..end as u32,
                 image,
                 mesh,
@@ -306,7 +401,8 @@ impl DeviceVfx {
 }
 
 fn same_style(a: &VfxStyle, b: &VfxStyle) -> bool {
-    a.blend == b.blend
+    a.lit == b.lit
+        && a.blend == b.blend
         && a.image.as_ref().map(ImageAsset::content_hash)
             == b.image.as_ref().map(ImageAsset::content_hash)
         && match (&a.mesh, &b.mesh) {
@@ -317,6 +413,7 @@ fn same_style(a: &VfxStyle, b: &VfxStyle) -> bool {
 }
 
 struct DrawCommand {
+    scene: Option<wgpu::BindGroup>,
     instances: Range<u32>,
     image: wgpu::BindGroup,
     mesh: Option<(GpuMesh, Arc<MeshAsset>)>,

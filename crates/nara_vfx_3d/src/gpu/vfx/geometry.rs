@@ -323,7 +323,7 @@ impl Facing {
             .unwrap_or(self.right);
         Side {
             center,
-            axis: side * point.half_width,
+            axis: point.axis.unwrap_or(side * point.half_width),
             v: point.v,
             color: point.color,
         }

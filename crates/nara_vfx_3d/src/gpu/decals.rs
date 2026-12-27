@@ -40,22 +40,27 @@ type DecalQuery = (
 #[derive(Default)]
 pub(super) struct DecalScene {
     query: CachedQuery<DecalQuery>,
+    pub(super) lit: crate::LitDecalSnapshot3d,
     items: Vec<Decal>,
     frusta: Vec<(RenderLayers, Frustum)>,
 }
 
 impl DecalScene {
+    pub(super) fn projected(&self) -> bool {
+        !self.items.is_empty()
+    }
     pub(super) fn capture(
         &mut self,
         world: &World,
         frusta: impl Iterator<Item = (RenderLayers, Frustum)>,
     ) {
         self.items.clear();
+        self.lit.items.clear();
         self.frusta.clear();
         self.frusta.extend(frusta);
-        if self.frusta.is_empty() {
-            return;
-        }
+        let time = world
+            .get_resource::<nara_app::VirtualTime>()
+            .map_or(0., |t| t.elapsed_seconds());
         for (entity, decal, transform, visibility) in self.query.iter(world) {
             if !visibility.get() {
                 continue;
@@ -70,19 +75,52 @@ impl DecalScene {
                     || transform.affine(),
                     |poses| poses.resolve(entity, transform),
                 );
-            if let Some(mut projector) = Decal::new(entity, *decal, pose.into(), layers)
-                && self
-                    .frusta
-                    .iter()
-                    .any(|(layers, frustum)| projector.in_view(*layers, frustum))
-            {
-                let slot = world
-                    .get::<DecalMaterial3d>(entity)
-                    .and_then(|material| material.texture.as_ref());
-                projector.image = AssetResolver::resolve(world, slot).value.cloned();
+            let Some(mut projector) = Decal::new(entity, *decal, pose.into(), layers) else {
+                continue;
+            };
+            let pbr = world.get::<crate::DecalPbrMaterial3d>(entity);
+            let slot = world
+                .get::<DecalMaterial3d>(entity)
+                .and_then(|m| m.texture.as_ref())
+                .or_else(|| pbr?.albedo_texture.as_ref());
+            let resolve = |slot| AssetResolver::resolve(world, slot).value.cloned();
+            let rect = frame_rect(*decal, time);
+            if !rect.is_finite() || rect.z <= 0. || rect.w <= 0. {
+                continue;
+            }
+            if decal.mode == crate::DecalMode3d::ClusteredLitPbr {
+                let default = crate::DecalPbrMaterial3d::default();
+                let m = pbr.unwrap_or(&default);
+                self.lit.items.push(nara_render_data_3d::LitDecalItem3d {
+                    entity,
+                    world: pose,
+                    layers,
+                    bounds: projector.bounds,
+                    half_extents: decal.half_extents,
+                    color: decal.color,
+                    coverage: decal.coverage,
+                    order: decal.order,
+                    uv_rect: rect,
+                    angle_fade: decal.angle_fade,
+                    distance_fade: decal.distance_fade,
+                    albedo_texture: resolve(m.albedo_texture.as_ref().or(slot)),
+                    normal_texture: resolve(m.normal_texture.as_ref()),
+                    orm_texture: resolve(m.orm_texture.as_ref()),
+                    roughness: m.roughness,
+                    metallic: m.metallic,
+                    normal_strength: m.normal_strength,
+                    emissive_strength: m.emissive_strength,
+                    affect_mask: m.affect_mask,
+                });
+            } else if self.frusta.iter().any(|(l, f)| projector.in_view(*l, f)) {
+                projector.image = resolve(slot);
+                projector.data.uv_rect = rect.to_array();
                 self.items.push(projector);
             }
         }
+        self.lit
+            .items
+            .sort_unstable_by_key(|d| (d.order, d.entity.to_bits()));
         self.items.sort_unstable_by_key(|decal| decal.order);
     }
 
@@ -97,6 +135,31 @@ impl DecalScene {
     }
 }
 
+fn frame_rect(decal: Decal3d, time: f64) -> nara_core::Vec4 {
+    let mut r = decal.uv_rect;
+    if let Some(f) = decal.flipbook
+        && let Some(n) = f.columns.checked_mul(f.rows)
+        && n > f.first_frame
+    {
+        let count = f.frame_count.clamp(1, n - f.first_frame);
+        let tick = (time * f64::from(f.frames_per_second)) as u64;
+        let frame = f.first_frame
+            + if f.looping {
+                (tick % u64::from(count)) as u32
+            } else {
+                tick.min(u64::from(count - 1)) as u32
+            };
+        r.z /= f.columns as f32;
+        r.w /= f.rows as f32;
+        r.x += (frame % f.columns) as f32 * r.z;
+        r.y += (frame / f.columns) as f32 * r.w;
+    }
+    r.z = r.z.min(1. - r.x) - (-r.x).max(0.);
+    r.w = r.w.min(1. - r.y) - (-r.y).max(0.);
+    r.x = r.x.max(0.);
+    r.y = r.y.max(0.);
+    r
+}
 struct Decal {
     entity: Entity,
     data: DecalData,
@@ -158,8 +221,13 @@ impl Decal {
                 color: [r.max(0.0), g.max(0.0), b.max(0.0), a.min(1.0)],
                 feather: feather.clamp(0.0, 1.0),
                 elliptical,
-                textured: 0,
-                _padding: 0,
+                layer: 0,
+                flags: 0,
+                uv_rect: decal.uv_rect.to_array(),
+                angle_fade: decal.angle_fade.map_or([0.15, 0.45], |f| {
+                    [f.end_radians.cos(), f.start_radians.cos()]
+                }),
+                distance_fade: decal.distance_fade.map_or([0.; 2], |f| [f.start, f.end]),
             },
             bounds,
             aabb,
@@ -186,8 +254,11 @@ struct DecalData {
     color: [f32; 4],
     feather: f32,
     elliptical: u32,
-    textured: u32,
-    _padding: u32,
+    layer: u32,
+    flags: u32,
+    uv_rect: [f32; 4],
+    angle_fade: [f32; 2],
+    distance_fade: [f32; 2],
 }
 
 #[repr(C)]
@@ -231,7 +302,40 @@ impl<T> Drop for DrawGroups<'_, T> {
     }
 }
 
+#[derive(Default, Clone, Copy, Debug)]
+pub struct DecalStats {
+    pub visible: usize,
+    pub admitted: usize,
+    pub dropped: usize,
+    pub projected_draw_runs: usize,
+    pub cluster_bytes: usize,
+    pub lit_decal_count: usize,
+}
+#[derive(Default, Clone, nara_ecs::Resource)]
+pub struct DecalDiagnostics(std::sync::Arc<std::sync::Mutex<DecalStats>>);
+impl DecalDiagnostics {
+    pub fn latest(&self) -> DecalStats {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub(super) fn publish(&self, s: DecalStats) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = s;
+    }
+}
+struct Page {
+    hashes: Vec<ImageContentHash>,
+    view: wgpu::TextureView,
+    used: bool,
+}
 pub(super) struct GpuDecals {
+    pub(super) diagnostics: Option<DecalDiagnostics>,
+    pages: Vec<Page>,
+    sources: Vec<usize>,
     gpu: Option<DecalPipelines>,
     groups: DecalGroups<DecalGroupKey, wgpu::BindGroup>,
     data: Vec<DecalData>,
@@ -246,6 +350,9 @@ impl Default for GpuDecals {
     fn default() -> Self {
         Self {
             gpu: None,
+            diagnostics: None,
+            pages: vec![],
+            sources: vec![],
             groups: DecalGroups::new(),
             data: Vec::new(),
             clusters: ClusterLists::default(),
@@ -258,8 +365,44 @@ impl Default for GpuDecals {
 }
 
 impl GpuDecals {
+    pub(super) fn prewarm(
+        &mut self,
+        ctx: &nara_render_3d::EffectPsoContext3d<'_>,
+        view: nara_render_3d::EffectPsoView3d,
+    ) -> nara_render_3d::PsoPrewarmOutcome {
+        use nara_render_3d::PsoPrewarmOutcome::*;
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.pipelines.check_device(ctx.device).is_err())
+        {
+            self.clear_caches();
+        }
+        if self.gpu.as_mut().is_some_and(|g| {
+            g.pipelines
+                .resident(&(view.color_format, view.sample_count), 0)
+                .is_some()
+        }) {
+            return Resident { cache_hit: true };
+        }
+        if !ctx.allow_dispatch {
+            return Pending;
+        }
+        let gpu = self
+            .gpu
+            .get_or_insert_with(|| DecalPipelines::new(ctx.device, true, ctx.pipeline_cache));
+        match gpu.get(view.color_format, view.sample_count, 0) {
+            Ok(_) => Resident { cache_hit: false },
+            Err(_) => Failed,
+        }
+    }
+
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.abort_frame();
+        self.pages.retain(|p| p.used);
+        for p in &mut self.pages {
+            p.used = false;
+        }
         self.groups.entries.retain(|(_, ids), _| live(ids));
         self.groups.begin_frame(frame);
     }
@@ -270,6 +413,7 @@ impl GpuDecals {
 
     pub(super) fn clear_caches(&mut self) {
         self.gpu = None;
+        self.pages.clear();
         self.groups.entries.clear();
         self.draw_groups.clear();
     }
@@ -325,7 +469,15 @@ impl GpuDecals {
             self.clear_caches();
         }
         let gpu = self.gpu.get_or_insert_with(|| {
-            DecalPipelines::new(context.device, context.adapter, context.pipeline_cache())
+            DecalPipelines::new(
+                context.device,
+                context
+                    .adapter
+                    .get_downlevel_capabilities()
+                    .flags
+                    .contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
+                context.pipeline_cache(),
+            )
         });
         let (pipeline, bind_group_layout) = gpu.get(color.format, samples, frame)?;
         let (buffer, buffer_alloc) = context.upload_buffer_with_allocation(
@@ -342,9 +494,64 @@ impl GpuDecals {
         let cacheable = live(&ids);
         groups.try_reserve(self.runs.len()).map_err(|_| CAPACITY)?;
         for run in &self.runs {
-            let image = match &scene.items[run.texture_source].image {
-                Some(image) => context.sampled_image(image)?,
-                None => context.white_image()?,
+            let sources = &self.sources[run.sources.clone()];
+            let hashes = || sources.iter().filter_map(|&i| scene.items[i].image_hash());
+            let image = if let Some(page) = self
+                .pages
+                .iter_mut()
+                .find(|p| p.hashes.iter().copied().eq(hashes()))
+            {
+                page.used = true;
+                page.view.clone()
+            } else {
+                let size = wgpu::Extent3d {
+                    width: run.extent[0],
+                    height: run.extent[1],
+                    depth_or_array_layers: sources.len().max(1) as u32,
+                };
+                let texture = context.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(LABEL),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                for (z, &index) in sources.iter().enumerate() {
+                    let pixels = nara_render_data_3d::DecalPixels::new(
+                        scene.items[index].image.as_ref().unwrap(),
+                        nara_render_data_3d::DecalTextureRole3d::Albedo,
+                    )
+                    .map_err(|_| WgpuRenderError::InvalidTarget("decal base mip"))?;
+                    let mut dest = texture.as_image_copy();
+                    dest.origin.z = z as u32;
+                    context.write_texture(
+                        dest,
+                        bytemuck::cast_slice(&pixels.pixels),
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(pixels.width * 8),
+                            rows_per_image: None,
+                        },
+                        wgpu::Extent3d {
+                            width: pixels.width,
+                            height: pixels.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    ..Default::default()
+                });
+                self.pages.push(Page {
+                    hashes: hashes().collect(),
+                    view: view.clone(),
+                    used: true,
+                });
+                view
             };
             let key = DecalGroupKey {
                 layout: bind_group_layout.clone(),
@@ -418,6 +625,13 @@ impl GpuDecals {
         self.data.clear();
         self.bytes.clear();
         self.runs.clear();
+        self.sources.clear();
+        if let Some(d) = &self.diagnostics {
+            d.publish(DecalStats {
+                lit_decal_count: scene.lit.items.len(),
+                ..Default::default()
+            });
+        }
         if scene.items.is_empty() {
             return Ok(None);
         }
@@ -446,9 +660,9 @@ impl GpuDecals {
             .filter_map(|(index, decal)| {
                 let span = grid.sphere(decal.bounds.center(), decal.bounds.radius())?;
                 Some((index, span))
-            })
-            .take(Decal3d::MAX_PER_FRAME)
-            .peekable();
+            });
+        let count = visible.clone().count();
+        let mut visible = visible.by_ref().take(Decal3d::MAX_PER_FRAME).peekable();
         if visible.peek().is_none() {
             return Ok(None);
         }
@@ -484,29 +698,60 @@ impl GpuDecals {
         let boxes = &mut self.boxes;
         boxes.clear();
         boxes.try_reserve(capacity).map_err(|_| CAPACITY)?;
-        // Draw the runs bottom to top. Group only adjacent textures in the visible list so each
-        // cluster retains its composition order, including repeated textures in later runs.
-        while let Some(&(texture_source, _)) = visible.peek() {
-            let texture = scene.items[texture_source].image_hash();
+        // Page boundaries are contiguous in compositing order. Within a page
+        // texture identity only chooses a layer, never the cluster order.
+        while visible.peek().is_some() {
+            let first = data.len();
+            let page = self.sources.len();
+            let mut extent = [1u32; 2];
             boxes.clear();
             let entries = std::iter::from_fn(|| {
-                let &(index, _) = visible.peek()?;
-                let decal = &scene.items[index];
-                if decal.image_hash() != texture {
-                    return None;
+                let &(i, _) = visible.peek()?;
+                let d = &scene.items[i];
+                let mut record = d.data;
+                if let Some(img) = &d.image {
+                    let size = img.extent();
+                    let next = [extent[0].max(size.width), extent[1].max(size.height)];
+                    let layer = self.sources[page..]
+                        .iter()
+                        .position(|&j| scene.items[j].image_hash() == d.image_hash())
+                        .unwrap_or(self.sources.len() - page);
+                    if layer == self.sources.len() - page {
+                        if layer >= limits.max_texture_array_layers as usize
+                            || (layer > 0
+                                && u64::from(next[0]) * u64::from(next[1]) * (layer + 1) as u64
+                                    > 16 * 1024 * 1024)
+                        {
+                            return None;
+                        }
+                        self.sources.push(i);
+                        extent = next;
+                    }
+                    record.layer = layer as u32;
+                    record.flags = 1;
+                    for (c, v) in record.uv_rect.iter_mut().enumerate() {
+                        *v *= if c % 2 == 0 { size.width } else { size.height } as f32;
+                    }
                 }
                 let (_, span) = visible.next()?;
-                boxes.push(decal.aabb);
+                boxes.push(d.aabb);
                 let index = data.len() as u32;
-                data.push(DecalData {
-                    textured: u32::from(texture.is_some()),
-                    ..decal.data
-                });
+                data.push(record);
                 Some((index, span))
             });
             let words = self
                 .clusters
                 .pack(entries, limits.max_storage_buffer_binding_size)?;
+            if first == data.len() || extent.iter().any(|&n| n > limits.max_texture_dimension_2d) {
+                return Err(CAPACITY);
+            }
+            for record in &mut data[first..] {
+                if record.flags != 0 {
+                    for (i, v) in record.uv_rect.iter_mut().enumerate() {
+                        *v /= extent[i % 2] as f32;
+                    }
+                }
+            }
             let Some(scissor) = nara_render_core::gpu::projected_scissor(
                 jitter.raster_clip(camera.mapping.world_to_clip_matrix()),
                 viewport,
@@ -517,7 +762,8 @@ impl GpuDecals {
             let clusters = append_storage(&mut self.bytes, bytemuck::cast_slice(words), limits)?;
             self.runs.push(DecalRun {
                 scissor,
-                texture_source,
+                sources: page..self.sources.len(),
+                extent,
                 clusters,
             });
         }
@@ -525,6 +771,16 @@ impl GpuDecals {
             return Ok(None);
         }
         let decals = append_storage(&mut self.bytes, bytemuck::cast_slice(data), limits)?;
+        if let Some(d) = &self.diagnostics {
+            d.publish(DecalStats {
+                visible: count,
+                admitted: data.len(),
+                dropped: count - data.len(),
+                projected_draw_runs: self.runs.len(),
+                cluster_bytes: self.runs.iter().map(|r| r.clusters.len()).sum(),
+                lit_decal_count: scene.lit.items.len(),
+            });
+        }
         Ok(Some(UploadLayout {
             view: 0..uniform.len(),
             decals,
@@ -539,7 +795,8 @@ struct UploadLayout {
 
 struct DecalRun {
     scissor: nara_render_core::ViewportRect,
-    texture_source: usize,
+    sources: Range<usize>,
+    extent: [u32; 2],
     clusters: Range<usize>,
 }
 
@@ -643,13 +900,9 @@ struct DecalPipelines {
 impl DecalPipelines {
     fn new(
         device: &wgpu::Device,
-        adapter: &wgpu::Adapter,
+        sample_shading: bool,
         cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
-        let sample_shading = adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING);
         let source = if sample_shading {
             DECALS()
         } else {

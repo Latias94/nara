@@ -18,6 +18,7 @@ pub(super) struct PipelineKey {
     pub(super) mesh: Option<wgpu::PrimitiveTopology>,
     pub(super) samples: u32,
     pub(super) blend: VfxBlendMode,
+    pub(super) lit: bool,
 }
 
 pub(super) struct Pipelines {
@@ -25,10 +26,11 @@ pub(super) struct Pipelines {
     variants: [Variant; 2],
     image: wgpu::BindGroupLayout,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    cache: RenderPipelineCache<PipelineKey>,
+    pub(super) cache: RenderPipelineCache<PipelineKey>,
 }
 
 struct Variant {
+    lit: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     view: wgpu::BindGroupLayout,
 }
@@ -44,7 +46,14 @@ impl Variant {
             bind_group_layouts: &[Some(&view), Some(image)],
             immediate_size: 0,
         });
-        Self { layout, view }
+        Self {
+            layout,
+            view,
+            lit: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("lit CPU effects"),
+                entries: &lit_layout(multisampled),
+            }),
+        }
     }
 }
 
@@ -62,13 +71,14 @@ impl Pipelines {
             variants: [false, true].map(|msaa| Variant::new(device, &image, msaa)),
             image,
             pipeline_cache: cache.cloned(),
-            cache: RenderPipelineCache::new(device, 16),
+            cache: RenderPipelineCache::new(device, 64),
         }
     }
 
     pub(super) fn get(
         &mut self,
         key: PipelineKey,
+        lighting: Option<&wgpu::BindGroupLayout>,
         frame: u64,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
         let msaa = key.samples > 1;
@@ -83,9 +93,42 @@ impl Pipelines {
                     (false, true) => ("vs_vfx_quad_msaa", 1),
                     (false, false) => ("vs_vfx_quad", 1),
                 };
+                let (entry, fragment) = if key.lit {
+                    (
+                        match (key.mesh.is_some(), msaa) {
+                            (true, true) => "vs_lit_vfx_mesh_msaa",
+                            (true, false) => "vs_lit_vfx_mesh",
+                            (false, true) => "vs_lit_vfx_quad_msaa",
+                            (false, false) => "vs_lit_vfx_quad",
+                        },
+                        if msaa {
+                            "fs_lit_vfx_msaa"
+                        } else {
+                            "fs_lit_vfx"
+                        },
+                    )
+                } else {
+                    (entry, if msaa { "fs_vfx_msaa" } else { "fs_vfx" })
+                };
+                let lit_layout = if key.lit {
+                    Some(
+                        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("lit CPU effects"),
+                            bind_group_layouts: &[
+                                Some(lighting.ok_or(WgpuRenderError::InvalidTarget(
+                                    "missing lighting layout",
+                                ))?),
+                                Some(&variant.lit),
+                            ],
+                            immediate_size: 0,
+                        }),
+                    )
+                } else {
+                    None
+                };
                 let pipeline = RasterPipeline {
                     vertex: (&self.shader, entry),
-                    layout: Some(&variant.layout),
+                    layout: Some(lit_layout.as_ref().unwrap_or(&variant.layout)),
                     buffers: &buffers[..buffer_count],
                     primitive: wgpu::PrimitiveState {
                         topology: key.mesh.unwrap_or(wgpu::PrimitiveTopology::TriangleList),
@@ -101,7 +144,7 @@ impl Pipelines {
                     ..RasterPipeline::fullscreen(
                         "nara_3d_vfx",
                         &self.shader,
-                        if msaa { "fs_vfx_msaa" } else { "fs_vfx" },
+                        fragment,
                         &[Some(wgpu::ColorTargetState {
                             blend: Some(blend_state(key.blend)),
                             ..key.format.into()
@@ -131,6 +174,26 @@ impl Pipelines {
         )
     }
 
+    pub(super) fn lit_group(
+        &self,
+        device: &wgpu::Device,
+        texture: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        buffer: &wgpu::Buffer,
+        depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        bind_group(
+            device,
+            "lit CPU effects",
+            &self.variants[usize::from(depth.texture().sample_count() > 1)].lit,
+            &[
+                texture_binding(0, texture),
+                sampler_binding(1, sampler),
+                buffer_binding(2, buffer, 0, uniform_size()),
+                texture_binding(3, depth),
+            ],
+        )
+    }
     pub(super) fn image_group(
         &self,
         device: &wgpu::Device,
@@ -177,4 +240,21 @@ pub(super) fn image_layout() -> [wgpu::BindGroupLayoutEntry; 2] {
 
 fn uniform_size() -> Option<wgpu::BufferSize> {
     wgpu::BufferSize::new(size_of::<ViewUniform>() as u64)
+}
+
+pub(super) fn lit_layout(msaa: bool) -> [wgpu::BindGroupLayoutEntry; 4] {
+    let [image, sampler] = image_layout();
+    let [uniform, depth] = view_layout(msaa);
+    [
+        image,
+        sampler,
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            ..uniform
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            ..depth
+        },
+    ]
 }

@@ -1,0 +1,57 @@
+import package::pbr::cluster_grid::{ClusterView,cluster_cell};
+import package::core::math::unit;
+import package::pbr::froxel_lut::nara_surface_sample_fog;
+
+// Read-only projections of stock ViewData and LightData. Keep the stock
+// buffer strides without importing material-only WESL feature switches.
+struct ViewData {
+    transforms: array<mat4x4f,2>, eye: vec4f, forward: vec4f, ambient: vec4f,
+    sky: vec4f, counts: vec4u, shadow_sky_fog: array<vec4f,23>, cluster: ClusterView,
+    reflection_history: array<vec4f,9>, camera_world_origin: vec4f, tail: array<vec4f,9>,
+}
+struct Light {
+    position_range: vec4f, direction_outer: vec4f, radiance: vec3f, kind: u32,
+    inner: f32, shadow_base: u32, shadow_outer_angle: f32, cookie_layer: u32,
+    projection: array<vec4f,6>,
+}
+fn toward_light_relative(light: Light, relative: vec3f) -> vec4f {
+    let delta = light.position_range.xyz - relative;
+    let direction = unit(delta,vec3f(0.));
+    let falloff = max(0.,1.-pow(length(delta)/max(1e-5,light.position_range.w),4.));
+    var weight = falloff * falloff / max(dot(delta,delta),0.01);
+    if light.kind == 2u {
+        let outer = light.direction_outer.w;
+        let ramp = clamp((dot(-direction,light.direction_outer.xyz)-outer)/max(1e-5,light.inner-outer),0.,1.);
+        weight *= ramp*ramp;
+    }
+    return vec4f(direction,weight);
+}
+// Stock scene group, with a single read of the post-composite froxel LUT.
+struct SurfaceView { normal: mat3x3f, fog_range: vec4f, viewport: vec4f }
+@group(0) @binding(0) var<uniform> scene: ViewData;
+@group(0) @binding(1) var<storage,read> lights: array<Light>;
+@group(0) @binding(13) var<storage,read> words: array<u32>;
+@group(0) @binding(21) var scene_froxels: texture_storage_3d<rgba16float,read>;
+@group(0) @binding(22) var<uniform> surface: SurfaceView;
+
+fn lit_vfx(pixel: vec2f, relative: vec3f, normal: vec3f, rgb: vec3f, additive: bool) -> vec3f {
+    let n = normal * inverseSqrt(max(dot(normal,normal),1e-16));
+    var irradiance = scene.ambient.rgb;
+    for (var i = 0u; i < scene.counts.w; i++) {
+        let light = lights[i];
+        irradiance += light.radiance * max(0., dot(n,-light.direction_outer.xyz));
+    }
+    if scene.counts.x > scene.counts.w {
+        var grid = scene.cluster;
+        grid.near = vec4f(grid.near.xyz - scene.camera_world_origin.xyz, grid.near.w);
+        let cell = cluster_cell(pixel,relative,grid);
+        for (var i = words[cell]; i < words[cell+1u]; i++) {
+            let light = lights[words[i]];
+            let incoming = toward_light_relative(light,relative);
+            irradiance += light.radiance * (incoming.w * max(0.,dot(n,incoming.xyz)));
+        }
+    }
+    let uv = (pixel-surface.viewport.xy)/surface.viewport.zw;
+    let fog = nara_surface_sample_fog(scene_froxels,uv,dot(relative,scene.forward.xyz),surface.fog_range);
+    return rgb * irradiance * fog.a + select(fog.rgb,vec3f(0.),additive);
+}

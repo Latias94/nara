@@ -9,6 +9,13 @@ use nara_scene::{
     spatial::{GlobalTransform, OriginRebaseHandlerSet, SpatialConsumerSet, Transform},
 };
 
+mod blade;
+pub use blade::BladeTrail3d;
+#[derive(Component, Debug, Default, Clone, Copy)]
+pub struct VfxLighting3d {
+    pub lit: bool,
+    pub reactive: bool,
+}
 mod curve;
 mod decal;
 #[cfg(feature = "wgpu")]
@@ -19,14 +26,14 @@ mod scene;
 mod trail;
 
 pub use curve::{LifetimeCurve, LifetimeCurveError};
-pub use decal::{Decal3d, DecalCoverage3d, DecalMaterial3d};
+pub use decal::{Decal3d, DecalCoverage3d, DecalMaterial3d, DecalPbrMaterial3d};
 pub use nara_render_data_3d::NotDecalReceiver;
 pub use nara_render_data_3d::gpu_particles3d::{
     GpuParticleEmitter3d, GpuParticleSpawnShape3d, MAX_GPU_PARTICLES_PER_EMITTER,
 };
 pub use particle::{
-    EmissionShape3d, MAX_PARTICLES_PER_EMITTER, ParticleEmitter3d, ParticleSettings3d,
-    ParticleShape3d,
+    EmissionShape3d, MAX_PARTICLES_PER_EMITTER, ParticleEmitter3d, ParticleFixedState3d,
+    ParticleSettings3d, ParticleShape3d,
 };
 #[cfg(feature = "wgpu")]
 pub(crate) use scene::{QuadFacing, RibbonPoint, VfxGeometry, VfxItem, VfxStyle};
@@ -116,6 +123,15 @@ pub use nara_render_data::VfxSimulationSet;
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     #[cfg(feature = "wgpu")]
     gpu_origin::install(app)?;
+    app.register_fixed_checkpoint::<ParticleEmitter3d>()?;
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        advance_fixed_particles.in_set(nara_scene::spatial::SpatialFixedSet::Particles),
+    )?;
+    app.add_systems(
+        WorldOriginRebase,
+        blade::rebase_blades.in_set(OriginRebaseHandlerSet::Vfx3d),
+    )?;
     app.add_systems(
         WorldOriginRebase,
         rebase_vfx.in_set(OriginRebaseHandlerSet::Vfx3d),
@@ -125,7 +141,12 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
         (
             advance_particles,
             record_trails,
-            nara_render_data_3d::gpu_particles3d::advance,
+            blade::record_blade_trails,
+            (
+                nara_render_data_3d::gpu_particles3d::advance,
+                crate::effect::gpu_bursts,
+            )
+                .chain(),
         )
             .in_set(VfxSimulationSet)
             .in_set(SpatialConsumerSet::Vfx),
@@ -154,13 +175,35 @@ fn rebase_vfx(
     }
 }
 
+fn advance_fixed_particles(
+    time: Res<nara_app::FixedTime>,
+    mut emitters: Query<(
+        &GlobalTransform,
+        &mut ParticleEmitter3d,
+        Option<&crate::ParticleInteractions3d>,
+    )>,
+) {
+    for (transform, mut emitter, options) in &mut emitters {
+        if emitter.is_fixed(options) {
+            emitter.advance(transform.affine(), time.delta().as_secs_f64());
+        }
+    }
+}
 fn advance_particles(
     time: Res<VirtualTime>,
     presentation: Option<Res<nara_render_data::CameraPresentationPoses>>,
-    mut emitters: Query<(Entity, &GlobalTransform, &mut ParticleEmitter3d)>,
+    mut emitters: Query<(
+        Entity,
+        &GlobalTransform,
+        &mut ParticleEmitter3d,
+        Option<&crate::ParticleInteractions3d>,
+    )>,
 ) {
     let delta = time.delta.as_secs_f64();
-    for (entity, transform, mut emitter) in &mut emitters {
+    for (entity, transform, mut emitter, options) in &mut emitters {
+        if emitter.is_fixed(options) {
+            continue;
+        }
         let pose = presentation.as_deref().map_or_else(
             || transform.affine(),
             |poses| poses.resolve(entity, transform),

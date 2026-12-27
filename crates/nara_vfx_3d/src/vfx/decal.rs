@@ -1,5 +1,34 @@
 use nara_asset::{AssetSlot, image::ImageAsset};
-use nara_core::{Color, Vec3};
+use nara_core::{Color, Vec3, Vec4};
+use nara_render_data_3d::{
+    DecalAffectMask3d, DecalAngleFade3d, DecalDistanceFade3d, DecalFlipbook3d, DecalMode3d,
+};
+#[derive(Clone, Debug, Component)]
+pub struct DecalPbrMaterial3d {
+    pub albedo_texture: Option<AssetSlot<ImageAsset>>,
+    pub normal_texture: Option<AssetSlot<ImageAsset>>,
+    pub orm_texture: Option<AssetSlot<ImageAsset>>,
+    pub roughness: f32,
+    pub metallic: f32,
+    pub normal_strength: f32,
+    pub emissive_strength: f32,
+    pub affect_mask: DecalAffectMask3d,
+}
+impl Default for DecalPbrMaterial3d {
+    fn default() -> Self {
+        Self {
+            albedo_texture: None,
+            normal_texture: None,
+            orm_texture: None,
+            roughness: 1.,
+            metallic: 0.,
+            normal_strength: 1.,
+            emissive_strength: 0.,
+            affect_mask: Default::default(),
+        }
+    }
+}
+
 use nara_ecs::Component;
 use nara_scene::spatial::Transform;
 
@@ -21,12 +50,17 @@ pub struct Decal3d {
     pub coverage: DecalCoverage3d,
     /// Larger values composite over smaller ones. Entity identity breaks ties.
     pub order: i32,
+    pub mode: DecalMode3d,
+    pub uv_rect: Vec4,
+    pub flipbook: Option<DecalFlipbook3d>,
+    pub angle_fade: Option<DecalAngleFade3d>,
+    pub distance_fade: Option<DecalDistanceFade3d>,
 }
 
 impl Decal3d {
     /// Maximum decals rendered per 3D view. Among eligible projectors for that view, lower
     /// `order` values are kept first, using entity identity to break ties.
-    /// The storage array uses 96 bytes per projector (192 KiB at capacity).
+    /// The storage array uses 128 bytes per projector (256 KiB at capacity).
     pub const MAX_PER_FRAME: usize = 2_048;
 
     /// Creates a projector with positive local half extents, including depth along Z.
@@ -64,6 +98,11 @@ impl Default for Decal3d {
             color: Color::WHITE,
             coverage: DecalCoverage3d::default(),
             order: 0,
+            mode: Default::default(),
+            uv_rect: Vec4::new(0., 0., 1., 1.),
+            flipbook: None,
+            angle_fade: None,
+            distance_fade: None,
         }
     }
 }

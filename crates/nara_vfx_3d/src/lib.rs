@@ -8,25 +8,39 @@ extern crate self as nara_vfx_3d;
 
 #[cfg(feature = "runtime")]
 mod authored;
+#[cfg(feature = "runtime")]
+mod effect;
+#[cfg(feature = "runtime")]
+pub use effect::{LoadError as VfxEffect3dLoadError, VfxEffect3dInstance, VfxEffect3dLoader};
+#[cfg(feature = "runtime")]
+pub use nara_render_data_3d::{
+    DecalAffectMask3d, DecalAngleFade3d, DecalDistanceFade3d, DecalFlipbook3d, DecalMode3d,
+    GpuParticleTrail3d, LitDecalSnapshot3d, ParticleAttractor3d, ParticleClockPolicy3d,
+    ParticleCollider3d, ParticleInteractions3d, SubEmitterRule3d, SubEmitterTrigger3d,
+};
 #[cfg(feature = "wgpu")]
 mod gpu;
 #[cfg(feature = "runtime")]
 mod vfx;
 
 #[cfg(feature = "wgpu")]
-pub use gpu::{Vfx3dRenderPlugin, VfxBudgetDiagnostics, install_vfx_3d};
+pub use gpu::{
+    DecalDiagnostics, DecalStats, MAX_PARTICLE_INTERACTORS, StaticSdfVolume3d, Vfx3dRenderPlugin,
+    VfxBudgetDiagnostics, install_vfx_3d,
+};
 #[cfg(feature = "runtime")]
 pub use nara_render_data_3d::{
     GpuParticleAtlas3d, GpuParticleMesh3d, GpuParticleRenderer3d, GpuParticleWorldInteraction3d,
 };
 #[cfg(feature = "runtime")]
 pub use vfx::{
-    Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d, EmissionShape3d,
-    GpuParticleEmitter3d, GpuParticlePlayback, GpuParticlePlaybackMode, GpuParticleSpawnShape3d,
-    LifetimeCurve, LifetimeCurveError, MAX_GPU_PARTICLES_PER_EMITTER, MAX_PARTICLES_PER_EMITTER,
-    MAX_POINTS_PER_TRAIL, MAX_VFX_INSTANCES_PER_FRAME, NotDecalReceiver, ParticleEmitter3d,
+    Billboard3d, BillboardAlignment3d, BladeTrail3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
+    DecalPbrMaterial3d, EmissionShape3d, GpuParticleEmitter3d, GpuParticlePlayback,
+    GpuParticlePlaybackMode, GpuParticleSpawnShape3d, LifetimeCurve, LifetimeCurveError,
+    MAX_GPU_PARTICLES_PER_EMITTER, MAX_PARTICLES_PER_EMITTER, MAX_POINTS_PER_TRAIL,
+    MAX_VFX_INSTANCES_PER_FRAME, NotDecalReceiver, ParticleEmitter3d, ParticleFixedState3d,
     ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d, VfxBlend3d, VfxBlendMode,
-    VfxBudgetStats, VfxPriority, VfxSimulationSet,
+    VfxBudgetStats, VfxLighting3d, VfxPriority, VfxSimulationSet,
 };
 #[cfg(feature = "wgpu")]
 mod shader {
@@ -66,7 +80,7 @@ mod simulation {
         fn declaration() -> &'static PluginDeclaration {
             const DECLARATION: PluginDeclaration =
                 PluginDeclaration::new(ID, PluginCategory::Runtime)
-                    .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
+                    .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
                     .requires_plugins(&[
                         nara_asset::ASSET_PLUGIN_ID,
                         nara_scene::spatial::SPATIAL_PLUGIN_ID,
@@ -87,11 +101,13 @@ pub mod prelude {
     #[cfg(feature = "wgpu")]
     pub use crate::Vfx3dRenderPlugin;
     pub use crate::{
-        Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
-        EmissionShape3d, GpuParticleAtlas3d, GpuParticleEmitter3d, GpuParticleMesh3d,
-        GpuParticlePlayback, GpuParticlePlaybackMode, GpuParticleRenderer3d,
-        GpuParticleSpawnShape3d, GpuParticleWorldInteraction3d, LifetimeCurve, NotDecalReceiver,
-        ParticleEmitter3d, ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d,
-        Vfx3dSimulationPlugin, VfxBlend3d, VfxBlendMode, VfxSimulationSet,
+        Billboard3d, BillboardAlignment3d, BladeTrail3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
+        DecalMode3d, DecalPbrMaterial3d, EmissionShape3d, GpuParticleAtlas3d, GpuParticleEmitter3d,
+        GpuParticleMesh3d, GpuParticlePlayback, GpuParticlePlaybackMode, GpuParticleRenderer3d,
+        GpuParticleSpawnShape3d, GpuParticleTrail3d, GpuParticleWorldInteraction3d, LifetimeCurve,
+        NotDecalReceiver, ParticleClockPolicy3d, ParticleEmitter3d, ParticleFixedState3d,
+        ParticleInteractions3d, ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d,
+        Vfx3dSimulationPlugin, VfxBlend3d, VfxBlendMode, VfxEffect3dInstance, VfxLighting3d,
+        VfxSimulationSet,
     };
 }

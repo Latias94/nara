@@ -78,6 +78,7 @@ fn decals_project_onto_visible_opaque_depth_before_translucency() {
             color: Color::rgb(1.0, 0.0, 0.0),
             coverage: DecalCoverage3d::Box { feather: 0.0 },
             order: 0,
+            ..Default::default()
         })
         .id();
     register_spatial(&mut world);
@@ -213,6 +214,7 @@ fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers(
         color: Color::rgb(1.0, 0.5, 1.0),
         coverage: DecalCoverage3d::Box { feather: 0.0 },
         order: 0,
+        ..Default::default()
     };
     world.spawn((decal, material.clone(), layer));
     world.spawn((
@@ -794,8 +796,9 @@ fn decal_512_composites_over_all_earlier_projectors() {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
-fn two_views_reuse_4096_alternating_decal_bindings() {
+fn two_views_batch_4096_alternating_decals_into_one_run_per_view() {
     let mut world = World::new();
+    world.init_resource::<nara_vfx_3d::DecalDiagnostics>();
     let cameras = [(); 2].map(|_| world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id());
     world.spawn((rect(Vec2::splat(-1.0), Vec2::ONE, 0.0), unlit(Color::WHITE)));
     let image = allocate_anonymous_handle::<ImageAsset>().unwrap();
@@ -856,9 +859,18 @@ fn two_views_reuse_4096_alternating_decal_bindings() {
             report.world_instances(RenderFrameTarget::Image(probe.image)),
             4098
         );
-        if frame == 1 {
-            assert!(report.work.total_bind_group_calls() >= 4096);
-        } else if frame >= 5 {
+        let stats = world.resource::<nara_vfx_3d::DecalDiagnostics>().latest();
+        assert_eq!(
+            (
+                stats.visible,
+                stats.admitted,
+                stats.dropped,
+                stats.projected_draw_runs
+            ),
+            (2048, 2048, 0, 1)
+        );
+        assert!(stats.cluster_bytes > 0);
+        if frame >= 5 {
             assert_eq!(report.work.total_bind_group_calls(), 0);
         }
     }

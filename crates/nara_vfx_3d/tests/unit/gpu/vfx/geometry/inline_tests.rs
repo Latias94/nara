@@ -67,6 +67,7 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
     scene.styles = [RenderLayers::DEFAULT, RenderLayers::layer(1)]
         .into_iter()
         .map(|layers| VfxStyle {
+            lit: false,
             entity: nara_ecs::Entity::PLACEHOLDER,
             mesh: None,
             image: None,
@@ -210,7 +211,7 @@ fn fog_camera_matches_the_vfx_view_uniform_in_both_sample_modes() {
         .global_variables
         .iter()
         .find(|(_, var)| {
-            var.binding
+            matches!(module.types[var.ty].inner,naga::TypeInner::Struct{span,..} if span as usize==size_of::<ViewUniform>()) && var.binding
                 == Some(naga::ResourceBinding {
                     group: 0,
                     binding: 0,

@@ -17,7 +17,8 @@ struct DecalData {
     color: vec4f,
     feather: f32,
     elliptical: u32,
-    textured: u32,
+    layer: u32, flags: u32,
+    uv_rect: vec4f, angle_fade: vec2f, distance_fade: vec2f,
 }
 
 @group(0) @binding(0) var<uniform> decal_view: DecalView;
@@ -27,7 +28,7 @@ struct DecalData {
 @group(0) @binding(3) var<storage, read> decal_clusters: array<u32>;
 @if(MSAA) @group(0) @binding(4) var excluded_depth_msaa: texture_depth_multisampled_2d;
 @group(0) @binding(4) var excluded_depth: texture_depth_2d;
-@group(0) @binding(5) var decal_texture: texture_2d<f32>;
+@group(0) @binding(5) var decal_texture: texture_2d_array<f32>;
 @group(0) @binding(6) var decal_sampler: sampler;
 
 @if(MSAA)
@@ -214,16 +215,18 @@ fn shade_decals(r: Receiver, tangent_x: vec3f, tangent_y: vec3f) -> vec4f {
             continue;
         }
         let projector = unit(vec3f(inverse[0].z, inverse[1].z, inverse[2].z), vec3f(0.0));
-        let angle_fade = smoothstep(0.15, 0.45, abs(dot(normal, projector)));
+        var angle_fade = smoothstep(decal.angle_fade.x, max(decal.angle_fade.x + 1e-6, decal.angle_fade.y), abs(dot(normal, projector)));
+        if decal.distance_fade.y > decal.distance_fade.x {
+            angle_fade *= 1.0 - smoothstep(decal.distance_fade.x, decal.distance_fade.y, length(r.relative));
+        }
         var texel = vec4f(1.0);
-        if decal.textured != 0u {
+        if decal.flags != 0u {
             let uv_scale = vec2f(0.5, -0.5);
             let uv = local.xy * uv_scale + 0.5;
-            // Project the reconstructed surface differentials into UV space for mip selection.
-            let gradient_scale = uv_scale / r.homogeneous.w;
-            let dx = (inverse * tangent_x).xy * gradient_scale;
-            let dy = (inverse * tangent_y).xy * gradient_scale;
-            texel = textureSampleGrad(decal_texture, decal_sampler, uv, dx, dy);
+            let rect = decal.uv_rect;
+            let inset = min(0.5 / vec2f(textureDimensions(decal_texture)), rect.zw * 0.5);
+            let at = clamp(rect.xy + uv * rect.zw, rect.xy + inset, rect.xy + rect.zw - inset);
+            texel = textureSampleLevel(decal_texture, decal_sampler, at, i32(decal.layer), 0.0);
         }
         let weight = (1.0 - result.a) * (decal.color.a * texel.a) * footprint * angle_fade;
         result += vec4f(decal.color.rgb * texel.rgb * weight, weight);
