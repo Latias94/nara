@@ -54,12 +54,12 @@ pub use nara_render_data_3d::{
     CameraLightingCut3d, CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d,
 };
 pub use nara_render_data_3d::{
-    DepthOfFieldSettings, FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d,
-    FoliageField3dSource, FoliageSettings3d, FoliageSpeciesKind3d, FoliageSpeciesMix3d,
-    FoliageSpeciesWeight3d, MotionBlurSettings, OceanSpectrumConfig, SsrSettings, TaaSettings,
-    Terrain3dSource, TerrainLayer3d, TerrainSettings3d, VolumetricClouds3d, VolumetricFog3d,
-    VolumetricGodrays3d, Water3d, WaterExclusion3d, WaterExclusionShape3d, WaterFloater3d,
-    WaterSurfaceSample, WaterWaveModel,
+    DepthOfFieldSettings, FogGridDimensions, FogNoiseChannel3d, FogNoiseSpace3d, FogVolume3d,
+    FogVolumeBlend3d, FogVolumeNoise3d, FogVolumeShape3d, FoliageField3dSource, FoliageSettings3d,
+    FoliageSpeciesKind3d, FoliageSpeciesMix3d, FoliageSpeciesWeight3d, MotionBlurSettings,
+    OceanSpectrumConfig, SsrSettings, TaaSettings, Terrain3dSource, TerrainLayer3d,
+    TerrainSettings3d, VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d,
+    WaterExclusion3d, WaterExclusionShape3d, WaterFloater3d, WaterSurfaceSample, WaterWaveModel,
 };
 pub use nara_render_data_3d::{
     HydrologyField3d, HydrologySample3d, River3d, RiverControlPoint3d, SurfaceAccumulation3d,
@@ -107,20 +107,21 @@ pub mod prelude {
         World3dPlugin, World3dRenderPlugin, plan_planar_reflection_view, spawn_procedural_tree,
     };
     pub use crate::{
-        BranchSkeleton, CanopyCluster, FogGridDimensions, FogVolume3d, FogVolumeBlend3d,
-        FogVolumeShape3d, FoliageField3d, FoliageField3dSource, FoliageSettings3d,
-        FoliageSpeciesKind3d, FoliageSpeciesMix3d, FoliageSpeciesWeight3d, GeneratedTreeLods,
-        Heightfield3dAsset, Heightfield3dLoader, HeightfieldError, HydrologyField3d,
-        HydrologySample3d, InteractorShape3d, OceanSpectrumConfig, PART_BARK, PART_BLOSSOM,
-        PART_LEAF, PhenologyCurve, PhenologyState3d, ProceduralTree3d, River3d,
-        RiverControlPoint3d, SurfaceAccumulation3d, SurfaceAccumulationOverrides3d,
-        SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d, Terrain3d, Terrain3dSource,
-        TerrainLayer3d, TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSettings3d,
-        TerrainSplatTexel3d, TreeBranch, TreeGenerationError, TreeParams, TreeSpecies3d,
-        VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterExclusion3d,
-        WaterExclusionShape3d, WaterFloater3d, WaterPhase3d, WaterPreset3d, WaterSurfaceQuery,
-        WaterSurfaceSample, WaterSurfaceSample3d, WaterSurfaceSampler3d, WaterWaveModel,
-        World3dSimulationPlugin, WorldInteractor3d, WorldInteractorState3d,
+        BranchSkeleton, CanopyCluster, FogGridDimensions, FogNoiseChannel3d, FogNoiseSpace3d,
+        FogVolume3d, FogVolumeBlend3d, FogVolumeNoise3d, FogVolumeShape3d, FoliageField3d,
+        FoliageField3dSource, FoliageSettings3d, FoliageSpeciesKind3d, FoliageSpeciesMix3d,
+        FoliageSpeciesWeight3d, GeneratedTreeLods, Heightfield3dAsset, Heightfield3dLoader,
+        HeightfieldError, HydrologyField3d, HydrologySample3d, InteractorShape3d,
+        OceanSpectrumConfig, PART_BARK, PART_BLOSSOM, PART_LEAF, PhenologyCurve, PhenologyState3d,
+        ProceduralTree3d, River3d, RiverControlPoint3d, SurfaceAccumulation3d,
+        SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
+        SurfaceAccumulationWarmSource3d, Terrain3d, Terrain3dSource, TerrainLayer3d,
+        TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d,
+        TreeBranch, TreeGenerationError, TreeParams, TreeSpecies3d, VolumetricClouds3d,
+        VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterExclusion3d, WaterExclusionShape3d,
+        WaterFloater3d, WaterPhase3d, WaterPreset3d, WaterSurfaceQuery, WaterSurfaceSample,
+        WaterSurfaceSample3d, WaterSurfaceSampler3d, WaterWaveModel, World3dSimulationPlugin,
+        WorldInteractor3d, WorldInteractorState3d,
     };
     pub use crate::{
         CameraLightingCut3d, CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d,
@@ -254,9 +255,10 @@ pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
     FoliageFeature3d::with_heightfield_buffers(heightfield_buffers).register(pass);
     pass.register_feature(WaterFeature3d::default());
     pass.register_feature(HydrologyFeature3d::default());
-    pass.register_feature(VolumetricCloudsFeature3d::default());
+    let noise = gpu::volume_noise::WorldVolumeNoise::default();
+    pass.register_feature(VolumetricCloudsFeature3d::with_noise(noise.clone()));
     pass.register_feature(VolumetricGodraysFeature3d::default());
-    pass.register_feature(VolumetricFogFeature3d::default());
+    pass.register_feature(VolumetricFogFeature3d::with_noise(noise));
 }
 
 #[doc(hidden)]

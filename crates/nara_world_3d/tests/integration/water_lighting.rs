@@ -838,6 +838,18 @@ fn hdr_environment_colors_water_diffuse_and_reflection_independently() {
         GlobalTransform::IDENTITY,
     ));
     let (probe, _) = render.render(&world, camera, pose, projection);
+    // Inserting a light table ahead of the probe table changes its word offset.
+    // Keep the light off the sampled patch so only the table location changes.
+    world.spawn((
+        PointLight {
+            intensity: 1.0,
+            range: 0.2,
+            ..Default::default()
+        },
+        GlobalTransform::from_transform(Transform::from_xyz(1.0, 1.0, 0.0)),
+    ));
+    let (shifted, _) = render.render(&world, camera, pose, projection);
+    assert_eq!(render.center_pixel(&shifted), render.center_pixel(&probe));
     let [fallback, probe] = [&fallback, &probe].map(|pixels| render.center_pixel(pixels));
     assert!(
         fallback[1] > 45 && probe[1] < 8 && probe[2] > 100,

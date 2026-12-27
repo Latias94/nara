@@ -107,10 +107,12 @@ fn generate_noise(@builtin(global_invocation_id) id: vec3u) {
     let cells = vec3f(worley(uv, 4u), worley(uv, 8u), worley(uv, 16u));
     let base = gradient_noise * (0.67 + 0.68 * cells.x);
     textureStore(noise_volume, id, vec4f(base, cells));
-    // Four volume slices also generate the 2x-resolution periodic weather tile.
-    if id.z < 4u {
-        let pixel = 2u * id.xy + vec2u(id.z & 1u, id.z >> 1u);
-        let uv_weather = (vec2f(pixel) + 0.5) / vec2f(textureDimensions(weather_map));
-        textureStore(weather_map, pixel, vec4f(weather_fields(uv_weather), 1.0));
-    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn generate_weather(@builtin(global_invocation_id) id: vec3u) {
+    let dimensions = textureDimensions(weather_map);
+    if any(id.xy >= dimensions) { return; }
+    let uv = (vec2f(id.xy) + 0.5) / vec2f(dimensions);
+    textureStore(weather_map, id.xy, vec4f(weather_fields(uv), 1.0));
 }

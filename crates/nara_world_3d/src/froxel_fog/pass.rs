@@ -1,3 +1,9 @@
+use super::tiles::{TileMask, build_masks, tile_count};
+use crate::gpu::{repeat_linear_sampler, volume_noise::WorldVolumeNoise};
+use nara_render_3d::{
+    EffectPsoContext3d, EffectPsoOwnerId, EffectPsoPassKind, EffectPsoRecipeKey3d, EffectPsoView3d,
+    PsoPrewarmOutcome,
+};
 use nara_render_core::gpu::GpuAllocationId;
 use nara_render_core::gpu::ResidencyBindGroupCache;
 use nara_render_core::gpu::{ViewResourceMap, ViewTarget};
@@ -16,7 +22,7 @@ use nara_render_data::RenderLayers;
 
 use super::{
     MAX_FOG_VOLUMES, VolumetricFog3d,
-    extraction::{FogExtraction, FogView, GpuFogVolume},
+    extraction::{FogExtraction, FogView, GpuFogVolume, GpuNoise},
 };
 use crate::{
     gpu::{
@@ -36,13 +42,27 @@ type ViewKey = (RenderTarget, RenderViewId);
 /// Height fog and local media lit through the stock 3D view's lights and shadows.
 #[derive(Default)]
 pub struct VolumetricFogFeature3d {
+    shared: WorldVolumeNoise,
     compute_unavailable: bool,
     extraction: FogExtraction,
     gpu: Option<FogGpu>,
     world: Option<WorldId>,
 }
 
+const OWNER: EffectPsoOwnerId = EffectPsoOwnerId("nara.world.froxel_fog");
+const INJECT: u64 = 0;
+const LIGHT: u64 = 1;
+const INTEGRATE: u64 = 2;
+const COMPOSITE: u64 = 3;
+
 impl VolumetricFogFeature3d {
+    pub(crate) fn with_noise(shared: WorldVolumeNoise) -> Self {
+        Self {
+            shared,
+            ..Default::default()
+        }
+    }
+
     /// Submitted vs applied local fog volumes across views captured in the latest frame.
     #[must_use]
     pub const fn volume_stats(&self) -> nara_render_data_3d::WorldBudgetCount3d {
@@ -51,6 +71,87 @@ impl VolumetricFogFeature3d {
 }
 
 impl RenderFeature3d for VolumetricFogFeature3d {
+    fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
+        if self.compute_unavailable {
+            return;
+        }
+        WorldVolumeNoise::collect(out, false);
+        let fixed = EffectPsoView3d {
+            color_format: FORMAT,
+            depth_format: None,
+            sample_count: 1,
+        };
+        for (variant, pass, target) in [
+            (INJECT, EffectPsoPassKind::Compute, fixed),
+            (LIGHT, EffectPsoPassKind::OpaqueComposite, fixed),
+            (INTEGRATE, EffectPsoPassKind::Compute, fixed),
+            (COMPOSITE, EffectPsoPassKind::OpaqueComposite, *view),
+        ] {
+            if variant == COMPOSITE && target.depth_format.is_none() {
+                continue;
+            }
+            let key = EffectPsoRecipeKey3d {
+                owner: OWNER,
+                pass,
+                view: target,
+                variant,
+            };
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+    }
+    fn prewarm_pso(
+        &mut self,
+        ctx: &EffectPsoContext3d<'_>,
+        key: &EffectPsoRecipeKey3d,
+    ) -> PsoPrewarmOutcome {
+        if key.owner != OWNER {
+            return self.shared.prewarm(ctx, key);
+        }
+        let variant = key.variant;
+        let composite = PipelineKey::effect(key.view);
+        match (key.pass, variant) {
+            (EffectPsoPassKind::Compute, INJECT | INTEGRATE)
+            | (EffectPsoPassKind::OpaqueComposite, LIGHT) => {}
+            (EffectPsoPassKind::OpaqueComposite, COMPOSITE) if composite.is_some() => {}
+            _ => return PsoPrewarmOutcome::Unsupported,
+        }
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.device != *ctx.device)
+        {
+            self.gpu = None;
+        }
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.pipelines.resident(variant, composite))
+        {
+            return PsoPrewarmOutcome::Resident { cache_hit: true };
+        }
+        if !ctx.allow_dispatch {
+            return PsoPrewarmOutcome::Pending;
+        }
+        if variant == LIGHT && ctx.scene_lighting_layout.is_none() {
+            return PsoPrewarmOutcome::Unsupported;
+        }
+        let gpu = self.gpu.get_or_insert_with(|| FogGpu::new(ctx.device));
+        gpu.pipelines
+            .ensure(ctx, variant, composite, key.view.sample_count);
+        PsoPrewarmOutcome::Resident { cache_hit: false }
+    }
+    fn pso_shader_fingerprint(&self) -> [u8; 32] {
+        OWNER.shader_fingerprint(&[
+            FROXEL_INJECT(),
+            FROXEL_LIGHT(),
+            FROXEL_TEMPORAL_INTEGRATE(),
+            FROXEL_APPLY(),
+            crate::shader::builtin::CLOUDS_NOISE_3D(),
+        ])
+    }
+
     fn prepare_device(
         &mut self,
         capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
@@ -95,6 +196,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 frames,
                 complete,
                 |v| {
+                    v.inject.begin_frame();
                     v.light.begin_frame();
                     v.integrate.begin_frame();
                     v.apply.begin_frame();
@@ -223,15 +325,24 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             ));
         };
         let device = gpu.device();
-        let state = match &mut self.gpu {
-            Some(state) => state,
-            slot => slot.insert(FogGpu::new(gpu, &lighting_layout)?),
-        };
+        let noise = fog.noise_revision.map(|_| self.shared.read(gpu));
+        let state = self.gpu.get_or_insert_with(|| FogGpu::new(device));
         let FogGpu {
             pipelines,
             views,
             upload,
+            white,
+            ..
         } = state;
+        let ctx = EffectPsoContext3d {
+            device,
+            scene_lighting_layout: Some(&lighting_layout),
+            pipeline_cache: gpu.pipeline_cache(),
+            allow_dispatch: true,
+        };
+        for variant in [INJECT, LIGHT, INTEGRATE, COMPOSITE] {
+            pipelines.ensure(&ctx, variant, Some(view.into()), view.sample_count);
+        }
         let key = (view.temporal.target, view.view.id);
         let [width, height, slices] = fog.settings.grid_dimensions.0;
         let resources = views.prepare(
@@ -242,7 +353,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                     && r.camera == view.view.camera_entity
                     && r.dimensions == fog.settings.grid_dimensions.0
             },
-            || FogTargets::new(gpu, pipelines, fog, view, world),
+            || FogTargets::new(gpu, fog, view, world),
         );
         let cloud = board.optional_read(crate::CLOUD_LIGHT_MASK)?;
         let atlas = TextureBinding::new(atlas, gpu.scratch_residency());
@@ -255,6 +366,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                     && sample.sequence.checked_add(1) == Some(view.temporal.target_sequence)
                     && sample.settings == fog.settings
                     && sample.layers == fog.layers
+                    && sample.noise_revision == fog.noise_revision
             });
         let previous_texture =
             TextureBinding::new(&resources.history[1 - resources.history_write], None);
@@ -269,11 +381,38 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 .copied()
                 .filter(|_| cloud.is_some()),
         )?;
-        resources.upload(gpu, upload, &parameters, &fog.volumes)?;
+        resources.upload(gpu, upload, &parameters, fog, view)?;
+        // An inactive noise slot needs a valid D3 binding but is never sampled.
+        let source = noise.as_ref().unwrap_or(&resources.history[0]);
+        let inject = cached_group(
+            &mut resources.inject,
+            [TextureBinding::new(source, None)],
+            |[noise]| {
+                make_group(
+                    device,
+                    "froxel injection",
+                    &pipelines.inject_layout,
+                    &[
+                        bound_buffer(0, &resources.uniform),
+                        bound_buffer(1, &resources.volumes),
+                        texture_entry(2, &resources.medium),
+                        bound_buffer(3, &resources.tile_buffer),
+                        bound_buffer(4, &resources.noise),
+                        texture_entry(5, &noise.view),
+                        sampler_entry(6, &pipelines.periodic),
+                    ],
+                )
+            },
+        );
 
         let cloud = match cloud {
             Some((texture, token)) => TextureBinding::new(texture, Some(token)),
-            None => TextureBinding::new(&pipelines.white, None),
+            None => {
+                if white.is_none() {
+                    *white = Some(gpu.white_image()?);
+                }
+                TextureBinding::new(white.as_ref().unwrap(), None)
+            }
         };
         let light = cached_group(&mut resources.light, [cloud], |[cloud]| {
             make_group(
@@ -313,7 +452,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             },
         );
         let variant = usize::from(view.sample_count > 1);
-        let (apply_layout, composite_layout) = &pipelines.apply[variant];
+        let (apply_layout, _) = &pipelines.apply[variant];
         let depth = TextureBinding::new(depth, view.raster_depth_residency);
         resources.composite = Some(cached_group(
             &mut resources.apply,
@@ -331,26 +470,12 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 )
             },
         ));
-        let pipeline_key = PipelineKey::from(view);
-        let pipeline_cache = gpu.pipeline_cache();
-        pipelines.composites.entry(pipeline_key).or_insert_with(|| {
-            pipeline_key.create(
-                device,
-                "froxel composite",
-                &pipelines.composite_shader,
-                if variant == 0 { "fs_main" } else { "fs_msaa" },
-                composite_layout,
-                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                pipeline_cache,
-            )
-        });
-
         gpu.insert_debug_marker("world.froxel_fog");
         dispatch(
             gpu,
             "nara_froxel_injection",
-            &pipelines.inject,
-            &resources.inject,
+            pipelines.inject.as_ref().unwrap(),
+            &inject,
             crate::shader::builtin::dispatch::dispatch_workgroups_3d(
                 [width, height, slices],
                 crate::shader::builtin::FROXEL_INJECT_CS_MAIN_WORKGROUP_SIZE,
@@ -374,7 +499,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                     })],
                     ..Default::default()
                 });
-            pass.set_pipeline(&pipelines.light);
+            pass.set_pipeline(pipelines.light.as_ref().unwrap());
             pass.set_bind_group(0, lights, &[]);
             pass.set_bind_group(1, &light, &[]);
             pass.draw(0..3, 0..1);
@@ -382,7 +507,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         dispatch(
             gpu,
             "nara_froxel_integration",
-            &pipelines.integrate,
+            pipelines.integrate.as_ref().unwrap(),
             &integrate,
             crate::shader::builtin::dispatch::dispatch_workgroups_2d(
                 [width, height],
@@ -392,6 +517,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         gpu.record_draw_calls(2);
         resources.pending_sample = Some(HistorySample {
             settings: fog.settings,
+            noise_revision: fog.noise_revision,
             layers: fog.layers,
             sequence: view.temporal.target_sequence,
             jitter: parameters.temporal[0],
@@ -425,6 +551,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
     }
 
     fn clear_caches(&mut self) {
+        self.shared.clear();
         self.gpu = None;
     }
 }
@@ -552,6 +679,7 @@ impl FogParameters {
 
 #[derive(Clone, Copy)]
 struct HistorySample {
+    noise_revision: Option<u64>,
     settings: VolumetricFog3d,
     layers: RenderLayers,
     sequence: u64,
@@ -559,22 +687,22 @@ struct HistorySample {
 }
 
 struct FogGpu {
+    device: wgpu::Device,
+    white: Option<wgpu::TextureView>,
     pipelines: FogPipelines,
     views: ViewResourceMap<ViewKey, FogTargets>,
     upload: Vec<u8>,
 }
 
 impl FogGpu {
-    fn new(
-        gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        lighting: &wgpu::BindGroupLayout,
-    ) -> Result<Self, WgpuRenderError> {
-        let white = gpu.white_image()?;
-        Ok(Self {
-            pipelines: FogPipelines::new(gpu.device(), gpu.pipeline_cache(), lighting, white),
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            device: device.clone(),
+            pipelines: FogPipelines::new(device),
+            white: None,
             views: Default::default(),
             upload: Vec::new(),
-        })
+        }
     }
 }
 
@@ -597,12 +725,15 @@ struct FogTargets {
     dimensions: [u32; 3],
     uniform: wgpu::Buffer,
     volumes: wgpu::Buffer,
+    masks: Vec<TileMask>,
+    tile_buffer: wgpu::Buffer,
+    noise: wgpu::Buffer,
     medium: wgpu::TextureView,
     // The command buffer holds its bindings through completion. Retiring this view drops both
     // history volumes instead of holding them in the general-purpose idle texture pool.
     history: [wgpu::TextureView; 2],
     history_write: usize,
-    inject: wgpu::BindGroup,
+    inject: Groups<1>,
     light: Groups<1>,
     integrate: Groups<4>,
     apply: Groups<2>,
@@ -614,7 +745,6 @@ struct FogTargets {
 impl FogTargets {
     fn new(
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        pipelines: &FogPipelines,
         fog: &FogView,
         view: &RenderFeature3dView<'_>,
         world: WorldId,
@@ -622,35 +752,37 @@ impl FogTargets {
         let dimensions = fog.settings.grid_dimensions.0;
         let [width, height, slices] = dimensions;
         let uniform = uniform_buffer::<FogParameters>(gpu, "froxel parameters");
-        let volumes = gpu.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nara_froxel_local_volumes"),
-            size: (MAX_FOG_VOLUMES * size_of::<GpuFogVolume>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let mut storage = |label, size: usize| {
+            gpu.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let volumes = storage(
+            "nara_froxel_local_volumes",
+            MAX_FOG_VOLUMES * size_of::<GpuFogVolume>(),
+        );
+        let noise = storage("nara_froxel_noise", MAX_FOG_VOLUMES * size_of::<GpuNoise>());
+        let masks = vec![TileMask::default(); tile_count(dimensions)];
+        let tile_buffer = storage("nara_froxel_masks", masks.len() * size_of::<TileMask>());
         let medium = make_volume(gpu, "froxel media", width, height, 2 * slices);
         let history =
             std::array::from_fn(|_| make_volume(gpu, "froxel history", width, height, slices));
-        let inject = make_group(
-            gpu.device(),
-            "froxel injection",
-            &pipelines.inject_layout,
-            &[
-                bound_buffer(0, &uniform),
-                bound_buffer(1, &volumes),
-                texture_entry(2, &medium),
-            ],
-        );
         Self {
             world,
             camera: view.view.camera_entity,
             dimensions,
             uniform,
             volumes,
+            masks,
+            noise,
+            tile_buffer,
             medium,
             history,
             history_write: 0,
-            inject,
+            inject: Groups::new(2, 3),
             light: Groups::new(8, 3),
             integrate: Groups::new(8, 3),
             apply: Groups::new(8, 3),
@@ -661,29 +793,55 @@ impl FogTargets {
     }
 
     fn upload(
-        &self,
+        &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         bytes: &mut Vec<u8>,
         parameters: &FogParameters,
-        volumes: &[GpuFogVolume],
+        fog: &FogView,
+        view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let parameters = bytemuck::bytes_of(parameters);
-        let volume_bytes = bytemuck::cast_slice(volumes);
+        build_masks(
+            &mut self.masks,
+            self.dimensions,
+            view.raster_relative_world_to_clip,
+            parameters.distance,
+            fog.volumes.iter().map(|c| c.bounds),
+        );
+        let origin = crate::gpu::effective_temporal(view)
+            .world_position_f64(VolumeView::origin(view))
+            .to_array();
         bytes.clear();
-        bytes.extend_from_slice(parameters);
-        bytes.extend_from_slice(volume_bytes);
+        bytes.extend_from_slice(bytemuck::bytes_of(parameters));
+        let volumes = bytes.len();
+        for c in &fog.volumes {
+            bytes.extend_from_slice(bytemuck::bytes_of(&c.volume));
+        }
+        let noise = bytes.len();
+        for c in &fog.volumes {
+            bytes.extend_from_slice(bytemuck::bytes_of(&GpuNoise::pack(
+                c.noise,
+                origin,
+                fog.elapsed,
+            )));
+        }
+        let masks = bytes.len();
+        bytes.extend_from_slice(bytemuck::cast_slice(&self.masks));
         let source = gpu.upload_buffer("froxel upload", wgpu::BufferUsages::COPY_SRC, bytes)?;
-        let encoder = gpu.encoder();
-        let offset = parameters.len() as u64;
-        encoder.copy_buffer_to_buffer(&source, 0, &self.uniform, 0, offset);
-        if !volume_bytes.is_empty() {
-            encoder.copy_buffer_to_buffer(
-                &source,
-                offset,
-                &self.volumes,
-                0,
-                volume_bytes.len() as u64,
-            );
+        for (buffer, range) in [
+            (&self.uniform, 0..volumes),
+            (&self.volumes, volumes..noise),
+            (&self.noise, noise..masks),
+            (&self.tile_buffer, masks..bytes.len()),
+        ] {
+            if !range.is_empty() {
+                gpu.encoder().copy_buffer_to_buffer(
+                    &source,
+                    range.start as u64,
+                    buffer,
+                    0,
+                    range.len() as u64,
+                );
+            }
         }
         Ok(())
     }
@@ -695,16 +853,19 @@ struct FogPipelines {
     integrate_layout: wgpu::BindGroupLayout,
     apply: [(wgpu::BindGroupLayout, wgpu::PipelineLayout); 2],
     composite_shader: wgpu::ShaderModule,
-    inject: wgpu::ComputePipeline,
-    light: wgpu::RenderPipeline,
-    integrate: wgpu::ComputePipeline,
+    inject_shader: wgpu::ShaderModule,
+    light_shader: wgpu::ShaderModule,
+    integrate_shader: wgpu::ShaderModule,
+    inject: Option<wgpu::ComputePipeline>,
+    light: Option<wgpu::RenderPipeline>,
+    integrate: Option<wgpu::ComputePipeline>,
     composites: HashMap<PipelineKey, wgpu::RenderPipeline>,
     linear: wgpu::Sampler,
-    white: wgpu::TextureView,
+    periodic: wgpu::Sampler,
 }
 
 struct FogLayoutEntries {
-    inject: [wgpu::BindGroupLayoutEntry; 3],
+    inject: [wgpu::BindGroupLayoutEntry; 7],
     light: [wgpu::BindGroupLayoutEntry; 4],
     integrate: [wgpu::BindGroupLayoutEntry; 6],
 }
@@ -736,6 +897,16 @@ fn fog_layout_entries() -> FogLayoutEntries {
                 ..buffer_layout(1, BufferBindingType::Storage { read_only: true })
             },
             storage(2),
+            wgpu::BindGroupLayoutEntry {
+                visibility: COMPUTE,
+                ..buffer_layout(3, BufferBindingType::Storage { read_only: true })
+            },
+            wgpu::BindGroupLayoutEntry {
+                visibility: COMPUTE,
+                ..buffer_layout(4, BufferBindingType::Storage { read_only: true })
+            },
+            sample(5, COMPUTE, D3),
+            sampler_layout(6, COMPUTE, SamplerBindingType::Filtering),
         ],
         light: [
             uniform(FRAGMENT),
@@ -791,6 +962,28 @@ fn webgpu_core_froxel_layouts() {
     use nara_render_3d::assert_webgpu_core_layout as check;
     let entries = fog_layout_entries();
     check("Froxel inject", &[&entries.inject]);
+    use nara_pbr_shader::binding_budget::assert_webgpu_core;
+    let inject = assert_webgpu_core("Froxel inject", FROXEL_INJECT(), false);
+    assert_eq!(inject[0].1, [1, 1, 3, 1, 1]);
+    for shader in [FROXEL_LIGHT(), FROXEL_TEMPORAL_INTEGRATE(), FROXEL_APPLY()] {
+        assert!(!assert_webgpu_core("Froxel", shader, false).is_empty());
+    }
+    let module = naga::front::wgsl::parse_str(FROXEL_INJECT()).unwrap();
+    for (binding, bytes) in [
+        (1, size_of::<GpuFogVolume>()),
+        (3, 8),
+        (4, size_of::<GpuNoise>()),
+    ] {
+        let (_, var) = module
+            .global_variables
+            .iter()
+            .find(|(_, v)| v.binding == Some(naga::ResourceBinding { group: 0, binding }))
+            .unwrap();
+        let naga::TypeInner::Array { stride, .. } = module.types[var.ty].inner else {
+            panic!("expected storage array")
+        };
+        assert_eq!(stride as usize, bytes);
+    }
     check(
         "Froxel light",
         &[
@@ -805,12 +998,7 @@ fn webgpu_core_froxel_layouts() {
 }
 
 impl FogPipelines {
-    fn new(
-        device: &wgpu::Device,
-        cache: Option<&wgpu::PipelineCache>,
-        lighting: &wgpu::BindGroupLayout,
-        white: wgpu::TextureView,
-    ) -> Self {
+    fn new(device: &wgpu::Device) -> Self {
         let layout = |label, entries: &[_]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(label),
@@ -828,49 +1016,6 @@ impl FogPipelines {
                 immediate_size: 0,
             })
         };
-        let compute = |label, source, bindings| {
-            let shader = shader_module(device, label, source);
-            let layout = pipeline_layout(label, &[Some(bindings)]);
-            compute_pipeline(device, cache, &shader, Some(&layout), "cs_main")
-        };
-        let inject = compute("froxel injection", FROXEL_INJECT(), &inject_layout);
-        let integrate = compute(
-            "froxel integration",
-            FROXEL_TEMPORAL_INTEGRATE(),
-            &integrate_layout,
-        );
-        let light_shader = shader_module(device, "froxel lighting", FROXEL_LIGHT());
-        let light = nara_render_core::gpu::GpuContext::create_render_pipeline(
-            device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("froxel lighting"),
-                layout: Some(&pipeline_layout(
-                    "froxel lighting",
-                    &[Some(lighting), Some(&light_layout)],
-                )),
-                vertex: wgpu::VertexState {
-                    module: &light_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &light_shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: FORMAT,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache,
-            },
-        );
         let apply = [false, true].map(|multisampled| {
             let group = layout("froxel composite", &composite_entries(multisampled));
             let pipeline = pipeline_layout("froxel composite", &[Some(&group)]);
@@ -888,12 +1033,117 @@ impl FogPipelines {
             integrate_layout,
             apply,
             composite_shader: shader_module(device, "froxel composite", FROXEL_APPLY()),
-            inject,
-            light,
-            integrate,
+            inject_shader: shader_module(device, "froxel injection", FROXEL_INJECT()),
+            light_shader: shader_module(device, "froxel lighting", FROXEL_LIGHT()),
+            integrate_shader: shader_module(
+                device,
+                "froxel integration",
+                FROXEL_TEMPORAL_INTEGRATE(),
+            ),
+            inject: None,
+            light: None,
+            integrate: None,
             composites: HashMap::new(),
             linear,
-            white,
+            periodic: repeat_linear_sampler(device, "froxel periodic noise"),
+        }
+    }
+
+    fn resident(&self, variant: u64, key: Option<PipelineKey>) -> bool {
+        match variant {
+            INJECT => self.inject.is_some(),
+            LIGHT => self.light.is_some(),
+            INTEGRATE => self.integrate.is_some(),
+            COMPOSITE => key.is_some_and(|key| self.composites.contains_key(&key)),
+            _ => false,
+        }
+    }
+
+    fn ensure(
+        &mut self,
+        ctx: &EffectPsoContext3d<'_>,
+        variant: u64,
+        key: Option<PipelineKey>,
+        samples: u32,
+    ) {
+        let device = ctx.device;
+        let cache = ctx.pipeline_cache;
+        let pipeline_layout = |label, bind_group_layouts: &[Option<&wgpu::BindGroupLayout>]| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts,
+                immediate_size: 0,
+            })
+        };
+        let compute = |label, shader: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout| {
+            let layout = pipeline_layout(label, &[Some(layout)]);
+            compute_pipeline(device, cache, shader, Some(&layout), "cs_main")
+        };
+        match variant {
+            INJECT => {
+                self.inject.get_or_insert_with(|| {
+                    compute("froxel injection", &self.inject_shader, &self.inject_layout)
+                });
+            }
+            INTEGRATE => {
+                self.integrate.get_or_insert_with(|| {
+                    compute(
+                        "froxel integration",
+                        &self.integrate_shader,
+                        &self.integrate_layout,
+                    )
+                });
+            }
+            LIGHT => {
+                self.light.get_or_insert_with(|| {
+                    nara_render_core::gpu::GpuContext::create_render_pipeline(
+                        device,
+                        &wgpu::RenderPipelineDescriptor {
+                            label: Some("froxel lighting"),
+                            layout: Some(&pipeline_layout(
+                                "froxel lighting",
+                                &[ctx.scene_lighting_layout, Some(&self.light_layout)],
+                            )),
+                            vertex: wgpu::VertexState {
+                                module: &self.light_shader,
+                                entry_point: Some("vs_main"),
+                                compilation_options: Default::default(),
+                                buffers: &[],
+                            },
+                            primitive: Default::default(),
+                            depth_stencil: None,
+                            multisample: Default::default(),
+                            fragment: Some(wgpu::FragmentState {
+                                module: &self.light_shader,
+                                entry_point: Some("fs_main"),
+                                compilation_options: Default::default(),
+                                targets: &[Some(wgpu::ColorTargetState {
+                                    format: FORMAT,
+                                    blend: None,
+                                    write_mask: wgpu::ColorWrites::ALL,
+                                })],
+                            }),
+                            multiview_mask: None,
+                            cache,
+                        },
+                    )
+                });
+            }
+            COMPOSITE => {
+                let key = key.expect("composite attachment key");
+                self.composites.entry(key).or_insert_with(|| {
+                    key.create(
+                        device,
+                        "froxel composite",
+                        &self.composite_shader,
+                        if samples == 1 { "fs_main" } else { "fs_msaa" },
+                        &self.apply[usize::from(samples > 1)].1,
+                        Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        cache,
+                    )
+                });
+            }
+            _ => unreachable!(),
         }
     }
 }

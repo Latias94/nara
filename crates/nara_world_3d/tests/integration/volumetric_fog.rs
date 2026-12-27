@@ -95,6 +95,7 @@ fn fog_volume_sanitizes_shapes_scattering_and_anisotropy() {
 
 #[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod native {
+    mod injection;
     use std::{ops::Range, path::Path};
 
     use nara_app::{App, FixedTime};
@@ -124,6 +125,271 @@ mod native {
     use nara_world_3d::{VolumetricClouds3d, install_world_3d_features};
 
     use super::*;
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn equal_density_hue_flip_rejects_history_immediately() {
+        let mut world = World::new();
+        let cameras = [TestView::orthographic(
+            world.spawn(Camera::pbr_3d()).id(),
+            4.0,
+        )];
+        let mut render = FogRenderTest::new(64, 64);
+        world.spawn(VolumetricFog3d {
+            base_density: 0.0,
+            max_distance: 8.0,
+            temporal_blend: 0.95,
+            grid_dimensions: nara_world_3d::FogGridDimensions([9, 7, 8]),
+            ..atmosphere()
+        });
+        let id = volume(
+            &mut world,
+            FogVolume3d {
+                half_extents: Vec3::splat(10.0),
+                density: 0.4,
+                albedo: nara_core::LinearRgb::BLACK,
+                emissive: Vec3::X.into(),
+                edge_falloff: 0.0,
+                ..Default::default()
+            },
+            Transform::from_translation(Vec3::NEG_Z * 4.0),
+            RenderLayers::DEFAULT,
+        );
+        let red = render.draw(&world, &cameras);
+        world.get_mut::<FogVolume3d>(id).unwrap().emissive = Vec3::Y.into();
+        let green = render.draw(&world, &cameras);
+        for x in [0, 32, 63] {
+            assert!(red.pixel(x, 32)[0] > 180);
+            let pixel = green.pixel(x, 32);
+            assert!(pixel[0] < 8 && pixel[1] > 180, "{pixel:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn noise_without_clouds_is_periodic_and_reuses_resources() {
+        use nara_world_3d::{FogNoiseSpace3d, FogVolumeNoise3d};
+        let mut world = World::new();
+        let cameras = [TestView::orthographic(
+            world.spawn(Camera::pbr_3d()).id(),
+            4.0,
+        )];
+        let mut render = FogRenderTest::new(192, 128);
+        world.spawn(VolumetricFog3d {
+            base_density: 0.0,
+            max_distance: 8.0,
+            ..atmosphere()
+        });
+        let id = volume(
+            &mut world,
+            FogVolume3d {
+                half_extents: Vec3::new(3.0, 2.0, 0.6),
+                density: 1.0,
+                albedo: nara_core::LinearRgb::BLACK,
+                emissive: Vec3::new(0.25, 0.7, 1.0).into(),
+                edge_falloff: 0.25,
+                ..Default::default()
+            },
+            Transform::from_translation(Vec3::NEG_Z * 4.0),
+            RenderLayers::DEFAULT,
+        );
+        for _ in 0..4 {
+            render.draw(&world, &cameras);
+        }
+        let clear = render.draw(&world, &cameras);
+        let mut noise = FogVolumeNoise3d {
+            scale: Vec3::new(0.31, 0.25, 0.12),
+            contrast: 2.5,
+            ..Default::default()
+        };
+        world.get_mut::<FogVolume3d>(id).unwrap().noise = Some(noise);
+        // The first encoder contains generation but is never submitted.
+        reject_fog(&mut render, &world, &cameras);
+        let noisy = render.draw(&world, &cameras);
+        noisy.save("local-noise-without-clouds");
+        assert!(noisy.channel(24..168, 24..104, 2) < clear.channel(24..168, 24..104, 2) - 10.0);
+        assert!(noisy.channel(24..168, 24..104, 2) > 20.0);
+        noise.offset = Vec3::new(1.0, -2.0, 3.0);
+        world.get_mut::<FogVolume3d>(id).unwrap().noise = Some(noise);
+        let repeated = render.draw(&world, &cameras);
+        assert_eq!(repeated.pixels, noisy.pixels);
+        // Express the very same camera and volume on either side of a rebase.
+        let shift = Vec3::new(50001.0, -50002.0, 50003.0);
+        let mut cameras = cameras;
+        let pose = |offset| {
+            GlobalTransform::from_transform(Transform::from_translation(Vec3::NEG_Z * 4.0 + offset))
+        };
+        cameras[0].pose.translation = shift;
+        *world.get_mut::<GlobalTransform>(id).unwrap() = pose(shift);
+        let before = render.draw(&world, &cameras);
+        world.insert_resource(nara_scene::WorldOriginOffset3d {
+            accumulated_offset: shift.as_dvec3().to_array(),
+            ..Default::default()
+        });
+        cameras[0].pose.translation = Vec3::ZERO;
+        *world.get_mut::<GlobalTransform>(id).unwrap() = pose(Vec3::ZERO);
+        let after = render.draw(&world, &cameras);
+        assert_ne!(before.pixels, noisy.pixels);
+        before.assert_region_equals(&after, 0..192, 0..128);
+        noise.space = FogNoiseSpace3d::LocalAnchored;
+        world.get_mut::<FogVolume3d>(id).unwrap().noise = Some(noise);
+        let local = render.draw(&world, &cameras);
+        assert_ne!(local.pixels, noisy.pixels);
+        assert_eq!(local.work.created_buffer_calls, 0);
+        assert_eq!(local.work.created_texture_calls, 0);
+        assert_eq!(local.work.created_pipeline_calls, 0);
+        // The report includes the renderer's other passes. Compare with the same
+        // active fog pass and attachments before enabling noise.
+        for _ in 0..4 {
+            let steady = render.draw(&world, &cameras);
+            assert_eq!(steady.work.created_buffer_calls, 0);
+            assert_eq!(steady.work.created_texture_calls, 0);
+            assert_eq!(steady.work.created_pipeline_calls, 0);
+            assert_eq!(
+                steady.work.total_bind_group_calls(),
+                clear.work.total_bind_group_calls()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn enabling_local_noise_reuses_the_cloud_field() {
+        let mut world = World::new();
+        let cameras = [TestView::orthographic(
+            world.spawn(Camera::pbr_3d()).id(),
+            4.0,
+        )];
+        world.spawn(VolumetricClouds3d {
+            coverage: 1.0,
+            density: 0.1,
+            ..Default::default()
+        });
+        world.spawn(VolumetricFog3d {
+            base_density: 0.0,
+            max_distance: 8.0,
+            ..atmosphere()
+        });
+        let id = volume(
+            &mut world,
+            FogVolume3d {
+                half_extents: Vec3::splat(1.5),
+                density: 0.45,
+                emissive: Vec3::X.into(),
+                ..Default::default()
+            },
+            Transform::from_translation(Vec3::NEG_Z * 4.0),
+            RenderLayers::DEFAULT,
+        );
+        let mut render = FogRenderTest::new(96, 64);
+        for _ in 0..4 {
+            render.draw(&world, &cameras);
+        }
+        let plain = render.draw(&world, &cameras);
+        world.get_mut::<FogVolume3d>(id).unwrap().noise = Some(Default::default());
+        let noisy = render.draw(&world, &cameras);
+        assert_eq!(noisy.work.created_texture_calls, 0);
+        assert_eq!(noisy.work.created_pipeline_calls, 0);
+        assert!(plain.channel(32..64, 16..48, 0) - noisy.channel(32..64, 16..48, 0) > 10.0);
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn cold_prewarm_is_one_recipe_per_slot_and_recovers_after_device_change() {
+        use nara_render_3d::{
+            EffectPsoContext3d, EffectPsoView3d, PsoPrewarmOutcome, RenderFeature3d,
+        };
+        use nara_world_3d::{VolumetricCloudsFeature3d, VolumetricFogFeature3d};
+        let mut fog = VolumetricFogFeature3d::default();
+        let mut clouds = VolumetricCloudsFeature3d::default();
+        let instance = || {
+            wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+            })
+        };
+        let first = instance();
+        for (index, instance) in [first.clone(), first, instance()].into_iter().enumerate() {
+            if index == 2 {
+                // Gpu3dPass clears all owners when changing epochs across instances.
+                fog.clear_caches();
+                clouds.clear_caches();
+            }
+            let gpu = GpuContext::request(instance, None).unwrap();
+            let device = gpu.device();
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &nara_render_3d::scene_lighting_layout_entries(),
+            });
+            let mut ctx = EffectPsoContext3d {
+                device,
+                scene_lighting_layout: Some(&layout),
+                pipeline_cache: None,
+                allow_dispatch: false,
+            };
+            for (feature, expected) in [(&mut fog as &mut dyn RenderFeature3d, 6), (&mut clouds, 2)]
+            {
+                let mut recipes = Vec::new();
+                for sample_count in [1, 4] {
+                    feature.collect_pso_recipes(
+                        &EffectPsoView3d {
+                            color_format: wgpu::TextureFormat::Rgba16Float,
+                            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+                            sample_count,
+                        },
+                        &mut recipes,
+                    );
+                }
+                assert_eq!(recipes.len(), expected);
+                for (i, recipe) in recipes.iter().enumerate() {
+                    ctx.allow_dispatch = false;
+                    for other in &recipes[i..] {
+                        assert_eq!(
+                            feature.prewarm_pso(&ctx, other),
+                            PsoPrewarmOutcome::Pending,
+                            "device {index}, recipe {other:?}"
+                        );
+                    }
+                    ctx.allow_dispatch = true;
+                    assert_eq!(
+                        feature.prewarm_pso(&ctx, recipe),
+                        PsoPrewarmOutcome::Resident { cache_hit: false }
+                    );
+                    ctx.allow_dispatch = false;
+                    assert_eq!(
+                        feature.prewarm_pso(&ctx, recipe),
+                        PsoPrewarmOutcome::Resident { cache_hit: true }
+                    );
+                }
+            }
+        }
+    }
+
+    fn reject_fog(render: &mut FogRenderTest, world: &World, cameras: &[TestView]) {
+        struct RejectFrame;
+        impl RenderPass for RejectFrame {
+            fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+                Err(WgpuRenderError::InvalidTarget(
+                    "test rejects fog submission",
+                ))
+            }
+        }
+
+        let reject = PassId("test.reject_fog");
+        render
+            .renderer
+            .passes_mut()
+            .register_overlay(reject, RejectFrame)
+            .unwrap();
+        let input = render.input(world, cameras, Color::BLACK);
+        assert!(matches!(
+            render.renderer.render_to_image(world, &input),
+            Err(WgpuRenderError::InvalidTarget(
+                "test rejects fog submission"
+            ))
+        ));
+        render.renderer.passes_mut().remove_overlay(reject).unwrap();
+    }
 
     struct FogFrame {
         extent: Extent2d,
@@ -329,7 +595,13 @@ mod native {
             builder.add_image(self.image);
             let frame = builder.build().unwrap();
             self.frame_index += 1;
-            RenderInput::capture(world, frame.packets()[0].clone())
+            let offset = world
+                .get_resource::<nara_scene::WorldOriginOffset3d>()
+                .map_or([0.0; 3], |origin| origin.accumulated_offset);
+            RenderInput::capture(
+                world,
+                frame.packets()[0].clone().with_world_origin_offset(offset),
+            )
         }
     }
 
@@ -374,15 +646,6 @@ mod native {
     #[test]
     #[ignore = "requires a native Vulkan adapter"]
     fn fog_history_survives_rollback_and_releases_an_empty_batch() {
-        struct RejectFrame;
-        impl RenderPass for RejectFrame {
-            fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-                Err(WgpuRenderError::InvalidTarget(
-                    "test rejects fog submission",
-                ))
-            }
-        }
-
         let mut world = World::new();
         let cameras = [TestView::orthographic(
             world.spawn(Camera::pbr_3d()).id(),
@@ -411,24 +674,14 @@ mod native {
         );
         let initial = render.draw(&world, &cameras).pixel(32, 32);
         assert!(initial[0] > 180 && initial[1] < 25, "{initial:?}");
-        world.get_mut::<FogVolume3d>(medium).unwrap().emissive = Vec3::Y.into();
+        world.get_mut::<FogVolume3d>(medium).unwrap().emissive.r = 0.4;
 
-        let reject = PassId("test.reject_fog");
-        render
-            .renderer
-            .passes_mut()
-            .register_overlay(reject, RejectFrame)
-            .unwrap();
-        let input = render.input(&world, &cameras, Color::BLACK);
-        assert!(matches!(
-            render.renderer.render_to_image(&world, &input),
-            Err(WgpuRenderError::InvalidTarget(
-                "test rejects fog submission"
-            ))
-        ));
-        render.renderer.passes_mut().remove_overlay(reject).unwrap();
+        reject_fog(&mut render, &world, &cameras);
         let blended = render.draw(&world, &cameras).pixel(32, 32);
-        assert!(blended[0] > 160 && blended[1] > 40, "{blended:?}");
+        assert!(
+            blended[0] > 180 && blended[0] < initial[0] && blended[1] < 25,
+            "{initial:?} -> {blended:?}"
+        );
 
         let views = ExtractedViews::default();
         let empty = RenderFrameBuilder::new(render.source, render.frame_index, &views)
@@ -437,8 +690,11 @@ mod native {
         render.frame_index += 1;
         render.renderer.render_frame(&world, &empty, &[]).unwrap();
         let restarted = render.draw(&world, &cameras);
-        let green = restarted.pixel(32, 32);
-        assert!(green[1] > 180 && green[0] < 25, "{green:?}");
+        let fresh = restarted.pixel(32, 32);
+        assert!(
+            blended[0] > fresh[0] + 35 && fresh[0] > 70,
+            "{blended:?} vs {fresh:?}"
+        );
         assert!(
             restarted.work.created_texture_calls >= 3,
             "medium and both history volumes must be rebuilt"

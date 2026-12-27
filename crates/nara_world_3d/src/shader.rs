@@ -103,7 +103,7 @@ mod tests {
             (
                 "CLOUDS_NOISE_3D",
                 builtin::CLOUDS_NOISE_3D(),
-                &[(Compute, "generate_noise")][..],
+                &[(Compute, "generate_noise"), (Compute, "generate_weather")][..],
             ),
             (
                 "CLOUDS_3D",

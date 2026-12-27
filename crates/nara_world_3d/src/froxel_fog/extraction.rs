@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec2, Vec3};
@@ -8,7 +11,7 @@ use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMappi
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
 
-use nara_render_data_3d::WorldBudgetCount3d;
+use nara_render_data_3d::{FogNoiseSpace3d, FogVolumeNoise3d, WorldBudgetCount3d};
 
 use super::{FogVolume3d, FogVolumeBlend3d, MAX_FOG_VOLUMES, VolumetricFog3d};
 use crate::gpu::{Surface, SurfaceExtraction};
@@ -20,14 +23,16 @@ pub(super) struct FogExtraction {
     settings: Option<(WorldId, QueryState<FogQuery>)>,
     surfaces: SurfaceExtraction<FogVolume3d>,
     pub views: HashMap<RenderViewId, FogView>,
-    volume_candidates: Vec<(f64, Entity, GpuFogVolume)>,
+    volume_candidates: Vec<Candidate>,
     pub volume_stats: WorldBudgetCount3d,
 }
 
 pub(super) struct FogView {
     pub settings: VolumetricFog3d,
     pub layers: RenderLayers,
-    pub volumes: Vec<GpuFogVolume>,
+    pub volumes: Vec<Candidate>,
+    pub noise_revision: Option<u64>,
+    pub elapsed: f64,
     pub stats: WorldBudgetCount3d,
 }
 
@@ -52,6 +57,58 @@ pub(super) struct GpuFogVolume {
     shape_blend_phase: [f32; 4],
 }
 
+pub(super) struct Candidate {
+    nearest: f64,
+    entity: Entity,
+    pub bounds: Aabb3d,
+    pub volume: GpuFogVolume,
+    pub noise: Option<FogVolumeNoise3d>,
+}
+
+// Phase and strength vary continuously. Only changes to the source reset history.
+fn noise_revision(volumes: &[Candidate]) -> Option<u64> {
+    let mut revision = None;
+    for candidate in volumes {
+        if let Some(noise) = candidate.noise {
+            let hash = revision.get_or_insert_with(DefaultHasher::new);
+            candidate.entity.hash(hash);
+            (noise.space as u32, noise.channel as u32).hash(hash);
+        }
+    }
+    revision.map(|hash| hash.finish())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct GpuNoise {
+    scale_strength: [f32; 4],
+    phase_contrast: [f32; 4],
+    channel_space: [u32; 4],
+}
+
+impl GpuNoise {
+    pub fn pack(noise: Option<FogVolumeNoise3d>, origin: [f64; 3], elapsed: f64) -> Self {
+        let Some(n) = noise else {
+            return Self::zeroed();
+        };
+        let phase = Vec3::from_array(std::array::from_fn(|axis| {
+            let anchor = if n.space == FogNoiseSpace3d::WorldAnchored {
+                origin[axis]
+            } else {
+                0.0
+            };
+            let advection = f64::from(n.velocity[axis]) * elapsed;
+            ((anchor - advection) * f64::from(n.scale[axis]) + f64::from(n.offset[axis]))
+                .rem_euclid(1.0) as f32
+        }));
+        Self {
+            scale_strength: n.scale.extend(n.strength).to_array(),
+            phase_contrast: phase.extend(n.contrast).to_array(),
+            channel_space: [n.channel as u32, n.space as u32, 0, 0],
+        }
+    }
+}
+
 impl FogExtraction {
     pub fn capture(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.volume_stats = WorldBudgetCount3d::default();
@@ -64,17 +121,22 @@ impl FogExtraction {
             .retain(|id, _| self.surfaces.view_layers.contains_key(id));
 
         for view in frames.iter().flat_map(|frame| frame.views()) {
-            let Some(layers) = self.surfaces.view_layers.get(&view.id).map(|v| v.layers()) else {
+            let Some(visibility) = self.surfaces.view_layers.get(&view.id) else {
                 continue;
             };
+            let layers = visibility.layers();
             let atmosphere = self.settings.as_ref().and_then(|(_, query)| {
                 query
                     .iter_manual(world)
                     .find(|(entity, fog)| {
                         fog.enabled
-                            && world
-                                .get::<RenderLayers>(*entity)
-                                .is_none_or(|mask| layers.intersects(*mask))
+                            && visibility.sees(
+                                *entity,
+                                world
+                                    .get::<RenderLayers>(*entity)
+                                    .copied()
+                                    .unwrap_or_default(),
+                            )
                             && world
                                 .get::<InheritedVisibility>(*entity)
                                 .is_none_or(|visibility| visibility.get())
@@ -109,14 +171,16 @@ impl FogExtraction {
                         .get::<RenderLayers>(surface.entity)
                         .copied()
                         .unwrap_or_default();
-                    if !layers.intersects(mask) {
+                    if !visibility.sees(surface.entity, mask) {
                         return None;
                     }
                     bounds.volume(surface, settings)
                 }));
             let submitted = self.volume_candidates.len();
-            let cmp = |a: &(f64, Entity, GpuFogVolume), b: &(f64, Entity, GpuFogVolume)| {
-                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+            let cmp = |a: &Candidate, b: &Candidate| {
+                a.nearest
+                    .total_cmp(&b.nearest)
+                    .then_with(|| a.entity.cmp(&b.entity))
             };
             if submitted > MAX_FOG_VOLUMES {
                 self.volume_candidates
@@ -130,7 +194,8 @@ impl FogExtraction {
             let has_global_fog = settings.base_density > 0.0
                 && (settings.extinction_scale > 0.0
                     || settings.emissive_color.to_vec3().max_element() > 0.0);
-            let has_local_fog = self.volume_candidates.iter().any(|(_, _, volume)| {
+            let has_local_fog = self.volume_candidates.iter().any(|candidate| {
+                let volume = &candidate.volume;
                 volume.albedo_density[3] > 0.0
                     && (settings.extinction_scale > 0.0
                         || volume.emissive_edge[..3]
@@ -143,6 +208,8 @@ impl FogExtraction {
             }
             let captured = self.views.entry(view.id).or_insert_with(|| FogView {
                 volumes: Vec::new(),
+                noise_revision: None,
+                elapsed: 0.0,
                 layers,
                 settings,
                 stats,
@@ -151,9 +218,9 @@ impl FogExtraction {
             captured.layers = layers;
             captured.stats = stats;
             captured.volumes.clear();
-            captured
-                .volumes
-                .extend(self.volume_candidates.iter().map(|entry| entry.2));
+            captured.volumes.append(&mut self.volume_candidates);
+            captured.noise_revision = noise_revision(&captured.volumes);
+            captured.elapsed = crate::gpu::virtual_elapsed(world, frames);
         }
     }
 }
@@ -236,7 +303,7 @@ impl ViewBounds {
         &self,
         surface: &Surface<FogVolume3d>,
         settings: VolumetricFog3d,
-    ) -> Option<(f64, Entity, GpuFogVolume)> {
+    ) -> Option<Candidate> {
         let volume = surface.component.sanitized();
         if volume.half_extents.min_element() == 0.0
             || (volume.density == 0.0 && volume.blend_mode != FogVolumeBlend3d::Override)
@@ -269,10 +336,12 @@ impl ViewBounds {
             return None;
         }
         let nearest = (center.abs() - half).max(Vec3::ZERO).as_dvec3();
-        Some((
-            nearest.length_squared(),
-            surface.entity,
-            GpuFogVolume {
+        Some(Candidate {
+            nearest: nearest.length_squared(),
+            entity: surface.entity,
+            bounds,
+            noise: volume.noise,
+            volume: GpuFogVolume {
                 relative_to_unit: relative_to_unit.to_cols_array_2d(),
                 albedo_density: volume.albedo.to_vec3().extend(volume.density).to_array(),
                 emissive_edge: volume
@@ -287,7 +356,7 @@ impl ViewBounds {
                     0.0,
                 ],
             },
-        ))
+        })
     }
 }
 
@@ -296,6 +365,96 @@ mod tests {
     use super::*;
     use nara_render_core::{Extent2d, ViewportRect};
     use nara_render_data::CameraProjection;
+
+    #[test]
+    fn excluded_local_and_global_media_never_enter_selection() {
+        use nara_render_data_3d::CameraEntityExclusions3d;
+        let mut world = World::new();
+        let global = world
+            .spawn(VolumetricFog3d {
+                enabled: true,
+                base_density: 0.1,
+                ..Default::default()
+            })
+            .id();
+        let local = world
+            .spawn((
+                FogVolume3d {
+                    density: 0.3,
+                    ..Default::default()
+                },
+                GlobalTransform::from(nara_scene::spatial::Transform::from_xyz(0.0, 0.0, -5.0)),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let camera = world.spawn_empty().id();
+        let mapping = CameraProjection::default()
+            .view_mapping(Mat4::IDENTITY, ViewportRect::new(0, 0, 32, 32).unwrap())
+            .unwrap();
+        let frame = crate::gpu::test_frame(&world, [(camera, mapping)]);
+        let mut extraction = FogExtraction::default();
+        for (excluded, density, count) in [
+            (vec![global], 0.0, 1),
+            (vec![local], 0.1, 0),
+            (vec![global, local], 0.0, 0),
+        ] {
+            world
+                .entity_mut(camera)
+                .insert(CameraEntityExclusions3d(excluded.into_iter().collect()));
+            extraction.capture(&world, &[&frame]);
+            assert_eq!(extraction.views.is_empty(), density == 0.0 && count == 0);
+            if let Some(view) = extraction.views.get(&frame.views()[0].id) {
+                assert_eq!(view.settings.base_density, density);
+                assert_eq!(view.volumes.len(), count);
+            }
+        }
+    }
+
+    #[test]
+    fn history_tracks_discrete_noise_changes_only() {
+        let mut volumes = [Candidate {
+            nearest: 0.0,
+            entity: Entity::PLACEHOLDER,
+            bounds: Aabb3d::new(-Vec3::ONE, Vec3::ONE).unwrap(),
+            volume: GpuFogVolume::zeroed(),
+            noise: None,
+        }];
+        assert_eq!(noise_revision(&volumes), None);
+        volumes[0].noise = Some(FogVolumeNoise3d::default());
+        let initial = noise_revision(&volumes).unwrap();
+        let noise = volumes[0].noise.as_mut().unwrap();
+        noise.strength = 0.1;
+        noise.velocity = Vec3::Y;
+        noise.offset = Vec3::splat(0.25);
+        assert_eq!(noise_revision(&volumes), Some(initial));
+        volumes[0].noise.as_mut().unwrap().channel = nara_render_data_3d::FogNoiseChannel3d::Alpha;
+        let alpha = noise_revision(&volumes).unwrap();
+        assert_ne!(initial, alpha);
+        volumes[0].noise.as_mut().unwrap().space = FogNoiseSpace3d::LocalAnchored;
+        assert_ne!(noise_revision(&volumes), Some(alpha));
+    }
+
+    #[test]
+    fn xyz_noise_phase_preserves_submetre_detail_across_rebases() {
+        let mut n = FogVolumeNoise3d {
+            scale: Vec3::new(0.7, -0.33, 1.25),
+            velocity: Vec3::new(0.1, 0.3, -0.25),
+            ..Default::default()
+        };
+        let elapsed = 123456.75;
+        let origin = [50000.123456, -50000.765432, 50000.000012];
+        let packed = GpuNoise::pack(Some(n), origin, elapsed);
+        for (i, value) in origin.into_iter().enumerate() {
+            let expected = ((value - elapsed * f64::from(n.velocity[i])) * f64::from(n.scale[i]))
+                .rem_euclid(1.0);
+            assert_eq!(packed.phase_contrast[i], expected as f32);
+        }
+        n.space = FogNoiseSpace3d::LocalAnchored;
+        assert_eq!(
+            GpuNoise::pack(Some(n), origin, elapsed).phase_contrast,
+            GpuNoise::pack(Some(n), [0.0; 3], elapsed).phase_contrast
+        );
+    }
 
     #[test]
     fn fog_volume_overflow_tracks_submitted_and_dropped_and_keeps_nearest() {

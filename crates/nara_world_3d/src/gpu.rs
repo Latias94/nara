@@ -3,6 +3,7 @@ mod lighting;
 mod pipeline;
 mod resources;
 mod volume;
+pub(crate) mod volume_noise;
 
 use nara_core::Mat3;
 

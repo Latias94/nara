@@ -22,6 +22,15 @@ impl From<&RenderFeature3dView<'_>> for PipelineKey {
 }
 
 impl PipelineKey {
+    pub(crate) fn effect(view: nara_render_3d::EffectPsoView3d) -> Option<Self> {
+        Some(Self {
+            color: Some(view.color_format),
+            shadow: false,
+            depth: view.depth_format?,
+            samples: view.sample_count,
+        })
+    }
+
     pub(crate) fn depth(view: &RenderFeature3dView<'_>, shadow: bool) -> Self {
         Self {
             color: None,

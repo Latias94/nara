@@ -1,9 +1,13 @@
+use crate::gpu::volume_noise::WorldVolumeNoise;
+use nara_render_3d::{
+    EffectPsoContext3d, EffectPsoRecipeKey3d, EffectPsoView3d, PsoPrewarmOutcome,
+};
 use nara_render_core::gpu::GpuAllocationId;
 use std::collections::HashMap;
 
 use crate::shader::builtin::{
-    CLOUDS_3D, CLOUDS_3D_PROJECT_SHADOW_WORKGROUP_SIZE, CLOUDS_NOISE_3D,
-    CLOUDS_NOISE_3D_GENERATE_NOISE_WORKGROUP_SIZE, dispatch,
+    CLOUDS_3D, CLOUDS_3D_PROJECT_SHADOW_WORKGROUP_SIZE,
+    CLOUDS_NOISE_3D_GENERATE_WEATHER_WORKGROUP_SIZE, dispatch,
 };
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Vec2, Vec3};
@@ -67,8 +71,7 @@ const CLOUD_HISTORY: [&str; 2] = [
     "nara.world3d.clouds.geometry",
 ];
 const NOISE_LABEL: &str = "nara_clouds_noise";
-const NOISE_SIZE: u32 = 64;
-const WEATHER_SIZE: u32 = NOISE_SIZE * 2;
+const WEATHER_SIZE: u32 = 128;
 const SHADOW_SIZE: u32 = 256;
 const SHADOW_EXTENT: Extent2d = Extent2d {
     width: SHADOW_SIZE,
@@ -262,7 +265,7 @@ struct CloudGpu {
     weather_override: Option<wgpu::TextureView>,
     sampler: wgpu::Sampler,
     generate: wgpu::ComputePipeline,
-    noise_bindings: wgpu::BindGroup,
+    weather_bindings: wgpu::BindGroup,
     initialization: GpuInitialization,
     shadow: wgpu::ComputePipeline,
     shadow_bindings: Vec<ShadowBindings>,
@@ -294,24 +297,12 @@ pub(crate) fn raymarch_inputs() -> [wgpu::BindGroupLayoutEntry; 4] {
 }
 
 impl CloudGpu {
-    fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>) -> Self {
+    fn new(
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        shared: &WorldVolumeNoise,
+        noise: wgpu::TextureView,
+    ) -> Self {
         let device = gpu.device();
-        let noise = gpu
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some(NOISE_LABEL),
-                size: wgpu::Extent3d {
-                    width: NOISE_SIZE,
-                    height: NOISE_SIZE,
-                    depth_or_array_layers: NOISE_SIZE,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
         let weather = gpu
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("nara_cloud_weather"),
@@ -328,15 +319,14 @@ impl CloudGpu {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        let shader = shader_module(device, NOISE_LABEL, CLOUDS_NOISE_3D());
         let pipeline_cache = gpu.pipeline_cache();
-        let generate = compute_pipeline(device, pipeline_cache, &shader, None, "generate_noise");
-        let noise_bindings = nara_render_core::gpu::GpuContext::create_bind_group(
+        let generate = shared.weather_pipeline(gpu);
+        let weather_bindings = nara_render_core::gpu::GpuContext::create_bind_group(
             device,
             &wgpu::BindGroupDescriptor {
                 label: Some(NOISE_LABEL),
                 layout: &generate.get_bind_group_layout(0),
-                entries: &[texture_entry(0, &noise), texture_entry(1, &weather)],
+                entries: &[texture_entry(1, &weather)],
             },
         );
         let sampler = repeat_linear_sampler(device, NOISE_LABEL);
@@ -364,7 +354,7 @@ impl CloudGpu {
             weather_override: None,
             sampler,
             generate,
-            noise_bindings,
+            weather_bindings,
             initialization: GpuInitialization::default(),
             shadow,
             shadow_bindings: Vec::new(),
@@ -388,18 +378,18 @@ impl CloudGpu {
         Ok(())
     }
 
-    fn generate_noise(&self, gpu: &mut RenderFeature3dPrepare<'_, '_>) {
+    fn generate_weather(&self, gpu: &mut RenderFeature3dPrepare<'_, '_>) {
         self.initialization.run(gpu, |gpu| {
-            gpu.insert_debug_marker("world.clouds.noise");
+            gpu.insert_debug_marker("world.clouds.weather");
             let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(NOISE_LABEL),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.generate);
-            pass.set_bind_group(0, &self.noise_bindings, &[]);
-            let [x, y, z] = dispatch::dispatch_workgroups_3d(
-                [NOISE_SIZE; 3],
-                CLOUDS_NOISE_3D_GENERATE_NOISE_WORKGROUP_SIZE,
+            pass.set_bind_group(0, &self.weather_bindings, &[]);
+            let [x, y, z] = dispatch::dispatch_workgroups_2d(
+                [WEATHER_SIZE; 2],
+                CLOUDS_NOISE_3D_GENERATE_WEATHER_WORKGROUP_SIZE,
             );
             pass.dispatch_workgroups(x, y, z);
         });
@@ -413,7 +403,7 @@ impl CloudGpu {
         wind: &WindField3d,
         uniform: &CloudUniform,
     ) -> Result<(), WgpuRenderError> {
-        self.generate_noise(gpu);
+        self.generate_weather(gpu);
         self.shadow_bindings
             .retain(|entry| entry.residency.is_live() && entry.wind_residency.is_live());
         let cached = self.shadow_bindings.iter().position(|entry| {
@@ -607,10 +597,18 @@ pub struct VolumetricCloudsFeature3d {
     world: Option<WorldId>,
     origin: WorldOriginOffset3d,
     elapsed: f64,
+    shared: WorldVolumeNoise,
     gpu: Option<CloudGpu>,
 }
 
 impl VolumetricCloudsFeature3d {
+    pub(crate) fn with_noise(shared: WorldVolumeNoise) -> Self {
+        Self {
+            shared,
+            ..Default::default()
+        }
+    }
+
     /// Returns the number of eligible hero clouds omitted from the view's eight GPU slots.
     #[must_use]
     pub fn hero_cloud_overflow(&self, view: RenderViewId) -> usize {
@@ -619,6 +617,22 @@ impl VolumetricCloudsFeature3d {
 }
 
 impl RenderFeature3d for VolumetricCloudsFeature3d {
+    fn collect_pso_recipes(&self, _: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
+        if !self.compute_unavailable {
+            WorldVolumeNoise::collect(out, true);
+        }
+    }
+    fn prewarm_pso(
+        &mut self,
+        ctx: &EffectPsoContext3d<'_>,
+        key: &EffectPsoRecipeKey3d,
+    ) -> PsoPrewarmOutcome {
+        self.shared.prewarm(ctx, key)
+    }
+    fn pso_shader_fingerprint(&self) -> [u8; 32] {
+        WorldVolumeNoise::fingerprint()
+    }
+
     fn prepare_device(
         &mut self,
         capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
@@ -795,7 +809,10 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 // The raymarch travels from the receiver toward the selected emitter.
                 uniform.sun_direction = (-projection.light_direction).extend(0.0).to_array();
             }
-            let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
+            let noise = self.shared.read(gpu);
+            let state = self
+                .gpu
+                .get_or_insert_with(|| CloudGpu::new(gpu, &self.shared, noise));
             state.select_weather(gpu, self.authored.weather.as_ref())?;
             state.project_shadow(gpu, image, residency, wind_field, &uniform)?;
         }
@@ -909,9 +926,12 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             (volume_wind(wind_field), light_mask),
             &self.authored,
         );
-        let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
+        let noise = self.shared.read(gpu);
+        let state = self
+            .gpu
+            .get_or_insert_with(|| CloudGpu::new(gpu, &self.shared, noise));
         state.select_weather(gpu, self.authored.weather.as_ref())?;
-        state.generate_noise(gpu);
+        state.generate_weather(gpu);
         gpu.insert_debug_marker("world.clouds.raymarch");
         state.pass.prepare(
             view,
@@ -954,6 +974,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     }
 
     fn clear_caches(&mut self) {
+        self.shared.clear();
         self.gpu = None;
         self.history = ViewHistory::default();
         self.presentations.clear();

@@ -1,0 +1,183 @@
+//! One periodic Perlin-Worley field per installed world and device epoch.
+use super::{GpuInitialization, compute_pipeline, shader_module, texture_entry};
+use crate::shader::builtin::{
+    CLOUDS_NOISE_3D, CLOUDS_NOISE_3D_GENERATE_NOISE_WORKGROUP_SIZE, dispatch,
+};
+use nara_render_3d::{
+    EffectPsoContext3d, EffectPsoOwnerId, EffectPsoPassKind, EffectPsoRecipeKey3d, EffectPsoView3d,
+    PsoPrewarmOutcome, RenderFeature3dPrepare,
+};
+use nara_render_core::gpu::GpuEpoch;
+use std::sync::{Arc, Mutex};
+
+const SIZE: u32 = 64;
+const LABEL: &str = "nara_world_volume_noise";
+const OWNER: EffectPsoOwnerId = EffectPsoOwnerId("nara.world.volume_noise");
+const ENTRIES: [&str; 2] = ["generate_noise", "generate_weather"];
+
+#[derive(Default, Clone)]
+pub(crate) struct WorldVolumeNoise(Arc<Mutex<Option<Epoch>>>);
+
+struct Epoch {
+    id: Option<GpuEpoch>,
+    device: wgpu::Device,
+    shader: wgpu::ShaderModule,
+    pipelines: [Option<wgpu::ComputePipeline>; 2],
+    field: Option<Field>,
+}
+
+struct Field {
+    view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+    initialization: GpuInitialization,
+}
+
+impl Epoch {
+    fn pipeline(
+        &mut self,
+        index: usize,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> &wgpu::ComputePipeline {
+        self.pipelines[index].get_or_insert_with(|| {
+            compute_pipeline(&self.device, cache, &self.shader, None, ENTRIES[index])
+        })
+    }
+}
+
+impl WorldVolumeNoise {
+    pub fn collect(out: &mut Vec<EffectPsoRecipeKey3d>, weather: bool) {
+        // Both compute pipelines are independent of the render target.
+        for variant in 0..=u64::from(weather) {
+            let key = EffectPsoRecipeKey3d {
+                owner: OWNER,
+                pass: EffectPsoPassKind::Compute,
+                view: EffectPsoView3d {
+                    color_format: wgpu::TextureFormat::Rgba8Unorm,
+                    depth_format: None,
+                    sample_count: 1,
+                },
+                variant,
+            };
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+    }
+
+    pub fn fingerprint() -> [u8; 32] {
+        OWNER.shader_fingerprint(&[CLOUDS_NOISE_3D()])
+    }
+
+    pub fn prewarm(
+        &self,
+        ctx: &EffectPsoContext3d<'_>,
+        key: &EffectPsoRecipeKey3d,
+    ) -> PsoPrewarmOutcome {
+        if key.owner != OWNER || key.pass != EffectPsoPassKind::Compute || key.variant > 1 {
+            return PsoPrewarmOutcome::Unsupported;
+        }
+        let index = key.variant as usize;
+        let mut state = self.0.lock().unwrap();
+        if state
+            .as_ref()
+            .is_some_and(|s| s.device == *ctx.device && s.pipelines[index].is_some())
+        {
+            return PsoPrewarmOutcome::Resident { cache_hit: true };
+        }
+        if !ctx.allow_dispatch {
+            return PsoPrewarmOutcome::Pending;
+        }
+        Self::epoch(&mut state, ctx.device, None).pipeline(index, ctx.pipeline_cache);
+        PsoPrewarmOutcome::Resident { cache_hit: false }
+    }
+
+    // Prewarm runs after clear_caches but has no epoch token. Adopt the real
+    // token on first use. Device equality alone is scoped to a wgpu instance.
+    fn epoch<'a>(
+        slot: &'a mut Option<Epoch>,
+        device: &wgpu::Device,
+        id: Option<GpuEpoch>,
+    ) -> &'a mut Epoch {
+        if slot.as_ref().is_some_and(|s| {
+            s.device != *device || s.id.zip(id).is_some_and(|(old, new)| old != new)
+        }) {
+            *slot = None;
+        }
+        let epoch = slot.get_or_insert_with(|| Epoch {
+            id,
+            device: device.clone(),
+            shader: shader_module(device, LABEL, CLOUDS_NOISE_3D()),
+            pipelines: [None, None],
+            field: None,
+        });
+        epoch.id = id.or(epoch.id);
+        epoch
+    }
+
+    pub fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    pub fn weather_pipeline(&self, gpu: &RenderFeature3dPrepare<'_, '_>) -> wgpu::ComputePipeline {
+        Self::epoch(
+            &mut self.0.lock().unwrap(),
+            gpu.device(),
+            Some(gpu.gpu_context().epoch()),
+        )
+        .pipeline(1, gpu.pipeline_cache())
+        .clone()
+    }
+
+    pub fn read(&self, gpu: &mut RenderFeature3dPrepare<'_, '_>) -> wgpu::TextureView {
+        let mut state = self.0.lock().unwrap();
+        let epoch = Self::epoch(&mut state, gpu.device(), Some(gpu.gpu_context().epoch()));
+        let pipeline = epoch.pipeline(0, gpu.pipeline_cache()).clone();
+        let field = epoch.field.get_or_insert_with(|| {
+            let view = gpu
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(LABEL),
+                    size: wgpu::Extent3d {
+                        width: SIZE,
+                        height: SIZE,
+                        depth_or_array_layers: SIZE,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D3,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default());
+            let group = nara_render_core::gpu::GpuContext::create_bind_group(
+                gpu.device(),
+                &wgpu::BindGroupDescriptor {
+                    label: Some(LABEL),
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &[texture_entry(0, &view)],
+                },
+            );
+            Field {
+                view,
+                group,
+                initialization: GpuInitialization::default(),
+            }
+        });
+        field.initialization.run(gpu, |gpu| {
+            gpu.insert_debug_marker("world.volume_noise");
+            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(LABEL),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &field.group, &[]);
+            let [x, y, z] = dispatch::dispatch_workgroups_3d(
+                [SIZE; 3],
+                CLOUDS_NOISE_3D_GENERATE_NOISE_WORKGROUP_SIZE,
+            );
+            pass.dispatch_workgroups(x, y, z);
+        });
+        field.view.clone()
+    }
+}
