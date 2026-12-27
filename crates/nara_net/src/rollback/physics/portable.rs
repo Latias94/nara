@@ -21,6 +21,85 @@ use crate::{
     },
 };
 
+/// Query live components at audit time. Gameplay can attach transient forces
+/// and controllers after registration. The native solver section does not own
+/// these ECS values. Games can supply a section keyed by the component type.
+pub(crate) fn audit(runner: &RollbackWorldRunner, missing: &mut Vec<&'static str>) {
+    let w = runner.app().world();
+    macro_rules! require {
+        ($($ty:ty),+) => {$(
+            let key = std::any::type_name::<$ty>();
+            if !runner.portable.contains_key(key) && entities_with::<$ty>(w).next().is_some() { missing.push(key); }
+        )+};
+    }
+    require!(
+        nara_physics::PhysicsMaterial,
+        nara_physics::PhysicsInterpolation
+    );
+    #[cfg(feature = "baryx-2d")]
+    {
+        use nara_physics2d::prelude::*;
+        require!(
+            ExternalForce2d,
+            ExternalForceAtPoint2d,
+            ExternalImpulse2d,
+            ExternalImpulseAtPoint2d,
+            CharacterMotor2d,
+            CharacterState2d,
+            TopDownCharacter,
+            PlatformerCharacter,
+            Teleport2d,
+            GravityScale2d,
+            PhysicsArea2d,
+            CollisionGroups2d,
+            Damping2d,
+            Dominance2d,
+            MassProperties2d,
+            LockedAxes2d,
+            OneWayCollider2d,
+            OneWayPassThrough2d,
+            Joint2d,
+            Sensor2d,
+            Ccd2d,
+            TilemapColliderGrid2d,
+            TilemapColliders2d
+        );
+    }
+    #[cfg(feature = "baryx-3d")]
+    {
+        use nara_physics3d::prelude::*;
+        require!(
+            ExternalForce3d,
+            ExternalForceAtPoint3d,
+            ExternalImpulse3d,
+            ExternalImpulseAtPoint3d,
+            StepForce3d,
+            CharacterMotor3d,
+            CharacterState3d,
+            CharacterController3d,
+            RaycastVehicle3d,
+            VehicleInput3d,
+            VehicleWheel3d,
+            VehicleWheelState3d,
+            Teleport3d,
+            GravityScale3d,
+            PhysicsArea3d,
+            CollisionGroups3d,
+            Damping3d,
+            Dominance3d,
+            MassProperties3d,
+            LockedAxes3d,
+            Joint3d,
+            JointMotor3d,
+            Sensor3d,
+            Ccd3d,
+            CompoundCollider3d,
+            ColliderOffset3d,
+            PhysicsBodyOwner3d
+        );
+    }
+}
+
 pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError> {
     let world = runner.app().world();
     #[cfg(feature = "baryx-2d")]

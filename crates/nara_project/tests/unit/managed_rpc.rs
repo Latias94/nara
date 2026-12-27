@@ -1,4 +1,5 @@
 use super::*;
+use crate::workflow::mcp::Call;
 use nara_dev_protocol::{
     dev_channel::{
         DevChannelClient, DevControlCommand, DevControlEvent, DevControlRequest, SessionReadiness,
@@ -291,15 +292,25 @@ fn network_observe_managed_play_preserves_bounded_telemetry_and_missing_samples(
         let root = tempfile::tempdir().unwrap();
         let mut session = managed_with_peer(root.path(), &options, mode);
         let mut observe = |view: &str| {
-            let result = session.call_tool(
-                Tool::Observe,
-                json!({"view":view,"max_bytes":4096}),
-                &ToolControl::new(&cancelled, TOOL_TIMEOUT),
-            );
-            assert!(result.ok, "{}", result.value);
-            assert_eq!(result.value["view"], view);
-            assert_eq!(result.value["truncated"], false);
-            result.value["data"].clone()
+            let call = Call::parse(json!({"jsonrpc":"2.0","id": view,"method":"tools/call",
+                "params":{"name":"nara_observe","arguments":{"view":view,"max_bytes":4096}}}))
+            .ok()
+            .unwrap();
+            let mut bytes = Vec::new();
+            session
+                .handle(call, &cancelled, &AtomicBool::new(false), &mut bytes)
+                .unwrap();
+            assert_eq!(bytes.last(), Some(&10));
+            assert!(bytes.len() <= 4096, "{view}: {} bytes", bytes.len());
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reply["id"], view);
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            let result: Value =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(result["view"], view, "{result}");
+            assert_eq!(result["truncated"], false);
+            result["data"].clone()
         };
         let perf = observe("perf");
         let status = observe("status");

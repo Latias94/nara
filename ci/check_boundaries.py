@@ -358,13 +358,16 @@ def check_network_boundaries():
                     f"expected {sorted(expected)}"
                 )
 
-    for target in ((), WASM_TARGET):
-        for profile in ("default", *SHIPPING_PROFILES):
+    for target in ((), WASM_TARGET, ("--target", "all")):
+        profiles = ("default", "headless") if "all" in target else ("default", *SHIPPING_PROFILES)
+        for profile in profiles:
             flags = () if profile == "default" else ("--no-default-features", "--features", profile)
             bans = STOCK_NET_BANS.pattern
             if profile == "headless":
                 bans += f"|{NET_HOST_PACKAGES}"
             check_dependencies("nara", re.compile(bans), *flags, *target)
+        if "all" in target:
+            continue
         # Full profiles legitimately use the renderer, and IndexedDB on browser Wasm.
         for profile in ("full-2d", "full-3d"):
             check_dependencies(

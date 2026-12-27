@@ -97,12 +97,13 @@ impl NaraEffect {
     }
 }
 
-type Inject = fn(&mut World, &[u8]) -> Result<(), NetError>;
+type StagedMessage = Box<dyn FnOnce(&mut World)>;
+type Decode = fn(&World, &[u8]) -> Result<StagedMessage, NetError>;
 pub(super) struct MessageCodec {
     id: TypeId,
     pub(super) key: &'static str,
     pub(super) install: fn(&mut RollbackWorldRunner, u32, &'static str) -> Result<(), NetError>,
-    inject: Inject,
+    decode: Decode,
 }
 struct MessageSection<M>(&'static str, PhantomData<M>);
 impl<M: Message + Clone + serde::Serialize + serde::de::DeserializeOwned>
@@ -176,16 +177,24 @@ struct Sample {
     clear: bool,
     frozen: BTreeMap<(u8, Vec<InputSeatId>), QuantizedInputFrame>,
 }
+pub(super) struct Retiring {
+    runner: RollbackWorldRunner,
+    state: crate::portable::PortableState,
+    pending: Vec<QuantizedHostMessage>,
+    sample: Option<Sample>,
+}
 pub struct NaraSimulation<I: NetworkInput> {
     pub(super) runner: RollbackWorldRunner,
     // Keep the original world available only while Reelback owns pre-import rescue slots.
-    pub(super) retiring: Option<RollbackWorldRunner>,
+    pub(super) retiring: Option<Retiring>,
     pub(super) setup: Option<PortableSetup>,
     pub(super) generation: u64,
     pub(super) dt: Duration,
     pub(super) codecs: BTreeMap<u32, MessageCodec>,
     pending: Vec<QuantizedHostMessage>,
     sample: Option<Sample>,
+    arena: bool,
+    input_conflict: bool,
     marker: PhantomData<I>,
 }
 impl<I: NetworkInput> NaraSimulation<I> {
@@ -194,7 +203,7 @@ impl<I: NetworkInput> NaraSimulation<I> {
         Self::with_step(runner, dt)
     }
     pub fn with_step(mut runner: RollbackWorldRunner, dt: Duration) -> Result<Self, NetError> {
-        if dt.is_zero() || runner.app().is_checkpoint_tainted() {
+        if dt.is_zero() || runner.is_tainted() {
             return Err(NetError::InvalidConfig(
                 "invalid simulation step or tainted checkpoint",
             ));
@@ -209,15 +218,47 @@ impl<I: NetworkInput> NaraSimulation<I> {
             codecs: BTreeMap::new(),
             pending: vec![],
             sample: None,
+            arena: false,
+            input_conflict: false,
             marker: PhantomData,
         })
     }
-    pub(crate) fn complete_handoff(&mut self, policy: &crate::rooms::ArenaRosterPolicy<I>) {
-        self.sample = None;
-        if let Some(setup) = &mut self.setup {
-            setup.state.anchor = policy.anchor;
-            setup.state.delivered_through = policy.delivered_through;
+    pub(super) fn install_candidate(
+        &mut self,
+        runner: RollbackWorldRunner,
+        state: crate::portable::PortableState,
+    ) {
+        let old = Retiring {
+            runner: std::mem::replace(&mut self.runner, runner),
+            state: std::mem::replace(
+                &mut self.setup.as_mut().expect("portable enabled").state,
+                state,
+            ),
+            pending: std::mem::take(&mut self.pending),
+            sample: self.sample.take(),
+        };
+        self.retiring = Some(old);
+        self.release_retired();
+    }
+    pub(super) fn release_retired(&mut self) {
+        if self
+            .retiring
+            .as_ref()
+            .is_some_and(|old| std::sync::Arc::strong_count(&old.runner.owner) == 1)
+        {
+            self.retiring = None;
         }
+    }
+    pub(super) fn validate_manifest(
+        &self,
+        manifest: &crate::schema::HostManifest,
+    ) -> Result<(), NetError> {
+        if self.dt.as_nanos() != manifest.fixed_dt_nanos as u128
+            || self.runner.app().capture_fixed_clock()?.time().timestep() != self.dt
+        {
+            return Err(NetError::ManifestMismatch("fixed timestep".into()));
+        }
+        manifest.verify_input::<I>()
     }
     pub fn runner(&self) -> &RollbackWorldRunner {
         &self.runner
@@ -225,8 +266,11 @@ impl<I: NetworkInput> NaraSimulation<I> {
     pub fn runner_mut(&mut self) -> &mut RollbackWorldRunner {
         &mut self.runner
     }
+    pub(crate) fn clear_input_conflict(&mut self) {
+        self.input_conflict = false;
+    }
     pub fn is_tainted(&self) -> bool {
-        self.runner.app().is_checkpoint_tainted()
+        self.runner.is_tainted()
     }
     pub fn restore_generation(&self) -> u64 {
         self.generation
@@ -255,16 +299,17 @@ impl<I: NetworkInput> NaraSimulation<I> {
                 id,
                 key,
                 install: install_message::<M>,
-                inject: |world, b| {
+                decode: |world, b| {
                     let (m, rest) = postcard::take_from_bytes::<M>(b)?;
                     if !rest.is_empty() {
                         return Err(NetError::Malformed("trailing fixed message"));
                     }
                     world
-                        .get_resource_mut::<Messages<M>>()
-                        .ok_or_else(unregistered::<M>)?
-                        .write(m);
-                    Ok(())
+                        .get_resource::<Messages<M>>()
+                        .ok_or_else(unregistered::<M>)?;
+                    Ok(Box::new(move |w| {
+                        w.resource_mut::<Messages<M>>().write(m);
+                    }))
                 },
             },
         );
@@ -304,23 +349,38 @@ impl<I: NetworkInput> NaraSimulation<I> {
         let tick = before_frame_nara_tick(frame)?;
         let mut seats = BTreeMap::new();
         let mut clear = false;
-        for i in inputs {
-            for (seat, a) in i.to_recorded_actions()?.split_by_seat() {
+        for (player, i) in inputs.iter().enumerate() {
+            let actions = i
+                .to_recorded_actions()
+                .inspect_err(|_| self.input_conflict = self.arena)?;
+            if self.arena
+                && let Err(e) = crate::input::validate_arena_actions(&actions, player, inputs.len())
+            {
+                self.input_conflict = true;
+                return Err(e);
+            }
+            for (seat, a) in actions.split_by_seat() {
                 if seats.insert(seat, a).is_some() {
+                    self.input_conflict = self.arena;
                     return Err(NetError::InvalidConfig("overlapping player seats"));
                 }
             }
             clear |= i.replay_buffer_clear().unwrap_or(false);
         }
-        let actions = RecordedActions::merge_seats(seats)?;
+        let actions = RecordedActions::merge_seats(seats)
+            .inspect_err(|_| self.input_conflict = self.arena)?;
         let w = self.runner.app_mut().world_mut()?;
-        w.insert_resource(StagedEffects::default());
+        let mut writes = Vec::new();
         for msg in inputs.iter().flat_map(NetworkInput::host_messages) {
             let codec = self
                 .codecs
                 .get(&msg.type_tag)
                 .ok_or(NetError::Malformed("unknown host message tag"))?;
-            (codec.inject)(w, &msg.payload)?;
+            writes.push((codec.decode)(w, &msg.payload)?);
+        }
+        w.insert_resource(StagedEffects::default());
+        for write in writes {
+            write(w);
         }
         let result = self
             .runner
@@ -453,31 +513,33 @@ impl<I: NetworkInput> RollbackBackend for NaraSimulation<I> {
     }
     fn restore(&mut self, s: &NaraSnapshot) -> Result<(), NetError> {
         if let Some(old) = &mut self.retiring
-            && std::sync::Arc::ptr_eq(&old.owner, &s.owner)
+            && std::sync::Arc::ptr_eq(&old.runner.owner, &s.owner)
         {
-            std::mem::swap(&mut self.runner, old)
+            old.runner.restore_checkpoint(s)?;
+            std::mem::swap(&mut self.runner, &mut old.runner);
+            std::mem::swap(
+                &mut self.setup.as_mut().expect("portable enabled").state,
+                &mut old.state,
+            );
+            std::mem::swap(&mut self.pending, &mut old.pending);
+            std::mem::swap(&mut self.sample, &mut old.sample);
+        } else {
+            self.runner.restore_checkpoint(s)?;
         }
-        self.runner.restore_checkpoint(s)?;
         self.generation = self.generation.saturating_add(1);
         Ok(())
     }
     fn recycle_slot(&mut self, slot: &mut Option<NaraSnapshot>) {
         if let Some(s) = slot.take() {
             if let Some(old) = &mut self.retiring
-                && std::sync::Arc::ptr_eq(&old.owner, &s.owner)
+                && std::sync::Arc::ptr_eq(&old.runner.owner, &s.owner)
             {
-                old.recycle_checkpoint(s)
+                old.runner.recycle_checkpoint(s)
             } else {
                 self.runner.recycle_checkpoint(s)
             }
         }
-        if self
-            .retiring
-            .as_ref()
-            .is_some_and(|old| std::sync::Arc::strong_count(&old.owner) == 1)
-        {
-            self.retiring = None
-        }
+        self.release_retired();
     }
     fn step(&mut self, frame: BeforeFrame, inputs: &[I]) -> Result<(), NetError> {
         self.step_internal(frame, inputs, None)
@@ -503,9 +565,7 @@ impl<I: NetworkInput> crate::rooms::ArenaBackend for NaraSimulation<I> {
         manifest: &crate::schema::HostManifest,
         settlement: &mut crate::rooms::SettlementCoordinator,
     ) -> Result<(), NetError> {
-        if self.dt.as_nanos() != manifest.fixed_dt_nanos as u128 {
-            return Err(NetError::ManifestMismatch("fixed timestep".into()));
-        }
+        self.validate_manifest(manifest)?;
         if self.is_tainted() {
             return Err(nara_app::FixedCheckpointError::TaintedWorld.into());
         }
@@ -515,10 +575,17 @@ impl<I: NetworkInput> crate::rooms::ArenaBackend for NaraSimulation<I> {
             setup.manifest.verify_compatible(manifest)?;
             setup.state.anchor.basis = reelback_core::ChecksumBasis::new(manifest.seed, tick);
         }
+        self.arena = manifest.mode == crate::schema::NetMode::Arena;
         for h in std::mem::take(&mut self.runner.hooks).into_values() {
             settlement.register(h)?
         }
         Ok(())
+    }
+    fn validate_input(i: &I, player: usize, players: usize) -> Result<(), NetError> {
+        i.validate_arena_input(player, players)
+    }
+    fn needs_resync(&self) -> bool {
+        self.input_conflict
     }
     fn checkpoint_tainted(&self) -> bool {
         self.is_tainted()

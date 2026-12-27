@@ -4,6 +4,10 @@ use crate::{participant::SettledHostEffect, timeline::completed_next_before};
 pub trait AuthoritySimulation:
     EffectfulBackend<SettledHostEffect> + RollbackBackend<Error = NetError>
 {
+    /// Override for custom input codecs with their negotiated versions.
+    fn verify_input(manifest: &crate::schema::HostManifest) -> Result<(), NetError> {
+        manifest.verify_input::<crate::input::QuantizedInputFrame>()
+    }
     /// Override for App-backed simulations to stop on a tainted checkpoint.
     fn is_checkpoint_tainted(&self) -> bool {
         false
@@ -44,6 +48,11 @@ type Prediction<S> = RollbackSession<
 pub struct AuthorityClientHost<S: AuthoritySimulation, D: TransportDriver> {
     pub room: ClientRoom<D>,
     admitted: Option<SessionId>,
+    session: Option<SessionId>,
+    baseline_required: bool,
+    default_input: S::Input,
+    #[cfg(test)]
+    offline: bool,
     pub settlement: crate::rooms::SettlementCoordinator,
     simulation: S,
     prediction: Prediction<S>,
@@ -72,13 +81,18 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         }
         cfg.mode = SessionMode::AuthoritativeState;
         let mut prediction =
-            RollbackSession::new(cfg, default).map_err(|_| invalid("prediction config"))?;
+            RollbackSession::new(cfg, default.clone()).map_err(|_| invalid("prediction config"))?;
         if let Err(e) = prediction.initialize_from_host(&mut simulation) {
             prediction.close(&mut simulation);
             return Err(invalid(&format!("{e:?}")));
         }
         prediction.set_required_mode_b_scopes(required);
         Ok(Self {
+            session: room.session_id(),
+            baseline_required: false,
+            default_input: default,
+            #[cfg(test)]
+            offline: false,
             room,
             admitted: None,
             settlement: crate::rooms::SettlementCoordinator::new(
@@ -95,8 +109,75 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             quarantine: QuarantineTable::new(),
         })
     }
+    #[cfg(test)]
+    pub(crate) fn offline(
+        room: ClientRoom<D>,
+        simulation: S,
+        cfg: RollbackConfig,
+        default: S::Input,
+        required: &[ScopeId],
+    ) -> Result<Self, NetError> {
+        let mut host = Self::new(room, simulation, cfg, default, required)?;
+        host.offline = true;
+        Ok(host)
+    }
+    fn sync_session(&mut self) -> Result<SessionId, NetError> {
+        let current = self.room.session_id();
+        if current != self.session {
+            if self.session.is_some() {
+                self.admitted = None;
+                self.baseline_required = true;
+                self.prediction.close(&mut self.simulation);
+                self.prediction =
+                    RollbackSession::new(*self.prediction.config(), self.default_input.clone())
+                        .map_err(|_| invalid("prediction reset"))?;
+                self.queue = CutQueue::default();
+                self.applied.clear();
+                self.tracker = ConfirmationCutTracker::new();
+                self.epochs = ScopeEpochTracker::new();
+                self.quarantine = QuarantineTable::new();
+                self.settlement.reset_session();
+            }
+            self.session = current;
+        }
+        current
+            .filter(|_| self.room.stage() == PeerStage::InGame)
+            .ok_or_else(|| invalid("not in game"))
+    }
+    /// After reconnect, replace the previous match's simulation and external
+    /// replica state before confirming a new manifest.
+    pub fn install_baseline(&mut self, mut simulation: S) -> Result<(), NetError> {
+        self.sync_session()?;
+        if !self.baseline_required {
+            return Err(invalid("unexpected baseline"));
+        }
+        let mut next = RollbackSession::new(*self.prediction.config(), self.default_input.clone())
+            .map_err(|_| invalid("baseline config"))?;
+        if next.initialize_from_host(&mut simulation).is_err() {
+            next.close(&mut simulation);
+            return Err(invalid("baseline initialization"));
+        }
+        next.set_required_mode_b_scopes(&self.scopes.iter().copied().collect::<Vec<_>>());
+        self.simulation = simulation;
+        self.prediction = next;
+        self.baseline_required = false;
+        Ok(())
+    }
+    fn require_admission(&mut self) -> Result<(), NetError> {
+        #[cfg(test)]
+        if self.offline && !self.queue.resync {
+            return Ok(());
+        }
+        let session = self.sync_session()?;
+        if self.admitted != Some(session) || self.baseline_required || self.queue.resync {
+            return Err(invalid("manifest or fresh baseline required"));
+        }
+        Ok(())
+    }
     pub fn simulation(&self) -> Option<&S> {
-        (self.prediction.status() != SessionStatus::Poisoned
+        (!self.baseline_required
+            && self.session == self.room.session_id()
+            && self.prediction.status() != SessionStatus::Poisoned
             && !self.simulation.is_checkpoint_tainted())
         .then_some(&self.simulation)
     }
@@ -104,6 +185,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         &self.prediction
     }
     pub fn receive_cut(&mut self, c: AuthorityCutV1) -> Result<bool, NetError> {
+        self.require_admission()?;
         if !self.scopes.contains(&c.scope) {
             return Err(invalid("unexpected scope"));
         }
@@ -129,6 +211,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         frame: BeforeFrame,
         input: S::Input,
     ) -> Result<(), NetError> {
+        self.require_admission()?;
         self.prediction
             .try_receive_remote_input(player, frame, input)
             .map_err(|_| invalid("remote input window"))?;
@@ -140,12 +223,14 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         &mut self,
         manifest: &crate::schema::HostManifest,
     ) -> Result<(), NetError> {
+        self.sync_session()?;
         self.check_manifest(manifest)?;
         self.room
             .send_app_message(Lane::ReliableOrdered, &manifest.encode()?)
             .map_err(|e| NetError::Transport(e.to_string()))
     }
     fn check_manifest(&self, m: &crate::schema::HostManifest) -> Result<(), NetError> {
+        S::verify_input(m)?;
         if m.mode != crate::schema::NetMode::Authoritative
             || m.schema_fingerprint != self.room.schemas().fingerprint()
             || m.seed != self.prediction.config().match_seed
@@ -159,11 +244,10 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         local: &crate::schema::HostManifest,
         bytes: &[u8],
     ) -> Result<(), NetError> {
-        let session = self
-            .room
-            .session_id()
-            .filter(|_| self.room.stage() == PeerStage::InGame)
-            .ok_or_else(|| invalid("not in game"))?;
+        let session = self.sync_session()?;
+        if self.baseline_required {
+            return Err(invalid("fresh baseline required"));
+        }
         if bytes.starts_with(b"NHM1") {
             self.check_manifest(local)?;
             local.verify_compatible(&crate::schema::HostManifest::decode(bytes)?)?;
@@ -182,6 +266,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         world: impl FnOnce(&mut S) -> Result<&mut nara_ecs::World, NetError>,
         publish: impl FnOnce(&[SettledHostEffect]) -> Result<(), NetError>,
     ) -> Result<(), NetError> {
+        self.require_admission()?;
         if self.simulation().is_none() || self.queue.resync {
             return Err(invalid("resync before settlement"));
         }
@@ -200,9 +285,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         Ok(())
     }
     pub fn send_input(&mut self, tick: CompletedTick, bytes: &[u8]) -> Result<(), NetError> {
-        if self.admitted.is_none() || self.admitted != self.room.session_id() {
-            return Err(invalid("manifest not confirmed"));
-        }
+        self.require_admission()?;
         let mtu = self
             .room
             .payload_limits()
@@ -213,7 +296,11 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             .send_input(tick, bytes)
             .map_err(|e| NetError::Transport(e.to_string()))
     }
-    fn rewind(&mut self, restore: BeforeFrame) -> Result<(), NetError> {
+    fn rewind(
+        &mut self,
+        restore: BeforeFrame,
+        enable: &mut impl FnMut(&mut S, EntityKey) -> Result<(), NetError>,
+    ) -> Result<(), NetError> {
         let invalidated = self.prediction.drain_invalidated_authoritative_patches();
         for (scope, t) in invalidated {
             if !self.queue.groups.contains_key(&(t, scope)) {
@@ -222,20 +309,31 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             }
         }
         self.tracker.rewind_to(restore);
-        self.quarantine.cancel_on_rollback(restore);
-        // Partial groups cannot combine with a different predicted suffix.
-        self.queue.groups.retain(|(tick, _), g| {
-            tick.0 < restore.get()
-                || g.parts
-                    .first()
-                    .is_some_and(|p| g.parts.len() == p.expected_parts as usize)
-        });
+        for &(entity, _) in self.quarantine.stage_rollback_cancellations(restore) {
+            if enable(&mut self.simulation, entity).is_err() {
+                self.quarantine.discard_staged_cancellations();
+                self.queue.resync = true;
+                return Err(invalid("replica reactivation failed, resync required"));
+            }
+        }
+        self.quarantine.commit_staged_cancellations();
+        // Reliable shards describe the authority timeline, independent of local replay.
         self.applied.retain(|(t, _)| t.0 < restore.get());
         Ok(())
     }
     /// Require contiguous full cuts per scope. Future or incomplete projections
     /// wait in the bounded queue until the world and structural epoch catch up.
     pub fn reconcile(&mut self, predictor: &impl InputPredictor<S::Input>) -> Result<(), NetError> {
+        self.reconcile_with(predictor, |_, _| {
+            Err(invalid("missing replica reactivation"))
+        })
+    }
+    pub fn reconcile_with(
+        &mut self,
+        predictor: &impl InputPredictor<S::Input>,
+        mut enable: impl FnMut(&mut S, EntityKey) -> Result<(), NetError>,
+    ) -> Result<(), NetError> {
+        self.require_admission()?;
         if self.simulation().is_none() || self.queue.resync {
             return Err(invalid("resync required"));
         }
@@ -245,7 +343,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             .execute_reconcile_effectful(&mut self.simulation, predictor, &mut sink)
             .map_err(aborted)?
         {
-            self.rewind(restore_frame)?
+            self.rewind(restore_frame, &mut enable)?
         }
         let start = self.prediction.frontier().committed.map_or(
             Ok(self.prediction.basis().origin_frame),
@@ -281,7 +379,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
                         &mut sink,
                     )
                     .map_err(aborted)?;
-                self.rewind(boundary)?
+                self.rewind(boundary, &mut enable)?
             } else if !self
                 .prediction
                 .record_authoritative_cut_for_scope(scope, tick)
@@ -325,6 +423,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         tick: CompletedTick,
         disable: impl FnOnce(&mut S, EntityKey) -> Result<(), NetError>,
     ) -> Result<(), NetError> {
+        self.require_admission()?;
         disable(&mut self.simulation, entity)?;
         self.quarantine.quarantine_on_exit(entity, tick);
         Ok(())
@@ -334,6 +433,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         entity: EntityKey,
         enable: impl FnOnce(&mut S, EntityKey) -> Result<(), NetError>,
     ) -> Result<bool, NetError> {
+        self.require_admission()?;
         if !self.quarantine.is_quarantined(entity) {
             return Ok(false);
         }
@@ -344,6 +444,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         &mut self,
         mut safe_release: impl FnMut(&mut S, EntityKey) -> Result<bool, NetError>,
     ) -> Result<(), NetError> {
+        self.require_admission()?;
         if let Some(t) = self.prediction.frontier().committed {
             for (e, exit) in self.quarantine.eligible_for_reclaim(t) {
                 if safe_release(&mut self.simulation, e)? {

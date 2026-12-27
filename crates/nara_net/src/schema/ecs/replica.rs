@@ -109,11 +109,7 @@ impl ReplicaScope {
             )
             .ok_or(NetError::Malformed("cut not materialized"))?;
         let mut rows = Rows::new();
-        let mut ids = BTreeSet::new();
         for &key in &first.members {
-            if !ids.insert(key.network_id) {
-                return Err(NetError::Malformed("conflicting incarnations"));
-            }
             rows.insert(key, Row::default());
         }
         for e in complete.iter().flat_map(|p| &p.entries) {
@@ -121,7 +117,6 @@ impl ReplicaScope {
             let key = e.entity;
             let identity = (key.spawn_incarnation, e.spawn_gen);
             if e.view != ViewMask::ALL
-                || e.spawn_gen == 0
                 || e.revision == 0
                 || self.latest.get(&key.network_id).is_some_and(|&last| {
                     identity < last || identity == last && !self.current.contains_key(&key)

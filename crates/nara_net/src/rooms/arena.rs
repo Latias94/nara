@@ -19,7 +19,7 @@ impl<I> ArenaRosterPolicy<I> {
         basis: ChecksumBasis,
         committed: Option<CompletedTick>,
     ) -> Result<(), NetError> {
-        if self.delivered_through > self.frame.get()
+        if self.delivered_through != self.frame.get()
             || self.reserved_players != cfg.player_count
             || self.frame < self.anchor.basis.origin_frame
             || self.anchor.basis == basis && committed.is_some_and(|t| t.0 >= self.frame.get())
@@ -40,6 +40,9 @@ pub struct ArenaDemux<D> {
     driver: D,
     control: Vec<InboundMessage>,
     bound: BTreeSet<SessionId>,
+    connected: BTreeSet<SessionId>,
+    players: usize,
+    validate: fn(usize, usize, &[u8]) -> bool,
 }
 impl<D> ArenaDemux<D> {
     pub fn new(driver: D) -> Self {
@@ -47,7 +50,42 @@ impl<D> ArenaDemux<D> {
             driver,
             control: vec![],
             bound: Default::default(),
+            connected: Default::default(),
+            players: 0,
+            validate: |_, _, _| true,
         }
+    }
+    // Inspect only the input records. Reelback checks sender against its binding,
+    // timeline epoch and order before admitting these same records to its queues.
+    fn accepts(&self, packet: &[u8]) -> bool {
+        let [
+            WIRE_TAG_ARENA_INPUT_BUNDLE,
+            player,
+            _,
+            _,
+            _,
+            _,
+            count,
+            mut_rest @ ..,
+        ] = packet
+        else {
+            return true;
+        };
+        let mut rest = mut_rest;
+        for _ in 0..*count {
+            let Some((header, tail)) = rest.split_first_chunk::<10>() else {
+                return false;
+            };
+            let len = u16::from_le_bytes([header[8], header[9]]);
+            let Some((record, tail)) = tail.split_at_checked(len.into()) else {
+                return false;
+            };
+            if !(self.validate)(*player as usize, self.players, record) {
+                return false;
+            }
+            rest = tail;
+        }
+        rest.is_empty()
     }
     pub fn take_control(&mut self) -> Vec<InboundMessage> {
         std::mem::take(&mut self.control)
@@ -64,10 +102,19 @@ impl<D: TransportDriver> TransportDriver for ArenaDemux<D> {
         let result = self.driver.poll(now, &mut events, budget);
         for e in events {
             match e {
+                TransportEvent::Connected { session, .. } => {
+                    self.connected.insert(session);
+                    out.push(e)
+                }
+                TransportEvent::Message(ref m) if !self.connected.contains(&m.session) => {}
+                TransportEvent::Message(ref m)
+                    if m.lane == Lane::UnreliableFast && !self.accepts(&m.payload) => {}
                 TransportEvent::Message(m) if m.lane != Lane::UnreliableFast => {
                     self.control.push(m)
                 }
                 TransportEvent::Disconnected { session, .. } => {
+                    self.connected.remove(&session);
+                    self.control.retain(|m| m.session != session);
                     self.bound.remove(&session);
                     out.push(e)
                 }
@@ -117,6 +164,12 @@ mod prediction {
             _: &mut SettlementCoordinator,
         ) -> Result<(), NetError> {
             Ok(())
+        }
+        fn validate_input(_: &Self::Input, _: usize, _: usize) -> Result<(), NetError> {
+            Ok(())
+        }
+        fn needs_resync(&self) -> bool {
+            false
         }
         fn checkpoint_tainted(&self) -> bool {
             false
@@ -192,6 +245,15 @@ mod prediction {
             let mut bytes = vec![];
             I::encode_input(&default, &mut bytes).map_err(transport)?;
             validate_input_mtu(bytes.len(), mtu, false)?;
+            let mut driver = ArenaDemux::new(driver);
+            driver.players = config.player_count;
+            driver.validate = |player, players, bytes| {
+                I::decode_input(bytes)
+                    .is_ok_and(|input| S::validate_input(&input, player, players).is_ok())
+            };
+            for player in 0..config.player_count {
+                S::validate_input(&default, player, config.player_count)?;
+            }
             let mut settlement = SettlementCoordinator::new(AuthorityDomain::ArenaCommitted, 0);
             sim.register_host(&manifest, &mut settlement)?;
             let mut session = RollbackSession::new(config, default.clone()).map_err(transport)?;
@@ -200,13 +262,7 @@ mod prediction {
                 return Err(transport(e));
             }
             Ok(Self {
-                room: Some(ArenaRoom::new(
-                    ArenaDemux::new(driver),
-                    session,
-                    predictor,
-                    default,
-                    3,
-                )),
+                room: Some(ArenaRoom::new(driver, session, predictor, default, 3)),
                 sim,
                 settlement,
                 manifest,
@@ -239,10 +295,12 @@ mod prediction {
             Ok(())
         }
         pub fn simulation_mut(&mut self) -> Option<&mut S> {
-            (!self.poisoned && !self.sim.checkpoint_tainted()).then_some(&mut self.sim)
+            (!self.poisoned && !self.sim.needs_resync() && !self.sim.checkpoint_tainted())
+                .then_some(&mut self.sim)
         }
         pub fn simulation(&self) -> Option<&S> {
-            (!self.poisoned && !self.sim.checkpoint_tainted()).then_some(&self.sim)
+            (!self.poisoned && !self.sim.needs_resync() && !self.sim.checkpoint_tainted())
+                .then_some(&self.sim)
         }
         pub fn poll(&mut self, now: Timestamp, budget: PollBudget) -> ArenaPoll<NetError> {
             let room = self.room.as_mut().expect("open until drop");
@@ -272,6 +330,9 @@ mod prediction {
         ) -> Result<(), NetError> {
             self.manifest.verify_compatible(peer)?;
             let room = self.room.as_mut().expect("open until drop");
+            if !room.driver_mut().connected.contains(&id) {
+                return Err(transport(SendError::NotConnected));
+            }
             room.bind_peer_player(id, player).map_err(transport)?;
             room.driver_mut().bound.insert(id);
             Ok(())
@@ -293,6 +354,22 @@ mod prediction {
                 .driver_mut()
                 .try_send(id, m)
         }
+        fn preflight(&mut self, input: &I) -> Result<(), NetError> {
+            let room = self.room.as_mut().expect("open until drop");
+            let cfg = room.session().config();
+            S::validate_input(input, cfg.local_player, cfg.player_count)?;
+            let mut bytes = vec![];
+            I::encode_input(input, &mut bytes).map_err(transport)?;
+            validate_input_mtu(bytes.len(), self.mtu, false)?;
+            let driver = room.driver_mut();
+            for id in &driver.bound {
+                let path = driver
+                    .payload_limits(*id)
+                    .ok_or_else(|| transport(SendError::NotConnected))?;
+                validate_input_mtu(bytes.len(), path.max_unreliable_payload, false)?;
+            }
+            Ok(())
+        }
         pub fn advance(&mut self, input: I, now: Timestamp) -> Result<AdvanceOutcome, NetError> {
             let room = self.room.as_mut().expect("open until drop");
             let s = room.session();
@@ -306,18 +383,16 @@ mod prediction {
                 .get(&target)
                 .cloned()
                 .unwrap_or(input);
-            let mut bytes = vec![];
-            I::encode_input(&input, &mut bytes).map_err(transport)?;
-            validate_input_mtu(bytes.len(), self.mtu, false)?;
-            let driver = room.driver_mut();
-            if self.poisoned || self.sim.checkpoint_tainted() || driver.bound.len() + 1 != players {
-                return Err(NetError::InvalidConfig("arena paused"));
+            self.preflight(&input)?;
+            let room = self.room.as_mut().expect("open until drop");
+            if self.sim.needs_resync() {
+                return Err(NetError::Arena(ArenaRoomError::NeedsResync));
             }
-            for id in &driver.bound {
-                let path = driver
-                    .payload_limits(*id)
-                    .ok_or_else(|| transport(SendError::NotConnected))?;
-                validate_input_mtu(bytes.len(), path.max_unreliable_payload, false)?
+            if self.poisoned
+                || self.sim.checkpoint_tainted()
+                || room.driver_mut().bound.len() + 1 != players
+            {
+                return Err(NetError::InvalidConfig("arena paused"));
             }
             let before = room.session().current_frame();
             let result = room.advance_local_frame_effectful(&mut self.sim, input.clone(), now);
@@ -329,6 +404,9 @@ mod prediction {
                 return Err(e);
             }
             self.poisoned |= room.session().status() == SessionStatus::Poisoned;
+            if self.sim.needs_resync() {
+                return Err(NetError::Arena(ArenaRoomError::NeedsResync));
+            }
             result.map_err(NetError::Arena)
         }
         pub fn settle(
@@ -365,6 +443,7 @@ mod prediction {
         ) -> Result<(BeforeFrame, CheckpointAnchor), NetError> {
             let s = self.room.as_ref().expect("open until drop").session();
             if self.poisoned
+                || self.sim.needs_resync()
                 || self.sim.checkpoint_tainted()
                 || !s.is_live_world_settled()
                 || self.settlement.has_pending()
@@ -410,6 +489,10 @@ mod prediction {
                 s.basis(),
                 s.frontier().committed,
             )?;
+            for (_, input) in &policy.bridge {
+                self.preflight(input)?;
+            }
+            let room = self.room.as_mut().expect("open until drop");
             self.sim.verify_arena_checkpoint(bytes, policy)?;
             let result = room.resume_from_checkpoint(
                 &mut self.sim,
@@ -424,7 +507,7 @@ mod prediction {
                 self.poisoned = true;
                 return Err(NetError::PortableCheckpoint("wrong anchor frame".into()));
             }
-            self.sim.complete_handoff(policy);
+            self.sim.clear_input_conflict();
             self.settlement.install_watermark(policy.delivered_through);
             Ok(frame)
         }

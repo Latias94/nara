@@ -39,9 +39,13 @@ impl AuthorityCutV1 {
             || self.part_index >= self.expected_parts
             || self.members.len() > 4096
             || self.entries.len() > 4096
-            || self.members.windows(2).any(|w| w[0] >= w[1])
+            || self
+                .members
+                .windows(2)
+                .any(|w| w[0].network_id >= w[1].network_id)
             || self.entries.iter().any(|e| {
-                e.words.len() > 4096
+                e.spawn_gen == 0
+                    || e.words.len() > 4096
                     || !e.view.is_valid()
                     || e.view == ViewMask::NONE
                     || self.members.binary_search(&e.entity).is_err()
@@ -173,7 +177,8 @@ impl CutQueue {
                 return Err(invalid("queue overflow, resync required"));
             }
         }
-        let g = self.groups.entry(key).or_default();
+        let empty = Group::default();
+        let g = self.groups.get(&key).unwrap_or(&empty);
         if let Some(old) = g.parts.iter().find(|p| p.part_index == c.part_index) {
             return if *old == c {
                 Ok(false)
@@ -207,6 +212,7 @@ impl CutQueue {
         if complete && gens.len() != c.members.len() {
             return Err(invalid("missing member"));
         }
+        let g = self.groups.entry(key).or_default();
         g.bytes += size;
         g.parts.push(c);
         g.parts.sort_by_key(|p| p.part_index);
@@ -236,6 +242,24 @@ impl CutQueue {
     }
     pub fn retire_through(&mut self, t: CompletedTick) {
         self.groups.retain(|k, _| k.0 > t)
+    }
+}
+/// Maximum encoded NAC1 bytes for one ordered application message. Each
+/// shard repeats the cut header and membership. Reserve those bytes per shard.
+pub fn recovery_budget(limits: PayloadLimits) -> usize {
+    limits
+        .max_reliable_message
+        .saturating_sub(1)
+        .min(MAX_CUT_BYTES)
+}
+impl AuthorityCutV1 {
+    /// Remaining entry bytes after the envelope, repeated members and app tag.
+    pub fn entry_budget(&self, limits: PayloadLimits) -> Result<usize, NetError> {
+        let mut header = self.clone();
+        header.entries.clear();
+        recovery_budget(limits)
+            .checked_sub(header.encode()?.len())
+            .ok_or_else(|| invalid("recovery header exceeds path budget"))
     }
 }
 pub struct AuthorityServerHost {
@@ -285,6 +309,18 @@ impl AuthorityServerHost {
             return Err(invalid("manifest not confirmed"));
         }
         let bytes = part.encode()?;
+        let limit = recovery_budget(
+            self.room
+                .peer_limits(session)
+                .ok_or_else(|| invalid("disconnected"))?,
+        );
+        if bytes.len() > limit {
+            return Err(NetError::BudgetExceeded {
+                kind: "recovery bytes",
+                actual: bytes.len(),
+                limit,
+            });
+        }
         self.room
             .send_app_message(session, Lane::ReliableOrdered, &bytes)
             .map_err(|e| NetError::Transport(e.to_string()))
@@ -379,6 +415,15 @@ mod tests {
         let mut q = CutQueue::default();
         let c = cut(0);
         assert_eq!(AuthorityCutV1::decode(&c.encode().unwrap()).unwrap(), c);
+        for t in 0..32 {
+            let mut bad = cut(t);
+            bad.expected_parts = 1;
+            bad.members.push(EntityKey::try_from_raw(1, 1).unwrap());
+            assert!(q.insert(bad.clone()).is_err());
+            bad.members.push(EntityKey::try_from_raw(1, 2).unwrap());
+            assert!(bad.encode().is_err());
+        }
+        assert!(q.groups.is_empty());
         for t in 0..32 {
             assert!(!q.insert(cut(t)).unwrap())
         }

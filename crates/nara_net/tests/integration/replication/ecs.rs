@@ -655,3 +655,27 @@ fn split_cuts_wait_for_structure_and_reject_revision_conflicts_atomically() {
     assert_eq!(world.get::<Health>(local).unwrap().value, 10);
     assert_eq!(net.client.tick(), Some(CompletedTick(1)));
 }
+
+#[test]
+fn projection_must_represent_the_zero_removal_record() {
+    static F: [FieldDesc; 2] = [
+        PRESENT,
+        FieldDesc::new(
+            "cell",
+            FieldKind::DyadicI64(reelback_core::wire::DyadicAxisConfig {
+                frac_bits: 10,
+                cell_bits: 18,
+                cell_min: 1,
+                cell_max: 10,
+            }),
+        ),
+    ];
+    let schema = ComponentSchema::new("test.NoRemoval", 1, &F).unwrap();
+    let mut projections = EcsProjections::default();
+    assert!(
+        projections
+            .bind::<Health>(schema, |_, _| Ok(()), |_| Ok(Health::default()))
+            .is_err()
+    );
+    assert!(projections.table().schemas().is_empty());
+}

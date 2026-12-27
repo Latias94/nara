@@ -143,6 +143,7 @@ pub struct RollbackWorldRunner {
     pub(super) hooks: BTreeMap<&'static str, Box<dyn SettlementHook>>,
     covered: HashSet<PluginId>,
     required: HashMap<TypeId, &'static str>,
+    restore_incomplete: bool,
     pub(super) portable_keys: HashSet<&'static str>,
     states: HashSet<TypeId>,
     pub(super) messages: HashSet<TypeId>,
@@ -207,6 +208,7 @@ impl RollbackWorldRunner {
             hooks: Default::default(),
             covered: HashSet::from([INPUT_PLUGIN_ID]),
             required: Default::default(),
+            restore_incomplete: false,
             portable_keys: Default::default(),
             states: Default::default(),
             messages: Default::default(),
@@ -415,6 +417,10 @@ impl RollbackWorldRunner {
         Ok(self)
     }
 
+    pub fn is_tainted(&self) -> bool {
+        self.restore_incomplete || self.app.is_checkpoint_tainted()
+    }
+
     pub fn tick(&self) -> Result<u64, NetError> {
         Ok(self.app.capture_fixed_clock()?.time().tick())
     }
@@ -500,6 +506,8 @@ impl RollbackWorldRunner {
         required::<FixedActionState>(world)?;
         required::<ActionBuffer>(world)?;
         self.app.restore_fixed_timeline(&checkpoint.timeline)?;
+        // App guards timeline writes. Only a complete restore can clear later failures.
+        self.restore_incomplete = true;
         let world = self.app.world_mut()?;
         let live_origin = world.get_resource::<WorldOriginOffset3d>().copied();
         restore_resource(world, checkpoint.origin.as_ref());
@@ -534,6 +542,7 @@ impl RollbackWorldRunner {
         for hook in self.hooks.values() {
             hook.reconcile_after_restore(world, generation)?
         }
+        self.restore_incomplete = false;
         Ok(())
     }
 
@@ -596,6 +605,7 @@ impl RollbackWorldRunner {
 
     /// Collects the live accumulator once on the host path. Replay uses only [`Self::step`].
     pub fn capture_live_input(&mut self, delta: Duration) -> Result<RecordedActions, NetError> {
+        self.validate_checkpoint_resources()?;
         let clock = self.app.capture_fixed_clock()?;
         let elapsed = clock
             .time()
@@ -811,7 +821,7 @@ impl RollbackWorldRunner {
 
     fn validate_checkpoint_resources(&self) -> Result<(), NetError> {
         let world = self.app.world();
-        if self.app.is_checkpoint_tainted() {
+        if self.is_tainted() {
             return Err(nara_app::FixedCheckpointError::TaintedWorld.into());
         }
         for (id, name) in &self.required {
@@ -1021,7 +1031,7 @@ impl RollbackWorldRunner {
     pub fn coverage_audit(&self) -> RollbackCoverageAudit {
         let a = self.audit_rollback_plan();
         let mut result = RollbackCoverageAudit {
-            world_tainted: self.app.is_checkpoint_tainted(),
+            world_tainted: self.is_tainted(),
             unknown_plugins: a.unknown_plugins,
             incompatible_plugins: a.incompatible_plugins,
             uncovered_checkpointable_plugins: a
@@ -1057,6 +1067,8 @@ impl RollbackWorldRunner {
         {
             result.missing_digest.push("fixed state")
         }
+        #[cfg(any(feature = "baryx-2d", feature = "baryx-3d"))]
+        super::physics::portable::audit(self, &mut result.missing_portable_participants);
         result.missing_portable_participants.sort_unstable();
         result.missing_portable_participants.dedup();
         result.missing_capture.sort_unstable();

@@ -3,14 +3,13 @@
 use super::{fixture::*, simulation, verify};
 use nara_net::{
     input::{NaraInputPredictor, QUANTIZED_INPUT_LAYOUT_VERSION},
-    participant::{AuthorityDomain, SettledHostEffect},
+    participant::SettledHostEffect,
     reelback::{
         simnet::{LinkProfile, SimNetwork},
         wire::SchemaTable,
     },
     reelback_core::*,
-    rollback::NaraSnapshot,
-    rooms::{ArenaBackend, SettlementCoordinator},
+    rooms::ArenaHost,
     schema::{HostManifest, NetMode},
     sync_test::SyncLog,
 };
@@ -47,158 +46,171 @@ pub fn manifest() -> HostManifest {
         capacity_3d: Default::default(),
     }
 }
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+// Number accepted fast datagrams below ArenaRoom. A retransmitted input bundle is
+// a new packet, while a duplicate from the conditioner keeps its original number.
 #[derive(Default)]
-struct Packets {
+struct Counts {
+    repair: bool,
+    encrypted: bool,
     sent: u64,
-    received: std::collections::BTreeSet<u64>,
-    reordered: u64,
+    received: BTreeSet<u64>,
     duplicated: u64,
+    reordered: u64,
 }
-struct Peer {
-    packets: Packets,
-    sim: Sim,
-    session: RollbackSession<NaraSnapshot, Input, SettledHostEffect>,
-    coordinator: SettlementCoordinator,
-    published: Vec<SettledHostEffect>,
-    received: [bool; TICKS as usize],
-    remote: Option<SessionId>,
+struct Meter {
+    tail: std::collections::VecDeque<(SessionId, OutboundMessage)>,
     driver: Box<dyn TransportDriver>,
-    rollbacks: usize,
+    counts: Rc<RefCell<Counts>>,
 }
-const DOMAIN: AuthorityDomain = AuthorityDomain::ArenaCommitted;
+impl TransportDriver for Meter {
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        out: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        // No forward input remains to carry ArenaRoom redundancy after the final tick.
+        if std::mem::take(&mut self.counts.borrow_mut().repair) {
+            for (s, m) in self.tail.clone() {
+                self.try_send(s, m).unwrap();
+            }
+        }
+        let first = out.len();
+        let result = self.driver.poll(now, out, budget);
+        for event in &mut out[first..] {
+            if let TransportEvent::Connected { capabilities, .. } = event {
+                self.counts.borrow_mut().encrypted = capabilities.encrypted;
+            }
+            if let TransportEvent::Message(m) = event
+                && m.lane == Lane::UnreliableFast
+            {
+                let id = u64::from_le_bytes(m.payload[..8].try_into().unwrap());
+                m.payload.drain(..8);
+                let mut c = self.counts.borrow_mut();
+                if !c.received.insert(id) {
+                    c.duplicated += 1;
+                } else if c.received.last() != Some(&id) {
+                    c.reordered += 1;
+                }
+            }
+        }
+        result
+    }
+    fn try_send(&mut self, s: SessionId, mut m: OutboundMessage) -> Result<(), RejectedMessage> {
+        if m.lane != Lane::UnreliableFast {
+            return self.driver.try_send(s, m);
+        }
+        if m.payload.first() == Some(&WIRE_TAG_ARENA_INPUT_BUNDLE) {
+            if self.tail.len() == 12 {
+                self.tail.pop_front();
+            }
+            self.tail.push_back((s, m.clone()));
+        }
+        let mut c = self.counts.borrow_mut();
+        m.payload.splice(..0, c.sent.to_le_bytes());
+        self.driver.try_send(s, m).map_err(|mut r| {
+            r.message.payload.drain(..8);
+            r
+        })?;
+        c.sent += 1;
+        Ok(())
+    }
+    fn capabilities(&self, s: SessionId) -> Option<TransportCapabilities> {
+        self.driver.capabilities(s)
+    }
+    fn payload_limits(&self, s: SessionId) -> Option<PayloadLimits> {
+        let mut p = self.driver.payload_limits(s)?;
+        p.max_unreliable_payload -= 8;
+        Some(p)
+    }
+    fn telemetry(&self, s: SessionId) -> Option<TransportTelemetry> {
+        self.driver.telemetry(s)
+    }
+    fn disconnect(&mut self, s: SessionId, r: DisconnectReason) {
+        self.driver.disconnect(s, r)
+    }
+    fn flush(&mut self, t: Timestamp) {
+        self.driver.flush(t)
+    }
+}
+
+struct Peer {
+    host: ArenaHost<Sim, Input, Meter, NaraInputPredictor>,
+    counts: Rc<RefCell<Counts>>,
+    published: Vec<SettledHostEffect>,
+    bound: bool,
+}
 impl Peer {
-    fn new(seat: usize, driver: Box<dyn TransportDriver>) -> Self {
-        let mut sim = simulation();
-        let mut session = RollbackSession::new(config(seat), Input::default()).unwrap();
-        let mut coordinator = SettlementCoordinator::new(DOMAIN, sim.tick().unwrap().0);
-        sim.register_host(&manifest(), &mut coordinator).unwrap();
-        session.initialize_from_host(&mut sim).unwrap();
+    fn new(player: usize, driver: Box<dyn TransportDriver>) -> Self {
+        let counts = Rc::default();
+        let host = ArenaHost::new(
+            simulation(),
+            Meter {
+                tail: Default::default(),
+                driver,
+                counts: Rc::clone(&counts),
+            },
+            NaraInputPredictor,
+            Input::default(),
+            config(player),
+            manifest(),
+            1100,
+        )
+        .unwrap();
         Self {
-            sim,
-            session,
-            coordinator,
-            published: Vec::new(),
-            received: [false; TICKS as usize],
-            remote: None,
-            driver,
-            rollbacks: 0,
-            packets: Packets::default(),
+            host,
+            counts,
+            published: vec![],
+            bound: false,
         }
     }
-    fn poll(&mut self, now: Timestamp, encrypted: bool) {
-        let mut events = vec![];
-        let _ = self.driver.poll(now, &mut events, Default::default());
-        for event in events {
+    fn poll(&mut self, now: Timestamp) {
+        let poll = self.host.poll(now, Default::default());
+        for event in poll.events {
             match event {
-                TransportEvent::Connecting { .. } => {}
-                TransportEvent::Connected {
-                    session,
-                    capabilities,
-                    ..
-                } => {
-                    assert!(!encrypted || capabilities.encrypted);
-                    assert!(self.remote.replace(session).is_none());
+                ArenaRoomEvent::PeerConnected { session_id } => {
+                    self.host
+                        .bind_peer_player(
+                            session_id,
+                            1 - self.host.session().config().local_player,
+                            &manifest(),
+                        )
+                        .unwrap();
+                    self.bound = true;
                 }
-                TransportEvent::Message(m) => {
-                    assert_eq!(m.lane, Lane::UnreliableFast);
-                    let id = u64::from_le_bytes(m.payload[..8].try_into().unwrap());
-                    if !self.packets.received.insert(id) {
-                        self.packets.duplicated += 1;
-                    } else if self.packets.received.last() != Some(&id) {
-                        self.packets.reordered += 1;
-                    }
-                    let frame = u64::from_le_bytes(m.payload[8..16].try_into().unwrap());
-                    let index = (frame - self.session.basis().origin_frame.0) as usize;
-                    if !std::mem::replace(&mut self.received[index], true) {
-                        let input = Input::decode_input(&m.payload[16..]).unwrap();
-                        self.session
-                            .try_receive_remote_input(
-                                1 - self.session.config().local_player,
-                                BeforeFrame(frame),
-                                input,
-                            )
-                            .unwrap();
-                    }
-                }
-                other => panic!("transport failure {other:?}"),
+                ArenaRoomEvent::RemoteInputReceived { .. } => {}
+                other => panic!("unexpected event {other:?}"),
             }
         }
     }
-    fn send(&mut self, now: Timestamp, index: u64) {
-        let mut data = self.packets.sent.to_le_bytes().to_vec();
-        data.extend_from_slice(&(self.session.basis().origin_frame.0 + index).to_le_bytes());
-        Input::encode_input(
-            &script(index)[self.session.config().local_player],
-            &mut data,
-        )
-        .unwrap();
-        self.driver
-            .try_send(
-                self.remote.unwrap(),
-                OutboundMessage::fast_input(data, None),
-            )
-            .unwrap();
-        self.packets.sent += 1;
-        self.driver.flush(now);
-    }
-    fn advance(&mut self, index: u64) {
-        let local = &script(index)[self.session.config().local_player];
-        self.session.submit_local_input(local.clone()).unwrap();
-        assert!(matches!(
-            self.session
-                .execute_advance_effectful(
-                    &mut self.sim,
-                    &NaraInputPredictor,
-                    &mut NoopTelemetrySink
-                )
-                .unwrap(),
-            AdvanceOutcome::Advanced { .. }
-        ));
-        self.sim.commit_local(local).unwrap();
-    }
-    fn reconcile(&mut self) {
-        let result = self
-            .session
-            .execute_reconcile_effectful(&mut self.sim, &NaraInputPredictor, &mut NoopTelemetrySink)
-            .unwrap();
-        if matches!(result, ReconcileOutcome::Replayed { .. }) {
-            self.rollbacks += 1;
+    fn advance(&mut self, now: Timestamp, index: u64) {
+        let s = self.host.session();
+        if s.current_frame().get() != s.basis().origin_frame.get() + index {
+            return;
         }
-        let generation = self.sim.restore_generation();
-        if let Some(t) = self.session.frontier().committed {
-            self.coordinator
-                .settle(
-                    world_mut(&mut self.sim),
-                    Some(DOMAIN),
-                    t,
-                    generation,
-                    self.session.effects_mut(),
-                    |batch| {
-                        self.published.extend_from_slice(batch);
-                        Ok(())
-                    },
-                )
-                .unwrap();
-        }
+        let input = script(index)[s.config().local_player].clone();
+        self.host.advance(input, now).unwrap();
+        self.host
+            .settle_confirmed(|batch| {
+                self.published.extend_from_slice(batch);
+                Ok(())
+            })
+            .unwrap();
     }
     fn log(&self) -> SyncLog {
-        let basis = self.session.basis();
-        let start = basis.origin_frame.0;
-        assert_eq!(self.session.status(), SessionStatus::Running);
-        assert_eq!(self.coordinator.delivered_through(), start + TICKS);
+        let s = self.host.session();
+        let basis = s.basis();
+        let start = basis.origin_frame.get();
+        assert_eq!(self.host.settlement.delivered_through(), start + TICKS);
         let samples = (start..start + TICKS)
             .map(|i| {
-                let e = self.session.settled_log().get(CompletedTick(i)).unwrap();
+                let e = s.settled_log().get(CompletedTick(i)).unwrap();
                 assert_eq!(e.basis_token, basis.token);
                 (e.tick, e.state_digest)
             })
             .collect();
         SyncLog { basis, samples }
-    }
-}
-impl Drop for Peer {
-    fn drop(&mut self) {
-        self.session.close(&mut self.sim);
     }
 }
 fn run(
@@ -208,75 +220,82 @@ fn run(
 ) {
     let [a, b] = drivers;
     let mut peers = [Peer::new(0, a), Peer::new(1, b)];
-    let mut index = 0;
-    for round in 0..5000 {
+    let mut pump = |peers: &mut [Peer; 2]| {
         let now = clock();
-        for p in &mut peers {
-            p.poll(now, encrypted);
+        for p in peers {
+            p.poll(now);
         }
-        if peers.iter().any(|p| p.remote.is_none()) {
-            continue;
-        }
-        for peer in &mut peers {
-            peer.reconcile();
-        }
-        // Repair holes on the same unreliable path. Hold the next input at the
-        // edge of the prediction window, even when one peer is already caught up.
-        let mut ready = true;
-        for i in 0..2 {
-            if let Some(gap) = peers[i].received[..index as usize].iter().position(|v| !v) {
-                let age = index - gap as u64;
-                if (age >= 8 || index == TICKS) && round % 3 == 0 {
-                    peers[1 - i].send(now, gap as u64);
+        now
+    };
+    let mut now = pump(&mut peers);
+    while !peers.iter().all(|p| p.bound) {
+        now = pump(&mut peers);
+    }
+    let origin = peers[0].host.session().basis().origin_frame.get();
+    for i in 0..TICKS {
+        for attempt in 0..10000 {
+            for p in &mut peers {
+                p.advance(now, i);
+            }
+            if attempt > 0 {
+                for p in &peers {
+                    p.counts.borrow_mut().repair = true;
                 }
-                ready &= age < 12 && index < TICKS;
+            }
+            now = pump(&mut peers);
+            if peers
+                .iter()
+                .all(|p| p.host.session().current_frame().get() > origin + i)
+            {
+                break;
+            }
+            assert!(attempt < 9999, "unrepaired input at {i}");
+        }
+        if encrypted {
+            while peers.iter().any(|p| {
+                p.host.session().all_players_confirmed_through() < Some(BeforeFrame(origin + i))
+            }) {
+                now = pump(&mut peers);
             }
         }
-        if !ready {
-            continue;
-        }
-        if index == TICKS {
+    }
+    let last = Some(BeforeFrame(origin + TICKS - 1));
+    for i in 0..10000 {
+        if peers
+            .iter()
+            .all(|p| p.host.session().all_players_confirmed_through() == last)
+        {
             break;
         }
-        for p in &mut peers {
-            p.send(now, index);
-            p.advance(index);
+        if i % 10 == 9 {
+            for p in &peers {
+                p.counts.borrow_mut().repair = true;
+            }
         }
-        index += 1;
+        now = pump(&mut peers);
     }
-    assert_eq!(index, TICKS);
+    // One unconfirmed forward step reconciles the final remote confirmation.
+    for p in &mut peers {
+        assert_eq!(p.host.session().all_players_confirmed_through(), last);
+        p.advance(now, TICKS);
+    }
+    for _ in 0..24 {
+        pump(&mut peers);
+    }
     assert_eq!(peers[0].published, peers[1].published);
     let [first, second] = peers.each_ref().map(Peer::log);
     nara_net::sync_test::SyncTest::new(SEED, TICKS as usize)
         .compare(&first, &second)
         .unwrap();
-    if !encrypted {
-        // Drain outstanding retransmissions past the maximum link delay.
-        for _ in 0..10 {
-            let now = clock();
-            for peer in &mut peers {
-                peer.poll(now, false);
-            }
+    for (i, p) in peers.iter().enumerate() {
+        let c = p.counts.borrow();
+        if encrypted {
+            assert!(c.encrypted);
+        } else {
+            assert!(c.received.len() < peers[1 - i].counts.borrow().sent as usize);
+            assert!(c.reordered > 0 && c.duplicated > 0);
+            assert!(p.host.session().total_replay_steps() > 0);
         }
-        let mut totals = [0; 4];
-        for (i, p) in peers.iter().enumerate() {
-            let delivered = p.packets.received.len() as u64;
-            let dropped = peers[1 - i].packets.sent - delivered;
-            for (sum, count) in totals.iter_mut().zip([
-                delivered,
-                dropped,
-                p.packets.reordered,
-                p.packets.duplicated,
-            ]) {
-                assert!(count > 0);
-                *sum += count;
-            }
-        }
-        let counts = peers.each_ref().map(|p| p.rollbacks);
-        assert!(counts.iter().all(|&n| n > 0));
-        eprintln!(
-            "AI chaos delivered/dropped/reordered/duplicated={totals:?} rollbacks={counts:?}"
-        );
     }
     verify(Some(first), std::mem::take(&mut peers[0].published));
 }

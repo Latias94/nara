@@ -81,6 +81,9 @@ impl EcsProjections {
                 "invalid ECS projection or duplicate binding",
             ));
         }
+        validate_component_words(&schema, &vec![0; schema.word_count()]).map_err(|_| {
+            NetError::InvalidConfig("ECS schema cannot encode the all-zero removal sentinel")
+        })?;
         let id = self.registry.register::<T>(schema, ViewMask::ALL)?;
         self.ops.insert(
             id,
@@ -151,7 +154,8 @@ pub struct ProjectionSource {
 }
 impl ProjectionSource {
     /// Validate the entire candidate and full recovery budget before changing
-    /// the room's shared shadow or retiring any old incarnation.
+    /// the room's shared shadow or retiring any old incarnation. For a single
+    /// ordered cut, pass the minimum [`crate::rooms::recovery_budget`] over peers.
     pub fn publish(
         &mut self,
         world: &World,
@@ -203,7 +207,7 @@ impl ProjectionSource {
                 candidate.entries.push(AuthorityEntry {
                     entity: key,
                     component,
-                    spawn_gen: 0,
+                    spawn_gen: 1,
                     revision: 0,
                     view: ViewMask::ALL,
                     words,

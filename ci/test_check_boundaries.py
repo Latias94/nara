@@ -946,7 +946,7 @@ class NetworkBoundaryTests(unittest.TestCase):
             (*flags, *target) for target in self.targets[:2] for flags in [(), *(
                 ("--no-default-features", "--features", profile) for profile in (
                     "headless", "2d", "3d", "full-2d", "full-3d", "full-2d,net-rollback", "full-3d,net-rollback"))]
-        })
+        } | {("--target", "all"), ("--no-default-features", "--features", "headless", "--target", "all")})
 
     def assert_mutation_rejected(self, options, name, *, remove=False):
         def mutated(*args, edges):
@@ -1020,8 +1020,9 @@ class NetworkBoundaryTests(unittest.TestCase):
                         check_boundaries.check_network_boundaries()
 
     def test_network_remains_opt_in_for_all_stock_profiles(self):
-        for target in self.targets[:2]:
-            for profile in ("default", "headless", "2d", "3d", "full-2d", "full-3d"):
+        for target in self.targets:
+            profiles = ("default", "headless") if "all" in target else ("default", "headless", "2d", "3d", "full-2d", "full-3d")
+            for profile in profiles:
                 flags = () if profile == "default" else ("--no-default-features", "--features", profile)
                 for name in ("nara_net", *self.core, "reelback-trace", "reelback-new-driver-2"):
                     self.assert_mutation_rejected(("-p", "nara", *flags, *target), name)

@@ -74,9 +74,8 @@ impl<I: NetworkInput> NaraSimulation<I> {
     pub fn enable_portable(&mut self, setup: PortableSetup) -> Result<(), NetError> {
         self.runner.require_coverage(true)?;
         setup.state.validate_mode(&setup.manifest)?;
-        if self.dt.as_nanos() != setup.manifest.fixed_dt_nanos as u128
-            || self.runner.portable.contains_key(BUILTIN)
-        {
+        self.validate_manifest(&setup.manifest)?;
+        if self.runner.portable.contains_key(BUILTIN) {
             return Err(invalid());
         }
         self.setup = Some(setup);
@@ -92,6 +91,7 @@ impl<I: NetworkInput> PortableCheckpoint for NaraSimulation<I> {
         self.encode_at(out, None)
     }
     fn decode_checkpoint(&mut self, bytes: &[u8]) -> Result<BeforeFrame, NetError> {
+        self.release_retired();
         if self.is_tainted() || self.retiring.is_some() {
             return Err(invalid());
         }
@@ -138,7 +138,7 @@ impl<I: NetworkInput> PortableCheckpoint for NaraSimulation<I> {
         let w = app.world_mut()?;
         w.insert_resource(StagedEffects::default());
         w.insert_resource(NetworkBindings {
-            identities: e.state.identities,
+            identities: e.state.identities.clone(),
             next_spawn: f.next_spawn,
         });
         w.insert_resource(RollbackRng(nara_core::DeterministicRng::from_state(
@@ -172,10 +172,7 @@ impl<I: NetworkInput> PortableCheckpoint for NaraSimulation<I> {
         {
             return Err(invalid());
         }
-        let old = std::mem::replace(&mut self.runner, candidate);
-        if std::sync::Arc::strong_count(&old.owner) > 1 {
-            self.retiring = Some(old)
-        }
+        self.install_candidate(candidate, e.state);
         self.generation = self.generation.saturating_add(1);
         Ok(BeforeFrame(e.clock.tick))
     }
@@ -189,7 +186,8 @@ impl<I: NetworkInput> NaraSimulation<I> {
     ) -> Result<(), NetError> {
         let setup = self.setup.as_ref().ok_or_else(invalid)?;
         let e = PortableEnvelope::decode(bytes, setup.limits)?;
-        if e.state.anchor != policy.anchor
+        if policy.delivered_through != policy.frame.get()
+            || e.state.anchor != policy.anchor
             || e.state.delivered_through != policy.delivered_through
             || e.clock.tick != policy.frame.get()
         {

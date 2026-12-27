@@ -1,11 +1,14 @@
 use super::{PublishAi, duel::manifest, fixture::*};
 use nara_ecs::Entity;
 use nara_net::{
+    NetError,
     participant::{AuthorityDomain, SettledHostEffect},
     reelback::wire::{SchemaTable, ViewMask},
     reelback_core::*,
+    rollback::NaraSnapshot,
     rooms::*,
     schema::NetMode,
+    sync_test::SyncLog,
 };
 use nara_physics3d::{PhysicsWorld3d, Velocity3d};
 use nara_scene::spatial::Transform;
@@ -15,6 +18,7 @@ struct Owner {
     coordinator: SettlementCoordinator,
     queue: ConfirmedEffectQueue<SettledHostEffect>,
     out: Vec<SettledHostEffect>,
+    log: SyncLog,
 }
 impl Owner {
     fn new(mut sim: Sim, domain: AuthorityDomain) -> Self {
@@ -27,6 +31,10 @@ impl Owner {
         };
         sim.register_host(&settings, &mut coordinator).unwrap();
         Self {
+            log: SyncLog {
+                basis: ChecksumBasis::new(SEED, sim.tick().unwrap()),
+                samples: vec![],
+            },
             sim,
             coordinator,
             queue: Default::default(),
@@ -36,6 +44,9 @@ impl Owner {
     fn tick(&mut self, i: u64, permission: Option<AuthorityDomain>) {
         let frame = self.sim.tick().unwrap();
         self.sim.step(frame, &script(i)).unwrap();
+        self.log
+            .samples
+            .push((frame.after_step(), self.sim.state_digest().unwrap()));
         let before = (self.coordinator.delivered_through(), self.out.len());
         let result = self.coordinator.settle(
             world_mut(&mut self.sim),
@@ -61,29 +72,182 @@ impl Owner {
     }
 }
 
-pub fn authoritative(sim: Sim, ids: &[Entity]) -> Vec<SettledHostEffect> {
+fn motion(sim: &Sim, e: Entity) -> [u32; 6] {
+    let w = world(sim);
+    let pos = w.get::<Transform>(e).unwrap().translation.to_array();
+    let vel = w.get::<Velocity3d>(e).unwrap().linear.to_array();
+    [pos[0], pos[1], pos[2], vel[0], vel[1], vel[2]].map(f32::to_bits)
+}
+struct Replica {
+    sim: Sim,
+    agent: Entity,
+    corrections: usize,
+}
+impl RollbackBackend for Replica {
+    type Input = u32;
+    type Snapshot = NaraSnapshot;
+    type Error = NetError;
+    fn tick(&self) -> Result<BeforeFrame, NetError> {
+        self.sim.tick()
+    }
+    fn capture(&mut self, slot: &mut Option<NaraSnapshot>) -> Result<(), NetError> {
+        self.sim.capture(slot)
+    }
+    fn recycle_slot(&mut self, slot: &mut Option<NaraSnapshot>) {
+        self.sim.recycle_slot(slot)
+    }
+    fn restore(&mut self, s: &NaraSnapshot) -> Result<(), NetError> {
+        self.sim.restore(s)
+    }
+    fn state_digest(&self) -> Result<[u8; 32], NetError> {
+        self.sim.state_digest()
+    }
+    fn step(&mut self, f: BeforeFrame, _: &[u32]) -> Result<(), NetError> {
+        self.sim.step(f, &[])
+    }
+}
+impl EffectfulBackend<SettledHostEffect> for Replica {
+    fn step_with_context(
+        &mut self,
+        f: BeforeFrame,
+        inputs: &[u32],
+        _: &mut StepContext<'_, SettledHostEffect>,
+    ) -> Result<(), NetError> {
+        self.step(f, inputs)
+    }
+}
+impl AuthoritySimulation for Replica {
+    fn is_checkpoint_tainted(&self) -> bool {
+        self.sim.is_tainted()
+    }
+    fn needs_correction(&self, b: BeforeFrame, c: &[AuthorityCutV1]) -> Result<bool, NetError> {
+        assert_eq!(self.tick()?, b);
+        Ok(c[0]
+            .entries
+            .first()
+            .is_some_and(|e| e.words != motion(&self.sim, self.agent)))
+    }
+    fn apply_projection(&mut self, c: &[AuthorityCutV1]) -> Result<(), NetError> {
+        let entry = &c[0].entries[0];
+        assert_eq!(entry.entity, key(AGENT));
+        let [x, y, z, vx, vy, vz] = <[u32; 6]>::try_from(entry.words.as_slice())
+            .unwrap()
+            .map(f32::from_bits);
+        let w = world_mut(&mut self.sim);
+        w.get_mut::<Transform>(self.agent).unwrap().translation = [x, y, z].into();
+        w.get_mut::<Velocity3d>(self.agent).unwrap().linear = [vx, vy, vz].into();
+        self.corrections += 1;
+        Ok(())
+    }
+}
+type Client = AuthorityClientHost<Replica, InMemoryClientDriver>;
+struct Link {
+    server: AuthorityServerHost,
+    session: SessionId,
+    manifest: nara_net::schema::HostManifest,
+}
+impl Link {
+    fn connect(replica: Replica) -> (Self, Client) {
+        let driver = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+        let schema = SchemaTable::new();
+        let room = ClientRoom::new(
+            driver.connect_local_client(vec![]),
+            schema.clone(),
+            Default::default(),
+        );
+        let mut client =
+            AuthorityClientHost::new(room, replica, super::duel::config(0), 0, &[ScopeId(1)])
+                .unwrap();
+        let mut room = ServerRoom::new(schema, Default::default());
+        room.add_driver(Box::new(driver));
+        let grid = SpatialGridInterest::new(SpatialGridConfig {
+            cell_size: 20,
+            max_entities: 4,
+            max_query_cells: 64,
+        })
+        .unwrap();
+        let mut manifest = super::duel::manifest();
+        manifest.mode = nara_net::schema::NetMode::Authoritative;
+        let mut server = AuthorityServerHost::new(room, grid, 12, 16, manifest.clone()).unwrap();
+        assert_eq!(server.radii, DualRadiusInterest::new(12 * 12, 16 * 16));
+        let mut admitted = None;
+        for i in 0..16 {
+            let now = Timestamp::from_millis(i);
+            let mut events = vec![];
+            let _ = server.poll(CompletedTick(0), now, Default::default(), &mut events);
+            for event in events {
+                if let ServerRoomEvent::AppMessageReceived {
+                    session, payload, ..
+                } = event
+                {
+                    server.admit(session, &payload).unwrap();
+                    admitted = Some(session);
+                }
+            }
+            let mut events = vec![];
+            let _ = client.room.poll(now, Default::default(), &mut events);
+            for event in events {
+                match event {
+                    ClientRoomEvent::Connected { .. } => client.room.signal_in_game().unwrap(),
+                    ClientRoomEvent::InGameConfirmed => client.send_manifest(&manifest).unwrap(),
+                    ClientRoomEvent::AppMessageReceived { payload, .. } => {
+                        client.receive_control(&manifest, &payload).unwrap();
+                        return (
+                            Self {
+                                server,
+                                session: admitted.unwrap(),
+                                manifest,
+                            },
+                            client,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("authority manifest deadline");
+    }
+    fn deliver(&mut self, client: &mut Client, part: AuthorityCutV1) {
+        let now = Timestamp::from_millis(16 + part.tick.0 * 16 + u64::from(part.scope.0));
+        self.server.send_cut(self.session, &part).unwrap();
+        let mut events = vec![];
+        let _ = self
+            .server
+            .poll(part.tick, now, Default::default(), &mut events);
+        let mut incoming = vec![];
+        let _ = client.room.poll(now, Default::default(), &mut incoming);
+        let mut received = 0;
+        for event in incoming {
+            if let ClientRoomEvent::AppMessageReceived { payload, .. } = event {
+                assert_eq!(AuthorityCutV1::decode(&payload).unwrap(), part);
+                client.receive_control(&self.manifest, &payload).unwrap();
+                received += 1;
+            }
+        }
+        assert_eq!(received, 1);
+        client.reconcile(&RepeatLastInputPredictor).unwrap();
+    }
+}
+
+pub fn authoritative(sim: Sim, ids: &[Entity]) -> (SyncLog, Vec<SettledHostEffect>) {
     let domain = AuthorityDomain::AuthoritativeServer;
     let mut owner = Owner::new(sim, domain);
     let (runner, local) = runner(|_| {});
-    let mut replica = Sim::new(runner).unwrap();
-    let grid = SpatialGridInterest::new(SpatialGridConfig {
-        cell_size: 20,
-        max_entities: 8,
-        max_query_cells: 64,
-    })
-    .unwrap();
-    let mut settings = manifest();
-    settings.mode = NetMode::Authoritative;
-    let room = ServerRoom::new(SchemaTable::new(), Default::default());
-    let mut server = AuthorityServerHost::new(room, grid, 12, 16, settings).unwrap();
-    assert_eq!(server.radii, DualRadiusInterest::new(144, 256));
+    let replica = Sim::new(runner).unwrap();
+    let origin = owner.sim.tick().unwrap().get();
+    assert_eq!(replica.tick().unwrap().get(), origin);
+    let (mut link, mut client) = Link::connect(Replica {
+        sim: replica,
+        agent: local[AGENT],
+        corrections: 0,
+    });
     let mut scope = ScopedEntities::new();
     let npc = key(AGENT);
     let mut visible = false;
     let mut hits = vec![];
     let mut transitions = 0;
     let mut wakes = 0;
-    let handle = world(&replica)
+    let handle = world(&client.simulation().unwrap().sim)
         .resource::<PhysicsWorld3d>()
         .networked_host()
         .unwrap()
@@ -91,7 +255,9 @@ pub fn authoritative(sim: Sim, ids: &[Entity]) -> Vec<SettledHostEffect> {
         .unwrap();
     for i in 0..TICKS {
         owner.tick(i, Some(domain));
-        replica.step(replica.tick().unwrap(), &script(i)).unwrap();
+        let tick = CompletedTick(origin + i);
+        let motion_words = motion(&owner.sim, ids[AGENT]);
+        let server = &mut link.server;
         let w = world_mut(&mut owner.sim);
         let x = w
             .get::<Transform>(ids[AGENT])
@@ -117,22 +283,67 @@ pub fn authoritative(sim: Sim, ids: &[Entity]) -> Vec<SettledHostEffect> {
         if visible != in_range {
             visible = in_range;
             transitions += 1;
-            let mut physics = world_mut(&mut replica).resource_mut::<PhysicsWorld3d>();
             if visible {
                 scope.sync_visible(&[(npc, ViewMask::PUBLIC)]);
                 if i > 0 {
-                    physics.restore_quarantined_entity(local[AGENT]).unwrap();
+                    assert!(
+                        client
+                            .reenter(npc, |r, _| {
+                                world_mut(&mut r.sim)
+                                    .resource_mut::<PhysicsWorld3d>()
+                                    .restore_quarantined_entity(r.agent)
+                                    .unwrap();
+                                Ok(())
+                            })
+                            .unwrap()
+                    );
                 }
             } else {
                 scope.sync_visible(&[]);
-                physics
-                    .quarantine_entity(local[AGENT], CompletedTick(i))
+                client
+                    .quarantine_exit(npc, tick, |r, _| {
+                        world_mut(&mut r.sim)
+                            .resource_mut::<PhysicsWorld3d>()
+                            .quarantine_entity(r.agent, tick)
+                            .unwrap();
+                        Ok(())
+                    })
                     .unwrap();
             }
-            let host = physics.networked_host().unwrap();
-            assert_eq!(host.body_id(npc), Some(handle));
-            assert_eq!(host.quarantine().is_quarantined(npc), !visible);
         }
+        client.advance(0, &RepeatLastInputPredictor).unwrap();
+        let mut cut = AuthorityCutV1 {
+            scope: ScopeId(1),
+            tick,
+            part_index: 0,
+            expected_parts: 1,
+            required_structural_epoch: 0,
+            members: vec![],
+            entries: vec![],
+        };
+        if visible {
+            cut.members.push(npc);
+            cut.entries.push(AuthorityEntry {
+                entity: npc,
+                spawn_gen: 1,
+                component: wire::ComponentId(1),
+                revision: tick.0 + 1,
+                view: ViewMask::PUBLIC,
+                words: motion_words.to_vec(),
+            });
+        }
+        link.deliver(&mut client, cut);
+        assert_eq!(client.prediction().frontier().committed, Some(tick));
+        let replica = &client.simulation().unwrap().sim;
+        if visible {
+            assert_eq!(motion(replica, local[AGENT]), motion_words);
+        }
+        let host = world(replica)
+            .resource::<PhysicsWorld3d>()
+            .networked_host()
+            .unwrap();
+        assert_eq!(host.body_id(npc), Some(handle));
+        assert_eq!(host.quarantine().is_quarantined(npc), !visible);
         for (j, &e) in ids.iter().enumerate().take(AGENT).skip(1) {
             let tf = w.get::<Transform>(e).unwrap();
             let v = w.get::<Velocity3d>(e).unwrap();
@@ -156,12 +367,67 @@ pub fn authoritative(sim: Sim, ids: &[Entity]) -> Vec<SettledHostEffect> {
     assert_eq!(transitions, 12);
     assert_eq!(wakes, 0);
     eprintln!("sleeping stack baseline=20 wakes={wakes}");
-    owner.out
+    assert!(client.simulation().unwrap().corrections > 0);
+    (owner.log, owner.out)
 }
 
-pub fn relay(sim: Sim) -> Vec<SettledHostEffect> {
+// Lose selected state samples on the observer path, including the last update.
+struct ObserverPath {
+    driver: InMemoryClientDriver,
+    drop_state: bool,
+    lost: usize,
+}
+impl TransportDriver for ObserverPath {
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        out: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        let mut events = vec![];
+        let result = self.driver.poll(now, &mut events, budget);
+        for event in events {
+            if self.drop_state
+                && matches!(&event,TransportEvent::Message(m) if m.lane==Lane::UnreliableFast)
+            {
+                self.lost += 1;
+            } else {
+                out.push(event);
+            }
+        }
+        result
+    }
+    fn try_send(&mut self, id: SessionId, m: OutboundMessage) -> Result<(), RejectedMessage> {
+        self.driver.try_send(id, m)
+    }
+    fn disconnect(&mut self, id: SessionId, r: DisconnectReason) {
+        self.driver.disconnect(id, r)
+    }
+    fn capabilities(&self, id: SessionId) -> Option<TransportCapabilities> {
+        self.driver.capabilities(id)
+    }
+    fn payload_limits(&self, id: SessionId) -> Option<PayloadLimits> {
+        self.driver.payload_limits(id)
+    }
+    fn telemetry(&self, id: SessionId) -> Option<TransportTelemetry> {
+        self.driver.telemetry(id)
+    }
+    fn flush(&mut self, t: Timestamp) {
+        self.driver.flush(t)
+    }
+}
+pub fn relay(sim: Sim, agent: Entity) -> (SyncLog, Vec<SettledHostEffect>) {
     let mut driver = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
-    let mut peers = [0, 1, 2].map(|_| RelayClientHost::new(driver.connect_local_client(vec![]), 4));
+    let mut peers = [0, 1, 2].map(|_| {
+        RelayClientHost::new(
+            ObserverPath {
+                driver: driver.connect_local_client(vec![]),
+                drop_state: false,
+                lost: 0,
+            },
+            4,
+        )
+    });
     let mut server = RelayServerHost::new(Default::default(), PeerId(1)).unwrap();
     let domain = |epoch| AuthorityDomain::RelayOwner { epoch };
     let origin = sim.tick().unwrap().0;
@@ -169,7 +435,7 @@ pub fn relay(sim: Sim) -> Vec<SettledHostEffect> {
     let npc = key(AGENT);
     let mut frozen = 0;
     let mut installed = 1;
-    let mut previous = None;
+    let mut last = None;
     for step in 0..TICKS + 10 {
         let now = Timestamp::from_millis(step * 16);
         let frame = BeforeFrame(origin + step.saturating_sub(10));
@@ -180,6 +446,7 @@ pub fn relay(sim: Sim) -> Vec<SettledHostEffect> {
             );
         }
         let _ = server.tick(&mut driver, now, frame, Default::default());
+        peers[2].transport_mut().drop_state = step > 20 && step % 17 == 0;
         for p in &mut peers {
             p.poll(now, frame, Default::default()).unwrap();
         }
@@ -215,17 +482,33 @@ pub fn relay(sim: Sim) -> Vec<SettledHostEffect> {
         }
         assert_eq!(leader.settlement_epoch(npc), Some(epoch));
         owner.tick(step - 10, leader.settlement_epoch(npc).map(domain));
-        let ai = super::digest(&owner.sim);
-        leader.send(npc, frame, [0.; 3], &ai).unwrap();
-        if step > 200 {
-            let remote = peers[2].state(npc).unwrap();
-            assert_eq!(remote.simulation_tick, BeforeFrame(frame.0 - 1));
-            assert_eq!(remote.bytes, previous.unwrap());
-        }
-        previous = Some(ai);
+        let sample = motion(&owner.sim, agent);
+        let pos = [sample[0], sample[1], sample[2]].map(f32::from_bits);
+        let mut bytes = super::digest(&owner.sim).to_vec();
+        bytes.extend(sample[3..].iter().flat_map(|v| v.to_le_bytes()));
+        let tick = owner.sim.tick().unwrap();
+        leader.send(npc, tick, pos, &bytes).unwrap();
+        last = Some((tick, pos, bytes));
     }
+    let (tick, pos, bytes) = last.unwrap();
+    let dropped = peers[2].transport_mut().lost;
+    assert!(dropped > 0);
+    for i in 0..8 {
+        let now = Timestamp::from_millis((TICKS + 10 + i) * 16);
+        let t = BeforeFrame(tick.get() + i);
+        let _ = server.tick(&mut driver, now, t, Default::default());
+        peers[2].transport_mut().drop_state = i == 0;
+        for p in &mut peers {
+            p.poll(now, t, Default::default()).unwrap();
+        }
+    }
+    assert!(peers[2].transport_mut().lost > dropped);
+    let remote = peers[2].state(npc).unwrap();
+    assert_eq!(remote.simulation_tick, tick);
+    assert_eq!(remote.position, pos);
+    assert_eq!(remote.bytes, bytes);
     assert!(frozen > 0);
     assert_eq!(installed, 2);
     assert_eq!(owner.coordinator.delivered_through(), origin + TICKS);
-    owner.out
+    (owner.log, owner.out)
 }
