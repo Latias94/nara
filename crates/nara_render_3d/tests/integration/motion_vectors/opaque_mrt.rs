@@ -77,6 +77,7 @@ fn opaque_mrt_preserves_mesh_and_late_layer_pixels_with_temporal_lighting() {
             color: nara_core::Color::WHITE,
             coverage: nara_vfx_3d::DecalCoverage3d::Box { feather: 0.0 },
             order: 0,
+            ..Default::default()
         },
         Transform::from_translation(Vec3::new(-2.0, 0.0, -4.0)),
     ));

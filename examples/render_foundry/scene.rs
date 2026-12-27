@@ -815,6 +815,7 @@ pub fn setup_foundry(
                 color,
                 coverage,
                 order: order as i32,
+                ..Default::default()
             },
             Transform {
                 translation: pos,

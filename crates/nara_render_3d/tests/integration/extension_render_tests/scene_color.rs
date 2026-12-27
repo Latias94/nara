@@ -181,6 +181,7 @@ fn scene_color_includes_decals_and_clamps_to_the_active_viewport() {
             color: Color::rgb(0.0, 0.0, 1.0),
             coverage: DecalCoverage3d::Box { feather: 0.0 },
             order: 0,
+            ..Default::default()
         },
         Transform::from_translation(Vec3::new(-0.9, 0.0, -5.0)),
     ));

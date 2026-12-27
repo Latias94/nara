@@ -207,6 +207,7 @@ fn decals_project_on_after_opaque_receivers_without_stock_meshes() {
             color: Color::rgb(1.0, 0.0, 0.0),
             coverage: DecalCoverage3d::Box { feather: 0.0 },
             order: 0,
+            ..Default::default()
         },
         Transform::from_translation(Vec3::NEG_Z * 3.0),
     ));
@@ -599,6 +600,7 @@ fn pso_decal_exclusions_skip_indirect_displaced_multimesh_depth() {
             color: Color::rgb(1.0, 0.0, 0.0),
             coverage: DecalCoverage3d::Box { feather: 0.0 },
             order: 0,
+            ..Default::default()
         },
         Transform::from_translation(Vec3::NEG_Z * 3.0),
     ));
