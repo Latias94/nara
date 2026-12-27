@@ -15,7 +15,7 @@ use nara::{
     prelude::*,
     render_core::RenderFrameTarget,
     render_wgpu::{
-        OffscreenRunner, OffscreenRunnerConfig, WgpuNativeWorkStats,
+        OffscreenRunner, OffscreenRunnerConfig, RenderPassRegistry, WgpuNativeWorkStats,
         desktop::{DesktopPresentation, DesktopPresentedFrame},
         wgpu,
     },
@@ -135,10 +135,7 @@ fn offscreen(
 ) -> GameResult<(OffscreenRunner, RenderFrameTarget)> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::offscreen())?;
-    let gpu = if let Some(passes) = app
-        .world()
-        .get_non_send::<nara::render_core::RenderPassRegistry>()
-    {
+    let gpu = if let Some(passes) = app.world().get_non_send::<RenderPassRegistry>() {
         OffscreenRunner::request_gpu_for_passes(None, None, passes)?
     } else {
         OffscreenRunner::request_gpu(None, None)?
