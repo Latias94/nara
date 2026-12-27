@@ -81,8 +81,9 @@ pub(super) struct Exposure {
     clock: nara_render_core::gpu::SubmissionSequence,
     groups: nara_render_core::gpu::post_process::BindingCache<ExposureInputs, wgpu::BindGroup>,
     layout: wgpu::BindGroupLayout,
-    build: wgpu::ComputePipeline,
-    adapt: wgpu::ComputePipeline,
+    shader: wgpu::ShaderModule,
+    cache: Option<wgpu::PipelineCache>,
+    pipelines: [Option<wgpu::ComputePipeline>; 2],
     histogram: Option<wgpu::Buffer>,
 }
 
@@ -131,11 +132,10 @@ impl Exposure {
             label: Some("nara_auto_exposure"),
             source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::AUTO_EXPOSURE().into()),
         });
-        let pipeline =
-            |entry| nara_render_core::gpu::compute_pipeline(device, &shader, &layout, entry, cache);
         Self {
-            build: pipeline("build_histogram"),
-            adapt: pipeline("adapt_exposure"),
+            shader,
+            cache: cache.cloned(),
+            pipelines: Default::default(),
             layout,
             histogram: None,
             groups: Default::default(),
@@ -143,6 +143,19 @@ impl Exposure {
         }
     }
 
+    pub(super) fn prewarm(&mut self, device: &wgpu::Device, index: usize) -> bool {
+        let hit = self.pipelines[index].is_some();
+        self.pipelines[index].get_or_insert_with(|| {
+            nara_render_core::gpu::compute_pipeline(
+                device,
+                &self.shader,
+                &self.layout,
+                ["build_histogram", "adapt_exposure"][index],
+                self.cache.as_ref(),
+            )
+        });
+        hit
+    }
     pub(super) fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -151,6 +164,9 @@ impl Exposure {
         temporal: ViewTemporalContext,
         settings: AutoExposure3d,
     ) -> Result<(), WgpuRenderError> {
+        for i in 0..2 {
+            self.prewarm(context.device, i);
+        }
         let viewport = view.viewport;
         let (slot, descriptor) = history_texture();
         let [pair] = context
@@ -202,14 +218,14 @@ impl Exposure {
         context.encoder.clear_buffer(histogram, 0, None);
         for (pipeline, groups) in [
             (
-                &self.build,
+                self.pipelines[0].as_ref().unwrap(),
                 crate::shader::builtin::dispatch::dispatch_workgroups_2d(
                     [viewport.physical_width, viewport.physical_height],
                     crate::shader::builtin::AUTO_EXPOSURE_BUILD_HISTOGRAM_WORKGROUP_SIZE,
                 ),
             ),
             (
-                &self.adapt,
+                self.pipelines[1].as_ref().unwrap(),
                 crate::shader::builtin::dispatch::dispatch_workgroups_1d(
                     1,
                     crate::shader::builtin::AUTO_EXPOSURE_ADAPT_EXPOSURE_WORKGROUP_SIZE,

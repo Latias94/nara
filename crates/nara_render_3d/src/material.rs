@@ -57,7 +57,55 @@ pub struct ShaderMaterial3d {
     material_gen: u64,
 }
 
+pub(crate) enum DescriptorResolution<T> {
+    NoCustom,
+    WaitingAssets,
+    BindingError(MaterialBindingError),
+    Ready(T),
+}
+
 impl ShaderMaterial3d {
+    pub(crate) fn resolve_descriptor<T>(
+        world: &nara_ecs::World,
+        binding: Option<&nara_asset::model::CustomShaderBinding3d>,
+        bind: impl FnOnce(
+            nara_asset::Handle<Shader3dAsset>,
+            &nara_asset::Assets<Shader3dAsset>,
+            &nara_asset::model::CustomShaderBinding3d,
+        ) -> Result<T, MaterialBindingError>,
+    ) -> DescriptorResolution<T> {
+        use DescriptorResolution::*;
+        let Some(binding) = binding else {
+            return NoCustom;
+        };
+        let slot = nara_asset::AssetSlot::<Shader3dAsset>::product(binding.shader);
+        let Some(handle) = nara_asset::AssetResolver::resolve(world, Some(&slot)).handle else {
+            return WaitingAssets;
+        };
+        let Some(assets) = world.get_resource::<nara_asset::Assets<Shader3dAsset>>() else {
+            return WaitingAssets;
+        };
+        if assets.get(handle).is_none() {
+            return WaitingAssets;
+        }
+        match bind(handle, assets, binding) {
+            Ok(shader) => Ready(shader),
+            Err(error) => BindingError(error),
+        }
+    }
+
+    /// Resolves an NMAT candidate for inspection. A missing product remains pending.
+    pub fn descriptor_candidate(
+        world: &nara_ecs::World,
+        binding: &nara_asset::model::CustomShaderBinding3d,
+    ) -> Result<Option<Self>, MaterialBindingError> {
+        match Self::resolve_descriptor(world, Some(binding), Self::from_descriptor_binding) {
+            DescriptorResolution::Ready(shader) => Ok(Some(shader)),
+            DescriptorResolution::BindingError(error) => Err(error),
+            _ => Ok(None),
+        }
+    }
+
     /// Compiles WGSL containing vertex, surface, shadow coverage, or lighting hooks.
     /// The default tier is [`MaterialLayoutTier::FullPbr`].
     #[cfg(feature = "shader-reflect")]
@@ -214,38 +262,20 @@ impl ShaderMaterial3d {
             }
             Self::from_live_asset(handle, assets)?
         };
-        let samplers: Vec<_> = material
-            .resource_layout()
-            .bindings()
-            .iter()
-            .filter(|b| b.kind == Material3dBindingKind::Sampler)
-            .map(|b| b.binding)
-            .collect();
-        for texture in &binding.textures {
-            // Graph texture slots start at G3:4. Hand-authored materials may name a
-            // reflected binding directly. A single reflected sampler is shared.
-            let index = if texture.slot < 4 {
-                4 + texture.slot
-            } else {
-                texture.slot
-            };
-            if material.resource(index).is_some() {
-                return Err(MaterialBindingError::TextureFields);
-            }
-            material.set_custom_texture(index, texture.texture.clone())?;
-            let sampler = match samplers.as_slice() {
-                [] => continue,
-                [shared] => {
-                    if binding.textures[0].sampler != texture.sampler {
-                        return Err(MaterialBindingError::TextureFields);
-                    }
-                    *shared
+        let slots = binding.textures.iter().map(|t| t.slot).collect::<Vec<_>>();
+        let resolved =
+            nara_pbr_shader::resolve_custom_material_textures(material.resource_layout(), &slots)
+                .map_err(|_| MaterialBindingError::TextureFields)?;
+        for (texture, entry) in binding.textures.iter().zip(resolved) {
+            material.set_custom_texture(entry.texture_binding, texture.texture.clone())?;
+            if let Some(sampler) = entry.sampler_binding {
+                if let Some(CustomResource::Sampler(existing)) = material.resource(sampler)
+                    && *existing != texture.sampler
+                {
+                    return Err(MaterialBindingError::TextureFields);
                 }
-                _ => index
-                    .checked_add(1)
-                    .ok_or(MaterialBindingError::TextureFields)?,
-            };
-            material.set_custom_sampler(sampler, texture.sampler)?;
+                material.set_custom_sampler(sampler, texture.sampler)?;
+            }
         }
         material.validate_resources()?;
         Ok(material)

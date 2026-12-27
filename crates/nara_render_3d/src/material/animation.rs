@@ -30,10 +30,28 @@ impl Plugin for Material3dPropertyAnimationPlugin {
 
 fn read_material(world: &World, entity: Entity, target: &Target) -> MaterialBinding {
     let shader = world.get::<ShaderMaterial3d>(entity);
-    let Some(shader) = shader else {
-        return MaterialBinding::Unhandled;
-    };
     if let Target::ShaderParameter(id) = target {
+        let candidate;
+        let shader = if let Some(shader) = shader {
+            shader
+        } else {
+            let Some(slot) = world.get::<StandardMaterial>(entity).map(|m| &m.0) else {
+                return MaterialBinding::Unhandled;
+            };
+            let Some(desc) = nara_render_data_3d::render_assets3d::material_descriptor(world, slot)
+            else {
+                return MaterialBinding::Waiting;
+            };
+            let Some(binding) = &desc.custom_shader else {
+                return MaterialBinding::Unhandled;
+            };
+            candidate = match ShaderMaterial3d::descriptor_candidate(world, binding) {
+                Ok(Some(shader)) => shader,
+                Ok(None) => return MaterialBinding::Waiting,
+                Err(_) => return MaterialBinding::Invalid,
+            };
+            &candidate
+        };
         return shader
             .parameter_values()
             .and_then(|values| values.get(id))
@@ -41,7 +59,7 @@ fn read_material(world: &World, entity: Entity, target: &Target) -> MaterialBind
                 MaterialBinding::Bound(semantic(v))
             });
     }
-    if world.get::<StandardMaterial>(entity).is_some() {
+    if shader.is_none() || world.get::<StandardMaterial>(entity).is_some() {
         return MaterialBinding::Unhandled;
     }
     MaterialBinding::surface(target, &Material3dDescriptor::default())
@@ -80,4 +98,60 @@ impl ShaderMaterial3d {
         snapshot.set_parameter_values(values).ok()?;
         Some(snapshot)
     }
+}
+
+#[test]
+fn descriptor_parameter_waits_for_shader_and_defers_to_explicit_ecs_material() {
+    use crate::Shader3dAsset;
+    use nara_asset::{
+        AssetProductRef, AssetServer, Assets,
+        model::{
+            CustomShaderBinding3d, CustomShaderParamValue3d, CustomShaderTexture3d, Material3dAsset,
+        },
+    };
+    let mut world = World::new();
+    let product = AssetProductRef::from_bytes([35; 32]).unwrap();
+    let image = AssetProductRef::from_bytes([36; 32]).unwrap();
+    let mut server = AssetServer::default();
+    let handle = server.reserve_product::<Shader3dAsset>(product).unwrap();
+    world.insert_resource(server);
+    let binding = CustomShaderBinding3d {
+        shader: product,
+        interface_digest: None,
+        parameters: [("tint".into(), CustomShaderParamValue3d::Vec4([0.75; 4]))].into(),
+        textures: vec![CustomShaderTexture3d {
+            slot: 0,
+            texture: image.into(),
+            sampler: Default::default(),
+        }],
+    };
+    let asset = Material3dAsset::new(Material3dDescriptor {
+        custom_shader: Some(Box::new(binding)),
+        ..Default::default()
+    })
+    .unwrap();
+    let entity = world
+        .spawn(StandardMaterial::from_asset(std::sync::Arc::new(asset)))
+        .id();
+    // NMAT uses the field name, animation uses its stable reflected ID.
+    let target = Target::ShaderParameter("field.0".into());
+    assert!(matches!(
+        read_material(&world, entity, &target),
+        MaterialBinding::Waiting
+    ));
+    let cooked =
+        Shader3dAsset::from_cooked(include_bytes!("../../tests/fixtures/tint.nm3s")).unwrap();
+    world
+        .get_resource_or_init::<Assets<Shader3dAsset>>()
+        .insert(handle, cooked.clone());
+    assert!(
+        matches!(read_material(&world,entity,&target),MaterialBinding::Bound(Value::Vec4(v)) if v.to_array()==[0.75;4])
+    );
+    world
+        .entity_mut(entity)
+        .insert(ShaderMaterial3d::from_cooked(&cooked));
+    assert!(matches!(
+        read_material(&world, entity, &target),
+        MaterialBinding::Invalid
+    ));
 }

@@ -91,7 +91,7 @@ fn steady_state_does_not_rebatch_for_a_frustum_culled_custom_material() {
         let selections = Cell::new(0);
         draws.select_materials(&scene, |entity, material| {
             selections.set(selections.get() + 1);
-            if entity == visible {
+            if entity.0 == visible {
                 FrameMaterial::Custom(material.material_gen())
             } else {
                 FrameMaterial::Fallback(material.options().tier)
@@ -610,7 +610,7 @@ fn parameterized_batch_admission_and_requests_scale_with_hosts() {
             draws.plan_shadows(&scene, frame.views(), [&[]; 4], 128, |_| false);
             let selections = Cell::new(0);
             draws.select_materials(&scene, |entity, _| {
-                assert_eq!(host, entity);
+                assert_eq!(host, entity.0);
                 selections.set(selections.get() + 1);
                 FrameMaterial::Parameters(entity)
             });
@@ -2136,4 +2136,67 @@ fn custom_material_emits_mip_demands_for_textures_and_image_arrays() {
         draws.mip_demands.contains_key(&arr_h0) && draws.mip_demands.contains_key(&arr_h1),
         "custom texture_2d_array binding must emit ImageMipDemand for every layer"
     );
+}
+
+#[test]
+fn decal_atlas_admission_uses_only_the_sorted_lit_receiver_prefix() {
+    use nara_core::{Affine3A, BoundingSphere, Vec4};
+    use nara_render_data_3d::LitDecalItem3d;
+    let mut world = World::new();
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
+        crate::StandardMaterial::default(),
+    ));
+    let frame = batch_frame(&mut world);
+    let view = &frame.views()[0];
+    let mut scene = Scene::default();
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut draws = ViewDraws::default();
+    draws.prepare(&scene, &frame, None, 0.);
+    let batches = &mut draws.batches[0];
+    assert!(batches.lit_decal_receiver);
+    let item = LitDecalItem3d {
+        entity: world.spawn_empty().id(),
+        world: Affine3A::IDENTITY,
+        bounds: BoundingSphere::new(Vec3::ZERO, 0.2).unwrap(),
+        layers: RenderLayers::DEFAULT,
+        half_extents: Vec3::ONE,
+        color: Color::WHITE,
+        coverage: Default::default(),
+        order: 0,
+        uv_rect: Vec4::new(0., 0., 1., 1.),
+        angle_fade: None,
+        distance_fade: None,
+        albedo_texture: None,
+        normal_texture: None,
+        normal_rg: false,
+        orm_texture: None,
+        roughness: 1.,
+        metallic: 0.,
+        emissive_strength: 0.,
+        normal_strength: 1.,
+        affect_mask: Default::default(),
+    };
+    let mut items = vec![item; 2050];
+    items[0].order = 100;
+    items[1].order = -1;
+    items[1].bounds = BoundingSphere::new(Vec3::Z * 100., 0.2).unwrap();
+    let mut scratch = crate::gpu::frame::decals::DecalScratch::default();
+    for (shading, receiver, limit, expected) in [
+        (CameraShading3d::Lit, true, u64::MAX, 2048),
+        (CameraShading3d::Lit, false, u64::MAX, 0),
+        (CameraShading3d::Lit, true, 1, 0),
+        (CameraShading3d::Normals, true, u64::MAX, 0),
+        (CameraShading3d::Unlit, true, u64::MAX, 0),
+        (CameraShading3d::AmbientOcclusion, true, u64::MAX, 0),
+    ] {
+        batches.shading = shading;
+        batches.lit_decal_receiver = receiver;
+        let mut count = 0;
+        scratch.plan(batches, view, &items, limit, |item| {
+            assert_eq!(item.order, 0);
+            count += 1;
+        });
+        assert_eq!(count, expected);
+    }
 }

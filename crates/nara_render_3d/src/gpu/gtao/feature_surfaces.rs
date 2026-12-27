@@ -20,14 +20,13 @@ fn webgpu_core_feature_surface_shader_layout() {
 }
 
 impl NormalPipelines {
-    pub(in crate::gpu) fn feature_surfaces(
+    pub(in crate::gpu) fn prewarm_feature(
         &mut self,
-        context: &mut RenderPassContext<'_>,
-        (view, jitter): (&ExtractedView, ViewJitter3d),
-        inputs: FeatureSurfaceInputs<'_>,
-    ) -> Result<(), WgpuRenderError> {
-        let normal = inputs.normal.is_some();
-        let velocity = inputs.velocity.is_some();
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        normal: bool,
+        velocity: bool,
+    ) -> Result<(usize, bool), WgpuRenderError> {
         let (index, fragment) = match (normal, velocity) {
             (true, true) => (0, "fs_both"),
             (true, false) => (1, "fs_normal"),
@@ -39,15 +38,12 @@ impl NormalPipelines {
             }
         };
         let label = "nara_3d_feature_depth_surfaces";
-        let (pipeline, layout) = self.feature[index].get_or_insert_with(|| {
-            let shader = context
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(
-                        crate::shader::builtin::FEATURE_SURFACES().into(),
-                    ),
-                });
+        let hit = self.feature[index].is_some();
+        self.feature[index].get_or_insert_with(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::FEATURE_SURFACES().into()),
+            });
             let targets = [
                 Some(NORMAL_FORMAT.into()),
                 Some(wgpu::TextureFormat::Rg16Float.into()),
@@ -58,11 +54,26 @@ impl NormalPipelines {
                 fragment,
                 &targets[usize::from(!normal)..1 + usize::from(velocity)],
             )
-            .with_cache(context.pipeline_cache())
-            .create(context.device);
+            .with_cache(cache)
+            .create(device);
             let layout = pipeline.get_bind_group_layout(0);
             (pipeline, layout)
         });
+        Ok((index, hit))
+    }
+
+    pub(in crate::gpu) fn feature_surfaces(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        (view, jitter): (&ExtractedView, ViewJitter3d),
+        inputs: FeatureSurfaceInputs<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let normal = inputs.normal.is_some();
+        let velocity = inputs.velocity.is_some();
+        let label = "nara_3d_feature_depth_surfaces";
+        let (index, _) =
+            self.prewarm_feature(context.device, context.pipeline_cache(), normal, velocity)?;
+        let (pipeline, layout) = self.feature[index].as_ref().unwrap();
         let depth = inputs.depth;
         let prior = inputs.prior_depth;
         let mut ids = [depth.allocation_id, prior.allocation_id, None, None];

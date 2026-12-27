@@ -6,15 +6,11 @@ use crate::shot::{
         CaptureSeverity, VisualProbe,
     },
 };
-use nara_ecs::{Component, World};
+use nara_ecs::World;
 use nara_gi_3d::{DdgiVolume3d, SscsSettings};
-use nara_render_3d::{
-    CameraShading3d, Gi3dIssue, Gi3dViewStatus, Gpu3dPass, LightAtlasFallback, Lightmap3d,
-    Lightmap3dSource,
-};
+use nara_render_3d::{CameraShading3d, Gi3dIssue, Gi3dViewStatus, Gpu3dPass, LightAtlasFallback};
 use nara_render_core::gpu::Renderer;
 use nara_render_core::{ExtractedView, ViewDimension, ViewPipelineId};
-use nara_render_data_3d::LightCookie3d;
 
 fn stock_pass<'a>(renderer: &'a mut Renderer, options: &Options) -> Option<&'a Gpu3dPass> {
     let passes = renderer.passes_mut();
@@ -165,7 +161,7 @@ fn encode_status(
 pub(super) fn light_atlas(
     renderer: &mut Renderer,
     options: &Options,
-    world: &World,
+    _world: &World,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Option<CaptureLightAtlasEvidence> {
     let atlas = stock_pass(renderer, options)?.light_atlas_admission()?;
@@ -178,17 +174,7 @@ pub(super) fn light_atlas(
             LightAtlasFallback::OmitDecalTexture => dropped.omit_decal_texture += 1,
         }
     }
-    // Admission is shared by all camera and probe views. The renderer counts baked pages and
-    // cookies together. Report null if the admitted sources could all be cookies.
-    let lightmap = if atlas.admitted_sources == 0
-        || component_count::<Lightmap3d>(world) + component_count::<Lightmap3dSource>(world) == 0
-    {
-        Some(false)
-    } else if atlas.admitted_sources > component_count::<LightCookie3d>(world) {
-        Some(true)
-    } else {
-        None
-    };
+    let lightmap = Some(has_lightmap(atlas));
     let evidence = CaptureLightAtlasEvidence {
         lightmap,
         admitted_sources: atlas.admitted_sources,
@@ -216,15 +202,22 @@ pub(super) fn light_atlas(
     Some(evidence)
 }
 
-fn component_count<T: Component>(world: &World) -> usize {
-    world.component_id::<T>().map_or(0, |id| {
-        world
-            .archetypes()
-            .iter()
-            .filter(|archetype| archetype.contains(id))
-            .map(|archetype| archetype.len() as usize)
-            .sum()
-    })
+fn has_lightmap(atlas: &nara_render_3d::LightAtlasAdmission) -> bool {
+    atlas.admitted_lightmaps != 0
+}
+
+#[test]
+fn decal_and_cookie_admission_do_not_imply_baked_lighting() {
+    let mut atlas = nara_render_3d::LightAtlasAdmission {
+        admitted_sources: 2,
+        admitted_decals: 1,
+        admitted_cookies: 1,
+        ..Default::default()
+    };
+    assert!(!has_lightmap(&atlas));
+    atlas.admitted_lightmaps = 1;
+    atlas.admitted_sources += 1;
+    assert!(has_lightmap(&atlas));
 }
 
 fn gi_severity(require_gi: bool) -> CaptureSeverity {

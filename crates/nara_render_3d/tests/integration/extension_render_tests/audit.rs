@@ -638,3 +638,89 @@ fn pso_decal_exclusions_skip_indirect_displaced_multimesh_depth() {
     assert_eq!(raster_pixel(&pixels, image.extent(), 24, 16), [255; 4]);
     renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
+fn steady_state_viewport_sky_and_scene_color_reuse_bind_groups() {
+    use nara_render_core::ViewLoadOp;
+    let gpu = request_gpu();
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let image = image_target(96, 48).with_post_process_mode(PostProcessMode::Disabled);
+    let readback = ImageReadback::new(&gpu, image.extent());
+    let mut world = scene_world();
+    let sky = world
+        .spawn((
+            Camera::pbr_3d(),
+            nara_render_3d::Skybox {
+                color: Color::rgb(0.15, 0.35, 0.8),
+                ..Default::default()
+            },
+        ))
+        .id();
+    let empty = world.spawn(Camera::pbr_3d()).id();
+    let glass = spawn_quad(
+        &mut world,
+        Vec2::splat(0.6),
+        Vec3::NEG_Z * 3.,
+        unlit(Color::WHITE, AlphaMode::Opaque),
+    );
+    world.entity_mut(glass).insert(nara_render_3d::ShaderMaterial3d::from_wgsl_with_options(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f {
+            return textureSampleLevel(scene_color_image, scene_color_sampler, input.screen_uv, 0.0).bgr;
+        }",
+        nara_render_3d::Material3dOptions { uses_scene_color: true, ..Default::default() },
+    ).unwrap());
+    propagate_scene(&mut world);
+    let clear = ExtractedView {
+        viewport: ViewportRect::new(0, 0, 48, 48).unwrap(),
+        load: ViewLoadOp::ClearViewport(Color::rgb(0.6, 0.1, 0.05)),
+        ..full_view(image, empty, Mat4::from_translation(Vec3::X * 20.))
+    };
+    let viewport = ViewportRect::new(48, 0, 48, 48).unwrap();
+    let scene = ExtractedView {
+        viewport,
+        mapping: ORTHOGRAPHIC
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap()
+            .into(),
+        order: 1,
+        load: ViewLoadOp::ClearViewport(Color::BLACK),
+        ..full_view(image, sky, Mat4::IDENTITY)
+    };
+    for (samples, step) in [
+        (MsaaSamples::Off, "3d.scene_color_copy"),
+        (MsaaSamples::X4, "3d.msaa_seed"),
+    ] {
+        world
+            .get_mut::<Camera>(sky)
+            .unwrap()
+            .pbr_mut()
+            .unwrap()
+            .msaa = samples;
+        let input = RenderInput::capture(&world, single_target(image, [clear, scene]));
+        for iteration in 0..5 {
+            let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+            wait_for_submission(&gpu, report.submission.clone());
+            let passes = report.pass_ids(RenderFrameTarget::Image(image));
+            for id in ["3d.clear_viewport", step, "3d.opaque_sky"] {
+                assert!(passes.contains(&PassId(id)), "{id}: {passes:?}");
+            }
+            if iteration >= 3 {
+                assert_eq!(
+                    report.work.total_bind_group_calls(),
+                    0,
+                    "{samples:?}: {:?}",
+                    report.work
+                );
+            }
+            if iteration == 4 {
+                let pixels = readback.read(&gpu, &output);
+                capture_pixels("cached-views", samples, image.extent(), &pixels);
+                assert!(pixels[12][0] > pixels[12][2]);
+                assert!(pixels[90][2] > pixels[90][0]);
+            }
+        }
+    }
+    renderer.check_errors().unwrap();
+}

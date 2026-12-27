@@ -449,15 +449,14 @@ impl ImageBindings {
             .retain(|_, material| material.packed.as_ref().is_none_or(|entry| entry.is_live()));
     }
 
-    pub(super) fn view(
+    pub(super) fn sky_view(
         &mut self,
         context: &mut RenderPassContext<'_>,
         image: Option<&ImageAsset>,
-    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+    ) -> Result<(wgpu::TextureView, Option<GpuAllocationId>), WgpuRenderError> {
         let hash = image.map(ImageAsset::content_hash);
-        Ok(Self::cache_view(&mut self.views, context, hash, image)?
-            .0
-            .clone())
+        let (view, id, _) = Self::cache_view(&mut self.views, context, hash, image)?;
+        Ok((view.clone(), *id))
     }
 
     pub(super) fn view_with_residency(

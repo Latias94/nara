@@ -410,3 +410,106 @@ fn remount_and_hot_reload_refresh_only_live_product_bindings() {
     set_runtime_asset_source(app.world_mut().unwrap(), source(3.)).unwrap();
     assert_eq!(step(&mut app), Render3dPrepStats::default());
 }
+
+#[test]
+fn shader_kind_loads_synchronously_immediately_after_plugins() {
+    let product = AssetProductRef::from_bytes([41; 32]).unwrap();
+    let bytes = include_bytes!("../fixtures/tint.nm3s");
+    let input = NpakInput::for_product(
+        product,
+        NpakEntryKind::Shader3d,
+        bytes,
+        NpakCompression::None,
+    );
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
+        .unwrap();
+    app.set_asset_source(
+        RuntimeAssetSource::from_npak_bytes(encode_npak(&[input]).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let id = nara_asset::load_product_dependency_sync(world, product).unwrap();
+    let shader = world
+        .resource::<AssetServer>()
+        .get_product_handle::<crate::Shader3dAsset>(product)
+        .unwrap();
+    assert_eq!(id, shader.id());
+    assert!(
+        world
+            .resource::<Assets<crate::Shader3dAsset>>()
+            .get(shader)
+            .is_some()
+    );
+}
+
+#[test]
+fn lod_exclusive_shader_retries_until_resident_and_retires_on_removal() {
+    use nara_asset::model::{CustomShaderBinding3d, Material3dAsset, Material3dDescriptor};
+    let product = AssetProductRef::from_bytes([42; 32]).unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
+        .unwrap();
+    let material = Material3dAsset::new(Material3dDescriptor {
+        custom_shader: Some(Box::new(CustomShaderBinding3d {
+            shader: product,
+            interface_digest: None,
+            parameters: Default::default(),
+            textures: vec![],
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    let mesh = crate::geometry::quad(nara_core::Vec2::ONE).unwrap();
+    let id = app
+        .world_mut()
+        .unwrap()
+        .spawn(crate::LodGroup3d {
+            levels: vec![crate::LodLevel3d {
+                mesh: nara_asset::AssetSlot::Inline(mesh),
+                material: Some(nara_asset::AssetSlot::Inline(Arc::new(material))),
+                max_distance: None,
+            }],
+            hysteresis: 0.,
+        })
+        .id();
+    for _ in 0..2 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    let bytes = include_bytes!("../fixtures/tint.nm3s");
+    let input = NpakInput::for_product(
+        product,
+        NpakEntryKind::Shader3d,
+        bytes,
+        NpakCompression::None,
+    );
+    nara_asset::set_runtime_asset_source(
+        app.world_mut().unwrap(),
+        RuntimeAssetSource::from_npak_bytes(encode_npak(&[input]).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        if world
+            .resource::<AssetServer>()
+            .get_product_handle::<crate::Shader3dAsset>(product)
+            .is_some_and(|h| {
+                world
+                    .resource::<Assets<crate::Shader3dAsset>>()
+                    .get(h)
+                    .is_some()
+            })
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+    app.world_mut()
+        .unwrap()
+        .entity_mut(id)
+        .remove::<crate::LodGroup3d>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().get::<crate::LodState>(id).is_none());
+}

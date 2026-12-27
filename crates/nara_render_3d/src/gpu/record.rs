@@ -719,9 +719,10 @@ impl Gpu3dPass {
                 return Ok(());
             }
             schedule::MSAA_SEED | schedule::SCENE_COLOR_COPY => {
-                return gpu.raster_msaa(context.device).copy_color(
+                let source = pass.read(texture::COPY_SOURCE)?;
+                return gpu.raster_msaa(context.device).copy_color_with_allocation(
                     context,
-                    pass.read(texture::COPY_SOURCE)?.target,
+                    (source.target, source.allocation_id),
                     pass.write(texture::COPY_DESTINATION)?.target,
                     if step == schedule::MSAA_SEED { 4 } else { 1 },
                     self.frame,
@@ -1000,7 +1001,7 @@ impl Gpu3dPass {
                     let depth = pass.read(texture::DEPTH)?;
                     let key = super::pipeline::PbrViewLayoutKey::LIT;
                     let group =
-                        if effects.needs_scene_lighting() {
+                        if self.draws.effect_lighting {
                             let bindings = gpu.color_bindings.as_mut().ok_or(
                                 WgpuRenderError::InvalidTarget("missing transparent lighting"),
                             )?;

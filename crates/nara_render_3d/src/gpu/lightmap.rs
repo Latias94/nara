@@ -105,6 +105,7 @@ pub struct LightAtlasAdmission {
 #[derive(Default)]
 pub(super) struct LightmapViews {
     draws: HashMap<usize, bool>,
+    decal_entities: Vec<Vec<Entity>>,
     decals: HashMap<LightAtlasSource, (ImageAsset, DecalTextureRole3d, Vec<Entity>)>,
     cookies: HashMap<ImageContentHash, CookieRequest>,
 }
@@ -145,7 +146,13 @@ impl LightmapViews {
         for (source, image, role) in decal_images(item).into_iter().flatten() {
             self.decals
                 .entry(source)
-                .or_insert_with(|| (image.clone(), role, Vec::new()))
+                .or_insert_with(|| {
+                    (
+                        image.clone(),
+                        role,
+                        self.decal_entities.pop().unwrap_or_default(),
+                    )
+                })
                 .2
                 .push(item.entity);
         }
@@ -177,7 +184,10 @@ impl LightmapViews {
     pub(super) fn clear(&mut self) {
         self.draws.clear();
         self.cookies.clear();
-        self.decals.clear();
+        for (_, (_, _, mut entities)) in self.decals.drain() {
+            entities.clear();
+            self.decal_entities.push(entities);
+        }
     }
 }
 

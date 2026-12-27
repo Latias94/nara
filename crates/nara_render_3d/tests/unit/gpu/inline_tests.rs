@@ -357,3 +357,184 @@ fn prepare_extracts_ecs_state_for_both_feature_stages() {
     assert_eq!(after_opaque.load(Ordering::SeqCst), 18);
     assert_eq!(after_transparent.load(Ordering::SeqCst), 42);
 }
+
+#[test]
+fn zero_mesh_effect_lighting_is_frozen_per_target_in_either_order() {
+    use crate::{
+        DecalTargets3d, EffectView3d, RenderEffects3d, SortedTransparency3d, ViewVisibility,
+    };
+    use nara_core::{Color, Mat4, Vec2, Vec3};
+    use nara_ecs::Entity;
+    use nara_render_core::gpu::{GpuAllocationId, RenderPassContext, RenderTargetView};
+    use nara_render_core::{
+        ExtractedViews, RenderFrameSourceGeneration, RenderImagePacket, RenderTarget, RenderViewId,
+        build_image_render_frame_packet,
+    };
+    use nara_render_data::RenderLayers;
+    use nara_scene::spatial::Frustum;
+    use nara_scene::spatial::{GlobalTransform, Transform};
+
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let extent = Extent2d::new(64, 64).unwrap();
+    let viewport = ViewportRect::new(0, 0, extent.width, extent.height).unwrap();
+    let mut world = World::new();
+    let mut frame = || {
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let id = RenderViewId::try_acquire().unwrap();
+        let mut views = ExtractedViews::default();
+        let projection = crate::CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 6.,
+            near: 0.1,
+            far: 60.,
+        };
+        let camera = world
+            .spawn(crate::Camera {
+                projection,
+                target: RenderTarget::Image(image.image()),
+                ..crate::Camera::pbr_3d()
+            })
+            .id();
+        views.push(ExtractedView::from_camera(
+            id,
+            camera,
+            nara_render_core::RenderLayerMask::DEFAULT,
+            RenderTarget::Image(image.image()),
+            viewport,
+            projection.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
+            0,
+            Some(Color::BLACK),
+        ));
+        let frame = build_image_render_frame_packet(generation, 1, &views, image)
+            .unwrap()
+            .unwrap();
+        (frame, id)
+    };
+
+    struct Effects(RenderTarget);
+    impl RenderEffects3d for Effects {
+        fn inspect_lighting_demand(&self, _: &World, target: RenderTarget) -> bool {
+            target == self.0
+        }
+        fn needs_scene_lighting_for_target(&self, target: RenderTarget) -> bool {
+            target == self.0
+        }
+        fn needs_scene_lighting(&self) -> bool {
+            panic!("global demand must never be queried")
+        }
+        fn begin_frame(&mut self, _: u64, _: &[&RenderFramePacket]) {}
+        fn abort_frame(&mut self) {}
+        fn clear_caches(&mut self) {}
+        fn extract(
+            &mut self,
+            _: &World,
+            _: RenderTarget,
+            _: RenderLayers,
+            _: &dyn Fn(Entity, RenderLayers, Option<nara_core::BoundingSphere>) -> bool,
+            _: &mut dyn Iterator<Item = (RenderLayers, Frustum)>,
+        ) {
+        }
+        fn select_target(&mut self, _: RenderTarget) {}
+        fn has_decals(&self, _: &ViewVisibility, _: &Frustum) -> bool {
+            false
+        }
+        fn has_transparency(&self, _: &ViewVisibility) -> bool {
+            true
+        }
+        fn record_decals(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: EffectView3d<'_>,
+            _: DecalTargets3d<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            unreachable!()
+        }
+        fn prepare_transparency(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: EffectView3d<'_>,
+            _: RenderTargetView<'_>,
+            _: RenderTargetView<'_>,
+            _: Option<GpuAllocationId>,
+        ) -> Result<Option<&mut dyn SortedTransparency3d>, WgpuRenderError> {
+            unreachable!()
+        }
+    }
+    let (a, aid) = frame();
+    let (b, bid) = frame();
+    let rtt = RenderImage2d::allocate_handle().unwrap();
+    for with_caster in [false, true] {
+        if with_caster {
+            // Outside both cameras, but inside the lit target's spot shadow.
+            let transform = |p| GlobalTransform::from_transform(Transform::from_translation(p));
+            world.spawn((
+                crate::SpotLight {
+                    shadows_enabled: true,
+                    range: 12.,
+                    ..Default::default()
+                },
+                transform(Vec3::X * 5.),
+            ));
+            world.spawn((
+                crate::Mesh3d::from_mesh(crate::geometry::quad(Vec2::ONE).unwrap()),
+                transform(Vec3::new(5., 0., -4.)),
+                crate::StandardMaterial::default()
+                    .transmission(0.7)
+                    .base_color_texture(nara_asset::TextureRef::render_target(rtt)),
+            ));
+        }
+        for frames in [[&a, &b], [&b, &a]] {
+            let mut pass = Gpu3dPass {
+                effects: Some(Box::new(Effects(b.target().logical_id()))),
+                ..Default::default()
+            };
+            pass.begin_frame_extraction(&world, &frames, true);
+            for frame in frames {
+                let mut reads = Vec::new();
+                pass.inspect_image_reads(&world, frame, &|_, _| false, &mut |read| {
+                    reads.push(read)
+                })
+                .unwrap();
+                let lit = frame.target().logical_id() == b.target().logical_id();
+                assert_eq!(
+                    reads,
+                    if with_caster && lit {
+                        vec![rtt]
+                    } else {
+                        vec![]
+                    }
+                );
+            }
+            pass.begin_frame(&world, &frames);
+            for frame in frames {
+                pass.extract(&world, frame, &|_, _| false);
+            }
+            for (frame, id, lit) in [(&a, aid, false), (&b, bid, true)] {
+                pass.begin_target(frame.target());
+                assert!(!pass.draws.shadow_image_reads_changed);
+                if !with_caster {
+                    assert!(pass.scene.instances.draws.is_empty());
+                }
+                assert_eq!(pass.draws.effect_lighting, lit);
+                assert_eq!(pass.draws.view(id).unwrap().needs_lighting(), lit);
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_source_changes_invalidate_the_pso_owner_fingerprint() {
+    let pass = Gpu3dPass::default();
+    let manifest = PsoManifest::default();
+    let fingerprint = pass.pso_shader_fingerprint(&manifest);
+    let sources = Gpu3dPass::replay_sources();
+    for index in 0..sources.len() {
+        let mut changed = sources;
+        changed[index] = "// changed replay source";
+        assert_ne!(
+            pass.fingerprint_with_replays(&manifest, changed),
+            fingerprint
+        );
+    }
+}

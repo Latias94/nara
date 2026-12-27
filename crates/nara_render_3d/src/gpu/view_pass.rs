@@ -229,10 +229,11 @@ impl Gpu3dPass {
 
     fn capture_draws(
         &mut self,
+        effect_lighting: bool,
         world: &World,
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
-    ) -> bool {
+    ) {
         let outlines = frame
             .views()
             .iter()
@@ -284,10 +285,7 @@ impl Gpu3dPass {
             self.draws
                 .prepare(&self.scene, frame, culling, min_screen_pixels);
         }
-        self.draws.effect_lighting = self
-            .effects
-            .as_ref()
-            .is_some_and(|e| e.needs_scene_lighting());
+        self.draws.effect_lighting = effect_lighting;
         let changed = self.draws.plan_shadows_with_static_cache(
             &self.scene,
             frame.views(),
@@ -306,7 +304,38 @@ impl Gpu3dPass {
                 (hint, lighting_cut)
             },
         );
-        reused && changed
+        if reused
+            && changed
+            && let Some(inspected) = &self.draws.inspected_image_reads
+        {
+            let mut reads = HashSet::new();
+            let result = frame_images::declare(&self.scene, &self.draws, &mut |image| {
+                reads.insert(image);
+            });
+            self.draws.shadow_image_reads_changed = result.is_err() || reads != *inspected;
+        }
+    }
+
+    pub(super) fn inspect_image_reads(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
+        read: &mut dyn FnMut(Handle<RenderImage2d>),
+    ) -> Result<(), WgpuRenderError> {
+        let demand = self
+            .effects
+            .as_ref()
+            .is_some_and(|e| e.inspect_lighting_demand(world, frame.target().logical_id()));
+        self.capture_draws(demand, world, frame, has_consumer);
+        let mut reads = HashSet::new();
+        frame_images::declare(&self.scene, &self.draws, &mut |image| {
+            if reads.insert(image) {
+                read(image);
+            }
+        })?;
+        self.draws.inspected_image_reads = Some(reads);
+        Ok(())
     }
 
     fn prepare_target(
@@ -315,15 +344,11 @@ impl Gpu3dPass {
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
     ) {
-        if self.capture_draws(world, frame, has_consumer)
-            && let Some(inspected) = &self.draws.inspected_image_reads
-        {
-            let mut reads = HashSet::new();
-            let result = frame_images::declare(&self.scene, &self.draws, &mut |image| {
-                reads.insert(image);
-            });
-            self.draws.shadow_image_reads_changed = result.is_ok() && reads != *inspected;
-        }
+        let demand = self
+            .effects
+            .as_ref()
+            .is_some_and(|e| e.inspect_lighting_demand(world, frame.target().logical_id()));
+        self.capture_draws(demand, world, frame, has_consumer);
         if !self.has_hdr_format
             && frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit
         {
@@ -420,8 +445,9 @@ impl Gpu3dPass {
             effects.select_target(target);
             // Owners may discover lit emitters during extraction. Refresh only the
             // shadow demand on the already captured target when that happens.
-            if effects.needs_scene_lighting() != self.draws.effect_lighting {
-                self.capture_draws(world, frame, has_consumer);
+            let frozen = effects.needs_scene_lighting_for_target(target);
+            if frozen != self.draws.effect_lighting {
+                self.capture_draws(frozen, world, frame, has_consumer);
                 self.scene.capture_probes(world, &self.draws);
             }
         }
@@ -446,7 +472,12 @@ impl RenderViewPass for Gpu3dPass {
             .gpu_driven_stats
             .extend(self.driven.published_stats());
         if let Some(gpu) = &self.gpu {
-            for (entity, error) in gpu.pipelines.rejections() {
+            for (entity, error) in self
+                .scene
+                .instances
+                .binding_errors()
+                .chain(gpu.pipelines.rejections())
+            {
                 errors
                     .material_pipeline_errors
                     .entry(entity)
@@ -596,6 +627,7 @@ impl RenderViewPass for Gpu3dPass {
                 msaa.begin_frame();
             }
             gpu.normal.begin_frame();
+            gpu.sky_groups.begin_frame();
             gpu.prune_surface_resolve_groups(self.frame);
             gpu.images.begin_frame(self.frame);
             gpu.custom_bindings.begin_frame(world, self.frame);
@@ -744,15 +776,7 @@ impl RenderViewPass for Gpu3dPass {
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
-        self.capture_draws(world, frame, has_consumer);
-        let mut reads = HashSet::new();
-        frame_images::declare(&self.scene, &self.draws, &mut |image| {
-            if reads.insert(image) {
-                read(image);
-            }
-        })?;
-        self.draws.inspected_image_reads = Some(reads);
-        Ok(())
+        self.inspect_image_reads(world, frame, has_consumer, read)
     }
 
     fn requires_linear_scene(&self) -> bool {
@@ -799,6 +823,9 @@ impl RenderViewPass for Gpu3dPass {
             .get(&view.id)
             .is_some_and(|settings| settings.auto_exposure.is_some())
         {
+            for i in 0..2 {
+                self.plan_step(super::pso_delivery::Auxiliary::Exposure(i));
+            }
             graph.history_textures([super::auto_exposure::history_texture()], false);
             graph.read_final_color(
                 nara_render_core::graph::PassId("nara.3d.auto_exposure"),
@@ -833,7 +860,9 @@ impl RenderViewPass for Gpu3dPass {
         gpu: &GpuContext,
         budget: Option<usize>,
     ) -> Result<Option<nara_render_core::gpu::PsoPrewarmReport>, WgpuRenderError> {
-        self.step_startup_prewarm(gpu, budget)
+        Ok(self
+            .step_startup_prewarm(gpu, budget)?
+            .filter(|report| report.blocking > 0))
     }
 
     fn record(

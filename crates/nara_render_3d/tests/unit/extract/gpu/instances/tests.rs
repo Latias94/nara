@@ -1,3 +1,5 @@
+#[cfg(feature = "shader-reflect")]
+use crate::Material3dOptions;
 use nara_asset::{
     Assets, allocate_anonymous_handle,
     model::{
@@ -1907,4 +1909,81 @@ fn descriptor_shader_resolves_live_product_and_ecs_takes_precedence() {
             .shader_asset(),
         Some(handle)
     );
+}
+
+#[test]
+fn descriptor_product_switch_keeps_last_good_until_valid() {
+    use crate::Shader3dAsset;
+    use nara_asset::{
+        AssetProductRef,
+        model::{CustomShaderBinding3d, CustomShaderParamValue3d, CustomShaderTexture3d},
+    };
+    let mut world = World::new();
+    let mut server = AssetServer::default();
+    let [a, b, image] = [21, 22, 23].map(|v| AssetProductRef::from_bytes([v; 32]).unwrap());
+    let [first, next] = [a, b].map(|p| server.reserve_product::<Shader3dAsset>(p).unwrap());
+    let handle = allocate_anonymous_handle::<Material3dAsset>().unwrap();
+    let material = |shader, name: &str| {
+        Material3dAsset::new(Material3dDescriptor {
+            custom_shader: Some(Box::new(CustomShaderBinding3d {
+                shader,
+                interface_digest: None,
+                parameters: [(name.into(), CustomShaderParamValue3d::Vec4([0.5; 4]))].into(),
+                textures: vec![CustomShaderTexture3d {
+                    slot: 0,
+                    texture: image.into(),
+                    sampler: Default::default(),
+                }],
+            })),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let cooked =
+        Shader3dAsset::from_cooked(include_bytes!("../../../../fixtures/tint.nm3s")).unwrap();
+    world.insert_resource(server);
+    world
+        .get_resource_or_init::<Assets<Shader3dAsset>>()
+        .insert(first, cooked.clone());
+    world
+        .get_resource_or_init::<Assets<Material3dAsset>>()
+        .insert(handle, material(a, "tint"));
+    let entity = world
+        .spawn((
+            Mesh3d::from_mesh(triangle(Default::default())),
+            StandardMaterial(handle.into()),
+        ))
+        .id();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    let selected = |table: &InstanceTable| {
+        table
+            .materials
+            .get(table.draws[0].material)
+            .custom
+            .clone()
+            .unwrap()
+    };
+    refresh(&mut table, &world);
+    let id = table.draws[0].material_id;
+    table.last_good.insert(id, selected(&table));
+    world
+        .resource_mut::<Assets<Material3dAsset>>()
+        .insert(handle, material(b, "missing"));
+    refresh(&mut table, &world);
+    assert!(id.1.retained(&world, entity, table.last_good.get(&id)));
+    assert!(matches!(table.blocked_shader(id), Some(None)));
+    assert_eq!(selected(&table).shader_asset(), Some(first));
+    world
+        .resource_mut::<Assets<Shader3dAsset>>()
+        .insert(next, cooked);
+    refresh(&mut table, &world);
+    assert_eq!(table.binding_errors().next().unwrap().0, entity);
+    assert_eq!(selected(&table).shader_asset(), Some(first));
+    world
+        .resource_mut::<Assets<Material3dAsset>>()
+        .insert(handle, material(b, "tint"));
+    refresh(&mut table, &world);
+    assert!(table.blocked_shader(id).is_none());
+    assert_eq!(selected(&table).shader_asset(), Some(next));
 }

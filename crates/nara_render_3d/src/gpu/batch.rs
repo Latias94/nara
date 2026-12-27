@@ -239,6 +239,8 @@ impl ViewDraws {
                     uses_scene_color: false,
                     stock_transmission: false,
                     has_pbr: false,
+                    decals: Default::default(),
+                    lit_decal_receiver: false,
                     has_visible_pbr: false,
                     has_unlit: false,
                     shadows: Default::default(),
@@ -366,6 +368,8 @@ impl ViewDraws {
             batches.has_pbr = false;
             batches.has_unlit = false;
             batches.has_visible_pbr = false;
+            batches.lit_decal_receiver = false;
+            batches.decals.get_mut().reset();
             let viewport_size = [
                 view.viewport.physical_width as f32,
                 view.viewport.physical_height as f32,
@@ -400,6 +404,7 @@ impl ViewDraws {
                                 })
                             },
                         ));
+                batches.lit_decal_receiver |= mip_visible && route.pbr && !draw.no_decal_receiver;
                 if mip_visible {
                     record_draw_mip_demands(
                         draw,
@@ -564,7 +569,7 @@ impl ViewDraws {
     pub(super) fn select_materials(
         &mut self,
         scene: &Scene,
-        select: impl Fn(Entity, &ShaderMaterial3d) -> FrameMaterial,
+        select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
     ) {
         if self.capacity_error.is_none() {
             self.capacity_error = self.rebatch_materials(scene, select).err();
@@ -574,7 +579,7 @@ impl ViewDraws {
     fn rebatch_materials(
         &mut self,
         scene: &Scene,
-        select: impl Fn(Entity, &ShaderMaterial3d) -> FrameMaterial,
+        select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
     ) -> Result<(), &'static str> {
         for view in &mut self.batches[..self.views.len()] {
             let Some((first, last)) = view.batches.first().zip(view.batches.last()) else {
@@ -588,7 +593,7 @@ impl ViewDraws {
                 let selected = material
                     .custom
                     .as_ref()
-                    .map_or(FrameMaterial::Stock, |m| select(draw.entity, m));
+                    .map_or(FrameMaterial::Stock, |m| select(draw.material_id, m));
                 let mesh = MeshPipeline {
                     indirect: sample.mesh.indirect,
                     ..MeshPipeline::for_draw(draw, material.alpha)
@@ -736,6 +741,8 @@ pub(super) struct ViewBatches {
     pub(super) uses_scene_color: bool,
     pub(super) stock_transmission: bool,
     pub(super) has_pbr: bool,
+    pub(super) decals: std::cell::RefCell<super::frame::decals::DecalScratch>,
+    pub(super) lit_decal_receiver: bool,
     has_visible_pbr: bool,
     pub(super) has_unlit: bool,
     batches: Vec<DrawBatch>,
@@ -1296,11 +1303,14 @@ fn record_draw_mip_demands(
             let Some(resource) = custom.resource(entry.binding) else {
                 continue;
             };
-            let base_only_sampler = matches!(
-                custom.resource(entry.binding.saturating_add(1)),
-                Some(crate::material::CustomResource::Sampler(s))
-                    if s.mipmap_filter == MipmapFilterMode::BaseOnly
-            );
+            if matches!(
+                resource,
+                crate::material::CustomResource::Storage { .. }
+                    | crate::material::CustomResource::Sampler(_)
+            ) {
+                continue;
+            }
+            let base_only_sampler = custom_base_only(custom, entry.binding);
             let mut push_custom = |image: &nara_asset::image::ImageAsset| {
                 let hash = image.content_hash();
                 let demand = if base_only_sampler || image.mip_level_count() <= 1 {
@@ -1346,3 +1356,81 @@ fn record_draw_mip_demands(
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/batch/inline_tests.rs"]
 mod tests;
+
+fn custom_base_only(custom: &ShaderMaterial3d, binding: u32) -> bool {
+    matches!(
+        custom.resource_layout().sampler_binding_for_texture(binding).and_then(|binding| custom.resource(binding)),
+        Some(crate::material::CustomResource::Sampler(s))
+            if s.mipmap_filter == MipmapFilterMode::BaseOnly
+    )
+}
+
+#[cfg(all(test, feature = "shader-reflect"))]
+#[test]
+fn descriptor_interleaved_grouped_and_shared_sampler_pinning() {
+    use nara_asset::{
+        AssetProductRef, Assets, allocate_anonymous_handle,
+        model::{CustomShaderBinding3d, CustomShaderTexture3d},
+    };
+    for (texture, sampler, second) in [(6, 5, 7), (5, 6, 7), (5, 6, 6)] {
+        let extra = if second == sampler {
+            String::new()
+        } else {
+            format!("@group(3) @binding({second}) var other: sampler;")
+        };
+        let second_name = if second == sampler {
+            "shared_sampler"
+        } else {
+            "other"
+        };
+        let source = format!(
+            r#"
+            @group(3) @binding(4) var tex_a: texture_2d<f32>;
+            @group(3) @binding({texture}) var tex_b: texture_2d<f32>;
+            @group(3) @binding({sampler}) var shared_sampler: sampler;
+            {extra}
+            fn lighting_custom(input: LightingCustomInput) -> vec3f {{
+                return input.shaded_color * textureSampleLevel(tex_a, shared_sampler, vec2f(0.5), 0.).rgb
+                    * textureSampleLevel(tex_b, {second_name}, vec2f(0.5), 0.).rgb;
+            }}"#
+        );
+        let compiled = ShaderMaterial3d::from_wgsl(&source).unwrap();
+        let mut assets = Assets::default();
+        let handle = allocate_anonymous_handle().unwrap();
+        assets.insert(
+            handle,
+            crate::Shader3dAsset::from_compiled(compiled.shader().clone()),
+        );
+        let product = AssetProductRef::from_bytes([1; 32]).unwrap();
+        let mut binding = CustomShaderBinding3d {
+            shader: product,
+            interface_digest: None,
+            parameters: Default::default(),
+            textures: [texture - 4, 0]
+                .into_iter()
+                .map(|slot| CustomShaderTexture3d {
+                    slot,
+                    texture: AssetProductRef::from_bytes([slot as u8 + 2; 32])
+                        .unwrap()
+                        .into(),
+                    sampler: nara_asset::image::SamplerDescriptor {
+                        mipmap_filter: MipmapFilterMode::BaseOnly,
+                        ..Default::default()
+                    },
+                })
+                .collect(),
+        };
+        let bound = ShaderMaterial3d::from_descriptor_binding(handle, &assets, &binding).unwrap();
+        assert!(custom_base_only(&bound, 4) && custom_base_only(&bound, texture));
+        binding.textures[0].sampler = nara_asset::image::SamplerDescriptor::LINEAR_CLAMP;
+        binding.textures[0].sampler.mipmap_filter = MipmapFilterMode::Linear;
+        let changed = ShaderMaterial3d::from_descriptor_binding(handle, &assets, &binding);
+        if second == sampler {
+            assert!(changed.is_err());
+        } else {
+            let changed = changed.unwrap();
+            assert!(custom_base_only(&changed, 4));
+            assert!(!custom_base_only(&changed, texture));
+        }
+    }
+}

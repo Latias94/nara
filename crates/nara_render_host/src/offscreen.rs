@@ -473,12 +473,20 @@ impl OffscreenRunner {
         requirements: Option<GpuDeviceRequirements>,
         passes: &RenderPassRegistry,
     ) -> Result<GpuContext, WgpuRenderError> {
+        let requirements = Self::requirements_for_passes(requirements, passes);
+        Self::request_gpu_with_requirements(backends, requirements)
+    }
+
+    fn requirements_for_passes(
+        requirements: Option<GpuDeviceRequirements>,
+        passes: &RenderPassRegistry,
+    ) -> GpuDeviceRequirements {
         let mut requirements = requirements.unwrap_or_default();
         let config = requirements
             .pipeline_cache
             .get_or_insert_with(|| crate::default_pipeline_cache_config(None, "offscreen"));
         crate::include_pass_shaders(config, passes);
-        Self::request_gpu_with_requirements(backends, requirements)
+        requirements
     }
 
     /// Requests an adapter without a surface using an explicit [`PipelineCacheConfig`].
@@ -1188,4 +1196,41 @@ mod scope_tests {
         );
         assert!(summary.to_string().ends_with(&stats.to_string()));
     }
+}
+
+#[test]
+fn offscreen_device_requirements_include_registered_shader_owners() {
+    use nara_render_core::{
+        ExtractedView, ViewPipelineId,
+        gpu::{RenderPassContext, RenderViewPass, ViewGraph, ViewPassResources, ViewStepId},
+    };
+    struct Owner(u8);
+    impl RenderViewPass for Owner {
+        fn pipeline_cache_fingerprint(&self) -> Option<[u8; 32]> {
+            Some([self.0; 32])
+        }
+        fn plan(&self, _: &mut ViewGraph<'_>, _: &ExtractedView) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+            _: ViewStepId,
+            _: ViewPassResources<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            unreachable!()
+        }
+    }
+    let key = |byte| {
+        let mut registry = RenderPassRegistry::default();
+        registry
+            .register_view_pass(ViewPipelineId::RENDER_3D, Owner(byte))
+            .unwrap();
+        OffscreenRunner::requirements_for_passes(None, &registry)
+            .pipeline_cache
+            .unwrap()
+            .shader_fingerprint
+    };
+    assert_ne!(key(1), key(2));
 }

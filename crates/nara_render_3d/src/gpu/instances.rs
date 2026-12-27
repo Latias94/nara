@@ -30,9 +30,7 @@ use nara_render_data_3d::{
 };
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, MorphWeights3d};
 
-use crate::material::{
-    LiveMaterialSnapshots, Material3dOptions, MaterialLayoutTier, ShaderMaterial3d,
-};
+use crate::material::{LiveMaterialSnapshots, MaterialLayoutTier, ShaderMaterial3d};
 
 use super::{
     lod::{DrawRequest, LodFrame, LodViews, Variant},
@@ -175,6 +173,7 @@ struct InstanceKey(Entity, Variant, Option<usize>);
 #[derive(Clone)]
 pub(super) struct Draw {
     pub(super) entity: Entity,
+    pub(super) material_id: MaterialId,
     pub(super) teleport_generation: u64,
     variant: Variant,
     pub(super) lod_group: bool,
@@ -298,6 +297,7 @@ struct DrawSource<'a> {
 
 #[derive(PartialEq)]
 struct Host {
+    material_id: MaterialId,
     material: materials::MaterialKey,
     has_custom_shader: bool,
     detail_tier: MaterialLayoutTier,
@@ -362,7 +362,7 @@ pub(super) struct InstanceTable {
     pub(super) materials: MaterialTable,
     pub(super) live_materials: LiveMaterialSnapshots,
     descriptor_shaders: DescriptorShaders,
-    pub(super) last_good: HashMap<Entity, Material3dOptions>,
+    pub(super) last_good: HashMap<MaterialId, ShaderMaterial3d>,
     pub(super) joints: Vec<[[f32; 4]; 4]>,
     mesh_snapshots: AssetSnapshots<MeshAsset>,
     material_snapshots: AssetSnapshots<Material3dAsset>,
@@ -655,9 +655,11 @@ impl InstanceTable {
         self.morph.clear();
         self.deformed_meshes.clear();
         self.live_materials.begin();
+        self.descriptor_shaders.retry = !self.descriptor_shaders.blocked.is_empty();
+        self.descriptor_shaders.blocked.clear();
         self.descriptor_shaders
-            .0
-            .retain(|_, (asset, _)| asset.strong_count() > 0);
+            .cache
+            .retain(|_, (asset, _, _)| asset.strong_count() > 0);
         let now = world.read_change_tick();
         let since = since.filter(|t| {
             now.get()
@@ -792,6 +794,7 @@ impl InstanceTable {
         world: &World,
         entity: EntityRef<'_>,
         override_material: Option<&Arc<Material3dAsset>>,
+        source: (Variant, bool),
         cast: bool,
         receive: bool,
     ) -> (Host, Option<Arc<Material3dAsset>>) {
@@ -806,14 +809,27 @@ impl InstanceTable {
             self.material_snapshots
                 .resolve(world, &entity.get::<StandardMaterial>()?.0)
         });
-        let shader = self.live_materials.resolve(
+        let material_id = (
+            entity.id(),
+            MaterialVariantKey::for_draw(entity, source.0, source.1),
+        );
+        let shader = self.descriptor_shaders.resolve(
             world,
-            self.descriptor_shaders.get(world, entity, base.as_ref()),
+            entity,
+            base.as_ref(),
+            material_id,
+            &mut self.live_materials,
+            &self.last_good,
         );
         let material = MaterialInputs::from_entity(world, entity, base.as_ref(), shader);
         // Scene capture follows the last admitted scene-color route. Its replacement can
         // change that route only after the current submission has finished recording.
-        let route = MaterialRoute::new(&material, self.last_good.get(&entity.id()).copied());
+        let route = MaterialRoute::new(
+            &material,
+            self.last_good
+                .get(&material_id)
+                .map(ShaderMaterial3d::options),
+        );
         let mut unresolved_lightmap = false;
         let lightmap = if route.pbr && has_lightmaps(world) {
             draw_lightmap(world, entity, &mut unresolved_lightmap).filter(|map| {
@@ -824,6 +840,7 @@ impl InstanceTable {
         };
         (
             Host {
+                material_id,
                 material: material.key(),
                 has_custom_shader: shader.is_some(),
                 detail_tier: shader.map_or_else(
@@ -880,7 +897,14 @@ impl InstanceTable {
         let (host, base) = if let Some(instance) = multi {
             (instance.host, override_material)
         } else {
-            resolved = self.resolve_host(world, entity, override_material, request.shadow, true);
+            resolved = self.resolve_host(
+                world,
+                entity,
+                override_material,
+                (request.variant, false),
+                request.shadow,
+                true,
+            );
             (&resolved.0, resolved.1.as_ref())
         };
         let Host {
@@ -1063,6 +1087,7 @@ impl InstanceTable {
             | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER)
             | (u32::from(route.scene_color) * USES_SCENE_COLOR);
         let draw = Draw {
+            material_id: host.material_id,
             entity: entity.id(),
             teleport_generation,
             variant: request.variant,
@@ -1124,10 +1149,13 @@ impl InstanceTable {
                 draw.material = slot;
             } else {
                 let entity = world.entity(draw.entity);
-                let shader = self.live_materials.resolve(
+                let shader = self.descriptor_shaders.resolve(
                     world,
-                    self.descriptor_shaders
-                        .get(world, entity, material.as_ref()),
+                    entity,
+                    material.as_ref(),
+                    draw.material_id,
+                    &mut self.live_materials,
+                    &self.last_good,
                 );
                 let inputs = MaterialInputs::from_entity(world, entity, material.as_ref(), shader);
                 draw.material = self.materials.acquire(world, inputs)?;
@@ -1269,34 +1297,145 @@ impl InstanceTable {
     }
 }
 
-// Keep the authored generation stable across static reuse. LiveMaterialSnapshots resolves
-// later publications and the existing pass-group promotion validates them atomically.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) enum MaterialVariantKey {
+    Ecs,
+    Product(nara_asset::AssetProductRef),
+    Handle(nara_asset::AssetHandleId),
+    Inline(usize),
+}
+
+pub(super) type MaterialId = (Entity, MaterialVariantKey);
+
+impl MaterialVariantKey {
+    fn for_slot(slot: &nara_asset::AssetSlot<Material3dAsset>) -> Self {
+        match slot {
+            nara_asset::AssetSlot::Product(id) => Self::Product(*id),
+            nara_asset::AssetSlot::Handle(handle) => Self::Handle(handle.id()),
+            nara_asset::AssetSlot::Inline(asset) => Self::Inline(Arc::as_ptr(asset) as usize),
+        }
+    }
+
+    fn for_draw(row: EntityRef<'_>, variant: Variant, multi: bool) -> Self {
+        if row.contains::<ShaderMaterial3d>() {
+            return Self::Ecs;
+        }
+        let slot = if multi {
+            row.get::<crate::MultiMesh3d>()
+                .and_then(|m| m.material.as_ref())
+        } else if let Variant::Level(i) | Variant::Dithered(_, i) = variant {
+            row.get::<LodGroup3d>()
+                .and_then(|g| g.levels.get(i)?.material.as_ref())
+        } else {
+            None
+        };
+        slot.or_else(|| row.get::<StandardMaterial>().map(|m| &m.0))
+            .map_or(Self::Ecs, Self::for_slot)
+    }
+
+    pub(super) fn retained(
+        self,
+        world: &World,
+        entity: Entity,
+        active: Option<&ShaderMaterial3d>,
+    ) -> bool {
+        if let Some(shader) = world.get::<ShaderMaterial3d>(entity) {
+            return self == Self::Ecs
+                && active.is_none_or(|m| m.matches_resident_shader(shader, world));
+        }
+        world
+            .get::<StandardMaterial>(entity)
+            .map(|m| &m.0)
+            .into_iter()
+            .chain(
+                world
+                    .get::<crate::MultiMesh3d>(entity)
+                    .and_then(|m| m.material.as_ref()),
+            )
+            .chain(
+                world
+                    .get::<LodGroup3d>(entity)
+                    .into_iter()
+                    .flat_map(|g| g.levels.iter().filter_map(|l| l.material.as_ref())),
+            )
+            .any(|slot| {
+                Self::for_slot(slot) == self
+                    && nara_render_data_3d::render_assets3d::material_custom_shader(world, slot)
+                        .is_some()
+            })
+    }
+}
+
+type BindingFailure = nara_render_core::gpu::WgpuRenderError;
 #[derive(Default)]
-struct DescriptorShaders(HashMap<usize, (std::sync::Weak<Material3dAsset>, ShaderMaterial3d)>);
+struct DescriptorShaders {
+    retry: bool,
+    cache: HashMap<
+        usize,
+        (
+            std::sync::Weak<Material3dAsset>,
+            AssetSlotRevision,
+            ShaderMaterial3d,
+        ),
+    >,
+    blocked: HashMap<MaterialId, Option<BindingFailure>>,
+}
+
+impl InstanceTable {
+    pub(super) fn blocked_shader(&self, id: MaterialId) -> Option<&Option<BindingFailure>> {
+        self.descriptor_shaders.blocked.get(&id)
+    }
+    pub(super) fn binding_errors(&self) -> impl Iterator<Item = (Entity, &BindingFailure)> {
+        self.descriptor_shaders
+            .blocked
+            .iter()
+            .filter_map(|(&(entity, _), error)| Some((entity, error.as_ref()?)))
+    }
+}
+
 impl DescriptorShaders {
-    fn get<'a>(
+    fn resolve<'a>(
         &'a mut self,
         world: &World,
         entity: EntityRef<'a>,
         base: Option<&Arc<Material3dAsset>>,
+        id: MaterialId,
+        live: &'a mut LiveMaterialSnapshots,
+        previous: &'a HashMap<MaterialId, ShaderMaterial3d>,
     ) -> Option<&'a ShaderMaterial3d> {
         if let Some(explicit) = entity.get::<ShaderMaterial3d>() {
-            return Some(explicit);
+            return live.resolve(world, Some(explicit));
         }
         let base = base?;
         let binding = base.descriptor().custom_shader.as_ref()?;
-        let slot = nara_asset::AssetSlot::<crate::Shader3dAsset>::product(binding.shader);
-        let handle = nara_asset::AssetResolver::resolve(world, Some(&slot)).handle?;
         let key = Arc::as_ptr(base) as usize;
-        if !self
-            .0
-            .get(&key)
-            .is_some_and(|(_, s)| s.shader_asset() == Some(handle))
-        {
-            let assets = world.get_resource::<Assets<crate::Shader3dAsset>>()?;
-            let shader = ShaderMaterial3d::from_descriptor_binding(handle, assets, binding).ok()?;
-            self.0.insert(key, (Arc::downgrade(base), shader));
-        }
-        self.0.get(&key).map(|(_, shader)| shader)
+        let resolved = ShaderMaterial3d::resolve_descriptor(
+            world,
+            Some(binding),
+            |handle, assets, binding| {
+                let revision = assets.slot_revision(handle);
+                if !self.cache.get(&key).is_some_and(|(owner, old, s)| {
+                    owner.strong_count() > 0 && *old == revision && s.shader_asset() == Some(handle)
+                }) {
+                    let shader =
+                        ShaderMaterial3d::from_descriptor_binding(handle, assets, binding)?;
+                    self.cache
+                        .insert(key, (Arc::downgrade(base), revision, shader));
+                }
+                Ok(&self.cache[&key].2)
+            },
+        );
+        use crate::material::DescriptorResolution::*;
+        let error = match resolved {
+            NoCustom => return None,
+            Ready(shader) => return live.resolve(world, Some(shader)),
+            WaitingAssets => None,
+            BindingError(error) => Some(BindingFailure::Validation(format!(
+                "NMAT shader {:?}: {error}",
+                binding.shader
+            ))),
+        };
+        self.blocked.insert(id, error);
+        previous.get(&id)
     }
 }

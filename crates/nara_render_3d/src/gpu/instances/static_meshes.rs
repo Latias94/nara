@@ -298,7 +298,7 @@ impl StaticMeshes {
             !edited
                 && self.lightmaps == lightmaps
                 && self.origin == origin
-                && if table.descriptor_shaders.0.is_empty() {
+                && if table.descriptor_shaders.cache.is_empty() && !table.descriptor_shaders.retry {
                     collect_changes(&mut self.material, world, since, now, cache)
                 } else {
                     // A live descriptor can advance to a different scene-color route without
@@ -319,7 +319,7 @@ impl StaticMeshes {
                     let shader = table.live_materials.resolve(world, Some(authored));
                     let inputs = MaterialInputs::new(old.source.as_ref(), shader);
                     old.authored_generation() != shader.map(ShaderMaterial3d::material_gen)
-                        || MaterialRoute::new(&inputs, table.last_good.get(&entity).copied()) != draw.route
+                        || MaterialRoute::new(&inputs, table.last_good.get(&(entity, MaterialVariantKey::Ecs)).map(ShaderMaterial3d::options)) != draw.route
                 }, since, now)
                 && collect_changes(&mut self.outline, world, since, now, cache)
                 && collect_changes(&mut self.layers, world, since, now, cache)
@@ -558,12 +558,22 @@ impl InstanceTable {
         if row.contains::<ShaderMaterial3d>() {
             return false;
         }
-        let shader = self
-            .live_materials
-            .resolve(world, self.descriptor_shaders.get(world, row, Some(base)));
+        let shader = self.descriptor_shaders.resolve(
+            world,
+            row,
+            Some(base),
+            draw.material_id,
+            &mut self.live_materials,
+            &self.last_good,
+        );
         let inputs = MaterialInputs::new(Some(base), shader);
         old.authored_generation() != shader.map(ShaderMaterial3d::material_gen)
-            || MaterialRoute::new(&inputs, self.last_good.get(&entity).copied()) != draw.route
+            || MaterialRoute::new(
+                &inputs,
+                self.last_good
+                    .get(&draw.material_id)
+                    .map(ShaderMaterial3d::options),
+            ) != draw.route
     }
 
     fn commit_precomputed_rigid_draw(
@@ -583,7 +593,14 @@ impl InstanceTable {
         let entity = world.entity(id);
         let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
         let request = DrawRequest::AUTHORED;
-        let (host, base) = self.resolve_host(world, entity, None, request.shadow, true);
+        let (host, base) = self.resolve_host(
+            world,
+            entity,
+            None,
+            (Variant::Authored, false),
+            request.shadow,
+            true,
+        );
         let Host {
             route,
             unresolved_lightmap,
@@ -710,6 +727,7 @@ impl InstanceTable {
             | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER)
             | (u32::from(route.scene_color) * USES_SCENE_COLOR);
         let draw = Draw {
+            material_id: host.material_id,
             entity: id,
             teleport_generation,
             variant: request.variant,

@@ -56,8 +56,15 @@ impl SurfaceLayers {
         }));
     }
 
-    pub fn finish_features(&mut self, graph: &mut ViewGraph<'_>, depth: GraphTextureHandle) {
+    pub fn finish_features(
+        &mut self,
+        renderer: &Gpu3dPass,
+        mrt: crate::gpu::pipeline::OpaqueMrt,
+        graph: &mut ViewGraph<'_>,
+        depth: GraphTextureHandle,
+    ) {
         if let Some(snapshot) = self.snapshot.take() {
+            renderer.plan_step(Auxiliary::FeatureSurface(mrt.normal, mrt.velocity));
             let mut reads = vec![depth, snapshot];
             let mut writes = Vec::new();
             extend_surfaces(graph, &mut self.handles, &mut reads, &mut writes);
@@ -152,6 +159,7 @@ pub(super) fn plan_motion(
 }
 
 pub(super) fn plan_depth(
+    renderer: &Gpu3dPass,
     graph: &mut ViewGraph<'_>,
     samples: MsaaSamples,
     sampled: bool,
@@ -167,6 +175,9 @@ pub(super) fn plan_depth(
         shared,
         load,
     )?;
+    if prior.is_some() {
+        renderer.plan_step(Auxiliary::DepthClear);
+    }
     reads.extend(prior);
     writes.push(depth);
     graph.add_pass(
@@ -179,12 +190,14 @@ pub(super) fn plan_depth(
 }
 
 pub(super) fn plan_depth_resolve(
+    renderer: &Gpu3dPass,
     graph: &mut ViewGraph<'_>,
     depth: GraphTextureHandle,
     sampled: bool,
     shared: bool,
     load: bool,
 ) -> Result<GraphTextureHandle, WgpuRenderError> {
+    renderer.plan_step(Auxiliary::DepthResolve);
     let (resolved, prior) = plan_attachment(
         graph,
         if shared {
@@ -217,10 +230,12 @@ pub(super) fn plan_depth_resolve(
 }
 
 pub(super) fn plan_normals(
+    renderer: &Gpu3dPass,
     graph: &mut ViewGraph<'_>,
     depth: GraphTextureHandle,
     load: bool,
 ) -> Result<GraphTextureHandle, WgpuRenderError> {
+    renderer.plan_step(Auxiliary::Normal);
     let (normals, prior) = plan_attachment(
         graph,
         Render3dShared::NORMAL_LABEL,
@@ -339,6 +354,7 @@ pub(super) fn plan_attachment(
 }
 
 pub(super) fn plan_outline(
+    renderer: &Gpu3dPass,
     graph: &mut ViewGraph<'_>,
     depth: Option<GraphTextureHandle>,
     scene_color: Option<GraphTextureHandle>,
@@ -352,6 +368,7 @@ pub(super) fn plan_outline(
         PooledTextureDescriptor::target(extent, OUTLINE_FORMAT),
     )?;
     if replace {
+        renderer.plan_step(Auxiliary::OutlineClear);
         let cleared = graph.next_version(prior);
         graph.add_pass(
             PassId("3d.outline_clear"),
@@ -377,6 +394,7 @@ pub(super) fn plan_outline(
         if first {
             (scratch, scratch)
         } else {
+            renderer.plan_step(Auxiliary::Color(OUTLINE_FORMAT, 4, None));
             // Hardware resolve covers the attachment. Seed from the preceding mask so a
             // scissored view retains coverage recorded outside its viewport.
             graph.add_pass(

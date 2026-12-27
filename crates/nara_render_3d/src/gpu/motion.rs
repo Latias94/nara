@@ -49,7 +49,7 @@ pub(super) struct MotionFrame {
     previous_morphs: HashMap<(RenderViewId, u32), [u32; 4]>,
     previous_poses: Vec<DrawData>,
     revisions: Vec<u64>,
-    previous_parameters: HashMap<Entity, Arc<[u8]>>,
+    previous_parameters: HashMap<super::instances::MaterialId, Arc<[u8]>>,
     bytes: Vec<u8>,
 }
 
@@ -60,7 +60,7 @@ pub(super) struct Snapshot {
     lookup: HashMap<PoseKey, usize>,
     // Pose keys use pointer identity. Pin each distinct allocation until this sample retires.
     meshes: HashMap<usize, MeshKey>,
-    materials: HashMap<Entity, Option<MotionMaterial>>,
+    materials: HashMap<super::instances::MaterialId, Option<MotionMaterial>>,
     skin: SkinUniforms,
     // Only views with custom vertex displacement need a submitted appearance snapshot.
     displacement: Option<wgpu::Buffer>,
@@ -502,18 +502,18 @@ impl MotionFrame {
                         .or_insert_with(|| draw.mesh.clone());
                     last_mesh = Some(key.1);
                 }
-                if last_entity != Some(draw.entity) {
+                if last_entity != Some(draw.material_id) {
                     let material = next
                         .materials
-                        .entry(draw.entity)
-                        .or_insert_with(|| pipelines.motion_material(draw.entity));
+                        .entry(draw.material_id)
+                        .or_insert_with(|| pipelines.motion_material(draw.material_id));
                     let old = previous
-                        .and_then(|sample| sample.materials.get(&draw.entity))
+                        .and_then(|sample| sample.materials.get(&draw.material_id))
                         .and_then(Option::as_ref);
                     compatible = compatible_material(old, material.as_ref());
                     displaced = material.is_some();
                     parameters = old.and_then(|m| m.parameters.as_ref());
-                    last_entity = Some(draw.entity);
+                    last_entity = Some(draw.material_id);
                 }
                 if displaced {
                     appearance_slots = appearance_slots.max(index as usize + 1);
@@ -570,7 +570,7 @@ impl MotionFrame {
                         {
                             if let Some(parameters) = parameters.take() {
                                 self.previous_parameters
-                                    .entry(draw.entity)
+                                    .entry(draw.material_id)
                                     .or_insert_with(|| Arc::clone(parameters));
                             }
                             old = pose.data;
@@ -842,8 +842,8 @@ pub(super) struct MotionPipelines {
     groups: PassBindings,
 }
 
-#[derive(Clone, Copy)]
-enum Fullscreen {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Fullscreen {
     Sky,
     Surface,
     SurfaceMsaa,
@@ -864,9 +864,10 @@ impl MotionPipelines {
         &mut self,
         device: &wgpu::Device,
         cache: Option<&wgpu::PipelineCache>,
+        mode: Fullscreen,
     ) -> bool {
-        let hit = self.fullscreen[Fullscreen::Surface as usize].is_some();
-        self.prepare_fullscreen(device, cache, Fullscreen::Surface);
+        let hit = self.fullscreen[mode as usize].is_some();
+        self.prepare_fullscreen(device, cache, mode);
         hit
     }
 

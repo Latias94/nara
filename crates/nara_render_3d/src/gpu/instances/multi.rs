@@ -326,6 +326,7 @@ impl MultiExtractor {
                 world,
                 entity,
                 material.as_ref(),
+                (super::Variant::Authored, true),
                 multi.cast_shadows,
                 multi.receive_shadows,
             );

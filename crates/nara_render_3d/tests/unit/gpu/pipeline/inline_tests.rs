@@ -226,25 +226,7 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
                 entry.name,
             );
             assert_pbr_entry_budget(&module, entry, entry_info);
-            if source == PBR_FALLBACK_UNLIT()
-                || ["fs_shadow", "fs_depth", "fs_outline"]
-                    .iter()
-                    .any(|prefix| entry.name.starts_with(prefix))
-            {
-                for (handle, var) in module.global_variables.iter() {
-                    if var
-                        .binding
-                        .as_ref()
-                        .is_some_and(|b| b.group == 0 && matches!(b.binding, 13 | 15))
-                    {
-                        assert!(
-                            entry_info[handle].is_empty(),
-                            "{} reads decal bindings",
-                            entry.name
-                        );
-                    }
-                }
-            }
+            assert_decal_isolation(&module, entry, entry_info, source == PBR_FALLBACK_UNLIT());
             if matches!(
                 entry.name.as_str(),
                 "vs_mesh"
@@ -288,26 +270,73 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
         )
         .unwrap();
         let gpu = custom.shader().gpu_source(false);
-        let stock = (tier == MaterialLayoutTier::FullPbr).then(PBR_NO_CLOUD);
-        for base in [stock_source(tier, true, false, false, false), &gpu]
-            .into_iter()
-            .chain(stock)
+        let stock: &[(&str, bool)] = match tier {
+            MaterialLayoutTier::FullPbr => &[
+                (PBR(), false),
+                (PBR_NO_CLOUD(), false),
+                (PBR_FALLBACK_FULL(), false),
+                (PBR_TRANSMISSION(), true),
+                (PBR_TRANSMISSION_NO_CLOUD(), true),
+            ],
+            MaterialLayoutTier::LeanPbr => &[(PBR_LEAN(), false)],
+            _ => &[],
+        };
+        for (base, glass) in [
+            (stock_source(tier, true, false, false, false), false),
+            (gpu.as_str(), false),
+        ]
+        .into_iter()
+        .chain(stock.iter().copied())
         {
-            for (prefix, extension) in [
+            let (normal, both) = if glass {
+                (
+                    crate::shader::builtin::mrt_glass_normal(),
+                    crate::shader::builtin::mrt_glass_both(),
+                )
+            } else {
+                (
+                    crate::shader::builtin::mrt_normal(),
+                    crate::shader::builtin::mrt_both(),
+                )
+            };
+            // Stock transmission only links MRT extensions. Ordinary transparent
+            // replay reserves the same binding for fog as transmission uses for scene color.
+            let mrt = [
+                ("nara_motion_", normal),
+                ("nara_motion_", crate::shader::builtin::mrt_velocity()),
+                ("nara_motion_", both),
+            ];
+            let separate = [
                 ("nara_surface_", crate::shader::builtin::normal_material()),
                 ("nara_motion_", crate::shader::builtin::motion_material()),
-                ("nara_motion_", crate::shader::builtin::mrt_both()),
+                (
+                    "nara_motion_",
+                    crate::shader::builtin::motion_material_msaa(),
+                ),
                 (
                     "nara_surface_",
                     crate::shader::builtin::transparent_material(),
                 ),
-            ] {
+            ];
+            for (prefix, extension) in mrt
+                .into_iter()
+                .chain((!glass).then_some(separate).into_iter().flatten())
+            {
                 let (_, linked) = replay::append_source(base, prefix, extension);
                 let module = parse_wgsl(&linked).unwrap();
                 let info = validate_wgsl(&module, &linked).unwrap();
                 for (index, entry) in module.entry_points.iter().enumerate() {
                     assert_pbr_entry_budget(&module, entry, info.get_entry_point(index));
+                    assert_decal_isolation(
+                        &module,
+                        entry,
+                        info.get_entry_point(index),
+                        tier == MaterialLayoutTier::UnlitCustom,
+                    );
                 }
+            }
+            if glass {
+                continue;
             }
             let (prefix, source) = replay::append_source(
                 base,
@@ -315,7 +344,16 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
                 crate::gpu::reflectance::reflectance_replay(tier),
             );
             let module = parse_wgsl(&source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));
-            validate_wgsl(&module, &source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));
+            let info =
+                validate_wgsl(&module, &source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));
+            for (i, entry) in module.entry_points.iter().enumerate() {
+                assert_decal_isolation(
+                    &module,
+                    entry,
+                    info.get_entry_point(i),
+                    tier == MaterialLayoutTier::UnlitCustom,
+                );
+            }
             for entry in ["fs_opaque", "fs_mask", "fs_opaque_lod", "fs_mask_lod"] {
                 assert!(
                     module
@@ -326,10 +364,28 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
             }
         }
     }
-    for base in [
-        stock_source(MaterialLayoutTier::MToon, false, false, false, false),
-        stock_source(MaterialLayoutTier::MToon, false, false, true, false),
+    for source in [
+        crate::shader::builtin::MOTION_MESH(),
+        crate::shader::builtin::MOTION_MESH_MSAA(),
     ] {
+        let module = parse_wgsl(source).unwrap();
+        let info = validate_wgsl(&module, source).unwrap();
+        for (i, entry) in module.entry_points.iter().enumerate() {
+            assert_decal_isolation(&module, entry, info.get_entry_point(i), false);
+        }
+    }
+    for cloud in [false, true] {
+        // The selection mask uses fs_outline* in the regular MToon module.
+        // The separate extruded hull shades its color with clustered lighting.
+        let base = stock_source(MaterialLayoutTier::MToon, false, false, cloud, false);
+        let module = parse_wgsl(base).unwrap();
+        let info = validate_wgsl(&module, base).unwrap();
+        let mut masks = 0;
+        for (i, entry) in module.entry_points.iter().enumerate() {
+            masks += usize::from(entry.name.starts_with("fs_outline"));
+            assert_decal_isolation(&module, entry, info.get_entry_point(i), false);
+        }
+        assert_eq!(masks, 6);
         for (prefix_base, extension, entries) in [
             (
                 "nara_surface_",
@@ -358,6 +414,11 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
             ),
             (
                 "nara_motion_",
+                crate::shader::builtin::motion_material_msaa(),
+                &["fs_opaque", "fs_mask", "fs_opaque_lod", "fs_mask_lod"][..],
+            ),
+            (
+                "nara_motion_",
                 crate::shader::builtin::mrt_both(),
                 &[
                     "mrt_fs_opaque",
@@ -369,7 +430,10 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
         ] {
             let (prefix, source) = replay::append_source(base, prefix_base, extension);
             let module = parse_wgsl(&source).unwrap();
-            validate_wgsl(&module, &source).unwrap();
+            let info = validate_wgsl(&module, &source).unwrap();
+            for (i, entry) in module.entry_points.iter().enumerate() {
+                assert_decal_isolation(&module, entry, info.get_entry_point(i), false);
+            }
             for entry in entries {
                 assert!(
                     module
@@ -377,6 +441,36 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
                         .iter()
                         .any(|function| function.name == format!("{prefix}{entry}")),
                     "missing {prefix}{entry}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "shader-reflect")]
+fn assert_decal_isolation(
+    module: &naga::Module,
+    entry: &naga::EntryPoint,
+    info: &naga::valid::FunctionInfo,
+    all_entries: bool,
+) {
+    let name = entry.name.as_str();
+    if all_entries
+        || ["shadow", "depth", "outline"]
+            .iter()
+            .any(|s| name.contains(s))
+        || (name.contains("motion_") && !name.contains("mrt_"))
+    {
+        for (handle, var) in module.global_variables.iter() {
+            if var
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.group == 0 && matches!(b.binding, 13 | 15))
+            {
+                assert!(
+                    info[handle].is_empty(),
+                    "{name} reads decal bindings at {:?}",
+                    var.binding
                 );
             }
         }

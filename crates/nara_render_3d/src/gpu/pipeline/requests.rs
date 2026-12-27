@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use nara_ecs::Entity;
+use crate::gpu::instances::MaterialId;
 
 use crate::{
     CameraShading3d, ShaderMaterial3d,
@@ -11,7 +11,7 @@ use super::{DrawLayer, DrawPass, MeshPipeline, PassPipeline};
 
 #[derive(Clone, Copy, PartialEq)]
 struct RequestInput {
-    entity: Entity,
+    id: MaterialId,
     index: usize,
     generation: u64,
     reload_failed: bool,
@@ -49,7 +49,7 @@ pub(in crate::gpu) struct MaterialRequests {
     spare: Vec<(HashSet<PassPipeline>, HashSet<PassPipeline>)>,
     pub(in crate::gpu) specialization: super::ResolvedLighting,
     pub(in crate::gpu) probe_specialization: super::ResolvedLighting,
-    pub(super) by_entity: HashMap<Entity, MaterialRequest>,
+    pub(super) by_material: HashMap<MaterialId, MaterialRequest>,
     #[cfg(test)]
     pub(in crate::gpu) insertions: usize,
 }
@@ -68,13 +68,21 @@ pub(super) struct MaterialRequest {
 
 impl MaterialRequests {
     #[cfg(all(test, feature = "shader-reflect"))]
-    pub(in crate::gpu) fn capacities(&self, entity: Entity) -> (usize, Option<(usize, usize)>) {
+    pub(in crate::gpu) fn capacities(
+        &self,
+        entity: nara_ecs::Entity,
+    ) -> (usize, Option<(usize, usize)>) {
         (
-            self.by_entity.capacity(),
-            self.by_entity
-                .get(&entity)
+            self.by_material.capacity(),
+            self.by_material
+                .get(&(entity, crate::gpu::instances::MaterialVariantKey::Ecs))
                 .map(|r| (r.recorded.capacity(), r.candidate.capacity())),
         )
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn requested_shader(&self, id: MaterialId) -> Option<&ShaderMaterial3d> {
+        self.by_material.get(&id).map(|request| &request.material)
     }
 
     pub(in crate::gpu) fn capture_opaque_replay(
@@ -318,7 +326,7 @@ impl MaterialRequests {
         if let Some(warm) = &mut self.concrete {
             shape.visit(draw.route.scene_color, |kind| {
                 warm.capture(
-                    draw.entity,
+                    draw.material_id,
                     material,
                     kind,
                     self.lit
@@ -335,7 +343,7 @@ impl MaterialRequests {
             }
             let live = &scene.instances.live_materials;
             self.inputs.push(RequestInput {
-                entity: draw.entity,
+                id: draw.material_id,
                 index,
                 generation: custom.material_gen(),
                 reload_failed: live.reload_failed(custom),
@@ -356,7 +364,7 @@ impl MaterialRequests {
 
     pub(in crate::gpu) fn invalidate(&mut self) {
         self.previous.clear();
-        self.by_entity.clear();
+        self.by_material.clear();
     }
 
     // Compare exact inputs across every view, including probe, decal and replay passes.
@@ -367,13 +375,13 @@ impl MaterialRequests {
         }
         self.previous.clone_from(&self.inputs);
         self.previous_views.clone_from(&self.views);
-        for (_, mut old) in self.by_entity.drain() {
+        for (_, mut old) in self.by_material.drain() {
             old.recorded.clear();
             old.candidate.clear();
             self.spare.push((old.recorded, old.candidate));
         }
         for input in &self.inputs {
-            let request = self.by_entity.entry(input.entity).or_insert_with(|| {
+            let request = self.by_material.entry(input.id).or_insert_with(|| {
                 let (recorded, candidate) = self.spare.pop().unwrap_or_default();
                 let draw = &scene.instances.draws[input.index];
                 let material = scene.instances.materials.get(draw.material);

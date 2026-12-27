@@ -172,11 +172,8 @@ impl Renderer {
                 }
                 FrameNode::BlitScene => {
                     context.set_node(pass.write(0)?.target, None, None, None);
-                    self.canvas.composite(
-                        context,
-                        pass.read(0)?.target.view,
-                        frame.packet.world_canvas(),
-                    )?;
+                    self.canvas
+                        .composite(context, pass.read(0)?, frame.packet.world_canvas())?;
                 }
                 FrameNode::Overlay(overlay) => {
                     context.set_node(pass.write(0)?.target, None, None, Some(pass));
