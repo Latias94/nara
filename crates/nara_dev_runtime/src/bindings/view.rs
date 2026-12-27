@@ -2,6 +2,20 @@ pub(super) use nara_dev_protocol::session_rpc::*;
 pub(super) use nara_ecs::World;
 pub(super) use serde_json::{Value, json};
 
+/// A sample explicitly published to the outer managed or headless runtime world.
+#[cfg(feature = "net")]
+#[derive(nara_ecs::Resource, Clone, Debug, Default)]
+pub struct ObservedNetworkTelemetry(pub nara_net::telemetry::NetObserveSnapshot);
+
+/// Publish after advancing the host, even when its simulation owns a separate world.
+#[cfg(feature = "net")]
+pub fn publish_network_telemetry(
+    world: &mut World,
+    snapshot: nara_net::telemetry::NetObserveSnapshot,
+) {
+    world.insert_resource(ObservedNetworkTelemetry(snapshot));
+}
+
 pub(super) fn response(
     q: &ObserveRequest,
     stamp: SessionSampleStamp,

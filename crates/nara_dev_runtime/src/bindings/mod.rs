@@ -13,6 +13,10 @@ mod animation;
 mod audio;
 #[cfg(feature = "render-data")]
 mod camera_why;
+#[cfg(any(feature = "render-data", feature = "net"))]
+mod perf;
+#[cfg(feature = "net")]
+pub use view::{ObservedNetworkTelemetry, publish_network_telemetry};
 pub(crate) mod input;
 #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
 mod physics;
@@ -39,6 +43,8 @@ pub(crate) fn install(p: &mut DevRuntimeProviders) {
     sync::install(p);
     #[cfg(feature = "render-data")]
     camera_why::install(p);
+    #[cfg(any(feature = "render-data", feature = "net"))]
+    perf::install(p);
     #[cfg(feature = "ui-inspect")]
     ui::install(p);
     #[cfg(feature = "audio")]
@@ -57,6 +63,7 @@ pub(crate) fn install(p: &mut DevRuntimeProviders) {
 #[cfg(any(
     feature = "scene",
     feature = "render-data",
+    feature = "net",
     feature = "ui-inspect",
     feature = "audio",
     any(feature = "sprite-anim", feature = "animation"),

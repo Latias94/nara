@@ -60,7 +60,16 @@ RENDER_3D_EXTENSIONS = (
     "nara_post_process_3d", "nara_vfx_3d", "nara_gi_3d", "nara_sprite_3d",
 )
 RENDER_3D_EXTENSIONS_PATTERN = "|".join(RENDER_3D_EXTENSIONS)
-NET_HOST_PACKAGES = r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_window|nara_render_.*|nara_ui|nara_audio)$"
+STOCK_NET_BANS = re.compile(r"^(?:nara_net|reelback(?:-[a-z0-9-]+)?)$")
+NET_BROWSER_ONLY = r"^(?:web-sys|nara_net_web|reelback-webtransport-web)$"
+NET_HOST_PACKAGES = (
+    r"^(?:wgpu(?:-.*)?|winit|fret(?:-.*)?|dockspace(?:-.*)?|nara_editor.*|"
+    r"nara_window|nara_render_.*|nara_ui|nara_audio)$|" + NET_BROWSER_ONLY
+)
+NET_NATIVE_ONLY = r"^reelback-(?:udp|ws|webtransport-native|webrtc|steam)$"
+NET_RUNTIME_PACKAGES = r"^(?:tokio|tokio-tungstenite|wtransport|quinn|quinn-proto|quinn-udp|tungstenite|str0m)$"
+NET_CORE = ("reelback", "reelback-core", "reelback-wire")
+WASM_TARGET = ("--target", "wasm32-unknown-unknown")
 TOOL_COMMAND_DOCS = (
     "README.md",
     "docs/guides/first-2d-game.md",
@@ -166,16 +175,19 @@ def check_core_dependency_boundaries():
 
 
 def check_physics_backend_isolation():
-    check_dependencies(
-        "nara_physics2d", re.compile(rf"^(?:wgpu|winit|(?:rapier|parry)[23]d.*|{BARYX_3D})$"),
-        "--no-default-features", "--features", "baryx", "--target", "all",
-        required=("baryx-2d",),
-    )
-    check_dependencies(
-        "nara_physics3d", re.compile(rf"^(?:wgpu|winit|(?:rapier|parry)[23]d.*|{BARYX_2D})$"),
-        "--no-default-features", "--features", "baryx", "--target", "all",
-        required=("baryx-3d",),
-    )
+    for dimension, other, opposite in (("2d", "3d", BARYX_3D), ("3d", "2d", BARYX_2D)):
+        package = f"nara_physics{dimension}"
+        common = rf"^(?:wgpu|winit|(?:rapier|parry)[23]d.*|{opposite}|nara_physics{other}|nara_net)$"
+        for target in ((), WASM_TARGET, ("--target", "all")):
+            check_dependencies(
+                package, re.compile(common + r"|^reelback(?:-[a-z0-9-]+)?$"),
+                "--no-default-features", "--features", "baryx", *target,
+                required=(f"baryx-{dimension}",),
+            )
+            check_dependencies(
+                package, re.compile(common), "--no-default-features", "--features", "reelback", *target,
+                required=(f"baryx-{dimension}", "reelback-baryx", "reelback-core"),
+            )
 
 
 def check_headless_editor_boundaries():
@@ -290,6 +302,8 @@ def check_webgpu_binding_budgets():
 def check_network_boundaries():
     configurations = (
         ((), (), r"|^(?:nara_input|nara_physics.*)$"),
+        (("--features", "rooms"), (), r"|^(?:nara_input|nara_physics.*)$"),
+        (("--features", "ecs"), ("nara_ecs",), r"|^nara_physics.*$"),
         (("--features", "rollback"), ("nara_app", "nara_input"), r"|^nara_physics.*$"),
         (("--features", "rollback,physics-2d"), ("nara_app", "nara_input", "nara_physics2d"),
          rf"|^(?:nara_physics3d|rapier3d|parry3d|{BARYX_3D})$"),
@@ -297,36 +311,44 @@ def check_network_boundaries():
          rf"|^(?:nara_physics2d|rapier2d|parry2d|{BARYX_2D})$"),
     )
     facade_configurations = (
-        ("headless,net", {"rooms"}, {"nara_core", "nara_reflect", "reelback", "reelback-core", "reelback-wire"}),
-        ("net-ecs", {"rooms", "ecs"}, {"nara_ecs", "reelback", "reelback-core", "reelback-wire"}),
-        ("headless,net-ecs", {"rooms", "ecs"}, {"nara_ecs", "reelback", "reelback-core", "reelback-wire"}),
-        ("headless,net,net-rollback", {"rooms", "ecs", "rollback"}, {"nara_app", "nara_input", "reelback", "reelback-core", "reelback-wire"}),
-        ("physics-2d,net", {"rooms", "physics-2d"}, {"nara_physics2d", "reelback", "reelback-core", "reelback-wire"}),
-        ("physics-3d,net", {"rooms", "physics-3d"}, {"nara_physics3d", "reelback", "reelback-core", "reelback-wire"}),
-        ("physics-2d,net-rollback", {"rooms", "ecs", "rollback", "physics-2d"}, {"nara_physics2d", "reelback", "reelback-core", "reelback-wire"}),
-        ("physics-3d,net-rollback", {"rooms", "ecs", "rollback", "physics-3d"}, {"nara_physics3d", "reelback", "reelback-core", "reelback-wire"}),
+        ("net", {"rooms"}, {"nara_core", "nara_reflect"}),
+        ("net-rollback", {"rooms", "ecs", "rollback"}, {"nara_app", "nara_input"}),
+        ("headless,net", {"rooms"}, {"nara_core", "nara_reflect"}),
+        ("net-ecs", {"rooms", "ecs"}, {"nara_ecs"}),
+        ("headless,net-ecs", {"rooms", "ecs"}, {"nara_ecs"}),
+        ("headless,net,net-rollback", {"rooms", "ecs", "rollback"}, {"nara_app", "nara_input"}),
+        ("physics-2d,net", {"rooms", "physics-2d"}, {"nara_physics2d"}),
+        ("physics-3d,net", {"rooms", "physics-3d"}, {"nara_physics3d"}),
+        ("physics-2d,net-rollback", {"rooms", "ecs", "rollback", "physics-2d"}, {"nara_physics2d"}),
+        ("physics-3d,net-rollback", {"rooms", "ecs", "rollback", "physics-3d"}, {"nara_physics3d"}),
     )
-    for target in ("all", "wasm32-unknown-unknown"):
+    # The target union catches platform-specific leaks but cannot prove driver isolation.
+    for target in ((), WASM_TARGET, ("--target", "all")):
         for features, required, extra_bans in configurations:
+            bans = f"{NET_HOST_PACKAGES}|{NET_NATIVE_ONLY}{extra_bans}"
+            if not features or "rooms" in features:
+                # Dev fixtures pull in ECS platform runtimes on the target union.
+                check_dependencies(
+                    "nara_net", re.compile(NET_RUNTIME_PACKAGES),
+                    "--no-default-features", *features, *target,
+                    required=NET_CORE if features else (),
+                )
             check_dependencies(
-                "nara_net", re.compile(NET_HOST_PACKAGES + extra_bans),
-                "--no-default-features", *features, "--target", target,
-                edges="normal,build,dev", required=required,
+                "nara_net", re.compile(bans), "--no-default-features", *features, *target,
+                edges="normal,build,dev", required=required + (NET_CORE if features else ()),
             )
+        wasm = target == WASM_TARGET
         check_dependencies(
-            "nara_net", re.compile(NET_HOST_PACKAGES), "--all-features", "--target", target,
-            edges="normal,build,dev", required=("nara_physics2d", "nara_physics3d"),
-        )
-        check_dependencies("nara", re.compile(r"^nara_net$"), "--target", target)
-        check_dependencies(
-            "nara", re.compile(NET_HOST_PACKAGES + r"|^nara_net$"), "--no-default-features",
-            "--features", "headless", "--target", target,
+            "nara_net", re.compile(NET_HOST_PACKAGES + (f"|{NET_NATIVE_ONLY}" if wasm else "")),
+            "--all-features", *target, edges="normal,build,dev",
+            required=(*NET_CORE, "nara_physics2d", "nara_physics3d", "reelback-trace", "reelback-relay",
+                      "reelback-simnet", "reelback-baryx", *(() if wasm else ("reelback-udp",))),
         )
         for selection, expected, required in facade_configurations:
-            options = ("--no-default-features", "--features", selection, "--target", target)
+            options = ("--no-default-features", "--features", selection, *target)
             graph = resolved_features("-p", "nara", *options)
             check_dependency_bans("nara", graph, re.compile(NET_HOST_PACKAGES), options)
-            missing = sorted((required | {"nara_net"}) - graph.keys())
+            missing = sorted((required | {"nara_net", *NET_CORE}) - graph.keys())
             if missing:
                 raise SystemExit(f"nara {selection} is missing required packages: {', '.join(missing)}")
             actual = graph["nara_net"]
@@ -335,6 +357,21 @@ def check_network_boundaries():
                     f"nara {selection} on {target} enables nara_net features {sorted(actual)}, "
                     f"expected {sorted(expected)}"
                 )
+
+    for target in ((), WASM_TARGET):
+        for profile in ("default", *SHIPPING_PROFILES):
+            flags = () if profile == "default" else ("--no-default-features", "--features", profile)
+            bans = STOCK_NET_BANS.pattern
+            if profile == "headless":
+                bans += f"|{NET_HOST_PACKAGES}"
+            check_dependencies("nara", re.compile(bans), *flags, *target)
+        # Full profiles legitimately use the renderer, and IndexedDB on browser Wasm.
+        for profile in ("full-2d", "full-3d"):
+            check_dependencies(
+                "nara", re.compile(NET_NATIVE_ONLY if target == WASM_TARGET else NET_BROWSER_ONLY),
+                "--no-default-features", "--features", f"{profile},net-rollback", *target,
+                required=("nara_net", *NET_CORE),
+            )
 
 
 def check_vfx_3d_runtime():
@@ -820,7 +857,7 @@ def check_reference_game_defaults(game, *target):
     graph = resolved_features(*options)
     if "editor-play" in graph.get(package, set()):
         raise SystemExit(f"{game} enables editor-play by default")
-    forbidden = re.compile(rf"{SHIPPING_BANS.pattern}|^nara_asset_authoring$|{STOCK_AI_BANS.pattern}")
+    forbidden = re.compile(rf"{SHIPPING_BANS.pattern}|^nara_asset_authoring$|{STOCK_AI_BANS.pattern}|{STOCK_NET_BANS.pattern}")
     check_dependency_bans(package, graph, forbidden, options)
     check_play_graph(graph, options)
 
@@ -836,7 +873,7 @@ def check_reference_game_profiles(game):
         check_reference_game_defaults(game, *target)
         options = (*manifest, "--features", feature, *target)
         graph = check_game_ui(package, *options)
-        forbidden = rf"{SHIPPING_ASSET_BANS.pattern}|{STOCK_AI_BANS.pattern}|^{'zstd-sys' if feature == 'web' else 'web-sys'}$"
+        forbidden = rf"{SHIPPING_ASSET_BANS.pattern}|{STOCK_AI_BANS.pattern}|{STOCK_NET_BANS.pattern}|^{'zstd-sys' if feature == 'web' else 'web-sys'}$"
         if game == "reference-game-3d":
             forbidden += r"|^spade$"
         else:
@@ -1140,8 +1177,41 @@ def check_tool_targets(root, packages):
             raise SystemExit(f"{location} selects {package['name']}, which has no binary target")
 
 
+REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+COMMON_PINS = {
+    "wgpu": "30.0.2", "verim": "0.4.1", "wasm-bindgen": "0.2.130",
+    "web-sys": "0.3.107", "js-sys": "0.3.107",
+}
+REELBACK_PACKAGES = (*NET_CORE, "reelback-baryx", "reelback-relay", "reelback-simnet", "reelback-trace", "reelback-udp")
+BARYX_PACKAGES = ("baryx-2d", "baryx-3d", "baryx-character", "baryx-core", "baryx-foundation",
+                  "baryx-geom2d", "baryx-geom3d", "baryx-vhacd")
+
+
+def check_registry_identities(path, entries):
+    identities = defaultdict(list)
+    pins = COMMON_PINS.copy()
+    if path == "Cargo.lock":
+        pins.update(dict.fromkeys(REELBACK_PACKAGES, "0.1.0"))
+        pins.update(dict.fromkeys(BARYX_PACKAGES, "0.5.0"))
+        pins["afterpose-baryx"] = "0.4.0"
+    for entry in entries:
+        name = entry["name"]
+        if name.startswith("reelback"):
+            if path != "Cargo.lock":
+                raise SystemExit(f"{path} resolves forbidden package {name}")
+            pins[name] = "0.1.0"
+        elif name.startswith("baryx-"):
+            pins[name] = "0.5.0"
+        elif name == "afterpose-baryx":
+            pins[name] = "0.4.0"
+        if name in pins:
+            identities[name].append((entry["version"], entry.get("source")))
+    for name, version in pins.items():
+        if identities[name] != [(version, REGISTRY_SOURCE)]:
+            raise SystemExit(f"{path} must resolve one crates.io {name} {version}, found {identities[name]}")
+
+
 def check_locked_versions():
-    expected = ("30.0.2", "registry+https://github.com/rust-lang/crates.io-index")
     root = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
     release = root["workspace"]["package"]["version"]
     manifests = [Path("Cargo.toml"), *Path("crates").glob("nara_*/Cargo.toml"),
@@ -1170,12 +1240,7 @@ def check_locked_versions():
             if re.match(r"^nara(?:[-_]|$)", entry["name"]) and "source" not in entry:
                 if entry["version"] != release:
                     raise SystemExit(f"{path} has {entry['name']} {entry['version']}, expected {release}")
-        wgpu = [entry for entry in entries if entry["name"] == "wgpu"]
-        if len(wgpu) != 1:
-            raise SystemExit(f"{path} resolves {len(wgpu)} wgpu package identities")
-        found = wgpu[0]["version"], wgpu[0].get("source")
-        if found != expected:
-            raise SystemExit(f"{path} resolves an unexpected wgpu package: {found}")
+        check_registry_identities(path, entries)
         if path == "Cargo.lock":
             dopesheet = [entry["version"] for entry in entries if entry["name"] == "dopesheet"]
             if dopesheet != ["0.4.0"]:

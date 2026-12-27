@@ -237,6 +237,7 @@ fn request(session: &mut Session<'_>, id: Value, method: &str, params: Value) ->
             &mut bytes,
         )
         .unwrap();
+    assert_eq!(bytes.last(), Some(&b'\n'));
     (bytes.len(), serde_json::from_slice(&bytes).unwrap())
 }
 
@@ -284,7 +285,7 @@ fn tool_list_is_exact_and_below_eight_kib() {
         "tools/list: {} JSON bytes, {bytes} bytes including LF",
         bytes - 1
     );
-    assert!(bytes < 8192);
+    assert_eq!(bytes, 7_244);
     let (long_id_bytes, long_id_response) = request(
         &mut session,
         json!("\u{0001}".repeat(256)),
@@ -292,8 +293,22 @@ fn tool_list_is_exact_and_below_eight_kib() {
         json!({}),
     );
     println!("tools/list with escaped ID: {long_id_bytes} bytes including LF");
-    assert!(long_id_bytes < 8192, "{long_id_bytes}");
+    assert!(long_id_bytes <= 8_185, "{long_id_bytes}");
+    assert_eq!(long_id_response["id"], "\u{0001}".repeat(256));
     let compact = long_id_response["result"]["tools"].as_array().unwrap();
+    assert!(compact.iter().all(|tool| tool.get("description").is_none()));
+
+    // The last complete reply includes its LF. One more byte must drop only prose.
+    let critical = "\u{0001}".repeat(157) + "abcd";
+    let (size, full) = request(&mut session, json!(critical), "tools/list", json!({}));
+    assert_eq!(size, 8_191);
+    assert_eq!(full["id"], critical);
+    assert_eq!(full["result"], response["result"]);
+    let next = critical + "e";
+    let (size, fallback) = request(&mut session, json!(next), "tools/list", json!({}));
+    assert!(size < 8_192);
+    assert_eq!(fallback["id"], next);
+    assert_eq!(fallback["result"], long_id_response["result"]);
     assert_eq!(compact.len(), tools.len());
     for (a, b) in tools.iter().zip(compact) {
         for key in ["name", "inputSchema", "_meta", "annotations"] {

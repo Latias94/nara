@@ -740,6 +740,8 @@ class EditorDependencyTests(unittest.TestCase):
         def run_with(target_pkg, extra):
             def fake_packages(selector, package, *features, edges):
                 deps = {package, "baryx-2d" if package == "nara_physics2d" else "baryx-3d"}
+                if "reelback" in features:
+                    deps.update(("reelback-core", "reelback-baryx"))
                 if package == target_pkg:
                     deps.add(extra)
                 return deps
@@ -874,7 +876,11 @@ class UiInspectAndCaptureBoundaryTests(unittest.TestCase):
 
 
 class NetworkBoundaryTests(unittest.TestCase):
+    targets = ((), ("--target", "wasm32-unknown-unknown"), ("--target", "all"))
+    core = {"reelback", "reelback-core", "reelback-wire"}
     facade_features = {
+        "net": {"rooms"},
+        "net-rollback": {"rooms", "ecs", "rollback"},
         "headless,net": {"rooms"},
         "net-ecs": {"rooms", "ecs"},
         "headless,net-ecs": {"rooms", "ecs"},
@@ -885,20 +891,27 @@ class NetworkBoundaryTests(unittest.TestCase):
         "physics-3d,net-rollback": {"rooms", "ecs", "rollback", "physics-3d"},
     }
 
-    @staticmethod
-    def graph(*args, edges):
+    def graph(self, *args, edges):
+        wasm = "wasm32-unknown-unknown" in args
         if args[1] == "nara":
+            if any(f"full-{d},net-rollback" in args for d in ("2d", "3d")):
+                return self.core | {"nara_net", "wgpu", "winit", "fret-base"} | ({"web-sys"} if wasm else set())
             return {"nara"}
         if "--all-features" in args:
-            return {"nara_net", "nara_app", "nara_input", "nara_physics2d", "nara_physics3d"}
+            return self.core | {"nara_net", "nara_physics2d", "nara_physics3d", "reelback-baryx",
+                                "reelback-relay", "reelback-simnet", "reelback-trace"} | (
+                set() if wasm else {"reelback-udp"})
         if "--features" not in args:
             return {"nara_net", "nara_reflect"}
         features = args[args.index("--features") + 1]
-        dependencies = {"nara_net", "nara_app", "nara_input"}
-        if "physics-2d" in features:
-            dependencies.add("nara_physics2d")
-        if "physics-3d" in features:
-            dependencies.add("nara_physics3d")
+        dependencies = self.core | {"nara_net"}
+        if features != "rooms":
+            dependencies.add("nara_ecs")
+        if "rollback" in features:
+            dependencies.update(("nara_app", "nara_input"))
+        for dimension in ("2d", "3d"):
+            if f"physics-{dimension}" in features:
+                dependencies.add(f"nara_physics{dimension}")
         return dependencies
 
     def facade_graph(self, *args):
@@ -913,19 +926,41 @@ class NetworkBoundaryTests(unittest.TestCase):
         with (patch.object(check_boundaries, "packages", side_effect=self.graph) as graph,
               patch.object(check_boundaries, "resolved_features", side_effect=self.facade_graph) as features):
             check_boundaries.check_network_boundaries()
-        net_calls = {call.args[2:]: call.kwargs["edges"] for call in graph.call_args_list
+        net_calls = {(call.args[2:], call.kwargs["edges"]) for call in graph.call_args_list
                      if call.args[1] == "nara_net"}
-        expected = {}
-        for target in ("all", "wasm32-unknown-unknown"):
-            for selection in ((), ("--features", "rollback"), ("--features", "rollback,physics-2d"),
-                              ("--features", "rollback,physics-3d")):
-                expected[("--no-default-features", *selection, "--target", target)] = "normal,build,dev"
-            expected[("--all-features", "--target", target)] = "normal,build,dev"
+        expected = set()
+        for target in self.targets:
+            for selection in ((), ("--features", "rooms"), ("--features", "ecs"), ("--features", "rollback"),
+                              ("--features", "rollback,physics-2d"), ("--features", "rollback,physics-3d")):
+                options = ("--no-default-features", *selection, *target)
+                expected.add((options, "normal,build,dev"))
+                if not selection or "rooms" in selection:
+                    expected.add((options, "normal,build"))
+            expected.add((("--all-features", *target), "normal,build,dev"))
         self.assertEqual(net_calls, expected)
         self.assertEqual({call.args[4:] for call in features.call_args_list}, {
-            (selection, "--target", target)
-            for selection in self.facade_features for target in ("all", "wasm32-unknown-unknown")
+            (selection, *target) for selection in self.facade_features for target in self.targets
         })
+        self.assertEqual({call.args[2:] for call in graph.call_args_list
+                          if call.args[1] == "nara" and call.kwargs["edges"] == "normal,build"}, {
+            (*flags, *target) for target in self.targets[:2] for flags in [(), *(
+                ("--no-default-features", "--features", profile) for profile in (
+                    "headless", "2d", "3d", "full-2d", "full-3d", "full-2d,net-rollback", "full-3d,net-rollback"))]
+        })
+
+    def assert_mutation_rejected(self, options, name, *, remove=False):
+        def mutated(*args, edges):
+            graph = self.graph(*args, edges=edges)
+            if args == options:
+                return graph - {name} if remove else graph | {name}
+            return graph
+
+        problem = "missing required" if remove else "includes forbidden"
+        with (self.subTest(options=options, name=name, remove=remove),
+              patch.object(check_boundaries, "packages", mutated),
+              patch.object(check_boundaries, "resolved_features", self.facade_graph),
+              self.assertRaisesRegex(SystemExit, f"{problem} packages: {name}$")):
+            check_boundaries.check_network_boundaries()
 
     def test_rejects_host_dependencies_from_every_network_configuration(self):
         with (patch.object(check_boundaries, "packages", side_effect=self.graph) as graph,
@@ -934,17 +969,34 @@ class NetworkBoundaryTests(unittest.TestCase):
         for call in graph.call_args_list:
             if call.args[1] != "nara_net" and "headless" not in call.args:
                 continue
-            for dependency in ("wgpu", "winit", "web-sys", "nara_window", "nara_render_core", "nara_render_2d",
-                               "nara_render_3d", "nara_ui", "nara_audio"):
-                with self.subTest(args=call.args, dependency=dependency):
-                    def graph_with_leak(*args, edges):
-                        base = self.graph(*args, edges=edges)
-                        return base | {dependency} if args == call.args else base
+            for dependency in ("wgpu", "wgpu-core", "winit", "web-sys", "nara_window", "nara_render_core",
+                               "nara_render_2d", "nara_render_3d", "nara_ui", "nara_audio", "fret", "fret-wgpu",
+                               "nara_editor", "nara_editor_core", "dockspace", "dockspace-ui", "nara_net_web",
+                               "reelback-webtransport-web"):
+                self.assert_mutation_rejected(call.args, dependency)
 
-                    with (patch.object(check_boundaries, "packages", side_effect=graph_with_leak),
-                          patch.object(check_boundaries, "resolved_features", side_effect=self.facade_graph)):
-                        with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {dependency}$"):
-                            check_boundaries.check_network_boundaries()
+    def test_network_transport_isolation_and_driver_presence(self):
+        native = ("reelback-udp", "reelback-ws", "reelback-webtransport-native", "reelback-webrtc", "reelback-steam")
+        for target in self.targets[:2]:
+            all_features = ("-p", "nara_net", "--all-features", *target)
+            for name in (*self.core, "reelback-baryx", "reelback-relay", "reelback-simnet", "reelback-trace"):
+                self.assert_mutation_rejected(all_features, name, remove=True)
+            if target:
+                for name in native:
+                    self.assert_mutation_rejected(all_features, name)
+            else:
+                self.assert_mutation_rejected(all_features, "reelback-udp", remove=True)
+            for dimension in ("2d", "3d"):
+                options = ("-p", "nara", "--no-default-features", "--features", f"full-{dimension},net-rollback", *target)
+                for name in native if target else ("web-sys", "nara_net_web", "reelback-webtransport-web"):
+                    self.assert_mutation_rejected(options, name)
+                for name in (*self.core, "nara_net"):
+                    self.assert_mutation_rejected(options, name, remove=True)
+            for flags in ((), ("--features", "rooms")):
+                options = ("-p", "nara_net", "--no-default-features", *flags, *target)
+                for name in (*native, "tokio", "tokio-tungstenite", "wtransport", "quinn", "quinn-proto",
+                             "quinn-udp", "tungstenite", "str0m"):
+                    self.assert_mutation_rejected(options, name)
 
     def test_facade_rejects_missing_or_excess_net_features_and_web_sys(self):
         for selection, problem in (
@@ -967,20 +1019,79 @@ class NetworkBoundaryTests(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, problem[0]):
                         check_boundaries.check_network_boundaries()
 
-    def test_network_remains_opt_in_for_default_and_headless(self):
-        for headless in (False, True):
-            with self.subTest(headless=headless):
-                def leaking_facade(*args, edges):
-                    graph = self.graph(*args, edges=edges)
-                    if args[1] == "nara" and "headless,net,net-rollback" not in args:
-                        if ("headless" in args) == headless:
-                            graph.add("nara_net")
-                    return graph
+    def test_network_remains_opt_in_for_all_stock_profiles(self):
+        for target in self.targets[:2]:
+            for profile in ("default", "headless", "2d", "3d", "full-2d", "full-3d"):
+                flags = () if profile == "default" else ("--no-default-features", "--features", profile)
+                for name in ("nara_net", *self.core, "reelback-trace", "reelback-new-driver-2"):
+                    self.assert_mutation_rejected(("-p", "nara", *flags, *target), name)
 
-                with (patch.object(check_boundaries, "packages", side_effect=leaking_facade),
-                      patch.object(check_boundaries, "resolved_features", side_effect=self.facade_graph)):
-                    with self.assertRaisesRegex(SystemExit, "includes forbidden packages: nara_net$"):
-                        check_boundaries.check_network_boundaries()
+    def test_physics_backend_requires_only_the_selected_dimension_and_adapter(self):
+        for dimension, other in (("2d", "3d"), ("3d", "2d")):
+            for target in self.targets:
+                for feature in ("baryx", "reelback"):
+                    required = {f"baryx-{dimension}"}
+                    banned = {f"baryx-{other}", f"nara_physics{other}", "nara_net"}
+                    if feature == "baryx":
+                        banned.update(("reelback", "reelback-baryx", "reelback-core", "reelback-new-2"))
+                    else:
+                        required.update(("reelback-baryx", "reelback-core"))
+                    for name in required | banned:
+                        def graph(selector, package, *args, edges):
+                            self.assertEqual(edges, "normal,build")
+                            result = {f"baryx-{package[-2:]}"}
+                            if "reelback" in args:
+                                result.update(("reelback-baryx", "reelback-core"))
+                            if package == f"nara_physics{dimension}" and args == (
+                                    "--no-default-features", "--features", feature, *target):
+                                result.symmetric_difference_update({name})
+                            return result
+
+                        with (self.subTest(dimension=dimension, feature=feature, target=target, name=name),
+                              patch.object(check_boundaries, "packages", graph),
+                              self.assertRaisesRegex(SystemExit, f"packages: {name}$")):
+                            check_boundaries.check_physics_backend_isolation()
+
+
+class NetworkLockfileTests(unittest.TestCase):
+    def test_missing_duplicate_version_and_source_mutations_per_identity(self):
+        for path in check_boundaries.LOCKFILES:
+            with Path(path).open("rb") as stream:
+                entries = check_boundaries.tomllib.load(stream)["package"]
+            names = {"wgpu", "verim", "wasm-bindgen", "web-sys", "js-sys"}
+            if path == "Cargo.lock":
+                for prefix in ("reelback", "baryx-"):
+                    family = {e["name"] for e in entries if e["name"].startswith(prefix)}
+                    self.assertEqual(len(family), 8)
+                    names.update(family)
+                names.add("afterpose-baryx")
+            pinned = [e for e in entries if e["name"] in names]
+            check_boundaries.check_registry_identities(path, pinned)
+            for entry in pinned:
+                name = entry["name"]
+                rest = [e for e in pinned if e is not entry]
+                local = {"name": name, "version": entry["version"]}
+                for change in ([], [entry, entry], [entry, local], [local], [entry | {"version": "0.0.0"}],
+                               [entry | {"source": "git+https://example.org/test"}],
+                               [entry | {"source": "registry+https://example.org/index"}]):
+                    with (self.subTest(path=path, name=name, change=change),
+                          self.assertRaisesRegex(SystemExit, rf"{re.escape(path)} .*{name}")):
+                        check_boundaries.check_registry_identities(path, rest + change)
+
+    def test_reference_locks_allow_inactive_nara_net_and_optional_baryx_but_no_reelback(self):
+        for path in check_boundaries.LOCKFILES[1:]:
+            with Path(path).open("rb") as stream:
+                entries = check_boundaries.tomllib.load(stream)["package"]
+            check_boundaries.check_registry_identities(path, entries)
+            for name in ("reelback", "reelback-core", "reelback-trace", "reelback-future"):
+                extra = {"name": name, "version": "0.1.0", "source": check_boundaries.REGISTRY_SOURCE}
+                with self.subTest(path=path, name=name), self.assertRaisesRegex(SystemExit, name):
+                    check_boundaries.check_registry_identities(path, entries + [extra])
+            for name, version in (("baryx-2d", "0.5.0"), ("afterpose-baryx", "0.4.0")):
+                extra = {"name": name, "version": version, "source": check_boundaries.REGISTRY_SOURCE}
+                check_boundaries.check_registry_identities(path, entries + [extra])
+                with self.subTest(path=path, name=name), self.assertRaisesRegex(SystemExit, name):
+                    check_boundaries.check_registry_identities(path, entries + [extra, extra])
 
 
 class WorkspaceDagTests(unittest.TestCase):
@@ -1648,10 +1759,10 @@ class ShippingFretTests(unittest.TestCase):
                         check_boundaries.check_reference_game_defaults(game, *target)
                     resolve.assert_called_once_with("--manifest-path", f"{game}/Cargo.toml", *target)
 
-    def test_stock_games_reject_ai_in_each_shipping_graph(self):
+    def test_stock_games_reject_ai_and_network_in_each_shipping_graph(self):
         for game in ("reference-game", "reference-game-3d"):
             for feature in ("default", "desktop", "web"):
-                for name in ("nara_ai", "krisix", "krisix-spatial"):
+                for name in ("nara_ai", "krisix", "krisix-spatial", "nara_net", "reelback", "reelback-core", "reelback-trace"):
                     def graph(*args, edges):
                         return self.packages | ({name} if feature in args else set())
 

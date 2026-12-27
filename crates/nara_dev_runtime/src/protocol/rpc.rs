@@ -331,7 +331,11 @@ impl DevRuntimeHost {
                 r.data = json!({"readiness":self.readiness,"stamp":stamp,
                     "mode":self.readiness.active_mode,"paused":stamp.paused,"views":views,
                     "rollback":{"admitted":a.admitted,"registered_checkpoints":a.registered_checkpoints,"world_tainted":a.world_tainted,
-                    "incompatible_plugins":a.incompatible_plugins.len(),"uncovered_checkpointable_plugins":a.uncovered_checkpointable_plugins.len(),"unknown_plugins":a.unknown_plugins.len()}})
+                    "incompatible_plugins":a.incompatible_plugins.len(),"uncovered_checkpointable_plugins":a.uncovered_checkpointable_plugins.len(),"unknown_plugins":a.unknown_plugins.len()}});
+                #[cfg(feature = "net")]
+                if let Some(sample) = w.get_resource::<crate::ObservedNetworkTelemetry>() {
+                    r.data["network"] = json!(sample.0.compact_summary());
+                }
             }
             ObserveView::Snapshot => {
                 r.data = json!({"entity_count":w.entities().len()});
@@ -350,7 +354,8 @@ impl DevRuntimeHost {
                     if let Some(f) = p.and_then(|p| p.observe_views.get(&view)) {
                         let mut request = q.clone();
                         request.view = view;
-                        request.filter.limit = Some(3);
+                        // Snapshot only embeds the Perf summary, even when other views sample rows.
+                        request.filter.limit = (view != ObserveView::Perf).then_some(3);
                         if let Ok(sample) = f(w, &request, stamp) {
                             r.data[key] = match view {
                                 ObserveView::Perf => sample.data,
@@ -393,6 +398,8 @@ impl DevRuntimeHost {
             q.max_bytes
                 .unwrap_or(DEFAULT_OBSERVE_SUMMARY_BYTES)
                 .min(MAX_OBSERVE_FOCUSED_BYTES) as usize,
+            #[cfg(feature = "net")]
+            rt.world(),
         )
     }
     fn checkpoint(&mut self, rt: &mut impl DevRuntimeDriver, op: &CheckpointOp) -> Response {
@@ -477,7 +484,7 @@ fn shrink(v: &mut Value) -> bool {
         _ => false,
     }
 }
-fn bounded(r: ObserveResponse, limit: usize) -> Response {
+fn bounded(r: ObserveResponse, limit: usize, #[cfg(feature = "net")] world: &World) -> Response {
     let mut response = Response::Observe(r);
     while serde_json::to_vec(&response).map_or(usize::MAX, |v| v.len()) > limit {
         let Response::Observe(r) = &mut response else {
@@ -488,6 +495,27 @@ fn bounded(r: ObserveResponse, limit: usize) -> Response {
             return error("budget_too_small", "observe envelope exceeds max_bytes");
         }
         if !shrink(&mut r.data) {
+            #[cfg(feature = "net")]
+            if let Some(network) = match r.view {
+                ObserveView::Status | ObserveView::Perf => r.data.get_mut("network"),
+                ObserveView::Snapshot => r.data.pointer_mut("/perf/network"),
+                _ => None,
+            } {
+                // Keep the full Perf summary if removing just the empty rows suffices.
+                if let Some(network) = network.as_object_mut()
+                    && network.remove("peers").is_some()
+                {
+                    network.remove("components");
+                    continue;
+                }
+                if network.get("total_replay_steps").is_some()
+                    && let Some(sample) = world.get_resource::<crate::ObservedNetworkTelemetry>()
+                {
+                    *network = json!(sample.0.compact_summary());
+                    continue;
+                }
+                return error("budget_too_small", "network summary exceeds max_bytes");
+            }
             r.data = Value::Null;
         }
     }
