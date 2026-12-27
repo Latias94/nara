@@ -1,2 +1,15 @@
-//! Mode A (`ArenaHost`), Mode B (`AuthorityHost`), and Mode C (`RelayHost`) room hosts.
-//! Implemented in Track 112-B.
+//! Room protocols and opt-in prediction hosts.
+pub mod arena;
+pub mod authoritative;
+#[cfg(feature = "relay")]
+pub mod relay;
+#[cfg(feature = "rollback")]
+pub mod settlement;
+pub use arena::*;
+pub use authoritative::*;
+#[cfg(feature = "relay")]
+pub use relay::*;
+#[cfg(feature = "rollback")]
+pub use settlement::*;
+#[cfg(all(test, feature = "rollback"))]
+mod host_tests;
