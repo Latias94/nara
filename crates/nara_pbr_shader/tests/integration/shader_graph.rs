@@ -440,3 +440,63 @@ fn webgpu_core_full_dual_stage_graph_stays_under_lowered_source_limit() {
     eprintln!("Lowered dual-stage hooks occupy {} bytes", lowered.len());
     assert!(lowered.len() < 56 * 1024, "{} bytes", lowered.len());
 }
+
+#[test]
+fn document_motion_requires_no_uniform_history() {
+    use nara_pbr_shader::{Shader3dAsset, compile_material_3d_wesl};
+    use nara_render_frame::shader::WeslSource;
+    let mut doc = ShaderGraphDocument {
+        schema: 1,
+        domain: ShaderGraphDomain::Surface3d,
+        tier: ShaderGraphTier::LeanPbr,
+        parameters: Default::default(),
+        textures: Default::default(),
+        subgraphs: Default::default(),
+        vertex_bounds_padding: 1.,
+        nodes: graph([
+            Time,
+            WindPhase,
+            WorldPos,
+            Uv,
+            InstanceData,
+            swizzle(3, "x"),
+            swizzle(4, "y"),
+            Add(p(0), p(1)),
+            Add(p(5), p(6)),
+            Add(p(7), p(8)),
+            Mul(p(2), p(9)),
+            VertexDisplaceOutput {
+                world_offset: p(10),
+            },
+        ])
+        .nodes,
+    };
+    let hook = doc.emit_wesl().unwrap();
+    let compiled = compile_material_3d_wesl(
+        WeslSource::new("wind.3d.wesl", &hook.source),
+        hook.layout.as_ref(),
+        hook.options,
+        |_, _| unreachable!(),
+    )
+    .unwrap();
+    let cooked = Shader3dAsset::from_compiled(compiled)
+        .encode_cooked()
+        .unwrap();
+    let shader = Shader3dAsset::from_cooked(&cooked).unwrap();
+    assert!(shader.compiled().hooks().vertex_displace);
+    assert_eq!(shader.compiled().previous_parameters_binding(), None);
+    doc.nodes.insert(ShaderNodeId(0), UniformParam(7));
+    doc.parameters.insert(
+        "wind".into(),
+        ShaderParameter {
+            slot: 7,
+            default: ShaderDefault::Float(1.),
+        },
+    );
+    assert!(matches!(
+        doc.emit_wesl(),
+        Err(ShaderGraphError::DisplacementHistoryUnsupported(
+            ShaderNodeId(0)
+        ))
+    ));
+}

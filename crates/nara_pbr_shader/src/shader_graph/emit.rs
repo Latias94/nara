@@ -74,7 +74,15 @@ impl ShaderGraphIr {
     /// Emits a self-contained `.3d.wesl` hook file. Each stage has its own CSE
     /// scope and reads only resources reachable from that stage's output.
     pub fn emit_wesl(&self) -> Result<String, Error> {
-        let plan = self.plan()?;
+        self.emit_plan(self.plan()?, false)
+            .map(|(source, _)| source)
+    }
+    pub(super) fn emit_plan(
+        &self,
+        plan: Plan,
+        generated: bool,
+    ) -> Result<(String, BTreeMap<usize, ShaderNodeId>), Error> {
+        let mut offsets = Vec::new();
         let mut source = String::from("// Nara ShaderMaterial3d hook ABI v1\n");
         let mut textures = BTreeSet::new();
         let mut params = BTreeSet::new();
@@ -101,21 +109,26 @@ impl ShaderGraphIr {
                     }
                     _ => {}
                 }
-                let expr = op.expression(&names, vertex, &plan, &mut helpers);
+                let expr = match op {
+                    UniformParam(i) if generated => format!("material_parameters.p{i}"),
+                    _ => op.expression(&names, vertex, &plan, &mut helpers),
+                };
                 if let Some(ty) = plan.types[&id] {
                     let name = common.entry(expr.clone()).or_insert_with(|| {
+                        offsets.push((hooks.len(), id));
                         let name = format!("n{}", id.0);
                         writeln!(hooks, "    let {name}: {} = {expr};", ty.wesl()).unwrap();
                         name
                     });
                     names.insert(id, name.clone());
                 } else {
+                    offsets.push((hooks.len(), id));
                     writeln!(hooks, "    return {expr};").unwrap();
                 }
             }
             hooks.push_str("}\n");
         }
-        if !params.is_empty() {
+        if !generated && !params.is_empty() {
             source.push_str("struct GraphParameters {\n");
             for slot in params {
                 writeln!(source, "    p{slot}: vec4<f32>,").unwrap();
@@ -137,11 +150,23 @@ impl ShaderGraphIr {
         for helper in helpers.0.values() {
             source.push_str(helper);
         }
+        // Preserve each emitted instruction's original node, including sink returns.
+        let mut lines = BTreeMap::new();
+        let mut line = source.lines().count() + 1;
+        let mut previous = 0;
+        for (offset, id) in offsets {
+            line += hooks[previous..offset]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            lines.insert(line, id);
+            previous = offset;
+        }
         source.push_str(&hooks);
         if source.len() > crate::material3d::MAX_MATERIAL_3D_SOURCE_BYTES {
             return Err(Error::SourceLimit);
         }
-        Ok(source)
+        Ok((source, lines))
     }
 }
 impl ShaderNodeOp {

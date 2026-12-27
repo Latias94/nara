@@ -398,7 +398,12 @@ fn inspect_asset(project: &Path, target: &str, control: &ToolControl<'_>) -> Too
         result.value["asset_id"] = json!(asset.id());
         result.value["importer"] = json!(asset.meta().importer());
         result
-    } else if asset.meta().importer() == nara_asset::HEIGHTFIELD_IMPORTER {
+    } else if matches!(
+        asset.meta().importer(),
+        nara_asset::HEIGHTFIELD_IMPORTER
+            | nara_asset::SHADER_GRAPH_IMPORTER
+            | nara_asset::VFX_GRAPH_IMPORTER
+    ) {
         inspected(
             inspect_asset_with_index(&index, target, &mut || control.stop()),
             |report| &report.diagnostics,
@@ -632,18 +637,23 @@ fn verify_dispatch(
                     &mut || control.stop(),
                 ) {
                     Ok(mut diagnostics) => {
-                        if let Ok(session) = AuthoringSession::open_metadata_only(project)
-                            && let Ok(index) = session.inspect()
-                            && let Ok(source_diags) =
-                                nara_cook::check::check_project_sources_interruptible(
-                                    &session,
-                                    &index,
-                                    true,
-                                    true,
-                                    &mut || control.stop(),
-                                )
-                        {
-                            diagnostics.extend(source_diags);
+                        match AuthoringSession::open_metadata_only(project) {
+                            Ok(session) => match session.inspect() {
+                                Ok(index) => {
+                                    match nara_cook::check::check_project_sources_interruptible(
+                                        &session,
+                                        &index,
+                                        true,
+                                        true,
+                                        &mut || control.stop(),
+                                    ) {
+                                        Ok(ds) => diagnostics.extend(ds),
+                                        Err(e) => diagnostics.push(Diagnostic::from(&e)),
+                                    }
+                                }
+                                Err(e) => diagnostics.extend_from_slice(e.diagnostics()),
+                            },
+                            Err(e) => diagnostics.push(Diagnostic::from(&e)),
                         }
                         ToolOutput::from_diagnostics(&diagnostics)
                     }

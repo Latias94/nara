@@ -305,6 +305,22 @@ fn build_target() -> PathBuf {
 }
 
 fn consumer(dir: &Path, code: &str) {
+    build_consumer(
+        dir,
+        code,
+        &[
+            "-p",
+            "nara",
+            "-p",
+            "nara_cook",
+            "--no-default-features",
+            "--features",
+            "nara/dev-2d,nara/dev-3d,nara_cook/2d,nara_cook/3d",
+        ],
+    );
+}
+
+fn build_consumer(dir: &Path, code: &str, packages: &[&str]) {
     let target = build_target();
     let lock = fs::File::create(target.join("contracts-consumer.lock")).unwrap();
     lock.lock().unwrap();
@@ -313,16 +329,8 @@ fn consumer(dir: &Path, code: &str) {
             .current_dir(root())
             .args(["build", "--locked", "--target-dir"])
             .arg(&target)
-            .args([
-                "-p",
-                "nara",
-                "-p",
-                "nara_cook",
-                "--no-default-features",
-                "--features",
-                "nara/dev-2d,nara/dev-3d,nara_cook/2d,nara_cook/3d",
-                "--message-format=json-render-diagnostics",
-            ]),
+            .args(packages)
+            .arg("--message-format=json-render-diagnostics"),
     );
     let mut libs = BTreeMap::new();
     let mut search = BTreeSet::new();
@@ -341,7 +349,7 @@ fn consumer(dir: &Path, code: &str) {
                 search.insert(format!("-L{path}"));
             }
         }
-        if let Some(name @ ("nara" | "nara_cook" | "fret_render")) =
+        if let Some(name @ ("nara" | "nara_cook" | "fret_render" | "nara_pbr_shader")) =
             event["target"]["name"].as_str()
             && let Some(files) = event["filenames"].as_array()
             && let Some(path) = files
@@ -349,6 +357,12 @@ fn consumer(dir: &Path, code: &str) {
                 .filter_map(Value::as_str)
                 .find(|f| f.ends_with(".rlib"))
         {
+            if name == "nara_pbr_shader" {
+                if !packages.contains(&name) {
+                    continue;
+                }
+                assert_eq!(event["features"], json!(["default"]));
+            }
             libs.insert(name.to_owned(), PathBuf::from(path));
         }
     }
@@ -422,7 +436,17 @@ fn shader_abi_scaffolds_and_beacon_doc_validate_both_inline_and_cook() {
         .unwrap();
         roots.push(format!("'{id}'"));
     };
-    assert_eq!(items(FindTopic::ShaderAbi).len(), 4);
+    assert_eq!(items(FindTopic::ShaderAbi).len(), 6);
+    for (role, id) in [("shader-graph", 13), ("vfx-graph", 14)] {
+        let item = one(FindTopic::ShaderAbi, role);
+        assert_eq!(item["role"], role);
+        write(
+            string(&item, "filename"),
+            id,
+            string(&item, "scaffold").as_bytes(),
+            None,
+        );
+    }
     for (role, id) in [("2d", 5), ("3d", 6), ("post", 7), ("ui", 8)] {
         let item = one(FindTopic::ShaderAbi, role);
         assert_eq!(item["role"], role);
@@ -505,6 +529,23 @@ fn shader_abi_scaffolds_and_beacon_doc_validate_both_inline_and_cook() {
     code.push_str("];\n");
     code.push_str(SHADER_CONSUMER);
     consumer(dir, &code);
+    // A separate build keeps Cargo feature unification with the authoring consumer
+    // from hiding a dependency on reflection in the shipping motion path.
+    build_consumer(
+        dir,
+        r#"
+fn main() {
+    let asset = nara_pbr_shader::Shader3dAsset::from_cooked(include_bytes!("wind.nm3s")).unwrap();
+    let shader = asset.compiled();
+    assert!(shader.hooks().vertex_displace);
+    assert!(shader.previous_parameters_binding().is_none());
+    for cloud in [false, true] {
+        assert!(shader.gpu_source(cloud).contains("fn vertex_displace"));
+    }
+}
+"#,
+        &["-p", "nara_pbr_shader"],
+    );
 }
 
 const SHADER_CONSUMER: &str = r##"
@@ -561,6 +602,8 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
     let report=nara_cook::delivery::cook_project(&dir,nara_cook::process::ProjectTrust::Untrusted,||false,|_|{})?;
     let archive=NpakArchive::open(report.archive)?;
     let read=|id:u8|archive.read(format!("0193a100-1111-7000-8000-{id:012}").parse().unwrap());
+    std::fs::write("wind.nm3s",read(13)?)?;
+    assert_eq!(&read(14)?[..4], b"NVFX");
     for id in [6,16]{
         let asset=Shader3dAsset::from_cooked(&read(id)?)?;
         assert_eq!(asset.compiled().options(),inline.options());

@@ -1289,6 +1289,7 @@ fn validate_product_payload(
         NpakEntryKind::VfxEffect3d => {
             let effect =
                 nara_asset::VfxEffect3dAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            crate::graphs::validate_effect(&effect).map_err(ExternalToolError::Invalid)?;
             embedded.extend(effect.dependencies().map(|(target, _)| target));
         }
         #[cfg(not(feature = "3d"))]
@@ -1424,6 +1425,45 @@ fn validate_bundle_internal_graph(
     bundle: &ImportedBundle,
     embedded_deps: &BTreeMap<AssetProductRef, Vec<AssetProductRef>>,
 ) -> Result<(), ExternalToolError> {
+    #[cfg(feature = "3d")]
+    for product in bundle.products() {
+        let invalid = |reason: String| ExternalToolError::InvalidProductPayload {
+            kind: product.kind,
+            product: product.reference,
+            reason,
+        };
+        let check = |target, expected| {
+            if let Some(dep) = bundle.get(target)
+                && dep.kind != expected
+            {
+                return Err(invalid(format!(
+                    "{target} requires {expected:?}, got {:?}",
+                    dep.kind
+                )));
+            }
+            Ok(())
+        };
+        match product.kind {
+            NpakEntryKind::Material3d => {
+                let mat = Material3dAsset::from_cooked(&product.bytes)
+                    .map_err(|e| invalid(e.to_string()))?;
+                for (target, kind) in mat.dependencies() {
+                    check(target, kind)?;
+                }
+                if let Some(shader) = mat.custom_shader().and_then(|r| bundle.get(r)) {
+                    crate::delivery::prove_material_3d(&mat, &shader.bytes).map_err(invalid)?;
+                }
+            }
+            NpakEntryKind::VfxEffect3d => {
+                let effect = nara_asset::VfxEffect3dAsset::from_cooked(&product.bytes)
+                    .map_err(|e| invalid(e.to_string()))?;
+                for (target, kind) in effect.dependencies() {
+                    check(target, kind)?;
+                }
+            }
+            _ => {}
+        }
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Visit {
         Visiting,
@@ -1807,6 +1847,21 @@ mod tests {
                 "expected InvalidProductKind for {invalid:?}"
             );
         }
+    }
+
+    #[cfg(all(feature = "2d", not(feature = "3d")))]
+    #[test]
+    fn flat_registry_excludes_graph_importers_and_external_vfx() {
+        let product =
+            AssetProductRef::primary("0193a100-1111-7000-8000-000000000001".parse().unwrap());
+        assert!(matches!(
+            resolve_product_kind("vfx_effect3d"),
+            Err(ExternalToolError::InvalidProductKind { .. })
+        ));
+        assert!(matches!(
+            validate_product_payload(product, NpakEntryKind::VfxEffect3d, &[], &[]),
+            Err(ExternalToolError::InvalidProductKind { .. })
+        ));
     }
 
     #[test]

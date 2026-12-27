@@ -34,6 +34,8 @@ const SUFFIXES: &[&[&str]] = &[
     HEIGHTFIELD_EXTENSIONS,
     SHADER_2D_EXTENSIONS,
     SHADER_3D_EXTENSIONS,
+    SHADER_GRAPH_EXTENSIONS,
+    VFX_GRAPH_EXTENSIONS,
     POST_PROCESS_SHADER_EXTENSIONS,
     SHADER_LIB_EXTENSIONS,
     FRET_DOCUMENT_EXTENSIONS,
@@ -67,6 +69,9 @@ fn describe(ext: &str) -> Option<Value> {
             });
             match importer {
                 MODEL_IMPORTER => item["requires_feature"] = json!("nara_cook/baozi-importer"),
+                SHADER_GRAPH_IMPORTER | VFX_GRAPH_IMPORTER => {
+                    item["requires_feature"] = json!("nara_cook/3d")
+                }
                 SHADER_LIB_IMPORTER => {
                     item["note"] = json!(
                         "Import from a role-qualified entry module. No standalone shader product."

@@ -2833,3 +2833,35 @@ fn resumable_log_is_relative_to_cwd_and_io_is_a_tool_error() {
     );
     assert_eq!(malformed.status.code(), Some(1));
 }
+
+#[cfg(feature = "delivery")]
+#[test]
+fn graph_check_and_inspection_preserve_child_ports() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    project(root, "");
+    write_verify_asset(
+        root,
+        "wind.shadergraph.ron",
+        VERIFY_SCENE,
+        "nara.shader-graph",
+        r#"(schema:1,domain:Surface3d,tier:LeanPbr,subgraphs:["wind.inc"],nodes:{2:VertexDisplaceOutput(world_offset:(node:1))})"#,
+    );
+    write_verify_asset(
+        root,
+        "wind.inc",
+        VERIFY_DEPENDENCY,
+        "nara.raw",
+        r#"(schema:1,domain:Surface3d,tier:LeanPbr,nodes:{1:Normalize((node:99))})"#,
+    );
+    for args in [
+        &["check", "--shaders"][..],
+        &["inspect", "asset", "assets/wind.shadergraph.ron"],
+    ] {
+        let r = payload(&cli(root).args(args).arg("--json").output().unwrap(), false);
+        let d = &r["diagnostics"][0];
+        assert_eq!(d["path"], "assets/wind.inc", "{r}");
+        assert_eq!(d["node_id"], "1");
+        assert_eq!(d["port"], "input[0]");
+    }
+}

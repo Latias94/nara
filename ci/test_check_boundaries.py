@@ -1729,13 +1729,49 @@ class ToolTargetTests(unittest.TestCase):
                     self.check()
 
 
+class GraphBoundaryTests(unittest.TestCase):
+    def test_shipping_features_and_compilers(self):
+        for name in ("ron", "nara_shader_build", "wesl", "nara_shader_graph", "nara_vfx_graph",
+                     "graph-compiler", "fret-graph", "jellyflow", "jellyflow-layout"):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                check_boundaries.check_graph_edges({name: set()}, "shipping")
+        with self.assertRaises(SystemExit):
+            check_boundaries.check_graph_edges({"nara": {"graph-authoring"}}, "shipping")
+        for feature in check_boundaries.GRAPH_FEATURES:
+            with self.subTest(feature=feature), self.assertRaises(SystemExit):
+                check_boundaries.check_graph_edges({"nara_pbr_shader": {feature}}, "shipping")
+
+    def test_cook_dimensions_and_matrix(self):
+        enabled = {"nara_pbr_shader": {"graph-authoring"}}
+        for dim, graph in (("2d", enabled), ("3d", {}), ("3d", {**enabled, "wgpu": set()}),
+                           ("2d", {"nara_gi_3d": set()}), ("2d", {"nara_cook": {"graph-authoring"}})):
+            with self.subTest(dim=dim, graph=graph), self.assertRaises(SystemExit):
+                check_boundaries.check_graph_edges(graph, dim, dim)
+        with patch.object(check_boundaries, "resolved_features", side_effect=lambda *a, edges:
+                          enabled if "nara_cook" in a and "3d" in a else {}) as tree:
+            check_boundaries.check_graph_authoring_boundaries(Path(__file__).resolve().parents[1])
+            self.assertEqual(tree.call_count, 22)
+            self.assertTrue(all(call.kwargs["edges"] == "normal" for call in tree.call_args_list))
+
+    def test_module_guard_and_exact_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "crates/nara_pbr_shader/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text('// #[cfg(feature = "graph-authoring")]\npub mod shader_graph;')
+            for version, error in (("30.0.2", "wgpu"), ("=30.0.2", "shader_graph")):
+                (root / "Cargo.toml").write_text(f'[workspace.dependencies]\nwgpu = "{version}"')
+                with self.assertRaisesRegex(SystemExit, error):
+                    check_boundaries.check_graph_authoring_boundaries(root)
+
+
 class SourceSizeTests(unittest.TestCase):
     def test_enforces_root_src_limit_and_warns_above_crate_target(self):
         with tempfile.TemporaryDirectory() as directory, patch("builtins.print") as log:
             root = Path(directory)
             root_src = root / "src/lib.rs"
             root_src.parent.mkdir(parents=True)
-            root_src.write_text("// facade\n" * 1_600, encoding="utf-8")
+            root_src.write_text("// facade\n" * 1_500, encoding="utf-8")
             for name, lines in (("nara_project", 16_000), ("nara_render_data", 29_000), ("nara_render_2d", 46_000)):
                 pkg = root / f"crates/{name}"
                 src = pkg / "src/lib.rs"
@@ -1745,10 +1781,10 @@ class SourceSizeTests(unittest.TestCase):
                 src.write_text("// code\n" * lines, encoding="utf-8")
             check_boundaries.check_source_size(root)
             printed = "\n".join(str(call.args[0]) for call in log.call_args_list if call.args)
-            self.assertIn("Warning: root src has 1,600 Rust lines, above the 1,500-line target", printed)
+            self.assertIn("root src: 1,500 Rust lines", printed)
             self.assertIn("Warning: crates/nara_render_2d/src has 46,000 estimated production Rust lines", printed)
-            root_src.write_text("// facade\n" * 2_001, encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, r"root src has 2,001 Rust lines, above the 2,000-line limit"):
+            root_src.write_text("// facade\n" * 1_501, encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, r"root src has 1,501 Rust lines, above the 1,500-line limit"):
                 check_boundaries.check_source_size(root)
 
 

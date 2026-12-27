@@ -19,8 +19,9 @@ pub fn extract_delivery_diagnostics(error: &DeliveryError) -> Vec<Diagnostic> {
             expanded
                 .into_iter()
                 .map(|mut diagnostic| {
-                    let keep_child_path =
-                        diagnostic.code.starts_with("nara.ui.fret.") && diagnostic.path.is_some();
+                    let keep_child_path = (diagnostic.code.starts_with("nara.ui.fret.")
+                        || diagnostic.code.starts_with("nara.graph."))
+                        && diagnostic.path.is_some();
                     if !keep_child_path {
                         diagnostic = diagnostic.at_path(path);
                     }
@@ -91,7 +92,10 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::WrongProductKind { .. } => ("wrong_product_kind", "cook"),
             Delivery::Asset { .. } => ("cook_asset", "cook"),
             Delivery::AssetImport { id, path, source } => {
-                let mut diagnostic = Self::from(source.as_ref()).at_path(path);
+                let mut diagnostic = Self::from(source.as_ref());
+                if !diagnostic.code.starts_with("nara.graph.") || diagnostic.path.is_none() {
+                    diagnostic = diagnostic.at_path(path);
+                }
                 diagnostic.asset_id = Some(*id);
                 return diagnostic;
             }

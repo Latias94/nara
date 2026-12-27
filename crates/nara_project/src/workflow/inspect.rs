@@ -140,6 +140,9 @@ pub struct AssetInspection {
     pub byte_size: u64,
     pub settings_ron: String,
     pub products: Vec<ProductInspection>,
+    #[cfg(feature = "delivery")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph: Option<nara_cook::graphs::GraphProduct>,
     pub model: Option<ModelInspection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heightfield: Option<HeightfieldInspection>,
@@ -481,10 +484,61 @@ pub fn inspect_asset_with_index(
             .unwrap_or_default(),
         settings_ron: asset.meta().settings_ron().into(),
         products: Vec::new(),
+        #[cfg(feature = "delivery")]
+        graph: None,
         model: None,
         heightfield: None,
         diagnostics: index.diagnostics(),
     };
+    #[cfg(feature = "delivery")]
+    if matches!(
+        report.importer.as_str(),
+        nara_asset::SHADER_GRAPH_IMPORTER | nara_asset::VFX_GRAPH_IMPORTER
+    ) {
+        use nara_cook::graphs;
+        let source = index.source();
+        let ctx = nara_asset::ImportContext::new(asset.meta(), "inspect").with_project_source(
+            &source,
+            nara_asset::AssetPathScope::under(index.asset_root().clone()),
+        );
+        let result = asset
+            .read(&source, graphs::SOURCE_LIMIT as u64)
+            .map_err(|e| Box::new(Diagnostic::error("nara.graph.read", "graph", e.to_string())))
+            .and_then(|bytes| {
+                graphs::compile(&report.importer, asset.path(), &bytes, Some(&ctx))
+                    .map_err(|e| Box::new(Diagnostic::from(e.as_ref())))
+            });
+        match result {
+            Ok(product) => {
+                report.products.push(ProductInspection {
+                    reference: AssetProductRef::primary(asset.id()),
+                    kind: if report.importer == nara_asset::SHADER_GRAPH_IMPORTER {
+                        NpakEntryKind::Shader3d
+                    } else {
+                        NpakEntryKind::VfxEffect3d
+                    },
+                    byte_size: product.bytes.len(),
+                    dependencies: product.dependencies.clone(),
+                });
+                if !product.dependencies.is_empty() {
+                    let catalog = inspection_catalog_with_cache(None)?;
+                    report.diagnostics.extend(
+                        index
+                            .inspect_dependencies(
+                                None,
+                                &[asset],
+                                Some(&catalog),
+                                InspectionMode::Validate,
+                                stop,
+                            )?
+                            .diagnostics,
+                    );
+                }
+                report.graph = Some(product);
+            }
+            Err(d) => report.diagnostics.push(asset.locate(*d)),
+        }
+    }
     if report.importer == MODEL_IMPORTER {
         #[cfg(feature = "baozi-importer")]
         if let Err(error) = model::inspect(index, asset, &mut report, stop) {

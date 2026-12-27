@@ -65,6 +65,8 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     nara_pbr_shader::register_material_3d_wesl_importer(&mut importers)?;
     #[cfg(feature = "3d")]
     material3d::register(&mut importers)?;
+    #[cfg(feature = "3d")]
+    crate::graphs::register(&mut importers)?;
     nara_ui::authoring::register_fret_importers(&mut importers)?;
     #[cfg(feature = "2d")]
     nara_nav_bake::register_nav_2d_importer(&mut importers)?;
@@ -192,4 +194,16 @@ fn register(
 
 fn utf8(bytes: &[u8]) -> Result<&str, ImportError> {
     str::from_utf8(bytes).map_err(ImportError::adapter)
+}
+
+#[cfg(all(test, feature = "2d", not(feature = "3d")))]
+#[test]
+fn flat_registry_excludes_graph_importers() {
+    let registry = registry().unwrap();
+    for id in [
+        nara_asset::SHADER_GRAPH_IMPORTER,
+        nara_asset::VFX_GRAPH_IMPORTER,
+    ] {
+        assert!(registry.get(id).is_none());
+    }
 }

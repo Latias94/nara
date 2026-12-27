@@ -1359,3 +1359,54 @@ fn mcp_inspect_prefab_provenance_requires_trusted_editor_ipc_even_without_docume
         "nara.mcp.editor_ipc_disabled"
     );
 }
+
+#[cfg(feature = "delivery")]
+#[test]
+fn graph_diagnostics_reach_shader_check_verify_and_inspect() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("assets")).unwrap();
+    std::fs::write(
+        root.join("nara.toml"),
+        "[project]\nname='Graph'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='graph-test'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    let path = "assets/bad.vfxgraph.ron";
+    std::fs::write(root.join(path),r#"(schema:1,emitters:{"rain":(events:[(trigger:OnDeath,target:"missing",spawn_count:1)])})"#).unwrap();
+    std::fs::write(
+        root.join(format!("{path}.meta")),
+        r#"(id:"0193f300-657f-7000-8000-000000000505",importer:"nara.vfx-graph",settings:())"#,
+    )
+    .unwrap();
+    let cancelled = AtomicBool::new(false);
+    let control = ToolControl::new(&cancelled, TOOL_TIMEOUT);
+    let options = McpOptions {
+        trusted: true,
+        ..Default::default()
+    };
+    for (tool, args) in [
+        (Tool::Asset, json!({"op":"shader_check","path":path})),
+        (Tool::Verify, json!({"suite":"check"})),
+        (Tool::Inspect, json!({"kind":"asset","target":path})),
+    ] {
+        let report = tool.execute(root, &options, None, args, &control);
+        assert!(!report.ok);
+        assert!(
+            report.value["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "nara.graph.event_target"
+                    && d["path"] == path
+                    && d["node_id"] == "rain"
+                    && d["port"] == "events"),
+            "{}",
+            report.value
+        );
+    }
+}

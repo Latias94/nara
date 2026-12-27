@@ -24,6 +24,7 @@ pub(super) struct PsoProducts {
 
 #[derive(Clone, Copy)]
 pub(super) struct Surface {
+    custom_shader: Option<AssetProductRef>,
     alpha: PsoAlphaMode,
     double_sided: bool,
     transmission: bool,
@@ -34,6 +35,7 @@ pub(super) struct Surface {
 impl Default for Surface {
     fn default() -> Self {
         Self {
+            custom_shader: None,
             alpha: PsoAlphaMode::Opaque,
             double_sided: false,
             transmission: false,
@@ -53,6 +55,7 @@ impl From<&Material3dDescriptor> for Surface {
                     && mtoon.outline_width_factor > 0.0
             });
         Self {
+            custom_shader: material.custom_shader.as_ref().map(|c| c.shader),
             alpha: material.alpha_mode.into(),
             double_sided: material.double_sided,
             transmission: material.shading_model == ShadingModel3d::Pbr
@@ -112,6 +115,11 @@ impl PsoProducts {
         let mut shader_links = BTreeMap::<_, Vec<_>>::new();
         let mut used_shaders = BTreeSet::new();
         for &material in self.materials.keys() {
+            if let Some(shader) = self.materials[&material].custom_shader {
+                used_shaders.insert(shader);
+                shader_links.insert(material, vec![shader]);
+                continue;
+            }
             let links = products[&material]
                 .all_dependencies()
                 .filter(|shader| self.shaders.contains_key(shader))
@@ -158,7 +166,12 @@ impl PsoProducts {
                     .into_iter()
                     .flatten()
                     .map(move |&key| variant(topology, surface, Some(key), self.shaders[&key]));
-                std::iter::once(default).chain(custom)
+                surface
+                    .custom_shader
+                    .is_none()
+                    .then_some(default)
+                    .into_iter()
+                    .chain(custom)
             });
         let standalone_shaders = self
             .shaders

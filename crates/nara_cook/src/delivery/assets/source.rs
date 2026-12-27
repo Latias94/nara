@@ -109,6 +109,13 @@ impl Cooker {
         options: &mut ImportCacheOptions<'_>,
     ) -> Result<(ImportedBundle, bool), DeliveryError> {
         let importer = asset.meta.importer();
+        #[cfg(not(feature = "3d"))]
+        if matches!(
+            importer,
+            nara_asset::SHADER_GRAPH_IMPORTER | nara_asset::VFX_GRAPH_IMPORTER
+        ) {
+            return Err(asset.error("graph importers require the 3d Cook feature"));
+        }
         // Scene documents need the project Schema catalog and prefab graph before wire encoding.
         if importer == SCENE_IMPORTER {
             let (bytes, hit) = self.cook_scene(asset, inputs.as_deref_mut(), options)?;
@@ -378,8 +385,12 @@ impl Source<'_> {
     }
 
     pub(super) fn import_error(self, source: ImportError) -> DeliveryError {
-        if self.meta.importer() == nara_asset::HEIGHTFIELD_IMPORTER
-            || crate::diagnostics::import_tool_error(&source)
+        if matches!(
+            self.meta.importer(),
+            nara_asset::HEIGHTFIELD_IMPORTER
+                | nara_asset::SHADER_GRAPH_IMPORTER
+                | nara_asset::VFX_GRAPH_IMPORTER
+        ) || crate::diagnostics::import_tool_error(&source)
         {
             DeliveryError::AssetImport {
                 id: self.id,
