@@ -255,13 +255,43 @@ impl PhysicsWorld2d {
     }
 }
 impl BaryxWorld2d {
+    // The full digest in the extra header binds the candidate's committed definitions
+    // to the imported native handles, including the ordered part-to-handle mapping.
+    pub(super) fn encode_topology(&self, e: Entity, out: &mut FixedBytes<'_>) {
+        let body = self.bodies.get(&e).or_else(|| self.network.parked.get(&e));
+        out.option(body.and_then(|b| b.collider.as_ref()), |out, c| {
+            match &c.spec {
+                ColliderSpec::Primitive(shape) => {
+                    out.tag(0);
+                    shape.encode_geometry(out);
+                }
+                ColliderSpec::Compound(parts) => {
+                    out.tag(1);
+                    parts.encode_checkpoint(out);
+                }
+            }
+            out.len_prefix(c.shapes.len());
+            for sh in &c.shapes {
+                let id = sh.id;
+                out.u64(sh.part_index as u64);
+                out.u64(id.index.into());
+                out.u64(id.generation.into());
+            }
+        });
+        out.option(self.joints.get(&e), |out, j| {
+            j.encode_spec(out);
+            out.u64(j.joint_id.index.into());
+            out.u64(j.joint_id.generation.into());
+        });
+    }
     fn encode_extra(&self, digest: [u8; 32]) -> Result<Vec<u8>> {
         let mut w = Writer {
             data: digest.to_vec(),
             keys: &self.network.keys,
         };
-        w.put(1u32)?;
+        w.put(2u32)?;
         w.put(self.storage.host().ok_or(Invalid)?.driver().dt)?;
+        self.network.area_exits.write(&mut w)?;
         self.gravity.write(&mut w)?;
         self.pending_pushes.write(&mut w)?;
         self.moving_bodies.write(&mut w)?;
@@ -270,8 +300,11 @@ impl BaryxWorld2d {
         self.custom_gravity.write(&mut w)?;
         self.pixels_per_meter.write(&mut w)?;
         self.committed_tick.write(&mut w)?;
-        self.one_way_exits.write(&mut w)?;
-        self.solver_passages.write(&mut w)?;
+        for pairs in [&self.one_way_exits, &self.solver_passages] {
+            let mut sorted: Vec<_> = pairs.iter().copied().collect();
+            sorted.sort_by_key(|(a, b)| (self.network.keys[a], self.network.keys[b]));
+            w.put(sorted)?;
+        }
         let keys = self.ordered_keys();
         w.put(keys.len())?;
         for (_, e) in keys {
@@ -280,6 +313,7 @@ impl BaryxWorld2d {
             let body = self.bodies.get(&e).or_else(|| self.network.parked.get(&e));
             w.put(body.is_some())?;
             if let Some(b) = body {
+                w.put(self.network.ecs_parked.contains(&e))?;
                 b.pose.previous.write(&mut w)?;
                 b.pose.current.write(&mut w)?;
                 b.pose.character_target.write(&mut w)?;
@@ -302,10 +336,10 @@ impl BaryxWorld2d {
                 b.active_damping.write(&mut w)?;
                 b.active_gravity_scale.write(&mut w)?;
                 b.cached_inertia.write(&mut w)?;
-                let shapes: Vec<ShapeId> = b
+                let shapes: Vec<(usize, ShapeId)> = b
                     .collider
                     .iter()
-                    .flat_map(|c| c.shapes.iter().map(|sh| sh.id))
+                    .flat_map(|c| c.shapes.iter().map(|sh| (sh.part_index, sh.id)))
                     .collect();
                 w.put(shapes)?;
             }
@@ -318,7 +352,9 @@ impl BaryxWorld2d {
             let passages = self.one_way_passages.get(&e);
             w.put(passages.map_or(0, BTreeMap::len))?;
             if let Some(map) = passages {
-                for (&platform, passage) in map {
+                let mut sorted: Vec<_> = map.iter().collect();
+                sorted.sort_by_key(|&(&e, _)| self.network.keys[&e]);
+                for (&platform, passage) in sorted {
                     w.put(platform)?;
                     passage.write(&mut w)?;
                 }
@@ -330,15 +366,45 @@ impl BaryxWorld2d {
                     .map(|&(a, b, c, d)| ((a, b), (c, d))),
             )?;
         }
-        let contacts: Vec<_> = self.active_contacts.values().copied().collect();
+        let key = |e: Entity| self.network.keys[&e];
+        let mut contacts: Vec<_> = self
+            .active_contacts
+            .values()
+            .map(|p| p.ordered_by(key))
+            .collect();
+        contacts.sort_by_key(|p| (key(p.a), key(p.b), p.is_sensor));
         w.put(contacts)?;
-        w.put(self.active_shape_pairs.len())?;
-        for (&(a, b, sensor), pairs) in &self.active_shape_pairs {
-            w.put((a, b))?;
-            w.put(sensor)?;
-            pairs.write(&mut w)?;
+        // Native shape IDs are local to the snapshot. Pair entries use authored part indices.
+        let mut parts = HashMap::new();
+        for (&e, body) in &self.bodies {
+            if let Some(c) = &body.collider {
+                for sh in &c.shapes {
+                    parts.insert(shape_key_2d(sh.id), (e, sh.part_index));
+                }
+            }
         }
-        w.put(self.areas.overlaps.pairs().collect::<Vec<_>>())?;
+        let mut groups = Vec::new();
+        for (&(a, b, sensor), pairs) in &self.active_shape_pairs {
+            let (a, b) = if key(a) < key(b) { (a, b) } else { (b, a) };
+            let mut indices = BTreeSet::new();
+            for (x, y) in pairs {
+                let (ea, ia) = *parts.get(x).ok_or(Invalid)?;
+                let (eb, ib) = *parts.get(y).ok_or(Invalid)?;
+                indices.insert(if (ea, eb) == (a, b) {
+                    (ia, ib)
+                } else if (ea, eb) == (b, a) {
+                    (ib, ia)
+                } else {
+                    return Err(Invalid);
+                });
+            }
+            groups.push(((a, b), (sensor, indices)));
+        }
+        groups.sort_by_key(|&((a, b), (sensor, _))| (key(a), key(b), sensor));
+        w.put(groups)?;
+        let mut overlaps: Vec<_> = self.areas.overlaps.pairs().collect();
+        overlaps.sort_by_key(|&(a, b)| (key(a), key(b)));
+        w.put(overlaps)?;
         Ok(w.data)
     }
     fn decode_extra(&mut self, data: &[u8]) -> Result<[u8; 32]> {
@@ -348,9 +414,16 @@ impl BaryxWorld2d {
             entities: self.ordered_keys().into_iter().collect(),
         };
         let h = self.storage.host().ok_or(Invalid)?;
-        if r.get::<u32>()? != 1 || r.get::<f32>()? != h.driver().dt {
+        if r.get::<u32>()? != 2 || r.get::<f32>()? != h.driver().dt {
             return Err(Invalid);
         }
+        self.network.area_exits = r.get()?;
+        self.network.ecs_parked.clear();
+        let mut owners = HashMap::new();
+        h.world().visit_shapes(|id, body, _| {
+            owners.insert(id, body);
+        });
+        let mut joints = BTreeSet::new();
         self.gravity = r.get()?;
         self.pending_pushes = r.get()?;
         self.moving_bodies = r.get()?;
@@ -388,6 +461,15 @@ impl BaryxWorld2d {
             }
             if let Some(mut b) = body {
                 b.body_id = h.body_id(key).ok_or(Invalid)?;
+                if h.world().body_user_data(b.body_id) != Some(key.network_id.get()) {
+                    return Err(Invalid);
+                }
+                if r.get()? {
+                    if !h.quarantine().is_quarantined(key) {
+                        return Err(Invalid);
+                    }
+                    self.network.ecs_parked.insert(e);
+                }
                 b.pose.previous = r.get()?;
                 b.pose.current = r.get()?;
                 b.pose.character_target = r.get()?;
@@ -414,15 +496,19 @@ impl BaryxWorld2d {
                 b.written = None;
                 b.sync_rolled_back = false;
                 let parked = h.quarantine().is_quarantined(key);
-                let shapes: Vec<ShapeId> = r.get()?;
+                let shapes: Vec<(usize, ShapeId)> = r.get()?;
                 if shapes.len() != b.collider.as_ref().map_or(0, |c| c.shapes.len()) {
                     return Err(Invalid);
                 }
                 if let Some(c) = &mut b.collider {
-                    for (sh, id) in c.shapes.iter_mut().zip(shapes) {
-                        if h.world()
-                            .shape(id)
-                            .is_none_or(|s| s.user_data != key.network_id.get())
+                    for (sh, (part, id)) in c.shapes.iter_mut().zip(shapes) {
+                        if part != sh.part_index {
+                            return Err(Invalid);
+                        }
+                        if owners.remove(&id) != Some(b.body_id)
+                            || h.world()
+                                .shape(id)
+                                .is_none_or(|s| s.user_data != key.network_id.get())
                         {
                             return Err(Invalid);
                         }
@@ -436,6 +522,7 @@ impl BaryxWorld2d {
                     }
                 }
                 if parked {
+                    self.retired_order.insert(e, b.order);
                     self.network.parked.insert(e, b);
                 } else {
                     self.body_entities.insert(b.body_id, e);
@@ -447,12 +534,16 @@ impl BaryxWorld2d {
                 r.get::<Option<(JointId, (u64, u64))>>()?,
             ) {
                 (None, None) => {}
-                (Some(j), Some((id, versions))) if h.world().joint_desc(id).is_some() => {
+                (Some(j), Some((id, versions))) if joints.insert((id.index, id.generation)) => {
                     let endpoint = |e| {
                         h.body_id(*self.network.keys.get(&e).ok_or(Invalid)?)
                             .ok_or(Invalid)
                     };
                     let bodies = (endpoint(j.spec.first)?, endpoint(j.spec.second)?);
+                    let desc = h.world().joint_desc(id).ok_or(Invalid)?;
+                    if (desc.body_a, desc.body_b) != bodies {
+                        return Err(Invalid);
+                    }
                     (j.body_a, j.body_b) = bodies;
                     (j.mass_ver_a, j.mass_ver_b) = versions;
                     j.joint_id = id;
@@ -473,21 +564,45 @@ impl BaryxWorld2d {
                 self.areas.applied.insert(e, (a, b, c, d));
             }
         }
-        if h.entities().len() != self.bodies.len() + self.network.parked.len() {
+        if !owners.is_empty() || h.entities().len() != self.bodies.len() + self.network.parked.len()
+        {
             return Err(Invalid);
         }
+        self.synchronized = false;
         self.active_contacts = Default::default();
         for pair in r.get::<Vec<ContactPair<Vec2>>>()? {
             self.active_contacts.transition(pair, true).ok_or(Invalid)?;
         }
         self.active_shape_pairs.clear();
         for _ in 0..r.count()? {
-            let (a, b) = r.get()?;
+            let (a, b): (Entity, Entity) = r.get()?;
+            if self.network.keys[&a] >= self.network.keys[&b] {
+                return Err(Invalid);
+            }
             let sensor = r.get()?;
-            // The sender uses stable body order, independent of local ECS handles.
+            let shape = |e, part: usize| {
+                let c = self
+                    .bodies
+                    .get(&e)
+                    .and_then(|b| b.collider.as_ref())
+                    .ok_or(Invalid)?;
+                c.shapes
+                    .iter()
+                    .find(|sh| sh.part_index == part)
+                    .map(|sh| sh.id)
+                    .ok_or(Invalid)
+            };
+            let mut pairs = BTreeSet::new();
+            for _ in 0..r.count()? {
+                let (i, j) = r.get()?;
+                if !pairs.insert(canonical_shape_pair_2d(shape(a, i)?, shape(b, j)?)) {
+                    return Err(Invalid);
+                }
+            }
+
             if self
                 .active_shape_pairs
-                .insert((a, b, sensor), r.get()?)
+                .insert((a, b, sensor), pairs)
                 .is_some()
             {
                 return Err(Invalid);

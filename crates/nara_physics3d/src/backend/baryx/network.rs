@@ -16,6 +16,8 @@ pub struct NaraBaryxDriver3d {
     dt: f32,
     owner: Arc<()>,
     portable: std::sync::Mutex<Vec<u8>>,
+    #[cfg(test)]
+    fail_step: bool,
     capacity: Option<CapacityParityDescriptor>,
 }
 impl BaryxSimDriver3d for NaraBaryxDriver3d {
@@ -37,6 +39,10 @@ impl BaryxSimDriver3d for NaraBaryxDriver3d {
             return Err(NativeError::InvalidParameter);
         }
         world.step(dt)?;
+        #[cfg(test)]
+        if self.fail_step {
+            return Err(NativeError::InvalidParameter);
+        }
         if world.step_index() != next {
             return Err(NativeError::InvalidParameter);
         }
@@ -65,11 +71,21 @@ impl BaryxSimDriver3d for NaraBaryxDriver3d {
         Ok(())
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum WheelId {
+    Network(EntityKey),
+    Authored(nara_core::EntityUuid),
+}
 #[derive(Default, Clone)]
 pub(super) struct Bindings {
     pub(super) keys: EntityHashMap<EntityKey>,
     pub(super) parked: EntityHashMap<BaryxBodyEntry>,
     epochs: EntityHashMap<u32>,
+    pub(super) wheel_ids: EntityHashMap<nara_core::EntityUuid>,
+    pub(super) pending_wakes: Vec<Entity>,
+    // Only ECS retirement may be undone by a matching BodyFilter.
+    pub(super) ecs_parked: EntityHashSet,
+    pub(super) area_exits: Vec<(Entity, Entity)>,
 }
 #[derive(Clone)]
 pub struct BaryxCompanion3d {
@@ -260,6 +276,37 @@ impl BaryxWorld3d {
             .restore(&s.native)
             .map_err(|_| PhysicsError3d::CheckpointFailed)?;
         self.install(s.companion.clone());
+        self.reconcile_ecs = true;
+        Ok(())
+    }
+    pub(super) fn reenter(&mut self, e: Entity) -> Result<(), PhysicsError3d> {
+        if !self.network.parked.contains_key(&e) {
+            return Err(PhysicsError3d::NetworkIdentity);
+        }
+        let key = self.network.keys[&e];
+        self.storage
+            .host_mut()?
+            .reenter_entity(key)
+            .map_err(|_| PhysicsError3d::CheckpointFailed)?;
+        let entry = self
+            .network
+            .parked
+            .remove(&e)
+            .ok_or(PhysicsError3d::NetworkIdentity)?;
+        self.body_entities.insert(entry.body_id, e);
+        if let Some(col) = &entry.collider {
+            for sh in &col.shapes {
+                self.shape_entities.insert(*sh, e);
+            }
+            if col.groups.memberships.0 == 0 || col.groups.filters.0 == 0 {
+                self.zero_mask_entities.insert(e);
+            }
+        }
+        if entry.motion == RigidBodyMode::KinematicVelocity {
+            self.velocity_kinematics.insert(e);
+        }
+        self.bodies.insert(e, entry);
+        self.network.ecs_parked.remove(&e);
         Ok(())
     }
     pub(super) fn quarantine(
@@ -286,6 +333,15 @@ impl BaryxWorld3d {
         self.vehicle_supports.remove(&e);
         self.pending_pushes.retain(|p| p.target_entity != e);
         self.zero_mask_entities.remove(&e);
+        self.network.area_exits.extend(
+            self.areas
+                .overlaps
+                .pairs()
+                .filter(|&(a, b)| a == e || b == e),
+        );
+        self.network
+            .area_exits
+            .sort_by_key(|(a, b)| (self.network.keys[a], self.network.keys[b]));
         let remaining = self
             .areas
             .overlaps
@@ -298,6 +354,19 @@ impl BaryxWorld3d {
         self.areas.errors.remove(&e);
         self.moving_bodies.retain(|&id| id != e);
         self.visual_bodies.retain(|&id| id != e);
+        self.network.pending_wakes.retain(|&id| id != e);
+        for support in self.vehicle_supports.values() {
+            if support.ground == Some(e)
+                && support.chassis != e
+                && self.bodies.contains_key(&support.chassis)
+            {
+                self.network.pending_wakes.push(support.chassis);
+            }
+        }
+        self.network
+            .pending_wakes
+            .sort_by_key(|id| self.network.keys[id]);
+        self.network.pending_wakes.dedup();
         self.vehicle_supports
             .retain(|_, s| s.chassis != e && s.ground != Some(e));
         self.writeback.retain(|&id| id != e);
@@ -312,6 +381,7 @@ impl BaryxWorld3d {
                 self.shape_entities.remove(sh);
             }
         }
+        self.retired_order.insert(e, entry.order);
         self.network.parked.insert(e, entry);
         Ok(())
     }
@@ -373,6 +443,8 @@ impl PhysicsWorld3d {
             owner: Arc::new(()),
             dt,
             portable: Default::default(),
+            #[cfg(test)]
+            fail_step: false,
             capacity: None,
         };
         let BaryxStorage::Standalone(native) = b.storage else {
@@ -427,6 +499,39 @@ impl PhysicsWorld3d {
         b.network.epochs.insert(e, teleport_epoch);
         Ok(())
     }
+    /// Release a metadata-only binding after its joint and all snapshot leases retire.
+    /// The caller must also retire external references before reusing the key.
+    pub fn unbind_networked_metadata(&mut self, e: Entity) -> Result<EntityKey, PhysicsError3d> {
+        let b = self.network_backend_mut()?;
+        let h = b.storage.host().ok_or(PhysicsError3d::NetworkIdentity)?;
+        let key = *b
+            .network
+            .keys
+            .get(&e)
+            .ok_or(PhysicsError3d::NetworkIdentity)?;
+        if Arc::strong_count(&h.driver().owner) != 1
+            || h.body_id(key).is_some()
+            || b.joints.contains_key(&e)
+            || b.joints
+                .values()
+                .any(|j| j.spec.first == e || j.spec.second == e)
+            || b.pending_pushes.iter().any(|p| p.target_entity == e)
+            || b.pending_rebase_contacts
+                .iter()
+                .any(|(p, _)| p.a == e || p.b == e)
+            || b.network.area_exits.iter().any(|&(a, c)| a == e || c == e)
+            || b.vehicle_supports.contains_key(&e)
+            || b.vehicle_supports
+                .values()
+                .any(|s| s.chassis == e || s.ground == Some(e))
+        {
+            return Err(PhysicsError3d::NetworkIdentity);
+        }
+        b.network.keys.remove(&e);
+        b.network.epochs.remove(&e);
+        b.joint_errors.remove(&e);
+        Ok(key)
+    }
     pub fn capture_networked_into(
         &mut self,
         slot: &mut Option<NetworkedSnapshot3d>,
@@ -462,36 +567,15 @@ impl PhysicsWorld3d {
         e: Entity,
         tick: CompletedTick,
     ) -> Result<(), PhysicsError3d> {
-        self.network_backend_mut()?.quarantine(e, tick)
+        let b = self.network_backend_mut()?;
+        b.quarantine(e, tick)?;
+        b.network.ecs_parked.remove(&e);
+        Ok(())
     }
     pub fn restore_quarantined_entity(&mut self, e: Entity) -> Result<(), PhysicsError3d> {
         let b = self.network_backend_mut()?;
-        if !b.network.parked.contains_key(&e) {
-            return Err(PhysicsError3d::NetworkIdentity);
-        }
-        let key = b.network.keys[&e];
-        b.storage
-            .host_mut()?
-            .reenter_entity(key)
-            .map_err(|_| PhysicsError3d::CheckpointFailed)?;
-        let entry = b
-            .network
-            .parked
-            .remove(&e)
-            .ok_or(PhysicsError3d::NetworkIdentity)?;
-        b.body_entities.insert(entry.body_id, e);
-        if let Some(col) = &entry.collider {
-            for sh in &col.shapes {
-                b.shape_entities.insert(*sh, e);
-            }
-            if col.groups.memberships.0 == 0 || col.groups.filters.0 == 0 {
-                b.zero_mask_entities.insert(e);
-            }
-        }
-        if entry.motion == RigidBodyMode::KinematicVelocity {
-            b.velocity_kinematics.insert(e);
-        }
-        b.bodies.insert(e, entry);
+        b.reenter(e)?;
+        b.reconcile_ecs = true;
         Ok(())
     }
     /// Caller guarantees no retained history or external users still reference eligible exits.
@@ -500,6 +584,30 @@ impl PhysicsWorld3d {
         tick: CompletedTick,
     ) -> Result<Vec<EntityKey>, PhysicsError3d> {
         let b = self.network_backend_mut()?;
+        // Host reclaim is a batch. Defer it while any eligible exit still needs its key.
+        if !b.network.area_exits.is_empty() || !b.pending_rebase_contacts.is_empty() {
+            let eligible = b
+                .storage
+                .host_mut()?
+                .quarantine()
+                .eligible_for_reclaim(tick);
+            let retained = |e: Entity| {
+                b.network
+                    .keys
+                    .get(&e)
+                    .is_some_and(|key| eligible.iter().any(|(k, _)| k == key))
+            };
+            if b.network
+                .area_exits
+                .iter()
+                .any(|&(a, body)| retained(a) || retained(body))
+                || b.pending_rebase_contacts
+                    .iter()
+                    .any(|(pair, _)| retained(pair.a) || retained(pair.b))
+            {
+                return Ok(Vec::new());
+            }
+        }
         let mut backup = None;
         b.capture(&mut backup)?;
         let backup = backup.ok_or(PhysicsError3d::CheckpointFailed)?;
@@ -513,10 +621,9 @@ impl PhysicsWorld3d {
             if let Some((&e, _)) = b.network.keys.iter().find(|(_, key)| *key == k) {
                 b.joints
                     .retain(|_, j| j.spec.first != e && j.spec.second != e);
-                b.pending_rebase_contacts
-                    .retain(|(pair, _)| pair.a != e && pair.b != e);
 
                 b.network.parked.remove(&e);
+                b.network.ecs_parked.remove(&e);
                 b.network.keys.remove(&e);
                 b.network.epochs.remove(&e);
                 b.posture_residuals.remove(&e);
@@ -656,6 +763,13 @@ impl PhysicsWorld3d {
             return Err(PhysicsError3d::NetworkIdentity);
         }
         let w = h.world();
+        if !w
+            .is_body_enabled(id)
+            .ok_or(PhysicsError3d::NetworkIdentity)?
+            || w.body_type(id).ok_or(PhysicsError3d::NetworkIdentity)? == BodyType::Static
+        {
+            return Ok(SkippedDisabledOrStatic);
+        }
         let tf = w
             .body_transform(id)
             .ok_or(PhysicsError3d::NetworkIdentity)?;
@@ -695,6 +809,12 @@ impl PhysicsWorld3d {
                 return Ok(SkippedNoOp);
             }
             ReconcileZone::SkipNoOp | ReconcileZone::SoftReconcile => {}
+        }
+        // The committed mirror cannot establish a current parent world transform.
+        if entry.motion == RigidBodyMode::KinematicPosition
+            && ecs.get::<nara_scene::spatial::ChildOf>(e).is_some()
+        {
+            return Err(PhysicsError3d::InvalidPose);
         }
         let outcome = b
             .storage
@@ -752,12 +872,19 @@ impl PhysicsWorld3d {
         };
         let mut bytes = FixedBytes::new(&ord);
         bytes.f32(host.driver().dt);
+        bytes.len_prefix(b.network.area_exits.len());
+        for &(area, body) in &b.network.area_exits {
+            bytes.entity(area);
+            bytes.entity(body);
+        }
         bytes.len_prefix(keys.len());
         let mut entities = Vec::with_capacity(keys.len());
         for (key, e) in keys.iter().copied() {
             bytes.u64(key.network_id.get());
             bytes.u64(key.spawn_incarnation.into());
             bytes.u64(b.network.epochs[&e].into());
+            bytes.flag(b.network.ecs_parked.contains(&e));
+            b.encode_topology(e, &mut bytes);
             if let Some(entry) = b.bodies.get(&e).or_else(|| b.network.parked.get(&e)) {
                 bytes.u64(entry.mass_version);
                 bytes.u64(entry.pose.tick);
@@ -776,6 +903,26 @@ impl PhysicsWorld3d {
             bytes.floats(p.normal.to_array());
             bytes.floats(p.point.to_array());
             bytes.f32(p.penetration);
+        }
+        bytes.len_prefix(b.network.pending_wakes.len());
+        for &e in &b.network.pending_wakes {
+            bytes.entity(e);
+        }
+        let supports = b.ordered_supports()?;
+        bytes.len_prefix(supports.len());
+        for (id, support) in supports {
+            match id {
+                WheelId::Network(key) => {
+                    bytes.tag(0);
+                    bytes.u64(key.network_id.get());
+                    bytes.u64(key.spawn_incarnation.into());
+                }
+                WheelId::Authored(uuid) => {
+                    bytes.tag(1);
+                    bytes.bytes(uuid.as_uuid().as_bytes());
+                }
+            }
+            support.encode(&mut bytes);
         }
         b.encode_components(&entities, &mut bytes, None);
         for data in [
@@ -797,6 +944,29 @@ impl PhysicsWorld3d {
     }
 }
 impl BaryxWorld3d {
+    pub(super) fn ordered_supports(&self) -> Result<BTreeMap<WheelId, Support>, PhysicsError3d> {
+        let mut sorted = BTreeMap::new();
+        for (&e, &support) in &self.vehicle_supports {
+            let id = self
+                .network
+                .keys
+                .get(&e)
+                .copied()
+                .map(WheelId::Network)
+                .or_else(|| {
+                    self.network
+                        .wheel_ids
+                        .get(&e)
+                        .copied()
+                        .map(WheelId::Authored)
+                })
+                .ok_or(PhysicsError3d::NetworkIdentity)?;
+            if sorted.insert(id, support).is_some() {
+                return Err(PhysicsError3d::NetworkIdentity);
+            }
+        }
+        Ok(sorted)
+    }
     fn ordered_keys(&self) -> Vec<(EntityKey, Entity)> {
         let mut keys: Vec<_> = self.network.keys.iter().map(|(&e, &k)| (k, e)).collect();
         keys.sort_unstable();

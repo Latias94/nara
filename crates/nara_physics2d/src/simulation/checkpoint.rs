@@ -67,7 +67,13 @@ impl CompoundCollider2d {
 impl CompoundPart2d {
     fn encode_checkpoint(&self, out: &mut FixedBytes<'_>) {
         pose(out, self.pose);
-        match &self.shape {
+        self.shape.encode_geometry(out);
+    }
+}
+
+impl Collider2d {
+    pub(crate) fn encode_geometry(&self, out: &mut FixedBytes<'_>) {
+        match self {
             Collider2d::Box { half_extents } => {
                 out.tag(0);
                 out.floats(half_extents.to_array());
@@ -84,7 +90,7 @@ impl CompoundPart2d {
                 half_height,
                 radius,
             } => {
-                out.tag(if matches!(self.shape, Collider2d::CapsuleY { .. }) {
+                out.tag(if matches!(self, Collider2d::CapsuleY { .. }) {
                     2
                 } else {
                     3
@@ -97,7 +103,7 @@ impl CompoundPart2d {
                 out.floats(b.to_array());
             }
             Collider2d::Polyline { vertices } | Collider2d::ConvexPolygon { points: vertices } => {
-                out.tag(if matches!(self.shape, Collider2d::Polyline { .. }) {
+                out.tag(if matches!(self, Collider2d::Polyline { .. }) {
                     5
                 } else {
                     6

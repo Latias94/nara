@@ -113,6 +113,7 @@ pub(crate) struct WheelInput {
 #[derive(Default)]
 pub(crate) struct VehicleStep {
     wheels: Vec<WheelStep>,
+    pending_states: Vec<(Entity, VehicleWheelState3d)>,
     suspension: suspension::Solver,
     wake: Vec<Entity>,
     forces: Vec<ContactForce>,
@@ -125,9 +126,10 @@ impl VehicleStep {
         physics: &mut W,
         inputs: &mut VehicleInputs,
     ) -> bool {
+        self.pending_states.clear();
         self.wheels.clear();
         self.wake.clear();
-        for mut wheel in &mut inputs.wheels {
+        for wheel in &inputs.wheels {
             let parent = wheel.parent.map(ChildOf::parent).filter(|&entity| {
                 inputs
                     .chassis
@@ -156,7 +158,8 @@ impl VehicleStep {
                     support,
                 });
             } else {
-                wheel.state.set_if_neq(VehicleWheelState3d::default());
+                self.pending_states
+                    .push((wheel.entity, VehicleWheelState3d::default()));
             }
         }
         self.wheels.sort_unstable_by_key(|wheel| {
@@ -224,9 +227,7 @@ impl VehicleStep {
                 };
                 wheel.support = Some(support);
                 chassis.queue_forces(physics, wheel, stop_share, &mut self.forces);
-                if let Ok(mut input) = inputs.wheels.get_mut(wheel.entity) {
-                    input.state.set_if_neq(wheel.state);
-                }
+                self.pending_states.push((wheel.entity, wheel.state));
             }
         }
         physics.vehicle_supports_mut().extend(
@@ -241,6 +242,14 @@ impl VehicleStep {
             physics.wake_dynamic_body(entity);
         }
         self.apply_forces(physics);
+    }
+
+    pub(crate) fn publish(&mut self, inputs: &mut VehicleInputs) {
+        for (entity, state) in self.pending_states.drain(..) {
+            if let Ok(mut input) = inputs.wheels.get_mut(entity) {
+                input.state.set_if_neq(state);
+            }
+        }
     }
 
     fn apply_forces<W: VehiclePhysicsBackend>(&mut self, physics: &mut W) {

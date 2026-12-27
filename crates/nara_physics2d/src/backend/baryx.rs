@@ -1190,6 +1190,37 @@ pub(crate) struct BaryxWorld2d {
     solver_passages: BTreeSet<(Entity, Entity)>,
 }
 
+impl BaryxJointEntry {
+    fn encode_spec(&self, out: &mut FixedBytes<'_>) {
+        out.entity(self.spec.first);
+        out.entity(self.spec.second);
+        out.floats(self.spec.first_frame.translation.to_array());
+        out.f32(self.spec.first_frame.rotation);
+        out.floats(self.spec.second_frame.translation.to_array());
+        out.f32(self.spec.second_frame.rotation);
+        out.flag(self.spec.contacts_enabled);
+        match self.spec.kind {
+            JointKind2d::Fixed => out.tag(0),
+            JointKind2d::Revolute { limits } => {
+                out.tag(1);
+                out.option(limits, |out, lim| out.floats(lim));
+            }
+            JointKind2d::Prismatic { limits } => {
+                out.tag(2);
+                out.option(limits, |out, lim| out.floats(lim));
+            }
+            JointKind2d::Spring {
+                rest_length,
+                stiffness,
+                damping,
+            } => {
+                out.tag(3);
+                out.floats([rest_length, stiffness, damping]);
+            }
+        }
+        out.option(self.motor, |out, motor| motor.encode_motor(out));
+    }
+}
 impl BaryxWorld2d {
     pub(crate) fn new() -> Self {
         let mut world = World2d::new();
@@ -1315,6 +1346,13 @@ impl BaryxWorld2d {
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "reelback")]
+    pub(crate) fn configure_before_rebase(&mut self, config: Physics2dConfig) {
+        if !self.configured && self.storage.host().is_some() {
+            self.configure(config, &mut WorldConfigWatch::default());
+        }
     }
 
     pub(crate) fn configure(&mut self, config: Physics2dConfig, watch: &mut WorldConfigWatch) {
@@ -2027,31 +2065,7 @@ impl BaryxWorld2d {
         // Per-entity joints and bodies in canonical caller-provided `entities` order.
         for &entity in entities {
             out.option(self.joints.get(&entity), |out, joint| {
-                out.entity(joint.spec.first);
-                out.entity(joint.spec.second);
-                encode_pose(out, joint.spec.first_frame);
-                encode_pose(out, joint.spec.second_frame);
-                out.flag(joint.spec.contacts_enabled);
-                match joint.spec.kind {
-                    JointKind2d::Fixed => out.tag(0),
-                    JointKind2d::Revolute { limits } => {
-                        out.tag(1);
-                        out.option(limits, |out, lim| out.floats(lim));
-                    }
-                    JointKind2d::Prismatic { limits } => {
-                        out.tag(2);
-                        out.option(limits, |out, lim| out.floats(lim));
-                    }
-                    JointKind2d::Spring {
-                        rest_length,
-                        stiffness,
-                        damping,
-                    } => {
-                        out.tag(3);
-                        out.floats([rest_length, stiffness, damping]);
-                    }
-                }
-                out.option(joint.motor, |out, motor| motor.encode_motor(out));
+                joint.encode_spec(out);
                 if !include_native {
                     return;
                 }
@@ -2400,14 +2414,21 @@ impl BaryxWorld2d {
             }
         };
         let mut consumed_inputs = Vec::new();
+        let mut area_events = Vec::new();
+
         let advance = || {
             self.synchronized = true;
             self.errors.clear();
-            let mut parked_bodies = Vec::new();
             for (present, entity) in changes {
                 #[cfg(feature = "reelback")]
                 if self.network.parked.contains_key(&entity) {
-                    continue;
+                    if !present || !self.network.ecs_parked.contains(&entity) {
+                        continue;
+                    }
+                    if let Err(err) = self.reenter(entity) {
+                        self.failure = Some(err);
+                        return;
+                    }
                 }
                 if !present {
                     let entry = &self.bodies[&entity];
@@ -2426,7 +2447,6 @@ impl BaryxWorld2d {
                     if !park {
                         self.retire_body(entity);
                     } else if !entry.parked {
-                        parked_bodies.push(entry.body_id);
                         self.park_body(entity);
                     }
                     continue;
@@ -2510,8 +2530,15 @@ impl BaryxWorld2d {
             // Apply physics areas and sync substep-equivalent damping/gravity only when changed
             // (avoids calling `set_body_damping` every tick, which would reset Baryx sleep timers).
             let substeps = self.storage.world().config().substeps.max(1);
+            #[cfg(feature = "reelback")]
+            area_events.extend(
+                self.network
+                    .area_exits
+                    .drain(..)
+                    .map(|(area, body)| PhysicsAreaEvent2d::Exited { area, body }),
+            );
             let active_areas = self.collect_active_areas(area_inputs);
-            let area_overrides = self.apply_areas(&active_areas, dt, substeps, &mut messages.areas);
+            let area_overrides = self.apply_areas(&active_areas, dt, substeps, &mut area_events);
             for (&entity, entry) in &mut self.bodies {
                 if entry.parked || entry.motion != RigidBodyMode::Dynamic {
                     continue;
@@ -2867,15 +2894,15 @@ impl BaryxWorld2d {
                 self.storage.world_mut().sync_queries();
             }
 
-            // Keep parked bodies asleep.
-            for id in parked_bodies {
-                checked_native!(self, self.storage.world_mut().set_body_sleeping(id, true));
-            }
-
             if !active_areas.is_empty() {
-                self.sample_areas(&active_areas, &mut messages.areas, None);
+                self.sample_areas(&active_areas, &mut area_events, None);
             }
 
+            // No more fallible native writes before ECS publication.
+            #[cfg(feature = "reelback")]
+            if self.failure.is_some() {
+                return;
+            }
             // Track solver drop-through passage exits and decrement timers.
             let mut exited_passages = std::mem::take(&mut self.one_way_exits);
             let mut active_passages = BTreeSet::new();
@@ -2957,6 +2984,7 @@ impl BaryxWorld2d {
                 return;
             }
         }
+        messages.areas.write_batch(area_events);
         for (entity, teleport, consumed) in consumed_inputs {
             if teleport {
                 commands.entity(entity).remove::<Teleport2d>();
@@ -3371,6 +3399,12 @@ impl BaryxWorld2d {
                     };
                 // Pose-only synchronization needs neither a checkpoint nor a collider clone.
                 let entry = staged.as_mut().or(prior).expect("new or existing body");
+                let old_mass = (
+                    entry.cached_mass,
+                    entry.cached_local_com,
+                    entry.cached_inertia,
+                );
+                let removing_collider = !has_collider && entry.collider.is_some();
                 let body_id = entry.body_id;
                 // When changing body type AND changing/removing geometry in the same frame (e.g. Static+Segment
                 // -> Dynamic+Circle), detach old incompatible shapes BEFORE calling `set_body_type`.
@@ -3430,9 +3464,11 @@ impl BaryxWorld2d {
                         world
                             .set_body_enabled(body_id, true)
                             .map_err(|_| PhysicsError2d::InvalidPose)?;
-                        world
-                            .wake_body(body_id)
-                            .map_err(|_| PhysicsError2d::InvalidPose)?;
+                        if motion == RigidBodyMode::Dynamic {
+                            world
+                                .wake_body(body_id)
+                                .map_err(|_| PhysicsError2d::InvalidPose)?;
+                        }
                     }
                     if update_pose || !edited {
                         entry.accepted = *local;
@@ -3529,7 +3565,6 @@ impl BaryxWorld2d {
                     entry.cached_mass = unit_mass.0 * density_for_shape;
                     entry.cached_local_com = unit_mass.1;
                     entry.cached_inertia = unit_mass.2 * density_for_shape;
-                    entry.mass_version = entry.mass_version.wrapping_add(1);
                     entry.collider = Some(BaryxBodyCollider {
                         spec,
                         shapes: staged,
@@ -3540,7 +3575,7 @@ impl BaryxWorld2d {
                         mass,
                     });
                     mass_changed = true;
-                } else if !has_collider {
+                } else if !has_collider && (detached_for_type_change || entry.collider.is_some()) {
                     if !detached_for_type_change && let Some(old) = entry.collider.take() {
                         if old.one_way.is_some() {
                             retired_one_way_platform = true;
@@ -3551,7 +3586,6 @@ impl BaryxWorld2d {
                     entry.cached_mass = 0.0;
                     entry.cached_local_com = Vec2::ZERO;
                     entry.cached_inertia = 0.0;
-                    entry.mass_version = entry.mass_version.wrapping_add(1);
                 } else if let Some(col) = entry.collider.as_mut() {
                     if col.sensor != input.sensor || col.groups != groups {
                         for mounted in &col.shapes {
@@ -3616,10 +3650,21 @@ impl BaryxWorld2d {
                         entry.cached_mass = m;
                         entry.cached_local_com = com;
                         entry.cached_inertia = inertia;
-                        entry.mass_version = entry.mass_version.wrapping_add(1);
                     }
                 }
 
+                // Count the committed change once, including zero-mass shape removal.
+                if removing_collider
+                    || type_changed
+                    || old_mass
+                        != (
+                            entry.cached_mass,
+                            entry.cached_local_com,
+                            entry.cached_inertia,
+                        )
+                {
+                    entry.mass_version = entry.mass_version.wrapping_add(1);
+                }
                 Ok((staged, retired_one_way_platform))
             },
         )?;
@@ -4530,12 +4575,17 @@ impl BaryxWorld2d {
                     .world_mut()
                     .set_body_velocity(entry.body_id, BxVec2::ZERO, 0.0)
             );
-            checked_native!(
-                self,
-                self.storage
-                    .world_mut()
-                    .set_body_sleeping(entry.body_id, true)
-            );
+            // All dynamic bodies are created with Baryx's default sleep capability.
+            if entry.motion == RigidBodyMode::Dynamic
+                && self.storage.world().is_body_enabled(entry.body_id) == Some(true)
+            {
+                checked_native!(
+                    self,
+                    self.storage
+                        .world_mut()
+                        .set_body_sleeping(entry.body_id, true)
+                );
+            }
             checked_native!(
                 self,
                 self.storage
@@ -4586,6 +4636,8 @@ impl BaryxWorld2d {
             let exit = reelback_core::CompletedTick(h.world().step_index());
             if let Err(e) = self.quarantine(entity, exit) {
                 self.failure = Some(e);
+            } else {
+                self.network.ecs_parked.insert(entity);
             }
             return;
         }
@@ -4652,7 +4704,7 @@ impl BaryxWorld2d {
         active: &[(Entity, PhysicsArea2d)],
         _dt: f32,
         _substeps: u32,
-        messages: &mut Messages<PhysicsAreaEvent2d>,
+        messages: &mut Vec<PhysicsAreaEvent2d>,
     ) -> EntityHashMap<(f32, f32, f32)> {
         let mut hits: Vec<(Entity, usize)> = Vec::new();
         self.sample_areas(active, messages, Some(&mut hits));
@@ -4808,7 +4860,7 @@ impl BaryxWorld2d {
     fn sample_areas(
         &mut self,
         areas: &[(Entity, PhysicsArea2d)],
-        messages: &mut Messages<PhysicsAreaEvent2d>,
+        messages: &mut Vec<PhysicsAreaEvent2d>,
         mut hits: Option<&mut Vec<(Entity, usize)>>,
     ) {
         let mut overlap_buf = Vec::new();
@@ -4881,7 +4933,7 @@ impl BaryxWorld2d {
         self.areas.overlaps.finish_sample(
             |area, body| (order(area), order(body)),
             |area, body, entered| {
-                messages.write(if entered {
+                messages.push(if entered {
                     PhysicsAreaEvent2d::Entered { area, body }
                 } else {
                     PhysicsAreaEvent2d::Exited { area, body }

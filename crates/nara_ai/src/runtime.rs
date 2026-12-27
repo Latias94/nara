@@ -27,6 +27,7 @@ pub enum AiError {
     InvalidConfiguration,
     SnapshotPoolExhausted,
     EffectLedgerFull,
+    FutureSettlement(Tick),
     InvalidSnapshot,
     Unpublished,
     StaleCallback,
@@ -494,6 +495,9 @@ impl AiRuntime {
             return Err(e.clone());
         }
         let previous = self.delivery.settled_watermark;
+        if previous.is_none_or(|w| tick > w) && tick >= self.kernel.min_next_tick() {
+            return Err(AiError::FutureSettlement(tick));
+        }
         let horizon = previous.map_or(tick, |w| w.max(tick));
         let mut host = checkpoint::HostState::capture(self);
         let count = host.deferred.partition_point(|e| e.tick <= horizon);
