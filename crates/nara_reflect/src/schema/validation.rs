@@ -38,6 +38,15 @@ impl ComponentPropertyKey {
             Self::U64(value) => ComponentValue::U64(*value),
         }
     }
+
+    #[must_use]
+    pub const fn value_kind(&self) -> ComponentValueKind {
+        match self {
+            Self::String(_) => ComponentValueKind::String,
+            Self::I64(_) => ComponentValueKind::I64,
+            Self::U64(_) => ComponentValueKind::U64,
+        }
+    }
 }
 
 impl Display for ComponentShapeError {

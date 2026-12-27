@@ -609,6 +609,10 @@ pub enum ComponentFieldPathError {
         path: ComponentFieldPath,
         key: ComponentPropertyKey,
     },
+    CannotMutateKeyMember {
+        path: ComponentFieldPath,
+        member: String,
+    },
 }
 
 impl Display for ComponentFieldPathError {
@@ -665,6 +669,12 @@ impl Display for ComponentFieldPathError {
                 write!(
                     formatter,
                     "keyed list entry {key} was not found at component field path '{path}'"
+                )
+            }
+            Self::CannotMutateKeyMember { path, member } => {
+                write!(
+                    formatter,
+                    "cannot mutate or remove declared KeyedList key member '{member}' at path '{path}'"
                 )
             }
         }

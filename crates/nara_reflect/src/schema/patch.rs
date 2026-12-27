@@ -317,6 +317,7 @@ impl KeyedListPatch {
         // Phase 1: Remove.
         let mut working: Vec<(ComponentPropertyKey, ComponentValue)> =
             Vec::with_capacity(source_items.len() + insert_entries.len());
+        let mut removed_present = BTreeSet::new();
         for value in source_items {
             let item_key = value
                 .get(&member.name)
@@ -327,8 +328,15 @@ impl KeyedListPatch {
                         member.name
                     ))
                 })?;
-            if !self.remove.contains(&item_key) {
+            if self.remove.contains(&item_key) {
+                removed_present.insert(item_key);
+            } else {
                 working.push((item_key, value.clone()));
+            }
+        }
+        for key in &self.remove {
+            if !removed_present.contains(key) {
+                return Err(KeyedListPatchError::MissingKey { key: key.clone() });
             }
         }
 
@@ -417,10 +425,18 @@ impl KeyedListPatch {
                 })?;
             for (field_path, replacement) in field_patches {
                 let resolved = target_val
-                    .resolve_path_with_shape(field_path, item)
-                    .map_err(|source| KeyedListPatchError::Path {
-                        key: target_key.clone(),
-                        source,
+                    .resolve_set_path_with_shape(field_path, item)
+                    .map_err(|source| match source {
+                        ComponentFieldPathError::CannotMutateKeyMember { member, .. } => {
+                            KeyedListPatchError::CannotMutateKeyMember {
+                                key: target_key.clone(),
+                                member,
+                            }
+                        }
+                        other => KeyedListPatchError::Path {
+                            key: target_key.clone(),
+                            source: other,
+                        },
                     })?;
                 target_val
                     .set_path(&resolved, replacement.clone())
@@ -842,6 +858,147 @@ mod keyed_list_tests {
         assert!(matches!(
             self_anchor.validate_and_apply(&base, &shape),
             Err(KeyedListPatchError::SelfReferencingAnchor { .. })
+        ));
+
+        // Conflict: removing a key that does not exist fails explicitly with MissingKey.
+        let missing_remove = KeyedListPatch {
+            remove: BTreeSet::from([ComponentPropertyKey::String("ghost".into())]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            missing_remove.validate_and_apply(&base, &shape),
+            Err(KeyedListPatchError::MissingKey { .. })
+        ));
+    }
+
+    #[test]
+    fn shape_find_path_kind_key_immutability_and_missing_leaf_patch_work() {
+        let schema = socket_schema();
+        let valid_key_path: ComponentFieldPath =
+            r#"slots[key="main_hand"].damage"#.parse().unwrap();
+        assert!(schema.field_at_path(&valid_key_path).is_some());
+        assert_eq!(
+            schema.fields()[0]
+                .shape()
+                .path_kind(&valid_key_path.segments()[1..])
+                .unwrap(),
+            Some(ComponentValueKind::I64)
+        );
+        // Key type mismatch (U64 on String-keyed list) must fail path_kind cleanly.
+        let wrong_key_path: ComponentFieldPath = "slots[key=42u].damage".parse().unwrap();
+        assert!(schema.field_at_path(&wrong_key_path).is_none());
+
+        // set_path_with_schema / replace_path_with_schema / remove_path_with_schema must reject
+        // mutating or removing the declared key member via either Key or Index segments.
+        let mut rack = ComponentValue::Map(BTreeMap::from([(
+            "slots".into(),
+            ComponentValue::List(vec![socket_item("main_hand", 25, "Sword")]),
+        )]));
+        for bad in [r#"slots[key="main_hand"].slot_id"#, "slots[0].slot_id"] {
+            let p: ComponentFieldPath = bad.parse().unwrap();
+            assert!(matches!(
+                rack.set_path_with_schema(&p, ComponentValue::String("renamed".into()), &schema),
+                Err(ComponentFieldPathError::CannotMutateKeyMember { .. })
+            ));
+            assert!(matches!(
+                rack.replace_path_with_schema(
+                    &p,
+                    ComponentValue::String("renamed".into()),
+                    &schema
+                ),
+                Err(ComponentFieldPathError::CannotMutateKeyMember { .. })
+            ));
+            assert!(matches!(
+                rack.remove_path_with_schema(&p, &schema),
+                Err(ComponentFieldPathError::CannotMutateKeyMember { .. })
+            ));
+        }
+
+        // KeyedListPatch Phase 4 allows inserting omitted optional/map leaves AND forbids mutating
+        // nested KeyedList key members.
+        let nested_item = ComponentValueShape::Record {
+            members: vec![
+                ComponentShapeMember::new(
+                    "rune_id",
+                    ComponentValueShape::scalar(ComponentValueKind::String),
+                )
+                .with_id(ComponentFieldId::new("rune_id")),
+                ComponentShapeMember::new(
+                    "power",
+                    ComponentValueShape::scalar(ComponentValueKind::I64),
+                )
+                .with_id(ComponentFieldId::new("power")),
+            ],
+        };
+        let outer_item = ComponentValueShape::Record {
+            members: vec![
+                ComponentShapeMember::new(
+                    "slot_id",
+                    ComponentValueShape::scalar(ComponentValueKind::String),
+                )
+                .with_id(ComponentFieldId::new("slot_id")),
+                ComponentShapeMember::new(
+                    "tags",
+                    ComponentValueShape::map(ComponentValueShape::scalar(
+                        ComponentValueKind::String,
+                    )),
+                )
+                .with_id(ComponentFieldId::new("tags")),
+                ComponentShapeMember::new(
+                    "runes",
+                    ComponentValueShape::keyed_list(nested_item, ComponentFieldId::new("rune_id")),
+                )
+                .with_id(ComponentFieldId::new("runes")),
+            ],
+        };
+        let outer_shape =
+            ComponentValueShape::keyed_list(outer_item, ComponentFieldId::new("slot_id"));
+        let base = ComponentValue::List(vec![ComponentValue::Map(BTreeMap::from([
+            ("slot_id".into(), ComponentValue::String("main".into())),
+            ("tags".into(), ComponentValue::Map(BTreeMap::new())),
+            (
+                "runes".into(),
+                ComponentValue::List(vec![ComponentValue::Map(BTreeMap::from([
+                    ("rune_id".into(), ComponentValue::String("fire".into())),
+                    ("power".into(), ComponentValue::I64(5)),
+                ]))]),
+            ),
+        ]))]);
+        // New map key inside item succeeds.
+        let add_tag = KeyedListPatch {
+            patch: BTreeMap::from([(
+                ComponentPropertyKey::String("main".into()),
+                BTreeMap::from([(
+                    ComponentFieldPath::from_fields(["tags", "element"]),
+                    ComponentValue::String("flame".into()),
+                )]),
+            )]),
+            ..Default::default()
+        };
+        let patched = add_tag.validate_and_apply(&base, &outer_shape).unwrap();
+        let ComponentValue::List(items) = &patched else {
+            panic!("expected list");
+        };
+        assert_eq!(
+            items[0]
+                .read_path(&ComponentFieldPath::from_fields(["tags", "element"]))
+                .unwrap(),
+            ComponentValue::String("flame".into())
+        );
+        // Nested KeyedList key-member mutation fails with CannotMutateKeyMember.
+        let bad_nested = KeyedListPatch {
+            patch: BTreeMap::from([(
+                ComponentPropertyKey::String("main".into()),
+                BTreeMap::from([(
+                    r#"runes[key="fire"].rune_id"#.parse().unwrap(),
+                    ComponentValue::String("ice".into()),
+                )]),
+            )]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            bad_nested.validate_and_apply(&base, &outer_shape),
+            Err(KeyedListPatchError::CannotMutateKeyMember { .. })
         ));
     }
 }

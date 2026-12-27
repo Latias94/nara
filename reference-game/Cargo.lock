@@ -2365,6 +2365,7 @@ dependencies = [
  "nara_gridmap_3d",
  "nara_input",
  "nara_narrative",
+ "nara_nav",
  "nara_net",
  "nara_pbr_shader",
  "nara_physics2d",

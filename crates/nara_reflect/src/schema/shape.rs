@@ -120,7 +120,7 @@ impl ComponentValueShape {
         &self,
         path: &[ComponentFieldPathSegment],
     ) -> Option<Option<ComponentValueKind>> {
-        use ComponentFieldPathSegment::{Field, Index, Variant};
+        use ComponentFieldPathSegment::{Field, Index, Key, Variant};
         use ComponentValueKind as Kind;
         match (self, path) {
             (_, []) => Some(Some(self.value_kind())),
@@ -130,7 +130,13 @@ impl ComponentValueShape {
                 .find(|member| member.name == *name)?
                 .shape
                 .find_path_kind(rest),
-            (Self::List { item } | Self::KeyedList { item, .. }, [Index(_), rest @ ..]) => {
+            (Self::List { item }, [Index(_), rest @ ..]) => item.find_path_kind(rest),
+            (Self::KeyedList { item, .. }, [Index(_), rest @ ..]) => item.find_path_kind(rest),
+            (Self::KeyedList { item, key }, [Key(prop_key), rest @ ..]) => {
+                let member = super::keyed_list_member(item, key).ok()?;
+                if member.shape.value_kind() != prop_key.value_kind() {
+                    return None;
+                }
                 item.find_path_kind(rest)
             }
             (Self::Map { value }, [Field(_), rest @ ..]) => value.find_path_kind(rest),
